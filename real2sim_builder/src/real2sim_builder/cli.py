@@ -1,8 +1,32 @@
 """Single intentional CLI for project creation, evidence, reconstruction and export."""
 import argparse
 import json
+import os
 from pathlib import Path
+import sys
+from .files import workspace_runtime
 from .project import Project,read,write
+
+
+def _bootstrap_usd(project):
+    """Load OpenUSD in this worker even when Studio supplied no USD paths."""
+    source = os.environ.get('REAL2SIM_USD_PYTHONPATH') or workspace_runtime(project.root, 'physics').get('source')
+    if not source:
+        return
+    root = Path(source).expanduser().resolve()
+    env = os.environ.copy()
+    python_paths = env.get('PYTHONPATH', '').split(os.pathsep)
+    library_paths = env.get('LD_LIBRARY_PATH', '').split(os.pathsep)
+    library_path = str(root / 'bin')
+    if str(root) in python_paths and library_path in library_paths:
+        return
+    if str(root) not in python_paths:
+        env['PYTHONPATH'] = os.pathsep.join(filter(None, [*python_paths, str(root)]))
+    if library_path not in library_paths:
+        env['LD_LIBRARY_PATH'] = os.pathsep.join(filter(None, [library_path, *library_paths]))
+    # The dynamic linker reads its search path at process startup. Keep the
+    # worker PID and arguments so the existing Qt lifecycle continues to apply.
+    os.execve(sys.executable, sys.orig_argv, env)
 
 
 def main(argv=None):
@@ -14,11 +38,10 @@ def main(argv=None):
     p=sub.add_parser('clone');p.add_argument('source');p.add_argument('destination')
     sub.add_parser('capabilities')
     p=sub.add_parser('register-rgb');p.add_argument('project');p.add_argument('paths',nargs='+');p.add_argument('--camera',required=True);p.add_argument('--type',choices=['side','wrist','external'],required=True);p.add_argument('--scene-state',required=True);p.add_argument('--split',choices=['train','validation'],default='train');p.add_argument('--joints')
-    p=sub.add_parser('reconstruct');p.add_argument('project');p.add_argument('--candidate',required=True);p.add_argument('--config');p.add_argument('--scene-state');p.add_argument('--run-modeling',action='store_true');p.add_argument('--max-modeling-calls',type=int,default=6);p.add_argument('--max-review-calls',type=int,default=3)
+    p=sub.add_parser('reconstruct');p.add_argument('project');p.add_argument('--candidate',required=True);p.add_argument('--config');p.add_argument('--scene-state');p.add_argument('--max-modeling-calls',type=int,default=6);p.add_argument('--max-review-calls',type=int,default=3);p.add_argument('--recover-from-files',action='store_true',help='Start a new Codex thread using this Candidate’s saved files')
     p=sub.add_parser('object-asset');p.add_argument('project');p.add_argument('action',choices=['list','register','publish','instantiate']);p.add_argument('--id');p.add_argument('--path');p.add_argument('--dimensions');p.add_argument('--blend');p.add_argument('--manifest');p.add_argument('--candidate');p.add_argument('--object');p.add_argument('--pose');p.add_argument('--role',default='manipulable_object')
     p=sub.add_parser('blender-object-author');p.add_argument('project');p.add_argument('--candidate',required=True);p.add_argument('--script',required=True);p.add_argument('--objects',nargs='+',required=True)
-    p=sub.add_parser('modeling-run');p.add_argument('project');p.add_argument('--candidate',required=True)
-    p=sub.add_parser('refit-pairs');p.add_argument('project');p.add_argument('--candidate',required=True);p.add_argument('--dataset');p.add_argument('--scene-state',required=True);p.add_argument('--config');p.add_argument('--include-flagged-reason');p.add_argument('--run-modeling',action='store_true');p.add_argument('--max-modeling-calls',type=int,default=6);p.add_argument('--max-review-calls',type=int,default=3)
+    p=sub.add_parser('refit-pairs');p.add_argument('project');p.add_argument('--candidate',required=True);p.add_argument('--dataset');p.add_argument('--scene-state',required=True);p.add_argument('--config');p.add_argument('--include-flagged-reason');p.add_argument('--max-modeling-calls',type=int,default=6);p.add_argument('--max-review-calls',type=int,default=3);p.add_argument('--recover-from-files',action='store_true',help='Start a new Codex thread using this Candidate’s saved files')
     p=sub.add_parser('register-views');p.add_argument('project');p.add_argument('--candidate',required=True);p.add_argument('--anchors');p.add_argument('--scene-state')
     p=sub.add_parser('physics-check');p.add_argument('project');p.add_argument('--candidate',required=True);p.add_argument('--steps',type=int,default=500);p.add_argument('--engine',choices=['mujoco','isaac'],default='mujoco');p.add_argument('--native-worker',action='store_true',help=argparse.SUPPRESS)
     for name in ('diagnose','coverage','analyze-objects'):
@@ -33,19 +56,36 @@ def main(argv=None):
     p=sub.add_parser('new');p.add_argument('name');p.add_argument('--projects',default='projects')
     p=sub.add_parser('add');p.add_argument('project');p.add_argument('paths',nargs='+');p.add_argument('--kind',choices=['image','reference','video','measurements','calibration','scene','robot','brief'],default='image');p.add_argument('--camera',default='side');p.add_argument('--split',choices=['train','validation'],default='train');p.add_argument('--joints');p.add_argument('--base')
     p=sub.add_parser('import-reference');p.add_argument('project');p.add_argument('--workspace',required=True);p.add_argument('--capture',required=True)
-    p=sub.add_parser('run');p.add_argument('project');p.add_argument('--renderer',choices=['software-egl','egl','osmesa'],default='software-egl');p.add_argument('--max-iterations',type=int,default=8);p.add_argument('--mae',type=float,default=.12);p.add_argument('--reprojection-px',type=float,default=5);p.add_argument('--silhouette-iou',type=float,default=.8)
     p=sub.add_parser('control');p.add_argument('project');p.add_argument('action',choices=['pause','resume','stop'])
     p=sub.add_parser('status');p.add_argument('project')
     p=sub.add_parser('export');p.add_argument('project');p.add_argument('--destination',required=True);p.add_argument('--calibration');p.add_argument('--required-file',action='append',default=[]);p.add_argument('--allow-unvalidated',action='store_true');p.add_argument('--candidate');p.add_argument('--isaac-robot-asset');p.add_argument('--mujoco-robot-asset')
     p.add_argument('--initial-joint-rad',nargs=6,type=float,help='Native initial model radians in the declared six-joint order')
     p.add_argument('--mapping',help='Explicit Follower Mapping metadata JSON; otherwise use the Scene-bound Mapping')
     p=sub.add_parser('verify');p.add_argument('package')
+    p=sub.add_parser('replay-actions',help='Replay a bound action trace in Native MuJoCo Physics')
+    p.add_argument('package');p.add_argument('trace')
+    p.add_argument('--control-case',choices=('recorded_targets','held_initial_targets','open_gripper'),default='recorded_targets')
     p=sub.add_parser('ui');p.add_argument('--projects',default='projects')
     args=parser.parse_args(argv)
+    if args.command=='replay-actions':
+        from .export import verify_package
+        from .files import sha
+        from robot_learning_workbench.engines.mujoco.annotation import replay_action_trace
+        package=verify_package(args.package)
+        settings=read(package.root/'execution_profiles.json').get('mujoco',{}).get('physics')
+        if settings is None:
+            raise ValueError('Native MuJoCo Physics is blocked for this Package')
+        trace=Path(args.trace)
+        source=sha(trace)
+        report=replay_action_trace(package,settings,read(trace),control_case=args.control_case)
+        if sha(trace)!=source:
+            raise ValueError('Action trace changed during replay')
+        print(json.dumps({**report,'action_trace_sha256':source},indent=2))
+        return 0
     if args.command=='capabilities':
         from .rendering import capability
         import importlib.util
-        print(json.dumps({'geometry_input':'measured primitives and OBJ/STL; GLB/glTF LEGACY_UNSUPPORTED','unknown_camera_fit':['bootstrap','intrinsics','camera','distortion (k1)','quality'],'precision_mapping':'portable so101.precision-joint-mapping/1 hash/order/URDF-frame checks; manual status retained','capture_schema':['real2sim.snapshot/1','real2sim.capture/1 (legacy)'],'per_observation_fk':['urdf','scalar_joint_mjcf'],'multipose_fit':['weighted_soft_l1_landmarks','joint:scene (shared Side/Wrist/object draft)'],'auto_observations':'auto-observe; Candidate-local Codex-reviewed derived proposals','native_scene_contract':'schema_version=1; immutable new destination','articulated_action_replay':False,'workflow_schema':'so101.scene-workflow/1','workflow_authoring':'candidate edit --edits (set_workflow)','workflow_recipe':'SO101 pick/place only; metadata validation is not executed-task validation','blender':capability(), **{n:importlib.util.find_spec(n) is not None for n in ('mujoco','pxr','trimesh')}},indent=2));return 0
+        print(json.dumps({'geometry_input':'measured primitives and OBJ/STL; GLB/glTF LEGACY_UNSUPPORTED','unknown_camera_fit':['bootstrap','intrinsics','camera','distortion (k1)','quality'],'precision_mapping':'portable so101.precision-joint-mapping/1 hash/order/URDF-frame checks; manual status retained','capture_schema':['real2sim.snapshot/1','real2sim.capture/1 (legacy)'],'per_observation_fk':['urdf','scalar_joint_mjcf'],'scene_alignment':'Codex Agent; shared sensors and measured-q render comparisons','auto_observations':'auto-observe; Candidate-local Codex-reviewed derived proposals','native_scene_contract':'schema_version=1; immutable new destination','articulated_action_replay':False,'workflow_schema':'so101.scene-workflow/1','workflow_authoring':'candidate edit --edits (set_workflow)','workflow_recipe':'SO101 pick/place only; metadata validation is not executed-task validation','blender':capability(), **{n:importlib.util.find_spec(n) is not None for n in ('mujoco','pxr','trimesh')}},indent=2));return 0
     if args.command=='clone':
         from .project import clone_project
         print(clone_project(args.source,args.destination).root);return 0
@@ -59,11 +99,8 @@ def main(argv=None):
         from .ui import launch
         launch(Path(args.projects));return
     project=Project(args.project)
-    if args.command=='modeling-run':
-        from .candidate import Candidate
-        from .authoring import run_codex_modeling
-        result=run_codex_modeling(Candidate(project,args.candidate))
-        print(json.dumps(result,indent=2));return 2 if result['status']=='ASSET_REUSE_REVIEW_REQUIRED'else 0
+    if __name__ == '__main__' and args.command in ('reconstruct', 'refit-pairs'):
+        _bootstrap_usd(project)
     if args.command=='object-asset':
         from .object_assets import list_object_assets,register_object_asset,instance_operation,publish_object_asset
         if args.action=='list':result=list_object_assets(project)
@@ -77,7 +114,7 @@ def main(argv=None):
             if not args.manifest or not args.candidate or not args.object:parser.error('instantiate requires --manifest, --candidate and --object')
             from .candidate import Candidate
             selected=Candidate(project,args.candidate)
-            operation=instance_operation(project,args.manifest,args.object,pose=read(args.pose)if args.pose else None,role=args.role)
+            operation=instance_operation(project,args.manifest,args.object,pose=read(args.pose)if args.pose else None,role=args.role,user_selected=True)
             if any(o['id']==args.object for o in selected.scene['objects']):operation['op']='use_object_asset'
             result=selected.edit([operation])
         print(json.dumps(result,indent=2));return 0
@@ -94,10 +131,12 @@ def main(argv=None):
         print(json.dumps(result,indent=2));return 0
     if args.command=='refit-pairs':
         from .automation import refit_pairs
+        config=read(args.config)if args.config else None
+        recovery={'recover_from_files':True} if args.recover_from_files else {}
         result=refit_pairs(project,candidate=args.candidate,dataset=args.dataset,scene_state=args.scene_state,
-            config=read(args.config)if args.config else None,include_flagged_reason=args.include_flagged_reason,run_modeling=args.run_modeling,
-            max_modeling_calls=args.max_modeling_calls,max_review_calls=args.max_review_calls)
-        print(json.dumps(result,indent=2));return 0 if result['status']in('DRAFT_READY','VISUAL_DRAFT_REVIEWED','REFINED_DRAFT')else 2
+            config=config,include_flagged_reason=args.include_flagged_reason,
+            max_modeling_calls=args.max_modeling_calls,max_review_calls=args.max_review_calls,**recovery)
+        print(json.dumps(result,indent=2));return 0 if result.get('review_package') or (result['status']=='PARTIAL_DRAFT' and result.get('scene_saved')) or result['status']in('DRAFT_READY','VISUAL_DRAFT_REVIEWED')else 2
     if args.command=='register-rgb':
         from .observations import register_sources
         rows=register_sources(project,args.paths,camera=args.camera,camera_type=args.type,scene_state=args.scene_state,split=args.split,
@@ -106,8 +145,9 @@ def main(argv=None):
     if args.command=='reconstruct':
         from .automation import reconstruct
         config=read(args.config)if args.config else None
-        result=reconstruct(project,candidate=args.candidate,config=config,scene_state=args.scene_state,run_modeling=args.run_modeling,max_modeling_calls=args.max_modeling_calls,max_review_calls=args.max_review_calls)
-        print(json.dumps(result,indent=2));return 0 if result['status']in('DRAFT_READY','VISUAL_DRAFT_REVIEWED')else 2
+        recovery={'recover_from_files':True} if args.recover_from_files else {}
+        result=reconstruct(project,candidate=args.candidate,config=config,scene_state=args.scene_state,max_modeling_calls=args.max_modeling_calls,max_review_calls=args.max_review_calls,**recovery)
+        print(json.dumps(result,indent=2));return 0 if result.get('review_package') or result['status']in('DRAFT_READY','VISUAL_DRAFT_REVIEWED')else 2
     if args.command=='register-views':
         from .candidate import Candidate
         from .observations import register_views
@@ -206,10 +246,6 @@ def main(argv=None):
         import_reference(project,args.workspace,args.capture)
     elif args.command=='control':project.control(args.action)
     elif args.command=='status':print(json.dumps(project.state,indent=2))
-    elif args.command=='run':
-        from .reconstruction import run
-        state=run(project,args.renderer,args.max_iterations,{'mae':args.mae,'reprojection_px':args.reprojection_px,'silhouette_iou':args.silhouette_iou})
-        print(json.dumps(state,indent=2));return 1 if state['status']=='FAILED' else 0
     elif args.command=='export':
         from .export import export_revision
         from dataclasses import asdict

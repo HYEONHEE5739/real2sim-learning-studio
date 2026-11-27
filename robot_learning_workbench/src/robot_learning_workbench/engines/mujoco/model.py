@@ -39,7 +39,7 @@ def origin(node):
         t[:3, :3] = Rotation.from_euler('xyz', np.fromstring(node.get('rpy', '0 0 0'), sep=' ')).as_matrix()
     return t
 
-def robot_xml(urdf, base_pose, finger_convex, contact_pads):
+def robot_xml(urdf, base_pose, finger_convex, contact_pads, *, pose_only=False):
     # The selected URDF already contains the baked Geometry residual.
     offsets = dict.fromkeys(JOINTS, 0.)
     root = ET.parse(urdf).getroot()
@@ -79,12 +79,18 @@ def robot_xml(urdf, base_pose, finger_convex, contact_pads):
             ET.SubElement(body, 'joint', name=joint.get('name'), type='hinge', axis=joint.find('axis').get('xyz'), range=f"{limit.get('lower')} {limit.get('upper')}", damping='0', armature='.001')
         inertial = links[name].find('inertial')
         if inertial is None or inertial.find('mass')is None or inertial.find('inertia')is None:
-            raise ValueError('URDF link '+name+': explicit inertial mass and inertia tensor required for Native MuJoCo')
-        tensor = inertial.find('inertia').attrib
-        inertia = np.array([[float(tensor['ixx']), float(tensor['ixy']), float(tensor['ixz'])], [float(tensor['ixy']), float(tensor['iyy']), float(tensor['iyz'])], [float(tensor['ixz']), float(tensor['iyz']), float(tensor['izz'])]])
-        inertial_pose = origin(inertial.find('origin'))
-        inertia = inertial_pose[:3, :3] @ inertia @ inertial_pose[:3, :3].T
-        ET.SubElement(body, 'inertial', pos=numbers(inertial_pose[:3, 3]), mass=inertial.find('mass').get('value'), fullinertia=numbers([inertia[0, 0], inertia[1, 1], inertia[2, 2], inertia[0, 1], inertia[0, 2], inertia[1, 2]]))
+            # A bare fixed frame carries coordinates only. A physical welded
+            # accessory still needs explicit inertials for Physics.
+            bare_frame = not (links[name].findall('visual') or links[name].findall('collision'))
+            fixed = joint is not None and joint.get('type') == 'fixed'
+            if not (inertial is None and fixed and (pose_only or bare_frame)):
+                raise ValueError('URDF link '+name+': explicit inertial mass and inertia tensor required for Native MuJoCo')
+        else:
+            tensor = inertial.find('inertia').attrib
+            inertia = np.array([[float(tensor['ixx']), float(tensor['ixy']), float(tensor['ixz'])], [float(tensor['ixy']), float(tensor['iyy']), float(tensor['iyz'])], [float(tensor['ixz']), float(tensor['iyz']), float(tensor['izz'])]])
+            inertial_pose = origin(inertial.find('origin'))
+            inertia = inertial_pose[:3, :3] @ inertia @ inertial_pose[:3, :3].T
+            ET.SubElement(body, 'inertial', pos=numbers(inertial_pose[:3, 3]), mass=inertial.find('mass').get('value'), fullinertia=numbers([inertia[0, 0], inertia[1, 1], inertia[2, 2], inertia[0, 1], inertia[0, 2], inertia[1, 2]]))
         for kind in ('visual', 'collision'):
             for (index, geom) in enumerate(links[name].findall(kind)):
                 mesh = geom.find('geometry/mesh')
@@ -212,7 +218,7 @@ def _collision_inputs(package):
     return result
 
 
-def build_model(scene, prepared, *, projection_adapter=False):
+def build_model(scene, prepared, *, projection_adapter=False, pose_only=False):
     """Compile the package's authored geometry with one real calibrated SO101.
 
     `prepared` is a resolved ModelConfig (or PreparedRun effective_settings['mujoco']
@@ -229,16 +235,18 @@ def build_model(scene, prepared, *, projection_adapter=False):
     if type(cfg.decimation) is not int or cfg.decimation<1 or not np.isfinite(cfg.physics_timestep_s) or not 0<cfg.physics_timestep_s<=.01:raise ValueError('Invalid physics/control clock')
     if type(cfg.width) is not int or type(cfg.height) is not int or min(cfg.width,cfg.height)<1:raise ValueError('Invalid image resolution')
     if len(set(cfg.active_object_ids))!=len(cfg.active_object_ids) or any(name not in scene.scene['objects'] or scene.scene['objects'][name]['role']!='task_object' for name in cfg.active_object_ids):raise ValueError('Invalid active object selection')
+    if pose_only and cfg.active_object_ids:
+        raise ValueError('Native Pose does not start with dynamic objects')
     if cfg.object_ids is not None and (len(set(cfg.object_ids))!=len(cfg.object_ids) or not set(cfg.active_object_ids)<=set(cfg.object_ids) or any(name not in scene.scene['objects'] or scene.scene['objects'][name]['role'] not in ('task_object','receptacle') for name in cfg.object_ids)):raise ValueError('Explicit task object selection is invalid')
     if scene.scene['robot'].get('bindings',{}).get('mujoco',{}).get('asset_path'):
         if cfg.visual_color_gamma != 1.0:
             raise ValueError('visual_color_gamma requires Builder-authored geometry; precompiled MJCF must declare its own materials')
-        return build_native_model(scene,cfg)
+        return build_native_model(scene,cfg,pose_only=pose_only)
     canonical=json.loads(package_asset(scene,'authored_scene.json').read_text())if (scene.root/'authored_scene.json').is_file()else json.loads(package_asset(scene,'provenance.json').read_text())['original_scene']
     objects={obj['id']:obj for obj in canonical['objects']};frames=scene.scene['frames']
     base=resolve_transform(frames,source='robot_base',target='world')
     urdf=execution_urdf(scene);collision=_collision_inputs(scene)
-    robot,limits,hashes=robot_xml(urdf,base,collision['finger_convex_parts'],collision['contact_pads'])
+    robot,limits,hashes=robot_xml(urdf,base,collision['finger_convex_parts'],collision['contact_pads'],pose_only=pose_only)
     limits=np.asarray(limits)
     if np.any(initial<limits[:,0]) or np.any(initial>limits[:,1]):raise ValueError('Initial joints outside model limits')
     native_path=package_asset(scene,scene.scene['engines']['mujoco']['asset_path']);authored=ET.parse(native_path).getroot()
@@ -247,7 +255,18 @@ def build_model(scene, prepared, *, projection_adapter=False):
     option=ET.SubElement(output,'option',timestep=str(cfg.physics_timestep_s),integrator='implicitfast',gravity='0 0 -9.81',cone='elliptic',iterations='100',tolerance='1e-10',impratio='10',noslip_iterations='10')
     ET.SubElement(option,'flag',multiccd='enable')
     default=ET.SubElement(output,'default');ET.SubElement(default,'geom',friction='1 .005 .0001',condim='3',contype='1',conaffinity='3',solref='.01 1')
-    visual=ET.SubElement(output,'visual');ET.SubElement(visual,'global',offwidth=str(cfg.width),offheight=str(cfg.height));ET.SubElement(visual,'quality',shadowsize='2048',offsamples='4');ET.SubElement(visual,'map',znear='.001');ET.SubElement(visual,'headlight',ambient='.45 .45 .45',diffuse='.2 .2 .2',specular='0 0 0')
+    if pose_only and authored.find('visual') is not None:
+        visual = copy.deepcopy(authored.find('visual'))
+        viewport = visual.find('global')
+        if viewport is None:
+            viewport = ET.SubElement(visual, 'global')
+        viewport.set('offwidth', str(cfg.width))
+        viewport.set('offheight', str(cfg.height))
+        output.append(visual)
+        if authored.find('statistic') is not None:
+            output.append(copy.deepcopy(authored.find('statistic')))
+    else:
+        visual=ET.SubElement(output,'visual');ET.SubElement(visual,'global',offwidth=str(cfg.width),offheight=str(cfg.height));ET.SubElement(visual,'quality',shadowsize='2048',offsamples='4');ET.SubElement(visual,'map',znear='.001');ET.SubElement(visual,'headlight',ambient='.45 .45 .45',diffuse='.2 .2 .2',specular='0 0 0')
     assets=robot.find('asset');renames={node.get('name'):'builder_'+node.get('name') for node in authored.find('asset')}
     for original in authored.find('asset'):
         asset=copy.deepcopy(original);asset.set('name',renames[asset.get('name')])
@@ -256,7 +275,10 @@ def build_model(scene, prepared, *, projection_adapter=False):
         if asset.get('file'):asset.set('file',str(package_asset(scene,(native_path.parent/asset.get('file')).relative_to(scene.root).as_posix())))
         assets.append(asset)
     output.append(assets);world=robot.find('worldbody');output.append(world);output.append(robot.find('actuator'))
-    ET.SubElement(world,'light',pos='0 0 1',dir='-.3 -.4 -1',directional='true',castshadow='false',ambient='.25 .25 .25',diffuse='.5 .5 .5',specular='.05 .05 .05')
+    if pose_only:
+        world.extend(copy.deepcopy(authored.findall('worldbody/light')))
+    else:
+        ET.SubElement(world,'light',pos='0 0 1',dir='-.3 -.4 -1',directional='true',castshadow='false',ambient='.25 .25 .25',diffuse='.5 .5 .5',specular='.05 .05 .05')
     dynamic=tuple(cfg.active_object_ids);replaced={obj['link'] for obj in objects.values() if obj['role']=='reference_robot'}
     for body in world.findall('.//body'):
         if body.get('name').removeprefix('robot_') in replaced:
@@ -269,8 +291,10 @@ def build_model(scene, prepared, *, projection_adapter=False):
             frame=canonical['frames'][frame]['parent']
         return None
     from scene_contract.objects import present_objects
-    excluded=set(objects)-set(present_objects(scene.scene,dynamic))
-    if cfg.object_ids is not None:excluded.update(name for name,obj in objects.items() if obj['role'] in ('manipulable_object','receptacle') and name not in cfg.object_ids)
+    # Pose replays the saved arrangement. Recipe membership selects Physics bodies.
+    present = scene.scene['objects'] if pose_only else present_objects(scene.scene,dynamic)
+    excluded=set(objects)-set(present)
+    if not pose_only and cfg.object_ids is not None:excluded.update(name for name,obj in objects.items() if obj['role'] in ('manipulable_object','receptacle') and name not in cfg.object_ids)
     while True:
         dependent={name for name,obj in objects.items() if obj.get('parent_object') in excluded}
         if dependent<=excluded:break
@@ -340,12 +364,12 @@ def build_model(scene, prepared, *, projection_adapter=False):
     return model,ModelBindings(scene.identity,model_sha,hashlib.sha256(urdf.read_bytes()).hexdigest(),joints,tuple(map(int,model.jnt_qposadr[list(joints)])),tuple(map(int,model.jnt_dofadr[list(joints)])),actuators,limits,initial,dynamic,object_indices,objects_ids,model.site('tool0').id,finger_bodies,finger_geom_ids,{name:model.camera(name).id for name in scene.scene['cameras']},base,cfg.decimation,cfg.width,cfg.height,scene.scene['robot'].get('collision',{}))
 
 
-def build_native_model(package,cfg):
+def build_native_model(package,cfg,*,pose_only=False):
     """Bind a declared articulated MJCF directly; no v8 geometry reconstruction."""
     import mujoco
     binding=package.scene['robot']['bindings']['mujoco'];path=package_asset(package,binding['asset_path'])
     from scene_contract.objects import present_objects
-    present=set(present_objects(package.scene,cfg.active_object_ids))
+    present=set(package.scene['objects'] if pose_only else present_objects(package.scene,cfg.active_object_ids))
     excluded=set(package.scene['objects'])-present
     if excluded:
         spec=mujoco.MjSpec.from_file(str(path))

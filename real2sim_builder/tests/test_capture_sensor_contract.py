@@ -14,11 +14,11 @@ from real2sim_builder.capture import (
     observation_scene,
 )
 from real2sim_builder.files import read, sha, write
-from real2sim_builder.observations import register_sensor_views, registered_images
+from real2sim_builder.observations import registered_images
+from real2sim_builder.authoring import apply_scene_plan
 from real2sim_builder.project import Candidate, Project
-from real2sim_builder.reconstruction_stages import register_stage_sensors
 from real2sim_builder.scene import value, world_pose
-from real2sim_builder.stage_artifacts import digest
+from real2sim_builder.files import digest
 from robot_learning_workbench.robot.calibration import (
     JOINTS,
     PrecisionMapper,
@@ -138,26 +138,27 @@ def _write_capture(tmp_path, model, mapper, *, bound):
     return source
 
 
-def _write_snapshot(tmp_path, model, mapper, *, paired, bound):
-    writer_project = Project.create(tmp_path / 'writer', 'snapshot producer')
-    store = SnapshotStore(writer_project, session_id='session', model=model,
-                          mapping=mapper.metadata())
-    stamp = 2_000_000_000
-    raw = dict.fromkeys(JOINTS, 2000)
+def _write_snapshot(tmp_path, model, mapper, *, paired, bound, store=None, sequence=1, position=2000):
+    if store is None:
+        writer_project = Project.create(tmp_path / 'writer', 'snapshot producer')
+        store = SnapshotStore(writer_project, session_id='session', model=model,
+                              mapping=mapper.metadata())
+    stamp = (sequence + 1) * 1_000_000_000
+    raw = dict.fromkeys(JOINTS, position)
     specs = {name: entry['motor'] for name, entry in mapper.profile['joints'].items()}
     native = {name: native_from_raw(raw[name], specs[name]) for name in JOINTS}
     interval = {'start': {'monotonic_ns': stamp - 1}, 'end': {'monotonic_ns': stamp}}
     history = [{'timestamp_ns': stamp - (6 - i) * 100_000_000, 'native': native,
                 'raw': raw, 'feedback_interval': interval} for i in range(7)]
     packets = {name: {'read_start': {'monotonic_ns': stamp - 2_000_000},
-                     'read_end': {'monotonic_ns': stamp - 1_000_000}, 'sequence': 1}
+                     'read_end': {'monotonic_ns': stamp - 1_000_000}, 'sequence': sequence}
                for name in ('side', 'wrist')}
     device = SimpleNamespace(precision_mapper=mapper, motor_specs=specs,
                              identity={'id': 'memory_only'})
     state = snapshot_state(device, history, packets, {
         'stable': True, 'window_start_ns': stamp - 600_000_000, 'window_end_ns': stamp,
     })
-    pending = store.prepare('snapshot_one', state,
+    pending = store.prepare('snapshot_one' if sequence == 1 else f'snapshot_{sequence}', state,
                             {'real_side': _rgb(), 'real_wrist': _rgb()}, now_ns=stamp)
     if bound:
         path = Path(pending['staging']) / 'capture_manifest.yaml'
@@ -190,6 +191,7 @@ def _existing_scene(project, model, mapper, layout, *, names=None):
         frame = package['frames'][source['frame_id']]
         scene['cameras'].append({
             'id': (names or {}).get(name, name),
+            'camera_type': name,
             'frame': frame['parent'], 'resolution': source['resolution'],
             'pose': value(frame['T_parent_from_frame'], 'calibrated', ['synthetic mount']),
             'K': value(source['K'], 'calibrated', ['synthetic lens']),
@@ -203,24 +205,9 @@ def _source_hashes(source):
             for path in source.rglob('*') if path.is_file()}
 
 
-def _stage_config():
-    anchors = [{'source': 'measured', 'evidence': ['synthetic board dimensions'],
-                'observed_corners_camera_m': [[0, 0, 1], [.15, 0, 1], [.15, .12, 1], [0, .12, 1]],
-                'dimensions_xy_m': [.15, .12]}]
-    return {
-        'metric_anchors': anchors,
-        'world_registration': {'provenance': 'measured', 'evidence': ['synthetic survey'],
-                               'support_to_world': np.eye(4).tolist()},
-        'sensor_registration': {'metric_review': {
-            'accepted': True, 'anchors_sha256': digest(anchors),
-            'evidence': ['synthetic scale review; no physical certification'],
-        }},
-    }
-
-
 @pytest.mark.parametrize('kind', ['continuous', 'snapshot', 'pair'])
 @pytest.mark.parametrize('bound', [True, False], ids=['bound', 'unbound'])
-def test_writer_import_registration_and_stage10_keep_sensor_identity(tmp_path, kind, bound):
+def test_writer_import_and_agent_registration_keep_sensor_identity(tmp_path, kind, bound):
     model, mapper = _robot(tmp_path)
     source = (_write_capture(tmp_path, model, mapper, bound=bound) if kind == 'continuous'
               else _write_snapshot(tmp_path, model, mapper, paired=kind == 'pair', bound=bound))
@@ -257,17 +244,11 @@ def test_writer_import_registration_and_stage10_keep_sensor_identity(tmp_path, k
     scene_before = copy.deepcopy(candidate.scene)
     immutable = {path: sha(project.root / path) for path in
                  ('working/current_scene.yaml', 'input/evidence.yaml',
-                  'scratch/agent/registration/candidate_scene.yaml')}
-    result = register_sensor_views(candidate, {}, scene=candidate.scene, persist=False)
-    assert result['status'] == 'REGISTERED_ESTIMATED'
-    assert len(result['views']) == len(images) and not result['needs']
-    assert result['physical_verified'] is False
-    folder = candidate.root / 'stage10'
-    folder.mkdir()
-    scene, report = register_stage_sensors(candidate, _stage_config(), result['scene'],
-                                           {6: {'objects': []}}, folder)
-    assert report['status'] == 'REGISTERED_ESTIMATED'
-    assert not report['missing_capture_ids'] and not report['physical_verified']
+                  )}
+    result = apply_scene_plan(candidate, {'object_poses': [], 'cameras': [], 'needs': []},
+                              scene_state=manifest['scene_state_id'], agent=True)
+    assert result['status'] == 'COMPOSED_ESTIMATED' and len(result['views']) == len(images)
+    scene = candidate.scene
     assert scene['cameras'] == scene_before['cameras']
     selected, _, _ = registered_images(project, scene=scene)
     assert len(selected) == len(images)
@@ -317,64 +298,18 @@ def test_explicit_roles_survive_nonstandard_ids_and_misleading_filenames(tmp_pat
         'rgb_A': 'side', 'rgb_B': 'wrist',
     }
     candidate = Candidate.create(project, 'custom_roles')
-    result = register_sensor_views(candidate, {}, persist=False)
-    assert {row['camera']: row['camera_type'] for row in result['views']} == {
-        'rgb_A': 'side', 'rgb_B': 'wrist',
-    }
-    folder = candidate.root / 'stage10'
-    folder.mkdir()
-    _, report = register_stage_sensors(candidate, _stage_config(), result['scene'],
-                                        {6: {'objects': []}}, folder)
-    assert not report['missing_capture_ids'] and report['status'] == 'REGISTERED_ESTIMATED'
+    scene=candidate.scene
+    for camera in scene['cameras']:
+        camera['camera_type']='side' if camera['id']=='rgb_A' else 'wrist'
+    candidate.save(scene)
+    apply_scene_plan(candidate, {'object_poses': [], 'cameras': [], 'needs': []}, scene_state='layout',agent=True)
+    assert {row['camera']:row['camera_type'] for row in candidate.scene['view_registrations'].values()}=={
+        'rgb_A':'side','rgb_B':'wrist'}
     assert before == _source_hashes(source)
 
 
-@pytest.mark.parametrize('field', ['robot_model_sha256', 'mapping_sha256', 'joint_names', 'joint_units'])
-def test_sensor_registration_rejects_measured_identity_conflicts(tmp_path, field):
-    model, mapper = _robot(tmp_path)
-    source = _write_capture(tmp_path, model, mapper, bound=False)
-    project = Project.create(tmp_path / 'projects', 'identity conflict')
-    _existing_scene(project, model, mapper, 'layout')
-    import_session(project, source)
-    evidence = project.evidence
-    wrist = next(image for image in evidence['images'] if image['camera'] == 'wrist')
-    if field.endswith('sha256'):
-        wrist[field] = '0' * 64
-    elif field == 'joint_names':
-        wrist[field] = list(reversed(wrist[field]))
-    else:
-        wrist[field] = ['m'] + ['rad'] * 5
-    write(project.root / 'input/evidence.yaml', evidence)
-    candidate = Candidate.create(project, 'conflict')
-    before = sha(candidate.root / 'candidate_scene.yaml')
-    source_before = _source_hashes(source)
-    with pytest.raises(ValueError, match='identity|units|radian'):
-        register_sensor_views(candidate, {}, persist=False)
-    assert sha(candidate.root / 'candidate_scene.yaml') == before
-    assert source_before == _source_hashes(source)
 
 
-def test_stage10_accepts_legacy_capture_rows_with_recorded_side_wrist_ids(tmp_path):
-    model, mapper = _robot(tmp_path)
-    source = _write_capture(tmp_path, model, mapper, bound=False)
-    project = Project.create(tmp_path / 'projects', 'legacy observations')
-    _existing_scene(project, model, mapper, 'layout')
-    import_session(project, source)
-    evidence = project.evidence
-    for image in evidence['images']:
-        # Pre-fix unbound observations already retain all measured identities;
-        # their exact stream IDs carry the old writer's fixed sensor semantics.
-        image.pop('camera_type', None)
-    write(project.root / 'input/evidence.yaml', evidence)
-    candidate = Candidate.create(project, 'legacy')
-    registered = register_sensor_views(candidate, {}, persist=False)
-    assert len(registered['views']) == 4 and not registered['needs']
-    folder = candidate.root / 'stage10'
-    folder.mkdir()
-    _, report = register_stage_sensors(candidate, _stage_config(), registered['scene'],
-                                        {6: {'objects': []}}, folder)
-    assert report['status'] == 'REGISTERED_ESTIMATED'
-    assert not report['missing_capture_ids'] and not report['physical_verified']
 
 
 @pytest.mark.parametrize('bound', [True, False])

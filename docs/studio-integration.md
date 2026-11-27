@@ -1,5 +1,7 @@
 # Scene Prepare → Object Library → Real/Sim 통합
 
+> 아래는 SimFoundry 사용 당시의 통합·검증 기록입니다. 현재 UI와 Backend 호출 경로는 통합 안내를 따릅니다. [Agent Real2Sim 통합 안내](../real2sim_builder/AUTO_SCENE_FITTING.md)
+
 > 2026-11-13 후속: 아래 최초 CPU Viewer의 Texture Clip/가림 결함을 실제 컵/Blender 비교로 재현하고 OpenGL Depth Buffer 표시로 수정했다. 현재 Viewer 구현·Before/After·GPU 검증 범위는 [컵 Viewer 수정 기록](cup-viewer-rendering-fix.md)을 따른다. 아래 최초 실행 수치와 CPU 구현 설명은 당시 기록이다.
 
 2026-11-13. 시작 HEAD a978e6e97ddab2682c3754dc50c19909ac8b94d3, feat/simfoundry-style-reconstruction, 시작 작업 트리 clean. 기존 API를 연결한 Library/Viewer, Stage10 Wrist 초기값, Real/Sim 수치 반복을 구현했다. 아래 검증 범위를 실제 사용자 Scene 완성과 구분한다. Commit/Push는 이번 요청에 포함되지 않아 수행하지 않는다.

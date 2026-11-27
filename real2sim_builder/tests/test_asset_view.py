@@ -106,10 +106,10 @@ v.close();app.processEvents()
 
 def test_preview_reads_usda_visual_collision_and_preserves_version(tmp_path):
     from test_object_assets import asset_fixture
-    from test_stage_pipeline import synthetic_project
+    from real2sim_builder.project import Project
     from real2sim_builder.object_assets import register_object_asset
     from real2sim_builder.asset_view import load_asset_view
-    p=synthetic_project(tmp_path);asset=register_object_asset(p,asset_fixture(tmp_path/'source'),asset_id='cup')
+    p=Project.create(tmp_path,'view');asset=register_object_asset(p,asset_fixture(tmp_path/'source'),asset_id='cup')
     before={f:sha(p.root/asset['manifest'].rsplit('/',1)[0]/f)for f in asset['files']}
     view=load_asset_view(p,asset['manifest'])
     assert view['meshes'] and {'visual','collision'}=={m['kind']for m in view['meshes']}
@@ -120,10 +120,10 @@ def test_preview_reads_usda_visual_collision_and_preserves_version(tmp_path):
 
 def test_preview_rejects_damaged_asset_instead_of_placeholder(tmp_path):
     from test_object_assets import asset_fixture
-    from test_stage_pipeline import synthetic_project
+    from real2sim_builder.project import Project
     from real2sim_builder.object_assets import register_object_asset
     from real2sim_builder.asset_view import load_asset_view
-    p=synthetic_project(tmp_path);a=register_object_asset(p,asset_fixture(tmp_path/'source'),asset_id='cup')
+    p=Project.create(tmp_path,'view');a=register_object_asset(p,asset_fixture(tmp_path/'source'),asset_id='cup')
     path=p.root/a['manifest'];path.parent.joinpath(a['entry']).write_text('damaged')
     with pytest.raises(ValueError):load_asset_view(p,a['manifest'])
 

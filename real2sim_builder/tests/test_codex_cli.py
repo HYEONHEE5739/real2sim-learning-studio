@@ -170,3 +170,72 @@ def test_official_login_without_catalog_still_allows_explicit_model(tmp_path,mon
     assert result['logged_in'] and result['account']is None and result['usage']==[] and result['models']==[]
     assert result['usage_error']
     assert cli.selection_args('explicit-id',None,result['models'])==['--model','explicit-id']
+
+
+def test_large_agent_prompt_uses_stdin_in_owned_exec(tmp_path):
+    import sys
+    from real2sim_builder import codex_cli
+    prompt=tmp_path/'prompt.txt'
+    prompt.write_bytes(b'large prompt\n'*12000)
+    result=tmp_path/'bytes.txt'
+    command=[sys.executable,'-c','import sys,pathlib; pathlib.Path(sys.argv[1]).write_bytes(sys.stdin.buffer.read())',str(result)]
+    codex_cli.execute(command,tmp_path,tmp_path,10,lambda:None,None,prompt_file=prompt)
+    assert result.read_bytes()==prompt.read_bytes()
+
+
+def test_unlimited_workspace_exec_detects_quota_even_when_cli_exits_zero(tmp_path):
+    import json
+    import sys
+    from real2sim_builder.files import read
+
+    event = {'type': 'turn.failed', 'error': {'code': 'usage_limit_reached'}}
+    command = [sys.executable, '-c', 'import sys; print(sys.argv[1])', json.dumps(event)]
+    with pytest.raises(cli.CodexExecutionError) as error:
+        cli.execute(command, tmp_path, tmp_path, None, lambda: None, {}, trace=True)
+    assert error.value.code == 'USAGE_LIMIT'
+    events = read(tmp_path / 'events.json')
+    assert events['events'][0]['timeout_s'] is None
+    assert events['events'][-1]['returncode'] == 0
+
+
+def test_unlimited_workspace_exec_still_reaps_its_child_on_stop(tmp_path):
+    import os
+    import sys
+    from real2sim_builder.files import read
+
+    def checkpoint():
+        if (tmp_path / 'in_progress').is_file():
+            raise InterruptedError('Stop requested')
+
+    command = [sys.executable, '-c',
+               'from pathlib import Path; import time; Path("in_progress").touch(); time.sleep(30)']
+    with pytest.raises(InterruptedError):
+        cli.execute(command, tmp_path, tmp_path, None, checkpoint, {}, trace=True)
+    events = read(tmp_path / 'events.json')['events']
+    assert any(row['event'] == 'parent.interrupted' for row in events)
+    with pytest.raises(ProcessLookupError):
+        os.kill(events[0]['pid'], 0)
+
+
+@pytest.mark.parametrize('kind', ['missing', 'different_thread', 'usage'])
+def test_resume_event_distinguishes_missing_local_thread_from_other_errors(tmp_path, kind):
+    import json
+    import sys
+
+    thread = 'cbd393c5-0ef1-41b7-9f8b-43f5ff6bb028'
+    other = 'f161294a-ddeb-4a34-bc55-b946cc0f9ba5'
+    if kind == 'missing':
+        line = f'Error: thread/resume: thread/resume failed: no rollout found for thread id {thread} (code -32600)'
+        expected = 'SESSION_NOT_FOUND'
+    elif kind == 'different_thread':
+        line = json.dumps({'type': 'thread.started', 'thread_id': other})
+        expected = 'SESSION_ID_MISMATCH'
+    else:
+        line = json.dumps({'type': 'turn.failed', 'error': {'code': 'usage_limit_reached'}})
+        expected = 'USAGE_LIMIT'
+    started = []
+    command = [sys.executable, '-c', 'import sys; print(sys.argv[1]); sys.exit(1)', line]
+    with pytest.raises(cli.CodexExecutionError) as error:
+        cli.execute(command, tmp_path, tmp_path, None, lambda: None, {}, trace=True,
+                    on_thread_started=started.append, resume_thread_id=thread)
+    assert error.value.code == expected and not started

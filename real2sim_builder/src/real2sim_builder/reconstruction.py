@@ -132,20 +132,14 @@ def coverage(report):
     return {'status': 'PREDICTED_COVERAGE', 'objects': objects, 'recommendations': recommendations, 'source_signature': report.get('input_signature'), 'automatic_hardware_motion': False}
 
 
-def fit_snapshot_scene(candidate, options=None):
-    """Explicit draft fitting entry; the general run() pipeline keeps its meaning."""
-    return candidate.fit('joint:scene', options)
-
-
 def validate_scene(project, scene, renderer, folder, thresholds):
-    from real2sim_builder.calibration.camera import fit_cameras, fit_geometry, landmark_metrics
-    from real2sim_builder.validation import compare, mask_metrics
+    from real2sim_builder.calibration.camera import landmark_metrics
+    from real2sim_builder.validation import compare, view_object_metrics
     from .observations import annotation_evidence
     evidence = annotation_evidence(project, scene)
     images = evidence['images']
     from .observations import _record_holdout_usage
     _record_holdout_usage(project,images,scene,'scene_validation')
-    masks = [m for m in evidence.get('masks', []) if m.get('mask_kind', 'silhouette') == 'silhouette']
     rows = []
     rendered = {}
     excluded = []
@@ -161,10 +155,7 @@ def validate_scene(project, scene, renderer, folder, thresholds):
         from real2sim_builder.rendering import for_observation
         with for_observation(project, scene, image, renderer, folder / 'posed' / str(index)) as posed_renderer:
             sim = posed_renderer.rgb(image['camera'])
-            ids = {o['id'] for o in scene['objects'] if o['role'] in ('support_surface', 'manipulable_object', 'receptacle', 'workspace')} | {m['object'] for m in masks if m['image'] == image['path']}
-            rendered_masks = {n: posed_renderer.mask(image['camera'], n) for n in ids}
-            from real2sim_builder.validation import object_metrics
-            objects = object_metrics(project, posed_renderer.scene, image, rendered_masks, evidence=evidence)
+            objects, _ = view_object_metrics(project, posed_renderer.scene, image, posed_renderer, evidence)
             posed_scene = posed_renderer.scene
         rendered[image['path']] = sim
         metrics = compare(real, sim, folder / 'previews' / f"{index:03d}_{image['camera']}")
@@ -174,12 +165,8 @@ def validate_scene(project, scene, renderer, folder, thresholds):
         paired = paired_diagnostics(project, image, real, sim, folder / 'previews' / f"{index:03d}_{image['camera']}" / 'paired', posed_scene, getattr(renderer, 'engine', 'mujoco'))
         if paired:
             metrics['paired_diagnostics'] = paired
-        metrics['silhouettes'] = []
-        for mask in masks:
-            if mask['image'] != image['path']:
-                continue
-            observed = np.asarray(Image.open(local_path(project.root, mask['path'])).convert('L')) > 0
-            metrics['silhouettes'].append({'object': mask['object'], **mask_metrics(observed, rendered_masks[mask['object']])})
+        metrics['silhouettes'] = [{k: obj[k] for k in ('object', 'iou', 'center_error_px')}
+                                  for obj in objects if obj['iou'] is not None]
         rows.append({'image': image['path'], 'observation': image.get('id'), 'camera': image['camera'], 'split': image['split'], 'objects': objects, **metrics})
     train = [r for r in evidence['landmarks'] if r.get('split', 'train') == 'train' and (not r.get('observation'))]
     held = [r for r in evidence['landmarks'] if r.get('split', 'train') == 'validation' and (not r.get('observation'))]
@@ -239,172 +226,6 @@ def validate_scene(project, scene, renderer, folder, thresholds):
     report['diagnosis'] = diagnose(report)
     report['coverage'] = coverage(report)
     return (report, rendered)
-
-
-def refine_visual(project, scene, rendered):
-    candidate = copy.deepcopy(scene)
-    changes = []
-    images = {i['path']: i for i in project.evidence['images']}
-    for mask in project.evidence.get('masks', []):
-        image = images.get(mask['image'])
-        if image is None or image['split'] != 'train' or image['path'] not in rendered:
-            continue
-        selection = np.asarray(Image.open(local_path(project.root, mask['path'])).convert('L')) > 0
-        real = np.asarray(Image.open(project.root / image['path']).convert('RGB')) / 255.0
-        sim = rendered[image['path']] / 255.0
-        if selection.shape != real.shape[:2] or not selection.any():
-            raise ValueError('Empty/wrong-resolution fitting mask')
-        linear = lambda x: np.where(x <= 0.04045, x / 12.92, ((x + 0.055) / 1.055) ** 2.4)
-        gain = np.clip(linear(real[selection]).mean(0) / np.maximum(linear(sim[selection]).mean(0), 0.01), 0.5, 2.0)
-        obj = next((o for o in candidate['objects'] if o['id'] == mask['object']))
-        original = np.asarray(obj['color']['value'])
-        updated = np.clip(original * gain, 0, 1)
-        if np.max(abs(original - updated)) > 0.002:
-            obj['color']['value'] = updated.tolist()
-            obj['color']['provenance'] = 'optimized'
-            obj['color']['evidence'].append('train-only object-mask rendered response refinement')
-            changes.append(obj['id'])
-    return (candidate, changes)
-
-
-def run(project, renderer='software-egl', max_iterations=8, thresholds=None, *, destination=None):
-    project.require_writable()
-    from .editing import preserve
-    from real2sim_builder.calibration.camera import fit_cameras, fit_geometry, landmark_metrics
-    from real2sim_builder.rendering import Renderer
-    thresholds = thresholds or {'mae': 0.12, 'reprojection_px': 5.0, 'silhouette_iou': 0.8}
-    if not 1 <= max_iterations <= 100:
-        raise ValueError('max_iterations must be in [1,100]')
-    if any((not np.isfinite(v) or v < 0 for v in thresholds.values())):
-        raise ValueError('Invalid acceptance thresholds')
-    import os
-    from .candidate import exclusive
-    lock = exclusive(project)
-    lock.__enter__()
-    current = project.root / 'working/current_scene.yaml'
-    baseline_bytes = baseline = None
-    backup = None
-    current_written = completed = False
-
-    def stage_scene(candidate):
-        # Match Candidate.save's validation/protection, without publishing trial
-        # estimates into Current while this legacy loop can still fail or stop.
-        validate(candidate, project.root)
-        if baseline is not None:
-            preserve(baseline, candidate)
-        write(project.root / 'scratch/candidate/scene.yaml', candidate)
-
-    try:
-        baseline_bytes = current.read_bytes() if current.exists() else None
-        baseline = project.scene if baseline_bytes is not None else None
-        project.update(status='RUNNING', needs=[], error=None)
-        project.checkpoint()
-        project.update(stage='ANALYZE', task='Extract video frames and inventory evidence')
-        extract_videos(project)
-        # Renderer uses a transient pinhole camera and warps back through the
-        # authored lens. Do not rectify source evidence/calibration in place.
-        if not project.evidence['images']:
-            return project.update(status='NEEDS_MORE_DATA', decision='NEEDS_MORE_DATA', needs=[{'need': 'one real workspace image or video', 'reason': 'No visual evidence was imported'}])
-        scene = analyze(project)
-        stage_scene(scene)
-        if baseline is None:
-            # Preserve the public image-only CLI's first unresolved draft.
-            project.save_scene(scene)
-            baseline_bytes = current.read_bytes()
-            baseline = copy.deepcopy(scene)
-        start = project.state.get('iteration', 0)
-        for iteration in range(start, start + max_iterations):
-            project.checkpoint()
-            project.update(stage='CAMERA & SCALE', iteration=iteration + 1, task='Fit only supported camera parameters', decision='CONTINUE')
-            camera_rows = [r for r in project.evidence['landmarks'] if not r.get('observation') and (not r.get('object') or next((o for o in scene['objects'] if o['id'] == r['object']))['pose']['provenance'] in ('measured', 'calibrated', 'derived'))]
-            candidate, fit_report = fit_cameras(scene, camera_rows)
-            candidate, geometry_report = fit_geometry(candidate, [r for r in project.evidence['landmarks'] if not r.get('observation')])
-            from real2sim_builder.calibration.geometry import fit_depth_geometry
-            candidate, depth_report = fit_depth_geometry(candidate, project.evidence, project.root)
-            scene = candidate
-            stage_scene(scene)
-            project.update(metrics={'camera_fit': fit_report, 'geometry_fit': geometry_report, 'depth_bounds': depth_report})
-            needs = missing_geometry(scene)
-            if needs:
-                return project.update(status='NEEDS_MORE_DATA', decision='NEEDS_MORE_DATA', needs=needs)
-            project.update(stage='GEOMETRY', task='Check metric geometry, frame graph and collision representations')
-            validate(scene, project.root, complete=True)
-            project.update(stage='VISUAL', task='Render calibrated cameras; preserve geometry while fitting appearance')
-            folder = project.root / 'working/validation'
-            with Renderer(scene, project.root, project.root / 'scratch', renderer) as engine:
-                project.update(stage='PHYSICS', task='Check passive scene integrity; do not infer unobservable physical parameters')
-                motion_report = []
-                if project.evidence.get('motions'):
-                    from real2sim_builder.calibration.physics import fit
-                    try:
-                        scene, motion_report = fit(scene, project.root, project.root / 'scratch', project.evidence['motions'])
-                    except ValueError as exc:
-                        return project.update(status='NEEDS_MORE_DATA', decision='NEEDS_MORE_DATA', needs=[{'need': 'measured passive-motion evidence sufficient to separate mass, support contact and timing', 'reason': str(exc)}])
-                    stage_scene(scene)
-                    if any((r['split'] == 'validation' and r['rmse_m'] > 0.005 for r in motion_report)):
-                        return project.update(status='NEEDS_MORE_DATA', decision='NEEDS_MORE_DATA', needs=[{'need': 'independent contact geometry/timing measurements for the failed passive-motion case', 'reason': 'Held-out dynamics error exceeds 5 mm; physics parameters must not hide geometry/timing errors'}])
-                data = engine.mj.MjData(engine.model)
-                for _ in range(20):
-                    engine.mj.mj_step(engine.model, data)
-                if not np.isfinite(data.qpos).all():
-                    raise RuntimeError('Nonfinite passive physics')
-                project.update(stage='VALIDATION', task='Compare pixels, silhouettes and held-out metric landmarks')
-                report, rendered = validate_scene(project, scene, engine, folder, thresholds)
-                report.update(iteration=iteration + 1, camera_fit=fit_report, geometry_fit=geometry_report, depth_bounds=depth_report, physics={'scope': 'passive finite scene check; unknown parameters not guessed', 'motions': motion_report}, renderer=renderer)
-            write(folder / 'report.json', report)
-            project.update(metrics={'train_mae': report['train_mae'], 'holdout_landmarks': report['landmarks']['validation']}, task='Diagnose dominant mismatch')
-            if report['passed']:
-                project.checkpoint()
-                stage_scene(scene)
-                if current.read_bytes() != baseline_bytes:
-                    raise ValueError('Current Scene changed during reconstruction; refusing publication')
-                # Export consumes Current. Retain exact prior bytes until both
-                # publication and its status update finish successfully.
-                import tempfile
-                with tempfile.NamedTemporaryFile(dir=current.parent, prefix='.reconstruction-', delete=False) as stream:
-                    backup = Path(stream.name)
-                    stream.write(baseline_bytes)
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                current_written = True
-                project.save_scene(scene)
-                project.checkpoint()
-                project.update(stage='EXPORT', decision='CONTINUE', task='Write and load dual-engine package')
-                if destination is None:
-                    result = project.update(status='DRAFT', stage='VALIDATION', decision='CONTINUE', task='Validation passed; select a new explicit export destination', needs=[])
-                    completed = True
-                    return result
-                from real2sim_builder.export import export_revision
-                identity = export_revision(project, destination=Path(destination))
-                result = project.update(status='ACCEPTED', decision='ACCEPTED', export=str(Path(destination).resolve()), export_identity={'scene_id':identity.scene_id,'revision':identity.revision,'manifest_sha256':identity.manifest_sha256}, needs=[])
-                completed = True
-                return result
-            if report['needs']:
-                return project.update(status='NEEDS_MORE_DATA', decision='NEEDS_MORE_DATA', needs=report['needs'])
-            candidate, changes = refine_visual(project, scene, rendered)
-            if not changes:
-                return project.update(status='NEEDS_MORE_DATA', decision='NEEDS_MORE_DATA', needs=[{'need': 'measured landmarks or a train object mask for the camera/object with the largest mismatch', 'reason': 'Current evidence does not support another identifiable camera/appearance correction'}])
-            with Renderer(candidate, project.root, project.root / 'scratch', renderer) as engine:
-                trial, _ = validate_scene(project, candidate, engine, project.root / 'scratch/candidate', thresholds)
-            if report['train_mae'] is None or trial['train_mae'] is None or trial['train_mae'] >= report['train_mae'] - 1e-05:
-                return project.update(status='NEEDS_MORE_DATA', decision='NEEDS_MORE_DATA', needs=[{'need': 'material/lighting reference for ' + ', '.join(changes), 'reason': 'Train render response does not improve; color and illumination remain ambiguous'}])
-            scene = candidate
-            stage_scene(scene)
-            project.update(decision='RETRY', task='Train fit improved; rerender without geometry changes')
-        return project.update(status='FAILED', decision='FAILED', error='Iteration budget exhausted without validation acceptance')
-    except InterruptedError:
-        return project.update(status='STOPPED', decision='CONTINUE', task='Resume from working/current_scene.yaml')
-    except Exception as exc:
-        project.update(status='FAILED', decision='FAILED', error=type(exc).__name__ + ': ' + str(exc))
-        raise
-    finally:
-        try:
-            if current_written and not completed:
-                os.replace(backup, current)
-        finally:
-            if backup is not None:
-                backup.unlink(missing_ok=True)
-            lock.__exit__(None,None,None)
 
 
 def evaluate_project(project, engine='blender', renderer='software-egl'):

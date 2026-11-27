@@ -1,5 +1,8 @@
 # Codex-First Scene Builder와 제작 기록
 
+> 이 문서는 이전 구현의 기록입니다. 현재 실행 명령과 Runtime은 [Agent Real2Sim 안내](../real2sim_builder/AUTO_SCENE_FITTING.md)를 따릅니다.
+
+
 > 후속 기본 엔진: [SimFoundry Stage 전환](simfoundry-reconstruction-migration.md). 이 문서는 이전 Codex-First 구현 이력과 유지되는 Source 기반 Real/Sim 경로를 기록한다.
 
 2026-11-09. 현재 로컬 체크포인트 `2f327e9c40e64f54b42ebd1751bd6f6bfa91a6db`에서 `feat/ai-scene-authoring-v2`로 구현한다. 이전 `review/auto-real2sim-scene-memo`의 automation.py 호출 경계를 읽어 참고했지만 Checkout/Reset/Worktree로 현재 코드를 대체하지 않았다. 첨부 사양의 Commit/Push 금지는 사용자의 이번 “브랜치 만들어 구현 후 Push” 지시로 대체한다. Merge·Force Push·실물 구동은 허가 범위가 아니다.

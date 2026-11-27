@@ -49,7 +49,7 @@ def library_action(project,action,**args):
     if action in('instantiate','assign'):
         candidate=Candidate(project,args['candidate'])if (project.root/'scratch/agent'/args['candidate']/'candidate.json').exists()else Candidate.create(project,args['candidate'])
         candidate.require_open()
-        operation=instance_operation(project,args['manifest'],args['object_id'])
+        operation=instance_operation(project,args['manifest'],args['object_id'],user_selected=True)
         if action=='assign':
             # Existing operation preserves pose/role and rejects measured conflicts.
             operation['op']='use_object_asset'

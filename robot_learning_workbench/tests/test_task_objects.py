@@ -88,6 +88,10 @@ def test_native_mujoco_removes_optional_bodies_instead_of_only_hiding_them(tmp_p
     assert binding.dynamic_objects==('blue',) and set(binding.object_body_ids)=={'blue'}
     assert mujoco.mj_name2id(model,mujoco.mjtObj.mjOBJ_BODY,'red')==-1
     assert mujoco.mj_name2id(model,mujoco.mjtObj.mjOBJ_GEOM,'green_collider')==-1
+    preview,pose_binding=build_native_model(package,ModelConfig((0.,)*6,(),{}),pose_only=True)
+    assert set(pose_binding.object_body_ids)=={'red','blue','green'}
+    assert pose_binding.dynamic_objects==()
+    assert preview.body('red').id>=0
     assert path.read_bytes()==before
 
 

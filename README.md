@@ -2,8 +2,9 @@
 
 **Real2Sim, Imitation Learning & Simulation Evaluation**
 
-Scene authoring, simulation data collection/generation, non-destructive curation,
-official LeRobot training and simulation policy evaluation in a Qt Workbench.
+Codex Agent scene authoring and measured-capture alignment, simulation data
+collection and generation, non-destructive curation, official LeRobot training
+and simulation policy evaluation in a Qt Workbench.
 The backend uses Isaac Lab/Isaac Sim, MuJoCo and LeRobot APIs.
 
 **Source-only release:** the source, tests, package definitions and documentation
@@ -17,7 +18,7 @@ package and the pinned SDK environments separately.
 | Package | Responsibility |
 |---|---|
 | [scene_contract](scene_contract/) | Shared read-only Scene package, asset integrity, frame and Calibration binding contracts. |
-| [real2sim_builder](real2sim_builder/) | Reconstruction, alignment/calibration review and immutable USD/MJCF Scene exports. |
+| [real2sim_builder](real2sim_builder/) | Codex Agent reconstruction and alignment, versioned Object Library, Candidate review and immutable USD/MJCF Scene exports. |
 | [robot_learning_workbench](robot_learning_workbench/) | Recipe/Worker execution, simulation workflows, Native datasets, curation, learning, evaluation and Qt UI. |
 
 The three sibling packages retain their existing import structure. Builder and
@@ -25,8 +26,20 @@ Workbench use `scene_contract`; simulation engines own live physics state.
 
 ## Workflow
 
-Scene Builder → Source → Annotation → Fixed/Random DataGen → Curation →
-official LeRobot Dataset → official Policy Training → Simulation Evaluation.
+**Scene authoring.** One readable Scene image is enough to start. Codex proposes a
+Scene and the Builder saves the first usable draft and its verified Asset Versions
+before comparing Native renders. Later trials carry view-specific feedback. A
+structurally complete draft can be exported for review with independent MuJoCo
+and Isaac Pose/Physics readiness. New measured captures support Real/Sim refinement. The Agent uses phone views for
+shape and all eligible captures of the same layout for shared sensor and pose
+comparison. Interrupted work can resume from saved scripts, renders and review
+feedback in the same Candidate. A registered
+initial Review Package with a ready Pose profile can be opened in Real/Sim
+before the next precision pass. See the [Agent Real2Sim guide](real2sim_builder/AUTO_SCENE_FITTING.md)
+and [Workbench buttons](docs/auto-reconstruction-ui.md).
+
+**Learning:** Native Physics Package → Source → Annotation → Fixed/Random DataGen →
+Curation → official LeRobot Dataset → official Policy Training → Simulation Evaluation.
 
 ## Features
 
@@ -40,14 +53,14 @@ official LeRobot Dataset → official Policy Training → Simulation Evaluation.
 - Curation playback follows recorded timestamps through a persistent decoder worker. Recorded robot/object motion, Idle/Jitter review hints, clickable initial positions and numeric/position comparisons are described in [the Curation guide](docs/data-curation-playback.md).
 - Source YAML owns `execution.single_task`; Annotation and DataGen inherit it, and LeRobot exports preserve the recorded instruction. Curation shows the instruction, opens the chosen Dataset immediately and displays included/total Episode counts.
 - Curation revisions live under `workbench_runs/curation/<kind>/<dataset>/`, with named `r001/r002` versions. A Revision opens as its selected Dataset: excluding 2 of 10 Episodes shows 8, and further selection stays within those 8. Annotation/DataGen input pickers accept saved whole-Episode revisions; LeRobot conversion also supports trimmed selections.
-- Scene objects declare `spawn: always|recipe`; task scripts select optional instances in both engines. `objects.<id>.task_object` records Curation targets, whose Episode-start distribution fills the analysis panel. Scene notes start with an editable authoring template; see [Codex authoring instructions](real2sim_builder/SCENE_AUTHORING.md#1-b-선택형-작업-물체와-실행-구성).
+- Scene objects declare `spawn: always|recipe`. Task scripts select optional instances in both engines. `objects.<id>.task_object` records Curation targets, whose Episode-start distribution fills the analysis panel. Scene notes start with an editable authoring template. See [Scene authoring](real2sim_builder/SCENE_AUTHORING.md).
 - Official LeRobot Dataset materialization with existing encoded video sharing.
 - Official LeRobot Registry/Factory and CLI training, local fine-tuning, checkpoints/Resume and independent validation. ACT, SmolVLA and Diffusion have smoke execution evidence; other registered models require their own inputs/dependencies and validation.
 - Commit-pinned Hugging Face Dataset/Policy downloads and explicit, parent-commit guarded uploads to existing Repos. Smoke validation performs no uploads.
-- Project-based Capture and Real/Sim use Native Pose with measured Follower state and four-image capture. All Builder exports produce checked Native Pose/Physics profiles; Source/DataGen/physical evaluation use Native Physics. Missing inputs block execution. Archived Authored Scenes remain stored and cannot execute through a preview fallback.
+- Real/Sim uses Native Pose with measured Follower state and four-image Pair capture. Builder records readiness and registers available engine profiles. Source, DataGen and physical evaluation use Native Physics. Archived scenes with stored geometry remain available as Agent alignment sources when their inputs validate.
 - Manual reference-angle Precision Calibration: Raw collection, Fit, separate-pose review, immutable Profile save and explicitly approved device configuration revision. SDK Motor Calibration is a separate procedure.
-- Hardware connections remain read-only. Manual Teleoperation budget inputs have been removed; physical six-axis Teleoperation is blocked (`ARM_CONTROL_SPEC_UNVERIFIED`) until verified device control specifications are available. Memory control and existing safety/encoding/watchdog checks remain. Physical motion is unverified.
-  Gripper-only one-shot code requires its separate command binding and supervised approval; autonomous real Policy motor control remains disabled.
+- Device observation and Teleoperation use their own session, device configuration,
+  mapping and safety checks. Agent Scene reconstruction operates on saved inputs.
 - Qt workflow pages and selected-environment Side/Wrist 640×480 latest-frame Preview.
 - tool0 remains a coordinate/FK reference with its visual guide hidden. Source preview and recording share one camera render; newly recorded MuJoCo RGB and Policy inputs exclude debug sites, and Isaac frame debug visualization stays disabled. Existing MP4s remain unchanged.
 
@@ -56,7 +69,7 @@ documented padding-loss compatibility change. Installed SDK files remain unchang
 
 ## Requirements and installation status
 
-Validated local environments: Python **3.11.15**, NumPy **1.26.0**, Torch
+Previously used local environments: Python **3.11.15**, NumPy **1.26.0**, Torch
 **2.7.0+cu128**, Isaac Sim **5.1**, Isaac Lab **2.3.0**, MuJoCo **3.3.7**,
 Pinocchio **2.7.0** (`pin`), LeRobot **0.4.1**, PyQt6/Qt **6.11.0**.
 The Qt frontend and engine/learning backend use separate existing interpreters.
@@ -101,6 +114,12 @@ PYTHONPATH="$PWD/scene_contract/src:$PWD/real2sim_builder/src:$PWD/robot_learnin
   --workspace "$WORKBENCH_WORKSPACE"
 ```
 
+For Scene authoring, select the Project in **Scene Prepare**, save the Scene
+Photos, Model References and Memo, then open **Scene 만들기**. Select the
+existing Codex CLI account, model and reasoning effort in that window. Codex writes and runs scene-specific experiments in a restricted workspace. The Builder validates the resulting Scene and Asset Versions before publishing a Native Review Package. The
+[Agent guide](real2sim_builder/AUTO_SCENE_FITTING.md#실행중단재개) covers Blender and
+USD runtime paths, CLI commands, stop and resume.
+
 In a backend environment where the three packages are available, use a saved Recipe:
 
 ```bash
@@ -122,13 +141,14 @@ see the Capture session report for read-only operation and remaining hardware li
 
 ## Current limitations
 
-Feature parity with the former applications is incomplete. New-angle Precision Calibration,
-normal Builder Export registration for Real/Sim, a new Hub repository’s first upload and
-autonomous real Policy rollout remain gaps; see the [workflow audit](docs/leader-teleop-recovery.md).
+The Agent transition verified Qt reopen, archived measured-q MuJoCo replay,
+synthetic MuJoCo physics and Isaac USD export/parsing. Fresh online Codex
+execution, Isaac PhysX and real-robot operation were outside this verification.
+See the [transition evidence](real2sim_builder/AUTO_SCENE_FITTING.md#제거한-엔진과-검증-근거).
 
-- Validation focuses on the preserved v8 Scene; v9 and new measured Calibration are unfinished.
-- Real Follower command binding, motor-range approval and physical safety are unverified.
-  Physical arm motion is blocked; measured Camera/Joint skew can also block Observe Only inference.
+- Independent Side/Wrist alignment accuracy and generalization across layouts
+  remain unverified. Real control follows the separate device configuration and safety checks.
+  Autonomous real Policy rollout remains unverified.
 - `env_num=1/4` was tested; arbitrary N, all Scenes, long runs and OOM recovery are not certified.
 - Preview polling targets approximately 30Hz; actual simulation/Preview throughput is lower.
 - ACT/SmolVLA/Diffusion short smoke training does not establish convergence or task success. The earlier canonical
@@ -155,7 +175,8 @@ requires separately provisioned assets and SDK/Qt environments.
 - [Saturation recovery](docs/position-saturation-recovery.md)
 - [Resume/Multi-Env/SmolVLA/Preview results](docs/resume-multienv-smolvla-preview.md)
 - [Publication review](docs/github-upload-preparation.md)
-- [New Scene Builder and Workflow guide](docs/builder-scene-guide.md)
+- [Agent Real2Sim architecture, operation and evidence](real2sim_builder/AUTO_SCENE_FITTING.md)
+- [Earlier Scene Builder and Workflow guide](docs/builder-scene-guide.md)
 - [Scene preparation, owned v8 and device setup](docs/scene-preparation-v8.md)
 - [Precision Calibration and Builder Export integration](docs/precision-export-integration.md)
 - [Leader Teleoperation recovery and workflow audit](docs/leader-teleop-recovery.md)

@@ -584,7 +584,7 @@ def scene_memo(project):
     import hashlib
     path=project.root/'input/scene_memo.txt';relative='input/scene_memo.txt'
     if not path.exists():
-        evidence=project.evidence
+        evidence=project.read_evidence(resolve=False)
         selected=evidence.get('current_brief')or next(iter(reversed(evidence.get('briefs',[]))),None)
         if selected is None:return {'path':None,'text':'','sha256':hashlib.sha256(b'').hexdigest(),'saved':False}
         relative=selected['path'];path=local_path(project.root,relative)

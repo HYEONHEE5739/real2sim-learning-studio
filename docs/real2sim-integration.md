@@ -1,5 +1,8 @@
 # Real2Sim 입력·독립 자산·정합·Task 통합
 
+> 이 문서는 이전 구현의 기록입니다. 현재 실행 명령과 Runtime은 [Agent Real2Sim 안내](../real2sim_builder/AUTO_SCENE_FITTING.md)를 따릅니다.
+
+
 ## 2026-11-09 현재 실행 계약 — Codex-First
 
 제품 Auto Reconstruction은 Scene/Model 사진과 Memo를 Codex가 직접 분석하고, 기존 Sandbox Blender로 자산을 제작한 뒤 실제 Simulator 렌더를 보며 typed Scene plan을 반복 수정한다. SAM/DA3/MASt3R/COLMAP·Depth·Metric 등록은 초기 Scene 생성의 필수 단계가 아니다. 최초 Scene/각 Iteration/최종 결과의 실제 Visual Evidence를 Candidate에 보존하고 단일 UI에서 연다.

@@ -39,14 +39,3 @@ def test_native_rgb_mask_depth_share_distorted_pixel_grid(tmp_path):
         assert np.array_equal(renderer.mask('side','block'),distort_render(cam,mask,nearest=True))
         assert np.allclose(renderer.depth('side'),distort_render(cam,depth,nearest=True),equal_nan=True)
     assert scene==original
-
-
-def test_depth_cloud_retains_observed_distorted_pixels():
-    from real2sim_builder.inference import object_points
-    from real2sim_builder.cameras import project_pixels
-    k=np.array([[30.,0,10],[0,30,10],[0,0,1]]);d=[.2,-.02,.01,-.01,0]
-    points,_=object_points(np.ones((20,20)),np.ones((20,20)),k,np.eye(3),erode_px=0,distortion=d)
-    camera={'K':value(k.tolist(),'calibrated'),'distortion':value(d,'calibrated')}
-    y,x=np.indices((20,20));expected=np.c_[x.ravel(),y.ravel()]
-    assert np.allclose(project_pixels(camera,points),expected,atol=1e-7)
-    assert not np.allclose(points[:,:2],(expected-[10,10])/30)

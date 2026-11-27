@@ -60,7 +60,10 @@ def parts(obj, field):
     if kind in ('box','sphere','cylinder','mesh'):
         return [{**geom,'pose':np.eye(4),'dimensions':dims}]
     if kind!='container':raise ValueError('Unsupported/incomplete geometry: '+obj['id'])
-    wall=float(geom['wall']['value']);x,y,z=dims
+    wall=geom['wall']['value']
+    if wall is None:
+        raise ValueError('Container collision wall thickness is unresolved')
+    wall=float(wall);x,y,z=dims
     def box(size,xyz,angle=0):
         pose=np.eye(4);pose[:3,3]=xyz;pose[:3,:3]=Rotation.from_euler('z',angle).as_matrix()
         return {'type':'box','pose':pose,'dimensions':np.asarray(size)}
@@ -304,11 +307,138 @@ def metrics(project,scene,rows):
             'per_observation':{k:float(np.sqrt(np.mean(np.square(v)))) for k,v in grouped.items()}}
 
 
+def fit_groups(project, scene, targets, observation_ids):
+    """Propose shared parameter edits from verified 3D-to-image correspondences."""
+    from scipy.optimize import least_squares
+    from ..editing import PROTECTED, remodelable
+    from ..cameras import project_pixels
+    from ..scene import world_pose
+    from ..observations import landmark_in_scope
+
+    if not targets or len(targets)>12 or len(set(targets))!=len(targets):
+        raise ValueError('Select 1–12 distinct fitting targets')
+    candidate=copy.deepcopy(scene)
+    cameras={row['id']:row for row in candidate['cameras']}
+    objects={row['id']:row for row in candidate['objects']}
+    seeds=[];radii=[];assignments=[]
+    for target in targets:
+        kind,_,name=target.partition(':')
+        if kind in ('camera','intrinsics','distortion') and name in cameras:
+            node=cameras[name]
+            field={'camera':'pose','intrinsics':'K','distortion':'distortion'}[kind]
+        elif kind=='object' and name in objects and remodelable(scene,objects[name]):
+            node,field=objects[name],'pose'
+        elif kind=='base' and name=='robot_base' and name in candidate['frames']:
+            node,field=candidate['frames'][name],'transform'
+        else:
+            raise ValueError('Unknown or protected fit target: '+target)
+        parameter=node[field]
+        if parameter['provenance'] in PROTECTED or parameter['value'] is None:
+            raise ValueError('Fit target must have an editable initial estimate: '+target)
+        initial=np.asarray(parameter['value'],float)
+        if field=='K':
+            seed=initial[[0,1,0,1],[0,1,2,2]]
+            radius=[seed[0]*.15,seed[1]*.15,15.,15.]
+        elif field=='distortion':
+            seed=initial[:1]
+            radius=[.15]
+        else:
+            seed=np.r_[initial[:3,3],Rotation.from_matrix(initial[:3,:3]).as_rotvec()]
+            radius=[.08,.08,.08,.25,.25,.25]
+        section=slice(len(seeds),len(seeds)+len(seed))
+        seeds.extend(seed);radii.extend(radius)
+        assignments.append((parameter,field,section,initial))
+
+    permit_partial=all(target.startswith(('object:','camera:')) for target in targets)
+    evidence=annotation_evidence(project,scene,include_partial_model=permit_partial)
+    ids=set(observation_ids)
+    images={row['id']:row for row in evidence['images']
+            if row.get('id') in ids and row['split']=='train' and row.get('eligible')}
+    if ids!=images.keys():
+        raise ValueError('Joint fitting requires eligible training observations')
+    grouped={}
+    for row in evidence['landmarks']:
+        image=images.get(row.get('observation'))
+        if image and row.get('visible',True) and row.get('weight',1)>0 and landmark_in_scope(scene,image,row):
+            grouped.setdefault(row['observation'],[]).append(row)
+    if 2*sum(map(len,grouped.values()))<len(seeds):
+        return scene,{'status':'NEEDS_MORE_DATA','reason':'More identified 3D-to-pixel correspondences required'}
+    if any(target=='base:robot_base' or (target.startswith('camera:') and
+           cameras[target.split(':',1)[1]]['frame'].startswith('robot_link_')) for target in targets):
+        poses={tuple(images[name]['q_measured']) for name in grouped if images[name].get('q_measured') is not None}
+        if len(poses)<2:
+            return scene,{'status':'NEEDS_MORE_DATA','reason':'Shared Rig parameters require landmarks at distinct measured q'}
+
+    def residual(x, *, pixel_only=False):
+        for parameter,field,section,initial in assignments:
+            v=x[section]
+            if field=='K':
+                matrix=initial.copy()
+                matrix[[0,1,0,1],[0,1,2,2]]=v
+            elif field=='distortion':
+                matrix=initial.copy()
+                matrix[0]=v[0]
+            else:
+                matrix=np.eye(4)
+                matrix[:3,3]=v[:3]
+                matrix[:3,:3]=Rotation.from_rotvec(v[3:]).as_matrix()
+            parameter['value']=matrix.tolist()
+        errors=[];behind=0
+        for name,rows in grouped.items():
+            project.checkpoint()
+            image=images[name]
+            posed=observation_scene(candidate,image,project.root,complete=False,validate_static=False,optimize_camera=True)
+            camera=next(c for c in posed['cameras'] if c['id']==image['camera'])
+            from .camera import point_world
+            world=np.array([point_world(posed,row,allow_partial_model=permit_partial) for row in rows])
+            inverse=np.linalg.inv(world_pose(posed,camera))
+            optical=world@inverse[:3,:3].T+inverse[:3,3]
+            z=optical[:,2].copy()
+            optical[:,2]=np.maximum(z,.001)
+            delta=project_pixels(camera,optical)-np.asarray([row['uv'] for row in rows])
+            weights=np.sqrt([row.get('weight',1.) for row in rows])
+            if not pixel_only:
+                weights *= np.array([3/max(float(row.get('sigma_px',3)), .5) for row in rows])
+            errors.extend((delta*weights[:,None]).ravel())
+            behind+=int(np.count_nonzero(z<=0))
+            if not pixel_only:
+                errors.extend(np.maximum(.001-z,0)*10000)
+        return (np.asarray(errors),behind) if pixel_only else errors
+
+    seed=np.array(seeds);radius=np.array(radii)
+    before,_=residual(seed,pixel_only=True)
+    solution=least_squares(residual,seed,bounds=(seed-radius,seed+radius),
+                           x_scale=radius,loss='soft_l1',f_scale=3.,max_nfev=80)
+    after,behind=residual(solution.x,pixel_only=True)
+    s=np.linalg.svd(solution.jac*radius,compute_uv=False)
+    rank=int(np.count_nonzero(s>s[0]*1e-7))
+    condition=float(s[0]/s[-1]) if rank==len(seed) else None
+    report={'targets':targets,'observation_ids':sorted(grouped),'jacobian_rank':rank,
+            'partially_measured_points':sum(row.get('geometry_basis')=='partially_measured_model'
+                                           for rows in grouped.values() for row in rows),
+            'parameter_count':len(seed),'condition_number':condition,'behind_camera':behind,
+            'before_rmse_px':float(np.sqrt(np.mean(before**2)*2)),
+            'after_rmse_px':float(np.sqrt(np.mean(after**2)*2))}
+    report['per_observation']={}
+    offset=0
+    for key,rows in grouped.items():
+        end=offset+2*len(rows)
+        report['per_observation'][key]={'points':len(rows),
+            'before_rmse_px':float(np.sqrt(np.sum(before[offset:end]**2)/len(rows))),
+            'after_rmse_px':float(np.sqrt(np.sum(after[offset:end]**2)/len(rows)))}
+        offset=end
+    if condition is None:
+        return scene,{**report,'status':'NEEDS_MORE_DATA','reason':'Unobservable parameter group or missing fixed anchors'}
+    if not solution.success or behind or np.linalg.norm(after)>=np.linalg.norm(before)-1e-6:
+        return scene,{**report,'status':'REJECTED','reason':'No converged reprojection improvement with positive depth'}
+    for parameter,*_ in assignments:
+        parameter['provenance']='optimized'
+        parameter['evidence']=['Joint reprojection fit: '+', '.join(sorted(grouped))]
+    return candidate,{**report,'status':'IMPROVED'}
+
+
 def fit(project,scene,target,options=None):
     options=options or {}
-    if target == 'joint:scene':
-        from .joint import fit_joint_scene
-        return fit_joint_scene(project, scene, options)
     candidate=copy.deepcopy(scene);kind,name=target.split(':',1)
     registration=scene.get('world_registration')
     if registration and (registration.get('status')=='NEEDS_MORE_DATA' or not registration.get('metric_scale_verified')):
@@ -566,71 +696,6 @@ def array(path):
                 raise ValueError('Cloud/depth NPZ must contain one named array')
             return stored[stored.files[0]]
     return np.loadtxt(path)
-
-
-def fit_depth_geometry(scene, evidence, root):
-    """Partial observations yield bounds only; full extents need explicit coverage."""
-    candidate = copy.deepcopy(scene)
-    reports = []
-    observations = [('cloud', r) for r in evidence.get('point_clouds', [])]
-    observations += [('depth', r) for r in evidence.get('depths', [])]
-    for kind, row in observations:
-        if row.get('split', 'train') != 'train':
-            continue
-        if not row.get('object'):
-            raise ValueError('Depth/cloud bounds need a segmented object ID')
-        obj = next(o for o in candidate['objects'] if o['id'] == row['object'])
-        pixels = array(local_path(root, row['path'])).astype(float)
-        if pixels.size > 6_000_000:
-            raise ValueError('Downsample depth/cloud observations to at most two million points/pixels')
-        if kind == 'cloud':
-            if pixels.ndim != 2 or pixels.shape[1] != 3:
-                raise ValueError('Point cloud must be N x 3 XYZ in metres')
-            points = pixels[np.isfinite(pixels).all(axis=1)]
-            reference = frame_world(candidate, row.get('frame', 'world'))
-        else:
-            camera = next(c for c in candidate['cameras'] if c['id'] == row['camera'])
-            if camera['K']['value'] is None or camera['pose']['value'] is None:
-                reports.append({'object':obj['id'],'decision':'NEEDS_MORE_DATA','need':'calibrated camera intrinsics/pose for metric depth'})
-                continue
-            if pixels.shape != tuple(camera['resolution'][::-1]):
-                raise ValueError('Depth and camera resolutions differ')
-            if np.any(camera.get('original_distortion', camera['distortion'])['value']):
-                raise ValueError('Rectify depth with its calibrated RGB stream before import')
-            if not row.get('mask'):
-                raise ValueError('Depth geometry requires an explicit segmented object mask')
-            selection = np.asarray(Image.open(local_path(root, row['mask'])).convert('L')) > 0
-            if selection.shape != pixels.shape:
-                raise ValueError('Depth mask resolution differs')
-            selection &= np.isfinite(pixels) & (pixels > 0)
-            y, x = np.nonzero(selection)
-            depth = pixels[y, x]
-            k = np.asarray(camera['K']['value'], float)
-            points = np.column_stack([(x-k[0, 2])*depth/k[0, 0], (y-k[1, 2])*depth/k[1, 1], depth])
-            reference = world_pose(candidate, camera)
-        if len(points) < 4:
-            raise ValueError('At least four finite segmented metric points are needed')
-        world_points = (np.c_[points, np.ones(len(points))] @ reference.T)[:, :3]
-        if obj['pose']['value'] is None:
-            reports.append({'object': obj['id'], 'decision': 'NEEDS_MORE_DATA', 'need': 'object orientation/pose to interpret point bounds'})
-            continue
-        local = (np.c_[world_points, np.ones(len(points))] @ np.linalg.inv(world_pose(candidate, obj)).T)[:, :3]
-        lo, hi = local.min(0), local.max(0)
-        report = {'object': obj['id'], 'points': len(points), 'observed_extent_m': (hi-lo).tolist(), 'complete_coverage': bool(row.get('full_bounds', False))}
-        # The caller must declare opposing-face coverage; a single visible depth
-        # surface is not enough to determine the hidden object's thickness.
-        if row.get('full_bounds', False) and obj['visual']['type'] == 'box':
-            extent = hi-lo
-            if min(extent) <= 0:
-                raise ValueError('Full box bounds must have volume')
-            if obj['dimensions']['provenance'] in ('unknown', 'estimated'):
-                obj['dimensions'] = value(extent.tolist(), 'derived', [row['path'], 'declared opposing-face coverage'])
-                pose = np.asarray(obj['pose']['value'], float)
-                pose[:3, 3] += pose[:3, :3] @ ((hi+lo)/2)
-                obj['pose'] = value(pose.tolist(), 'derived', [row['path'], 'calibrated point bounds'])
-                report['applied'] = True
-        reports.append(report)
-    return candidate, reports
 
 
 import cv2

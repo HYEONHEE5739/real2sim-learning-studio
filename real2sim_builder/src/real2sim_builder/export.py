@@ -307,7 +307,7 @@ def verify_package(path):
 
 def export_revision(project,*,destination,candidate=None,calibration=None,required_files=(),engine_sources=None,
                     scene_id=None,revision=None,allow_unvalidated=False,isaac_robot_asset=None,mujoco_robot_asset=None,asset_resolutions=None,
-                    native_options=None):
+                    native_options=None, structural_draft=False):
     """Publish a new revision only after file/closure checks; never replace originals.
 
     Inputs are project-owned edit data or explicit read-only source files. Calibration
@@ -322,12 +322,27 @@ def export_revision(project,*,destination,candidate=None,calibration=None,requir
     if destination.exists():raise ExportError('OUTPUT_EXISTS',str(destination),'new Revision destination required')
     if (project.read_only and destination.is_relative_to(project.root)) or project.root.is_relative_to(destination) or destination==project.root:raise ExportError('OUTPUT_CONFLICT',str(destination),'must not contain/replace input project')
     if candidate is not None:
-        selected=Candidate(project,candidate);scene=selected.scene;report_path=selected.root/'metrics.json'
+        selected=Candidate(project,candidate);scene=selected.scene;selected.check_scope(scene);report_path=selected.root/'metrics.json'
+        if selected.info.get('source_revision') and (isaac_robot_asset is not None or mujoco_robot_asset is not None or asset_resolutions):
+            raise ExportError('ASSET_INVALID','robot_model','Alignment export must use the frozen source geometry')
         if not allow_unvalidated:raise ExportError('VALIDATION_REQUIRED','candidate','unpromoted candidate requires explicit review export')
     else:scene=project.scene;report_path=project.root/'working/validation/report.json'
     validate(scene,project.root,complete=True);signature=project.signature(scene)
-    if not report_path.is_file():raise ExportError('VALIDATION_REQUIRED','report','fresh review/validation report required')
-    report=read(report_path)
+    if structural_draft:
+        if candidate is None or not allow_unvalidated:
+            raise ExportError('VALIDATION_REQUIRED', 'candidate', 'structural drafts require a Candidate review export')
+        receipt = read(selected.root / 'workspace/draft.json')
+        snapshot = local_path(project.root, receipt['scene'])
+        if (not snapshot.is_relative_to(selected.root / 'workspace/validations')
+                or sha(snapshot) != receipt['scene_sha256'] or receipt['signature'] != signature
+                or read(snapshot) != scene):
+            raise ExportError('INPUT_CHANGED', 'candidate', 'Scene differs from its saved draft')
+        report = {'input_signature': signature, 'passed': False, 'images': [], 'physics_steps': 0,
+                  'scope': 'Structural review export', 'independent_verification': False,
+                  'needs': receipt['needs']}
+    else:
+        if not report_path.is_file():raise ExportError('VALIDATION_REQUIRED','report','fresh review/validation report required')
+        report=read(report_path)
     if report.get('input_signature')!=signature:raise ExportError('INPUT_CHANGED','report','stale validation/evidence signature')
     if not report.get('passed') and not allow_unvalidated:raise ExportError('VALIDATION_REQUIRED','report','explicit unvalidated review export required')
     destination.parent.mkdir(parents=True,exist_ok=True);staging=destination.parent/('.building-'+uuid.uuid4().hex);staging.mkdir()
@@ -409,6 +424,11 @@ def export_revision(project,*,destination,candidate=None,calibration=None,requir
                 # A converted mapping's historical source must remain manifest-bound.
                 hashes={sha(target)for target in copied.values()}
                 if source in hashes and profile['urdf_sha256']==working.get('robot_model',{}).get('model_sha256'):
+                    if set(spec['robot']['joint_order'])!=set(JOINTS) or len(spec['robot']['joint_order'])!=len(JOINTS):
+                        raise ExportError('CALIBRATION_CONFLICT','robot','Encoder and URDF joint names differ')
+                    # The Native profile consumes encoder order. Authored Scene
+                    # FK can keep the URDF's traversal order and name-keyed q.
+                    spec['robot']['joint_order']=list(JOINTS)
                     calibration['records']['follower_mapping']={'kind':'encoder_mapping','target':'robot','algorithm_id':'so101_precision_v1',
                         'joint_order':list(JOINTS),'source_model_sha256':source,'execution_model_sha256':profile['urdf_sha256'],'parameters':mapping,
                         'application':{'mode':'runtime','phase':'device_observation','input_space':'follower_homed_count','output_space':'model_rad','order_index':0},
@@ -436,7 +456,7 @@ def export_revision(project,*,destination,candidate=None,calibration=None,requir
         (staging/'scene_memo.txt').write_bytes(memo['text'].encode('utf-8'))
         memo_record={'path':'scene_memo.txt','sha256':memo['sha256'],'saved':memo['saved']}
         write(staging/'provenance.json',{'scene_memo':memo_record,'project':copy.deepcopy(project.info),'candidate':candidate,'input_signature':signature,'validation':report,
-              'original_scene':scene,'evidence':project.evidence,'native_assets':derivations,'calibration_execution':'declarations_only; no parameter application'})
+              'original_scene':scene,'evidence':project.scene_evidence(scene),'native_assets':derivations,'calibration_execution':'declarations_only; no parameter application'})
         def manifest():
             write(staging/'manifest.json',{'schema_version':1,'files':[{'path':p.relative_to(staging).as_posix(),'size_bytes':p.stat().st_size,'sha256':sha(p)} for p in sorted(staging.rglob('*')) if p.is_file() and p!=staging/'manifest.json']})
         manifest();load_scene(staging/'scene.json');verify_package(staging)
@@ -450,7 +470,7 @@ def export_revision(project,*,destination,candidate=None,calibration=None,requir
         spec['engines']['isaac']['loader_validation']={'status':'PARSED','runtime':'NOT_TESTED'}
         write(staging/'scene.json',spec);manifest();package=verify_package(staging)
         from .registration import native_profiles
-        profiles,readiness=native_profiles(package,native_options,project.evidence['images'])
+        profiles,readiness=native_profiles(package,native_options,project.scene_evidence(scene)['images'])
         write(staging/'execution_profiles.json',profiles)
         spec['validation']['native_readiness']=readiness
         if profiles:spec['robot']['reference_snapshot_only']=False

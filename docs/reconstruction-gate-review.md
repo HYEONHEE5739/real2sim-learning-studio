@@ -1,5 +1,8 @@
 # Reconstruction 차단 정책 감사와 Stage5–10 보완
 
+> 이 문서는 이전 구현의 기록입니다. 현재 실행 명령과 Runtime은 [Agent Real2Sim 안내](../real2sim_builder/AUTO_SCENE_FITTING.md)를 따릅니다.
+
+
 > 2026-11-13 후속: 이 문서는 당시 Gate 감사 기록이다. 이후 Stage6/Memo/Robot World 개선과 최신 검증·체크포인트 범위는 [후속 통합](reconstruction-integration-followup.md)을 따른다.
 
 

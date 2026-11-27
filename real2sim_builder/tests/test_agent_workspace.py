@@ -1,0 +1,703 @@
+"""Artifact handoff and trust boundary for the Studio coding session."""
+import copy
+
+import pytest
+
+from real2sim_builder.files import write
+from real2sim_builder.project import Project
+from real2sim_builder.scene import empty, value
+from test_builder_export import legacy_scene
+
+
+def test_submission_protects_measured_values_and_asset_paths(tmp_path):
+    from real2sim_builder.agent_workspace import compile_scene
+
+    project = Project.create(tmp_path, 'protected')
+    seed = legacy_scene()
+    scene = copy.deepcopy(seed)
+    scene['objects'][0]['dimensions']['value'][0] *= 2
+    path = tmp_path / 'submission.json'
+    write(path, {'scene': scene})
+    with pytest.raises(ValueError, match='Protected'):
+        compile_scene(project, seed, path, {}, {})
+
+    scene = empty('protected')
+    scene['assets']['illicit'] = {'path': '/etc/passwd'}
+    write(path, {'scene': scene})
+    with pytest.raises(ValueError, match='authoritative assets'):
+        compile_scene(project, empty('protected'), path, {}, {})
+
+
+def test_submission_accepts_existing_scene_with_unconstrained_script_outputs(tmp_path):
+    from real2sim_builder.agent_workspace import compile_scene
+
+    project = Project.create(tmp_path, 'scene')
+    seed = legacy_scene()
+    seed['objects'][1]['pose']['provenance'] = 'estimated'
+    scene = copy.deepcopy(seed)
+    scene['objects'][1]['pose']['value'][0][3] += .025
+    scene['objects'][1]['pose']['evidence'] = ['measured a pixel offset in my experiment']
+    path = tmp_path / 'submission.json'
+    write(path, {'scene': scene, 'needs': ['occluded surface']})
+    result, needs, receipts = compile_scene(project, seed, path, {}, {})
+    assert result == scene
+    assert needs == ['occluded surface']
+    assert receipts == []
+
+
+def test_full_scene_view_does_not_pass_when_one_surface_hides_everything():
+    from real2sim_builder.agent_workspace import view_coverage_issues
+
+    row = {'image_id': 'photo', 'camera_type': 'external', 'comparison_scope': 'full_scene',
+           'resolution': [40, 30], 'sim_silhouettes': {
+               'mount': {'visible_sim_pixels': 1200}, 'cup': {'visible_sim_pixels': 0}}}
+    assert view_coverage_issues([row], {'photo': []})
+    row['sim_silhouettes']['mount']['visible_sim_pixels'] = 600
+    assert not view_coverage_issues([row], {'photo': []})
+    assert view_coverage_issues([row], {'photo': ['cup']})
+
+
+def phone_inputs(project, folder):
+    from PIL import Image
+    from real2sim_builder.observations import register_image
+
+    photos = []
+    for index, color in enumerate(('white', 'gray')):
+        path = folder / f'angle_{index}.jpg'
+        Image.new('RGB', (160, 120), color).save(path)
+        photos.append(register_image(project, path, camera=f'phone_{index}',
+                                     camera_type='external', scene_state='phone_layout'))
+    return photos
+
+
+def test_phone_only_proposal_is_saved_without_native_alignment(tmp_path, monkeypatch):
+    from real2sim_builder import agent_workspace, automation
+    from real2sim_builder.candidate import Candidate
+    from real2sim_builder.files import read
+
+    project = Project.create(tmp_path / 'scenes', 'reference only')
+    seed = legacy_scene()
+    project.save_scene(seed)
+    photos = phone_inputs(project, tmp_path)
+
+    def submit(owner, work, attempt, deadline, *, continuation):
+        context = read(work / 'inputs/context.json')
+        assert context['phone_reference_ids'] == [row['id'] for row in photos]
+        assert not context['training_ids']
+        assert (work / 'inputs/phone_views.png').is_file()
+        scene = read(work / 'inputs/scene.json')
+        write(work / 'submission.json', {'scene': scene})
+
+    monkeypatch.setattr(agent_workspace, '_execute_session', submit)
+    report = automation.reconstruct(project, candidate='visual')
+    assert report['status'] == 'PARTIAL_DRAFT', report
+    assert not report.get('selected_checkpoint')
+    package = report['review_package']
+    assert package['native_readiness']['mujoco']['pose'] == 'BLOCKED'
+    from pathlib import Path
+    provenance = read(Path(package['path']) / 'provenance.json')
+    assert not provenance['validation']['passed'] and not provenance['validation']['images']
+    assert Candidate(project, 'visual').scene['objects'] == seed['objects']
+    resumed = automation.reconstruct(project, candidate='visual')
+    assert resumed['modeling_calls'] == 2 and resumed['review_package'] == package
+
+
+def scene_prepare_fixture(tmp_path, name, *, multiple=False):
+    import numpy as np
+    from real2sim_builder.capture import import_snapshots, load_snapshots
+    from test_capture_sensor_contract import _existing_scene, _robot, _write_snapshot
+
+    model, mapper = _robot(tmp_path)
+    from robot_learning_workbench.robot.snapshots import SnapshotStore
+    source = Project.create(tmp_path / 'writer', 'snapshot producer')
+    store = SnapshotStore(source, session_id='session', model=model, mapping=mapper.metadata())
+    raw = _write_snapshot(tmp_path, model, mapper, paired=False, bound=False, store=store)
+    layout = load_snapshots(raw)[0]['scene_state_id']
+    project = Project.create(tmp_path / 'scenes', name)
+    _existing_scene(project, model, mapper, layout)
+    scene = project.scene
+    seed = legacy_scene()
+    scene['objects'].extend(seed['objects'])
+    scene['cameras'][0]['pose'] = seed['cameras'][0]['pose']
+    wrist = scene['cameras'][1]
+    wrist_pose = np.asarray(wrist['pose']['value'])
+    wrist_pose[:3, :3] = np.diag([1., -1., -1.])
+    wrist['pose']['value'] = wrist_pose.tolist()
+    project.save_scene(scene)
+    import_snapshots(project, raw)
+    if multiple:
+        extra = _write_snapshot(tmp_path, model, mapper, paired=False, bound=False,
+                                store=store, sequence=2, position=2100)
+        import_snapshots(project, extra)
+    captures = project.evidence['images']
+    photos = phone_inputs(project, tmp_path)
+    return project, photos, captures
+
+
+def test_initial_capture_uses_all_same_layout_and_excludes_other_pairs(tmp_path):
+    from real2sim_builder.agent_workspace import _initial_captures
+
+    _, _, primary = scene_prepare_fixture(tmp_path, 'capture selection')
+    second = [{**row, 'id': 'b_' + row['id'], 'snapshot_id': 'other', 'scene_state_id': 'other_layout'}
+              for row in primary]
+    assert not _initial_captures(primary + second, None, 'phone_layout', [], set())[0]
+    assert list(_initial_captures(primary + second, 'other', 'phone_layout', [], set())[0].values()) == [second]
+    for row in second:
+        row['scene_state_id'] = primary[0]['scene_state_id']
+    groups, excluded = _initial_captures(primary + second, None, 'phone_layout', [], set())
+    assert list(groups.values()) == [primary, second]
+    assert not excluded
+    for row in second:
+        row['runtime_baseline_ref'] = {'path': 'input/pair.json'}
+    groups, excluded = _initial_captures(primary + second, None, 'phone_layout', [], set())
+    assert list(groups.values()) == [primary]
+    assert 'Real/Sim' in excluded['other']
+
+
+def test_initial_capture_rejects_measured_q_different_from_archive(tmp_path):
+    from real2sim_builder.agent_workspace import _setup
+    from real2sim_builder.candidate import Candidate
+
+    project, _, captures = scene_prepare_fixture(tmp_path, 'capture integrity')
+    evidence = project.evidence
+    row = next(row for row in evidence['images'] if row['id'] == captures[0]['id'])
+    row['q_measured'][0] += .1
+    project.write_evidence(evidence)
+    from real2sim_builder.scene import empty
+    project.save_scene(empty('without selected rig'))
+    owner = Candidate.create(project, 'test')
+    context, _ = _setup(owner, {}, 'phone_layout', False)
+    assert not owner.scene.get('robot_model')
+    assert context['training_ids'] == []
+    assert 'differs from the sealed record' in context['excluded_captures'][captures[0]['snapshot_id']]
+
+
+@pytest.mark.parametrize('refit', [False, True])
+def test_workspace_prompt_and_image_arguments_reach_codex_exec(tmp_path, monkeypatch, refit):
+    from types import SimpleNamespace
+    from real2sim_builder import agent_workspace, codex_cli
+
+    work = tmp_path / 'work'
+    inputs = work / 'inputs'
+    inputs.mkdir(parents=True)
+    (inputs / 'AGENTS.md').write_text('Agent guide')
+    context = {'refit': refit, 'attachments': ['side.png', 'wrist.png']}
+    attached = [inputs / 'scenes/experiment/side.png']
+    if not refit:
+        context.update(phone_reference_ids=['phone_a', 'phone_b'], initial_capture_id='capture')
+        attached = [inputs / 'phone_views.png', *attached, inputs / 'scenes/experiment/wrist.png']
+    for path in attached:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    write(inputs / 'context.json', context)
+    attempt = tmp_path / 'attempt'
+    attempt.mkdir()
+    monkeypatch.setenv('REAL2SIM_CODEX_HOME', str(tmp_path / 'auth'))
+    monkeypatch.setenv('REAL2SIM_CODEX_MODEL', 'test-model')
+    monkeypatch.delenv('REAL2SIM_CODEX_EFFORT', raising=False)
+    monkeypatch.setattr(agent_workspace, '_runtime', lambda: ({'blender': '/blender', 'preview': 'preview'}, []))
+    monkeypatch.setattr(codex_cli, 'executable', lambda: str(tmp_path / 'codex'))
+    monkeypatch.setattr(codex_cli, 'snapshot', lambda program: {
+        'logged_in': True, 'version': 'test', 'models': [{'model': 'test-model', 'inputModalities': ['image']}]})
+
+    def execute(command, work, attempt, deadline, checkpoint, runtime, *, trace, prompt_file, completed_output,
+                on_thread_started, resume_thread_id):
+        prompt = prompt_file.read_text()
+        expected = 'selected Real/Sim Captures' if refit else 'Use all phone views and the Memo'
+        assert expected in prompt
+        assert [command[i + 1] for i, arg in enumerate(command) if arg == '--image'] == list(map(str, attached))
+        assert 'model_instructions_file=' in ' '.join(command)
+        assert '--ephemeral' not in command and resume_thread_id is None
+        on_thread_started('14ca2d2c-a752-4c50-b0d4-c0a99c101440')
+        write(attempt / 'events.json', {'turn_completed': True})
+        write(work / 'submission.json', {})
+        assert completed_output()
+
+    monkeypatch.setattr(codex_cli, 'execute', execute)
+    candidate = SimpleNamespace(project=SimpleNamespace(checkpoint=lambda: None))
+    agent_workspace._execute_session(candidate, work, attempt, 30)
+
+
+@pytest.mark.parametrize('first_result', ['quota', 'stop', 'missing', 'explicit_recovery', 'changed_home',
+                                         'auth_failure'])
+def test_workspace_reuses_codex_thread_until_file_recovery_is_needed(tmp_path, monkeypatch, first_result):
+    from types import SimpleNamespace
+    from real2sim_builder import agent_workspace, codex_cli
+    from real2sim_builder.files import read
+
+    work = tmp_path / 'workspace/work'
+    inputs = work / 'inputs'
+    inputs.mkdir(parents=True)
+    (inputs / 'AGENTS.md').write_text('Persistent workspace guidance')
+    write(inputs / 'context.json', {'refit': True, 'attachments': []})
+    home = tmp_path / 'auth'
+    monkeypatch.setenv('REAL2SIM_CODEX_HOME', str(home))
+    monkeypatch.setenv('REAL2SIM_CODEX_MODEL', 'test-model')
+    monkeypatch.delenv('REAL2SIM_CODEX_EFFORT', raising=False)
+    monkeypatch.setattr(agent_workspace, '_runtime', lambda: ({'blender': '/blender', 'preview': 'preview'}, []))
+    monkeypatch.setattr(codex_cli, 'executable', lambda: str(tmp_path / 'codex'))
+    account = {'logged_in': True, 'version': 'test', 'models': [{'model': 'test-model', 'inputModalities': ['image']}]}
+    monkeypatch.setattr(codex_cli, 'snapshot', lambda program: account)
+    first_id = 'cbd393c5-0ef1-41b7-9f8b-43f5ff6bb028'
+    other_id = 'f161294a-ddeb-4a34-bc55-b946cc0f9ba5'
+    history = []
+    pointer = work.parent / 'codex-session.json'
+
+    def execute(command, work, attempt, deadline, checkpoint, runtime, *, trace, prompt_file, completed_output,
+                on_thread_started, resume_thread_id):
+        history.append(resume_thread_id)
+        assert '--ephemeral' not in command and '--last' not in command
+        if resume_thread_id:
+            assert command[-3:] == ['resume', first_id, '-']
+        if len(history) == 1:
+            on_thread_started(first_id)
+            assert read(pointer)['thread_id'] == first_id
+            (work / 'WORKLOG.md').write_text('Work kept across the interrupted turn.')
+            if first_result == 'quota':
+                raise codex_cli.CodexExecutionError('USAGE_LIMIT')
+            raise InterruptedError('User stopped')
+        if first_result == 'missing' and resume_thread_id:
+            raise codex_cli.CodexExecutionError('SESSION_NOT_FOUND')
+        if first_result == 'auth_failure':
+            raise codex_cli.CodexExecutionError('AUTHENTICATION_FAILED')
+        assert (work / 'WORKLOG.md').is_file()
+        on_thread_started(resume_thread_id or other_id)
+        write(work / 'submission.json', {'scene': {}})
+        write(attempt / 'events.json', {'turn_completed': True})
+
+    monkeypatch.setattr(codex_cli, 'execute', execute)
+    first = work.parent / 'attempt1'
+    first.mkdir()
+    expected = codex_cli.CodexExecutionError if first_result == 'quota' else InterruptedError
+    with pytest.raises(expected):
+        agent_workspace._execute_session(SimpleNamespace(project=SimpleNamespace(checkpoint=lambda: None)), work, first, None)
+    assert history == [None]
+    second = work.parent / 'attempt2'
+    second.mkdir()
+    account['account'] = {'email': 'another-account@example.invalid' if first_result == 'stop' else
+                          'same-account@example.invalid'}
+    if first_result == 'changed_home':
+        monkeypatch.setenv('REAL2SIM_CODEX_HOME', str(tmp_path / 'another-home'))
+    reopened = SimpleNamespace(project=SimpleNamespace(checkpoint=lambda: None))
+    if first_result == 'auth_failure':
+        with pytest.raises(codex_cli.CodexExecutionError, match='로그인'):
+            agent_workspace._execute_session(reopened, work, second, None, continuation=True)
+        assert history == [None, first_id] and read(pointer)['thread_id'] == first_id
+        return
+    agent_workspace._execute_session(reopened, work, second, None, continuation=True,
+                                     recover_from_files=first_result == 'explicit_recovery')
+    mode = read(second / 'runtime.json')['session_mode']
+    if first_result in ('quota', 'stop'):
+        assert history == [None, first_id] and mode == 'RESUMED_THREAD'
+        assert read(pointer)['thread_id'] == first_id
+    else:
+        assert history == ([None, first_id, None] if first_result == 'missing' else [None, None])
+        assert mode == 'FILES_RECOVERY' and read(pointer)['thread_id'] == other_id
+
+
+def test_usage_limit_resumes_same_durable_workspace_with_new_login_home(tmp_path, monkeypatch):
+    from real2sim_builder import agent_workspace, automation, codex_cli
+    from real2sim_builder.files import read, sha
+
+    project, _, captures = scene_prepare_fixture(tmp_path, 'pause and resume')
+    original = {name: sha(project.root / name) for row in captures
+                for name in (row['path'], row['capture_manifest'])}
+    homes = []
+
+    def execute(owner, work, attempt, deadline, *, continuation):
+        assert deadline is None
+        homes.append(codex_cli.environment()['CODEX_HOME'])
+        if not continuation:
+            (work / 'WORKLOG.md').write_text('A second wrist pose is needed to constrain the lens.')
+            (work / 'modeling.py').write_text('# already written by the Agent')
+            raise codex_cli.CodexExecutionError('USAGE_LIMIT')
+        assert (work / 'WORKLOG.md').is_file() and (work / 'modeling.py').is_file()
+        resume = read(work / 'continuation.json')
+        assert resume['previous_error_code'] == 'USAGE_LIMIT'
+        assert resume['previous_status'] == 'PAUSED'
+        write(work / 'submission.json', {'scene': read(work / 'inputs/scene.json')})
+
+    monkeypatch.setattr(agent_workspace, '_execute_session', execute)
+    monkeypatch.setenv('REAL2SIM_CODEX_HOME', str(tmp_path / 'first_login'))
+    paused = automation.reconstruct(project, candidate='kept')
+    assert paused['status'] == 'PAUSED' and paused['error_code'] == 'USAGE_LIMIT'
+    assert not paused.get('review_package')
+    monkeypatch.setenv('REAL2SIM_CODEX_HOME', str(tmp_path / 'another_login'))
+    resumed = automation.reconstruct(Project(project.root), candidate='kept')
+    assert resumed['status'] == 'DRAFT_READY' and resumed['workspace'] == paused['workspace']
+    assert homes == [str(tmp_path / name) for name in ('first_login', 'another_login')]
+    assert {name: sha(project.root / name) for name in original} == original
+
+
+def test_independent_capture_is_outside_fit_and_evidence_signature(tmp_path):
+    from real2sim_builder.agent_workspace import _setup
+    from real2sim_builder.candidate import Candidate
+
+    project, _, captures = scene_prepare_fixture(tmp_path, 'reserved evaluation', multiple=True)
+    evidence = project.evidence
+    independent = captures[-1]['snapshot_id']
+    for row in evidence['images']:
+        if row.get('snapshot_id') == independent:
+            # The excluded set can even have an unavailable path. The
+            # Builder must not open or fingerprint it during fitting.
+            row.update(path=row['path']+'-excluded', sha256='a'*64)
+    project.write_evidence(evidence)
+    candidate = Candidate.create(project, 'draft', pending_capture_selection=True)
+    context, _ = _setup(candidate, {'independent_capture_ids': [independent]}, None, False)
+    assert len(context['training_ids']) == 2 and context['comparison_ids'] == []
+    assert independent in context['excluded_captures']
+    scene = candidate.scene
+    scene['reconstruction_state']['input_image_ids'] = context['input_image_ids']
+    assert not any(path.endswith('-excluded') for path in project.signature(scene)['files'])
+
+
+def test_renderer_failure_retains_submission_and_resume_feedback(tmp_path, monkeypatch):
+    from real2sim_builder import agent_workspace, automation, validation
+    from real2sim_builder.files import read
+
+    project, _, _ = scene_prepare_fixture(tmp_path, 'renderer recovery')
+    render = validation.alignment_metrics
+    calls = []
+
+    def submit(owner, work, attempt, deadline, *, continuation):
+        if continuation:
+            assert 'Renderer disconnected' in read(work / 'feedback.json')['error']
+            assert (work / 'submission.json').is_file()
+        calls.append(continuation)
+        write(work / 'submission.json', {'scene': read(work / 'inputs/scene.json')})
+
+    def broken(*args, **kwargs):
+        raise RuntimeError('Renderer disconnected')
+
+    monkeypatch.setattr(agent_workspace, '_execute_session', submit)
+    monkeypatch.setattr(validation, 'alignment_metrics', broken)
+    failed = automation.reconstruct(project, candidate='lost_renderer')
+    assert failed['status'] == 'PARTIAL_DRAFT' and failed['saved_draft']
+    assert 'Renderer disconnected' in failed['needs']
+    monkeypatch.setattr(validation, 'alignment_metrics', render)
+    resumed = automation.reconstruct(Project(project.root), candidate='lost_renderer')
+    assert resumed['status'] == 'DRAFT_READY' and calls == [False, True, True]
+
+
+@pytest.mark.parametrize('interrupted', [False, True])
+def test_workspace_executes_experiment_then_publishes_and_resumes(tmp_path, monkeypatch, interrupted):
+    from real2sim_builder import agent_workspace, automation
+    from real2sim_builder.candidate import Candidate
+    from real2sim_builder.export import verify_package
+    from real2sim_builder.files import read, sha
+
+    project, photos, captures = scene_prepare_fixture(tmp_path, 'workspace', multiple=True)
+    before = sha(project.root / 'working/current_scene.yaml')
+    calls = []
+
+    def fake_session(owner, work, attempt, deadline, *, continuation):
+        calls.append(attempt)
+        # This fake only substitutes for Codex. The script, Native preview,
+        # authoritative render, Scene save and export all execute.
+        scene = read(work / 'inputs/scene.json')
+        script = work / 'inspect_fixture.py'
+        script.write_text(
+            'from pathlib import Path\n'
+            'Path("custom-evidence.txt").write_text("Agent chose a custom analysis")\n')
+        import subprocess
+        import sys
+        subprocess.run([sys.executable, str(script)], cwd=work, check=True)
+        assert (work / 'custom-evidence.txt').is_file()
+        if interrupted and len(calls) == 1:
+            project.control('stop')
+            project.checkpoint()
+        if interrupted:
+            assert continuation
+        context = read(work / 'inputs/context.json')
+        assert context['phone_reference_ids'] == [row['id'] for row in photos]
+        assert set(context['training_ids']) == {row['id'] for row in captures}
+        assert context['scene_state'] == captures[0]['scene_state_id']
+        assert context['scene_state'] != context['phone_reference_state']
+        write(work / 'submission.json', {'scene': scene})
+        assert agent_workspace.trial_result(work, 'submission.json', 'first_trial')['views'] == 4
+        if not interrupted:
+            import copy
+            virtual = copy.deepcopy(scene['cameras'][0])
+            virtual.update(id=photos[0]['camera'], camera_type='external')
+            scene['cameras'].append(virtual)
+            # The same geometry can be inspected against a phone image with a
+            # separately estimated virtual camera and no substituted joint q.
+            virtual['pose']['provenance'] = 'estimated'
+            for key in ('K', 'distortion'):
+                virtual[key]['provenance'] = 'estimated'
+            write(work / 'phone_trial.json', {'scene': scene})
+            phone = agent_workspace.trial_result(work, 'phone_trial.json', 'phone_trial',
+                                                   phone_views=[photos[0]['id']])
+            assert phone['views'] == 1
+            assert read(phone['result'])['metrics']['images'][0]['q_measured'] is None
+
+    monkeypatch.setattr(agent_workspace, '_execute_session', fake_session)
+    args = dict(candidate='draft', config={}, scene_state='phone_layout')
+    if interrupted:
+        stopped = automation.reconstruct(project, **args)
+        assert stopped['status'] == 'STOPPED', stopped
+        assert not stopped.get('review_package')
+        assert sha(project.root / 'working/current_scene.yaml') == before
+    report = automation.reconstruct(project, **args)
+    assert report['status'] == 'DRAFT_READY', report
+    assert report['pipeline'] == 'codex-workspace/1'
+    assert report['physical_verified'] is False
+    package = verify_package(report['review_package']['path'])
+    assert set(package.scene['engines']) == {'isaac', 'mujoco'}
+    assert automation.reconstruct(project, **args)['review_package'] == report['review_package']
+    assert len(calls) == (2 if interrupted else 1)
+    owner = Candidate(Project(project.root), 'draft')
+    assert sha(project.root / 'working/current_scene.yaml') == before
+    native = read(owner.root / 'metrics.json')['images']
+    assert {row['image_id']: row['q_measured'] for row in native} == {
+        row['id']: row['q_measured'] for row in captures}
+    side = [row for row in native if row['camera_type'] == 'side']
+    wrist = [row for row in native if row['camera_type'] == 'wrist']
+    assert side[0]['render_context']['T_world_camera'] == side[1]['render_context']['T_world_camera']
+    assert wrist[0]['render_context']['T_world_camera'] != wrist[1]['render_context']['T_world_camera']
+    assert wrist[0]['render_context']['T_parent_camera'] == wrist[1]['render_context']['T_parent_camera']
+    assert all((owner.root / 'fitting/final/previews' / row['id'] / 'sim.png').is_file() for row in captures)
+    assert read(owner.root / 'workspace/run.json')['outputs']['inspect_fixture.py']
+
+
+def test_initial_requests_data_but_keeps_scene_before_stop(tmp_path, monkeypatch):
+    from real2sim_builder import agent_workspace, automation
+    from real2sim_builder.candidate import Candidate
+    from real2sim_builder.files import read
+
+    project = Project.create(tmp_path / 'scenes', 'single image')
+    photos = phone_inputs(project, tmp_path)
+    evidence = project.evidence
+    evidence['images'] = [photos[0]]
+    project.write_evidence(evidence)
+    seed = legacy_scene()
+    project.save_scene(seed)
+    def submit(owner, work, attempt, deadline, *, continuation):
+        scene = read(work / 'inputs/scene.json')
+        if continuation:
+            assert owner.scene['lights']['ambient']['value'] == [.32] * 3
+            raise InterruptedError('stop during further revision')
+        scene['lights']['ambient'] = value([.32] * 3, 'estimated')
+        write(work / 'submission.json', {'scene': scene, 'decision': 'needs_data', 'needs': ['depth ambiguous']})
+    monkeypatch.setattr(agent_workspace, '_execute_session', submit)
+    report = automation.reconstruct(project, candidate='single')
+    assert report['status'] == 'STOPPED' and report['saved_draft']
+    assert Candidate(Project(project.root), 'single').scene['lights']['ambient']['value'] == [.32] * 3
+
+
+def test_unbound_capture_can_be_the_only_visual_reference(tmp_path):
+    from real2sim_builder.agent_workspace import _setup, freeze_inputs
+    from real2sim_builder.candidate import Candidate
+    from real2sim_builder.files import read
+
+    project, _, captures = scene_prepare_fixture(tmp_path, 'appearance')
+    evidence = project.evidence
+    row = {**captures[1], 'q_measured': None}
+    evidence['images'] = [row]
+    evidence['masks'] = [{'image_id': row['id'], 'path': 'input/unavailable-fit-mask.png'}]
+    project.write_evidence(evidence)
+    candidate = Candidate.create(project, 'draft', pending_capture_selection=True)
+    context, _ = _setup(candidate, {}, None, False)
+    assert context and context['appearance_ids'] == [row['id']]
+    assert context['training_ids'] == []
+    seed = {**candidate.scene, 'reconstruction_state': context}
+    assert not project.scene_evidence(seed)['masks']
+    project.signature(seed)
+    work = tmp_path / 'work'
+    freeze_inputs(project, candidate.scene, context, work, {})
+    image, = read(work / 'inputs/scenes/experiment/input/evidence.yaml')['images']
+    assert image['role'] == 'appearance_reference' and 'q_measured' not in image
+
+
+def test_initial_saves_visual_asset_with_unfinished_sibling_and_no_camera(tmp_path, monkeypatch):
+    from pxr import Usd
+    from real2sim_builder import agent_workspace, automation
+    from real2sim_builder.candidate import Candidate
+    from real2sim_builder.files import read
+    from real2sim_builder.object_assets import list_object_assets
+    from real2sim_builder.rendering import partial_render_scene
+    from test_object_assets import asset_fixture
+
+    project = Project.create(tmp_path/'scenes', 'visual mesh')
+    phone_inputs(project, tmp_path)
+    def submit(owner, work, attempt, deadline, *, continuation):
+        scene = read(work/'inputs/scene.json')
+        if not continuation:
+            # A missing geometry proposal should elicit a working turn.
+            write(work/'submission.json', {'decision': 'needs_data', 'needs': ['size unknown']})
+            return
+        assert (work/'feedback.json').is_file()
+        path = asset_fixture(work/'geometry')
+        stage = Usd.Stage.Open(str(path))
+        stage.RemovePrim('/Object/Collision')
+        stage.GetRootLayer().Save()
+        obj = copy.deepcopy(legacy_scene()['objects'][1])
+        for key in ('dimensions', 'pose', 'color'):
+            obj[key]['provenance'] = 'estimated'
+        obj['physics'] = {'mass_kg':value(None), 'friction':value(None)}
+        obj['visual'] = obj['collision'] = {'type':'unknown'}
+        scene['objects'] = [obj, {**obj, 'id':'unfinished'}]
+        write(work/'submission.json', {'scene':scene,'decision':'finish',
+              'assets':{'block':{'usda':'geometry/block.usda','measurement':{'subject':'unconfirmed'}}, 'unfinished':{'usda':'missing.usda'}}})
+    monkeypatch.setattr(agent_workspace, '_execute_session', submit)
+    report = automation.reconstruct(project, candidate='draft')
+    assert report['status'] == 'PARTIAL_DRAFT' and report['modeling_calls'] == 2, report
+    scene = Candidate(Project(project.root), 'draft').scene
+    obj, = scene['objects']
+    assert obj['id'] == 'block' and obj['collision']['type'] == 'unknown'
+    assert not scene['cameras'] and report['export_status'] == 'FAILED'
+    assert any('unfinished' in need for need in report['needs'])
+    asset, = list_object_assets(project)
+    assert asset['asset_id'] == 'block' and asset['manifest'].startswith('input/object_assets/')
+    assert asset['dimensions']['provenance'] != 'measured'
+    assert any('Unverified Memo claim' in need for need in report['needs'])
+    visual, omitted = partial_render_scene(scene, visual_only=True)
+    assert not omitted and visual['objects'][0]['collision_enabled'] is False
+    assert scene['objects'][0].get('collision_enabled', True)
+
+
+@pytest.mark.parametrize('failure,status', [('quota','PAUSED'),('stop','STOPPED'),('network','FAILED')])
+def test_completed_submission_survives_interrupted_turn(tmp_path, monkeypatch, failure, status):
+    from real2sim_builder import agent_workspace, automation, codex_cli
+    from real2sim_builder.candidate import Candidate
+    from real2sim_builder.files import read
+    project = Project.create(tmp_path/'scenes', failure)
+    project.save_scene(legacy_scene())
+    phone_inputs(project, tmp_path)
+    def submit(owner, work, attempt, deadline, *, continuation):
+        scene = read(work/'inputs/scene.json')
+        scene['lights']['ambient'] = value([.34]*3,'estimated')
+        write(work/'submission.json', {'decision':'finish','scene':scene})
+        if not continuation:
+            (work/'kept.py').write_text('# geometry experiment')
+            if failure == 'stop':
+                raise InterruptedError('manual stop')
+            raise codex_cli.CodexExecutionError('USAGE_LIMIT' if failure == 'quota' else 'NETWORK_FAILED')
+        assert (work/'kept.py').read_text() == '# geometry experiment'
+    monkeypatch.setattr(agent_workspace,'_execute_session',submit)
+    report = automation.reconstruct(project,candidate='saved')
+    assert report['status'] == status and report['scene_saved'], report
+    assert Candidate(Project(project.root),'saved').scene['lights']['ambient']['value'] == [.34]*3
+    resumed = automation.reconstruct(Project(project.root),candidate='saved')
+    assert resumed['status'] == 'PARTIAL_DRAFT' and resumed['scene_saved']
+
+
+def test_one_camera_failure_keeps_other_native_preview(tmp_path, monkeypatch):
+    from real2sim_builder import agent_workspace, automation, rendering
+    from real2sim_builder.files import read
+    project, _, _ = scene_prepare_fixture(tmp_path,'one view fails')
+    def submit(owner,work,attempt,deadline,*,continuation):
+        if continuation:
+            feedback = read(work/'feedback.json')
+            assert len(feedback['views']) == 1 and feedback['views'][0]['camera_type'] == 'side'
+            assert any('wrist offline' in need for need in feedback['needs'])
+            raise InterruptedError('after inspecting surviving view')
+        write(work/'submission.json', {'scene':read(work/'inputs/scene.json')})
+    rgb=rendering.Renderer.rgb
+    def fail_wrist(self, camera):
+        if camera == 'wrist':
+            raise RuntimeError('wrist offline')
+        return rgb(self, camera)
+    monkeypatch.setattr(agent_workspace,'_execute_session',submit)
+    monkeypatch.setattr(rendering.Renderer,'rgb',fail_wrist)
+    report=automation.reconstruct(project,candidate='view_fail')
+    assert report['status'] == 'STOPPED' and report['scene_saved'], report
+
+
+def test_invalid_wrist_mount_only_excludes_that_view_from_initial_fit(tmp_path):
+    from real2sim_builder.agent_workspace import _setup, bind_observations
+    from real2sim_builder.candidate import Candidate
+
+    project, _, captures = scene_prepare_fixture(tmp_path, 'one camera binding')
+    owner = Candidate.create(project, 'initial')
+    context, _ = _setup(owner, {}, None, False)
+    scene = owner.scene
+    wrist = next(camera for camera in scene['cameras'] if camera['id'] == 'wrist')
+    wrist['frame'] = 'world'
+    bound, needs = bind_observations(project, scene, context)
+    side = next(image['id'] for image in captures if image['camera'] == 'side')
+    assert list(bound['view_registrations']) == [side]
+    assert bound['reconstruction_state']['alignment_image_ids'] == [side]
+    assert any('Wrist' in reason for reason in needs)
+    with pytest.raises(ValueError, match='Wrist'):
+        bind_observations(project, scene, {**context, 'refit': True})
+
+
+def test_regressed_second_trial_keeps_first_scored_draft(tmp_path, monkeypatch):
+    from real2sim_builder import agent_workspace, automation, validation
+    from real2sim_builder.candidate import Candidate
+    from real2sim_builder.files import read
+    project, _, _ = scene_prepare_fixture(tmp_path, 'keep best')
+    turns = []
+    def submit(owner,work,attempt,deadline,*,continuation):
+        turns.append(attempt.name)
+        scene = read(work/'inputs/scene.json')
+        scene['lights']['ambient'] = value(([.25] if len(turns)==1 else [.65])*3,'estimated')
+        write(work/'submission.json',{'decision':'checkpoint' if len(turns)==1 else 'finish','scene':scene})
+    # Fixed per-camera scores isolate the selection rule from the renderer.
+    def scores(project,scene,folder,options):
+        bright = scene['lights']['ambient']['value'][0] > .5
+        rows = [{'image_id':im['id'], 'camera':im['camera'], 'camera_type':im['camera_type'],
+                 'split':'train', 'mae':.2 if bright and im['camera_type']=='wrist' else .1,
+                 'rmse':.1, 'edge_iou':.9,'objects':[], 'q_measured':im['q_measured']}
+                for im in project.scene_evidence(scene)['images'] if im.get('q_measured') is not None]
+        return {'images':rows,'needs':[], 'input_signature':project.signature(scene)}
+    monkeypatch.setattr(agent_workspace,'_execute_session',submit)
+    monkeypatch.setattr(validation,'alignment_metrics',scores)
+    report=automation.reconstruct(project,candidate='guarded')
+    assert report['status']=='PARTIAL_DRAFT' and len(turns)==2, report
+    assert report['selection']['status']=='INCONCLUSIVE_IMAGE_PROXY'
+    owner=Candidate(project,'guarded')
+    assert owner.scene['lights']['ambient']['value']==[.25]*3
+    assert read(owner.root/'workspace/validations/review_002/draft.json')['lights']['ambient']['value']==[.65]*3
+
+
+def test_first_draft_recovers_after_process_exit_between_receipt_and_scene(tmp_path, monkeypatch):
+    import subprocess
+    import sys
+    from real2sim_builder import agent_workspace, automation
+    from real2sim_builder.candidate import Candidate
+    from real2sim_builder.files import read
+
+    project = Project.create(tmp_path/'scenes', 'crash at publication')
+    project.save_scene(legacy_scene())
+    phone_inputs(project, tmp_path)
+    child = """
+import os, sys
+from real2sim_builder import agent_workspace, automation
+from real2sim_builder.candidate import Candidate
+from real2sim_builder.project import Project
+from real2sim_builder.files import read, write
+def submit(owner, work, attempt, deadline, *, continuation):
+    scene = read(work / 'inputs/scene.json')
+    scene['lights']['ambient']['value'] = [.37]*3
+    write(work/'submission.json', {'decision':'finish','scene':scene})
+save = Candidate.save
+def kill_at_publication(self, scene):
+    if (self.root/'workspace/draft.json').is_file():
+        os._exit(71)
+    return save(self, scene)
+Candidate.save = kill_at_publication
+agent_workspace._execute_session = submit
+automation.reconstruct(Project(sys.argv[1]), candidate='recover')
+"""
+    child_result = subprocess.run([sys.executable, '-B', '-c', child, str(project.root)], timeout=30)
+    assert child_result.returncode == 71
+    owner = Candidate(project, 'recover')
+    assert (owner.root/'workspace/draft.json').is_file()
+    assert owner.scene['lights']['ambient']['value'] != [.37]*3
+    def unexpected_turn(*args, **kwargs):
+        pytest.fail('A verified draft and its pending submission already exist')
+    monkeypatch.setattr(agent_workspace, '_execute_session', unexpected_turn)
+    report = automation.reconstruct(Project(project.root), candidate='recover')
+    assert report['scene_saved'] and report['status'] == 'PARTIAL_DRAFT', report
+    assert read(project.root/report['saved_draft'])['lights']['ambient']['value'] == [.37]*3
+    assert owner.scene['lights']['ambient']['value'] == [.37]*3
+
+
+def test_workspace_can_start_without_optional_usd_preview(monkeypatch):
+    import sys
+    from real2sim_builder.agent_workspace import _runtime
+    monkeypatch.setitem(sys.modules, 'pxr', None)
+    runtime, _ = _runtime()
+    assert runtime['python'] and runtime['preview'] is None

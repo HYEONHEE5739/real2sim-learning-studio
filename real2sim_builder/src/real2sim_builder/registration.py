@@ -64,7 +64,7 @@ def native_profiles(package, options, image_records):
             try:
                 if engine=='mujoco':
                     from robot_learning_workbench.engines.mujoco.model import ModelConfig,build_model
-                    build_model(package,ModelConfig(**settings),projection_adapter=True)
+                    build_model(package,ModelConfig(**settings),projection_adapter=True,pose_only=True)
                 else:
                     from robot_learning_workbench.engines.isaac.env_cfg import scene_execution_inputs
                     from pxr import Usd,UsdPhysics

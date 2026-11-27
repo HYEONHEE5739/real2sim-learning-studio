@@ -41,7 +41,7 @@ def test_modeling_handoff_contains_notes_references_measurements_and_keeps_other
 
 
 def test_blender_selective_authoring_creates_real_usda_and_separate_collision(tmp_path,monkeypatch):
-    from real2sim_builder.rendering import author_object_assets
+    from real2sim_builder.rendering import author_object_assets, register_object_preview
     from real2sim_builder.object_assets import inspect_usda
     from pathlib import Path
     import os
@@ -62,8 +62,13 @@ col=bpy.context.object;col.name="collision";col["r2s_collision"]=True;col.parent
     write(tmp_path/'tasks.json',{'object_id':'block'})
     script.write_text('import json\nfrom pathlib import Path\nassert json.loads((Path(__file__).parent/"tasks.json").read_text())["object_id"]=="block"\n'+script.read_text())
     original=sha(c.root/'candidate_scene.yaml')
-    result=author_object_assets(c,script,['block'])
-    record=result['assets'][0];entry=p.root/record['manifest'];entry=entry.parent/record['entry']
+    result=author_object_assets(c,script,['block'],preview_only=True)
+    assert result['status']=='PREVIEW_READY'
+    assert not list((p.root/'input/object_assets').glob('*/v*/manifest.json'))
+    assert not list((p.workspace/'object_assets').glob('*/v*/manifest.json'))
+    record=register_object_preview(c,result['receipt'],'block')
+    assert record['manifest'].startswith('input/object_assets/')
+    entry=p.root/record['manifest'];entry=entry.parent/record['entry']
     inspect_usda(entry)
     assert record['collision_status']=='AUTHORED_UNVALIDATED' and len(record['visual'])==1 and len(record['collision'])==1
     assert sha(c.root/'candidate_scene.yaml')==original
@@ -374,58 +379,6 @@ def test_legacy_results_do_not_silently_attach_by_object_id(tmp_path):
     assert attach_modeled_assets(c,config,{'segments':[]})['attached']==['cup']
 
 
-def test_same_product_instances_use_independent_real_blender_assets(tmp_path,monkeypatch):
-    from real2sim_builder.authoring import modeling_tasks,run_codex_modeling,attach_modeled_assets
-    from real2sim_builder.object_assets import list_object_assets
-    from real2sim_builder.rendering import Renderer
-    from real2sim_builder.inference import associate_instances
-    from test_builder_export import legacy_scene
-    from PIL import Image
-    import numpy as np,os,sys,json,copy
-    monkeypatch.setenv('REAL2SIM_BLENDER',os.environ['REAL2SIM_BLENDER'])
-    p=Project.create(tmp_path/'projects','identical paper cups');scene=legacy_scene()
-    scene['cameras'][0]['resolution']=[640,480];scene['cameras'][0]['K']['value']=[[640.,0,320.],[0,640.,240.],[0,0,1.]]
-    p.save_scene(scene);c=Candidate.create(p,'one_model')
-    from real2sim_builder.evidence import save_scene_memo
-    note=tmp_path/'scene.md';note.write_text('오른쪽 종이컵 두 개는 같은 제품, 크기와 무늬가 같습니다. 각각 별도 물체이고 3D 모델은 공유합니다.')
-    save_scene_memo(p,note.read_bytes().decode('utf-8'))
-    config={'objects':{name:{'prompt':'paper cup','category':'paper_cup','role':'receptacle','asset_group':'paper_cup_A',
-        'asset_group_relation':{'status':'PROPOSED','provenance':'estimated','evidence':['Scene memo declares same product']},
-        'images':{'side':{'box_xyxy':box}}}for name,box in [('cup1',[0,0,300,480]),('cup2',[320,0,640,480])]}}
-    from real2sim_builder.authoring import parse_scene_analysis
-    from real2sim_builder.evidence import scene_memo
-    reply=semantic_reply([{'id':n,**spec}for n,spec in config['objects'].items()],note.read_text())
-    reply['asset_groups'][0].update(relation_source='user_memo',evidence_quote=note.read_text())
-    relation=parse_scene_analysis(reply,scene_memo(p))['cup1']['asset_group_relation']
-    assert relation['provenance']=='user_declared'
-    for spec in config['objects'].values():spec['asset_group_relation']=relation
-    rgb=p.root/'input/photo.png';Image.new('RGB',(640,480),'white').save(rgb);masks=[]
-    for index,left in enumerate([50,400]):
-        a=np.zeros((480,640),np.uint8);a[100:300,left:left+100]=255;path=p.root/f'input/mask{index}.png';Image.fromarray(a).save(path);masks.append({'path':str(path),'sha256':sha(path)})
-    inferred={'images':[{'id':'side','path':'input/photo.png','sha256':sha(rgb),'resolution':[640,480],'split':'train'}],
-        'segments':[{'object_id':name,'image_id':'side','masks':masks,'status':'AMBIGUOUS'}for name in config['objects']]}
-    associated=associate_instances(inferred,config['objects']);assert [s['association']['mask_index']for s in associated['segments']]==[0,1]
-    modeling_tasks(c,config,inferred)
-    script=open_cup_script().replace('root["r2s_id"]="cup"','root["r2s_id"]="cup1"')
-    # Image texture loading is inside the new filesystem allowlist too.
-    script+='\nvisual=bpy.data.objects["Visual"];bpy.ops.object.select_all(action="DESELECT");visual.select_set(True);bpy.context.view_layer.objects.active=visual\nbpy.ops.object.mode_set(mode="EDIT");bpy.ops.mesh.select_all(action="SELECT");bpy.ops.uv.smart_project();bpy.ops.object.mode_set(mode="OBJECT")\nfrom pathlib import Path\nimage=bpy.data.images.load(str(next((Path(__file__).parent/"inputs").glob("*.png"))))\nmat=bpy.data.materials["white"];node=mat.node_tree.nodes.new("ShaderNodeTexImage");node.image=image\nmat.node_tree.links.new(node.outputs["Color"],mat.node_tree.nodes.get("Principled BSDF").inputs["Base Color"])\n'
-    script=script.replace('next((Path(__file__).parent/"inputs").glob("*.png"))', 'Path(__file__).parent/"inputs"/'+repr(sha(rgb)+'.png'))
-    script+='\nroot2=root.copy();bpy.context.collection.objects.link(root2);root2["r2s_id"]="cup2"\nfor child in list(root.children):\n    copied=child.copy();copied.data=child.data.copy();bpy.context.collection.objects.link(copied);copied.parent=root2\n'
-    executable=tmp_path/'fake_codex';executable.write_text('#!'+sys.executable+'\nimport sys,json\nfrom pathlib import Path\na=sys.argv;r=Path(a[a.index("--cd")+1]);t=json.loads((r/"tasks.json").read_text());assert len(t["objects"])==2;assert [o["members"]for o in t["objects"]]==[["cup1"],["cup2"]]\n(r/"author.py").write_text('+repr(script)+')\nPath(a[a.index("--output-last-message")+1]).write_text(json.dumps({"script":"author.py"}))\n');executable.chmod(0o700)
-    result=run_codex_modeling(c,executable=executable);assert len(result['assets'])==2
-    assert len(list_object_assets(p))==2
-    attach_modeled_assets(c,config,inferred)
-    for name,x in [('cup1',-.15),('cup2',.15)]:
-        pose=np.eye(4);pose[:3,3]=[x,0,.05];c.edit([{'op':'update_pose','id':name,'value':pose.tolist()}])
-    cups=[o for o in c.scene['objects']if o['id'].startswith('cup')]
-    assert cups[0]['object_asset']!=cups[1]['object_asset']and cups[0]['pose']!=cups[1]['pose']
-    with Renderer(c.scene,p.root,c.root/'renders/grouped')as renderer:render=renderer.rgb('side')
-    assert render.shape==(480,640,3)
-    Image.fromarray(render).save(c.root/'renders/grouped/side.png')
-    write(c.root/'renders/grouped/render_scene.yaml',c.scene)
-    before={str(f):sha(f)for f in (p.workspace/'object_assets').rglob('*')if f.is_file()}
-    c.edit([{'op':'remove_object','id':'cup2'}])
-    assert len(list_object_assets(p))==2 and before=={str(f):sha(f)for f in (p.workspace/'object_assets').rglob('*')if f.is_file()}
 
 
 def test_semantic_analysis_preserves_groups_provenance_and_multiview_ids(tmp_path):

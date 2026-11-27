@@ -59,7 +59,7 @@ def test_photo_comparison_opens_one_virtual_camera_at_a_time_and_closes_on_failu
     from real2sim_builder.candidate import Candidate
     from real2sim_builder.observations import register_image
     from real2sim_builder.authoring import apply_scene_plan
-    from real2sim_builder.calibration.hybrid import alignment_metrics
+    from real2sim_builder.validation import alignment_metrics
     p=Project.create(tmp_path,'reference lifetime');scene=legacy_scene();cam=scene['cameras'][0];cam['id']='photo_0';p.save_scene(scene);c=Candidate.create(p,'auto')
     plan={'object_poses':[],'cameras':[],'needs':[]}
     for index in range(8):
@@ -145,12 +145,11 @@ def test_isaac_close_still_destroys_products_and_stops_context_when_detach_fails
     assert not renderer.cameras and not renderer.products and renderer.sim is None
 
 
-@pytest.mark.parametrize('object_observations',[False,True])
-def test_isaac_compare_worker_requests_rgb_and_only_needed_mask_output(tmp_path,monkeypatch,object_observations):
+def test_isaac_compare_worker_requests_rgb_and_object_labels_and_releases_runtime(tmp_path,monkeypatch):
     import sys
     from types import SimpleNamespace
     from real2sim_builder import isaac_render,project
-    from real2sim_builder.calibration import hybrid
+    from real2sim_builder import validation
     from real2sim_builder.files import write,read
     outputs=[];closed=[]
     launcher=lambda **kw:SimpleNamespace(app=SimpleNamespace(close=lambda **kw:closed.append(True)))
@@ -158,14 +157,13 @@ def test_isaac_compare_worker_requests_rgb_and_only_needed_mask_output(tmp_path,
     monkeypatch.setattr(project,'Project',lambda path:SimpleNamespace(root=tmp_path))
     def native(*args,**kw):outputs.append(kw['data_types'])
     monkeypatch.setattr(isaac_render,'IsaacRenderer',native)
-    monkeypatch.setattr(hybrid,'cloud_inputs',lambda *args:[{'object_id':'block'}]if object_observations else [])
     def compare(p,scene,folder,options):
         options['renderer_factory'](scene,p.root,folder)
         return {'images':[],'physics_steps':0}
-    monkeypatch.setattr(hybrid,'alignment_metrics',compare)
+    monkeypatch.setattr(validation,'alignment_metrics',compare)
     write(tmp_path/'request.json',{'project':str(tmp_path),'scene':legacy_scene(),'options':{},'operation':'compare'})
     isaac_render.worker(tmp_path)
-    assert outputs==[('rgb','semantic_segmentation')if object_observations else('rgb',)]
+    assert outputs==[('rgb','semantic_segmentation')]
     assert closed==[True]and read(tmp_path/'report.json')['physics_steps']==0
 
 

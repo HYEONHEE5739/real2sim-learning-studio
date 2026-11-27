@@ -10,7 +10,7 @@ from real2sim_builder.scene import transform, world_pose, frame_world, value
 from ..editing import PROTECTED
 
 
-def point_world(scene,row):
+def point_world(scene,row,*,allow_partial_model=False):
     point=np.asarray(row.get('point_m',[0,0,0]),float)
     if row.get('point_fraction') is not None:
         obj=next(o for o in scene['objects'] if o['id']==row['object'])
@@ -18,14 +18,18 @@ def point_world(scene,row):
     if point.shape!=(3,) or not np.isfinite(point).all():raise ValueError('Invalid metric landmark')
     if row.get('object'):
         obj=next(o for o in scene['objects'] if o['id']==row['object'])
-        if row.get('point_fraction') is None and obj['dimensions']['provenance'] in ('unknown','estimated'):raise ValueError('Estimated geometry cannot anchor metric calibration')
+        if row.get('point_fraction') is None and obj['dimensions']['provenance'] in ('unknown','estimated'):
+            from ..observations import landmark_geometry_basis
+            if not (allow_partial_model and row.get('geometry_basis')=='partially_measured_model'
+                    and landmark_geometry_basis(obj)=='partially_measured_model'):
+                raise ValueError('Estimated geometry cannot anchor metric calibration')
         t=world_pose(scene,obj)
     else:t=frame_world(scene,row.get('frame','world'))
     return (t@np.r_[point,1])[:3]
 
 
-def project_point(scene,camera,row):
-    p=(np.linalg.inv(world_pose(scene,camera))@np.r_[point_world(scene,row),1])[:3]
+def project_point(scene,camera,row,*,allow_partial_model=False):
+    p=(np.linalg.inv(world_pose(scene,camera))@np.r_[point_world(scene,row,allow_partial_model=allow_partial_model),1])[:3]
     from ..cameras import project_pixels
     uv=project_pixels(camera,p.reshape(1,3))
     return uv.ravel(),p[2]

@@ -6,7 +6,7 @@ import pytest
 
 def binding_case():
     from test_visual_semantic_projection import plan
-    from real2sim_builder.stage_artifacts import digest
+    from real2sim_builder.files import digest
     answer,_,images=plan()
     rows=[]
     for name in ('red_piece','green_piece','blue_piece'):
@@ -68,7 +68,7 @@ def test_invalid_shared_binding_fails_closed(defect):
 
 def test_unlisted_geometry_cannot_be_silently_superseded():
     packet,answer,memo,images=binding_case();answer['objects'][0]['geometry']={'not':'a geometry'}
-    from real2sim_builder.stage_artifacts import digest
+    from real2sim_builder.files import digest
     packet['source_plan_sha256']=digest(answer)
     with pytest.raises(ValueError):validate(packet,answer,memo,images)
 
@@ -85,7 +85,7 @@ def test_candidate_owned_video_frames_are_valid_static_observations():
 
 @pytest.mark.parametrize('layout',['same_constraint','separate_constraints','height_first'])
 def test_cube_edge_cannot_be_overwritten_by_a_conflicting_height(layout):
-    from real2sim_builder.stage_artifacts import digest
+    from real2sim_builder.files import digest
     packet,answer,memo,images=binding_case()
     height_quote='These three pieces have height 18mm.'
     memo['text']+=' '+height_quote
@@ -107,7 +107,7 @@ def test_cube_edge_cannot_be_overwritten_by_a_conflicting_height(layout):
 
 
 def test_matching_cube_height_in_another_unit_preserves_the_shared_measurement():
-    from real2sim_builder.stage_artifacts import digest
+    from real2sim_builder.files import digest
     packet,answer,memo,images=binding_case()
     memo['text']+=' Their height is 1.7cm.'
     memo['sha256']=hashlib.sha256(memo['text'].encode()).hexdigest()

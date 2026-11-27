@@ -68,7 +68,7 @@ from .candidate import exclusive, Candidate, rollback, restore_report, nonregres
 STAGES = ['ANALYZE', 'CAMERA & SCALE', 'GEOMETRY', 'VISUAL', 'PHYSICS', 'VALIDATION', 'EXPORT']
 
 
-STATUSES = {'DRAFT', 'RUNNING', 'PAUSED', 'STOPPED', 'ACCEPTED', 'NEEDS_MORE_DATA', 'FAILED', 'DRAFT_READY', 'WAITING_FOR_CODEX', 'WAITING_FOR_CODEX_ANALYSIS', 'WAITING_FOR_CODEX_SCENE'}
+STATUSES = {'DRAFT', 'RUNNING', 'PAUSED', 'STOPPED', 'ACCEPTED', 'NEEDS_MORE_DATA', 'FAILED', 'PARTIAL_DRAFT', 'DRAFT_READY', 'WAITING_FOR_CODEX', 'WAITING_FOR_CODEX_ANALYSIS', 'WAITING_FOR_CODEX_SCENE'}
 
 
 class Project:
@@ -109,12 +109,36 @@ class Project:
     def evidence(self):
         return self.read_evidence()
 
-    def read_evidence(self, *, resolve=True):
+    def read_evidence(self, *, resolve=True, image_ids=None, appearance_only=()):
         data=read(self.root/'input/evidence.yaml')
+        if image_ids is not None:
+            data['images'] = [row for row in data['images'] if row.get('id') in image_ids]
+            annotation_ids = set(image_ids).difference(appearance_only)
+            paths = {row['path'] for row in data['images'] if row['id'] in annotation_ids and row.get('path')}
+            for i, row in enumerate(data['images']):
+                if row['id'] in appearance_only:
+                    data['images'][i] = {key: row[key] for key in
+                                         ('id','path','sha256','resolution','camera','split','group_id','scene_state_id')
+                                         if key in row}
+                    data['images'][i]['role'] = 'appearance_reference'
+            manifests = {row.get('capture_manifest') for row in data['images']}
+            if 'capture_sessions' in data:
+                data['capture_sessions'] = [row for row in data['capture_sessions'] if row['path'] in manifests]
+            for key in ('landmarks', 'masks'):
+                if key in data:
+                    data[key] = [row for row in data[key] if
+                                 (row.get('image_id') or row.get('observation')) in annotation_ids
+                                 or (not (row.get('image_id') or row.get('observation'))
+                                     and row.get('image') in paths)]
         if resolve:
             from .capture import resolve_baseline_references
             return resolve_baseline_references(self,data)
         return data
+
+    def scene_evidence(self, scene):
+        ids = scene.get('reconstruction_state', {}).get('input_image_ids')
+        appearance = set(scene.get('reconstruction_state', {}).get('appearance_ids', ()))
+        return self.read_evidence(image_ids=None if ids is None else set(ids), appearance_only=appearance)
 
     def write_evidence(self, data):
         """Keep new immutable Pair references compact; legacy rows stay inline."""
@@ -159,10 +183,14 @@ class Project:
         if self.state['status'] not in ('DRAFT', 'RUNNING', 'PAUSED'):
             self.update(status='DRAFT', stage=None, decision='CONTINUE', needs=[], export=None, error=None, task='Inputs changed; validation must be rerun')
 
-    def signature(self, scene=None):
+    def signature(self, scene=None, *, pending_capture_selection=False):
         """Bind a validation decision to the exact scene and local evidence bytes."""
         scene = scene if scene is not None else self.scene
-        evidence = {k:v for k,v in self.evidence.items()if k not in('briefs','current_brief','scene_briefs')}
+        # Starting a Candidate checks its base Scene separately. Images enter
+        # the signature after the Builder has verified the selected Capture set.
+        records = (self.read_evidence(image_ids=set(), resolve=False) if pending_capture_selection
+                   else self.scene_evidence(scene))
+        evidence = {k:v for k,v in records.items() if k not in('briefs','current_brief','scene_briefs')}
         memo=scene_memo(self)
         files = {}
 

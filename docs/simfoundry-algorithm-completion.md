@@ -1,5 +1,8 @@
 # SimFoundry 알고리즘 보완 — Phase F–H 진행 기록
 
+> 이 문서는 이전 구현의 기록입니다. 현재 실행 명령과 Runtime은 [Agent Real2Sim 안내](../real2sim_builder/AUTO_SCENE_FITTING.md)를 따릅니다.
+
+
 > 2026-11-10 후속: VLM은 공통 Codex CLI로 전환했고 MASt3R/COLMAP 실행 코드는 제거했다. 현재 설정과 검증 범위는 [Codex VLM 전환](codex-vlm-migration.md)을 따른다. 아래 과거 실행·설치 기록은 당시 상태다.
 
 

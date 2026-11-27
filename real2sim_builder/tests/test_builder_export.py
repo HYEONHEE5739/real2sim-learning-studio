@@ -344,3 +344,24 @@ def test_export_pins_literal_memo_while_current_memo_is_edited(tmp_path):
     save_scene_memo(p,'Now different products.')
     assert before=={f.relative_to(out).as_posix():sha(f)for f in out.rglob('*')if f.is_file()}
     out.rename(tmp_path/'moved');verify_package(tmp_path/'moved')
+
+
+def test_mujoco_accepts_open_visual_mesh_and_keeps_collision_mass(tmp_path):
+    import mujoco
+    from real2sim_builder.exporters.mjcf import export
+    from real2sim_builder.files import sha
+    from real2sim_builder.scene import value
+
+    scene = legacy_scene()
+    block = scene['objects'][1]
+    block['physics']['mass_kg'] = value(.03, 'estimated', ['fixture mass'])
+    plane = tmp_path / 'label.obj'
+    plane.write_text('v -.03 -.03 .03\nv .03 -.03 .03\nv .03 .03 .03\nv -.03 .03 .03\nf 1 2 3\nf 1 3 4\n')
+    scene['assets']['label'] = {'path': plane.name, 'sha256': sha(plane)}
+    block['visual'] = {'type': 'mesh', 'asset': 'label'}
+    output = tmp_path / 'scene.xml'
+    export(scene, tmp_path, output)
+    model = mujoco.MjModel.from_xml_path(str(output))
+    assert model.body('block').mass[0] == pytest.approx(.03)
+    assert model.geom('block_visual_0').contype[0] == 0
+    assert model.geom('block_collision_0').contype[0] == 1

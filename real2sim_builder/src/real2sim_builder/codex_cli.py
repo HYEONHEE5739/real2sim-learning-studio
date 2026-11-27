@@ -14,6 +14,7 @@ import subprocess
 import time
 from functools import lru_cache
 from contextlib import contextmanager
+from uuid import UUID
 
 VISUAL_POLICY_VERSION='codex-visual/2'
 COMPLETED_EXIT_GRACE_S=2.
@@ -113,12 +114,22 @@ def validate_answer(value, schema):
         if value<schema.get('minimum',-math.inf)or value>schema.get('maximum',math.inf):raise ValueError('Codex response numeric bounds')
 
 
-def execute(command, work, folder, timeout_s, checkpoint, runtime, *, launcher=None, trace=False, completed_output=None):
+def thread_uuid(value):
+    """Accept only canonical IDs emitted by the local Codex CLI."""
+    try:
+        return value if isinstance(value, str) and str(UUID(value)) == value else None
+    except ValueError:
+        return None
+
+
+def execute(command, work, folder, timeout_s, checkpoint, runtime, *, launcher=None, trace=False,
+            completed_output=None, prompt_file=None, on_thread_started=None, resume_thread_id=None):
     """Single owned exec boundary for Stage7 and visual judgments. No retry."""
     import tempfile
+    from contextlib import nullcontext
     from .files import write
     child=None;started=time.monotonic();events=[];offset=0;buffer=b'';completed=False;usage=None
-    completed_since=None;controlled_exit=False;failed_event=False
+    completed_since=None;controlled_exit=False;failed_event=False;started_id=None
     def event(kind,**fields):
         from datetime import datetime,timezone
         events.append({'event':kind,'elapsed_s':round(time.monotonic()-started,6),
@@ -126,7 +137,7 @@ def execute(command, work, folder, timeout_s, checkpoint, runtime, *, launcher=N
         write(Path(folder)/'events.json',{'schema':'codex-events/1','events':events,
             'turn_completed':completed,'usage':usage,'raw_transcript_saved':False})
     def drain(log):
-        nonlocal offset,buffer,completed,usage,failed_event
+        nonlocal offset,buffer,completed,usage,failed_event,started_id
         if not trace:return
         # pread does not move the shared stdout file offset while the CLI writes.
         for _ in range(8):
@@ -153,12 +164,21 @@ def execute(command, work, folder, timeout_s, checkpoint, runtime, *, launcher=N
                     usage={k:v for k,v in raw.items()if k in('input_tokens','cached_input_tokens','output_tokens','total_tokens')and type(v)is int}if isinstance(raw,dict)else None
                 if kind in('turn.failed','error'):
                     fields['code']=failure_code(row);failed_event=True
+                if kind=='thread.started' and on_thread_started:
+                    thread_id=thread_uuid(row.get('thread_id'))
+                    if not thread_id or thread_id!=(resume_thread_id or started_id or thread_id):
+                        raise CodexExecutionError('SESSION_ID_MISMATCH')
+                    fields['thread_id']=thread_id
+                    if started_id is None:
+                        started_id=thread_id
+                        on_thread_started(thread_id)
                 event(kind,**fields)
             if len(buffer)>1024*1024:buffer=b'';event('oversized_event_discarded')
     try:
         checkpoint()
-        with tempfile.TemporaryFile(mode='w+b')as log:
-            child=(launcher or subprocess.Popen)(command,cwd=work,stdin=subprocess.DEVNULL,
+        input_stream=Path(prompt_file).open('rb') if prompt_file is not None else nullcontext(subprocess.DEVNULL)
+        with tempfile.TemporaryFile(mode='w+b')as log, input_stream as prompt_input:
+            child=(launcher or subprocess.Popen)(command,cwd=work,stdin=prompt_input,
                 stdout=log,stderr=subprocess.STDOUT,start_new_session=True,env=environment())
             if trace:event('process.started',pid=child.pid,timeout_s=timeout_s)
             try:
@@ -167,18 +187,24 @@ def execute(command, work, folder, timeout_s, checkpoint, runtime, *, launcher=N
                     checkpoint()
                     if trace and completed and not failed_event and completed_output and completed_output():
                         if completed_since is None:completed_since=time.monotonic()
-                        if time.monotonic()-completed_since>=COMPLETED_EXIT_GRACE_S or time.monotonic()-started>=timeout_s:
+                        if (time.monotonic()-completed_since>=COMPLETED_EXIT_GRACE_S
+                                or (timeout_s is not None and time.monotonic()-started>=timeout_s)):
                             event('completed_output.exit_grace',grace_s=COMPLETED_EXIT_GRACE_S)
                             controlled_exit=True;break
                     else:completed_since=None
-                    if time.monotonic()-started>timeout_s:
+                    if timeout_s is not None and time.monotonic()-started>timeout_s:
                         if trace:event('parent.timeout')
                         raise TimeoutError('Codex execution timeout')
                     time.sleep(.1)
                 drain(log)
-                if child.returncode and not controlled_exit:
+                if (child.returncode or (failed_event and not completed)) and not controlled_exit:
                     log.seek(0);code='MODELING_FAILED'
+                    missing_session = (f'Error: thread/resume: thread/resume failed: no rollout found '
+                                       f'for thread id {resume_thread_id} (code -32600)').encode()
                     for line in log:
+                        if resume_thread_id and started_id is None and line.rstrip(b'\r\n') == missing_session:
+                            code='SESSION_NOT_FOUND'
+                            break
                         try:error_event=json.loads(line)
                         except ValueError:continue
                         classified=failure_code(error_event)
@@ -186,6 +212,14 @@ def execute(command, work, folder, timeout_s, checkpoint, runtime, *, launcher=N
                     raise CodexExecutionError(code)
             except InterruptedError:
                 if trace:event('parent.interrupted')
+                if started_id and child.poll() is None:
+                    # The CLI handles SIGINT by interrupting its official turn.
+                    # Give it time to save the rollout before killing its group.
+                    try:
+                        child.send_signal(signal.SIGINT)
+                        child.wait(timeout=3)
+                    except (ProcessLookupError, subprocess.TimeoutExpired):
+                        pass
                 raise
             finally:
                 stop_child(child)
@@ -345,6 +379,8 @@ class CodexExecutionError(RuntimeError):
     def __init__(self,code):
         self.code=code
         super().__init__({'USAGE_LIMIT':'Codex 사용량 한도 도달. 계정 전환 또는 초기화 후 이어서 실행하세요.',
+            'SESSION_NOT_FOUND':'이 Codex Home에 저장된 대화 기록을 찾을 수 없습니다.',
+            'SESSION_ID_MISMATCH':'Codex가 Candidate에 기록된 대화 ID와 다른 ID를 반환했습니다.',
             'AUTHENTICATION_FAILED':'Codex 로그인이 필요합니다.', 'MODEL_UNAVAILABLE':'선택한 Codex 모델에 접근할 수 없습니다.',
             'NETWORK_FAILED':'Codex 네트워크 연결 실패.'}.get(code,'Codex 실행 실패. 저장된 Candidate에서 재개할 수 있습니다.'))
 
@@ -361,11 +397,13 @@ def auth_lock(*,exclusive=False):
         finally:fcntl.flock(stream,fcntl.LOCK_UN)
 
 
-def sandbox_args(work,*,read_only=False):
+def sandbox_args(work,*,read_only=False,read_paths=()):
     """Workspace writes, offline tools, no credential/home reads (official profile)."""
     home=environment()['CODEX_HOME']
     fs={':minimal':'read',str(Path(work).resolve()):'read'if read_only else'write',str(Path(home)/'auth.json'):'deny',
+        str(Path(home)/'sessions'):'deny',str(Path(home)/'archived_sessions'):'deny',
         str(Path(home)/'tmp'):'read',str(Path(executable()).resolve().parent.parent):'read'}
+    fs.update({str(Path(path).resolve()):'read' for path in read_paths})
     table='{'+','.join(json.dumps(k)+'='+json.dumps(v)for k,v in fs.items())+'}'
     return ['-c','default_permissions="builder"','-c','permissions.builder.filesystem='+table,
             '-c','permissions.builder.network.enabled=false','-c','web_search="disabled"',

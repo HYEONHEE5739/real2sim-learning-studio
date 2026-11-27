@@ -150,12 +150,12 @@ def start_iteration(candidate,decision):
 
 
 def _iteration_images(candidate,folder,when):
-    source=candidate.root/'fitting/final/previews'
-    paths=current_images(candidate,kinds=('real','sim','side_by_side','overlay','difference'))
+    kinds = ('real', 'sim', 'side_by_side', 'overlay', 'difference', 'silhouette_overlay')
+    paths=current_images(candidate,kinds=kinds)
     for view in dict.fromkeys(path.parent for path in paths):
-        for kind in ('real','sim','side_by_side','overlay','difference'):
+        for kind in kinds:
             path=view/(kind+'.png')
-            if not path.is_file():continue
+            if path not in paths:continue
             target=folder/('real_views'if kind=='real'else'sim_'+when if kind=='sim'else'comparisons/'+when)
             target.mkdir(parents=True,exist_ok=True);destination=target/(view.name+('_'+kind if kind not in('real','sim')else'')+'.png')
             if kind=='real'and destination.exists():
@@ -180,6 +180,8 @@ def finish_iteration(candidate,*,status='COMPLETE'):
         write(folder/'checkpoint.json',{'path':frozen.relative_to(candidate.root).as_posix(),'scene_sha256':sha(frozen/'scene_state.json')})
         marker.unlink()
     write(folder/'changes.json',changes)
+    if status=='NOT_VERIFIED':
+        marker.unlink()
     (folder/'report.md').write_text('# '+folder.name+' — '+status+'\n\nBefore/after are actual renders. Unrendered after-images remain absent.\n',encoding='utf8')
     if status!='COMPLETE':record(candidate,'04_iterations',status,files=[folder/'changes.json'],summary='Interrupted iteration; earlier Scene/images retained',details={'iteration':folder.name})
     _index_html(candidate.root/'evidence',read(candidate.root/'evidence/index.json'))
@@ -248,8 +250,10 @@ def current_images(candidate,*,kinds=('sim',),metrics=None):
     for image in metrics.get('images',[]):
         identifier(image['image_id'])
         for kind in kinds:
-            if kind not in('real','sim','side_by_side','overlay','difference'):raise ValueError('Unknown comparison image kind')
-            path=candidate.root/'fitting/final/previews'/image['image_id']/(kind+'.png')
+            if kind not in('real','sim','side_by_side','overlay','difference','silhouette_overlay'):raise ValueError('Unknown comparison image kind')
+            if kind == 'silhouette_overlay' and 'sim_silhouettes' not in image:
+                continue
+            path=candidate.root/'fitting'/('draft' if metrics.get('draft') else 'final')/'previews'/image['image_id']/(kind+'.png')
             if not path.is_file():raise ValueError('Missing current comparison image')
             result.append(path)
     return result

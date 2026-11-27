@@ -1,5 +1,7 @@
 # 새 SO-101 Scene 제작과 Workflow 연결
 
+> 아래는 이전 Scene Builder와 Workbench 연결 기록입니다. Scene 제작·정합에 필요한 현재 단계와 명령은 통합 안내를 따릅니다. [Agent Real2Sim 통합 안내](../real2sim_builder/AUTO_SCENE_FITTING.md)
+
 2026-11-04 자동 제작 확장: Scene Prepare의 기존 배치를 유지하고 Auto Reconstruction에 USDA Library·Codex 작업자료/명시 CLI 실행·촬영 배치 선택을 연결했다. SAM→DA3가 모델링보다 먼저 실행되며 Camera K/행렬·보드 클릭은 필수 입력이 아니다. 새 Visual은 Codex/Blender 물체 자산이고, 치수만으로 Primitive Visual을 생성하는 기본 경로는 제거했다. Real/Sim 중단 후 **촬영 자료로 Scene 재정합**을 열면 기존 Pair의 실제 RGB/q로 자산을 재사용해 정합한다. 정확한 현재 흐름·명령·제한은 [2026-11-04 자동 정합 안내](../real2sim_builder/AUTO_SCENE_FITTING.md)를 따른다. 아래 이전 실행/Scene별 기록은 당시 범위로 유지한다.
 
 2026-11-03 연결 화면 수정: Scene Prepare의 Project 목록에서 저장된 Project를 선택하면 연결된 장치 구성을 복원한다. Project를 선택하지 않았거나 장치 구성이 없으면 로봇 연결 버튼 아래와 툴팁에 이유를 표시한다. 새 Project는 장치 설정에서 구성을 선택·저장한 뒤 연결한다. Project 선택/설정 복원만으로 Serial·Camera·모터를 연결하지 않는다. 회귀 `test_capture_connection_ready.py`와 기존 Capture/장치 설정/메모 UI 검사 총 11개 통과. 실제 실물 연결·구동은 이 수정에서 실행하지 않았다.

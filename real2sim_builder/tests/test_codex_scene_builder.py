@@ -1,4 +1,4 @@
-"""Advanced Codex/source-refit contracts retained alongside the default staged pipeline."""
+"""Agent authoring, Source refit and Native comparison contracts."""
 import numpy as np
 from PIL import Image
 from real2sim_builder.project import Project
@@ -7,18 +7,21 @@ from real2sim_builder.files import read,sha
 from test_builder_export import legacy_scene
 
 
-def test_native_scene_render_and_first_checkpoint_need_no_depth_models(tmp_path,monkeypatch):
+def test_native_scene_render_and_first_checkpoint_need_no_depth_models(tmp_path):
     from real2sim_builder.automation import _refit_reconstruct as reconstruct
     from real2sim_builder.observations import register_image
     from real2sim_builder.rendering import Renderer
     p=Project.create(tmp_path,'Codex native');p.save_scene(legacy_scene());scene=p.scene
-    with Renderer(scene,p.root,tmp_path/'native')as renderer:real=renderer.rgb('side')
+    with Renderer(scene,p.root,tmp_path/'native')as renderer:
+        real=renderer.rgb('side')
+        masks=renderer.visible_silhouettes('side')
+        assert masks['block'].shape == real.shape[:2] and masks['block'].any()
+        assert not np.any(masks['block'] & masks['table'])
+        np.testing.assert_array_equal(renderer.rgb('side'), real)
     path=tmp_path/'real.png';Image.fromarray(real).save(path)
     image=register_image(p,path,camera='side',camera_type='side',scene_state='layout')
     cam=scene['cameras'][0]
     plan={'object_poses':[],'cameras':[{'id':'side','frame':'world','pose':cam['pose']['value'],'K':cam['K']['value'],'distortion':cam['distortion']['value'],'resolution':cam['resolution'],'image_ids':[image['id']],'evidence':['existing calibrated camera']}],'needs':[]}
-    def forbidden(*a,**kw):raise AssertionError('Retired inference backend must not be executed')
-    monkeypatch.setattr('real2sim_builder.inference.run_models',forbidden)
     before=sha(p.root/'working/current_scene.yaml')
     result=reconstruct(p,candidate='auto',config={'objects':{'block':{'prompt':'block'}},'scene_state_id':'layout','scene_plan':plan,'sam':{'python':'missing'},'geometry':{'backend':'not-installed'}})
     assert result['stages']['first_scene']['status']=='RENDERED'
@@ -129,7 +132,7 @@ Path(args[args.index('--output-last-message')+1]).write_text(json.dumps(answer))
 ''');executable.chmod(0o700)
     run=authoring.run_codex_modeling
     monkeypatch.setattr(authoring,'run_codex_modeling',lambda candidate,**kw:run(candidate,executable=executable,**kw))
-    result=reconstruct(p,candidate='auto',config=config,run_modeling=True,max_modeling_calls=4)
+    result=reconstruct(p,candidate='auto',config=config,max_modeling_calls=4,run_modeling=True)
     assert result['status']=='VISUAL_DRAFT_REVIEWED'
     assert result['modeling_calls']==3 and result['review_calls']==1
     c=Candidate(p,'auto');stages=read(c.root/'evidence/index.json')['stages']
@@ -207,16 +210,19 @@ def test_failed_remote_response_consumes_call_budget_and_retains_evidence(tmp_pa
     import sys
     import pytest
     from real2sim_builder import authoring
-    from real2sim_builder.automation import _refit_reconstruct as reconstruct
+    from real2sim_builder.automation import reconstruct
+    from real2sim_builder.observations import register_image
     p=Project.create(tmp_path,'failed remote');exe=tmp_path/'codex'
+    rgb=tmp_path/'input.png';Image.new('RGB',(32,24),'white').save(rgb)
+    register_image(p,rgb,camera='photo',camera_type='external',scene_state='layout')
     exe.write_text('#!'+sys.executable+'\nimport sys\nfrom pathlib import Path\nPath(sys.argv[sys.argv.index("--output-last-message")+1]).write_text("{}")\n');exe.chmod(0o700)
     run=authoring.run_codex_modeling
     monkeypatch.setattr(authoring,'run_codex_modeling',lambda c,**k:run(c,executable=exe,**k))
-    with pytest.raises(ValueError):reconstruct(p,candidate='auto',config={},run_modeling=True,max_modeling_calls=1)
+    with pytest.raises(ValueError):reconstruct(p,candidate='auto',config={},max_modeling_calls=1)
     c=Candidate(p,'auto');report=read(c.root/'reconstruction.json')
     assert report['modeling_calls']==1
     assert read(c.root/'evidence/index.json')['stages'][-1]['status']=='FAILED'
-    result=reconstruct(p,candidate='auto',config={},run_modeling=True,max_modeling_calls=1)
+    result=reconstruct(p,candidate='auto',config={},max_modeling_calls=1)
     assert result['stop_reason']=='max_modeling_calls'
 
 
@@ -257,10 +263,12 @@ def test_new_image_analysis_invalidates_previous_scene_composition(tmp_path):
 
 def test_actual_review_has_per_view_optical_pose_for_shared_mount_corrections(tmp_path):
     from real2sim_builder.observations import register_image
-    from real2sim_builder.calibration.hybrid import alignment_metrics
+    from real2sim_builder.validation import alignment_metrics
     from real2sim_builder.rendering import Renderer
     scene=legacy_scene();p=Project.create(tmp_path,'review camera frame');p.save_scene(scene)
-    with Renderer(scene,p.root,tmp_path/'native')as renderer:rgb=renderer.rgb('side')
+    with Renderer(scene,p.root,tmp_path/'native')as renderer:
+        rgb=renderer.rgb('side')
+        expected_mask=renderer.visible_silhouettes('side')['block']
     path=tmp_path/'real.png';Image.fromarray(rgb).save(path)
     register_image(p,path,camera='side',camera_type='side',scene_state='layout')
     from real2sim_builder.authoring import apply_scene_plan
@@ -271,6 +279,20 @@ def test_actual_review_has_per_view_optical_pose_for_shared_mount_corrections(tm
     assert row['render_context']['optical_convention']=='+X right, +Y down, +Z forward'
     assert np.allclose(row['render_context']['T_world_camera'],scene['cameras'][0]['pose']['value'])
     assert row['render_context']['camera_frame']=='world'
+    assert row['render_context']['K']==scene['cameras'][0]['K']['value']
+    block=next(obj for obj in row['objects'] if obj['object_id']=='block')
+    assert block['observation']==row['image_id']
+    assert block['predicted_visible_pixels']>0
+    assert block['iou'] is None and block['evidence_status']=='NOT_EVALUABLE'
+    evidence=p.evidence
+    mask=p.root/'input/synthetic_block_mask.png'
+    Image.fromarray(expected_mask).save(mask)
+    evidence['masks']=[{'image':row['image'],'object':'block','path':mask.relative_to(p.root).as_posix(),
+                        'provenance':'synthetic_fixture'}]
+    p.write_evidence(evidence)
+    compared=alignment_metrics(p,c.scene,p.root/'scratch/annotated')
+    block=next(obj for obj in compared['images'][0]['objects'] if obj['object_id']=='block')
+    assert block['iou']==1. and block['center_error_px']==0.
 
 
 def test_ui_cli_configuration_is_an_override_not_a_project_input_edit(tmp_path,monkeypatch):
@@ -303,3 +325,24 @@ def test_reused_attachment_does_not_undo_a_later_visual_pose_correction(tmp_path
     attach_modeled_assets(c,config,{})
     assert c.scene['objects'][0]['frame']=='robot_link_gripper'
     assert c.scene['objects'][0]['pose']['value']==pose.tolist()
+
+
+def test_previous_asset_views_use_exact_attached_version(tmp_path):
+    from real2sim_builder.authoring import previous_asset_views
+    from real2sim_builder.object_assets import instance_operation, register_object_asset
+    from real2sim_builder.visual_evidence import record
+    from test_object_assets import asset_fixture
+
+    project = Project.create(tmp_path, 'preview versions')
+    candidate = Candidate.create(project, 'preview')
+    source = asset_fixture(tmp_path / 'asset')
+    selected = register_object_asset(project, source, asset_id='bowl')
+    candidate.edit([instance_operation(project, selected['manifest'], 'bowl')])
+    preview = candidate.root / 'front.png'
+    Image.new('RGB', (8, 8), 'blue').save(preview)
+    record(candidate, '02_object_modeling', 'COMPLETE', images=[preview],
+           details={'object_id': 'bowl', 'asset': selected})
+    record(candidate, '02_object_modeling', 'COMPLETE', images=[preview],
+           details={'object_id': 'bowl', 'asset': {**selected, 'version': 'v999'}})
+    rows = previous_asset_views(candidate, [{'modeling_action': 'new', 'members': ['bowl']}])
+    assert [(row['object_id'], row['version'], row['kind']) for row in rows] == [('bowl', selected['version'], 'front')]

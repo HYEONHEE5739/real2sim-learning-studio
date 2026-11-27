@@ -1,9 +1,15 @@
 # Automated Real2Sim Reconstruction
 
-> 2026-11-10 후속: VLM은 공통 Codex CLI로 전환했고 MASt3R/COLMAP 실행 코드는 제거했다. 현재 설정과 검증 범위는 [Codex VLM 전환](codex-vlm-migration.md)을 따른다. 아래 과거 실행·설치 기록은 당시 상태다.
+## Agent Real2Sim
+
+2026-11-20 전환으로 `reconstruct`와 `refit-pairs`의 실행 엔진을 Codex Agent로 통일했다. 구형 SimFoundry Stage/Worker와 Depth·Mask·CPD 경로, 이전 Scene Solver는 제품에서 제거했다. 저장된 사용자 Scene·Asset·Capture 및 이전 실행 기록의 원본은 보존한다. 2026-11-26 이후 같은 배치의 Capture 전체로 초기 제작을 검토하고, 미보정 광학 파라미터를 추정할 수 있다. 새 Agent는 사용량 제한이나 Stop 뒤 작업 파일과 근거를 재사용한다. 현재 사용법, 호출 경로 및 저장 규칙은 통합 안내를 따른다. [Agent Real2Sim 통합 안내](../real2sim_builder/AUTO_SCENE_FITTING.md)
+
+## 이전 구현과 검증 이력
+
+> 2026-11-10 당시에는 VLM을 공통 Codex CLI로 전환하고 MASt3R/COLMAP 실행 코드를 제거했다. [당시 Codex VLM 전환 기록](codex-vlm-migration.md)
 
 
-## 2026-11-09 현재 실행 계약 — Codex-First
+## 2026-11-09 당시 실행 계약 — Codex-First
 
 제품 Auto Reconstruction은 Scene/Model 사진과 Memo를 Codex가 직접 분석하고, 기존 Sandbox Blender로 자산을 제작한 뒤 실제 Simulator 렌더를 보며 typed Scene plan을 반복 수정한다. SAM/DA3/MASt3R/COLMAP·Depth·Metric 등록은 초기 Scene 생성의 필수 단계가 아니다. 최초 Scene/각 Iteration/최종 결과의 실제 Visual Evidence를 Candidate에 보존하고 단일 UI에서 연다.
 

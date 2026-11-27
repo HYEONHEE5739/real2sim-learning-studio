@@ -74,10 +74,103 @@ def test_improved_phone_cannot_replace_regressed_wrist(tmp_path):
     assert retain_fitting(c,best,{})!=best
 
 
+def test_agent_checkpoint_rejects_regression_in_a_comparison_capture(tmp_path):
+    p=Project.create(tmp_path,'comparison guard');c=Candidate.create(p,'draft')
+    report=metrics(p,c,.2)
+    other=dict(report['images'][0],image_id='prior',split='validation',q_measured=[.1]*6)
+    report['images'].append(other)
+    report['validation_guards_selection']=True
+    write(c.root/'metrics.json',report)
+    best=retain_fitting(c,None,{})
+
+    report['images'][0].update(mae=.1,rmse=.1,edge_iou=.9)
+    other.update(mae=.21,rmse=.21,edge_iou=.79)
+    write(c.root/'metrics.json',report)
+    report={}
+    assert retain_fitting(c,best,report)==best
+    assert report['selection']['status']=='INCONCLUSIVE_IMAGE_PROXY'
+    assert {row['image_id'] for row in report['selection']['changes']['image_proxy']['regressed']}=={'prior'}
+    restore_fitting(c,best)
+    assert read(c.root/'metrics.json')['images'][1]['mae']==.2
+
+
+def test_resume_restores_partial_pose_when_evaluation_was_interrupted(tmp_path, monkeypatch):
+    from real2sim_builder import automation
+    from real2sim_builder.files import sha
+
+    project=Project.create(tmp_path,'interrupted draft')
+    candidate=Candidate.create(project,'draft')
+    previous=candidate.scene
+    snapshot=candidate.root/'fitting/reviews/review_001/scene.yaml'
+    write(snapshot,previous)
+    candidate.save({**previous,'unfinished_trial':True})
+    write(candidate.root/'reconstruction.json',{'pipeline':'codex-first/2','status':'RUNNING',
+        'draft_rollback':{'path':snapshot.relative_to(project.root).as_posix(),'sha256':sha(snapshot)}})
+
+    def run(*_,**__):
+        assert candidate.scene==previous
+        result={'status':'NEEDS_MORE_DATA'}
+        write(candidate.root/'reconstruction.json',result)
+        return result
+
+    monkeypatch.setattr(automation,'_run_experiments',run)
+    assert automation._refit_reconstruct(project,candidate='draft')['status']=='NEEDS_MORE_DATA'
+
+
+def test_agent_review_can_request_physics_without_another_scene_build(tmp_path, monkeypatch):
+    from real2sim_builder import automation, authoring, validation
+    p=Project.create(tmp_path,'experiment')
+    c=Candidate.create(p,'draft')
+    tested=[]
+    def initial(project, **options):
+        assert not tested
+        write(c.root/'metrics.json',metrics(p,c,.1))
+        return {'status':'DRAFT_READY','needs':[],'stages':{'codex_review':{'status':'WAITING_FOR_CODEX_REVIEW'}}}
+    def judge(*args, **kwargs):
+        return {'decision':{'action':'complete' if tested else 'probe_physics',
+                            'objects':[],'evidence':['w'],'reason':'check contact'}}
+    def probe(*args, **kwargs):
+        tested.append('probe')
+        return {'mujoco':{'steps':5},'scope':'passive'}
+    monkeypatch.setattr(automation,'_reconstruct',initial)
+    monkeypatch.setattr(automation,'modeling_tasks',lambda *args:None)
+    monkeypatch.setattr(authoring,'run_codex_modeling',judge)
+    monkeypatch.setattr(validation,'physics_probe',probe)
+    result=automation._refit_reconstruct(p,candidate='draft',config={'objects':{}},
+                                         run_modeling=True,max_review_calls=2)
+    assert tested==['probe']
+    assert result['status']=='VISUAL_DRAFT_REVIEWED'
+    assert result['review_history'][0]['experiment_result']['mujoco']['steps']==5
+
+
+def test_resume_discards_unfinished_native_trial(tmp_path, monkeypatch):
+    from real2sim_builder import automation, authoring
+    from real2sim_builder.visual_evidence import run_identity
+    p=Project.create(tmp_path,'interrupted')
+    c=Candidate.create(p,'draft')
+    config={'authoring_mode':'codex','fitting':{},'objects':{}}
+    write(c.root/'reconstruction-config.yaml',config)
+    write(c.root/'metrics.json',metrics(p,c,.1))
+    report={'status':'DRAFT_READY','needs':[],'stages':{'codex_review':{'status':'WAITING_FOR_CODEX_REVIEW'}}}
+    kept=retain_fitting(c,None,report)
+    accepted=c.scene
+    c.save({**accepted,'trial_only':True})
+    write(c.root/'reconstruction.json',{**report,'status':'RUNNING','pipeline':'codex-first/2',
+          'authoring_run':run_identity(c),'selected_checkpoint':str(kept),'unfinished_experiment':'fit'})
+    monkeypatch.setattr(automation,'_reconstruct',lambda *a,**k:pytest.fail('restored Native comparison repeated'))
+    monkeypatch.setattr(automation,'modeling_tasks',lambda *a:None)
+    monkeypatch.setattr(authoring,'run_codex_modeling',lambda *a,**k:
+                        {'decision':{'action':'complete','objects':[],'evidence':['w'],'reason':'review done'}})
+    result=automation._refit_reconstruct(p,candidate='draft',config=config,run_modeling=True)
+    assert c.scene==accepted
+    assert result['selected_checkpoint']==str(kept)
+    assert result['status']=='VISUAL_DRAFT_REVIEWED'
+
+
 def test_review_quota_resume_uses_validated_fitting_without_repeating_it(tmp_path,monkeypatch):
     from real2sim_builder import automation,authoring,codex_cli
     p=Project.create(tmp_path,'review resume');c=Candidate.create(p,'same')
-    config={'authoring_mode':'codex','objects':{},'fitting':{'optimize_appearance':True,'optimize_lighting':True}}
+    config={'authoring_mode':'codex','objects':{},'fitting':{}}
     write(c.root/'reconstruction-config.yaml',config)
     write(c.root/'metrics.json',metrics(p,c,.1))
     ready={'status':'NOT_VERIFIED','stages':{'codex_review':{'status':'WAITING_FOR_CODEX_REVIEW'}}}
@@ -109,3 +202,27 @@ def test_review_failure_finalizes_project_status_after_restoring_best(tmp_path,m
     assert p.state['status']=='FAILED'and p.state['stage']=='CODEX_REVIEW'
     assert p.state['error_code']=='USAGE_LIMIT'
     assert saved['resume']['available']and not(p.root/'working/run.lock').exists()
+
+
+def test_better_remodel_can_replace_library_closure_but_other_inputs_stay_bound(tmp_path):
+    from real2sim_builder.object_assets import instance_operation, register_object_asset
+    from test_object_assets import asset_fixture
+
+    project = Project.create(tmp_path, 'versions')
+    candidate = Candidate.create(project, 'draft')
+    first_source = asset_fixture(tmp_path / 'original')
+    first = register_object_asset(project, first_source, asset_id='bowl')
+    candidate.edit([instance_operation(project, first['manifest'], 'bowl')])
+    write(candidate.root / 'metrics.json', metrics(project, candidate, .3))
+    best = retain_fitting(candidate, None, {})
+    second_source = asset_fixture(tmp_path / 'remodel')
+    second = register_object_asset(project, second_source, asset_id='bowl', origin='revised origin evidence')
+    assert second['version'] != first['version']
+    change = instance_operation(project, second['manifest'], 'bowl')
+    change['op'] = 'use_object_asset'
+    candidate.edit([change])
+    write(candidate.root / 'metrics.json', metrics(project, candidate, .2))
+    better = retain_fitting(candidate, best, {})
+    assert better != best
+    restore_fitting(candidate, best)
+    assert candidate.scene['objects'][0]['object_asset']['version'] == first['version']

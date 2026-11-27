@@ -24,8 +24,8 @@ class BackendJob(QObject):
         env=QProcessEnvironment.systemEnvironment()
         if operation=='object_library':
             from real2sim_builder.project import Project
-            from real2sim_builder.stage_runtime import workspace_configuration
-            source=workspace_configuration(Project(arguments['project']),{}).get('runtimes',{}).get('physics',{}).get('source')
+            from real2sim_builder.files import workspace_runtime
+            source=workspace_runtime(Project(arguments['project'],read_only=True).root,'physics').get('source')
             if source:
                 import os
                 from pathlib import Path

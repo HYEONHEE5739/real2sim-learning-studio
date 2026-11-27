@@ -57,7 +57,8 @@ class NativeRenderer:
             import mujoco
             from ..engines.mujoco.model import ModelConfig,build_model
             self.initialization_times_ns['model_compile_started']=time.monotonic_ns()
-            self.model,self.binding=build_model(view.package,ModelConfig(**view.settings),projection_adapter=True);self.data=mujoco.MjData(self.model)
+            self.model,self.binding=build_model(view.package,ModelConfig(**view.settings),projection_adapter=True,
+                                                pose_only=view.simulation_mode=='pose');self.data=mujoco.MjData(self.model)
             self.initialization_times_ns['model_compiled']=time.monotonic_ns()
             from ..engines.mujoco.state import restore_episode
             restore_episode(self.model,self.data,self.binding,None)
@@ -108,7 +109,11 @@ class NativeRenderer:
             from ..engines.mujoco.state import camera_pose
             from ..engines.mujoco.rendering import camera_rgb
             for name in('side','wrist'):
-                images[name]=camera_rgb(self.renderer,self.data,self.binding.camera_ids[name]).copy()
+                rgb = camera_rgb(self.renderer, self.data, self.binding.camera_ids[name])
+                if self.view.simulation_mode == 'pose':
+                    from real2sim_builder.rendering import mujoco_display_rgb
+                    rgb = mujoco_display_rgb(rgb)
+                images[name] = rgb.copy()
                 cameras[name]={'resolution':[640,480],'K':self.view.package.scene['cameras'][name]['K'],'T_world_optical':camera_pose(self.model,self.data,self.binding,name).tolist()}
             applied=self.data.qpos[list(self.binding.q_indices)].copy()
             for name,row in self.view.package.scene['objects'].items():

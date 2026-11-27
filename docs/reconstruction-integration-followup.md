@@ -1,5 +1,8 @@
 # Reconstruction 후속 통합 — Stage6 / Memo / Robot World
 
+> 이 문서는 이전 구현의 기록입니다. 현재 실행 명령과 Runtime은 [Agent Real2Sim 안내](../real2sim_builder/AUTO_SCENE_FITTING.md)를 따릅니다.
+
+
 2026-11-13. `feat/simfoundry-style-reconstruction`, 시작 HEAD `23bcc2d0fd89d23e07e3c02cbadcf27b338b6720`. 직전 미커밋 19개(수정17·신규2) 위에서 작업했으며 시작 Index는 비어 있었다. 원본 패치와 19개 파일을 Git 제외 `workbench_runs/diagnostics/reconstruction_integration_followup/baseline/`에 보존했다. Reset/Clean/Stash/Merge/새 Worktree를 사용하지 않았다.
 
 **구현·집중 검증과 새 Schema의 온라인 VLM 1회는 완료했다. 사용자 사진 Reconstruction, 실제 센서 정합 정확도, 실제 Mesh 제작·물리·Task 성공은 검증하지 않았다.** 기존 1,751개 전체 회귀 수치를 이번 변경의 검증으로 재사용하지 않는다.

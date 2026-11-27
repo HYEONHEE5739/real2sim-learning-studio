@@ -1,5 +1,8 @@
 # NVIDIA SimFoundry attribution
 
+This notice covers the historical implementation and its saved artifacts.
+The current Agent Real2Sim workflow has no SimFoundry runtime dependency.
+
 Portions of the stage geometry and stage processing code are adapted from
 [NVlabs/SimFoundry](https://github.com/NVlabs/SimFoundry), commit
 `9e34ebefcd020583fbb755a8b57268dce78eca26`.

@@ -536,10 +536,11 @@ def support_relations(scene, supports=None):
                     if a.shape!=(3,)or not np.isfinite(a).all()or(key=='normal'and not np.isclose(np.linalg.norm(a),1)):raise ValueError('Finite contact point and unit normal required')
             old=relations.get(name)
             if old and old!=row:
-                # Retain derived initial-heading/reference rotation across solver blocks.
+                # A replayed declaration may omit geometric details already stored in the Scene.
+                retained={k:old[k]for k in ('contact_anchor','support_anchor','yaw_reference_rad','relative_rotation')if k in old}
                 derived={k:row[k]for k in ('yaw_reference_rad','relative_rotation')if k in row and k not in old}
-                if {**old,**derived}==row:
-                    relations[name]=row;continue
+                if {**old,**derived}=={**retained,**row,'evidence':old['evidence']}:
+                    relations[name]={**old,**derived};continue
                 if old['status']=='CONFIRMED'and row['status']=='CONFIRMED':raise ValueError('CONSTRAINT_CONFLICT: conflicting support declarations: '+name)
                 if old['status']=='CONFIRMED':continue
             relations[name]=row
@@ -674,3 +675,12 @@ def support_metrics(scene,supports=None,root=None):
         'scope':'declared contact geometry; not gravity, stability or grasp certification',
         'unconstrained_objects':[name for name,obj in nodes.items()if obj['role']in('manipulable_object','receptacle','workspace')and name not in {r['object_id']for r in relations}]}
 
+
+
+def camera_is_mounted(scene, frame):
+    """Whether the camera parent resolves through a Robot link."""
+    while frame is not None:
+        if frame.startswith('robot_link_'):
+            return True
+        frame = scene['frames'][frame]['parent']
+    return False

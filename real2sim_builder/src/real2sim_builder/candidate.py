@@ -86,12 +86,13 @@ class Candidate:
             raise ValueError('Unknown candidate: ' + name)
 
     @classmethod
-    def create(cls, project, name, target_object=None, allow=None, *, source_scene=None, source_revision=None):
+    def create(cls, project, name, target_object=None, allow=None, *, source_scene=None, source_revision=None,
+               pending_capture_selection=False):
         identifier(name)
         with exclusive(project):
             root = project.root / 'scratch/agent' / name
             scene = project.scene if (project.root / 'working/current_scene.yaml').exists() else empty(project.info['name'])
-            current_signature=project.signature(scene)
+            current_signature=project.signature(scene, pending_capture_selection=pending_capture_selection)
             if source_scene is not None:
                 if not source_revision:raise ValueError('Source Scene requires a verified Revision identity')
                 scene=copy.deepcopy(source_scene);validate(scene,project.root)
@@ -104,8 +105,11 @@ class Candidate:
                     raise ValueError('Invalid allowed object fields')
                 scope = {'target_object': target_object, 'allow': fields}
             root.mkdir(parents=True, exist_ok=False)
+            if source_revision:
+                write(root / 'alignment_source.yaml', scene)
             write(root / 'candidate_scene.yaml', scene)
-            write(root / 'candidate.json', {'scope': scope, 'base_scene_sha256': sha(root / 'candidate_scene.yaml'), 'id': name, 'status': 'OPEN', 'base_signature': current_signature, 'source_revision': source_revision, 'base_exists': (project.root / 'working/current_scene.yaml').exists()})
+            write(root / 'candidate.json', {'scope': scope, 'base_scene_sha256': sha(root / 'candidate_scene.yaml'), 'id': name, 'status': 'OPEN', 'base_signature': current_signature, 'source_revision': source_revision, 'base_exists': (project.root / 'working/current_scene.yaml').exists(),
+                                            'pending_capture_selection': pending_capture_selection})
         return cls(project, name)
 
     @property
@@ -128,13 +132,92 @@ class Candidate:
         preserve(self.scene, scene)
         write(self.root / 'candidate_scene.yaml', scene)
 
-    def check_scope(self, scene):
+    def check_scope(self, scene, *, modeling_results=None):
+        if self.info.get('source_revision'):
+            from .editing import preserve_alignment
+            source = self.root/'alignment_source.yaml'
+            if not source.exists() or sha(source) != self.info['base_scene_sha256']:
+                raise ValueError('Alignment source snapshot missing or changed; use a new refit Candidate')
+            baseline = read(source)
+            if modeling_results is None:
+                receipt = self.root / 'modeling/results.json'
+                modeling_results = read(receipt) if receipt.is_file() else {}
+            baseline = self._reviewed_geometry(baseline, scene, modeling_results)
+            preserve_alignment(baseline, scene)
+            bindings=scene.get('view_registrations',{})
+            if bindings:
+                from .cameras import camera_pixels
+                import numpy as np
+                cameras={c['id']:c for c in scene['cameras']}
+                for im in self.project.scene_evidence(scene)['images']:
+                    binding=bindings.get(im.get('id'))
+                    if not binding or not im.get('capture_manifest'):continue
+                    if binding.get('camera')!=im['camera'] or binding.get('T_world_camera') is not None:
+                        raise ValueError('CALIBRATION_CONFLICT: Capture needs the shared physical sensor')
+                    affine,rot=camera_pixels(cameras[im['camera']],im)
+                    if not np.allclose(binding.get('pixel_from_camera',np.eye(3)),affine) or not np.allclose(binding.get('optical_from_camera',np.eye(3)),rot):
+                        raise ValueError('CALIBRATION_CONFLICT: Capture optical axes or pixel affine differ from recorded image')
+            model = scene.get('robot_model')
+            if model and sha(local_path(self.project.root,model['path'])) != model['model_sha256']:
+                raise ValueError('Alignment Robot URDF changed')
         if not self.info.get('scope'):
             return
         check_scope(self.project.scene, scene, self.info.get('scope'))
 
+    def _reviewed_geometry(self, baseline, scene, results):
+        """Rebuild permitted geometry from immutable versions produced by this Candidate."""
+        from .object_assets import instance_operation
+        from .editing import remodelable
+
+        before = {obj['id']: obj for obj in baseline['objects']}
+        changes = {obj['id']: obj for obj in scene['objects']
+                   if obj['id'] in before and obj.get('object_asset') != before[obj['id']].get('object_asset')}
+        remaining = scene['assets'].keys() - baseline['assets'].keys()
+        if not changes and not remaining:
+            return baseline
+        receipts = [*results.get('groups', {}).values(), *results.get('history', [])]
+        for receipt in receipts:
+            request = receipt.get('request_id')
+            if receipt.get('request_status') != 'REGISTERED' or not (request or '').startswith('review_'):
+                continue
+            manifest_path = local_path(self.project.root, receipt['manifest'])
+            recorded_sha = receipt['manifest_sha256']
+            referenced = any(row.get('sha256') == recorded_sha for row in scene['assets'].values())
+            if not referenced:
+                continue
+            if sha(manifest_path) != recorded_sha or read(manifest_path).get('generation_request_id') != request:
+                raise ValueError('RECONSTRUCTION_REVIEW: modeled Asset receipt or generation identity changed')
+            for name in receipt['members']:
+                if name not in before or not remodelable(baseline, before[name]):
+                    continue
+                if before[name].get('object_asset',{}).get('user_selected'):
+                    raise ValueError('RECONSTRUCTION_REVIEW: user-selected asset is locked')
+                operation = instance_operation(self.project, receipt['manifest'], name, user_selected=False)
+                if name in changes and changes[name].get('object_asset') == operation['object_asset']:
+                    operation['op'] = 'use_object_asset'
+                    revised = apply(baseline, [operation], self.project.root)
+                    target = next(obj for obj in revised['objects'] if obj['id'] == name)
+                    for field in ('object_asset', 'visual', 'collision', 'dimensions'):
+                        before[name][field] = target[field]
+                    del changes[name]
+                for key, value in operation['assets'].items():
+                    if key in remaining and scene['assets'][key] == value:
+                        baseline['assets'][key] = value
+                        remaining.remove(key)
+        if changes or remaining:
+            raise ValueError('RECONSTRUCTION_REVIEW: Asset replacement requires this Candidate’s registered Agent review')
+        return baseline
+
     def edit(self, operations):
         with exclusive(self.project):
+            if self.info.get('source_revision'):
+                fields = {'update_pose': {'op','id','value','evidence'},
+                          'set_camera': {'op','id','pose','K','distortion','evidence'}}
+                for operation in operations:
+                    if operation.get('op') == 'use_object_asset':
+                        continue  # save() verifies the exact generated version and geometry.
+                    if operation.get('op') not in fields or set(operation) - fields[operation['op']]:
+                        raise ValueError('RECONSTRUCTION_REVIEW: edit exceeds rigid/optical alignment scope')
             self.save(apply(self.scene, operations, self.project.root))
         return {'candidate': self.name, 'scene': str(self.root / 'candidate_scene.yaml')}
 
@@ -145,6 +228,8 @@ class Candidate:
             raise ValueError('LEGACY_UNSUPPORTED: import an OBJ/STL asset or measured primitive instead of GLB/glTF')
         with exclusive(self.project):
             self.require_open()
+            if self.info.get('source_revision'):
+                raise ValueError('RECONSTRUCTION_REVIEW: Real/Sim cannot import assets')
             path = Path(path).resolve()
             digest = sha(path)
             dest = self.root / 'assets' / kind / (digest + path.suffix.lower())
@@ -243,19 +328,14 @@ class Candidate:
 
     def fit(self, target, options=None):
         from real2sim_builder.calibration.geometry import fit
+        if target.partition(':')[0] not in ('camera','intrinsics','distortion','bootstrap','quality'):
+            raise ValueError('Use Agent Real/Sim refinement for Scene alignment; fit is for explicit Camera calibration')
         with exclusive(self.project):
             self.require_open()
             scene, report = fit(self.project, self.scene, target, options)
             if report['status'] == 'IMPROVED':
-                if target == 'joint:scene':
-                    self.check_scope(scene)
-                    preserve(self.scene, scene)
-                    from .calibration.hybrid import reproject_observations
-                    scene = reproject_observations(self.project, scene, {}, self.root / 'fit-observations')
                 self.save(scene)
             write(self.root / 'fit.json', report)
-            if target == 'joint:scene':
-                write(self.root / 'joint-fit.json', report)
             if report.get('holdout_after') and report['holdout_after'].get('count', 1) > 0:
                 import json
                 images = {i.get('id'): i for i in self.project.evidence['images'] if i.get('id')}
@@ -285,7 +365,7 @@ class Candidate:
             self.check_scope(scene)
             current = p.scene if (p.root / 'working/current_scene.yaml').exists() else empty(p.info['name'])
             preserve(current, scene)
-            if p.signature(current) != info['base_signature']:
+            if p.signature(current, pending_capture_selection=info.get('pending_capture_selection', False)) != info['base_signature']:
                 raise ValueError('Candidate base is stale; create a new candidate')
             report = read(self.root / 'metrics.json')
             if report.get('input_signature') != p.signature(scene):

@@ -1,5 +1,8 @@
 # SimFoundry Reconstruction 체크포인트와 로컬 Runtime 복원
 
+> 이 문서는 이전 구현의 기록입니다. 현재 실행 명령과 Runtime은 [Agent Real2Sim 안내](../real2sim_builder/AUTO_SCENE_FITTING.md)를 따릅니다.
+
+
 2026-11-11. `feat/simfoundry-style-reconstruction`의 제품 코드·시험·문서를 보존하는 체크포인트다. 기준 HEAD는 `4ffcac002661710571ad0b20a20715b98587a871`이며 커밋 메시지는 `feat(real2sim): integrate SimFoundry reconstruction and Codex VLM`이다. 이 문서는 소스 보존 범위와 로컬 재설정 방법을 기록하며 전체 Scene 제작 완료를 선언하지 않는다.
 
 ## 포함 기능과 검증 경계

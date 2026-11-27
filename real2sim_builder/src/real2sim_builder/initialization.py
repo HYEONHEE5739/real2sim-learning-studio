@@ -37,8 +37,9 @@ def measured_geometry(scene, measurements):
             if complete:existing['dimensions']=value(dims.tolist(),provenance,evidence)
             continue
         role=spec.get('role','manipulable_object')
+        collision_known = complete and kind != 'mesh' and (kind != 'container' or spec.get('wall_m') is not None)
         obj={'id':name,'role':role,'frame':'world','pose':value(None),
-             'dimensions':value(dims.tolist(),provenance,evidence)if complete else value(None),'visual':{'type':'unknown'},'collision':copy.deepcopy(geometry)if complete and kind!='mesh'else{'type':'unknown'},
+             'dimensions':value(dims.tolist(),provenance,evidence)if complete else value(None),'visual':{'type':'unknown'},'collision':copy.deepcopy(geometry)if collision_known else{'type':'unknown'},
              'color':value(spec.get('color',[.5,.5,.5]),'estimated',['display default; not a color measurement']),
              'physics':{'mass_kg':value(None),'friction':value(None)}}
         for field in('mass_kg','friction'):
@@ -82,8 +83,13 @@ def project_supports(scene,supports=None,root=None,*,allow_incomplete=False):
             continue
         if np.allclose(expected,pose,atol=1e-14,rtol=0):continue
         if obj is not None:
-            from .calibration.hybrid import assign_pose
-            result=assign_pose(result,name,expected)
+            local=np.linalg.inv(frame_world(result,obj['frame']))@expected
+            obj['pose']=value(local.tolist(),'estimated',row['evidence'])
+            for child in result['objects']:
+                if child.get('parent_object')==name:
+                    child_world=expected@np.linalg.inv(pose)@world_pose(scene,child)
+                    child_local=np.linalg.inv(frame_world(result,child['frame']))@child_world
+                    child['pose']=value(child_local.tolist(),'estimated',row['evidence'])
         else:
             parent=result['frames'][name]['parent'];local=np.linalg.inv(frame_world(result,parent))@expected
             result['frames'][name]['transform']=value(local.tolist(),'optimized',row['evidence'])

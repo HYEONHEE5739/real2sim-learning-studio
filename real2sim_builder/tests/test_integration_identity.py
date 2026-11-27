@@ -5,7 +5,6 @@ from PIL import Image
 from real2sim_builder.project import Project,Candidate
 from real2sim_builder.files import sha
 from real2sim_builder.authoring import modeling_groups
-from real2sim_builder.inference import associate_instances
 
 
 def test_product_similarity_never_automatically_shares_new_assets(tmp_path):
@@ -19,28 +18,8 @@ def test_product_similarity_never_automatically_shares_new_assets(tmp_path):
     assert groups['cup_two']['members']==['cup_two']
 
 
-def test_nearly_duplicate_masks_cannot_identify_two_objects(tmp_path):
-    masks=[]
-    for index in range(2):
-        a=np.zeros((40,40),np.uint8);a[10:30,10:30+index]=255
-        file=tmp_path/f'{index}.png';Image.fromarray(a).save(file)
-        masks.append({'path':str(file),'sha256':sha(file)})
-    report={'segments':[{'object_id':name,'image_id':'view','masks':[masks[i]],'status':'UNIQUE_ESTIMATED'}for i,name in enumerate(('a','b'))]}
-    result=associate_instances(report,{'a':{},'b':{}})
-    assert all(r['association']['status']=='AMBIGUOUS' for r in result['segments'])
 
 
-def test_representative_identity_does_not_accept_conflicting_other_view_semantics(tmp_path):
-    from test_multiview_pipeline import observations_fixture
-    report=observations_fixture(tmp_path)
-    # v0 fixes identities. Wrong v1 boxes swap the same two objects.
-    objects={'left':{'representative_view':'v0','images':{'v0':{'box_xyxy':[20,20,40,60]},'v1':{'box_xyxy':[50,20,70,60]}}},
-             'right':{'representative_view':'v0','images':{'v0':{'box_xyxy':[60,20,80,60]},'v1':{'box_xyxy':[10,20,30,60]}}}}
-    before=copy.deepcopy(report)
-    result=associate_instances(report,objects)
-    assert report==before
-    rows=[r for r in result['segments']if r['image_id']=='v1']
-    assert all(r['association']['status']=='AMBIGUOUS' for r in rows)
 
 
 def test_codex_plan_chooses_representative_views_and_no_asset_groups(tmp_path):
@@ -88,14 +67,3 @@ def test_independent_asset_preserves_codex_memo_change_diagnostics(tmp_path):
     groups,_=modeling_groups(c,config,{})
     assert groups['cup']['memo_relation_stale']
     assert groups['cup']['relations'][0]['change_kind']=='geometry'
-
-
-def test_explicit_duplicate_assignment_is_not_reassigned_by_geometry(tmp_path):
-    from test_multiview_pipeline import observations_fixture
-    report=observations_fixture(tmp_path)
-    objects={'left':{'representative_view':'v0','images':{'v0':{'box_xyxy':[20,20,40,60]},'v1':{'box_xyxy':[10,20,30,60]}}},
-             'right':{'representative_view':'v0','images':{'v0':{'box_xyxy':[60,20,80,60]},'v1':{'box_xyxy':[10,20,30,60]}}}}
-    result=associate_instances(report,objects)
-    rows=[r for r in result['segments']if r['image_id']=='v1']
-    assert all(r['association']['status']=='AMBIGUOUS' for r in rows)
-    assert all(r['association'].get('conflict') for r in rows)

@@ -24,6 +24,35 @@ def test_direct_export_always_publishes_native_profiles_and_keeps_scene_source(t
     assert 'engine_config' not in inspect.signature(export_revision).parameters
 
 
+def test_action_trace_steps_articulated_native_model_without_replaying_measured_q(tmp_path):
+    from dataclasses import asdict
+    from real2sim_builder.export import verify_package
+    from robot_learning_workbench.engines.mujoco.annotation import replay_action_trace
+    from robot_learning_workbench.engines.mujoco.model import JOINTS
+    _, project, _ = native_project(tmp_path)
+    path = project.root/'exports'/'actions'
+    export_revision(project,destination=path,allow_unvalidated=True,
+                    native_options={'initial_joint_rad':[0.]*6})
+    package=verify_package(path)
+    settings=read(path/'execution_profiles.json')['mujoco']['physics']
+    track={'scene_identity':asdict(package.identity),
+           'robot_model_sha256':package.scene['robot']['source_model_sha256'],
+           'joint_order':list(JOINTS),'initial_q_rad':[0.]*6,'provenance':'fixture',
+           'samples':[{'time_s':n/30,'target_rad':[.08,0,0,0,0,0],'q_measured_after_rad':[0.]*6}
+                      for n in range(6)]}
+    result=replay_action_trace(package,settings,track)
+    assert result['physics_steps']>len(track['samples'])
+    assert result['records'][-1]['q_sim_rad'][0]>0
+    assert result['records'][-1]['robot_q_error_rad']>0
+    assert result['physical_verified'] is False
+    held=replay_action_trace(package,settings,track,control_case='held_initial_targets')
+    assert held['records'][-1]['target_rad']==[0.]*6
+    assert held['records'][-1]['q_sim_rad'][0] < result['records'][-1]['q_sim_rad'][0]
+    track['samples'][1]['time_s']=.01
+    with pytest.raises(ValueError,match='clock'):
+        replay_action_trace(package,settings,track)
+
+
 def test_direct_export_without_robot_has_specific_blockers_and_no_executable_settings(tmp_path):
     _, project = export_project(tmp_path)
     destination = project.root / 'exports/incomplete-native'
@@ -36,10 +65,12 @@ def test_direct_export_without_robot_has_specific_blockers_and_no_executable_set
                for row in record['execution_readiness'].values())
 
 
-def test_authored_configuration_is_rejected_before_candidate_or_child_work():
-    from real2sim_builder.stage_runtime import validate_configuration
+def test_authored_configuration_is_rejected_before_candidate_or_child_work(tmp_path):
+    from real2sim_builder.automation import reconstruct
+    from real2sim_builder.project import Project
+    project=Project.create(tmp_path,'obsolete mode')
     with pytest.raises(ValueError, match='simulator.mode|Native'):
-        validate_configuration({'simulator': {'mode': 'authored'}})
+        reconstruct(project,candidate='invalid',config={'simulator': {'mode': 'authored'}})
 
 
 def test_scene_view_rejects_authored_settings_instead_of_loading_another_renderer(tmp_path):
@@ -154,6 +185,33 @@ def test_registered_native_pose_flows_through_recipe_and_actual_render_child(tmp
         process.close()
 
 
+def test_native_pose_keeps_placed_recipe_objects_without_activating_physics(tmp_path):
+    import mujoco
+    from real2sim_builder.export import verify_package
+    from robot_learning_workbench.engines.mujoco.model import ModelConfig, build_model
+
+    _, project, _ = native_project(tmp_path)
+    scene = project.scene
+    scene['objects'][1]['spawn'] = 'recipe'
+    project.save_scene(scene)
+    write(project.root/'working/validation/report.json',
+          {'passed': False, 'input_signature': project.signature()})
+    destination = project.root/'exports/full-pose'
+    export_revision(project, destination=destination, allow_unvalidated=True,
+                    native_options={'initial_joint_rad': [0.]*6})
+    package = verify_package(destination)
+    config = ModelConfig((0.,)*6, (), {})
+    pose, state = build_model(package, config, pose_only=True)
+    block = pose.body('block').id
+    assert state.dynamic_objects == ()
+    assert pose.body_jntnum[block] == 0
+    assert any(pose.geom_bodyid[geom] == block and pose.geom_rgba[geom, 3] > 0
+               for geom in range(pose.ngeom))
+
+    physics, _ = build_model(package, config)
+    assert mujoco.mj_name2id(physics, mujoco.mjtObj.mjOBJ_BODY, 'block') == -1
+
+
 def test_real_sim_recipe_cannot_use_registered_physics_settings(tmp_path):
     from robot_learning_workbench.recipe import read_recipe, prepare_recipe
     from robot_learning_workbench.ui.session_operations import real_sim_setup
@@ -204,3 +262,38 @@ p.engine.setCurrentIndex(p.engine.findData('mujoco'))
 assert len(calls)==1 and calls[0][1]['engine']=='mujoco'
 p.close();app.processEvents()
 ''',tmp_path)
+
+
+@pytest.mark.parametrize('physical_accessory', [False, True])
+def test_native_pose_renders_fixed_accessory_without_claiming_its_inertia(tmp_path, physical_accessory):
+    import copy
+    import hashlib
+    import xml.etree.ElementTree as ET
+    from robot_learning_workbench.robot.calibration import PrecisionMapper
+
+    _,project,mapping=native_project(tmp_path)
+    scene=project.scene
+    source=project.root/scene['robot_model']['path']
+    tree=ET.parse(source)
+    root=tree.getroot()
+    sensor=ET.SubElement(root,'link',name='fixed_sensor')
+    if physical_accessory:
+        base=root.find("./link[@name='base']")
+        for kind in ('visual','collision'):
+            sensor.append(copy.deepcopy(base.find(kind)))
+    joint=ET.SubElement(root,'joint',name='fixed_sensor_mount',type='fixed')
+    ET.SubElement(joint,'parent',link='base')
+    ET.SubElement(joint,'child',link='fixed_sensor')
+    tree.write(source,encoding='unicode')
+    digest=hashlib.sha256(source.read_bytes()).hexdigest()
+    scene['robot_model']['model_sha256']=digest
+    mapping['profile']['urdf_sha256']=digest
+    scene['robot_model']['mapping']=PrecisionMapper(mapping['profile']).metadata()
+    project.save_scene(scene)
+    write(project.root/'working/validation/report.json',{'passed':False,'input_signature':project.signature()})
+    export_revision(project,destination=project.root/'exports/sensor',allow_unvalidated=True,
+                    native_options={'initial_joint_rad':[0.]*6})
+    row=read(project.root/'project.yaml')['execution_packages'][-1]['execution_readiness']['mujoco']
+    assert row['pose']=='READY'
+    assert row['physics']==('BLOCKED' if physical_accessory else 'READY')
+    assert any('fixed_sensor' in reason and 'inertial' in reason for reason in row['needs']) is physical_accessory

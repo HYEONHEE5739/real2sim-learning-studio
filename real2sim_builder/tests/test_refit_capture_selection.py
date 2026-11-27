@@ -104,22 +104,48 @@ def _immutable(project):
     return rows
 
 
-def _numeric(candidate, config):
+def _agent(project, **options):
+    config=options['config']
     # Keep actual Pair source resolution and Candidate publication; replace only
     # sensor render/optimization beyond the selection boundary.
-    return {'status': 'REFINED_DRAFT', 'physical_verified': False, 'needs': [],
+    return {'status': 'DRAFT_READY', 'physical_verified': False, 'needs': [],
             'selected_layout': config['scene_state_id'], 'selected_images': config['image_ids']}
+
+
+def test_same_sealed_capture_resumes_an_interrupted_agent_remodel(tmp_path, monkeypatch):
+    from real2sim_builder.visual_evidence import run_identity
+
+    project, _, identity, _ = _fixture(tmp_path, same_layout=True)
+    requests = []
+    def agent(project, **options):
+        requests.append(options['config'])
+        return _agent(project, **options)
+    monkeypatch.setattr(automation, 'run_scene_agent', agent)
+    config = {'refit_capture_ids': ['capture_a'], 'refit_source_identity': identity}
+    automation.refit_pairs(project, candidate='draft', scene_state='layout_a', config=config)
+    owner = Candidate(project, 'draft')
+    pending = copy.deepcopy(requests[-1])
+    pending['refit_structural'] = True
+    obj = next(iter(pending['objects'].values()))
+    obj.update(modeling_action='new', modeling_request_id='review_stopped')
+    write(owner.root/'review-config.yaml', pending)
+    for chosen, expected in [('capture_a', True), ('capture_b', False)]:
+        write(owner.root/'reconstruction.json', {'status': 'STOPPED', 'authoring_run': run_identity(owner)})
+        next_config = dict(config, refit_capture_ids=[chosen])
+        automation.refit_pairs(project, candidate='draft', scene_state='layout_a', config=next_config)
+        assert bool(requests[-1].get('refit_structural')) is expected
+        assert any(o.get('modeling_request_id') == 'review_stopped' for o in requests[-1]['objects'].values()) is expected
 
 
 @pytest.mark.parametrize('selection,layout', [('capture_a', 'layout_a'), ('capture_b', 'layout_b')])
 def test_explicit_capture_selects_its_layout_through_actual_backend(tmp_path, monkeypatch, selection, layout):
     project, _, identity, _ = _fixture(tmp_path)
     before = _immutable(project)
-    monkeypatch.setattr(automation, 'refine_numeric_pairs', _numeric)
+    monkeypatch.setattr(automation, 'run_scene_agent', _agent)
     result = automation.refit_pairs(project, candidate='chosen', scene_state=layout, config={
         'refit_capture_ids': [selection], 'refit_source_identity': identity,
         'numeric_refinement': {'enabled': True}})
-    assert result['status'] == 'REFINED_DRAFT', result
+    assert result['status'] == 'DRAFT_READY', result
     assert result['selected_layout'] == layout
     assert len(result['selected_images']) == 2
     assert all(selection in key for key in result['selected_images'])
@@ -145,7 +171,7 @@ def test_backend_never_silently_drops_an_explicit_capture_selection(tmp_path, mo
         write(project.root/'input/evidence.yaml', evidence)
     before = _immutable(project)
     calls = []
-    monkeypatch.setattr(automation, 'refine_numeric_pairs', lambda *args: calls.append(args) or _numeric(*args))
+    monkeypatch.setattr(automation, 'run_scene_agent', lambda *args,**kw: calls.append(kw) or _agent(*args,**kw))
     result = automation.refit_pairs(project, candidate='refused',
         scene_state='layout_b' if bad == 'wrong_layout' else 'layout_a', config={
             'refit_capture_ids': selected, 'refit_source_identity': identity,
@@ -166,11 +192,11 @@ def test_pair_sha_guard_and_legacy_archived_identity_are_kept(tmp_path, monkeypa
             image.pop('runtime_baseline_ref',None)  # This fixture explicitly represents the legacy inline format.
             image['runtime_baseline'].pop('scene_identity')
     write(project.root/'input/evidence.yaml', evidence)
-    monkeypatch.setattr(automation, 'refine_numeric_pairs', _numeric)
+    monkeypatch.setattr(automation, 'run_scene_agent', _agent)
     config = {'refit_capture_ids': ['capture_a'], 'refit_source_identity': identity,
               'numeric_refinement': {'enabled': True}}
     first = automation.refit_pairs(project, candidate='legacy', scene_state='layout_a', config=config)
-    assert first['status'] == 'REFINED_DRAFT', first
+    assert first['status'] == 'DRAFT_READY', first
     image = next(row for row in project.evidence['images'] if row['snapshot_id'] == 'capture_a')
     pair = project.root/image['runtime_baseline']['pair_path']
     pair.write_bytes(pair.read_bytes()+b'\n')
@@ -203,10 +229,10 @@ def test_selection_keeps_real_source_package_and_robot_identity_guards(tmp_path,
             else:image['joint_names']=list(reversed(image['joint_names']))
         write(project.root/'input/evidence.yaml',evidence)
     before=_immutable(project);calls=[]
-    monkeypatch.setattr(automation,'refine_numeric_pairs',lambda *args:calls.append(args)or _numeric(*args))
+    monkeypatch.setattr(automation,'run_scene_agent',lambda *args,**kw:calls.append(kw)or _agent(*args,**kw))
     result=automation.refit_pairs(project,candidate='identity',scene_state='layout_a',config={
         'refit_capture_ids':['capture_a'],'refit_source_identity':identity,'numeric_refinement':{'enabled':True}})
-    assert result['status']==('REFINED_DRAFT'if bad=='none'else'NEEDS_MORE_DATA'),result
+    assert result['status']==('DRAFT_READY'if bad=='none'else'NEEDS_MORE_DATA'),result
     assert bool(calls)==(bad=='none')
     assert (project.root/'scratch/agent/identity/candidate.json').exists()==(bad=='none')
     assert _immutable(project)==before
@@ -215,10 +241,10 @@ def test_selection_keeps_real_source_package_and_robot_identity_guards(tmp_path,
 @pytest.mark.parametrize('bad', ['empty_selection', 'wrong_candidate_layout', 'wrong_candidate_source'])
 def test_bad_selection_cannot_rewrite_an_existing_candidate_or_its_report(tmp_path, monkeypatch, bad):
     project, _, identity, _ = _fixture(tmp_path, second_source=bad=='wrong_candidate_source')
-    monkeypatch.setattr(automation,'refine_numeric_pairs',_numeric)
+    monkeypatch.setattr(automation,'run_scene_agent',_agent)
     config={'refit_capture_ids':['capture_a'],'refit_source_identity':identity,'numeric_refinement':{'enabled':True}}
     first=automation.refit_pairs(project,candidate='existing',scene_state='layout_a',config=config)
-    assert first['status']=='REFINED_DRAFT'
+    assert first['status']=='DRAFT_READY'
     candidate=Candidate(project,'existing')
     frozen={p.relative_to(candidate.root).as_posix():sha(p)for p in candidate.root.rglob('*')if p.is_file()}
     before=_immutable(project)
@@ -269,8 +295,14 @@ def gui_probe(tmp_path, mode):
     if mode in ('page_a', 'page_b'):
         chosen = 0 if mode == 'page_a' else 1
         class ProbeDialog(original_dialog):
+            def refresh_account(self):
+                self.account_result({'snapshot': {'version': 'fixture', 'logged_in': True,
+                    'account': {}, 'usage': [], 'models': [{'model': 'fixture',
+                        'defaultReasoningEffort': 'medium',
+                        'supportedReasoningEfforts': [{'reasoningEffort': 'medium'}]}]}}, self.generation)
             def exec(self):
                 self.timer.stop()
+                self.model.setCurrentText('fixture')
                 self.start.click()  # actual Qt signal -> run -> launch -> config
                 assert seen, self.summary.toPlainText()
                 return 0
@@ -281,7 +313,7 @@ def gui_probe(tmp_path, mode):
                 assert cli.main(args) == 0
         ui.ReconstructionDialog = ProbeDialog
         RealSimPage.refresh_scenes = lambda self, force=False: None
-        with patch.object(automation, 'refine_numeric_pairs', _numeric):
+        with patch.object(automation, 'run_scene_agent', _agent):
             page = RealSimPage(sys.executable, [], tmp_path/'workspace')
             page.stop_timers()
             page.project = {'project':str(project.root), 'name':project.info['name']}
@@ -300,9 +332,9 @@ def gui_probe(tmp_path, mode):
             assert config['refit_capture_ids'] == [expected], config
             assert config['scene_state_id'] == ('layout_a' if chosen == 0 else 'layout_b'), config
             report = read(project.root/'scratch/agent'/config['candidate']/'reconstruction.json')
-            assert report['status'] == 'REFINED_DRAFT', report
-            assert len(report['pair_diagnostics']['observations']) == 2
-            assert all(expected in key for key in report['pair_diagnostics']['observations'])
+            assert report['status'] == 'DRAFT_READY', report
+            assert len(report['selected_images']) == 2
+            assert all(expected in key for key in report['selected_images'])
             page.close()
         # The user's explicit Reconstruction Memo is the page's normal write.
         assert _immutable(project) == before
@@ -338,11 +370,11 @@ def gui_probe(tmp_path, mode):
         return
     # Build a real source-bound Candidate through the Backend, then exercise
     # Dialog's matching source/layout reuse decision while newer B exists.
-    with patch.object(automation, 'refine_numeric_pairs', _numeric):
+    with patch.object(automation, 'run_scene_agent', _agent):
         report = automation.refit_pairs(project, candidate='existing_a', scene_state='layout_a', config={
             'refit_capture_ids':['capture_a'], 'refit_source_identity':identity,
             'numeric_refinement':{'enabled':True}})
-    assert report['status'] == 'REFINED_DRAFT', report
+    assert report['status'] == 'DRAFT_READY', report
     project.update(candidate='existing_a')
     candidate_before = (project.root/'scratch/agent/existing_a/candidate_scene.yaml').read_bytes()
     selected = ['capture_a'] if mode == 'reuse_a' else ['capture_b']

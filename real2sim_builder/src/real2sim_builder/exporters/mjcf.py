@@ -71,10 +71,15 @@ def export(scene,root,path):
                     if not np.isclose(dims[0],dims[1]):raise ValueError('Cylinder requires equal diameters')
                     attrs['size']=numbers([dims[0]/2,dims[2]/2])
                 elif kind=='mesh':
-                    key=(part['asset'],tuple(part.get('scale',[1,1,1])))
+                    visual_only = field == 'visual'
+                    key=(part['asset'],tuple(part.get('scale',[1,1,1])),visual_only)
                     if key not in mesh_names:
                         name='mesh_'+str(len(mesh_names));mesh_names[key]=name
-                        ET.SubElement(assets,'mesh',name=name,file=os.path.relpath(local_path(root,scene['assets'][part['asset']]['path']),path.parent),scale=numbers(key[1]))
+                        mesh = ET.SubElement(assets,'mesh',name=name,file=os.path.relpath(local_path(root,scene['assets'][part['asset']]['path']),path.parent),scale=numbers(key[1]))
+                        # A decal or open visual shell has area but no volume.
+                        # Its mass is zero. Collision retains volumetric inertia.
+                        if visual_only:
+                            mesh.set('inertia', 'shell')
                     attrs['mesh']=mesh_names[key]
                 friction=obj['physics']['friction']['value']
                 if friction is not None:attrs['friction']=numbers([friction,.005,.0001])

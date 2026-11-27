@@ -1,5 +1,7 @@
 # Real2Sim Builder / Robot Learning Workbench 통합 설계
 
+> 아래는 플랫폼의 초기 설계 기록입니다. 현재 Scene 제작·정합의 소유권과 호출 경로는 통합 안내를 따릅니다. [Agent Real2Sim 통합 안내](../real2sim_builder/AUTO_SCENE_FITTING.md)
+
 2026-10-25 최종 결정: 새 플랫폼 개발 기준은 **Isaac Sim5.1 / Isaac Lab2.3 / LeRobot0.4.1 / MuJoCo3.3.7**이다. 업그레이드는 진행하지 않는다. 최신 버전 조사는 참고 이력이며 신규 환경 분리·분리 추론·업그레이드 대응 코드는 개발 범위에 포함하지 않는다. 기존 UI/엔진 worker의 필요에 따른 프로세스 분리는 유지한다.
 
 

@@ -1,7 +1,7 @@
 """Native static USD RGB/mask/optical depth, shared by fitting and Real/Sim.
 
 Kit is initialized only by the owning child, never by importing this module.
-The optimizer remains calibration.hybrid.fit_scene for both engines.
+Image comparisons use the shared Builder metrics for both engines.
 """
 from pathlib import Path
 import copy
@@ -175,15 +175,20 @@ def run_job(project,scene,folder,options,operation):
     """One owned Kit process per solve/comparison, with bounded stop/cleanup."""
     import os,signal,subprocess,sys,time,uuid
     from .files import read,write
+    if operation != 'compare':
+        raise ValueError('Isaac Builder job requires a render comparison')
     job=Path(folder)/('isaac-'+uuid.uuid4().hex);job.mkdir(parents=True)
-    timeout=float(options.get('native_timeout_s',900))
-    if not np.isfinite(timeout)or timeout<=0:raise ValueError('Positive native timeout required')
+    timeout=options.get('native_timeout_s',900)
+    if timeout is not None:
+        timeout=float(timeout)
+        if not np.isfinite(timeout)or timeout<=0:raise ValueError('Positive native timeout required')
+    own_group=not options.get('worker_uses_parent_group',False)
     write(job/'request.json',{'project':str(project.root),'scene':scene,'options':options,'operation':operation})
     child=None
     try:
         with(job/'worker.log').open('w')as log:
             child=subprocess.Popen([sys.executable,'-B','-m','real2sim_builder.isaac_render',str(job)],
-                stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
+                stdout=log,stderr=subprocess.STDOUT,start_new_session=own_group)
             previous=time.monotonic();elapsed=0.;stop_at=None
             while child.poll()is None:
                 # Only the worker consumes pause/resume/stop. The parent observes
@@ -197,7 +202,7 @@ def run_job(project,scene,folder,options,operation):
                 paused=command=='pause'or project.state['status']=='PAUSED'
                 if not paused:elapsed+=now-previous
                 previous=now
-                if elapsed>timeout:raise TimeoutError('Isaac fitting timed out: '+str(job/'worker.log'))
+                if timeout is not None and elapsed>timeout:raise TimeoutError('Isaac fitting timed out: '+str(job/'worker.log'))
                 time.sleep(.05)
         if child.returncode or(job/'error.json').exists():
             error=read(job/'error.json')if(job/'error.json').exists()else{}
@@ -206,15 +211,18 @@ def run_job(project,scene,folder,options,operation):
             raise RuntimeError(message)
         if not(job/'report.json').exists():raise RuntimeError('Native worker exited without a report: '+str(job/'worker.log'))
         report=read(job/'report.json')
-        return (read(job/'best-scene.yaml'),report)if operation=='fit'else report
-    except (InterruptedError,RuntimeError,TimeoutError)as error:
-        if(job/'best-scene.yaml').exists():error.best_scene=read(job/'best-scene.yaml')
-        raise
+        from .scene import identifier
+        from shutil import copytree
+        for row in report['images']:
+            view=identifier(row['image_id'])
+            copytree(job/'previews'/view, Path(folder)/'previews'/view, dirs_exist_ok=True)
+        return report
     finally:
         if child is not None and child.poll()is None:
-            os.killpg(child.pid,signal.SIGTERM)
+            send_signal=os.killpg if own_group else os.kill
+            send_signal(child.pid,signal.SIGTERM)
             try:child.wait(timeout=3)
-            except subprocess.TimeoutExpired:os.killpg(child.pid,signal.SIGKILL);child.wait()
+            except subprocess.TimeoutExpired:send_signal(child.pid,signal.SIGKILL);child.wait()
 
 
 def worker(folder):
@@ -227,19 +235,11 @@ def worker(folder):
         # deadlock with native semantic annotators in the installed runtime.
         launcher=AppLauncher(headless=True,enable_cameras=True,device='cuda:0',fast_shutdown=True)
         from .project import Project
-        from .calibration.hybrid import fit_scene,alignment_metrics
-        project=Project(request['project']);options={**request['options'],'renderer_factory':IsaacRenderer}
-        if request['operation']=='fit':
-            scene,report=fit_scene(project,request['scene'],folder,options);write(folder/'best-scene.yaml',scene)
-        else:
-            from functools import partial
-            from .calibration.hybrid import cloud_inputs
-            # RGB comparison needs no depth buffers. Only observations with
-            # object masks require semantic output; full-resolution photo AOVs
-            # otherwise consume GPU memory without contributing to this loss.
-            outputs=('rgb','semantic_segmentation')if cloud_inputs(project,request['scene'])else('rgb',)
-            options['renderer_factory']=partial(IsaacRenderer,data_types=outputs)
-            report=alignment_metrics(project,request['scene'],folder,options)
+        from functools import partial
+        from .validation import alignment_metrics
+        project=Project(request['project'])
+        options={**request['options'],'renderer_factory':partial(IsaacRenderer,data_types=('rgb','semantic_segmentation'))}
+        report=alignment_metrics(project,request['scene'],folder,options)
         write(folder/'report.json',report)
     except BaseException as error:
         write(folder/'error.json',{'error':str(error),'stopped':isinstance(error,InterruptedError)});raise

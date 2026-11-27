@@ -150,7 +150,7 @@ def apply(scene, operations, root):
             for key in ('pose', 'K', 'distortion'):
                 if key in operation:
                     existing[key] = value(operation[key], 'estimated', operation.get('evidence', []))
-            for key in ('frame', 'resolution', 'purpose'):
+            for key in ('frame', 'resolution', 'purpose', 'reference_orientation'):
                 if key in operation:
                     existing[key] = operation[key]
             preserve(old, existing, name)
@@ -178,3 +178,81 @@ def apply(scene, operations, root):
     validate(result, root)
     return result
 
+
+
+class WristOpticalConflict(ValueError):
+    """A proposed optical pose is outside the sourced alignment scope."""
+
+
+def check_wrist_optical_pose(camera, pose, *, estimated_field=None):
+    from .scene import transform
+    if pose == camera['pose']['value']:
+        return
+    if not camera['frame'].startswith('robot_link_'):
+        raise WristOpticalConflict('CALIBRATION_CONFLICT: Wrist optical pose needs a fixed Robot link')
+    limits = camera.get('optical_pose_bounds', {})
+    if not limits.get('evidence') or limits.get('provenance') not in PROTECTED:
+        if (estimated_field and estimated_field.get('provenance') in ('estimated', 'optimized')
+                and estimated_field.get('evidence')):
+            transform(pose)
+            return
+        raise WristOpticalConflict('CALIBRATION_CONFLICT: evidenced Wrist optical tolerance required')
+    seed = transform(limits['nominal_link_to_sensor'])
+    delta = np.linalg.inv(seed) @ transform(pose)
+    angle = np.arccos(np.clip((np.trace(delta[:3, :3]) - 1) / 2, -1, 1))
+    bounds = np.array([limits['translation_m'], limits['rotation_rad']], float)
+    if not np.isfinite(bounds).all() or np.any(bounds < 0) or np.any([np.linalg.norm(delta[:3, 3]), angle] > bounds):
+        raise WristOpticalConflict('CALIBRATION_CONFLICT: Wrist optical correction exceeds recorded tolerance')
+
+
+def remodelable(scene, obj):
+    housing = (scene.get('robot_rig') or {}).get('assembly', {}).get('asset_id')
+    return (obj['role'] != 'reference_robot' and not obj.get('link') and not obj.get('robot_attachment')
+            and not obj['frame'].startswith('robot_link_')
+            and not (housing and (obj.get('object_asset') or {}).get('asset_id') == housing))
+
+
+def preserve_alignment(source, scene):
+    """Allow rigid instance and shared optical calibration changes only."""
+    from .scene import transform
+    def fixed(record, editable):
+        return {key: val for key, val in record.items() if key not in editable}
+
+    diagnostics = {'view_registrations', 'reconstruction_observations', 'derived_observations',
+                   'reconstruction_state', 'uncertainties', 'reconstruction_configuration'}
+    if fixed(source, diagnostics | {'objects','cameras','frames'}) != fixed(scene, diagnostics | {'objects','cameras','frames'}):
+        raise ValueError('RECONSTRUCTION_REVIEW: alignment cannot change Scene structure or assets')
+    for section in ('objects','cameras'):
+        previous = {row['id']:row for row in source[section]}
+        current = {row['id']:row for row in scene[section]}
+        if previous.keys() != current.keys() or len(current) != len(scene[section]):
+            raise ValueError('RECONSTRUCTION_REVIEW: alignment cannot replace '+section)
+        for name, old in previous.items():
+            row = current[name]
+            editable = set()
+            if section == 'objects' and remodelable(source, old):
+                editable = {'pose'}
+            if section == 'cameras' and old.get('camera_type', name) in ('side','wrist'):
+                editable = {'pose','K','distortion','calibration_quality'}
+            if fixed(old, editable) != fixed(row, editable):
+                raise ValueError('RECONSTRUCTION_REVIEW: immutable alignment geometry/frame '+name)
+            if 'pose' in editable and row['pose']['value'] is not None:
+                transform(row['pose']['value'])
+            if section == 'cameras':
+                for field in ('K','distortion'):
+                    if row.get(field)!=old.get(field) and not (row.get(field) or {}).get('evidence'):
+                        raise ValueError('CALIBRATION_CONFLICT: sensor parameter change requires evidence')
+            if section == 'cameras' and old.get('camera_type', name) == 'wrist':
+                check_wrist_optical_pose(old, row['pose']['value'], estimated_field=row['pose'])
+    frames = scene['frames']
+    if source['frames'].keys() != frames.keys():
+        raise ValueError('CALIBRATION_CONFLICT: frame set changed')
+    for name, old in source['frames'].items():
+        allowed = {'transform'} if name=='robot_base' else set()
+        if fixed(frames[name],allowed)!=fixed(old,allowed):
+            raise ValueError('CALIBRATION_CONFLICT: physical mounting frame changed')
+    for record in scene.get('view_registrations',{}).values():
+        if record.get('T_world_camera') is not None and record.get('camera') in {
+            c['id'] for c in scene['cameras'] if c.get('camera_type',c['id']) in ('side','wrist')}:
+            raise ValueError('CALIBRATION_CONFLICT: independent sensor pose for Capture')
+    preserve(source, scene)

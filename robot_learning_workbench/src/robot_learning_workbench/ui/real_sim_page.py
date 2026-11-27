@@ -51,6 +51,7 @@ class RealSimPage(QWidget):
         self.refinement_memo.setPlaceholderText('Reconstruction Memo · 그리퍼 크기, 물체 위치, 가림, 충돌 등 개선할 점. 원본 Scene 메모는 유지됩니다.')
         refinement.addWidget(self.refinement_memo,1)
         self.refit_button=QPushButton('촬영 자료로 Scene 재정합');self.refit_button.clicked.connect(self.open_refinement);refinement.addWidget(self.refit_button)
+        self.initial_refit=QPushButton('저장한 Scene으로 정밀 정합');self.initial_refit.clicked.connect(self.open_initial_alignment);refinement.addWidget(self.initial_refit)
         self.session_layout.set_history(self.history_toggle,self.history_panel,self.snapshot_table)
         self.log=QPlainTextEdit();self.log.hide();box.addWidget(self.log);self.buttons()
         self.catalog_signature=None;self.setup_stamp=None;self.pending_setup_stamp=None;self.catalog_timer=QTimer(self);self.catalog_timer.setInterval(1500);self.catalog_timer.timeout.connect(self.refresh_scenes);self.catalog_timer.start()
@@ -61,6 +62,14 @@ class RealSimPage(QWidget):
             self.preview_grid.removeWidget(panel);panel.hide()
         for i,name in enumerate(names):
             self.preview_grid.addWidget(self.camera_panels[name],i//2,i%2);self.camera_panels[name].show()
+    def open_initial_alignment(self):
+        if self.active():return
+        from real2sim_builder.ui_reconstruction import choose_alignment
+        try:
+            roots=[self.project['project']] if self.project else (self.workspace/'scenes').glob('*')
+            choose_alignment(roots,self.job.python,self,engine=self.engine.currentData())
+        except (OSError,KeyError,ValueError) as error:self.show_error(str(error))
+
     def open_refinement(self):
         if self.active()or not self.project:return
         try:
@@ -101,6 +110,7 @@ class RealSimPage(QWidget):
         ready=not starting and self.client.running and not self.client.cancel_requested and self.last_progress.get('session_state')=='OBSERVING'and self.last_progress.get('teleoperation_available',False)
         self.scene_combo.setEnabled(idle);self.engine.setEnabled(idle);self.connect_button.setEnabled(idle and self.template is not None or bool(ready))
         if hasattr(self,'refit_button'):self.refit_button.setEnabled(idle and self.project is not None)
+        if hasattr(self,'initial_refit'):self.initial_refit.setEnabled(idle)
         self.connect_button.setText('Teleop 활성'if self.last_progress.get('teleop_active') else'Teleop 시작 중…'if starting else'Teleop 다시 시작'if ready else'Real/Sim 연결 · Teleop')
         self.capture_button.setEnabled(self.client.running and not self.client.cancel_requested and self.last_progress.get('capture_request_allowed',False))
         waiting=self.last_progress.get('capture_pending')and not self.last_progress.get('capture_request_allowed')

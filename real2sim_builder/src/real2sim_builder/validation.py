@@ -69,6 +69,28 @@ def mask_metrics(observed,rendered):
     return {'iou':float(np.count_nonzero(a&b)/union),'center_error_px':float(np.linalg.norm(ca-cb)) if cb is not None else None}
 
 
+def silhouette_overlay(real, silhouettes, path):
+    """Show projections on the real RGB, with no inferred Real mask."""
+    from PIL import Image
+    overlay = real.copy()
+    report = {}
+    for name, mask in silhouettes.items():
+        y, x = np.nonzero(mask)
+        report[name] = {'visible_sim_pixels': len(x), 'real_mask': 'NOT_RECORDED',
+                        'sim_box_xyxy': [int(x.min()), int(y.min()), int(x.max()) + 1, int(y.max()) + 1]
+                        if len(x) else None}
+        if not len(x):
+            continue
+        contours, _ = cv2.findContours(mask.astype(np.uint8), cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+        color = (255, 208, 0) if name == 'robot_gripper' else (40, 240, 255)
+        cv2.drawContours(overlay, contours, -1, color, 1)
+        position = (int(x.min()), max(12, int(y.min()) - 3))
+        cv2.putText(overlay, name, position, cv2.FONT_HERSHEY_SIMPLEX, .35, (0, 0, 0), 2)
+        cv2.putText(overlay, name, position, cv2.FONT_HERSHEY_SIMPLEX, .35, color, 1)
+    Image.fromarray(overlay).save(path)
+    return report
+
+
 def paired_diagnostics(project, observation, real, candidate, folder, scene=None, engine=None):
     """Three-way comparison; numerical clues require external agent interpretation."""
     baseline=observation.get('runtime_baseline')
@@ -86,59 +108,106 @@ def paired_diagnostics(project, observation, real, candidate, folder, scene=None
         'diagnosis':'Agent must distinguish scene mismatch from adapter/render mismatch; image metrics alone do not establish cause'}
 
 
+def view_object_metrics(project, scene, observation, renderer, evidence):
+    """Use one visible ID pass when the renderer provides it."""
+    silhouettes = getattr(renderer, 'visible_silhouettes', None)
+    if callable(silhouettes):
+        masks = silhouettes(observation['camera'])
+    elif callable(getattr(renderer, 'mask', None)):
+        ids = {row['object'] for row in evidence.get('masks', [])
+               if mask_matches_view(row, observation) and row.get('mask_kind', 'silhouette') == 'silhouette'}
+        masks = {name: renderer.mask(observation['camera'], name) for name in sorted(ids)}
+    else:
+        masks = {}
+    return object_metrics(project, scene, observation, masks, evidence=evidence), masks
+
+
+def mask_matches_view(mask, observation):
+    if mask.get('observation'):
+        return mask['observation']==observation.get('id')
+    return mask['image']==observation['path']
+
+
+def frame_landmark_metrics(scene, camera, observation, evidence):
+    from .calibration.camera import project_point
+    from .observations import landmark_in_scope
+    from .files import digest
+
+    groups = {}
+    for row in evidence['landmarks']:
+        if (row.get('object') or row.get('observation')!=observation['id']
+                or not row.get('visible',True) or row.get('weight',1)<=0
+                or not landmark_in_scope(scene,observation,row)):
+            continue
+        uv, depth = project_point(scene,camera,row)
+        residual = np.linalg.norm(uv-np.asarray(row['uv'])) if depth>0 else np.hypot(*observation['resolution'])
+        groups.setdefault(row.get('frame','world'),[]).append((row,float(residual)))
+    return [{'object_id':'frame:'+frame, 'landmark_count':len(rows),
+             'landmark_rmse_px':float(np.sqrt(np.average([err**2 for _,err in rows],
+                                                        weights=[r.get('weight',1) for r,_ in rows]))),
+             'annotation_sources':[{'type':'frame_landmark','sha256':digest(row)} for row,_ in rows]}
+            for frame,rows in sorted(groups.items())]
+
+
 def object_metrics(project, scene, observation, masks, evidence=None):
     """Object/observation keyed geometry. Missing real evidence remains null."""
     from .project import local_path, world_pose
     from .project import sha
     from .calibration.camera import project_point
+    from .observations import landmark_in_scope
     from scipy.ndimage import binary_erosion, distance_transform_edt
     if evidence is None:
         from .observations import annotation_evidence
-        evidence = annotation_evidence(project, scene)
+        evidence = annotation_evidence(project, scene, include_partial_model=True)
     rows=[]
     camera=next(c for c in scene['cameras'] if c['id']==observation['camera'])
-    annotations=[m for m in evidence.get('masks',[]) if m['image']==observation['path']
+    annotations=[m for m in evidence.get('masks',[]) if mask_matches_view(m,observation)
                  and m.get('mask_kind', 'silhouette') == 'silhouette']
     landmarks=[r for r in evidence.get('landmarks',[]) if
                (r.get('observation')==observation.get('id') if r.get('observation') else
                 r.get('camera')==observation['camera'] and r.get('split','train')==observation['split'])
-               and r.get('visible',True) and r.get('weight',1)>0]
+               and r.get('visible',True) and r.get('weight',1)>0 and landmark_in_scope(scene,observation,r)]
     for obj in scene['objects']:
         identity=obj['id'];sim=masks.get(identity);sources=[]
-        row={'object':identity,'observation':observation.get('id',observation['path']),
+        row={'object':identity,'object_id':identity,'observation':observation.get('id',observation['path']),
              'camera':observation['camera'],'split':observation['split'],'role':obj['role'],
              'landmark_rmse_px':None,'landmark_residual_xy':None,'landmark_count':0,
              'iou':None,'boundary_chamfer_px':None,'centroid_residual_xy':None,
              'center_error_px':None,'bbox_scale_ratio':None,'visible_area_ratio':None,
              'predicted_visible_pixels':int(np.count_nonzero(sim)) if sim is not None else None,
              'evidence_status':'NOT_EVALUABLE','annotation_sources':sources}
+        valid = False
         pts=[r for r in landmarks if r.get('object')==identity]
         if pts:
             residuals=[];weights=[]
             for point in pts:
-                uv,z=project_point(scene,camera,point)
-                if z<=0:continue
-                residuals.append(uv-np.asarray(point['uv']));weights.append(float(point.get('weight',1)))
+                uv,z=project_point(scene,camera,point,allow_partial_model=True)
+                residuals.append(uv-np.asarray(point['uv']) if z>0 else
+                                 np.array([np.hypot(*observation['resolution']), 0.]))
+                weights.append(float(point.get('weight',1)))
                 import hashlib,json
                 sources.append({'type':'landmark','sha256':hashlib.sha256(json.dumps(point,sort_keys=True).encode()).hexdigest(),
-                                'provenance':point.get('provenance','provided_unverified')})
+                                'provenance':point.get('provenance','provided_unverified'),
+                                'geometry_basis':point.get('geometry_basis')})
             if weights:
+                valid = True
                 row.update(landmark_count=len(weights),landmark_rmse_px=float(np.sqrt(np.average(np.sum(np.square(residuals),axis=1),weights=weights))),
                            landmark_residual_xy=np.average(residuals,axis=0,weights=weights).tolist())
-        a=next((m for m in annotations if m['object']==identity),None)
+        a=next((m for m in annotations if m['object']==identity and landmark_in_scope(scene,observation,m)),None)
         if a is not None:
             path=local_path(project.root,a['path']);real=np.asarray(Image.open(path).convert('L'))>0
             sources.append({'type':'real_mask','path':a['path'],'sha256':sha(path),'provenance':a.get('provenance','provided_unverified')})
-            if sim is None:raise ValueError('Missing rendered object ID mask: '+identity)
-            row.update(mask_metrics(real,sim))
-            if sim.any():
+            if sim is not None:
+                row.update(mask_metrics(real,sim))
+                valid = True
+            if sim is not None and sim.any():
                 ea=real & ~binary_erosion(real);eb=sim & ~binary_erosion(sim)
                 row['boundary_chamfer_px']=float((distance_transform_edt(~eb)[ea].mean()+distance_transform_edt(~ea)[eb].mean())/2)
                 ra=np.argwhere(real);rb=np.argwhere(sim)
                 row['centroid_residual_xy']=(rb.mean(0)-ra.mean(0))[::-1].tolist()
                 row['bbox_scale_ratio']=((np.ptp(rb,axis=0)+1)/(np.ptp(ra,axis=0)+1))[::-1].tolist()
                 row['visible_area_ratio']=float(sim.sum()/real.sum())
-        row['evidence_status']='EVALUATED_PROVIDED_EVIDENCE' if sources else 'NOT_EVALUABLE'
+        row['evidence_status']='EVALUATED_PROVIDED_EVIDENCE' if valid else 'NOT_EVALUABLE'
         delta=world_pose(scene,camera)[:3,3]-world_pose(scene,obj)[:3,3]
         row['predicted_view_direction']=(world_pose(scene,obj)[:3,:3].T@delta/np.linalg.norm(delta)).tolist() if np.linalg.norm(delta)>1e-9 else None
         rows.append(row)
@@ -214,7 +283,7 @@ def _settling_evidence(histories, *, support_normals=None, position_threshold=1e
 def reviewed_stabilized_scene(scene,proposals,approval,root=None):
     """Apply reviewed estimates to a Candidate through existing validation only."""
     import copy
-    from .stage_artifacts import digest
+    from .files import digest
     from .editing import preserve
     from .scene import world_pose,value,transform,validate
     if approval.get('approved')is not True or not approval.get('evidence')or approval.get('source_scene_sha256')!=digest(scene):
@@ -327,9 +396,23 @@ def physics_probe(project,scene,folder,*,steps=500,engine='mujoco'):
         t=np.eye(4);t[:3,:3]=data.xmat[body].reshape(3,3);t[:3,3]=data.xpos[body];return t
     histories={name:[snapshot(body)]for name,body in body_ids.items()}
     initial=contacts();finite=True;completed=0
+    dynamic_bodies = set(body_ids.values())
+    observed_contacts = {}
+    wrench = np.zeros(6)
     for index in range(steps):
         project.checkpoint();mujoco.mj_step(model,data);completed=index+1
         if not np.isfinite(data.qpos).all()or not np.isfinite(data.qvel).all():finite=False;break
+        for contact_id, contact in enumerate(data.contact[:data.ncon]):
+            geoms = (int(contact.geom1), int(contact.geom2))
+            if (contact.efc_address < 0
+                    or dynamic_bodies.isdisjoint(int(model.geom_bodyid[geom]) for geom in geoms)):
+                continue
+            pair = tuple(sorted(mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, geom) for geom in geoms))
+            entry = observed_contacts.setdefault(pair, {'geometries': list(pair), 'first_step': completed,
+                                                       'last_step': completed, 'peak_normal_force_n': 0.})
+            mujoco.mj_contactForce(model, data, contact_id, wrench)
+            entry['last_step'] = completed
+            entry['peak_normal_force_n'] = max(entry['peak_normal_force_n'], float(wrench[0]))
         mujoco.mj_forward(model,data)
         for name,body in body_ids.items():histories[name].append(snapshot(body))
     final=contacts();speed=float(np.max(abs(data.qvel)))if model.nv else 0.
@@ -341,6 +424,7 @@ def physics_probe(project,scene,folder,*,steps=500,engine='mujoco'):
         'finite':finite,'initial_contacts':initial,'initial_penetrations':penetrations,'final_contacts':final,'final_penetrations':final_penetrations,
         'contact_count':len(final),'max_final_generalized_speed':speed,'settled':finite and speed<.01 and not final_penetrations and all(o['stable_window']for o in motion.values()),
         'objects':motion,'pose_history':str(folder/'physics-pose-history.npz'),
+        'dynamic_contact_pairs':list(observed_contacts.values()),
         'parameters':{o['id']:o['physics']for o in dynamic}}
     if penetrations:report['needs'].append('Initial inter-object penetration exceeds 1mm')
     if final_penetrations:report['needs'].append('Final inter-object penetration exceeds 1mm; low velocity alone is not settling')
@@ -470,3 +554,69 @@ def check(scene,root,mjcf,usd):
     return {'status':'PASS' if not failures else 'FAIL','absolute_tolerance':TOLERANCE,'relative_tolerance':TOLERANCE,
             'checks':len(checks),'failures':failures,'hierarchy':'canonical frame graph is baked to equal world transforms; frame graph retained in manifest',
             'scope':'exported structural geometry/camera parity; not Isaac runtime/photometric parity'}
+
+
+def alignment_metrics(project,scene,folder,options=None):
+    """Common per-view metrics/overlays for every backend, with honest units."""
+    if (options or{}).get('engine','mujoco')=='isaac'and 'renderer_factory'not in(options or{}):
+        from .isaac_render import run_job
+        return run_job(project,scene,folder,options,'compare')
+    from PIL import Image,ImageOps
+    from .rendering import Renderer,render_scene,render_views
+    from .capture import observation_scene
+    from .observations import registered_images,camera_type,annotation_evidence
+    from .scene import local_path,world_pose,validate
+    from .files import write
+    options=options or{};images,state,needs=registered_images(project,scene=scene)
+    if options.get('training_only'):
+        images=[image for image in images if image['split']=='train']
+    from .observations import _record_holdout_usage
+    _record_holdout_usage(project,images,scene,'alignment_metrics')
+    evidence=annotation_evidence(project,scene,include_selection_guards=True,include_partial_model=True)
+    result=[]
+    with render_views(options.get('renderer_factory',Renderer),project.root,folder/'native',project.scene_evidence(scene)['images'],options.get('renderer','software-egl'))as render_view:
+        for image in images:
+            project.checkpoint()
+            try:
+                posed=observation_scene(scene,image,project.root,complete=False)
+                try:validate(render_scene(posed),project.root,complete=True)
+                except ValueError as error:
+                    needs.append(f"{image['id']}: {error}")
+                    continue
+                destination=folder/'previews'/image['id']
+                with render_view(posed,image['camera'])as renderer:
+                    real=np.asarray(ImageOps.exif_transpose(Image.open(local_path(project.root,image['path']))).convert('RGB'))
+                    metrics=compare(real,renderer.rgb(image['camera']),destination)
+                    objects,masks=view_object_metrics(project,posed,image,renderer,evidence)
+                    if options.get('silhouette_diagnostics') and masks:
+                        metrics['sim_silhouettes'] = silhouette_overlay(real, masks,
+                                                                      destination / 'silhouette_overlay.png')
+                    scope=scene.get('view_registrations',{}).get(image['id'],{}).get('comparison_scope','full_scene')
+                    binding=scene.get('view_registrations',{}).get(image['id'],{})
+                    cam=next(c for c in posed['cameras']if c['id']==image['camera'])
+                    frame_landmarks=frame_landmark_metrics(posed,cam,image,evidence)
+                    from .scene import frame_world
+                    context={'optical_convention':'+X right, +Y down, +Z forward','camera_frame':cam['frame'],
+                        'K':cam['K']['value'],'distortion':cam['distortion']['value'],'resolution':cam['resolution'],
+                        'pixel_from_camera':binding.get('pixel_from_camera'),'optical_from_camera':binding.get('optical_from_camera'),
+                        'lighting':posed.get('lighting'),'engine':options.get('engine','mujoco'),
+                        'T_world_camera':world_pose(posed,cam).tolist(),'T_parent_camera':cam['pose']['value'],
+                        'T_world_parent':frame_world(posed,cam['frame']).tolist(),
+                        'T_world_robot_links':{name:frame_world(posed,name).tolist()for name in posed['frames']if name.startswith('robot_link_')},
+                        'scope':'Actual transforms used for this measured-q render; estimated extrinsics remain uncalibrated'}
+                    result.append({'image_id':image['id'],'image':image['path'],'camera':image['camera'],'camera_type':camera_type(image),'q_measured':image.get('q_measured'),'split':image['split'],'resolution':image['resolution'],**metrics,'objects':objects,
+                        'frame_landmarks':frame_landmarks,'comparison_scope':scope,
+                        'use_for_best_selection':scope=='full_scene' or bool(frame_landmarks) or any(
+                            obj['landmark_count'] or obj['iou'] is not None for obj in objects),
+                        'render_context':context})
+            except InterruptedError:
+                raise
+            except (ValueError, OSError, RuntimeError) as error:
+                if not options.get('partial_views'):
+                    raise
+                needs.append(f"{image['id']}: {error}")
+    report={'images':result,'scene_state_id':state,'needs':list(dict.fromkeys(needs)),
+            'input_signature':project.signature(scene),'passed':False,'physics_steps':0,'scope':'common draft comparison',
+            'independent_verification':False,'final_independent_test':'NOT_RECORDED',
+            'camera_quality':camera_quality(result,options.get('camera_quality'))}
+    write(folder/'metrics.json',report);return report

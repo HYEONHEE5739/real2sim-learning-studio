@@ -48,28 +48,6 @@ assert json.loads((root/'live-result.json').read_text())['id']=='live1'
     assert result.returncode==0,result.stdout+result.stderr
 
 
-def test_native_stage14_registers_schema_before_package_parser_opens_a_stage(tmp_path):
-    result=subprocess.run([sys.executable,'-B','-c',r'''
-import sys
-import numpy as np
-from pxr import Usd,UsdGeom
-from real2sim_builder import export,stage_workers
-from robot_learning_workbench.engines.isaac import env_cfg
-class Checked(Exception):pass
-def package(*args):
-    stage=Usd.Stage.CreateInMemory();camera=UsdGeom.Camera.Define(stage,'/Camera')
-    k=np.array([[600.,0.,300.],[0.,800.,210.],[0.,0.,1.]])
-    env_cfg._set_native_pinhole(camera,k,(640,480),env_cfg._pinhole_properties(k,(640,480)))
-    assert np.array_equal(env_cfg._native_pinhole_matrix(camera,(640,480)),k)
-    raise Checked()
-export.verify_package=package
-try:stage_workers.simulator({'engine':'isaac','package':'unused'})
-except Checked:pass
-else:raise AssertionError('Package parser boundary was not reached')
-'''],capture_output=True,text=True,env=dict(os.environ,PYTHONDONTWRITEBYTECODE='1'),timeout=15)
-    assert result.returncode==0,result.stdout+result.stderr
-
-
 def test_schema_bootstrap_is_repeatable_and_preserves_original_camera_values():
     result=subprocess.run([sys.executable,'-B','-c',r'''
 import numpy as np

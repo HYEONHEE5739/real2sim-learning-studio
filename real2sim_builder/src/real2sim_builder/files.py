@@ -44,3 +44,22 @@ def sha(path):
             digest.update(block)
     return digest.hexdigest()
 
+
+
+def digest(value):
+    """SHA256 of canonical JSON for structured evidence."""
+    return hashlib.sha256(json.dumps(value, sort_keys=True, allow_nan=False,
+                                    separators=(',', ':')).encode()).hexdigest()
+
+
+def workspace_runtime(project_root, name):
+    """Read one installed-runtime setting from the workspace."""
+    path = project_root.parent.parent / 'runtime/reconstruction.yaml'
+    if not path.is_file():
+        return {}
+    config = read(path)
+    runtimes = config.get('runtimes', {}) if isinstance(config, dict) else None
+    runtime = runtimes.get(name, {}) if isinstance(runtimes, dict) else None
+    if not isinstance(runtime, dict):
+        raise ValueError(f'Expected a runtime mapping for {name}: {path}')
+    return runtime

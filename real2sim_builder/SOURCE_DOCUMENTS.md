@@ -1,8 +1,7 @@
 # 기존 Builder 문서 검토·이관 지도
 
-현재 VLM/레거시 정리 계약: [Codex VLM 전환](../docs/codex-vlm-migration.md). DA3/SAM/FLUX/Bria/CPD Runtime은 유지하고 시각 판단은 기존 Codex 로그인·모델·추론 강도를 공유한다.
+> 이 문서는 이전 Builder 자료의 이관 이력입니다. 현재 제품의 Scene 입력·정합·Export 문서는 통합 안내입니다. [Agent Real2Sim 통합 안내](AUTO_SCENE_FITTING.md)
 
-> 2026-11-09 후속: 기본 Auto Reconstruction은 [SimFoundry Stage 전환 기록](../docs/simfoundry-reconstruction-migration.md)을 따른다. 아래 Codex-First 순서는 이전 구현 및 Source 기반 Real/Sim 재정합 문맥으로 보존한다.
 
 2026-10-31. 원본 기준 디렉터리: `/home/hyeonhee/soarm_isaaclab/real2sim-builder/`. `docs`의 Markdown 14개를 전체 읽었다. `AGENTS.md` 및 `CODEX_HANDOFF.md`도 확인했다. JSON 3개와 UI PNG 1개는 과거 결과 자료로 읽고 구분했다. 아래는 원문 복제가 아닌 현재 프로젝트용 주제별 정리다. 이전 폴더 없이도 [제작 가이드](SCENE_AUTHORING.md)와 [제작 규칙](SCENE_RULES.md)을 사용할 수 있다.
 
@@ -43,10 +42,4 @@ Codex가 그 내용을 Builder Object와 새 Export에 반영한다.
 
 ## 2026-11-03 자동 재구성 개편
 
-사용자 제공 Automated Real2Sim Reconstruction 구현 지시서가 현재 목표다. Codex 수동 좌표 편집 중심의 과거 흐름을 기본 UI에서 교체했다. GLB/Scan 전용 코드는 제거하고 실측·Camera 등록·SAM/DA3·ICP/Mask 및 기존 Candidate/Revision을 사용한다. 과거 문서의 GLB 명령은 현재 API가 아니다. 구현/검증/미완료는 [단계별 기록](../docs/automated-reconstruction.md)을 따른다.
-
-## 2026-11-06 최신 Codex 지침 통합
-
-사용자 첨부 `real2sim_codex_guidance_20261106.zip`의 `AGENTS.md`와 `CODEX_SCENE_GUIDE.md`를 현 소스와 대조했다. 루트 AGENTS는 저장소 개발 세션용이고, 내부 Codex의 표준 가이드는 `CODEX_SCENE_GUIDE.md`다. `SCENE_AUTHORING.md`의 별도 치수 기본 UI·자동 제품 공유·과거 미호출 상태와 `SCENE_RULES.md`의 과거 Group 규칙을 현재 독립 USDA·자유 메모·시점 역할·단계별 실제 구현 범위에 맞춰 정리했다. 유효한 CLI/수학 규칙과 날짜별 과거 성적은 유지한다.
-
-기존 `authoring.modeling_tasks/run_codex_modeling` 경로에서 가이드를 `BUILDER_GUIDE.md`로 전달하고 SHA·버전·현재 Schema를 실행 기록에 남긴다. 별도 정책 파일/Agent Runner를 중복 생성하지 않는다. 가이드의 개발자 통합 절을 런타임 Codex가 추가 구현하라는 지시로 사용하지 않는다. 실제 분석·모델링 문서 읽기와 출력 수용·Blender 등록 결과는 `docs/real2sim-integration.md`의 최신 검증 절을 따른다.
+현재 실행 계약은 [Agent 실행 안내](AUTO_SCENE_FITTING.md)와 [작업 지침](CODEX_SCENE_GUIDE.md)에 있습니다. 아래쪽 또는 연결된 과거 검증 기록에는 당시의 내부 엔진 명령이 남아 있을 수 있습니다.

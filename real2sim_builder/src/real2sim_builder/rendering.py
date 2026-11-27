@@ -440,6 +440,46 @@ def render_scene(scene, *, copy_static=True):
     return result
 
 
+def partial_render_scene(scene, *, visual_only=False):
+    """Project a Candidate onto its renderable objects for visual inspection."""
+    import copy
+    from .scene import support_relations
+
+    result = copy.deepcopy(scene)
+    if visual_only:
+        for obj in result['objects']:
+            if obj['collision']['type'] == 'unknown':
+                obj['collision_enabled'] = False
+    result['objects'] = [
+        obj for obj in result['objects']
+        if obj['pose']['value'] is not None and obj['dimensions']['value'] is not None
+        and obj['visual']['type'] != 'unknown'
+        and (not obj.get('collision_enabled', True) or obj['collision']['type'] != 'unknown')
+        and all(obj[field]['type']!='container' or obj[field]['wall']['value'] is not None
+                for field in ('visual','collision') if field != 'collision' or obj.get('collision_enabled', True))
+    ]
+    visible = {obj['id'] for obj in result['objects']}
+    if 'geometry_constraints' in result:
+        constraints = result['geometry_constraints']
+        constraints['distances'] = [row for row in constraints.get('distances', [])
+                                    if set(row['objects']) <= visible]
+        parents = visible | result['frames'].keys()
+        constraints['supports'] = {name:row for name,row in support_relations(scene).items()
+                                   if name in parents and row['support'] in visible}
+        if not constraints['distances'] and not constraints['supports']:
+            result.pop('geometry_constraints')
+    result.pop('workflow', None)
+    return result, sorted({obj['id'] for obj in scene['objects']} - visible)
+
+
+def mujoco_display_rgb(rgb):
+    """Apply the display transfer shared by Builder and Workbench Pose."""
+    import numpy as np
+    linear = rgb.astype(float) / 255.
+    display = np.where(linear <= .0031308, 12.92 * linear, 1.055 * linear**(1/2.4) - .055)
+    return np.rint(np.clip(display, 0, 1) * 255).astype(np.uint8)
+
+
 class Renderer:
     def __init__(self,scene,root,scratch,mode='software-egl'):
         from .exporters.mjcf import export
@@ -542,23 +582,57 @@ class Renderer:
         w,h=self.resolutions[camera]
         if camera not in self.renderers:self.renderers[camera]=self.mj.Renderer(self.model,height=h,width=w)
         renderer=self.renderers[camera];renderer.update_scene(self.data,camera=camera)
-        rgb=renderer.render().copy()
-        linear=rgb.astype(float)/255.;display=np.where(linear<=.0031308,12.92*linear,1.055*linear**(1/2.4)-.055)
         from .cameras import distort_render
-        return distort_render(self.camera_views[camera],np.rint(np.clip(display,0,1)*255).astype(np.uint8))
+        return distort_render(self.camera_views[camera],mujoco_display_rgb(renderer.render()))
 
-    def mask(self,camera,obj):
+    def mask(self,camera,obj,*,unoccluded=False):
         if camera not in self.renderers:self.rgb(camera)
+        body=self.mj.mj_name2id(self.model,self.mj.mjtObj.mjOBJ_BODY,obj)
+        if body<0:raise ValueError('Unknown silhouette object')
+        geoms=np.flatnonzero(self.model.geom_bodyid==body)
+        groups=self.model.geom_group[geoms].copy()
+        option=None
+        if unoccluded:
+            option=self.mj.MjvOption()
+            option.geomgroup[:]=0
+            option.geomgroup[5]=1
+            names=[self.mj.mj_id2name(self.model,self.mj.mjtObj.mjOBJ_GEOM,int(gid)) for gid in geoms]
+            visual=geoms[[bool(name and name.startswith(obj+'_visual_')) for name in names]]
+            self.model.geom_group[visual]=5
         renderer=self.renderers[camera];renderer.enable_segmentation_rendering()
         try:
-            renderer.update_scene(self.data,camera=camera);seg=renderer.render()
-            body=self.mj.mj_name2id(self.model,self.mj.mjtObj.mjOBJ_BODY,obj)
-            if body<0:raise ValueError('Unknown silhouette object')
+            renderer.update_scene(self.data,camera=camera,scene_option=option);seg=renderer.render()
             result=np.zeros(seg.shape[:2],bool)
-            for gid in np.where(self.model.geom_bodyid==body)[0]:result|=(seg[:,:,0]==gid)&(seg[:,:,1]==int(self.mj.mjtObj.mjOBJ_GEOM))
+            for gid in geoms:result|=(seg[:,:,0]==gid)&(seg[:,:,1]==int(self.mj.mjtObj.mjOBJ_GEOM))
             from .cameras import distort_render
             return distort_render(self.camera_views[camera],result,nearest=True)
-        finally:renderer.disable_segmentation_rendering()
+        finally:
+            self.model.geom_group[geoms]=groups
+            renderer.disable_segmentation_rendering()
+
+    def visible_silhouettes(self, camera):
+        """Render one depth-tested ID image and label actual visual geoms."""
+        from .cameras import distort_render
+        if camera not in self.renderers:
+            self.rgb(camera)
+        renderer = self.renderers[camera]
+        renderer.enable_segmentation_rendering()
+        try:
+            renderer.update_scene(self.data, camera=camera)
+            seg = renderer.render().copy()
+        finally:
+            renderer.disable_segmentation_rendering()
+        labels = {}
+        for obj in self.scene['objects']:
+            label = obj['id']
+            body = self.model.body(obj['id']).id
+            visual = np.flatnonzero((self.model.geom_bodyid == body) & (self.model.geom_group == 1))
+            mask = np.isin(seg[:, :, 0], visual) & (seg[:, :, 1] == int(self.mj.mjtObj.mjOBJ_GEOM))
+            mask = distort_render(self.camera_views[camera], mask, nearest=True)
+            labels[label] = mask
+            if obj['role']=='reference_robot' and obj.get('link') in ('gripper','jaw'):
+                labels['robot_gripper']=labels.get('robot_gripper',False) | mask
+        return labels
 
     def close(self):
         for r in self.renderers.values():r.close()
@@ -829,7 +903,7 @@ def synchronize(candidate, result):
     candidate.save(scene)
 
 
-def author_object_assets(candidate,script,object_ids,measurements=None,*,request_ids=None,on_registered=None):
+def author_object_assets(candidate,script,object_ids,measurements=None,*,request_ids=None,on_registered=None,preview_only=False,project_only=False):
     """Run the existing Blender worker for selected new assets only.
 
     The bpy script is authored by Codex, not generated from dimensions. Existing
@@ -837,6 +911,7 @@ def author_object_assets(candidate,script,object_ids,measurements=None,*,request
     """
     from .object_assets import register_object_asset
     from .candidate import exclusive
+    from .export import verify_native_closure
     from .scene import identifier
     from pxr import Usd,UsdGeom,UsdPhysics
     from scene_contract.naming import numbered_path
@@ -857,9 +932,23 @@ def author_object_assets(candidate,script,object_ids,measurements=None,*,request
                 raise ValueError('Object authoring inputs may not contain symlinks')
             shutil.copytree(script.parent/'inputs',folder/'inputs')
         result=invoke({'action':'object-author','script':str(owned),'object_ids':names,'output':str(folder),'sandbox':True},folder,checkpoint=candidate.project.checkpoint)
-        records=[]
+        if sorted(row['id'] for row in result['objects'])!=sorted(names):
+            raise ValueError('Blender outputs must match the requested objects')
+        blend=folder/'source.blend'
+        if Path(result['blend'])!=blend or blend.is_symlink() or not blend.is_file():
+            raise ValueError('Blender source must be owned by this build')
+        records=[];previews={}
         for row in result['objects']:
-            path=Path(row['usda']);stage=Usd.Stage.Open(str(path))
+            path=folder/row['id']/(row['id']+'.usda')
+            if Path(row['usda'])!=path or path.resolve()!=path or not path.is_file():
+                raise ValueError('Blender USD output must be inside its object build')
+            verify_native_closure(path.parent,path)
+            for name,preview in row.get('previews',{}).items():
+                file=Path(preview)
+                if (name not in ('front','side','top','isometric') or file!=path.parent/(name+'.png')
+                        or file.resolve()!=file or not file.is_file()):
+                    raise ValueError('Blender preview must be an owned view PNG')
+            stage=Usd.Stage.Open(str(path))
             if not stage:raise ValueError('Blender did not produce readable USDA')
             UsdGeom.SetStageMetersPerUnit(stage,1);UsdGeom.SetStageUpAxis(stage,'Z')
             for prim in stage.Traverse():
@@ -871,11 +960,75 @@ def author_object_assets(candidate,script,object_ids,measurements=None,*,request
                     UsdPhysics.MeshCollisionAPI.Apply(prim).CreateApproximationAttr('convexHull')
                     UsdGeom.Imageable(prim).CreateVisibilityAttr('invisible')
             stage.GetRootLayer().Save()
+            if preview_only:
+                from .object_assets import inspect_usda, _convert, dimensions_match
+                stage,closure=inspect_usda(path)
+                import tempfile
+                with tempfile.TemporaryDirectory(prefix='r2s-asset-check-') as check:
+                    _,collision,size=_convert(stage,Path(check))
+                measurement=(measurements or {}).get(row['id'])
+                if not collision or (measurement and not dimensions_match(measurement['value'],size)):
+                    raise ValueError('Preview lacks Collision or fails measured bounds')
+                sources={p.relative_to(folder).as_posix():sha(p) for p in closure}
+                previews[row['id']]={'entry':path.relative_to(folder).as_posix(),'files':sources,
+                    'measurement':measurement,'dimensions_m':size,'collision_parts':len(collision)}
+                continue
             records.append(register_object_asset(candidate.project,path,asset_id=row['id'],
-                dimensions=(measurements or{}).get(row['id']),blend=result['blend'],generation_id=(request_ids or{}).get(row['id'])))
+                dimensions=(measurements or{}).get(row['id']),blend=result['blend'],generation_id=(request_ids or{}).get(row['id']),
+                project_only=project_only))
             write(folder/'registered.json',records)
             if on_registered:on_registered(records[-1])
+        if preview_only:
+            receipt=folder/'preview.json'
+            write(receipt,{'input_signature':candidate.project.signature(candidate.scene),
+                           'objects':previews,'blend_sha256':sha(folder/'source.blend')})
+            return {'status':'PREVIEW_READY','receipt':str(receipt),'objects':previews,
+                    'previews':{row['id']:row['previews'] for row in result['objects']}}
         write(folder/'registered.json',records)
         return {'status':'REGISTERED_UNVALIDATED','assets':records,'build':str(folder),
             'authored_usda':{r['id']:r['usda']for r in result['objects']},
             'previews':{r['id']:r.get('previews',{})for r in result['objects']},'physical_verified':False}
+
+
+def register_object_preview(candidate, receipt, object_id, *, asset_id=None, generation_id=None):
+    """Register only a checked, unchanged preview from this Candidate."""
+    from .object_assets import inspect_usda, register_object_asset
+    from .candidate import exclusive
+    receipt=Path(receipt)
+    if receipt.is_symlink() or not receipt.resolve().is_relative_to((candidate.root/'blender/objects').resolve()):
+        raise ValueError('Preview must be Candidate-owned')
+    with exclusive(candidate.project):
+        candidate.require_open()
+        preview=read(receipt)
+        if preview['input_signature']!=candidate.project.signature(candidate.scene):
+            raise ValueError('Preview was built for a different Scene')
+        row=preview['objects'][object_id]
+        entry=receipt.parent/row['entry'];blend=receipt.parent/'source.blend'
+        _,closure=inspect_usda(entry)
+        files={p.relative_to(receipt.parent).as_posix():sha(p) for p in closure}
+        if files!=row['files'] or sha(blend)!=preview['blend_sha256']:
+            raise ValueError('Preview inputs changed')
+        return register_object_asset(candidate.project,entry,asset_id=asset_id or object_id,
+                                     dimensions=row['measurement'],blend=blend,generation_id=generation_id,project_only=True)
+
+
+@contextmanager
+def blender_environment(project):
+    """Use the workspace's Blender installation for this Builder invocation."""
+    from .files import workspace_runtime
+    executable = workspace_runtime(project.root, 'blender').get('executable')
+    if not executable:
+        yield
+        return
+    path = Path(executable).expanduser()
+    if not path.is_file() or not os.access(path, os.X_OK):
+        raise Unavailable('Configured Blender executable is unavailable')
+    previous = os.environ.get('REAL2SIM_BLENDER')
+    os.environ['REAL2SIM_BLENDER'] = str(path.resolve())
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop('REAL2SIM_BLENDER', None)
+        else:
+            os.environ['REAL2SIM_BLENDER'] = previous

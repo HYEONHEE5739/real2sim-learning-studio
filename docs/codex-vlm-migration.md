@@ -1,5 +1,8 @@
 # Codex VLM 통합 및 MASt3R/COLMAP 실행 제거
 
+> 이 문서는 이전 구현의 기록입니다. 현재 실행 명령과 Runtime은 [Agent Real2Sim 안내](../real2sim_builder/AUTO_SCENE_FITTING.md)를 따릅니다.
+
+
 > 2026-11-11 후속: 승인된 MASt3R 가중치/전용 소스를 삭제하고 Workspace를 Codex로 실제 이전했다. 기존 제품 경로의 온라인1회는900초 TIMEOUT으로 종료됐으며 실제 의미 응답/Stage7 전달은 BLOCKED다. [실사용 검증 기록](codex-vlm-live-validation.md)을 따른다. 아래는 이전 작업의 기록이다.
 
 

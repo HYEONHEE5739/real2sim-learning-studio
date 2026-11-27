@@ -13,7 +13,7 @@ def _row(plan,name,role):
 
 
 def _quote(packet,plan,memo,text):
-    from real2sim_builder.stage_artifacts import digest
+    from real2sim_builder.files import digest
     memo['text']+='\n'+text
     memo['sha256']=hashlib.sha256(memo['text'].encode()).hexdigest()
     plan['scene_memo_sha256']=memo['sha256']

@@ -121,6 +121,38 @@ def register_unbound(project, destination, manifest, samples, *, evidence=None):
     write(project.root/'working/capture_import.json',report);return report
 
 
+def alignment_rig_binding(project, scene, manifest, folder, rig):
+    """Bind a sealed source to its verified, fixed-camera-only derivative by name."""
+    source=Path(folder)/manifest['robot']['path']
+    model=scene['robot_model']
+    target=local_path(project.root,model['path'])
+    record=scene.get('robot_rig',{})
+    source_sha=sha(source)
+    target_sha=sha(target)
+    names=manifest['joint_names']
+    target_names=model['joint_names']
+    mapping=manifest['joint_mapping']
+    mapping_contract(manifest)
+    recognized=(mapping.get('schema')=='so101.precision-joint-mapping/1'
+                or mapping.get('version')=='so101.sim-joint-mapping/1')
+    if (not recognized or manifest.get('source_robot_sha256',source_sha)!=source_sha
+            or not rig or record.get('rig_sha256')!=sha(rig['path'])
+            or any(record.get(key)!=rig[key] for key in ('mount_link','mount_frame','optical_frame','T_link_mount','T_mount_optical'))
+            or source_sha!=rig['source_robot_sha256'] or source_sha!=model.get('source_robot_sha256')
+            or source_sha!=manifest['files'][manifest['robot']['path']]
+            or target_sha!=rig['model']['sha256'] or target_sha!=model.get('model_sha256')
+            or rig['joint_names']!=target_names or sorted(names)!=sorted(target_names)
+            or len(names)!=len(set(names)) or manifest['joint_units']!=['rad']*len(names)
+            or mapping.get('joint_order')!=names or mapping.get('output')!='urdf_joint_radian'
+            or not mapping_coordinates_equal(mapping,model.get('mapping',mapping))):
+        raise ValueError('Capture and Scene require the same Robot Rig and mapping or a verified fixed-camera derivative')
+    validate_joint_units(target,names,manifest['joint_units'])
+    return {'status':'KINEMATICS_COMPATIBLE','rig_sha256':record['rig_sha256'],
+            'source_model_sha256':source_sha,'target_model_sha256':target_sha,
+            'mapping_sha256':mapping['sha256'],'source_joint_names':names,'target_joint_names':target_names,
+            'frame_mapping':'identity on original links','camera_calibration':'UNVERIFIED'}
+
+
 def mapping_coordinates_equal(a,b):
     """Portable coordinate identity; a local connection port is not calibration."""
     import copy,hashlib,json
@@ -392,8 +424,8 @@ def _import_session(project, root, max_skew_ns=100000000, loaded=None, *, eviden
     return report
 
 
-def observation_scene(scene, image, root, complete=True, *, validate_static=True):
-    from .scene import validate_pose_state
+def observation_scene(scene, image, root, complete=True, *, validate_static=True, optimize_camera=False):
+    from .scene import validate_pose_state, world_pose
     registration=scene.get('view_registrations',{}).get(image.get('id'))
     if not image.get('session_id')and not registration:
         return scene
@@ -416,7 +448,13 @@ def observation_scene(scene, image, root, complete=True, *, validate_static=True
                 pose=np.asarray(camera['pose']['value']);pose[:3,:3]=pose[:3,:3]@np.asarray(registration['optical_from_camera']).T;camera['pose']=value(pose.tolist(),camera['pose']['provenance'],camera['pose'].get('evidence',[]))
         if registration.get('T_world_camera')is not None:
             camera=next(c for c in result['cameras']if c['id']==image['camera'])
-            camera['frame']='world';camera['pose']=value(registration['T_world_camera'],'optimized',registration['calibration_evidence'])
+            pose=registration['T_world_camera']
+            if optimize_camera and (registration.get('pose_binding')=='shared_camera'
+                    or registration.get('report',{}).get('source')=='Codex image-based Scene composition; no Depth/metric reconstruction'):
+                matrix=world_pose(result,camera)
+                matrix[:3,:3]=matrix[:3,:3]@np.asarray(registration.get('optical_from_camera',np.eye(3))).T
+                pose=matrix.tolist()
+            camera['frame']='world';camera['pose']=value(pose,'optimized',registration['calibration_evidence'])
     if not image.get('session_id')and image.get('camera_type')!='wrist':
         if validate_static:validate(result,root,complete=complete)
         else:validate_pose_state(result)

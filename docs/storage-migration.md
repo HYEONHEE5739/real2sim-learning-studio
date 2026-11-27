@@ -1,5 +1,7 @@
 # 읽기 쉬운 저장 구조와 기존 데이터 이전
 
+> 아래 폴더 예시와 Cache는 저장 구조 이전 당시의 기록입니다. 새 Agent 실행의 저장 경로는 통합 안내를 따릅니다. [Agent Real2Sim 통합 안내](../real2sim_builder/AUTO_SCENE_FITTING.md#저장-위치와-이름)
+
 2026-11-08. 원래 `/home/hyeonhee/imitation_learnig_project`에서 실제 파일을 이전했다. 브랜치 `review/real2sim-multiview-20261106`, HEAD `9384a09e86196d98f107992d1352aaac1dc3a8b8`는 유지했다. Commit/Push/Merge·새 Worktree/Workspace/실제 Scene 생성·장치 구동·SDK Calibration 재실행은 하지 않았다. 아래 결과는 저장 구조 검증이며 실제 사진 복원 품질/물리 인증을 뜻하지 않는다.
 
 ## 변경된 실제 구조

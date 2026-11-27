@@ -5,7 +5,7 @@ from real2sim_builder.files import read, write
 
 def test_photo_and_sensor_views_render_in_one_candidate_without_depth(tmp_path,monkeypatch):
     from test_multiview_pipeline import rendered_fixture
-    from real2sim_builder import automation,inference
+    from real2sim_builder import automation
     from real2sim_builder.observations import register_image
     from real2sim_builder.rendering import Renderer
     from PIL import Image
@@ -14,8 +14,6 @@ def test_photo_and_sensor_views_render_in_one_candidate_without_depth(tmp_path,m
     rgb=rgb.copy();rgb[0,0]=[7,8,9]  # Distinct saved observation; identical RGB is intentionally deduplicated.
     path=tmp_path/'sensor.png';Image.fromarray(rgb).save(path)
     sensor=register_image(p,path,camera='side',camera_type='side',scene_state='layout')
-    def forbidden(*a,**k):raise AssertionError('No SAM/Depth/SfM during Codex-first rendering')
-    monkeypatch.setattr(inference,'run_models',forbidden)
     result=automation._refit_reconstruct(p,candidate='fit',config={'objects':{'block':{'prompt':'block'}},'scene_state_id':'layout',
         'scene_plan':{'object_poses':[],'cameras':[],'needs':[]}})
     assert result['stages']['first_scene']['views']==3

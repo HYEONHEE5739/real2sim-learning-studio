@@ -35,16 +35,21 @@ def _record_holdout_usage(project, images, scene, purpose):
                 'scene_sha256':_scene_digest(scene),'independent_verification':False},allow_nan=False)+'\n')
 
 
-def input_images(project,scene_state=None):
+def input_images(project,scene_state=None,*,image_ids=None):
     """Identity-checked RGB inputs, including unregistered external views."""
-    images=[i for i in project.evidence['images']if i.get('id')and i.get('scene_state_id')and i.get('role')!='model_reference']
+    images=[i for i in project.read_evidence(resolve=False)['images']
+            if i.get('id') and i.get('scene_state_id') and i.get('role')!='model_reference'
+            and (image_ids is None or i['id'] in image_ids)]
     states = {i.get('scene_state_id') for i in images if i.get('scene_state_id')}
     if scene_state is None:
         if len(states) != 1:
             return [], None, ['Choose one scene_state_id from registered RGB inputs']
         scene_state = next(iter(states))
     identifier(scene_state)
-    images = [i for i in images if i.get('scene_state_id') == scene_state]
+    images = [i for i in images if i.get('scene_state_id') == scene_state
+              and (image_ids is None or i['id'] in image_ids)]
+    from .capture import resolve_baseline_references
+    images = resolve_baseline_references(project, {'images': images})['images']
     for image in images:
         path = local_path(project.root, image['path'])
         if not image.get('sha256') or sha(path) != image['sha256']:
@@ -71,6 +76,34 @@ def source_record_digest(image):
     return image.get('_source_record_sha256')or _digest(image)
 
 
+def alignment_observation(scene, original):
+    """A per-fit observation view. Archived q, model identity and split remain immutable."""
+    model=(scene or {}).get('robot_model') or {}
+    binding=model.get('capture_kinematics')
+    held=(scene or {}).get('reconstruction_state',{}).get('alignment_validation_image_ids',[])
+    if not binding and original.get('id') not in held:
+        return original
+    row=dict(original, _source_record_sha256=source_record_digest(original))
+    if row.get('id') in held:
+        row['split']='validation'
+    if not binding or row.get('q_measured') is None:
+        return row
+    names=row['joint_names']
+    target_names=model['joint_names']
+    if (row.get('robot_model_sha256')!=binding['source_model_sha256']
+            or model['model_sha256']!=binding['target_model_sha256']
+            or row.get('mapping_sha256')!=binding['mapping_sha256']
+            or model.get('mapping',{}).get('sha256')!=binding['mapping_sha256']
+            or names!=binding['source_joint_names'] or target_names!=binding['target_joint_names']
+            or len(set(names))!=len(names) or sorted(names)!=sorted(target_names)
+            or row.get('joint_units')!=['rad']*len(names)):
+        raise ValueError('Capture does not match verified named-radian Rig binding')
+    named=dict(zip(names,row['q_measured'],strict=True))
+    row.update(q_measured=[named[n] for n in target_names],joint_names=list(target_names),
+               robot_model_sha256=model['model_sha256'],capture_robot_model_sha256=binding['source_model_sha256'])
+    return row
+
+
 def view_quality_reasons(image):
     """Registration resolves a missing camera, never source blur/skew warnings."""
     if image.get('quality_override'):return []
@@ -81,16 +114,21 @@ def view_quality_reasons(image):
 def registered_images(project,scene_state=None,*,scene=None):
     joint=scene_state is None
     scene_state=scene_state or(scene or{}).get('reconstruction_state',{}).get('id')
-    images,state,needs=input_images(project,scene_state);result=[]
+    scope = (scene or {}).get('reconstruction_state', {})
+    selected = scope.get('alignment_image_ids')
+    if selected is not None:
+        selected = set(selected) | set(scope.get('alignment_validation_image_ids', []))
+    images,state,needs=input_images(project,scene_state,image_ids=selected);result=[]
     registrations=(scene or{}).get('view_registrations',{})
     if joint:
         extra={key for key,r in registrations.items()if r.get('use_for_joint_fitting')}
-        for layout in sorted({i['scene_state_id']for i in project.evidence['images']if i.get('id')in extra}):
-            rows,_,_=input_images(project,layout)
+        for layout in sorted({i['scene_state_id']for i in project.read_evidence(resolve=False)['images']if i.get('id')in extra}):
+            rows,_,_=input_images(project,layout,image_ids=extra)
             images.extend(i for i in rows if i['id']in extra and i['id']not in{r['id']for r in images})
         if {i['sha256']for i in images if i['split']=='train'}&{i['sha256']for i in images if i['split']=='validation'}or {i['group_id']for i in images if i['split']=='train'}&{i['group_id']for i in images if i['split']=='validation'}:
             raise ValueError('Joint photo/sensor train/holdout leakage')
     for original in images:
+        if selected is not None and original['id'] not in selected:continue
         image=copy.deepcopy(original);registration=registrations.get(image['id'])
         if registration:
             if registration['source_image_sha256']!=image['sha256']or registration['image_record_sha256']!=_digest(original):raise ValueError('View registration source changed')
@@ -100,8 +138,20 @@ def registered_images(project,scene_state=None,*,scene=None):
             image['_source_record_sha256']=_digest(original)
             image['eligible']=registration['status']in('REGISTERED_ESTIMATED','REGISTERED_CALIBRATED')and not view_quality_reasons(original)
             image['registration_status']=registration['status']
-        if image.get('eligible')is True:result.append(image)
+            image['comparison_scope']=registration.get('comparison_scope','full_scene')
+        if image.get('eligible')is True:result.append(alignment_observation(scene,image))
     return result,state,needs or([]if result else['No World-registered eligible views in this layout'])
+
+
+def landmark_in_scope(scene, image, landmark):
+    """Other layouts can constrain the robot, never the static prop poses."""
+    if image.get('comparison_scope')!='robot_context_only':
+        return True
+    if landmark.get('object'):
+        obj=next((obj for obj in scene['objects'] if obj['id']==landmark['object']), {})
+        return bool(obj.get('link') or obj.get('robot_attachment') or obj.get('role')=='reference_robot')
+    frame=landmark.get('frame','world')
+    return frame=='robot_base' or frame.startswith('robot_link_')
 
 
 def register_image(project,path,*,camera,camera_type,scene_state,split='train',timestamp=None,observed_objects=(),joint_record=None,role='scene_photo'):
@@ -230,339 +280,9 @@ def register_views(candidate,anchors=None,*,scene_state=None,scene=None,persist=
         return report
 
 
-def predict_views(candidate,inferred,options=None):
-    """Geometry camera initialization without user-entered K, poses or board clicks.
-
-    Relative Geometry frames are joined only through overlapping depth observations.
-    Metric alignment requires observable calibrated baselines or measured wrist
-    motion. Predictions stay PREDICTED/UNRESOLVED until that evidence exists.
-    """
-    from .calibration.registration import align_depth_batches,align_points,wrist_from_motion
-    from .calibration.geometry import link_transforms
-    from .scene import value,world_pose,frame_world,camera_calibration_signature
-    from .capture import observation_scene
-    from .candidate import exclusive
-    options=options or{}
-    with exclusive(candidate.project):
-        scene=candidate.scene;images={i['id']:i for i in inferred.get('images',[])};predicted={}
-        alignment=align_depth_batches(inferred.get('depth_batches',[]));needs=[];metric_attempts=[]
-        for batch,binding in zip(inferred.get('depth_batches',[]),alignment['batches']):
-            if binding['state']=='UNRESOLVED':needs.extend(binding['needs']);continue
-            with np.load(batch['path'],allow_pickle=False)as data:
-                for index,name in enumerate(batch['image_ids']):
-                    if name in predicted:continue
-                    ext=np.eye(4);ext[:data['extrinsics'][index].shape[0]]=data['extrinsics'][index]
-                    pose=np.linalg.inv(ext);common=np.asarray(binding['T_common_batch']);pose[:3,3]*=binding['scale'];pose=common@pose
-                    affine=data['original_to_processed'][index];k=np.linalg.inv(affine)@data['intrinsics'][index]
-                    predicted[name]={'K':k.tolist(),'T_relative_camera':pose.tolist(),'batch_scale':binding['scale'],
-                        'depth_batch':batch.get('cache_key',batch['path']),'state':'PREDICTED','physical_verified':False}
-                    if 'distortion'in data:predicted[name]['distortion']=data['distortion'][index].tolist()
-        cameras={c['id']:c for c in scene['cameras']};relative=[];metric=[];known=[]
-        def physical_pose(image):
-            # Geometry sees upright RGB. A fixed lens/mount lives in one physical
-            # optical frame even when EXIF rotates individual photographs.
-            from .cameras import camera_pixels
-            reference=cameras.get(image['camera'])
-            if reference is None:
-                first=next(i for i in images.values()if i['camera']==image['camera'])
-                reference={'resolution':first['resolution'],'reference_orientation':first.get('exif_orientation',1)}
-            _,rotation=camera_pixels(reference,image)
-            pose=np.asarray(predicted[image['id']]['T_relative_camera']).copy();pose[:3,:3]=pose[:3,:3]@rotation
-            return pose
-        for name,pred in predicted.items():
-            image=images[name];cam=cameras.get(image['camera'])
-            if image['split']!='train'or cam is None or view_quality_reasons(image):continue
-            if all(cam[f]['provenance']in('measured','calibrated')for f in('K','pose')):
-                posed=observation_scene(scene,image,candidate.project.root,complete=False);actual=next(c for c in posed['cameras']if c['id']==image['camera'])
-                relative.append(np.asarray(pred['T_relative_camera'])[:3,3]);metric.append(world_pose(posed,actual)[:3,3]);known.append(name)
-        registration=None
-        if len(known)>=3:
-            fit=align_points(relative,metric,estimate_scale=True)
-            if fit['status']=='ESTIMATED'and fit['rmse']<.02:registration={'scale':fit['scale'],'T_world_relative':fit['T_target_source'],'source':'calibrated camera baseline','evidence':known}
-        motion=None;wrist_link=options.get('wrist_link')
-        if registration is None and scene.get('robot_model'):
-            model=scene['robot_model'];model_path=local_path(candidate.project.root,model['path'])
-            if sha(model_path)!=model['model_sha256']:raise ValueError('Robot model changed during automatic camera initialization')
-            wrist=[i for i in images.values()if i['id']in predicted and i['split']=='train'and camera_type(i)=='wrist'and not view_quality_reasons(i)]
-            if wrist:
-                camera=cameras.get(wrist[0]['camera'])
-                if not wrist_link and camera and camera['frame'].startswith('robot_link_'):wrist_link=camera['frame'].removeprefix('robot_link_')
-            if not wrist_link and len(wrist)>=4:
-                fk_views=[link_transforms(model_path,dict(zip(i['joint_names'],i['q_measured'])))for i in wrist]
-                hypotheses=[]
-                for link in sorted(fk_views[0]):
-                    candidate.project.checkpoint()
-                    result=wrist_from_motion([f[link]for f in fk_views],[physical_pose(i)for i in wrist])
-                    if result['status']=='OPTIMIZED':hypotheses.append((result['rmse'],link,result))
-                if hypotheses:
-                    hypotheses.sort(key=lambda item:item[0]);wrist_link=hypotheses[0][1]
-                    # Links related by a constant rigid transform have equivalent
-                    # mounts; report that gauge instead of claiming physical identity.
-                    needs.append('Wrist attachment inferred from motion; equivalent fixed-link gauges: '+', '.join(h[1]for h in hypotheses if h[0]<hypotheses[0][0]+1e-5))
-            if wrist_link:
-                fk=[];poses=[]
-                for image in wrist:
-                    if image['joint_names']!=model['joint_names']or image.get('robot_model_sha256',model['model_sha256'])!=model['model_sha256']or image.get('mapping_sha256',model.get('mapping',{}).get('sha256'))!=model.get('mapping',{}).get('sha256'):raise ValueError('Measured wrist model/mapping identity differs')
-                    fk.append(link_transforms(model_path,dict(zip(image['joint_names'],image['q_measured'])))[wrist_link]);poses.append(physical_pose(image))
-                if fk:motion=wrist_from_motion(fk,poses)
-                if motion and motion['status']=='OPTIMIZED':
-                    if 'robot_base'not in scene['frames']:scene['frames']['robot_base']={'parent':'world','transform':value(np.eye(4).tolist(),'estimated',['explicit robot-base coordinate gauge; not measured World registration'])}
-                    registration={'scale':motion['scale'],'T_world_relative':(frame_world(scene,'robot_base')@np.linalg.inv(motion['T_relative_base'])).tolist(),
-                        'source':'measured-q metric hand-eye','evidence':[i['id']for i in wrist]}
-                    frame='robot_link_'+wrist_link
-                    if frame not in scene['frames']:scene['frames'][frame]={'parent':'robot_base','transform':value(fk[0].tolist(),'derived',['measured-q FK'])}
-                    for image in wrist:
-                        cam=cameras.get(image['camera'])
-                        if cam is None:
-                            cam={'id':image['camera'],'frame':frame,'pose':value(None),'K':value(None),'resolution':image['resolution'],'reference_orientation':image.get('exif_orientation',1),'distortion':value([0.]*5,'estimated',['Geometry pinhole hypothesis'])};scene['cameras'].append(cam);cameras[cam['id']]=cam
-                        if cam['pose']['provenance']not in('measured','calibrated','optimized'):cam.update(frame=frame,pose=value(motion['T_link_camera'],'optimized',['measured-q hand-eye initialization']))
-            elif wrist:needs.append('Wrist attachment/motion is unresolved; capture distinct rotations/translations while objects stay fixed')
-        if registration is None and options.get('measurements'):
-            from .calibration.registration import metric_plane
-            from .inference import object_points
-            for measure in options['measurements']:
-                if measure.get('role')not in('support_surface','workspace')or measure.get('kind')!='box'or not measure.get('evidence'):continue
-                if any(v is None for v in measure['dimensions_m'][:2]):continue
-                samples=[];centers=[];ids=[]
-                for segment in inferred.get('segments',[]):
-                    if segment['object_id']!=measure['id']or images[segment['image_id']]['split']!='train':continue
-                    assigned=segment.get('association',{})
-                    if assigned.get('status')!='ASSIGNED_ESTIMATED':continue
-                    name=segment['image_id'];pred=predicted.get(name)
-                    if not pred:continue
-                    batch=next(b for b in inferred['depth_batches']if name in b['image_ids']and b.get('cache_key',b['path'])==pred['depth_batch']);index=batch['image_ids'].index(name)
-                    if sha(assigned['mask_path'])!=assigned['mask_sha256']:raise ValueError('Metric support mask changed')
-                    with np.load(batch['path'],allow_pickle=False)as data:
-                        from PIL import Image
-                        mask=np.asarray(Image.open(assigned['mask_path']).convert('L'))>0
-                        points,_=object_points(data['depth'][index],mask,data['intrinsics'][index],data['original_to_processed'][index],
-                            confidence=data['conf'][index]if 'conf'in data else None,
-                            distortion=data['distortion'][index]if 'distortion'in data else None,erode_px=0,max_points=10000)
-                    pose=np.asarray(pred['T_relative_camera']);samples.append((points*pred['batch_scale'])@pose[:3,:3].T+pose[:3,3]);centers.append(pose[:3,3]);ids.append(name)
-                if not samples:
-                    metric_attempts.append({'object_id':measure['id'],'status':'UNRESOLVED','needs':['No assigned support Mask with registered relative Camera/depth'],'image_ids':ids});continue
-                reference=next((o for o in scene['objects']if o['id']==measure['id']and o['pose']['provenance']in('measured','calibrated')),None)
-                target=world_pose(scene,reference)if reference else None
-                if target is not None:
-                    if measure['dimensions_m'][2]is None:continue  # Protected origin is not a known top surface.
-                    target[:3,3]+=target[:3,2]*measure['dimensions_m'][2]/2
-                fit=metric_plane(np.concatenate(samples),measure['dimensions_m'],target_pose=target,camera_centers=centers)
-                metric_attempts.append({'object_id':measure['id'],'image_ids':ids,'points':sum(len(p)for p in samples),**fit})
-                if fit['status']!='ESTIMATED':needs.extend(measure['id']+': '+reason for reason in fit.get('needs',[]))
-                if fit['status']=='ESTIMATED':
-                    registration={**fit,'evidence':measure['evidence']+ids}
-                    support=next((o for o in scene['objects']if o['id']==measure['id']),None)
-                    if support and support['pose']['value']is None and measure['dimensions_m'][2]is not None:
-                        pose=np.eye(4);pose[2,3]=-measure['dimensions_m'][2]/2
-                        support['pose']=value(pose.tolist(),'estimated',['support-centered coordinate gauge from visible plane; not measured World pose'])
-                    break
-        if not registration:needs.append('Scale/World alignment unresolved: add overlapping views with distinct wrist motions or visible metric references; no manual matrix input required')
-        registrations=scene.setdefault('view_registrations',{});rows=[]
-        for name,pred in predicted.items():
-            image=images[name];kind=camera_type(image);cam=cameras.get(image['camera'])
-            if view_quality_reasons(image):needs.append(name+': original Capture quality exclusions retained');continue
-            if cam is None:
-                cam={'id':image['camera'],'frame':'world','pose':value(None),'K':value(None),'resolution':image['resolution'],
-                    'reference_orientation':image.get('exif_orientation',1),'distortion':value([0.]*5,'estimated',['Geometry pinhole hypothesis; distortion not measured'])};scene['cameras'].append(cam);cameras[cam['id']]=cam
-                if kind=='external':cam['purpose']='inspection'
-            from .cameras import camera_pixels
-            try:pixel_affine,optical_rotation=camera_pixels(cam,image)
-            except ValueError as error:needs.append(name+': '+str(error));continue
-            if cam['K']['provenance']not in('measured','calibrated','optimized'):
-                # Same physical lens shares K, fitted only from training views.
-                source=[]
-                for key,p in predicted.items():
-                    if images[key]['camera']!=image['camera']or images[key]['split']!='train':continue
-                    try:
-                        affine,optical=camera_pixels(cam,images[key]);source.append((np.linalg.inv(affine)@np.asarray(p['K'])@optical).tolist())
-                    except ValueError:continue
-                if source:cam['K']=value(np.median(source,axis=0).tolist(),'estimated',['geometry predicted intrinsics in original pixels'])
-            if cam['distortion']['provenance']not in('measured','calibrated','optimized'):
-                lenses=[p['distortion']for key,p in predicted.items()if images[key]['camera']==image['camera']and images[key]['split']=='train'and 'distortion'in p]
-                if lenses:cam['distortion']=value(np.median(lenses,axis=0).tolist(),'estimated',['COLMAP lens estimate; not physical calibration'])
-            if not registration:continue
-            pose=np.asarray(pred['T_relative_camera']);pose[:3,3]*=registration['scale'];pose=np.asarray(registration['T_world_relative'])@pose
-            if kind=='side':
-                source=[]
-                for key,p in predicted.items():
-                    if images[key]['camera']==image['camera']and images[key]['split']=='train':
-                        t=physical_pose(images[key]);t[:3,3]*=registration['scale'];source.append(np.asarray(registration['T_world_relative'])@t)
-                if not source:continue
-                fixed=source[0].copy();fixed[:3,3]=np.median([t[:3,3]for t in source],axis=0)
-                from scipy.spatial.transform import Rotation
-                fixed[:3,:3]=Rotation.from_matrix(np.array(source)[:,:3,:3]).mean().as_matrix()
-                if cam['pose']['provenance']not in('measured','calibrated','optimized'):cam.update(frame='world',pose=value(fixed.tolist(),'estimated',['shared fixed camera geometry initialization']))
-            if kind=='wrist'and not cam['frame'].startswith('robot_link_'):
-                needs.append(name+': shared Wrist mount is unresolved');continue
-            previous=registrations.get(name)
-            if previous and(previous['status']=='REGISTERED_CALIBRATED'or previous.get('state')=='OPTIMIZED'):continue
-            registrations[name]={'image_id':name,'camera':image['camera'],'camera_type':kind,'scene_state_id':image['scene_state_id'],
-                'source_image_sha256':image['sha256'],'image_record_sha256':_digest(image),'status':'REGISTERED_ESTIMATED',
-                'T_world_camera':pose.tolist()if kind=='external'else None,'camera_signature':camera_calibration_signature(scene,cam),'pixel_from_camera':pixel_affine.tolist(),'optical_from_camera':optical_rotation.tolist(),
-                'calibration_evidence':registration['evidence'],'depth_scale':registration['scale']*pred['batch_scale'],
-                'depth_scale_source':registration,'metric_scale_verified':False,'state':'PREDICTED','physical_verified':False}
-            rows.append(registrations[name])
-        # Every registration must bind the final shared K, never a transient one.
-        for name,binding in registrations.items():
-            if name in images:binding['camera_signature']=camera_calibration_signature(scene,cameras[images[name]['camera']])
-        scene['camera_predictions']={'views':predicted,'batch_alignment':alignment,'metric_alignment':registration,'metric_attempts':metric_attempts,'motion':motion,'state':'PREDICTED'if registration else'UNRESOLVED'}
-        if inferred.get('scene_state_id'):scene['reconstruction_state']={'id':inferred['scene_state_id'],'static_layout_verified':False}
-        candidate.save(scene)
-        return {'status':'PREDICTED'if rows else'UNRESOLVED','views':rows,'scene_state_id':inferred.get('scene_state_id'),'needs':list(dict.fromkeys(needs)),
-            'physical_verified':False,'metric_alignment':registration,'metric_attempts':metric_attempts,'motion':motion}
-
-
-def register_sensor_views(candidate,config,*,scene=None,persist=True,initialize_base=False):
-    """Localize Captures against the metric photo Scene, without sensor SfM.
-
-    Existing package cameras are reused first. Otherwise original RGB features
-    are matched to the photo cloud's actual pixel/metric correspondences. One
-    Side pose or one FK-attached Wrist mount is published for each camera.
-    """
-    from .scene import value,world_pose,camera_calibration_signature,frame_world
-    from .calibration.registration import camera_from_correspondences,wrist_from_motion
-    from .calibration.geometry import link_transforms
-    from scipy.spatial import cKDTree
-    from scipy.spatial.transform import Rotation
-    from PIL import ImageOps
-    from .candidate import exclusive
-    with exclusive(candidate.project):
-        scene=copy.deepcopy(scene)if scene is not None else candidate.scene;needs=[];diagnostics=[];rows=[]
-        cameras={c['id']:c for c in scene['cameras']}
-        layouts={r['scene_state_id']:r for r in config.get('capture_layouts',[])}
-        captures=[]
-        for layout in sorted({i['scene_state_id']for i in candidate.project.evidence['images']if i.get('capture_manifest')and i.get('scene_state_id')and i.get('id')}):
-            captures.extend(i for i in input_images(candidate.project,layout)[0]if i.get('capture_manifest')and not view_quality_reasons(i)
-                and(not config.get('image_ids')or i['id']in config['image_ids']))
-        if not captures:return {'status':'NOT_AVAILABLE','views':[],'needs':[]}
-        detector=cv2.SIFT_create(nfeatures=2500)
-        def features(image):
-            source=local_path(candidate.project.root,image['path'])
-            if sha(source)!=image['sha256']:raise ValueError('Sensor registration RGB changed')
-            rgb=np.asarray(ImageOps.exif_transpose(Image.open(source)).convert('L'));ratio=min(1.,1280/max(rgb.shape))
-            resized=cv2.resize(rgb,None,fx=ratio,fy=ratio)if ratio<1 else rgb
-            keys,desc=detector.detectAndCompute(resized,None)
-            return np.asarray([k.pt for k in keys]).reshape(-1,2)/ratio,desc
-        photo_features=[]
-        by_id={i.get('id'):i for i in candidate.project.evidence['images']}
-        for key in sorted({r['image_id']for r in scene.get('reconstruction_observations',{}).get('clouds',[])}):
-            image=by_id[key]
-            if image.get('role')!='scene_photo'or image['split']!='train':continue
-            uv,desc=features(image)
-            if desc is None:continue
-            for cloud in scene['reconstruction_observations']['clouds']:
-                if cloud['image_id']!=key:continue
-                node=next(o for o in scene['objects']if o['id']==cloud['object_id'])
-                path=local_path(candidate.project.root,cloud['path'])
-                if sha(path)!=cloud['sha256']:raise ValueError('Photo cloud changed before sensor registration')
-                with np.load(path,allow_pickle=False)as data:
-                    if 'uv_original'not in data or not len(data['points_world_m']):continue
-                    distance,index=cKDTree(data['uv_original']).query(uv)
-                    # Bound snapping to the actual depth grid, never fill holes.
-                    limit=max(image['resolution'])/1280*2
-                    keep=distance<=limit
-                    photo_features.append((cloud['object_id'],node['role'],desc[keep],data['points_world_m'][index[keep]]))
-        grouped={}
-        for image in captures:grouped.setdefault(image['camera'],[]).append(image)
-        for name,images in grouped.items():
-            candidate.project.checkpoint();kind=camera_type(images[0]);cam=cameras.get(name)
-            if any(camera_type(i)!=kind or i['resolution']!=images[0]['resolution']for i in images):
-                needs.append(name+': Camera identity/resolution differs within sensor group');continue
-            model=scene.get('robot_model')
-            if kind=='wrist'and not model:
-                needs.append(name+': archived Robot model and measured-q mapping required');continue
-            if model:
-                if sha(local_path(candidate.project.root,model['path']))!=model['model_sha256']:raise ValueError('Wrist Robot model bytes changed')
-                if any(i.get('joint_names')!=model['joint_names']or i.get('robot_model_sha256')!=model['model_sha256']or
-                       i.get('mapping_sha256')!=model.get('mapping',{}).get('sha256')for i in images):raise ValueError('Sensor q/model/mapping identity mismatch')
-                from .capture import validate_joint_units
-                for image in images:
-                    validate_joint_units(local_path(candidate.project.root,model['path']),image['joint_names'],image.get('joint_units',[]))
-            if cam and all(cam[f]['value']is not None for f in('K','pose','distortion'))and(kind!='wrist'or cam['frame'].startswith('robot_link_'))and not(kind=='wrist'and initialize_base):
-                diagnostics.append({'camera':name,'status':'EXISTING_SHARED_CAMERA','physical_verified':False})
-            else:
-                matches={}
-                for image in images:
-                    if image['split']!='train':continue
-                    uv,desc=features(image);points=[];pixels=[]
-                    if desc is None:continue
-                    same=layouts.get(image['scene_state_id'],{}).get('status')=='SAME_LAYOUT'
-                    for obj,role,source_desc,world in photo_features:
-                        # A furniture category alone does not prove that it
-                        # remained fixed between distinct physical layouts.
-                        if not same:continue
-                        if len(source_desc)<2:continue
-                        for pair in cv2.BFMatcher().knnMatch(source_desc,desc,k=2):
-                            if len(pair)==2 and pair[0].distance<.7*pair[1].distance:
-                                match=pair[0];points.append(world[match.queryIdx]);pixels.append(uv[match.trainIdx])
-                    matches[image['id']]=(points,pixels)
-                if not matches:
-                    needs.append(name+': no train photo-to-sensor metric feature correspondences');continue
-                known_k=cam['K']['value']if cam and cam['K']['value']is not None else None
-                dist=cam['distortion']['value']if cam else None
-                seeds=[]
-                for points,pixels in matches.values():
-                    result=camera_from_correspondences(points,pixels,resolution=images[0]['resolution'],k=known_k,distortion=dist)
-                    if result['status']=='ESTIMATED':seeds.append(result)
-                if not seeds:
-                    needs.append(name+': insufficient non-planar metric matches or failed PnP/cheirality; sensor images retained');continue
-                k=np.asarray(known_k)if known_k is not None else np.median([s['K']for s in seeds],axis=0)
-                if kind=='side':
-                    points=[p for xx,_ in matches.values()for p in xx];pixels=[p for _,pp in matches.values()for p in pp]
-                    result=camera_from_correspondences(points,pixels,resolution=images[0]['resolution'],k=k,distortion=dist)
-                    if result['status']!='ESTIMATED':needs.extend(name+': '+n for n in result['needs']);continue
-                    frame='world';pose=result['T_world_camera']
-                else:
-                    model=scene.get('robot_model');valid=[];poses=[]
-                    if not model:needs.append(name+': archived Robot model is required');continue
-                    for image in images:
-                        if image['id']not in matches:continue
-                        if image['joint_names']!=model['joint_names']or image.get('robot_model_sha256')!=model['model_sha256']or image.get('mapping_sha256')!=model.get('mapping',{}).get('sha256'):raise ValueError('Sensor q/model/mapping identity mismatch')
-                        result=camera_from_correspondences(*matches[image['id']],resolution=image['resolution'],k=k,distortion=dist)
-                        if result['status']=='ESTIMATED':valid.append(image);poses.append(result['T_world_camera'])
-                    if len(valid)<4:needs.append(name+': shared hand-eye requires four localized measured-q poses; '+str(len(valid))+' available');continue
-                    fk=[link_transforms(local_path(candidate.project.root,model['path']),dict(zip(i['joint_names'],i['q_measured'])))for i in valid]
-                    links=[cam['frame'].removeprefix('robot_link_')]if cam and cam['frame'].startswith('robot_link_')else sorted(fk[0])
-                    fits=[]
-                    for link in links:
-                        candidate.project.checkpoint();motion=wrist_from_motion([f[link]for f in fk],poses)
-                        if motion['status']=='OPTIMIZED'and abs(motion['scale']-1)<.05:fits.append((motion['rmse'],link,motion))
-                    if not fits:needs.append(name+': shared metric FK/mount constraints remain degenerate or inconsistent');continue
-                    _,link,motion=min(fits,key=lambda r:r[0]);frame='robot_link_'+link;pose=motion['T_link_camera']
-                    base=scene['frames']['robot_base']['transform']
-                    if initialize_base:
-                        pass  # Relative support gauge only; caller resolves it against the protected World.
-                    elif base['provenance']in('measured','calibrated'):
-                        if not np.allclose(frame_world(scene,'robot_base'),motion['T_relative_base'],atol=.005):needs.append(name+': protected Robot Base disagrees with estimated hand-eye');continue
-                    else:scene['frames']['robot_base']['transform']=value(motion['T_relative_base'],'estimated',['photo metric features + shared measured-q FK; not physical calibration'])
-                    diagnostics.append({'camera':name,'motion':motion,'metric_scale_changed':False})
-                if cam is None:
-                    cam={'id':name,'resolution':images[0]['resolution'],'frame':frame,'pose':value(None),'K':value(None),'distortion':value([0.]*5,'estimated',['unverified zero-distortion initialization'])}
-                    scene['cameras'].append(cam);cameras[name]=cam
-                if cam['pose']['provenance']in('measured','calibrated'):
-                    if cam['frame']!=frame or not np.allclose(cam['pose']['value'],pose,rtol=0,atol=1e-6):
-                        needs.append(name+': estimated registration conflicts with protected Camera pose');continue
-                else:cam.update(frame=frame,pose=value(pose,'estimated',['derived photo-to-sensor metric feature registration']))
-                if cam['K']['provenance']not in('measured','calibrated'):cam['K']=value(k.tolist(),'estimated',['shared sensor focal estimate; not intrinsic calibration'])
-            for image in images:
-                if kind=='wrist'and not image.get('q_measured'):continue
-                pixel,rotation=__import__('real2sim_builder.cameras',fromlist=['camera_pixels']).camera_pixels(cam,image)
-                row={'image_id':image['id'],'camera':name,'camera_type':kind,'scene_state_id':image['scene_state_id'],
-                    'source_image_sha256':image['sha256'],'image_record_sha256':_digest(image),'status':'REGISTERED_ESTIMATED',
-                    'T_world_camera':None,'pixel_from_camera':pixel.tolist(),'optical_from_camera':rotation.tolist(),
-                    'camera_signature':camera_calibration_signature(scene,cam),'calibration_evidence':['shared sensor registration; original Capture identity retained'],
-                    'use_for_joint_fitting':True,'physical_verified':False,'metric_scale_verified':False}
-                scene.setdefault('view_registrations',{})[image['id']]=row;rows.append(row)
-        if persist:candidate.save(scene)
-        report={'status':'REGISTERED_ESTIMATED'if rows else'NEEDS_MORE_DATA','views':rows,'diagnostics':diagnostics,'needs':needs,'physical_verified':False}
-        if persist:write(candidate.root/'sensor-registration.json',report)
-        else:report['scene']=scene
-        return report
-
-
-def annotation_evidence(project, scene):
+def annotation_evidence(project, scene, *, include_selection_guards=False, include_partial_model=False):
     """Merge an approved Candidate layer for readers; leave input/evidence.yaml intact."""
-    result = copy.deepcopy(project.evidence)
+    result = copy.deepcopy(project.scene_evidence(scene))
     layer = scene.get('derived_observations', {})
     images = {i.get('id'): i for i in result['images'] if i.get('id')}
     for row in layer.get('sources', []):
@@ -577,11 +297,25 @@ def annotation_evidence(project, scene):
         if sha(local_path(project.root, row['path'])) != row['sha256']:
             raise ValueError('Approved mask changed')
     for kind in ('landmarks', 'masks'):
-        result.setdefault(kind, []).extend(copy.deepcopy(layer.get(kind, [])))
+        geometry = {obj['id']:_digest({key:obj[key] for key in ('dimensions','visual')})
+                    for obj in scene['objects']} if kind=='landmarks' else {}
+        annotations = [r for r in layer.get(kind, [])
+                       if (include_partial_model or r.get('geometry_basis')!='partially_measured_model')
+                       and ('geometry_sha256' not in r or r['geometry_sha256']==geometry.get(r['object']))]
+        result.setdefault(kind, []).extend(copy.deepcopy(annotations))
     if scene.get('view_registrations'):
         registered,_,_=registered_images(project,scene=scene)
         active={i['id']:i for i in registered}
         result['images']=[active.get(i.get('id'),i)for i in result['images']]
+    selected = scene.get('reconstruction_state',{}).get('alignment_image_ids')
+    if selected is not None:
+        if include_selection_guards:
+            selected = set(selected) | set(scene['reconstruction_state'].get('alignment_validation_image_ids', []))
+        result['images']=[i for i in result['images'] if i.get('id') in selected]
+        selected_paths={i['path'] for i in result['images']}
+        result['landmarks']=[r for r in result['landmarks'] if r.get('observation') in selected]
+        result['masks']=[r for r in result.get('masks',[])
+                         if (r['observation'] in selected if r.get('observation') else r['image'] in selected_paths)]
     return result
 
 
@@ -677,6 +411,11 @@ def propose_observations(project, *, scene_state=None, options=None, candidate=N
     with exclusive(project):
         c.require_open()
         images, state, needs = registered_images(project, scene_state,scene=c.scene)
+        if 'observation_ids' in options:
+            requested=set(options['observation_ids'])
+            images=[row for row in images if row['id'] in requested and row['split']=='train']
+            if {row['id'] for row in images}!=requested:
+                raise ValueError('Feature proposals require eligible training observations')
         scene = c.scene
         payload = {'images': images, 'options': options, 'scene': _scene_digest(scene), 'scene_state_id': state}
         digest = _digest(payload)
@@ -749,9 +488,67 @@ def propose_observations(project, *, scene_state=None, options=None, candidate=N
         return report
 
 
+def landmark_geometry_basis(obj):
+    dims=obj['dimensions']
+    if dims['value'] is None:
+        return None
+    if dims['provenance'] in ('measured','calibrated','derived','optimized'):
+        return 'supported_metric_model'
+    constraint=dims.get('constraints',{})
+    if (obj.get('object_asset') and constraint.get('provenance') in ('measured','calibrated')
+            and sum(axis is not None for axis in constraint.get('value',[]))>=2):
+        return 'partially_measured_model'
+    return None
+
+
+def bind_landmarks(candidate, annotations, evidence_ids):
+    """Freeze Agent-selected pixels through the same Candidate annotation contract."""
+    from scene_contract.naming import numbered_path
+    from .candidate import exclusive
+
+    project = candidate.project
+    with exclusive(project):
+        scene = candidate.scene
+        images, state, _ = registered_images(project,scene=scene)
+        allowed = {row['id']:row for row in images
+                   if row['id'] in evidence_ids and row['split']=='train'
+                   and row['scene_state_id']==state and row.get('comparison_scope','full_scene')=='full_scene'}
+        proposals = []
+        selections = []
+        objects = {obj['id']:obj for obj in scene['objects']}
+        for annotation in annotations:
+            image = allowed.get(annotation['image_id'])
+            obj = objects.get(annotation['object_id'])
+            if image is None or not annotation['reason'].strip():
+                raise ValueError('Direct landmark needs a same-layout training image and recognizable feature')
+            if (obj is None or obj['pose']['value'] is None or obj['visual']['type']=='unknown'
+                    or not landmark_geometry_basis(obj)):
+                raise ValueError('Direct metric landmark requires placed geometry with a supported metric basis')
+            if sha(local_path(project.root,image['path'])) != image['sha256']:
+                raise ValueError('Direct landmark image changed')
+            feature_id = _digest(annotation)
+            proposals.append({'id':feature_id,'feature_id':feature_id,'image_id':image['id'],
+                'source_image_sha256':image['sha256'],'image_record_sha256':source_record_digest(image),
+                'confidence':None,'occluded':False,'detector':'agent_visual_annotation',
+                'uv_px':annotation['uv_px'],'description':annotation['reason']})
+            selections.append({'proposal_id':feature_id,'object_id':annotation['object_id'],
+                'point_m':annotation['point_m'],'sigma_px':annotation['sigma_px'],
+                'correspondence_verified':True})
+        if len({row['id'] for row in proposals}) != len(proposals):
+            raise ValueError('Duplicate direct landmark annotation')
+        folder = numbered_path(candidate.root/'observations','landmarks')
+        path = folder/'proposals.json'
+        write(path,{'schema':'real2sim.observation-proposals/1','project_id':project.info['id'],
+            'candidate':candidate.name,'scene_sha256':_scene_digest(scene),'scene_state_id':state,
+            'proposals':proposals})
+        return {**commit_observation_proposals(project,path,selections=selections),
+                'proposal_file':str(path.relative_to(project.root)),'proposal_sha256':sha(path)}
+
+
 def commit_observation_proposals(project, proposal_file, *, selections=None):
     """Codex explicitly binds proposal IDs to objects/CAD points, not a user checklist."""
     from .candidate import Candidate, exclusive
+
     path = Path(proposal_file)
     path = local_path(project.root, path.relative_to(project.root).as_posix()) if path.is_absolute() else local_path(project.root, str(path))
     proposal = read(path)
@@ -786,6 +583,10 @@ def commit_observation_proposals(project, proposal_file, *, selections=None):
                       'confidence': row['confidence'], 'occluded': selection.get('occluded', row['occluded']),
                       'detector': row['detector'], 'physical_verified': False}
             common['feature_id'] = row['feature_id']
+            if row['detector']=='agent_visual_annotation':
+                common['evidence'] = [row['description']]
+                common['geometry_sha256'] = _digest({key:objects[object_id][key] for key in ('dimensions','visual')})
+                common['geometry_basis'] = landmark_geometry_basis(objects[object_id])
             uv = selection.get('uv_px', row.get('uv_px'))
             point = {k: selection[k] for k in ('point_m', 'point_fraction') if k in selection}
             if point:

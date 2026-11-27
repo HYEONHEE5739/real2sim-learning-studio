@@ -26,7 +26,7 @@ class SceneInputs(QWidget):
         self.files=QListWidget();self.files.setTextElideMode(Qt.TextElideMode.ElideMiddle);self.files.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff);self.files.setMaximumHeight(170);box.addWidget(self.files)
         box.addWidget(QLabel('Scene 메모'));self.notes=QPlainTextEdit();self.notes.setPlaceholderText(DEFAULT_NOTES);self.notes.setMinimumHeight(140);box.addWidget(self.notes,1)
         self.save=QPushButton('Scene 자료 저장');self.save.clicked.connect(lambda:self.saveRequested.emit(self.pending,self.note_text()));box.addWidget(self.save)
-        self.reconstruct=QPushButton('Auto Reconstruction');box.addWidget(self.reconstruct);self.reconstruct.setEnabled(False)
+        self.reconstruct=QPushButton('Scene 만들기');box.addWidget(self.reconstruct);self.reconstruct.setEnabled(False)
         self.reconstruct.clicked.connect(self.open_reconstruction);self.project_path=None;self.backend_python=None
         self.library=QPushButton('Object Library · 3D 보기');box.addWidget(self.library);self.library.setEnabled(False);self.library.clicked.connect(self.open_library)
 
