@@ -4,6 +4,7 @@ import argparse
 from importlib.util import find_spec
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -13,6 +14,7 @@ import xml.etree.ElementTree as ET
 ROOT = Path(__file__).resolve().parents[4]
 BUILDER = "real2sim_builder/tests/"
 WORKBENCH = "robot_learning_workbench/tests/"
+TEST_ROOTS = (BUILDER.rstrip("/"), WORKBENCH.rstrip("/"), "scene_contract/tests")
 
 CHECKS = {
     ("quick", "agent-reconstruction"): (
@@ -225,14 +227,52 @@ def verify_workflow(project_path, initial, precision):
     print("NOT_RUN — UI interactions and Isaac/PhysX execution require separate runtime evidence")
 
 
+def focused_node(argument):
+    filename, _, _ = argument.partition("::")
+    path = (ROOT / filename).resolve()
+    if not (path.is_file() and path.match("test_*.py")
+            and any(path.is_relative_to(ROOT / directory) for directory in TEST_ROOTS)):
+        raise argparse.ArgumentTypeError("select a test_*.py file or its pytest node under a package tests directory")
+    return str(path.relative_to(ROOT)) + argument[len(filename):]
+
+
+def offline_command(command, output, env):
+    """Block external network in descendants and intercept installed Codex launchers."""
+    sandbox = shutil.which("bwrap")
+    if not sandbox:
+        raise FileNotFoundError("bubblewrap is required for offline pytest")
+    stub = output / "bin" / "codex"
+    stub.parent.mkdir()
+    stub.write_text("#!/bin/sh\necho 'Live Codex disabled during verification' >&2\nexit 126\n")
+    stub.chmod(0o755)
+    path = env.get("PATH", os.defpath)
+    # Cover absolute launcher paths too, including symlinked npm entry points.
+    launchers = {(Path(directory) / "codex").resolve() for directory in path.split(os.pathsep)
+                 if (Path(directory) / "codex").is_file()}
+    prefix = [sandbox, "--die-with-parent", "--unshare-net", "--bind", "/", "/", "--dev", "/dev"]
+    for launcher in sorted(launchers):
+        prefix.extend(["--ro-bind", str(stub), str(launcher)])
+    env.update(PATH=str(stub.parent) + os.pathsep + path, CODEX_HOME=str(output / "codex-home"),
+               REAL2SIM_CODEX_HOME=str(output / "codex-home"))
+    env.pop("OPENAI_API_KEY", None)
+    return [*prefix, "--", *command]
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("feature", choices=[*sorted({feature for _, feature in CHECKS}),"agent-workflow"])
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("feature", nargs="?", choices=[*sorted({feature for _, feature in CHECKS}),"agent-workflow"])
+    parser.add_argument("--test", action="append", type=focused_node, help="focused pytest file or node (repeatable)")
+    parser.add_argument("--full", action="store_true", help="run the offline full regression; explicit user request required")
+    parser.add_argument("--dry-run", action="store_true", help="show pytest targets without collection or execution")
     parser.add_argument("--level", choices=["quick", "runtime","full"], default="quick")
     parser.add_argument("--project",type=Path)
     parser.add_argument("--initial")
     parser.add_argument("--precision")
     args = parser.parse_args()
+    if sum(map(bool, (args.feature, args.test, args.full))) != 1:
+        parser.error("choose a feature or --test; only --full selects the entire regression")
+    if not args.feature and args.level != "quick":
+        parser.error("--level applies to named features only")
     if args.level=="full" or args.feature=="agent-workflow":
         if (args.level,args.feature)!=("full","agent-workflow"):
             print("NOT_RUN — use a named fixture or request FULL agent-workflow evidence verification")
@@ -240,6 +280,9 @@ def main():
         if not all((args.project,args.initial,args.precision)):
             print("NEEDS_DATA — provide --project, --initial and --precision from an isolated Agent workflow")
             return 2
+        if args.dry_run:
+            print("Full workflow: inspect saved evidence only")
+            return 0
         try:
             verify_workflow(args.project,args.initial,args.precision)
         except (FileNotFoundError,ImportError) as error:
@@ -249,8 +292,15 @@ def main():
             print("FAIL — "+str(error))
             return 1
         return 0
-    scope, nodes = CHECKS[args.level, args.feature]
-    print(f"{args.level.upper()} {args.feature} — {scope}", flush=True)
+    if args.full:
+        scope, nodes = "Full offline regression", TEST_ROOTS
+    elif args.test:
+        scope, nodes = "Focused offline pytest", args.test
+    else:
+        scope, nodes = CHECKS[args.level, args.feature]
+    print(f"{scope}\n" + "\n".join(nodes), flush=True)
+    if args.dry_run:
+        return 0
     missing = ["pytest"] if find_spec("pytest") is None else []
     if args.feature in {"ui-integration", "agent-reconstruction"} and any("test_reconstruction_ui" in node for node in nodes):
         if not (ROOT / "workbench_runs/runtime/qt/bin/python3.11").is_file():
@@ -289,10 +339,15 @@ def main():
     log = output / "tests.log"
     print(f"Evidence: {output}", flush=True)
     command = [sys.executable, "-B", "-m", "pytest", "-p", "no:cacheprovider", "-q", "--tb=short",
-               "-o", "junit_family=xunit1", f"--basetemp={output / 'fixture'}",
+               "-o", "addopts=", "-o", "junit_family=xunit1", f"--basetemp={output / 'fixture'}",
                f"--junitxml={xml}", *nodes]
-    with log.open("w") as stream:
-        outcome = subprocess.run(command, cwd=ROOT, env=env, stdout=stream, stderr=subprocess.STDOUT)
+    try:
+        command = offline_command(command, output, env)
+        with log.open("w") as stream:
+            outcome = subprocess.run(command, cwd=ROOT, env=env, stdout=stream, stderr=subprocess.STDOUT)
+    except FileNotFoundError as error:
+        print(f"NOT_RUN — {error}")
+        return 3
     status, reason = verdict(outcome.returncode, xml)
     print(f"{status} — {reason}")
     return {"PASS": 0, "FAIL": 1, "NOT_RUN": 3}[status]

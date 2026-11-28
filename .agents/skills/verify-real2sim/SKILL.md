@@ -5,9 +5,11 @@ description: Verify Agent Real2Sim, Workbench Capture and Native execution with 
 
 # Verify Real2Sim
 
-- **QUICK** is the default. Inspect the diff and run the named contract tests for the changed feature.
+- **QUICK** is the default. Run only pytest files or nodes directly related to the changed module. Supply a named feature or `--test` to the runner. With neither, it exits before collection.
 - **RUNTIME** runs the selected small fixture through the installed engine or other real boundary. Report which inputs are synthetic and which responses are doubled. A successful synthetic Native render establishes renderer and data contracts.
-- **FULL** applies only to an explicitly requested workflow. Run it in an isolated writable copy with the existing UI and an agreed Codex/render budget. The runner verifies the saved evidence and never starts a model or control session itself.
+- **FULL workflow evidence** (`--level full agent-workflow`) reads saved workflow results. **Full pytest regression** (`--full`) selects all three package test trees and requires the user's explicit request for this task.
+
+Run automated pytest through `scripts/check.py` at every level. It places pytest and its children in a private network namespace, shadows the installed Codex launchers and uses a temporary Codex home. Use local fixtures or fake executables for service behavior. Exclude live-only checks. If offline isolation fails, report the failure and stop that check. Do not retry with bare pytest or a script that bypasses isolation.
 
 Preserve the Git Index and existing changes. Treat source Scene, Capture, Memo, q, Rig, calibration, Asset and Export files as read-only. Write only in a temporary or isolated owned Project. Preserve protected dimensions, Collision, Robot kinematics and sensor mount data. Model inference, installation, additional downloads, robot connection and the full test suite require separate task scope.
 
@@ -19,10 +21,11 @@ Use the installed Builder Python as `R2S_PYTHON`. Use the existing USD library v
 git status --short --branch
 git diff --check
 "$R2S_PYTHON" -B .agents/skills/verify-real2sim/scripts/check.py agent-reconstruction
+"$R2S_PYTHON" -B .agents/skills/verify-real2sim/scripts/check.py --test real2sim_builder/tests/test_agent_workspace.py::test_submission_protects_measured_values_and_asset_paths
 "$R2S_PYTHON" -B .agents/skills/verify-real2sim/scripts/check.py --level runtime precision-alignment
 ```
 
-Use a single node from [check.py](scripts/check.py) if it covers the change. Fixture output contains `tests.xml`, `tests.log` and the test Project under `fixture/`.
+Use a single node from [check.py](scripts/check.py) if it covers the change. Add `--dry-run` to preview selection without collecting tests. Fixture output contains `tests.xml`, `tests.log` and the test Project under `fixture/`.
 
 | Feature key | QUICK | RUNTIME |
 |---|---|---|

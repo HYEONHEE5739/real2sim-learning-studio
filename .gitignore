@@ -7,6 +7,10 @@
 /checkpoints/
 /pretrained_models/
 /assets-private/
+_archive_*/
+_removed_captures/
+/materials/textures/
+/tmp/
 
 # Local IDE/session artifacts (the current .vscode contains 1.4 GB of copies).
 /.vscode/
@@ -49,4 +53,5 @@ credentials.json
 service-account.json
 
 .DS_Store
+*.tmp
 *~
