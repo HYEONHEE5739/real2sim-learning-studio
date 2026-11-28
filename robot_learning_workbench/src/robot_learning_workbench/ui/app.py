@@ -15,12 +15,12 @@ class Window(QMainWindow):
         super().__init__()
         from scene_contract.naming import check_storage_available
         check_storage_available(workspace)
-        from .theme import STYLE
-        self.setStyleSheet(STYLE);self.setWindowTitle('Real2Sim Learning Studio');self.resize(1320,900);self.workspace=Path(workspace).resolve();self.workspace.mkdir(parents=True,exist_ok=True)
+        from .theme import apply_style
+        apply_style(self);self.setWindowTitle('Real2Sim Learning Studio');self.resize(1320,900);self.workspace=Path(workspace).resolve();self.workspace.mkdir(parents=True,exist_ok=True)
         self.closing=False
-        central=QWidget();self.setCentralWidget(central);layout=QVBoxLayout(central)
+        central=QWidget();self.setCentralWidget(central);layout=QVBoxLayout(central);layout.setContentsMargins(8,4,8,4);layout.setSpacing(4)
         self.safety=QLabel();self.safety.setObjectName('safetyBanner');self.safety.setWordWrap(True);layout.addWidget(self.safety)
-        self.tabs=LiveSessionTabs();layout.addWidget(self.tabs,1)
+        self.tabs=LiveSessionTabs();self.tabs.setObjectName('studioTabs');layout.addWidget(self.tabs,1)
         self.curation=CurationPage(backend_python,self.workspace,self)
         self.workflows={stage:WorkflowPage(stage,backend_python,modules,self)for stage in ('annotation','datagen','train','simulation_evaluation','offline_validation','hub_download','hub_upload','real_evaluation')}
         self.source=SourcePage(backend_python,modules,self.workspace,self);self.workflows['source']=self.source
@@ -29,13 +29,13 @@ class Window(QMainWindow):
         from .precision_page import PrecisionPage
         self.sessions={'capture':CapturePage(backend_python,modules,self.workspace,self),'real_sim':RealSimPage(backend_python,modules,self.workspace,self),'precision':PrecisionPage(backend_python,modules,self.workspace,self)}
         self.sessions['precision'].profile_saved.connect(self.precision_saved)
-        self.pipeline=QWidget();outer=QVBoxLayout(self.pipeline);outer.setContentsMargins(12,12,12,12);outer.setSpacing(16)
+        self.pipeline=QWidget();outer=QVBoxLayout(self.pipeline);outer.setContentsMargins(4,4,4,4);outer.setSpacing(6)
         header=QWidget();header.setObjectName('dashboardHeader');header_layout=QHBoxLayout(header);title_box=QVBoxLayout();brand=QLabel('SO-101  /  WORKSPACE');brand.setObjectName('eyebrow');title_box.addWidget(brand)
         self.dashboard_title=QLabel('Source Demo');self.dashboard_title.setObjectName('dashboardTitle');title_box.addWidget(self.dashboard_title);header_layout.addLayout(title_box,1)
         self.engine_stack=QStackedWidget();self.engine_stack.setMaximumWidth(180);self.engine_stack.setMaximumHeight(50);header_layout.addWidget(self.engine_stack)
         self.settings_toggle=QPushButton('실행 설정');self.settings_toggle.setCheckable(True);self.settings_toggle.setChecked(True);self.settings_toggle.toggled.connect(self.toggle_settings);header_layout.addWidget(self.settings_toggle);outer.addWidget(header)
-        body=QHBoxLayout();body.setSpacing(16);outer.addLayout(body,1)
-        self.navigation_panel=QWidget();self.navigation_panel.setObjectName('navigationPanel');self.navigation_panel.setFixedWidth(200);nav=QVBoxLayout(self.navigation_panel);label=QLabel('WORKFLOW');label.setObjectName('eyebrow');nav.addWidget(label)
+        body=QHBoxLayout();body.setSpacing(4);outer.addLayout(body,1)
+        self.navigation_panel=QWidget();self.navigation_panel.setObjectName('navigationPanel');self.navigation_panel.setFixedWidth(220);nav=QVBoxLayout(self.navigation_panel);label=QLabel('WORKFLOW');label.setObjectName('eyebrow');nav.addWidget(label)
         self.section=QComboBox();self.section.addItems(['Sim 작업 파이프라인','Real']);nav.addWidget(self.section)
         self.navigation=QListWidget();self.navigation.setObjectName('stageNavigation');nav.addWidget(self.navigation,1)
         self.curation_shortcut=QPushButton('Data Curation');self.curation_shortcut.clicked.connect(lambda:self.navigation.setCurrentRow(self.page_rows['Data Curation']));nav.addWidget(self.curation_shortcut)
@@ -88,6 +88,8 @@ class Window(QMainWindow):
         if hasattr(page,'settings_scroll'):page.settings_scroll.setVisible(visible)
 
     def closeEvent(self,event):
+        capture=self.sessions['capture']
+        capture.after_materials_save=None
         active=[page for page in [*self.workflows.values(),*self.sessions.values()] if page.active()]
         if active:
             self.closing=True
@@ -98,6 +100,14 @@ class Window(QMainWindow):
         jobs=self.findChildren(BackendJob)
         if any(job.process.state()!=QProcess.ProcessState.NotRunning for job in jobs):
             self.statusBar().showMessage('현재 파일 작업 종료를 기다립니다…');event.ignore();QTimer.singleShot(500,self.close);return
+        if (capture.materials.has_unsaved_materials() and capture.materials.save_error
+                and not capture.materials.memo_timer.isActive()):
+            self.tabs.setCurrentWidget(capture)
+            self.statusBar().showMessage('Scene 입력 자동 저장 실패 · 저장을 다시 시도하세요.')
+            event.ignore()
+            return
+        if not capture.flush_materials():
+            self.statusBar().showMessage('Scene 입력 저장을 기다립니다…');event.ignore();QTimer.singleShot(500,self.close);return
         for page in self.workflows.values():page.timer.stop()
         for page in self.sessions.values():page.stop_timers()
         import shutil

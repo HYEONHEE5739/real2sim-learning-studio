@@ -11,14 +11,14 @@ import yaml
 from robot_learning_workbench.recipe import prepare_recipe,read_recipe
 from robot_learning_workbench.robot.registration import bind_configuration,save_configuration
 from robot_learning_workbench.ui.session_operations import real_sim_setup
-from test_real_sim_observation import observation_recipe
+from test_real_sim_observation import observation_recipe,saved_device_recipe
 
 R=Path(__file__).resolve().parents[2]
 
 
 def configured_scene(tmp_path):
     path,project,data=observation_recipe(tmp_path)
-    config=yaml.safe_load((R/'workbench_runs/devices/so101-pickplace/capture.yaml').read_text())
+    config=saved_device_recipe()
     config['execution'].update(device_source='memory')
     stored=save_configuration(tmp_path,'Reviewed Leader and Follower',config)
     bind_configuration(project.root,stored,tmp_path)

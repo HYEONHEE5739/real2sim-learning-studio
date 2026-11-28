@@ -1,4 +1,5 @@
 import copy
+from pathlib import Path
 import pytest
 
 from real2sim_builder import capture, observations
@@ -28,10 +29,15 @@ def test_original_rig_can_replay_only_against_its_checked_fixed_optical_derivati
     import json
     from test_robot_rig import build
     from real2sim_builder.candidate import Candidate
-    from real2sim_builder.evidence import import_robot_rig
+    from real2sim_builder.evidence import import_robot_rig, load_robot_rig, resolve_robot_rig_manifest
     from real2sim_builder.files import sha
 
     rig,(project,source,*_)=build(tmp_path)
+    source_rig = Path(rig['path']).parent
+    selected_rig = project.workspace/'robot_rigs/previous'
+    selected_rig.parent.mkdir(parents=True)
+    source_rig.rename(selected_rig)
+    rig = load_robot_rig(selected_rig/'rig.yaml')
     c=Candidate.create(project,'rig')
     import_robot_rig(c,rig['path'])
     scene=c.scene
@@ -40,11 +46,20 @@ def test_original_rig_can_replay_only_against_its_checked_fixed_optical_derivati
     mapping['sha256']=hashlib.sha256(json.dumps(mapping,sort_keys=True,separators=(',',':')).encode()).hexdigest()
     manifest={'robot':{'path':source.name},'files':{source.name:sha(source)},'joint_names':names,
               'joint_mapping':mapping,'joint_units':['rad']*len(names)}
-    proof=capture.alignment_rig_binding(project,scene,manifest,source.parent,rig)
+    original = Path(rig['path'])
+    archive = project.workspace/'robot_rigs/_archive_rigs'/original.parent.name
+    archive.parent.mkdir(parents=True)
+    original.parent.rename(archive)
+    expected = scene['robot_rig']['rig_sha256']
+    assert resolve_robot_rig_manifest(project, original)==original
+    with pytest.raises(ValueError, match='manifest changed'):
+        resolve_robot_rig_manifest(project, original, '0'*64)
+    archived = load_robot_rig(resolve_robot_rig_manifest(project, original, expected))
+    proof=capture.alignment_rig_binding(project,scene,manifest,source.parent,archived)
     assert proof['status']=='KINEMATICS_COMPATIBLE' and proof['camera_calibration']=='UNVERIFIED'
     for wrong in [dict(manifest, joint_units=['deg']*len(names)),
                   dict(manifest, files={source.name:'0'*64}),
                   dict(manifest, source_robot_sha256='0'*64),
                   dict(manifest, joint_names=names[::-1])]:
         with pytest.raises(ValueError):
-            capture.alignment_rig_binding(project,scene,wrong,source.parent,rig)
+            capture.alignment_rig_binding(project,scene,wrong,source.parent,archived)

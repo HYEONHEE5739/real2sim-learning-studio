@@ -81,7 +81,7 @@ _INPUTS={
  'scene_capture':({'project','camera_config'},{'device_profile','leader_device_profile','calibration_profile','leader_calibration_profile','robot_model','source_robot_model'}),
  'sdk_calibration':({'device_profile'},set()),
  'capture_session':({'project','device_profile','calibration_profile','camera_config','robot_model'},{'source_robot_model','leader_device_profile','leader_calibration_profile'}),
- 'paired_session':({'project','scene','engine_config','device_profile','calibration_profile','camera_config','robot_model'},{'source_robot_model','leader_device_profile','leader_calibration_profile'}),
+ 'paired_session':({'project','scene','engine_config','device_profile','calibration_profile','camera_config','robot_model'},{'source_robot_model','leader_device_profile','leader_calibration_profile','effective_calibration','device_effective_calibration'}),
  'teleoperation':({'device_profile','calibration_profile'},{'leader_device_profile','leader_calibration_profile','scene','camera_config'}),
  'source':({'scene'},{'device_profile','engine_config','resume_dataset','source_dataset'}),'annotation':({'dataset'},{'scene','engine_config'}),'datagen':({'scene','dataset'},{'resume_dataset','engine_config'}),
  'simulation_evaluation':({'scene','policy'},{'engine_config','resume_dataset','policy_contract'}),'real_evaluation':({'policy','device_profile'},{'scene','camera_config','calibration_profile','capture_session','policy_contract'}),
@@ -94,12 +94,12 @@ _EXEC={
  'scene_capture':({'device_source'},set()),
  'sdk_calibration':({'confirm_on_site'},{'timeout_s'}),
  'capture_session':({'device_source'},set()),
- 'paired_session':({'device_source'},set()),
+ 'paired_session':({'device_source'},{'sync_mode','device_effective_enabled'}),
  'teleoperation':({'mode'},{'max_frames','gripper_target_rad','max_gripper_delta_raw'}),
- 'source':(set(),{'single_task','episodes','num_episodes','resume','env_num','num_envs','headless','episode_time_s','reset_time_s'}),'annotation':({'mode'},{'env_num','num_envs','headless'}),
+ 'source':(set(),{'single_task','episodes','num_episodes','resume','env_num','num_envs','headless','episode_time_s','reset_time_s','device_effective_enabled'}),'annotation':({'mode'},{'env_num','num_envs','headless'}),
  'datagen':({'max_attempts','seed'},{'target_successes','num_episodes','resume','env_num','num_envs','headless','max_episode_steps','mimic_object','mimic_target'}),
  'simulation_evaluation':({'episodes','seed'},{'timeout_s','env_num','num_envs','headless','task_instruction'}),
- 'real_evaluation':({'episodes'},{'timeout_s','enable_motion','mode','task_instruction','max_frames','max_gripper_delta_raw'}),'train':({'mode'},set()),
+ 'real_evaluation':({'episodes'},{'timeout_s','enable_motion','mode','task_instruction','max_frames','max_gripper_delta_raw','device_effective_enabled'}),'train':({'mode'},set()),
  'offline_validation':(set(),{'batch_size','max_batches'}),'convert':(set(),{'task_instruction'}),'merge':(set(),{'task_instruction'}),
  'hub_upload':({'repo_type','parent_commit','private','confirm_upload'},set()),'hub_download':({'repo_type'},set()),'capture':(set(),{'episodes','mode','max_frames'}),
  'precision_calibration':({'mode'},set()),'real_sim':({'mode'},set())}
@@ -150,7 +150,7 @@ def _validate(data,path):
             if not isinstance(value,str) or len(value)!=40 or any(c not in '0123456789abcdef' for c in value):_fail(where,'resolved parent commit required',path)
         elif key=='seed':
             if type(value) is not int or not 0<=value<2**32:_fail(where,'uint32 integer required',path)
-        elif key in ('headless','enable_motion','resume','private','confirm_upload','confirm_on_site'):
+        elif key in ('headless','enable_motion','resume','private','confirm_upload','confirm_on_site','device_effective_enabled'):
             if type(value) is not bool:_fail(where,'boolean required',path)
         elif key in ('timeout_s','episode_time_s','reset_time_s'):
             if type(value) not in (int,float) or not math.isfinite(value) or (value<0 if key=='reset_time_s' else value<=0):_fail(where,'finite valid seconds required',path)
@@ -160,6 +160,8 @@ def _validate(data,path):
             if not isinstance(value,str)or not value.strip():_fail(where,'explicit Scene object ID required',path)
         elif key in ('task_instruction','single_task'):
             if not isinstance(value,str) or not value.strip():_fail(where,'explicit language instruction required',path)
+        elif key=='sync_mode':
+            if value not in ('effective_joint','ee_ik'):_fail(where,'effective_joint or ee_ik required',path)
         elif key=='mode':
             if value not in (('fake_all','observe_only','gripper_once') if stage=='teleoperation' else ('manual','auto') if stage=='annotation' else {'capture':('offline','observe_only','live_capture'),'precision_calibration':('offline',),'real_evaluation':('offline','observe_only','gripper_once','fake_all'),'real_sim':('offline',)}[stage] if stage in ('capture','precision_calibration','real_evaluation','real_sim') else ('scratch','finetune','resume')):_fail(where,'unsupported stage mode',path)
     if stage=='real_evaluation' and data['execution'].get('mode')=='observe_only' and data['execution']['episodes']!=1:
@@ -459,6 +461,14 @@ def prepare_recipe(doc,*,scene=None,tasks=None,inputs=None):
         key='isaac'if spec.engine=='isaaclab'else spec.engine
         settings=rows[0].get('engine_profiles',{}).get(key,{}).get('pose')
         if not settings or not(project.root/settings).resolve().is_relative_to(project.root)or(project.root/settings).resolve()!=Path(resolved['engine_config']['path']):_fail('inputs.engine_config','registered Native Pose configuration required for Real/Sim',doc.path)
+        sync_mode = spec.execution.get('sync_mode')
+        if bool(sync_mode) != ('effective_calibration' in resolved) or (sync_mode and key!='mujoco'):
+            _fail('execution.sync_mode','Effective sync requires an explicit calibration input and Native MuJoCo Pose',doc.path)
+        if sync_mode and resolved['effective_calibration']['kind']!='file':
+            _fail('inputs.effective_calibration','One verified calibration JSON file is required',doc.path)
+        if 'device_effective_calibration' in resolved and (
+                sync_mode or resolved['device_effective_calibration']['kind'] != 'file'):
+            _fail('inputs.device_effective_calibration','One device profile file without a Scene-specific sync mode is required',doc.path)
     if spec.stage in('source','annotation','datagen','simulation_evaluation','paired_session'):
         config=documents.get('engine_config')
         required_mode='pose'if spec.stage=='paired_session'else'physics'
@@ -470,6 +480,23 @@ def prepare_recipe(doc,*,scene=None,tasks=None,inputs=None):
     if scene is not None and 'scene' not in resolved:
         scene=load_scene(scene.root/'scene.json',expected=scene.identity)
         resolved['scene']=_freeze({'kind':'scene','path':str(scene.root/'scene.json'),'identity':_plain(scene.identity)})
+    if (scene is not None and spec.execution.get('device_effective_enabled', True)
+            and (spec.stage == 'source' and 'source_dataset' not in resolved
+                 or spec.stage == 'real_evaluation' and spec.execution.get('mode') in ('observe_only', 'offline', 'gripper_once'))):
+        from .robot.effective_profile import pipeline_profile, load_device_profile
+        selection = pipeline_profile(scene, resolved['device_profile']['path'],
+                                     configuration=resolved.get('source_device_configuration', {}).get('path'))
+        if selection:
+            path, origin, expected = selection
+            try:
+                entry = _artifact(path)
+                sha256 = entry['files'][path.name]
+                if expected is not None and sha256 != expected:
+                    raise ValueError('Packaged profile does not match the Scene manifest')
+                load_device_profile(path, expected_sha256=sha256)
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                _fail('inputs.device_effective_calibration', str(error), doc.path)
+            resolved['device_effective_calibration'] = _freeze({**entry, 'source': origin})
     expected=None
     if dataset is not None and spec.stage in ('annotation','datagen'):
         if any(e.start!=0 or (e.stop is not None and e.stop!=e.num_frames) for e in dataset.episodes):_fail('inputs.dataset','trimmed training view has no measured initial state at its new first frame',doc.path,code='REPLAY_INITIAL_UNAVAILABLE')
@@ -538,8 +565,8 @@ def prepare_recipe(doc,*,scene=None,tasks=None,inputs=None):
         if engine=='isaac'and spec.stage in('datagen','simulation_evaluation'):code_names+=['engines/isaac/annotation.py']
         if spec.stage in('datagen','simulation_evaluation')or engine=='isaac':code_names+=['generation/mimic.py']
         if spec.stage=='simulation_evaluation':code_names += ['learning/policy.py','learning/smol_compat.py']
-    if spec.stage in ('convert','merge'):code_names += ['data/lerobot.py','data/native.py','data/curation.py']
-    if spec.stage in ('train','offline_validation'):code_names += ['learning/train.py','learning/policy.py','learning/validate.py','learning/smol_compat.py','data/lerobot.py']
+    if spec.stage in ('convert','merge'):code_names += ['data/lerobot.py','data/native.py','data/curation.py','data/recording.py','robot/calibration.py']
+    if spec.stage in ('train','offline_validation'):code_names += ['learning/train.py','learning/policy.py','learning/validate.py','learning/smol_compat.py','data/lerobot.py','data/recording.py','robot/calibration.py']
     if spec.stage in ('hub_download','hub_upload'):code_names += ['learning/hub.py','learning/train.py']
     if spec.stage in ('capture','precision_calibration','real_evaluation','real_sim','teleoperation'):code_names += ['robot/teleoperation.py','robot/live.py','robot/offline.py','robot/configuration.py','robot/control.py','robot/calibration.py','robot/capture.py','robot/devices.py','learning/policy.py','learning/smol_compat.py']
     if spec.stage=='capture_session':code_names += ['robot/session.py','robot/supervised.py','robot/pairs.py','robot/snapshots.py','robot/session_devices.py','robot/telemetry.py','robot/configuration.py','robot/control.py','robot/calibration.py','robot/capture.py','robot/devices.py']
@@ -547,7 +574,10 @@ def prepare_recipe(doc,*,scene=None,tasks=None,inputs=None):
     if spec.stage in('capture_session','paired_session'):code_names+=['robot/teleop_loop.py']
     if spec.stage=='capture_session':code_names+=['robot/registration.py']
     if spec.stage=='paired_session':code_names+=['robot/real_sim.py','robot/scene_render.py','robot/render_transport.py','robot/render_worker.py','robot/session_devices.py','robot/configuration.py','robot/calibration.py','robot/devices.py','robot/registration.py','robot/capture.py','robot/snapshots.py','robot/pairs.py','robot/supervised.py','robot/control.py','robot/telemetry.py','engines/mujoco/model.py','engines/mujoco/state.py','engines/isaac/env_cfg.py','engines/isaac/state.py','engines/isaac/mdp.py','data/video.py']
-    if spec.stage=='source':code_names+=['scene_preparation.py','robot/registration.py']
+    if spec.stage=='source':code_names+=['scene_preparation.py','robot/registration.py','robot/capture.py']
+    if spec.stage=='real_evaluation':code_names.append('data/recording.py')
+    if 'device_effective_calibration' in resolved and spec.stage in ('source', 'real_evaluation'):
+        code_names.append('robot/effective_profile.py')
     if spec.stage=='paired_session':code_names+=['engines/mujoco/rendering.py','robot/pose_render.py']
     code_files={str(p):_sha(p.read_bytes()) for name in code_names if (p:=Path(__file__).parent/name).is_file()}
     if spec.stage in _SIM or spec.stage=='paired_session':

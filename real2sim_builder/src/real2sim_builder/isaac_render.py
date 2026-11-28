@@ -38,7 +38,7 @@ class IsaacRenderer:
         scene=render_scene(scene)
         from pxr import Gf,UsdGeom
         from .scene import world_pose
-        from .cameras import OPTICAL_TO_RENDER
+        from .cameras import OPTICAL_TO_RENDER, isaac_raster_intrinsics, set_usd_pinhole, usd_pinhole_properties
         if scene['assets']!=self.scene['assets']:raise ValueError('Renderer geometry changed; recompile explicitly')
         old={o['id']:o for o in self.scene['objects']}
         if set(old)!={o['id']for o in scene['objects']}:raise ValueError('Renderer object set changed')
@@ -71,6 +71,7 @@ class IsaacRenderer:
                 set_attr(shader,'inputs:diffuseColor',Gf.Vec3f(*(obj['color']['value']or[.5]*3)))
                 for field,default in(('roughness',.6),('metallic',0.)):
                     set_attr(shader,'inputs:'+field,float(obj.get('material',{}).get(field,{}).get('value',default)))
+        self.raster_intrinsics = {}
         for camera in scene['cameras']:
             name=camera['id'];w,h=camera['resolution']
             if name in self.resolutions and self.resolutions[name]!=[w,h]:raise ValueError('Isaac camera resolution changed; recompile explicitly')
@@ -81,15 +82,10 @@ class IsaacRenderer:
             if not UsdGeom.Xformable(native).GetOrderedXformOps():UsdGeom.Xformable(native).AddTransformOp()
             from .cameras import CLIP
             native.CreateClippingRangeAttr(Gf.Vec2f(*CLIP))
-            for attr in('FocalLength','HorizontalAperture','VerticalAperture','HorizontalApertureOffset','VerticalApertureOffset'):
-                getattr(native,'Create'+attr+'Attr')()
             pose=world_pose(scene,camera)@OPTICAL_TO_RENDER;k=np.asarray(camera['K']['value']);focal=10.
             set_attr(name,'xformOp:transform',Gf.Matrix4d(*pose.T.ravel().tolist()))
-            # Same USD pinhole convention as the exporter, including principal
-            # point offsets and unequal fx/fy. No centered-lens approximation.
-            for attr,val in {'focalLength':focal,'horizontalAperture':w/k[0,0]*focal,
-                    'verticalAperture':h/k[1,1]*focal,'horizontalApertureOffset':(w/2-k[0,2])/k[0,0]*focal,
-                    'verticalApertureOffset':(k[1,2]-h/2)/k[1,1]*focal}.items():set_attr(name,attr,float(val))
+            schema_k, self.raster_intrinsics[name] = isaac_raster_intrinsics(k, (w, h))
+            set_usd_pinhole(native.GetPrim(), schema_k, (w, h), usd_pinhole_properties(k, (w, h), focal))
         set_attr('AmbientLight','inputs:color',Gf.Vec3f(*scene['lights']['ambient']['value']))
         for light in scene['lights'].get('sources',[]):
             name='light_'+light['id']
@@ -131,16 +127,19 @@ class IsaacRenderer:
 
     def rgb(self,camera):
         from .cameras import distort_render
-        return distort_render(self.camera_views[camera],self._frame(camera)[0]['rgb'][...,:3])
+        return distort_render(self.camera_views[camera],self._frame(camera)[0]['rgb'][...,:3],
+                              source_K=self.raster_intrinsics[camera])
     def depth(self,camera):
         from .cameras import distort_render
-        return distort_render(self.camera_views[camera],self._frame(camera)[0]['distance_to_image_plane'][...,0],nearest=True)
+        return distort_render(self.camera_views[camera],self._frame(camera)[0]['distance_to_image_plane'][...,0],
+                              nearest=True, source_K=self.raster_intrinsics[camera])
     def mask(self,camera,obj):
         if obj not in{o['id']for o in self.scene['objects']}:raise ValueError('Unknown silhouette object')
         data,info=self._frame(camera);labels=(info or{}).get('idToLabels',{})
         ids=[int(key)for key,row in labels.items()if obj in str(row.get('class','')).split(',')]
         from .cameras import distort_render
-        return distort_render(self.camera_views[camera],np.isin(data['semantic_segmentation'][...,0],ids),nearest=True)
+        return distort_render(self.camera_views[camera],np.isin(data['semantic_segmentation'][...,0],ids),
+                              nearest=True, source_K=self.raster_intrinsics[camera])
     def render(self,scene):
         self.update_scene(scene);return {name:self.rgb(name)for name in self.cameras}
     def release_cameras(self):
@@ -226,10 +225,12 @@ def run_job(project,scene,folder,options,operation):
 
 
 def worker(folder):
-    from isaaclab.app import AppLauncher
     from .files import read,write
     folder=Path(folder);request=read(folder/'request.json');launcher=None
     try:
+        from .cameras import prepare_camera_schema
+        prepare_camera_schema()
+        from isaaclab.app import AppLauncher
         # Use SimulationApp's documented standalone default. All result files
         # are closed before close(); extension-by-extension USD shutdown can
         # deadlock with native semantic annotators in the installed runtime.

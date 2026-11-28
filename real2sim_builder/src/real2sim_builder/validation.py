@@ -100,6 +100,18 @@ def paired_diagnostics(project, observation, real, candidate, folder, scene=None
     path=local_path(project.root,baseline['path'])
     if sha(path)!=baseline['sha256']:raise ValueError('Runtime baseline modified after import')
     runtime=np.asarray(Image.open(path).convert('RGB'))
+    from .capture import pair_rectification
+    params = pair_rectification(baseline, observation['camera'], (real.shape[1], real.shape[0]))
+    if params is not None:
+        from .cameras import distort_render
+        # Builder observations retain their own pixel grid. Display the saved
+        # Pair on that grid without relabeling its original camera metadata.
+        rectification = observation.get('rectification')
+        target_k = rectification['newCameraMatrix'] if isinstance(rectification, dict) else params['raw_K']
+        target_d = [0.] * 5 if isinstance(rectification, dict) else params['raw_distortion']
+        camera = {'resolution': params['resolution'], 'K': {'value': target_k},
+                  'distortion': {'value': target_d}}
+        runtime = distort_render(camera, runtime, source_K=params['newCameraMatrix'])
     return {'real_runtime':compare(real,runtime,Path(folder)/'real_runtime'),
         'candidate_runtime':compare(candidate,runtime,Path(folder)/'candidate_runtime'),
         'identity':paired_identity(scene,observation,engine,project.root) if scene is not None else {'geometry_comparable':False,'reasons':['scene unavailable']},

@@ -390,10 +390,14 @@ def export_revision(project,*,destination,candidate=None,calibration=None,requir
         engines={};mapping={}
         from .cameras import pinhole_scene
         distorted=any(any(c['distortion']['value'])for c in working['cameras'])
-        if distorted:
+        rectification = {c['id']:dict(resolution=c['resolution'], raw_K=c['original_K']['value'],
+                                      raw_distortion=c['original_distortion']['value'], newCameraMatrix=c['K']['value'])
+                         for c in working['cameras'] if 'original_K' in c and not any(c['distortion']['value'])}
+        if distorted or rectification:
             write(staging/'camera_projection.json',{'schema':'real2sim.camera-projection/1',
-                'native_projection':'pinhole; Native Real/Sim renderer applies original distortion after rendering',
+                'native_projection':'pinhole; Real/Sim previews use the raw grid and new Pairs use the rectified grid',
                 'source_camera_calibration_changed':False,
+                **({'rectification':rectification} if rectification else {}),
                 'cameras':{c['id']:{'K':c['K']['value'],'resolution':c['resolution'],'distortion':c['distortion']['value']}for c in working['cameras']}})
         for engine,module,suffix in [('mujoco',mjcf,'.xml'),('isaac',usd,'.usda')]:
             target=staging/('scene'+suffix);mapping[engine]=module.export(pinhole_scene(working)if distorted else working,staging,target)
@@ -450,6 +454,10 @@ def export_revision(project,*,destination,candidate=None,calibration=None,requir
         write(staging/'calibration.json',calibration)
         write(staging/'scene.json',spec)
         write(staging/'authored_scene.json',working)
+        if joint_profile := working.get('reconstruction_state', {}).get('device_joint_calibration'):
+            from robot_learning_workbench.robot.effective_profile import FILENAME, joint_profile as verify_joint_profile
+            verify_joint_profile(joint_profile)
+            write(staging/FILENAME, joint_profile)
         from .evidence import scene_memo
         memo=scene_memo(project)
         if memo['sha256']!=signature['scene_memo_sha256']:raise ExportError('INPUT_CHANGED','scene_memo','Scene memo changed while exporting')

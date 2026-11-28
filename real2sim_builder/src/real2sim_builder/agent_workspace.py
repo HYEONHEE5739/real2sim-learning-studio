@@ -449,6 +449,8 @@ def freeze_inputs(project, seed, context, workspace, catalogue):
     model = seed.get('robot_model')
     if model:
         freeze_native({'path': model['path'], 'sha256': model['model_sha256']})
+    if profile := seed.get('reconstruction_state', {}).get('device_joint_calibration'):
+        write(inputs / 'effective_calibration.json', profile)
     write(trial / 'project.yaml', {'schema': 'real2sim.project/1', 'id': 'agent_experiment',
                                   'name': project.info['name']})
     write(trial / 'working/owner.json', {'schema': 'real2sim.builder-owner/1', 'project_id': 'agent_experiment'})
@@ -929,6 +931,33 @@ def _publish_draft(owner, receipt_path, staged, scene, parent, needs, scores=Non
     return receipt
 
 
+def bind_device_joint_calibration(project, seed):
+    """Pin the selected device's joint-only correction when creating a Scene."""
+    from robot_learning_workbench.robot.effective_profile import (
+        DeviceJointAdapter, configuration_mapping, device_profile_path, load_device_profile)
+    from robot_learning_workbench.robot.registration import bound_configuration
+    import numpy as np
+
+    state = seed.setdefault('reconstruction_state', {})
+    state.pop('device_joint_calibration', None)
+    model = seed.get('robot_model') or {}
+    try:
+        configuration = bound_configuration(project.root, project.workspace)
+        if not configuration or not device_profile_path(configuration).is_file():
+            return None
+        record = load_device_profile(device_profile_path(configuration))
+        if record['device_id'] != configuration.parent.name:
+            raise ValueError('Device effective calibration belongs to a different device')
+        urdf = (local_path(project.root, model['path']) if model
+                else configuration.parent / read(configuration)['inputs']['robot_model'])
+        mapping = model.get('mapping') or configuration_mapping(configuration)
+        DeviceJointAdapter(record, urdf, np.eye(4), mapping)
+    except (ImportError, OSError, ValueError, KeyError, TypeError) as error:
+        return str(error)
+    state['device_joint_calibration'] = record
+    return None
+
+
 def run_workspace(project, *, candidate, config, scene_state, refit_only):
     from scene_contract.naming import numbered_path
 
@@ -973,6 +1002,9 @@ def run_workspace(project, *, candidate, config, scene_state, refit_only):
             seed.setdefault('reconstruction_state', {})['input_image_ids'] = context['input_image_ids']
             if context.get('appearance_ids'):
                 seed['reconstruction_state']['appearance_ids'] = context['appearance_ids']
+            if not refit_only:
+                if issue := bind_device_joint_calibration(project, seed):
+                    context['device_joint_calibration_issue'] = issue
             owner.save(seed)
             seed_signature = project.signature(seed)
             catalogue = {row['manifest']: sha(local_path(project.root, row['manifest']))

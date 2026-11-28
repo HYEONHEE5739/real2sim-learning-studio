@@ -6,7 +6,7 @@ SCRIPT=r'''
 from pathlib import Path
 import sys
 from PyQt6.QtCore import QPoint
-from PyQt6.QtWidgets import QApplication,QPushButton
+from PyQt6.QtWidgets import QApplication,QPushButton,QScrollArea
 from robot_learning_workbench.ui.app import Window
 from robot_learning_workbench.ui.jobs import BackendJob
 app=QApplication([]);root=Path(sys.argv[1]);BackendJob.start=lambda *a,**k:None
@@ -71,6 +71,9 @@ for size in[(1280,720),(1650,920),(1920,1080)]:
  assert abs(controls[-1].mapTo(p,QPoint()).x()+controls[-1].width()-right)<=2
  assert max(b.width()for b in controls)-min(b.width()for b in controls)<=2
  assert all(b.visibleRegion().boundingRect().height()==b.height()for b in controls)
- assert p.materials.width()>=240
+ sidebar=p.materials.parentWidget()
+ scroll=next(area for area in p.findChildren(QScrollArea) if area.widget() is sidebar)
+ margins=sidebar.layout().contentsMargins()
+ assert scroll.width()==240 and p.materials.width()==sidebar.width()-margins.left()-margins.right()
 w.close();settle()
 ''',tmp_path)

@@ -272,14 +272,15 @@ def infer(policy,pre,post,batch: dict,*,contract: dict,limits=None):
 def policy_inputs(plan,urdf_sha256):
     """Explicit live IO binding; external official Policies need no owned manifest."""
     from ..recipe import _plain
+    from ..data.recording import policy_joint_contract
+
     policy,pre,post,record=load_policy(plan.resolved_inputs['policy']['path'],device='cpu')
     if (hasattr(policy.config,'tokenizer_max_length') or hasattr(policy.config,'vlm_model_name') or hasattr(policy.config,'tokenizer_assets_repo')) and not plan.effective_settings['execution'].get('task_instruction'):raise DataError('POLICY_INCOMPATIBLE','task_instruction','Language-conditioned Policy needs explicit instruction')
     contract=record.get('control_contract') or _plain(plan.input_documents.get('policy_contract'))
     expected=dict(schema_version=1,scene_identity=_plain(plan.scene_identity),calibration_sha256=digest(_plain(plan.scene.calibration)),robot_model_sha256=urdf_sha256,
-        joint_order=list(JOINTS),pose_frame='robot_base',control_hz=30,policy_tensor_dtype='float32',
-        observation=dict(source='obs/policy/joint_pos',phase='pre_step',meaning='measured_model_joint_position',units=['rad']*6),
-        action=dict(source='joint_targets',phase='command_for_step_t',meaning='absolute_model_joint_position_target',units=['rad']*6),
-        cameras={n:dict(color='rgb',fps=30.,shape=[480,640,3]) for n in ('side','wrist')})
+        pose_frame='robot_base',control_hz=30,policy_tensor_dtype='float32',
+        cameras={n:dict(color='rgb',fps=30.,shape=[480,640,3]) for n in ('side','wrist')},
+        **policy_joint_contract())
     if contract and 'command_processing' in contract:expected['command_processing']={'position_target_policy':'saturation_inward_v1','training_target':'applied'}
     comparison=expected
     if plan.stage=='simulation_evaluation':

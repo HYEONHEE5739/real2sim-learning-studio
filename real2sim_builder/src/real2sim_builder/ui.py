@@ -13,10 +13,13 @@ from .project import Project,STAGES,read
 
 class Window(QMainWindow):
     def __init__(self,projects):
-        super().__init__();self.projects=Path(projects).resolve();self.projects.mkdir(parents=True,exist_ok=True)
+        super().__init__()
+        from .ui_theme import apply_style
+        apply_style(self)
+        self.projects=Path(projects).resolve();self.projects.mkdir(parents=True,exist_ok=True)
         self.project=None;self.worker_kind=None;self.process=QProcess(self);self.setWindowTitle('Real2Sim Builder');self.resize(1300,860)
         root=QWidget();self.setCentralWidget(root);layout=QVBoxLayout(root)
-        title=QLabel('Real2Sim Builder');title.setStyleSheet('font-size:26px;font-weight:600');layout.addWidget(title)
+        title=QLabel('Real2Sim Builder');title.setObjectName('dashboardTitle');layout.addWidget(title)
         split=QSplitter();layout.addWidget(split,1);home=QWidget();left=QVBoxLayout(home);split.addWidget(home)
         left.addWidget(QLabel('Projects'));self.list=QListWidget();left.addWidget(self.list);self.list.currentRowChanged.connect(self.selected)
         self.new_button=QPushButton('+ New Scene');self.new_button.clicked.connect(lambda:self.guard(self.new));left.addWidget(self.new_button)

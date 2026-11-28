@@ -58,20 +58,22 @@ def test_final_visual_rig_uses_its_name_without_claiming_calibration(rig_case):
 
 
 def test_named_rig_without_version_directory_is_discovered_and_selected(rig_case):
+    import shutil
     from robot_learning_workbench.scene_preparation import robot_variants,select_robot_rig
     project,rig,source,manifest=rig_case
-    previous=Path(rig['path']);named=project.workspace/'robot_rigs/so101_with_camera'
+    previous=Path(rig['path']);named=project.workspace/'robot_rigs/so101_wrist_cam'
     original_model_sha=rig['model']['sha256'];previous.parent.rename(named)
+    shutil.copytree(named,named.parent/'_archive_rigs/old_camera')
     path=named/'rig.yaml';record=read(path)
-    record.update(name='SO-ARM101 + Wrist Camera',status='FINAL_VISUAL_MODEL')
+    record.update(name='SO-101 Wrist Cam',status='FINAL_VISUAL_MODEL')
     write(path,record)
-    row=next(r for r in robot_variants(project.workspace)if r.get('rig')==str(path))
-    assert row['label']=='SO-ARM101 + Wrist Camera'
+    row,=[r for r in robot_variants(project.workspace) if r.get('rig')]
+    assert row['rig']==str(path) and row['label']=='SO-101 Wrist Cam'
     assert row['version']is None
     assert row['model_sha256']==original_model_sha
     assert row['calibration_status']=='uncalibrated'
     result=select_robot_rig(project.root,path)
-    assert result['robot_rig']['path']=='../../robot_rigs/so101_with_camera/rig.yaml'
+    assert result['robot_rig']['path']=='../../robot_rigs/so101_wrist_cam/rig.yaml'
     assert result['robot_rig']['sha256']==sha(path)
 
 
@@ -202,7 +204,7 @@ assert panel.robot_variant.currentIndex()==0 and events==['',rig]
 panel.load(dict(data,robot_variants=[]));app.processEvents()
 assert '확인 필요'in panel.robot_variant.currentText()
 assert panel.robot_variant.currentData()==rig and events==['',rig]
-panel.save.click();assert saved==[([],original)],saved
+assert panel.note_text()==original and not panel.has_unsaved_materials() and not saved
 assert not any(n in sys.modules for n in ['torch','mujoco','isaaclab','lerobot'])
 panel.close()
 '''

@@ -358,6 +358,18 @@ training_dataset/            # 명시 materialization 후 official Parquet·MP4�
 - 자동 Annotation은 B01 MuJoCo physical grasp post tick 222→저장 frame 223, Isaac 221→222다. 수동 Annotation의 mark frame·Mimic boundary와 물리 최초 판정 tick은 별개다. 최종 post-step placement를 마지막 action frame에 표시한 경우도 event의 원천/phase를 남긴다. 일반 과거 signal을 한 칸 이동해 물리 tick을 만들어내지 않는다.
 - 영상은 각 카메라 frame ordinal·원래 timestamp clock·상대 MP4 PTS·SHA로 연결한다. ordinal은 검증 후 도출 가능하지만 센서 동기 시각이나 손실된 미압축 RGB를 복원했다는 뜻은 아니다.
 
+### SO-101 joint data contract
+
+관절 순서는 `shoulder_pan, shoulder_lift, elbow_flex, wrist_flex, wrist_roll, gripper`다. URDF 관절축과 Precision 프로필의 부호 있는 `rad_per_count`가 양의 방향을 결정한다. SDK의 팔 관절은 도, 그리퍼는 `0–100` 퍼센트이며, 이 값과 homed encoder count는 장치 경계에서 처리한다.
+
+| 구간 | 관측과 명령 |
+|---|---|
+| Scene Prepare · Real/Sim | `q_measured`는 Follower의 모델 rad 6개다. 원본 관측은 리미트 밖에서도 보존한다. Leader 수치는 별도 Precision 매핑으로 변환한다. |
+| Source Demo | Leader 모델 rad에 B-10을 적용해 Sim 목표를 계산한다. 두 엔진 모두 실행 URDF 리미트를 적용하고, 원 Leader·요청·적용 목표를 각각 기록한다. `collection/state`, `collection/action`의 마지막 칸은 레거시 표시용 `[0,1]` 값이다. |
+| Mimic/DataGen · LeRobot | Mimic의 7열 `actions` 끝은 절대 그리퍼 rad이며, 함께 저장된 6열 `joint_targets`의 그리퍼와 대조한다. `observation.state`는 pre-step `obs/policy/joint_pos`, `action`은 적용한 `joint_targets`이다. 둘 다 6축 모델 rad이며 공식 Dataset의 feature 이름·순서를 검증한다. |
+| 학습 · Sim 평가 | 정책의 전·후처리기가 정규화와 역정규화를 수행한다. 시뮬레이터는 역정규화된 절대 모델 rad를 받으며 URDF 리미트를 검사한다. |
+| Real Evaluation | B-10으로 Follower 측정값을 정책의 모델 rad로 변환하고, 정책 후처리 출력에 B-10 역변환을 적용한다. 출력을 URDF와 모터 범위의 교집합으로 제한한다. Workspace에는 관측과 명령 미리보기를 기록한다. CLI 단발 시험은 B-10이 건드리지 않는 그리퍼 축만 기존 승인·인코더 검사를 거쳐 전송할 수 있다. |
+
 Annotation은 원본 Dataset을 수정하지 않고 새 결과를 만든다. 실제 재시뮬레이션에서 새 관측/영상이 만들어졌다면 원본과 동일하다고 참조하지 않는다. Curation의 순수 subset/annotation-only 부가 결과는 불변 input Episode를 ID/hash로 참조하여 큰 배열/영상을 복사하지 않을 수 있다. 공유용 독립 export 시 필요한 참조를 materialize하고 누락을 검사한다.
 
 Resume는 이전 자료를 읽기 전용 입력으로 두고 새 run/segment를 만든다. Scene/Calibration/active objects/Task 함수·기록 의미·입력 Dataset identity를 비교한다. 기존 완료 Native segment는 새 출력에 hardlink하며 이전 파일을 재작성하지 않는다. Source partition 잠금, DataGen 동일 annotated input 요구 등 기존 규칙은 유지한다. RNG state/seed stream·completed budget 등 기존 재개에 필요한 값을 보존한다. 이는 Episode 경계 재개이며 실행 중 물리 상태의 임의 tick 재개를 새로 약속하지 않는다.

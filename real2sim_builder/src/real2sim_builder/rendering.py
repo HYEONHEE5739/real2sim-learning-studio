@@ -497,7 +497,7 @@ class Renderer:
 
     def update_scene(self,scene):
         """Update one posed observation; asset geometry/units remain compiled."""
-        from .cameras import OPTICAL_TO_RENDER
+        from .cameras import OPTICAL_TO_RENDER, mujoco_intrinsics
         from .scene import world_pose
         from scipy.spatial.transform import Rotation
         from .calibration.geometry import parts
@@ -543,7 +543,7 @@ class Renderer:
             if self.resolutions[camera['id']]!=[w,h]and camera['id']in self.renderers:self.renderers.pop(camera['id']).close()
             self.resolutions[camera['id']]=[w,h];self.model.cam_resolution[cid]=[w,h];self.model.cam_sensorsize[cid]=[w,h]
             self.model.vis.global_.offwidth=max(self.model.vis.global_.offwidth,w);self.model.vis.global_.offheight=max(self.model.vis.global_.offheight,h)
-            self.model.cam_intrinsic[cid]=[k[0,0],k[1,1],w/2-k[0,2],k[1,2]-h/2]
+            self.model.cam_intrinsic[cid]=mujoco_intrinsics(k, (w, h))
         self.camera_views={c['id']:c for c in scene['cameras']}
         self.mj.mj_forward(self.model,self.data)
 

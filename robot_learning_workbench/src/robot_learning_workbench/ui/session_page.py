@@ -3,9 +3,9 @@ from scene_contract.naming import numbered_path
 import json,math,time
 from pathlib import Path
 import yaml
-from PyQt6.QtCore import Qt,QSize
+from PyQt6.QtCore import Qt,QSize,QProcess
 from PyQt6.QtGui import QImage,QPixmap
-from PyQt6.QtWidgets import QWidget,QVBoxLayout,QHBoxLayout,QGridLayout,QLabel,QPushButton,QComboBox,QFileDialog,QInputDialog,QPlainTextEdit,QScrollArea
+from PyQt6.QtWidgets import QWidget,QVBoxLayout,QHBoxLayout,QGridLayout,QLabel,QPushButton,QComboBox,QFileDialog,QInputDialog,QPlainTextEdit,QScrollArea,QAbstractItemView,QMessageBox
 from .view import LiveCameraView,LiveSessionLayout,LiveCameraArea
 from .session_client import SessionClient
 from .device_setup import DeviceSetup
@@ -16,26 +16,28 @@ from .theme import action_icon
 
 class CapturePage(QWidget):
     def __init__(self,python,modules,workspace,parent=None):
-        super().__init__(parent);self.setObjectName('sessionPage');self.workspace=Path(workspace);self.project=None;self.last_progress={};self.finishing=False;self.materials_saving=False;self.project_buttons=[]
+        super().__init__(parent);self.setObjectName('sessionPage');self.workspace=Path(workspace);self.project=None;self.last_progress={};self.finishing=False;self.project_buttons=[]
+        self.materials_write = None
+        self.after_materials_save = None
+        self.capture_removal_pending = False
         self.client=SessionClient(python,modules,self);self.settings=DeviceSetup(workspace,python,modules,self);self.job=BackendJob(python,self);self.job.finished.connect(self.project_result);self.job.process.stateChanged.connect(lambda _:self.buttons(self.client.running))
         self.client.progress.connect(self.update_progress);self.client.received.connect(self.event_received);self.client.preview.connect(self.show_preview);self.client.error.connect(self.show_error);self.client.terminal.connect(self.ended)
         self.settings.calibration_client.terminal.connect(self.calibration_ended);self.request_control=False;self.start_pending=False
         self.session_layout=LiveSessionLayout(self);layout=self.session_layout.content_layout
         title=QLabel('1. Scene Prepare');title.setObjectName('dashboardTitle');self.session_layout.header.insertWidget(0,title)
-        subtitle=QLabel('새 프로젝트를 만들고 초기 입력·실측 이미지·Scene 메모를 모읍니다.');layout.addWidget(subtitle)
         project_row=QHBoxLayout();layout.addLayout(project_row);project_row.addWidget(QLabel('Project'))
         self.project_combo=QComboBox();self.project_combo.addItem('새 프로젝트를 만드세요',None);self.project_combo.setMinimumWidth(220);project_row.addWidget(self.project_combo,1)
         for label,fn in [('새 프로젝트',self.new_project),('프로젝트 열기',self.choose_project)]:
             button=QPushButton(label);button.clicked.connect(fn);project_row.addWidget(button);self.project_buttons.append(button)
         self.project_path=QLabel('Project를 선택하세요');self.project_path.setObjectName('mutedLabel');project_row.addWidget(self.project_path,1)
         self.project_combo.currentIndexChanged.connect(self.select_project)
-        body=QHBoxLayout();layout.addLayout(body,1);left=QVBoxLayout();left.setSpacing(6);body.addLayout(left,4);side=QWidget();side.setObjectName('navigationPanel');side.setMaximumWidth(310);right=QVBoxLayout(side);scroll=QScrollArea();scroll.setWidgetResizable(True);scroll.setWidget(side);scroll.setMinimumWidth(280);scroll.setMaximumWidth(330);body.addWidget(scroll,1)
-        self.camera_area=LiveCameraArea();grid=QGridLayout(self.camera_area);grid.setContentsMargins(0,0,0,0);left.addWidget(self.camera_area,5);self.session_layout.set_camera(self.camera_area);self.session_layout.set_action_area(self.camera_area);self.previews={};self.camera_labels={}
+        body=QHBoxLayout();body.setSpacing(4);layout.addLayout(body,1);left=QVBoxLayout();left.setSpacing(4);body.addLayout(left,1);side=QWidget();side.setObjectName('navigationPanel');right=QVBoxLayout(side);scroll=QScrollArea();scroll.setWidgetResizable(True);scroll.setWidget(side);scroll.setFixedWidth(240);body.addWidget(scroll)
+        self.camera_area=LiveCameraArea();grid=QGridLayout(self.camera_area);grid.setContentsMargins(0,0,0,0);grid.setSpacing(4);left.addWidget(self.camera_area,5);self.session_layout.set_camera(self.camera_area);self.session_layout.set_action_area(self.camera_area);self.previews={}
         names=('side','wrist')
         for i,name in enumerate(names):
-            panel=QWidget();panel.setObjectName('previewCard');box=QVBoxLayout(panel);box.setContentsMargins(6,6,6,6);label=QLabel(('SIM 'if name.startswith('sim_')else'REAL ')+name.replace('sim_','').upper()+' · 연결 대기');label.setObjectName('previewTitle');box.addWidget(label)
-            view=LiveCameraView('영상 없음',title='REAL '+name.upper());view.setMinimumHeight(160);view.setObjectName('cameraView');box.addWidget(view,1);self.previews[name]=view;self.camera_labels[name]=label
-            grid.addWidget(panel,0,i)
+            view=LiveCameraView('영상 없음',title='REAL '+name.upper())
+            view.setMinimumHeight(160);self.previews[name]=view
+            grid.addWidget(view,0,i)
         state_row=QHBoxLayout();left.addLayout(state_row);state_row.addWidget(QLabel('로봇 상태 (Follower Feedback)'));self.state=QLabel('DISCONNECTED');state_row.addWidget(self.state,1)
         joints=QHBoxLayout();left.addLayout(joints);self.joint_labels=[]
         for name in('Shoulder Pan','Shoulder Lift','Elbow Flex','Wrist Flex','Wrist Roll','Gripper'):
@@ -52,18 +54,34 @@ class CapturePage(QWidget):
         self.operation_message=QLabel();self.operation_message.setWordWrap(True);left.addWidget(self.operation_message);self.operation_message.hide()
         from .snapshot_table import SnapshotTable
         self.history_toggle=QPushButton('촬영 기록')
+        self.history_toggle.setObjectName('ghostAction')
         self.history_panel=QWidget();history=QVBoxLayout(self.history_panel);history.setContentsMargins(0,0,0,0)
         self.snapshot_table=SnapshotTable(parent=self);self.snapshot_table.error.connect(self.show_error);history.addWidget(self.snapshot_table)
+        self.snapshot_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.snapshot_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        history_actions=QHBoxLayout();history.addLayout(history_actions);history_actions.addStretch()
+        self.clean_missing_button=QPushButton('누락 참조 정리')
+        self.clean_missing_button.clicked.connect(lambda:self.request_capture_removal(missing=True))
+        history_actions.addWidget(self.clean_missing_button)
+        self.remove_captures_button=QPushButton('선택 캡처 삭제')
+        self.remove_captures_button.clicked.connect(self.request_capture_removal)
+        history_actions.addWidget(self.remove_captures_button)
+        self.history_status=QLabel();self.history_status.setTextFormat(Qt.TextFormat.PlainText)
+        self.history_status.setWordWrap(True);self.history_status.hide()
+        history.addWidget(self.history_status)
+        self.snapshot_table.itemSelectionChanged.connect(self.capture_history_actions)
         self.session_layout.set_history(self.history_toggle,self.history_panel,self.snapshot_table)
         self.settings_button=QPushButton('장치 설정');self.settings_button.clicked.connect(self.edit_settings);project_row.addWidget(self.settings_button)
         self.device_state=QLabel('저장 구성 선택 · 자동 연결 없음');self.device_state.setWordWrap(True);left.insertWidget(0,self.device_state)
         self.materials=SceneInputs(workspace,self);right.addWidget(self.materials,1);self.materials.saveRequested.connect(self.store_materials)
+        self.materials.reconstructionRequested.connect(self.request_reconstruction)
         self.materials.robotRigRequested.connect(self.select_robot_rig)
         self.materials.backend_python=python
         self.input_button=self.materials.add;self.notes=self.materials.notes;self.save_materials=self.materials.save
+        self.notes.textChanged.connect(lambda:self.buttons(self.client.running))
         right.addStretch(1);self.session_label=QLabel('세션 없음');self.session_label.setWordWrap(True);right.addWidget(self.session_label)
         note=QLabel('종료: 로봇·카메라 연결 해제, Torque 유지');note.setWordWrap(True);note.setObjectName('mutedLabel');right.addWidget(note)
-        self.diagnostics_button=QPushButton('진단 로그');self.log=QPlainTextEdit();self.log.setReadOnly(True)
+        self.diagnostics_button=QPushButton('진단 로그');self.diagnostics_button.setObjectName('ghostAction');self.log=QPlainTextEdit();self.log.setReadOnly(True)
         self.log_dialog=self.session_layout.add_popup(self.diagnostics_button,self.log,'진단 로그',(1000,600))
         self.buttons(False)
         self.catalog_job=BackendJob(python,self);self.catalog_job.finished.connect(self.projects_loaded)
@@ -71,20 +89,21 @@ class CapturePage(QWidget):
     def active(self):return self.client.active()or self.settings.calibration_client.active()
     def cancel_run(self):self.start_pending=False;self.request_control=False;self.client.cancel();self.settings.calibration_client.cancel()
     def buttons(self,connected):
-        from PyQt6.QtCore import QProcess
-        idle=not self.active()and not self.finishing and self.job.process.state()==QProcess.ProcessState.NotRunning
+        idle=not self.active()and not self.finishing and self.materials_write is None and self.job.process.state()==QProcess.ProcessState.NotRunning
         connected=connected and not self.finishing and not self.client.cancel_requested
         progress=self.last_progress
         starting=self.request_control or self.start_pending
         restart=not starting and connected and progress.get('session_state')=='OBSERVING'and progress.get('teleoperation_available',False)and not progress.get('teleop_active',False)
-        self.connect_button.setEnabled(idle and self.project is not None and self.settings.saved_recipe is not None or restart)
+        inputs_saved=not self.materials.has_unsaved_materials()
+        self.connect_button.setEnabled(idle and self.project is not None and inputs_saved and self.settings.saved_recipe is not None or restart)
         self.connect_button.setText('Teleop 활성'if connected and progress.get('teleop_active')else'Teleop 시작 중…'if connected and starting else'Teleop 다시 시작'if restart else'연결됨'if connected else'연결 중…'if self.active()else'로봇 연결 · Teleop')
         reason=''
         if self.finishing:reason='현재 연결 종료를 기다리세요.'
         elif self.active():reason='현재 Session이 연결 중이거나 실행 중입니다.'
         elif not idle:reason='Project·장치 구성 불러오기를 기다리세요.'
         elif self.project is None:reason='위에서 Project를 선택하거나 새 프로젝트를 만드세요.'
-        elif self.settings.saved_recipe is None:reason='장치 설정에서 저장된 로봇·카메라 구성을 선택하고 저장하세요.'
+        elif not inputs_saved:reason='Scene 입력 자동 저장을 기다리세요.'
+        elif self.settings.saved_recipe is None:reason='장치 설정에서 저장된 로봇·카메라 구성을 선택하고 적용하세요.'
         self.connect_button.setToolTip((progress.get('teleoperation_reason')or reason)if connected else(reason or'연결 준비 후 Leader → Follower Teleop을 시작합니다.'));self.connection_hint.setText(reason)
         self.connection_hint.setVisible(bool(reason)and idle)
         self.capture_button.setEnabled(connected and progress.get('capture_request_allowed',False))
@@ -94,8 +113,53 @@ class CapturePage(QWidget):
         self.finish_button.setText('종료 중…'if self.finishing else'종료')
         self.finish_button.setEnabled(self.active()and not self.finishing)
         for button in self.project_buttons:button.setEnabled(idle)
-        self.settings.configuration.setEnabled(idle);self.materials.setEnabled(idle)
+        self.settings.configuration.setEnabled(idle)
+        self.materials.setEnabled(bool(self.project) and (idle or self.materials_write is not None and not self.active()))
         self.settings_button.setEnabled(idle);self.project_combo.setEnabled(idle)
+        self.capture_history_actions()
+
+    def selected_captures(self):
+        rows=[self.rows[index.row()] for index in self.snapshot_table.selectionModel().selectedRows()]
+        return [{'path':row['path'],'id':row['id']} for row in rows if row.get('path') and row.get('id')
+                and row.get('phase') in (None,'REGISTERED')]
+
+    def capture_history_actions(self):
+        idle=bool(self.project) and not self.active() and not self.finishing and not self.capture_removal_pending
+        idle=idle and self.job.process.state()==QProcess.ProcessState.NotRunning
+        selected=self.snapshot_table.selectionModel().selectedRows()
+        self.remove_captures_button.setEnabled(idle and bool(selected) and len(selected)==len(self.selected_captures()))
+        self.clean_missing_button.setEnabled(idle and bool((self.project or {}).get('missing_snapshots')))
+
+    def request_capture_removal(self, *, missing=False):
+        button=self.clean_missing_button if missing else self.remove_captures_button
+        if not button.isEnabled():
+            return
+        path=self.project['project']
+        captures=([{'path':folder} for folder in self.project['missing_snapshots']]
+                  if missing else self.selected_captures())
+        message=(f'원본 폴더가 없는 캡처 {len(captures)}건의 참조를 정리할까요?' if missing else
+                 f'선택한 캡처 {len(captures)}건을 촬영 기록에서 제외하고 보관 폴더로 옮길까요?')
+        yes=QMessageBox.StandardButton.Yes
+        no=QMessageBox.StandardButton.No
+        if QMessageBox.question(self.session_layout.history_dialog,button.text(),message,yes|no,no)!=yes:
+            return
+        if not button.isEnabled() or self.project['project']!=path:
+            return
+        self.capture_removal_pending=True
+        self.capture_history_actions()
+        try:
+            self.job.start('session_remove_captures',path=path,workspace=str(self.workspace),captures=captures,missing=missing)
+        except Exception as error:
+            self.project_result({'ok':False,'error':{'message':str(error)}})
+
+    def show_history_status(self,message):
+        self.history_status.setText(message)
+        self.history_status.setVisible(bool(message))
+
+    def update_history_count(self):
+        title=f'촬영 기록 ({len(self.rows)})'
+        self.history_toggle.setText(title)
+        self.session_layout.history_dialog.setWindowTitle(title)
     def projects_loaded(self,response):
         if not response.get('ok'):
             self.show_error(response.get('error',{}).get('message','Project 목록을 읽지 못했습니다.'));return
@@ -110,17 +174,79 @@ class CapturePage(QWidget):
         self.project_combo.setCurrentIndex(max(index,0));self.project_combo.blockSignals(False)
     def edit_settings(self):
         if self.active():return
-        self.settings.exec();self.buttons(False)
-        if self.project and self.settings.saved_recipe and not self.settings.dirty:
-            self.job.start('session_bind',path=self.project['project'],configuration=str(self.settings.saved_recipe),workspace=str(self.workspace))
-    def store_materials(self,files,notes):
-        if self.active():return
-        if not self.project:self.show_error('먼저 빈 Scene을 만들거나 선택하세요');return
-        self.materials_saving=True
-        self.job.start('session_materials',path=self.project['project'],files=files,notes=notes,workspace=str(self.workspace))
-    def select_robot_rig(self,path):
-        if self.active()or not self.project:return
-        self.job.start('session_robot_rig',path=self.project['project'],rig_path=path or None,workspace=str(self.workspace))
+        from PyQt6.QtWidgets import QDialog
+
+        previous = self.settings.saved_recipe
+        self.settings.project = self.project['project'] if self.project else None
+        if self.settings.exec() == QDialog.DialogCode.Accepted and self.settings.saved_recipe:
+            path = self.settings.saved_recipe
+            if self.project:
+                self.project['configuration_path'] = str(path)
+            self.device_state.setText('장치 구성 적용 · '+path.parent.name)
+        elif previous:
+            try:self.settings.load_recipe(previous)
+            except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError) as error:
+                self.settings.saved_recipe=None;self.show_error(str(error))
+        else:
+            self.settings.saved_recipe=None;self.settings.refresh_configurations()
+        self.buttons(False)
+    def request_reconstruction(self):
+        if self.project and not self.active():
+            self.run_after_saving(self.materials.open_reconstruction)
+
+    def run_after_saving(self,action):
+        if self.after_materials_save is None:
+            self.after_materials_save=action
+            self.continue_after_save()
+
+    def continue_after_save(self):
+        if self.flush_materials():
+            action,self.after_materials_save=self.after_materials_save,None
+            if action is not None:
+                action()
+
+    def store_materials(self,_files,_notes):
+        self.flush_materials()
+
+    def flush_materials(self):
+        self.materials.memo_timer.stop()
+        if self.materials_write is not None or self.job.process.state()!=QProcess.ProcessState.NotRunning:
+            return False
+        if not self.project or not self.materials.has_unsaved_materials():
+            return True
+        if self.active() or self.finishing:
+            return False
+        changes=self.materials.changes()
+        self.materials_write=changes
+        self.materials.set_saving(True)
+        self.buttons(False)
+        try:
+            self.job.start('session_materials',path=self.project['project'],**changes)
+        except Exception as error:
+            self.project_result({'ok':False,'error':{'message':str(error)}})
+        return False
+
+    def finish_materials_save(self,response):
+        changes,self.materials_write=self.materials_write,None
+        if not response.get('ok'):
+            self.after_materials_save=None
+            self.materials.memo_timer.stop()
+            message=response.get('error',{}).get('message','Project error')
+            self.materials.save_error=message
+            self.show_error(message)
+        else:
+            data=response['result']
+            self.project.update(data)
+            if self.materials.save_error and self.operation_message.text()==self.materials.save_error:
+                self.operation_message.clear();self.operation_message.hide()
+            self.materials.apply_saved(data,changes)
+        self.materials.set_saving(False)
+        self.buttons(False)
+        if response.get('ok') and (self.after_materials_save or not self.materials.memo_timer.isActive()):
+            self.continue_after_save()
+
+    def select_robot_rig(self,_path):
+        self.flush_materials()
     def choose_project(self):
         if self.active():return
         path=QFileDialog.getExistingDirectory(self,'Builder Project 선택',str(self.workspace/'scenes'))
@@ -128,41 +254,79 @@ class CapturePage(QWidget):
     def new_project(self):
         if self.active():return
         name,ok=QInputDialog.getText(self,'새 Builder Project','Project 이름')
-        if ok and name:self.job.start('session_new_project',directory=str(self.workspace/'scenes'),name=name)
+        if ok and name:
+            configuration = self.settings.saved_recipe
+            self.run_after_saving(lambda:self.job.start('session_new_project', directory=str(self.workspace/'scenes'), name=name,
+                                                        configuration=str(configuration) if configuration else None))
     def load_project(self,path):
         if self.active():raise ValueError('연결 중 Project를 변경할 수 없습니다')
+        self.run_after_saving(lambda:self._load_project(path))
+
+    def _load_project(self,path):
         self.project=None;self.settings.saved_recipe=None;self.snapshot_table.reset();self.materials.load({});self.project_path.setText('Scene 입력 검사 중…');self.buttons(False)
+        self.update_history_count();self.show_history_status('')
         for control in(self.project_combo,self.settings_button,self.materials,*self.project_buttons):control.setEnabled(False)
         try:self.job.start('session_project',path=str(path),workspace=str(self.workspace))
         except Exception as error:self.buttons(False);self.show_error(str(error))
     def select_project(self,index):
         if self.active():return
         path=self.project_combo.itemData(index)
+        current=self.project['project'] if self.project else None
+        if path==current:return
+        self.project_combo.blockSignals(True)
+        self.project_combo.setCurrentIndex(max(0,self.project_combo.findData(current)))
+        self.project_combo.blockSignals(False)
         if path is None:
-            self.project=None;self.settings.saved_recipe=None;self.snapshot_table.reset();self.materials.load({})
-            self.project_path.setText('Project를 선택하세요');self.device_state.setText('장치 설정에서 로봇/카메라를 선택하세요');self.buttons(False);return
-        if path and(self.project is None or path!=self.project['project']):self.load_project(path)
+            self.run_after_saving(self.deselect_project)
+        else:
+            self.load_project(path)
+
+    def deselect_project(self):
+        self.project=None;self.settings.saved_recipe=None;self.snapshot_table.reset();self.materials.load({})
+        self.project_combo.setCurrentIndex(0)
+        self.update_history_count();self.show_history_status('')
+        self.project_path.setText('Project를 선택하세요');self.device_state.setText('장치 설정에서 로봇/카메라를 선택하세요');self.buttons(False)
+
     def project_result(self,response):
-        if self.active():self.show_error('연결 중 Project 변경 결과를 적용하지 않습니다');return
-        if not response.get('ok'):self.materials_saving=False;self.buttons(False);self.show_error(response.get('error',{}).get('message','Project error'));return
+        if self.materials_write is not None:
+            self.finish_materials_save(response)
+            return
+        removing=self.capture_removal_pending
+        self.capture_removal_pending=False
+        if self.active():
+            self.show_error('연결 중 Project 변경 결과를 적용하지 않습니다');return
+        if not response.get('ok'):
+            message=response.get('error',{}).get('message','Project error')
+            if removing:self.show_history_status(message)
+            self.buttons(False);self.show_error(message);return
         data=response['result']
         if 'project'not in data:return
         changed=self.project is None or self.project['project']!=data['project']
         self.project=data
-        if changed or self.materials_saving:self.materials.load(data)
-        self.materials_saving=False
+        if changed:self.materials.load(data)
         if data.get('configuration_path'):
             try:self.settings.load_recipe(data['configuration_path']);self.device_state.setText('장치 구성 자동 복원 · '+Path(data['configuration_path']).parent.name+' · 연결 전 USB identity 재검사')
             except Exception as error:self.settings.saved_recipe=None;self.show_error(str(error))
         elif changed:self.settings.saved_recipe=None;self.device_state.setText('장치 설정에서 로봇/카메라를 선택하세요')
-        if changed:self.snapshot_table.reset()
+        removal=data.get('capture_removal')
+        if changed or removal:self.snapshot_table.reset()
         for row in data.get('snapshots',[]):self.snapshot_table.append(row)
-        self.history_toggle.setText(f'촬영 기록 ({len(self.rows)})')
-        if data.get('snapshot_errors'):self.show_error('일부 캡처를 불러오지 못했습니다:\n'+'\n'.join(data['snapshot_errors']))
+        self.update_history_count()
+        warning_prefix='일부 캡처를 불러오지 못했습니다'
+        warning=warning_prefix+'\n'+'\n'.join(data['snapshot_errors']) if data.get('snapshot_errors') else ''
+        status=''
+        if removal:
+            status=f"누락 참조 {removal['count']}건을 정리했습니다." if removal['missing'] else f"캡처 {removal['count']}건을 보관했습니다."
+        self.show_history_status('\n'.join(filter(None,(status,warning))))
+        if warning:self.show_error(warning)
+        elif removal or self.operation_message.text().startswith(warning_prefix):
+            self.operation_message.clear();self.operation_message.hide()
         self.project_combo.blockSignals(True)
         if self.project_combo.findData(data['project'])<0:self.project_combo.addItem(data['name'],data['project'])
         self.project_combo.setCurrentIndex(self.project_combo.findData(data['project']));self.project_combo.blockSignals(False);self.project_path.setText(Path(data['project']).name);self.project_path.setToolTip(data['project'])
         self.buttons(False)
+        if not self.materials.save_error and not self.materials.memo_timer.isActive():
+            self.continue_after_save()
     def connect_session(self):
         if not self.client.running:self.start_pending=False
         try:
@@ -216,11 +380,11 @@ class CapturePage(QWidget):
         for n,timing in p.get('camera_timing',{}).items():
             if timing:
                 skew=timing.get('joint_skew_ms');suffix=f' · Δt {skew:.0f}ms'if skew is not None else' · camera receipt'
-                self.camera_labels[n].setText(('FAKE 'if source=='memory'else'REAL ')+n.upper()+f" · 640×480 · {timing.get('received_fps',0)or 0:.1f}FPS · age {timing['age_ms']:.0f}ms"+suffix)
+                self.previews[n].set_camera_status(('FAKE 'if source=='memory'else'REAL ')+n.upper()+f" · 640×480 · {timing.get('received_fps',0)or 0:.1f}FPS · age {timing['age_ms']:.0f}ms"+suffix)
         if progress.get('capture_update'):
-            self.snapshot_table.append(progress['capture_update']);self.history_toggle.setText(f'촬영 기록 ({len(self.rows)})')
+            self.snapshot_table.append(progress['capture_update']);self.update_history_count()
         if 'snapshot'in progress:
-            self.snapshot_table.append(progress['snapshot']);self.history_toggle.setText(f'촬영 기록 ({len(self.rows)})')
+            self.snapshot_table.append(progress['snapshot']);self.update_history_count()
         if progress.get('error'):self.request_control=False;self.show_error(progress['error'])
         if self.request_control and state=='OBSERVING':
             self.request_control=False
@@ -245,12 +409,16 @@ class CapturePage(QWidget):
         self.teleop_hint.hide();self.capture_hint.hide();self.device_state.setText(self.state.text())
         if status in('completed','cancelled'):self.operation_message.clear();self.operation_message.hide()
         for name,view in self.previews.items():
-            view.clear();view.setText('연결 종료');self.camera_labels[name].setText('REAL '+name.upper()+' · 연결 종료')
+            view.clear();view.setText('연결 종료');view.set_camera_status('REAL '+name.upper()+' · 연결 종료')
         for label in self.joint_labels:label.setText(label.text().split('\n')[0]+'\n— rad\n—°')
+        if not self.materials.save_error:
+            self.flush_materials()
     @property
     def rows(self):return self.snapshot_table.rows
     def stop_timers(self):self.client.timer.stop();self.settings.calibration_client.timer.stop()
     def hideEvent(self,event):
         self.start_pending=False;self.request_control=False
         if self.client.running and self.client.stage=='capture_session':self.send('teleop_stop')
+        if not self.materials.save_error or self.materials.memo_timer.isActive():
+            self.flush_materials()
         super().hideEvent(event)

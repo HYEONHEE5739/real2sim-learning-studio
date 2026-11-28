@@ -160,6 +160,31 @@ def test_workspace_library_is_shared_but_scenes_and_exports_are_independent(tmp_
     assert verify_package(a.root/'exports/v1')and verify_package(b.root/'exports/v1')
 
 
+def test_archived_versions_are_hidden_and_cannot_be_reallocated(tmp_path):
+    from real2sim_builder.object_assets import list_object_assets, publish_object_asset, register_object_asset
+
+    project = Project.create(tmp_path/'scenes', 'Active scene')
+    legacy = Project.create(tmp_path/'scenes', 'Legacy scene')
+    source = asset_fixture(tmp_path/'source')
+    published_later = register_object_asset(legacy, source, asset_id='block', project_only=True)
+    shared = register_object_asset(project, source, asset_id='block')
+    local = register_object_asset(project, source, asset_id='block', project_only=True)
+    assert (shared['version'], local['version']) == ('v001', 'v002')
+
+    archive = tmp_path/'object_assets/_archive_old_objects'
+    for asset, root in ((shared, archive/'workspace'), (local, archive/'projects'/project.info['id'])):
+        stored = root/asset['asset_id']/asset['version']
+        stored.parent.mkdir(parents=True)
+        (project.root/asset['manifest']).parent.rename(stored)
+
+    assert list_object_assets(project) == []
+    with pytest.raises(ValueError, match='reserved by its archived manifest'):
+        publish_object_asset(legacy, published_later['manifest'])
+    next_asset = register_object_asset(project, source, asset_id='block', project_only=True)
+    assert next_asset['version'] == 'v003'
+    assert list_object_assets(project) == [next_asset]
+
+
 def test_workspace_asset_resolver_rejects_escape_and_symlink(tmp_path):
     from real2sim_builder.object_assets import register_object_asset
     from real2sim_builder.scene import local_path

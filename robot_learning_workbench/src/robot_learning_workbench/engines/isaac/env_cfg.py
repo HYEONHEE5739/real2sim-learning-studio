@@ -11,33 +11,7 @@ import math
 import numpy as np
 
 
-_PINHOLE_SCHEMA='OmniLensDistortionOpenCvPinholeAPI'
-_PINHOLE_PREFIX='omni:lensdistortion:opencvPinhole:'
-_PINHOLE_COEFFICIENTS=('k1','k2','p1','p2','k3','k4','k5','k6','s1','s2','s3','s4')
-
-
-def prepare_camera_schema():
-    """Register installed lens/PhysX schemas before Kit/the first USD Stage.
-
-    SchemaRegistry is process-local and caches its initial schema definitions.
-    Registering after a Package parser or Kit has opened a Stage is too late.
-    This is Child bootstrap only: no Kit import, install or calibration edits.
-    https://docs.omniverse.nvidia.com/kit/docs/omni.usd.schema.omni_lens_distortion/latest/index.html
-    """
-    from importlib.metadata import distribution,PackageNotFoundError
-    try:root=Path(distribution('isaacsim').locate_file('isaacsim/extscache'))
-    except PackageNotFoundError as error:
-        raise RuntimeError('NEEDS_RUNTIME: installed Isaac Sim lens schema resources are required')from error
-    plugins=list(root.glob('omni.usd.schema.omni_lens_distortion-*/usd_plugins'))
-    if len(plugins)!=1 or not(plugins[0]/'plugInfo.json').is_file():
-        raise RuntimeError('NEEDS_RUNTIME: one installed omni.usd.schema.omni_lens_distortion USD resource plugin is required')
-    physics=list(root.glob('omni.usd.schema.physx-*/plugins/PhysxSchema/resources'))
-    if len(physics)!=1 or not(physics[0]/'plugInfo.json').is_file():
-        raise RuntimeError('NEEDS_RUNTIME: one installed omni.usd.schema.physx resource plugin is required')
-    from pxr import Plug
-    Plug.Registry().RegisterPlugins(str(plugins[0]))
-    for resource in physics[0].parent.parent.glob('*/resources'):
-        Plug.Registry().RegisterPlugins(str(resource))
+from real2sim_builder.cameras import _PINHOLE_SCHEMA, _PINHOLE_PREFIX, _PINHOLE_COEFFICIENTS, prepare_camera_schema
 
 
 def _pinhole_properties(matrix, resolution, focal_length=24.):
@@ -49,13 +23,8 @@ def _pinhole_properties(matrix, resolution, focal_length=24.):
     if k[0,1]!=0 or k[1,0]!=0 or not np.array_equal(k[2],[0.,0.,1.]):raise ValueError('NOT_SUPPORTED: zero-skew homogeneous pinhole K required')
     if len(resolution)!=2 or any(type(n)is not int or n<=0 for n in resolution):raise ValueError('Positive integer Camera resolution required')
     if type(focal_length)not in(int,float)or not math.isfinite(focal_length)or focal_length<=0:raise ValueError('Positive finite USD focal length required')
-    width,height=resolution
-    # Same USD convention as Builder's exporter/IsaacRenderer. Physical camera
-    # attributes alone do not preserve these intrinsics in the installed Lab.
-    properties={'focal_length':focal_length,'horizontal_aperture':focal_length*width/k[0,0],
-        'vertical_aperture':focal_length*height/k[1,1],
-        'horizontal_aperture_offset':(width/2-k[0,2])*focal_length/k[0,0],
-        'vertical_aperture_offset':(k[1,2]-height/2)*focal_length/k[1,1]}
+    from real2sim_builder.cameras import usd_pinhole_properties
+    properties=usd_pinhole_properties(k, resolution, focal_length)
     with np.errstate(over='ignore',under='ignore'):
         native_k=k.astype(np.float32);native_properties=np.asarray(list(properties.values()),dtype=np.float32)
     if not np.isfinite(native_k).all()or native_k[0,0]<=0 or native_k[1,1]<=0 or not np.isfinite(native_properties).all()or np.any(native_properties[:3]<=0):
@@ -64,31 +33,8 @@ def _pinhole_properties(matrix, resolution, focal_length=24.):
 
 
 def _set_native_pinhole(sensor,matrix,resolution,properties):
-    """Same schema/attributes as Isaac Sim5.1 Camera.set_opencv_pinhole_properties.
-
-    Use the existing Lab sensor, not another SDK Camera/render product. Author
-    only its runtime session layer, never a referenced Scene or calibration.
-    """
-    from pxr import Gf,Usd,Tf
-    prim=sensor.GetPrim();stage=prim.GetStage()
-    try:can_apply=prim.CanApplyAPI(_PINHOLE_SCHEMA)
-    except Tf.ErrorException as error:raise NotImplementedError('NOT_SUPPORTED: native OpenCV pinhole schema unavailable')from error
-    if not can_apply:raise NotImplementedError('NOT_SUPPORTED: native OpenCV pinhole schema unavailable')
-    with Usd.EditContext(stage,stage.GetSessionLayer()):
-        if not prim.ApplyAPI(_PINHOLE_SCHEMA):raise NotImplementedError('NOT_SUPPORTED: cannot apply native OpenCV pinhole schema')
-        attributes={'omni:lensdistortion:model':'opencvPinhole',
-            _PINHOLE_PREFIX+'imageSize':Gf.Vec2i(*resolution)}
-        attributes.update({_PINHOLE_PREFIX+name:float(value)for name,value in
-            [('fx',matrix[0,0]),('fy',matrix[1,1]),('cx',matrix[0,2]),('cy',matrix[1,2])]})
-        attributes.update({_PINHOLE_PREFIX+name:0. for name in _PINHOLE_COEFFICIENTS})
-        # Physical USD attributes remain consistent for downstream inspection;
-        # RTX projection is driven by the lens schema, not aperture offsets.
-        for name,value in properties.items():
-            first,*rest=name.split('_')
-            attributes[first+''.join(word.capitalize()for word in rest)]=float(value)
-        for name,value in attributes.items():
-            attr=prim.GetAttribute(name)
-            if not attr or not attr.Set(value):raise NotImplementedError('NOT_SUPPORTED: cannot set Camera attribute '+name)
+    from real2sim_builder.cameras import set_usd_pinhole
+    set_usd_pinhole(sensor.GetPrim(), matrix, resolution, properties, schema=_PINHOLE_SCHEMA)
 
 
 def _native_pinhole_matrix(sensor,resolution):
@@ -288,6 +234,17 @@ def build_env_cfg(package,settings,*,runtime_directory,device='cuda:0',num_envs=
             for index in env_ids:
                 k=_native_pinhole_matrix(self._sensor_prims[index],(self.cfg.width,self.cfg.height))
                 self._data.intrinsic_matrices[index]=self._data.intrinsic_matrices.new_tensor(k)
+        def set_comparison_intrinsics(self, k):
+            from real2sim_builder.cameras import isaac_raster_intrinsics
+            resolution = (self.cfg.width, self.cfg.height)
+            properties = _pinhole_properties(k, resolution, self.cfg.spawn.focal_length)
+            schema_k, raster_k = isaac_raster_intrinsics(k, resolution)
+            sensor, = self._sensor_prims
+            _set_native_pinhole(sensor, schema_k, resolution, properties)
+            # The raw sensor buffer describes its actual grid. NativeRenderer
+            # exposes target K only after resampling that buffer.
+            self._data.intrinsic_matrices[0] = self._data.intrinsic_matrices.new_tensor(raster_k)
+            return raster_k
         def _update_poses(self,env_ids):
             if '/Robot/'not in self.cfg.prim_path:return super()._update_poses(env_ids)
             import torch

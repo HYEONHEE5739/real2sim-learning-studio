@@ -153,23 +153,10 @@ class ReconstructionDialog(QDialog):
             self.candidate.setAccessibleName('Scene 실행 기록')
             self.load_run_history(active,name)
         self.setWindowTitle('Agent Real2Sim · 정밀 정합' if refit else 'Agent Real2Sim · Scene 만들기');self.resize(800,830)
-        self.setStyleSheet('''
-QDialog { background:#0c1420; color:#e7eff8; }
-QLabel,QGroupBox { color:#e7eff8; background:transparent; }
-QGroupBox { background:#121f2e; border:1px solid #2d4259; border-radius:10px; margin-top:16px; padding:16px 12px 12px; font-weight:500; }
-QGroupBox::title { subcontrol-origin:margin; left:14px; padding:0 5px; }
-QComboBox,QPlainTextEdit { background:#0d1825; color:#e7eff8; border:1px solid #31465d; border-radius:7px; padding:7px; }
-QComboBox QAbstractItemView { background:#142334; color:#e7eff8; selection-background-color:#164c4d; selection-color:#63f4de; border:1px solid #39556d; outline:0; }
-QComboBox QAbstractItemView::item { background:#142334; color:#e7eff8; min-height:28px; }
-QComboBox QAbstractItemView::item:selected { background:#164c4d; color:#63f4de; }
-QPushButton { background:qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 #1d2c3d,stop:1 #14202e); color:#dce8f5; border:1px solid #344a62; border-radius:8px; padding:9px 14px; }
-QPushButton:hover { background:#243a4e; border-color:#00cbb6; }
-QPushButton:disabled { color:#7b91a7; background:#12202d; }
-QProgressBar { background:#102131; color:#c8dfef; border:1px solid #2b4257; border-radius:4px; }
-QProgressBar::chunk { background:#0b8f83; border-radius:4px; }
-''')
+        from .ui_theme import apply_style
+        apply_style(self)
         layout=QVBoxLayout(self);layout.setSpacing(14)
-        title=QLabel(self.windowTitle());title.setStyleSheet('font-size:22px;font-weight:600');layout.addWidget(title)
+        title=QLabel(self.windowTitle());title.setObjectName('dashboardTitle');layout.addWidget(title)
         cli=QGroupBox('Codex CLI');form=QVBoxLayout(cli);layout.addWidget(cli)
         self.login_status=QLabel('로그인 상태 확인 중…');form.addWidget(self.login_status)
         self.version=QLabel();form.addWidget(self.version)
@@ -203,6 +190,7 @@ QProgressBar::chunk { background:#0b8f83; border-radius:4px; }
         self.elapsed=QLabel();steps.addWidget(self.elapsed);self.elapsed.hide()
         row=QHBoxLayout();layout.addLayout(row)
         self.start=QPushButton('재정합 시작 / 이어서 실행' if refit else '새로 생성')
+        self.start.setObjectName('primaryAction')
         self.start.clicked.connect(lambda: self.run(fresh=not self.refit));row.addWidget(self.start)
         self.resume=None
         if not refit:
@@ -215,7 +203,7 @@ QProgressBar::chunk { background:#0b8f83; border-radius:4px; }
         self.file_recovery.clicked.connect(lambda: self.run(recover_from_files=True))
         self.file_recovery.hide()
         row.addWidget(self.file_recovery)
-        self.stop=QPushButton('중단');self.stop.clicked.connect(self.request_stop);self.stop.setEnabled(False);row.addWidget(self.stop)
+        self.stop=QPushButton('중단');self.stop.setObjectName('stopAction');self.stop.clicked.connect(self.request_stop);self.stop.setEnabled(False);row.addWidget(self.stop)
         self.evidence_button=QPushButton('제작 기록 / 결과 이미지 보기');self.evidence_button.clicked.connect(self.open_evidence);layout.addWidget(self.evidence_button)
         self.summary=QPlainTextEdit();self.summary.setReadOnly(True);self.summary.setMaximumHeight(150);layout.addWidget(self.summary)
         self.summary.hide()

@@ -132,13 +132,18 @@ def run(plan,*,events,commands):
         elif plan.stage=='real_evaluation':
             if plan.scene is None:raise ValueError('Explicit Scene required for offline Policy binding')
             from ..learning.policy import policy_inputs,observation_batch,infer
+            from .effective_profile import pipeline_policy_adapter, log_pipeline_correction
             from PIL import Image
             robot=plan.scene.scene['robot'];urdf=robot.get('model_sha256')
             if not urdf:
-                records=plan.scene.calibration['records'].values()
-                hashes={r['execution_model_sha256'] for r in records if r.get('kind')=='robot_residual' and r['application']['mode']=='baked'}
-                if len(hashes)!=1:raise ValueError('Explicit execution model identity required')
-                urdf=next(iter(hashes))
+                from ..data.native import file_sha256
+                from .calibration import execution_urdf
+                urdf=file_sha256(execution_urdf(plan.scene))
+            observation_mapper = mapper_from_scene(plan.scene, device['calibration_id'],
+                                                   role='follower', phase='device_observation')
+            adapter, correction = pipeline_policy_adapter(plan, observation_mapper)
+            report['joint_correction'] = correction
+            log_pipeline_correction(events, correction)
             policy,pre,post,record,contract=policy_inputs(plan,urdf)
             sample=samples[0];images={}
             from real2sim_builder.scene import local_path
@@ -146,9 +151,15 @@ def run(plan,*,events,commands):
                 name=image['camera'].removeprefix('real_')
                 if name not in ('side','wrist'):raise ValueError('Explicit Side/Wrist camera mapping required')
                 images[name]=np.asarray(Image.open(local_path(root,image['path'])).convert('RGB'))
-            batch=observation_batch(np.asarray(sample['q_measured']),images,joint_order=manifest['joint_names'],task=opts.get('task_instruction'))
+            measured = np.asarray(sample['q_measured'])
+            observation = adapter.real_to_sim(measured) if adapter else measured
+            batch=observation_batch(observation,images,joint_order=manifest['joint_names'],task=opts.get('task_instruction'))
             action=infer(policy,pre,post,batch,contract=contract)[0]
-            report['policy']={'step':record['step'],'action_model_rad':action.tolist(),'command_sent':False}
+            report['policy']={'step':record['step'],'action_model_rad':action.tolist(),'command_sent':False,
+                              'q_measured':measured.tolist(),'policy_observation_model_rad':observation.tolist()}
+            real_target = adapter.sim_to_real(action) if adapter else action
+            if adapter:
+                report['policy']['real_command_preview_rad'] = real_target.tolist()
             command_id=device.get('command_calibration_id')
             if not command_id:report.update(status='PARTIAL',command_binding='missing explicit device_command calibration ID')
             else:
@@ -165,7 +176,7 @@ def run(plan,*,events,commands):
                     if len(models)!=1 or file_sha256(models[0])!=mapper.profile['urdf_sha256']:raise ValueError('Command Calibration execution URDF identity differs')
                     try:
                         follower=_encoding_follower(profile,cfg,Path(plan.resolved_inputs['motor_calibration']['path']))
-                        _,native,checked=encode_model_target(action,follower=follower,model_bounds={n:s['limits'] for n,s in joint_specs(models[0]).items()})
+                        _,native,checked=encode_model_target(real_target,follower=follower,model_bounds={n:s['limits'] for n,s in joint_specs(models[0]).items()})
                     except (ValueError,DeviceError) as error:
                         _reject_command(plan,report,error)
                         raise

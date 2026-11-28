@@ -18,7 +18,7 @@ from ...data.native import NativeRun,native_api,load_catalog,digest,history,resu
 from ...data.video import AsyncVideoWriter
 
 
-from ...data.recording import pose7, record_frame, add_initial, collection_coordinates, command_summary, recorded_initial
+from ...data.recording import pose7, record_frame, add_initial, command_summary, recorded_initial
 from ...commands import control_commands, step_completed, command_channels
 from ...data.publication import publish_event
 from ...robot.configuration import create_leader
@@ -36,7 +36,7 @@ def initial_arrays(model,data,b):
     return {'articulation':{'robot':robot},'rigid_object':objects}
 
 
-def collect_episode(model,data,b,segment,*,episode_id,frames,read_target,events,commands,realtime=False,duration_s=None,env_index=0,plan=None):
+def collect_episode(model,data,b,segment,*,episode_id,frames,read_target,events,commands,realtime=False,duration_s=None,env_index=0,plan=None,joint_adapter=None):
     """Actual MuJoCo collection. read_target returns measured Leader model radians.
 
     Recorded input fixtures may supply the same boundary without opening a device;
@@ -72,14 +72,15 @@ def collect_episode(model,data,b,segment,*,episode_id,frames,read_target,events,
                     if deadline is not None:deadline+=time.monotonic()-started
                     continue
                 requested=np.asarray(read_target())
-                target=source_target(requested,b)
+                command=joint_adapter.real_to_sim(requested) if joint_adapter else requested
+                target=source_target(command,b)
                 requested=requested.astype(np.float64)
                 sample=read_sample(model,data,b,'pre_step',count,episode_id=episode_id,env_index=env_index,object_id=contact_object(plan)if plan else None);sample['signals']=dict(signals)
                 if plan:add_placement_points(plan,sample);update_signals(plan,sample,trackers,signals);record_metrics(episode,metrics(plan,sample),'pre_step')
                 fk.qpos[:]=data.qpos;fk.qpos[list(b.q_indices)]=target;mujoco.mj_forward(model,fk)
                 target_pose=np.eye(4);target_pose[:3,3]=fk.site_xpos[b.eef_id];target_pose[:3,:3]=fk.site_xmat[b.eef_id].reshape(3,3)
                 target_pose=np.linalg.inv(b.world_from_robot_base)@target_pose
-                record_frame(episode,sample,target_pose,target,time_s=float(data.time),requested=requested,base=b.world_from_robot_base,previous_pose=previous,command_requested=requested,command_limits=source_limits(b),signals=recorded_signals(signals))
+                record_frame(episode,sample,target_pose,target,time_s=float(data.time),requested=requested,base=b.world_from_robot_base,previous_pose=previous,command_requested=command,command_limits=b.limits,signals=recorded_signals(signals))
                 previous=target_pose
                 for camera,writer in videos.items():
                     writer.write(camera_rgb(renderer,data,camera))
@@ -114,7 +115,9 @@ def execution_contract(plan,b,cfg):
         model_sha256=b.model_sha256,urdf_sha256=b.urdf_sha256,active_objects=list(b.dynamic_objects),static_environment=[name for name in present_objects(plan.scene.scene,b.dynamic_objects) if name not in b.dynamic_objects],partition='unpartitioned',
         task_code=_plain(plan.effective_settings['task_modules_sha256']),workflow_code=workflow_sources(plan.effective_settings['code_files']),
         recording=dict(position_target_policy='saturation_inward_v1',joint_targets_role='applied',joint_order=list(JOINTS),units='m_rad_s',pose_frame='robot_base',observation_phase='pre_step',
-                       task_phase='post_step',collection_units=['rad']*5+['fraction'],collection_gripper_endpoints_rad=[0.,float(np.deg2rad(100))],fps=30,resolution=[640,480],codec='libx264',crf=18),
+                       task_phase='post_step',collection_units=['rad']*5+['fraction'],collection_gripper_endpoints_rad=[0.,float(np.deg2rad(100))],
+                       **({'collection_gripper_projection':'legacy_clipped_fraction'} if plan.stage=='source' else {}),
+                       fps=30,resolution=[640,480],codec='libx264',crf=18),
         rng_policy='entropy_placement_per_call_v1',
         model_config=_plain(model_config),placements={k:_plain(v) for k,v in plan.function_bindings.items() if v.kind=='placement'})
 
@@ -201,7 +204,8 @@ def run(plan,*,events,commands,leader=None):
     from ...recipe import verify_prepared_inputs
     from ...run import StageResult
     from ...data.native import collection_settings
-    from ...robot.calibration import JOINTS,values
+    from ...robot.capture import observed_positions
+    from ...robot.effective_profile import pipeline_joint_adapter, log_pipeline_correction
     verify_prepared_inputs(plan)
     if 'source_dataset' in plan.resolved_inputs:return run_recorded(plan,events=events,commands=commands)
     if plan.effective_settings['execution'].get('num_envs',1)>1:raise ValueError('Multi-env Source requires explicit independent recorded streams; no Leader broadcast')
@@ -209,9 +213,13 @@ def run(plan,*,events,commands,leader=None):
     opts=collection_settings(plan.effective_settings['execution'],plan.output_path,stage='source')
     if 'episode_time_s' not in opts or 'reset_time_s' not in opts:raise ValueError('Explicit Source episode_time_s/reset_time_s required')
     frames=max(1,int(np.ceil(opts['episode_time_s']*30)))
+    joint_adapter, correction = pipeline_joint_adapter(plan)
+    log_pipeline_correction(events, correction)
     model,b=build_model(plan.scene,cfg);data=mujoco.MjData(model);restore_episode(model,data,b,None)
     execution=execution_contract(plan,b,cfg)
     execution.update(episodes=opts['episodes'],episode_time_s=opts['episode_time_s'],reset_time_s=opts['reset_time_s'],device_identity=dict(plan.resolved_inputs['device_profile']))
+    if joint_adapter:
+        execution['effective_joint_profile_sha256'] = correction['sha256']
     previous=plan.resolved_inputs.get('resume_dataset');owner=None;device=leader;cancelled=False
     try:
         # Model/sensor construction and Resume validation precede motor activation.
@@ -227,7 +235,8 @@ def run(plan,*,events,commands,leader=None):
         device.activate()
         def read_target():
             native,_=device.read()
-            measured=values(device.precision_mapper.calibrated_to_observation(native,raw=device.last_raw))
+            measured=observed_positions(device.precision_mapper,native,raw=device.last_raw,
+                                        motor_specs=getattr(device,'motor_specs',None))
             return np.array([measured[n] for n in JOINTS])
         retry_state=None
         while count<opts['episodes']:
@@ -238,11 +247,13 @@ def run(plan,*,events,commands,leader=None):
             else:restore_episode(model,data,b,retry_state)
             # Retry object state is authoritative; the simulated robot starts at
             # the current Leader rather than the previous attempt's robot pose.
-            current=source_target(read_target(),b);data.qpos[list(b.q_indices)]=current;data.qvel[list(b.v_indices)]=0;data.ctrl[list(b.actuator_ids)]=current
+            measured=read_target()
+            current=source_target(joint_adapter.real_to_sim(measured) if joint_adapter else measured,b)
+            data.qpos[list(b.q_indices)]=current;data.qvel[list(b.v_indices)]=0;data.ctrl[list(b.actuator_ids)]=current
             data.qacc_warmstart[:]=0;data.qfrc_applied[:]=0;data.xfrc_applied[:]=0;mujoco.mj_forward(model,data)
             from ...robot.control import TargetRejected
             try:
-                ep,media,opaque,status=collect_episode(model, data, b, seg, plan=plan, episode_id=eid, frames=frames, read_target=read_target, events=events, commands=commands, realtime=True, duration_s=opts['episode_time_s'])
+                ep,media,opaque,status=collect_episode(model, data, b, seg, plan=plan, episode_id=eid, frames=frames, read_target=read_target, events=events, commands=commands, realtime=True, duration_s=opts['episode_time_s'], joint_adapter=joint_adapter)
             except TargetRejected as error:
                 seg.record_attempt(claim,status='failure',diagnostics={'category':'action_safety_rejection',**error.diagnostics})
                 seg.commit();raise
@@ -251,7 +262,7 @@ def run(plan,*,events,commands,leader=None):
                 seg.record_attempt(claim,status='cancelled' if status=='cancelled' else 'failure',diagnostics={'reason':status});seg.commit()
                 if status=='cancelled':cancelled=True;break
             else:
-                seg.write_episode(ep,episode_id=eid,metadata={'success_source':'recording_only','saturation':command_summary(ep),'initial_snapshot':opaque,'placements':placements,'initial_state_owner':'this_source_episode'},media=media)
+                seg.write_episode(ep,episode_id=eid,metadata={'success_source':'recording_only','saturation':command_summary(ep),'initial_snapshot':opaque,'placements':placements,'initial_state_owner':'this_source_episode','joint_correction':correction},media=media)
                 for path in media.values():Path(path).unlink()
                 seg.record_attempt(claim,status='success',episode_id=eid);seg.commit();count+=1;retry_state=None;publish_event(owner.root,eid,events)
             until=time.monotonic()+opts['reset_time_s'];control=dict(paused=False,steps=0,cancelled=False,marks=[],skipped=False,inactive=True)
@@ -268,17 +279,8 @@ def run(plan,*,events,commands,leader=None):
             if owner is not None:owner.close()
 
 
-def source_limits(b):
-    """Approved model/canonical Source gripper intersection; no physical approval."""
-    lower=b.limits[:,0].copy();upper=b.limits[:,1].copy()
-    lower[5]=max(lower[5],0.);upper[5]=min(upper[5],float(np.deg2rad(100)))
-    if lower[5]>upper[5]:raise ValueError('Model has no canonical gripper command range')
-    return np.column_stack((lower,upper))
-
-
 def source_target(requested,b):
-    from ...robot.control import checked_target
-    return command_target(checked_target(requested,limits=source_limits(b),applied_dtype=np.float64),b)
+    return command_target(requested,b)
 
 
 def run_recorded(plan,*,events,commands):

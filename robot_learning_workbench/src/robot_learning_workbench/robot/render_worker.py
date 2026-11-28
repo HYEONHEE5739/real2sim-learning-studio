@@ -25,10 +25,19 @@ def run(root):
         factory=create_pose_renderer if comparison else create_renderer
         startup['renderer_started']=time.monotonic_ns()
         with factory(view,root/'runtime')as renderer:
+            if 'effective_sync' in config:
+                renderer.configure_effective_sync(**config['effective_sync'])
+            correction = {'available': False}
+            if 'device_sync' in config:
+                try:
+                    name = renderer.configure_device_sync(**config['device_sync'])
+                    correction = {'available': True, 'name': name}
+                except (ImportError, OSError, ValueError, KeyError, TypeError) as error:
+                    correction['reason'] = str(error)
             startup['renderer_initialized']=time.monotonic_ns()
             interval=1/30 if comparison else renderer.control_dt_s
             atomic_json(root/'ready.json',{'ready':True,'identity':view.identity,'render_type':view.render_type,'physics_enabled':not comparison,
-                'startup_times_ns':startup,'renderer_times_ns':getattr(renderer,'initialization_times_ns',{})})
+                'startup_times_ns':startup,'renderer_times_ns':getattr(renderer,'initialization_times_ns',{}),'joint_correction':correction})
             last_target=None;next_step=time.monotonic();previous_job=None
             while not(root/'stop').exists():
                 request=None;capture=False
@@ -37,7 +46,10 @@ def run(root):
                     if not(root/name).is_file():continue
                     candidate=json.loads((root/name).read_text())
                     from real2sim_builder.scene import identifier
-                    if not {'id','q','requested_ns'}<=set(candidate)or set(candidate)-{'id','q','requested_ns'}:raise ValueError('Invalid render request')
+                    required = {'id','q','requested_ns'}
+                    if (not required <= set(candidate) or set(candidate)-required-{'correction_enabled'}
+                            or type(candidate.get('correction_enabled',False)) is not bool):
+                        raise ValueError('Invalid render request')
                     identifier(candidate['id'])
                     if candidate['id']!=seen.get(name):request=candidate;request_read_ns=time.monotonic_ns();capture=name=='capture.json';break
                 now=time.monotonic()
@@ -52,7 +64,10 @@ def run(root):
                 # an in-flight live render from frozen-render computation and IPC.
                 timing=dict(requested=request['requested_ns'],request_read=request_read_ns,
                     render_started=time.monotonic_ns(),previous_job=previous_job,png={})
-                result=renderer.render(last_target);timing['render_completed']=time.monotonic_ns();generation+=1;next_step=now+interval
+                if correction['available']:
+                    renderer.device_sync_enabled = request.get('correction_enabled', config['device_sync']['enabled'])
+                result=renderer.render(last_target,rectified=True) if capture else renderer.render(last_target)
+                timing['render_completed']=time.monotonic_ns();generation+=1;next_step=now+interval
                 folder=root/'captures'/request['id']if capture else root/'live'/str(generation%2);folder.mkdir(parents=True,exist_ok=True)
                 files={}
                 for name,rgb in result.pop('images').items():

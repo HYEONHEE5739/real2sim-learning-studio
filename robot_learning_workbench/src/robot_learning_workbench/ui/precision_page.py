@@ -7,6 +7,7 @@ from PyQt6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QFormLayout,QLabel,
     QComboBox,QPushButton,QLineEdit,QFileDialog,QDoubleSpinBox,QTableWidget,
     QTableWidgetItem,QPlainTextEdit,QScrollArea,QGroupBox,QHeaderView)
 from .session_client import SessionClient
+from .jobs import BackendJob
 
 
 class PrecisionPage(QWidget):
@@ -16,17 +17,25 @@ class PrecisionPage(QWidget):
         super().__init__(parent)
         self.workspace=Path(workspace);self.results={};self.pending={};self.latest={};self.selection_sent=False
         self.client=SessionClient(python,modules,self)
+        self.approval_job = BackendJob(python, self)
+        self.approval_job.finished.connect(self.effective_profile_saved)
         self.client.progress.connect(self.update_progress);self.client.error.connect(self.error)
         self.client.received.connect(self.received);self.client.terminal.connect(self.ended)
         layout=QVBoxLayout(self)
         title=QLabel('4. Precision Calibration');title.setObjectName('dashboardTitle');layout.addWidget(title)
         self.state=QLabel('연결하면 선택한 로봇의 전체 토크가 풀립니다. 로봇을 지지한 상태에서 연결하세요.');self.state.setWordWrap(True);layout.addWidget(self.state)
         scroll=QScrollArea();scroll.setWidgetResizable(True);layout.addWidget(scroll)
-        content=QWidget();body=QVBoxLayout(content);scroll.setWidget(content)
-        selection=QFormLayout();body.addLayout(selection)
+        content=QWidget();page=QVBoxLayout(content);scroll.setWidget(content)
+        page.setContentsMargins(0,0,0,0)
+        selection=QFormLayout();page.addLayout(selection)
         configuration=QHBoxLayout();self.configuration=QComboBox();configuration.addWidget(self.configuration,1)
         self.refresh_button=QPushButton('새로고침');configuration.addWidget(self.refresh_button)
         selection.addRow('장치 설정',configuration)
+        cards = QHBoxLayout();page.addLayout(cards,1)
+        hardware = QGroupBox('① 하드웨어 엔코더 보정')
+        cards.addWidget(hardware,1,Qt.AlignmentFlag.AlignTop)
+        body = QVBoxLayout(hardware)
+        selection=QFormLayout();body.addLayout(selection)
         self.role=QComboBox();self.role.addItem('Follower','follower');self.role.addItem('Leader','leader');selection.addRow('보정할 로봇',self.role)
         self.joint=QComboBox()
         for name,label in [('shoulder_pan','Shoulder Pan'),('shoulder_lift','Shoulder Lift'),('elbow_flex','Elbow Flex'),('wrist_flex','Wrist Flex'),('wrist_roll','Wrist Roll'),('gripper','Gripper')]:self.joint.addItem(label,name)
@@ -63,7 +72,21 @@ class PrecisionPage(QWidget):
         model_row=QHBoxLayout();self.model=QLineEdit();self.model_button=QPushButton('선택');model_row.addWidget(self.model,1);model_row.addWidget(self.model_button);details.addRow('기준 Robot Model (URDF)',model_row)
         self.measurement=QLabel('Raw / SDK Native · —');self.measurement.setWordWrap(True);advanced.addWidget(self.measurement)
         self.log=QPlainTextEdit();self.log.setReadOnly(True);self.log.setMaximumHeight(120);self.log.setMaximumBlockCount(200);advanced.addWidget(self.log)
-        body.addStretch()
+        simulation = QGroupBox('② Sim 관절 보정')
+        simulation.setFixedWidth(300)
+        cards.addWidget(simulation,0,Qt.AlignmentFlag.AlignTop)
+        sim_layout = QVBoxLayout(simulation)
+        hint = QLabel('B-10 등 검토한 프로필을 선택한 장치의 Sim 기본값으로 저장합니다.')
+        hint.setWordWrap(True)
+        sim_layout.addWidget(hint)
+        self.approve_effective = QPushButton('Sim 관절 보정 JSON 승인')
+        self.approve_effective.setObjectName('primaryAction')
+        self.approve_effective.clicked.connect(self.approve_effective_profile)
+        sim_layout.addWidget(self.approve_effective)
+        self.effective_saved_status = QLabel()
+        self.effective_saved_status.setWordWrap(True)
+        self.effective_saved_status.setObjectName('mutedLabel')
+        sim_layout.addWidget(self.effective_saved_status)
         self.refresh_button.clicked.connect(self.refresh);self.configuration.currentIndexChanged.connect(self.select_configuration);self.role.currentIndexChanged.connect(self.select_configuration);self.profile_button.clicked.connect(self.choose_profile)
         self.model_button.clicked.connect(self.choose_model);self.connect_button.clicked.connect(self.connect_session);self.disconnect.clicked.connect(self.cancel_run)
         self.joint.currentIndexChanged.connect(self.select_joint);self.angle.valueChanged.connect(self.show_measurement)
@@ -89,6 +112,7 @@ class PrecisionPage(QWidget):
             key='calibration_profile'if self.role.currentData()=='follower'else'leader_calibration_profile';profile=data.get('inputs',{}).get(key)
             self.profile_file.setText(str((Path(path).parent/profile).resolve())if profile else'')
             self.results.clear();self.saved_status.clear();self.show_references()
+            self.effective_saved_status.clear()
         except Exception as error:self.error(str(error));self.model.clear()
 
     def choose_model(self):
@@ -98,6 +122,32 @@ class PrecisionPage(QWidget):
     def choose_profile(self):
         path,_=QFileDialog.getOpenFileName(self,'Precision 보정 파일 선택',str(self.workspace/'calibration'),'Precision JSON (*.json)')
         if path:self.profile_file.setText(path);self.results.clear();self.saved_status.clear();self.show_references()
+
+    def approve_effective_profile(self):
+        from PyQt6.QtWidgets import QMessageBox
+        configuration = self.configuration.currentData()
+        if not configuration or self.active():
+            return
+        source, _ = QFileDialog.getOpenFileName(self, '검토한 Sim 관절 보정 JSON', str(self.workspace), 'JSON (*.json)')
+        if not source:
+            return
+        urdf, _ = QFileDialog.getOpenFileName(self, '피팅에 사용한 URDF', self.model.text(), 'URDF (*.urdf)')
+        if not urdf:
+            return
+        if QMessageBox.question(self, 'Sim 관절 보정 승인',
+                Path(configuration).parent.name+'의 기본 Sim 관절 보정을 이 파일로 저장하시겠습니까?') != QMessageBox.StandardButton.Yes:
+            return
+        self.approve_effective.setEnabled(False)
+        self.approval_job.start('session_effective_profile_approve', workspace=str(self.workspace),
+                                configuration=configuration, profile=source, urdf=urdf,
+                                name=Path(source).parent.name)
+
+    def effective_profile_saved(self, response):
+        self.buttons()
+        if response.get('ok'):
+            self.effective_saved_status.setText('장치 기본 Sim 관절 보정 저장 완료')
+        else:
+            self.error(response.get('error', {}).get('message', 'Sim 관절 보정 저장 실패'))
 
     def save_profile(self,overwrite):
         path=self.profile_file.text()
@@ -193,6 +243,9 @@ class PrecisionPage(QWidget):
         self.buttons()
 
     def buttons(self):
+        from PyQt6.QtCore import QProcess
+        self.approve_effective.setEnabled(bool(self.configuration.currentData()) and not self.active()
+            and self.approval_job.process.state()==QProcess.ProcessState.NotRunning)
         active=self.active();ready=self.client.running and not self.client.cancel_requested and not self.pending
         for widget in(self.configuration,self.role,self.model,self.model_button,self.refresh_button,self.profile_button):widget.setEnabled(not active)
         self.connect_button.setEnabled(not active and self.configuration.currentData()is not None)

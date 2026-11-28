@@ -162,6 +162,21 @@ def test_new_native_pose_preserves_q_camera_identity_and_invalidates_changed_ass
             assert np.array_equal(first['images'][name],second['images'][name])
             assert first['sim_cameras'][name]==second['sim_cameras'][name]
         assert moved['sim_cameras']['wrist']['T_world_optical']!=first['sim_cameras']['wrist']['T_world_optical']
+        if distorted:
+            from real2sim_builder.cameras import rectification_parameters, mujoco_intrinsics
+            wrist = view.package.scene['cameras']['wrist']
+            params = rectification_parameters(wrist['K'], wrist['distortion'], wrist['resolution'])
+            pair = renderer.render([0.]*6, rectified=True)
+            assert pair['comparison_projection'] == {'wrist':params}
+            assert pair['sim_cameras']['wrist']['K'] == params['newCameraMatrix']
+            assert not any(pair['sim_cameras']['wrist']['distortion'])
+            assert pair['sim_cameras']['wrist']['T_world_optical'] == first['sim_cameras']['wrist']['T_world_optical']
+            cid = renderer.binding.camera_ids['wrist']
+            np.testing.assert_allclose(renderer.model.cam_intrinsic[cid], mujoco_intrinsics(
+                params['newCameraMatrix'], wrist['resolution']), rtol=1e-7, atol=1e-5)
+            preview = renderer.render([0.]*6)
+            assert np.array_equal(preview['images']['wrist'], first['images']['wrist'])
+            assert preview['sim_cameras'] == first['sim_cameras']
         with pytest.raises(ValueError,match='limit'):
             renderer.render([100.]*6)
         with pytest.raises(ValueError,match='finite'):
@@ -273,3 +288,84 @@ def test_registered_usda_asset_in_pose_and_physics(tmp_path):
             result=renderer.render([0.]*6)
             assert set(result['images'])=={'side','wrist'}
             assert (result['physics_steps']>0)==(mode=='physics')
+
+
+def test_native_effective_and_ik_modes_preserve_raw_q_and_camera_identity(tmp_path):
+    from dataclasses import replace
+    import time
+    from types import SimpleNamespace
+    from real2sim_builder.cameras import rectification_parameters
+    from real2sim_builder.files import sha
+    from real2sim_builder.scene import frame_world
+    from robot_learning_workbench.robot.calibration import EffectiveJointCalibration, effective_scene_binding, execution_urdf
+    from robot_learning_workbench.robot.pose_render import create_pose_renderer
+    from robot_learning_workbench.robot.render_transport import RenderProcess
+    from robot_learning_workbench.robot.scene_render import SceneView
+
+    _,project,mapping = native_project(tmp_path)
+    scene = project.scene
+    side,wrist = scene['cameras'][:2]
+    wrist['pose']['provenance'] = 'estimated'
+    project.save_scene(scene)
+    write(project.root/'working/validation/report.json',dict(passed=False,input_signature=project.signature()))
+    destination = project.root/'exports/effective-test'
+    export_revision(project,destination=destination,allow_unvalidated=True,native_options={'initial_joint_rad':[0.]*6})
+    record = read(project.root/'project.yaml')['execution_packages'][0]
+    view = SceneView(destination/'scene.json','mujoco',project.root/record['engine_config']['mujoco'],mapping)
+    grids = {c['id']:rectification_parameters(c['K']['value'],c['distortion']['value'],c['resolution'])
+             for c in (side,wrist)}
+    profile = EffectiveJointCalibration(
+        offset_rad=(.015,.012,-.008,.006,.015), mount_translation_m=(.001,0.,-.002),
+        urdf_sha256=sha(execution_urdf(view.package)), mapping_sha256=mapping['sha256'],
+        scene_binding_sha256=effective_scene_binding(frame_world(scene,'robot_base'),side['pose']['value'],
+                                                     wrist['pose']['value'],wrist['frame'],grids),
+        review_ready=True)
+    path = tmp_path/'effective.json'
+    profile.save(path)
+    q = [.08,.03,-.04,.05,.11,0.]
+    results, ee = {}, {}
+    for mode in ('effective_joint','ee_ik'):
+        with create_pose_renderer(view,tmp_path/mode) as renderer:
+            nominal = renderer.render(q)
+            with pytest.raises(ValueError,match='changed'):
+                renderer.configure_effective_sync(mode,path,'0'*64)
+            renderer.configure_effective_sync(mode,path,sha(path))
+            result = renderer.render(q,rectified=True)
+            assert result['sync_mode']==mode and result['physics_steps']==0
+            assert result['measured_q_rad']==q and result['effective_calibration_sha256']==sha(path)
+            assert result['effective_joint_rad']==pytest.approx(profile.apply(q,np.zeros(6)))
+            if mode=='effective_joint':
+                assert result['applied_sim_joint_rad']==pytest.approx(result['effective_joint_rad'],abs=1e-6)
+            assert result['applied_sim_joint_rad'][5]==q[5]
+            assert result['sim_cameras']['side']==nominal['sim_cameras']['side']
+            assert result['sim_cameras']['wrist']!=nominal['sim_cameras']['wrist']
+            results[mode] = result
+            ee[mode] = renderer.data.site_xpos[renderer.binding.eef_id].copy()
+    np.testing.assert_allclose(results['effective_joint']['sim_cameras']['wrist']['T_world_optical'],
+                               results['ee_ik']['sim_cameras']['wrist']['T_world_optical'],atol=.001)
+    np.testing.assert_allclose(ee['effective_joint'],ee['ee_ik'],atol=.001)
+    output = tmp_path/'worker'
+    output.mkdir()
+    plan = SimpleNamespace(engine='mujoco',output_path=output,scene_identity=view.scene_identity,
+        effective_settings={'execution':{'sync_mode':'effective_joint'}},resolved_inputs={
+            'scene':{'path':str(view.path)},
+            'engine_config':{'path':str(view.settings_path),'files':{view.settings_path.name:view.settings_sha256}},
+            'effective_calibration':{'path':str(path),'files':{path.name:sha(path)}},
+        })
+    worker = RenderProcess(plan,mapping)
+    try:
+        worker.capture({'id':'effective_pair','sample':{'q_measured':q}})
+        deadline = time.monotonic()+20
+        while (saved := worker.poll()) is None and time.monotonic()<deadline:
+            time.sleep(.02)
+        assert saved is not None
+        assert saved['measured_q_rad']==q
+        assert saved['effective_joint_rad']==pytest.approx(results['effective_joint']['effective_joint_rad'])
+        assert saved['effective_calibration_sha256']==sha(path)
+        assert saved['physics_steps']==0 and set(saved['files'])=={'side','wrist'}
+    finally:
+        worker.close()
+    replace(profile,review_ready=False).save(path)
+    with create_pose_renderer(view,tmp_path/'rejected') as renderer:
+        with pytest.raises(ValueError,match='holdout'):
+            renderer.configure_effective_sync('effective_joint',path,sha(path))

@@ -21,9 +21,10 @@ def policy_bundle(plan: 'PreparedRun') -> tuple:
     if plan.scene is None:raise ValueError('Explicit Scene and Policy control binding required before live inference')
     urdf=plan.scene.scene['robot'].get('model_sha256')
     if not urdf:
-        hashes={r['execution_model_sha256']for r in plan.scene.calibration['records'].values()if r.get('kind')=='robot_residual' and r['application']['mode']=='baked'}
-        if len(hashes)!=1:raise ValueError('Explicit execution model identity required')
-        urdf=next(iter(hashes))
+        from ..data.native import file_sha256
+        from .calibration import execution_urdf
+
+        urdf = file_sha256(execution_urdf(plan.scene))
     return policy_inputs(plan,urdf)
 
 
@@ -79,6 +80,12 @@ def run(plan: 'PreparedRun', *, events: Callable[[dict],None], commands: Callabl
     started=time.monotonic()
     limit=opts.get('timeout_s') if plan.stage=='real_evaluation' else None
     try:
+        policy_calibration = None
+        if policy is not None:
+            from .effective_profile import pipeline_policy_adapter, log_pipeline_correction
+            policy_calibration, correction = pipeline_policy_adapter(plan, device.precision_mapper)
+            report['joint_correction'] = correction
+            log_pipeline_correction(events, correction)
         device.connect();report['hardware_connected']=True
         for camera in cameras.values():camera.start()
         stability=Stability();deadline=time.monotonic()+3
@@ -109,10 +116,15 @@ def run(plan: 'PreparedRun', *, events: Callable[[dict],None], commands: Callabl
             rows.append(dict(id='sample_'+str(index),timestamp_ns=t,q_measured=[q[n]for n in JOINTS],native=native,raw=dict(device.last_raw),
                 camera_timing=timing,feedback_interval=interval,command_sent=False,command_applied=False,stability=stability.assess()))
             if policy is not None:
-                batch=observation_batch([q[n]for n in JOINTS],rgb,joint_order=JOINTS,task=opts.get('task_instruction'))
+                measured = rows[-1]['q_measured']
+                observation = policy_calibration.real_to_sim(measured).tolist() if policy_calibration else measured
+                rows[-1]['policy_observation_model_rad'] = observation
+                batch=observation_batch(observation,rgb,joint_order=JOINTS,task=opts.get('task_instruction'))
                 inference_start=time.perf_counter();action=infer(policy,pre,post,batch,contract=contract)[0]
                 rows[-1].update(policy_action_model_rad=action.tolist(),inference_s=time.perf_counter()-inference_start,
                     observation_latency_s=(time.monotonic_ns()-t)/1e9,policy_queue_depth=action_queue_depth(policy))
+                if policy_calibration:
+                    rows[-1]['real_command_preview_rad'] = policy_calibration.sim_to_real(action).tolist()
             if rgb:
                 if mode=='live_capture':images.append(rgb)
                 from ..data import video
@@ -185,6 +197,10 @@ def gripper_trial(plan: 'PreparedRun', *, events: Callable[[dict],None], command
         requested=opts.get('gripper_target_rad')
         if plan.stage=='real_evaluation':
             from ..learning.policy import observation_batch,infer,action_queue_depth
+            from .effective_profile import pipeline_joint_adapter, log_pipeline_correction
+            joint_adapter, correction = pipeline_joint_adapter(plan, precision_mapper=device.precision_mapper)
+            report['joint_correction'] = correction
+            log_pipeline_correction(events, correction)
             policy,pre,post,record,contract=policy_bundle(plan);policy.reset()
             if set(cameras)!={'side','wrist'}:raise ValueError('Real Policy needs both physical cameras')
             for c in cameras.values():c.start()
@@ -195,8 +211,13 @@ def gripper_trial(plan: 'PreparedRun', *, events: Callable[[dict],None], command
             native,interval=device.read();q=observed_positions(device.precision_mapper,native,raw=device.last_raw,motor_specs=device.motor_specs)
             packets={n:c.nearest()for n,c in cameras.items()}
             if any(abs(p['read_end']['monotonic_ns']-interval['end']['monotonic_ns'])>100_000_000 for p in packets.values()):raise ValueError('Camera/Joint skew; no Policy command')
-            batch=observation_batch([q[n]for n in JOINTS],{n:p['rgb']for n,p in packets.items()},joint_order=JOINTS,task=opts.get('task_instruction'))
+            measured = [q[n] for n in JOINTS]
+            observation = joint_adapter.real_to_sim(measured).tolist() if joint_adapter else measured
+            batch=observation_batch(observation,{n:p['rgb']for n,p in packets.items()},joint_order=JOINTS,task=opts.get('task_instruction'))
             action=infer(policy,pre,post,batch,contract=contract)[0]
+            report.update(q_measured=measured, policy_observation_model_rad=observation)
+            # B-10 is identity for the gripper. The existing one-shot path
+            # bounds and encodes only this coordinate for supervised approval.
             report['policy_action_model_rad']=action.tolist();requested=float(action[5])
         proposal=gripper_proposal(device,requested,model_bounds={n:s['limits']for n,s in joint_specs(models[0]).items()},max_delta_raw=opts['max_gripper_delta_raw'])
         report['proposal']=proposal

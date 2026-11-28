@@ -2,10 +2,11 @@
 from pathlib import Path
 import yaml
 from PyQt6.QtCore import Qt,pyqtSignal,QProcess
-from PyQt6.QtWidgets import QWidget,QVBoxLayout,QHBoxLayout,QGridLayout,QLabel,QPushButton,QLineEdit,QFileDialog,QComboBox,QDialog
+from PyQt6.QtWidgets import QWidget,QVBoxLayout,QGridLayout,QLabel,QPushButton,QLineEdit,QFileDialog,QComboBox,QDialog
 from .recipe_editor import RecipeEditor
 from .pipeline_scripts import default_script,rebase_paths
 from .jobs import BackendJob
+from .view import add_disclosure
 
 
 SELECTORS={
@@ -13,9 +14,9 @@ SELECTORS={
     'train':('dataset','training_config','policy','checkpoint'),
     'simulation_evaluation':('policy',),'offline_validation':('dataset','policy'),
     'hub_download':(),'hub_upload':('artifact',),
-    'real_evaluation':('policy','device_profile','calibration_profile','camera_config'),
+    'real_evaluation':('policy','scene','device_profile','calibration_profile','camera_config'),
 }
-LABELS={'dataset':'입력 Dataset','training_config':'공식 Training JSON','policy':'Policy / Checkpoint',
+LABELS={'dataset':'입력 Dataset','training_config':'공식 Training JSON','policy':'Policy / Checkpoint','scene':'Scene Package (scene.json)',
         'checkpoint':'Resume Checkpoint · 선택','artifact':'업로드할 Dataset / Policy',
         'device_profile':'Follower 장치 Profile','calibration_profile':'Precision Profile','camera_config':'Camera 설정'}
 
@@ -31,22 +32,43 @@ class PipelineSettings(QWidget):
         box=QVBoxLayout(self);box.setContentsMargins(12,12,12,12);box.addWidget(QLabel('실행 설정'))
         self.scene=None;self.scene_rows=[]
         if stage in ('annotation','datagen','simulation_evaluation'):
-            row=QHBoxLayout();box.addLayout(row);row.addWidget(QLabel('Scene'));self.scene=QComboBox();self.scene.addItem('Scene 선택',None);row.addWidget(self.scene,1)
-            browse=QPushButton('폴더 선택');row.addWidget(browse);browse.clicked.connect(self.choose_scene);self.scene.currentIndexChanged.connect(self.select_scene)
+            self.scene=QComboBox();self.scene.addItem('Scene 선택',None);box.addWidget(self.scene)
+            self.scene.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            browse=QPushButton('폴더 선택');box.addWidget(browse);browse.clicked.connect(self.choose_scene);self.scene.currentIndexChanged.connect(self.select_scene)
         self.selectors={}
         inputs=QGridLayout();box.addLayout(inputs)
         for index,key in enumerate(SELECTORS[stage]):
-            button=QPushButton(LABELS[key]);button.clicked.connect(lambda _,k=key:self.choose_input(k));inputs.addWidget(button,index//2,index%2);self.selectors[key]=button
+            button=QPushButton(LABELS[key]);button.clicked.connect(lambda _,k=key:self.choose_input(k));inputs.addWidget(button,index,0);self.selectors[key]=button
+        fields = ()
+        if stage in ('hub_download','hub_upload'):
+            fields = (('inputs','repo_id','Repo ID'),('inputs','revision','Revision'))
+        elif stage in ('simulation_evaluation','real_evaluation'):
+            fields = (('execution','task_instruction','작업 문장'),)
+        self.form_fields = {}
+        for section,key,title in fields:
+            box.addWidget(QLabel(title))
+            field = QLineEdit()
+            field.setAccessibleName(title)
+            field.textEdited.connect(lambda text,s=section,k=key:self.edit_field(s,k,text))
+            box.addWidget(field)
+            self.form_fields[section,key] = field
         self.load_button=QPushButton('Recipe 불러오기');box.addWidget(self.load_button);self.load_button.clicked.connect(self.choose_script)
         self.script_path=QLineEdit();self.script_path.setReadOnly(True);self.script_path.setPlaceholderText('아직 저장하지 않은 Script');box.addWidget(self.script_path)
         self.editor=RecipeEditor(self);self.editor.label.hide();self.editor.text.setMinimumHeight(240)
-        self.editor.text.setPlainText(default_script(stage,self.workspace,engine.currentText()));box.addWidget(self.editor,1)
+        self.editor.text.setPlainText(default_script(stage,self.workspace,engine.currentText()))
+        self.yaml_toggle=add_disclosure(box,self.editor,'YAML 코드 보기')
+        box.addStretch()
         self.save_button=QPushButton('저장 및 적용');self.save_button.setObjectName('primaryAction');box.addWidget(self.save_button);self.save_button.clicked.connect(self.save_and_apply)
-        hint=QLabel('실행 값·출력 위치는 YAML에서 수정합니다. Script 저장 위치: scripts/'+stage);hint.setWordWrap(True);box.addWidget(hint)
         self.editor.changed.connect(self.edited);self.engine.currentTextChanged.connect(self.engine_changed)
         self.query=BackendJob(python,self);self.query.finished.connect(self.received)
         self.task_query=BackendJob(python,self);self.task_query.finished.connect(self.task_received)
         self.task_version=None;self.task_pending=False;self.task_modules=getattr(parent,'modules',None)
+
+    def edit_field(self,section,key,text):
+        try:
+            self.update(lambda data:data.setdefault(section,{}).__setitem__(key,text))
+        except (ValueError,AttributeError,yaml.YAMLError) as error:
+            self.error.emit('YAML을 먼저 수정하세요: '+str(error))
 
     def edited(self):
         self.version+=1;self.refresh_labels();self.changed.emit()
@@ -67,7 +89,13 @@ class PipelineSettings(QWidget):
         inputs=data.get('inputs',{});inputs=inputs if isinstance(inputs,dict)else{}
         for key,button in self.selectors.items():
             value=inputs.get(key,'');value=value if isinstance(value,str)else''
-            button.setText(LABELS[key]+(' · '+Path(value).name if value else''));button.setToolTip(value)
+            label=LABELS[key]+(' · '+Path(value).name if value else'')
+            button.setText(button.fontMetrics().elidedText(label,Qt.TextElideMode.ElideMiddle,183));button.setToolTip(value)
+        for (section,key),field in self.form_fields.items():
+            group = data.get(section,{})
+            value = group.get(key,'') if isinstance(group,dict) else ''
+            if isinstance(value,str) and field.text()!=value:
+                field.setText(value)
         if self.scene is None:return
         engine=data.get('engine');index=self.engine.findText(engine)if isinstance(engine,str)else-1
         blocked=self.engine.blockSignals(True)

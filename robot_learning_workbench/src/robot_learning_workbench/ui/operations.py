@@ -71,7 +71,14 @@ def prepared(path: str,modules: str) -> dict:
         from ..robot.live import open_inputs
         if plan.effective_settings['execution'].get('max_frames',1)<1:raise ValueError('양수 max_frames를 지정하세요')
         if 'calibration_profile'not in plan.resolved_inputs:raise ValueError('선택한 Precision Profile이 필요합니다')
-        open_inputs(plan)  # Constructors only: no connection, camera start or motor writes.
+        if plan.stage=='real_evaluation' and plan.scene is None:
+            raise ValueError('Policy 관측 실행에 사용할 Scene Package(scene.json)를 선택하세요.')
+        device,_=open_inputs(plan)  # Constructors only: no connection, camera start or motor writes.
+        if 'device_effective_calibration' in plan.resolved_inputs:
+            from ..robot.effective_profile import RealPolicyCalibrationAdapter, pipeline_joint_adapter
+
+            adapter,_=pipeline_joint_adapter(plan, precision_mapper=device.precision_mapper)
+            RealPolicyCalibrationAdapter(adapter, device.precision_mapper)
         return {**support,'state':'runtime_ready','reason':'실물 읽기 전용 · Goal/Torque 쓰기 없음 · 실물 팔 구동 금지','plan':plan.summary(),'prepared_sha256':plan.sha256,'recipe_sha256':plan.recipe_sha256}
     if plan.stage=='teleoperation':
         if plan.effective_settings['execution']['mode']=='fake_all':
@@ -95,6 +102,10 @@ def prepared(path: str,modules: str) -> dict:
                 from ..engines.mujoco.source import resolved_model_config
                 resolved_model_config(plan)
             if plan.effective_settings['execution'].get('num_envs',1)!=1:raise ValueError('Live Leader Source는 현재 env_num: 1을 사용합니다. 독립 다중 환경 Live 입력은 아직 지원하지 않습니다.')
+            if 'device_effective_calibration' in plan.resolved_inputs:
+                from ..robot.effective_profile import pipeline_joint_adapter
+
+                pipeline_joint_adapter(plan)
             from ..robot.configuration import create_leader
             device=create_leader(plan)
             if not device.read_only:raise ValueError('Live Leader must preserve torque and never send motor commands')

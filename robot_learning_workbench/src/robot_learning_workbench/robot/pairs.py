@@ -12,7 +12,7 @@ def write_pair(root,manifest,pending,rendered,*,diagnostics=True):
     from real2sim_builder.validation import compare
     root=Path(root);row=manifest['snapshots'][0];shot=root/row['path'];metadata=read(shot/'metadata.json')
     if rendered['measured_q_rad']!=pending['sample']['q_measured']:raise ValueError('Renderer result does not match frozen measured q')
-    from real2sim_builder.capture import snapshot_metadata
+    from real2sim_builder.capture import load_rectified_capture, pair_rectification, snapshot_metadata
     committed = snapshot_metadata(shot)
     if 'pair.json' in committed['files']:
         pair = read(shot/'pair.json')
@@ -24,14 +24,23 @@ def write_pair(root,manifest,pending,rendered,*,diagnostics=True):
         raise ValueError('Rendered Scene differs from requested Scene')
     derived = {}
     context={'workspace_id':manifest['project_id'],'content_sha256':rendered['scene_identity']['manifest_sha256'],'builder':{'manifest_sha256':digest(rendered['scene_identity'])}}
-    metrics={};sim_files={}
+    metrics={};sim_files={};rectified_real={}
     for image in metadata['images']:
         name=image['camera'];transport=rendered.get('files',{}).get(name)
         rgb=rendered.get('images',{}).get(name)
         if rgb is None:
             if transport is None:raise ValueError('Frozen Sim image is missing')
             rgb=np.asarray(Image.open(transport['path']).convert('RGB'))
-        real=np.asarray(Image.open(shot/image['path']).convert('RGB'));sim='sim_'+name+'.png'
+        params = pair_rectification(rendered, name, image['resolution']) if name in rendered.get('comparison_projection', {}) else None
+        if params is None:
+            real = np.asarray(Image.open(shot / image['path']).convert('RGB'))
+        else:
+            real = load_rectified_capture(shot / image['path'], params)
+            rectified_real[name] = 'real_rectified_' + name + '.png'
+            output = shot / rectified_real[name]
+            Image.fromarray(real).save(output, compress_level=1)
+            derived[rectified_real[name]] = file_sha256(output)
+        sim='sim_'+name+'.png'
         if transport is not None:
             if file_sha256(transport['path'])!=transport['sha256']:raise ValueError('Rendered transport bytes changed')
             (shot/sim).unlink(missing_ok=True)
@@ -49,6 +58,9 @@ def write_pair(root,manifest,pending,rendered,*,diagnostics=True):
         measurement_basis='follower_feedback',workspace_context=context,sim_q_measured_rad=rendered['applied_sim_joint_rad'],quality={'eligible':not pending['quality'],'warnings':pending['quality'],'physical_verified':False},
         sim_images=sim_files,comparison=metrics,hardware_synchronized=False,source_capture_timestamp_ns=pending['sample']['timestamp_ns'])
     pair['comparison_images']={'status':'AVAILABLE'if diagnostics else'DEFERRED','source':'saved original Real/Sim RGB, immutable Scene/q/camera metadata'}
+    if rectified_real:
+        pair['rectified_real_images'] = rectified_real
+        pair['comparison_images']['source'] = 'rectified Real/Sim RGB on the stored newCameraMatrix grid where available'
     atomic_json(shot/'pair.json',pair);derived['pair.json']=file_sha256(shot/'pair.json')
     atomic_json(shot/'pair-manifest.json',dict(schema='real2sim.capture-pair/1',raw_metadata_sha256=file_sha256(shot/'metadata.json'),files=derived))
     pending['comparison']=metrics
@@ -66,7 +78,9 @@ def render_comparisons(root,destination):
     if file_sha256(root/'pair.json')!=metadata['files']['pair.json']:raise ValueError('Source Pair hash changed')
     pair=read(root/'pair.json');prepared=[];sources={}
     for camera,sim in pair['sim_images'].items():
-        original=next(row['path']for row in metadata['images']if row['camera']==camera)
+        original=pair.get('rectified_real_images', {}).get(camera)
+        if original is None:
+            original=next(row['path']for row in metadata['images']if row['camera']==camera)
         paths=[]
         for relative in(original,sim):
             path=local_path(root,relative)

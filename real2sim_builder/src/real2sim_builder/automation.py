@@ -197,8 +197,19 @@ def reconstruct(project,*,candidate,config=None,scene_state=None,max_modeling_ca
                 if entry.get('asset_manifest',manifest)!=manifest:
                     raise ValueError('Existing user-selected Asset Version differs: '+obj['id'])
                 entry.update(asset_manifest=manifest,asset_selection='user')
-    if 'robot_rig'not in configured and project.info.get('robot_rig'):
-        configured['robot_rig']=copy.deepcopy(project.info['robot_rig'])
+    frozen = previous.with_name('reconstruction-config.yaml')
+    resume_workspace = (previous.parent / 'workspace/run.json').is_file()
+    if 'robot_rig' not in configured:
+        source = read(frozen) if resume_workspace and frozen.is_file() else project.info
+        if binding := source.get('robot_rig'):
+            configured['robot_rig'] = copy.deepcopy(binding)
+    binding = configured.get('robot_rig')
+    if (not resume_workspace and isinstance(binding, dict) and binding.get('sha256')
+            and not (project.root / binding['path']).exists()):
+        from os.path import relpath
+        from .evidence import resolve_robot_rig_manifest
+        resolved = resolve_robot_rig_manifest(project, binding['path'], binding['sha256'])
+        binding['path'] = relpath(resolved, project.root)
     if scene_state is not None:configured['scene_state_id']=scene_state
     if previous.is_file() and read(previous).get('pipeline') == 'codex-first/2':
         configured.update(max_modeling_calls=max_modeling_calls,modeling_timeout_s=modeling_timeout_s)
@@ -1127,7 +1138,7 @@ def initial_alignment_source(project, name, capture_ids, layout, *, rig_manifest
     from .scene import identifier, local_path, validate, value
     from .observations import input_images, alignment_observation, camera_type
     from .capture import load_snapshots, alignment_rig_binding
-    from .evidence import load_robot_rig
+    from .evidence import load_robot_rig, resolve_robot_rig_manifest
     from .calibration.geometry import link_transforms
     from .scene import camera_is_mounted
     import numpy as np
@@ -1196,14 +1207,19 @@ def initial_alignment_source(project, name, capture_ids, layout, *, rig_manifest
         if (model.get('model_sha256')!=manifest['files'][manifest['robot']['path']]
                 or model.get('joint_names')!=manifest['joint_names']):
             if not verified_rig:
-                selected=rig_manifest or (project.info.get('robot_rig') or {}).get('path')
+                expected = scene.get('robot_rig', {}).get('rig_sha256')
+                frozen = owner.root / 'reconstruction-config.yaml'
+                binding = read(frozen).get('robot_rig', {}) if frozen.is_file() else {}
+                selected = rig_manifest
+                if not selected:
+                    if isinstance(binding, dict) and binding.get('sha256') == expected:
+                        selected = binding.get('path')
+                    selected = selected or (project.info.get('robot_rig') or {}).get('path')
                 if not selected:
                     raise ValueError('ALIGNMENT_NEEDS_DATA: matching Rig manifest required for Capture joint replay')
-                rig_path=(project.root/selected).resolve()
-                expected=scene.get('robot_rig',{}).get('rig_sha256')
-                if not expected or sha(rig_path)!=expected:
+                if not expected:
                     raise ValueError('Selected Rig manifest differs from frozen Scene')
-                verified_rig=load_robot_rig(rig_path)
+                verified_rig = load_robot_rig(resolve_robot_rig_manifest(project, selected, expected))
             binding=alignment_rig_binding(project,scene,manifest,folder,verified_rig)
             if model.get('capture_kinematics',binding)!=binding:
                 raise ValueError('Conflicting kinematic bindings in selected Captures')
@@ -1425,10 +1441,9 @@ def _reconstruct(project,*,candidate,config=None,scene_state=None,refit_only=Fal
             captures=[i for i in project.evidence['images']if i.get('capture_manifest')and i.get('q_measured')is not None]
             rig=config.get('robot_rig')
             if config.get('agent_real2sim') and rig:
-                from .evidence import import_robot_rig
-                path=(project.root/(rig['path'] if isinstance(rig,dict) else rig)).resolve()
-                if isinstance(rig,dict) and rig.get('sha256') and sha(path)!=rig['sha256']:
-                    raise ValueError('Selected Robot Rig manifest changed')
+                from .evidence import import_robot_rig, resolve_robot_rig_manifest
+                path = (resolve_robot_rig_manifest(project, rig['path'], rig.get('sha256'))
+                        if isinstance(rig, dict) else resolve_robot_rig_manifest(project, rig))
                 report['stages']['robot_reference']=import_robot_rig(selected,path)
                 if captures:
                     bind_agent_captures(selected,captures,path)

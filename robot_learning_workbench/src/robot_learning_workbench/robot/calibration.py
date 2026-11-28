@@ -17,6 +17,121 @@ JOINTS = ('shoulder_pan','shoulder_lift','elbow_flex','wrist_flex','wrist_roll',
 SCHEMA = 'so101.precision-calibration/1'
 MAPPING = 'so101.precision-joint-mapping/1'
 
+
+@dataclass(frozen=True)
+class EffectiveJointCalibration:
+    """Opt-in simulation correction in model radians after encoder mapping."""
+
+    scale: tuple = (1.,)*5
+    offset_rad: tuple = (0.,)*5
+    sag_rad_per_nm: tuple = (0.,)*5
+    mount_translation_m: tuple = (0.,)*3
+    mount_rotation_rad: tuple = (0.,)*3
+    base_delta: tuple = (0.,)*6
+    side_delta: tuple = (0.,)*6
+    urdf_sha256: str = ''
+    mapping_sha256: str = ''
+    scene_binding_sha256: str = ''
+    review_ready: bool = False
+
+    def __post_init__(self):
+        for name, n in (('scale',5),('offset_rad',5),('sag_rad_per_nm',5),
+                        ('mount_translation_m',3),('mount_rotation_rad',3),('base_delta',6),('side_delta',6)):
+            vector = np.asarray(getattr(self, name))
+            if vector.shape != (n,) or vector.dtype.kind not in 'fiu' or not np.isfinite(vector).all():
+                raise ValueError('Invalid effective calibration '+name)
+            object.__setattr__(self, name, tuple(float(v) for v in vector))
+        if any(not .95 <= v <= 1.05 for v in self.scale):
+            raise ValueError('Effective scale outside 0.95–1.05')
+        if np.max(np.abs(self.offset_rad)) > .15:
+            raise ValueError('Effective joint offset outside ±0.15 rad')
+        if self.sag_rad_per_nm[0] or self.sag_rad_per_nm[4]:
+            raise ValueError('Effective sag is pitch-only')
+        if np.max(np.abs(self.mount_translation_m)) > .005 or np.max(np.abs(self.mount_rotation_rad)) > np.deg2rad(3):
+            raise ValueError('Effective mount correction outside bounds')
+        if (type(self.review_ready) is not bool or np.max(np.abs(self.sag_rad_per_nm))>.5
+                or np.max(np.abs(self.base_delta[:3]))>.04 or np.max(np.abs(self.base_delta[3:]))>.12
+                or np.max(np.abs(self.side_delta[:3]))>.08 or np.max(np.abs(self.side_delta[3:]))>.17):
+            raise ValueError('Effective calibration exceeds supported fit bounds')
+
+    def apply(self, measured, gravity_torque):
+        q, torque = (np.asarray(v, float) for v in (measured, gravity_torque))
+        if q.shape != (6,) or torque.shape != (6,) or not np.isfinite([q, torque]).all():
+            raise ValueError('Six measured model radians and finite gravity torques required')
+        return np.r_[np.asarray(self.scale)*q[:5] + self.offset_rad + np.asarray(self.sag_rad_per_nm)*torque[:5], q[5]]
+
+    @staticmethod
+    def delta_pose(delta):
+        from scipy.spatial.transform import Rotation
+        result = np.eye(4)
+        result[:3, 3] = delta[:3]
+        result[:3, :3] = Rotation.from_rotvec(delta[3:]).as_matrix()
+        return result
+
+    @property
+    def mount(self):
+        return self.delta_pose(self.mount_translation_m + self.mount_rotation_rad)
+
+    def save(self, path):
+        from ..data.native import atomic_json
+        atomic_json(Path(path), {'schema':'so101.effective-joint-calibration/1', **asdict(self)})
+
+    @classmethod
+    def load(cls, path):
+        data = json.loads(Path(path).read_bytes())
+        if data.pop('schema', None) != 'so101.effective-joint-calibration/1':
+            raise ValueError('Invalid EffectiveJointCalibration schema')
+        return cls(**data)
+
+
+def effective_scene_binding(base, side, wrist_local, wrist_parent, rectification):
+    """Pin the nominal FK frames and the pixel grids used in the fit."""
+    transforms = [np.asarray(matrix, float).round(9).tolist() for matrix in (base, side, wrist_local)]
+    grids = {name:{key:np.asarray(params[key],float).round(9).tolist()
+                   for key in ('resolution','raw_K','raw_distortion','newCameraMatrix')}
+             for name,params in rectification.items()}
+    return fingerprint([wrist_parent,transforms,grids])
+
+
+class GravityTorques:
+    """Compile URDF inertials once and evaluate bias with zero velocity."""
+
+    def __init__(self, urdf):
+        import mujoco
+
+        root = ET.parse(urdf).getroot()
+        for link in root.findall('link'):
+            for node in list(link):
+                if node.tag in ('visual', 'collision'):
+                    link.remove(node)
+        runtime = root.find('mujoco')
+        if runtime is not None:
+            root.remove(runtime)
+        ET.SubElement(ET.SubElement(root,'mujoco'),'compiler',fusestatic='false')
+        self.model = mujoco.MjModel.from_xml_string(ET.tostring(root,encoding='unicode'))
+        self.data = mujoco.MjData(self.model)
+        self.mj = mujoco
+        self.q_indices = [self.model.joint(n).qposadr.item() for n in JOINTS]
+        self.v_indices = [self.model.joint(n).dofadr.item() for n in JOINTS]
+        self.limits = np.asarray([self.model.joint(n).range for n in JOINTS])
+
+    def forward(self, q, base):
+        self.model.opt.gravity[:] = base[:3,:3].T @ [0.,0.,-9.81]
+        self.data.qpos[self.q_indices] = q
+        self.data.qvel[:] = 0.
+        self.mj.mj_forward(self.model,self.data)
+
+    def evaluate(self, q, base):
+        self.forward(q, base)
+        return self.data.qfrc_bias[self.v_indices].copy()
+
+    def link_pose(self, index):
+        pose = np.eye(4)
+        pose[:3,:3] = self.data.xmat[index].reshape(3,3)
+        pose[:3,3] = self.data.xpos[index]
+        return pose
+
+
 def values(data):
     """A complete finite scalar packet in authoritative joint order."""
     if not isinstance(data, Mapping) or set(data) != set(JOINTS): raise ValueError('Expected exact SO101 joints')

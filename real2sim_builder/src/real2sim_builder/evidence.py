@@ -432,7 +432,7 @@ def create_robot_rig(source_urdf, assembly_manifest_path, destination, *, mount_
     verify_native_closure(target,model)
     # A retained source tree lets every load verify exactly which fixed-only
     # extension was created, including original Joint attributes and limits.
-    record={'schema':'real2sim.robot-rig/1','name':'SO-ARM101 + Wrist Camera','model':{'path':model.name,'sha256':sha(model)},
+    record={'schema':'real2sim.robot-rig/1','name':'SO-101 Wrist Cam','model':{'path':model.name,'sha256':sha(model)},
         'source_robot':copied.relative_to(target).as_posix(),'source_robot_sha256':sha(source),
         'assembly':{'asset_id':asset['asset_id'],'version':asset['version'],'manifest':'assembly/manifest.json',
             'content_sha256':asset['content_sha256']},'joint_names':joints,'mount_link':mount_link,
@@ -443,6 +443,20 @@ def create_robot_rig(source_urdf, assembly_manifest_path, destination, *, mount_
         'files':{p.relative_to(target).as_posix():sha(p)for p in target.rglob('*')if p.is_file()}}
     write(target/'rig.yaml',record)
     return load_robot_rig(target/'rig.yaml')
+
+
+def resolve_robot_rig_manifest(project, path, expected_sha=None):
+    """Resolve a pinned historical selection at its exact archived location."""
+    manifest = (project.root / path).resolve()
+    rigs = project.workspace / 'robot_rigs'
+    if expected_sha and not manifest.exists() and manifest.is_relative_to(rigs):
+        archive = rigs / '_archive_rigs'
+        archived = (archive / manifest.relative_to(rigs)).resolve()
+        if archived.is_relative_to(archive) and archived.is_file():
+            manifest = archived
+    if expected_sha and sha(manifest) != expected_sha:
+        raise ValueError('Selected Robot Rig manifest changed')
+    return manifest
 
 
 def load_robot_rig(path):

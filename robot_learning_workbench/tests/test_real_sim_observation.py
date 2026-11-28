@@ -6,18 +6,31 @@ from robot_learning_workbench.recipe import read_recipe,prepare_recipe
 R=Path(__file__).resolve().parents[2]
 
 
+def saved_device_recipe():
+    path = R/'workbench_runs/devices/so-101-device/capture.yaml'
+    recipe = yaml.safe_load(path.read_text())
+    recipe['inputs'] = {key:str((path.parent/value).resolve()) for key,value in recipe['inputs'].items()}
+    return recipe
+
+
+def saved_pose_project():
+    scenes = R/'workbench_runs/scenes'
+    active = scenes/'pickplace-colorblock'
+    return active if (active/'project.yaml').is_file() else scenes/'_archive_old_scenes'/active.name
+
+
 def observation_recipe(tmp_path,engine='mujoco'):
     import shutil,os,copy
     from real2sim_builder.files import read,write
     project=Project.create(tmp_path/'projects','Scene observation')
-    config=yaml.safe_load((R/'workbench_runs/devices/so101-pickplace/capture.yaml').read_text())
+    config=saved_device_recipe()
     inputs={k:v for k,v in config['inputs'].items()if not k.startswith('leader')}
-    owned=R/'workbench_runs/scenes/pickplace-colorblock'
+    owned=saved_pose_project()
     shutil.copytree(owned/'exports/scene-v8-native',project.root/'exports/scene-v8-native',copy_function=os.link)
     profiles={}
     for key in('isaac','mujoco'):
         physics={**read(owned/'configuration'/(key+'.json')),'render_type':'native','simulation_mode':'physics'}
-        pose={**physics,'simulation_mode':'pose'}
+        pose={**physics,'simulation_mode':'pose','active_object_ids':[]} if key=='mujoco' else {**physics,'simulation_mode':'pose'}
         write(project.root/'configuration'/(key+'.json'),physics)
         write(project.root/'configuration'/(key+'-pose.json'),pose)
         profiles[key]={'pose':'configuration/'+key+'-pose.json','physics':'configuration/'+key+'.json'}

@@ -7,7 +7,7 @@ from PyQt6.QtWidgets import QWidget,QVBoxLayout,QHBoxLayout,QLabel,QPushButton,Q
 from .jobs import BackendJob
 from .session_client import SessionClient
 from .source_settings import SourceSettings
-from .view import CameraView
+from .view import LiveCameraView
 
 
 class SourcePage(QWidget):
@@ -18,7 +18,7 @@ class SourcePage(QWidget):
         self.client=SessionClient(python,modules,self);self.client.received.connect(self.received);self.client.preview.connect(self.show_preview);self.client.error.connect(self.show_error);self.client.terminal.connect(self.ended)
         layout=QVBoxLayout(self);layout.setContentsMargins(0,0,0,0)
         self.splitter=QSplitter(Qt.Orientation.Horizontal);layout.addWidget(self.splitter)
-        self.viewer=QWidget();self.viewer.setObjectName('workspaceCanvas');viewer=QVBoxLayout(self.viewer);self.splitter.addWidget(self.viewer)
+        self.viewer=QWidget();self.viewer.setObjectName('workspaceCanvas');viewer=QVBoxLayout(self.viewer);viewer.setContentsMargins(0,0,0,0);viewer.setSpacing(4);self.splitter.addWidget(self.viewer)
         actions=QHBoxLayout();viewer.addLayout(actions);self.state=QLabel('Recipe를 불러오거나 Scene을 선택하고 Script를 저장하세요.');self.state.setWordWrap(True);actions.addWidget(self.state,1)
         self.start_button=QPushButton('데모 기록 시작');self.start_button.setObjectName('primaryAction');actions.addWidget(self.start_button)
         self.cancel_button=QPushButton('중단');self.cancel_button.setObjectName('stopAction');actions.addWidget(self.cancel_button)
@@ -26,16 +26,16 @@ class SourcePage(QWidget):
         for kind,text in [('save','저장 / 다음 (→)'),('discard','폐기 / 다시 (←)')]:
             button=QPushButton(text);button.clicked.connect(lambda _,name=kind:self.command(name));controls.addWidget(button,1);self.commands[kind]=button
         self.progress_text=QLabel('Leader로 Simulation 로봇을 조작합니다. 실제 Follower에는 명령을 보내지 않습니다.');self.progress_text.setWordWrap(True);viewer.addWidget(self.progress_text)
-        preview=QWidget();preview.setObjectName('previewCard');grid=QGridLayout(preview);viewer.addWidget(preview,3);self.previews={}
-        grid.setRowStretch(1,1)
+        preview=QWidget();preview.setObjectName('previewCard');grid=QGridLayout(preview);grid.setContentsMargins(0,0,0,0);grid.setSpacing(4);viewer.addWidget(preview,5);self.previews={}
+        grid.setRowStretch(0,1)
         for column,name in enumerate(('side','wrist')):
             grid.setColumnStretch(column,1)
-            grid.addWidget(QLabel('SIM '+name.upper()),0,column);view=CameraView(name.upper()+' · 실행 대기',minimum=(120,90));grid.addWidget(view,1,column);self.previews[name]=view
+            view=LiveCameraView('영상 없음',title='SIM '+name.upper());view.setMinimumSize(120,90);grid.addWidget(view,0,column);self.previews[name]=view
         tools=QHBoxLayout();viewer.addLayout(tools);tools.addWidget(QLabel('진행 / 오류 로그'));tools.addStretch();self.result_button=QPushButton('결과 폴더');tools.addWidget(self.result_button)
         self.log=QPlainTextEdit();self.log.setReadOnly(True);self.log.setMaximumBlockCount(600);viewer.addWidget(self.log,1)
-        self.settings_scroll=QScrollArea();self.settings_scroll.setObjectName('settingsPanel');self.settings_scroll.setWidgetResizable(True);self.settings_scroll.setMinimumWidth(350)
+        self.settings_scroll=QScrollArea();self.settings_scroll.setObjectName('settingsPanel');self.settings_scroll.setWidgetResizable(True);self.settings_scroll.setFixedWidth(240)
         self.settings=SourceSettings(python,workspace,self.engine,self);self.editor=self.settings.editor;self.settings_scroll.setWidget(self.settings);self.splitter.addWidget(self.settings_scroll)
-        self.splitter.setChildrenCollapsible(False);self.splitter.setStretchFactor(0,1);self.splitter.setStretchFactor(1,0);self.splitter.setSizes([850,430])
+        self.splitter.setChildrenCollapsible(False);self.splitter.setStretchFactor(0,1);self.splitter.setStretchFactor(1,0);self.splitter.setSizes([850,240])
         self.job=BackendJob(python,self);self.job.finished.connect(self.prepared);self.job.log.connect(self.log.appendPlainText)
         self.settings.changed.connect(self.invalidate);self.settings.error.connect(self.show_error);self.settings.apply_requested.connect(self.apply_script)
         self.start_button.clicked.connect(self.start_run);self.cancel_button.clicked.connect(self.cancel_run);self.result_button.clicked.connect(self.open_result)
@@ -125,7 +125,10 @@ class SourcePage(QWidget):
     def show_preview(self,name,raw):
         if name in self.previews:
             image=QImage.fromData(raw,b'PPM')
-            if not image.isNull():self.previews[name].setPixmap(QPixmap.fromImage(image))
+            if not image.isNull():
+                view=self.previews[name]
+                view.setPixmap(QPixmap.fromImage(image))
+                view.set_camera_status(f'{view.title} · {image.width()}×{image.height()}')
 
     def show_error(self,message):self.last_error=message;self.state.setText(message);self.log.appendPlainText(message)
 

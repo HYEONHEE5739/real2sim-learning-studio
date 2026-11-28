@@ -10,8 +10,8 @@ class ObjectLibraryDialog(QDialog):
     def __init__(self,project,python,parent=None):
         super().__init__(parent);self.project=str(project);self.assets=[];self.selected=None;self.operation=None;self.closed=False;self.pending=None
         self.setWindowTitle('Object Library · Workspace 공유 자산');self.resize(1050,820)
-        layout=QVBoxLayout(self);self.search=QLineEdit();self.search.setPlaceholderText('Asset ID / 이름 검색');layout.addWidget(self.search)
-        body=QHBoxLayout();layout.addLayout(body,1);self.items=QListWidget();body.addWidget(self.items,1)
+        layout=QVBoxLayout(self);layout.setContentsMargins(4,4,4,4);self.search=QLineEdit();self.search.setPlaceholderText('Asset ID / 이름 검색');layout.addWidget(self.search)
+        body=QHBoxLayout();body.setSpacing(4);layout.addLayout(body,1);self.items=QListWidget();self.items.setFixedWidth(220);body.addWidget(self.items)
         right=QVBoxLayout();body.addLayout(right,3);self.version=QComboBox();right.addWidget(self.version);self.view=AssetViewport();self.view.setMinimumHeight(240);right.addWidget(self.view,1)
         sliders=QHBoxLayout();right.addLayout(sliders)
         for attribute,title,initial in [('opacity','Visual',100),('visible_opacity','Collision Front',0),('hidden_opacity','Collision Hidden',0)]:

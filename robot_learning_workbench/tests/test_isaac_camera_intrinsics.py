@@ -314,6 +314,23 @@ def test_native_projection_has_only_schema_float32_rounding_error(tmp_path,confi
     assert np.all(np.abs(project(native,optical)-project(k,points))<=quantization+arithmetic)
 
 
+def test_native_comparison_covers_target_pixels_and_preserves_usd_aperture(tmp_path,config_sdk):
+    k = np.array([[603.5,0,289.6],[0,559.2,211.3],[0,0,1.]])
+    package, settings = _scene_with_cameras(k)
+    cfg = env_cfg.build_env_cfg(package,settings,runtime_directory=tmp_path/'runtime',device='cpu')
+    sensor = _runtime_sensor(cfg.scene.camera_side, count=1)
+    raster_k = sensor.set_comparison_intrinsics(k)
+    raw_k = _native_matrix(sensor,0)
+    np.testing.assert_allclose(raw_k[:2,2]-.5,raster_k[:2,2],atol=2e-5)
+    assert raster_k[0,0] == raster_k[1,1]
+    prim = sensor._sensor_prims[0].GetPrim()
+    assert prim.GetAttribute('horizontalApertureOffset').Get() == pytest.approx((320-k[0,2])*24/k[0,0])
+    assert prim.GetAttribute('verticalApertureOffset').Get() == pytest.approx((k[1,2]-240)*24/k[1,1])
+    corners = np.array([[0.,0.,1.],[639.,479.,1.]])
+    pixels = (raster_k @ np.linalg.solve(k, corners.T)).T[:,:2]
+    assert np.all(pixels >= -1e-10) and np.all(pixels <= [639+1e-10,479+1e-10])
+
+
 def test_missing_native_schema_fails_explicitly_without_centered_fallback(tmp_path,config_sdk,monkeypatch):
     package,settings=_scene_with_cameras([[600.,0,300],[0,800,210],[0,0,1.]])
     cfg=env_cfg.build_env_cfg(package,settings,runtime_directory=tmp_path/'runtime',device='cpu')

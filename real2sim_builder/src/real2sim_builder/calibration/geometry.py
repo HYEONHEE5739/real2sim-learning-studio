@@ -440,6 +440,9 @@ def fit_groups(project, scene, targets, observation_ids):
 def fit(project,scene,target,options=None):
     options=options or {}
     candidate=copy.deepcopy(scene);kind,name=target.split(':',1)
+    if kind == 'static-camera':
+        from .camera import calibrate_static_charuco
+        return calibrate_static_charuco(project, scene, name, options)
     registration=scene.get('world_registration')
     if registration and (registration.get('status')=='NEEDS_MORE_DATA' or not registration.get('metric_scale_verified')):
         return scene,{'status':'NEEDS_MORE_DATA','need':'Establish the metric World registration before camera/image optimization'}
@@ -698,14 +701,16 @@ def array(path):
     return np.loadtxt(path)
 
 
-import cv2
-from PIL import Image, ImageOps
+from PIL import Image
 from real2sim_builder.files import write, sha
 from real2sim_builder.scene import local_path, value
 from real2sim_builder.evidence import copy_input
 
 
 def undistort_evidence(project):
+    from ..cameras import rectification_parameters, rectify_points, rectify_rgb
+    from ..capture import load_rectified_capture
+
     project.require_writable()
     if not (project.root / 'working/current_scene.yaml').exists():
         return
@@ -713,47 +718,72 @@ def undistort_evidence(project):
     evidence = project.evidence
     changed = False
     for camera in scene['cameras']:
-        distortion = np.asarray(camera.get('original_distortion', camera['distortion'])['value'], float)
+        already_rectified = 'original_K' in camera
+        raw_distortion = camera['original_distortion'] if already_rectified else camera['distortion']
+        distortion = np.asarray(raw_distortion['value'], float)
         if not np.any(distortion) or camera['K']['value'] is None:
             continue
-        k = np.asarray(camera['K']['value'], float)
+        images = [row for row in evidence['images'] if row['camera'] == camera['id']
+                  and row.get('role') != 'model_reference']
+        if any(not row.get('rectification') for row in images) and any(
+                row['camera'] == camera['id'] for row in scene.get('view_registrations', {}).values()):
+            raise ValueError('Rectify source evidence before binding cropped or registered views')
+        raw_k = camera['original_K'] if already_rectified else camera['K']
         resolution = tuple(camera['resolution'])
-        maps = cv2.initUndistortRectifyMap(k, distortion, None, k, resolution, cv2.CV_32FC1)
-        for image in evidence['images']:
-            if image.get('eligible') is False or image['camera'] != camera['id'] or image.get('rectification'):
+        if already_rectified:
+            params = dict(resolution=list(resolution), raw_K=raw_k['value'], raw_distortion=distortion.tolist(),
+                          newCameraMatrix=camera['K']['value'])
+        else:
+            # If evidence publication succeeded before a process stopped, use
+            # its saved output matrix and finish publishing the Scene.
+            saved = next((row['rectification'] for row in images if isinstance(row.get('rectification'), dict)), None)
+            params = saved or rectification_parameters(raw_k['value'], distortion, resolution)
+            if (params['raw_K'] != raw_k['value'] or params['raw_distortion'] != distortion.tolist()
+                    or params['resolution'] != list(resolution)):
+                raise ValueError('Saved rectification differs from the source Camera')
+        for image in images:
+            if image.get('rectification') == params:
                 continue
+            if image.get('rectification') or image.get('pixel_from_camera') is not None or image.get('exif_orientation', 1) != 1:
+                raise ValueError('Rectification requires original sensor-grid evidence')
             if tuple(image['resolution']) != resolution:
                 raise ValueError('Distortion calibration and image resolutions differ')
             project.checkpoint()
             old_path = image['path']
-            pixels = np.asarray(ImageOps.exif_transpose(Image.open(local_path(project.root, old_path))).convert('RGB'))
-            corrected = cv2.remap(pixels, *maps, cv2.INTER_LINEAR)
+            original = local_path(project.root, old_path)
+            if sha(original) != image['sha256']:
+                raise ValueError('Source image changed before rectification')
+            corrected = load_rectified_capture(original, params)
             scratch = project.root / 'scratch/undistorted.png'
             Image.fromarray(corrected).save(scratch)
             image['original_path'] = old_path
             image['original_sha256'] = image['sha256']
             image['path'] = copy_input(project, scratch, 'calibrated')
             image['sha256'] = sha(project.root / image['path'])
-            image['rectification'] = 'calibrated OpenCV pinhole; original K retained'
+            image['rectification'] = params
+            changed = True
             for mask in evidence['masks']:
                 if mask['image'] != old_path:
                     continue
                 pixels = np.asarray(Image.open(local_path(project.root, mask['path'])).convert('L'))
                 if pixels.shape[::-1] != resolution:
                     raise ValueError('Rectification mask has wrong resolution')
-                Image.fromarray(cv2.remap(pixels, *maps, cv2.INTER_NEAREST)).save(scratch)
+                Image.fromarray(rectify_rgb(pixels, params, nearest=True)).save(scratch)
                 mask['original_path'] = mask['path']
                 mask['path'] = copy_input(project, scratch, 'calibrated')
                 mask['image'] = image['path']
         for landmark in evidence['landmarks']:
             if landmark['camera'] == camera['id'] and 'original_uv' not in landmark:
-                uv = np.asarray(landmark['uv'], float).reshape(1, 1, 2)
                 landmark['original_uv'] = copy.deepcopy(landmark['uv'])
-                landmark['uv'] = cv2.undistortPoints(uv, k, distortion, P=k).ravel().tolist()
-        if 'original_distortion' not in camera:
-            camera['original_distortion'] = copy.deepcopy(camera['distortion'])
-        camera['distortion'] = value([0.] * len(distortion), 'derived', ['calibrated pinhole evidence rectification'])
-        changed = True
+                landmark['uv'] = rectify_points([landmark['uv']], params)[0].tolist()
+                changed = True
+        if not already_rectified:
+            camera['original_distortion'] = copy.deepcopy(raw_distortion)
+            camera['original_K'] = copy.deepcopy(raw_k)
+            source = 'calibrated' if raw_k['provenance'] in ('calibrated', 'measured') and raw_distortion['provenance'] in ('calibrated', 'measured') else 'derived'
+            camera['K'] = value(params['newCameraMatrix'], source, ['OpenCV full-resolution rectified pixel grid'])
+            camera['distortion'] = value([0.] * len(distortion), source, ['OpenCV rectified pixel grid'])
+            changed = True
     if changed:
         project.write_evidence(evidence)
         project.save_scene(scene)

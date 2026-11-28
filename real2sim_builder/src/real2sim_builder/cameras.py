@@ -1,4 +1,6 @@
 """Existing Builder cameras responsibilities; authoring schemas unchanged."""
+from pathlib import Path
+from functools import lru_cache
 import numpy as np
 from .scene import world_pose
 
@@ -10,6 +12,153 @@ CLIP = (0.001, 1000.0)
 
 
 CONVENTIONS = {'canonical': '+X right, +Y down, +Z forward', 'render': '+X right, +Y up, -Z forward', 'conversion': OPTICAL_TO_RENDER.tolist(), 'clip_m': list(CLIP)}
+
+
+def usd_pinhole_properties(k, resolution, focal_length):
+    """USD apertures in focal-length units for +Y-up, -Z-forward cameras."""
+    k = np.asarray(k, float)
+    w, h = resolution
+    x_scale, y_scale = focal_length / k[0, 0], focal_length / k[1, 1]
+    return {
+        'focal_length': focal_length,
+        'horizontal_aperture': w * x_scale,
+        'vertical_aperture': h * y_scale,
+        'horizontal_aperture_offset': -(k[0, 2] - w / 2) * x_scale,
+        'vertical_aperture_offset': (k[1, 2] - h / 2) * y_scale,
+    }
+
+
+_PINHOLE_SCHEMA='OmniLensDistortionOpenCvPinholeAPI'
+_PINHOLE_PREFIX='omni:lensdistortion:opencvPinhole:'
+_PINHOLE_COEFFICIENTS=('k1','k2','p1','p2','k3','k4','k5','k6','s1','s2','s3','s4')
+
+
+def prepare_camera_schema():
+    """Register installed lens/PhysX schemas before Kit/the first USD Stage.
+
+    SchemaRegistry is process-local and caches its initial schema definitions.
+    Registering after a Package parser or Kit has opened a Stage is too late.
+    This is Child bootstrap only: no Kit import, install or calibration edits.
+    https://docs.omniverse.nvidia.com/kit/docs/omni.usd.schema.omni_lens_distortion/latest/index.html
+    """
+    from importlib.metadata import distribution,PackageNotFoundError
+    try:root=Path(distribution('isaacsim').locate_file('isaacsim/extscache'))
+    except PackageNotFoundError as error:
+        raise RuntimeError('NEEDS_RUNTIME: installed Isaac Sim lens schema resources are required')from error
+    plugins=list(root.glob('omni.usd.schema.omni_lens_distortion-*/usd_plugins'))
+    if len(plugins)!=1 or not(plugins[0]/'plugInfo.json').is_file():
+        raise RuntimeError('NEEDS_RUNTIME: one installed omni.usd.schema.omni_lens_distortion USD resource plugin is required')
+    physics=list(root.glob('omni.usd.schema.physx-*/plugins/PhysxSchema/resources'))
+    if len(physics)!=1 or not(physics[0]/'plugInfo.json').is_file():
+        raise RuntimeError('NEEDS_RUNTIME: one installed omni.usd.schema.physx resource plugin is required')
+    from pxr import Plug
+    Plug.Registry().RegisterPlugins(str(plugins[0]))
+    for resource in physics[0].parent.parent.glob('*/resources'):
+        Plug.Registry().RegisterPlugins(str(resource))
+
+
+def set_usd_pinhole(prim, matrix, resolution, properties, *, schema=_PINHOLE_SCHEMA):
+    """Same schema/attributes as Isaac Sim5.1 Camera.set_opencv_pinhole_properties.
+
+    Author the camera in its runtime USD session layer.
+    """
+    from pxr import Gf,Usd,Tf
+    stage=prim.GetStage()
+    try:can_apply=prim.CanApplyAPI(schema)
+    except Tf.ErrorException as error:raise NotImplementedError('NOT_SUPPORTED: native OpenCV pinhole schema unavailable')from error
+    if not can_apply:raise NotImplementedError('NOT_SUPPORTED: native OpenCV pinhole schema unavailable')
+    with Usd.EditContext(stage,stage.GetSessionLayer()):
+        if not prim.ApplyAPI(schema):raise NotImplementedError('NOT_SUPPORTED: cannot apply native OpenCV pinhole schema')
+        attributes={'omni:lensdistortion:model':'opencvPinhole',
+            _PINHOLE_PREFIX+'imageSize':Gf.Vec2i(*resolution)}
+        attributes.update({_PINHOLE_PREFIX+name:float(value)for name,value in
+            [('fx',matrix[0,0]),('fy',matrix[1,1]),('cx',matrix[0,2]),('cy',matrix[1,2])]})
+        attributes.update({_PINHOLE_PREFIX+name:0. for name in _PINHOLE_COEFFICIENTS})
+        # Physical USD attributes remain consistent for downstream inspection;
+        # RTX projection is driven by the lens schema, not aperture offsets.
+        for name,value in properties.items():
+            first,*rest=name.split('_')
+            attributes[first+''.join(word.capitalize()for word in rest)]=float(value)
+        for name,value in attributes.items():
+            attr=prim.GetAttribute(name)
+            if not attr or not attr.Set(value):raise NotImplementedError('NOT_SUPPORTED: cannot set Camera attribute '+name)
+
+
+def mujoco_intrinsics(k, resolution):
+    """OpenCV pixel centers are integers. OpenGL's first center is at 0.5."""
+    k = np.asarray(k, float)
+    w, h = resolution
+    return [k[0, 0], k[1, 1], w / 2 - (k[0, 2] + .5), (k[1, 2] + .5) - h / 2]
+
+
+def isaac_raster_intrinsics(k, resolution):
+    """Render Isaac Sim 5.1 with square pixels, covering the full target grid.
+
+    RTX uses fx for both raster axes even with separate OpenCV schema fx/fy.
+    Keep a larger field of view, then resample RGB, labels and depth to target K.
+    The native raster indexes its first pixel center at (0.5, 0.5).
+    """
+    k = np.asarray(k, float)
+    center = (np.asarray(resolution) - 1) / 2
+    focal = min(k[0, 0], k[1, 1])
+    principal = center + (k[:2, 2] - center) * (focal / k.diagonal()[:2])
+    raster_k = np.array([[focal, 0., principal[0]], [0., focal, principal[1]], [0., 0., 1.]])
+    schema_k = raster_k.copy()
+    schema_k[:2, 2] += .5
+    return schema_k, raster_k
+
+
+def rectification_parameters(k, distortion, resolution):
+    """Compute a full-resolution OpenCV comparison grid once per camera."""
+    import cv2
+    k, distortion = np.asarray(k, float), np.asarray(distortion, float)
+    size = tuple(resolution)
+    if (len(size) != 2 or any(not isinstance(n, (int, np.integer)) or n <= 0 for n in size)
+            or k.shape != (3, 3) or not np.isfinite(k).all() or min(k[0, 0], k[1, 1]) <= 0
+            or k[0, 1] != 0 or k[1, 0] != 0 or not np.array_equal(k[2], [0, 0, 1])
+            or distortion.shape not in ((4,), (5,), (8,), (12,), (14,))
+            or not np.isfinite(distortion).all()):
+        raise ValueError('Rectification requires valid OpenCV K, distortion and sensor resolution')
+    new_k = cv2.getOptimalNewCameraMatrix(k, distortion, size, 0, size)[0] if distortion.any() else k
+    if not np.isfinite(new_k).all() or min(new_k[0, 0], new_k[1, 1]) <= 0:
+        raise ValueError('Invalid rectified camera matrix')
+    return dict(resolution=list(size), raw_K=k.tolist(), raw_distortion=distortion.tolist(),
+                newCameraMatrix=new_k.tolist())
+
+
+@lru_cache(maxsize=8)
+def _rectify_maps(size, k, d, new_k):
+    import cv2
+    return cv2.initUndistortRectifyMap(np.reshape(k,(3,3)), np.asarray(d), None,
+                                      np.reshape(new_k,(3,3)), size, cv2.CV_32FC1)
+
+
+def rectify_rgb(pixels, parameters, *, nearest=False, cached=False):
+    """Apply persisted rectification parameters to RGB or discrete labels."""
+    import cv2
+    size = tuple(parameters['resolution'])
+    if pixels.shape[:2][::-1] != size:
+        raise ValueError('Lens calibration and source image resolutions differ')
+    k, d, new_k = (np.asarray(parameters[key], float)
+                   for key in ('raw_K', 'raw_distortion', 'newCameraMatrix'))
+    if not d.any() and np.array_equal(k, new_k):
+        return pixels
+    if nearest or cached:
+        maps = _rectify_maps(size,tuple(k.ravel()),tuple(d),tuple(new_k.ravel()))
+        return cv2.remap(pixels, *maps, cv2.INTER_NEAREST if nearest else cv2.INTER_LINEAR)
+    return cv2.undistort(pixels, k, d, None, new_k)
+
+
+def rectify_points(pixels, parameters):
+    """Use the same output K as RGB when transferring detected pixel landmarks."""
+    import cv2
+    pixels = np.asarray(pixels, float).reshape(-1, 2)
+    k, d, new_k = (np.asarray(parameters[key], float)
+                   for key in ('raw_K', 'raw_distortion', 'newCameraMatrix'))
+    if not len(pixels) or (not d.any() and np.array_equal(k, new_k)):
+        return pixels
+    criteria = (cv2.TERM_CRITERIA_COUNT | cv2.TERM_CRITERIA_EPS, 40, 1e-12)
+    return cv2.undistortPointsIter(pixels.reshape(-1, 1, 2), k, d, None, new_k, criteria).reshape(-1, 2)
 
 
 def camera_roles(scene,image_records=()):
@@ -148,20 +297,17 @@ def project_pixels(camera,points):
     return projected[:,:2]/projected[:,2:]
 
 
-from functools import lru_cache
-
-
 @lru_cache(maxsize=8)
-def _distortion_map(width,height,k,distortion,rotation):
+def _distortion_map(width,height,k,distortion,rotation,source_k):
     camera={'K':{'value':np.asarray(k).reshape(3,3)},'distortion':{'value':distortion},
             'distortion_rotation':np.asarray(rotation).reshape(3,3)}
     y,x=np.indices((height,width));rays=optical_rays(camera,np.c_[x.ravel(),y.ravel()])
-    pinhole=rays@np.asarray(k).reshape(3,3).T
+    pinhole=rays@np.asarray(source_k).reshape(3,3).T
     pixels=(pinhole[:,:2]/pinhole[:,2:]).reshape(height,width,2).astype(np.float32)
     return pixels[:,:,0],pixels[:,:,1]
 
 
-def distort_render(camera,pixels,*,nearest=False):
+def distort_render(camera,pixels,*,nearest=False,source_K=None):
     """Resample a pinhole render onto the observed lens grid; no second render.
 
     Labels and optical-Z depth use nearest neighbours to avoid mixing surfaces.
@@ -169,10 +315,12 @@ def distort_render(camera,pixels,*,nearest=False):
     """
     import cv2
     d=camera['distortion']['value']
-    if not any(d):return pixels
+    k=tuple(np.asarray(camera['K']['value']).ravel())
+    source_k=k if source_K is None else tuple(np.asarray(source_K).ravel())
+    if not any(d) and k==source_k:return pixels
     w,h=camera['resolution']
-    maps=_distortion_map(w,h,tuple(np.asarray(camera['K']['value']).ravel()),tuple(d),
-        tuple(np.asarray(camera.get('distortion_rotation',np.eye(3))).ravel()))
+    maps=_distortion_map(w,h,k,tuple(d),
+        tuple(np.asarray(camera.get('distortion_rotation',np.eye(3))).ravel()),source_k)
     boolean=pixels.dtype==bool
     result=cv2.remap(pixels.astype(np.uint8)if boolean else pixels,*maps,
         interpolation=cv2.INTER_NEAREST if nearest else cv2.INTER_LINEAR,borderMode=cv2.BORDER_CONSTANT,borderValue=0)

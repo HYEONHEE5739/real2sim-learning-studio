@@ -25,7 +25,19 @@ class RenderProcess:
         expected_settings=plan.resolved_inputs['engine_config']['files'][settings.name]
         if file_sha256(settings)!=expected_settings:raise ValueError('Prepared engine settings changed before render startup')
         identity=dict(scene=dict(plan.scene_identity),settings_sha256=expected_settings,mapping_sha256=mapping['sha256'],engine=plan.engine)
-        atomic_json(self.root/'config.json',dict(scene=str(scene),settings=str(settings),mapping=mapping,identity=identity,engine=plan.engine))
+        config = dict(scene=str(scene),settings=str(settings),mapping=mapping,identity=identity,engine=plan.engine)
+        mode = plan.effective_settings['execution'].get('sync_mode')
+        if mode:
+            profile = plan.resolved_inputs['effective_calibration']
+            path = Path(profile['path'])
+            config['effective_sync'] = dict(mode=mode,path=str(path),digest=profile['files'][path.name])
+        self.correction_enabled = 'device_effective_calibration' in plan.resolved_inputs and (
+            plan.effective_settings['execution'].get('device_effective_enabled', True))
+        if row := plan.resolved_inputs.get('device_effective_calibration'):
+            path = Path(row['path'])
+            config['device_sync'] = dict(path=str(path), digest=row['files'][path.name],
+                                         enabled=self.correction_enabled)
+        atomic_json(self.root/'config.json',config)
         self.startup_times_ns['parent_inputs_checked']=time.monotonic_ns()
         self.log=(self.root/'stdout.log').open('wb');self.process=subprocess.Popen([sys.executable,'-B','-m','robot_learning_workbench.robot.render_worker',str(self.root)],stdout=self.log,stderr=subprocess.STDOUT,start_new_session=True)
         self.startup_times_ns['spawned']=time.monotonic_ns()
@@ -33,11 +45,19 @@ class RenderProcess:
     def observe(self,q):
         now=time.monotonic_ns()
         if now-self.last_request<100_000_000:return
-        self.number+=1;self.last_request=now;write_preview(self.root/'latest.json',{'id':'live_'+str(self.number),'q':list(q),'requested_ns':now})
+        self.number+=1;self.last_request=now;write_preview(self.root/'latest.json',{'id':'live_'+str(self.number),'q':list(q),'requested_ns':now,
+            'correction_enabled':getattr(self,'correction_enabled',False)})
+
+    def set_correction(self, enabled):
+        if not (self.ready or {}).get('joint_correction', {}).get('available'):
+            raise ValueError('사용할 수 있는 Sim 관절 보정이 없습니다.')
+        self.correction_enabled = enabled
+        self.last_request = 0
 
     def capture(self,pending):
         if self.capture_id is not None:raise ValueError('One Pair render at a time')
-        self.capture_id=pending['id'];atomic_json(self.root/'capture.json',{'id':self.capture_id,'q':pending['sample']['q_measured'],'requested_ns':time.monotonic_ns()})
+        self.capture_id=pending['id'];atomic_json(self.root/'capture.json',{'id':self.capture_id,'q':pending['sample']['q_measured'],'requested_ns':time.monotonic_ns(),
+            'correction_enabled':pending.get('correction_enabled',getattr(self,'correction_enabled',False))})
 
     def prioritize_capture(self,pending):
         path=self.root/'capture-priority'

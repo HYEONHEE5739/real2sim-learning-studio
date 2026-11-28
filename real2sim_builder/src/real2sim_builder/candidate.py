@@ -328,7 +328,7 @@ class Candidate:
 
     def fit(self, target, options=None):
         from real2sim_builder.calibration.geometry import fit
-        if target.partition(':')[0] not in ('camera','intrinsics','distortion','bootstrap','quality'):
+        if target.partition(':')[0] not in ('camera','static-camera','intrinsics','distortion','bootstrap','quality'):
             raise ValueError('Use Agent Real/Sim refinement for Scene alignment; fit is for explicit Camera calibration')
         with exclusive(self.project):
             self.require_open()

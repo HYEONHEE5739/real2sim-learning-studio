@@ -60,8 +60,13 @@ def bind_configuration(project,path,workspace):
     import os
     project=Project(project);project.require_writable();path=Path(path).resolve();workspace=Path(workspace).resolve()
     if not path.is_relative_to(workspace/'devices')or not path.is_file():raise ValueError('Device configuration must be owned by workspace/devices')
-    info=read(project.root/'project.yaml');info['device_configuration']={'path':os.path.relpath(path,project.root),'sha256':file_sha256(path),'automatic_connect':False}
-    write(project.root/'project.yaml',info)
+    from real2sim_builder.candidate import exclusive
+    binding = {'path':os.path.relpath(path,project.root),'sha256':file_sha256(path),'automatic_connect':False}
+    with exclusive(project):
+        info=read(project.root/'project.yaml')
+        if info.get('device_configuration') != binding:
+            info['device_configuration'] = binding
+            write(project.root/'project.yaml',info)
 
 
 def bound_configuration(project,workspace):
@@ -73,11 +78,98 @@ def bound_configuration(project,workspace):
     return path
 
 
+def validate_device_configuration(workspace, path):
+    """Check saved Recipe and its file dependencies without opening devices."""
+    from real2sim_builder.files import read
+
+    devices = Path(workspace).resolve() / 'devices'
+    path = Path(path).resolve()
+    if path.name != 'capture.yaml' or path.parent.parent != devices or path.parent.name.startswith('_'):
+        raise ValueError('워크스페이스의 저장 장치 구성(capture.yaml)을 선택하세요.')
+    recipe = read(path)
+    if not isinstance(recipe, dict) or recipe.get('stage') not in ('scene_capture', 'capture_session'):
+        raise ValueError(f'{path}: Scene Prepare 장치 구성이 필요합니다.')
+    inputs = recipe.get('inputs')
+    if not isinstance(inputs, dict) or any(not isinstance(value, str) or not value for value in inputs.values()):
+        raise ValueError(f'{path}: 입력의 저장 파일 경로를 확인하세요.')
+    required = {'camera_config'}
+    if recipe['stage'] == 'capture_session':
+        required |= {'device_profile', 'calibration_profile', 'robot_model'}
+        if 'leader_device_profile' in inputs:
+            required.add('leader_calibration_profile')
+    if missing := required - inputs.keys():
+        raise ValueError('장치 구성 필수 입력 누락: ' + ', '.join(sorted(missing)))
+    for key, value in inputs.items():
+        dependency = (path.parent / value).resolve()
+        if key == 'project':
+            continue  # Scene Prepare supplies the selected Project for each session.
+        if not dependency.is_file():
+            raise ValueError(f'{key}: 저장 파일이 없습니다 ({dependency})')
+        if key == 'camera_config':
+            camera_data = read(dependency)
+            cameras = camera_data.get('cameras', {}) if isinstance(camera_data, dict) else {}
+            if not isinstance(cameras, dict) or any(
+                    not isinstance(cameras.get(name), dict) or cameras[name].get('index_or_path') in (None, '')
+                    for name in ('side', 'wrist')) or cameras['side']['index_or_path'] == cameras['wrist']['index_or_path']:
+                raise ValueError(f'{dependency}: 서로 다른 Side/Wrist 카메라가 필요합니다.')
+        role = {'device_profile':'follower', 'leader_device_profile':'leader'}.get(key)
+        if role:
+            spec = read(dependency)
+            calibration = Path(spec['calibration_path'])
+            sdk = spec['sdk']
+            if (spec['role'] != role or not calibration.is_absolute()
+                    or calibration.name != sdk['id'] + '.json'
+                    or Path(sdk['calibration_dir']).resolve() != calibration.parent.resolve()):
+                raise ValueError(f'{dependency}: SDK 장치 ID와 보정 경로가 일치해야 합니다.')
+            if not calibration.is_file():
+                raise ValueError(f'{role} SDK 보정 파일이 없습니다 ({calibration}). 보정된 구성을 선택하세요.')
+    return path
+
+
+def recent_device_configuration(workspace, *, preferred=None):
+    from real2sim_builder.files import read
+    import yaml
+
+    devices = Path(workspace).resolve() / 'devices'
+    try:
+        recent = devices / read(devices/'.active_configuration.json')['path']
+    except (OSError, ValueError, KeyError, TypeError):
+        recent = None
+    for path in (preferred, recent, devices/'so-101-device/capture.yaml'):
+        if path:
+            try:
+                return validate_device_configuration(workspace, path)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError, yaml.YAMLError):
+                continue
+    return None
+
+
+def activate_device_configuration(workspace, configuration, *, project=None):
+    from real2sim_builder.files import read, write
+
+    path = validate_device_configuration(workspace, configuration)
+    if project:
+        bind_configuration(project, path, workspace)
+    state = path.parent.parent / '.active_configuration.json'
+    choice = {'path': path.relative_to(state.parent).as_posix()}
+    try:
+        previous = read(state)
+    except (OSError, ValueError):
+        previous = None
+    if choice != previous:
+        write(state, choice)
+    return path
+
+
 def configure_selected(workspace,name,choices,*,existing=None):
     """Persist explicit device choices; never invent motor/Precision calibration."""
     from real2sim_builder.files import write,read
     if choices.get('robot')not in('so101','cameras'):raise ValueError('Unsupported robot; register its model and SDK before use')
-    if not choices.get('side')or not choices.get('wrist')or choices['side']==choices['wrist']:raise ValueError('Choose distinct Side/Wrist cameras')
+    if any(choices.get(key) in (None, '') for key in ('side', 'wrist')) or choices['side']==choices['wrist']:raise ValueError('Choose distinct Side/Wrist cameras')
+    devices = Path(workspace).resolve() / 'devices'
+    slug = re.sub('[^a-z0-9]+','-',name.lower()).strip('-') or 'so101'
+    root = devices / slug
+    existing = Path(existing).resolve() if existing else None
     previous=read(existing)if existing else None;unchanged={}
     if choices['robot']=='so101':
         serials=[]
@@ -86,16 +178,47 @@ def configure_selected(workspace,name,choices,*,existing=None):
             if not selected or not selected.get('serial'):raise ValueError(role+': choose a device with stable USB identity')
             serials.append(selected['serial'])
             if previous and key in previous['inputs']:
-                source=(Path(existing).parent/previous['inputs'][key]).resolve();spec=read(source);identity=spec.get('usb_identity',{})
+                source=(existing.parent/previous['inputs'][key]).resolve();spec=read(source);identity=spec.get('usb_identity',{})
                 if spec.get('role')==role and identity.get('serial')==selected['serial']and all(identity.get(k)is None or selected.get(k)==identity[k]for k in('vid','pid')):unchanged[key]=str(source)
         if len(set(serials))!=2:raise ValueError('Leader and Follower must be different USB devices')
+    same_pair = len(unchanged) == 2
+    same_cameras_only = (previous is not None and choices['robot'] == 'cameras'
+                         and not {'device_profile', 'leader_device_profile'} & previous['inputs'].keys())
+    same_devices = same_pair or same_cameras_only
+    cameras = {'cameras': {key: {'index_or_path': choices[key], 'width':640, 'height':480, 'fps':30}
+                           for key in ('side', 'wrist')}}
+    if same_devices:
+        old_camera_path = (existing.parent / previous['inputs']['camera_config']).resolve()
+        if old_camera_path.is_file():
+            cameras = read(old_camera_path)
+            for key in ('side', 'wrist'):
+                cameras['cameras'][key]['index_or_path'] = choices[key]
+    path = root / 'capture.yaml'
+    if existing == path:
+        if not same_devices:
+            raise ValueError('로봇 구성이 바뀌면 새 이름으로 저장하고 해당 장치의 보정을 준비하세요.')
+        if not old_camera_path.is_relative_to(root):
+            raise ValueError('공유 카메라 설정을 분리하려면 새 이름으로 저장하세요.')
+        if not old_camera_path.is_file() or read(old_camera_path) != cameras:
+            write(old_camera_path, cameras)
+        return path
+
     recipe={'schema_version':1,'stage':'scene_capture','inputs':{},'execution':{'device_source':'hardware'},'output':{'directory':str(Path(workspace).resolve()/'capture/new-session')}}
+    copied_profile = None
     if len(unchanged)==2 and previous:
         recipe=copy.deepcopy(previous);recipe.pop('engine',None);recipe['inputs'].pop('project',None);recipe['inputs'].pop('candidate',None)
         recipe['stage']='capture_session'if previous['stage']!='scene_capture'else'scene_capture'
-        recipe['inputs']={k:str((Path(existing).parent/v).resolve())for k,v in recipe['inputs'].items()}
-    path=save_configuration(workspace,name,recipe);root=path.parent
-    cameras={n:{'index_or_path':choices[n],'width':640,'height':480,'fps':30}for n in('side','wrist')};write(root/'cameras.json',{'cameras':cameras});recipe['inputs']['camera_config']=str(root/'cameras.json')
+        recipe['inputs']={k:str((existing.parent/v).resolve())for k,v in recipe['inputs'].items()}
+        from .effective_profile import device_profile_path, load_device_profile
+        old_profile = device_profile_path(existing)
+        if old_profile.is_file():
+            copied_profile = load_device_profile(old_profile)
+            copied_profile['device_id'] = root.name
+    try:
+        root.mkdir(parents=True, exist_ok=False)
+    except FileExistsError as error:
+        raise ValueError('이미 있는 구성 이름입니다. 저장 구성에서 선택하거나 새 이름을 입력하세요.') from error
+    write(root/'cameras.json',cameras);recipe['inputs']['camera_config']=str(root/'cameras.json')
     if choices['robot']=='so101':
         for role,key in(('follower','device_profile'),('leader','leader_device_profile')):
             if key in unchanged:recipe['inputs'][key]=unchanged[key];continue
@@ -103,4 +226,6 @@ def configure_selected(workspace,name,choices,*,existing=None):
             calibration=root/'calibration'/role/(identifier+'.json');calibration.parent.mkdir(parents=True)
             spec={'role':role,'usb_identity':{k:selected.get(k)for k in('serial','vid','pid')},'calibration_path':str(calibration),'sdk':{'id':identifier,'port':selected['path'],'use_degrees':True,'calibration_dir':str(calibration.parent)}}
             write(root/(role+'.json'),spec);recipe['inputs'][key]=str(root/(role+'.json'))
+    if copied_profile is not None:
+        write(device_profile_path(path), copied_profile)
     write(path,recipe);return path

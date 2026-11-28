@@ -2,6 +2,31 @@ from real2sim_builder.project import Project,Candidate
 from real2sim_builder.files import read,write,sha
 
 
+def test_new_rig_selection_preserves_the_frozen_workspace_binding(tmp_path, monkeypatch):
+    from real2sim_builder import automation
+
+    project = Project.create(tmp_path/'scenes', 'Rig migration')
+    manifest = project.workspace/'robot_rigs/so101_wrist_cam/rig.yaml'
+    archived = project.workspace/'robot_rigs/_archive_rigs/previous/rig.yaml'
+    write(manifest, {'name':'SO-101 Wrist Cam'})
+    write(archived, {'name':'Previous Rig'})
+    current = {'path':'../../robot_rigs/so101_wrist_cam/rig.yaml', 'sha256':sha(manifest)}
+    previous = {'path':'../../robot_rigs/previous/rig.yaml', 'sha256':sha(archived)}
+    write(project.root/'project.yaml', {**project.info, 'robot_rig':current})
+    project = Project(project.root)
+    paused = project.root/'scratch/agent/paused'
+    write(paused/'workspace/run.json', {'attempts':1})
+    write(paused/'reconstruction-config.yaml', {'robot_rig':previous})
+    monkeypatch.setattr(automation, 'run_scene_agent', lambda _project, **options: options['config'])
+
+    assert automation.reconstruct(project, candidate='new')['robot_rig']==current
+    assert automation.reconstruct(project, candidate='paused')['robot_rig']==previous
+    replay = automation.reconstruct(project, candidate='replay', config={'robot_rig':previous})
+    assert (project.root/replay['robot_rig']['path']).resolve()==archived
+    assert replay['robot_rig']['sha256']==previous['sha256']
+    assert read(paused/'reconstruction-config.yaml')['robot_rig']==previous
+
+
 def test_empty_inputs_keep_a_measured_draft_without_launching_models_or_export(tmp_path):
     from real2sim_builder.automation import reconstruct
     p=Project.create(tmp_path,'empty auto')

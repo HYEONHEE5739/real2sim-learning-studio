@@ -59,11 +59,12 @@ def select_robot_rig(path,rig_path):
 
 
 def scene_details(path):
-    project=Project(path,read_only=True);evidence=project.evidence;inputs=[]
+    project=Project(path,read_only=True);evidence=project.read_evidence(resolve=False);inputs=[]
     for kind,key in [('image','images'),('video','videos'),('document','documents'),('robot','robot_inputs'),('capture','capture_sessions')]:
         for row in evidence.get(key,[]):
             file=project.root/row['path'];status='MISSING'if not file.is_file()else'CHANGED'if row.get('sha256')and sha(file)!=row['sha256']else'REGISTERED'
-            inputs.append({'kind':kind,'path':row['path'],'sha256':row.get('sha256'),'status':status,'role':row.get('role'),'name':row.get('original_name')or Path(row.get('source')or row['path']).name})
+            inputs.append({'kind':kind,'path':row['path'],'sha256':row.get('sha256'),'status':status,'role':row.get('role'),'name':row.get('original_name')or Path(row.get('source')or row['path']).name,
+                           'removable':_editable_input(kind,row)})
     from real2sim_builder.evidence import scene_memo
     memo=scene_memo(project)
     ready=False;needs=['Scene/Candidate not created; inputs may be saved independently']
@@ -78,9 +79,9 @@ def scene_details(path):
 
 def save_inputs(path,files,notes,*,scene_state=None):
     """No input is required. Store context first; geometry import is explicit later."""
-    from real2sim_builder.evidence import add_image,add_video,copy_input,save_scene_memo
+    from real2sim_builder.evidence import add_video,copy_input,save_scene_memo
     project=Project(path);project.require_writable()
-    if not isinstance(notes,str):raise ValueError('Scene notes must be text')
+    if notes is not None and not isinstance(notes,str):raise ValueError('Scene notes must be text')
     entries=[(Path(p['path']).resolve(),p.get('role','scene_photo'))if isinstance(p,dict)else(Path(p).resolve(),'scene_photo')for p in files]
     files=[file for file,role in entries]
     for file in files:
@@ -95,19 +96,30 @@ def save_inputs(path,files,notes,*,scene_state=None):
     for file,role in entries:
         with exclusive(project):
             suffix=file.suffix.lower()
-            if suffix in('.png','.jpg','.jpeg','.webp','.tif','.tiff'):
+            if role!='attachment' and suffix in('.png','.jpg','.jpeg','.webp','.tif','.tiff'):
                 digest=sha(file)
-                existing=next((i for i in project.evidence['images']if i.get('sha256')==digest and i.get('scene_state_id')and i.get('role')==role),None)
+                images=project.evidence['images']
+                existing=next((i for i in images if i.get('sha256')==digest and i.get('scene_state_id')and i.get('role')==role),None)
                 if existing:
                     if scene_state and existing['scene_state_id']!=scene_state:raise ValueError('Existing RGB belongs to another static layout')
                 else:
-                    row=register_image(project,file,camera='external_view_'+str(len(project.evidence['images'])+1).zfill(3),camera_type='external',scene_state=state,role=role)
+                    used={row['camera'] for row in images}
+                    index=len(images)+1
+                    while f'external_view_{index:03d}' in used:index+=1
+                    row=register_image(project,file,camera=f'external_view_{index:03d}',camera_type='external',scene_state=state,role=role)
                     evidence=project.evidence
                     next(i for i in evidence['images']if i['id']==row['id'])['physical_camera_id']=None
                     project.write_evidence(evidence)
+                    project.invalidate()
             elif suffix in('.mp4','.mov','.avi'):
-                if role!='scene_photo':raise ValueError('Scene Video belongs in Scene inputs, not Model Reference images')
-                add_video(project,file,camera='reference',max_frames=15,role='scene_video',scene_state=state)
+                if role=='model_reference':raise ValueError('Scene Video belongs in Scene inputs, not Model Reference images')
+                digest=sha(file)
+                existing=next((row for row in project.evidence['videos']
+                               if row.get('sha256')==digest and row.get('role')=='scene_video'),None)
+                if existing and scene_state and existing['scene_state_id']!=scene_state:
+                    raise ValueError('Existing video belongs to another static layout')
+                if not existing:
+                    add_video(project,file,camera='reference',max_frames=15,role='scene_video',scene_state=state)
             else:
                 if suffix in('.urdf','.obj','.usd','.usda','.usdc'):
                     from real2sim_builder.export import copy_native_asset,verify_native_closure
@@ -117,8 +129,44 @@ def save_inputs(path,files,notes,*,scene_state=None):
                 rows=evidence.setdefault(key,[])
                 if not any(row['path']==relative for row in rows):rows.append({'path':relative,'sha256':sha(project.root/relative),'source':str(file),'status':'UNVERIFIED_INPUT'})
                 project.write_evidence(evidence);project.invalidate()
-    save_scene_memo(project,notes)
+    if notes is not None:save_scene_memo(project,notes)
     return scene_details(project.root)
+
+
+def _editable_input(kind, row):
+    directories = {'image': {'scene_photos', 'model_references'}, 'video': {'media'},
+                   'document': {'metadata', 'models'}, 'robot': {'models'}}
+    parts = Path(row['path']).parts
+    return (len(parts) >= 3 and parts[0] == 'input' and '..' not in parts
+            and parts[1] in directories.get(kind, ())
+            and not (row.get('capture_manifest') or row.get('session_id') or row.get('source_video')))
+
+
+def exclude_input(project, item):
+    """Remove a manually supplied input from the evidence index, keeping its bytes."""
+    with exclusive(project):
+        evidence = project.read_evidence(resolve=False)
+        kind, path = item['kind'], item['path']
+        key = {'image': 'images', 'video': 'videos', 'document': 'documents', 'robot': 'robot_inputs'}.get(kind)
+        rows = evidence.get(key, [])
+        removed = [row for row in rows if row['path'] == path and _editable_input(kind, row)]
+        if not removed:
+            raise ValueError('제외할 수 있는 Scene 자료를 찾지 못했습니다.')
+        if key == 'videos':
+            frames = [row for row in evidence['images'] if row.get('source_video') == path
+                      and not (row.get('capture_manifest') or row.get('session_id'))]
+            evidence['images'] = [row for row in evidence['images'] if row not in frames]
+        else:
+            frames = removed if key == 'images' else []
+        ids = {row['id'] for row in frames if row.get('id')}
+        paths = {row['path'] for row in frames}
+        for field in ('landmarks', 'masks'):
+            if field in evidence:
+                evidence[field] = [row for row in evidence[field] if (row.get('image_id') or row.get('observation')) not in ids
+                                   and row.get('image') not in paths]
+        evidence[key] = [row for row in rows if row not in removed]
+        project.write_evidence(evidence)
+        project.invalidate()
 
 
 def source_inputs(path,engine):

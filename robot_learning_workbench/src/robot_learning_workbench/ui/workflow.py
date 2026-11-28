@@ -16,20 +16,20 @@ class WorkflowPage(QWidget):
         super().__init__(parent)
         if stage in ('source','capture','real_sim'):raise ValueError('Use the dedicated SourcePage or Session page')
         from .theme import STYLE
-        from .view import CameraView
+        from .view import LiveCameraView
         self.setStyleSheet(STYLE)
         self.stage=stage;self.workspace=Path(getattr(parent,'workspace',Path.cwd())).resolve();self.backend_python=python;self.modules=str(modules)
         self.handle=None;self.pending_step_id=None;self.after_seq=0;self.request_id=None;self.ready=None;self.busy=False;self.stop_requested=False;self.cancel_command_id=None;self.cancel_queued=False;self.start_after_prepare=False;self.execution={};self.dataset_state='미확인';self.owned_runs=set()
         titles={'annotation':'Annotation','datagen':'Mimic / Datagen','train':'모델 학습','hub_download':'Hub 다운로드','hub_upload':'Hub 업로드','simulation_evaluation':'Sim 평가','offline_validation':'Offline Validation','real_evaluation':'Real Evaluation'}
         self.heading=QLabel(titles[stage]);self.heading.setObjectName('dashboardTitle');self.heading.hide()
-        outer=QVBoxLayout(self);outer.setContentsMargins(0,0,0,0);outer.setSpacing(12)
+        outer=QVBoxLayout(self);outer.setContentsMargins(0,0,0,0);outer.setSpacing(4)
         self.splitter=QSplitter(Qt.Orientation.Horizontal);outer.addWidget(self.splitter,1)
-        self.viewer=QWidget();self.viewer.setObjectName('workspaceCanvas');box=QVBoxLayout(self.viewer);box.setContentsMargins(0,0,0,0);box.setSpacing(12);self.splitter.addWidget(self.viewer)
-        self.settings_scroll=QScrollArea();self.settings_scroll.setObjectName('settingsPanel');self.settings_scroll.setWidgetResizable(True);self.settings_scroll.setMinimumWidth(320)
+        self.viewer=QWidget();self.viewer.setObjectName('workspaceCanvas');box=QVBoxLayout(self.viewer);box.setContentsMargins(0,0,0,0);box.setSpacing(4);self.splitter.addWidget(self.viewer)
+        self.settings_scroll=QScrollArea();self.settings_scroll.setObjectName('settingsPanel');self.settings_scroll.setWidgetResizable(True);self.settings_scroll.setFixedWidth(240)
         self.engine=QComboBox(self);self.engine.addItems(['mujoco','isaaclab'])
         self.settings=PipelineSettings(stage,python,self.workspace,self.engine,self);self.editor=self.settings.editor
         self.settings_scroll.setWidget(self.settings);self.splitter.addWidget(self.settings_scroll)
-        self.splitter.setChildrenCollapsible(False);self.splitter.setStretchFactor(0,1);self.splitter.setStretchFactor(1,0);self.splitter.setSizes([850,430])
+        self.splitter.setChildrenCollapsible(False);self.splitter.setStretchFactor(0,1);self.splitter.setStretchFactor(1,0);self.splitter.setSizes([850,240])
         if stage=='real_evaluation':
             status=QLabel('현재 구현: 실제 관측 → Policy 추론. 자율 모터 Rollout은 연결되지 않았습니다.');status.setWordWrap(True);box.addWidget(status)
         self.state=QLabel('입력을 선택하거나 Script를 불러오세요.');self.state.setWordWrap(True);self.state.setStyleSheet('background: transparent; padding: 6px;')
@@ -49,12 +49,15 @@ class WorkflowPage(QWidget):
         self.progress_bar=QProgressBar();self.progress_bar.setRange(0,1);self.progress_bar.setValue(0);self.progress_bar.setFormat('Worker 대기');self.progress_text=QLabel('');self.progress_text.setWordWrap(True)
         if stage in ('annotation','datagen','train','simulation_evaluation','real_evaluation'):box.addWidget(self.progress_bar);box.addWidget(self.progress_text)
         self.media_splitter=QSplitter(Qt.Orientation.Vertical);box.addWidget(self.media_splitter,1)
-        self.preview_card=QWidget();self.preview_card.setObjectName('previewCard');grid=QGridLayout(self.preview_card);self.media_splitter.addWidget(self.preview_card)
+        self.preview_card=QWidget();self.preview_card.setObjectName('previewCard');grid=QGridLayout(self.preview_card)
+        grid.setContentsMargins(0,0,0,0);grid.setSpacing(4);self.media_splitter.addWidget(self.preview_card)
         self.previews={};self.sim_previews={}
-        for col,n in enumerate(('side','wrist')):
-            grid.addWidget(QLabel(('REAL 'if stage=='real_evaluation'else'SIM ')+n.upper()),0,col);label=CameraView(n.upper()+' — 실행 대기',minimum=(120,90));grid.addWidget(label,1,col);self.previews[n]=label
-        grid.setRowStretch(1,1)
-        for label in (*self.previews.values(),*self.sim_previews.values()):label.setStyleSheet('background: #141b23; border-radius: 14px; color: #8b9aaa;')
+        for col,name in enumerate(('side','wrist')):
+            title=('REAL ' if stage=='real_evaluation' else 'SIM ')+name.upper()
+            self.previews[name]=LiveCameraView('영상 없음',title=title)
+            self.previews[name].setMinimumSize(120,90)
+            grid.addWidget(self.previews[name],0,col)
+            grid.setColumnStretch(col,1)
         self.preview_card.setVisible(stage in ('annotation','datagen','simulation_evaluation','real_evaluation'))
         self.log_card=QWidget();self.log_card.setObjectName('logCard');log_box=QVBoxLayout(self.log_card);self.media_splitter.addWidget(self.log_card)
         tools=QGridLayout();log_box.addLayout(tools);tools.addWidget(QLabel('진행 / 오류 로그'),0,0)
@@ -65,16 +68,16 @@ class WorkflowPage(QWidget):
             from .learning import LossChart
             self.loss_chart=LossChart();self.loss_chart.hide();loss_button=QPushButton('학습 Loss 그래프');loss_button.clicked.connect(self.show_loss);tools.addWidget(loss_button,1,0)
         self.log=QPlainTextEdit();self.log.setObjectName('console');self.log.setReadOnly(True);self.log.setMaximumBlockCount(1000);log_box.addWidget(self.log)
-        self.media_splitter.setStretchFactor(0,3);self.media_splitter.setStretchFactor(1,1);self.media_splitter.setSizes([500,180])
+        self.media_splitter.setStretchFactor(0,3);self.media_splitter.setStretchFactor(1,1);self.media_splitter.setSizes([560,126])
         self.job=BackendJob(python,self);self.job.finished.connect(self.job_finished);self.job.log.connect(self.log.appendPlainText);self.operation=None
         self.timer=QTimer(self);self.timer.timeout.connect(self.poll);self.timer.start(34);self.generations={}
         self.settings.changed.connect(self.invalidate);self.settings.error.connect(self.show_error);self.settings.apply_requested.connect(self.apply_script)
         if stage=='train':
-            button=QPushButton('공식 Training JSON 편집');self.settings.layout().addWidget(button)
+            button=QPushButton('공식 Training JSON 편집');self.settings.layout().insertWidget(self.settings.layout().indexOf(self.settings.yaml_toggle),button)
             button.clicked.connect(self.edit_training_json)
         if stage in ('hub_download','hub_upload'):
             from .hub import HubActions
-            self.hub_actions=HubActions(self);self.settings.layout().addWidget(self.hub_actions)
+            self.hub_actions=HubActions(self);self.settings.layout().insertWidget(self.settings.layout().indexOf(self.settings.yaml_toggle),self.hub_actions)
         self.buttons()
 
     def edit_training_json(self):
@@ -310,7 +313,9 @@ class WorkflowPage(QWidget):
                 metric['frames']+=1;metric['last_ns']=time.monotonic_ns();metric['latency_ns'].append(metric['last_ns']-meta.get('published_monotonic_ns',metric['last_ns']));metric['generation_skips']+=max(0,meta['generation']-metric['previous_generation']-1) if metric['previous_generation'] else 0;metric['previous_generation']=meta['generation']
                 metric['latency_ns']=metric['latency_ns'][-300:]
                 image=QImage.fromData(raw,b'PPM')
-                if not image.isNull():label.setPixmap(QPixmap.fromImage(image).scaled(640,480,Qt.AspectRatioMode.KeepAspectRatio))
+                if not image.isNull():
+                    label.setPixmap(QPixmap.fromImage(image))
+                    label.set_camera_status(f'{label.title} · {image.width()}×{image.height()}')
         except Exception as error:self.state.setText('상태/Preview 조회 실패: '+str(error))
     def open_result(self):
         if self.handle:QDesktopServices.openUrl(QUrl.fromLocalFile(self.handle['output_path']))

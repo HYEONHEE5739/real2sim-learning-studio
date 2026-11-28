@@ -64,3 +64,65 @@ def test_edit_camera_keeps_same_usb_pair_calibration_and_precision(tmp_path):
     choices['follower']['serial']='different-unit';fresh=read(configure_selected(tmp_path,'different hardware',choices,existing=file))
     assert fresh['stage']=='scene_capture'and 'calibration_profile'not in fresh['inputs']
     assert not Path(read(fresh['inputs']['device_profile'])['calibration_path']).exists()
+
+
+def _owned_camera_pair(workspace, name='so-101-device'):
+    from real2sim_builder.files import read, write
+    from robot_learning_workbench.robot.registration import configure_selected
+
+    choices = {'robot': 'so101', 'leader': {'path': '/dev/ttyACM9', 'serial': 'leader'},
+               'follower': {'path': '/dev/ttyACM8', 'serial': 'follower'},
+               'side': '/fixture/side', 'wrist': '/fixture/wrist'}
+    path = configure_selected(workspace, name, choices)
+    inputs = read(path)['inputs']
+    for key in ('device_profile', 'leader_device_profile'):
+        write(read(inputs[key])['calibration_path'], {})
+    return path, choices
+
+
+def test_apply_existing_and_new_project_reuse_only_valid_configuration(tmp_path):
+    from real2sim_builder.files import read
+    from robot_learning_workbench.ui.session_operations import execute
+
+    default, _ = _owned_camera_pair(tmp_path)
+    other, _ = _owned_camera_pair(tmp_path, 'other-device')
+    first = execute('session_new_project', {'directory': str(tmp_path/'scenes'), 'name': 'First'})
+    assert first['configuration_path'] == str(default)
+    before = {p: p.read_bytes() for p in other.parent.rglob('*') if p.is_file()}
+    applied = execute('session_device_apply', dict(workspace=str(tmp_path), configuration=str(other),
+                                                   project=first['project']))
+    assert applied['path'] == str(other)
+    assert {p: p.read_bytes() for p in other.parent.rglob('*') if p.is_file()} == before
+    second = execute('session_new_project', {'directory': str(tmp_path/'scenes'), 'name': 'Second'})
+    assert second['configuration_path'] == str(other)
+    missing = Path(read(read(other)['inputs']['device_profile'])['calibration_path'])
+    missing.unlink()
+    with pytest.raises(ValueError, match='calibration.*json'):
+        execute('session_device_apply', dict(workspace=str(tmp_path), configuration=str(other)))
+    third = execute('session_new_project', {'directory': str(tmp_path/'scenes'), 'name': 'Third'})
+    assert third['configuration_path'] == str(default)
+
+
+def test_basic_save_keeps_existing_binding_and_named_copy_reuses_calibration(tmp_path):
+    from real2sim_builder.files import read, write
+    from robot_learning_workbench.robot.registration import configure_selected
+    from robot_learning_workbench.ui.session_operations import execute
+    from dataclasses import asdict
+    from robot_learning_workbench.robot.calibration import EffectiveJointCalibration
+
+    saved, choices = _owned_camera_pair(tmp_path)
+    b10 = saved.parent/'effective_calibration.json'
+    write(b10, {'schema':'so101.device-effective-calibration/1', 'device_id':saved.parent.name,
+                'profile_name':'B-10', 'mapping_identity':'mapping', 'gravity_identity':'gravity',
+                'profile':asdict(EffectiveJointCalibration(offset_rad=(.01,0,0,0,0)))})
+    original = saved.read_bytes(), b10.read_bytes()
+    choices['side'] = '/fixture/updated-side'
+    assert configure_selected(tmp_path, saved.parent.name, choices, existing=saved) == saved
+    assert (saved.read_bytes(), b10.read_bytes()) == original
+    assert read(read(saved)['inputs']['camera_config'])['cameras']['side']['index_or_path'] == choices['side']
+    clone = configure_selected(tmp_path, 'new-name', choices, existing=saved)
+    assert execute('session_device_apply', dict(workspace=str(tmp_path), configuration=str(clone)))['path'] == str(clone)
+    assert read(clone)['inputs']['device_profile'] == read(saved)['inputs']['device_profile']
+    profile = read(clone.parent/b10.name)
+    assert profile['device_id'] == clone.parent.name and profile['profile'] == read(b10)['profile']
+    assert b10.read_bytes() == original[1]

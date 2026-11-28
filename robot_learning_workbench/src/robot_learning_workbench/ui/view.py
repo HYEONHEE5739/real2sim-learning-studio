@@ -4,9 +4,9 @@ CameraView preserves the original implementation; no engine/device ownership.
 Source: soarm101_lab/workflow/view.py (see docs/ui-original-restoration.md).
 """
 from pathlib import Path
-from PyQt6.QtCore import Qt,QPointF,QEvent,pyqtSignal,QTimer
+from PyQt6.QtCore import Qt,QPointF,QEvent,pyqtSignal,QTimer,QRectF
 from PyQt6.QtGui import QPainter,QPixmap,QPen,QColor,QPolygonF
-from PyQt6.QtWidgets import QLabel,QSizePolicy,QSlider,QStyleOptionSlider,QStyle,QToolTip,QVBoxLayout,QHBoxLayout,QWidget,QScrollArea,QDialog,QLayout,QAbstractScrollArea,QTabWidget
+from PyQt6.QtWidgets import QLabel,QSizePolicy,QSlider,QStyleOptionSlider,QStyle,QToolTip,QVBoxLayout,QHBoxLayout,QWidget,QScrollArea,QDialog,QLayout,QAbstractScrollArea,QTabWidget,QPushButton,QCheckBox,QStyleOptionButton
 
 
 def capture_progress_text(progress):
@@ -52,6 +52,7 @@ class LiveSessionLayout(QVBoxLayout):
     """
     def __init__(self,page):
         super().__init__(page);self.page=page;self.camera_area=None;self.action_area=None;self.popups=[]
+        self.setContentsMargins(4,4,4,4)
         self.setSpacing(6)
         self.header=QHBoxLayout();self.header.addStretch(1);self.tools=QHBoxLayout();self.header.addLayout(self.tools);self.addLayout(self.header)
         self.page_scroll=QScrollArea();self.page_scroll.setWidgetResizable(True);self.page_scroll.setMinimumSize(0,0)
@@ -134,6 +135,12 @@ class LiveCameraView(CameraView):
     """Fit the whole live frame at its original aspect ratio; double click enlarges."""
     def __init__(self,text='',*,title='Camera'):
         super().__init__(text,(240,180));self.title=title;self._expanded=None
+        self.setObjectName('cameraView')
+        self.hud = QLabel(title+' · 연결 대기',self)
+        self.hud.setObjectName('cameraHud')
+        self.hud.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.hud.setWordWrap(True)
+        self.hud.move(4,4)
         self.setSizePolicy(QSizePolicy.Policy.Expanding,QSizePolicy.Policy.Expanding)
         self.setToolTip('원본 비율 유지 · 전체 영상 표시 · 더블클릭: 전체 영상 크게 보기')
 
@@ -148,11 +155,30 @@ class LiveCameraView(CameraView):
 
     def setPixmap(self,pixmap):
         super().setPixmap(pixmap)
+        self.place_hud()
         if self._expanded is not None:self._expanded.setPixmap(pixmap)
 
     def clear(self):
         super().clear()
+        self.set_camera_status(self.title+' · 영상 대기')
         if self._expanded is not None:self._expanded.clear()
+
+    def resizeEvent(self,event):
+        super().resizeEvent(event)
+        self.place_hud()
+
+    def set_camera_status(self,text):
+        self.hud.setText(text)
+        self.place_hud()
+
+    def place_hud(self):
+        pixmap = self.pixmap()
+        size = (pixmap.size().scaled(self.size(),Qt.AspectRatioMode.KeepAspectRatio)
+                if pixmap and not pixmap.isNull() else self.size())
+        text_width = self.hud.fontMetrics().horizontalAdvance(self.hud.text())
+        self.hud.setFixedWidth(min(max(1,size.width()-8),text_width+14))
+        self.hud.adjustSize()
+        self.hud.move((self.width()-size.width())//2+4,(self.height()-size.height())//2+4)
 
     def mouseDoubleClickEvent(self,event):
         pix=self.pixmap()
@@ -164,6 +190,42 @@ class LiveCameraView(CameraView):
         try:dialog.exec()
         finally:self._expanded=None;dialog.deleteLater()
         event.accept()
+
+
+def add_disclosure(layout, content, text):
+    """Keep an existing editor or settings widget alive in a collapsed section."""
+    button = QPushButton('▸ '+text)
+    button.setObjectName('ghostAction')
+    button.setCheckable(True)
+    layout.addWidget(button)
+    layout.addWidget(content)
+    content.hide()
+    button.toggled.connect(content.setVisible)
+    button.toggled.connect(lambda expanded:button.setText(('▾ ' if expanded else '▸ ')+text))
+    return button
+
+
+class ToggleSwitch(QCheckBox):
+    """Draw a switch while retaining the native checkbox input and signals."""
+    def paintEvent(self, event):
+        from .theme import COLORS
+        option = QStyleOptionButton()
+        self.initStyleOption(option)
+        style = self.style()
+        indicator = style.subElementRect(QStyle.SubElement.SE_CheckBoxIndicator, option, self)
+        painter = QPainter(self)
+        style.drawControl(QStyle.ControlElement.CE_CheckBox, option, painter, self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        track = QRectF(indicator)
+        track.adjust(0,0,0,-1)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(COLORS['accent'] if self.isChecked() and self.isEnabled() else '#41434a'))
+        radius = track.height()/2
+        painter.drawRoundedRect(track,radius,radius)
+        knob = track.height()-4
+        x = track.right()-knob-2 if self.isChecked() else track.left()+2
+        painter.setBrush(QColor('#f2f2f4' if self.isEnabled() else '#a3a5ac'))
+        painter.drawEllipse(QRectF(x,track.top()+2,knob,knob))
 
 
 class EventTimeline(QSlider):

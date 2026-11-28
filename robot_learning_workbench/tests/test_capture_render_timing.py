@@ -31,7 +31,8 @@ def test_worker_capture_timing_survives_transport_and_pair(tmp_path, monkeypatch
         def __exit__(self, *args):
             pass
 
-        def render(self, q):
+        def render(self, q, *, rectified=False):
+            assert rectified == bool(requests)
             requests.append(list(q))
             if len(requests) == 1:
                 # Arrival during a live render, not a new worker or parallel engine.

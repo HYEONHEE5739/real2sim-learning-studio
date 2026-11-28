@@ -120,7 +120,8 @@ class CaptureQueue:
         job=dict(id=identifier,command=command,request=state['capture_request'],
             sample=dict(timestamp_ns=state['timestamps']['follower']['end']['monotonic_ns'],
                 unix_ns=state['timestamps']['follower']['end'].get('unix_ns'),q_measured=state['physical_q_measured']),
-            pending=None,future=None)
+            pending=None,future=None,
+            correction_enabled=getattr(getattr(self.session,'renderer',None),'correction_enabled',False))
         self.jobs[identifier]=job
         self._publish(job,'OBSERVED')
         try:job['future']=self.session.writer.submit(save_snapshot,'prepare',identifier,state,images)
@@ -203,7 +204,7 @@ class CaptureQueue:
             job=next((j for j in self.jobs.values()if j['phase']=='RAW_SAVED'and self._postprocessing(j)),None)
             if job:
                 try:
-                    self.session.renderer.capture(job['pending']);self.rendering=job['id'];job['render_deadline']=time.monotonic()+180
+                    self.session.renderer.capture({**job['pending'], 'correction_enabled':job['correction_enabled']});self.rendering=job['id'];job['render_deadline']=time.monotonic()+180
                     self._publish(job,'SIM_PAIR')
                 except Exception as error:
                     self.renderer_failed(error)

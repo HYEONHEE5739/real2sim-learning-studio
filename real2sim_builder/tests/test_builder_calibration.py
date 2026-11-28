@@ -1,15 +1,11 @@
 """Offline Builder calibration: same metric math, no physical verification."""
-import ast
 import copy
-import importlib.util
 import json
 from pathlib import Path
 import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation
 from real2sim_builder.calibration.camera import project_point,fit_cameras,fit_geometry,landmark_metrics
-
-B=Path(__file__).resolve().parents[2]/'docs/evidence/architecture-review-fixes/before/real2sim_builder/src/real2sim_builder'
 
 @pytest.fixture
 def scene():
@@ -53,19 +49,12 @@ def test_collinear_metric_landmarks_rejected(scene):
     with pytest.raises(ValueError,match='collinear'):fit_cameras(scene,rows)
 
 
-def test_unchanged_camera_solvers_match_existing_source():
-    import real2sim_builder.calibration.camera as new
-    old=ast.parse((B/'calibration/camera.py').read_text());actual=ast.parse(Path(new.__file__).read_text())
-    # Projection now shares the EXIF-aware lens model with RGB/depth rendering.
-    # The required protection gate is the only intentional solver difference.
-    # Assert that exact gate, then retain the original algorithm AST comparison.
-    fitted=next(n for n in actual.body if isinstance(n,ast.FunctionDef)and n.name=='fit_cameras')
-    loop=next(n for n in fitted.body if isinstance(n,ast.For))
-    guard=ast.parse("if camera['pose']['provenance'] in PROTECTED: continue").body[0]
-    assert ast.dump(loop.body[0],include_attributes=False)==ast.dump(guard,include_attributes=False)
-    loop.body.pop(0)
-    funcs=lambda tree:{n.name:ast.dump(n,include_attributes=False) for n in tree.body if isinstance(n,ast.FunctionDef) and n.name!='project_point'}
-    assert funcs(actual)==funcs(old)
+def test_calibrated_camera_is_immutable_even_with_inconsistent_landmarks(scene):
+    points = [[-.1,-.1,0],[.1,-.1,0],[-.1,.1,0],[.1,.1,0],[0,0,.1]]
+    rows = [{'camera':'side', 'point_m':point, 'uv':[30,40]} for point in points]
+    before = copy.deepcopy(scene)
+    fitted, report = fit_cameras(scene, rows)
+    assert scene == fitted == before and not report
 
 
 def test_landmark_projection_matches_opencv_with_known_distortion(scene):
@@ -218,17 +207,15 @@ def test_historical_runtime_offsets_are_rejected_even_with_a_precision_hash(tmp_
         observation_scene(scene,p.evidence['images'][0],p.root,complete=False)
 
 
-def test_segmented_cloud_full_coverage_required_before_dimensions_update(tmp_path,scene):
-    from real2sim_builder.calibration.geometry import fit_depth_geometry
-    from real2sim_builder.project import value
-    scene['objects'][1]['dimensions']=value([.05,.05,.05],'estimated')
-    points=np.array([[x,y,z] for x in [-.03,.03] for y in [-.04,.04] for z in [0,.06]])
-    np.save(tmp_path/'cloud.npy',points);evidence={'point_clouds':[{'path':'cloud.npy','object':'block','frame':'world'}]}
-    fitted,report=fit_depth_geometry(scene,evidence,tmp_path)
-    assert fitted['objects'][1]['dimensions']==scene['objects'][1]['dimensions'] and not report[0]['complete_coverage']
-    evidence['point_clouds'][0]['full_bounds']=True;fitted,report=fit_depth_geometry(scene,evidence,tmp_path)
-    np.testing.assert_allclose(fitted['objects'][1]['dimensions']['value'],[.06,.08,.06])
-    assert fitted['objects'][1]['dimensions']['provenance']=='derived' and report[0]['applied']
+def test_estimated_dimensions_cannot_anchor_metric_camera_fit(scene):
+    scene['cameras'][0]['pose']['provenance'] = 'estimated'
+    scene['objects'][1]['dimensions'] = value([.05,.05,.05], 'estimated')
+    corners = [[-.025,-.025,0],[-.025,.025,0],[.025,-.025,0],[.025,.025,0]]
+    rows = [{'camera':'side', 'object':'block', 'point_m':point, 'uv':[30,40]} for point in corners]
+    before = copy.deepcopy(scene)
+    with pytest.raises(ValueError, match='Estimated geometry cannot anchor'):
+        fit_cameras(scene, rows)
+    assert scene == before
 
 
 def test_zero_distortion_rectification_is_idempotent(tmp_path,scene):
@@ -290,9 +277,21 @@ def test_rectification_preserves_original_and_is_resume_safe(tmp_path,scene):
     row=add_image(project,path,'side','train');point={'camera':'side','point_m':[.1,0,0],'uv':[0,0],'split':'train'}
     point['uv']=project_point(scene,scene['cameras'][0],point)[0].tolist()
     evidence=project.evidence;evidence['landmarks'].append(point);write(project.root/'input/evidence.yaml',evidence)
+    # Reproduce a stop after publishing evidence and before publishing the K.
+    original_scene = project.scene
     undistort_evidence(project);first=project.evidence
+    rectified_scene = project.scene
+    project.save_scene(original_scene)
+    undistort_evidence(project)
+    assert project.scene == rectified_scene and project.evidence == first
     assert first['images'][0]['original_path']==row['path'] and path.read_bytes()==original
     expected=project_point(project.scene,project.scene['cameras'][0],point)[0]
     assert np.allclose(first['landmarks'][0]['uv'],expected,atol=1e-3)
     undistort_evidence(project);assert project.evidence==first
     add_image(project,path,'side');assert len(project.evidence['images'])==1
+    extra = tmp_path / 'later.png'
+    Image.fromarray(np.full((120,160,3), 97, np.uint8)).save(extra)
+    add_image(project,extra,'side')
+    undistort_evidence(project)
+    assert project.evidence['images'][1]['rectification'] == first['images'][0]['rectification']
+    assert project.scene == rectified_scene

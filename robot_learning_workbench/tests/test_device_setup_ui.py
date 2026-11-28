@@ -11,6 +11,12 @@ app=QApplication([]);p=DeviceSetup(Path(sys.argv[1]),'/no/worker','modules');p.s
 p.discovered({'serial':[{'path':'/dev/ttyACM7','serial':'new','vid':1,'pid':2}],'cameras':[{'path':'/dev/v4l/by-id/one'},{'path':'/dev/v4l/by-id/two'}]})
 assert p.robot.currentData()=='so101'and p.leader.count()==2 and p.side.count()==3
 assert not p.advanced.isVisible()and not hasattr(p,'step')and not hasattr(p,'ports')
+from PyQt6.QtWidgets import QPushButton
+buttons={b.text():b for b in p.findChildren(QPushButton)}
+assert buttons['저장'].isVisible() and buttons['장치 검색'].isVisible()
+assert not buttons['구성 불러오기'].isVisible() and not buttons['고급 구성 새 파일 저장'].isVisible()
+p.advanced_toggle.click();app.processEvents()
+assert p.advanced.isVisible() and buttons['구성 불러오기'].isVisible() and buttons['고급 구성 새 파일 저장'].isVisible()
 assert not any(m in sys.modules for m in('serial','lerobot','torch','mujoco'))
 p.close()
 ''',tmp_path)
@@ -24,7 +30,7 @@ from PyQt6.QtWidgets import QApplication
 from robot_learning_workbench.ui.app import Window
 app=QApplication([]);root=Path(sys.argv[1]);w=Window('/no/worker',root/'modules',root/'workspace');w.show();app.processEvents();p=w.sessions['capture']
 assert p.input_button.isVisible()and p.notes.isVisible()and p.save_materials.isVisible()
-assert p.notes.palette().base().color().lightness()>150
+assert p.notes.palette().base().color().lightness()<80
 assert p.settings.configuration.parent()is p.settings and not p.settings.configuration.isVisible()
 assert 'Recipe'not in p.notes.placeholderText()
 w.close();app.processEvents()
@@ -80,15 +86,21 @@ w.close()
 def test_snapshot_details_select_only_chosen_observation_images_and_pair(tmp_path):
     qt('''
 from pathlib import Path
-import sys,json,yaml
+import sys,hashlib,json,yaml
 from PyQt6.QtWidgets import QApplication,QPlainTextEdit
 from PyQt6.QtGui import QImage,QColor
 from robot_learning_workbench.ui.session_results import ResultsDialog
 app=QApplication([]);root=Path(sys.argv[1]);dataset=root/'dataset';rows=[]
+def sha(path):return hashlib.sha256(path.read_bytes()).hexdigest()
 for name,color in(('one','red'),('two','blue')):
  shot=dataset/'shots'/name;shot.mkdir(parents=True)
  image=QImage(32,24,QImage.Format.Format_RGB32);image.fill(QColor(color));image.save(str(shot/'side.png'));image.save(str(shot/'sim_side.png'))
  (shot/'pair.json').write_text(json.dumps({'selected_snapshot':name}))
+ (shot/'metadata.json').write_text(json.dumps({'files':{'side.png':sha(shot/'side.png')}}))
+ (shot/'pair-manifest.json').write_text(json.dumps({
+  'schema':'real2sim.capture-pair/1','raw_metadata_sha256':sha(shot/'metadata.json'),
+  'files':{key:sha(shot/key) for key in ('pair.json','sim_side.png')},
+ }))
  rows.append({'id':name,'path':'shots/'+name})
 (dataset/'capture_manifest.yaml').write_text(yaml.safe_dump({'schema':'real2sim.snapshot/1','snapshots':rows}))
 row={'id':'two','path':str(dataset),'q_measured':[.2]*6,'images':{'side':str(dataset/'shots/two/side.png')}}
@@ -98,3 +110,67 @@ assert json.loads(dialog.findChild(QPlainTextEdit).toPlainText())['comparison'][
 assert Path(dialog.selection.currentData()).parent.name=='two'
 dialog.close()
 ''',tmp_path)
+
+
+def test_device_popup_applies_existing_without_save_and_new_project_restores_it(tmp_path):
+    from test_device_registration import _owned_camera_pair
+
+    _owned_camera_pair(tmp_path)
+    _owned_camera_pair(tmp_path, 'other-device')
+    qt('''
+from pathlib import Path
+import sys
+from PyQt6.QtCore import QEventLoop, QTimer
+from PyQt6.QtWidgets import QApplication, QInputDialog
+from real2sim_builder.files import read
+from robot_learning_workbench.ui.session_operations import execute
+from robot_learning_workbench.ui.session_page import CapturePage
+
+app=QApplication([])
+workspace=Path(sys.argv[1])
+page=CapturePage(sys.executable, 'modules', workspace)
+project=execute('session_new_project', {'directory':str(workspace/'scenes'), 'name':'Initial'})
+page.project_result({'ok':True, 'result':project})
+initial=workspace/'devices/so-101-device/capture.yaml'
+other=workspace/'devices/other-device/capture.yaml'
+assert page.settings.saved_recipe == initial
+before={p:p.read_bytes() for p in (workspace/'devices').glob('*/*') if p.is_file()}
+sent=[]
+start=page.settings.job.start
+def job(operation, **args):
+    sent.append(operation)
+    start(operation, **args)
+page.settings.job.start=job
+
+def try_selection(apply):
+    dialog=page.settings
+    dialog.configuration.setCurrentIndex(dialog.configuration.findData(str(other)))
+    if apply:
+        dialog.apply_button.click()
+    else:
+        dialog.reject()
+
+QTimer.singleShot(0, lambda:try_selection(False))
+page.edit_settings()
+assert page.settings.saved_recipe == initial and sent == []
+QTimer.singleShot(0, lambda:try_selection(True))
+timeout=QTimer()
+timeout.setSingleShot(True)
+timeout.timeout.connect(page.settings.reject)
+timeout.start(6000)
+page.edit_settings()
+timeout.stop()
+assert sent == ['session_device_apply']
+assert page.settings.saved_recipe == other and page.project['configuration_path'] == str(other)
+assert str(other) == str((Path(project['project'])/read(Path(project['project'])/'project.yaml')['device_configuration']['path']).resolve())
+assert {p:p.read_bytes() for p in (workspace/'devices').glob('*/*') if p.is_file()} == before
+
+QInputDialog.getText=lambda *a:('Next project', True)
+loop=QEventLoop()
+page.job.finished.connect(loop.quit)
+QTimer.singleShot(6000, loop.quit)
+page.new_project()
+loop.exec()
+assert page.project['name'] == 'Next project' and page.settings.saved_recipe == other
+page.close()
+''', tmp_path)

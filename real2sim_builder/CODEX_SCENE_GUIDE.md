@@ -57,7 +57,17 @@ Scene, 원본 RGB·Memo·Capture, 실측값, URDF·Mapping·측정 q, 실제 Cal
 - 좌표 단위는 m, 로컬 +Z가 위다. UV·텍스처·Principled 재질은 기존 USD 변환 계약을 따른다. Visual과 Collision을 분리하고 convex Collision Mesh는 `r2s_collision=True`로 표시한다. 열린 용기는 벽과 바닥 Collision을 나누어 내부 공간을 유지한다.
 - Builder는 Sandbox에서 Blender 소스를 실행해 USDA, 재질·메시 의존 파일, 알려진 치수 축, Collision과 SHA를 검사한다. 실제 미리보기나 이전 버전 렌더가 있으면 동일 버전의 여러 시점을 근거로 사용한다. 기존 버전을 재사용한 결과는 `REUSED`로 기록한다. Collision이 등록된 초기 자산 상태는 `AUTHORED_UNVALIDATED`이며 실제 물리 검증 여부는 별도다.
 
-## 4. 기존 Source 기반 Real/Sim 구성과 시각 비교·수정
+## 4. Scene 만들기와 Real/Sim 시각 정합
+
+### 새 워크스페이스의 기본 시각 정합 루프
+
+첫 초안을 저장한 뒤 Codex가 Real·Sim 오버레이와 확대 크롭을 직접 보고 대응점과 수정 대상을 결정한다. 코드는 형상 제작, 렌더링, 오버레이·크롭 생성, FK·물리 계산, 수동 대응점의 수치 최적화와 스키마 저장에 쓴다. OpenCV 색상 필터·배경 차분·자동 마스크 기반 피팅은 사용자가 해당 방법을 명시적으로 요청한 경우에만 사용한다.
+
+1. **비교 격자를 맞춘다.** 각 Capture의 해상도·K·왜곡을 확인한다. 원본 RGB는 `rectification_parameters()`와 `rectify_rgb()`로 한 번만 무왜곡화하고, 이미 보정된 영상은 기록된 `newCameraMatrix`와 함께 쓴다. 같은 해상도·주점·초점거리와 왜곡 0으로 측정 q의 Sim을 렌더한다. Real, Sim, 50% 오버레이와 베이스·손끝·물체 등 같은 좌표의 크롭을 열어 본다. 픽셀 차이는 확대 전 격자에서 읽는다.
+2. **정적 씬을 시각 정렬하고 고정한다.** 측정 q를 유지한 채 확인 가능한 고정 형상과 작업판·블럭·컵 등 실제로 있는 물체를 비교한다. 기보정 카메라 변환을 보호하고 근거가 있는 미확정 카메라 자세만 조정한다. 물체는 접촉 높이와 실측 치수를 유지하면서 지지 프레임에서 이동·회전한다. 여러 사진에서 다시 확인한 뒤 카메라와 정적 물체의 배치를 잠근다.
+3. **Codex가 로봇 대응점을 직접 확인한다.** 뻗은 자세와 접은 자세의 팔꿈치·손목 힌지, 그리퍼 구멍과 손끝을 확대해 Real 픽셀과 대응하는 URDF 링크 로컬 3D 점을 기록한다. 고정 베이스의 발끝이나 모서리도 같은 방식으로 연결한다. 점을 양쪽 이미지에 표시하고 직접 열어 확인한다. 가려지거나 확실히 대응시키기 어려운 점은 빼고, 하우징 끝 같은 대리점은 실제 축 중심과 구분해 적는다.
+4. **장치 관절 보정이 없을 때 SO-ARM101의 기본 최적화는 Model B를 사용한다.** 추정 가능한 베이스 6-DoF, 팔 5축 영점 오프셋 `delta_q0`, Shoulder Lift·Elbow Flex의 중력 처짐 계수 `K_sag`를 한 번에 푼다. 관절 스케일은 `s=1.0`으로 두고 베이스 국소 회전벡터의 각 성분을 ±10°로 제한한다. 측정 q에서 속도를 0으로 두고 계산한 중력 토크를 사용한다. 베이스 기준점에 더 큰 가중치를 주고 약한 L2 정규화를 적용한다. 보정 출처로 보호된 변환은 고정한다. 한 번에 한 포즈의 모든 로봇 점을 제외하고 다시 풀어 LOO(Leave-One-Pose-Out) 오차를 비교한다. 정적 기준점은 각 회차에서 공유한다. 경계값에 닿거나 베이스 Yaw와 Shoulder Pan이 상쇄되면 각각의 실제 오차는 미확정으로 기록한다. 다른 Rig나 부족한 관측에서는 관측으로 지지되는 변수만 사용한다.
+5. **최종 오버레이를 보고 저장한다.** 전체 이미지와 베이스·팔꿈치·손목·그리퍼·물체 확대 크롭을 다시 열고, `WORKLOG.md`에 관측 ID, 전후 적합·LOO 오차, 악화한 자세, 파라미터와 이미지 경로를 남긴다. 검증용으로 따로 확보한 Capture는 최적화와 후보 선택에서 제외한다. Scene에 저장할 수 있는 배치와 별도 시뮬레이션 관절 프로필을 함께 기록한다. 원본 q·URDF·물리 마운트·실물 제어값은 보호한다. 약 2px 목표에 미달하거나 일부 신호가 부족해도 최선의 초안과 미해결 오차를 저장한다.
 
 ### Scene Prepare와 최초 배치
 
@@ -74,10 +84,12 @@ Builder는 동일한 `scene_plan_schema()`를 부분·전체 배치에 사용한
 - 같은 픽셀 Grid에서 Wrist와 강체로 고정된 손바닥·고정 턱의 특징점은 팔이 움직여도 같은 픽셀에 투영된다. 가려진 특징점은 비교에서 제외한다. 움직이는 턱은 측정된 개방 상태를 반영한다. 먼저 고정 형상 위치를 비교한 뒤 물체·가림을 확인하고, 렌즈·광학 장착 변환·그리퍼 외형 오차를 구분한다.
 - 초기 Wrist Pose는 선택한 Rig의 명목 광학 프레임으로 시작한다. `codex-workspace/1`에서는 광학 근거를 인용해 미보정 Wrist의 링크 상대 Pose를 추정할 수 있다. 실측 또는 보정 출처가 있는 `optical_pose_bounds`가 있으면 해당 범위를 확인한다. 여러 관측의 q를 적용해 하나의 링크 상대 변환이 일관되는지 확인한다. 하우징의 Visual과 물리 Mount, q·URDF·보정은 각각 보호한다. 자료가 부족한 광학 보정은 미확정으로 기록한다. [Wrist 수정 검사](src/real2sim_builder/editing.py#L187)
 
+장치 공용 `effective_calibration.json`이 제공되면 관절 오프셋·스케일·처짐 계수는 고정한다. 새 씬의 카메라 자세, 로봇 베이스 6-DoF, 테이블 위 물체 배치를 맞춘다. Builder는 선택된 장치의 프로필을 Candidate와 Export에 고정하고, 측정 q와 현재 Scene의 베이스 방향으로 중력 토크를 계산해 렌더 직전 Sim FK에 적용한다. Builder 렌더러에는 원본 측정 q를 넘겨 한 번만 적용한다. Real/Sim은 현재 장치 기본값을 연결 시 읽으며 화면에서 사용 여부를 전환할 수 있다. Precision Calibration의 **Sim 관절 보정 JSON 승인**은 다음 연결과 새 Candidate가 사용할 장치 파일을 갱신한다.
+
 ### Real/Sim 비교와 후보 선택
 
 - Real/Sim은 선택한 기존 Scene의 Object ID·버전·URDF를 출발점으로 사용한다. 봉인된 실제 Side/Wrist를 같은 q의 새 Native 렌더와 비교한다. `render_context`의 실제 카메라·Robot FK, 원본·Sim·Overlay·Difference, 가능한 윤곽과 가림으로 원인을 판단한다.
-- `numeric`은 허용된 Pose·Camera 변경을 제안한다. Agent 경로의 형상 수정은 `preview_asset`과 `accept_asset`을 통해 적용한다. `compare_views`에서 `crops`를 요청하면 동일한 `xyxy`의 실제 RGB와 Native RGB를 다음 요청에 첨부한다. `bind_observations`로 자동 제안을 연결하거나 직접 `landmarks`를 제공할 수 있다. 직접 지정은 관측 ID, Object ID, 영상 좌표, Object 로컬 미터 좌표, 픽셀 불확실성, 특징을 식별한 이유를 기록한다. 형상이 바뀌면 해당 직접 관측은 다시 연결해야 한다.
+- 이전 구조화 요청에서 `numeric`은 허용된 Pose·Camera 변경을 제안한다. 형상 수정은 `preview_asset`과 `accept_asset`을 통해 적용한다. `compare_views`에서 `crops`를 요청하면 동일한 `xyxy`의 실제 RGB와 Native RGB를 다음 요청에 첨부한다. `bind_observations`로 관측을 연결하거나 직접 `landmarks`를 제공할 수 있다. 직접 지정은 관측 ID, Object ID, 영상 좌표, Object 로컬 미터 좌표, 픽셀 불확실성, 특징을 식별한 이유를 기록한다. 형상이 바뀌면 해당 직접 관측은 다시 연결해야 한다.
 - 같은 비교 집합에서 유지할 후보를 선택한다. 기존 점수보다 개선된 항목이 있고 선택에 사용하는 관측의 비교 지표가 악화되지 않아야 한다. 별도 확인용 Capture는 Agent의 수정 입력에서 빼고 후보 선택에 사용한다. 최종 독립 검증은 후보 선택에도 쓰지 않은 Capture에서 수행한다. [비교와 채택](src/real2sim_builder/automation.py#L15)
 - 두 개 이상 실측 축에 연결된 등록 Mesh의 나머지 축이 추정인 경우, 직접 지정한 대응점을 `partially_measured_model`로 기록한다. 시각 비교와 Camera·Object 강체 Pose 시험에는 쓸 수 있다. K, 왜곡, Robot Base 또는 보정 검증용 기준점에는 포함하지 않는다.
 

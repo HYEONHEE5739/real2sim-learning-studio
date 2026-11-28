@@ -7,6 +7,7 @@
 - 시작할 때 `pwd`, `git status --short --branch`, 현재 HEAD와 관련 구현을 확인한다. 기존 미커밋 작업과 사용자 원본을 보존한다.
 - Scene·Capture·사진·Memo·실측·측정 q·URDF/FK·Calibration·Asset Version·발행 Export를 개발 검증으로 변경하지 않는다. 필요한 실험은 독립 Fixture나 격리된 Candidate에서 한다. 요청 없이 실물 로봇을 구동하거나 Git Reset/Clean, Commit/Push/Merge를 하지 않는다.
 - 기존 Studio UI, Project/Candidate, 공용 Object Library, Native 실행·Export, Teleoperation과 학습 경로를 재사용한다. 구형 SimFoundry 실행기와 DA3/SAM/CPD를 복원하거나 별도 제작 프레임워크를 추가하지 않는다.
+- Scene 제작과 보정에서 센서·뷰·특징점·마스크·Memo는 가용한 참고자료로 쓴다. 누락된 신호와 품질이 낮은 프레임만 제외하고, 남은 근거로 초안과 진단을 끝까지 저장한다. 관측 불가·검증 미달은 보고서에 표시하고, 기존 원본 무결성과 실행 승인 기준은 지킨다.
 
 ## 실제 제품 경로
 
@@ -17,6 +18,9 @@
 - Object Instance는 Scene의 배치 단위이며 Library Asset Version은 여러 Scene에서 참조할 수 있다. Studio의 재사용 정책, 명시 선택 전달 범위와 등록·게시 계약은 상세 제작 가이드에 있다.
 
 ## 지침과 검증
+
+- 기본 검증은 변경 모듈과 직접 관련된 pytest 파일·개별 테스트만 선택한다. 자동 검증은 `.agents/skills/verify-real2sim/scripts/check.py`의 기능 키 또는 `--test 파일[::테스트]`로 실행한다. 범위 없는 `pytest`와 전체 패키지 테스트 수집은 일반 완료 절차에서 실행하지 않는다.
+- 전체 회귀는 사용자가 이번 작업에서 명시적으로 요청했을 때만 `check.py --full`로 실행한다. 전체 회귀를 포함한 모든 자동 테스트에서 실제 Codex CLI·외부 API 호출은 금지한다. 오프라인 대역을 사용하거나 라이브 전용 검사를 제외하고, 격리가 불가능하면 해당 검사를 미실행으로 보고한다.
 
 | 문서 | 역할 |
 |---|---|

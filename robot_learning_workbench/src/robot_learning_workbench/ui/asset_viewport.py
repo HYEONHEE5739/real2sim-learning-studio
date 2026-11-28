@@ -218,7 +218,7 @@ class AssetViewport(QOpenGLWidget):
         if not self.functions or self.gl_error:return
         try:
             f=self.functions;f.glDepthMask(True);f.glColorMask(True,True,True,True)
-            f.glClearColor(32/255,39/255,51/255,1.);f.glClear(0x4000|0x0100)
+            f.glClearColor(18/255,19/255,21/255,1.);f.glClear(0x4000|0x0100)
             if self.closed:return
             if self.dirty:self.upload()
             if self.payload is None:return

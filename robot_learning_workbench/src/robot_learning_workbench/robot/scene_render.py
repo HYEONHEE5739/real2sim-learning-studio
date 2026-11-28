@@ -74,7 +74,47 @@ class NativeRenderer:
         else:raise ValueError('Actual MuJoCo or Isaac Scene engine required')
         self.projection={name:dict(resolution=list(row['resolution']),K={'value':np.asarray(row['K']).tolist()},
             distortion={'value':list(row['distortion'])})for name,row in view.package.scene['cameras'].items()if name in('side','wrist')}
+        self.rectification = self._load_rectification()
+        self._rectified_projection = None
+        self._isaac_raster = {}
         self.initialization_times_ns['ready']=time.monotonic_ns()
+
+    def _load_rectification(self):
+        from real2sim_builder.cameras import rectification_parameters
+
+        path = self.view.package.root / 'camera_projection.json'
+        saved = json.loads(path.read_text()).get('rectification', {}) if path.is_file() else {}
+        result = {}
+        for name, camera in self.projection.items():
+            k, d, size = camera['K']['value'], camera['distortion']['value'], camera['resolution']
+            if name in saved:
+                params = saved[name]
+                if params['newCameraMatrix'] != k or params['resolution'] != size or any(d):
+                    raise ValueError('Rectified package intrinsics differ from saved pixel grid')
+                result[name] = params
+            elif any(d):
+                result[name] = rectification_parameters(k, d, size)
+        return result
+
+    def _set_comparison_projection(self, enabled):
+        from real2sim_builder.cameras import mujoco_intrinsics
+
+        if enabled == self._rectified_projection:
+            return
+        for name, camera in self.projection.items():
+            params = self.rectification.get(name)
+            k = params['newCameraMatrix'] if enabled and params else camera['K']['value']
+            if self.view.engine == 'mujoco':
+                if not params:
+                    continue
+                cid = self.binding.camera_ids[name]
+                if not np.array_equal(self.model.cam_resolution[cid], params['resolution']):
+                    raise ValueError('MuJoCo render resolution differs from the calibration pixel grid')
+                self.model.cam_intrinsic[cid] = mujoco_intrinsics(k, params['resolution'])
+            else:
+                sensor = self.env.scene['camera_' + name]
+                self._isaac_raster[name] = (k, sensor.set_comparison_intrinsics(k))
+        self._rectified_projection = enabled
     @property
     def control_dt_s(self):
         return float(self.model.opt.timestep)*self.binding.decimation if self.view.engine=='mujoco'else self.env.physics_dt*self.env.cfg.decimation
@@ -102,8 +142,11 @@ class NativeRenderer:
         apply_joint_targets(self.env,measured[None])
         robot=self.env.scene['robot'];ids=[robot.joint_names.index(n)for n in JOINTS]
         return robot.data.joint_pos_target[0,ids].detach().cpu().numpy().copy(),self.env.cfg.decimation
-    def render(self,q):
+    def render(self,q, *, rectified=False):
         self.view.verify();begin=time.monotonic_ns();measured=self._measured(q);images={};cameras={};objects={}
+        if hasattr(self, '_rectified_projection'):
+            self._set_comparison_projection(rectified)
+        comparison_projection = getattr(self, 'rectification', {})
         target,steps=self._advance(measured);self.total_physics_steps+=steps
         if self.view.engine=='mujoco':
             from ..engines.mujoco.state import camera_pose
@@ -114,7 +157,8 @@ class NativeRenderer:
                     from real2sim_builder.rendering import mujoco_display_rgb
                     rgb = mujoco_display_rgb(rgb)
                 images[name] = rgb.copy()
-                cameras[name]={'resolution':[640,480],'K':self.view.package.scene['cameras'][name]['K'],'T_world_optical':camera_pose(self.model,self.data,self.binding,name).tolist()}
+                k = comparison_projection[name]['newCameraMatrix'] if rectified and name in comparison_projection else self.view.package.scene['cameras'][name]['K']
+                cameras[name]={'resolution':[640,480],'K':k,'T_world_optical':camera_pose(self.model,self.data,self.binding,name).tolist()}
             applied=self.data.qpos[list(self.binding.q_indices)].copy()
             for name,row in self.view.package.scene['objects'].items():
                 if row['role']not in('task_object','receptacle')or name not in self.binding.object_body_ids:continue
@@ -139,15 +183,30 @@ class NativeRenderer:
             simulation_time=self.total_physics_steps*env.physics_dt
         from real2sim_builder.cameras import distort_render
         for name,rgb in images.items():
-            camera=self.projection[name]
-            if any(camera['distortion']['value']):images[name]=distort_render(camera,rgb)
-            cameras[name]['distortion']=camera['distortion']['value']
+            camera = self.projection[name]
+            params = comparison_projection.get(name)
+            isaac_raster = getattr(self, '_isaac_raster', {}).get(name)
+            native_k, raster_k = isaac_raster if isaac_raster is not None else (cameras[name]['K'], cameras[name]['K'])
+            if params and rectified:
+                if (cameras[name]['resolution'] != params['resolution'] or
+                        not np.allclose(native_k, params['newCameraMatrix'], rtol=1e-7, atol=1e-6)):
+                    raise ValueError('Native Camera differs from the rectified pixel grid')
+                output_k, output_d = params['newCameraMatrix'], [0.] * 5
+            elif params:
+                output_k, output_d = params['raw_K'], params['raw_distortion']
+            else:
+                output_k, output_d = native_k, camera['distortion']['value']
+            output = dict(resolution=cameras[name]['resolution'], K={'value':output_k},
+                          distortion={'value':output_d})
+            images[name] = distort_render(output, rgb, source_K=raster_k)
+            cameras[name].update(K=output_k, distortion=output_d)
         steps=self.total_physics_steps-self.last_frame_steps;self.last_frame_steps=self.total_physics_steps
         return {'images':images,'measured_q_rad':measured.tolist(),'applied_sim_joint_rad':applied.tolist(),'sim_joint_delta_rad':(applied.astype(np.float64)-measured).tolist(),
             'sim_target_joint_rad':target.tolist(),'sim_object_poses_world':objects,'simulation_time_s':simulation_time,
             'scene_identity':self.view.scene_identity,'source_scene':self.view.source_scene,'engine':self.view.engine,'physics_steps':steps,'total_physics_steps':self.total_physics_steps,'state_application':self.state_application,
             'sim_timestamp':{'monotonic_ns':time.monotonic_ns(),'timestamp_kind':'render_completion_not_camera_exposure'},'render_ms':(time.monotonic_ns()-begin)/1e6,
-            'sim_cameras':cameras,'joint_mapping':self.view.mapping,'geometry_status':'UNMEASURED'}
+            'sim_cameras':cameras,'joint_mapping':self.view.mapping,'geometry_status':'UNMEASURED',
+            **({'comparison_projection':comparison_projection} if rectified and comparison_projection else {})}
     def close(self):
         if self.renderer is not None:self.renderer.close();self.renderer=None
         if self.env is not None:self.env.close();self.env=None

@@ -3,9 +3,10 @@ from scene_contract.naming import numbered_path
 from pathlib import Path
 import json,yaml
 from PyQt6.QtCore import Qt,pyqtSignal
-from PyQt6.QtWidgets import QWidget,QVBoxLayout,QHBoxLayout,QLabel,QComboBox,QPushButton,QLineEdit,QFileDialog
+from PyQt6.QtWidgets import QWidget,QVBoxLayout,QLabel,QComboBox,QPushButton,QLineEdit,QFileDialog,QCheckBox
 from .recipe_editor import RecipeEditor
 from .jobs import BackendJob
+from .view import add_disclosure
 
 
 class SourceSettings(QWidget):
@@ -17,16 +18,26 @@ class SourceSettings(QWidget):
         super().__init__(parent);self.workspace=Path(workspace);self.engine=engine;self.syncing=False
         self.directory=self.workspace/'scripts/source';self.directory.mkdir(parents=True,exist_ok=True)
         box=QVBoxLayout(self);box.addWidget(QLabel('실행 설정'))
-        row=QHBoxLayout();box.addLayout(row);row.addWidget(QLabel('Scene'));self.scene=QComboBox();row.addWidget(self.scene,1)
-        self.open_scene=QPushButton('폴더 선택');row.addWidget(self.open_scene)
+        self.scene=QComboBox();self.scene.setAccessibleName('Scene');box.addWidget(self.scene)
+        self.scene.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.open_scene=QPushButton('폴더 선택');box.addWidget(self.open_scene)
+        box.addWidget(QLabel('작업 문장'))
+        self.task_text=QLineEdit();self.task_text.setPlaceholderText('single_task');box.addWidget(self.task_text)
+        self.task_text.textEdited.connect(lambda text:self.update_choice('single_task',text))
+        self.joint_correction=QCheckBox('Sim 관절 보정 사용')
+        self.joint_correction.setToolTip('Scene 또는 장치의 보정 프로필이 있을 때 적용합니다.')
+        self.joint_correction.setChecked(True);box.addWidget(self.joint_correction)
+        self.joint_correction.toggled.connect(lambda enabled:self.update_choice('device_effective_enabled',enabled))
         self.load_button=QPushButton('Recipe 불러오기');box.addWidget(self.load_button)
         self.script_path=QLineEdit();self.script_path.setReadOnly(True);self.script_path.setPlaceholderText('아직 저장하지 않은 Source Script');box.addWidget(self.script_path)
-        self.editor=RecipeEditor(self);self.editor.label.hide();self.editor.text.setMinimumHeight(380)
-        box.addWidget(self.editor,1);self.save_button=QPushButton('저장 및 적용');self.save_button.setObjectName('primaryAction');box.addWidget(self.save_button)
-        hint=QLabel('single_task에 작업 문장을 입력하세요. Episode 수·환경 수·시간·Resume·저장 위치도 YAML에서 수정합니다. Script 저장 위치: scripts/source');hint.setWordWrap(True);box.addWidget(hint)
+        self.editor=RecipeEditor(self);self.editor.label.hide();self.editor.text.setMinimumHeight(260)
+        self.yaml_toggle=add_disclosure(box,self.editor,'YAML 코드 보기')
+        box.addStretch()
+        self.save_button=QPushButton('저장 및 적용');self.save_button.setObjectName('primaryAction');box.addWidget(self.save_button)
         self.scene.addItem('Scene 선택',None);self.scene.currentIndexChanged.connect(self.select_scene)
         self.open_scene.clicked.connect(self.choose_scene);self.load_button.clicked.connect(self.choose_script);self.save_button.clicked.connect(self.save_and_apply)
         self.editor.changed.connect(self.changed);self.engine.currentTextChanged.connect(self.select_engine)
+        self.editor.changed.connect(self.sync_execution_fields)
         self.editor.text.setPlainText(self.default_script())
         self.catalog=BackendJob(python,self);self.catalog.finished.connect(self.scenes_loaded)
         self.catalog.start('source_scenes',workspace=str(self.workspace))
@@ -43,7 +54,7 @@ class SourceSettings(QWidget):
         return text.replace('env_num: 1','env_num: 1  # Live Leader Source는 현재 1-env').replace('num_episodes: 10','num_episodes: 10  # 이번에 추가로 저장할 Episode 수').replace('episode_time_s: 60.0','episode_time_s: 60.0  # Episode 최대 시간 (초)').replace('reset_time_s: 0.0','reset_time_s: 0.0  # 저장·폐기 후 대기 (초)').replace('resume: false','resume: false  # 같은 output.directory에 이어 수집하려면 true')
 
     def set_busy(self,busy):
-        for widget in(self.scene,self.open_scene,self.load_button,self.save_button,self.editor,self.engine):widget.setEnabled(not busy)
+        for widget in(self.scene,self.open_scene,self.task_text,self.joint_correction,self.load_button,self.save_button,self.editor,self.engine):widget.setEnabled(not busy)
 
     def scenes_loaded(self,response):
         if not response.get('ok'):self.error.emit(response.get('error',{}).get('message','Scene 목록을 읽지 못했습니다.'));return
@@ -73,14 +84,31 @@ class SourceSettings(QWidget):
         try:
             text=self.editor.text.toPlainText();data=self.editor.data();root=yaml.compose(text)
             nodes={node.value:value for node,value in root.value}
-            if key=='scene':nodes={node.value:value for node,value in nodes['inputs'].value}
+            section = {'scene':'inputs','single_task':'execution','device_effective_enabled':'execution'}.get(key)
+            if section:
+                sub = nodes.get(section)
+                nodes = {node.value:item for node,item in sub.value} if isinstance(sub,yaml.MappingNode) else {}
             selected=nodes.get(key)
             if selected is None:
-                if key=='scene':data['inputs']['scene']=value
+                if section:data.setdefault(section,{})[key]=value
                 else:data[key]=value
                 self.editor.text.setPlainText(yaml.safe_dump(data,sort_keys=False,allow_unicode=True))
             else:self.editor.text.setPlainText(text[:selected.start_mark.index]+json.dumps(value,ensure_ascii=False)+text[selected.end_mark.index:])
         except Exception as error:self.changed.emit();self.error.emit('YAML 편집 내용을 먼저 수정하세요: '+str(error))
+
+    def sync_execution_fields(self):
+        try:
+            execution = self.editor.data().get('execution',{})
+            text = execution.get('single_task','')
+            enabled = execution.get('device_effective_enabled', True)
+        except (ValueError,yaml.YAMLError,AttributeError):
+            return
+        if isinstance(text,str) and self.task_text.text()!=text:
+            self.task_text.setText(text)
+        if type(enabled) is bool:
+            blocked = self.joint_correction.blockSignals(True)
+            self.joint_correction.setChecked(enabled)
+            self.joint_correction.blockSignals(blocked)
 
     def sync_script(self,data):
         self.syncing=True

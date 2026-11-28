@@ -11,7 +11,7 @@ INPUTS={
     'train':('dataset','training_config'), 'simulation_evaluation':('scene','engine_config','policy'),
     'offline_validation':('dataset','policy'), 'hub_download':('repo_id','revision'),
     'hub_upload':('artifact','repo_id','revision'),
-    'real_evaluation':('policy','device_profile','calibration_profile','camera_config'),
+    'real_evaluation':('policy','scene','device_profile','calibration_profile','camera_config'),
 }
 
 

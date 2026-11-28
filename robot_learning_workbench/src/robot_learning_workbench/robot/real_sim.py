@@ -12,12 +12,61 @@ from .teleop_loop import TeleoperationLoop
 from ..data.native import atomic_json
 
 
+def load_effective_sync(package, mode, path, digest, mapping_sha256):
+    """Bind an explicit offline profile to this revision's nominal FK frames."""
+    import numpy as np
+    from real2sim_builder.cameras import rectification_parameters
+    from real2sim_builder.files import read, sha
+    from scene_contract.transforms import resolve_transform
+    from .calibration import EffectiveJointCalibration, effective_scene_binding, execution_urdf
+
+    if mode not in ('effective_joint','ee_ik') or sha(path)!=digest:
+        raise ValueError('Invalid or changed Real/Sim effective calibration input')
+    profile = EffectiveJointCalibration.load(path)
+    if not profile.review_ready:
+        raise ValueError('Effective calibration did not pass offline holdout review criteria')
+    urdf = execution_urdf(package)
+    if profile.urdf_sha256 != sha(urdf) or profile.mapping_sha256 != mapping_sha256:
+        raise ValueError('Effective calibration URDF or observation mapping differs')
+    frames = package.scene['frames']
+    side_frame = package.scene['cameras']['side']['frame_id']
+    wrist_frame = package.scene['cameras']['wrist']['frame_id']
+    wrist_parent = frames[wrist_frame]['parent']
+    base = resolve_transform(frames,source='robot_base',target='world')
+    side = resolve_transform(frames,source=side_frame,target='world')
+    wrist = resolve_transform(frames,source=wrist_frame,target=wrist_parent)
+    lens = package.root/'camera_projection.json'
+    saved = read(lens).get('rectification',{}) if lens.is_file() else {}
+    grids = {}
+    for name in ('side','wrist'):
+        camera = package.scene['cameras'][name]
+        grids[name] = saved.get(name) or rectification_parameters(camera['K'],camera['distortion'],camera['resolution'])
+    if profile.scene_binding_sha256 != effective_scene_binding(base,side,wrist,wrist_parent,grids):
+        raise ValueError('Effective calibration belongs to different nominal frames or camera pixel grids')
+    authored = read(package.root/'authored_scene.json')
+    locked = {'measured','calibrated'}
+    cameras = {c['id']:c for c in authored['cameras']}
+    if (any(profile.side_delta) and cameras['side']['pose']['provenance'] in locked
+            or not np.allclose(profile.mount,np.eye(4)) and cameras['wrist']['pose']['provenance'] in locked
+            or any(profile.base_delta) and authored['frames']['robot_base']['transform']['provenance'] in locked):
+        raise ValueError('Effective calibration cannot move a protected frame')
+    return profile, urdf, base
+
+
 class RealSimSession:
     def __init__(self,plan,devices,cameras,*,events):
         from real2sim_builder.project import Project
         if 'follower'not in devices or set(devices)-{'follower','leader'}:raise ValueError('Real/Sim requires a Follower and optional Leader')
         self.plan=plan;self.devices=devices;self.cameras=cameras;self.events=events;self.follower=devices['follower']
+        mode=plan.effective_settings['execution'].get('sync_mode')
+        if mode:
+            from scene_contract.package import load_scene
+            profile=plan.resolved_inputs['effective_calibration']
+            path=Path(profile['path'])
+            load_effective_sync(load_scene(plan.resolved_inputs['scene']['path']),mode,path,
+                                profile['files'][path.name],self.follower.precision_mapper.metadata()['sha256'])
         self.project=Project(plan.resolved_inputs['project']['root']);self.history=deque(maxlen=180);self.stability=Stability();self.packets={}
+        self.preview_sequences={}
         self.store=SnapshotStore(self.project,session_id=plan.output_path.name.replace('-','_'),model=plan.resolved_inputs['robot_model']['path'],mapping=self.follower.precision_mapper.metadata())
         self.state='DISCONNECTED';self.terminal=False;self.closing=False;self.cancelled=False;self.renderer=None;self.snapshots=[];self.seen=set();self.last_heartbeat=time.monotonic_ns()
         self.writer=snapshot_writer(self.store);self.capture_queue=CaptureQueue(self,paired=True)
@@ -78,6 +127,12 @@ class RealSimSession:
                 except Exception as error:self.last_error=str(error);self.ack(c,'rejected',str(error));self.emit(error=str(error))
                 continue
             try:
+                if c['kind']=='sim_joint_correction':
+                    if self.closing or self.state not in ('OBSERVING','TELEOP_ACTIVE'):
+                        raise ValueError('Wait for Real/Sim connection')
+                    self.renderer.set_correction(c['payload']['enabled'])
+                    self.ack(c)
+                    continue
                 if c['kind']=='session_import':self.capture_queue.retry(c);continue
                 if c['kind']!='session_snapshot':raise ValueError('Unsupported Real/Sim session command')
                 if self.closing or self.state not in('OBSERVING','TELEOP_ACTIVE'):raise ValueError('Wait for Real/Sim connection')
@@ -114,11 +169,25 @@ class RealSimSession:
         if self.state=='CONNECTING'and time.monotonic()>self.render_deadline:raise TimeoutError('Selected Scene did not initialize within180s')
         from ..data import video
         if video._preview_sink:
+            projection=(self.renderer.last_live or {}).get('comparison_projection',{})
             for name,packet in self.packets.items():
-                if packet is not None:video._preview_sink(name,packet['rgb'],packet['sequence'],t/1e9,0)
+                if packet is None:
+                    continue
+                parameters=projection.get(name.removeprefix('real_'))
+                rgb=packet['rgb']
+                if parameters:
+                    if self.preview_sequences.get(name)==packet['sequence']:
+                        continue
+                    from real2sim_builder.cameras import rectify_rgb
+                    rgb=rectify_rgb(rgb,parameters,cached=True)
+                    self.preview_sequences[name]=packet['sequence']
+                video._preview_sink(name,rgb,packet['sequence'],t/1e9,0)
         reason=capture_reason(self.history,self.stability,self.packets,self.store.last_sequences,busy=False)
+        correction = (getattr(self.renderer,'ready',None) or {}).get('joint_correction',{})
+        correction = {**correction, 'enabled':bool(correction.get('available') and getattr(self.renderer,'correction_enabled',False))}
         self.emit(q_measured=self.history[-1]['q_measured'],capture_ready=not reason,capture_reason=reason or'최신 측정 관절값으로 Real/Sim Capture할 수 있습니다',
-            simulation=None if self.renderer.last_live is None else {key:self.renderer.last_live[key] for key in ('applied_sim_joint_rad','sim_target_joint_rad','sim_joint_delta_rad','physics_steps','simulation_time_s','state_application')if key in self.renderer.last_live},
+            joint_correction=correction,
+            simulation=None if self.renderer.last_live is None else {key:self.renderer.last_live[key] for key in ('applied_sim_joint_rad','sim_target_joint_rad','sim_joint_delta_rad','physics_steps','simulation_time_s','state_application','sync_mode','effective_joint_rad','effective_calibration_sha256')if key in self.renderer.last_live},
             camera_timing={n:None if p is None else {**self.cameras[n].statistics(),'age_ms':(time.monotonic_ns()-p['read_end']['monotonic_ns'])/1e6,'joint_skew_ms':(p['read_end']['monotonic_ns']-t)/1e6}for n,p in self.packets.items()},
             render_timing=None if self.renderer.last_live is None else {'render_ms':self.renderer.last_live['render_ms'],'age_ms':(time.monotonic_ns()-self.renderer.last_live['sim_timestamp']['monotonic_ns'])/1e6})
         self.poll_save()

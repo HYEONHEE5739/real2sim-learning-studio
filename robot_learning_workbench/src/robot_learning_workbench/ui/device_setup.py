@@ -3,42 +3,57 @@ from scene_contract.naming import numbered_path
 import json
 from pathlib import Path
 import yaml
-from PyQt6.QtWidgets import QDialog,QVBoxLayout,QHBoxLayout,QFormLayout,QLineEdit,QPushButton,QLabel,QComboBox,QFileDialog,QMessageBox,QInputDialog
+from PyQt6.QtWidgets import QDialog,QWidget,QVBoxLayout,QHBoxLayout,QFormLayout,QLineEdit,QPushButton,QLabel,QComboBox,QFileDialog,QMessageBox,QInputDialog
 from .recipe_editor import RecipeEditor
 from .jobs import BackendJob
 from .session_client import SessionClient
+from .view import add_disclosure
 
 
 class DeviceSetup(QDialog):
     def __init__(self,workspace,python,modules,parent=None):
-        super().__init__(parent);self.workspace=Path(workspace);self.saved_recipe=None;self.dirty=False;self.operation=None;self.inventory={}
-        self.setWindowTitle('장치 설정');self.resize(700,620);box=QVBoxLayout(self)
-        self.configuration=QComboBox();box.addWidget(self.configuration);self.configuration.currentIndexChanged.connect(self.select_saved)
-        self.name=QLineEdit('SO-101 devices');box.addWidget(self.name);form=QFormLayout();box.addLayout(form)
+        super().__init__(parent);self.workspace=Path(workspace);self.saved_recipe=None;self.dirty=False;self.operation=None;self.inventory={};self.project=None
+        self.setWindowTitle('장치 설정');self.resize(610,400);box=QVBoxLayout(self)
+        title = QLabel('장치 설정');title.setObjectName('dashboardTitle');box.addWidget(title)
+        form=QFormLayout();box.addLayout(form)
+        self.configuration=QComboBox();form.addRow('저장 구성',self.configuration);self.configuration.currentIndexChanged.connect(self.select_saved)
+        self.name=QLineEdit('SO-101 devices');form.addRow('구성 이름',self.name)
+        self.name.textEdited.connect(self.changed)
         self.robot=QComboBox();self.robot.addItem('SO-101 Leader / Follower','so101');self.robot.addItem('카메라만 사용','cameras');form.addRow('Robot',self.robot)
         for key,label in(('leader','Leader'),('follower','Follower'),('side','Side Camera'),('wrist','Wrist Camera')):
             combo=QComboBox();setattr(self,key,combo);form.addRow(label,combo);combo.currentIndexChanged.connect(self.changed)
         self.robot.currentIndexChanged.connect(self.changed)
         self.status=QLabel('장치 검색은 포트를 열거나 모터를 활성화하지 않습니다.');self.status.setWordWrap(True);box.addWidget(self.status)
-        row=QHBoxLayout();box.addLayout(row)
-        for label,fn in(('장치 검색',self.search),('선택 구성 저장',self.save_selected),('SDK Calibration',self.calibration)):
-            button=QPushButton(label);button.clicked.connect(fn);row.addWidget(button)
-        advanced=QPushButton('고급 설정 · JSON/YAML');advanced.setCheckable(True);box.addWidget(advanced)
-        self.advanced=RecipeEditor(self);box.addWidget(self.advanced,1);self.advanced.hide();advanced.toggled.connect(self.advanced.setVisible);self.advanced.changed.connect(self.changed)
-        advrow=QHBoxLayout();box.addLayout(advrow)
-        for label,fn in(('구성 불러오기',self.load_file),('고급 구성 새 파일 저장',self.save_advanced),('닫기',self.accept)):
+        advanced_panel = QWidget()
+        advanced_box = QVBoxLayout(advanced_panel);advanced_box.setContentsMargins(0,0,0,0)
+        self.advanced=RecipeEditor(self);advanced_box.addWidget(self.advanced,1)
+        self.advanced.changed.connect(self.changed)
+        advrow=QHBoxLayout();advanced_box.addLayout(advrow)
+        for label,fn in(('구성 불러오기',self.load_file),('고급 구성 새 파일 저장',self.save_advanced),('SDK Calibration',self.calibration)):
             button=QPushButton(label);button.clicked.connect(fn);advrow.addWidget(button)
+        self.advanced_toggle=add_disclosure(box,advanced_panel,'고급 설정')
+        box.setStretchFactor(advanced_panel,1)
+        box.addStretch()
+        row=QHBoxLayout();box.addLayout(row)
+        for label,fn in(('장치 검색',self.search),('저장',self.save_selected),('닫기',self.reject)):
+            button=QPushButton(label);button.clicked.connect(fn);row.addWidget(button)
+        self.apply_button=QPushButton('선택 구성 적용');self.apply_button.setObjectName('primaryAction')
+        self.apply_button.clicked.connect(self.apply_selected);row.insertWidget(2,self.apply_button)
         self.job=BackendJob(python,self);self.job.finished.connect(self.result);self.job.log.connect(self.status.setText)
         self.calibration_client=SessionClient(python,modules,self);self.calibration_client.progress.connect(self.calibration_progress);self.calibration_client.error.connect(self.status.setText);self.calibration_client.terminal.connect(lambda state:self.status.setText('Calibration Worker '+state+' · 연결 전에 파일/장치 identity를 다시 검사합니다'))
         self.refresh_configurations()
-    def changed(self,*_):self.dirty=True
+    def changed(self,*_):
+        self.dirty=True
+        self.apply_button.setEnabled(False)
     def refresh_configurations(self):
         selected=str(self.saved_recipe)if self.saved_recipe else None;self.configuration.blockSignals(True);self.configuration.clear();self.configuration.addItem('저장 구성 선택',None)
-        for p in sorted((self.workspace/'devices').glob('*/capture.yaml')):self.configuration.addItem(p.parent.name,str(p))
+        for p in sorted((self.workspace/'devices').glob('*/capture.yaml')):
+            if not p.parent.name.startswith('_'):self.configuration.addItem(p.parent.name,str(p))
         if selected:
             if self.configuration.findData(selected)<0:self.configuration.addItem(Path(selected).stem,selected)
             self.configuration.setCurrentIndex(self.configuration.findData(selected))
         self.configuration.blockSignals(False)
+        self.apply_button.setEnabled(self.saved_recipe is not None and not self.dirty)
     def request(self,operation,**arguments):
         from PyQt6.QtCore import QProcess
         if self.job.process.state()!=QProcess.ProcessState.NotRunning:self.status.setText('현재 장치 설정 작업이 끝날 때까지 기다리세요');return
@@ -58,17 +73,29 @@ class DeviceSetup(QDialog):
             combo.blockSignals(False)
     def save_selected(self):
         self.request('session_device_configure',workspace=str(self.workspace),name=self.name.text(),existing=str(self.saved_recipe)if self.saved_recipe else None,choices={k:getattr(self,k).currentData()for k in('robot','leader','follower','side','wrist')})
+    def apply_selected(self):
+        if self.saved_recipe and not self.dirty:
+            self.request('session_device_apply', workspace=str(self.workspace),
+                         configuration=str(self.saved_recipe), project=self.project)
     def result(self,response):
         if not response.get('ok'):self.status.setText(response.get('error',{}).get('message','장치 설정 오류'));return
         result=response['result']
         if self.operation=='session_devices':self.discovered(result)
         elif 'path'in result:
-            try:self.load_recipe(result['path']);self.status.setText('저장됨 · 자동 연결/모터 활성화 없음')
+            try:
+                self.load_recipe(result['path'])
+                if self.operation == 'session_device_apply':
+                    self.accept()
+                else:
+                    self.status.setText('저장됨 · 이 구성을 사용하려면 선택 구성 적용을 누르세요.')
             except Exception as error:self.status.setText(str(error))
     def select_saved(self):
         if self.configuration.currentData():
             try:self.load_recipe(self.configuration.currentData())
-            except Exception as error:self.saved_recipe=None;self.status.setText(str(error))
+            except Exception as error:self.saved_recipe=None;self.apply_button.setEnabled(False);self.status.setText(str(error))
+        else:
+            self.saved_recipe=None
+            self.apply_button.setEnabled(False)
     def load_file(self):
         file,_=QFileDialog.getOpenFileName(self,'장치 구성 불러오기',str(self.workspace),'YAML (*.yaml *.yml)')
         if file:
@@ -78,15 +105,18 @@ class DeviceSetup(QDialog):
         path=Path(path).resolve();data=yaml.safe_load(path.read_text())
         if data.get('stage')not in('scene_capture','capture_session'):raise ValueError('Scene Prepare 장치 구성을 선택하세요. Real/Sim은 Scene에서 구성을 복원합니다.')
         for k,v in data['inputs'].items():data['inputs'][k]=str((path.parent/v).resolve())
+        specs={key:yaml.safe_load(Path(data['inputs'][key]).read_text())
+               for key in ('leader_device_profile','device_profile') if key in data['inputs']}
+        cameras=yaml.safe_load(Path(data['inputs']['camera_config']).read_text())['cameras']
         self.advanced.text.setPlainText(yaml.safe_dump(data,sort_keys=False,allow_unicode=True));self.saved_recipe=path
+        self.name.setText(path.parent.name if path.name=='capture.yaml' else path.stem)
         for key,spec_key in(('leader','leader_device_profile'),('follower','device_profile')):
             combo=getattr(self,key);combo.blockSignals(True);combo.clear()
             if spec_key in data['inputs']:
-                spec=yaml.safe_load(Path(data['inputs'][spec_key]).read_text());item={**spec.get('usb_identity',{}),'path':spec['sdk']['port']};combo.addItem(str(item.get('serial')or item['path'])+' · 저장 identity',item)
+                spec=specs[spec_key];item={**spec.get('usb_identity',{}),'path':spec['sdk']['port']};combo.addItem(str(item.get('serial')or item['path'])+' · 저장 identity',item)
             else:combo.addItem('사용하지 않음',None)
             combo.blockSignals(False)
         self.robot.setCurrentIndex(0 if 'device_profile'in data['inputs']else 1)
-        cameras=yaml.safe_load(Path(data['inputs']['camera_config']).read_text())['cameras']
         for name in('side','wrist'):
             combo=getattr(self,name);combo.blockSignals(True);combo.clear();p=cameras[name]['index_or_path'];combo.addItem(str(p),p);combo.blockSignals(False)
         self.status.setText('저장 구성 복원 · '+('Precision/model rad 측정 가능 · 로봇 연결 · Teleop 버튼으로 연결 후 구동'if data['stage']!='scene_capture'else'SDK native / Camera 관측 · model rad 및 제어 권한 없음'))
@@ -116,7 +146,11 @@ class DeviceSetup(QDialog):
         super().accept()
     def reject(self):
         if self.calibration_client.active():self.calibration_client.cancel();self.status.setText('Calibration Worker 종료를 기다립니다');return
+        from PyQt6.QtCore import QProcess
+        if self.job.process.state()!=QProcess.ProcessState.NotRunning:self.status.setText('현재 장치 설정 작업이 끝날 때까지 기다리세요');return
         super().reject()
     def closeEvent(self,event):
         if self.calibration_client.active():self.calibration_client.cancel();event.ignore();self.status.setText('Calibration Worker 종료를 기다립니다');return
+        from PyQt6.QtCore import QProcess
+        if self.job.process.state()!=QProcess.ProcessState.NotRunning:event.ignore();self.status.setText('현재 장치 설정 작업이 끝날 때까지 기다리세요');return
         super().closeEvent(event)

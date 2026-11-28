@@ -14,7 +14,9 @@ from robot_learning_workbench.ui.jobs import BackendJob
 app=QApplication([]);root=Path(sys.argv[1]);root.mkdir(exist_ok=True,parents=True)
 BackendJob.start=lambda *a,**k:None
 w=Window('/no/worker',root/'modules',root/'workspace');failures=[];records=[]
-source=Path.cwd()/'workbench_runs/scenes/pickplace-colorblock/input/captures/real_sim_20261117_03/capture_001'
+scenes=Path.cwd()/'workbench_runs/scenes';recorded=scenes/'pickplace-colorblock'
+if not (recorded/'project.yaml').is_file():recorded=scenes/'_archive_old_scenes'/recorded.name
+source=recorded/'input/captures/real_sim_20261117_03/capture_001'
 replay=os.environ.get('R2S_LAYOUT_SCREENSHOTS')=='1'
 frame=QPixmap(640,480);frame.fill(QColor(30,160,130))
 def settle():
@@ -34,7 +36,7 @@ for size in [(1650,920),(1920,1080),(1280,720)]:
   for camera,view in p.previews.items():
    image=QPixmap(str(source/(camera+'.png')))if replay else frame
    view.setPixmap(image)
-   p.camera_labels[camera].setText(camera.upper()+' · 저장 영상 재생'if replay else camera.upper()+' · 합성 UI 시험')
+   p.previews[camera].set_camera_status(camera.upper()+' · 저장 영상 재생'if replay else camera.upper()+' · 합성 UI 시험')
   controls=([p.connect_button,p.capture_button,p.finish_button]if name=='capture'else[p.connect_button,p.capture_button,p.stop_button])
   p.client.timer.stop();p.client.stage='capture_session'if name=='capture'else'paired_session';p.client.running=True;p.client.send=lambda *a,**k:None
   p.update_progress({'session_state':'OBSERVING','teleop_active':False,'teleoperation_available':True,'capture_request_allowed':True,'device_source':'memory'})

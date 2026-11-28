@@ -35,6 +35,11 @@ def main(argv=None):
     p=sub.add_parser('import-capture');p.add_argument('project');p.add_argument('session')
     p=sub.add_parser('import-snapshots');p.add_argument('project');p.add_argument('dataset');p.add_argument('--validation',nargs='*',default=[]);p.add_argument('--scene-state')
     p=sub.add_parser('import-paired');p.add_argument('project');p.add_argument('dataset');p.add_argument('--validation',nargs='*',default=[]);p.add_argument('--scene-state');p.add_argument('--include-flagged-reason');p.add_argument('--reconciliation')
+    p=sub.add_parser('rectify-evidence',help='Prepare derived sensor-grid images and calibrated K on an isolated Project copy')
+    p.add_argument('project')
+    p=sub.add_parser('fit-markerless',help='Fit opt-in simulation calibration from sealed Side/Wrist observations')
+    p.add_argument('project');p.add_argument('--candidate');p.add_argument('--sessions',nargs='+',required=True)
+    p.add_argument('--destination',required=True);p.add_argument('--options')
     p=sub.add_parser('clone');p.add_argument('source');p.add_argument('destination')
     sub.add_parser('capabilities')
     p=sub.add_parser('register-rgb');p.add_argument('project');p.add_argument('paths',nargs='+');p.add_argument('--camera',required=True);p.add_argument('--type',choices=['side','wrist','external'],required=True);p.add_argument('--scene-state',required=True);p.add_argument('--split',choices=['train','validation'],default='train');p.add_argument('--joints')
@@ -98,7 +103,21 @@ def main(argv=None):
     if args.command=='ui':
         from .ui import launch
         launch(Path(args.projects));return
+    if args.command=='fit-markerless':
+        from .calibration.markerless import fit_project_markerless
+        from .candidate import Candidate
+        project=Project(args.project,read_only=True)
+        scene=Candidate(project,args.candidate).scene if args.candidate else project.scene
+        report=fit_project_markerless(project,scene,args.sessions,args.destination,read(args.options) if args.options else {})
+        print(json.dumps(report,indent=2))
+        return 0
     project=Project(args.project)
+    if args.command=='rectify-evidence':
+        from .calibration.geometry import undistort_evidence
+        from .candidate import exclusive
+        with exclusive(project):
+            undistort_evidence(project)
+        return 0
     if __name__ == '__main__' and args.command in ('reconstruct', 'refit-pairs'):
         _bootstrap_usd(project)
     if args.command=='object-asset':

@@ -128,7 +128,7 @@ class ReviewPlot(QWidget):
     def paintEvent(self,event):
         self.action_lines=[];self.action_row=None
         painter=QPainter(self);painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.fillRect(self.rect(),QColor('#141b23'));painter.setPen(QColor('#b5c5d3'))
+        painter.fillRect(self.rect(),QColor('#191a1d'));painter.setPen(QColor('#b5c5d3'))
         title={'scatter':'물체 시작 위치 분포 · XY [m]','trajectory':'기록된 로봇·물체 동작 · '+str((self.row or {}).get('display_frame',''))+' [m]','actions':'기록된 Target ['+str((self.row or {}).get('target_unit','unknown'))+'] · 선택 Frame'}[self.mode]
         painter.drawText(12,22,title+(' · 실선 Target / 점선 Joint Position'if self.mode=='actions'else''))
         if self.mode=='scatter' and self.rows:

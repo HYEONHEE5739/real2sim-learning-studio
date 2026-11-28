@@ -9,7 +9,7 @@ import time
 import numpy as np
 from .state import initial_state,read_sample
 from .mdp import apply_joint_targets,validate_targets
-from robot_learning_workbench.data.recording import record_frame as _record_frame, add_initial, collection_coordinates, command_summary
+from robot_learning_workbench.data.recording import record_frame as _record_frame, add_initial, command_summary
 from robot_learning_workbench.commands import control_commands, step_completed
 from robot_learning_workbench.data.publication import publish_event
 from robot_learning_workbench.robot.configuration import create_leader
@@ -37,16 +37,16 @@ def pose_delta_action(previous,current,gripper):
     return torch.cat([current[:3]-previous[:3],axis_angle_from_quat(rotation.unsqueeze(0))[0],gripper.reshape(1)])
 
 
-def collect_episode(env,segment,kin,*,episode_id,frames,read_target,events,commands,duration_s=None,realtime=False,plan=None):
+def collect_episode(env,segment,kin,*,episode_id,frames,read_target,events,commands,duration_s=None,realtime=False,plan=None,joint_adapter=None):
     from .mdp import complete_episode
-    return complete_episode(env,collection_steps(env, segment, kin, episode_id=episode_id, frames=frames, read_target=read_target, events=events, commands=commands, duration_s=duration_s, realtime=realtime, plan=plan))
+    return complete_episode(env,collection_steps(env, segment, kin, episode_id=episode_id, frames=frames, read_target=read_target, events=events, commands=commands, duration_s=duration_s, realtime=realtime, plan=plan,joint_adapter=joint_adapter))
 
 
-def collection_steps(env,segment,kin,*,episode_id,frames,read_target,events,commands,duration_s=None,realtime=False,env_index=0,plan=None):
+def collection_steps(env,segment,kin,*,episode_id,frames,read_target,events,commands,duration_s=None,realtime=False,env_index=0,plan=None,joint_adapter=None):
     import torch
     ep=native_api()[0]();ep.success=True;initial=initial_state(env,env_index,relative=True);add_initial(ep,initial)
     base=np.asarray(env.cfg.workbench_inputs['profile']['robot_base']['T_world'])
-    limits=np.array(env.cfg.workbench_joint_limits_rad);limits[5]=[max(limits[5,0],0.),min(limits[5,1],np.deg2rad(100))]
+    limits=np.array(env.cfg.workbench_joint_limits_rad)
     from ...tasks.evaluation import trackers_for
     from ...tasks.execution import contact_object,add_placement_points,recorded_signals,update_signals,metrics
     from ...data.recording import record_metrics
@@ -67,12 +67,13 @@ def collection_steps(env,segment,kin,*,episode_id,frames,read_target,events,comm
                 if deadline is not None:deadline+=time.monotonic()-started
                 continue
             requested=np.asarray(read_target())
+            command=joint_adapter.real_to_sim(requested) if joint_adapter else requested
             from ...robot.control import checked_target
-            target=validate_targets(checked_target(requested,limits=limits,applied_dtype=np.float32)[None],limits[None])[0]
+            target=validate_targets(checked_target(command,limits=limits,applied_dtype=np.float32)[None],limits[None])[0]
             before=read_sample(env,env_index,'pre_step',tick,episode_id=episode_id,object_id=contact_object(plan)if plan else None);before['signals']=dict(signals)
             if plan:add_placement_points(plan,before);update_signals(plan,before,trackers,signals);record_metrics(ep,metrics(plan,before),'pre_step')
             target_pose=kin.forward_kinematics(target[:5])
-            record_frame(ep,before,target_pose,target,time_s=float(env.sim.current_time),base=base,requested=requested.astype(np.float64),previous_pose=previous,command_requested=requested,command_limits=limits,signals=recorded_signals(signals))
+            record_frame(ep,before,target_pose,target,time_s=float(env.sim.current_time),base=base,requested=requested.astype(np.float64),previous_pose=previous,command_requested=command,command_limits=limits,signals=recorded_signals(signals))
             for name,writer in videos.items():writer.write(before['cameras'][name]['rgb'])
             native_before=env.obs_buf['policy']['ee_state'][env_index].clone()
             yield target
@@ -127,7 +128,10 @@ def execution_contract(plan,settings):
     return dict(**({'single_task':plan.effective_settings['execution']['single_task']}if plan.effective_settings['execution'].get('single_task')else{}),**({'source_functions':{k:_plain(b)for k,b in plan.function_bindings.items()if b.kind!='placement'}}if any(b.kind!='placement'for b in plan.function_bindings.values())else{}),task_objects=list(plan.effective_settings.get('task_objects',plan.object_order)),stage=plan.stage,engine='isaac',scene_identity=_plain(plan.scene_identity),calibration=_plain(plan.scene.calibration),model_sha256=model_identity(plan.scene,settings),urdf_sha256=file_sha256(execution_inputs(plan.scene,settings)['robot_urdf']),
         model_config={k:v for k,v in settings.items() if k!='package_root'},active_objects=list(settings['active_object_ids']),static_environment=[name for name in present_objects(plan.scene.scene,settings['active_object_ids']) if name not in settings['active_object_ids']],partition='unpartitioned',
         task_code=_plain(plan.effective_settings['task_modules_sha256']),workflow_code=workflow_sources(plan.effective_settings['code_files']),
-        rng_policy='entropy_placement_per_call_v1',recording=dict(position_target_policy='saturation_inward_v1',joint_targets_role='applied',joint_order=list(plan.scene.scene['robot']['joint_order']),units='m_rad_s',pose_frame='robot_base',observation_phase='pre_step',task_phase='post_step',fps=30,resolution=[640,480],codec='libx264',crf=18))
+        rng_policy='entropy_placement_per_call_v1',recording=dict(position_target_policy='saturation_inward_v1',joint_targets_role='applied',joint_order=list(plan.scene.scene['robot']['joint_order']),units='m_rad_s',pose_frame='robot_base',observation_phase='pre_step',task_phase='post_step',
+        **({'collection_units':['rad']*5+['fraction'], 'collection_gripper_endpoints_rad':[0.,float(np.deg2rad(100))],
+            'collection_gripper_projection':'legacy_clipped_fraction'} if plan.stage=='source' else {}),
+        fps=30,resolution=[640,480],codec='libx264',crf=18))
 
 
 def reset_placements(plan,env,*,env_index=0):
@@ -196,7 +200,9 @@ def run(plan,*,events,commands,leader=None):
     from ...generation.mimic import bind_kinematics
     from ...recipe import verify_prepared_inputs
     from ...data.native import NativeRun,resume_to,load_catalog,history,file_sha256
-    from ...robot.calibration import mapper_from_scene,JOINTS,values
+    from ...robot.calibration import JOINTS
+    from ...robot.capture import observed_positions
+    from ...robot.effective_profile import pipeline_joint_adapter, log_pipeline_correction
     from ...run import StageResult
     from ...data.native import collection_settings
     verify_prepared_inputs(plan)
@@ -204,6 +210,8 @@ def run(plan,*,events,commands,leader=None):
     if plan.effective_settings['execution'].get('num_envs',1)>1:raise ValueError('Multi-env Source requires independent recorded streams; no Leader broadcast')
     settings=settings_for(plan);opts=collection_settings(plan.effective_settings['execution'],plan.output_path,stage='source')
     if not {'episode_time_s','reset_time_s'}<=opts.keys():raise ValueError('Source timing must be explicit')
+    joint_adapter, correction = pipeline_joint_adapter(plan)
+    log_pipeline_correction(events, correction)
     inputs=execution_inputs(plan.scene,settings);kin=bind_kinematics(inputs['robot_urdf'],model_sha256=file_sha256(inputs['robot_urdf']),joint_order=JOINTS)
     env=owner=None;device=leader;cancelled=False
     plan.output_path.parent.mkdir(parents=True,exist_ok=True)
@@ -212,6 +220,8 @@ def run(plan,*,events,commands,leader=None):
             env=ManagerBasedEnv(cfg=build_env_cfg(plan.scene,settings,runtime_directory=Path(temporary)/'runtime'));env.reset()
             execution=execution_contract(plan,settings)
             execution.update(episodes=opts['episodes'],episode_time_s=opts['episode_time_s'],reset_time_s=opts['reset_time_s'],device_identity=dict(plan.resolved_inputs['device_profile']))
+            if joint_adapter:
+                execution['effective_joint_profile_sha256'] = correction['sha256']
             previous=plan.resolved_inputs.get('resume_dataset');owner=resume_to(previous['path'],plan.output_path,execution) if previous else NativeRun(plan.output_path,execution,append=opts.get('resume',False))
             count=len(load_catalog(owner.root).episodes)
             if count>=opts['episodes']:raise ValueError('Cumulative target must exceed previous completed count')
@@ -219,7 +229,9 @@ def run(plan,*,events,commands,leader=None):
             # Constructor/connection validate Scene mapping, motors and USB identity.
             device.activate()
             def read_target():
-                native,_=device.read();measured=values(device.precision_mapper.calibrated_to_observation(native,raw=device.last_raw))
+                native,_=device.read()
+                measured=observed_positions(device.precision_mapper,native,raw=device.last_raw,
+                                            motor_specs=getattr(device,'motor_specs',None))
                 return np.array([measured[n] for n in JOINTS])
             retry_state=None
             while count<opts['episodes']:
@@ -230,17 +242,19 @@ def run(plan,*,events,commands,leader=None):
                 if retry_state is None:
                     env.reset();placements=reset_placements(plan, env);retry_state=initial_state(env)
                 current=copy.deepcopy(retry_state);limits=np.asarray(env.cfg.workbench_joint_limits_rad)
-                current['articulation']['robot']['joint_position']=checked_target(read_target(),limits=limits,applied_dtype=np.float32)[None]
+                measured=read_target()
+                command=joint_adapter.real_to_sim(measured) if joint_adapter else measured
+                current['articulation']['robot']['joint_position']=checked_target(command,limits=limits,applied_dtype=np.float32)[None]
                 current['articulation']['robot']['joint_velocity'][:]=0
                 restore_episode(env,[0],current)
                 from ...robot.control import TargetRejected
                 try:
-                    ep,media,initial,status=collect_episode(env, segment, kin, plan=plan, episode_id=eid, frames=int(np.ceil(opts['episode_time_s'] * 30)), read_target=read_target, events=events, commands=commands, duration_s=opts['episode_time_s'], realtime=True)
+                    ep,media,initial,status=collect_episode(env, segment, kin, plan=plan, episode_id=eid, frames=int(np.ceil(opts['episode_time_s'] * 30)), read_target=read_target, events=events, commands=commands, duration_s=opts['episode_time_s'], realtime=True, joint_adapter=joint_adapter)
                 except TargetRejected as error:
                     segment.record_attempt(claim,status='failure',diagnostics={'category':'action_safety_rejection',**error.diagnostics})
                     segment.commit();raise
                 if ep is not None:
-                    segment.write_episode(ep,episode_id=eid,metadata={'success_source':'recording_only','saturation':command_summary(ep),'placements':placements,'initial_state_owner':'this_source_episode'},media=media)
+                    segment.write_episode(ep,episode_id=eid,metadata={'success_source':'recording_only','saturation':command_summary(ep),'placements':placements,'initial_state_owner':'this_source_episode','joint_correction':correction},media=media)
                     for path in media.values():Path(path).unlink()
                     segment.record_attempt(claim,status='success',episode_id=eid);segment.commit();count+=1;retry_state=None;publish_event(owner.root,eid,events)
                 else:

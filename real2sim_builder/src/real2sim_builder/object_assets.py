@@ -23,6 +23,9 @@ from .files import read, write, sha
 from .scene import identifier, local_path, transform, value
 
 
+ARCHIVED_OBJECTS = '_archive_old_objects'
+
+
 def asset_manifests(project):
     """Metadata discovery shared with Qt; no USD/model import or file copying."""
     shared=project.workspace/'object_assets'
@@ -256,6 +259,11 @@ def register_object_asset(project,path,*,asset_id,dimensions=None,origin='author
                 if record.get('content_sha256')==content_sha256:
                     shutil.rmtree(pending);return verify_object_asset(project,record)
             versions={p.parent.name for p in asset_manifests(project) if p.parent.parent.name==asset_id}
+            # Archived versions still occupy their original version numbers.
+            archive = library/ARCHIVED_OBJECTS
+            for base_archive in (archive/'workspace', archive/'projects'/project.info['id']):
+                versions.update(p.parent.name for p in (base_archive/asset_id).glob('*/manifest.json')
+                                if re.fullmatch(r'v[0-9]{3,}',p.parent.name))
             number=max([int(version[1:]) for version in versions]+[0])+1
             version=f'v{number:03d}';dest=base/version
             local_path(project.root,os.path.relpath(dest/'manifest.json',project.root))
@@ -351,6 +359,8 @@ def publish_object_asset(project,manifest,*,source_project=None):
             current=verify_object_asset(project,read(dest/'manifest.json'))
             if current!=record:raise ValueError('Workspace Asset ID/version collision; existing version preserved')
             return current
+        if (library/ARCHIVED_OBJECTS/'workspace'/original['asset_id']/original['version']/'manifest.json').is_file():
+            raise ValueError('Workspace Asset version is reserved by its archived manifest')
         dest.parent.mkdir(parents=True,exist_ok=True);pending=dest.with_name('.building-'+uuid.uuid4().hex);pending.mkdir()
         try:
             for relative,digest in original['files'].items():

@@ -110,7 +110,14 @@ def source_pool(episodes,cfg,*,device='cpu'):
         try:
             info=values['obs']['datagen_info'];actions=torch.as_tensor(values['actions'])
             if actions.ndim!=2 or actions.shape[0]<2 or actions.shape[1]!=7:raise ValueError('Mimic actions must be T x7; gripper is absolute model rad')
-            t=actions.shape[0];projected={'actions':_planning_tensor(actions,(t,7),'actions'),'obs':{'datagen_info':{'eef_pose':{},'target_eef_pose':{},'object_pose':{},'subtask_term_signals':{}}}};target=projected['obs']['datagen_info']
+            t=actions.shape[0]
+            planned_actions = _planning_tensor(actions, (t,7), 'actions')
+            if 'joint_targets' in values:
+                targets = _planning_tensor(values['joint_targets'], (t,6), 'joint_targets')
+                if not torch.allclose(planned_actions[:, -1], targets[:, -1], rtol=0, atol=1e-6):
+                    raise ValueError('Gripper action differs from the absolute model-radian joint target')
+                planned_actions[:, -1] = targets[:, -1]
+            projected={'actions':planned_actions,'obs':{'datagen_info':{'eef_pose':{},'target_eef_pose':{},'object_pose':{},'subtask_term_signals':{}}}};target=projected['obs']['datagen_info']
             for name in ('eef_pose','target_eef_pose'):target[name]['tool0']=_planning_tensor(info[name]['tool0'],(t,4,4),name)
             for obj in dict.fromkeys(s.object_ref for s in cfg.subtask_configs['tool0'] if s.object_ref is not None):target['object_pose'][obj]=_planning_tensor(info['object_pose'][obj],(t,4,4),'object_pose.'+obj)
             for s in cfg.subtask_configs['tool0'][:-1]:

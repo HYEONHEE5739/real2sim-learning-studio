@@ -337,6 +337,7 @@ def build_model(scene, prepared, *, projection_adapter=False, pose_only=False):
                 geom.set('mass',str(float(physical['mass_kg'])/collision_count))
             if is_collision:geom.set('rgba','0 0 0 0');geom.set('friction',numbers([physical['material']['dynamic_friction'],.005,.0001]))
             body.append(geom)
+    from real2sim_builder.cameras import mujoco_intrinsics
     for name,camera in scene.scene['cameras'].items():
         original=next(c for c in canonical['cameras'] if c['id']==name)
         if any(camera['distortion']):
@@ -349,7 +350,8 @@ def build_model(scene, prepared, *, projection_adapter=False, pose_only=False):
             parent=world.find(".//body[@name='robot_"+link+"']");pose=resolve_transform(frames,source=camera['frame_id'],target='robot_link_'+link)
         else:parent=world;pose=resolve_transform(frames,source=camera['frame_id'],target='world')
         pose[:3,:3]=pose[:3,:3]@np.diag([1.,-1.,-1.]);k=np.array(camera['K'],float);k[0]*=cfg.width/camera['resolution'][0];k[1]*=cfg.height/camera['resolution'][1]
-        ET.SubElement(parent,'camera',name=name,**pose_attrs(pose),resolution=f'{cfg.width} {cfg.height}',sensorsize=f'{cfg.width} {cfg.height}',focalpixel=numbers([k[0,0],k[1,1]]),principalpixel=numbers([cfg.width/2-k[0,2],k[1,2]-cfg.height/2]))
+        intrinsic=mujoco_intrinsics(k, (cfg.width, cfg.height))
+        ET.SubElement(parent,'camera',name=name,**pose_attrs(pose),resolution=f'{cfg.width} {cfg.height}',sensorsize=f'{cfg.width} {cfg.height}',focal=numbers(intrinsic[:2]),principal=numbers(intrinsic[2:]))
     apply_visual_gamma(output,cfg.visual_color_gamma)
     xml=ET.tostring(output,encoding='unicode');model=mujoco.MjModel.from_xml_string(xml)
     def ids(kind,names):

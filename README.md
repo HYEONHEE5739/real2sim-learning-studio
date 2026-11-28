@@ -139,6 +139,33 @@ copies of exercised settings with local paths replaced; external inputs must be
 provided before `prepare` or execution. Physical motion requires explicit on-site approval;
 see the Capture session report for read-only operation and remaining hardware limits.
 
+### B-10 in Workspace Pipeline
+
+Source Demo applies the Scene Package's manifest-bound `effective_calibration.json`
+to Leader model radians before sending targets to the simulator. If the Package
+has no snapshot, Prepare checks `devices/so-101-device` in the owning
+workspace. Turn off **Sim 관절 보정 사용** before saving the Source
+Recipe to keep the original targets. Each collected episode records correction
+status and profile SHA. `collection/requested_action` keeps the Leader input,
+`commands/requested_joint_rad` records the requested Sim target, and
+`joint_targets` records the target after the engine's limit check.
+Source uses the execution URDF limits on all six axes. See the
+[joint data contract](docs/data-contracts.md#so-101-joint-data-contract) for
+the Dataset, Policy and SDK units.
+
+For **Real Evaluation**, select the Policy and its matching `scene.json`, along
+with the Follower, Precision and Camera settings. The same profile selection
+converts measured Follower angles before Policy inference. The inverse clamps
+the command preview to the intersection of URDF and calibrated motor limits.
+`hardware-report.json` keeps `q_measured`, `policy_observation_model_rad`,
+`policy_action_model_rad` and `real_command_preview_rad` together with the
+profile identity. This evaluation runs in observation-only mode. The preview
+has no motor dispatch. Offline evaluation uses the same conversions before
+SDK encoding checks. The CLI's supervised gripper trial can send one gripper
+target after its existing approval and displacement checks. Its arm values only
+feed the Policy. Setting `execution.device_effective_enabled: false` in the
+Recipe disables both conversions.
+
 ## Current limitations
 
 The Agent transition verified Qt reopen, archived measured-q MuJoCo replay,
@@ -148,7 +175,7 @@ See the [transition evidence](real2sim_builder/AUTO_SCENE_FITTING.md#제거한-�
 
 - Independent Side/Wrist alignment accuracy and generalization across layouts
   remain unverified. Real control follows the separate device configuration and safety checks.
-  Autonomous real Policy rollout remains unverified.
+  Workspace Real Evaluation supports observation and inference only.
 - `env_num=1/4` was tested; arbitrary N, all Scenes, long runs and OOM recovery are not certified.
 - Preview polling targets approximately 30Hz; actual simulation/Preview throughput is lower.
 - ACT/SmolVLA/Diffusion short smoke training does not establish convergence or task success. The earlier canonical

@@ -138,7 +138,7 @@ def _write_capture(tmp_path, model, mapper, *, bound):
     return source
 
 
-def _write_snapshot(tmp_path, model, mapper, *, paired, bound, store=None, sequence=1, position=2000):
+def _write_snapshot(tmp_path, model, mapper, *, paired, bound, store=None, sequence=1, position=2000, rectified=False):
     if store is None:
         writer_project = Project.create(tmp_path / 'writer', 'snapshot producer')
         store = SnapshotStore(writer_project, session_id='session', model=model,
@@ -175,8 +175,37 @@ def _write_snapshot(tmp_path, model, mapper, *, paired, bound, store=None, seque
             'engine': 'synthetic', 'sim_timestamp': {'monotonic_ns': stamp},
             'sim_cameras': {}, 'joint_mapping': mapper.metadata(),
         }
+        if rectified:
+            from real2sim_builder.cameras import rectification_parameters, rectify_rgb
+            params = rectification_parameters([[409.2,0,281.5],[0,438.4,211.7],[0,0,1.]],
+                                              [-.16,.04,.001,-.003,0.], [640,480])
+            rendered['comparison_projection'] = {'side': params}
+            rendered['sim_cameras'] = {'side':{'K':params['newCameraMatrix'],'resolution':[640,480],
+                                                'distortion':[0.]*5}}
+            rendered['images']['side'] = rectify_rgb(_rgb(), params)
     saved = store.finish(pending, rendered=rendered)
     return Path(saved['path'])
+
+
+def test_pair_uses_saved_rectified_projection_and_preserves_raw(tmp_path):
+    from PIL import Image
+    from robot_learning_workbench.robot.pairs import render_comparisons
+
+    model, mapper = _robot(tmp_path)
+    root = _write_snapshot(tmp_path, model, mapper, paired=True, bound=False, rectified=True)
+    _, samples, _ = load_session(root)
+    side = next(row for row in samples[0]['images'] if row['camera'] == 'side')
+    shot = (root / side['path']).parent
+    pair = read(shot / 'pair.json')
+    raw = np.asarray(Image.open(root / side['path']))
+    real = np.asarray(Image.open(shot / pair['rectified_real_images']['side']))
+    sim = np.asarray(Image.open(shot / pair['sim_images']['side']))
+    np.testing.assert_array_equal(raw, _rgb())
+    np.testing.assert_array_equal(real, sim)
+    assert not np.array_equal(raw, sim)
+    assert pair['comparison']['side']['mae'] == 0
+    assert side['runtime_baseline']['comparison_projection'] == pair['comparison_projection']
+    assert render_comparisons(shot, tmp_path / 'comparisons')
 
 
 def _existing_scene(project, model, mapper, layout, *, names=None):

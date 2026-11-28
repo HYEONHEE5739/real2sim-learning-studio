@@ -1,0 +1,251 @@
+"""Device-scoped Sim joint correction and its portable Scene snapshot."""
+from dataclasses import asdict
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+
+import numpy as np
+
+from .calibration import EffectiveJointCalibration, GravityTorques, JOINTS, fingerprint
+from ..data.native import atomic_json, file_sha256
+
+FILENAME = 'effective_calibration.json'
+SCHEMA = 'so101.device-effective-calibration/1'
+
+
+def device_profile_path(configuration):
+    return Path(configuration).parent / FILENAME
+
+
+def pipeline_profile(package, device_path, *, configuration=None):
+    """Resolve a manifest-bound snapshot, then an available workspace device profile."""
+    packaged = next((item for item in package.files if item.path == FILENAME), None)
+    if packaged is not None:
+        return package.root / FILENAME, 'scene', packaged.sha256
+
+    anchor = Path(configuration or device_path)
+    devices = next((folder for folder in anchor.parents if folder.name == 'devices'), None)
+    if devices is None:
+        scenes = next((folder for folder in package.root.parents if folder.name == 'scenes'), None)
+        if scenes is not None:
+            devices = scenes.parent / 'devices'
+    if devices is not None:
+        default = devices / 'so-101-device' / FILENAME
+        if default.is_file():
+            return default, 'device', None
+    return None
+
+
+def pipeline_joint_adapter(plan, *, precision_mapper=None):
+    """Build the pinned correction for Source or Real Evaluation once per run."""
+    from scene_contract.transforms import resolve_transform
+    from .calibration import execution_urdf, mapper_from_scene
+
+    if not plan.effective_settings['execution'].get('device_effective_enabled', True):
+        return None, {'enabled': False, 'reason': 'disabled'}
+    entry = plan.resolved_inputs.get('device_effective_calibration')
+    if entry is None:
+        return None, {'enabled': False, 'reason': 'profile_missing'}
+    path = Path(entry['path'])
+    sha256 = entry['files'][path.name]
+    record = load_device_profile(path, expected_sha256=sha256)
+    package = plan.scene
+    if precision_mapper is None:
+        # The physical correction belongs to the Scene's Follower even though
+        # Source only reads its separately calibrated Leader.
+        mapping_ids = []
+        for name, item in package.calibration['records'].items():
+            if item['kind'] != 'encoder_mapping' or item['application'].get('phase') != 'device_observation':
+                continue
+            parameters = (json.loads((package.root / item['parameters_file']).read_bytes())
+                          if 'parameters_file' in item else item['parameters'])
+            if parameters.get('profile', parameters).get('role') == 'follower':
+                mapping_ids.append(name)
+        if len(mapping_ids) != 1:
+            raise ValueError('Source joint correction requires one Scene Follower observation mapping')
+        precision_mapper = mapper_from_scene(package, mapping_ids[0], role='follower',
+                                            phase='device_observation')
+    base = resolve_transform(package.scene['frames'], source='robot_base', target='world')
+    adapter = DeviceJointAdapter(record, execution_urdf(package), base, precision_mapper.metadata())
+    return adapter, {'enabled': True, 'source': entry['source'], 'sha256': sha256,
+                     'device_id': record['device_id'], 'profile_name': record['profile_name']}
+
+
+def log_pipeline_correction(events, state):
+    if state['enabled']:
+        message = f"Sim 관절 보정: {state['profile_name']} 적용 중 ({state['source']})"
+    else:
+        reason = {'disabled': '사용자 설정', 'profile_missing': '프로필 없음'}[state['reason']]
+        message = f'Sim 관절 보정: 미적용 ({reason})'
+    events({'kind': 'log', 'payload': {'level': 'info', 'message': message}})
+
+
+def pipeline_policy_adapter(plan, precision_mapper):
+    joint_adapter, state = pipeline_joint_adapter(plan, precision_mapper=precision_mapper)
+    return (RealPolicyCalibrationAdapter(joint_adapter, precision_mapper) if joint_adapter else None), state
+
+
+def _mapping_identity(mapping):
+    from .calibration import mapper_from_metadata
+
+    profile = mapper_from_metadata(mapping).profile
+    profile['identity'].pop('port', None)
+    return fingerprint(profile)
+
+
+def _gravity_identity(gravity):
+    # Camera/visual-only derivatives may introduce massless fixed leaves.
+    # Keep every massive or articulated body and the full path to its root.
+    model = gravity.model
+    bodies = {i for i in range(1, model.nbody) if model.body_mass[i] or model.body_jntnum[i]}
+    for index in tuple(bodies):
+        while index := int(model.body_parentid[index]):
+            bodies.add(index)
+    fields = ('body_pos', 'body_quat', 'body_mass', 'body_ipos', 'body_iquat', 'body_inertia')
+    rows = {model.body(i).name: [model.body(int(model.body_parentid[i])).name,
+                                *(getattr(model, key)[i].tolist() for key in fields)]
+            for i in bodies}
+    joints = {model.joint(i).name: [model.body(int(model.jnt_bodyid[i])).name,
+                                   int(model.jnt_type[i]), model.jnt_pos[i].tolist(),
+                                   model.jnt_axis[i].tolist(), model.qpos0[model.jnt_qposadr[i]].item()]
+              for i in range(model.njnt)}
+    return fingerprint([rows, joints])
+
+
+def load_device_profile(path, *, expected_sha256=None):
+    raw = Path(path).read_bytes()
+    if expected_sha256:
+        import hashlib
+        if hashlib.sha256(raw).hexdigest() != expected_sha256:
+            raise ValueError('Device effective profile changed after Prepare')
+    record = json.loads(raw)
+    joint_profile(record)
+    return record
+
+
+def joint_profile(record):
+    if not isinstance(record, dict) or record.get('schema') != SCHEMA or any(
+            not isinstance(record.get(k), str) or not record[k]
+            for k in ('device_id', 'profile_name', 'mapping_identity', 'gravity_identity')):
+        raise ValueError('Invalid device effective calibration record')
+    profile = EffectiveJointCalibration(**record['profile'])
+    if any(profile.base_delta + profile.side_delta + profile.mount_translation_m +
+           profile.mount_rotation_rad) or profile.scene_binding_sha256:
+        raise ValueError('A device profile must contain only joint correction')
+    return profile
+
+
+def configuration_mapping(configuration):
+    """Resolve the exact Follower coordinate mapping used by the session, offline."""
+    from real2sim_builder.files import read
+    from .calibration import PrecisionMapper, load_profile, profile_for_model
+
+    configuration = Path(configuration).resolve()
+    inputs = read(configuration)['inputs']
+    urdf = configuration.parent / inputs['robot_model']
+    profile = load_profile(configuration.parent / inputs['calibration_profile'], role='follower')
+    digest = file_sha256(urdf)
+    if profile['urdf_sha256'] != digest:
+        source = configuration.parent / inputs['source_robot_model']
+        profile = profile_for_model(profile, digest, source_model=source.read_bytes(),
+                                    execution_model=urdf.read_bytes())
+    return PrecisionMapper(profile).metadata()
+
+
+def approve_device_profile(configuration, source, urdf, *, profile_name,
+                           source_candidate=None, fit_mean_px=None, loo_mean_px=None):
+    """Publish a user-approved fit beside the existing capture.yaml atomically."""
+    from dataclasses import replace
+
+    configuration = Path(configuration).resolve()
+    mapping = configuration_mapping(configuration)
+    source_digest = file_sha256(source)
+    profile = EffectiveJointCalibration.load(source)
+    if source_digest != file_sha256(source):
+        raise ValueError('Fit profile changed during approval')
+    model_digest = file_sha256(urdf)
+    if profile.urdf_sha256 != model_digest or profile.mapping_sha256 != mapping['sha256']:
+        raise ValueError('Fit URDF or Follower mapping does not match the approved inputs')
+    gravity_identity = _gravity_identity(GravityTorques(urdf))
+    if model_digest != file_sha256(urdf):
+        raise ValueError('Fit URDF changed during approval')
+    portable = replace(profile, base_delta=(0.,)*6, side_delta=(0.,)*6,
+                       mount_translation_m=(0.,)*3, mount_rotation_rad=(0.,)*3,
+                       scene_binding_sha256='')
+    record = dict(schema=SCHEMA, device_id=configuration.parent.name,
+                  profile_name=profile_name, source_candidate=source_candidate,
+                  fit_mean_px=fit_mean_px, loo_mean_px=loo_mean_px,
+                  promoted_at=datetime.now(timezone.utc).isoformat(),
+                  source_profile_sha256=source_digest,
+                  mapping_identity=_mapping_identity(mapping),
+                  gravity_identity=gravity_identity,
+                  profile=asdict(portable))
+    joint_profile(record)
+    path = device_profile_path(configuration)
+    atomic_json(path, record)
+    return path
+
+
+class DeviceJointAdapter:
+    """Compute a separate Sim pose using a dedicated gravity model and MjData."""
+
+    def __init__(self, record, urdf, base, mapping=None):
+        self.profile = joint_profile(record)
+        if mapping is not None and _mapping_identity(mapping) != record['mapping_identity']:
+            raise ValueError('Device effective calibration Follower coordinates differ')
+        self.gravity = GravityTorques(urdf)
+        if _gravity_identity(self.gravity) != record['gravity_identity']:
+            raise ValueError('Device effective calibration robot dynamics differ')
+        self.base = np.array(base, dtype=float, copy=True)
+
+    def apply(self, measured, *, enabled=True):
+        if not enabled:
+            return np.array(measured, dtype=float, copy=True)
+        return self.real_to_sim(measured)
+
+    def real_to_sim(self, measured):
+        return self.profile.apply(measured, self.gravity.evaluate(measured, self.base))
+
+    def sim_to_real(self, target, *, limits=None):
+        """Solve on the bounded real joint interval using the dedicated MjData."""
+        target = np.asarray(target, dtype=float)
+        if target.shape != (6,) or not np.isfinite(target).all():
+            raise ValueError('Six finite Sim joint targets in model radians required')
+        lower, upper = self.gravity.limits.T
+        if limits is not None:
+            limits = np.asarray(limits, dtype=float)
+            if limits.shape != (6, 2) or not np.isfinite(limits).all():
+                raise ValueError('Six finite real joint ranges required')
+            lower = np.maximum(lower, limits[:, 0])
+            upper = np.minimum(upper, limits[:, 1])
+        if not np.isfinite([lower, upper]).all() or np.any(lower > upper):
+            raise ValueError('Real joint limits have no valid overlap')
+
+        scale = np.r_[self.profile.scale, 1.]
+        offset = np.r_[self.profile.offset_rad, 0.]
+        estimate = np.clip((target - offset) / scale, lower, upper)
+        for _ in range(10):
+            residual = target - self.real_to_sim(estimate)
+            updated = np.clip(estimate + residual / scale, lower, upper)
+            # Removing the outward residual at a bound allows saturation while
+            # still checking the radian residual on axes that can move.
+            if np.max(np.abs(scale * (updated - estimate))) <= 1e-6:
+                return estimate
+            estimate = updated
+        raise ValueError('Effective joint inverse did not converge within 10 iterations')
+
+
+class RealPolicyCalibrationAdapter:
+    """Translate absolute model-radian policy I/O without accessing a device."""
+
+    def __init__(self, joint_adapter, precision_mapper):
+        self.joint_adapter = joint_adapter
+        real_ranges = dict(zip(JOINTS, joint_adapter.gravity.limits))
+        limits = precision_mapper.command_limits(real_ranges)
+        self.limits = np.array([limits[name] for name in JOINTS])
+
+    def real_to_sim(self, measured):
+        return self.joint_adapter.real_to_sim(measured)
+
+    def sim_to_real(self, target):
+        return self.joint_adapter.sim_to_real(target, limits=self.limits)

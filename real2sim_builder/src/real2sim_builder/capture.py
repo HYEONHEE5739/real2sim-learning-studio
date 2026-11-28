@@ -11,6 +11,29 @@ import shutil
 CAPTURE_SCHEMA = 'real2sim.capture/1'
 
 
+def load_rectified_capture(path, parameters):
+    """Read a sensor-grid image without changing the sealed source."""
+    from PIL import Image
+    from .cameras import rectify_rgb
+
+    with Image.open(path) as image:
+        if image.getexif().get(274, 1) != 1:
+            raise ValueError('Rectification requires the original unrotated sensor grid')
+        return rectify_rgb(np.asarray(image.convert('RGB')), parameters)
+
+
+def pair_rectification(pair, camera, resolution):
+    """Use the published real/Sim comparison grid, if the Pair declares one."""
+    params = pair.get('comparison_projection', {}).get(camera)
+    if params is None:
+        return None
+    sim = pair['sim_cameras'][camera]
+    if (params['resolution'] != list(resolution) or sim['resolution'] != list(resolution)
+            or params['newCameraMatrix'] != sim['K'] or any(sim['distortion'])):
+        raise ValueError('Pair Camera and rectified pixel grid differ')
+    return params
+
+
 def baseline_reference(baseline,camera):
     return dict(schema='real2sim.runtime-baseline-ref/1',camera=camera,
                 **{key:baseline[key]for key in('path','sha256','pair_path','pair_sha256')})
@@ -22,7 +45,7 @@ def baseline_from_pair(pair,*,path,sha256,pair_path,pair_sha256):
     result=dict(path=path,sha256=sha256,pair_path=pair_path,pair_sha256=pair_sha256,
         **{k:pair[k]for k in('engine','workspace_context','quality','sim_q_measured_rad','sim_timestamp','sim_cameras')},
         joint_mapping=pair.get('joint_mapping'),runtime_profile=pair.get('runtime_profile'))
-    result.update({k:pair[k]for k in('scene_identity','source_scene','physics_steps','total_physics_steps','simulation_time_s','state_application','sim_target_joint_rad','sim_joint_delta_rad','sim_object_poses_world')if k in pair})
+    result.update({k:pair[k]for k in('scene_identity','source_scene','physics_steps','total_physics_steps','simulation_time_s','state_application','sim_target_joint_rad','sim_joint_delta_rad','sim_object_poses_world','comparison_projection','sync_mode','effective_joint_rad','effective_calibration_sha256')if k in pair})
     return result
 
 
@@ -466,16 +489,27 @@ def observation_scene(scene, image, root, complete=True, *, validate_static=True
         raise ValueError('Observation joint order differs')
     from real2sim_builder.calibration.geometry import link_transforms
     if 'simulation_joint_offsets_rad'in model:raise ValueError('historical runtime joint offsets are unsupported; measured q is never adjusted')
-    q_model = np.asarray(image['q_measured'])
-    fk = link_transforms(local_path(root, model['path']), dict(zip(image['joint_names'], q_model)))
+    model_path = local_path(root, model['path'])
+    joints = dict(zip(image['joint_names'], image['q_measured'], strict=True))
+    provenance = 'measured joint FK'
+    if record := scene.get('reconstruction_state', {}).get('device_joint_calibration'):
+        from .scene import frame_world
+        from robot_learning_workbench.robot.calibration import JOINTS
+        from robot_learning_workbench.robot.effective_profile import DeviceJointAdapter
+        adapter = DeviceJointAdapter(record, model_path, frame_world(result, 'robot_base'), model['mapping'])
+        corrected = adapter.apply([joints[name] for name in JOINTS])
+        limits = adapter.gravity.limits
+        joints = dict(zip(JOINTS, np.clip(corrected, limits[:,0], limits[:,1]), strict=True))
+        provenance = 'measured joint FK with device Sim correction ' + record['profile_name']
+    fk = link_transforms(model_path, joints)
     for link, pose in fk.items():
-        result['frames']['robot_link_' + link] = {'parent': 'robot_base', 'transform': value(pose.tolist(), 'derived', ['measured joint FK'])}
+        result['frames']['robot_link_' + link] = {'parent': 'robot_base', 'transform': value(pose.tolist(), 'derived', [provenance])}
     for obj in result['objects']:
         if obj.get('link'):
             if 'link_local_pose' not in obj:
                 raise ValueError('Missing reference geometry link-local transform')
             obj['frame'] = 'robot_base'
-            obj['pose'] = value((fk[obj['link']] @ np.asarray(obj['link_local_pose'])).tolist(), 'derived', ['measured joint FK'])
+            obj['pose'] = value((fk[obj['link']] @ np.asarray(obj['link_local_pose'])).tolist(), 'derived', [provenance])
     if validate_static:validate(result, root, complete=complete)
     else:validate_pose_state(result)
     return result
@@ -703,6 +737,13 @@ def load_snapshots(root, validation=(), scene_state=None):
                 baseline = pair['sim_images'][image['camera']]
                 if baseline not in metadata['files']:
                     raise ValueError('Unhashed runtime baseline')
+                if pair_rectification(pair, image['camera'], image['resolution']) is not None:
+                    real_rectified = pair.get('rectified_real_images', {}).get(image['camera'])
+                    if real_rectified not in metadata['files']:
+                        raise ValueError('Unhashed rectified Real image')
+                    with Image.open(local_path(folder, real_rectified)) as rgb:
+                        if list(rgb.size) != image['resolution']:
+                            raise ValueError('Rectified Real image resolution mismatch')
                 with Image.open(local_path(folder, baseline)) as rgb:
                     if list(rgb.size) != image['resolution']:
                         raise ValueError('Runtime baseline resolution mismatch')

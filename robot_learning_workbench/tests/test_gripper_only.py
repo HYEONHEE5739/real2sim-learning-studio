@@ -107,7 +107,8 @@ def test_approval_is_invalidated_before_any_goal_write(tmp_path,hazard):
     assert not any(isinstance(x,tuple)and x[0]=='write_one'for x in trace)
 
 
-def test_policy_gripper_path_uses_only_the_official_gripper_output(tmp_path,monkeypatch):
+@pytest.mark.parametrize('corrected', [False, True], ids=['without-profile', 'with-b10'])
+def test_policy_gripper_path_uses_only_the_official_gripper_output(tmp_path,monkeypatch,corrected):
     from types import SimpleNamespace as NS
     from robot_learning_workbench.robot import live,configuration
     from robot_learning_workbench import recipe
@@ -124,10 +125,31 @@ def test_policy_gripper_path_uses_only_the_official_gripper_output(tmp_path,monk
     monkeypatch.setattr(configuration,'bind_gripper_command',lambda *a: {})
     monkeypatch.setattr(recipe,'verify_prepared_inputs',lambda _:None)
     monkeypatch.setattr(policy,'policy_inputs',lambda *a:(NS(reset=lambda:None),None,None,{'step':4},{'joint_order':list(JOINTS)}))
-    monkeypatch.setattr(policy,'observation_batch',lambda *a,**kw:{})
+    seen=[]
+    monkeypatch.setattr(policy,'observation_batch',lambda joints,*a,**kw:seen.append(joints) or {})
     monkeypatch.setattr(policy,'infer',lambda *a,**kw:np.array([[100.,100.,100.,100.,100.,target]]))
     from test_precision_calibration import CURRENT
-    p=NS(stage='real_evaluation',scene=NS(scene={'robot':{'model_sha256':f.profile['urdf_sha256']}},files=[NS(path=CURRENT.name,sha256=f.profile['urdf_sha256'])],root=CURRENT.parent),input_documents={'device_profile':{'command_calibration_id':'explicit'}},output_path=tmp_path/'policy',effective_settings={'execution':{'mode':'gripper_once','max_gripper_delta_raw':1}})
+    p=NS(stage='real_evaluation',scene=NS(scene={'robot':{'model_sha256':f.profile['urdf_sha256']}},files=[NS(path=CURRENT.name,sha256=f.profile['urdf_sha256'])],root=CURRENT.parent),input_documents={'device_profile':{'command_calibration_id':'explicit'}},resolved_inputs={},output_path=tmp_path/'policy',effective_settings={'execution':{'mode':'gripper_once','max_gripper_delta_raw':1}})
+    if corrected:
+        from real2sim_builder.files import sha, write
+        from robot_learning_workbench.robot.calibration import EffectiveJointCalibration
+        from robot_learning_workbench.robot.effective_profile import approve_device_profile
+
+        mapping = f.precision_mapper.metadata()
+        write(tmp_path/'precision.json', f.profile, json_format=True)
+        config = tmp_path/'capture.yaml'
+        write(config, {'inputs': {'calibration_profile':'precision.json','robot_model':str(CURRENT)}})
+        source = tmp_path/'fit.json'
+        EffectiveJointCalibration(offset_rad=(.05,0.,0.,0.,0.), urdf_sha256=sha(CURRENT),
+                                  mapping_sha256=mapping['sha256']).save(source)
+        approved = approve_device_profile(config, source, CURRENT, profile_name='B-10 fixture')
+        p.resolved_inputs['device_effective_calibration'] = {
+            'path': str(approved), 'files': {approved.name: sha(approved)}, 'source': 'device'}
+        p.scene.scene['robot']['asset_path'] = CURRENT.name
+        p.scene.scene['frames'] = {
+            name: {'parent': parent, 'T_parent_from_frame': np.eye(4).tolist(), 'state': 'reference'}
+            for name, parent in (('world', None), ('robot_base', 'world'))}
+        p.scene.calibration = {'records': {}}
     from robot_learning_workbench.robot.calibration import fingerprint
     proposals=[]
     def events(e):
@@ -135,3 +157,7 @@ def test_policy_gripper_path_uses_only_the_official_gripper_output(tmp_path,monk
     def commands():return ({'kind':'gripper_approve','command_id':'one','payload':{'proposal_sha256':fingerprint(proposals[0]),'target_raw':proposals[0]['target_raw'],'supervised':True,'clear':True,'stop_ready':True}},)if proposals else ()
     result=live.run(p,events=events,commands=commands)
     assert result.status=='completed' and len([x for x in trace if isinstance(x,tuple)and x[0]=='write_one'])==1
+    assert result.attempt_summary['joint_correction']['enabled'] is corrected
+    delta = np.asarray(seen[0]) - result.attempt_summary['q_measured']
+    np.testing.assert_allclose(delta, (.05 if corrected else 0.,0.,0.,0.,0.,0.), atol=1e-12)
+    assert proposals[0]['requested_model_rad'] == target

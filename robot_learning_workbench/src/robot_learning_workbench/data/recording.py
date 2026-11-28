@@ -5,6 +5,17 @@ from scipy.spatial.transform import Rotation
 from ..robot.calibration import JOINTS
 
 
+def policy_joint_contract():
+    """Absolute six-joint model radians at the policy boundary."""
+    return dict(
+        joint_order=list(JOINTS),
+        observation={'source': 'obs/policy/joint_pos', 'phase': 'pre_step',
+                     'meaning': 'measured_model_joint_position', 'units': ['rad']*6},
+        action={'source': 'joint_targets', 'phase': 'command_for_step_t',
+                'meaning': 'absolute_model_joint_position_target', 'units': ['rad']*6},
+    )
+
+
 def pose7(matrix):
     q=Rotation.from_matrix(matrix[:3,:3]).as_quat()
     return np.r_[matrix[:3,3],q[[3,0,1,2]]]
@@ -35,7 +46,7 @@ def record_frame(episode,sample,target_pose,target,*,time_s,requested=None,signa
     for camera in ('side','wrist'):add('obs/camera_timestamps/'+camera,np.float64(time_s))
     if requested is not None:
         add('collection/requested_action',requested)
-        add('collection/state',collection_coordinates(sample['joint_positions'],measured=True))
+        add('collection/state',collection_coordinates(sample['joint_positions']))
         add('collection/action',collection_coordinates(target))
     for name,value in (signals or {}).items():
         add('obs/events/'+name,np.array([value],dtype=np.uint8))
@@ -50,14 +61,13 @@ def add_initial(episode,initial):
 
 
 
-def collection_coordinates(model_rad,*,measured=False):
+def collection_coordinates(model_rad):
+    """Project to the legacy viewer's gripper fraction without changing model radians."""
     from ..robot.calibration import LEGACY_MAPPER
     q=np.array(model_rad,dtype=np.float64,copy=True)
     if q.shape!=(6,) or not np.isfinite(q).all():raise ValueError('Six finite model joints required')
     closed=LEGACY_MAPPER.gripper_zero_offset_rad;opened=closed+100*LEGACY_MAPPER.gripper_rad_per_percent
     q[5]=(q[5]-closed)/(opened-closed)
-    tolerance=.02 if measured else 1e-6
-    if q[5]<-tolerance or q[5]>1+tolerance:raise ValueError('Gripper outside declared canonical endpoints')
     q[5]=np.clip(q[5],0,1)
     return q.astype(np.float32)
 

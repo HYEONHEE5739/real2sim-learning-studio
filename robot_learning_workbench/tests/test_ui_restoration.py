@@ -9,7 +9,7 @@ def qt(script,tmp_path):
     assert result.returncode==0,result.stdout+result.stderr
 
 
-def test_workflow_has_original_viewer_and_single_visible_script_buffer(tmp_path):
+def test_workflow_has_viewer_and_one_collapsible_script_buffer(tmp_path):
     qt('''
 from pathlib import Path
 import sys
@@ -20,10 +20,12 @@ app=QApplication([]);page=WorkflowPage('datagen',sys.executable,'modules')
 page.resize(1320,900);page.show();app.processEvents()
 assert page.width()==1320 and page.height()==900
 assert page.splitter.widget(0) is page.viewer and page.splitter.widget(1) is page.settings_scroll
-assert 320<=page.settings_scroll.width()<=430
+assert page.settings_scroll.width()==240
 assert page.previews.keys()=={'side','wrist'} and all(isinstance(p,CameraView)for p in page.previews.values())
 assert page.start_button.objectName()=='primaryAction' and page.cancel_button.objectName()=='stopAction'
-assert page.editor.isVisible()and not hasattr(page,'counts')and not hasattr(page,'object_table')
+assert not page.editor.isVisible()and not hasattr(page,'counts')and not hasattr(page,'object_table')
+buffer=page.editor.text.toPlainText();page.settings.yaml_toggle.click();app.processEvents()
+assert page.editor.isVisible()and page.editor.text.toPlainText()==buffer
 assert page.loss_chart is None
 page.timer.stop();page.close()
 assert not any(n in sys.modules for n in ('torch','lerobot','isaaclab','mujoco','serial'))
@@ -52,7 +54,7 @@ from PyQt6.QtWidgets import QApplication
 from robot_learning_workbench.ui.app import Window
 app=QApplication([]);root=Path(sys.argv[1]);window=Window('/no/worker',root/'modules.yaml',root/'workspace')
 assert [window.tabs.tabText(i)for i in range(window.tabs.count())]==['1 · Scene Prepare','2 · Real / Sim','3 · Workspace Pipeline','4 · Precision Calibration']
-assert window.navigation_panel.width()==200 and window.navigation.objectName()=='stageNavigation'
+assert window.navigation_panel.width()==220 and window.navigation.objectName()=='stageNavigation'
 p=window.workflows['source'];recipe=root/'source.yaml'
 recipe.write_text('schema_version: 1\\nstage: source\\nengine: mujoco\\ninputs: {}\\nexecution: {num_episodes: 1}\\noutput: {directory: source}\\n')
 p.settings.load_script(recipe);p.editor.text.setPlainText(p.editor.text.toPlainText().replace('num_episodes: 1','num_episodes: 3'))
@@ -64,6 +66,10 @@ for size in ((1320,900),(1920,1080)):
     assert window.stack.currentWidget() is window.workflows['datagen']
     window.navigation.setCurrentRow(window.page_rows['Source Demo']);app.processEvents()
     assert p.editor.dirty and p.editor.data()['execution']['num_episodes']==3 and not p.start_button.isEnabled()
+    assert window.navigation.item(window.page_rows['Data Curation']).isHidden()
+    window.curation_shortcut.click();app.processEvents()
+    assert window.curation_dialog.isVisible() and window.stack.currentWidget() is p
+    window.curation_dialog.close()
 window.close();app.processEvents();assert not window.isVisible()
 assert not any(n in sys.modules for n in ('torch','lerobot','isaaclab','mujoco','serial'))
 ''',tmp_path)
@@ -178,7 +184,8 @@ assert not c.connect_button.isEnabled()and not hasattr(c,'start_teleop_button')a
 assert p.references.columnCount()==6 and not p.record.isEnabled()and not p.save_as_button.isEnabled()
 for page in (w.workflows['real_evaluation'],):
     assert not any(b.isEnabled() and any(word in b.text()for word in ('힘 풀기','Home','Start Teleop','Torque Enable'))for b in page.findChildren(QPushButton))
-w.navigation.setCurrentRow(w.page_rows['Data Curation']);app.processEvents();assert w.curation_dialog.isVisible()
+assert w.navigation.item(w.page_rows['Data Curation']).isHidden()
+w.curation_shortcut.click();app.processEvents();assert w.curation_dialog.isVisible()
 w.curation_dialog.close();w.close();app.processEvents()
 ''',tmp_path)
 
@@ -241,7 +248,7 @@ from robot_learning_workbench.ui.app import Window
 app=QApplication([]);root=Path(sys.argv[1]);w=Window('/no/worker',root/'modules',root/'space');w.resize(1320,900);w.show();w.tabs.setCurrentIndex(2);w.navigation.setCurrentRow(w.page_rows['Source Demo']);app.processEvents()
 p=w.workflows['source'];assert p.previews['side'].height()>=250
 w.navigation.setCurrentRow(w.page_rows['모델 학습']);app.processEvents();t=w.workflows['train']
-assert t.editor.isVisible()and t.settings.selectors['training_config'].isVisible()
+assert not t.editor.isVisible()and t.settings.selectors['training_config'].isVisible()
 assert not hasattr(t,'training_settings')
 w.close();app.processEvents()
 ''',tmp_path)

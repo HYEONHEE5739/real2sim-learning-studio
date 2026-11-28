@@ -18,7 +18,7 @@ flowchart LR
 
 | 버튼 | 사용 방법 | 실제 실행 경로 |
 |---|---|---|
-| Scene Prepare · **Scene 자료 저장** | `Scene 이미지 추가`, `Model 이미지 추가`, `Scene 메모`와 `Robot Model`을 확인한다. | Workbench의 `session_materials` → `scene_preparation.save_inputs`. Robot Model 선택은 별도의 Rig 연결을 저장한다. |
+| Scene Prepare · **Scene 입력** | 추가한 파일과 `Robot Model` 선택은 즉시 저장한다. `Scene 메모`는 입력을 멈춘 뒤 또는 탭·프로젝트를 벗어나거나 앱을 닫을 때 저장한다. | Workbench의 `session_materials`에서 파일 등록, 메모 저장, Rig 연결을 실행한다. **선택 자료 제외**는 입력 목록에서 자료를 빼며 파일은 보관한다. |
 | Scene Prepare · **Scene 만들기** | 작업 창에서 계정·모델·추론 강도를 확인하고 **새로 생성** 또는 **이어서 실행**을 선택한다. 물체 모델, 초기 배치, 렌더 검토, 결과 저장을 진행한다. | `SceneInputs.open_reconstruction` → `ReconstructionDialog` → Backend Python의 `real2sim_builder.cli reconstruct` → `automation.reconstruct` |
 | Scene Prepare · **Object Library · 3D 보기** | 등록된 USD/USDA의 표면·Collision과 버전을 확인한다. 인스턴스를 추가하거나 버전을 지정할 때는 적용할 Candidate를 선택한다. | `ObjectLibraryDialog` → 기존 Library Worker와 `object_assets.py` |
 | Real/Sim · **촬영 자료로 Scene 재정합** | 등록된 실행 Scene을 선택한다. 촬영 종료 후 **촬영 기록 / Scene 재정합**을 열고 현재 Source Revision과 일치하는 Pair 행을 선택한다. 수정 메모는 원 Scene Memo와 별도로 저장된다. | `RealSimPage.open_refinement` → `select_refit_pairs`, `save_reconstruction_memo` → `ReconstructionDialog` → `refit-pairs` |
@@ -44,6 +44,67 @@ MuJoCo Real/Sim의 Native Pose는 저장된 물체 배치를 그대로 재생한
 - **Robot Rig**는 URDF·Link·Joint·Mesh와 조립 정보의 기준이다. Scene Prepare는 Workspace의 `robot_rigs/<rig>/rig.yaml` 또는 버전이 붙은 Rig를 선택한다. Scene·Capture·Export는 각자의 참조와 SHA를 유지한다. Capture를 사용할 때는 봉인된 모델·Mapping·관절 이름/순서와 rad 단위를 검증한다. 동일한 원본 링크에 고정 Camera 링크만 추가된 검증 가능한 Rig 파생본은 원본 링크의 FK를 대조해 재생할 수 있다.
 - **Side**는 Robot Link와 독립된 고정 Camera다. **Wrist**는 한 URDF Link에 고정된 공유 광학 Pose를 사용한다. Wrist의 World Pose는 `T_world_base × T_base_link(q) × T_link_camera`로 계산한다. Capture가 바뀌면 q에 따른 FK가 달라진다. 미보정 Wrist 광학 Pose는 근거를 가진 추정으로 제안할 수 있다. 실측·보정 범위가 있으면 적용한다. Robot의 물리 Mount와 원본 q, 확정 보정은 보존한다.
 - **사진 Camera**는 사진의 해상도와 EXIF·픽셀 변환에 연결된 가상 시점이다. 기하 단위는 m, 관절 단위는 rad, World는 오른손 +Z다. Camera Pose는 Camera-to-parent이며 광학 축은 +X 오른쪽, +Y 아래, +Z 앞이다. Camera K·왜곡·이미지 Grid와 Pose 출처는 함께 기록한다. 실제 실행 Package의 Side/Wrist 준비 조건은 아래 Export 절을 따른다. [좌표와 실측 보호](SCENE_RULES.md) · [Capture Reader](src/real2sim_builder/capture.py)
+
+### 고정 카메라의 World 보정과 Capture 비교
+
+테이블에 고정한 ChArUco 보드의 치수와 `T_world_board`를 별도로 측정한다. 보드 원점을 World로 택할 수 있다. 이 경우 보드의 +Z와 Studio의 World +Z 방향이 일치하도록 좌표를 선언한다. 보드의 서로 다른 원본 센서 프레임을 추정용과 검증용으로 나누고, 아래 옵션을 YAML로 저장한다. 파일 경로는 Project 기준이다.
+
+```yaml
+board:
+  dictionary: DICT_4X4_50
+  squares: [6, 5]
+  square_length_m: 0.030
+  marker_length_m: 0.021
+  T_world_board:
+    - [1, 0, 0, 0]
+    - [0, 1, 0, 0]
+    - [0, 0, 1, 0]
+    - [0, 0, 0, 1]
+fit_images: [input/side_board_fit.png]
+validation_images: [input/side_board_holdout.png]
+```
+
+```bash
+python -m real2sim_builder.cli candidate "$PROJECT" fit "$CANDIDATE" --target static-camera:side --options "$OPTIONS"
+```
+
+두 그룹 모두 최대 재투영 오차가 1px 미만이면 열린 Candidate에 `T_world_cam`을 보정된 Pose로 저장한다. 이 Pose는 이후 카메라 최적화에서 보호된다. 이 단계에는 로봇 q·FK·Base 추정이 들어가지 않는다. Wrist는 별도 Link 상대 Pose와 q 기반 FK를 사용한다. 같은 보드 위 재투영 오차는 그 공간에서의 광학 일관성을 평가한다. 실제 그리퍼 정확도에는 독립적인 3D 측정과 별도의 검증이 필요하다.
+
+왜곡 모델이 있는 새 Real/Sim Pair는 같은 해상도에서 OpenCV `getOptimalNewCameraMatrix`의 `alpha=0` 결과를 사용한다. Pair sidecar에 원본 K·왜곡, `newCameraMatrix`, 무왜곡 Real 이미지의 경로를 저장한다. Sim RGB와 비교 지표는 그 격자에 맞춰 저장된다. 원본 Capture와 기존 Pair는 각자 기록된 격자를 유지한다. 변환한 사진·마스크·랜드마크를 Builder 자료로 쓰려면 별도로 복제한 Project에서 `rectify-evidence "$PROJECT_COPY"`를 실행한 뒤 뷰를 등록한다. [Golden 회귀 벤치마크](tests/test_reprojection_benchmark.py)
+
+### 기존 Capture를 이용한 Markerless 관절 보정
+
+`fit-markerless`는 봉인된 Capture에서 사용 가능한 Side/Wrist RGB와 센서별 측정 관절각을 읽는다. 현재 Scene을 쓰려면 `--candidate`를 생략한다. Rig와 관절 매핑을 확인한 뒤, 초기 카메라 Pose·렌즈 보정·로봇 Visual은 해당 관측 계산에 활용한다. 출력은 Project 밖의 새 경로에 지정한다.
+
+```bash
+python -m real2sim_builder.cli fit-markerless "$PROJECT" \
+  --candidate "$CANDIDATE" --sessions "$SESSION_1" "$SESSION_2" \
+  --destination "$DIAGNOSTICS/markerless-result"
+```
+
+약 80%의 Capture로 강체 위치를 먼저 맞춘 후 5축 오프셋·스케일, 세 피치축 처짐 및 Wrist 마운트를 공동 피팅한다. 처짐 입력은 공칭 URDF의 질량·관성으로 계산한 MuJoCo 중력 바이어스다. Gripper 값은 원래 측정값을 쓴다. `calibrated` 또는 `measured` 카메라·Base는 고정한다. Side 외부 기준이 모두 자유로우면 정적 World 기준점이 없는 한 공칭 Base로 좌표계를 고정한다. Side는 시간 중앙값 배경의 차분으로 윤곽을 구하며, 밝은 배경에서 Lab 색도와 HSV 채도가 거의 그대로인 밝기 변화로 그림자와 그림자가 걷힌 영역을 걸러낸다. Wrist는 세 시점 이상에서 교차 확인된 정적 SIFT 트랙을 사용한다. 각 세션의 배경과 트랙은 독립적으로 처리한다.
+
+학습에 사용할 수 있는 Side 윤곽·Wrist 정적 트랙·정적 기준점을 각각 목적 함수에 넣는다. 품질이 낮거나 빠진 카메라 프레임만 제외하므로 같은 Capture의 다른 센서는 계속 쓸 수 있다. Wrist 학습 트랙이 없으면 공칭 Wrist 마운트를 고정한다. Side와 Base가 모두 자유롭고 독립 World 기준점이 없으면 공칭 Base로 모호성을 고정한다. 독립 평가가 불가능한 경우 사용할 수 있는 자료로 피팅한 후 Holdout 지표를 비워 둔다. 최적화 신호가 모두 없으면 명목 프로필과 `NO_USABLE_EVIDENCE` 진단을 저장한다.
+
+선택적인 `--options` YAML에서 `masks`는 `세션/capture_NNN`을 원본 해상도 이진 마스크의 Project 상대 경로에 연결한다. `anchors`의 각 항목은 `capture`, `camera` (`side` 또는 `wrist`), `world_m: [X, Y, Z]`, `uv_px: [u, v]`를 사용한다. `uv_px`와 제공된 마스크는 원본 격자에서 입력하고, 프로그램이 Phase 1의 `newCameraMatrix` 격자로 옮긴다. 품질 플래그가 붙은 Capture는 기본으로 제외되고 `include_flagged: true`를 쓴 피팅은 진단 용도로만 저장한다.
+
+`inputs.json`에 입력과 제외 이유, `report.json`에 사용 신호·Train/Holdout·대응점 수·오차·IoU를 기록하고 보정 프로필 JSON을 저장한다. 렌더 가능한 Side Holdout이 있으면 `holdout-before.png`와 `holdout-after.png`에 같은 사진을 비교한다. 학습 사진만 있으면 `training-*.png`로 표시한다. 주황색은 Real 추출 윤곽이고 청록색은 MuJoCo 윤곽이다. 진단 저장에 성공하면 CLI 종료 코드는 0이다. `REVIEW_READY`와 `NEEDS_REVIEW`는 별도의 판정이다. Holdout 최대 Side 엣지 오차 <2px, 최대 Wrist 재투영 오차 <1.5px, 평균 오차와 IoU 비악화 및 관절 한계 준수는 실행용 프로필 적격 여부에만 반영한다. 실제 3D 손끝 오차는 독립 기준 좌표가 있어야 평가할 수 있다.
+
+보라색 외장 SO-ARM101은 `--options`에 `mode: purple_base_first`를 지정할 수 있다. Phase 1의 무왜곡 Side 격자에서 HSV·Lab 색과 연결 성분을 사용해 고정 베이스까지 검출한다. URDF의 고정 링크와 가동 링크를 구분하고, 손목 카메라 고정 브랜치는 비교용 MuJoCo 장면에서 제외한다. 검은 서보는 가림 계산에 남겨 두고 보라색 실루엣에서는 제외한다.
+
+두 단계 모두 같은 보라색 전체 로봇 마스크와 실제 MuJoCo 링크 실루엣을 비교한다. 첫 단계는 측정 q와 카메라를 고정하고 베이스의 상대 6자유도를 피팅한다. 이전 옵션 파일의 `base_refine_6dof` 값과 무관하게 평행이동 3축과 회전 3축을 함께 탐색한다. 측정·보정으로 보호된 베이스는 고정한다. `optimize_camera: true`인 경우에만 학습용 정적 기준점 네 개 이상으로 별도 Side 후보를 구해 기준점과 로봇 정합이 함께 개선되는지 확인한다. 두 번째 단계는 강체 변환을 잠그고 5축 관절 오프셋·스케일과 피치 3축 처짐만 피팅한다. 두 단계 모두 학습 전체 IoU와 양방향 엣지 거리 평균·최대가 악화되는 후보를 거부한다. 최적화는 25px에서 자른 Huber 거리와 IoU를 사용하며 보고서의 평균·최대는 자르기 전 픽셀 거리다. Holdout은 피팅 후 두 후보를 한 번씩 검사한다. 악화된 단계는 기각하고 직전 유효 프로필을 유지한다. 보고서의 단계별 수치와 그림에는 기각된 시도도 표시하며, 저장된 프로필의 단계는 `effective_stage`에 기록한다. Holdout으로 재탐색하지 않는다. `real-sim-overlay.png`는 같은 실제 사진 위에 공칭·강체·관절 보정 결과를 차례로 표시한다. `effective_calibration.json`은 자동 적용되지 않는 검토용 프로필이다.
+
+적격 프로필을 적용하려면 기존 **MuJoCo Native Pose** `paired_session` Recipe 복사본에 다음 항목을 추가한다. `ee_ik`는 보정된 FK가 만든 EE/Wrist 목표를 Native 모델의 관절 범위 안에서 추적한다. CLI는 기존 `robot_learning_workbench.cli prepare/run` 경로를 사용한다.
+
+```yaml
+# 기존 Recipe의 대응 블록에 항목 추가
+inputs:
+  effective_calibration: /path/to/markerless-result/effective_calibration.json
+execution:
+  sync_mode: effective_joint  # 또는 ee_ik
+```
+
+프로필은 동일한 URDF·관측 매핑·공칭 프레임·렌즈 격자를 요구한다. 이 설정은 해당 세션의 Sim Pose에 적용하며 Teleop의 제어값은 기존 경로를 따른다. Capture의 측정 q와 보정 q 및 실제로 적용된 Sim q를 각각 추적한다. 기본 Studio UI는 기존 동기화를 사용한다. Isaac의 이 프로필 적용은 현재 지원하지 않는다.
 
 ## 저장 위치와 이름
 

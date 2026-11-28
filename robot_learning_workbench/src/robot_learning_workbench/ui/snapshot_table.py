@@ -24,7 +24,10 @@ class SnapshotTable(QTableWidget):
         for row in list(self.rows):
             if row.get('phase')not in(None,'REGISTERED','FAILED')and row.get('status')!='SAVED':self.append({**row,'phase':'FAILED','error':reason})
     def append(self,row):
-        i=next((i for i,r in enumerate(self.rows)if row.get('id')and r.get('id')==row['id']),None)
+        i=next((i for i,r in enumerate(self.rows)
+                if row.get('id') and r.get('id')==row['id']
+                and (not row.get('path') or not r.get('path') or r['path']==row['path']
+                     or row.get('command_id') and r.get('command_id')==row['command_id'])),None)
         previous=self.rows[i]if i is not None else{}
         row={**previous,**row}
         if i is None:i=self.rowCount();self.rows.append(row);self.insertRow(i)

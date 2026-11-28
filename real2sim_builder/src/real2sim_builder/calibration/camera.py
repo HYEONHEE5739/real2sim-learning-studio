@@ -46,6 +46,128 @@ def landmark_metrics(scene,rows):
         'max_px':max(errors) if errors else None,'behind_camera':behind}
 
 
+def reprojection_metrics(expected, observed):
+    expected, observed = np.asarray(expected, float), np.asarray(observed, float)
+    if (expected.shape != observed.shape or expected.ndim != 2 or expected.shape[1] != 2
+            or not len(expected) or not np.isfinite(expected).all() or not np.isfinite(observed).all()):
+        raise ValueError('Matching finite (N,2) pixel coordinates required')
+    errors = np.linalg.norm(expected - observed, axis=1)
+    return dict(count=len(errors), mean_px=float(errors.mean()), max_px=float(errors.max()))
+
+
+def fit_static_camera(camera, points, pixels, holdout, *, evidence):
+    """Lock a world-fixed optical pose using independently surveyed static points."""
+    from ..cameras import rectification_parameters, rectify_points
+
+    if camera['frame'] != 'world' or camera.get('camera_type') == 'wrist':
+        raise ValueError('A static camera must be mounted directly in world')
+    if camera['pose']['provenance'] in PROTECTED:
+        raise ValueError('Measured/calibrated camera pose locked')
+    if camera['K']['value'] is None or camera['distortion']['value'] is None:
+        raise ValueError('Known lens intrinsics and distortion required')
+
+    def validate(observations):
+        xyz, uv = (np.asarray(v, float) for v in observations)
+        if (xyz.ndim != 2 or xyz.shape[1] != 3 or uv.shape != (len(xyz), 2) or len(xyz) < 4
+                or not np.isfinite(xyz).all() or not np.isfinite(uv).all()
+                or np.linalg.matrix_rank(xyz - xyz.mean(axis=0)) < 2):
+            raise ValueError('At least four non-collinear static world correspondences required')
+        return xyz, uv
+
+    points, pixels = validate((points, pixels))
+    held_xyz, held_pixels = validate(holdout)
+    params = rectification_parameters(camera['K']['value'], camera['distortion']['value'], camera['resolution'])
+    k = np.asarray(params['newCameraMatrix'])
+    pixels = rectify_points(pixels, params)
+    held_pixels = rectify_points(held_pixels, params)
+    ok, rvec, tvec = cv2.solvePnP(points, pixels, k, None, flags=cv2.SOLVEPNP_SQPNP)
+    if not ok:
+        raise ValueError('Static world camera PnP failed')
+    rvec, tvec = cv2.solvePnPRefineLM(points, pixels, k, None, rvec, tvec)
+    optical_from_world = np.eye(4)
+    optical_from_world[:3, :3] = cv2.Rodrigues(rvec)[0]
+    optical_from_world[:3, 3] = tvec.ravel()
+
+    def errors(xyz, uv):
+        optical = xyz @ optical_from_world[:3, :3].T + tvec.ravel()
+        if np.any(optical[:, 2] <= 0):
+            raise ValueError('Static world points must lie in front of the camera')
+        expected, _ = cv2.projectPoints(xyz, rvec, tvec, k, None)
+        return reprojection_metrics(expected.reshape(-1, 2), uv)
+
+    train = errors(points, pixels)
+    validation = errors(held_xyz, held_pixels)
+    if max(train['max_px'], validation['max_px']) >= 1.0:
+        raise ValueError(f'Static camera exceeds the 1 px limit (fit {train["max_px"]:.3f}, holdout {validation["max_px"]:.3f})')
+    result = copy.deepcopy(camera)
+    result['pose'] = value(np.linalg.inv(optical_from_world).tolist(), 'calibrated', list(evidence))
+    return result, dict(status='IMPROVED', scope='STATIC_WORLD_CHARUCO', train_after=train,
+                        holdout_after=validation, newCameraMatrix=params['newCameraMatrix'],
+                        physical_verified=False)
+
+
+def calibrate_static_charuco(project, scene, name, options):
+    """Detect the same surveyed board in disjoint fit and holdout images."""
+    from ..scene import camera_calibration_signature, local_path
+    from ..files import sha
+
+    config = options['board']
+    square, marker = config['square_length_m'], config['marker_length_m']
+    if not 0 < marker < square:
+        raise ValueError('ChArUco requires 0 < marker_length_m < square_length_m')
+    board_world = transform(config['T_world_board'])
+    dictionary = cv2.aruco.getPredefinedDictionary(getattr(cv2.aruco, config['dictionary']))
+    board = cv2.aruco.CharucoBoard(tuple(config['squares']), square, marker, dictionary)
+    if config.get('legacy_pattern', False):
+        board.setLegacyPattern(True)
+    trial = copy.deepcopy(scene)
+    camera = next(c for c in trial['cameras'] if c['id'] == name)
+    detector = cv2.aruco.CharucoDetector(board)
+    corners_world = board.getChessboardCorners().astype(float) @ board_world[:3, :3].T + board_world[:3, 3]
+    sources = set()
+
+    def detect(paths):
+        if not isinstance(paths, list) or not paths:
+            raise ValueError('Static calibration requires fit_images and independent validation_images')
+        xyz, uv = [], []
+        for relative in paths:
+            path = local_path(project.root, relative)
+            digest = sha(path)
+            if digest in sources:
+                raise ValueError('Static ChArUco fit/validation images must be independent')
+            sources.add(digest)
+            pixels = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE | cv2.IMREAD_IGNORE_ORIENTATION)
+            if pixels is None or pixels.shape[::-1] != tuple(camera['resolution']):
+                raise ValueError('ChArUco image must use the camera calibration resolution')
+            corners, ids, _, _ = detector.detectBoard(pixels)
+            if ids is None or len(ids) < 4:
+                raise ValueError('At least four visible ChArUco corners per image required')
+            xyz.extend(corners_world[ids.ravel()])
+            uv.extend(corners.reshape(-1, 2))
+        return np.asarray(xyz), np.asarray(uv)
+
+    train = detect(options['fit_images'])
+    held = detect(options['validation_images'])
+    # Use a stable description of the surveyed anchor with the verified image IDs.
+    import hashlib
+    import json
+    board_sha = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
+    fitted, report = fit_static_camera(camera, *train, held, evidence=[
+        'static world ChArUco board SHA256 ' + board_sha, *sorted(sources)])
+    trial['cameras'][trial['cameras'].index(camera)] = fitted
+    for row in trial.get('view_registrations', {}).values():
+        if row['camera'] != name:
+            continue
+        if row['camera_type'] != 'side':
+            raise ValueError('Static Side calibration requires this sensor to have Side observation bindings')
+        row.update(camera_signature=camera_calibration_signature(trial, fitted), T_world_camera=None,
+                   pose_binding='shared_camera', status='REGISTERED_CALIBRATED',
+                   calibration_evidence=fitted['pose']['evidence'])
+    return trial, {**report, 'target': 'static-camera:' + name, 'board': config,
+                   'T_world_cam': fitted['pose']['value'], 'image_sha256': sorted(sources),
+                   'holdout_observations': options['validation_images']}
+
+
 def fit_cameras(scene,landmarks):
     candidate=copy.deepcopy(scene);report=[]
     for camera in candidate['cameras']:

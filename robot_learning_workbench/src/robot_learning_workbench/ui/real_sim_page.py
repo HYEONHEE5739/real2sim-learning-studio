@@ -8,60 +8,76 @@ from PyQt6.QtWidgets import QWidget,QVBoxLayout,QHBoxLayout,QGridLayout,QLabel,Q
 from .jobs import BackendJob
 from .session_client import SessionClient
 from .snapshot_table import SnapshotTable
-from .view import LiveCameraView,LiveSessionLayout,LiveCameraArea
+from .view import LiveCameraView,LiveSessionLayout,LiveCameraArea,ToggleSwitch
 from .theme import action_icon
 
 
 class RealSimPage(QWidget):
     def __init__(self,python,modules,workspace,parent=None):
         super().__init__(parent);self.workspace=Path(workspace);self.template=None;self.project=None;self.last_progress={};self.start_pending=False;self.request_control=False;self.selection_key=None;self.recipe_path=None
+        self.selected_correction = {}
         self.client=SessionClient(python,modules,self);self.client.progress.connect(self.update_progress);self.client.preview.connect(self.show_preview);self.client.error.connect(self.show_error);self.client.received.connect(self.event_received);self.client.terminal.connect(self.ended)
         self.job=BackendJob(python,self);self.job.finished.connect(self.loaded);self.job.log.connect(self.show_error);self.job.process.stateChanged.connect(lambda _:self.buttons())
         self.session_layout=LiveSessionLayout(self);box=self.session_layout.content_layout;title=QLabel('2. Real / Sim');title.setObjectName('dashboardTitle');self.session_layout.header.insertWidget(0,title)
-        hint=QLabel('Native Pose: 같은 측정 q로 Real/Sim 비교 · Source/DataGen/물리 평가는 Native Physics를 사용합니다. 중단하면 모터 목표 전송을 멈춥니다.');hint.setWordWrap(True);box.addWidget(hint)
         selection=QHBoxLayout();box.addLayout(selection);selection.addWidget(QLabel('Scene'));self.scene_combo=QComboBox();selection.addWidget(self.scene_combo,1)
         selection.addWidget(QLabel('Simulation'));self.engine=QComboBox();self.engine.addItem('MuJoCo','mujoco');self.engine.addItem('Isaac Lab','isaaclab');selection.addWidget(self.engine)
         self.view_mode=QComboBox();self.view_mode.addItems(['Side 크게','Wrist 크게','4분할']);selection.addWidget(self.view_mode)
         self.scene_combo.currentIndexChanged.connect(self.load_selected);self.engine.currentIndexChanged.connect(self.load_selected)
-        self.state=QLabel('DISCONNECTED');box.addWidget(self.state);self.camera_area=LiveCameraArea();self.preview_grid=grid=QGridLayout(self.camera_area);grid.setContentsMargins(0,0,0,0);box.addWidget(self.camera_area,8);self.session_layout.set_camera(self.camera_area);self.previews={};self.camera_labels={};self.camera_panels={}
+        self.state=QLabel('DISCONNECTED');self.state.setObjectName('mutedLabel');selection.addWidget(self.state);self.camera_area=LiveCameraArea();self.preview_grid=grid=QGridLayout(self.camera_area);grid.setContentsMargins(0,0,0,0);grid.setSpacing(4);box.addWidget(self.camera_area,8);self.session_layout.set_camera(self.camera_area);self.previews={}
         for i,name in enumerate(('side','sim_side','wrist','sim_wrist')):
-            panel=QWidget();panel.setObjectName('previewCard');layout=QVBoxLayout(panel);layout.setContentsMargins(6,6,6,6)
-            label=QLabel(('SIM 'if name.startswith('sim_')else'REAL ')+name.removeprefix('sim_').upper()+' · 연결 대기');label.setObjectName('previewTitle');layout.addWidget(label)
-            view=LiveCameraView('영상 없음',title=label.text().split(' · ')[0]);view.setMinimumHeight(100);layout.addWidget(view,1);grid.addWidget(panel,i//2,i%2);self.previews[name]=view;self.camera_labels[name]=label;self.camera_panels[name]=panel
+            title=('SIM 'if name.startswith('sim_')else'REAL ')+name.removeprefix('sim_').upper()
+            view=LiveCameraView('영상 없음',title=title)
+            view.setMinimumHeight(100)
+            self.previews[name]=view
+            grid.addWidget(view,i//2,i%2)
         self.view_mode.currentIndexChanged.connect(self.layout_previews);self.view_mode.setCurrentIndex(2)
         self.measured=QLabel('Follower 측정값 (rad) · —');box.addWidget(self.measured)
         self.simulated=QLabel('Sim 관절값 (rad) · —');self.simulated.setWordWrap(True);box.addWidget(self.simulated)
+        correction_row = QHBoxLayout()
+        self.correction_toggle = ToggleSwitch('Sim 관절 보정')
+        self.correction_toggle.setObjectName('jointCorrectionSwitch')
+        self.correction_status = QLabel()
+        correction_row.addWidget(self.correction_toggle)
+        correction_row.addWidget(self.correction_status, 1)
+        box.addLayout(correction_row)
+        self.correction_toggle.toggled.connect(
+            lambda enabled: self.send('sim_joint_correction', {'enabled':enabled}))
         actions=self.session_layout.actions;self.connect_button=QPushButton('Real/Sim 연결 · Teleop');self.capture_button=QPushButton('Capture');self.stop_button=QPushButton('중단')
         self.connect_button.setObjectName('primaryAction');self.stop_button.setObjectName('stopAction')
-        for b in(self.connect_button,self.capture_button,self.stop_button):actions.addWidget(b,1)
+        self.main_refit = QPushButton('Scene 정밀 재정합')
+        self.main_refit.setToolTip('저장된 Scene과 정합에 사용할 Capture를 선택합니다.')
+        self.main_refit.clicked.connect(self.open_initial_alignment)
+        for b in(self.connect_button,self.main_refit,self.capture_button,self.stop_button):actions.addWidget(b,1)
+        self.main_refit.setMinimumHeight(42)
         for b,icon in[(self.connect_button,'connect'),(self.capture_button,'capture'),(self.stop_button,'stop')]:b.setIcon(action_icon(icon));b.setIconSize(QSize(21,21));b.setMinimumHeight(42)
         self.connect_button.clicked.connect(self.connect_session);self.capture_button.clicked.connect(lambda:self.send('session_snapshot'));self.stop_button.clicked.connect(self.cancel_run)
         self.capture_hint=QLabel('Scene과 엔진을 선택하세요.');self.capture_hint.setWordWrap(True);box.addWidget(self.capture_hint)
         self.operation_message=QLabel();self.operation_message.setWordWrap(True);box.addWidget(self.operation_message);self.operation_message.hide()
-        self.history_toggle=QPushButton('촬영 기록 / Scene 재정합')
+        self.history_toggle=QPushButton('촬영 기록')
+        self.history_toggle.setObjectName('ghostAction')
         self.history_panel=QWidget();details=QVBoxLayout(self.history_panel);details.setContentsMargins(0,0,0,0)
         details.addWidget(QLabel('이번 실행의 Paired Capture · Real Side / Sim Side / Real Wrist / Sim Wrist'))
         self.run_folder=QLabel();self.run_folder.setWordWrap(True);self.run_folder.hide();details.addWidget(self.run_folder)
         self.snapshot_table=SnapshotTable(paired=True,parent=self);self.snapshot_table.error.connect(self.show_error);details.addWidget(self.snapshot_table,1)
         self.snapshot_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.snapshot_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        refinement=QHBoxLayout();details.addLayout(refinement)
         self.refinement_memo=QPlainTextEdit();self.refinement_memo.setFixedHeight(64)
         self.memo_source=None
         self.refinement_memo.setPlaceholderText('Reconstruction Memo · 그리퍼 크기, 물체 위치, 가림, 충돌 등 개선할 점. 원본 Scene 메모는 유지됩니다.')
-        refinement.addWidget(self.refinement_memo,1)
-        self.refit_button=QPushButton('촬영 자료로 Scene 재정합');self.refit_button.clicked.connect(self.open_refinement);refinement.addWidget(self.refit_button)
-        self.initial_refit=QPushButton('저장한 Scene으로 정밀 정합');self.initial_refit.clicked.connect(self.open_initial_alignment);refinement.addWidget(self.initial_refit)
+        details.addWidget(self.refinement_memo)
+        refinement=QHBoxLayout();details.addLayout(refinement)
+        self.refit_button=QPushButton('현재 세션 촬영으로 재정합');self.refit_button.clicked.connect(self.open_refinement);refinement.addWidget(self.refit_button,1)
+        self.initial_refit=QPushButton('저장된 Scene으로 정밀 정합');self.initial_refit.clicked.connect(self.open_initial_alignment);refinement.addWidget(self.initial_refit,1)
         self.session_layout.set_history(self.history_toggle,self.history_panel,self.snapshot_table)
         self.log=QPlainTextEdit();self.log.hide();box.addWidget(self.log);self.buttons()
         self.catalog_signature=None;self.setup_stamp=None;self.pending_setup_stamp=None;self.catalog_timer=QTimer(self);self.catalog_timer.setInterval(1500);self.catalog_timer.timeout.connect(self.refresh_scenes);self.catalog_timer.start()
         self.refresh_scenes()
     def layout_previews(self,index):
         names=('side','sim_side')if index==0 else('wrist','sim_wrist')if index==1 else tuple(self.previews)
-        for name,panel in self.camera_panels.items():
+        for panel in self.previews.values():
             self.preview_grid.removeWidget(panel);panel.hide()
         for i,name in enumerate(names):
-            self.preview_grid.addWidget(self.camera_panels[name],i//2,i%2);self.camera_panels[name].show()
+            self.preview_grid.addWidget(self.previews[name],i//2,i%2);self.previews[name].show()
     def open_initial_alignment(self):
         if self.active():return
         from real2sim_builder.ui_reconstruction import choose_alignment
@@ -97,6 +113,7 @@ class RealSimPage(QWidget):
         from PyQt6.QtCore import QProcess
         if self.active()or self.job.process.state()!=QProcess.ProcessState.NotRunning:return
         signature=tuple((str(p),p.stat().st_mtime_ns,p.stat().st_size)for p in sorted((self.workspace/'scenes').glob('*/project.yaml')))
+        signature += self.correction_stamp()
         if not force and signature==self.catalog_signature:return
         self.catalog_signature=signature
         if signature or self.scene_combo.count():self.job.start('session_execution_scenes',workspace=str(self.workspace))
@@ -111,11 +128,38 @@ class RealSimPage(QWidget):
         self.scene_combo.setEnabled(idle);self.engine.setEnabled(idle);self.connect_button.setEnabled(idle and self.template is not None or bool(ready))
         if hasattr(self,'refit_button'):self.refit_button.setEnabled(idle and self.project is not None)
         if hasattr(self,'initial_refit'):self.initial_refit.setEnabled(idle)
+        self.main_refit.setEnabled(idle)
         self.connect_button.setText('Teleop 활성'if self.last_progress.get('teleop_active') else'Teleop 시작 중…'if starting else'Teleop 다시 시작'if ready else'Real/Sim 연결 · Teleop')
         self.capture_button.setEnabled(self.client.running and not self.client.cancel_requested and self.last_progress.get('capture_request_allowed',False))
         waiting=self.last_progress.get('capture_pending')and not self.last_progress.get('capture_request_allowed')
         full=self.last_progress.get('capture_queue_capacity')and self.last_progress.get('capture_queue_size',0)>=self.last_progress['capture_queue_capacity']
         self.capture_button.setText(('대기열 가득 참'if full else'캡처 중…')if waiting else'캡처');self.stop_button.setEnabled(self.active())
+        active = self.client.running and not self.client.cancel_requested
+        status = self.last_progress.get('joint_correction', self.selected_correction if self.template else {})
+        toggle = self.correction_toggle
+        available = status.get('available', False)
+        toggle.setEnabled(active and available and self.last_progress.get('session_state') in ('OBSERVING','TELEOP_ACTIVE'))
+        toggle.blockSignals(True)
+        toggle.setChecked(bool(status.get('enabled',False)))
+        toggle.blockSignals(False)
+        if available:
+            label = 'B-10' if status['name']=='b10_visual_calibration' else status['name']
+            suffix = (' · 적용 중' if status.get('enabled') else ' · 꺼짐') if active else ' · 연결 시 적용'
+            self.correction_status.setText(label + suffix)
+        else:
+            self.correction_status.setText(status.get('reason') or '장치 공용 프로필 없음')
+
+    def correction_stamp(self):
+        from ..robot.effective_profile import FILENAME
+        profiles = sorted((self.workspace/'devices').glob('*/'+FILENAME))
+        rows = []
+        for path in profiles:
+            try:
+                stat = path.stat()
+            except FileNotFoundError:
+                continue
+            rows.append((str(path),stat.st_ino,stat.st_mtime_ns))
+        return tuple(rows)
     def load_selected(self):
         if self.active():return
         row=self.scene_combo.currentData()
@@ -135,7 +179,7 @@ class RealSimPage(QWidget):
             selection=(row['scene'],self.engine.currentData())
             watched=[Path(row['project'])/'project.yaml',Path(row['scene']),Path(row['scene']).parent/'manifest.json']
             watched.extend(Path(row['project'])/p for p in row.get('engine_config',{}).values())
-            stamp=(selection,tuple((str(p),p.stat().st_ino,p.stat().st_mtime_ns,p.stat().st_ctime_ns,p.stat().st_size)if p.is_file()else(str(p),None)for p in watched))
+            stamp=(selection,tuple((str(p),p.stat().st_ino,p.stat().st_mtime_ns,p.stat().st_ctime_ns,p.stat().st_size)if p.is_file()else(str(p),None)for p in watched),self.correction_stamp())
             if self.template is not None and stamp==self.setup_stamp:self.buttons();return
             self.template=None;self.project=None;self.last_progress={};self.buttons();self.pending_setup_stamp=stamp
             if selection!=self.selection_key:self.snapshot_table.reset();self.run_folder.hide()
@@ -157,6 +201,7 @@ class RealSimPage(QWidget):
         else:
             self.setup_stamp=self.pending_setup_stamp
             self.template=result['recipe'];self.project={'project':result['project'],'name':result['name']}
+            self.selected_correction = result.get('joint_correction', {})
             from real2sim_builder.files import read
             path=Path(result['project'])/'working/reconstruction_memo.json'
             record=read(path)if path.is_file()else{}
@@ -204,14 +249,14 @@ class RealSimPage(QWidget):
                 'native_physics_joint_target':'Native Physics · 실제 관절값 (rad) · '}.get(simulation.get('state_application'),'Sim 관절값 (rad) · ')
             self.simulated.setText(mode+', '.join(f'{q:.4f}'for q in simulation['applied_sim_joint_rad'])+f' · 최대 추종 차이 {delta:.4f}rad')
         for n,timing in p.get('camera_timing',{}).items():
-            if timing:self.camera_labels[n].setText(('MEMORY 'if p.get('device_source')=='memory'else'REAL ')+n.upper()+f" · {timing.get('received_fps',0)or 0:.1f}FPS · age {timing['age_ms']:.0f}ms · Δt {timing['joint_skew_ms']:.0f}ms")
+            if timing:self.previews[n].set_camera_status(('MEMORY 'if p.get('device_source')=='memory'else'REAL ')+n.upper()+f" · {timing.get('received_fps',0)or 0:.1f}FPS · age {timing['age_ms']:.0f}ms · Δt {timing['joint_skew_ms']:.0f}ms")
         if p.get('render_timing'):
-            for n in('sim_side','sim_wrist'):self.camera_labels[n].setText('SIM '+n[4:].upper()+f" · render {p['render_timing']['render_ms']:.0f}ms · age {p['render_timing']['age_ms']:.0f}ms")
+            for n in('sim_side','sim_wrist'):self.previews[n].set_camera_status('SIM '+n[4:].upper()+f" · render {p['render_timing']['render_ms']:.0f}ms · age {p['render_timing']['age_ms']:.0f}ms")
         if progress.get('capture_update'):
-            self.snapshot_table.append(progress['capture_update']);self.history_toggle.setText(f'촬영 기록 ({len(self.rows)}) / Scene 재정합')
+            self.snapshot_table.append(progress['capture_update']);self.history_toggle.setText(f'촬영 기록 ({len(self.rows)})')
         if progress.get('snapshot'):
             snapshot=progress['snapshot'];self.snapshot_table.append(snapshot)
-            self.history_toggle.setText(f'촬영 기록 ({len(self.rows)}) / Scene 재정합')
+            self.history_toggle.setText(f'촬영 기록 ({len(self.rows)})')
             folder=Path(snapshot['path']).parent
             self.run_folder.setText('Capture 저장 폴더 · '+folder.name);self.run_folder.setToolTip(str(folder));self.run_folder.show()
         if progress.get('error'):self.show_error(progress['error'])
@@ -237,7 +282,7 @@ class RealSimPage(QWidget):
             self.run_folder.hide();self.operation_message.setText('Capture 없이 종료했습니다. 저장한 촬영 결과는 없습니다.');self.operation_message.show()
         self.last_progress={};self.state.setText('DISCONNECTED · '+status);self.capture_hint.hide();self.buttons()
         self.simulated.setText('Sim 관절값 (rad) · —')
-        for name,view in self.previews.items():view.clear();view.setText('연결 종료');self.camera_labels[name].setText(('SIM 'if name.startswith('sim_')else'REAL ')+name.removeprefix('sim_').upper()+' · 연결 종료')
+        for name,view in self.previews.items():view.clear();view.setText('연결 종료');view.set_camera_status(('SIM 'if name.startswith('sim_')else'REAL ')+name.removeprefix('sim_').upper()+' · 연결 종료')
     def hideEvent(self,event):
         self.start_pending=False;self.request_control=False
         if self.client.running:self.send('teleop_stop')

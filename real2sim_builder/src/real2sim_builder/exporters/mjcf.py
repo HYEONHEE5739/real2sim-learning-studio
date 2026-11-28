@@ -99,14 +99,15 @@ def export(scene,root,path):
         t=np.asarray(light['pose']['value']);gain=float(light['energy']['value'])/1000
         ET.SubElement(world,'light',name='light_'+light['id'],pos=numbers(t[:3,3]),dir=numbers(-t[:3,2]),
             directional='true' if light['type']=='sun' else 'false',diffuse=numbers(np.asarray(light['color']['value'])*gain))
-    from real2sim_builder.cameras import OPTICAL_TO_RENDER
+    from real2sim_builder.cameras import OPTICAL_TO_RENDER, mujoco_intrinsics
     conversion=OPTICAL_TO_RENDER
     for camera in scene['cameras']:
         k=np.asarray(camera['K']['value']);w,h=camera['resolution']
         if np.any(np.asarray(camera['distortion']['value'])!=0):raise ValueError('Undistort evidence before exporting pinhole simulator cameras')
+        intrinsic = mujoco_intrinsics(k, (w, h))
         ET.SubElement(world,'camera',name=camera['id'],**pose(world_pose(scene,camera)@conversion),
-            resolution=f'{w} {h}',sensorsize=f'{w} {h}',focalpixel=numbers([k[0,0],k[1,1]]),
-            principalpixel=numbers([w/2-k[0,2],k[1,2]-h/2]))
+            resolution=f'{w} {h}',sensorsize=f'{w} {h}',focal=numbers(intrinsic[:2]),
+            principal=numbers(intrinsic[2:]))
     ET.indent(model);ET.ElementTree(model).write(path,encoding='unicode',xml_declaration=True)
     return {o['id']:'/worldbody/'+o['id'] for o in scene['objects']}
 
