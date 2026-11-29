@@ -24,9 +24,13 @@ def saved_snapshots(project):
                 images={i['camera']:str(local_path(root,i['path']))for i in sample['images']}
                 for image in sample['images']:
                     if image.get('runtime_baseline'):images['sim_'+image['camera']]=str(local_path(root,image['runtime_baseline']['path']))
-                state=read(local_path(root,sample['metadata_path']).parent/'state.json')if sample.get('metadata_path')else sample
+                metadata_path=local_path(root,sample['metadata_path']) if sample.get('metadata_path') else None
+                state=read(metadata_path.parent/'state.json') if metadata_path else sample
+                warnings=read(metadata_path).get('quality_warnings',[]) if metadata_path else []
                 unix_ns=state.get('timestamps',{}).get('follower',{}).get('end',{}).get('unix_ns',state.get('unix_ns'))
                 rows.append(dict(id=sample['id'],path=str(root),images=images,q_measured=sample['q_measured'],unix_ns=unix_ns,
+                    eligible_for_calibration=sample.get('quality',{}).get('eligible_for_calibration'),
+                    quality=warnings,stability=state.get('real_stability',{}),
                     timestamp_ns=sample['timestamp_ns'],session_id=manifest.get('session_identity',manifest['session_id']),paired=any(n.startswith('sim_')for n in images)))
         except (OSError,ValueError,KeyError,TypeError)as error:errors.append(record['path']+': '+str(error))
     for record in evidence.get('documents',[]):

@@ -774,6 +774,103 @@ def _initial_captures(images, requested, layout, layouts, held):
     return selected, excluded
 
 
+def _usable_initial_images(project, evidence, reserved_ids, *, only=None):
+    from PIL import Image
+
+    reserved = [row for row in evidence if row.get('split') != 'train' or row['id'] in reserved_ids]
+    private_rgb = {row.get('sha256') for row in reserved}
+    private_groups = {row['group_id'] for row in reserved if row.get('group_id')}
+    usable, unreadable = [], {}
+    for row in evidence:
+        if only is not None and row['id'] not in only:
+            continue
+        if (row.get('split', 'train') != 'train' or row['id'] in reserved_ids
+                or row.get('sha256') in private_rgb or row.get('group_id') in private_groups
+                or row.get('runtime_baseline') or row.get('runtime_baseline_ref')):
+            continue
+        try:
+            path = local_path(project.root, row['path'])
+            if sha(path) != row['sha256']:
+                raise ValueError('RGB SHA mismatch')
+            with Image.open(path) as image:
+                image.load()
+        except (ValueError, KeyError, OSError) as error:
+            unreadable[row['id']] = str(error)
+            continue
+        usable.append(row)
+    return usable, unreadable
+
+
+def _initial_photo_state(evidence, state):
+    return state or next((row['scene_state_id'] for row in reversed(evidence)
+                          if row.get('scene_state_id') and row.get('role') == 'scene_photo'
+                          and row['split'] == 'train'), None)
+
+
+def _independent_capture_views(config, evidence):
+    snapshots = set(config.get('independent_capture_ids', ()))
+    selected = [row for row in evidence if row.get('snapshot_id') in snapshots]
+    if snapshots != {row['snapshot_id'] for row in selected}:
+        raise ValueError('Unknown independent evaluation Capture')
+    return selected
+
+
+def initial_capture_availability(project, config):
+    """Report saved Captures and whether a fresh Candidate can use any for alignment."""
+    from .automation import check_agent_captures
+    from .evidence import load_robot_rig, resolve_robot_rig_manifest
+    from .observations import input_images
+
+    registered = project.read_evidence(resolve=False)
+    evidence = registered['images']
+    has_captures = (any(row.get('capture_manifest') for row in evidence)
+                    or bool(registered.get('capture_sessions'))
+                    or any(row.get('role') == 'unbound_sdk_camera_observation'
+                           for row in registered.get('documents', [])))
+    if not has_captures:
+        return False, False
+    scene = project.scene if (project.root / 'working/current_scene.yaml').is_file() else {}
+    held = set(scene.get('reconstruction_state', {}).get('alignment_validation_image_ids', []))
+    reserved = held | {row['id'] for row in _independent_capture_views(config, evidence)}
+    groups, _ = _initial_captures(evidence, config.get('initial_capture_id'),
+        _initial_photo_state(evidence, config.get('scene_state_id')), config.get('capture_layouts', []), reserved)
+    if not groups:
+        return True, False
+
+    binding = config.get('robot_rig', project.info.get('robot_rig'))
+    rig, target = None, None
+    if binding:
+        if isinstance(binding, dict):
+            path = resolve_robot_rig_manifest(project, binding['path'], binding.get('sha256'))
+        else:
+            path = (project.root / binding).resolve()
+        rig = load_robot_rig(path)
+        model = scene.get('robot_model')
+        if model:
+            if (model.get('model_sha256') != rig['model']['sha256']
+                    or scene.get('robot_rig', {}).get('rig_sha256') != sha(path)):
+                raise ValueError('Existing Robot differs from the selected Robot Rig')
+        else:
+            target = local_path(path.parent, rig['model']['path'])
+            scene = {'robot_model': {'model_sha256': rig['model']['sha256'],
+                                     'source_robot_sha256': rig['source_robot_sha256'],
+                                     'joint_names': rig['joint_names']},
+                     'robot_rig': {**rig, 'rig_sha256': sha(path)}}
+    for pair in groups.values():
+        ids = {row['id'] for row in pair}
+        usable, _ = _usable_initial_images(project, evidence, reserved, only=ids)
+        if {row['id'] for row in usable} != ids:
+            continue
+        try:
+            input_images(project, pair[0]['scene_state_id'], image_ids=ids)
+            accepted, _ = check_agent_captures(project, scene, pair, rig, target_model_path=target)
+            if set(accepted) == ids:
+                return True, True
+        except (ValueError, OSError, KeyError, TypeError):
+            continue
+    return True, False
+
+
 def _setup(candidate, config, scene_state, refit):
     """Bind the same validated inputs used by both Studio entry points."""
     from .automation import bind_agent_captures
@@ -788,10 +885,7 @@ def _setup(candidate, config, scene_state, refit):
     layouts = config.get('capture_layouts', [])
     initial = {}
     evidence = project.read_evidence(resolve=False)['images']
-    independent_ids = set(config.get('independent_capture_ids', ()))
-    independent = [row for row in evidence if row.get('snapshot_id') in independent_ids]
-    if independent_ids != {row['snapshot_id'] for row in independent}:
-        raise ValueError('Unknown independent evaluation Capture')
+    independent = _independent_capture_views(config, evidence)
     independent_views = {row['id'] for row in independent}
     if refit:
         refit_ids = config.get('image_ids')
@@ -802,31 +896,9 @@ def _setup(candidate, config, scene_state, refit):
             raise ValueError('Independent evaluation Capture cannot be selected for fitting or comparison')
         images, state, needs = input_images(project, state, image_ids=selected)
     else:
-        photo_states = [row['scene_state_id'] for row in evidence if row.get('scene_state_id')
-                        and row.get('role') == 'scene_photo' and row['split'] == 'train']
-        photo_state = state or (photo_states[-1] if photo_states else None)
-        from PIL import Image
+        photo_state = _initial_photo_state(evidence, state)
         # Exclude evaluation groups (including aliases of their RGB) before opening any file.
-        reserved = [row for row in evidence if row.get('split') != 'train' or
-                    row['id'] in held | independent_views]
-        private_rgb = {r.get('sha256') for r in reserved}
-        private_groups = {r['group_id'] for r in reserved if r.get('group_id')}
-        usable, unreadable = [], {}
-        for row in evidence:
-            if (row.get('split', 'train') != 'train' or row['id'] in held | independent_views
-                    or row.get('sha256') in private_rgb or row.get('group_id') in private_groups
-                    or row.get('runtime_baseline') or row.get('runtime_baseline_ref')):
-                continue
-            try:
-                path = local_path(project.root, row['path'])
-                if sha(path) != row['sha256']:
-                    raise ValueError('RGB SHA mismatch')
-                with Image.open(path) as image:
-                    image.load()
-            except (ValueError, KeyError, OSError) as error:
-                unreadable[row['id']] = str(error)
-                continue
-            usable.append(row)
+        usable, unreadable = _usable_initial_images(project, evidence, held | independent_views)
         photos = [r for r in usable if r.get('role') == 'scene_photo' and r.get('scene_state_id') == photo_state]
         groups, excluded = _initial_captures(
             evidence, config.get('initial_capture_id'), photo_state, layouts, held | independent_views)

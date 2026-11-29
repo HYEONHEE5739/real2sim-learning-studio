@@ -319,17 +319,35 @@ def freeze_capture(session,command,sequences):
     history=[r for r in session.history if r['timestamp_ns']<=requested]
     if not history or requested-history[-1]['timestamp_ns']>200_000_000:
         raise ValueError('No fresh measured feedback at the requested instant')
-    packets={n:c.nearest(requested,not_after=True)for n,c in session.cameras.items()}
-    if set(packets)!={'side','wrist'}:raise ValueError('Both Side/Wrist observations are required')
-    for name,packet in packets.items():
-        if packet is None:raise ValueError(name+': no camera receipt before Capture request')
-        stamp=packet['read_end']['monotonic_ns']
-        if requested-stamp>200_000_000 or abs(stamp-history[-1]['timestamp_ns'])>100_000_000:
-            raise ValueError(name+': requested camera/q observation is stale or misaligned')
-        if packet['sequence']<=sequences.get(name,-1):raise ValueError(name+': a new frame is not available yet')
     stability=Stability(session.stability.window_s,session.stability.arm_span_deg,session.stability.gripper_span,session.stability.max_gap_s)
     for row in history:stability.add(row['timestamp_ns'],row['native'])
     assessed=stability.assess()
+    if set(session.cameras)!={'side','wrist'}:raise ValueError('Both Side/Wrist observations are required')
+    feedback_time=history[-1]['timestamp_ns']
+
+    def fresh(packet):
+        end=packet['read_end']['monotonic_ns']
+        return requested-end<=200_000_000 and abs(end-feedback_time)<=100_000_000
+
+    packets={}
+    for name,camera in session.cameras.items():
+        last_sequence=sequences.get(name,-1)
+        if assessed.get('stable') and assessed['max_gap_ms']<=100:
+            # The latest frame before the click can be newer than the last
+            # feedback sample. Search the covered buffer first.
+            packet=camera.nearest(assessed['window_end_ns'],not_after=True)
+            if (packet is not None and packet['sequence']>last_sequence and fresh(packet)
+                    and packet['read_start']['monotonic_ns']>=assessed['window_start_ns']):
+                packets[name]=packet
+                continue
+        # Preserve the requested observation for appearance when a new
+        # covered frame is unavailable. The writer still checks eligibility.
+        packet=camera.nearest(requested,not_after=True)
+        if packet is None:raise ValueError(name+': no camera receipt before Capture request')
+        if not fresh(packet):
+            raise ValueError(name+': requested camera/q observation is stale or misaligned')
+        if packet['sequence']<=last_sequence:raise ValueError(name+': a new frame is not available yet')
+        packets[name]=packet
     if policy=='calibration'and not assessed.get('stable'):raise ValueError('Calibration capture needs an already stable 0.6s observation; no later pose substituted')
     state=snapshot_state(session.devices['follower'],history,packets,assessed)
     state.update(captured_host_ns=requested,capture_policy=policy,camera_metadata={n:c.metadata for n,c in session.cameras.items()},

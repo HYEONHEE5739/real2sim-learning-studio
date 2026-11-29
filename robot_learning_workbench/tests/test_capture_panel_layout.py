@@ -88,6 +88,56 @@ def test_capture_history_respects_window_and_camera_geometry_for_all_sizes_and_r
     qt(PROBE,tmp_path)
 
 
+def test_history_thumbnails_keep_rows_compact_at_different_image_resolutions(tmp_path):
+    qt(r'''
+from pathlib import Path
+import sys
+from PyQt6.QtGui import QColor,QPixmap
+from PyQt6.QtWidgets import QApplication
+from robot_learning_workbench.ui.app import Window
+from robot_learning_workbench.ui.jobs import BackendJob
+
+app=QApplication([])
+root=Path(sys.argv[1])
+BackendJob.start=lambda *args,**kwargs:None
+images=[]
+for width,height in ((640,480),(1920,1080)):
+    path=root/f'{width}x{height}.png'
+    pixmap=QPixmap(width,height)
+    pixmap.fill(QColor('#367aa5'))
+    assert pixmap.save(str(path))
+    images.append(str(path))
+
+window=Window('/no/worker',root/'modules',root/'workspace')
+for page in window.sessions.values():page.stop_timers()
+window.resize(1280,720)
+window.show()
+reason='Side 안정 시간 구간 미충족 · Wrist 흐림 또는 무늬 부족'
+for index,name in ((0,'capture'),(1,'real_sim')):
+    window.tabs.setCurrentIndex(index)
+    page=window.sessions[name]
+    table=page.snapshot_table
+    for row in range(10):
+        table.append({'id':str(row),'q_measured':[0.]*6,'phase':'FAILED','error':reason})
+    for row in range(1,10):
+        table.append({'id':str(row),'phase':'REGISTERED','eligible_for_calibration':True,
+                      'images':dict.fromkeys(table.cameras.values(),images[row%2])})
+    page.history_toggle.click()
+    app.processEvents()
+    dialog=page.session_layout.history_dialog
+    assert dialog.isVisible() and table.rowCount()==10
+    assert table.verticalHeader().isHidden()
+    heights=[table.rowHeight(row) for row in range(table.rowCount())]
+    assert min(heights)>=55 and max(heights)<=70, (name,heights)
+    assert table.rowAt(table.viewport().height()-1)>=5
+    assert table.item(0,table.q_column+1).toolTip()==reason
+    assert table.cellWidget(1,2).pixmap().width()==1920
+    dialog.close()
+window.close()
+app.processEvents()
+''',tmp_path)
+
+
 def test_history_zoom_keeps_same_table_selection_and_controls_and_scroll_fallback(tmp_path):
     qt(r'''
 from pathlib import Path

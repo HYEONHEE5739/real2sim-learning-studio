@@ -28,6 +28,7 @@ from PyQt6.QtWidgets import QApplication
 from robot_learning_workbench.ui.scene_inputs import SceneInputs
 from robot_learning_workbench.scene_preparation import scene_details,save_inputs
 from real2sim_builder.ui_reconstruction import ReconstructionDialog
+ReconstructionDialog.refresh_account=lambda self:None
 app=QApplication([]);root=Path(sys.argv[1]);panel=SceneInputs(root.parent.parent)
 if sys.argv[2]=='save':
  panel.load(scene_details(root));panel.pending=[sys.argv[3]]
@@ -414,6 +415,65 @@ assert not d.start.isEnabled() and not d.resume.isEnabled() and d.stop.isEnabled
 d.stop.click()
 assert read(p.root/'working/control.json')['command']=='stop' and cache.read_bytes()==before
 d.busy=lambda:False
+d.close()
+''')
+
+
+def test_fresh_agent_warns_about_zero_eligible_captures_before_codex(tmp_path):
+    from test_agent_workspace import scene_prepare_fixture
+    from real2sim_builder.files import write
+
+    project, _, _ = scene_prepare_fixture(tmp_path, 'Capture quality warning')
+    write(tmp_path/'capture-warning-fixture.json', str(project.root))
+    qt_check(tmp_path, '''
+from copy import deepcopy
+from PyQt6.QtCore import QTimer
+from PyQt6.QtWidgets import QMessageBox
+from real2sim_builder.agent_workspace import initial_capture_availability
+
+assert initial_capture_availability(p,{})==(False,False)
+p=Project(read(Path(sys.argv[1])/'capture-warning-fixture.json'))
+evidence=p.evidence
+assert initial_capture_availability(p,{})==(True,True)
+unusable=deepcopy(evidence)
+for row in unusable['images']:
+    if row.get('capture_manifest'):
+        row['capture_quality_reasons']=['capture_quality_not_static']
+p.write_evidence(unusable)
+assert initial_capture_availability(p,{})==(True,False)
+d=ui.ReconstructionDialog(p.root,sys.executable)
+d.show()
+app.processEvents()
+launches=[]
+queries=[]
+def fake_account():
+    queries.append(True)
+    model={'model':'test','defaultReasoningEffort':'medium','supportedReasoningEfforts':[{'reasoningEffort':'medium'}]}
+    d.account_result({'snapshot':{'version':'test','logged_in':True,'account':{},'models':[model],'usage':[]}},0)
+d.refresh_account=fake_account
+d.start_cli=launches.append
+warnings=[]
+def answer(button):
+    dialog=app.activeModalWidget()
+    if isinstance(dialog,QMessageBox):
+        warnings.append(dialog.text())
+        assert dialog.defaultButton()==dialog.button(QMessageBox.StandardButton.No)
+        dialog.button(button).click()
+
+QTimer.singleShot(0,lambda:answer(QMessageBox.StandardButton.No))
+d.start.click()
+assert warnings and '정합 적격 항목이 0건' in warnings[0] and 'PARTIAL_DRAFT' in warnings[0]
+assert not queries and not launches and not d.pending_start
+assert not list((p.root/'scratch/agent').glob('auto_*'))
+
+QTimer.singleShot(0,lambda:answer(QMessageBox.StandardButton.Yes))
+d.start.click()
+assert len(warnings)==2 and len(queries)==1 and len(launches)==1, d.summary.toPlainText()
+assert launches[0][0]=='reconstruct'
+
+p.write_evidence(evidence)
+d.start.click()
+assert len(warnings)==2 and len(queries)==2 and len(launches)==2
 d.close()
 ''')
 

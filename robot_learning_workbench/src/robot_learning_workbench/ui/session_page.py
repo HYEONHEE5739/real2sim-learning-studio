@@ -8,6 +8,7 @@ from PyQt6.QtGui import QImage,QPixmap
 from PyQt6.QtWidgets import QWidget,QVBoxLayout,QHBoxLayout,QGridLayout,QLabel,QPushButton,QComboBox,QFileDialog,QInputDialog,QPlainTextEdit,QScrollArea,QAbstractItemView,QMessageBox
 from .view import LiveCameraView,LiveSessionLayout,LiveCameraArea
 from .session_client import SessionClient
+from .snapshot_table import SnapshotTable,capture_eligibility_text
 from .device_setup import DeviceSetup
 from .scene_inputs import SceneInputs
 from .jobs import BackendJob
@@ -52,7 +53,6 @@ class CapturePage(QWidget):
         self.capture_hint=QLabel();self.capture_hint.setWordWrap(True);self.capture_hint.hide();left.addWidget(self.capture_hint)
         self.teleop_hint=QLabel();self.teleop_hint.setWordWrap(True);self.teleop_hint.setObjectName('mutedLabel');left.addWidget(self.teleop_hint);self.teleop_hint.hide()
         self.operation_message=QLabel();self.operation_message.setWordWrap(True);left.addWidget(self.operation_message);self.operation_message.hide()
-        from .snapshot_table import SnapshotTable
         self.history_toggle=QPushButton('촬영 기록')
         self.history_toggle.setObjectName('ghostAction')
         self.history_panel=QWidget();history=QVBoxLayout(self.history_panel);history.setContentsMargins(0,0,0,0)
@@ -381,10 +381,12 @@ class CapturePage(QWidget):
             if timing:
                 skew=timing.get('joint_skew_ms');suffix=f' · Δt {skew:.0f}ms'if skew is not None else' · camera receipt'
                 self.previews[n].set_camera_status(('FAKE 'if source=='memory'else'REAL ')+n.upper()+f" · 640×480 · {timing.get('received_fps',0)or 0:.1f}FPS · age {timing['age_ms']:.0f}ms"+suffix)
-        if progress.get('capture_update'):
-            self.snapshot_table.append(progress['capture_update']);self.update_history_count()
-        if 'snapshot'in progress:
-            self.snapshot_table.append(progress['snapshot']);self.update_history_count()
+        for key in ('capture_update','snapshot'):
+            if row:=progress.get(key):
+                self.snapshot_table.append(row);self.update_history_count()
+                if row.get('phase') in ('RAW_SAVED','REGISTERED') or row.get('status')=='SAVED':
+                    if message:=capture_eligibility_text(row):
+                        self.operation_message.setText(message);self.operation_message.show()
         if progress.get('error'):self.request_control=False;self.show_error(progress['error'])
         if self.request_control and state=='OBSERVING':
             self.request_control=False

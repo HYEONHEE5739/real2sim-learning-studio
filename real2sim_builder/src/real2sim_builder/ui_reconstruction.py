@@ -9,7 +9,7 @@ import time
 from PyQt6.QtGui import QDesktopServices
 from PyQt6.QtCore import QUrl,QProcess,QProcessEnvironment,QThread,QTimer,QSettings,pyqtSignal
 from PyQt6.QtWidgets import (QDialog,QVBoxLayout,QHBoxLayout,QLabel,QComboBox,
-    QPushButton,QPlainTextEdit,QGroupBox,QProgressBar)
+    QPushButton,QPlainTextEdit,QGroupBox,QProgressBar,QMessageBox)
 from .project import Project
 from .files import read,write,sha
 from .candidate import Candidate
@@ -451,6 +451,20 @@ class ReconstructionDialog(QDialog):
     def run(self,*,fresh=False,recover_from_files=False):
         if self.busy()or self.query is not None or self.pending_start:return
         if not self.refit and not fresh and not self.resume.isEnabled():return
+        if fresh and not self.refit:
+            from .agent_workspace import initial_capture_availability
+            name=numbered_path(self.project.root/'scratch/agent','auto').name
+            try:
+                has_captures,eligible=initial_capture_availability(self.project,self.configuration(name))
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                self.summary.setPlainText('저장된 캡처 검사 실패 · '+str(error))
+                return
+            if has_captures and not eligible:
+                yes,no=QMessageBox.StandardButton.Yes,QMessageBox.StandardButton.No
+                message=('저장된 캡처 중 정합 적격 항목이 0건입니다. '
+                         '이대로 진행하면 초안(PARTIAL_DRAFT)만 생성됩니다. 계속하시겠습니까?')
+                if QMessageBox.question(self,'정합 적격 캡처 없음',message,yes|no,no)!=yes:
+                    return
         self.fresh_run=fresh
         self.recover_from_files=recover_from_files
         self.pending_start=True;self.refresh_account();self.controls()

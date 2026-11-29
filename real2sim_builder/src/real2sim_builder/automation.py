@@ -931,14 +931,25 @@ def captured_robot(candidate,images,*,scene=None):
 
 def bind_agent_captures(candidate, captures, rig_path=None):
     """Verify that the Scene Robot can replay each sealed image at recorded q."""
+    from .evidence import load_robot_rig
+    scene=candidate.scene
+    rig=load_robot_rig(rig_path) if rig_path else None
+    accepted, model=check_agent_captures(candidate.project,scene,captures,rig)
+    if accepted and not scene.get('robot_model') and not rig:
+        captured_robot(candidate,[image for image in captures if image['id'] in accepted],scene=scene)
+    if scene.get('robot_model'):
+        scene['robot_model'].update(model)
+    candidate.save(scene)
+    return accepted
+
+
+def check_agent_captures(project, scene, captures, rig=None, *, target_model_path=None):
+    """Check measured-q, archive and Rig identity without importing or saving."""
     from .scene import local_path
     from .capture import alignment_rig_binding, load_snapshots
-    from .evidence import load_robot_rig
     from .observations import camera_type, view_quality_reasons
-    scene=candidate.scene
-    model=scene.get('robot_model') or {}
-    rig=load_robot_rig(rig_path) if rig_path else None
-    sessions={row['path']:row['sha256'] for row in candidate.project.read_evidence(resolve=False).get('capture_sessions', [])}
+    model=dict(scene.get('robot_model') or {})
+    sessions={row['path']:row['sha256'] for row in project.read_evidence(resolve=False).get('capture_sessions', [])}
     archives={}
     accepted=[]
     for image in captures:
@@ -946,7 +957,7 @@ def bind_agent_captures(candidate, captures, rig_path=None):
             continue
         key=image['capture_manifest']
         if key not in archives:
-            path=local_path(candidate.project.root,key)
+            path=local_path(project.root,key)
             if sha(path)!=sessions.get(key):
                 raise ValueError('Initial Capture manifest differs from registered evidence')
             folder=path.parent
@@ -962,7 +973,7 @@ def bind_agent_captures(candidate, captures, rig_path=None):
             if source_sha!=model['model_sha256']:
                 if not rig:
                     raise ValueError('Initial Capture requires the archived Robot or a verified Rig')
-                binding=alignment_rig_binding(candidate.project,scene,manifest,folder,rig)
+                binding=alignment_rig_binding(project,scene,manifest,folder,rig,target_model_path=target_model_path)
                 if model.get('capture_kinematics',binding)!=binding:
                     raise ValueError('Agent Capture set mixes different Robot models')
                 model['capture_kinematics']=binding
@@ -981,11 +992,7 @@ def bind_agent_captures(candidate, captures, rig_path=None):
                 or image['resolution']!=row['resolution'] or image['timestamp_ns']!=row['timestamp_ns']):
             raise ValueError('Agent Capture RGB or measured q differs from the sealed record')
         accepted.append(image['id'])
-    if accepted and not scene.get('robot_model') and not rig:
-        captured_robot(candidate, [image for image in captures if image['id'] in accepted], scene=scene)
-        scene['robot_model'].update(model)
-    candidate.save(scene)
-    return accepted
+    return accepted,model
 
 
 def pair_source(project,images):

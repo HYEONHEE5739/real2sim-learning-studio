@@ -144,11 +144,11 @@ def register_unbound(project, destination, manifest, samples, *, evidence=None):
     write(project.root/'working/capture_import.json',report);return report
 
 
-def alignment_rig_binding(project, scene, manifest, folder, rig):
+def alignment_rig_binding(project, scene, manifest, folder, rig, *, target_model_path=None):
     """Bind a sealed source to its verified, fixed-camera-only derivative by name."""
     source=Path(folder)/manifest['robot']['path']
     model=scene['robot_model']
-    target=local_path(project.root,model['path'])
+    target=Path(target_model_path) if target_model_path is not None else local_path(project.root,model['path'])
     record=scene.get('robot_rig',{})
     source_sha=sha(source)
     target_sha=sha(target)

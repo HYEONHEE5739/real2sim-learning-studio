@@ -105,6 +105,9 @@ class CaptureQueue:
             timestamp_ns=sample['timestamp_ns'],unix_ns=sample.get('unix_ns'),q_measured=sample['q_measured'],
             paired=self.paired,request=job['request'],phase_times_ns=dict(job['times']),**extra)
         row.setdefault('error',job.get('error'))
+        if 'eligible_for_calibration' in pending:
+            row.update(eligible_for_calibration=pending['eligible_for_calibration'],quality=pending['quality'],
+                       stability=pending['stability'])
         if folder:row['images']={r['camera']:str(Path(folder)/r['path'])for r in pending.get('observed',[])}
         self.session.emit(capture_update=row,**({'error':row['error']}if phase=='FAILED'else{}))
 
@@ -279,7 +282,7 @@ class SnapshotStore:
             store=cls(project,session_id=manifest.get('session_identity',folder.parent.name),model=folder/manifest['robot']['path'],mapping=manifest['joint_mapping'])
             pending=dict(id=row['id'],staging=str(folder)if folder.name.startswith('pending_')else None,
                 path=str(folder),sample=dict(timestamp_ns=state['timestamp_ns'],unix_ns=state['timestamps']['follower']['end'].get('unix_ns'),q_measured=state['q_measured']),
-                observed=metadata['images'],quality=metadata.get('quality_warnings',[]))
+                observed=metadata['images'],quality=metadata.get('quality_warnings',[]),stability=state.get('real_stability',{}))
             return store.finish(pending)
 
     def prepare(self,identifier,state,images,*,now_ns=None):
@@ -317,6 +320,7 @@ class SnapshotStore:
         end=time.monotonic()
         self.last_sequences=sequences
         return dict(id=identifier,staging=str(staging),sample={'timestamp_ns':measured['timestamp_ns'],'unix_ns':measured['timestamps']['follower']['end'].get('unix_ns'),'q_measured':measured['q_measured']},quality=warnings,observed=observed,capture_request=measured.get('capture_request'),
+            eligible_for_calibration=all(row['eligible'] for row in observed),stability=measured['real_stability'],
             processing_times_ns={'raw_saved_ns':time.monotonic_ns()},
             save_timing_ms={'observation':(validated-begin)*1000,'model':(model_shared-validated)*1000,'encode_seal':(sealed-model_shared)*1000,'closure_check':(end-sealed)*1000,'prepare':(end-begin)*1000})
 
@@ -367,6 +371,9 @@ class SnapshotStore:
             pair=read(shot/'pair.json');images.update({'sim_'+n:str(shot/file)for n,file in pair['sim_images'].items()})
         result=dict(images=images,id=identifier,path=str(final),project_id=self.project_id,session_id=self.session_id,status='SAVED',registration=report,
             quality=pending['quality'],timestamp_ns=pending['sample']['timestamp_ns'],unix_ns=pending['sample'].get('unix_ns'),q_measured=pending['sample']['q_measured'],calibration_approved=False,paired=paired)
+        if not paired:
+            result['eligible_for_calibration']=all(row.get('eligible',False) for row in metadata['images'])
+            result['stability']=pending.get('stability',{})
         timing={**pending.get('save_timing_ms',{}),'pair':pair_ms,'finish':(time.monotonic()-begin)*1000}
         timing['total']=timing.get('prepare',0.)+timing['finish'];result['save_timing_ms']=timing;result['processing_times_ns']=processing
         self.completed[identifier]=result;return result

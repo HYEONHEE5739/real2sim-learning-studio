@@ -97,6 +97,115 @@ def test_request_uses_the_recorded_instant_and_never_a_later_frame(tmp_path,monk
         with pytest.raises(ValueError,match='request window'):freeze_capture(session,dict(command_id='late',payload={'requested_ns':t-2_000_000_000}),{})
 
 
+@pytest.mark.parametrize('case',['late_2.88','late_15.17','moving','blur','skew','no_covered_frame'])
+def test_scene_prepare_saves_camera_frames_covered_by_measured_stability(tmp_path,monkeypatch,case):
+    import numpy as np
+    from real2sim_builder.capture import load_session
+    from robot_learning_workbench.robot.calibration import native_from_raw
+    from robot_learning_workbench.robot.capture import freeze_capture
+
+    with active_session(tmp_path,'scene_prepare') as (session,_,_):
+        session.control.stop()
+        follower=session.devices['follower']
+        follower.read()
+        t=time.monotonic_ns()-50_000_000
+        session.history.clear()
+        for offset in range(600, -1, -30):
+            stamp=t-offset*1_000_000
+            raw=dict(follower.last_raw)
+            if case=='moving' and offset==0:
+                raw['shoulder_pan']+=30
+            native={name:native_from_raw(value,follower.motor_specs[name]) for name,value in raw.items()}
+            interval={'start':{'monotonic_ns':stamp-1_000_000},'end':{'monotonic_ns':stamp}}
+            session.history.append(dict(timestamp_ns=stamp,native=native,raw=raw,feedback_interval=interval))
+        monkeypatch.setattr(session,'read_observation',lambda:None)
+        gray=((np.indices((480,640))//8).sum(axis=0)%2*255).astype(np.uint8)
+        sharp=np.repeat(gray[:,:,None],3,axis=2)
+        for name,camera in session.cameras.items():
+            rgb=np.zeros_like(sharp) if case=='blur' and name=='wrist' else sharp
+            late=2_880_000 if case=='late_2.88' else 15_170_000
+            if case in ('moving','blur'):late=-2_000_000
+            stamps=[(2,t-82_000_000),(3,t-32_000_000),(4,t+late)]
+            if case=='skew':stamps=[(2,t-105_000_000)]
+            if case=='no_covered_frame':stamps=stamps[-1:]
+            for seq,end in stamps:
+                camera.frames.append(dict(sequence=seq,read_start={'monotonic_ns':end-20_000_000},
+                                          read_end={'monotonic_ns':end},rgb=rgb))
+        command=dict(command_id='aligned',payload={'requested_ns':t+20_000_000})
+        if case=='skew':
+            with pytest.raises(ValueError,match='stale or misaligned'):
+                freeze_capture(session,command,{})
+            return
+        state,images,sequences=freeze_capture(session,command,{'side':1,'wrist':1})
+        pending=session.store.prepare('aligned',state,images)
+        _,samples,_=load_session(pending['staging'])
+        expected=case.startswith('late_')
+        assert samples[0]['quality']['eligible_for_calibration'] is expected
+        assert pending['eligible_for_calibration'] is expected
+        result=session.store.finish(pending)
+        assert result['eligible_for_calibration'] is expected
+        if expected:
+            assert sequences=={'side':3,'wrist':3}
+            assert all(img['eligible'] for img in samples[0]['images'])
+        elif case=='moving':
+            assert state['real_stability']['arm_span_deg']>1.0
+            assert any('Moving' in reason for reason in pending['quality'])
+        elif case=='blur':
+            assert samples[0]['images'][0]['eligible'] is True
+            assert any('wrist: blurred' in reason for reason in pending['quality'])
+        else:
+            assert any('stable measured coverage' in reason for reason in pending['quality'])
+
+
+def test_scene_prepare_displays_eligibility_on_save_and_history_reload(tmp_path):
+    import os
+    import subprocess
+    import sys
+    from test_workbench_window import UI
+
+    with active_session(tmp_path,'scene_prepare') as (session,_,pending):
+        result=session.store.finish(pending)
+        assert result['eligible_for_calibration'] is False
+        project=session.project.root
+
+    script = """
+import sys,time
+from pathlib import Path
+from PyQt6.QtTest import QTest
+from PyQt6.QtWidgets import QApplication
+from robot_learning_workbench.ui.session_page import CapturePage
+
+app=QApplication([])
+page=CapturePage(sys.argv[3],Path(sys.argv[2])/'unused.yaml',sys.argv[2])
+page.show()
+page.load_project(sys.argv[1])
+end=time.monotonic()+10
+while len(page.rows)!=1 and time.monotonic()<end:
+    app.processEvents()
+    QTest.qWait(10)
+page.history_toggle.click()
+assert page.session_layout.history_dialog.isVisible()
+table=page.snapshot_table
+column=table.q_column+1
+stored=table.item(0,column).text()
+assert stored.startswith('부적격') and 'Wrist 흐림' in stored
+page.update_progress({'capture_update':{'id':'fresh','phase':'RAW_SAVED','eligible_for_calibration':True}})
+assert table.item(1,column).text()=='적격'
+assert page.operation_message.isVisible() and page.operation_message.text()=='적격'
+page.update_progress({'snapshot':{'id':'fresh','status':'SAVED','eligible_for_calibration':False,
+    'quality':['Moving or warming-up observation','wrist: blurred or textureless image'],
+    'stability':{'arm_span_deg':1.846}}})
+message=table.item(1,column).text()
+assert message.startswith('부적격') and '팔 움직임 1.85° > 1.00°' in message and 'Wrist 흐림' in message
+assert page.operation_message.text()==message
+page.stop_timers()
+page.close()
+"""
+    result=subprocess.run([UI,'-B','-c',script,str(project),str(project.parent.parent),sys.executable],
+        env=dict(os.environ,QT_QPA_PLATFORM='offscreen'),capture_output=True,text=True,timeout=30)
+    assert result.returncode==0,result.stdout+result.stderr
+
+
 def test_request_timestamp_and_nonterminal_receipt_travel_through_actual_r03(tmp_path):
     import json
     from robot_learning_workbench.run import RunHandle,send_command,_poll_commands,_stage_event,_command
