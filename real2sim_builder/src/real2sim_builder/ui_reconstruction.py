@@ -8,7 +8,7 @@ import tempfile
 import time
 from PyQt6.QtGui import QDesktopServices
 from PyQt6.QtCore import QUrl,QProcess,QProcessEnvironment,QThread,QTimer,QSettings,pyqtSignal
-from PyQt6.QtWidgets import (QDialog,QVBoxLayout,QHBoxLayout,QLabel,QComboBox,
+from PyQt6.QtWidgets import (QDialog,QDialogButtonBox,QVBoxLayout,QHBoxLayout,QLabel,QComboBox,
     QPushButton,QPlainTextEdit,QGroupBox,QProgressBar,QMessageBox)
 from .project import Project
 from .files import CATALOG_ERRORS,catalog_mapping,catalog_rows,read,write,sha
@@ -150,6 +150,7 @@ class ReconstructionDialog(QDialog):
         self.query=None;self.account=None;self.pending_start=False;self.pending_close=False
         self.started_at=None;self.stage_seen=None;self.stage_since=None
         self.auth_guard=None;self.temporary=None;self.generation=0;self.report_started=False
+        self.displayed_report = None
         self.preferences=QSettings('Real2Sim','BuilderCodex')
         saved=catalog_mapping(self.project.root/'input/reconstruction.yaml')
         state=catalog_mapping(self.project.root/'working/state.json')
@@ -174,7 +175,7 @@ class ReconstructionDialog(QDialog):
             self.candidate=QComboBox()
             self.candidate.setAccessibleName('Scene 실행 기록')
             self.load_run_history(active,name)
-        self.setWindowTitle('Agent Real2Sim · 정밀 정합' if refit else 'Agent Real2Sim · Scene 만들기');self.resize(800,830)
+        self.setWindowTitle('Agent Real2Sim · 정밀 정합' if refit else 'Agent Real2Sim · Scene 만들기')
         from .ui_theme import apply_style
         apply_style(self)
         layout=QVBoxLayout(self);layout.setSpacing(14)
@@ -232,10 +233,27 @@ class ReconstructionDialog(QDialog):
         self.file_recovery.hide()
         row.addWidget(self.file_recovery)
         self.stop=QPushButton('중단');self.stop.setObjectName('stopAction');self.stop.clicked.connect(self.request_stop);self.stop.setEnabled(False);row.addWidget(self.stop)
-        self.evidence_button=QPushButton('제작 기록 / 결과 이미지 보기');self.evidence_button.clicked.connect(self.open_evidence);layout.addWidget(self.evidence_button)
-        self.summary=QPlainTextEdit();self.summary.setReadOnly(True);self.summary.setMaximumHeight(150);layout.addWidget(self.summary)
-        self.summary.hide()
-        self.summary.textChanged.connect(lambda:self.summary.setVisible(bool(self.summary.toPlainText().strip())))
+        review_actions = QHBoxLayout()
+        layout.addLayout(review_actions)
+        self.evidence_button = QPushButton('제작 기록 / 결과 이미지 보기')
+        self.evidence_button.clicked.connect(self.open_evidence)
+        review_actions.addWidget(self.evidence_button, 1)
+        self.log_button = QPushButton('실행 로그 / 검토 사항 보기')
+        self.log_button.clicked.connect(self.open_log)
+        review_actions.addWidget(self.log_button, 1)
+
+        self.log_dialog = QDialog(self)
+        self.log_dialog.setWindowTitle('Scene 제작 로그 · 검토 사항')
+        self.log_dialog.resize(960, 620)
+        log_layout = QVBoxLayout(self.log_dialog)
+        self.summary = QPlainTextEdit(self.log_dialog)
+        self.summary.setReadOnly(True)
+        self.summary.setPlaceholderText('아직 표시할 로그가 없습니다.')
+        log_layout.addWidget(self.summary, 1)
+        close_buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close, self.log_dialog)
+        close_buttons.button(QDialogButtonBox.StandardButton.Close).setText('닫기')
+        close_buttons.rejected.connect(self.log_dialog.close)
+        log_layout.addWidget(close_buttons)
         self.process.readyReadStandardOutput.connect(self.discard_output);self.process.readyReadStandardError.connect(self.discard_output)
         self.process.finished.connect(self.finished);self.process.errorOccurred.connect(self.process_error)
         self.process.stateChanged.connect(lambda _:self.controls())
@@ -245,6 +263,7 @@ class ReconstructionDialog(QDialog):
 
         if not refit:self.candidate.currentIndexChanged.connect(self.run_selected)
         self.clear_account();self.update_progress();self.controls();QTimer.singleShot(0,self.refresh_account)
+        self.resize(800, self.sizeHint().height())
 
     @property
     def candidate_name(self):
@@ -290,6 +309,7 @@ class ReconstructionDialog(QDialog):
 
     def run_selected(self):
         self.report_started=False
+        self.displayed_report = None
         self.elapsed.hide()
         self.summary.clear()
         self.update_progress()
@@ -460,6 +480,7 @@ class ReconstructionDialog(QDialog):
             self.summary.setPlainText('공식 Codex 인증 절차를 진행하세요. 인증 정보는 이 Project에 저장하지 않습니다.')
         except Exception as error:
             self.release_auth();self.summary.setPlainText(str(error))
+        self.open_log()
 
     def cli_environment(self):
         env=QProcessEnvironment()
@@ -590,9 +611,10 @@ class ReconstructionDialog(QDialog):
                     seconds=int(now-self.stage_since)
                     text+=f' · 현재 단계 {seconds//60:02d}:{seconds%60:02d}'
                 self.elapsed.setText(text+' · 실행 중')
+            if not self.busy() and report and not self.report_started and report != self.displayed_report:
+                self.show_report(report)
             if report and report.get('pipeline') != WORKSPACE_PIPELINE and not self.busy():
                 self.current.setText('이전 Reconstruction 기록 · 새 Candidate에서 Agent를 실행할 수 있습니다.')
-                if not self.report_started:self.show_report(report)
                 return
             mapping={'AGENT_INPUTS':'analysis','AGENT_WORKSPACE':'analysis',
                      'WORKSPACE_VALIDATION':'fitting','CHECKPOINT':'checkpoint'}
@@ -614,15 +636,23 @@ class ReconstructionDialog(QDialog):
                 caption=self.run_caption(self.candidate_name,report)
                 if caption!=self.candidate.currentText():
                     self.candidate.setItemText(self.candidate.currentIndex(),caption)
-            if not self.busy() and report and not self.report_started:self.show_report(report)
         except CATALOG_ERRORS:
             self.current.setText('현재 작업 기록을 읽을 수 없습니다.')
+
+    def open_log(self):
+        if not self.log_dialog.isVisible():
+            self.log_dialog.show()
+            scrollbar = self.summary.verticalScrollBar()
+            scrollbar.setValue(scrollbar.minimum())
+        self.log_dialog.raise_()
+        self.log_dialog.activateWindow()
 
     def open_evidence(self):
         path=self.project.root/'scratch/agent'/self.candidate_name/'evidence/index.html'
         if path.is_file()and not path.is_symlink()and path.resolve().is_relative_to(self.project.root.resolve()):
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
-        else:self.summary.setPlainText('아직 생성된 제작 기록이 없습니다. 실행한 단계부터 실제 결과를 보존합니다.')
+        else:
+            QMessageBox.information(self, '제작 기록', '아직 생성된 제작 기록이 없습니다.')
 
     def show_report(self,report):
         status=report.get('status','FAILED');code=report.get('error_code')
@@ -674,6 +704,9 @@ class ReconstructionDialog(QDialog):
             if 'metrics'in row:
                 values=['%s/%s MAE %.5f'%(r.get('camera_type','?'),r['split'],r['mae'])for r in row['metrics'].get('images',[])]
                 self.summary.appendPlainText('반복 '+str(row['iteration']+1)+' · '+('Best 채택'if row['accepted']else'Best 유지')+' · '+'; '.join(values))
+        self.displayed_report = report
+        scrollbar = self.summary.verticalScrollBar()
+        scrollbar.setValue(scrollbar.minimum())
 
     def finished(self,code,*_):
         if self.started_at is not None:
@@ -697,5 +730,6 @@ class ReconstructionDialog(QDialog):
             if self.auth_process.state()!=QProcess.ProcessState.NotRunning:self.auth_process.terminate()
             event.ignore();return
         self.timer.stop()
+        self.log_dialog.close()
         if self.temporary:self.temporary.cleanup()
         event.accept()

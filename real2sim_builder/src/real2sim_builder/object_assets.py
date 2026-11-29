@@ -13,7 +13,7 @@ import tempfile
 import uuid
 import re
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 
 import numpy as np
 
@@ -468,6 +468,78 @@ def publish_object_asset(project,manifest,*,source_project=None):
         except BaseException:
             shutil.rmtree(pending,ignore_errors=True);raise
         return verify_object_asset(project,record)
+
+
+def archive_object_asset(project, manifest):
+    """Hide one shared Asset ID and preserve all its issued versions."""
+    import fcntl
+    from .candidate import _legacy_owner_active
+    from .capture_archive import _mentions
+
+    with library_write(project) as library, ExitStack() as locks:
+        source = local_path(project.root, manifest).parent.parent
+        if (source.parent != library or not _VERSION_NAME.fullmatch(Path(manifest).parent.name)
+                or Path(manifest).name != 'manifest.json' or not (project.root / manifest).is_file()):
+            raise ValueError('활성 공용 자산을 선택하세요.')
+        asset_id = identifier(source.name)
+        archive = library / ARCHIVED_OBJECTS / 'workspace'
+        destination = archive / asset_id
+        if any(path.is_symlink() for path in (archive.parent, archive, destination)):
+            raise ValueError('Object Library archive symlink is forbidden')
+
+        roots = {project.root, *(path.parent for path in (project.workspace / 'scenes').glob('*/project.yaml')
+                                if not path.parent.is_symlink())}
+        for root in sorted(roots - {project.root}):
+            working = root / 'working'
+            if not working.is_dir():
+                continue
+            fd = os.open(working, os.O_RDONLY)
+            locks.callback(os.close, fd)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                raise RuntimeError(f'{root.name} 작업을 마친 뒤 자산을 보관하세요.') from error
+            if _legacy_owner_active(working / 'run.lock'):
+                raise RuntimeError(f'{root.name} 작업을 마친 뒤 자산을 보관하세요.')
+        for root in sorted(roots):
+            candidates = root / 'scratch/agent'
+            references = [root / 'working/current_scene.yaml', root / 'input/reconstruction.yaml']
+            for name in ('candidate_scene.yaml', 'alignment_source.yaml', 'reconstruction-config.yaml',
+                         'workspace/validations/*/draft.json', 'workspace/validations/*/bound_draft.json'):
+                references.extend(candidates.glob('*/' + name))
+            # Exported packages own their payload. Inspect actual Scene paths,
+            # not provenance that names a former library origin.
+            references.extend((root / 'exports').glob('*/authored_scene.json'))
+            references.extend(candidates.glob('*/exports/*/authored_scene.json'))
+            for path in references:
+                if path.is_file() and _mentions(read(path), {source}, set(),
+                                                path.parent if path.name == 'authored_scene.json' else root):
+                    raise ValueError(f'기존 Scene/Candidate가 참조하는 자산입니다. ({root.name}/{path.relative_to(root)})')
+
+        versions = sorted(_version_names(source), key=lambda name: int(name[1:]))
+        _shared_version_history(project, library, asset_id)
+        archive.mkdir(parents=True, exist_ok=True)
+        if not destination.exists():
+            source.rename(destination)
+        else:
+            entries = list(source.iterdir())
+            if not destination.is_dir() or any(
+                (destination / entry.name).exists() or (destination / entry.name).is_symlink()
+                for entry in entries
+            ):
+                raise ValueError('보관함에 같은 이름의 자산 파일이 있습니다.')
+            moved = []
+            try:
+                for entry in entries:
+                    entry.rename(destination / entry.name)
+                    moved.append(entry)
+                source.rmdir()
+            except OSError:
+                for entry in reversed(moved):
+                    (destination / entry.name).rename(entry)
+                raise
+        return {'status': 'ARCHIVED', 'asset_id': asset_id, 'versions': versions,
+                'archive': destination.relative_to(project.workspace).as_posix()}
 
 
 def instance_operation(project,manifest,name,*,pose=None,role='manipulable_object',user_selected=False):

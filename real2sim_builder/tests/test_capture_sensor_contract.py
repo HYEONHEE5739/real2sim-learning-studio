@@ -30,14 +30,16 @@ from robot_learning_workbench.robot.capture import save_session, snapshot_state
 from robot_learning_workbench.robot.snapshots import SnapshotStore
 
 
-def _robot(tmp_path):
+def _robot(tmp_path, *, inertial=False):
     model = tmp_path / 'robot.urdf'
     xml = ['<robot name="synthetic"><link name="base"/>']
     parent = 'base'
     for index, name in enumerate(JOINTS):
         link = 'link_' + str(index)
+        mass = ('<inertial><mass value=".1"/><inertia ixx=".0001" iyy=".0001" '
+                'izz=".0001" ixy="0" ixz="0" iyz="0"/></inertial>' if inertial else '')
         xml.append(
-            f'<link name="{link}"/><joint name="{name}" type="revolute">'
+            f'<link name="{link}">{mass}</link><joint name="{name}" type="revolute">'
             f'<parent link="{parent}"/><child link="{link}"/>'
             '<origin xyz=".03 .01 .04"/><axis xyz="0 0 1"/>'
             '<limit lower="-2" upper="2" effort="1" velocity="1"/></joint>'

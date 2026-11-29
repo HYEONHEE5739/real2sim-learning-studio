@@ -309,7 +309,7 @@ def test_agent_ui_opens_existing_visual_record(tmp_path):
     qt_check(tmp_path,'''
 d=ui.ReconstructionDialog(p.root,sys.executable)
 assert hasattr(d,'evidence_button')
-assert len(d.stage_labels)==3 and d.summary.isHidden()
+assert len(d.stage_labels)==3 and not d.log_dialog.isVisible()
 assert not hasattr(d,'usage_timer') and 'Native' in d.stage_labels['fitting'][1]
 from real2sim_builder.candidate import Candidate
 from real2sim_builder.visual_evidence import record
@@ -322,10 +322,50 @@ d.close()
 ''')
 
 
+def test_scene_report_opens_in_large_log_popup(tmp_path):
+    qt_check(tmp_path,'''
+from real2sim_builder.candidate import Candidate, WORKSPACE_PIPELINE
+
+d = ui.ReconstructionDialog(p.root, sys.executable)
+candidate = Candidate.create(p, d.candidate_name)
+report = {
+    'pipeline': WORKSPACE_PIPELINE,
+    'status': 'PARTIAL_DRAFT',
+    'needs': [f'검토 사항 {i}' for i in range(80)],
+}
+write(candidate.root / 'reconstruction.json', report)
+d.run_selected()
+d.show()
+app.processEvents()
+assert not d.log_dialog.isVisible()
+assert not d.summary.isVisible()
+
+d.log_button.click()
+app.processEvents()
+assert d.log_dialog.isVisible()
+assert d.summary.window() is d.log_dialog and d.summary.isReadOnly()
+assert d.summary.viewport().height() > 300
+assert 'Scene 초안 저장' in d.summary.toPlainText()
+assert '검토 사항 79' in d.summary.toPlainText()
+scrollbar = d.summary.verticalScrollBar()
+assert scrollbar.value() == scrollbar.minimum() < scrollbar.maximum()
+scrollbar.setValue(5)
+d.update_progress()
+assert scrollbar.value() == 5
+
+d.log_dialog.close()
+d.log_button.click()
+assert '검토 사항 79' in d.summary.toPlainText()
+assert scrollbar.value() == scrollbar.minimum()
+d.close()
+assert not d.log_dialog.isVisible()
+''')
+
+
 def test_agent_progress_tracks_elapsed_time_and_requires_account(tmp_path):
     qt_check(tmp_path,'''
 d=ui.ReconstructionDialog(p.root,sys.executable)
-assert len(d.stage_labels)==3 and d.summary.isHidden()
+assert len(d.stage_labels)==3 and not d.log_dialog.isVisible()
 assert not hasattr(d,'usage_timer')
 commands=[];d.start_cli=lambda args:commands.append(args)
 d.pending_start=True

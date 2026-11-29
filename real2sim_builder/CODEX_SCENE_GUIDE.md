@@ -43,6 +43,7 @@ Scene, 원본 RGB·Memo·Capture, 실측값, URDF·Mapping·측정 q, 실제 Cal
 ### 선택과 재사용 정책, 현재 코드의 적용 범위
 
 - **사용자가 선택한 버전이 우선이다.** Candidate에서 명시된 Manifest의 자산과 치수를 유지한다. 미선택 Instance에는 동결 카탈로그의 버전을 제안할 수 있다. Builder는 제출된 Manifest의 SHA와 필수 파일 및 실측 조건을 확인한다. 제작 과정과 재사용 근거를 `WORKLOG.md`에 기록한다. [자산 검증과 등록](src/real2sim_builder/agent_workspace.py#L64)
+- **같은 물체의 개선은 같은 Asset ID의 다음 버전으로 제출한다.** 모서리 라운딩, 형상·충돌 보완, 인쇄 텍스처 수정에는 기존 `asset_id`를 사용한다. Builder가 변경된 내용을 `v002`, `v003` 등으로 등록한다. `cup_near`처럼 배치를 설명하는 이름은 Scene의 Instance에 쓴다. `desk_fitted`, `roller_fitted` 같은 특정 촬영의 추정은 Instance 배치나 기본 형상, 실험 파일에서 검토한다. 새 공용 ID는 재사용할 별개의 물체에 부여한다.
 
 ### 등록·공용 게시·다른 Scene에서 사용
 
@@ -50,6 +51,7 @@ Scene, 원본 RGB·Memo·Capture, 실측값, URDF·Mapping·측정 q, 실제 Cal
 2. **Project 로컬 자산은 명시적으로 게시한다.** 현재 Project의 `input/object_assets/`도 목록에 포함되며, 다른 Project의 로컬 폴더는 그 목록의 대상에서 제외된다. **Library에 게시**는 `publish_object_asset()`으로 선택한 로컬 버전의 검증된 파일을 공용 위치에 복사한다. 동일 버전 재게시에는 같은 결과를 반환하며 동일 ID·버전의 다른 내용은 충돌로 처리한다. 이후에도 기존 Scene 참조는 유지된다. [목록 범위](src/real2sim_builder/object_assets.py#L26) · [공용 게시](src/real2sim_builder/object_assets.py#L429)
 3. **Scene B에서 정확한 버전을 선택한다.** Object Library를 열고 공용 Asset과 Version, 대상 Candidate 및 Object ID를 고른다. **Candidate에 추가**는 아직 Pose가 없는 새 Instance를 만든다. **기존 Object 버전 지정**은 기존 ID와 Pose를 유지하면서 버전을 연결하고 보호된 치수와의 충돌을 검사한다. 버전 확인에는 `verify_object_asset()`가 사용된다. [Library 버튼](../robot_learning_workbench/src/robot_learning_workbench/ui/object_library.py#L40) · [Candidate 연결](src/real2sim_builder/asset_view.py#L41) · [버전 검증](src/real2sim_builder/object_assets.py#L363)
 4. **선택을 가지고 초기 제작을 시작한다.** Library 버튼의 선택은 지정한 Candidate에 저장된다. Scene 제작 창의 후보 목록에서 해당 Draft를 고르고 **이어서 실행**을 누르면 선택한 버전이 모델링 설정에 전달된다. **새로 생성**을 누르면 현재 Scene 또는 빈 Scene에서 다른 Candidate를 시작한다. Builder CLI에서는 기존 Candidate 이름이나 정확한 `asset_manifest`를 사용할 수 있다. [Candidate 생성](src/real2sim_builder/candidate.py#L88) · [UI 후보 목록](src/real2sim_builder/ui_reconstruction.py#L247)
+5. **참조가 없는 공용 자산은 보관함으로 이동한다.** Object Library의 **보관함으로 이동**은 선택한 `[공용]` 자산 ID의 버전 전체를 `object_assets/_archive_old_objects/workspace/`에 보관한다. 기존 Scene·Candidate가 해당 공용 경로를 참조하면 차단한다. 현재 Project에 해당 자산의 로컬 사본이 있으면 `[로컬]`로 계속 표시된다.
 
 ### Blender, USDA, Collision
 

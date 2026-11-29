@@ -147,12 +147,12 @@ def test_phone_only_proposal_is_saved_without_native_alignment(tmp_path, monkeyp
     assert resumed['modeling_calls'] == 2 and resumed['review_package'] == package
 
 
-def scene_prepare_fixture(tmp_path, name, *, multiple=False):
+def scene_prepare_fixture(tmp_path, name, *, multiple=False, inertial=False):
     import numpy as np
     from real2sim_builder.capture import import_snapshots, load_snapshots
     from test_capture_sensor_contract import _existing_scene, _robot, _write_snapshot
 
-    model, mapper = _robot(tmp_path)
+    model, mapper = _robot(tmp_path, inertial=inertial)
     from robot_learning_workbench.robot.snapshots import SnapshotStore
     source = Project.create(tmp_path / 'writer', 'snapshot producer')
     store = SnapshotStore(source, session_id='session', model=model, mapping=mapper.metadata())
@@ -217,14 +217,9 @@ def test_initial_capture_rejects_measured_q_different_from_archive(tmp_path):
     assert 'differs from the sealed record' in context['excluded_captures'][captures[0]['snapshot_id']]
 
 
-@pytest.mark.parametrize('covered', [True, False])
-def test_legacy_wrist_blur_is_rechecked_from_sealed_capture(tmp_path, covered):
-    from real2sim_builder.agent_workspace import _setup, bind_observations, initial_capture_availability
-    from real2sim_builder.candidate import Candidate
+def _seal_legacy_wrist_blur(project, captures, *, covered=True):
     from real2sim_builder.files import read, sha
-    from robot_learning_workbench.ui.session_operations import saved_snapshots
 
-    project, _, captures = scene_prepare_fixture(tmp_path, 'sealed legacy quality')
     manifest_path = project.root / captures[0]['capture_manifest']
     manifest = read(manifest_path)
     sample, = manifest['snapshots']
@@ -249,14 +244,25 @@ def test_legacy_wrist_blur_is_rechecked_from_sealed_capture(tmp_path, covered):
             for file in record.get('input_files', []):
                 file['sha256'] = sha(project.root / file['path'])
     for image in evidence['images']:
-        if image.get('capture_manifest'):
+        if image.get('capture_manifest') == captures[0]['capture_manifest']:
             reasons = ['capture_quality_not_static']
             if image['camera'] == 'wrist':
                 reasons.append('blur_or_textureless_image')
             image['capture_quality_reasons'] = reasons
             image['exclusion_reasons'] = ['unbound_capture_calibration', *reasons]
     project.write_evidence(evidence)
-    protected = (manifest_path, metadata_path, state_path, project.root/'input/evidence.yaml')
+    return manifest_path, metadata_path, state_path, project.root/'input/evidence.yaml'
+
+
+@pytest.mark.parametrize('covered', [True, False])
+def test_legacy_wrist_blur_is_rechecked_from_sealed_capture(tmp_path, covered):
+    from real2sim_builder.agent_workspace import _setup, bind_observations, initial_capture_availability
+    from real2sim_builder.candidate import Candidate
+    from real2sim_builder.files import sha
+    from robot_learning_workbench.ui.session_operations import saved_snapshots
+
+    project, _, captures = scene_prepare_fixture(tmp_path, 'sealed legacy quality')
+    protected = _seal_legacy_wrist_blur(project, captures, covered=covered)
     before = [sha(file) for file in protected]
 
     rows, errors = saved_snapshots(project)
@@ -269,6 +275,157 @@ def test_legacy_wrist_blur_is_rechecked_from_sealed_capture(tmp_path, covered):
         bound, issues = bind_observations(project, candidate.scene, context)
         assert not issues and set(bound['view_registrations']) == set(context['training_ids'])
     assert [sha(file) for file in protected] == before
+
+
+@pytest.mark.parametrize('shared_archive', [False, True])
+def test_workspace_freezes_legacy_capture_proof_without_holdout(tmp_path, monkeypatch, shared_archive):
+    from shutil import copytree
+    from pathlib import Path
+    from real2sim_builder.agent_workspace import bind_observations, freeze_inputs
+    from real2sim_builder.capture import import_snapshots
+    from real2sim_builder.files import read, sha
+    from real2sim_builder.observations import rechecked_blur_images, registered_images
+    import test_capture_sensor_contract as sensor
+
+    project, _, captures = scene_prepare_fixture(tmp_path, 'capture proof')
+    manifest_path, *_ = _seal_legacy_wrist_blur(project, captures)
+    rgb = sensor._rgb()
+    monkeypatch.setattr(sensor, '_rgb', lambda: 255 - rgb)
+    model, mapper = sensor._robot(tmp_path)
+    independent = sensor._write_snapshot(tmp_path, model, mapper, paired=False, bound=False,
+                                         sequence=2, position=2100)
+    import_snapshots(project, independent)
+    evidence = project.read_evidence(resolve=False)
+    training = {row['id'] for row in captures}
+    holdout = [row for row in evidence['images'] if row.get('snapshot_id') and row['id'] not in training]
+    assert len(holdout) == 2
+    withheld = project.root / holdout[0]['capture_manifest']
+    withheld_sha = sha(withheld)
+    if shared_archive:
+        manifest = read(manifest_path)
+        entry, = read(withheld)['snapshots']
+        copytree(withheld.parent, manifest_path.parent/'held_member')
+        manifest['snapshots'].append({**entry, 'path':'held_member'})
+        write(manifest_path, manifest)
+        for record in evidence['capture_sessions']:
+            if record['path'] == captures[0]['capture_manifest']:
+                record['sha256'] = sha(manifest_path)
+        for row in holdout:
+            row['capture_manifest'] = captures[0]['capture_manifest']
+            row['path'] = (manifest_path.parent/'held_member'/Path(row['path']).name).relative_to(project.root).as_posix()
+    for row in holdout:
+        row['split'] = 'validation'
+    project.write_evidence(evidence)
+    current = [row for row in project.evidence['images'] if row['id'] in training]
+    assert rechecked_blur_images(project, current) == training
+    context = {'refit': False, 'training_ids': sorted(training), 'comparison_ids': [],
+               'reserved_reference_ids': [row['id'] for row in holdout],
+               'scene_state': captures[0]['scene_state_id'], 'capture_layouts': [],
+               'input_image_ids': [*training, *(row['id'] for row in holdout)]}
+    workspace = tmp_path/'work'
+    freeze_inputs(project, project.scene, context, workspace, {})
+    frozen = Project(workspace/'inputs/scenes/experiment', read_only=True)
+    record, = frozen.evidence['capture_sessions']
+    assert record['path'] == captures[0]['capture_manifest']
+    assert record['sha256'] == sha(frozen.root/record['path'])
+    assert (record['sha256'] == sha(manifest_path)) is not shared_archive
+    assert read(frozen.root/record['path'])['snapshots'] == read(manifest_path)['snapshots'][:1]
+    images = frozen.evidence['images']
+    assert {row['id'] for row in images} == training
+    assert rechecked_blur_images(frozen, images) == training
+    bound, needs = bind_observations(frozen, project.scene, context, training_only=True)
+    rows, _, _ = registered_images(frozen, scene=bound)
+    assert not needs and {row['id'] for row in rows} == training
+    assert all(not (frozen.root/row['path']).exists() for row in holdout)
+    assert not (frozen.root/withheld.relative_to(project.root)).exists()
+    assert withheld_sha not in str(frozen.evidence)
+    if shared_archive:
+        assert sha(manifest_path) not in str(frozen.evidence)
+
+
+@pytest.mark.parametrize('preloaded', [True, False], ids=['gravity-first', 'fresh'])
+def test_b10_native_comparison_with_clean_gl_environment(tmp_path, preloaded):
+    import os
+    import subprocess
+    import sys
+
+    project, _, captures = scene_prepare_fixture(tmp_path, 'B-10 comparison', inertial=True)
+    inputs = tmp_path/'inputs.json'
+    write(inputs, {'root': str(project.root), 'captures': captures, 'output': str(tmp_path/'comparison'),
+                   'preloaded': preloaded})
+    script = """
+import json
+import os
+import sys
+from dataclasses import asdict
+from pathlib import Path
+
+import numpy as np
+from real2sim_builder.agent_workspace import bind_observations
+from real2sim_builder.calibration.geometry import link_transforms
+from real2sim_builder.project import Project
+from real2sim_builder.scene import local_path
+from real2sim_builder.validation import alignment_metrics
+from robot_learning_workbench.robot.calibration import EffectiveJointCalibration, GravityTorques, JOINTS
+from robot_learning_workbench.robot.effective_profile import (
+    SCHEMA, DeviceJointAdapter, _gravity_identity, _mapping_identity,
+)
+
+assert 'mujoco' not in sys.modules and os.getenv('MUJOCO_GL') is None
+request = json.loads(Path(sys.argv[1]).read_text())
+project = Project(request['root'])
+scene = project.scene
+model = scene['robot_model']
+urdf = local_path(project.root, model['path'])
+if not request['preloaded']:
+    # Obtain the identity in a separate process so the local renderer must
+    # initialize before the first import in observation_scene().
+    import subprocess
+    identity = subprocess.check_output([sys.executable, '-B', '-c',
+        'import sys; from robot_learning_workbench.robot.calibration import GravityTorques; '
+        'from robot_learning_workbench.robot.effective_profile import _gravity_identity; '
+        'print(_gravity_identity(GravityTorques(sys.argv[1])))', str(urdf)], text=True).strip()
+else:
+    identity = _gravity_identity(GravityTorques(urdf))
+profile = {'schema': SCHEMA, 'device_id': 'fixture', 'profile_name': 'B-10',
+           'mapping_identity': _mapping_identity(model['mapping']), 'gravity_identity': identity,
+           'profile': asdict(EffectiveJointCalibration(
+               offset_rad=(.06,.03,0.,0.,0.), sag_rad_per_nm=(0.,-.06,-.03,0.,0.)))}
+scene['reconstruction_state']['device_joint_calibration'] = profile
+captures = request['captures']
+if request['preloaded']:
+    adapter = DeviceJointAdapter(profile, urdf, np.eye(4), model['mapping'])
+    adapter.apply(captures[0]['q_measured'])
+    assert 'mujoco' in sys.modules and os.getenv('MUJOCO_GL') is None
+context = {'refit': False, 'training_ids': [row['id'] for row in captures], 'comparison_ids': [],
+           'scene_state': captures[0]['scene_state_id'], 'capture_layouts': []}
+bound, issues = bind_observations(project, scene, context)
+assert not issues, issues
+folder = Path(request['output'])
+result = alignment_metrics(project, bound, folder, {'partial_views': True})
+assert {row['camera_type'] for row in result['images']} == {'side', 'wrist'}, result['needs']
+assert not result['needs']
+adapter = DeviceJointAdapter(profile, urdf, np.eye(4), model['mapping'])
+for row in result['images']:
+    original = next(item for item in captures if item['id'] == row['image_id'])
+    measured = original['q_measured']
+    assert row['q_measured'] == measured
+    corrected = adapter.apply(measured)
+    assert not np.allclose(corrected, measured)
+    pose = link_transforms(urdf, dict(zip(JOINTS, corrected)))['link_5']
+    np.testing.assert_allclose(row['render_context']['T_world_robot_links']['robot_link_link_5'], pose)
+    assert np.isfinite([row['mae'], row['rmse'], row['edge_iou']]).all()
+    for name in ('sim.png', 'side_by_side.png', 'overlay.png'):
+        assert (folder/'previews'/row['image_id']/name).stat().st_size > 0
+if request['preloaded']:
+    assert os.getenv('MUJOCO_GL') is None
+assert (folder/'metrics.json').is_file()
+"""
+    env = {key: value for key, value in os.environ.items() if key not in (
+        'MUJOCO_GL', 'PYOPENGL_PLATFORM', 'LIBGL_ALWAYS_SOFTWARE', '__EGL_VENDOR_LIBRARY_FILENAMES')}
+    child = subprocess.run([sys.executable, '-B', '-c', script, str(inputs)],
+                           env=env, capture_output=True, text=True, timeout=60)
+    assert child.returncode == 0, child.stdout + child.stderr
 
 
 @pytest.mark.parametrize('refit', [False, True])
@@ -665,7 +822,7 @@ def test_initial_saves_visual_asset_with_unfinished_sibling_and_no_camera(tmp_pa
     assert scene['objects'][0].get('collision_enabled', True)
     rmtree(project.root)
     other = Project.create(tmp_path/'scenes', 'reuse after deletion')
-    assert library_action(other, 'list')['assets'] == [asset]
+    assert library_action(other, 'list')['assets'] == [{**asset, 'scope': 'shared'}]
     library_action(other, 'instantiate', manifest=asset['manifest'], candidate='reuse', object_id='from_library')
     reused, = Candidate(other, 'reuse').scene['objects']
     assert reused['object_asset']['version'] == asset['version']

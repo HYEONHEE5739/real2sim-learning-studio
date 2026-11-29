@@ -40,7 +40,8 @@ def load_asset_view(project, manifest):
 
 def library_action(project,action,**args):
     """Explicit UI adapter to existing immutable Asset/Candidate APIs."""
-    from .object_assets import list_object_assets,register_object_asset,publish_object_asset,instance_operation
+    from .object_assets import (archive_object_asset, instance_operation, list_object_assets,
+                                publish_object_asset, register_object_asset)
     from .candidate import Candidate,catalog_candidates
     if action=='list':
         assets, seen = [], set()
@@ -52,11 +53,13 @@ def library_action(project,action,**args):
                 if identity in seen:
                     continue
                 seen.add(identity)
-            assets.append(row)
+            scope = 'shared' if Path(row['manifest']).parts[:3] == ('..', '..', 'object_assets') else 'local'
+            assets.append({**row, 'scope': scope})
         return {'assets':assets,'candidates':[folder.name for folder,_ in catalog_candidates(project)]}
     if action=='preview':return load_asset_view(project,args['manifest'])
     if action=='register':return register_object_asset(project,args['path'],asset_id=args['asset_id'])
     if action=='publish':return publish_object_asset(project,args['manifest'])
+    if action=='archive':return archive_object_asset(project,args['manifest'])
     if action in('instantiate','assign'):
         candidate=Candidate(project,args['candidate'])if (project.root/'scratch/agent'/args['candidate']/'candidate.json').exists()else Candidate.create(project,args['candidate'])
         candidate.require_open()

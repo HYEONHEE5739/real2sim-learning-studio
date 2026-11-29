@@ -245,3 +245,82 @@ d.collision_only.click();assert d.view.state['show_visual']and not d.view.state[
 d.close();app.processEvents()
 ''')
     assert all(sha((p.root/red['manifest']).parent/f)==h for f,h in before.items())
+
+
+def test_library_dialog_labels_tooltips_and_confirms_shared_archive(tmp_path):
+    import os
+    from pathlib import Path
+    import subprocess
+    import sys
+    from real2sim_builder.project import Project
+    from real2sim_builder.object_assets import register_object_asset
+    from test_object_assets import asset_fixture
+
+    project = Project.create(tmp_path/'scenes', 'Library storage controls')
+    source = asset_fixture(tmp_path/'shape')
+    public = register_object_asset(project, source, asset_id='block')
+    local = register_object_asset(project, source, asset_id='block', project_only=True)
+    assert public['version'] == 'v001' and local['version'] == 'v002'
+    code = '''
+import sys, time
+from PyQt6.QtCore import QProcess, QTimer
+from PyQt6.QtWidgets import QApplication, QLabel, QMessageBox
+from robot_learning_workbench.ui.object_library import ObjectLibraryDialog
+
+app = QApplication([])
+dialog = ObjectLibraryDialog(sys.argv[1], sys.argv[2])
+def settle():
+    deadline = time.monotonic()+12
+    while True:
+        app.processEvents()
+        if dialog.job.process.state() == QProcess.ProcessState.NotRunning:
+            app.processEvents()
+            if dialog.job.process.state() == QProcess.ProcessState.NotRunning:
+                return
+        assert time.monotonic() < deadline, dialog.status.text()
+        time.sleep(.01)
+
+settle()
+assert [dialog.items.item(i).text() for i in range(dialog.items.count())] == ['[공용] block','[로컬] block']
+assert 'Codex에 자동 전달' in dialog.action_help.text()
+assert dialog.candidate.lineEdit().placeholderText() and 'cup_1' in dialog.object_id.placeholderText()
+for control in (dialog.candidate, dialog.object_id, dialog.add, dialog.assign, dialog.register,
+                dialog.publish, dialog.refresh, dialog.archive, dialog.search, dialog.version):
+    assert control.toolTip()
+guide_labels = []
+def read_guide():
+    guide = app.activeModalWidget()
+    guide_labels.extend(label.text() for label in guide.findChildren(QLabel))
+    guide.reject()
+QTimer.singleShot(0, read_guide)
+dialog.action_guide.click()
+assert '현재 Scene Candidate' in guide_labels and '새 인스턴스 / 기존 Object ID' in guide_labels
+for control in (dialog.add, dialog.assign, dialog.register, dialog.publish, dialog.refresh, dialog.archive):
+    assert control.text() in guide_labels and control.toolTip() in guide_labels
+dialog.items.setCurrentRow(1)
+settle()
+assert dialog.publish.isEnabled() and not dialog.archive.isEnabled()
+dialog.items.setCurrentRow(0)
+settle()
+assert dialog.archive.isEnabled() and not dialog.publish.isEnabled()
+questions = []
+def cancel(*args):
+    questions.append(args[2])
+    return QMessageBox.StandardButton.Cancel
+QMessageBox.question = cancel
+dialog.archive.click()
+assert questions and '보관함' in questions[0] and dialog.items.count() == 2
+QMessageBox.question = lambda *a: QMessageBox.StandardButton.Yes
+dialog.archive.click()
+settle()
+assert [dialog.items.item(i).text() for i in range(dialog.items.count())] == ['[로컬] block'], dialog.status.text()
+dialog.close()
+'''
+    qt = Path('workbench_runs/runtime/qt/bin/python3.11').absolute()
+    env = dict(os.environ, QT_QPA_PLATFORM='offscreen', XDG_CONFIG_HOME=str(tmp_path/'qt-settings'))
+    env.pop('PYTHONHOME', None)
+    result = subprocess.run([str(qt),'-B','-c',code,str(project.root),sys.executable],
+                            env=env, text=True, capture_output=True, timeout=35)
+    assert result.returncode == 0, result.stdout+result.stderr
+    assert (project.workspace/'object_assets/_archive_old_objects/workspace/block/v001/manifest.json').is_file()
+    assert (project.root/local['manifest']).is_file()

@@ -1,7 +1,7 @@
 """Workspace Library UI; all USD/disk mutations use the existing backend job."""
 from PyQt6.QtCore import Qt,QProcess,QTimer
 from PyQt6.QtGui import QIcon,QPixmap
-from PyQt6.QtWidgets import QDialog,QVBoxLayout,QHBoxLayout,QLineEdit,QListWidget,QListWidgetItem,QLabel,QComboBox,QPushButton,QFileDialog,QInputDialog,QSlider,QSpinBox,QGridLayout,QWidget,QScrollArea,QSizePolicy
+from PyQt6.QtWidgets import QDialog,QDialogButtonBox,QFormLayout,QVBoxLayout,QHBoxLayout,QLineEdit,QListWidget,QListWidgetItem,QLabel,QComboBox,QPushButton,QFileDialog,QInputDialog,QSlider,QSpinBox,QGridLayout,QWidget,QScrollArea,QSizePolicy,QMessageBox
 from .jobs import BackendJob
 from .asset_viewport import AssetViewport
 
@@ -36,13 +36,36 @@ class ObjectLibraryDialog(QDialog):
         self.advanced_details=QLabel();self.advanced_details.setWordWrap(True);self.advanced_details.setTextFormat(Qt.TextFormat.PlainText)
         self.advanced_details.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Preferred)
         self.advanced_details.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse);wire.addWidget(self.advanced_details,3,0,1,4)
+        self.action_help = QLabel('새로 생성 시 공용 Library 자산이 Codex에 자동 전달되므로, 특정 모델을 강제로 지정할 때만 아래 Candidate 버튼을 사용하세요.')
+        self.action_help.setWordWrap(True)
+        help_row = QHBoxLayout()
+        layout.addLayout(help_row)
+        help_row.addWidget(self.action_help, 1)
+        self.action_guide = QPushButton('버튼 설명')
+        self.action_guide.setToolTip('아래 입력칸과 버튼의 사용법을 한 곳에서 봅니다.')
+        self.action_guide.clicked.connect(self.show_action_guide)
+        help_row.addWidget(self.action_guide)
         row=QHBoxLayout();layout.addLayout(row);self.candidate=QComboBox();self.candidate.setEditable(True);row.addWidget(QLabel('현재 Scene Candidate'));row.addWidget(self.candidate)
-        self.object_id=QLineEdit();self.object_id.setPlaceholderText('새 인스턴스 / 기존 Object ID');row.addWidget(self.object_id)
+        self.candidate.lineEdit().setPlaceholderText('대상 작업 후보 이름')
+        self.object_id=QLineEdit();self.object_id.setPlaceholderText('새 인스턴스 / 기존 Object ID (예: cup_1)');row.addWidget(self.object_id)
         self.add=QPushButton('Candidate에 추가');row.addWidget(self.add);self.assign=QPushButton('기존 Object 버전 지정');row.addWidget(self.assign)
         actions=QHBoxLayout();layout.addLayout(actions);self.register=QPushButton('새 USDA 등록');self.publish=QPushButton('Library에 게시');self.refresh=QPushButton('새로고침')
-        for b in(self.register,self.publish,self.refresh):actions.addWidget(b)
+        self.archive = QPushButton('보관함으로 이동')
+        for b in(self.register,self.publish,self.refresh,self.archive):actions.addWidget(b)
+        self.search.setToolTip('공용 자산과 현재 프로젝트의 로컬 자산을 이름으로 검색합니다.')
+        self.version.setToolTip('미리보기와 Candidate 연결에 사용할 버전을 선택합니다.')
+        self.candidate.setToolTip('선택한 모델을 연결할 Scene 작업 후보(Candidate)의 이름입니다.')
+        self.candidate.lineEdit().setToolTip(self.candidate.toolTip())
+        self.object_id.setToolTip('Scene에서 부를 새 물체 이름 또는 이미 배치된 Object ID를 입력합니다. 예: cup_1, red_block_1')
+        self.add.setToolTip('입력한 이름으로 새 물체를 Draft에 추가합니다. 배치하기 전에 선택한 모델과 버전을 고정할 때 사용합니다.')
+        self.assign.setToolTip('이미 배치된 물체의 위치와 회전을 유지하면서 선택한 3D 모델 버전을 연결합니다.')
+        self.register.setToolTip('PC의 .usda 파일을 공용 Library에 등록합니다. 이미 있는 Asset ID를 입력하면 수정본을 다음 버전으로 등록합니다.')
+        self.publish.setToolTip('현재 프로젝트의 로컬 자산을 공용 Library에 복사해 다른 Scene에서도 재사용할 수 있게 합니다.')
+        self.refresh.setToolTip('공용 Library와 현재 프로젝트의 로컬 자산 목록을 다시 불러옵니다.')
+        self.archive.setToolTip('선택한 공용 Asset ID의 모든 버전을 보관함으로 옮깁니다. 기존 Scene이나 Candidate가 참조하면 이동을 차단합니다.')
         self.status=QLabel();self.status.setWordWrap(True);layout.addWidget(self.status)
         self.job=BackendJob(python,self);self.job.finished.connect(self.received);self.job.log.connect(self.status.setText)
+        self.job.process.stateChanged.connect(self.update_library_actions)
         self.search.textChanged.connect(self.populate);self.items.currentItemChanged.connect(self.choose);self.version.currentIndexChanged.connect(self.preview)
         self.collision_mode.currentIndexChanged.connect(self.display_changed);self.opacity.valueChanged.connect(self.display_changed)
         self.edge_mode.currentIndexChanged.connect(self.display_changed);self.feature_angle.valueChanged.connect(self.display_changed)
@@ -50,7 +73,32 @@ class ObjectLibraryDialog(QDialog):
         self.collision_only.toggled.connect(self.display_changed);self.advanced.toggled.connect(self.toggle_advanced)
         self.view.error.connect(self.status.setText);self.view.rendered.connect(self.thumbnail)
         self.add.clicked.connect(lambda:self.edit('instantiate'));self.assign.clicked.connect(lambda:self.edit('assign'));self.register.clicked.connect(self.register_usda);self.publish.clicked.connect(lambda:self.call('publish',manifest=self.manifest()));self.refresh.clicked.connect(lambda:self.call('list'))
+        self.archive.clicked.connect(self.confirm_archive)
+        self.update_library_actions()
         self.display_changed();self.call('list')
+    def show_action_guide(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle('Object Library · 버튼 설명')
+        dialog.resize(640, 340)
+        layout = QVBoxLayout(dialog)
+        form = QFormLayout()
+        layout.addLayout(form)
+        controls = [
+            ('현재 Scene Candidate', self.candidate),
+            ('새 인스턴스 / 기존 Object ID', self.object_id),
+            *((button.text(), button) for button in (
+                self.add, self.assign, self.register, self.publish, self.refresh, self.archive
+            )),
+        ]
+        for name, control in controls:
+            description = QLabel(control.toolTip())
+            description.setWordWrap(True)
+            form.addRow(name, description)
+        close = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        close.rejected.connect(dialog.reject)
+        layout.addWidget(close)
+        dialog.exec()
+        dialog.deleteLater()
     def call(self,action,**args):
         if self.job.process.state()!=QProcess.ProcessState.NotRunning:
             if action in('preview','list'):self.pending=(action,args)
@@ -59,17 +107,43 @@ class ObjectLibraryDialog(QDialog):
     def manifest(self):return self.version.currentData()
     def populate(self):
         self.items.clear();query=self.search.text().casefold()
-        for name in sorted({r['asset_id']for r in self.assets if query in r['asset_id'].casefold()}):
-            item=QListWidgetItem(name);item.setData(Qt.ItemDataRole.UserRole,name);self.items.addItem(item)
+        keys = {(row['asset_id'], row['scope']) for row in self.assets if query in row['asset_id'].casefold()}
+        for name, scope in sorted(keys, key=lambda key: (key[0], key[1] != 'shared')):
+            item = QListWidgetItem(f"[{'공용' if scope == 'shared' else '로컬'}] {name}")
+            item.setData(Qt.ItemDataRole.UserRole, (name, scope))
+            self.items.addItem(item)
     def choose(self,item,old=None):
         self.version.blockSignals(True);self.version.clear()
         if item:
+            name, scope = item.data(Qt.ItemDataRole.UserRole)
             for r in self.assets:
-                if r['asset_id']==item.data(Qt.ItemDataRole.UserRole):self.version.addItem(r['version']+(' · 손상'if r.get('error')else''),r['manifest'])
+                if (r['asset_id'], r['scope']) == (name, scope):
+                    self.version.addItem(r['version']+(' · 손상'if r.get('error')else''),r['manifest'])
         self.version.blockSignals(False);self.preview()
     def preview(self):
+        self.update_library_actions()
         self.view.load(None);self.details.setText('선택한 버전 검증/로딩 중…');self.advanced_details.clear();self.advanced_details.setToolTip('')
         if self.manifest():self.call('preview',manifest=self.manifest())
+        else:self.details.setText('Object를 선택하세요.')
+    def update_library_actions(self, *_):
+        selected = self.items.currentItem()
+        scope = selected.data(Qt.ItemDataRole.UserRole)[1] if selected else None
+        ready = bool(self.manifest()) and self.job.process.state() == QProcess.ProcessState.NotRunning
+        self.publish.setEnabled(ready and scope == 'local')
+        self.archive.setEnabled(ready and scope == 'shared')
+    def confirm_archive(self):
+        if not self.archive.isEnabled():
+            return
+        name, _ = self.items.currentItem().data(Qt.ItemDataRole.UserRole)
+        manifest = self.manifest()
+        answer = QMessageBox.question(
+            self, '공용 자산 보관',
+            f'{name}의 공용 버전 전체를 보관함으로 옮길까요? 파일은 보관함에 그대로 보존되고 활성 공용 목록에서 숨겨집니다.',
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            self.call('archive', manifest=manifest)
     def received(self,response):
         if self.closed:return
         if self.pending:

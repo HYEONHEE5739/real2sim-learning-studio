@@ -462,6 +462,63 @@ def view_coverage_issues(images, observed):
     return needs
 
 
+def _freeze_capture_sessions(project, trial, sessions, images, freeze):
+    """Copy the sealed validation dependencies for whole, authorized snapshots."""
+    from .capture import snapshot_metadata
+
+    allowed = {}
+    for image in images:
+        if image.get('capture_manifest') and image.get('snapshot_id'):
+            snapshots = allowed.setdefault(image['capture_manifest'], {})
+            snapshots.setdefault(image['snapshot_id'], set()).add(image['path'])
+
+    frozen = []
+    for session in sessions:
+        relative = session['path']
+        if relative not in allowed:
+            continue
+        source = local_path(project.root, relative)
+        manifest = read(source)
+        if sha(source) != session['sha256']:
+            raise ValueError('Capture manifest SHA changed: ' + relative)
+        if manifest.get('schema') != 'real2sim.snapshot/1':
+            continue
+
+        selected = []
+        for entry in manifest['snapshots']:
+            paths = allowed[relative].get(entry['id'])
+            if not paths:
+                continue
+            folder = local_path(source.parent, entry['path'])
+            metadata = snapshot_metadata(folder)
+            raw_paths = {local_path(folder, row['path']).relative_to(project.root).as_posix()
+                         for row in metadata['images']}
+            if not raw_paths.issubset(paths):
+                continue
+            freeze((folder / 'COMPLETE').relative_to(project.root).as_posix())
+            freeze((folder / 'metadata.json').relative_to(project.root).as_posix(), entry['metadata_sha256'])
+            for name, expected in metadata['files'].items():
+                member = local_path(folder, name).relative_to(project.root).as_posix()
+                freeze(member, expected)
+            selected.append(entry)
+
+        if not selected:
+            continue
+        freeze((source.parent / 'COMPLETE').relative_to(project.root).as_posix())
+        for name, expected in manifest['files'].items():
+            member = local_path(source.parent, name).relative_to(project.root).as_posix()
+            freeze(member, expected)
+        if len(selected) == len(manifest['snapshots']):
+            freeze(relative, session['sha256'])
+        else:
+            # A shared manifest can contain held-out IDs and file hashes.
+            # The Preview index pins a projection of the authorized members.
+            write(trial / relative, {**manifest, 'snapshots': selected})
+        frozen.append({'id': session['id'], 'schema': manifest['schema'], 'path': relative,
+                       'sha256': sha(trial / relative)})
+    return frozen
+
+
 def freeze_inputs(project, seed, context, workspace, catalogue):
     """Copy verified bytes into a portable, read-only input Project for trials."""
     from mimetypes import guess_type
@@ -519,8 +576,6 @@ def freeze_inputs(project, seed, context, workspace, catalogue):
     images = [row for row in evidence['images'] if row['id'] in training] + phones + references + appearance
     for row in images:
         freeze(row['path'], row['sha256'])
-        if row.get('capture_manifest'):
-            freeze(row['capture_manifest'])
         baseline = row.get('runtime_baseline_ref')
         if baseline:
             freeze(baseline['path'], baseline['sha256'])
@@ -541,6 +596,9 @@ def freeze_inputs(project, seed, context, workspace, catalogue):
             draw.text((x + 8, y + 237), f'View {index + 1}: {row["camera"]}', fill='white')
         sheet.save(inputs / 'phone_views.png')
     subset = {'images': images, 'motions': [], 'videos': [], 'landmarks': [], 'masks': []}
+    if capture_sessions := _freeze_capture_sessions(project, trial, registered.get('capture_sessions', []),
+                                                    (row for row in images if row['id'] in training), freeze):
+        subset['capture_sessions'] = capture_sessions
     optional_issues = []
     for kind in ('documents', 'robot_inputs', 'videos'):
         for row in registered.get(kind, []):
@@ -1249,6 +1307,11 @@ def run_workspace(project, *, candidate, config, scene_state, refit_only):
     baseline_results = None
     recovering_submission = False
     try:
+        fitting = config.get('fitting', {})
+        if fitting.get('engine', 'mujoco') == 'mujoco':
+            from .rendering import DEFAULT_MUJOCO_RENDERER, configure_if_compatible
+            # B-10 can import MuJoCo during input preparation, before any RGB rendering.
+            configure_if_compatible(fitting.get('renderer', DEFAULT_MUJOCO_RENDERER))
         if not previous:
             write(root / 'reconstruction-config.yaml', {**config, 'agent_real2sim': True})
             write(report_path, {**report, 'status': 'RUNNING',

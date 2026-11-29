@@ -409,3 +409,45 @@ def test_reusing_legacy_shared_version_records_it_before_a_later_deletion(tmp_pa
     rmtree((project.root/previous['manifest']).resolve().parent)
     Image.new('RGB', (4, 4), 'blue').save(source.parent/'texture.png')
     assert register_object_asset(project, source, asset_id='block')['version'] == 'v002'
+
+
+def test_archive_shared_asset_checks_other_projects_and_preserves_version_history(tmp_path):
+    from PIL import Image
+    from real2sim_builder.asset_view import library_action
+    from real2sim_builder.object_assets import instance_operation, register_object_asset
+
+    first = Project.create(tmp_path/'scenes', 'Library owner')
+    second = Project.create(tmp_path/'scenes', 'Another Scene')
+    source = asset_fixture(tmp_path/'source')
+    v1 = register_object_asset(first, source, asset_id='cup')
+    original = sha(first.root/v1['manifest'])
+    revised = asset_fixture(tmp_path/'revised')
+    Image.new('RGB', (4, 4), 'blue').save(revised.parent/'texture.png')
+    v2 = register_object_asset(first, revised, asset_id='cup')
+    assert v2['version'] == 'v002' and sha(first.root/v1['manifest']) == original
+    local = register_object_asset(first, source, asset_id='local_cup', project_only=True)
+
+    rows = library_action(first, 'list')['assets']
+    assert {(row['asset_id'], row['scope']) for row in rows} == {('cup','shared'), ('local_cup','local')}
+    with pytest.raises(ValueError, match='공용'):
+        library_action(first, 'archive', manifest=local['manifest'])
+    owner = Candidate.create(second, 'uses_cup')
+    owner.edit([instance_operation(second, v1['manifest'], 'cup_on_table')])
+    with pytest.raises(ValueError, match='기존 Scene/Candidate'):
+        library_action(first, 'archive', manifest=v2['manifest'])
+    assert sha(first.root/v1['manifest']) == original
+
+    # Removing the test Candidate frees the shared ID.
+    import shutil
+    shutil.rmtree(owner.root)
+    result = library_action(first, 'archive', manifest=v2['manifest'])
+    archive = first.workspace/result['archive']
+    assert result['versions'] == ['v001','v002']
+    assert sha(archive/'v001/manifest.json') == original
+    assert list(archive.glob('v*/manifest.json')) and (first.root/local['manifest']).is_file()
+    assert [row['asset_id'] for row in library_action(first, 'list')['assets']] == ['local_cup']
+    v3 = register_object_asset(first, revised, asset_id='cup')
+    assert v3['version'] == 'v003'
+    library_action(first, 'archive', manifest=v3['manifest'])
+    assert sorted(p.name for p in archive.iterdir()) == ['v001','v002','v003']
+    assert sha(archive/'v001/manifest.json') == original

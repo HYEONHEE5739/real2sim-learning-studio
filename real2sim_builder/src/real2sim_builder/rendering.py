@@ -6,9 +6,11 @@ Blender worker is invoked only through an already installed executable.
 import sys
 from contextlib import contextmanager,ExitStack
 
+DEFAULT_MUJOCO_RENDERER = 'software-egl'
+
 
 @contextmanager
-def render_views(factory,root,scratch,image_records=(),mode='software-egl'):
+def render_views(factory,root,scratch,image_records=(),mode=DEFAULT_MUJOCO_RENDERER):
     """One native context: reuse sensors, release each requested photo view.
 
     Both engines receive the same metadata-selected transient description.
@@ -407,20 +409,43 @@ import numpy as np
 from .project import local_path
 
 
-def configure(mode):
-    modes={'egl':'egl','software-egl':'egl','osmesa':'osmesa'}
-    if mode not in modes:raise ValueError('Unsupported renderer')
-    if 'mujoco' in sys.modules:
-        if os.environ.get('MUJOCO_GL')!=modes[mode] or (os.environ.get('LIBGL_ALWAYS_SOFTWARE')=='1')!=(mode=='software-egl'):
-            raise RuntimeError('Change renderer in a new worker process')
-        return
-    os.environ['MUJOCO_GL']=modes[mode]
-    if mode=='software-egl':
-        os.environ['LIBGL_ALWAYS_SOFTWARE']='1'
-        mesa='/usr/share/glvnd/egl_vendor.d/50_mesa.json'
-        if Path(mesa).is_file():os.environ['__EGL_VENDOR_LIBRARY_FILENAMES']=mesa
+_MUJOCO_BACKENDS = {'egl': 'egl', 'software-egl': 'egl', 'osmesa': 'osmesa'}
+
+
+def _set_mujoco_environment(environment, backend, software):
+    environment['MUJOCO_GL'] = environment['PYOPENGL_PLATFORM'] = backend
+    if software:
+        environment['LIBGL_ALWAYS_SOFTWARE'] = '1'
+        mesa = '/usr/share/glvnd/egl_vendor.d/50_mesa.json'
+        if Path(mesa).is_file():
+            environment['__EGL_VENDOR_LIBRARY_FILENAMES'] = mesa
     else:
-        os.environ.pop('LIBGL_ALWAYS_SOFTWARE',None);os.environ.pop('__EGL_VENDOR_LIBRARY_FILENAMES',None)
+        environment.pop('LIBGL_ALWAYS_SOFTWARE', None)
+        environment.pop('__EGL_VENDOR_LIBRARY_FILENAMES', None)
+
+
+def mujoco_environment(mode):
+    environment = os.environ.copy()
+    _set_mujoco_environment(environment, _MUJOCO_BACKENDS[mode], mode == DEFAULT_MUJOCO_RENDERER)
+    return environment
+
+
+def configure_if_compatible(mode):
+    """Set the GL backend before importing MuJoCo, or require an isolated worker."""
+    if mode not in _MUJOCO_BACKENDS:
+        raise ValueError('Unsupported renderer')
+    backend = _MUJOCO_BACKENDS[mode]
+    software = mode == DEFAULT_MUJOCO_RENDERER
+    if 'mujoco' in sys.modules:
+        return (os.environ.get('MUJOCO_GL') == backend
+                and (os.environ.get('LIBGL_ALWAYS_SOFTWARE') == '1') == software)
+    _set_mujoco_environment(os.environ, backend, software)
+    return True
+
+
+def configure(mode):
+    if not configure_if_compatible(mode):
+        raise RuntimeError('Change renderer in a new worker process')
 
 
 def render_scene(scene, *, copy_static=True):
@@ -482,7 +507,7 @@ def mujoco_display_rgb(rgb):
 
 
 class Renderer:
-    def __init__(self,scene,root,scratch,mode='software-egl'):
+    def __init__(self,scene,root,scratch,mode=DEFAULT_MUJOCO_RENDERER):
         from .exporters.mjcf import export
         scene=render_scene(scene)
         self.mode=mode

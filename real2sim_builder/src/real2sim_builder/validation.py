@@ -588,18 +588,67 @@ def check(scene,root,mjcf,usd):
             'scope':'exported structural geometry/camera parity; not Isaac runtime/photometric parity'}
 
 
+def _compare_in_mujoco_worker(project, scene, folder, options, mode):
+    """Start with a fresh GL environment when the caller already loaded MuJoCo."""
+    import subprocess
+    import sys
+    from tempfile import TemporaryDirectory
+    from .files import read, write
+    from .rendering import mujoco_environment
+
+    folder = Path(folder).resolve()
+    with TemporaryDirectory(prefix='real2sim-mujoco-compare-') as scratch:
+        request = Path(scratch) / 'request.json'
+        error_path = request.with_name('error.json')
+        write(request, {'project': str(project.root), 'read_only': project.read_only,
+                        'scene': scene, 'folder': str(folder), 'options': options})
+        child = subprocess.run(
+            [sys.executable, '-B', '-m', 'real2sim_builder.validation', str(request)],
+            env=mujoco_environment(mode), capture_output=True, text=True,
+            timeout=options.get('native_timeout_s'),
+        )
+        if child.returncode:
+            if error_path.is_file():
+                error = read(error_path)
+                error_type = {'InterruptedError': InterruptedError, 'ValueError': ValueError,
+                              'PermissionError': PermissionError}.get(error['type'], RuntimeError)
+                raise error_type(error['message'])
+            raise RuntimeError(f'MuJoCo comparison worker exited {child.returncode}: {child.stderr[-4000:]}')
+        return read(folder / 'metrics.json')
+
+
+def _mujoco_comparison_worker(request_path):
+    from .files import read, write
+    from .project import Project
+    from .rendering import DEFAULT_MUJOCO_RENDERER, configure
+
+    request = read(request_path)
+    try:
+        configure(request['options'].get('renderer', DEFAULT_MUJOCO_RENDERER))
+        project = Project(request['project'], read_only=request['read_only'])
+        alignment_metrics(project, request['scene'], Path(request['folder']), request['options'])
+    except Exception as error:
+        write(request_path.with_name('error.json'), {'type': type(error).__name__, 'message': str(error)})
+        raise
+
+
 def alignment_metrics(project,scene,folder,options=None):
     """Common per-view metrics/overlays for every backend, with honest units."""
-    if (options or{}).get('engine','mujoco')=='isaac'and 'renderer_factory'not in(options or{}):
+    options = options or {}
+    if options.get('engine','mujoco')=='isaac' and 'renderer_factory'not in options:
         from .isaac_render import run_job
         return run_job(project,scene,folder,options,'compare')
     from PIL import Image,ImageOps
-    from .rendering import Renderer,partial_render_scene,render_scene,render_views
+    from .rendering import (DEFAULT_MUJOCO_RENDERER, Renderer, configure_if_compatible,
+                            partial_render_scene, render_scene, render_views)
+    mode = options.get('renderer', DEFAULT_MUJOCO_RENDERER)
+    if 'renderer_factory' not in options and not configure_if_compatible(mode):
+        return _compare_in_mujoco_worker(project, scene, folder, options, mode)
     from .capture import observation_scene
     from .observations import registered_images,camera_type,annotation_evidence
     from .scene import local_path,world_pose,validate
     from .files import write
-    options=options or{};images,state,needs=registered_images(project,scene=scene)
+    images,state,needs=registered_images(project,scene=scene)
     if options.get('training_only'):
         images=[image for image in images if image['split']=='train']
     from .observations import _record_holdout_usage
@@ -609,7 +658,7 @@ def alignment_metrics(project,scene,folder,options=None):
     if omitted:
         needs.append('Unfinished objects omitted from preview: ' + ', '.join(sorted(omitted)))
     result=[]
-    with render_views(options.get('renderer_factory',Renderer),project.root,folder/'native',project.scene_evidence(scene)['images'],options.get('renderer','software-egl'))as render_view:
+    with render_views(options.get('renderer_factory',Renderer),project.root,folder/'native',project.scene_evidence(scene)['images'],mode)as render_view:
         for image in images:
             project.checkpoint()
             try:
@@ -656,3 +705,9 @@ def alignment_metrics(project,scene,folder,options=None):
             'independent_verification':False,'final_independent_test':'NOT_RECORDED',
             'camera_quality':camera_quality(result,options.get('camera_quality'))}
     write(folder/'metrics.json',report);return report
+
+
+if __name__ == '__main__':
+    import sys
+
+    _mujoco_comparison_worker(Path(sys.argv[1]))
