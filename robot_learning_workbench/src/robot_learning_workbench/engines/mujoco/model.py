@@ -5,7 +5,7 @@ Native position servos: https://mujoco.readthedocs.io/en/3.3.7/XMLreference.html
 No engine wrapper, SDK, IK, task runner or original repository runtime access.
 """
 from pathlib import Path
-from ...robot.calibration import execution_urdf,package_asset
+from ...robot.calibration import execution_urdf,mujoco_dynamics_urdf,package_asset
 from dataclasses import dataclass
 from collections.abc import Mapping
 import copy,hashlib,json,xml.etree.ElementTree as ET
@@ -246,7 +246,7 @@ def build_model(scene, prepared, *, projection_adapter=False, pose_only=False):
     objects={obj['id']:obj for obj in canonical['objects']};frames=scene.scene['frames']
     base=resolve_transform(frames,source='robot_base',target='world')
     urdf=execution_urdf(scene);collision=_collision_inputs(scene)
-    robot,limits,hashes=robot_xml(urdf,base,collision['finger_convex_parts'],collision['contact_pads'],pose_only=pose_only)
+    robot,limits,hashes=robot_xml(mujoco_dynamics_urdf(scene),base,collision['finger_convex_parts'],collision['contact_pads'],pose_only=pose_only)
     limits=np.asarray(limits)
     if np.any(initial<limits[:,0]) or np.any(initial>limits[:,1]):raise ValueError('Initial joints outside model limits')
     native_path=package_asset(scene,scene.scene['engines']['mujoco']['asset_path']);authored=ET.parse(native_path).getroot()

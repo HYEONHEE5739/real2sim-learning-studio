@@ -7,7 +7,7 @@ import numpy as np
 from ..data.native import DataError,atomic_json
 from .calibration import JOINTS,load_profile,mapper_from_scene
 from .devices import CameraReader,close_devices,DeviceError
-from .configuration import create_observer
+from .configuration import create_observer,follower_observation
 from .capture import observed_positions,Stability
 if TYPE_CHECKING:
     from ..recipe import PreparedRun
@@ -33,10 +33,18 @@ def open_inputs(plan: 'PreparedRun') -> tuple['Follower',dict[str,CameraReader]]
     from ..recipe import _plain
     from lerobot.cameras.opencv.configuration_opencv import OpenCVCameraConfig
     spec=_plain(plan.input_documents['device_profile'])
-    profile=load_profile(plan.resolved_inputs['calibration_profile']['path'],role=spec['role'])
+    selected=plan.resolved_inputs['calibration_profile']
+    path=Path(selected['path'])
+    profile=load_profile(path,expected_sha256=selected['files'][path.name],role=spec['role'])
     if plan.scene is not None:
-        if not spec.get('calibration_id'):raise ValueError('Explicit observation Calibration ID required')
-        mapper=mapper_from_scene(plan.scene,spec['calibration_id'],role=spec['role'],phase='device_observation')
+        if binding:=plan.resolved_inputs.get('device_observation_calibration'):
+            _,mapper=follower_observation(plan.scene,profile,binding['value'])
+            policy_camera_grids(plan.scene)
+            if 'camera_config' not in plan.input_documents:
+                raise ValueError('Real Evaluation requires explicit Side/Wrist cameras')
+        else:
+            if not spec.get('calibration_id'):raise ValueError('Explicit observation Calibration ID required')
+            mapper=mapper_from_scene(plan.scene,spec['calibration_id'],role=spec['role'],phase='device_observation')
         if mapper.profile['identity']!=profile['identity']:raise ValueError('Selected profile and Scene observation identity differ')
         profile=mapper.profile
     device=create_observer(spec,profile);cameras={}
@@ -51,6 +59,20 @@ def open_inputs(plan: 'PreparedRun') -> tuple['Follower',dict[str,CameraReader]]
             paths.append(path.resolve());cameras[name]=CameraReader.from_config(cfg)
         if len(set(paths))!=2:raise ValueError('Side/Wrist cannot be the same camera')
     return device,cameras
+
+
+def policy_camera_grids(package):
+    """Use the same manifest-bound pinhole grid as the simulated Policy inputs."""
+    from real2sim_builder.cameras import package_rectification, rectification_parameters
+
+    saved=package_rectification(package)
+    grids={}
+    for name in ('side','wrist'):
+        camera=package.scene['cameras'][name]
+        if any(camera['distortion']) or tuple(camera['resolution'])!=(640,480):
+            raise ValueError(name+': Real Evaluation requires a 640×480 rectified execution camera')
+        grids[name]=saved.get(name) or rectification_parameters(camera['K'],camera['distortion'],camera['resolution'])
+    return grids
 
 
 def run(plan: 'PreparedRun', *, events: Callable[[dict],None], commands: Callable[[],Iterable[dict]]) -> 'StageResult':
@@ -76,7 +98,10 @@ def run(plan: 'PreparedRun', *, events: Callable[[dict],None], commands: Callabl
     report=dict(mode=mode,hardware_connected=False,physical_verified=False,arm_commands=0,torque_commands=0,command_sent=False,frames=0)
     if policy is not None:
         from ..data.native import digest
+        from real2sim_builder.cameras import rectify_rgb
         report['policy']={'identity':digest(record),'step':record.get('step'),'control_contract':contract}
+        grids=policy_camera_grids(plan.scene)
+        report['policy_camera_projection_sha256']=digest(grids)
     started=time.monotonic()
     limit=opts.get('timeout_s') if plan.stage=='real_evaluation' else None
     try:
@@ -119,7 +144,8 @@ def run(plan: 'PreparedRun', *, events: Callable[[dict],None], commands: Callabl
                 measured = rows[-1]['q_measured']
                 observation = policy_calibration.real_to_sim(measured).tolist() if policy_calibration else measured
                 rows[-1]['policy_observation_model_rad'] = observation
-                batch=observation_batch(observation,rgb,joint_order=JOINTS,task=opts.get('task_instruction'))
+                pixels={name:rectify_rgb(image,grids[name],cached=True) for name,image in rgb.items()}
+                batch=observation_batch(observation,pixels,joint_order=JOINTS,task=opts.get('task_instruction'))
                 inference_start=time.perf_counter();action=infer(policy,pre,post,batch,contract=contract)[0]
                 rows[-1].update(policy_action_model_rad=action.tolist(),inference_s=time.perf_counter()-inference_start,
                     observation_latency_s=(time.monotonic_ns()-t)/1e9,policy_queue_depth=action_queue_depth(policy))

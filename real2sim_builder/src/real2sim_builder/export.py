@@ -287,6 +287,48 @@ def _collision_binding(root,copied):
     return binding
 
 
+def write_wrist_camera_inertia(source, destination):
+    """Derive inertials for the fixed camera assembly, preserving the URDF joint frames."""
+    import numpy as np
+    from .calibration.geometry import mesh_data, origin
+
+    root=ET.parse(source)
+    link=root.find("link[@name='wrist_camera_mount_link']")
+    if link is None or link.find('inertial') is not None:
+        return None
+    joint=root.find("joint[@name='wrist_camera_mount_joint']")
+    if (joint is None or joint.get('type')!='fixed'
+            or joint.find('child').get('link')!=link.get('name')):
+        raise ValueError('Camera mass requires the declared fixed wrist mount')
+    points=[]
+    for part in link.findall('collision'):
+        mesh=part.find('geometry/mesh')
+        if mesh is None:
+            raise ValueError('Camera inertia requires Collision mesh bounds')
+        vertices,_=mesh_data((Path(source).parent/mesh.get('filename')).resolve())
+        vertices=vertices*np.fromstring(mesh.get('scale','1 1 1'),sep=' ')
+        pose=origin(part.find('origin'))
+        points.append(vertices@pose[:3,:3].T+pose[:3,3])
+    if not points:
+        raise ValueError('Camera assembly has no Collision geometry for inertia')
+    vertices=np.concatenate(points)
+    low,high=vertices.min(axis=0),vertices.max(axis=0)
+    size=high-low
+    if not np.isfinite(size).all() or np.any(size<=0):
+        raise ValueError('Invalid Camera assembly Collision dimensions')
+    mass=.060  # Estimated webcam, clip and pad together in kilograms.
+    center=(low+high)/2
+    diagonal=mass/12*(size@size-size**2)
+    inertial=ET.SubElement(link,'inertial')
+    ET.SubElement(inertial,'origin',xyz=' '.join(map(str,center)))
+    ET.SubElement(inertial,'mass',value=str(mass))
+    ET.SubElement(inertial,'inertia',ixx=str(diagonal[0]),iyy=str(diagonal[1]),izz=str(diagonal[2]),
+                  ixy='0',ixz='0',iyz='0')
+    root.write(destination,encoding='utf-8',xml_declaration=True)
+    return dict(mass_kg=mass,center_m=center.tolist(),inertia_diagonal_kg_m2=diagonal.tolist(),
+                method='estimated uniform cuboid from wrist camera collision bounds',physical_verified=False)
+
+
 def verify_package(path):
     from scene_contract.package import load_scene
     root=Path(path).resolve();package=load_scene(root/'scene.json');registered={f.path for f in package.files}
@@ -299,6 +341,11 @@ def verify_package(path):
     for binding in package.scene['robot'].get('bindings',{}).values():
         for dependency in verify_native_closure(root,binding['asset_path']):
             if dependency.relative_to(root).as_posix() not in registered:raise ExportError('ASSET_UNREGISTERED',str(dependency),'execution robot dependency missing from manifest')
+    dynamics=package.scene['engines'].get('mujoco',{}).get('robot_dynamics')
+    if dynamics:
+        for dependency in verify_native_closure(root,dynamics['asset_path']):
+            if dependency.relative_to(root).as_posix() not in registered:
+                raise ExportError('ASSET_UNREGISTERED',str(dependency),'MuJoCo dynamics dependency missing from manifest')
     if package.scene['robot'].get('collision'):
         from .exporters.mjcf import load_robot_collision
         load_robot_collision(root,package.scene['robot']['collision'])
@@ -388,21 +435,31 @@ def export_revision(project,*,destination,candidate=None,calibration=None,requir
             else:target=copy_native_asset(source,staging,copied=copied,report=derivations)
             required.append(target.relative_to(staging).as_posix())
         engines={};mapping={}
-        from .cameras import pinhole_scene
-        distorted=any(any(c['distortion']['value'])for c in working['cameras'])
-        rectification = {c['id']:dict(resolution=c['resolution'], raw_K=c['original_K']['value'],
-                                      raw_distortion=c['original_distortion']['value'], newCameraMatrix=c['K']['value'])
-                         for c in working['cameras'] if 'original_K' in c and not any(c['distortion']['value'])}
-        if distorted or rectification:
+        from .cameras import rectification_parameters
+        execution=copy.deepcopy(working)
+        rectification={}
+        for camera in execution['cameras']:
+            distortion=camera['distortion']['value']
+            if any(distortion):
+                grid=rectification_parameters(camera['K']['value'],distortion,camera['resolution'])
+                camera['K']['value']=grid['newCameraMatrix']
+                camera['distortion']['value']=[0.]*len(distortion)
+            elif 'original_K' in camera:
+                grid=dict(resolution=camera['resolution'],raw_K=camera['original_K']['value'],
+                          raw_distortion=camera['original_distortion']['value'],newCameraMatrix=camera['K']['value'])
+            else:
+                continue
+            rectification[camera['id']]=grid
+        if rectification:
             write(staging/'camera_projection.json',{'schema':'real2sim.camera-projection/1',
-                'native_projection':'pinhole; Real/Sim previews use the raw grid and new Pairs use the rectified grid',
+                'native_projection':'rectified execution; Real/Sim previews can use the original lens grid',
                 'source_camera_calibration_changed':False,
-                **({'rectification':rectification} if rectification else {}),
+                'rectification':rectification,
                 'cameras':{c['id']:{'K':c['K']['value'],'resolution':c['resolution'],'distortion':c['distortion']['value']}for c in working['cameras']}})
         for engine,module,suffix in [('mujoco',mjcf,'.xml'),('isaac',usd,'.usda')]:
-            target=staging/('scene'+suffix);mapping[engine]=module.export(pinhole_scene(working)if distorted else working,staging,target)
+            target=staging/('scene'+suffix);mapping[engine]=module.export(execution,staging,target)
             engines[engine]={'asset_path':target.relative_to(staging).as_posix(),'loader_validation':'NOT_TESTED','required_files':required}
-        spec=_scene_spec(working,scene_id,revision,mapping,model_path,required);spec['engines']=engines
+        spec=_scene_spec(execution,scene_id,revision,mapping,model_path,required);spec['engines']=engines
         if isaac_robot_asset is not None:
             source=Path(isaac_robot_asset)
             source=source.resolve() if source.is_absolute() else local_path(project.root,str(source))
@@ -416,6 +473,12 @@ def export_revision(project,*,destination,candidate=None,calibration=None,requir
             source=Path(mujoco_robot_asset);source=source.resolve()if source.is_absolute()else local_path(project.root,str(source))
             target=copy_native_asset(source,staging,copied=copied,report=derivations)
             spec['robot'].setdefault('bindings',{})['mujoco']={'asset_path':target.relative_to(staging).as_posix()}
+        elif model_path and working.get('robot_rig',{}).get('mount_frame')=='wrist_camera_mount_link':
+            source=staging/model_path
+            derived=source.with_name(source.stem+'.mujoco-dynamics.urdf')
+            if inertia:=write_wrist_camera_inertia(source,derived):
+                engines['mujoco']['robot_dynamics']={'asset_path':derived.relative_to(staging).as_posix(),
+                    'source_model_sha256':sha(source),'wrist_camera_inertia':inertia}
         if working.get('robot_model')and any(p.name in('finger_convex_parts.json','usd_contact_pads.json')for p in copied):
             spec['robot']['collision']=_collision_binding(staging,copied)
         calibration=copy.deepcopy(calibration) if calibration is not None else {'schema_version':1,'records':{},'evidence':{}}

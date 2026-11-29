@@ -8,13 +8,15 @@ class PoseRenderer(NativeRenderer):
 
     def configure_device_sync(self, path, digest, enabled):
         from scene_contract.transforms import resolve_transform
-        from .calibration import execution_urdf
+        from .calibration import execution_urdf, mujoco_dynamics_urdf
         from .effective_profile import DeviceJointAdapter, load_device_profile
 
         package = self.view.package
         record = load_device_profile(path, expected_sha256=digest)
         base = resolve_transform(package.scene['frames'], source='robot_base', target='world')
-        self.device_sync = DeviceJointAdapter(record, execution_urdf(package), base, self.view.mapping)
+        nominal=execution_urdf(package)
+        urdf=mujoco_dynamics_urdf(package) if self.view.engine=='mujoco' else nominal
+        self.device_sync=DeviceJointAdapter(record,urdf,base,self.view.mapping,gravity_reference=nominal)
         self.device_sync_digest = digest
         self.device_sync_enabled = enabled
         return record['profile_name']

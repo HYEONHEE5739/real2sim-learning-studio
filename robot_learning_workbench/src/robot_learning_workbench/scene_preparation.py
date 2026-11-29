@@ -192,9 +192,15 @@ def source_inputs(path,engine):
     if config.get('render_type')!='native'or config.get('simulation_mode')!='physics':raise ValueError('Source에는 Native Physics 설정이 필요합니다. Native Pose는 영상 비교용입니다.')
     workspace=project.root.parent.parent;configuration=bound_configuration(project.root,workspace)
     if configuration is None:raise ValueError('이 Scene에 장치 설정이 없습니다. Scene Prepare에서 Leader 장치 구성을 저장하세요.')
-    device=read(configuration).get('inputs',{}).get('leader_device_profile')
+    selected=read(configuration).get('inputs',{})
+    device=selected.get('leader_device_profile')
     if not device:raise ValueError('이 Scene의 장치 설정에 Leader가 없습니다.')
     leader=(configuration.parent/device).resolve()
     if read(leader).get('role')!='leader':raise ValueError('Source는 Leader만 읽으며 실제 Follower를 제어하지 않습니다.')
+    inputs={'scene':str(scene),'engine_config':str(settings),'device_profile':str(leader)}
+    if profile := selected.get('leader_calibration_profile'):
+        inputs['leader_calibration_profile']=str((configuration.parent/profile).resolve())
+        if source := selected.get('source_robot_model'):
+            inputs['source_robot_model']=str((configuration.parent/source).resolve())
     return {'name':project.info['name'],'project':str(project.root),'configuration':str(configuration),
-        'inputs':{'scene':str(scene),'engine_config':str(settings),'device_profile':str(leader)}}
+            'inputs':inputs}

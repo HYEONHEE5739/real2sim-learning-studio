@@ -315,8 +315,10 @@ def agent_export_inputs(project,scene):
     profile=copy.deepcopy(mapper_from_metadata(source['mapping']).profile)
     if profile['urdf_sha256']!=binding['source_model_sha256']:
         raise ValueError('Encoder profile does not match the sealed Capture URDF')
+    capture_binding=profile.get('runtime_model_binding')
     profile['runtime_model_binding']={'saved_urdf_sha256':profile['urdf_sha256'],
-        'change':'verified_fixed_camera_links_only','persisted':False}
+        'change':'verified_fixed_camera_links_only','persisted':False,
+        'capture_runtime_model_binding':capture_binding}
     profile['urdf_sha256']=source['model_sha256']
     native['mapping']=PrecisionMapper(profile).metadata()
     return native,[{'source':str(original),'usage':'identity_evidence'}]

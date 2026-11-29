@@ -31,8 +31,12 @@ class SceneView:
             profile=parameters.get('profile',parameters)
             if profile.get('role')=='follower':matches.append(name)
         if len(matches)!=1:raise ValueError('Scene requires one unambiguous Follower observation Calibration')
-        expected=mapper_from_scene(self.package,matches[0],role='follower',phase='device_observation').metadata()
-        if not mapping_coordinates_equal(expected,self.mapping):raise ValueError('Follower measured coordinates differ from selected Scene Calibration')
+        from .calibration import PrecisionMapper,capture_coordinate_profile
+        mapper=mapper_from_scene(self.package,matches[0],role='follower',phase='device_observation')
+        expected=mapper.metadata()
+        archived=PrecisionMapper(capture_coordinate_profile(mapper.profile)).metadata()
+        if not (mapping_coordinates_equal(expected,self.mapping) or mapping_coordinates_equal(archived,self.mapping)):
+            raise ValueError('Follower measured coordinates differ from selected Scene Calibration')
         self.watched=[self.path,self.package.root/'manifest.json',self.settings_path,*[self.package.root/f.path for f in self.package.files]]
         self.stats=self._stats();self.identity={'scene':self.scene_identity,'settings_sha256':self.settings_sha256,'mapping_sha256':mapping['sha256'],'engine':engine}
     def _stats(self):
@@ -80,18 +84,14 @@ class NativeRenderer:
         self.initialization_times_ns['ready']=time.monotonic_ns()
 
     def _load_rectification(self):
-        from real2sim_builder.cameras import rectification_parameters
+        from real2sim_builder.cameras import package_rectification, rectification_parameters
 
-        path = self.view.package.root / 'camera_projection.json'
-        saved = json.loads(path.read_text()).get('rectification', {}) if path.is_file() else {}
+        saved = package_rectification(self.view.package)
         result = {}
         for name, camera in self.projection.items():
             k, d, size = camera['K']['value'], camera['distortion']['value'], camera['resolution']
             if name in saved:
-                params = saved[name]
-                if params['newCameraMatrix'] != k or params['resolution'] != size or any(d):
-                    raise ValueError('Rectified package intrinsics differ from saved pixel grid')
-                result[name] = params
+                result[name] = saved[name]
             elif any(d):
                 result[name] = rectification_parameters(k, d, size)
         return result
@@ -103,7 +103,7 @@ class NativeRenderer:
             return
         for name, camera in self.projection.items():
             params = self.rectification.get(name)
-            k = params['newCameraMatrix'] if enabled and params else camera['K']['value']
+            k = params['newCameraMatrix' if enabled else 'raw_K'] if params else camera['K']['value']
             if self.view.engine == 'mujoco':
                 if not params:
                     continue
@@ -157,7 +157,8 @@ class NativeRenderer:
                     from real2sim_builder.rendering import mujoco_display_rgb
                     rgb = mujoco_display_rgb(rgb)
                 images[name] = rgb.copy()
-                k = comparison_projection[name]['newCameraMatrix'] if rectified and name in comparison_projection else self.view.package.scene['cameras'][name]['K']
+                params = comparison_projection.get(name)
+                k = params['newCameraMatrix' if rectified else 'raw_K'] if params else self.view.package.scene['cameras'][name]['K']
                 cameras[name]={'resolution':[640,480],'K':k,'T_world_optical':camera_pose(self.model,self.data,self.binding,name).tolist()}
             applied=self.data.qpos[list(self.binding.q_indices)].copy()
             for name,row in self.view.package.scene['objects'].items():

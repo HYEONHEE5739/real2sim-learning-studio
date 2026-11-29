@@ -39,7 +39,7 @@ def pipeline_profile(package, device_path, *, configuration=None):
 def pipeline_joint_adapter(plan, *, precision_mapper=None):
     """Build the pinned correction for Source or Real Evaluation once per run."""
     from scene_contract.transforms import resolve_transform
-    from .calibration import execution_urdf, mapper_from_scene
+    from .calibration import execution_urdf, mapper_from_scene, mujoco_dynamics_urdf
 
     if not plan.effective_settings['execution'].get('device_effective_enabled', True):
         return None, {'enabled': False, 'reason': 'disabled'}
@@ -66,7 +66,9 @@ def pipeline_joint_adapter(plan, *, precision_mapper=None):
         precision_mapper = mapper_from_scene(package, mapping_ids[0], role='follower',
                                             phase='device_observation')
     base = resolve_transform(package.scene['frames'], source='robot_base', target='world')
-    adapter = DeviceJointAdapter(record, execution_urdf(package), base, precision_mapper.metadata())
+    nominal=execution_urdf(package)
+    urdf=nominal if plan.engine in ('isaac','isaaclab') else mujoco_dynamics_urdf(package)
+    adapter=DeviceJointAdapter(record,urdf,base,precision_mapper.metadata(),gravity_reference=nominal)
     return adapter, {'enabled': True, 'source': entry['source'], 'sha256': sha256,
                      'device_id': record['device_id'], 'profile_name': record['profile_name']}
 
@@ -86,9 +88,9 @@ def pipeline_policy_adapter(plan, precision_mapper):
 
 
 def _mapping_identity(mapping):
-    from .calibration import mapper_from_metadata
+    from .calibration import capture_coordinate_profile, mapper_from_metadata
 
-    profile = mapper_from_metadata(mapping).profile
+    profile = capture_coordinate_profile(mapper_from_metadata(mapping).profile)
     profile['identity'].pop('port', None)
     return fingerprint(profile)
 
@@ -128,6 +130,14 @@ def joint_profile(record):
             not isinstance(record.get(k), str) or not record[k]
             for k in ('device_id', 'profile_name', 'mapping_identity', 'gravity_identity')):
         raise ValueError('Invalid device effective calibration record')
+    if 'gravity_revalidation' in record:
+        validation=record['gravity_revalidation']
+        if (not isinstance(validation,dict)
+                or validation.get('execution_identity')!=record['gravity_identity']
+                or validation.get('correction_torque_source')!='previous_identity'
+                or not isinstance(previous:=validation.get('previous_identity'),str)
+                or len(previous)!=64 or any(c not in '0123456789abcdef' for c in previous)):
+            raise ValueError('Invalid legacy gravity binding evidence')
     profile = EffectiveJointCalibration(**record['profile'])
     if any(profile.base_delta + profile.side_delta + profile.mount_translation_m +
            profile.mount_rotation_rad) or profile.scene_binding_sha256:
@@ -189,13 +199,24 @@ def approve_device_profile(configuration, source, urdf, *, profile_name,
 class DeviceJointAdapter:
     """Compute a separate Sim pose using a dedicated gravity model and MjData."""
 
-    def __init__(self, record, urdf, base, mapping=None):
+    def __init__(self, record, urdf, base, mapping=None, *, gravity_reference=None):
         self.profile = joint_profile(record)
         if mapping is not None and _mapping_identity(mapping) != record['mapping_identity']:
             raise ValueError('Device effective calibration Follower coordinates differ')
         self.gravity = GravityTorques(urdf)
-        if _gravity_identity(self.gravity) != record['gravity_identity']:
+        previous=record.get('gravity_revalidation',{}).get('previous_identity')
+        actual=_gravity_identity(self.gravity)
+        if actual not in (record['gravity_identity'],previous):
             raise ValueError('Device effective calibration robot dynamics differ')
+        if previous and actual!=previous:
+            # A fitted sag coefficient is tied to its original torque regressor.
+            # Physics uses the mass-bearing model independently of that fit.
+            if gravity_reference is None:
+                raise ValueError('Device effective calibration requires its validated gravity reference')
+            execution_limits=self.gravity.limits
+            self.gravity=GravityTorques(gravity_reference)
+            if _gravity_identity(self.gravity)!=previous or not np.array_equal(self.gravity.limits,execution_limits):
+                raise ValueError('Device effective calibration gravity reference or joint limits differ')
         self.base = np.array(base, dtype=float, copy=True)
 
     def apply(self, measured, *, enabled=True):

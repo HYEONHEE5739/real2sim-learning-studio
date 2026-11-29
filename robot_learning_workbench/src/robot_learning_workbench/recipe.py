@@ -83,7 +83,7 @@ _INPUTS={
  'capture_session':({'project','device_profile','calibration_profile','camera_config','robot_model'},{'source_robot_model','leader_device_profile','leader_calibration_profile'}),
  'paired_session':({'project','scene','engine_config','device_profile','calibration_profile','camera_config','robot_model'},{'source_robot_model','leader_device_profile','leader_calibration_profile','effective_calibration','device_effective_calibration'}),
  'teleoperation':({'device_profile','calibration_profile'},{'leader_device_profile','leader_calibration_profile','scene','camera_config'}),
- 'source':({'scene'},{'device_profile','engine_config','resume_dataset','source_dataset'}),'annotation':({'dataset'},{'scene','engine_config'}),'datagen':({'scene','dataset'},{'resume_dataset','engine_config'}),
+ 'source':({'scene'},{'device_profile','leader_calibration_profile','source_robot_model','engine_config','resume_dataset','source_dataset'}),'annotation':({'dataset'},{'scene','engine_config'}),'datagen':({'scene','dataset'},{'resume_dataset','engine_config'}),
  'simulation_evaluation':({'scene','policy'},{'engine_config','resume_dataset','policy_contract'}),'real_evaluation':({'policy','device_profile'},{'scene','camera_config','calibration_profile','capture_session','policy_contract'}),
  'train':({'dataset','training_config'},{'policy','checkpoint'}),'offline_validation':({'dataset','policy'},{'policy_contract'}),
  'convert':({'dataset'},{'feature_mapping'}),'merge':({'datasets'},set()),'hub_upload':({'artifact','repo_id'},{'revision'}),
@@ -480,6 +480,21 @@ def prepare_recipe(doc,*,scene=None,tasks=None,inputs=None):
     if scene is not None and 'scene' not in resolved:
         scene=load_scene(scene.root/'scene.json',expected=scene.identity)
         resolved['scene']=_freeze({'kind':'scene','path':str(scene.root/'scene.json'),'identity':_plain(scene.identity)})
+    if (spec.stage=='real_evaluation' and spec.execution.get('mode')=='observe_only'
+            and scene is not None and 'calibration_profile' in resolved):
+        from .robot.calibration import load_profile
+        from .robot.configuration import follower_observation
+        try:
+            local=resolved['calibration_profile']
+            path=Path(local['path'])
+            profile=load_profile(path,expected_sha256=local['files'][path.name],role='follower')
+            device=documents['device_profile']
+            if device.get('role')!='follower':
+                raise ValueError('Real Evaluation requires a Follower observation device')
+            observation_id,_=follower_observation(scene,profile,device.get('calibration_id'))
+        except (OSError,ValueError,KeyError,TypeError) as error:
+            _fail('inputs.calibration_profile',str(error),doc.path)
+        resolved['device_observation_calibration']=_freeze({'kind':'identifier','value':observation_id})
     if (scene is not None and spec.execution.get('device_effective_enabled', True)
             and (spec.stage == 'source' and 'source_dataset' not in resolved
                  or spec.stage == 'real_evaluation' and spec.execution.get('mode') in ('observe_only', 'offline', 'gripper_once'))):
@@ -587,7 +602,7 @@ def prepare_recipe(doc,*,scene=None,tasks=None,inputs=None):
         from .robot.offline import capture_reader
         capture=capture_reader()
         builder_names=('capture.py','files.py','scene.py','project.py','candidate.py','evidence.py','rendering.py','validation.py','calibration/geometry.py','exporters/usd.py','exporters/mjcf.py')
-        if spec.stage=='paired_session':builder_names+=('cameras.py',)
+        if spec.stage in ('paired_session','real_evaluation'):builder_names+=('cameras.py',)
         for name in builder_names:
             p=Path(capture.__file__).parent/name;code_files[str(p)]=_sha(p.read_bytes())
     runtime_execution=_plain(spec.execution)

@@ -136,13 +136,15 @@ def test_new_native_pose_preserves_q_camera_identity_and_invalidates_changed_ass
     record=read(project.root/'project.yaml')['execution_packages'][0]
     assert record['execution_readiness']['mujoco']['pose']=='READY'
     if distorted:
-        # Native Real/Sim owns explicit post-distortion. Source/DataGen's
-        # pinhole-only consumer must retain its guard rather than emit wrong RGB.
-        assert record['execution_readiness']['mujoco']['physics']=='BLOCKED'
+        assert record['execution_readiness']['mujoco']['physics']=='READY'
         from scene_contract.package import load_scene
         from robot_learning_workbench.engines.mujoco.model import build_model,ModelConfig
-        with pytest.raises(ValueError,match='distortion|undistorted|projection'):
-            build_model(load_scene(destination/'scene.json'),ModelConfig(initial_joint_rad=[0.]*6,active_object_ids=[],object_physics={}))
+        from real2sim_builder.cameras import mujoco_intrinsics,package_rectification
+        package=load_scene(destination/'scene.json')
+        params=package_rectification(package)['wrist']
+        model,binding=build_model(package,ModelConfig(initial_joint_rad=[0.]*6,active_object_ids=[],object_physics={}))
+        np.testing.assert_allclose(model.cam_intrinsic[binding.camera_ids['wrist']],
+                                   mujoco_intrinsics(params['newCameraMatrix'],(640,480)),rtol=1e-7)
     settings=project.root/record['engine_config']['mujoco']
     assert read(settings)['simulation_mode']=='pose'
     view=SceneView(destination/'scene.json','mujoco',settings,mapping)
@@ -164,8 +166,10 @@ def test_new_native_pose_preserves_q_camera_identity_and_invalidates_changed_ass
         assert moved['sim_cameras']['wrist']['T_world_optical']!=first['sim_cameras']['wrist']['T_world_optical']
         if distorted:
             from real2sim_builder.cameras import rectification_parameters, mujoco_intrinsics
-            wrist = view.package.scene['cameras']['wrist']
-            params = rectification_parameters(wrist['K'], wrist['distortion'], wrist['resolution'])
+            wrist = next(c for c in project.scene['cameras'] if c['id']=='wrist')
+            params = rectification_parameters(wrist['K']['value'], wrist['distortion']['value'], wrist['resolution'])
+            assert first['sim_cameras']['wrist']['K']==params['raw_K']
+            assert first['sim_cameras']['wrist']['distortion']==params['raw_distortion']
             pair = renderer.render([0.]*6, rectified=True)
             assert pair['comparison_projection'] == {'wrist':params}
             assert pair['sim_cameras']['wrist']['K'] == params['newCameraMatrix']

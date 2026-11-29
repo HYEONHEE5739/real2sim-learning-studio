@@ -161,6 +161,29 @@ def rectify_points(pixels, parameters):
     return cv2.undistortPointsIter(pixels.reshape(-1, 1, 2), k, d, None, new_k, criteria).reshape(-1, 2)
 
 
+def package_rectification(package):
+    """Read the camera grids pinned by the Package manifest."""
+    from .files import read, sha
+
+    entry = next((file for file in package.files if file.path == 'camera_projection.json'), None)
+    if entry is None:
+        return {}
+    path = package.root / entry.path
+    if sha(path) != entry.sha256:
+        raise ValueError('Packaged camera projection changed')
+    record = read(path)
+    if record.get('schema') != 'real2sim.camera-projection/1':
+        raise ValueError('Unsupported packaged camera projection')
+    grids = record.get('rectification', {})
+    for name, grid in grids.items():
+        camera = package.scene['cameras'][name]
+        if (list(camera['resolution']) != grid['resolution']
+                or not np.array_equal(camera['K'], grid['newCameraMatrix'])
+                or any(camera['distortion'])):
+            raise ValueError(name + ': rectification grid differs from the execution camera')
+    return grids
+
+
 def camera_roles(scene,image_records=()):
     """Resolve render roles from recorded metadata, never Camera IDs.
 

@@ -51,12 +51,28 @@ def bind_gripper_command(device: 'Follower', scene: 'ScenePackage', calibration_
 
 def create_leader(plan: 'PreparedRun') -> 'Leader':
     """Explicit SDK construction; callers must call connect/activate separately."""
-    from .calibration import mapper_from_scene
+    from .calibration import JOINTS, execution_urdf, load_profile, mapper_from_scene, profile_for_observation_model
     import json
     from ..recipe import _plain
     spec=_plain(plan.input_documents['device_profile']);role=spec.get('role','leader')
     if role!='leader':raise ValueError('Source device_profile must select a Leader, never a Follower')
+    spec['role']='leader'
     calibration_id=spec.get('calibration_id')
+    if not calibration_id and (entry:=plan.resolved_inputs.get('leader_calibration_profile')):
+        path=Path(entry['path'])
+        profile=load_profile(path,expected_sha256=entry['files'][path.name],role='leader')
+        if tuple(plan.scene.scene['robot']['joint_order'])!=JOINTS:
+            raise ValueError('Leader requires the Scene model-radian joint order')
+        source=None
+        if model:=plan.resolved_inputs.get('source_robot_model'):
+            source=Path(model['path'])
+            if model['files'][source.name]!=profile['urdf_sha256']:
+                raise ValueError('Pinned source URDF differs from Leader Precision')
+        else:
+            source=next((plan.scene.root/file.path for file in plan.scene.files
+                         if file.sha256==profile['urdf_sha256']),None)
+        effective=profile_for_observation_model(profile,execution_urdf(plan.scene),source)
+        return create_observer(spec,effective)
     if not calibration_id:
         matches=[]
         for name,record in plan.scene.calibration['records'].items():
@@ -67,5 +83,40 @@ def create_leader(plan: 'PreparedRun') -> 'Leader':
         if len(matches)!=1:raise ValueError('Source needs one Scene-bound Leader device_observation mapping; specify device_profile.calibration_id to select among multiple mappings')
         calibration_id=matches[0]
     mapper=mapper_from_scene(plan.scene,calibration_id,role='leader',phase='device_observation')
-    spec['role']='leader'
     return create_observer(spec,mapper.profile)
+
+
+def follower_observation(package, profile, calibration_id=None):
+    """Select one manifest-bound observation mapping for the chosen Precision."""
+    from ..data.native import file_sha256
+    from .calibration import capture_coordinate_profile, execution_urdf, mapper_from_scene
+
+    model_sha=file_sha256(execution_urdf(package))
+    records=package.calibration['records']
+    names=(calibration_id,) if calibration_id else records
+    matches=[]
+    for name in names:
+        record=records.get(name,{})
+        if (record.get('kind')!='encoder_mapping'
+                or record['application'].get('phase')!='device_observation'
+                or record.get('execution_model_sha256')!=model_sha):
+            continue
+        try:
+            mapper=mapper_from_scene(package,name,role='follower',phase='device_observation')
+        except (ValueError, KeyError):
+            if calibration_id:
+                raise
+            continue
+        bound=capture_coordinate_profile(mapper.profile)
+        reference_hash=bound.get('runtime_model_binding',{}).get('saved_urdf_sha256')
+        if (bound['identity']!=profile['identity'] or bound.get('id')!=profile.get('id')
+                or profile['urdf_sha256'] not in (bound['urdf_sha256'],reference_hash)):
+            continue
+        def coordinates(document):
+            return {joint:{key:value for key,value in entry.items() if key!='limits'}
+                    for joint,entry in document['joints'].items()}
+        if coordinates(bound)==coordinates(profile):
+            matches.append((name,mapper))
+    if len(matches)!=1:
+        raise ValueError('Expected one matching Follower device_observation Calibration for the selected Precision and execution URDF')
+    return matches[0]

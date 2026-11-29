@@ -491,6 +491,67 @@ def profile_for_model(profile, model_hash, *, source_model=None, execution_model
         raise ValueError('Model evidence SHA-256 mismatch')
     if model_without_limits(source_model) != model_without_limits(execution_model):
         raise ValueError('Precision profile URDF identity conflict: geometry/origin/axis/topology changed')
+    return _profile_with_model_limits(profile, model_hash, source_model, execution_model, 'lower_upper_limits_only')
+
+
+def profile_for_observation_model(profile, execution, source):
+    """Prove model-radian coordinates across limit edits and a fixed wrist camera."""
+    execution=Path(execution).read_bytes()
+    model_hash=hashlib.sha256(execution).hexdigest()
+    if model_hash==profile['urdf_sha256']:
+        return copy.deepcopy(profile)
+    if source is None:
+        raise ValueError('Leader Precision needs its exact source URDF evidence')
+    source=Path(source).read_bytes()
+    if hashlib.sha256(source).hexdigest()!=profile['urdf_sha256']:
+        raise ValueError('Leader Precision source URDF SHA-256 mismatch')
+
+    def coordinates(raw):
+        root=ET.fromstring(raw)
+        joints={}
+        for joint in root.findall('joint'):
+            name=joint.get('name')
+            if name in joints:
+                raise ValueError('Duplicate URDF joint in Leader coordinate evidence')
+            if name in JOINTS:
+                if joint.get('type')!='revolute':
+                    raise ValueError('Leader arm and gripper coordinates must be revolute')
+                limit=joint.find('limit')
+                for key in ('lower','upper'):
+                    limit.attrib.pop(key)
+            elif joint.get('type')!='fixed':
+                raise ValueError('Unexpected actuated joint in Leader coordinate evidence')
+            joints[name]=ET.canonicalize(ET.tostring(joint,encoding='unicode'),strip_text=True)
+        if not set(JOINTS)<=joints.keys():
+            raise ValueError('Leader and execution URDF require six named model-radian joints')
+        children={joint.find('child').get('link') for joint in root.findall('joint')}
+        return joints,{link.get('name') for link in root.findall('link')}-children
+
+    original,roots=coordinates(source)
+    selected,target_roots=coordinates(execution)
+    accessory={'wrist_camera_mount_joint','camera_optical_joint'}
+    if (len(roots)!=1 or roots!=target_roots or selected.keys()-original.keys()-accessory
+            or any(selected.get(name)!=record for name,record in original.items())):
+        raise ValueError('Leader and Scene URDF joint axes, frames or topology differ')
+    return _profile_with_model_limits(profile, model_hash, source, execution, 'same_joints_and_fixed_camera')
+
+
+def capture_coordinate_profile(profile):
+    """Recover the archived Precision identity from a fixed-camera binding."""
+    binding=profile.get('runtime_model_binding',{})
+    if binding.get('change')!='verified_fixed_camera_links_only':
+        return profile
+    original=copy.deepcopy(profile)
+    original['urdf_sha256']=binding['saved_urdf_sha256']
+    previous=binding.get('capture_runtime_model_binding')
+    if previous is None:
+        original.pop('runtime_model_binding')
+    else:
+        original['runtime_model_binding']=previous
+    return original
+
+
+def _profile_with_model_limits(profile, model_hash, source_model, execution_model, change):
     before = {j.get('name'): j.find('limit') for j in ET.fromstring(source_model).findall('joint')}
     after = {j.get('name'): j.find('limit') for j in ET.fromstring(execution_model).findall('joint')}
     result = copy.deepcopy(profile)
@@ -503,7 +564,7 @@ def profile_for_model(profile, model_hash, *, source_model=None, execution_model
         entry['limits'] = [float(after[name].get(k)) for k in ('lower','upper')]
     result['urdf_sha256'] = model_hash
     result['runtime_model_binding'] = {'saved_profile_sha256':fingerprint(profile),
-        'saved_urdf_sha256':profile['urdf_sha256'], 'change':'lower_upper_limits_only', 'persisted':False}
+        'saved_urdf_sha256':profile['urdf_sha256'], 'change':change, 'persisted':False}
     return result
 
 
@@ -562,6 +623,11 @@ def mapper_from_scene(package, calibration_id, *, role, phase):
     if original_hash != record['source_model_sha256']: raise ValueError('Source model binding mismatch')
     assets = {entry.sha256: package.root / entry.path for entry in package.files}
     source_hash = profile['urdf_sha256']; target_hash = record['execution_model_sha256']
+    if profile.get('runtime_model_binding',{}).get('change')=='verified_fixed_camera_links_only':
+        archived=capture_coordinate_profile(profile)
+        checked=profile_for_observation_model(archived,assets[target_hash],assets[original_hash])
+        if checked['joints']!=profile['joints']:
+            raise ValueError('Fixed-camera derivative changes Precision coordinates or limits')
     effective = profile_for_model(profile, target_hash, source_model=assets[source_hash].read_bytes(), execution_model=assets[target_hash].read_bytes())
     mapper = mapper_from_metadata(parameters) if parameters.get('schema') == MAPPING else PrecisionMapper(effective)
     if mapper.profile != effective: raise ValueError('Execution model mapping mismatch')
@@ -617,3 +683,25 @@ def execution_urdf(package):
     path=package_asset(package,paths[0])
     if hashlib.sha256(path.read_bytes()).hexdigest()!=record['execution_model_sha256']:raise ValueError('Execution model identity mismatch')
     return path
+
+
+def mujoco_dynamics_urdf(package):
+    """Validate the fixed-link inertial derivative of the coordinate URDF."""
+    nominal=execution_urdf(package)
+    binding=package.scene['engines'].get('mujoco',{}).get('robot_dynamics')
+    if not binding:
+        return nominal
+    if hashlib.sha256(nominal.read_bytes()).hexdigest()!=binding['source_model_sha256']:
+        raise ValueError('MuJoCo dynamics source URDF differs from the coordinate model')
+    derived=package_asset(package,binding['asset_path'])
+    model=ET.parse(derived)
+    mount=model.find("link[@name='wrist_camera_mount_link']")
+    inertial=mount.find('inertial') if mount is not None else None
+    if inertial is None:
+        raise ValueError('MuJoCo dynamics derivative must declare wrist camera inertia')
+    mount.remove(inertial)
+    def structure(root):
+        return ET.canonicalize(ET.tostring(root,encoding='unicode'),strip_text=True)
+    if structure(model.getroot())!=structure(ET.parse(nominal).getroot()):
+        raise ValueError('MuJoCo dynamics URDF may only add wrist camera inertials')
+    return derived
