@@ -154,7 +154,7 @@ fitting:
 
 ## MuJoCo·Isaac Export와 실행 준비
 
-Agent의 부분 렌더와 분석은 `workspace/work/experiments/`에 있다. Builder가 다시 계산한 선택 관측의 비교 영상과 지표는 `fitting/final`에 있다. Real 마스크가 없는 Object는 IoU가 비어 있다. 지정한 비교용 Capture는 Builder의 채택 검사에만 들어간다. 제출된 신규 USDA는 Project-local 버전으로 등록한다. 등록 성공은 형상 제작 과정의 증거와 따로 확인한다. 공용 게시에는 기존 **Library에 게시**를 사용한다.
+Agent의 부분 렌더와 분석은 `workspace/work/experiments/`에 있다. Builder가 다시 계산한 선택 관측의 비교 영상과 지표는 `fitting/final`에 있다. Real 마스크가 없는 Object는 IoU가 비어 있다. 지정한 비교용 Capture는 Builder의 채택 검사에만 들어간다. 검증을 통과한 신규 USDA는 Workspace 공용 `object_assets/`에 버전으로 등록되며, 이 버전은 제작 Project를 삭제해도 남는다. 과거 Project 로컬 버전의 공용 복원은 **Library에 게시**를 사용한다.
 
 Native MuJoCo Physics 프로필을 가진 Package에는 별도 `replay-actions PACKAGE TRACE.json` 진단을 실행할 수 있다. Trace에는 `scene_identity`, `robot_model_sha256`, `joint_order`, `initial_q_rad`, `provenance`와 순서대로 된 `samples`를 넣는다. 각 Sample은 초기화 기준 제어 시각 `time_s`, 모델 rad 명령 `target_rad`, 선택적인 실행 후 관측 `q_measured_after_rad`를 받는다. 제어 간격은 Package의 실제 Native 간격으로 확인한다. `--control-case held_initial_targets` 또는 실제 열린 각도 `gripper_open_rad`를 제공한 `open_gripper`로 대조할 수 있다. 결과에는 실제 스텝 수, q 오차, 물체 궤적과 접촉이 저장된다. Pose Replay에 사용하는 봉인된 측정 q만으로는 명령 Trace를 구성할 수 없다.
 

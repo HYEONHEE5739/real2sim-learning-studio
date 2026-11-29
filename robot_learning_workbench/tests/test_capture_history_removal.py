@@ -94,6 +94,84 @@ page.close()
     assert sha(project.root / 'project.yaml') == config_sha
 
 
+def test_failed_attempt_without_a_file_can_be_dismissed_alone_or_with_a_capture(project_with_captures):
+    project, workspace = project_with_captures
+    index = project.root / 'input/evidence.yaml'
+    before = sha(index)
+    rows = catalog(project.root)['snapshots']
+    script = """
+import sys, time
+from pathlib import Path
+from PyQt6.QtCore import QItemSelectionModel
+from PyQt6.QtTest import QTest
+from PyQt6.QtWidgets import QApplication, QMessageBox
+from real2sim_builder.files import sha
+from robot_learning_workbench.ui.session_page import CapturePage
+
+app = QApplication([])
+page = CapturePage(sys.argv[3], Path(sys.argv[2])/'unused.yaml', sys.argv[2])
+page.show()
+page.load_project(sys.argv[1])
+
+def until(predicate):
+    deadline = time.monotonic() + 12
+    while not predicate() and time.monotonic() < deadline:
+        app.processEvents()
+        QTest.qWait(15)
+    assert predicate(), page.history_status.text()
+
+until(lambda: len(page.rows) == 3)
+for key in ('dismiss_alone', 'dismiss_with_capture', 'preserve_failure'):
+    page.update_progress({'capture_update': {
+        'id':key, 'command_id':key, 'phase':'FAILED', 'path':None,
+        'error':'Measured interpolation gap exceeds 100 ms'}})
+page.history_toggle.click()
+table = page.snapshot_table
+table.selectRow(3)
+assert page.remove_captures_button.isEnabled(), 'A failed attempt without a file must be dismissible'
+QMessageBox.question = lambda *args: QMessageBox.StandardButton.Yes
+page.remove_captures_button.click()
+assert page.history_toggle.text() == '촬영 기록 (5)'
+assert 'dismiss_alone' not in {row['id'] for row in page.rows}
+assert sha(Path(sys.argv[1])/'input/evidence.yaml') == sys.argv[4]
+assert not (Path(sys.argv[1])/'_removed_captures').exists()
+
+table.clearSelection()
+flags = QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows
+for index in (0, 3):
+    table.selectionModel().select(table.model().index(index, 0), flags)
+assert page.remove_captures_button.isEnabled()
+page.remove_captures_button.click()
+until(lambda: page.history_toggle.text() == '촬영 기록 (3)')
+assert [Path(row['path']).name for row in page.rows if row.get('path')] == ['capture_002', 'capture_003']
+assert [row['id'] for row in page.rows if not row.get('path')] == ['preserve_failure']
+page.stop_timers()
+page.close()
+"""
+    result = subprocess.run([UI, '-B', '-c', script, str(project.root), str(workspace), sys.executable, before],
+                            env=dict(os.environ, QT_QPA_PLATFORM='offscreen'), capture_output=True, text=True, timeout=35)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not Path(rows[0]['path']).exists()
+    assert all(Path(row['path']).is_dir() for row in rows[1:])
+    assert len(project.read_evidence(resolve=False)['capture_sessions']) == 2
+
+
+def test_session_error_without_a_command_does_not_mark_a_saved_capture_failed(tmp_path):
+    from test_ui_restoration import qt
+
+    qt("""
+import sys
+from PyQt6.QtWidgets import QApplication
+from robot_learning_workbench.ui.snapshot_table import SnapshotTable
+
+app = QApplication([])
+table = SnapshotTable()
+table.append({'id':'saved','path':sys.argv[1]})
+table.reject(None, 'General session error')
+assert table.rows[0].get('phase') is None
+""", tmp_path)
+
+
 @pytest.mark.parametrize('origin', ['candidate', 'export'])
 def test_referenced_capture_blocks_untouched_batch(project_with_captures, origin):
     project, workspace = project_with_captures
@@ -130,25 +208,28 @@ def test_missing_cleanup_only_removes_absent_directories(project_with_captures, 
     Path(first['path']).rename(tmp_path / 'externally_moved')
     Path(second['images']['side']).rename(tmp_path / 'externally_moved_side.png')
     bad = catalog(project.root)
-    assert len(bad['snapshot_errors']) == 2
+    assert bad['snapshot_errors'] == []
     assert bad['missing_snapshots'] == [str(Path(first['path']))]
     clean = execute('session_remove_captures', dict(path=project.root, workspace=workspace, missing=True))
     assert clean['capture_removal']['count'] == 1 and clean['missing_snapshots'] == []
-    assert len(clean['snapshot_errors']) == 1 and 'capture_002' in clean['snapshot_errors'][0]
+    assert clean['snapshot_errors'] == []
     assert clean['snapshots'] == [third]
     assert {r['id'] for r in project.evidence['capture_sessions']} == {'capture_002', 'capture_003'}
     assert len(project.evidence['images']) == 4 and Path(second['path']).is_dir()
 
 
-def test_missing_cleanup_clears_qt_warning(project_with_captures, tmp_path):
+def test_deleted_captures_open_quietly_and_next_save_prunes_index(project_with_captures, tmp_path):
+    from shutil import rmtree
+
     project, workspace = project_with_captures
-    row = catalog(project.root)['snapshots'][0]
-    Path(row['path']).rename(tmp_path / 'externally_moved')
+    index = project.root / 'input/evidence.yaml'
+    rmtree(project.root / 'input/captures')
+    before = sha(index)
     script = """
 import sys, time
 from pathlib import Path
 from PyQt6.QtTest import QTest
-from PyQt6.QtWidgets import QApplication, QMessageBox
+from PyQt6.QtWidgets import QApplication
 from robot_learning_workbench.ui.session_page import CapturePage
 
 app = QApplication([])
@@ -165,20 +246,32 @@ def until(predicate):
 
 until(page.clean_missing_button.isEnabled)
 page.history_toggle.click()
-assert page.history_toggle.text() == '촬영 기록 (2)'
-assert '일부 캡처를 불러오지 못했습니다' in page.history_status.text()
-QMessageBox.question = lambda *args: QMessageBox.StandardButton.Yes
-page.clean_missing_button.click()
-until(lambda: page.history_status.text() == '누락 참조 1건을 정리했습니다.')
-assert page.history_toggle.text() == '촬영 기록 (2)'
-assert not page.clean_missing_button.isEnabled() and not page.operation_message.isVisible()
+assert page.history_toggle.text() == '촬영 기록 (0)'
+assert not page.history_status.text()
+assert not page.operation_message.isVisible()
+assert '[Errno 2]' not in page.log.toPlainText()
 page.stop_timers()
 page.close()
 """
     result = subprocess.run([UI, '-B', '-c', script, str(project.root), str(workspace), sys.executable],
                             env=dict(os.environ, QT_QPA_PLATFORM='offscreen'), capture_output=True, text=True, timeout=35)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert not catalog(project.root)['snapshot_errors']
+    assert sha(index) == before
+    assert len(read(index)['capture_sessions']) == 3
+    candidate_dir = project.root / 'exports/deleted'
+    write(project.root/'project.yaml', {**project.info, 'execution_packages': [{'path': 'exports/deleted'}]})
+    candidate_dir.mkdir()
+    rmtree(candidate_dir)
+    root = project.root / 'input/captures/new_capture'
+    root.parent.mkdir()
+    snapshot(root, tmp_path / 'robot.urdf')
+    import_session(project, root)
+    assert [row['id'] for row in read(index)['capture_sessions']] == ['new_capture']
+    assert len(read(index)['images']) == 2
+    assert read(project.root/'project.yaml')['execution_packages'] == []
+    details = catalog(project.root)
+    assert [row['path'] for row in details['snapshots']] == [str(root)]
+    assert not details['snapshot_errors'] and not details['missing_snapshots']
 
 
 def test_archive_rolls_back_when_index_write_fails(project_with_captures, monkeypatch):

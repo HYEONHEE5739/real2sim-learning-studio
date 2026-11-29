@@ -8,7 +8,7 @@ from yaml import YAMLError
 
 from .candidate import exclusive
 from .capture import load_session
-from .files import read, write
+from .files import CATALOG_ERRORS, catalog_rows, path_missing, read, write
 
 
 def _owned_path(project, value):
@@ -27,12 +27,12 @@ def _registered_folders(project, evidence):
         ('documents', 'observations', 'observation.json'),
     ):
         boundary = project.root / 'input' / directory
-        for row in evidence.get(key, ()):
+        for row in catalog_rows(evidence,key):
             if key == 'documents' and row.get('role') != 'unbound_sdk_camera_observation':
                 continue
             try:
                 path = _owned_path(project, row['path'])
-            except (KeyError, ValueError, OSError, RuntimeError):
+            except (*CATALOG_ERRORS, RuntimeError):
                 continue
             if path.name == filename and path.parent != boundary and path.parent.is_relative_to(boundary):
                 folders[path.parent].append((key, row))
@@ -41,7 +41,7 @@ def _registered_folders(project, evidence):
 
 def missing_capture_folders(project, evidence):
     """List missing directories, leaving damaged or partial folders available for repair."""
-    return sorted(str(folder) for folder in _registered_folders(project, evidence) if not folder.exists())
+    return sorted(str(folder) for folder in _registered_folders(project, evidence) if path_missing(folder))
 
 
 def _mentions(value, roots, identities, base):
@@ -59,11 +59,74 @@ def _mentions(value, roots, identities, base):
     return any(path.is_relative_to(root) for root in roots)
 
 
+def _capture_index_entries(project, evidence, registered, roots):
+    removed = defaultdict(list)
+    identities = set()
+    for folder in roots:
+        for key, row in registered.get(folder, ()):
+            removed[key].append(row)
+            identities.update(row.get('snapshot_ids') or ())
+            identities.update(row[k] for k in ('id', 'dataset_id') if row.get(k))
+    if roots:
+        removed['images'] = [row for row in catalog_rows(evidence, 'images') if _mentions(
+            [row.get('path'), row.get('capture_manifest')], roots, set(), project.root)]
+    return removed, identities
+
+
+def _remove_index_entries(project, evidence, removed, roots, identities):
+    if not any(removed.values()):
+        return evidence
+    identities.update(row['id'] for row in removed['images'] if row.get('id'))
+    files = roots | {
+        Path(row['path']) if Path(row['path']).is_absolute() else project.root / row['path']
+        for row in removed['images'] if isinstance(row.get('path'), str)
+    }
+    for key in ('landmarks', 'masks', 'motions'):
+        removed[key] = [row for row in catalog_rows(evidence, key)
+                        if _mentions(row, files, identities, project.root)]
+    return {key: [row for row in rows if row not in removed[key]] if removed.get(key) else rows
+            for key, rows in evidence.items()}
+
+
+def without_missing_inputs(project, evidence):
+    """Filter vanished inputs without changing damaged sealed records or explicit bindings."""
+    registered = _registered_folders(project, evidence)
+    roots = {folder for folder in registered if path_missing(folder)}
+    boundary = project.root / 'input'
+    captures = boundary / 'captures'
+    # Snapshots can share a dataset manifest. Drop images of a deleted
+    # snapshot directory without modifying the surviving sealed dataset.
+    paths = {value for row in catalog_rows(evidence, 'images')
+             for key in ('capture_manifest', 'snapshot_metadata')
+             if isinstance(value := row.get(key), str)}
+    for value in paths:
+        try:
+            folder = _owned_path(project, value).parent
+        except (*CATALOG_ERRORS, RuntimeError):
+            continue
+        if folder != captures and folder.is_relative_to(captures) and path_missing(folder):
+            roots.add(folder)
+    removed, identities = _capture_index_entries(project, evidence, registered, roots)
+    sealed = (boundary / 'captures', boundary / 'observations')
+    for key in ('images', 'videos', 'documents', 'robot_inputs'):
+        for row in catalog_rows(evidence, key):
+            if key == 'images' and row.get('capture_manifest'):
+                continue
+            try:
+                path = _owned_path(project, row['path'])
+            except (*CATALOG_ERRORS, RuntimeError):
+                continue
+            if (path.is_relative_to(boundary) and not any(path.is_relative_to(root) for root in sealed)
+                    and path_missing(path)):
+                removed[key].append(row)
+    return _remove_index_entries(project, evidence, removed, roots, identities)
+
+
 def _reference_files(project):
     yield project.root / 'working/current_scene.yaml'
     candidates = project.root / 'scratch/agent'
-    for candidate in candidates.iterdir() if candidates.is_dir() else ():
-        if not (candidate / 'candidate.json').is_file():
+    for candidate in candidates.glob('*'):
+        if candidate.is_symlink() or not (candidate / 'candidate.json').is_file():
             continue
         for name in ('candidate.json', 'candidate_scene.yaml', 'alignment_source.yaml', 'reconstruction.json',
                      'workspace/run.json', 'workspace/work/inputs/context.json', 'workspace/work/inputs/scene.json',
@@ -71,8 +134,13 @@ def _reference_files(project):
             yield candidate / name
         yield from _package_reference_files(candidate / 'exports')
     yield from _package_reference_files(project.root / 'exports')
-    for record in project.info.get('execution_packages', ()):
-        package = project.root / record['path']
+    for record in catalog_rows(read(project.root/'project.yaml'),'execution_packages'):
+        location = record.get('path')
+        if not isinstance(location, str) or not location:
+            continue
+        package = project.root / location
+        if not package.is_dir():
+            continue
         for name in ('provenance.json', 'authored_scene.json', 'scene.json', 'manifest.json'):
             yield package / name
 
@@ -120,19 +188,8 @@ def remove_captures(project, captures=(), *, missing=False):
                 _validate_selection(folder, registered[folder], ids)
 
         roots = set(selected)
-        removed = defaultdict(list)
-        identities = set()
-        for folder in roots:
-            for key, row in registered[folder]:
-                removed[key].append(row)
-                identities.update(row.get('snapshot_ids', ()))
-                identities.update(row[k] for k in ('id', 'dataset_id') if row.get(k))
-        removed['images'] = [row for row in evidence.get('images', ()) if _mentions(
-            [row.get('path'), row.get('capture_manifest')], roots, set(), project.root)]
-        identities.update(row['id'] for row in removed['images'] if row.get('id'))
-        for key in ('landmarks', 'masks', 'motions'):
-            removed[key] = [row for row in evidence.get(key, ())
-                            if _mentions(row, roots, identities, project.root)]
+        removed, identities = _capture_index_entries(project, evidence, registered, roots)
+        updated = _remove_index_entries(project, evidence, removed, roots, identities)
 
         for path in sorted(set(_reference_files(project))):
             if not path.is_file():
@@ -146,8 +203,6 @@ def remove_captures(project, captures=(), *, missing=False):
                     or _mentions(data, roots, set(), path.parent)):
                 raise ValueError(f'다음 Scene, Candidate 또는 Export가 캡처를 참조하고 있습니다: {label}')
 
-        updated = {key: [row for row in rows if row not in removed[key]] if removed.get(key) else rows
-                   for key, rows in evidence.items()}
         archive = _owned_path(project, project.root / '_removed_captures') / uuid4().hex
         archive.mkdir(parents=True)
         targets = {folder: archive / folder.relative_to(project.root) for folder in sorted(roots)}

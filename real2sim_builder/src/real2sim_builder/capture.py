@@ -4,7 +4,7 @@ from pathlib import Path
 import copy
 from .scene import empty, identifier, local_path, validate, value
 import numpy as np
-from .files import read, sha, write
+from .files import CATALOG_ERRORS, catalog_rows, read, sha, write
 import shutil
 
 
@@ -518,14 +518,16 @@ def observation_scene(scene, image, root, complete=True, *, validate_static=True
 def import_session(project, root, max_skew_ns=100000000, loaded=None, *, evidence=None):
     from .candidate import exclusive
     with exclusive(project):
-        return _import_session_transaction(project,root,max_skew_ns,loaded,evidence=evidence)
+        result = _import_session_transaction(project,root,max_skew_ns,loaded,evidence=evidence)
+        project.prune_missing_packages()
+        return result
 
 
 def _import_session_transaction(project, root, max_skew_ns=100000000, loaded=None, *, evidence=None):
     project.require_writable()
     'Restore project metadata on failed import; never alter immutable source input.'
     m, _, _ = loaded or load_session(root)
-    evidence=project.read_evidence(resolve=False)if evidence is None else evidence
+    evidence=project.read_evidence(resolve=False, live_only=True)if evidence is None else evidence
     destination = _capture_destination(project,root,m['session_id'])
     in_place=root.resolve()==destination.resolve()
     if any(s['id']==m['session_id']for s in evidence.get('capture_sessions',[]))or(destination.exists()and not in_place):
@@ -634,8 +636,33 @@ def snapshot_metadata(folder):
     return raw
 
 
+def catalog_snapshot_metadata(folder, errors):
+    """A damaged optional Pair must not hide the sealed raw capture in a list."""
+    try:
+        return snapshot_metadata(folder)
+    except FileNotFoundError:
+        return read(folder/'metadata.json')
+    except (*CATALOG_ERRORS,RuntimeError) as error:
+        if not (folder/'pair-manifest.json').exists():
+            raise
+        errors.append(f'{folder}/pair-manifest.json: {error}')
+        return read(folder/'metadata.json')
+
+
 def load_snapshots(root, validation=(), scene_state=None):
     """Read a committed dataset prefix. Its common assets and each snapshot are hashed."""
+    return _load_snapshots(root, validation, scene_state)
+
+
+def catalog_snapshots(root, errors):
+    """Verify the common dataset records and isolate damaged observations."""
+    manifest = read(Path(root) / 'capture_manifest.yaml')
+    if manifest.get('schema') != 'real2sim.snapshot/1':
+        return load_session(root)
+    return _load_snapshots(root, (), None, errors=errors)
+
+
+def _load_snapshots(root, validation, scene_state, *, errors=None):
     root = Path(root).resolve()
     manifest = read(root / 'capture_manifest.yaml')
     if manifest.get('schema') != 'real2sim.snapshot/1' or not (root / 'COMPLETE').is_file():
@@ -656,103 +683,131 @@ def load_snapshots(root, validation=(), scene_state=None):
     validate_model_files(root, manifest)
     validate_joint_units(root / manifest['robot']['path'], names, manifest['joint_units'])
     mapping_contract(manifest)
-    states = {row['scene_state_id'] for row in manifest['snapshots']}
-    if not states:
-        raise ValueError('Snapshot dataset has no committed observations')
-    if scene_state is None:
-        if len(states) != 1:
-            raise ValueError('Choose --scene-state; different object layouts cannot share one static scene')
-        scene_state = next(iter(states))
-    identifier(scene_state)
-    ids = [row['id'] for row in manifest['snapshots']]
-    if len(set(ids)) != len(ids):
-        raise ValueError('Duplicate snapshot IDs')
-    selected = [row for row in manifest['snapshots'] if row['scene_state_id'] == scene_state]
-    if not selected:
-        raise ValueError('No snapshots in selected scene state')
-    validation = set(validation)
-    if validation - {r['id'] for r in selected}:
-        raise ValueError('Unknown validation snapshot IDs')
+    if errors is None:
+        states = {row['scene_state_id'] for row in manifest['snapshots']}
+        if not states:
+            raise ValueError('Snapshot dataset has no committed observations')
+        if scene_state is None:
+            if len(states) != 1:
+                raise ValueError('Choose --scene-state; different object layouts cannot share one static scene')
+            scene_state = next(iter(states))
+        identifier(scene_state)
+        ids = [row['id'] for row in manifest['snapshots']]
+        if len(set(ids)) != len(ids):
+            raise ValueError('Duplicate snapshot IDs')
+        selected = [row for row in manifest['snapshots'] if row['scene_state_id'] == scene_state]
+        if not selected:
+            raise ValueError('No snapshots in selected scene state')
+        validation = set(validation)
+        if validation - {r['id'] for r in selected}:
+            raise ValueError('Unknown validation snapshot IDs')
+    else:
+        selected = list(catalog_rows(manifest, 'snapshots'))
+        if not selected:
+            raise ValueError('Snapshot dataset has no readable observations')
     samples = []
+    seen = set()
     for row in selected:
-        identifier(row['id'])
-        folder = local_path(root, row['path'])
-        metadata = snapshot_metadata(folder)
-        if not (folder / 'COMPLETE').is_file() or sha(folder / 'metadata.json') != row['metadata_sha256']:
-            raise ValueError('Incomplete or changed snapshot metadata')
-        if metadata['id'] != row['id'] or metadata['scene_state_id'] != scene_state:
-            raise ValueError('Snapshot identity/state mismatch')
-        for path, digest in metadata['files'].items():
-            if sha(local_path(folder, path)) != digest:
-                raise ValueError('Snapshot file hash mismatch: ' + path)
-        if 'state.json' not in metadata['files']:
-            raise ValueError('Unhashed measured state')
-        state = read(folder / 'state.json')
-        if state.get('capture_policy','calibration')!=policy:raise ValueError('Snapshot observation policy changed')
-        history = state['measured_samples']
-        previous = -1
-        for measured in history:
-            q = np.asarray(measured['q_measured'], float)
-            if q.shape != (len(names),) or not np.isfinite(q).all() or measured['timestamp_ns'] <= previous:
-                raise ValueError('Invalid measured history')
-            previous = measured['timestamp_ns']
-        if not history:
-            raise ValueError('Missing measured history')
-        if not np.allclose(state['q_measured'], align(history, state['timestamp_ns'], names, manifest.get('discrete_joints', []))):
-            raise ValueError('Snapshot feedback/history mismatch')
-        if {i['camera'] for i in metadata['images']} != {c['id'] for c in manifest['cameras']}:
-            raise ValueError('Missing snapshot camera stream')
-        images = []
-        for image in metadata['images']:
-            image = copy.deepcopy(image)
-            if image['path'] not in metadata['files']:
-                raise ValueError('Unhashed snapshot image')
-            camera = next((c for c in manifest['cameras'] if c['id'] == image['camera']))
-            from PIL import Image
-            with Image.open(local_path(folder, image['path'])) as rgb:
-                if list(rgb.size) != image['resolution'] or image['resolution'] != camera['resolution']:
-                    raise ValueError('Snapshot image/calibration resolution mismatch')
-            stamp = int(image['timestamp_ns'])
-            if image['read_start_ns'] > stamp or abs(stamp - state['timestamp_ns']) > 100000000:
-                raise ValueError('Snapshot camera timestamp skew exceeds limit')
-            stability = state.get('real_stability', {})
-            covered=bool(stability.get('stable')and image['read_start_ns']>=stability.get('window_start_ns',stamp+1)and stamp<=stability.get('window_end_ns',0))
-            if not covered and policy=='calibration':
-                raise ValueError('Snapshot not covered by stable measured feedback')
-            if not covered:image['eligible']=False
-            q = align(history, image['timestamp_ns'], names, manifest.get('discrete_joints', []))
-            if not np.allclose(q, image['q_measured'], atol=1e-08):
-                raise ValueError('Camera-aligned measured q changed')
-            image['path'] = (folder / image['path']).relative_to(root).as_posix()
-            image['sequence'] = row['id']
-            if 'pair.json' in metadata['files']:
-                pair = read(folder / 'pair.json')
-                if pair.get('schema') != 'real2sim.paired-observation/1' or pair.get('meaning') != 'historical_runtime_baseline_not_ground_truth':
-                    raise ValueError('Invalid paired observation')
-                if (folder/'pair-manifest.json').exists() and (
-                        pair.get('measured_q_rad') != state['q_measured']
-                        or pair.get('source_capture_timestamp_ns') != state['timestamp_ns']
-                        or (manifest.get('pair_scene_identity') is not None and pair.get('scene_identity') != manifest['pair_scene_identity'])):
-                    raise ValueError('Pair differs from original observation or Scene')
-                baseline = pair['sim_images'][image['camera']]
-                if baseline not in metadata['files']:
-                    raise ValueError('Unhashed runtime baseline')
-                if pair_rectification(pair, image['camera'], image['resolution']) is not None:
-                    real_rectified = pair.get('rectified_real_images', {}).get(image['camera'])
-                    if real_rectified not in metadata['files']:
-                        raise ValueError('Unhashed rectified Real image')
-                    with Image.open(local_path(folder, real_rectified)) as rgb:
-                        if list(rgb.size) != image['resolution']:
-                            raise ValueError('Rectified Real image resolution mismatch')
-                with Image.open(local_path(folder, baseline)) as rgb:
-                    if list(rgb.size) != image['resolution']:
-                        raise ValueError('Runtime baseline resolution mismatch')
-                image['runtime_baseline']=baseline_from_pair(pair,path=(folder/baseline).relative_to(root).as_posix(),sha256=metadata['files'][baseline],
-                    pair_path=(folder/'pair.json').relative_to(root).as_posix(),pair_sha256=metadata['files']['pair.json'])
-            images.append(image)
-        samples.append({'id': row['id'], 'timestamp_ns': state['timestamp_ns'], 'q_measured': state['q_measured'], 'measured_history': history, 'quality': {'eligible_for_calibration': all(i.get('eligible',False)and i.get('runtime_baseline', {}).get('quality', {}).get('eligible', True) for i in images)}, 'images': images, 'metadata_path': (folder / 'metadata.json').relative_to(root).as_posix(), 'split': 'validation' if row['id'] in validation else 'train', 'group_id': manifest['dataset_id'] + '_' + row['id']})
+        try:
+            if errors is not None:
+                local_path(root, row['path']).stat()
+            sample = _load_snapshot(root, manifest, row, scene_state, validation, policy, errors)
+            if sample['id'] in seen:
+                raise ValueError('Duplicate snapshot ID')
+            seen.add(sample['id'])
+            samples.append(sample)
+        except FileNotFoundError:
+            if errors is None:
+                raise
+        except (*CATALOG_ERRORS, RuntimeError, StopIteration) as error:
+            if errors is None:
+                raise
+            errors.append(f"{root}/{row.get('path', '?')}: {error}")
     normalized = {**manifest, 'source_dataset_id': manifest['dataset_id'], 'session_id': manifest.get('session_id',manifest['dataset_id'] + '_' + sha(root / 'capture_manifest.yaml')[:12]), 'group_id': manifest['dataset_id'], 'scene_state_id': scene_state, 'purpose': 'snapshot', 'split': 'train'}
     return (normalized, samples, [])
+
+
+
+def _load_snapshot(root, manifest, row, scene_state, validation, policy, errors):
+    names = manifest['joint_names']
+    if scene_state is None:
+        scene_state = identifier(row['scene_state_id'])
+    identifier(row['id'])
+    folder = local_path(root, row['path'])
+    metadata = snapshot_metadata(folder) if errors is None else catalog_snapshot_metadata(folder, errors)
+    if not (folder / 'COMPLETE').is_file() or sha(folder / 'metadata.json') != row['metadata_sha256']:
+        raise ValueError('Incomplete or changed snapshot metadata')
+    if metadata['id'] != row['id'] or metadata['scene_state_id'] != scene_state:
+        raise ValueError('Snapshot identity/state mismatch')
+    for path, digest in metadata['files'].items():
+        if sha(local_path(folder, path)) != digest:
+            raise ValueError('Snapshot file hash mismatch: ' + path)
+    if 'state.json' not in metadata['files']:
+        raise ValueError('Unhashed measured state')
+    state = read(folder / 'state.json')
+    if state.get('capture_policy','calibration')!=policy:raise ValueError('Snapshot observation policy changed')
+    history = state['measured_samples']
+    previous = -1
+    for measured in history:
+        q = np.asarray(measured['q_measured'], float)
+        if q.shape != (len(names),) or not np.isfinite(q).all() or measured['timestamp_ns'] <= previous:
+            raise ValueError('Invalid measured history')
+        previous = measured['timestamp_ns']
+    if not history:
+        raise ValueError('Missing measured history')
+    if not np.allclose(state['q_measured'], align(history, state['timestamp_ns'], names, manifest.get('discrete_joints', []))):
+        raise ValueError('Snapshot feedback/history mismatch')
+    if {i['camera'] for i in metadata['images']} != {c['id'] for c in manifest['cameras']}:
+        raise ValueError('Missing snapshot camera stream')
+    images = []
+    for image in metadata['images']:
+        image = copy.deepcopy(image)
+        if image['path'] not in metadata['files']:
+            raise ValueError('Unhashed snapshot image')
+        camera = next((c for c in manifest['cameras'] if c['id'] == image['camera']))
+        from PIL import Image
+        with Image.open(local_path(folder, image['path'])) as rgb:
+            if list(rgb.size) != image['resolution'] or image['resolution'] != camera['resolution']:
+                raise ValueError('Snapshot image/calibration resolution mismatch')
+        stamp = int(image['timestamp_ns'])
+        if image['read_start_ns'] > stamp or abs(stamp - state['timestamp_ns']) > 100000000:
+            raise ValueError('Snapshot camera timestamp skew exceeds limit')
+        stability = state.get('real_stability', {})
+        covered=bool(stability.get('stable')and image['read_start_ns']>=stability.get('window_start_ns',stamp+1)and stamp<=stability.get('window_end_ns',0))
+        if not covered and policy=='calibration':
+            raise ValueError('Snapshot not covered by stable measured feedback')
+        if not covered:image['eligible']=False
+        q = align(history, image['timestamp_ns'], names, manifest.get('discrete_joints', []))
+        if not np.allclose(q, image['q_measured'], atol=1e-08):
+            raise ValueError('Camera-aligned measured q changed')
+        image['path'] = (folder / image['path']).relative_to(root).as_posix()
+        image['sequence'] = row['id']
+        if 'pair.json' in metadata['files']:
+            pair = read(folder / 'pair.json')
+            if pair.get('schema') != 'real2sim.paired-observation/1' or pair.get('meaning') != 'historical_runtime_baseline_not_ground_truth':
+                raise ValueError('Invalid paired observation')
+            if (folder/'pair-manifest.json').exists() and (
+                    pair.get('measured_q_rad') != state['q_measured']
+                    or pair.get('source_capture_timestamp_ns') != state['timestamp_ns']
+                    or (manifest.get('pair_scene_identity') is not None and pair.get('scene_identity') != manifest['pair_scene_identity'])):
+                raise ValueError('Pair differs from original observation or Scene')
+            baseline = pair['sim_images'][image['camera']]
+            if baseline not in metadata['files']:
+                raise ValueError('Unhashed runtime baseline')
+            if pair_rectification(pair, image['camera'], image['resolution']) is not None:
+                real_rectified = pair.get('rectified_real_images', {}).get(image['camera'])
+                if real_rectified not in metadata['files']:
+                    raise ValueError('Unhashed rectified Real image')
+                with Image.open(local_path(folder, real_rectified)) as rgb:
+                    if list(rgb.size) != image['resolution']:
+                        raise ValueError('Rectified Real image resolution mismatch')
+            with Image.open(local_path(folder, baseline)) as rgb:
+                if list(rgb.size) != image['resolution']:
+                    raise ValueError('Runtime baseline resolution mismatch')
+            image['runtime_baseline']=baseline_from_pair(pair,path=(folder/baseline).relative_to(root).as_posix(),sha256=metadata['files'][baseline],
+                pair_path=(folder/'pair.json').relative_to(root).as_posix(),pair_sha256=metadata['files']['pair.json'])
+        images.append(image)
+    return {'id': row['id'], 'timestamp_ns': state['timestamp_ns'], 'q_measured': state['q_measured'], 'measured_history': history, 'quality': {'eligible_for_calibration': all(i.get('eligible',False)and i.get('runtime_baseline', {}).get('quality', {}).get('eligible', True) for i in images)}, 'images': images, 'metadata_path': (folder / 'metadata.json').relative_to(root).as_posix(), 'split': 'validation' if row['id'] in validation else 'train', 'group_id': manifest['dataset_id'] + '_' + row['id']}
 
 
 def import_snapshots(project, root, validation=(), scene_state=None, paired=False, reconciliation=None, include_flagged_reason=None):
@@ -779,7 +834,7 @@ def _import_snapshots_transaction(project, root, validation=(), scene_state=None
             m['quality_override'] = str(include_flagged_reason)
         if reconciliation:
             m['calibration_reconciliation'] = str(reconciliation)
-        evidence=project.read_evidence(resolve=False);existing = evidence['images']
+        evidence=project.read_evidence(resolve=False, live_only=True);existing = evidence['images']
         new = []
         for sample in samples:
             prefix = m['source_dataset_id'] + '_' + sample['id'] + '_'

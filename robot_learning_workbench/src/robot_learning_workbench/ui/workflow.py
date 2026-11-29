@@ -170,15 +170,22 @@ class WorkflowPage(QWidget):
             if doc.sha256!=req.expected_recipe_sha256:raise ValueError('저장된 Run Script가 변경되었습니다.')
             if(doc.base_dir/doc.spec.output['directory']).resolve()!=req.output_path.resolve():raise ValueError('저장된 Run 출력 identity가 다릅니다.')
             status=read_status(path)
+            self.observed_status=status.status
             self.ready=None;self.pending_step_id=None;self.stop_requested=status.phase=='stopping';self.cancel_command_id=None;self.cancel_queued=self.stop_requested
             self.settings.restore_run_script(raw,doc.base_dir,snapshot);self.sync_execution(self.editor.data())
             self.context={};self.env_contexts={};self.handle={'run_id':wire.run_id,'request_id':req.request_id,'run_dir':str(path),'output_path':str(req.output_path)};self.after_seq=0;self.generations.clear()
             self.state.setText('기존 Run · '+status.status);self.buttons();self.poll()
         except Exception as error:self.state.setText(str(error))
     def active(self):
-        if self.handle is None:return self.busy
+        if self.busy or self.handle is None:return self.busy
         from ..run import read_status
-        return self.busy or read_status(self.handle['run_dir']).status not in ('completed','cancelled','failed','unknown')
+        from real2sim_builder.files import CATALOG_ERRORS
+        try:
+            self.observed_status=read_status(self.handle['run_dir']).status
+        except CATALOG_ERRORS:
+            # A missing status file cannot prove that a launched worker exited.
+            pass
+        return getattr(self,'observed_status',None) not in ('completed','cancelled','failed','unknown')
     def start_run(self):
         if self.editor.path is None or self.editor.dirty or self.settings.invalid_selection or self.active():return
         if hasattr(self,'hub_actions')and self.hub_actions.job.process.state()!=QProcess.ProcessState.NotRunning:self.show_error('Hub 조회가 끝난 뒤 실행하세요.');return
@@ -225,7 +232,7 @@ class WorkflowPage(QWidget):
         elif self.operation=='terminal_catalog':
             self.log.appendPlainText('저장 결과 재개방 확인 · 완료 Episode '+str(len(data['inspection']['episodes']))+' / 미완료 intent '+str(len(data['inspection']['unresolved_source_intents'])))
         elif self.operation=='start':
-            self.handle=data;self.pending_step_id=None;self.context={};self.env_contexts={};self.owned_runs.add(data['run_dir']);self.dataset_state='미확인';self.after_seq=0;self.generations.clear();self.operation=None
+            self.handle=data;self.observed_status=None;self.pending_step_id=None;self.context={};self.env_contexts={};self.owned_runs.add(data['run_dir']);self.dataset_state='미확인';self.after_seq=0;self.generations.clear();self.operation=None
             if self.stop_requested:self.send_cancel()
             else:self.state.setText('worker 실행 중')
         self.operation=None;self.buttons()
@@ -250,6 +257,7 @@ class WorkflowPage(QWidget):
         from ..run import read_status,read_events,read_preview_frame
         try:
             record=json.loads((Path(self.handle['run_dir'])/'run.json').read_text());status=read_status(self.handle['run_dir'])
+            self.observed_status=status.status
             page=read_events(self.handle['run_dir'],self.after_seq,100);self.after_seq=page.next_seq
             for event in page.items:
                 payload=event['payload']
@@ -286,6 +294,8 @@ class WorkflowPage(QWidget):
                     self._preview_terminal_cleared=self.handle['run_id']
                 text='작업 '+status.status+' · '+self.dataset_state+' · 완료 Episode '+str(outcome['completed_episodes'])
                 if self.stage=='real_evaluation' and observed_frames is not None:text=f'작업 {status.status} · 관측 {observed_frames} 프레임'
+                if status.status=='completed' and not Path(self.handle['output_path']).exists():
+                    text+=' · 결과 경로 누락'
                 text+=' · 프로세스 종료 미확인'if status.exit_code is None else ' · Process exit '+str(status.exit_code)+(' (비정상 종료)'if status.exit_code!=0 else' (정상 종료)')
                 if outcome.get('existing_episodes') is not None:text+=' · 기존 '+str(outcome['existing_episodes'])+' / 추가 '+str(outcome['added_episodes'])
                 if outcome['goal_reached'] is False:text+=' · 목표 미달'
@@ -318,8 +328,17 @@ class WorkflowPage(QWidget):
                     label.set_camera_status(f'{label.title} · {image.width()}×{image.height()}')
         except Exception as error:self.state.setText('상태/Preview 조회 실패: '+str(error))
     def open_result(self):
-        if self.handle:QDesktopServices.openUrl(QUrl.fromLocalFile(self.handle['output_path']))
+        if self.handle:
+            path=Path(self.handle['output_path'])
+            if path.exists():QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+            else:self.show_error(f'저장된 결과 경로가 누락되었습니다 · {path}')
     def show_training_result(self):
         path=Path(self.handle['output_path'])/'training-result.json'
         if path.is_file() and getattr(self,'_shown_training',None)!=str(path):
-            result=json.loads(path.read_text());self.log.appendPlainText(json.dumps({'loss':result['metrics'],'checkpoints':result['checkpoints']},ensure_ascii=False));self._shown_training=str(path)
+            from real2sim_builder.files import CATALOG_ERRORS
+            try:
+                result=json.loads(path.read_text())
+                message=json.dumps({'loss':result['metrics'],'checkpoints':result['checkpoints']},ensure_ascii=False)
+            except CATALOG_ERRORS as error:
+                message='학습 결과 요약을 읽을 수 없습니다 · '+str(error)
+            self.log.appendPlainText(message);self._shown_training=str(path)

@@ -157,7 +157,12 @@ class SceneInputs(QWidget):
             self.request_save()
     def load(self,data):
         self.robot_variant.blockSignals(True);self.robot_variant.clear();self.robot_variant.addItem('기존 로봇 / Rig 미선택','')
-        selected=(Path(data['project'])/data['robot_rig']['path']).resolve()if data.get('project')and data.get('robot_rig')else None
+        selected=None;binding=data.get('robot_rig')
+        if binding and data.get('project'):
+            try:
+                selected=(Path(data['project'])/binding['path']).resolve()
+            except (OSError,RuntimeError,ValueError,KeyError,TypeError):
+                self.robot_variant.setItemText(0,'등록된 Robot Rig 확인 필요')
         for row in data.get('robot_variants',[]):
             if row.get('rig'):
                 self.robot_variant.addItem(row.get('label',row['name']),row['rig'])

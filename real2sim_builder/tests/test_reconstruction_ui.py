@@ -35,11 +35,11 @@ if sys.argv[2]=='save':
  panel.notes.setPlainText('先の説明を修正。\\n오른쪽 컵 두 개는 똑같아. 💜\\n')
  saved=[]
  panel.saveRequested.connect(lambda files,text:saved.append(save_inputs(root,files,text)))
- panel.save.click();assert len(saved)==1 and len(saved[0]['inputs'])==1
+ panel.request_save();assert len(saved)==1 and len(saved[0]['inputs'])==1
 else:
  data=scene_details(root);panel.load(data)
  assert panel.note_text()=='先の説明を修正。\\r\\n오른쪽 컵 두 개는 똑같아. 💜\\n'
- panel.saveRequested.connect(lambda files,text:save_inputs(root,files,text));panel.save.click()
+ panel.saveRequested.connect(lambda files,text:save_inputs(root,files,text));panel.request_save()
  d=ReconstructionDialog(root,sys.executable);config=d.configuration()
  assert config['scene_state_id']=='selected_capture_batch'
  assert set(config['objects'])=={'cup_left','cup_right'}
@@ -100,8 +100,10 @@ initial['reconstruction_state']={'input_image_ids':['seen_side','seen_wrist']}
 owner.save(initial)
 identity={'scene_id':p.info['id'],'revision':'agent-review','manifest_sha256':'a'*64}
 write(owner.root/'reconstruction.json',{'pipeline':'codex-first/2','review_package':{'identity':identity}})
+write(p.root/'sealed.json',{})
+for camera in ('side','wrist'):(p.root/(camera+'.png')).touch()
 images=[{'id':camera,'snapshot_id':'fresh_capture','camera':camera,'scene_state_id':'layout',
-         'capture_manifest':'sealed.json','split':'train'} for camera in ('side','wrist')]
+         'capture_manifest':'sealed.json','path':camera+'.png','split':'train'} for camera in ('side','wrist')]
 images += [{**image, 'id':'seen_'+image['id'], 'snapshot_id':'prior_capture'} for image in images]
 evidence=p.read_evidence(resolve=False)
 evidence['images']=images
@@ -140,6 +142,35 @@ assert d.configuration()==config
 assert not d.findChildren(QTabWidget)and not d.findChildren(QTableWidget)
 assert d.candidate_name=='existing' and not hasattr(d,'export_button')
 assert not any(n.split('.')[0]in('mujoco','torch','pxr','isaaclab')for n in sys.modules)
+d.close()
+''')
+
+
+def test_scene_make_isolates_deleted_and_corrupt_candidates(tmp_path):
+    qt_check(tmp_path,'''
+from shutil import rmtree
+from real2sim_builder.candidate import Candidate
+deleted=Candidate.create(p,'auto_001')
+p.update(candidate=deleted.name)
+write(p.root/'input/reconstruction.yaml',{'candidate':deleted.name})
+rmtree(deleted.root)
+good=Candidate.create(p,'auto_002')
+write(good.root/'reconstruction.json',{'pipeline':'codex-workspace/1','status':'STOPPED'})
+bad=Candidate.create(p,'auto_003')
+(bad.root/'candidate.json').write_text('[')
+(p.root/'working/state.json').write_text('null')
+d=ui.ReconstructionDialog(p.root,sys.executable)
+assert d.candidate.count()==1 and d.candidate_name==good.name and d.resume.isEnabled()
+rmtree(good.root)
+try:
+    d.launch()
+except ValueError as error:
+    assert good.name in str(error)
+else:
+    raise AssertionError('Deleted Candidate could be resumed')
+d.update_progress()
+assert d.candidate.findData(good.name)<0
+assert not d.resume.isEnabled() and d.start.isEnabled()
 d.close()
 ''')
 
@@ -191,6 +222,7 @@ d=ui.ReconstructionDialog(p.root,sys.executable)
 models=[{'model':'test','defaultReasoningEffort':'high','supportedReasoningEfforts':[{'reasoningEffort':'high'}]}]
 d.account_result({'snapshot':{'version':'test','logged_in':True,'account':{},'models':models,'usage':[]}},0)
 commands=[];d.start_cli=lambda args:commands.append(args)
+d.fresh_run=True
 d.launch();assert '--run-modeling' not in commands[0] and '--candidate'in commands[0]
 assert read(Path(commands[0][commands[0].index('--config')+1]))['candidate']==d.candidate_name
 identity={'scene_id':'source','revision':'rev','manifest_sha256':'a'*64}

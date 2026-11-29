@@ -78,6 +78,14 @@ def test_snapshot_store_repeats_without_reopening_devices_or_duplication(tmp_pat
         assert [r['unix_ns']for r in saved]==[one['unix_ns'],two['unix_ns']]
         assert catalog(Project.create(tmp_path/'projects','Empty').root)['snapshots']==[]
         with pytest.raises(ValueError,match='reused'):store.prepare('capture3',state,rgb,now_ns=t)
+        from shutil import rmtree
+        rmtree(store.directory)
+        packets={n:{**p,'sequence':3}for n,p in packets.items()}
+        state=snapshot_state(f,history,packets,state['real_stability'])
+        three=store.finish(store.prepare('capture3',state,rgb,now_ns=t))
+        assert three['path']==one['path'], 'Reused directory names must not revive the old binding'
+        assert [r['dataset_id'] for r in project.evidence['capture_sessions']]==['capture3']
+        assert [r['id'] for r in catalog(project.root)['snapshots']]==['capture3']
     finally:f.close()
 
 
@@ -158,20 +166,53 @@ def test_pair_transport_image_is_shared_and_ipc_paths_are_not_published(tmp_path
     pair=json.loads((shot/'pair.json').read_text());assert 'files'not in pair
 
 
-def test_snapshot_catalog_reads_each_saved_layout_without_merging_calibration(tmp_path,monkeypatch):
-    from real2sim_builder.files import write
-    from real2sim_builder import capture
+def test_snapshot_catalog_reads_healthy_shots_in_shared_dataset_after_deletion(tmp_path):
+    from shutil import copytree, rmtree
+    from real2sim_builder.capture import load_snapshots
+    from real2sim_builder.files import read, sha, write
+    from robot_learning_workbench.robot.capture import snapshot_state
     from robot_learning_workbench.ui.session_operations import saved_snapshots
-    p=Project.create(tmp_path,'multi layout');root=p.root/'input/captures/session_001/capture_001';root.mkdir(parents=True)
-    manifest={'schema':'real2sim.snapshot/1','snapshots':[{'scene_state_id':'layout_a'},{'scene_state_id':'layout_b'}]}
-    write(root/'capture_manifest.yaml',manifest);write(p.root/'input/evidence.yaml',{'capture_sessions':[{'path':'input/captures/session_001/capture_001/capture_manifest.yaml'}]})
-    seen=[]
-    def load(root,*,scene_state):
-        seen.append(scene_state)
-        return {'session_id':'old_id'},[{'id':scene_state,'images':[],'q_measured':[0.]*6,'timestamp_ns':len(seen),'unix_ns':len(seen)}],[]
-    monkeypatch.setattr(capture,'load_snapshots',load)
-    rows,errors=saved_snapshots(p)
-    assert not errors and seen==['layout_a','layout_b']and [r['id']for r in rows]==seen
+    from robot_learning_workbench.robot.snapshots import SnapshotStore
+    from test_precision_calibration import CURRENT
+    from test_robot_lifecycle import make
+
+    follower,_,_=make(tmp_path)
+    project=Project.create(tmp_path/'workspace/scenes','Shared dataset')
+    follower.connect()
+    try:
+        store=SnapshotStore(project,session_id='shared',model=CURRENT,mapping=follower.precision_mapper.metadata())
+        native,interval=follower.read()
+        stamp=interval['end']['monotonic_ns']
+        history=[dict(timestamp_ns=stamp+i,native=native,raw=dict(follower.last_raw),
+                      feedback_interval=interval) for i in (-30_000_000,0)]
+        packets={name:dict(read_start={'monotonic_ns':stamp-2_000_000},
+                           read_end={'monotonic_ns':stamp-1_000_000},sequence=1) for name in ('side','wrist')}
+        state=snapshot_state(follower,history,packets,
+                             dict(stable=True,window_start_ns=history[0]['timestamp_ns'],window_end_ns=stamp))
+        state['capture_policy']='observation'
+        rgb={name:np.full((480,640,3),36,np.uint8) for name in ('real_side','real_wrist')}
+        raw=store.prepare('first',state,rgb,now_ns=stamp)
+        shared=store.finish(raw)
+        root=Path(shared['path'])
+        manifest=read(root/'capture_manifest.yaml')
+        row=manifest['snapshots'][0]
+        second=root/'second'
+        copytree(root/row['path'],second)
+        metadata=read(second/'metadata.json')
+        metadata.update(id='second',scene_state_id='layout_b')
+        write(second/'metadata.json',metadata)
+        manifest['snapshots'].append(dict(id='second',scene_state_id='layout_b',path='second',
+                                           metadata_sha256=sha(second/'metadata.json')))
+        write(root/'capture_manifest.yaml',manifest)
+        rows,errors=saved_snapshots(project)
+        assert not errors and {item['id'] for item in rows}=={row['id'],'second'}
+        rmtree(second)
+        rows,errors=saved_snapshots(project)
+        assert [item['id'] for item in rows]==[row['id']] and not errors
+        with pytest.raises(FileNotFoundError):
+            load_snapshots(root,scene_state='layout_b')
+    finally:
+        follower.close()
 
 
 def test_material_closure_survives_relocation(tmp_path):

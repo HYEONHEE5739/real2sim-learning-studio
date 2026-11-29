@@ -30,7 +30,7 @@ from .scene import (
     SOURCES,
     ROLES,
 )
-from .files import read, write, sha
+from .files import read, write, sha, path_missing
 from .evidence import (
     copy_input,
     add_image,
@@ -109,8 +109,11 @@ class Project:
     def evidence(self):
         return self.read_evidence()
 
-    def read_evidence(self, *, resolve=True, image_ids=None, appearance_only=()):
+    def read_evidence(self, *, resolve=True, image_ids=None, appearance_only=(), live_only=False):
         data=read(self.root/'input/evidence.yaml')
+        if live_only:
+            from .capture_archive import without_missing_inputs
+            data = without_missing_inputs(self, data)
         if image_ids is not None:
             data['images'] = [row for row in data['images'] if row.get('id') in image_ids]
             annotation_ids = set(image_ids).difference(appearance_only)
@@ -144,10 +147,40 @@ class Project:
         """Keep new immutable Pair references compact; legacy rows stay inline."""
         self.require_writable()
         from .capture import compact_baseline_references
+        from .capture_archive import without_missing_inputs
         # JSON is valid YAML and the established Reader already supports it.
         # Repeated additions avoid YAML parse/format overhead; old YAML-only
         # scalar types use the safe fallback instead of changing their meaning.
-        write(self.root/'input/evidence.yaml',compact_baseline_references(self,data),json_format=True)
+        kept = without_missing_inputs(self, data)
+        write(self.root/'input/evidence.yaml',compact_baseline_references(self,kept),json_format=True)
+
+    def existing_package_records(self, records):
+        """Omit absent package roots while retaining records for strict verification."""
+        return [row for row in records if not (
+            isinstance(row, dict) and isinstance(row.get('path'), str) and row['path']
+            and path_missing(self.root / row['path']))]
+
+    def prune_missing_inputs(self):
+        """Refresh the editable Project indexes at a write boundary."""
+        from .capture_archive import without_missing_inputs
+        with exclusive(self):
+            original = self.read_evidence(resolve=False)
+            kept = without_missing_inputs(self, original)
+            if kept != original:
+                self.write_evidence(kept)
+            self.prune_missing_packages()
+
+    def prune_missing_packages(self):
+        with exclusive(self):
+            path = self.root / 'project.yaml'
+            info = read(path)
+            records = info.get('execution_packages')
+            if isinstance(records, list):
+                kept = self.existing_package_records(records)
+                if kept != records:
+                    info['execution_packages'] = kept
+                    write(path, info)
+            self.info = info
 
     @property
     def workspace(self):

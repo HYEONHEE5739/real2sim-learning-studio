@@ -1009,7 +1009,7 @@ def register_object_preview(candidate, receipt, object_id, *, asset_id=None, gen
         if files!=row['files'] or sha(blend)!=preview['blend_sha256']:
             raise ValueError('Preview inputs changed')
         return register_object_asset(candidate.project,entry,asset_id=asset_id or object_id,
-                                     dimensions=row['measurement'],blend=blend,generation_id=generation_id,project_only=True)
+                                     dimensions=row['measurement'],blend=blend,generation_id=generation_id)
 
 
 @contextmanager

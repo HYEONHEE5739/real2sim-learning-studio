@@ -13,25 +13,25 @@ import tempfile
 import uuid
 import re
 import time
-from yaml import YAMLError
 from contextlib import contextmanager
 
 import numpy as np
 
 from .candidate import exclusive
-from .files import read, write, sha
+from .files import CATALOG_ERRORS, read, write, sha
 from .scene import identifier, local_path, transform, value
 
 
 ARCHIVED_OBJECTS = '_archive_old_objects'
 
 
-def asset_manifests(project):
+def asset_manifests(project, *, catalog=False):
     """Metadata discovery shared with Qt; no USD/model import or file copying."""
     shared=project.workspace/'object_assets'
-    if shared.is_symlink():raise ValueError('Workspace Library symlink is forbidden')
+    if shared.is_symlink() and not catalog:raise ValueError('Workspace Library symlink is forbidden')
     result=[]
     for base in(shared,project.root/'input/object_assets'):
+        if catalog and base.is_symlink():continue
         for path in sorted(base.glob('*/*/manifest.json')):
             if not re.fullmatch(r'v[0-9]{3,}',path.parent.name):continue
             relative=os.path.relpath(path,project.root)
@@ -329,7 +329,7 @@ def list_object_assets(project):
     No USD imports or texture reads are needed to populate a menu.
     """
     result=[]
-    for path in asset_manifests(project):
+    for path in asset_manifests(project, catalog=True):
         relative=os.path.relpath(path,project.root)
         summary={'asset_id':path.parent.parent.name,'version':path.parent.name,'manifest':relative,
                  'collision_status':'UNRESOLVED','dimensions':None}
@@ -339,8 +339,15 @@ def list_object_assets(project):
             if not isinstance(record,dict)or record.get('schema')!='real2sim.object-asset/1':raise ValueError('Invalid asset manifest metadata')
             if any(record.get(k)!=summary[k]for k in('asset_id','version','manifest')):raise ValueError('Asset ID/version/path mismatch')
             if not all(k in record for k in('files','dimensions','collision_status','entry')):raise ValueError('Incomplete asset metadata')
+            if not isinstance(record['files'],dict) or record['entry'] not in record['files']:
+                raise ValueError('Asset entry is not in its file manifest')
+            for name in record['files']:
+                if not local_path(checked.parent,name).is_file():
+                    raise ValueError(f'Missing asset dependency: {name}')
             result.append(record)
-        except (ValueError,OSError,KeyError,TypeError,YAMLError)as error:
+        except FileNotFoundError:
+            continue
+        except (*CATALOG_ERRORS,RuntimeError)as error:
             result.append({**summary,'error':str(error)})
     return result
 

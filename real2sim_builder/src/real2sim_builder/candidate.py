@@ -4,10 +4,10 @@ from .editing import apply, check_scope, preserve
 from contextlib import contextmanager
 from contextvars import ContextVar
 import copy
-from .scene import empty, identifier, local_path, validate
+from .scene import SCHEMA, empty, identifier, local_path, validate
 import fcntl
 import os
-from .files import read, sha, write
+from .files import catalog_mapping, read, sha, write
 import shutil
 
 
@@ -75,6 +75,23 @@ def exclusive(project):
         os.close(fd)
 
 
+def catalog_candidates(project):
+    """Return live Candidate metadata for selectors without opening a write lock."""
+    for path in sorted((project.root / 'scratch/agent').glob('*/candidate.json')):
+        folder = path.parent
+        scene=folder/'candidate_scene.yaml'
+        if folder.is_symlink() or path.is_symlink() or scene.is_symlink():
+            continue
+        info = catalog_mapping(path)
+        if (info.get('id') == folder.name and isinstance(info.get('status'), str)
+                and catalog_mapping(scene).get('schema') == SCHEMA):
+            try:
+                identifier(folder.name)
+            except ValueError:
+                continue
+            yield folder, info
+
+
 class Candidate:
 
     def __init__(self, project, name):
@@ -91,6 +108,8 @@ class Candidate:
         identifier(name)
         with exclusive(project):
             root = project.root / 'scratch/agent' / name
+            if pending_capture_selection and not root.exists():
+                project.prune_missing_inputs()
             scene = project.scene if (project.root / 'working/current_scene.yaml').exists() else empty(project.info['name'])
             current_signature=project.signature(scene, pending_capture_selection=pending_capture_selection)
             if source_scene is not None:

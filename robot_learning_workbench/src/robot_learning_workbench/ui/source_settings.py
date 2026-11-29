@@ -61,7 +61,10 @@ class SourceSettings(QWidget):
         selected=self.scene.currentData();rows=response['result']['scenes'];self.scene.blockSignals(True);self.scene.clear();self.scene.addItem('Scene 선택',None)
         for row in rows:self.scene.addItem(row['name'],row['project']);self.scene.setItemData(self.scene.count()-1,row['project'],Qt.ItemDataRole.ToolTipRole)
         index=self.scene.findData(selected)
-        if selected and index<0:self.scene.addItem(Path(selected).name,selected);index=self.scene.count()-1
+        if selected and index<0 and (Path(selected)/'project.yaml').is_file():
+            from real2sim_builder.files import catalog_mapping
+            if catalog_mapping(Path(selected)/'project.yaml').get('schema')=='real2sim.project/1':
+                self.scene.addItem(Path(selected).name,selected);index=self.scene.count()-1
         self.scene.setCurrentIndex(max(index,0));self.scene.blockSignals(False)
 
     def choose_scene(self):
@@ -118,8 +121,10 @@ class SourceSettings(QWidget):
             index=self.scene.findData(path)
             if path and index<0:
                 project=Path(path);metadata=project/'project.yaml'
-                name=yaml.safe_load(metadata.read_text()).get('name',project.name)if metadata.is_file()else project.name
-                self.scene.addItem(name,path);index=self.scene.count()-1
+                from real2sim_builder.files import catalog_mapping
+                record=catalog_mapping(metadata)
+                if record.get('schema')=='real2sim.project/1' and isinstance(record.get('name'),str):
+                    self.scene.addItem(record['name'],path);index=self.scene.count()-1
             self.scene.setCurrentIndex(max(index,0))
         finally:self.syncing=False
         self.script_path.setText(self.editor.path.name if self.editor.path else'');self.script_path.setToolTip(str(self.editor.path or''))

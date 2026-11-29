@@ -8,6 +8,8 @@
 - Scene·Capture·사진·Memo·실측·측정 q·URDF/FK·Calibration·Asset Version·발행 Export를 개발 검증으로 변경하지 않는다. 필요한 실험은 독립 Fixture나 격리된 Candidate에서 한다. 요청 없이 실물 로봇을 구동하거나 Git Reset/Clean, Commit/Push/Merge를 하지 않는다.
 - 기존 Studio UI, Project/Candidate, 공용 Object Library, Native 실행·Export, Teleoperation과 학습 경로를 재사용한다. 구형 SimFoundry 실행기와 DA3/SAM/CPD를 복원하거나 별도 제작 프레임워크를 추가하지 않는다.
 - Scene 제작과 보정에서 센서·뷰·특징점·마스크·Memo는 가용한 참고자료로 쓴다. 누락된 신호와 품질이 낮은 프레임만 제외하고, 남은 근거로 초안과 진단을 끝까지 저장한다. 관측 불가·검증 미달은 보고서에 표시하고, 기존 원본 무결성과 실행 승인 기준은 지킨다.
+- 조회와 목록은 Fail-soft로 동작한다. 탐색기에서 삭제한 항목은 조용히 제외하고, 손상된 항목은 개별 격리해 정상 항목을 계속 표시한다. 조회 중에는 인덱스를 수정하지 않는다. 새 Capture 저장, 입력 변경, 새 Candidate 생성 등 쓰기 시점에 확인된 누락 참조를 Project 인덱스에서 원자적으로 정리한다.
+- Prepare와 실행은 Fail-hard로 동작한다. 선택된 입력의 Manifest, SHA, 의존 파일을 엄격히 검증하고 문제를 설명하며 차단한다. 참조 보호는 디스크에 남아 있는 활성 산출물에 적용하고, 삭제된 폴더의 인덱스 잔여물은 활성 참조로 계산하지 않는다.
 
 ## 실제 제품 경로
 

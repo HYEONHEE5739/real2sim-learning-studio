@@ -62,17 +62,25 @@ class ReviewScene:
         from scene_contract.package import load_scene,SceneIdentity
         from ..robot.calibration import execution_urdf
         from .native import file_sha256
-        from real2sim_builder.files import read
+        from real2sim_builder.files import CATALOG_ERRORS,catalog_rows
+        from ..scene_preparation import catalog_projects
         identity=catalog.execution.get('scene_identity');self.package=None
         if not identity:raise ValueError('기록된 Scene identity가 없어 로봇 모델을 연결하지 않습니다.')
         recording=catalog.execution.get('recording',{})
         if recording.get('pose_frame')!='robot_base'or recording.get('units')!='m_rad_s':raise ValueError('로봇 모델 표시에는 명시된 robot_base·model rad 기록이 필요합니다.')
-        for project in sorted((Path(workspace)/'scenes').glob('*/project.yaml')):
-            for record in read(project).get('execution_packages',[]):
+        errors=[]
+        for project in catalog_projects(workspace):
+            for record in catalog_rows(project.info,'execution_packages'):
                 if all(record.get(k)==identity.get(k)for k in('scene_id','revision','manifest_sha256')):
-                    self.package=load_scene(project.parent/record['path']/'scene.json',expected=SceneIdentity(**identity));break
+                    try:
+                        self.package=load_scene(project.root/record['path']/'scene.json',expected=SceneIdentity(**identity))
+                    except CATALOG_ERRORS as error:
+                        errors.append(str(error));continue
+                    break
             if self.package is not None:break
-        if self.package is None:raise ValueError('기록된 Scene Revision을 찾지 못했습니다. 영상/기록 수치는 그대로 검토할 수 있습니다.')
+        if self.package is None:
+            raise ValueError('기록된 Scene Revision을 찾지 못했습니다. 영상/기록 수치는 그대로 검토할 수 있습니다.'+
+                             (' '+errors[0] if errors else ''))
         path=execution_urdf(self.package)
         if file_sha256(path)!=catalog.execution.get('urdf_sha256'):raise ValueError('기록된 실행 URDF와 Preview 모델이 다릅니다.')
         self.robot=RobotVisual(path);self.joints=catalog.execution['recording']['joint_order'];self.objects={}

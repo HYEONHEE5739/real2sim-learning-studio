@@ -6,6 +6,7 @@ Managed revisions reference the original Dataset; prior JSONs are provenance onl
 from dataclasses import asdict
 from datetime import datetime,timezone
 from pathlib import Path
+from real2sim_builder.files import CATALOG_ERRORS
 import re,os,fcntl,shutil,tempfile
 from . import curation
 from .native import DatasetIdentity,DataError,load_catalog,read_json,digest,task_object_ids
@@ -44,9 +45,12 @@ def _directory(workspace,original):
     if original.root.parent!=expected:
         base=workspace/'curation'/kind
         for path in base.glob('*/*.json'):
-            try:record=read_json(path)
-            except (OSError,ValueError):continue
-            if record.get('source',{}).get('identity',{}).get('dataset_id')==original.identity.dataset_id:return path.parent
+            try:
+                record=read_json(path)
+                if record.get('source',{}).get('identity',{}).get('dataset_id')==original.identity.dataset_id:
+                    return path.parent
+            except CATALOG_ERRORS:
+                continue
         from scene_contract.naming import available_path
         name=available_path(base,name).name
     folder=workspace/'curation'/kind/name
@@ -59,17 +63,23 @@ def list_revisions(workspace,source):
     original=editor_state(source)['original'];root=Path(workspace).resolve()/'curation';rows=[];expected=_directory(workspace,original)
     for path in (root/_label(category(original))).rglob('*.json'):
         if any(part.startswith('.')for part in path.relative_to(root).parts):continue
-        if not path.resolve().is_relative_to(root):continue
         belongs=False
         try:
+            resolved=path.resolve()
+            if not resolved.is_relative_to(root):continue
             document=read_json(path);meta=_metadata(document);reference=document.get('source',{})
             if not isinstance(reference,dict)or not isinstance(reference.get('identity'),dict):raise DataError('CURATION_INVALID','source','원본 참조가 없습니다.')
             if reference['identity'].get('dataset_id')!=original.identity.dataset_id:continue
             belongs=True;selection=load_catalog(path)
-            rows.append(dict(path=str(path.resolve()),name=meta.get('name',path.stem),number=meta.get('number'),title=(f"{meta['name']}_{meta['split']}_r{meta['number']:03d}"if meta.get('split')else path.stem),
+            rows.append(dict(path=str(resolved),name=meta.get('name',path.stem),number=meta.get('number'),title=(f"{meta['name']}_{meta['split']}_r{meta['number']:03d}"if meta.get('split')else path.stem),
                              episodes=len(selection.episodes),total=len(original.episodes),readable=True,error=''))
-        except (OSError,ValueError,TypeError,KeyError)as error:
-            if belongs or path.parent==expected or path.parent.parent==expected:rows.append(dict(path=str(path.resolve()),name=path.stem,number=None,title=path.stem,episodes=0,total=len(original.episodes),readable=False,error=str(error)))
+        except FileNotFoundError:
+            continue
+        except (*CATALOG_ERRORS,RuntimeError) as error:
+            if isinstance(error.__cause__, FileNotFoundError):
+                continue
+            if path.is_file() and (belongs or path.parent==expected or path.parent.parent==expected):
+                rows.append(dict(path=str(path),name=path.stem,number=None,title=path.stem,episodes=0,total=len(original.episodes),readable=False,error=str(error)))
     return sorted(rows,key=lambda row:(-int(row['number']or 0),row['title']),reverse=False)
 
 

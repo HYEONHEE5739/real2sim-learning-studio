@@ -345,7 +345,11 @@ class SnapshotStore:
                     processing['pair_completed_ns']=time.monotonic_ns()
                 load_session(staging)
                 from scene_contract.naming import numbered_path
-                final=numbered_path(self.directory,'capture');os.rename(staging,final);pending['path']=str(final)
+                final=numbered_path(self.directory,'capture')
+                # A manually deleted directory can be allocated the same name.
+                # Forget the old index entry while the path is still absent.
+                self.project.prune_missing_inputs()
+                os.rename(staging,final);pending['path']=str(final)
             else:final=Path(pending['path'])
             from real2sim_builder.capture import snapshot_metadata
             manifest=read(final/'capture_manifest.yaml');metadata=snapshot_metadata(final/manifest['snapshots'][0]['path'])

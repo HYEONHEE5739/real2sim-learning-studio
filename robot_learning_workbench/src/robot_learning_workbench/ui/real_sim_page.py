@@ -112,11 +112,30 @@ class RealSimPage(QWidget):
     def refresh_scenes(self,force=False):
         from PyQt6.QtCore import QProcess
         if self.active()or self.job.process.state()!=QProcess.ProcessState.NotRunning:return
-        signature=tuple((str(p),p.stat().st_mtime_ns,p.stat().st_size)for p in sorted((self.workspace/'scenes').glob('*/project.yaml')))
+        paths=set((self.workspace/'scenes').glob('*/project.yaml'))
+        for index in range(self.scene_combo.count()):
+            row=self.scene_combo.itemData(index)
+            if not row:continue
+            entry=Path(row['scene']);project=Path(row['project'])
+            paths.update((entry,entry.parent/'manifest.json',project/'configuration',project/'exports'))
+            paths.update(project/file for file in row.get('engine_config',{}).values())
+        signature=self.file_stamps(paths)
         signature += self.correction_stamp()
         if not force and signature==self.catalog_signature:return
         self.catalog_signature=signature
         if signature or self.scene_combo.count():self.job.start('session_execution_scenes',workspace=str(self.workspace))
+
+    @staticmethod
+    def file_stamps(paths):
+        rows=[]
+        for path in sorted(paths):
+            try:
+                info=path.stat()
+            except OSError:
+                rows.append((str(path),None))
+            else:
+                rows.append((str(path),info.st_ino,info.st_mtime_ns,info.st_ctime_ns,info.st_size))
+        return tuple(rows)
     def showEvent(self,event):
         super().showEvent(event)
         if hasattr(self,'catalog_timer'):self.refresh_scenes()
@@ -151,15 +170,8 @@ class RealSimPage(QWidget):
 
     def correction_stamp(self):
         from ..robot.effective_profile import FILENAME
-        profiles = sorted((self.workspace/'devices').glob('*/'+FILENAME))
-        rows = []
-        for path in profiles:
-            try:
-                stat = path.stat()
-            except FileNotFoundError:
-                continue
-            rows.append((str(path),stat.st_ino,stat.st_mtime_ns))
-        return tuple(rows)
+        return self.file_stamps(path for path in (self.workspace/'devices').glob('*/'+FILENAME)
+                                if not path.parent.name.startswith(('.', '_')))
     def load_selected(self):
         if self.active():return
         row=self.scene_combo.currentData()
@@ -179,7 +191,7 @@ class RealSimPage(QWidget):
             selection=(row['scene'],self.engine.currentData())
             watched=[Path(row['project'])/'project.yaml',Path(row['scene']),Path(row['scene']).parent/'manifest.json']
             watched.extend(Path(row['project'])/p for p in row.get('engine_config',{}).values())
-            stamp=(selection,tuple((str(p),p.stat().st_ino,p.stat().st_mtime_ns,p.stat().st_ctime_ns,p.stat().st_size)if p.is_file()else(str(p),None)for p in watched),self.correction_stamp())
+            stamp=(selection,self.file_stamps(watched),self.correction_stamp())
             if self.template is not None and stamp==self.setup_stamp:self.buttons();return
             self.template=None;self.project=None;self.last_progress={};self.buttons();self.pending_setup_stamp=stamp
             if selection!=self.selection_key:self.snapshot_table.reset();self.run_folder.hide()
@@ -202,11 +214,13 @@ class RealSimPage(QWidget):
             self.setup_stamp=self.pending_setup_stamp
             self.template=result['recipe'];self.project={'project':result['project'],'name':result['name']}
             self.selected_correction = result.get('joint_correction', {})
-            from real2sim_builder.files import read
+            from real2sim_builder.files import catalog_mapping
             path=Path(result['project'])/'working/reconstruction_memo.json'
-            record=read(path)if path.is_file()else{}
+            record=catalog_mapping(path)
             selected=Path(self.scene_combo.currentData()['scene']).parent
-            if selected.name!=Path(record.get('source_package','')).name:record={}
+            source=record.get('source_package')
+            if not isinstance(source,str) or selected.name!=Path(source).name or not isinstance(record.get('text'),str):
+                record={}
             if self.memo_source!=str(selected):
                 self.refinement_memo.setPlainText(record.get('text',''));self.memo_source=str(selected)
             self.capture_hint.setText('연결할 준비가 되었습니다.');self.capture_hint.show();self.operation_message.hide();self.buttons()

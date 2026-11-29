@@ -67,7 +67,7 @@ col=bpy.context.object;col.name="collision";col["r2s_collision"]=True;col.parent
     assert not list((p.root/'input/object_assets').glob('*/v*/manifest.json'))
     assert not list((p.workspace/'object_assets').glob('*/v*/manifest.json'))
     record=register_object_preview(c,result['receipt'],'block')
-    assert record['manifest'].startswith('input/object_assets/')
+    assert record['manifest'].startswith('../../object_assets/')
     entry=p.root/record['manifest'];entry=entry.parent/record['entry']
     inspect_usda(entry)
     assert record['collision_status']=='AUTHORED_UNVALIDATED' and len(record['visual'])==1 and len(record['collision'])==1

@@ -91,9 +91,10 @@ def native_profiles(package, options, image_records):
 def register_export(project,package_path,*,source_project_id=None):
     project.require_writable();root=Path(package_path).resolve();package=verify_package(root)
     with exclusive(project):
-        info=read(project.root/'project.yaml');rows=info.get('execution_packages',[])
+        info=read(project.root/'project.yaml');original=info.get('execution_packages',[])
+        rows=project.existing_package_records(original)
         existing=None
-        for entry in rows:
+        for entry in original:
             same_path=(project.root/entry['path']).resolve()==root
             same_revision=(entry['scene_id'],entry['revision'])==(package.identity.scene_id,package.identity.revision)
             if same_path or same_revision:
@@ -123,6 +124,8 @@ def register_export(project,package_path,*,source_project_id=None):
                 write(project.root/'project.yaml',{**info,'execution_packages':[*rows,row]})
             elif existing!=row:
                 raise ValueError('Registered native profile differs from verified package')
+            elif rows!=original:
+                write(project.root/'project.yaml',{**info,'execution_packages':rows})
         except BaseException:
             for path in created:path.unlink(missing_ok=True)
             raise

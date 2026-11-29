@@ -78,6 +78,25 @@ def bound_configuration(project,workspace):
     return path
 
 
+def catalog_configurations(workspace):
+    """Keep readable setup drafts selectable, and diagnose their missing inputs."""
+    from real2sim_builder.files import CATALOG_ERRORS, catalog_mapping
+
+    devices=Path(workspace).resolve()/'devices'
+    for path in sorted(devices.glob('*/capture.yaml')):
+        if path.parent.name.startswith(('.', '_')) or path.is_symlink() or path.parent.is_symlink():
+            continue
+        recipe=catalog_mapping(path)
+        if recipe.get('stage') not in ('scene_capture','capture_session') or not isinstance(recipe.get('inputs'),dict):
+            continue
+        try:
+            validate_device_configuration(workspace,path)
+        except (*CATALOG_ERRORS,RuntimeError) as error:
+            yield path, str(error)
+        else:
+            yield path, None
+
+
 def validate_device_configuration(workspace, path):
     """Check saved Recipe and its file dependencies without opening devices."""
     from real2sim_builder.files import read
@@ -105,6 +124,8 @@ def validate_device_configuration(workspace, path):
             continue  # Scene Prepare supplies the selected Project for each session.
         if not dependency.is_file():
             raise ValueError(f'{key}: 저장 파일이 없습니다 ({dependency})')
+        if key in ('calibration_profile','leader_calibration_profile') and not isinstance(read(dependency),dict):
+            raise ValueError(f'{key}: Precision 보정 파일이 손상되었습니다 ({dependency})')
         if key == 'camera_config':
             camera_data = read(dependency)
             cameras = camera_data.get('cameras', {}) if isinstance(camera_data, dict) else {}
@@ -123,6 +144,8 @@ def validate_device_configuration(workspace, path):
                 raise ValueError(f'{dependency}: SDK 장치 ID와 보정 경로가 일치해야 합니다.')
             if not calibration.is_file():
                 raise ValueError(f'{role} SDK 보정 파일이 없습니다 ({calibration}). 보정된 구성을 선택하세요.')
+            if not isinstance(read(calibration),dict):
+                raise ValueError(f'{role} SDK 보정 파일이 손상되었습니다 ({calibration}).')
     return path
 
 

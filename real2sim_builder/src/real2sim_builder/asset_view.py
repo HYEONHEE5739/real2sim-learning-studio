@@ -41,8 +41,19 @@ def load_asset_view(project, manifest):
 def library_action(project,action,**args):
     """Explicit UI adapter to existing immutable Asset/Candidate APIs."""
     from .object_assets import list_object_assets,register_object_asset,publish_object_asset,instance_operation
-    from .candidate import Candidate
-    if action=='list':return {'assets':list_object_assets(project),'candidates':[p.parent.name for p in (project.root/'scratch/agent').glob('*/candidate.json')]}
+    from .candidate import Candidate,catalog_candidates
+    if action=='list':
+        assets, seen = [], set()
+        for row in list_object_assets(project):
+            # Shared versions are listed first. A published copy of the same
+            # manifest should appear once in the originating Project's UI.
+            identity = (row['asset_id'], row['version'], row.get('content_sha256'), row.get('semantic_sha256'))
+            if 'error' not in row:
+                if identity in seen:
+                    continue
+                seen.add(identity)
+            assets.append(row)
+        return {'assets':assets,'candidates':[folder.name for folder,_ in catalog_candidates(project)]}
     if action=='preview':return load_asset_view(project,args['manifest'])
     if action=='register':return register_object_asset(project,args['path'],asset_id=args['asset_id'])
     if action=='publish':return publish_object_asset(project,args['manifest'])

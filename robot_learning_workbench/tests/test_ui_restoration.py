@@ -252,3 +252,58 @@ assert not t.editor.isVisible()and t.settings.selectors['training_config'].isVis
 assert not hasattr(t,'training_settings')
 w.close();app.processEvents()
 ''',tmp_path)
+
+
+def test_missing_checkpoint_and_deleted_eval_result_keep_pipeline_ui_usable(tmp_path):
+    from shutil import rmtree
+    from real2sim_builder.files import write
+    from robot_learning_workbench.recipe import RecipeError, prepare_recipe, read_recipe
+    import pytest
+
+    checkpoint=tmp_path/'train/checkpoints/000001'
+    checkpoint.mkdir(parents=True)
+    (checkpoint/'workbench-checkpoint.json').write_text('{}')
+    recipe=tmp_path/'train.yaml'
+    write(recipe, {'schema_version':1,'stage':'train',
+                   'inputs':{'checkpoint':str(checkpoint),'dataset':'absent-dataset','training_config':'absent-config.json'},
+                   'execution':{'mode':'resume'},'output':{'directory':'unstarted'}})
+    doc=read_recipe(recipe)
+    rmtree(checkpoint)
+    with pytest.raises(RecipeError,match='000001') as error:
+        prepare_recipe(doc)
+    assert error.value.code=='INPUT_MISSING'
+
+    qt('''
+from pathlib import Path
+from shutil import rmtree
+import sys
+from PyQt6.QtWidgets import QApplication,QComboBox,QFileDialog,QWidget
+from real2sim_builder.files import write
+from robot_learning_workbench.ui.pipeline_settings import PipelineSettings
+from robot_learning_workbench.ui.workflow import WorkflowPage
+app=QApplication([]);root=Path(sys.argv[1])
+settings=PipelineSettings('train',sys.executable,root,QComboBox())
+loaded=[];settings.apply_requested.connect(loaded.append)
+settings.load_script(root/'train.yaml')
+assert loaded==[root/'train.yaml'] and '누락' in settings.selectors['checkpoint'].text()
+broken=root/'bad-recipe.yaml';broken.write_text('broken: [')
+errors=[];settings.error.connect(errors.append)
+QFileDialog.getOpenFileName=lambda *a:(str(broken),'')
+settings.choose_script()
+assert errors and settings.invalid_selection
+settings.load_script(root/'train.yaml')
+assert not settings.invalid_selection
+
+parent=QWidget();parent.workspace=root
+page=WorkflowPage('simulation_evaluation',sys.executable,'modules',parent)
+run=root/'eval/run';write(run/'run.json',{'status':'completed','phase':'done'})
+page.handle={'run_dir':str(run),'output_path':str(run/'results')}
+assert not page.active()
+rmtree(run)
+assert not page.active()
+page.poll()
+assert '조회 실패' in page.state.text()
+page.open_result()
+assert '결과 경로가 누락' in page.state.text()
+page.timer.stop();page.close();settings.close()
+''',tmp_path)

@@ -3,6 +3,7 @@ from scene_contract.naming import numbered_path
 import json
 from pathlib import Path
 import yaml
+from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QDialog,QWidget,QVBoxLayout,QHBoxLayout,QFormLayout,QLineEdit,QPushButton,QLabel,QComboBox,QFileDialog,QMessageBox,QInputDialog
 from .recipe_editor import RecipeEditor
 from .jobs import BackendJob
@@ -46,14 +47,19 @@ class DeviceSetup(QDialog):
         self.dirty=True
         self.apply_button.setEnabled(False)
     def refresh_configurations(self):
+        from real2sim_builder.files import catalog_mapping
+        from ..robot.registration import catalog_configurations
         selected=str(self.saved_recipe)if self.saved_recipe else None;self.configuration.blockSignals(True);self.configuration.clear();self.configuration.addItem('저장 구성 선택',None)
-        for p in sorted((self.workspace/'devices').glob('*/capture.yaml')):
-            if not p.parent.name.startswith('_'):self.configuration.addItem(p.parent.name,str(p))
-        if selected:
+        for path,error in catalog_configurations(self.workspace):
+            self.configuration.addItem(path.parent.name+(' · 설정 오류' if error else ''),str(path))
+            if error:self.configuration.setItemData(self.configuration.count()-1,error,Qt.ItemDataRole.ToolTipRole)
+        if selected and catalog_mapping(selected).get('stage') in ('scene_capture','capture_session'):
             if self.configuration.findData(selected)<0:self.configuration.addItem(Path(selected).stem,selected)
             self.configuration.setCurrentIndex(self.configuration.findData(selected))
+        elif selected:
+            self.saved_recipe=None
         self.configuration.blockSignals(False)
-        self.apply_button.setEnabled(self.saved_recipe is not None and not self.dirty)
+        self.apply_button.setEnabled(bool(self.saved_recipe and self.saved_recipe.is_file() and not self.dirty))
     def request(self,operation,**arguments):
         from PyQt6.QtCore import QProcess
         if self.job.process.state()!=QProcess.ProcessState.NotRunning:self.status.setText('현재 장치 설정 작업이 끝날 때까지 기다리세요');return

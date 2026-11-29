@@ -1867,7 +1867,7 @@ def run_codex_modeling(candidate,*,executable=None,timeout_s=900,review_fitting=
                     if not asset['collision']:raise ValueError('Codex modeled Object is missing authored Collision')
                     record_modeling_results(candidate,[asset],request_ids=request_ids)
                 result=author_object_assets(candidate,folder/'author.py',names,measurements,
-                    request_ids=request_ids,on_registered=registered,project_only=agent_catalog is not None)
+                    request_ids=request_ids,on_registered=registered)
                 if {r['asset_id']for r in result['assets']}!=set(names):raise ValueError('Blender omitted requested Object output')
                 if any(not r['collision']for r in result['assets']):raise ValueError('Codex modeled Object is missing authored Collision; inspect retained USDA and retry')
                 record_modeling_results(candidate,result['assets'],request_ids=request_ids)

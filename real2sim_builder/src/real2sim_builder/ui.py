@@ -9,6 +9,7 @@ from PyQt6.QtGui import QPixmap,QDesktopServices
 from PyQt6.QtWidgets import (QApplication,QMainWindow,QWidget,QVBoxLayout,QHBoxLayout,QListWidget,
     QPushButton,QLabel,QFileDialog,QInputDialog,QLineEdit,QComboBox,QTabWidget,QTextEdit,QMessageBox,QSplitter,QSizePolicy,QTableWidget,QTableWidgetItem,QHeaderView)
 from .project import Project,STAGES,read
+from .files import CATALOG_ERRORS,catalog_mapping,catalog_rows
 
 
 class Window(QMainWindow):
@@ -87,12 +88,13 @@ class Window(QMainWindow):
 
     def refresh(self):
         selected=str(self.project.root) if self.project else None
-        self.paths=sorted(p.parent for p in self.projects.glob('*/project.yaml'))
+        self.paths=sorted(p.parent for p in self.projects.glob('*/project.yaml')
+                          if not p.parent.name.startswith(('.', '_')))
         self.list.blockSignals(True);self.list.clear()
         for path in self.paths:
             try:
                 p=Project(path);self.list.addItem(p.info['name']+'   '+p.state['status'])
-            except (OSError,ValueError,KeyError,yaml.YAMLError) as exc:
+            except (OSError,ValueError,KeyError,TypeError,AttributeError,yaml.YAMLError) as exc:
                 self.list.addItem(path.name+'   READ_ERROR');self.log.append(str(path)+': '+str(exc))
         if selected and Path(selected) in self.paths:self.list.setCurrentRow(self.paths.index(Path(selected)))
         self.list.blockSignals(False)
@@ -101,7 +103,7 @@ class Window(QMainWindow):
         if self.process.state()!=QProcess.ProcessState.NotRunning:return
         if 0<=row<len(self.paths):
             try:self.project=Project(self.paths[row]);self.poll(force=True)
-            except (OSError,ValueError,KeyError,yaml.YAMLError) as exc:
+            except (OSError,ValueError,KeyError,TypeError,AttributeError,yaml.YAMLError) as exc:
                 self.project=None;self.status.setText('Project READ_ERROR: '+str(exc));self.log.append(str(exc))
 
     def new(self):
@@ -174,16 +176,29 @@ class Window(QMainWindow):
     def poll(self,force=False):
         if not self.project:return
         try:
-            state=self.project.state;self.name.setText(self.project.info['name']);self.status.setText(
-                f"{state['status']} · {state.get('stage')} · Iteration {state['iteration']}\n{state.get('task','')}\nDecision: {state['decision']}\n"+json.dumps(state.get('metrics',{}),ensure_ascii=False))
+            state=catalog_mapping(self.project.root/'working/state.json')
+            self.name.setText(self.project.info['name'])
+            if state:
+                self.status.setText(
+                    f"{state.get('status','READ_ERROR')} · {state.get('stage')} · Iteration {state.get('iteration','—')}\n{state.get('task','')}\nDecision: {state.get('decision','—')}\n"
+                    +json.dumps(state.get('metrics',{}),ensure_ascii=False))
+            else:
+                self.status.setText('Project state READ_ERROR')
             self.stages.setCurrentRow(STAGES.index(state['stage']) if state.get('stage') in STAGES else -1)
-            evidence=self.project.evidence;rows=[(kind,row)for key,kind in [('capture_sessions','Capture'),('images','Image')]for row in evidence.get(key,[])]
+            evidence=catalog_mapping(self.project.root/'input/evidence.yaml')
+            rows=[(kind,row)for key,kind in [('capture_sessions','Capture'),('images','Image')]
+                  for row in catalog_rows(evidence,key)]
             self.input_table.setRowCount(len(rows))
             for i,(kind,row)in enumerate(rows):
-                values=[kind,row.get('path',''),row.get('sha256',''),row.get('status','ELIGIBLE'if row.get('eligible')else'UNVERIFIED'),', '.join(row.get('needs',row.get('exclusion_reasons',[])))]
+                try:
+                    reasons=', '.join(row.get('needs',row.get('exclusion_reasons',[])))
+                    values=[kind,row.get('path',''),row.get('sha256',''),row.get('status','ELIGIBLE'if row.get('eligible')else'UNVERIFIED'),reasons]
+                except CATALOG_ERRORS as error:
+                    values=[kind,row.get('path',''),'','READ_ERROR',str(error)]
                 for j,value in enumerate(values):self.input_table.setItem(i,j,QTableWidgetItem(str(value)))
-            self.inputs.setPlainText(json.dumps(self.project.evidence,indent=2,ensure_ascii=False));self.result.setPlainText(json.dumps(state,indent=2,ensure_ascii=False))
-            names=[p.parent.name for p in sorted((self.project.root/'scratch/agent').glob('*/candidate.json'))]
+            self.inputs.setPlainText(json.dumps(evidence,indent=2,ensure_ascii=False,default=str));self.result.setPlainText(json.dumps(state,indent=2,ensure_ascii=False))
+            from .candidate import catalog_candidates
+            names=[folder.name for folder,_ in catalog_candidates(self.project)]
             if names!=[self.candidates.itemText(i) for i in range(self.candidates.count())]:self.candidates.clear();self.candidates.addItems(names)
             sources=[('Final validation','working/validation')]+[(str(p.parent.parent.name)+' / '+p.name,p.relative_to(self.project.root).as_posix()) for p in sorted((self.project.root/'scratch/agent').glob('*/renders/*')) if (p/'metrics.json').exists()]
             selected=self.comparison_source.currentData()
@@ -194,7 +209,7 @@ class Window(QMainWindow):
             paths=sorted(p.name for p in (self.project.root/self.comparison_source.currentData()/'previews').glob('*') if p.is_dir())
             if paths!=[self.views.itemText(i) for i in range(self.views.count())]:self.views.clear();self.views.addItems(paths)
             self.show_compare()
-        except (OSError,ValueError,KeyError,yaml.YAMLError) as exc:
+        except (OSError,ValueError,KeyError,TypeError,AttributeError,yaml.YAMLError) as exc:
             message='Project state READ_ERROR: '+str(exc)
             self.status.setText(message)
             if getattr(self,'_last_read_error',None)!=message:self.log.append(message);self._last_read_error=message

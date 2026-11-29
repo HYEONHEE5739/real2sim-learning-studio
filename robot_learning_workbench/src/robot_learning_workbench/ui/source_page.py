@@ -57,7 +57,7 @@ class SourcePage(QWidget):
 
     def buttons(self):
         active=self.active();self.settings.set_busy(active)
-        self.start_button.setEnabled(not active and self.editor.path is not None and not self.editor.dirty)
+        self.start_button.setEnabled(not active and self.editor.path is not None and self.editor.path.is_file() and not self.editor.dirty)
         self.cancel_button.setEnabled(self.client.active()and not self.client.cancel_requested)
         context=self.contexts.get(0);recording=self.client.running and not self.client.cancel_requested and context is not None and not self.pending_commands
         self.commands['save'].setEnabled(recording and context.get('tick',0)>0)
@@ -138,4 +138,7 @@ class SourcePage(QWidget):
         self.buttons()
 
     def open_result(self):
-        if self.handle:QDesktopServices.openUrl(QUrl.fromLocalFile(self.handle['output_path']))
+        if self.handle:
+            path=Path(self.handle['output_path'])
+            if path.exists():QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+            else:self.show_error(f'저장된 Source 결과 폴더가 누락되었습니다 · {path}')

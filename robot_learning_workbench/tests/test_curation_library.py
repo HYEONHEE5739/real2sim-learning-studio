@@ -167,3 +167,27 @@ p.close();app.processEvents()
 '''
     result=subprocess.run([UI,'-B','-c',code,sys.executable,str(workspace)],env=dict(os.environ,QT_QPA_PLATFORM='offscreen'),capture_output=True,text=True,timeout=70)
     assert result.returncode==0,result.stdout+result.stderr
+
+
+def test_manual_deletion_isolated_in_dataset_picker_and_stale_recipe_blocks(library):
+    from shutil import rmtree
+    from real2sim_builder.files import write
+    from robot_learning_workbench.data.curation import discover_datasets
+    from robot_learning_workbench.recipe import RecipeError, prepare_recipe, read_recipe
+
+    workspace, paths = library
+    recipe = workspace/'annotation.yaml'
+    write(recipe, {'schema_version':1,'stage':'annotation','engine':'mujoco',
+                   'inputs':{'dataset':str(paths['source']), 'scene':str(workspace/'missing-scene.json')},
+                   'execution':{'mode':'manual'}, 'output':{'directory':'unstarted'},
+                   'functions':{'acceptance':{'function':'acceptance.manual','params':{}}}})
+    doc = read_recipe(recipe)
+    rmtree(paths['source'])
+    (paths['annotation']/'run.json').write_text('[')
+    rows = {row['category']:row for row in discover_datasets(workspace)}
+    assert 'source' not in rows
+    assert rows['datagen']['readable'] and rows['lerobot']['readable']
+    assert not rows['annotation']['readable'] and rows['annotation']['error']
+    with pytest.raises(RecipeError,match='inputs.dataset') as error:
+        prepare_recipe(doc)
+    assert error.value.effect=='not_started' and not (workspace/'unstarted').exists()

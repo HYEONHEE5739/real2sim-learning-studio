@@ -3,6 +3,37 @@ import hashlib,json,os,uuid
 from pathlib import Path
 import yaml
 
+# Catch these at a read-only catalogue item boundary. Execution readers still
+# raise on missing files, invalid metadata and identity mismatches.
+CATALOG_ERRORS = (OSError, ValueError, KeyError, TypeError, AttributeError, yaml.YAMLError)
+
+
+def path_missing(path):
+    """Distinguish deletion from a path that cannot be inspected."""
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return True
+    except (OSError, ValueError):
+        pass
+    return False
+
+
+def catalog_rows(document, key):
+    """Enumerate well-formed rows from an index for display."""
+    rows = document.get(key) if isinstance(document, dict) else None
+    return (row for row in rows if isinstance(row, dict)) if isinstance(rows, (list, tuple)) else iter(())
+
+
+def catalog_mapping(path):
+    """Read an optional metadata document in a selector or status panel."""
+    try:
+        record = read(path)
+    except CATALOG_ERRORS:
+        return {}
+    return record if isinstance(record, dict) else {}
+
+
 def read(path):
     with Path(path).open() as stream:
         if Path(path).suffix=='.json':return json.load(stream)

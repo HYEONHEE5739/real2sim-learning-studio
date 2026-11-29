@@ -186,3 +186,107 @@ with patch.object(BackendJob, 'start', record_start):
         page.close()
         app.processEvents()
 ''', tmp_path)
+
+
+def test_deleted_candidate_export_and_capture_are_isolated_by_real_catalogues(exported_scene):
+    from shutil import rmtree
+    from real2sim_builder.candidate import Candidate, catalog_candidates
+    from real2sim_builder.capture import import_session
+    from real2sim_builder.capture_archive import remove_captures
+    from real2sim_builder.project import Project
+    from robot_learning_workbench.recipe import prepare_recipe, read_recipe
+    from robot_learning_workbench.scene_preparation import list_scenes
+    from robot_learning_workbench.ui.pipeline_inputs import scenes
+    from robot_learning_workbench.ui.session_operations import catalog
+    from test_session_snapshots import snapshot
+    from robot_learning_workbench.robot.calibration import JOINTS
+
+    workspace, project, survivor, _ = exported_scene
+    deleted = project.root / 'exports/review-draft'
+    export_revision(project, destination=deleted, revision='to_delete', allow_unvalidated=True,
+                    native_options={'initial_joint_rad': [0.] * 6})
+    _bind_synthetic_configuration(workspace, project)
+    recipe = real_sim_setup(workspace, project.root, deleted/'scene.json', 'mujoco')['recipe']
+    recipe_path = workspace/'deleted-input.yaml'
+    write(recipe_path, recipe)
+    assert prepare_recipe(read_recipe(recipe_path)).scene.root == deleted
+
+    broken_project = workspace/'scenes/broken'
+    broken_project.mkdir()
+    (broken_project/'project.yaml').write_text('broken: [')
+    gone_project = Project.create(workspace/'scenes', 'Gone')
+    rmtree(gone_project.root)
+
+    captures = project.root/'input/captures'
+    captures.mkdir()
+    robot = workspace/'fixture.urdf'
+    robot.write_text('<robot>' + ''.join(f'<joint name="{name}" type="revolute"/>' for name in JOINTS) + '</robot>')
+    for name in ('gone','damaged','free'):
+        folder=captures/name
+        snapshot(folder,robot)
+        import_session(project,folder)
+    original = catalog(project.root)['snapshots']
+    free = next(row for row in original if Path(row['path']).name=='free')
+    candidate = Candidate.create(project,'auto_001',pending_capture_selection=True)
+    write(candidate.root/'reconstruction.json',{'capture':free['path']})
+    write(deleted/'provenance.json',{'capture':free['path']})
+
+    # Deletion leaves the original Project and Evidence index entries in place.
+    rmtree(candidate.root)
+    rmtree(deleted)
+    rmtree(captures/'gone')
+    (captures/'damaged'/'capture_manifest.yaml').write_text('broken: [')
+    metadata = read(project.root/'project.yaml')
+    metadata['execution_packages'].insert(0,{'broken':'stale row'})
+    write(project.root/'project.yaml',metadata)
+    assert list(catalog_candidates(project))==[]
+    assert [row['project'] for row in list_scenes(workspace)]==[str(project.root)]
+    assert [row['scene'] for row in execution_scenes(workspace)['scenes']]==[str(survivor/'scene.json')]
+    assert [row['scene'] for row in scenes(workspace)['scenes']]==[str(survivor/'scene.json')]
+    details = catalog(project.root,workspace)
+    assert details['snapshots']==[free]
+    assert details['missing_snapshots']==[str(captures/'gone')]
+    assert len(details['snapshot_errors'])==1
+    assert 'damaged' in details['snapshot_errors'][0]
+    removed=remove_captures(Project(project.root),[{'path':free['path'],'id':free['id']}])
+    assert removed['count']==1 and not (captures/'free').exists()
+    assert deleted.relative_to(project.root).as_posix() in {
+        row.get('path') for row in read(project.root/'project.yaml')['execution_packages']}
+    with pytest.raises(package.SceneError,match='missing|No such file') as error:
+        prepare_recipe(read_recipe(recipe_path))
+    assert error.value.code=='SCENE_REVISION_MISSING'
+
+
+def test_real_sim_refreshes_existing_selector_after_external_package_removal(exported_scene):
+    from test_ui_restoration import qt
+
+    workspace, project, _, _=exported_scene
+    config=_bind_synthetic_configuration(workspace,project)
+    (config.parent/'effective_calibration.json').write_text('[')
+    qt('''
+import sys,time
+from pathlib import Path
+from shutil import rmtree
+from PyQt6.QtWidgets import QApplication
+from PyQt6.QtTest import QTest
+from robot_learning_workbench.ui.real_sim_page import RealSimPage
+root=Path(sys.argv[1])
+app=QApplication([])
+page=RealSimPage(sys.executable,root/'modules.yaml',root)
+page.show()
+
+def until(condition):
+    deadline=time.monotonic()+12
+    while not condition() and time.monotonic()<deadline:
+        app.processEvents()
+        QTest.qWait(20)
+    assert condition(),page.capture_hint.text()
+
+until(lambda: page.scene_combo.count()==1 and page.template is not None)
+assert not page.selected_correction['available'] and page.selected_correction['reason']
+scene=Path(page.scene_combo.currentData()['scene'])
+rmtree(scene.parent)
+until(lambda: page.scene_combo.count()==0)
+assert page.template is None and not page.connect_button.isEnabled()
+page.stop_timers();page.close()
+''',workspace)

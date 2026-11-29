@@ -89,7 +89,8 @@ class PipelineSettings(QWidget):
         inputs=data.get('inputs',{});inputs=inputs if isinstance(inputs,dict)else{}
         for key,button in self.selectors.items():
             value=inputs.get(key,'');value=value if isinstance(value,str)else''
-            label=LABELS[key]+(' · '+Path(value).name if value else'')
+            missing=bool(value and '://' not in value and not (self.base()/value).exists())
+            label=LABELS[key]+(' · '+Path(value).name if value else'')+(' · 누락' if missing else '')
             button.setText(button.fontMetrics().elidedText(label,Qt.TextElideMode.ElideMiddle,183));button.setToolTip(value)
         for (section,key),field in self.form_fields.items():
             group = data.get(section,{})
@@ -106,7 +107,7 @@ class PipelineSettings(QWidget):
         blocked=self.scene.blockSignals(True)
         try:
             name=Path(path).parent.name if path and Path(path).name=='scene.json'else Path(path).name if path else''
-            self.scene.setItemText(0,'외부 Scene · '+name if path and not index else'Scene 선택')
+            self.scene.setItemText(0,('외부 Scene · ' if Path(path).is_file() else 'Scene 누락 · ')+name if path and not index else'Scene 선택')
             self.scene.setItemData(0,path if not index else None,Qt.ItemDataRole.ToolTipRole)
             self.scene.setCurrentIndex(index)
         finally:self.scene.blockSignals(blocked)

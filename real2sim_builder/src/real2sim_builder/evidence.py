@@ -50,7 +50,7 @@ def add_image(project, path, camera='side', split='train', timestamp=None, conte
     with Image.open(project.root / relative) as im:
         im = ImageOps.exif_transpose(im)
         resolution = list(im.size)
-    evidence = project.evidence
+    evidence = project.read_evidence(resolve=False, live_only=True)
     row = {'path': relative, 'camera': camera, 'split': split, 'timestamp': timestamp, 'resolution': resolution, 'sha256': sha(project.root / relative), 'source': str(Path(path).resolve()),'original_name':Path(path).name,'role':role}
     if context_only:
         row.update(eligible=False, exclusion_reasons=['reference_camera_not_calibrated_for_pixel_fitting'])
@@ -88,6 +88,7 @@ def register_observation_images(project, root):
                 'eligible':False,'exclusion_reasons':['reference_camera_not_calibrated_for_pixel_fitting']})
         evidence.setdefault('documents',[]).append({'path':relative,'sha256':digest,'role':'unbound_sdk_camera_observation','status':'UNVERIFIED'})
         project.write_evidence(evidence)
+        project.prune_missing_packages()
         project.invalidate()
 
 
@@ -96,7 +97,7 @@ def add_video(project, path, camera='side', split='train', max_frames=12, *, rol
     import cv2
     identifier(camera)
     relative = copy_input(project, path)
-    evidence = project.evidence
+    evidence = project.read_evidence(resolve=False, live_only=True)
     video = {'path': relative, 'camera': camera, 'split': split, 'max_frames': int(max_frames), 'extracted': False}
     if role is not None:
         if role!='scene_video' or not scene_state:raise ValueError('Scene Video requires an explicit static layout')
@@ -615,6 +616,7 @@ def save_scene_memo(project,text):
     from .candidate import exclusive
     if not isinstance(text,str):raise ValueError('Scene memo must be text')
     with exclusive(project):
+        project.prune_missing_inputs()
         path=project.root/'input/scene_memo.txt';data=text.encode('utf-8')
         if path.is_file()and not path.is_symlink()and path.read_bytes()==data:return scene_memo(project)
         temporary=path.with_name('.scene_memo_'+uuid.uuid4().hex)

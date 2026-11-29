@@ -24,12 +24,15 @@ def discover_datasets(workspace):
                 children[:]=sorted(name for name in children if not name.startswith('.')and name not in('segments','data','videos','meta','preview','media')and not(root/name).is_symlink())
                 continue
             children[:]=[]
-            row=dict(path=str(root),name=root.name,category=category,episodes=0,frames=0,readable=False,error='',modified_ns=(info if info.is_file()else record).stat().st_mtime_ns)
+            row=dict(path=str(root),name=root.name,category=category,episodes=0,frames=0,readable=False,error='',modified_ns=0)
             try:
+                row['modified_ns']=(info if info.is_file()else record).stat().st_mtime_ns
                 if info.is_file()and _publication_pending(root):continue
                 catalog=load_catalog(root);stage=catalog.execution.get('stage')
                 row.update(kind=catalog.kind,category='lerobot'if catalog.kind=='lerobot'else stage or category,
                            episodes=len(catalog.episodes),frames=sum((e.num_frames if e.stop is None else e.stop)-e.start for e in catalog.episodes),readable=True)
+            except FileNotFoundError:
+                continue
             except Exception as error:row['error']=str(error)
             rows.append(row)
     return sorted(rows,key=lambda r:(not(r['readable']and r['episodes']),-r['modified_ns'],r['path']))

@@ -510,8 +510,10 @@ def test_unbound_capture_can_be_the_only_visual_reference(tmp_path):
 
 
 def test_initial_saves_visual_asset_with_unfinished_sibling_and_no_camera(tmp_path, monkeypatch):
+    from shutil import rmtree
     from pxr import Usd
     from real2sim_builder import agent_workspace, automation
+    from real2sim_builder.asset_view import library_action
     from real2sim_builder.candidate import Candidate
     from real2sim_builder.files import read
     from real2sim_builder.object_assets import list_object_assets
@@ -520,6 +522,12 @@ def test_initial_saves_visual_asset_with_unfinished_sibling_and_no_camera(tmp_pa
 
     project = Project.create(tmp_path/'scenes', 'visual mesh')
     phone_inputs(project, tmp_path)
+    index = project.root/'input/evidence.yaml'
+    evidence = read(index)
+    deleted = 'input/captures/deleted/capture_manifest.yaml'
+    write(index, {**evidence, 'capture_sessions': [{'id': 'deleted', 'path': deleted}]})
+    assert agent_workspace.initial_capture_availability(project, {}) == (False, False)
+    assert read(index)['capture_sessions']
     def submit(owner, work, attempt, deadline, *, continuation):
         scene = read(work/'inputs/scene.json')
         if not continuation:
@@ -541,6 +549,7 @@ def test_initial_saves_visual_asset_with_unfinished_sibling_and_no_camera(tmp_pa
               'assets':{'block':{'usda':'geometry/block.usda','measurement':{'subject':'unconfirmed'}}, 'unfinished':{'usda':'missing.usda'}}})
     monkeypatch.setattr(agent_workspace, '_execute_session', submit)
     report = automation.reconstruct(project, candidate='draft')
+    assert read(index)['capture_sessions'] == []
     assert report['status'] == 'PARTIAL_DRAFT' and report['modeling_calls'] == 2, report
     scene = Candidate(Project(project.root), 'draft').scene
     obj, = scene['objects']
@@ -548,12 +557,19 @@ def test_initial_saves_visual_asset_with_unfinished_sibling_and_no_camera(tmp_pa
     assert not scene['cameras'] and report['export_status'] == 'FAILED'
     assert any('unfinished' in need for need in report['needs'])
     asset, = list_object_assets(project)
-    assert asset['asset_id'] == 'block' and asset['manifest'].startswith('input/object_assets/')
+    assert asset['asset_id'] == 'block' and asset['manifest'].startswith('../../object_assets/')
     assert asset['dimensions']['provenance'] != 'measured'
     assert any('Unverified Memo claim' in need for need in report['needs'])
     visual, omitted = partial_render_scene(scene, visual_only=True)
     assert not omitted and visual['objects'][0]['collision_enabled'] is False
     assert scene['objects'][0].get('collision_enabled', True)
+    rmtree(project.root)
+    other = Project.create(tmp_path/'scenes', 'reuse after deletion')
+    assert library_action(other, 'list')['assets'] == [asset]
+    library_action(other, 'instantiate', manifest=asset['manifest'], candidate='reuse', object_id='from_library')
+    reused, = Candidate(other, 'reuse').scene['objects']
+    assert reused['object_asset']['version'] == asset['version']
+    assert reused['object_asset']['user_selected'] is True
 
 
 @pytest.mark.parametrize('failure,status', [('quota','PAUSED'),('stop','STOPPED'),('network','FAILED')])

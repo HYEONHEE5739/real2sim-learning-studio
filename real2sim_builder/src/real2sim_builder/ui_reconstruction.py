@@ -11,8 +11,8 @@ from PyQt6.QtCore import QUrl,QProcess,QProcessEnvironment,QThread,QTimer,QSetti
 from PyQt6.QtWidgets import (QDialog,QVBoxLayout,QHBoxLayout,QLabel,QComboBox,
     QPushButton,QPlainTextEdit,QGroupBox,QProgressBar,QMessageBox)
 from .project import Project
-from .files import read,write,sha
-from .candidate import Candidate
+from .files import CATALOG_ERRORS,catalog_mapping,catalog_rows,read,write,sha
+from .candidate import Candidate,catalog_candidates
 from . import codex_cli
 
 
@@ -44,9 +44,12 @@ def choose_alignment(project_roots, python, parent, *, engine=None):
     from PyQt6.QtWidgets import QDialogButtonBox, QFormLayout, QInputDialog, QScrollArea, QWidget
     options = {}
     for root in project_roots:
-        for path in Path(root).glob('scratch/agent/*/candidate_scene.yaml'):
-            if path.is_symlink() or path.parent.is_symlink() or not (path.parent/'candidate.json').is_file():
-                continue
+        try:
+            project=Project(root,read_only=True)
+        except CATALOG_ERRORS:
+            continue
+        for folder,_ in catalog_candidates(project):
+            path=folder/'candidate_scene.yaml'
             try:
                 receipt=path.parent/'reconstruction.json'
                 report=read(receipt) if receipt.is_file() else {}
@@ -55,7 +58,7 @@ def choose_alignment(project_roots, python, parent, *, engine=None):
                     all(obj['pose']['value'] is not None for obj in scene['objects'])))
                 if eligible:
                     options[f'{Path(root).name} / {path.parent.name}'] = Path(root), path.parent.name, report, scene.get('reconstruction_state', {}).get('input_image_ids', [])
-            except (OSError, ValueError, KeyError, TypeError):
+            except CATALOG_ERRORS:
                 continue
     title = 'Real/Sim 정밀 정합'
     if not options:
@@ -66,12 +69,23 @@ def choose_alignment(project_roots, python, parent, *, engine=None):
     root, name, report, source_image_ids = options[choice]
     used = set(report.get('capture_selection',{}).get('all',[]))
     records = {}
-    for im in Project(root).read_evidence(resolve=False)['images']:
-        key = im.get('snapshot_id')
-        if key and im.get('capture_manifest'):
-            if im['id'] in source_image_ids:
-                used.add(key)
-            records.setdefault(key,[]).append(im)
+    missing = set()
+    from .scene import local_path
+    for im in catalog_rows(catalog_mapping(root/'input/evidence.yaml'),'images'):
+        key=im.get('snapshot_id')
+        if not isinstance(key,str) or not key or not im.get('capture_manifest'):
+            continue
+        try:
+            if not all(isinstance(im[k],str) and im[k] for k in ('id','camera','capture_manifest','scene_state_id','snapshot_id')):
+                raise ValueError('Invalid Capture metadata')
+            if not all(local_path(root,im[k]).is_file() for k in ('capture_manifest','path')):
+                raise ValueError('Missing Capture file')
+        except (*CATALOG_ERRORS,RuntimeError):
+            missing.add(key)
+            continue
+        if im['id'] in source_image_ids:
+            used.add(key)
+        records.setdefault(key,[]).append(im)
     dialog = QDialog(parent)
     dialog.setWindowTitle(title)
     layout = QVBoxLayout(dialog)
@@ -82,7 +96,7 @@ def choose_alignment(project_roots, python, parent, *, engine=None):
     rows = QFormLayout(content)
     selectors = {}
     for key, images in sorted(records.items()):
-        if (len({im['camera'] for im in images})!=len(images)
+        if (key in missing or len({im['camera'] for im in images})!=len(images)
                 or len({im['capture_manifest'] for im in images})!=1
                 or len({im['scene_state_id'] for im in images})!=1):
             continue
@@ -137,14 +151,22 @@ class ReconstructionDialog(QDialog):
         self.started_at=None;self.stage_seen=None;self.stage_since=None
         self.auth_guard=None;self.temporary=None;self.generation=0;self.report_started=False
         self.preferences=QSettings('Real2Sim','BuilderCodex')
-        saved=read(self.project.root/'input/reconstruction.yaml')if(self.project.root/'input/reconstruction.yaml').is_file()else{}
-        name=saved.get('candidate')or self.project.state.get('candidate')or numbered_path(self.project.root/'scratch/agent','auto').name
+        saved=catalog_mapping(self.project.root/'input/reconstruction.yaml')
+        state=catalog_mapping(self.project.root/'working/state.json')
+        name=numbered_path(self.project.root/'scratch/agent','auto').name
+        configured=saved.get('candidate')
+        from .scene import identifier
+        if configured and configured != state.get('candidate'):
+            try:
+                name=identifier(configured)
+            except ValueError:
+                pass
         self.fresh_run=False
         self.recover_from_files=False
-        active=self.project.state.get('candidate')
+        active=state.get('candidate')
         if refit:
-            name=self._saved_refit_candidate(selection, engine or saved.get('fitting', {}).get('engine'))
-        from .scene import identifier
+            fitting=saved.get('fitting')
+            name=self._saved_refit_candidate(selection, engine or (fitting.get('engine') if isinstance(fitting,dict) else None))
         identifier(name)
         if refit:
             self.candidate=QLabel(name)
@@ -223,23 +245,20 @@ class ReconstructionDialog(QDialog):
         return self.candidate.currentData() if isinstance(self.candidate,QComboBox) else self.candidate.text()
 
     def load_run_history(self,active,fallback):
-        from .scene import identifier
         history=[]
-        for metadata in (self.project.root/'scratch/agent').glob('*/candidate.json'):
-            folder=metadata.parent
-            if folder.is_symlink() or metadata.is_symlink():continue
+        for folder,info in catalog_candidates(self.project):
+            if info.get('source_revision'):continue
             report_path=folder/'reconstruction.json'
             try:
-                name=identifier(folder.name)
-                info=read(metadata)
-                if info.get('source_revision') or info.get('id')!=name:continue
-                report=read(report_path) if report_path.is_file() else {}
+                report=catalog_mapping(report_path)
                 if not report and not self.library_draft(folder,info):continue
-                latest=max(metadata.stat().st_mtime_ns,report_path.stat().st_mtime_ns) if report else metadata.stat().st_mtime_ns
-                history.append((latest,name,report))
-            except (OSError,ValueError):continue
+                latest=(report_path if report else folder/'candidate.json').stat().st_mtime_ns
+                history.append((latest,folder.name,report))
+            except CATALOG_ERRORS:
+                continue
         for _,name,report in sorted(history,reverse=True):
             self.candidate.addItem(self.run_caption(name,report),name)
+        self.history_names={name for _,name,_ in history}
         if history:
             self.candidate.setCurrentIndex(max(0,self.candidate.findData(active or '')))
         else:
@@ -248,6 +267,7 @@ class ReconstructionDialog(QDialog):
     @staticmethod
     def run_caption(name,report,stage=None):
         status=report.get('status','실행 전')
+        if not isinstance(status,str):status='READ_ERROR'
         label={'STOPPED':'중단','RUNNING':'진행 중','PAUSED':'일시 중지','FAILED':'실패','DRAFT_READY':'초안 생성 완료','PARTIAL_DRAFT':'부분 Scene',
                'NEEDS_RUNTIME':'실행 환경 필요','NEEDS_REVIEW':'검토 필요','NEEDS_MORE_DATA':'추가 자료 필요'}.get(status,status)
         stage=report.get('failed_stage',stage)
@@ -258,9 +278,9 @@ class ReconstructionDialog(QDialog):
     @staticmethod
     def library_draft(folder, info):
         scene=folder/'candidate_scene.yaml'
-        return (info.get('status')=='OPEN' and scene.is_file() and not scene.is_symlink()
-                and any(obj.get('object_asset',{}).get('user_selected')
-                        for obj in read(scene)['objects']))
+        return (info.get('status')=='OPEN' and not scene.is_symlink()
+                and any(isinstance(obj.get('object_asset'),dict) and obj['object_asset'].get('user_selected')
+                        for obj in catalog_rows(catalog_mapping(scene),'objects')))
 
     def run_selected(self):
         self.report_started=False
@@ -286,22 +306,25 @@ class ReconstructionDialog(QDialog):
 
     def _saved_refit_candidate(self, selection, engine):
         parent = self.project.root/'scratch/agent'
-        for path in sorted(parent.glob('*/reconstruction-config.yaml'),
-                           key=lambda p: p.stat().st_mtime_ns, reverse=True):
-            metadata = path.parent/'candidate.json'
-            if path.is_symlink() or path.parent.is_symlink() or not metadata.is_file():
+        matches=[]
+        for folder,info in catalog_candidates(self.project):
+            path=folder/'reconstruction-config.yaml'
+            if path.is_symlink():continue
+            try:
+                source=info.get('source_revision') or {}
+                config=catalog_mapping(path)
+                if (info.get('status') == 'OPEN' and source.get('identity') == selection['source_identity']
+                        and source.get('initial_candidate') == self.initial_candidate
+                        and config.get('scene_state_id') == selection['scene_state_id']
+                        and sorted(config.get('refit_capture_ids', [])) == sorted(selection['capture_ids'])
+                        and sorted(config.get('validation_capture_ids', [])) == sorted(self.validation_capture_ids)
+                        and sorted(config.get('independent_capture_ids', [])) == sorted(self.independent_capture_ids)
+                        and config.get('fitting', {}).get('engine', 'mujoco') == ('isaac' if engine == 'isaaclab' else engine or 'mujoco')):
+                    matches.append((path.stat().st_mtime_ns,folder.name))
+            except CATALOG_ERRORS:
                 continue
-            info = read(metadata)
-            source = info.get('source_revision') or {}
-            config = read(path)
-            if (info.get('status') == 'OPEN' and source.get('identity') == selection['source_identity']
-                    and source.get('initial_candidate') == self.initial_candidate
-                    and config.get('scene_state_id') == selection['scene_state_id']
-                    and sorted(config.get('refit_capture_ids', [])) == sorted(selection['capture_ids'])
-                    and sorted(config.get('validation_capture_ids', [])) == sorted(self.validation_capture_ids)
-                    and sorted(config.get('independent_capture_ids', [])) == sorted(self.independent_capture_ids)
-                    and config.get('fitting', {}).get('engine', 'mujoco') == ('isaac' if engine == 'isaaclab' else engine or 'mujoco')):
-                return path.parent.name
+        if matches:
+            return max(matches)[1]
         return numbered_path(parent, 'refit').name
 
     def configuration(self,candidate=None):
@@ -328,10 +351,10 @@ class ReconstructionDialog(QDialog):
         self.start.setEnabled(not locked and not query)
         root=self.project.root/'scratch/agent'/self.candidate_name
         path=root/'reconstruction.json'
-        report=read(path) if path.is_file() else {}
+        report=catalog_mapping(path)
         if self.resume is not None:
             self.candidate.setEnabled(not locked)
-            info=read(root/'candidate.json') if (root/'candidate.json').is_file() else {}
+            info=catalog_mapping(root/'candidate.json') if (root/'candidate_scene.yaml').is_file() else {}
             resumable=(report.get('pipeline') in ('codex-first/2','codex-workspace/1')) if report else self.library_draft(root,info)
             self.resume.setEnabled(not locked and not query and info.get('status')=='OPEN' and resumable)
         can_recover = (report.get('status') == 'FAILED' and (root/'workspace/codex-session.json').is_file()
@@ -456,7 +479,7 @@ class ReconstructionDialog(QDialog):
             name=numbered_path(self.project.root/'scratch/agent','auto').name
             try:
                 has_captures,eligible=initial_capture_availability(self.project,self.configuration(name))
-            except (OSError, ValueError, KeyError, TypeError) as error:
+            except CATALOG_ERRORS as error:
                 self.summary.setPlainText('저장된 캡처 검사 실패 · '+str(error))
                 return
             if has_captures and not eligible:
@@ -471,13 +494,20 @@ class ReconstructionDialog(QDialog):
 
     def launch(self):
         name=numbered_path(self.project.root/'scratch/agent','auto').name if self.fresh_run else self.candidate_name
+        if not self.refit and not self.fresh_run:
+            owner=Candidate(self.project,name)
+            owner.require_open()
+            from .scene import SCHEMA
+            scene=owner.scene
+            if not isinstance(scene,dict) or scene.get('schema')!=SCHEMA:
+                raise ValueError(f'Candidate Scene을 읽을 수 없습니다: {name}')
         config=self.configuration(name)
         if self.account and self.account.get('logged_in'):
             codex_cli.selection_args(self.model.currentText(),self.effort.currentData(),self.account['models'])
         from real2sim_builder.candidate import project_busy
         if project_busy(self.project):raise ValueError('이 Project가 실행 중입니다. 기존 작업 종료 후 재개하세요.')
         if self.fresh_run:
-            from .candidate import Candidate,exclusive
+            from .candidate import exclusive
             with exclusive(self.project):
                 Candidate.create(self.project,name,pending_capture_selection=True)
                 self.project.control('resume')
@@ -485,6 +515,7 @@ class ReconstructionDialog(QDialog):
             if index<0:
                 self.candidate.insertItem(0,name+' · 실행 전',name)
                 index=0
+            self.history_names.add(name)
             self.candidate.setCurrentIndex(index)
             self.fresh_run=False
         if self.temporary:self.temporary.cleanup()
@@ -520,6 +551,20 @@ class ReconstructionDialog(QDialog):
         self.summary.setPlainText('실행 실패 · '+self.process.errorString());self.controls()
 
     def update_progress(self):
+        if not self.refit and not self.busy() and not self.pending_start:
+            parent=self.project.root/'scratch/agent'
+            if any(not (parent/name/'candidate.json').is_file() or not (parent/name/'candidate_scene.yaml').is_file()
+                   for name in self.history_names):
+                current=self.candidate_name
+                blocked=self.candidate.blockSignals(True)
+                try:
+                    self.candidate.clear()
+                    self.load_run_history(current,numbered_path(parent,'auto').name)
+                finally:
+                    self.candidate.blockSignals(blocked)
+                self.summary.setPlainText('삭제되거나 누락된 Candidate를 목록에서 제외했습니다.')
+                self.controls()
+                self.report_started=True
         root=self.project.root/'scratch/agent'/self.candidate_name
         try:
             state=self.project.state;report=json.loads((root/'reconstruction.json').read_text())if(root/'reconstruction.json').is_file()else{}
@@ -573,7 +618,8 @@ class ReconstructionDialog(QDialog):
                 if caption!=self.candidate.currentText():
                     self.candidate.setItemText(self.candidate.currentIndex(),caption)
             if not self.busy() and report and not self.report_started:self.show_report(report)
-        except (OSError,ValueError,KeyError):pass  # Atomic writer may be replacing a record.
+        except CATALOG_ERRORS:
+            self.current.setText('현재 작업 기록을 읽을 수 없습니다.')
 
     def open_evidence(self):
         path=self.project.root/'scratch/agent'/self.candidate_name/'evidence/index.html'
@@ -634,8 +680,13 @@ class ReconstructionDialog(QDialog):
             seconds=int(time.monotonic()-self.started_at);self.elapsed.setText(f'이번 실행 {seconds//60:02d}:{seconds%60:02d} · 종료');self.started_at=None
         self.discard_output();self.report_started=False
         root=self.project.root/'scratch/agent'/self.candidate_name;path=root/'reconstruction.json'
-        if path.is_file() and path.stat().st_mtime_ns!=getattr(self,'report_mtime',None):self.show_report(read(path))
-        elif code:self.summary.setPlainText('실행 실패 · 종료 코드 '+str(code))
+        try:
+            if path.stat().st_mtime_ns!=getattr(self,'report_mtime',None):
+                self.show_report(read(path))
+            elif code:
+                self.summary.setPlainText('실행 실패 · 종료 코드 '+str(code))
+        except CATALOG_ERRORS as error:
+            if code:self.summary.setPlainText(f'실행 실패 · 종료 코드 {code} · {error}')
         if self.temporary:self.temporary.cleanup();self.temporary=None
         self.report_started=True;self.update_progress();self.controls();self.refresh_account()
         if self.pending_close and self.query is None:self.close()

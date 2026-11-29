@@ -174,3 +174,44 @@ loop.exec()
 assert page.project['name'] == 'Next project' and page.settings.saved_recipe == other
 page.close()
 ''', tmp_path)
+
+
+def test_device_and_precision_selectors_isolate_removed_or_broken_inputs(tmp_path):
+    from shutil import rmtree
+    from real2sim_builder.files import read, write
+    from robot_learning_workbench.robot.registration import catalog_configurations, validate_device_configuration
+    from test_device_registration import _owned_camera_pair
+
+    good, _ = _owned_camera_pair(tmp_path)
+    deleted, _ = _owned_camera_pair(tmp_path, 'deleted')
+    broken, _ = _owned_camera_pair(tmp_path, 'broken')
+    repairable, _ = _owned_camera_pair(tmp_path, 'repairable')
+    rmtree(deleted.parent)
+    broken.write_text('broken: [')
+    precision = repairable.parent/'precision.json'
+    precision.write_text('[')
+    recipe = read(repairable)
+    recipe['inputs']['calibration_profile'] = precision.name
+    write(repairable, recipe)
+    rows = dict(catalog_configurations(tmp_path))
+    assert rows[good] is None and rows[repairable]
+    assert broken not in rows and deleted not in rows
+    assert validate_device_configuration(tmp_path, good) == good
+    qt('''
+import sys
+from pathlib import Path
+from PyQt6.QtWidgets import QApplication
+from robot_learning_workbench.ui.device_setup import DeviceSetup
+from robot_learning_workbench.ui.precision_page import PrecisionPage
+app=QApplication([]); root=Path(sys.argv[1])
+setup=DeviceSetup(root,sys.executable,'modules')
+precision=PrecisionPage(sys.executable,'modules',root)
+precision.refresh()
+for widget in (setup,precision):
+    labels=[widget.configuration.itemText(i) for i in range(widget.configuration.count())]
+    assert 'so-101-device' in labels and 'repairable · 설정 오류' in labels
+    assert not any('deleted' in label or 'broken' in label for label in labels)
+precision.stop_timers()
+precision.close()
+setup.close()
+''',tmp_path)

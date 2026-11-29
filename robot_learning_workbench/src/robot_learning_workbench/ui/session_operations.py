@@ -1,48 +1,56 @@
 """Short Builder calls used by the two session screens; no device connections."""
 from pathlib import Path
+from real2sim_builder.files import CATALOG_ERRORS, catalog_mapping, catalog_rows
 
 
 def saved_snapshots(project):
     """Restore registered captures through the existing readers, without device IO."""
-    from real2sim_builder.capture import load_session
+    from real2sim_builder.capture import catalog_snapshots
     from real2sim_builder.files import read
     from real2sim_builder.scene import local_path
     rows=[];errors=[];seen=set()
-    evidence=project.read_evidence(resolve=False)
-    for record in evidence.get('capture_sessions',[]):
+    evidence=catalog_mapping(project.root/'input/evidence.yaml')
+    for record in catalog_rows(evidence,'capture_sessions'):
         try:
             root=local_path(project.root,record['path']).parent
             if root in seen:continue
-            seen.add(root);stored=read(root/'capture_manifest.yaml')
-            layouts={s.get('scene_state_id')for s in stored.get('snapshots',[])}
-            if stored.get('schema')=='real2sim.snapshot/1'and len(layouts)>1:
-                from real2sim_builder.capture import load_snapshots
-                batches=[load_snapshots(root,scene_state=layout)for layout in sorted(layouts)]
-                manifest=batches[0][0];samples=[sample for _,rows,_ in batches for sample in rows]
-            else:manifest,samples,_=load_session(root)
-            for sample in samples:
+            seen.add(root)
+            manifest,samples,_=catalog_snapshots(root,errors)
+        except FileNotFoundError:
+            continue
+        except (*CATALOG_ERRORS, RuntimeError) as error:
+            errors.append(f"{record.get('path', '?')}: {error}")
+            continue
+        for sample in samples:
+            try:
                 images={i['camera']:str(local_path(root,i['path']))for i in sample['images']}
                 for image in sample['images']:
                     if image.get('runtime_baseline'):images['sim_'+image['camera']]=str(local_path(root,image['runtime_baseline']['path']))
                 metadata_path=local_path(root,sample['metadata_path']) if sample.get('metadata_path') else None
                 state=read(metadata_path.parent/'state.json') if metadata_path else sample
-                warnings=read(metadata_path).get('quality_warnings',[]) if metadata_path else []
                 unix_ns=state.get('timestamps',{}).get('follower',{}).get('end',{}).get('unix_ns',state.get('unix_ns'))
+                warnings=read(metadata_path).get('quality_warnings',[]) if metadata_path else []
                 rows.append(dict(id=sample['id'],path=str(root),images=images,q_measured=sample['q_measured'],unix_ns=unix_ns,
                     eligible_for_calibration=sample.get('quality',{}).get('eligible_for_calibration'),
                     quality=warnings,stability=state.get('real_stability',{}),
                     timestamp_ns=sample['timestamp_ns'],session_id=manifest.get('session_identity',manifest['session_id']),paired=any(n.startswith('sim_')for n in images)))
-        except (OSError,ValueError,KeyError,TypeError)as error:errors.append(record['path']+': '+str(error))
-    for record in evidence.get('documents',[]):
+            except FileNotFoundError:
+                continue
+            except (*CATALOG_ERRORS, RuntimeError) as error:
+                errors.append(f"{root}/{sample.get('id', '?')}: {error}")
+    for record in catalog_rows(evidence,'documents'):
         if record.get('role')!='unbound_sdk_camera_observation':continue
         try:
             path=local_path(project.root,record['path']);root=path.parent
+            data=read(path)
             if not(root/'COMPLETE').is_file():raise ValueError('Incomplete observation')
-            data=read(path);images={n:str(local_path(root,n+'.png'))for n in data['camera_timing']}
-            if any(not Path(p).is_file()for p in images.values()):raise ValueError('Missing observation image')
+            images={n:str(local_path(root,n+'.png'))for n in data['camera_timing']}
+            for image in images.values():Path(image).stat()
             rows.append(dict(id=root.name,path=str(root),images=images,q_measured=[],unix_ns=data['camera_timing']['side']['read_end']['unix_ns'],
                 session_id=data['session_id'],paired=False,kind='scene_materials'))
-        except (OSError,ValueError,KeyError,TypeError)as error:errors.append(record['path']+': '+str(error))
+        except FileNotFoundError:
+            continue
+        except (*CATALOG_ERRORS, RuntimeError) as error:errors.append(f"{record.get('path', '?')}: {error}")
     return sorted(rows,key=lambda row:(row.get('unix_ns')or 0,row['path'],row['id'])),errors
 
 
@@ -53,19 +61,28 @@ def catalog(path,workspace=None):
     from ..scene_preparation import scene_details
     details=scene_details(project.root)
     details['inputs']=_scene_materials(project,details['inputs'])
-    evidence=project.read_evidence(resolve=False)
+    evidence=catalog_mapping(project.root/'input/evidence.yaml')
     details['snapshots'],details['snapshot_errors']=saved_snapshots(project)
     details['missing_snapshots']=missing_capture_folders(project,evidence)
     if workspace:
         from ..robot.registration import bound_configuration
-        binding=bound_configuration(project.root,workspace);details['configuration_path']=str(binding)if binding else None
+        try:
+            binding=bound_configuration(project.root,workspace)
+            details['configuration_path']=str(binding)if binding else None
+        except FileNotFoundError:
+            pass
+        except (*CATALOG_ERRORS, RuntimeError) as error:
+            details['catalog_errors'].append(str(error))
     return {**details,'project':str(project.root),'name':project.info['name'],'id':project.info['id']}
 
 
 def _scene_materials(project,rows):
-    evidence=project.read_evidence(resolve=False);observations=project.root/'input/observations'
-    capture_paths={row['path']for row in evidence.get('images',[])if row.get('capture_manifest')or Path(row.get('source')or'').is_relative_to(observations)}
-    capture_paths.update(row['path']for row in evidence.get('documents',[])if row.get('role')=='unbound_sdk_camera_observation')
+    evidence=catalog_mapping(project.root/'input/evidence.yaml');observations=project.root/'input/observations'
+    capture_paths={row['path'] for row in catalog_rows(evidence,'images')
+                   if isinstance(row.get('path'),str) and (row.get('capture_manifest') or
+                      Path(row['source'] if isinstance(row.get('source'),str) else '').is_relative_to(observations))}
+    capture_paths.update(row['path'] for row in catalog_rows(evidence,'documents')
+                         if isinstance(row.get('path'),str) and row.get('role')=='unbound_sdk_camera_observation')
     # The preparation sidebar edits supplied materials, not the capture archive.
     return [row for row in rows if row['kind']!='capture'and row['path']not in capture_paths]
 
@@ -102,33 +119,74 @@ def _execution_metadata(project,record):
     from ..data.native import file_sha256
     from real2sim_builder.files import read
     scene=(project.root/record['path']/'scene.json').resolve()
-    if file_sha256(scene.parent/'manifest.json')!=record['manifest_sha256']:raise ValueError('Registered Manifest hash changed')
+    manifest=scene.parent/'manifest.json'
+    if file_sha256(manifest)!=record['manifest_sha256']:raise ValueError('Registered Manifest hash changed')
+    scene_files=[row for row in read(manifest)['files'] if row['path']=='scene.json']
+    if len(scene_files)!=1 or file_sha256(scene)!=scene_files[0]['sha256']:
+        raise ValueError('Registered scene.json hash changed or is missing from Manifest')
     metadata=read(scene)
     if (metadata['scene_id'],metadata['revision'])!=(record['scene_id'],record['revision']):raise ValueError('Registered Scene identity changed')
     return scene,metadata
 
 
-def execution_scenes(workspace):
+def _registered_scene_path(project, record):
+    path=record.get('path')
+    if not isinstance(path,str) or not path:
+        return None
+    try:
+        return (project.root/path/'scene.json').resolve()
+    except (OSError,ValueError,RuntimeError):
+        return None
+
+
+def execution_scenes(workspace, *, mode='pose'):
     import time
     begin=time.monotonic_ns()
-    from ..scene_preparation import list_scenes
-    from real2sim_builder.project import Project
+    from ..scene_preparation import catalog_projects
+    from real2sim_builder.files import read
+
     rows=[]
-    for item in list_scenes(workspace):
-        project=Project(item['project'],read_only=True);registered=project.info.get('execution_packages',[])
-        for record in registered:
-            scene=(project.root/record['path']/'scene.json').resolve()
+    for project in catalog_projects(workspace):
+        for record in catalog_rows(project.info,'execution_packages'):
             try:
-                scene,metadata=_execution_metadata(project,record);valid=True;reason=None
-                configs={key:modes['pose']for key,modes in record.get('engine_profiles',{}).items()if 'pose'in modes}
-                engines=sorted(set(configs)&set(metadata['engines']))
-                if not engines:
-                    reason='; '.join(n for r in record.get('execution_readiness',{}).values()for n in r.get('needs',[]))or'Native Pose profile required; this Package is not executable'
-            except (ValueError,OSError,KeyError)as error:
-                valid=False;reason=str(error);engines=[];configs={}
-            rows.append({'name':item['name'],'revision':record['revision'],'project':item['project'],'project_id':project.info['id'],'scene_id':record['scene_id'],'scene':str(scene),
-                'engines':engines,'engine_config':configs,'manifest_sha256':record['manifest_sha256'],
-                'valid':valid,'reason':reason,'asset_integrity':'CHECKED_AT_PREPARE'})
+                scene=_registered_scene_path(project,record)
+                if scene is None or not scene.parent.is_dir() or (mode=='physics' and not scene.is_relative_to(project.root)):
+                    continue
+                if not all(isinstance(record.get(k),str) and record[k] for k in ('scene_id','revision','manifest_sha256')):
+                    continue
+            except (*CATALOG_ERRORS,RuntimeError):
+                continue
+            configs={};reason=None;valid=True
+            try:
+                scene,metadata=_execution_metadata(project,record)
+                for engine in metadata['engines']:
+                    try:
+                        relative=record.get('engine_profiles',{}).get(engine,{}).get(mode)
+                        if relative is None:continue
+                        config=(project.root/relative).resolve()
+                        if not config.is_relative_to(project.root):
+                            raise ValueError('Native settings outside Project')
+                        settings=read(config)
+                        if settings['render_type']!='native' or settings['simulation_mode']!=mode or any(
+                                settings['scene_identity'][key]!=record[key] for key in ('scene_id','revision','manifest_sha256')):
+                            raise ValueError('Native settings identity changed')
+                        configs[engine]=relative if mode=='pose' else str(config)
+                    except FileNotFoundError:
+                        reason=f'{engine}: Native 실행 설정 누락'
+                    except (*CATALOG_ERRORS,RuntimeError) as error:
+                        reason=f'{engine}: {error}'
+                if not configs and reason is None:
+                    readiness=record.get('execution_readiness') or {}
+                    needs=[n for status in readiness.values() for n in status.get('needs',[]) if isinstance(n,str)]
+                    reason='; '.join(needs) or f'Native {mode.title()} profile required; this Package is not executable'
+            except FileNotFoundError:
+                continue
+            except (*CATALOG_ERRORS,RuntimeError) as error:
+                valid=False;reason=str(error);configs={}
+            rows.append({'name':project.info['name'],'revision':record['revision'],'project':str(project.root),
+                         'project_id':project.info['id'],'scene_id':record['scene_id'],'scene':str(scene),
+                         'engines':sorted(configs),'engine_config':configs,'manifest_sha256':record['manifest_sha256'],
+                         'valid':valid,'reason':reason,'asset_integrity':'CHECKED_AT_PREPARE'})
     return {'scenes':rows,'catalog_ms':(time.monotonic_ns()-begin)/1e6}
 
 
@@ -139,7 +197,7 @@ def real_sim_setup(workspace,project,scene,engine):
     from real2sim_builder.files import read
     from ..robot.registration import bound_configuration
     project=Project(project,read_only=True);scene=Path(scene).resolve();engine_key='isaac'if engine=='isaaclab'else engine
-    matches=[r for r in project.info.get('execution_packages',[])if(project.root/r['path']/'scene.json').resolve()==scene]
+    matches=[r for r in catalog_rows(project.info,'execution_packages') if _registered_scene_path(project,r)==scene]
     if len(matches)!=1:raise ValueError('Choose a registered executable Scene Package')
     registered=matches[0];_execution_metadata(project,registered)
     settings_path=registered.get('engine_profiles',{}).get(engine_key,{}).get('pose')

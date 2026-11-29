@@ -171,7 +171,8 @@ def register_image(project,path,*,camera,camera_type,scene_state,split='train',t
         if any(not re.fullmatch('[0-9a-f]{64}',str(joint_record[key]))for key in('mapping_sha256','robot_model_sha256')):
             raise ValueError('Wrist requires actual model and mapping SHA256 identities')
     path=Path(path).resolve();digest=sha(path)
-    old=next((i for i in project.evidence['images']if i.get('sha256')==digest and i['camera']==camera),None)
+    evidence=project.read_evidence(resolve=False, live_only=True)
+    old=next((i for i in evidence['images']if i.get('sha256')==digest and i['camera']==camera),None)
     if old and old.get('scene_state_id')and old['scene_state_id']!=scene_state:raise ValueError('The same image cannot be relabelled into another layout')
     if old and(old.get('session_id')or old.get('snapshot_id')):
         if old['split']!=split:raise ValueError('Image already registered as Capture; retain its original split/metadata')
@@ -183,7 +184,7 @@ def register_image(project,path,*,camera,camera_type,scene_state,split='train',t
             raise ValueError('Image already registered with different measured joints; retain original metadata')
         return copy.deepcopy(old)
     row=add_image(project,path,camera,split,timestamp,context_only=True,role=role)
-    evidence=project.evidence;record=next(i for i in evidence['images']if i['path']==row['path']and i['camera']==camera)
+    evidence=project.read_evidence(resolve=False);record=next(i for i in evidence['images']if i['path']==row['path']and i['camera']==camera)
     from PIL import Image
     with Image.open(path)as raw:orientation=raw.getexif().get(274,1)
     record.update(exif_orientation=orientation,id=camera+'_'+digest[:20],camera_type=camera_type,physical_camera_id=camera,scene_state_id=scene_state,

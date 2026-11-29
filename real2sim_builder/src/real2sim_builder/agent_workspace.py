@@ -97,7 +97,7 @@ def _asset_operation(project, submission, catalogue, memo, used_witnesses, name,
         generation = 'review_' + digest([name, closure, dimensions, sha(blend) if blend else None])
         record = register_object_asset(project, source, asset_id=identifier(spec.get('asset_id', name)),
                                        dimensions=dimensions, blend=blend, generation_id=generation,
-                                       project_only=True, require_collision=not draft)
+                                       require_collision=not draft)
         manifest = record['manifest']
         selection = 'agent_authored'
     operation = instance_operation(project, manifest, name, role=obj['role'])
@@ -821,7 +821,7 @@ def initial_capture_availability(project, config):
     from .evidence import load_robot_rig, resolve_robot_rig_manifest
     from .observations import input_images
 
-    registered = project.read_evidence(resolve=False)
+    registered = project.read_evidence(resolve=False, live_only=True)
     evidence = registered['images']
     has_captures = (any(row.get('capture_manifest') for row in evidence)
                     or bool(registered.get('capture_sessions'))

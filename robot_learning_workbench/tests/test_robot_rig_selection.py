@@ -211,3 +211,20 @@ panel.close()
     process=subprocess.run([UI,'-B','-c',code,str(tmp_path)],
         env=dict(os.environ,QT_QPA_PLATFORM='offscreen'),capture_output=True,text=True,timeout=20)
     assert process.returncode==0,process.stdout+process.stderr
+
+
+def test_rig_catalogue_isolates_deleted_corrupt_and_incomplete_versions(rig_case):
+    from shutil import copytree, rmtree
+    from robot_learning_workbench.scene_preparation import robot_variants, select_robot_rig
+
+    project,rig,_,_=rig_case
+    good=Path(rig['path'])
+    parent=good.parent.parent
+    for name in ('v002','v003','v004'):
+        copytree(good.parent,parent/name)
+    rmtree(parent/'v002')
+    (parent/'v003'/'rig.yaml').write_text('broken: [')
+    (parent/'v004'/rig['model']['path']).unlink()
+    assert [row['rig'] for row in robot_variants(project.workspace) if row['rig']]==[str(good)]
+    with pytest.raises(FileNotFoundError):
+        select_robot_rig(project.root,parent/'v004'/'rig.yaml')

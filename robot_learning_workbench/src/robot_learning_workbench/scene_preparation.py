@@ -1,16 +1,28 @@
 """Scene material preparation using the existing Builder Project/Evidence contract."""
 from pathlib import Path
 from real2sim_builder.project import Project
-from real2sim_builder.files import read,write,sha
+from real2sim_builder.files import CATALOG_ERRORS,catalog_rows,read,write,sha
 from real2sim_builder.candidate import exclusive
+from real2sim_builder.scene import local_path
 
 
 def list_scenes(workspace):
-    result=[]
-    for path in sorted((Path(workspace)/'scenes').glob('*/project.yaml')):
-        project=Project(path.parent,read_only=True)
-        result.append({'project':str(project.root),'id':project.info['id'],'name':project.info['name']})
-    return result
+    return [{'project': str(project.root), 'id': project.info['id'], 'name': project.info['name']}
+            for project in catalog_projects(workspace)]
+
+
+def catalog_projects(workspace):
+    """Share the Project-item boundary across the Studio selectors."""
+    root = Path(workspace).resolve() / 'scenes'
+    for path in sorted(root.glob('*/project.yaml')):
+        if path.parent.name.startswith(('.', '_')) or path.is_symlink() or path.parent.is_symlink():
+            continue
+        try:
+            project = Project(path.parent, read_only=True)
+            if all(isinstance(project.info.get(key), str) and project.info[key] for key in ('id', 'name')):
+                yield project
+        except CATALOG_ERRORS:
+            continue
 
 
 def create_scene(workspace,name):
@@ -23,19 +35,29 @@ def robot_variants(workspace):
     rigs=workspace/'robot_rigs'
     paths=set(rigs.glob('*/rig.yaml'))|set(rigs.glob('*/v*/rig.yaml'))
     for path in sorted(paths):
-        if path.is_symlink()or not path.resolve().is_relative_to(rigs):continue
-        record=read(path)
-        if record.get('schema')!='real2sim.robot-rig/1':continue
-        source=(path.parent/record['source_robot']).resolve()
-        if record['source_robot_sha256']not in sources:
-            rows.append({'name':'SO-ARM101','rig':None,'path':str(source),'model_sha256':record['source_robot_sha256']})
-            sources.add(record['source_robot_sha256'])
-        version=path.parent.name if path.parent.parent!=rigs else None
-        label=record['name']if version is None or record.get('status')=='FINAL_VISUAL_MODEL'else record['name']+' · '+version+' · '+record['mount_status']
-        rows.append({'name':record['name'],'version':version,
-            'label':label,
-            'rig':str(path.resolve()),'path':str((path.parent/record['model']['path']).resolve()),
-            'model_sha256':record['model']['sha256'],'mount_status':record['mount_status'],'calibration_status':record['calibration_status']})
+        if any(part.startswith(('.', '_')) for part in path.relative_to(rigs).parts):continue
+        try:
+            if path.is_symlink() or not path.resolve().is_relative_to(rigs):continue
+            record=read(path)
+            if record.get('schema')!='real2sim.robot-rig/1':continue
+            source=local_path(path.parent,record['source_robot'])
+            model=local_path(path.parent,record['model']['path'])
+            if not source.is_file() or not model.is_file() or not record['files'] or any(
+                    not local_path(path.parent,name).is_file() for name in record['files']):
+                continue
+            version=path.parent.name if path.parent.parent!=rigs else None
+            label=record['name']if version is None or record.get('status')=='FINAL_VISUAL_MODEL'else record['name']+' · '+version+' · '+record['mount_status']
+            rig={'name':record['name'],'version':version,'label':label,'rig':str(path.resolve()),'path':str(model),
+                 'model_sha256':record['model']['sha256'],'mount_status':record['mount_status'],'calibration_status':record['calibration_status']}
+            source_hash=record['source_robot_sha256']
+            if not all(isinstance(value,str) and value for value in (rig['name'],rig['model_sha256'],source_hash)):
+                continue
+        except (*CATALOG_ERRORS, RuntimeError):
+            continue
+        if source_hash not in sources:
+            rows.append({'name':'SO-ARM101','rig':None,'path':str(source),'model_sha256':source_hash})
+            sources.add(source_hash)
+        rows.append(rig)
     return rows
 
 
@@ -51,6 +73,7 @@ def select_robot_rig(path,rig_path):
         load_robot_rig(rig_path)
         selected={'path':os.path.relpath(rig_path,project.root),'sha256':sha(rig_path)}
     with exclusive(project):
+        project.prune_missing_inputs()
         info=project.info
         if selected:info['robot_rig']=selected
         else:info.pop('robot_rig',None)
@@ -59,21 +82,42 @@ def select_robot_rig(path,rig_path):
 
 
 def scene_details(path):
-    project=Project(path,read_only=True);evidence=project.read_evidence(resolve=False);inputs=[]
+    project=Project(path,read_only=True);inputs=[];errors=[]
+    try:
+        evidence=project.read_evidence(resolve=False)
+        if not isinstance(evidence,dict):raise ValueError('Evidence index must be a mapping')
+    except FileNotFoundError:
+        evidence={}
+    except CATALOG_ERRORS as error:
+        evidence={};errors.append('Evidence: '+str(error))
     for kind,key in [('image','images'),('video','videos'),('document','documents'),('robot','robot_inputs'),('capture','capture_sessions')]:
-        for row in evidence.get(key,[]):
-            file=project.root/row['path'];status='MISSING'if not file.is_file()else'CHANGED'if row.get('sha256')and sha(file)!=row['sha256']else'REGISTERED'
-            inputs.append({'kind':kind,'path':row['path'],'sha256':row.get('sha256'),'status':status,'role':row.get('role'),'name':row.get('original_name')or Path(row.get('source')or row['path']).name,
-                           'removable':_editable_input(kind,row)})
+        for row in catalog_rows(evidence,key):
+            try:
+                file=local_path(project.root,row['path'])
+                file.stat()
+                if not file.is_file():raise ValueError('Indexed input is not a file')
+                status='CHANGED'if row.get('sha256')and sha(file)!=row['sha256']else'REGISTERED'
+                inputs.append({'kind':kind,'path':row['path'],'sha256':row.get('sha256'),'status':status,'role':row.get('role'),'name':row.get('original_name')or Path(row.get('source')or row['path']).name,
+                               'removable':_editable_input(kind,row)})
+            except FileNotFoundError:
+                continue
+            except (*CATALOG_ERRORS,RuntimeError) as error:
+                errors.append(f'{key}: {error}')
     from real2sim_builder.evidence import scene_memo
-    memo=scene_memo(project)
+    try:
+        memo=scene_memo(project)
+    except FileNotFoundError:
+        memo={'text':'','saved':False}
+    except CATALOG_ERRORS as error:
+        memo={'text':'','saved':False};errors.append('Scene Memo: '+str(error))
     ready=False;needs=['Scene/Candidate not created; inputs may be saved independently']
     current=project.root/'working/current_scene.yaml'
     if current.is_file():
         from real2sim_builder.scene import validate
         try:validate(read(current),project.root,complete=True);ready=True;needs=[]
-        except(ValueError,FileNotFoundError)as error:needs=[str(error)]
-    return {'project':str(project.root),'id':project.info['id'],'name':project.info['name'],'inputs':inputs,'notes':memo['text'],'notes_saved':memo['saved'],'scene_memo':{k:v for k,v in memo.items()if k!='text'},'reconstruction_ready':ready,'needs':needs,'device_configuration':project.info.get('device_configuration'),'execution_packages':project.info.get('execution_packages',[]),
+        except FileNotFoundError:needs=['Scene 실행에 필요한 파일이 누락되었습니다.']
+        except CATALOG_ERRORS as error:needs=[str(error)]
+    return {'project':str(project.root),'id':project.info['id'],'name':project.info['name'],'inputs':inputs,'notes':memo['text'],'notes_saved':memo['saved'],'scene_memo':{k:v for k,v in memo.items()if k!='text'},'reconstruction_ready':ready,'needs':needs+errors,'catalog_errors':errors,'device_configuration':project.info.get('device_configuration'),'execution_packages':project.existing_package_records(catalog_rows(project.info,'execution_packages')),
         'robot_variants':robot_variants(project.workspace),'robot_rig':project.info.get('robot_rig')}
 
 
@@ -93,12 +137,14 @@ def save_inputs(path,files,notes,*,scene_state=None):
     from real2sim_builder.observations import register_image
     from real2sim_builder.scene import identifier
     state=identifier(scene_state)if scene_state else 'photos_'+uuid4().hex[:12]
+    if entries:
+        project.prune_missing_inputs()
     for file,role in entries:
         with exclusive(project):
             suffix=file.suffix.lower()
             if role!='attachment' and suffix in('.png','.jpg','.jpeg','.webp','.tif','.tiff'):
                 digest=sha(file)
-                images=project.evidence['images']
+                images=project.read_evidence(resolve=False)['images']
                 existing=next((i for i in images if i.get('sha256')==digest and i.get('scene_state_id')and i.get('role')==role),None)
                 if existing:
                     if scene_state and existing['scene_state_id']!=scene_state:raise ValueError('Existing RGB belongs to another static layout')
@@ -107,14 +153,14 @@ def save_inputs(path,files,notes,*,scene_state=None):
                     index=len(images)+1
                     while f'external_view_{index:03d}' in used:index+=1
                     row=register_image(project,file,camera=f'external_view_{index:03d}',camera_type='external',scene_state=state,role=role)
-                    evidence=project.evidence
+                    evidence=project.read_evidence(resolve=False)
                     next(i for i in evidence['images']if i['id']==row['id'])['physical_camera_id']=None
                     project.write_evidence(evidence)
                     project.invalidate()
             elif suffix in('.mp4','.mov','.avi'):
                 if role=='model_reference':raise ValueError('Scene Video belongs in Scene inputs, not Model Reference images')
                 digest=sha(file)
-                existing=next((row for row in project.evidence['videos']
+                existing=next((row for row in project.read_evidence(resolve=False)['videos']
                                if row.get('sha256')==digest and row.get('role')=='scene_video'),None)
                 if existing and scene_state and existing['scene_state_id']!=scene_state:
                     raise ValueError('Existing video belongs to another static layout')
@@ -125,7 +171,7 @@ def save_inputs(path,files,notes,*,scene_state=None):
                     from real2sim_builder.export import copy_native_asset,verify_native_closure
                     stored=copy_native_asset(file,project.root/'input/models');verify_native_closure(project.root,stored.relative_to(project.root).as_posix());relative=stored.relative_to(project.root).as_posix()
                 else:relative=copy_input(project,file,'models'if suffix=='.stl'else'metadata')
-                evidence=project.evidence;key='robot_inputs'if suffix=='.urdf'else'documents'
+                evidence=project.read_evidence(resolve=False);key='robot_inputs'if suffix=='.urdf'else'documents'
                 rows=evidence.setdefault(key,[])
                 if not any(row['path']==relative for row in rows):rows.append({'path':relative,'sha256':sha(project.root/relative),'source':str(file),'status':'UNVERIFIED_INPUT'})
                 project.write_evidence(evidence);project.invalidate()
@@ -166,6 +212,7 @@ def exclude_input(project, item):
                                    and row.get('image') not in paths]
         evidence[key] = [row for row in rows if row not in removed]
         project.write_evidence(evidence)
+        project.prune_missing_packages()
         project.invalidate()
 
 

@@ -20,7 +20,7 @@ class CapturePage(QWidget):
         super().__init__(parent);self.setObjectName('sessionPage');self.workspace=Path(workspace);self.project=None;self.last_progress={};self.finishing=False;self.project_buttons=[]
         self.materials_write = None
         self.after_materials_save = None
-        self.capture_removal_pending = False
+        self.capture_removal_pending = None
         self.client=SessionClient(python,modules,self);self.settings=DeviceSetup(workspace,python,modules,self);self.job=BackendJob(python,self);self.job.finished.connect(self.project_result);self.job.process.stateChanged.connect(lambda _:self.buttons(self.client.running))
         self.client.progress.connect(self.update_progress);self.client.received.connect(self.event_received);self.client.preview.connect(self.show_preview);self.client.error.connect(self.show_error);self.client.terminal.connect(self.ended)
         self.settings.calibration_client.terminal.connect(self.calibration_ended);self.request_control=False;self.start_pending=False
@@ -71,6 +71,7 @@ class CapturePage(QWidget):
         history.addWidget(self.history_status)
         self.snapshot_table.itemSelectionChanged.connect(self.capture_history_actions)
         self.session_layout.set_history(self.history_toggle,self.history_panel,self.snapshot_table)
+        self.history_toggle.clicked.connect(self.refresh_capture_history)
         self.settings_button=QPushButton('장치 설정');self.settings_button.clicked.connect(self.edit_settings);project_row.addWidget(self.settings_button)
         self.device_state=QLabel('저장 구성 선택 · 자동 연결 없음');self.device_state.setWordWrap(True);left.insertWidget(0,self.device_state)
         self.materials=SceneInputs(workspace,self);right.addWidget(self.materials,1);self.materials.saveRequested.connect(self.store_materials)
@@ -118,16 +119,28 @@ class CapturePage(QWidget):
         self.settings_button.setEnabled(idle);self.project_combo.setEnabled(idle)
         self.capture_history_actions()
 
-    def selected_captures(self):
+    def history_selection(self):
         rows=[self.rows[index.row()] for index in self.snapshot_table.selectionModel().selectedRows()]
-        return [{'path':row['path'],'id':row['id']} for row in rows if row.get('path') and row.get('id')
-                and row.get('phase') in (None,'REGISTERED')]
+        captures=[];failed_ids=set()
+        for row in rows:
+            if not row.get('id'):
+                return [],set()
+            if row.get('path') and row.get('phase') in (None,'REGISTERED'):
+                captures.append({'path':row['path'],'id':row['id']})
+            elif row.get('phase')=='FAILED' and not row.get('path'):
+                failed_ids.add(row['id'])
+            else:
+                return [],set()
+        return captures,failed_ids
 
     def capture_history_actions(self):
-        idle=bool(self.project) and not self.active() and not self.finishing and not self.capture_removal_pending
+        idle=bool(self.project) and not self.active() and not self.finishing and self.capture_removal_pending is None
         idle=idle and self.job.process.state()==QProcess.ProcessState.NotRunning
-        selected=self.snapshot_table.selectionModel().selectedRows()
-        self.remove_captures_button.setEnabled(idle and bool(selected) and len(selected)==len(self.selected_captures()))
+        captures,failed_ids=self.history_selection()
+        self.remove_captures_button.setEnabled(idle and bool(captures or failed_ids))
+        self.remove_captures_button.setToolTip(
+            '촬영 연결을 종료한 뒤 정리할 수 있습니다.' if self.active() or self.finishing else
+            '저장된 캡처는 보관하고, 파일을 남기지 않은 실패 요청은 목록에서 지웁니다.')
         self.clean_missing_button.setEnabled(idle and bool((self.project or {}).get('missing_snapshots')))
 
     def request_capture_removal(self, *, missing=False):
@@ -135,17 +148,29 @@ class CapturePage(QWidget):
         if not button.isEnabled():
             return
         path=self.project['project']
-        captures=([{'path':folder} for folder in self.project['missing_snapshots']]
-                  if missing else self.selected_captures())
-        message=(f'원본 폴더가 없는 캡처 {len(captures)}건의 참조를 정리할까요?' if missing else
-                 f'선택한 캡처 {len(captures)}건을 촬영 기록에서 제외하고 보관 폴더로 옮길까요?')
+        if missing:
+            captures=[{'path':folder} for folder in self.project['missing_snapshots']]
+            failed_ids=set()
+            message=f'원본 폴더가 없는 캡처 {len(captures)}건의 참조를 정리할까요?'
+        else:
+            captures,failed_ids=self.history_selection()
+            actions=[]
+            if captures:actions.append(f'저장된 캡처 {len(captures)}건을 보관 폴더로 옮깁니다.')
+            if failed_ids:actions.append(f'파일이 없는 실패 기록 {len(failed_ids)}건을 목록에서 지웁니다.')
+            message='\n'.join([*actions,'계속할까요?'])
         yes=QMessageBox.StandardButton.Yes
         no=QMessageBox.StandardButton.No
         if QMessageBox.question(self.session_layout.history_dialog,button.text(),message,yes|no,no)!=yes:
             return
         if not button.isEnabled() or self.project['project']!=path:
             return
-        self.capture_removal_pending=True
+        if not captures:
+            count=self.snapshot_table.discard_failed_attempts(failed_ids)
+            self.update_history_count()
+            self.show_history_status(f'실패 기록 {count}건을 목록에서 지웠습니다.')
+            self.capture_history_actions()
+            return
+        self.capture_removal_pending=failed_ids
         self.capture_history_actions()
         try:
             self.job.start('session_remove_captures',path=path,workspace=str(self.workspace),captures=captures,missing=missing)
@@ -160,6 +185,20 @@ class CapturePage(QWidget):
         title=f'촬영 기록 ({len(self.rows)})'
         self.history_toggle.setText(title)
         self.session_layout.history_dialog.setWindowTitle(title)
+
+    def refresh_capture_history(self):
+        if (self.project and not self.active() and self.job.process.state()==QProcess.ProcessState.NotRunning
+                and any(row.get('path') and (not Path(row['path']).is_dir()
+                        or any(not Path(image).is_file() for image in row.get('images',{}).values()))
+                        for row in self.rows if row.get('phase') in (None,'REGISTERED'))):
+            self.job.start('session_project',path=self.project['project'],workspace=str(self.workspace))
+
+    def showEvent(self,event):
+        super().showEvent(event)
+        if hasattr(self,'catalog_job') and not self.active() and self.catalog_job.process.state()==QProcess.ProcessState.NotRunning:
+            self.catalog_job.start('source_scenes',workspace=str(self.workspace))
+            self.refresh_capture_history()
+
     def projects_loaded(self,response):
         if not response.get('ok'):
             self.show_error(response.get('error',{}).get('message','Project 목록을 읽지 못했습니다.'));return
@@ -170,8 +209,20 @@ class CapturePage(QWidget):
             self.project_combo.addItem(item['name'],item['project']);self.project_combo.setItemData(self.project_combo.count()-1,item['project'],Qt.ItemDataRole.ToolTipRole)
         index=self.project_combo.findData(selected)
         if selected and index<0:
-            self.project_combo.addItem(self.project['name']if self.project else Path(selected).name,selected);index=self.project_combo.count()-1
+            from real2sim_builder.files import catalog_mapping
+            metadata=catalog_mapping(Path(selected)/'project.yaml')
+            if metadata.get('schema')=='real2sim.project/1' and isinstance(metadata.get('name'),str):
+                self.project_combo.addItem(metadata['name'],selected);index=self.project_combo.count()-1
         self.project_combo.setCurrentIndex(max(index,0));self.project_combo.blockSignals(False)
+        if selected and index<0 and self.project:
+            if not self.materials.has_unsaved_materials():
+                self.deselect_project()
+                if (Path(selected)/'project.yaml').is_file():
+                    self.show_error('선택한 Project의 project.yaml을 읽을 수 없습니다.')
+            else:
+                self.settings.saved_recipe=None
+                self.buttons(False)
+                self.show_error('선택한 Project를 읽을 수 없어 변경사항을 저장하지 못했습니다.')
     def edit_settings(self):
         if self.active():return
         from PyQt6.QtWidgets import QDialog
@@ -292,12 +343,12 @@ class CapturePage(QWidget):
             self.finish_materials_save(response)
             return
         removing=self.capture_removal_pending
-        self.capture_removal_pending=False
+        self.capture_removal_pending=None
         if self.active():
             self.show_error('연결 중 Project 변경 결과를 적용하지 않습니다');return
         if not response.get('ok'):
             message=response.get('error',{}).get('message','Project error')
-            if removing:self.show_history_status(message)
+            if removing is not None:self.show_history_status(message)
             self.buttons(False);self.show_error(message);return
         data=response['result']
         if 'project'not in data:return
@@ -307,19 +358,37 @@ class CapturePage(QWidget):
         if data.get('configuration_path'):
             try:self.settings.load_recipe(data['configuration_path']);self.device_state.setText('장치 구성 자동 복원 · '+Path(data['configuration_path']).parent.name+' · 연결 전 USB identity 재검사')
             except Exception as error:self.settings.saved_recipe=None;self.show_error(str(error))
-        elif changed:self.settings.saved_recipe=None;self.device_state.setText('장치 설정에서 로봇/카메라를 선택하세요')
+        elif changed or data.get('catalog_errors'):
+            self.settings.saved_recipe=None;self.device_state.setText('장치 설정에서 로봇/카메라를 선택하세요')
         removal=data.get('capture_removal')
-        if changed or removal:self.snapshot_table.reset()
-        for row in data.get('snapshots',[]):self.snapshot_table.append(row)
+        dismissed=0
+        if removal and removing:
+            dismissed=self.snapshot_table.discard_failed_attempts(removing)
+        snapshots=data.get('snapshots')
+        if snapshots is not None:
+            current={(row['id'],row.get('path')) for row in self.rows}
+            available={(row['id'],row['path']) for row in snapshots}
+            failed={(row['id'],row.get('path')):row for row in self.rows if row.get('phase')=='FAILED'}
+            if changed or removal or current-available-failed.keys():
+                self.snapshot_table.reset()
+                if not changed:
+                    snapshots=[*snapshots,*(row for key,row in failed.items() if key not in available)]
+            for row in snapshots:self.snapshot_table.append(row)
         self.update_history_count()
         warning_prefix='일부 캡처를 불러오지 못했습니다'
-        warning=warning_prefix+'\n'+'\n'.join(data['snapshot_errors']) if data.get('snapshot_errors') else ''
+        snapshot_errors=data.get('snapshot_errors',[])
+        catalog_errors=data.get('catalog_errors',[])
+        warning=warning_prefix+f' ({len(snapshot_errors)}건). 진단 로그를 확인하세요.' if snapshot_errors else ''
+        catalog_warning='일부 Project 자료를 읽을 수 없습니다. 진단 로그를 확인하세요.'
         status=''
         if removal:
             status=f"누락 참조 {removal['count']}건을 정리했습니다." if removal['missing'] else f"캡처 {removal['count']}건을 보관했습니다."
+        if dismissed:status+=f' 실패 기록 {dismissed}건을 목록에서 지웠습니다.'
         self.show_history_status('\n'.join(filter(None,(status,warning))))
-        if warning:self.show_error(warning)
-        elif removal or self.operation_message.text().startswith(warning_prefix):
+        if warning or catalog_errors:
+            self.log.appendPlainText('\n'.join([*snapshot_errors,*catalog_errors]))
+            self.show_error(warning or catalog_warning)
+        elif removal or self.operation_message.text().startswith((warning_prefix,catalog_warning)):
             self.operation_message.clear();self.operation_message.hide()
         self.project_combo.blockSignals(True)
         if self.project_combo.findData(data['project'])<0:self.project_combo.addItem(data['name'],data['project'])

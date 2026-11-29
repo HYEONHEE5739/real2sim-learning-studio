@@ -100,8 +100,11 @@ class PrecisionPage(QWidget):
 
     def refresh(self):
         if self.active():return
+        from ..robot.registration import catalog_configurations
         selected=self.configuration.currentData();self.configuration.blockSignals(True);self.configuration.clear()
-        for path in sorted((self.workspace/'devices').glob('*/capture.yaml')):self.configuration.addItem(path.parent.name,str(path.resolve()))
+        for path,error in catalog_configurations(self.workspace):
+            self.configuration.addItem(path.parent.name+(' · 설정 오류' if error else ''),str(path))
+            if error:self.configuration.setItemData(self.configuration.count()-1,error,Qt.ItemDataRole.ToolTipRole)
         index=self.configuration.findData(selected);self.configuration.setCurrentIndex(max(0,index));self.configuration.blockSignals(False);self.select_configuration();self.buttons()
 
     def select_configuration(self,*_):

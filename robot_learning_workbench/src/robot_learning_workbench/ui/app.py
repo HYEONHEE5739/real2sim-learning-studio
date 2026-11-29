@@ -64,7 +64,14 @@ class Window(QMainWindow):
     def precision_saved(self,result):
         capture=self.sessions['capture']
         if not capture.active()and str(capture.settings.saved_recipe)==result['source_configuration_path']:
-            capture.settings.load_recipe(result['configuration_path']);capture.buttons(False)
+            from real2sim_builder.files import CATALOG_ERRORS
+            try:
+                capture.settings.load_recipe(result['configuration_path'])
+            except (*CATALOG_ERRORS,RuntimeError) as error:
+                capture.settings.saved_recipe=None;capture.buttons(False)
+                self.statusBar().showMessage('저장된 Precision 장치 구성을 읽을 수 없습니다 · '+str(error))
+                return
+            capture.buttons(False)
         self.statusBar().showMessage('Precision 저장·자동 적용 완료 · 다음 연결부터 새 보정을 사용합니다.')
 
     def change_section(self,index):

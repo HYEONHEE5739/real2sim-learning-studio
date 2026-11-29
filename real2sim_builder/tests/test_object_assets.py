@@ -321,3 +321,21 @@ def Xform "Cube" {
     source.write_text(source.read_text().replace('(1,0,0)','(2,0,0)'))
     second=register_object_asset(p,source,asset_id='cube')
     assert second['version']=='v002'and second['content_sha256']!=first['content_sha256']
+
+
+def test_catalogue_keeps_good_asset_when_version_or_payload_is_deleted(tmp_path):
+    from shutil import rmtree
+    from real2sim_builder.object_assets import list_object_assets, register_object_asset, verify_object_asset
+    project=Project.create(tmp_path/'scenes','Asset deletion')
+    source=asset_fixture(tmp_path/'asset')
+    good=register_object_asset(project,source,asset_id='good')
+    gone=register_object_asset(project,source,asset_id='gone')
+    partial=register_object_asset(project,source,asset_id='partial')
+    rmtree((project.root/gone['manifest']).resolve().parent)
+    folder=(project.root/partial['manifest']).resolve().parent
+    (folder/partial['entry']).unlink()
+    rows={row['asset_id']:row for row in list_object_assets(project)}
+    assert rows['good']==good and set(rows)=={'good','partial'}
+    assert 'Missing asset dependency' in rows['partial']['error']
+    with pytest.raises(ValueError,match='dependency changed'):
+        verify_object_asset(project,partial)

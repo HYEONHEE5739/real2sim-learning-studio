@@ -1,7 +1,7 @@
 """One recorded-observation list, shared by Capture and read-only Real/Sim."""
 import time
 from pathlib import Path
-from PyQt6.QtCore import pyqtSignal
+from PyQt6.QtCore import QSignalBlocker,pyqtSignal
 from PyQt6.QtWidgets import QTableWidget,QTableWidgetItem,QHeaderView
 from .view import CameraView
 from .session_results import ResultsDialog
@@ -49,8 +49,19 @@ class SnapshotTable(QTableWidget):
         self.setWordWrap(False)
     def reset(self):self.rows=[];self.setRowCount(0)
     def reject(self,command_id,reason):
+        if not command_id:return
         row=next((r for r in self.rows if r.get('command_id')==command_id),None)
         if row is not None:self.append({**row,'phase':'FAILED','error':reason})
+    def discard_failed_attempts(self, ids):
+        indexes=[i for i,row in enumerate(self.rows)
+                 if row['id'] in ids and row.get('phase')=='FAILED' and not row.get('path')]
+        with QSignalBlocker(self):
+            for index in reversed(indexes):
+                self.rows.pop(index)
+                self.removeRow(index)
+            for index in range(indexes[0] if indexes else self.rowCount(),self.rowCount()):
+                self.item(index,0).setText(str(index+1))
+        return len(indexes)
     def finish_pending(self,reason):
         for row in list(self.rows):
             if row.get('phase')not in(None,'REGISTERED','FAILED')and row.get('status')!='SAVED':self.append({**row,'phase':'FAILED','error':reason})
