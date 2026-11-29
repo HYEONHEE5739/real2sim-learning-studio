@@ -295,3 +295,33 @@ def test_rectification_preserves_original_and_is_resume_safe(tmp_path,scene):
     undistort_evidence(project)
     assert project.evidence['images'][1]['rectification'] == first['images'][0]['rectification']
     assert project.scene == rectified_scene
+
+
+def test_numeric_experiment_unlocks_only_caller_selected_parameters(tmp_path, monkeypatch):
+    from real2sim_builder.calibration import geometry
+    from real2sim_builder import observations
+
+    project, scene = fixture(tmp_path)
+    pose = np.eye(4); pose[:3,3] = [.03,-.015,.02]
+    camera = scene['cameras'][0]
+    camera.update(pose=value(pose.tolist(),'estimated'), K=value([[470,0,320],[0,400,240],[0,0,1]],'estimated'))
+    options = {'variables':['fx'], 'bounds':{'fx':[350,520]}, 'min_train_poses':1}
+    result, report = geometry.fit(project,scene,'intrinsics:camera',options)
+    assert report['status'] == 'IMPROVED' and report['parameter_names'] == ['fx'], report
+    assert abs(result['cameras'][0]['K']['value'][0][0] - 400) < .01
+    assert result['cameras'][0]['K']['value'][1] == camera['K']['value'][1]
+    assert report['jacobian_rank'] == 1
+
+    monkeypatch.setattr(observations, 'landmark_in_scope', lambda *args: True)
+    result, report = geometry.fit_groups(project,scene,['intrinsics:camera'],['pose_0','pose_1'],
+                                         {'max_targets':14,'groups':{'intrinsics:camera':options}})
+    assert report['status'] == 'IMPROVED', report
+    assert report['parameter_names'] == ['intrinsics:camera/fx']
+    assert report['bounds'] == {'lower':[350.0],'upper':[520.0]}
+    assert len(report['uncertainty_std']) == 1
+
+    result, report = geometry.bootstrap(project,scene,'camera',{
+        'variables':['focal'], 'bounds':{'focal':[300,600]}, 'fov_seeds_deg':[60], 'pnp_seed':False, 'aspect_ratio':1.,
+    })
+    assert report['status'] == 'IMPROVED', report
+    assert result['cameras'][0]['pose']['value'] == camera['pose']['value']

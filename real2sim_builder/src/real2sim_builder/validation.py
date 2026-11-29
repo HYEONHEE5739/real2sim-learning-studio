@@ -147,7 +147,7 @@ def frame_landmark_metrics(scene, camera, observation, evidence):
 
     groups = {}
     for row in evidence['landmarks']:
-        if (row.get('object') or row.get('observation')!=observation['id']
+        if (row.get('object') or row.get('frame', 'world') not in scene['frames'] or row.get('observation')!=observation['id']
                 or not row.get('visible',True) or row.get('weight',1)<=0
                 or not landmark_in_scope(scene,observation,row)):
             continue
@@ -157,7 +157,8 @@ def frame_landmark_metrics(scene, camera, observation, evidence):
     return [{'object_id':'frame:'+frame, 'landmark_count':len(rows),
              'landmark_rmse_px':float(np.sqrt(np.average([err**2 for _,err in rows],
                                                         weights=[r.get('weight',1) for r,_ in rows]))),
-             'annotation_sources':[{'type':'frame_landmark','sha256':digest(row)} for row,_ in rows]}
+             'annotation_sources':[{'type':'frame_landmark','sha256':digest(row),
+                                    'geometry_basis':row.get('geometry_basis')} for row,_ in rows]}
             for frame,rows in sorted(groups.items())]
 
 
@@ -346,7 +347,8 @@ def physics_probe(project,scene,folder,*,steps=500,engine='mujoco'):
     dynamic=[o for o in scene['objects']if o['role']=='manipulable_object']
     from .scene import support_relations,support_binding
     support_normals={}
-    for name,row in support_relations(scene).items():
+    declared_supports = support_relations(scene)
+    for name,row in declared_supports.items():
         if row['status']!='CONFIRMED':continue
         try:support_normals[name]=support_binding(scene,name,row,project.root)['basis'][:,2]
         except ValueError:pass  # Missing support geometry is not replaced by a World-horizontal plane.
@@ -431,6 +433,24 @@ def physics_probe(project,scene,folder,*,steps=500,engine='mujoco'):
     penetrations=[r for r in initial if r['distance_m']<-.001]
     final_penetrations=[r for r in final if r['distance_m']<-.001]
     motion=_settling_evidence(histories,support_normals=support_normals)
+    contact_distances = {}
+    for contact in data.contact[:data.ncon]:
+        bodies = frozenset(mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_BODY, int(model.geom_bodyid[geom]))
+                           for geom in (contact.geom1, contact.geom2))
+        contact_distances.setdefault(bodies, []).append(float(contact.dist))
+    report['support_contacts'] = []
+    for name, relation in declared_supports.items():
+        support = relation['support']
+        distances = contact_distances.get(frozenset((name, support)), [])
+        status = 'NOT_TESTED'
+        if name in body_ids and finite:
+            status = ('NO_CONTACT' if not distances else 'PENETRATION'
+                      if min(distances) < -relation['tolerance_m'] else 'CONTACT_OBSERVED')
+        report['support_contacts'].append({'object_id':name,'support_id':support,'status':status,
+                                           'minimum_distance_m':min(distances,default=None),
+                                           'declaration':relation['status']})
+        if relation['status'] == 'CONFIRMED' and status in ('NO_CONTACT', 'PENETRATION'):
+            report['needs'].append(f'{name}: declared support {support} needs review ({status})')
     np.savez_compressed(folder/'physics-pose-history.npz',**{name:np.asarray(rows)for name,rows in histories.items()})
     report['mujoco']={'status':'STEPPED','steps':completed,'simulation_seconds':completed*float(model.opt.timestep),
         'finite':finite,'initial_contacts':initial,'initial_penetrations':penetrations,'final_contacts':final,'final_penetrations':final_penetrations,
@@ -574,7 +594,7 @@ def alignment_metrics(project,scene,folder,options=None):
         from .isaac_render import run_job
         return run_job(project,scene,folder,options,'compare')
     from PIL import Image,ImageOps
-    from .rendering import Renderer,render_scene,render_views
+    from .rendering import Renderer,partial_render_scene,render_scene,render_views
     from .capture import observation_scene
     from .observations import registered_images,camera_type,annotation_evidence
     from .scene import local_path,world_pose,validate
@@ -585,12 +605,15 @@ def alignment_metrics(project,scene,folder,options=None):
     from .observations import _record_holdout_usage
     _record_holdout_usage(project,images,scene,'alignment_metrics')
     evidence=annotation_evidence(project,scene,include_selection_guards=True,include_partial_model=True)
+    renderable, omitted = partial_render_scene(scene, visual_only=True) if options.get('partial_scene') else (scene, [])
+    if omitted:
+        needs.append('Unfinished objects omitted from preview: ' + ', '.join(sorted(omitted)))
     result=[]
     with render_views(options.get('renderer_factory',Renderer),project.root,folder/'native',project.scene_evidence(scene)['images'],options.get('renderer','software-egl'))as render_view:
         for image in images:
             project.checkpoint()
             try:
-                posed=observation_scene(scene,image,project.root,complete=False)
+                posed=observation_scene(renderable,image,project.root,complete=False)
                 try:validate(render_scene(posed),project.root,complete=True)
                 except ValueError as error:
                     needs.append(f"{image['id']}: {error}")
@@ -629,6 +652,7 @@ def alignment_metrics(project,scene,folder,options=None):
                 needs.append(f"{image['id']}: {error}")
     report={'images':result,'scene_state_id':state,'needs':list(dict.fromkeys(needs)),
             'input_signature':project.signature(scene),'passed':False,'physics_steps':0,'scope':'common draft comparison',
+            'omitted_objects':omitted,
             'independent_verification':False,'final_independent_test':'NOT_RECORDED',
             'camera_quality':camera_quality(result,options.get('camera_quality'))}
     write(folder/'metrics.json',report);return report

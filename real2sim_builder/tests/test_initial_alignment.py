@@ -120,8 +120,8 @@ def test_archived_candidate_reuses_saved_scene_and_sealed_capture(tmp_path):
 
 def test_alignment_can_apply_only_a_registered_agent_remodel(tmp_path):
     from test_object_assets import asset_fixture
-    from real2sim_builder.authoring import attach_modeled_assets, modeling_groups, record_modeling_results
-    from real2sim_builder.automation import retain_fitting, restore_fitting
+    from real2sim_builder.agent_workspace import compile_scene
+    from real2sim_builder.automation import retain_fitting
     from real2sim_builder.editing import apply
     from real2sim_builder.files import write
     from real2sim_builder.object_assets import instance_operation, register_object_asset
@@ -154,19 +154,21 @@ def test_alignment_can_apply_only_a_registered_agent_remodel(tmp_path):
         return retain_fitting(candidate, best, {'status': 'DRAFT_READY'})
 
     base = checkpoint(.3)
-    config = {'refit_structural': True, 'objects': {'item': {
-        'modeling_action': 'new', 'modeling_request_id': 'review_test'}}}
-    groups, _ = modeling_groups(candidate, config)
-    write(candidate.root / 'modeling/tasks.json', {'groups': groups})
-    record_modeling_results(candidate, [proposal])
-    assert attach_modeled_assets(candidate, config)['attached'] == ['item']
-    assert candidate.scene['objects'][0]['object_asset']['version'] == proposal['version']
+    work = candidate.root / 'workspace/work'
+    work.mkdir(parents=True)
+    source = work / 'wrist-free-object.usda'
+    source.write_bytes(second.read_bytes())
+    (work / 'texture.png').write_bytes((second.parent / 'texture.png').read_bytes())
+    submission = work / 'submission.json'
+    write(submission, {'scene': scene, 'assets': {'item': {'usda': source.name}}})
+    draft, _, receipts = compile_scene(project, scene, submission, {}, {'text': ''})
+    write(candidate.root / 'modeling/results.json', {'history': receipts})
+    candidate.save(draft)
+    assert candidate.scene['objects'][0]['object_asset'] != scene['objects'][0]['object_asset']
     assert candidate.scene['objects'][0]['pose'] == scene['objects'][0]['pose']
     assert checkpoint(.4, base) == base
     improved = checkpoint(.2, base)
     assert improved != base
-    restore_fitting(candidate, base)
-    assert candidate.scene == scene
-    restore_fitting(candidate, improved)
-    assert candidate.scene['objects'][0]['object_asset']['version'] == proposal['version']
+    assert read(base / 'scene.yaml') == scene
+    assert read(improved / 'scene.yaml') == candidate.scene
     assert sha(project.root / original['manifest']) == original_sha

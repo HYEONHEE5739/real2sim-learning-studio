@@ -448,7 +448,8 @@ def partial_render_scene(scene, *, visual_only=False):
     result = copy.deepcopy(scene)
     if visual_only:
         for obj in result['objects']:
-            if obj['collision']['type'] == 'unknown':
+            collision = obj['collision']
+            if collision['type'] == 'unknown' or (collision['type'] == 'container' and collision['wall']['value'] is None):
                 obj['collision_enabled'] = False
     result['objects'] = [
         obj for obj in result['objects']
@@ -903,7 +904,7 @@ def synchronize(candidate, result):
     candidate.save(scene)
 
 
-def author_object_assets(candidate,script,object_ids,measurements=None,*,request_ids=None,on_registered=None,preview_only=False,project_only=False):
+def author_object_assets(candidate,script,object_ids,measurements=None):
     """Run the existing Blender worker for selected new assets only.
 
     The bpy script is authored by Codex, not generated from dimensions. Existing
@@ -915,7 +916,6 @@ def author_object_assets(candidate,script,object_ids,measurements=None,*,request
     from .scene import identifier
     from pxr import Usd,UsdGeom,UsdPhysics
     from scene_contract.naming import numbered_path
-    import uuid
     names=[identifier(n)for n in object_ids]
     if not names or len(set(names))!=len(names):raise ValueError('Unique object IDs required')
     script=Path(script).resolve()
@@ -923,10 +923,6 @@ def author_object_assets(candidate,script,object_ids,measurements=None,*,request
     with exclusive(candidate.project):
         candidate.require_open();folder=numbered_path(candidate.root/'blender/objects','build')
         folder.mkdir(parents=True);owned=folder/'author.py';shutil.copyfile(script,owned)
-        task=script.parent/'tasks.json'
-        if task.is_file():
-            if task.is_symlink()or not isinstance(read(task),dict):raise ValueError('Owned modeling tasks must be a JSON mapping')
-            shutil.copyfile(task,folder/'tasks.json')
         if(script.parent/'inputs').is_dir():
             if (script.parent/'inputs').is_symlink()or any(p.is_symlink()for p in(script.parent/'inputs').rglob('*')):
                 raise ValueError('Object authoring inputs may not contain symlinks')
@@ -937,7 +933,7 @@ def author_object_assets(candidate,script,object_ids,measurements=None,*,request
         blend=folder/'source.blend'
         if Path(result['blend'])!=blend or blend.is_symlink() or not blend.is_file():
             raise ValueError('Blender source must be owned by this build')
-        records=[];previews={}
+        records=[]
         for row in result['objects']:
             path=folder/row['id']/(row['id']+'.usda')
             if Path(row['usda'])!=path or path.resolve()!=path or not path.is_file():
@@ -960,56 +956,12 @@ def author_object_assets(candidate,script,object_ids,measurements=None,*,request
                     UsdPhysics.MeshCollisionAPI.Apply(prim).CreateApproximationAttr('convexHull')
                     UsdGeom.Imageable(prim).CreateVisibilityAttr('invisible')
             stage.GetRootLayer().Save()
-            if preview_only:
-                from .object_assets import inspect_usda, _convert, dimensions_match
-                stage,closure=inspect_usda(path)
-                import tempfile
-                with tempfile.TemporaryDirectory(prefix='r2s-asset-check-') as check:
-                    _,collision,size=_convert(stage,Path(check))
-                measurement=(measurements or {}).get(row['id'])
-                if not collision or (measurement and not dimensions_match(measurement['value'],size)):
-                    raise ValueError('Preview lacks Collision or fails measured bounds')
-                sources={p.relative_to(folder).as_posix():sha(p) for p in closure}
-                previews[row['id']]={'entry':path.relative_to(folder).as_posix(),'files':sources,
-                    'measurement':measurement,'dimensions_m':size,'collision_parts':len(collision)}
-                continue
             records.append(register_object_asset(candidate.project,path,asset_id=row['id'],
-                dimensions=(measurements or{}).get(row['id']),blend=result['blend'],generation_id=(request_ids or{}).get(row['id']),
-                project_only=project_only))
+                dimensions=(measurements or{}).get(row['id']),blend=result['blend']))
             write(folder/'registered.json',records)
-            if on_registered:on_registered(records[-1])
-        if preview_only:
-            receipt=folder/'preview.json'
-            write(receipt,{'input_signature':candidate.project.signature(candidate.scene),
-                           'objects':previews,'blend_sha256':sha(folder/'source.blend')})
-            return {'status':'PREVIEW_READY','receipt':str(receipt),'objects':previews,
-                    'previews':{row['id']:row['previews'] for row in result['objects']}}
-        write(folder/'registered.json',records)
         return {'status':'REGISTERED_UNVALIDATED','assets':records,'build':str(folder),
             'authored_usda':{r['id']:r['usda']for r in result['objects']},
             'previews':{r['id']:r.get('previews',{})for r in result['objects']},'physical_verified':False}
-
-
-def register_object_preview(candidate, receipt, object_id, *, asset_id=None, generation_id=None):
-    """Register only a checked, unchanged preview from this Candidate."""
-    from .object_assets import inspect_usda, register_object_asset
-    from .candidate import exclusive
-    receipt=Path(receipt)
-    if receipt.is_symlink() or not receipt.resolve().is_relative_to((candidate.root/'blender/objects').resolve()):
-        raise ValueError('Preview must be Candidate-owned')
-    with exclusive(candidate.project):
-        candidate.require_open()
-        preview=read(receipt)
-        if preview['input_signature']!=candidate.project.signature(candidate.scene):
-            raise ValueError('Preview was built for a different Scene')
-        row=preview['objects'][object_id]
-        entry=receipt.parent/row['entry'];blend=receipt.parent/'source.blend'
-        _,closure=inspect_usda(entry)
-        files={p.relative_to(receipt.parent).as_posix():sha(p) for p in closure}
-        if files!=row['files'] or sha(blend)!=preview['blend_sha256']:
-            raise ValueError('Preview inputs changed')
-        return register_object_asset(candidate.project,entry,asset_id=asset_id or object_id,
-                                     dimensions=row['measurement'],blend=blend,generation_id=generation_id)
 
 
 @contextmanager

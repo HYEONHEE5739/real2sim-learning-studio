@@ -12,7 +12,7 @@ from PyQt6.QtWidgets import (QDialog,QVBoxLayout,QHBoxLayout,QLabel,QComboBox,
     QPushButton,QPlainTextEdit,QGroupBox,QProgressBar,QMessageBox)
 from .project import Project
 from .files import CATALOG_ERRORS,catalog_mapping,catalog_rows,read,write,sha
-from .candidate import Candidate,catalog_candidates
+from .candidate import Candidate, WORKSPACE_PIPELINE, catalog_candidates, require_workspace_candidate
 from . import codex_cli
 
 
@@ -24,12 +24,12 @@ class AccountQuery(QThread):
 
 
 def saved_configuration(project,candidate):
-    """Read the latest typed plan; opening this UI never edits Scene inputs."""
+    """Read workspace configuration without editing Scene inputs."""
     path=project.root/'input/reconstruction.yaml'
     result=copy.deepcopy(read(path)if path.is_file()else{})
-    # A stopped structural review may already have a newer Candidate-local plan.
-    review=project.root/'scratch/agent'/candidate/'review-config.yaml'
-    if review.is_file():result=copy.deepcopy(read(review))
+    frozen=project.root/'scratch/agent'/candidate/'reconstruction-config.yaml'
+    if (frozen.parent/'workspace/run.json').is_file() and frozen.is_file():
+        result=read(frozen)
     result['candidate']=candidate
     if not result.get('scene_state_id'):
         rows=project.read_evidence(resolve=False)['images']
@@ -196,15 +196,21 @@ class ReconstructionDialog(QDialog):
         self.login.setToolTip('공식 로그인으로 계정을 전환합니다. 이어서 실행하면 저장된 대화가 현재 로그인으로 재개됩니다.')
         scene=QGroupBox('Scene');scene_layout=QVBoxLayout(scene);layout.addWidget(scene)
         scene_layout.addWidget(QLabel(self.project.info['name']));scene_layout.addWidget(self.candidate)
+        if selection and selection.get('needs'):
+            eligible = len(selection['capture_ids'])
+            skipped = len(self.capture_ids) - eligible
+            note = QLabel(f'정합 입력 {eligible}건 · 제외 {skipped}건')
+            note.setToolTip('\n'.join(selection['needs']))
+            scene_layout.addWidget(note)
         evidence = QLabel('선택한 Real/Sim Capture의 Side/Wrist와 측정 q로 정밀 정합합니다.' if refit else
                           '여러 각도의 휴대폰 사진과 메모로 모델을 만들고, 같은 배치의 Scene Prepare Capture 전체의 Side/Wrist와 측정 q로 배치를 맞춥니다.')
         evidence.setWordWrap(True)
         scene_layout.addWidget(evidence)
         progress=QGroupBox('Scene 제작 진행 상황');steps=QVBoxLayout(progress);layout.addWidget(progress)
         self.stage_labels={}
-        titles=(('analysis','장면 분석'),('modeling','Library 선택 / 자산 제작'),
-                ('camera','Scene / 공유 카메라 구성'),('fitting','Native 렌더 및 Agent 검토'),
-                ('checkpoint','결과 저장'))
+        titles=(('analysis','Codex 코드 작성 · 렌더 실험'),
+                ('fitting','Scene · Native 관측 검증'),
+                ('checkpoint','검토 결과 저장' if refit else 'Scene 초안 저장'))
         for key,title in titles:
             label=QLabel('○ '+title);steps.addWidget(label);self.stage_labels[key]=(label,title)
         self.refit_engine=engine
@@ -291,9 +297,10 @@ class ReconstructionDialog(QDialog):
 
     def _refit_selection(self):
         if self.initial_candidate:
-            rows=[r for r in self.project.evidence['images'] if r.get('snapshot_id') in self.capture_ids and r.get('capture_manifest')]
-            layouts={r['scene_state_id'] for r in rows}
-            if not self.capture_ids or len(layouts)!=1 or {r['snapshot_id'] for r in rows}!=set(self.capture_ids):
+            rows=[r for r in self.project.read_evidence(resolve=False)['images']
+                  if r.get('snapshot_id') in self.capture_ids and r.get('capture_manifest')]
+            layouts={r['scene_state_id'] for r in rows if r.get('scene_state_id')}
+            if not self.capture_ids or len(layouts)!=1:
                 raise ValueError('한 배치에서 촬영한 Capture를 선택하세요.')
             from .automation import alignment_source_identity
             owner=Candidate(self.project,self.initial_candidate)
@@ -312,11 +319,14 @@ class ReconstructionDialog(QDialog):
             if path.is_symlink():continue
             try:
                 source=info.get('source_revision') or {}
+                report = catalog_mapping(folder/'reconstruction.json')
+                if (folder/'reconstruction.json').is_file() and report.get('pipeline') != WORKSPACE_PIPELINE:
+                    continue
                 config=catalog_mapping(path)
                 if (info.get('status') == 'OPEN' and source.get('identity') == selection['source_identity']
                         and source.get('initial_candidate') == self.initial_candidate
                         and config.get('scene_state_id') == selection['scene_state_id']
-                        and sorted(config.get('refit_capture_ids', [])) == sorted(selection['capture_ids'])
+                        and sorted(config.get('refit_capture_ids', [])) == sorted(self.capture_ids or selection['capture_ids'])
                         and sorted(config.get('validation_capture_ids', [])) == sorted(self.validation_capture_ids)
                         and sorted(config.get('independent_capture_ids', [])) == sorted(self.independent_capture_ids)
                         and config.get('fitting', {}).get('engine', 'mujoco') == ('isaac' if engine == 'isaaclab' else engine or 'mujoco')):
@@ -333,7 +343,7 @@ class ReconstructionDialog(QDialog):
             if self.refit_engine:result.setdefault('fitting',{})['engine']='isaac'if self.refit_engine=='isaaclab'else self.refit_engine
             selected=self._refit_selection()
             result['refit_source_identity']=selected['source_identity']
-            result['refit_capture_ids']=selected['capture_ids']
+            result['refit_capture_ids']=self.capture_ids
             for key in ('initial_scene_candidate','validation_capture_ids','independent_capture_ids'):
                 result.pop(key,None)
             if self.initial_candidate:result['initial_scene_candidate']=self.initial_candidate
@@ -355,9 +365,10 @@ class ReconstructionDialog(QDialog):
         if self.resume is not None:
             self.candidate.setEnabled(not locked)
             info=catalog_mapping(root/'candidate.json') if (root/'candidate_scene.yaml').is_file() else {}
-            resumable=(report.get('pipeline') in ('codex-first/2','codex-workspace/1')) if report else self.library_draft(root,info)
+            resumable = report.get('pipeline') == WORKSPACE_PIPELINE if path.is_file() else self.library_draft(root, info)
             self.resume.setEnabled(not locked and not query and info.get('status')=='OPEN' and resumable)
-        can_recover = (report.get('status') == 'FAILED' and (root/'workspace/codex-session.json').is_file()
+        can_recover = (report.get('pipeline') == WORKSPACE_PIPELINE
+                       and report.get('status') == 'FAILED' and (root/'workspace/codex-session.json').is_file()
                        and not (root/'workspace/validated.json').is_file()
                        and report.get('error_code') not in ('AUTHENTICATION_FAILED', 'NETWORK_FAILED', 'MODEL_UNAVAILABLE'))
         self.file_recovery.setVisible(can_recover)
@@ -494,6 +505,7 @@ class ReconstructionDialog(QDialog):
 
     def launch(self):
         name=numbered_path(self.project.root/'scratch/agent','auto').name if self.fresh_run else self.candidate_name
+        require_workspace_candidate(self.project.root/'scratch/agent'/name)
         if not self.refit and not self.fresh_run:
             owner=Candidate(self.project,name)
             owner.require_open()
@@ -568,7 +580,7 @@ class ReconstructionDialog(QDialog):
         root=self.project.root/'scratch/agent'/self.candidate_name
         try:
             state=self.project.state;report=json.loads((root/'reconstruction.json').read_text())if(root/'reconstruction.json').is_file()else{}
-            stages=report.get('stages',{});stage=state.get('stage')if self.busy() and state.get('candidate') in (None,self.candidate_name) else None
+            stage=state.get('stage')if self.busy() and state.get('candidate') in (None,self.candidate_name) else None
             if self.busy() and self.started_at is not None:
                 now=time.monotonic()
                 if stage!=self.stage_seen:self.stage_seen=stage;self.stage_since=now
@@ -578,40 +590,25 @@ class ReconstructionDialog(QDialog):
                     seconds=int(now-self.stage_since)
                     text+=f' · 현재 단계 {seconds//60:02d}:{seconds%60:02d}'
                 self.elapsed.setText(text+' · 실행 중')
-            if report.get('pipeline') not in (None,'codex-first/2','codex-workspace/1') and not self.busy():
+            if report and report.get('pipeline') != WORKSPACE_PIPELINE and not self.busy():
                 self.current.setText('이전 Reconstruction 기록 · 새 Candidate에서 Agent를 실행할 수 있습니다.')
                 if not self.report_started:self.show_report(report)
                 return
-            autonomous=stage in ('AGENT_INPUTS','AGENT_WORKSPACE','WORKSPACE_VALIDATION') or report.get('pipeline')=='codex-workspace/1'
-            mapping={'CODEX ANALYSIS':'analysis','SCENE_COMPOSITION':'camera','GEOMETRY':'modeling','CODEX_MODELING':'modeling','FITTING':'fitting','CODEX_REVIEW':'fitting','AGENT_EXPERIMENT':'fitting','CHECKPOINT':'checkpoint',
-                     'AGENT_INPUTS':'analysis','AGENT_WORKSPACE':'analysis','WORKSPACE_VALIDATION':'fitting'}
-            config=saved_configuration(self.project,self.candidate_name)
-            complete={'analysis':bool(config.get('scene_analysis')),
-                'modeling':stages.get('modeling',{}).get('status')=='ASSETS_READY','camera':stages.get('first_scene',{}).get('status')=='RENDERED',
-                'fitting':report.get('status')=='VISUAL_DRAFT_REVIEWED','checkpoint':bool(report.get('selected_checkpoint'))}
-            count=state.get('codex_calls',report.get('modeling_calls',0));review=state.get('review_calls',report.get('review_calls',0))
-            assets=json.loads((root/'modeling/results.json').read_text())if(root/'modeling/results.json').is_file()else{}
-            tasks=json.loads((root/'modeling/tasks.json').read_text())if(root/'modeling/tasks.json').is_file()else{}
-            completed_names={name for key,record in assets.get('groups',{}).items()if record.get('fingerprint')==tasks.get('groups',{}).get(key,{}).get('fingerprint')for name in record.get('members',[])}
-            total=len(config.get('objects',{}));completed=total if complete['modeling']else len(completed_names & set(config.get('objects',{})))
-            for key,(label,title)in self.stage_labels.items():
-                label.setVisible(not autonomous or key not in ('modeling','camera'))
-                if autonomous:
-                    title={'analysis':'Codex 코드 작성 · 렌더 실험','fitting':'Scene · Native 관측 검증','checkpoint':'검토 결과 저장'}.get(key,title)
-                    if key == 'analysis':complete[key]=bool(report.get('saved_draft') or report.get('selected_checkpoint'))
-                    elif key == 'fitting':complete[key]=bool(report.get('selected_checkpoint'))
-                    elif key == 'checkpoint' and not self.refit:
-                        title='Scene 초안 저장'
-                        complete[key]=bool(report.get('saved_draft') or report.get('selected_checkpoint'))
-                text=('● 'if mapping.get(stage)==key else'✓ 'if complete[key]else'○ ')+title
-                if key=='modeling' and not autonomous:text+=f' ({completed}/{total})'
+            mapping={'AGENT_INPUTS':'analysis','AGENT_WORKSPACE':'analysis',
+                     'WORKSPACE_VALIDATION':'fitting','CHECKPOINT':'checkpoint'}
+            saved = bool(report.get('saved_draft') or report.get('selected_checkpoint'))
+            complete = {'analysis': saved or bool(report.get('modeling_calls')),
+                        'fitting': bool(report.get('selected_checkpoint')),
+                        'checkpoint': bool(report.get('selected_checkpoint')) if self.refit else saved}
+            for key,(label,title) in self.stage_labels.items():
+                text=('● ' if mapping.get(stage)==key else '✓ ' if complete[key] else '○ ')+title
                 if label.text()!=text:label.setText(text)
-            labels={'CODEX ANALYSIS':'Codex 이미지·메모 분석 중','CODEX_MODELING':'Codex Blender 모델링 중','GEOMETRY':'USDA 자산 연결 중','SCENE_COMPOSITION':'최초 Scene / 추정 Camera 구성 중',
-                'FITTING':'실제 다중 View 렌더 생성 중','CODEX_REVIEW':'Codex Before/After 검토 중','AGENT_EXPERIMENT':'Agent 실험 · '+str(state.get('task','')),'PHYSICS':'실제 물리 진단 중','VALIDATION':'결과 저장 중',
-                'PARTIAL_DRAFT':'Scene 초안 저장 · 검토 사항 있음',
-                'AGENT_INPUTS':'Scene 관측과 Library 버전 준비 중','AGENT_WORKSPACE':'Codex 작업 폴더에서 코드·도구 실행 중',
-                'WORKSPACE_VALIDATION':'제출 Scene과 선택한 Native 관측 검증 중'}
-            calls=f'Codex 시도 {count}회' if autonomous else f'완료 Codex {count}회 / 검토 {review}회'
+            labels={'AGENT_INPUTS':'Scene 관측과 Library 버전 준비 중',
+                    'AGENT_WORKSPACE':'Codex 작업 폴더에서 코드·도구 실행 중',
+                    'WORKSPACE_VALIDATION':'제출 Scene과 선택한 Native 관측 검증 중',
+                    'CHECKPOINT':'검토 결과 저장 중'}
+            count=state.get('codex_calls',0) if self.busy() else report.get('modeling_calls',0)
+            calls=f'Codex 시도 {count}회'
             self.current.setText(f"현재 작업: {labels.get(stage,report.get('status','대기'))} · {calls}")
             if not self.refit and report:
                 caption=self.run_caption(self.candidate_name,report)
@@ -629,12 +626,13 @@ class ReconstructionDialog(QDialog):
 
     def show_report(self,report):
         status=report.get('status','FAILED');code=report.get('error_code')
-        names={'PARTIAL_DRAFT':'Scene 초안 저장 · 검토 사항 있음','INITIAL_SCENE_READY':'초기 Scene 저장 · Real/Sim 정합 전','INITIAL_SCENE_PARTIAL':'초기 Scene 부분 저장 · 미배치 또는 미완성 물체 확인','VISUAL_DRAFT_REVIEWED':'완료 · 시각 초안','NEEDS_MORE_DATA':'추가 자료 필요','STOPPED':'중단 · 이어서 실행 가능',
-               'DRAFT_READY':'초안 Package 생성 · 센서/물리 정확도 별도 검증','REFINED_DRAFT':'수치 정합 초안 · 독립 정확도/물리/Task 미검증',
-               'NEEDS_RUNTIME':'Runtime/인증 필요 · 완료 Stage 보존','NOT_SUPPORTED':'미지원 기능 · 완료 Stage 보존','NEEDS_REVIEW':'검토 필요 · 완료 Stage 보존',
+        names={'PARTIAL_DRAFT':'Scene 초안 저장 · 검토 사항 있음','NEEDS_MORE_DATA':'추가 자료 필요','STOPPED':'중단 · 저장된 작업 보존',
+               'DRAFT_READY':'초안 Package 생성 · 센서/물리 정확도 별도 검증',
                'FAILED':'실패 · 저장된 작업 보존','USAGE_LIMIT':'사용량 한도 도달 · 한도 충전 또는 계정 전환 후 이어서 실행',
                'AUTHENTICATION_FAILED':'인증 필요 · 로그인 후 이어서 실행','MODEL_UNAVAILABLE':'모델 접근 불가 · 모델을 다시 선택하세요.'}
-        if status=='DRAFT_READY' and report.get('pipeline')=='codex-workspace/1' and not report.get('review_package'):
+        if status=='STOPPED' and report.get('pipeline')==WORKSPACE_PIPELINE:
+            names['STOPPED']='중단 · 이어서 실행 가능'
+        if status=='DRAFT_READY' and report.get('pipeline')==WORKSPACE_PIPELINE and not report.get('review_package'):
             names['DRAFT_READY']='Scene 초안 저장 · Native Package 미완료'
         self.summary.setPlainText(names.get(code,names.get(status,status))+'\n'+str(report.get('error',''))+'\n'+'\n'.join(report.get('needs',[])))
         session=report.get('codex_session',{})
@@ -646,6 +644,8 @@ class ReconstructionDialog(QDialog):
             self.summary.appendPlainText('Codex 세션 · 저장된 작업 파일로 새 대화 시작')
         if report.get('saved_draft'):
             self.summary.appendPlainText('Scene 초안 저장됨 · 같은 Candidate에서 계속 수정할 수 있습니다.')
+        if report.get('trial_validation') == 'NOT_RUN':
+            self.summary.appendPlainText('복구한 미검증 정합 초안 · 제작 기록에서 열고 이어서 실행할 수 있습니다.')
         comparison=report.get('stages',{}).get('native_comparison')
         if comparison:
             self.summary.appendPlainText(f"Native 비교 영상 {comparison['views']} / {comparison['requested']}개 · 제작 기록에서 확인")

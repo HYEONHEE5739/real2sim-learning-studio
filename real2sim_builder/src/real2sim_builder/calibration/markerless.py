@@ -498,7 +498,7 @@ def split_poses(rows):
     return sorted(set(range(count))-set(held)),sorted(held)
 
 
-def fit_markerless(scene, root, folder, rows, *, anchors=(), outer_iterations=4, diagnostic_only=False):
+def fit_markerless(scene, root, folder, rows, *, anchors=(), outer_iterations=4, diagnostic_only=False, automatic_diagnostics=False):
     """Fit the observed terms and always publish a profile for review."""
     root,folder = Path(root),Path(folder)
     if type(outer_iterations) is not int or not 1 <= outer_iterations <= 12:
@@ -559,11 +559,12 @@ def fit_markerless(scene, root, folder, rows, *, anchors=(), outer_iterations=4,
             landmarks.append((index,name,xyz,rectify_points([uv],fitter.parameters[name])[0]))
 
         def observations(train,held):
-            masks = side_masks(fitter.rgb['side'],groups,prior,supplied,train)
+            masks = side_masks(fitter.rgb['side'],groups,prior,supplied,train) if automatic_diagnostics else supplied
             counts = [len(edge_points(mask)) if mask is not None else 0 for mask in masks]
-            side_fit,side_check = [[i for i in ids if i in side_views and counts[i]>20] for ids in (train,held)]
+            side_fit,side_check = [[i for i in ids if i in side_views and counts[i] > (0 if supplied[i] is not None else 20)]
+                                   for ids in (train,held)]
             proposals = [wrist_tracks(fitter.rgb['wrist'],groups,[i for i in ids if i in wrist_views],wrist_exclusions)
-                         if len(wrist_views)>=3 else [] for ids in (train,held)]
+                         if automatic_diagnostics and len(wrist_views)>=3 else [] for ids in (train,held)]
             fit_tracks,check_tracks = [supported_tracks(tracks,nominal[2],fitter.K['wrist']) if tracks else []
                                        for tracks in proposals]
             fit_anchors,check_anchors = [[a for a in landmarks if a[0] in ids] for ids in (train,held)]
@@ -1093,7 +1094,7 @@ def capture_rows(project, scene, sessions, *, include_flagged=False, masks=None)
 def fit_project_markerless(project, scene, sessions, folder, options):
     from ..rendering import configure
 
-    flags = ('include_flagged','optimize_camera','base_refine_6dof')
+    flags = ('include_flagged','optimize_camera','base_refine_6dof','automatic_diagnostics')
     if (not isinstance(options,dict) or options.keys()-{'masks','anchors','outer_iterations','mode',*flags}
             or any(type(options.get(flag,False)) is not bool for flag in flags)
             or options.get('mode','optional_evidence') not in ('optional_evidence','purple_base_first')):
@@ -1114,7 +1115,8 @@ def fit_project_markerless(project, scene, sessions, folder, options):
                                    optimize_camera=options.get('optimize_camera',False))
     else:
         _,report = fit_markerless(scene,project.root,folder,rows,**fit_options,
-                                  diagnostic_only=options.get('include_flagged',False))
+                                  diagnostic_only=options.get('include_flagged',False),
+                                  automatic_diagnostics=options.get('automatic_diagnostics',False))
     excluded_captures = {item['id'] for item in excluded}-{row['id'] for row in rows}
     return {**report,'output':str(folder),'used':len(rows),'excluded':len(excluded_captures),
             'excluded_observations':len(excluded)}

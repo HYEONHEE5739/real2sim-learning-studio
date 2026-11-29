@@ -116,10 +116,13 @@ def test_snapshot_rejects_false_sensor_evidence(snapshot,bad):
     with pytest.raises(ValueError):c.prepare_snapshot(state,images,profile,now_ns=1010000000)
 
 
-def test_blur_warns_and_excludes_calibration_without_fabricating_image(snapshot):
-    state,images,profile=snapshot;images['real_side'][:]=0
-    measured,observed,warnings=c.prepare_snapshot(state,images,profile,now_ns=1010000000)
-    assert warnings and observed[0]['eligible'] is False and observed[1]['eligible'] is True
+def test_low_laplacian_variance_is_recorded_without_excluding_stable_view(snapshot):
+    state,images,profile=snapshot
+    images['real_wrist'][:]=0
+    _,observed,warnings=c.prepare_snapshot(state,images,profile,now_ns=1010000000)
+    assert observed[1]['camera']=='wrist' and observed[1]['blur_variance']==0
+    assert all(image['eligible'] for image in observed)
+    assert not warnings
 
 
 def test_real_fake_camera_thread_bounded_and_released():

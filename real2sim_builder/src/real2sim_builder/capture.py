@@ -49,6 +49,20 @@ def baseline_from_pair(pair,*,path,sha256,pair_path,pair_sha256):
     return result
 
 
+def blur_advisory(warning):
+    return isinstance(warning, str) and (warning == 'blur_or_textureless_image'
+        or warning.endswith(': blurred or textureless image; excluded from calibration')
+        or warning.endswith(': low Laplacian variance; visual review delegated to Codex'))
+
+
+def pair_quality_eligible(quality, *, raw_eligible):
+    if quality.get('eligible') is True:
+        return raw_eligible
+    warnings = quality.get('warnings')
+    return bool(raw_eligible and quality.get('eligible') is False and isinstance(warnings, list)
+                and warnings and all(blur_advisory(warning) for warning in warnings))
+
+
 def resolve_baseline_references(project,data):
     """Expose the existing full observation contract from hashed Pair context."""
     pairs={};images=[]
@@ -101,7 +115,6 @@ def _sensor_fields(manifest, camera):
 def image_quality_reasons(sample,image):
     reasons=[]
     if image.get('stale'):reasons.append('stale_camera_sample')
-    if image.get('blur_variance',0)<10:reasons.append('blur_or_textureless_image')
     if not sample.get('quality',{}).get('eligible_for_calibration',False):reasons.append('capture_quality_not_static')
     return reasons
 
@@ -649,9 +662,9 @@ def catalog_snapshot_metadata(folder, errors):
         return read(folder/'metadata.json')
 
 
-def load_snapshots(root, validation=(), scene_state=None):
+def load_snapshots(root, validation=(), scene_state=None, *, snapshot_ids=None, raw_only=False):
     """Read a committed dataset prefix. Its common assets and each snapshot are hashed."""
-    return _load_snapshots(root, validation, scene_state)
+    return _load_snapshots(root, validation, scene_state, snapshot_ids=snapshot_ids, raw_only=raw_only)
 
 
 def catalog_snapshots(root, errors):
@@ -662,7 +675,7 @@ def catalog_snapshots(root, errors):
     return _load_snapshots(root, (), None, errors=errors)
 
 
-def _load_snapshots(root, validation, scene_state, *, errors=None):
+def _load_snapshots(root, validation, scene_state, *, errors=None, snapshot_ids=None, raw_only=False):
     root = Path(root).resolve()
     manifest = read(root / 'capture_manifest.yaml')
     if manifest.get('schema') != 'real2sim.snapshot/1' or not (root / 'COMPLETE').is_file():
@@ -705,13 +718,17 @@ def _load_snapshots(root, validation, scene_state, *, errors=None):
         selected = list(catalog_rows(manifest, 'snapshots'))
         if not selected:
             raise ValueError('Snapshot dataset has no readable observations')
+    if snapshot_ids is not None:
+        selected = [row for row in selected if row['id'] in snapshot_ids]
+        if {row['id'] for row in selected} != set(snapshot_ids):
+            raise ValueError('Selected snapshot is missing from the archive')
     samples = []
     seen = set()
     for row in selected:
         try:
             if errors is not None:
                 local_path(root, row['path']).stat()
-            sample = _load_snapshot(root, manifest, row, scene_state, validation, policy, errors)
+            sample = _load_snapshot(root, manifest, row, scene_state, validation, policy, errors, raw_only=raw_only)
             if sample['id'] in seen:
                 raise ValueError('Duplicate snapshot ID')
             seen.add(sample['id'])
@@ -728,13 +745,14 @@ def _load_snapshots(root, validation, scene_state, *, errors=None):
 
 
 
-def _load_snapshot(root, manifest, row, scene_state, validation, policy, errors):
+def _load_snapshot(root, manifest, row, scene_state, validation, policy, errors, *, raw_only=False):
     names = manifest['joint_names']
     if scene_state is None:
         scene_state = identifier(row['scene_state_id'])
     identifier(row['id'])
     folder = local_path(root, row['path'])
-    metadata = snapshot_metadata(folder) if errors is None else catalog_snapshot_metadata(folder, errors)
+    metadata = (read(folder/'metadata.json') if raw_only else snapshot_metadata(folder) if errors is None
+                else catalog_snapshot_metadata(folder, errors))
     if not (folder / 'COMPLETE').is_file() or sha(folder / 'metadata.json') != row['metadata_sha256']:
         raise ValueError('Incomplete or changed snapshot metadata')
     if metadata['id'] != row['id'] or metadata['scene_state_id'] != scene_state:
@@ -760,6 +778,11 @@ def _load_snapshot(root, manifest, row, scene_state, validation, policy, errors)
     if {i['camera'] for i in metadata['images']} != {c['id'] for c in manifest['cameras']}:
         raise ValueError('Missing snapshot camera stream')
     images = []
+    sampling_ok = all(b['timestamp_ns'] - a['timestamp_ns'] <= 100_000_000
+                      for a, b in zip(history, history[1:]))
+    legacy_blur_rechecked = False
+    quality_warnings = metadata.get('quality_warnings', [])
+    blur_only = bool(quality_warnings and all(blur_advisory(warning) for warning in quality_warnings))
     for image in metadata['images']:
         image = copy.deepcopy(image)
         if image['path'] not in metadata['files']:
@@ -776,13 +799,20 @@ def _load_snapshot(root, manifest, row, scene_state, validation, policy, errors)
         covered=bool(stability.get('stable')and image['read_start_ns']>=stability.get('window_start_ns',stamp+1)and stamp<=stability.get('window_end_ns',0))
         if not covered and policy=='calibration':
             raise ValueError('Snapshot not covered by stable measured feedback')
-        if not covered:image['eligible']=False
+        if not covered:
+            image['eligible'] = False
+        elif (sampling_ok and blur_only and image.get('eligible') is False and not image.get('stale')
+              and f"{image['camera']}: blurred or textureless image; excluded from calibration"
+              in metadata.get('quality_warnings', [])):
+            # The old writer stored a single eligibility bit for both coverage and blur.
+            image['eligible'] = True
+            legacy_blur_rechecked = True
         q = align(history, image['timestamp_ns'], names, manifest.get('discrete_joints', []))
         if not np.allclose(q, image['q_measured'], atol=1e-08):
             raise ValueError('Camera-aligned measured q changed')
         image['path'] = (folder / image['path']).relative_to(root).as_posix()
         image['sequence'] = row['id']
-        if 'pair.json' in metadata['files']:
+        if not raw_only and 'pair.json' in metadata['files']:
             pair = read(folder / 'pair.json')
             if pair.get('schema') != 'real2sim.paired-observation/1' or pair.get('meaning') != 'historical_runtime_baseline_not_ground_truth':
                 raise ValueError('Invalid paired observation')
@@ -807,7 +837,20 @@ def _load_snapshot(root, manifest, row, scene_state, validation, policy, errors)
             image['runtime_baseline']=baseline_from_pair(pair,path=(folder/baseline).relative_to(root).as_posix(),sha256=metadata['files'][baseline],
                 pair_path=(folder/'pair.json').relative_to(root).as_posix(),pair_sha256=metadata['files']['pair.json'])
         images.append(image)
-    return {'id': row['id'], 'timestamp_ns': state['timestamp_ns'], 'q_measured': state['q_measured'], 'measured_history': history, 'quality': {'eligible_for_calibration': all(i.get('eligible',False)and i.get('runtime_baseline', {}).get('quality', {}).get('eligible', True) for i in images)}, 'images': images, 'metadata_path': (folder / 'metadata.json').relative_to(root).as_posix(), 'split': 'validation' if row['id'] in validation else 'train', 'group_id': manifest['dataset_id'] + '_' + row['id']}
+    raw_eligible = sampling_ok and all(i.get('eligible', False) and not i.get('stale') for i in images)
+    eligible = raw_eligible
+    for image in images:
+        baseline = image.get('runtime_baseline')
+        if baseline:
+            quality = baseline['quality']
+            pair_eligible = pair_quality_eligible(quality, raw_eligible=raw_eligible)
+            legacy_blur_rechecked |= pair_eligible and quality['eligible'] is False
+            eligible &= pair_eligible
+    quality = {'eligible_for_calibration': eligible}
+    if eligible and legacy_blur_rechecked:
+        quality['legacy_blur_rechecked'] = True
+    return {'id': row['id'], 'timestamp_ns': state['timestamp_ns'], 'q_measured': state['q_measured'], 'measured_history': history, 'quality': quality, 'images': images, 'metadata_path': (folder / 'metadata.json').relative_to(root).as_posix(), 'split': 'validation' if row['id'] in validation else 'train', 'group_id': manifest['dataset_id'] + '_' + row['id'],
+            'historical_pair_present': (folder/'pair.json').exists() or (folder/'pair-manifest.json').exists()}
 
 
 def import_snapshots(project, root, validation=(), scene_state=None, paired=False, reconciliation=None, include_flagged_reason=None):

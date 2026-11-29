@@ -49,7 +49,7 @@ CHECKS = {
     ),
     ("quick", "model-library"): (
         "Exact version selection and preservation of partial Memo measurements",
-        [BUILDER + "test_codex_scene_plan.py::test_agent_dimension_quotes_and_immutable_library_version",
+        [BUILDER + "test_reconstruction_gates.py::test_memo_numeric_witness_units_are_verified_before_measured",
          BUILDER + "test_object_assets.py::test_partial_memo_dimension_constrains_asset_without_marking_other_axes_measured"],
     ),
     ("runtime", "model-library"): (
@@ -67,7 +67,7 @@ CHECKS = {
     ),
     ("quick", "initial-alignment"): (
         "Agent composition, protected shared Camera and immutable recorded q",
-        [BUILDER + "test_codex_scene_plan.py::test_source_camera_is_reused_for_registered_capture_without_new_pose",
+        [BUILDER + "test_capture_sensor_contract.py::test_writer_import_and_agent_registration_keep_sensor_identity",
          BUILDER + "test_alignment_rig.py::test_alignment_q_view_is_derived_from_named_raw_radians",
          BUILDER + "test_initial_alignment.py::test_archived_candidate_reuses_saved_scene_and_sealed_capture"],
     ),
@@ -79,7 +79,6 @@ CHECKS = {
     ("quick", "precision-alignment"): (
         "Real/Sim selection and Agent handoff from the immutable source Revision",
         [BUILDER + "test_automation.py::test_pair_refit_uses_manifest_source_instead_of_current_and_rejects_mixed_revisions",
-         BUILDER + "test_codex_scene_plan.py::test_agent_review_keeps_supported_edits_when_wrist_tolerance_is_missing",
          BUILDER + "test_initial_alignment.py::test_refit_accepts_uncalibrated_wrist_estimate_without_altering_fixed_link",
          BUILDER + "test_fitting_checkpoint.py::test_agent_checkpoint_rejects_regression_in_a_comparison_capture"],
     ),
@@ -95,8 +94,8 @@ CHECKS = {
          BUILDER + "test_reconstruction_ui.py::test_real_sim_can_select_a_published_agent_scene_for_precision"],
     ),
     ("runtime", "ui-integration"): (
-        "Actual offscreen Qt save and reopen of synthetic Scene data; CLI response doubled",
-        [BUILDER + "test_reconstruction_ui.py::test_scene_prepare_literal_prompt_to_fake_codex_and_fresh_ui_restore"],
+        "Offscreen Qt Candidate creation, reopen and Stop control with CLI launch intercepted",
+        [BUILDER + "test_reconstruction_ui.py::test_fresh_agent_candidate_preserves_existing_checkpoint_and_stop"],
     ),
     ("quick", "native-simulation"): (
         "Native execution rejects an unsupported renderer",
@@ -161,26 +160,17 @@ def verify_workflow(project_path, initial, precision):
         owner=Candidate(project,name)
         report=read(owner.root/"reconstruction.json")
         config=read(owner.root/"reconstruction-config.yaml")
-        pipeline=report.get("pipeline")
-        if pipeline not in ("codex-first/2","codex-workspace/1") or config.get("agent_real2sim") is not True:
-            raise ValueError(f"{name}: Agent reconstruction provenance missing")
-        if pipeline=="codex-workspace/1":
-            workspace=owner.root/"workspace"
-            run=read(workspace/"run.json")
-            attempt=workspace/"attempts"/identifier(run.get("submitted_by","missing"))
-            request=read(attempt/"events.json")
-            code_events=[row for row in request["events"] if row.get("item_type")=="command_execution"]
-            if not request["turn_completed"] or not request.get("usage") or not code_events:
-                raise ValueError(f"{name}: completed online coding session required")
-            if sha(workspace/"work/submission.json")!=run["submission"]:
-                raise ValueError(f"{name}: published submission SHA differs")
-        else:
-            requests=owner.root/"modeling/codex"
-            answers=[p/"answer.json" for p in requests.glob("request_*") if (p/"runtime.json").is_file()
-                     and (p/"status.json").is_file() and read(p/"status.json").get("status") in
-                     {"ANALYZED_OBJECT_PROPOSALS","REGISTERED_UNVALIDATED","SCENE_COMPOSED","REVIEWED"}]
-            if not answers or any(not p.is_file() for p in answers):
-                raise FileNotFoundError(f"{name}: actual Codex answer and runtime evidence required")
+        if report.get("pipeline") != "codex-workspace/1" or config.get("agent_real2sim") is not True:
+            raise ValueError(f"{name}: Agent workspace provenance missing")
+        workspace=owner.root/"workspace"
+        run=read(workspace/"run.json")
+        attempt=workspace/"attempts"/identifier(run.get("submitted_by","missing"))
+        request=read(attempt/"events.json")
+        code_events=[row for row in request["events"] if row.get("item_type")=="command_execution"]
+        if not request["turn_completed"] or not request.get("usage") or not code_events:
+            raise ValueError(f"{name}: completed online coding session required")
+        if sha(workspace/"work/submission.json")!=run["submission"]:
+            raise ValueError(f"{name}: published submission SHA differs")
         receipt=report.get("review_package")
         if not receipt:
             raise FileNotFoundError(f"{name}: published Native Package required")

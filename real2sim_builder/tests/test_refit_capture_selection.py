@@ -25,7 +25,7 @@ from test_builder_export import legacy_scene
 from test_capture_sensor_contract import _robot, _rgb
 
 
-def _snapshot(project, store, mapper, identifier, layout, identity, package, sequence):
+def _snapshot(project, store, mapper, identifier, layout, identity, package, sequence, *, paired=True):
     stamp = 2_000_000_000 + sequence * 1_000_000_000
     raw = dict.fromkeys(JOINTS, 2000)
     specs = {name: entry['motor'] for name, entry in mapper.profile['joints'].items()}
@@ -49,6 +49,8 @@ def _snapshot(project, store, mapper, identifier, layout, identity, package, seq
     write(staging/'metadata.json', metadata)
     manifest['snapshots'][0].update(scene_state_id=layout, metadata_sha256=sha(staging/'metadata.json'))
     write(staging/'capture_manifest.yaml', manifest)
+    if not paired:
+        return store.finish(pending)
     return store.finish(pending, rendered={
         'images': {'side': _rgb(), 'wrist': _rgb()},
         'measured_q_rad': pending['sample']['q_measured'],
@@ -61,7 +63,7 @@ def _snapshot(project, store, mapper, identifier, layout, identity, package, seq
     })
 
 
-def _fixture(tmp_path, *, second_source=False, same_layout=False, source_robot=False):
+def _fixture(tmp_path, *, second_source=False, same_layout=False, source_robot=False, raw_second=False):
     model, mapper = _robot(tmp_path)
     project = Project.create(tmp_path/'projects', 'explicit refit selection')
     source=legacy_scene()
@@ -87,7 +89,7 @@ def _fixture(tmp_path, *, second_source=False, same_layout=False, source_robot=F
         assert other_identity != identity
     store = SnapshotStore(project, session_id='recorded_session', model=model, mapping=mapper.metadata())
     a = _snapshot(project, store, mapper, 'capture_a', 'layout_a', identity, first, 1)
-    b = _snapshot(project, store, mapper, 'capture_b', 'layout_a' if same_layout else 'layout_b', other_identity, second, 2)
+    b = _snapshot(project, store, mapper, 'capture_b', 'layout_a' if same_layout else 'layout_b', other_identity, second, 2, paired=not raw_second)
     assert a['id'] == load_session(Path(a['path']))[1][0]['id'] == 'capture_a'
     assert b['id'] == load_session(Path(b['path']))[1][0]['id'] == 'capture_b'
     images = project.evidence['images']
@@ -108,33 +110,8 @@ def _agent(project, **options):
     config=options['config']
     # Keep actual Pair source resolution and Candidate publication; replace only
     # sensor render/optimization beyond the selection boundary.
-    return {'status': 'DRAFT_READY', 'physical_verified': False, 'needs': [],
+    return {'pipeline': 'codex-workspace/1', 'status': 'DRAFT_READY', 'physical_verified': False, 'needs': [],
             'selected_layout': config['scene_state_id'], 'selected_images': config['image_ids']}
-
-
-def test_same_sealed_capture_resumes_an_interrupted_agent_remodel(tmp_path, monkeypatch):
-    from real2sim_builder.visual_evidence import run_identity
-
-    project, _, identity, _ = _fixture(tmp_path, same_layout=True)
-    requests = []
-    def agent(project, **options):
-        requests.append(options['config'])
-        return _agent(project, **options)
-    monkeypatch.setattr(automation, 'run_scene_agent', agent)
-    config = {'refit_capture_ids': ['capture_a'], 'refit_source_identity': identity}
-    automation.refit_pairs(project, candidate='draft', scene_state='layout_a', config=config)
-    owner = Candidate(project, 'draft')
-    pending = copy.deepcopy(requests[-1])
-    pending['refit_structural'] = True
-    obj = next(iter(pending['objects'].values()))
-    obj.update(modeling_action='new', modeling_request_id='review_stopped')
-    write(owner.root/'review-config.yaml', pending)
-    for chosen, expected in [('capture_a', True), ('capture_b', False)]:
-        write(owner.root/'reconstruction.json', {'status': 'STOPPED', 'authoring_run': run_identity(owner)})
-        next_config = dict(config, refit_capture_ids=[chosen])
-        automation.refit_pairs(project, candidate='draft', scene_state='layout_a', config=next_config)
-        assert bool(requests[-1].get('refit_structural')) is expected
-        assert any(o.get('modeling_request_id') == 'review_stopped' for o in requests[-1]['objects'].values()) is expected
 
 
 @pytest.mark.parametrize('selection,layout', [('capture_a', 'layout_a'), ('capture_b', 'layout_b')])
@@ -176,10 +153,17 @@ def test_backend_never_silently_drops_an_explicit_capture_selection(tmp_path, mo
         scene_state='layout_b' if bad == 'wrong_layout' else 'layout_a', config={
             'refit_capture_ids': selected, 'refit_source_identity': identity,
             'numeric_refinement': {'enabled': True}})
-    assert result['status'] == 'NEEDS_MORE_DATA', result
-    assert result.get('code'), result
-    assert not calls
-    assert not (project.root/'scratch/agent/refused').exists()
+    partial = bad in ('partial_unknown', 'mixed_source', 'mixed_layout')
+    assert result['status'] == ('DRAFT_READY' if partial else 'NEEDS_MORE_DATA'), result
+    assert result['needs']
+    if partial:
+        assert len(calls) == 1
+        assert all('capture_a' in key for key in result['selected_images'])
+        assert ('capture_b' if bad != 'partial_unknown' else 'absent_capture') in result['needs'][0]
+    else:
+        assert result.get('code'), result
+        assert not calls
+        assert not (project.root/'scratch/agent/refused').exists()
     assert _immutable(project) == before
 
 
@@ -359,12 +343,15 @@ def gui_probe(tmp_path, mode):
             dialog = original_dialog(project.root, sys.executable, refit=True,
                                      source_scene=package/'scene.json', capture_ids=selected)
             try:
-                dialog.configuration()
+                config = dialog.configuration()
+                assert config['refit_capture_ids'] == selected
+                if mode in ('mixed_source', 'missing_id'):
+                    assert dialog._refit_selection()['capture_ids'] == ['capture_a']
             finally:
                 dialog.close()
         except ValueError:
             rejected = True
-        assert rejected, 'Invalid Capture set must be rejected before choosing a layout'
+        assert rejected == (mode not in ('mixed_source', 'missing_id'))
         assert _immutable(project) == before
         assert not list((project.root/'scratch/agent').glob('*/candidate.json'))
         return
@@ -386,3 +373,49 @@ def gui_probe(tmp_path, mode):
     assert (project.root/'scratch/agent/existing_a/candidate_scene.yaml').read_bytes() == candidate_before
     assert _immutable(project) == before
     dialog.close()
+
+
+
+def test_refit_uses_sealed_raw_without_pair_and_isolates_a_corrupt_pair(tmp_path, monkeypatch):
+    project, _, identity, _ = _fixture(tmp_path, source_robot=True, same_layout=True, raw_second=True)
+    indexed = project.evidence['images']
+    paired = next(row for row in indexed if row['snapshot_id'] == 'capture_a')
+    pair = project.root/paired['runtime_baseline']['pair_path']
+    pair.write_bytes(pair.read_bytes()+b'\n')
+    before = _immutable(project)
+    calls = []
+    monkeypatch.setattr(automation,'run_scene_agent',lambda *a,**kw: calls.append(kw) or _agent(*a,**kw))
+    result = automation.refit_pairs(project,candidate='fresh',scene_state='layout_a',config={
+        'refit_capture_ids':['capture_a','capture_b'], 'refit_source_identity':identity,
+    })
+    assert result['status'] == 'DRAFT_READY', result
+    assert result['needs'] and 'capture_a' in result['needs'][0]
+    config = calls[0]['config']
+    assert set(config['fresh_render_image_ids']) == set(config['image_ids'])
+    assert all('capture_b' in key for key in config['image_ids'])
+    assert _immutable(project) == before
+
+
+@pytest.mark.parametrize('warnings,eligible', [
+    (['blur_or_textureless_image'], True),
+    (['blur_or_textureless_image', 'capture_quality_not_static'], False),
+])
+def test_archived_pair_blur_is_read_only_advisory(tmp_path, warnings, eligible):
+    project, _, _, _ = _fixture(tmp_path)
+    from real2sim_builder.capture import load_snapshots
+
+    first = project.evidence['images'][0]
+    pair_path = project.root/first['runtime_baseline']['pair_path']
+    pair = read(pair_path)
+    pair['quality'] = {'eligible':False,'warnings':warnings}
+    write(pair_path,pair)
+    manifest_path = pair_path.with_name('pair-manifest.json')
+    manifest = read(manifest_path)
+    manifest['files']['pair.json'] = sha(pair_path)
+    write(manifest_path,manifest)
+    before = _immutable(project)
+    _, (sample,), _ = load_snapshots((project.root/first['capture_manifest']).parent,
+                                     scene_state=first['scene_state_id'],snapshot_ids={first['snapshot_id']})
+    assert sample['quality']['eligible_for_calibration'] is eligible
+    assert bool(sample['quality'].get('legacy_blur_rechecked')) is eligible
+    assert _immutable(project) == before

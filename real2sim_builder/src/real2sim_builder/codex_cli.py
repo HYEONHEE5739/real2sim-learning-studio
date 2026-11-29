@@ -16,15 +16,10 @@ from functools import lru_cache
 from contextlib import contextmanager
 from uuid import UUID
 
-VISUAL_POLICY_VERSION='codex-visual/2'
 COMPLETED_EXIT_GRACE_S=2.
-VISUAL_DISABLED_FEATURES=('shell_tool','code_mode_host','multi_agent','apps','plugins',
-    'browser_use','computer_use','image_generation','view_image','sleep_tool','hooks',
+WORKSPACE_DISABLED_FEATURES=('multi_agent','apps','plugins',
+    'browser_use','computer_use','image_generation','sleep_tool','hooks',
     'skill_search','skill_mcp_dependency_install','goals','unbounded_connection_retries')
-
-
-def visual_feature_args():
-    return [arg for feature in VISUAL_DISABLED_FEATURES for arg in ('--disable',feature)]
 
 
 def environment():
@@ -52,18 +47,11 @@ def capabilities(program):
     version=run(['--version']).splitlines()[0].strip()
     login=run(['login','--help']);run(['login','status','--help']);run(['logout','--help'])
     help_text=run(['exec','--help'])
-    root_help=run(['--help'])
     try:server=run(['app-server','--help'])
     except RuntimeError:server=''
-    for flag in ('--ignore-user-config','--model','--ephemeral','--output-schema','--json'):
+    for flag in ('--ignore-user-config','--model','--json','--image','--output-last-message'):
         if flag not in help_text:raise RuntimeError('Codex CLI 필수 옵션 미지원: '+flag)
-    try:
-        flags=run(['features','list',*visual_feature_args()])
-        disabled={parts[0] for line in flags.splitlines()if len(parts:=line.split())>=3 and parts[-1]=='false'}
-    except RuntimeError:disabled=set()
-    return {'version':version,'device_auth':'--device-auth'in login,'app_server':'--listen'in server,
-            'images':'--image'in help_text,'structured_output':'--output-schema'in help_text,
-            'vlm_policy':set(VISUAL_DISABLED_FEATURES)<=disabled and '--no-daemon'in root_help}
+    return {'version':version,'device_auth':'--device-auth'in login,'app_server':'--listen'in server}
 
 
 def image_supported(model, models):
@@ -81,39 +69,6 @@ def model_metadata(model):
     row=next((r for r in rows if r.get('slug')==model),{})
     return {k:row[k]for k in ('slug','input_modalities','supported_reasoning_levels')if k in row}
 
-
-def validate_answer(value, schema):
-    """Validate the JSON types used by Builder schemas, including strict keys."""
-    if 'anyOf'in schema:
-        for branch in schema['anyOf']:
-            try:validate_answer(value,branch);return
-            except ValueError:pass
-        raise ValueError('Codex response does not match any schema branch')
-    kinds={'object':dict,'array':list,'string':str,'integer':int,'number':(int,float),'boolean':bool,'null':type(None)}
-    kind=schema.get('type')
-    if isinstance(kind,list):
-        for entry in kind:
-            try:validate_answer(value,{**schema,'type':entry});return
-            except ValueError:pass
-        raise ValueError('Codex response union type mismatch')
-    if kind and (not isinstance(value,kinds[kind])or(kind in ('number','integer')and isinstance(value,bool))):
-        raise ValueError('Codex response type mismatch: '+kind)
-    if isinstance(value,float)and not math.isfinite(value):raise ValueError('Nonfinite Codex response')
-    if 'enum'in schema and value not in schema['enum']:raise ValueError('Codex response enum mismatch')
-    if isinstance(value,dict):
-        props=schema.get('properties',{})
-        if not set(schema.get('required',[]))<=value.keys():raise ValueError('Incomplete Codex response')
-        if schema.get('additionalProperties')is False and set(value)-props.keys():raise ValueError('Unexpected Codex response fields')
-        for key,item in value.items():
-            if key in props:validate_answer(item,props[key])
-            elif isinstance(schema.get('additionalProperties'),dict):validate_answer(item,schema['additionalProperties'])
-    if isinstance(value,list):
-        if len(value)<schema.get('minItems',0)or len(value)>schema.get('maxItems',math.inf):raise ValueError('Codex response array length')
-        for item in value:validate_answer(item,schema.get('items',{}))
-    if isinstance(value,(int,float))and not isinstance(value,bool):
-        if value<schema.get('minimum',-math.inf)or value>schema.get('maximum',math.inf):raise ValueError('Codex response numeric bounds')
-
-
 def thread_uuid(value):
     """Accept only canonical IDs emitted by the local Codex CLI."""
     try:
@@ -124,7 +79,7 @@ def thread_uuid(value):
 
 def execute(command, work, folder, timeout_s, checkpoint, runtime, *, launcher=None, trace=False,
             completed_output=None, prompt_file=None, on_thread_started=None, resume_thread_id=None):
-    """Single owned exec boundary for Stage7 and visual judgments. No retry."""
+    """Execute one Codex workspace turn and manage its owned process."""
     import tempfile
     from contextlib import nullcontext
     from .files import write

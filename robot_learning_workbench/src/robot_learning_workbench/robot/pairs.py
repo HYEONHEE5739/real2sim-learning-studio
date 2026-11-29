@@ -12,7 +12,7 @@ def write_pair(root,manifest,pending,rendered,*,diagnostics=True):
     from real2sim_builder.validation import compare
     root=Path(root);row=manifest['snapshots'][0];shot=root/row['path'];metadata=read(shot/'metadata.json')
     if rendered['measured_q_rad']!=pending['sample']['q_measured']:raise ValueError('Renderer result does not match frozen measured q')
-    from real2sim_builder.capture import load_rectified_capture, pair_rectification, snapshot_metadata
+    from real2sim_builder.capture import blur_advisory, load_rectified_capture, pair_rectification, snapshot_metadata
     committed = snapshot_metadata(shot)
     if 'pair.json' in committed['files']:
         pair = read(shot/'pair.json')
@@ -55,7 +55,7 @@ def write_pair(root,manifest,pending,rendered,*,diagnostics=True):
         metrics[name]={**compare(real,rgb,shot/'comparison'/name,save_inputs=False,png_compress_level=1,save_images=diagnostics),'objects':rendered.get('geometry',{}).get(name,[]),'landmark_rmse_px':None,'mask_iou':None,'geometry_status':'UNMEASURED'}
     for path in (shot/'comparison').rglob('*.png'):derived[path.relative_to(shot).as_posix()]=file_sha256(path)
     pair={k:v for k,v in rendered.items()if k not in('images','files','id','requested_ns','generation','result_latency_ms')};pair.update(schema='real2sim.paired-observation/1',meaning='historical_runtime_baseline_not_ground_truth',
-        measurement_basis='follower_feedback',workspace_context=context,sim_q_measured_rad=rendered['applied_sim_joint_rad'],quality={'eligible':not pending['quality'],'warnings':pending['quality'],'physical_verified':False},
+        measurement_basis='follower_feedback',workspace_context=context,sim_q_measured_rad=rendered['applied_sim_joint_rad'],quality={'eligible':pending.get('eligible_for_calibration',False) and all(blur_advisory(warning) for warning in pending['quality']),'warnings':pending['quality'],'physical_verified':False},
         sim_images=sim_files,comparison=metrics,hardware_synchronized=False,source_capture_timestamp_ns=pending['sample']['timestamp_ns'])
     pair['comparison_images']={'status':'AVAILABLE'if diagnostics else'DEFERRED','source':'saved original Real/Sim RGB, immutable Scene/q/camera metadata'}
     if rectified_real:

@@ -78,7 +78,6 @@ def scene():
     return measured_scene()
 
 from real2sim_builder.project import preserve,check_scope,nonregression,add_video,extract_videos
-from real2sim_builder.reconstruction import run
 
 
 # Original offline cases: test_core.py
@@ -99,18 +98,6 @@ def test_video_frames_and_timestamps_are_imported_automatically(tmp_path):
     assert [i['timestamp'] for i in images] == [0, 0.3, 0.6, 0.9]
     extract_videos(project)
     assert len(project.evidence['images']) == 4
-
-def test_stop_then_resume_uses_saved_scene(tmp_path, scene):
-    from real2sim_builder.reconstruction import run
-    project = Project.create(tmp_path, 'Resume')
-    project.save_scene(scene)
-    project.control('stop')
-    result = run(project)
-    assert result['status'] == 'STOPPED'
-    result = run(project)
-    assert result['status'] == 'NEEDS_MORE_DATA'
-    assert project.scene == scene
-    assert not (project.root / 'working/run.lock').exists()
 
 def test_pause_checkpoint_waits_for_resume(tmp_path):
     import threading, time
@@ -379,14 +366,12 @@ def test_clone_never_treats_a_locked_project_as_a_frozen_source(tmp_path):
     assert not (tmp_path/'copy').exists()
 
 
-def test_readonly_empty_evidence_analysis_and_rectification_never_write(tmp_path):
+def test_readonly_rectification_never_writes(tmp_path):
     from real2sim_builder.project import Project,write
-    from real2sim_builder.reconstruction import analyze
     from real2sim_builder.calibration.geometry import undistort_evidence
     from test_builder_export import legacy_scene
     project=Project.create(tmp_path/'projects','guarded');scene=legacy_scene();scene['cameras'][0]['distortion']['value'][0]=.1;project.save_scene(scene)
     readonly=Project(project.root,read_only=True);before={p:p.read_bytes() for p in project.root.rglob('*') if p.is_file()}
-    with pytest.raises(PermissionError):analyze(readonly)
     with pytest.raises(PermissionError):undistort_evidence(readonly)
     assert before=={p:p.read_bytes() for p in project.root.rglob('*') if p.is_file()}
 
@@ -401,3 +386,45 @@ def test_exited_lock_owner_can_be_resumed(tmp_path):
     child.start();child.join(10)
     assert child.exitcode==17
     with exclusive(project):pass
+
+
+
+@pytest.mark.parametrize('deduplicate, count', [(False, 3),(True, 1)])
+def test_video_similarity_filter_is_opt_in(tmp_path, deduplicate, count):
+    import cv2
+    from real2sim_builder.evidence import add_video, extract_videos
+
+    project = Project.create(tmp_path/'scenes', 'static video')
+    video = tmp_path/'frames.avi'
+    stream = cv2.VideoWriter(str(video),cv2.VideoWriter_fourcc(*'MJPG'),10,(64,48))
+    assert stream.isOpened()
+    try:
+        for _ in range(3):
+            stream.write(np.full((48,64,3),120,np.uint8))
+    finally:
+        stream.release()
+    add_video(project,video,role='scene_video',scene_state='layout',max_frames=3)
+    extract_videos(project,skip_near_duplicates=deduplicate)
+    rows = project.evidence['images']
+    assert len(rows) == count
+    assert [r['video_frame_index'] for r in rows] == list(range(count))
+    assert len({r['id'] for r in rows}) == count
+
+
+def test_automatic_observation_proposals_require_opt_in_and_exclude_holdout(tmp_path, monkeypatch):
+    from PIL import Image
+    from real2sim_builder import observations
+
+    project = Project.create(tmp_path/'scenes', 'manual evidence')
+    project.save_scene(measured_scene())
+    rgb = project.root/'input/sample.png'
+    Image.new('RGB',(32,24),'white').save(rgb)
+    rows = [{'id':split,'path':'input/sample.png','resolution':[32,24],'camera':'side',
+             'split':split,'sha256':sha(rgb)} for split in ('train','validation')]
+    monkeypatch.setattr(observations,'registered_images',lambda *a,**kw: (rows,'layout',[]))
+    calls = []
+    monkeypatch.setattr(observations,'_image_proposals',lambda *a: calls.append(True) or [])
+    observations.propose_observations(project,candidate='manual')
+    assert not calls
+    observations.propose_observations(project,candidate='manual',options={'automatic_diagnostics':True})
+    assert calls == [True]

@@ -8,7 +8,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw
 
-from .files import read, sha, write
+from .files import CATALOG_ERRORS, read, sha, write
 from .scene import identifier, local_path
 
 
@@ -20,25 +20,32 @@ def _scene_digest(scene):
     return _digest({k: v for k, v in scene.items() if k != 'derived_observations'})
 
 
-def _record_holdout_usage(project, images, scene, purpose):
-    """Record inspected validation IDs before they can influence later choices.
-
-    This extends the existing Candidate journal to numerical/direct callers;
-    it does not reclassify evidence splits or certify independent accuracy.
-    """
-    ids=sorted({image['id'] for image in images if image.get('id')
-                and image.get('eligible') is not False and image.get('split')=='validation'})
-    if ids:
-        journal=project.root/'working/calibration_holdout_usage.jsonl'
+def _record_observation_usage(project, rows, scene, purpose, *, holdout=False):
+    rows = [row for row in rows if row.get('id')]
+    if rows:
+        identities = sorted({row['id'] for row in rows})
+        journal = project.root/'working/calibration_holdout_usage.jsonl'
         with journal.open('a') as stream:
-            stream.write(json.dumps({'target':purpose,'holdout_observations':ids,
-                'scene_sha256':_scene_digest(scene),'independent_verification':False},allow_nan=False)+'\n')
+            stream.write(json.dumps({
+                'target':purpose, 'holdout_observations':identities if holdout else [],
+                'exposed_observations':identities,
+                'exposed_groups':sorted({row['group_id'] for row in rows if row.get('group_id')}),
+                'exposed_image_sha256':sorted({row['sha256'] for row in rows if row.get('sha256')}),
+                'scene_sha256':_scene_digest(scene), 'independent_verification':False,
+            },allow_nan=False)+'\n')
 
 
-def input_images(project,scene_state=None,*,image_ids=None):
+def _record_holdout_usage(project, images, scene, purpose):
+    """Track comparison inputs before their evaluation can influence fitting."""
+    _record_observation_usage(project, (
+        row for row in images if row.get('eligible') is not False and row.get('split') == 'validation'
+    ), scene, purpose, holdout=True)
+
+
+def input_images(project,scene_state=None,*,image_ids=None,raw_image_ids=()):
     """Identity-checked RGB inputs, including unregistered external views."""
-    images=[i for i in project.read_evidence(resolve=False)['images']
-            if i.get('id') and i.get('scene_state_id') and i.get('role')!='model_reference'
+    images=[i for i in project.read_evidence(resolve=False,raw_image_ids=raw_image_ids)['images']
+            if i.get('id') and i.get('scene_state_id') and i.get('role') not in ('model_reference','sdk_reference')
             and (image_ids is None or i['id'] in image_ids)]
     states = {i.get('scene_state_id') for i in images if i.get('scene_state_id')}
     if scene_state is None:
@@ -104,11 +111,52 @@ def alignment_observation(scene, original):
     return row
 
 
-def view_quality_reasons(image):
-    """Registration resolves a missing camera, never source blur/skew warnings."""
+def rechecked_blur_images(project, images):
+    """Resolve the legacy combined quality flag against the registered snapshot."""
+    from .capture import load_snapshots
+
+    pending = [image for image in images
+               if image.get('capture_manifest') and image.get('snapshot_id')
+               and 'capture_quality_not_static' in view_quality_reasons(image)]
+    if not pending:
+        return set()
+    sessions = {row['path']: row['sha256'] for row in
+                project.read_evidence(resolve=False).get('capture_sessions', [])}
+    archives = {}
+    verified = set()
+    for image in pending:
+        key = image['capture_manifest'], image['scene_state_id'], image['snapshot_id']
+        if key not in archives:
+            archives[key] = {}
+            try:
+                manifest = local_path(project.root, key[0])
+                if sha(manifest) != sessions.get(key[0]):
+                    continue
+                _, samples, _ = load_snapshots(manifest.parent, scene_state=key[1], snapshot_ids={key[2]})
+            except (*CATALOG_ERRORS, RuntimeError, StopIteration):
+                continue
+            archives[key] = {
+                (sample['id'], row['camera']): (
+                    (manifest.parent / row['path']).relative_to(project.root).as_posix(),
+                    row['timestamp_ns'], row['q_measured'])
+                for sample in samples if sample['quality'].get('legacy_blur_rechecked')
+                for row in sample['images']
+            }
+        archived = archives[key].get((image['snapshot_id'], image['camera']))
+        if archived == (image['path'], image['timestamp_ns'], image.get('q_measured')):
+            verified.add(image['id'])
+    return verified
+
+
+def view_quality_reasons(image, *, rechecked=()):
+    """Return blocking reasons for a view whose camera can be registered."""
     if image.get('quality_override'):return []
-    return [r for r in image.get('capture_quality_reasons',image.get('exclusion_reasons',[]))
-        if r not in('unbound_capture_calibration','Camera-to-World registration required')]
+    ignored = {'unbound_capture_calibration', 'Camera-to-World registration required',
+               'blur_or_textureless_image'}
+    if image.get('id') in rechecked:
+        ignored.add('capture_quality_not_static')
+    return [r for r in image.get('capture_quality_reasons', image.get('exclusion_reasons', []))
+            if r not in ignored]
 
 
 def registered_images(project,scene_state=None,*,scene=None):
@@ -118,7 +166,8 @@ def registered_images(project,scene_state=None,*,scene=None):
     selected = scope.get('alignment_image_ids')
     if selected is not None:
         selected = set(selected) | set(scope.get('alignment_validation_image_ids', []))
-    images,state,needs=input_images(project,scene_state,image_ids=selected);result=[]
+    images,state,needs=input_images(project,scene_state,image_ids=selected,
+                                   raw_image_ids=scope.get('fresh_render_image_ids', ()));result=[]
     registrations=(scene or{}).get('view_registrations',{})
     if joint:
         extra={key for key,r in registrations.items()if r.get('use_for_joint_fitting')}
@@ -127,6 +176,7 @@ def registered_images(project,scene_state=None,*,scene=None):
             images.extend(i for i in rows if i['id']in extra and i['id']not in{r['id']for r in images})
         if {i['sha256']for i in images if i['split']=='train'}&{i['sha256']for i in images if i['split']=='validation'}or {i['group_id']for i in images if i['split']=='train'}&{i['group_id']for i in images if i['split']=='validation'}:
             raise ValueError('Joint photo/sensor train/holdout leakage')
+    rechecked = rechecked_blur_images(project, images)
     for original in images:
         if selected is not None and original['id'] not in selected:continue
         image=copy.deepcopy(original);registration=registrations.get(image['id'])
@@ -136,7 +186,7 @@ def registered_images(project,scene_state=None,*,scene=None):
             cam=next(c for c in scene['cameras']if c['id']==image['camera'])
             if registration.get('camera_signature')!=camera_calibration_signature(scene,cam):raise ValueError('View registration Camera calibration changed; register again')
             image['_source_record_sha256']=_digest(original)
-            image['eligible']=registration['status']in('REGISTERED_ESTIMATED','REGISTERED_CALIBRATED')and not view_quality_reasons(original)
+            image['eligible']=registration['status']in('REGISTERED_ESTIMATED','REGISTERED_CALIBRATED')and not view_quality_reasons(original,rechecked=rechecked)
             image['registration_status']=registration['status']
             image['comparison_scope']=registration.get('comparison_scope','full_scene')
         if image.get('eligible')is True:result.append(alignment_observation(scene,image))
@@ -172,7 +222,10 @@ def register_image(project,path,*,camera,camera_type,scene_state,split='train',t
             raise ValueError('Wrist requires actual model and mapping SHA256 identities')
     path=Path(path).resolve();digest=sha(path)
     evidence=project.read_evidence(resolve=False, live_only=True)
-    old=next((i for i in evidence['images']if i.get('sha256')==digest and i['camera']==camera),None)
+    sampled = next((row for row in evidence['images']
+                    if row.get('source_video_sha256') and row['camera'] == camera
+                    and project.root / row['path'] == path), None)
+    old = sampled or next((i for i in evidence['images']if i.get('sha256')==digest and i['camera']==camera),None)
     if old and old.get('scene_state_id')and old['scene_state_id']!=scene_state:raise ValueError('The same image cannot be relabelled into another layout')
     if old and(old.get('session_id')or old.get('snapshot_id')):
         if old['split']!=split:raise ValueError('Image already registered as Capture; retain its original split/metadata')
@@ -183,14 +236,16 @@ def register_image(project,path,*,camera,camera_type,scene_state,split='train',t
         if joint_record and any(old.get(key)!=val for key,val in joint_record.items()):
             raise ValueError('Image already registered with different measured joints; retain original metadata')
         return copy.deepcopy(old)
-    row=add_image(project,path,camera,split,timestamp,context_only=True,role=role)
-    evidence=project.read_evidence(resolve=False);record=next(i for i in evidence['images']if i['path']==row['path']and i['camera']==camera)
+    row = sampled or add_image(project,path,camera,split,timestamp,context_only=True,role=role)
+    evidence=project.read_evidence(resolve=False)
+    record=next(i for i in evidence['images']if i['path']==row['path']and i['camera']==camera)
     from PIL import Image
     with Image.open(path)as raw:orientation=raw.getexif().get(274,1)
-    record.update(exif_orientation=orientation,id=camera+'_'+digest[:20],camera_type=camera_type,physical_camera_id=camera,scene_state_id=scene_state,
-                  group_id=camera+'_'+digest[:20],observed_objects=list(observed_objects),q_measured=None,
+    video_sha = record.get('source_video_sha256')
+    image_id = f"{camera}_video_{video_sha[:16]}_{record['video_frame_index']}" if video_sha else camera+'_'+digest[:20]
+    record.update(exif_orientation=orientation,id=image_id,camera_type=camera_type,physical_camera_id=camera,scene_state_id=scene_state,
+                  group_id='video_'+video_sha if video_sha else image_id,observed_objects=list(observed_objects),q_measured=None,
                   registration_status='UNREGISTERED',eligible=False,exclusion_reasons=['Camera-to-World registration required'])
-    if record.get('source_video_sha256'):record['group_id']='video_'+record['source_video_sha256']
     if joint_record:
         for key in('q_measured','joint_names','joint_units','mapping_sha256','robot_model_sha256','image_timestamp_ns','joint_timestamp_ns'):
             record[key]=copy.deepcopy(joint_record[key])
@@ -298,10 +353,10 @@ def annotation_evidence(project, scene, *, include_selection_guards=False, inclu
         if sha(local_path(project.root, row['path'])) != row['sha256']:
             raise ValueError('Approved mask changed')
     for kind in ('landmarks', 'masks'):
-        geometry = {obj['id']:_digest({key:obj[key] for key in ('dimensions','visual')})
+        geometry = {obj['id']:landmark_geometry_digest(obj)
                     for obj in scene['objects']} if kind=='landmarks' else {}
         annotations = [r for r in layer.get(kind, [])
-                       if (include_partial_model or r.get('geometry_basis')!='partially_measured_model')
+                       if (include_partial_model or r.get('geometry_basis') not in ('partially_measured_model','agent_visual_model'))
                        and ('geometry_sha256' not in r or r['geometry_sha256']==geometry.get(r['object']))]
         result.setdefault(kind, []).extend(copy.deepcopy(annotations))
     if scene.get('view_registrations'):
@@ -412,6 +467,7 @@ def propose_observations(project, *, scene_state=None, options=None, candidate=N
     with exclusive(project):
         c.require_open()
         images, state, needs = registered_images(project, scene_state,scene=c.scene)
+        images = [row for row in images if row['split'] == 'train']
         if 'observation_ids' in options:
             requested=set(options['observation_ids'])
             images=[row for row in images if row['id'] in requested and row['split']=='train']
@@ -434,7 +490,7 @@ def propose_observations(project, *, scene_state=None, options=None, candidate=N
             image_options = copy.deepcopy(options)
             image_options['objects'] = {**options.get('objects', {}),
                                         **options.get('images', {}).get(image['id'], {}).get('objects', {})}
-            raw = _image_proposals(rgb, scene, image_options)
+            raw = _image_proposals(rgb, scene, image_options) if options.get('automatic_diagnostics') else []
             corners = []
             for row in raw:
                 for index, uv in enumerate(row.get('corner_candidates_px', [])):
@@ -489,6 +545,10 @@ def propose_observations(project, *, scene_state=None, options=None, candidate=N
         return report
 
 
+def landmark_geometry_digest(obj):
+    return _digest({key:obj[key] for key in ('dimensions','visual')})
+
+
 def landmark_geometry_basis(obj):
     dims=obj['dimensions']
     if dims['value'] is None:
@@ -501,49 +561,6 @@ def landmark_geometry_basis(obj):
         return 'partially_measured_model'
     return None
 
-
-def bind_landmarks(candidate, annotations, evidence_ids):
-    """Freeze Agent-selected pixels through the same Candidate annotation contract."""
-    from scene_contract.naming import numbered_path
-    from .candidate import exclusive
-
-    project = candidate.project
-    with exclusive(project):
-        scene = candidate.scene
-        images, state, _ = registered_images(project,scene=scene)
-        allowed = {row['id']:row for row in images
-                   if row['id'] in evidence_ids and row['split']=='train'
-                   and row['scene_state_id']==state and row.get('comparison_scope','full_scene')=='full_scene'}
-        proposals = []
-        selections = []
-        objects = {obj['id']:obj for obj in scene['objects']}
-        for annotation in annotations:
-            image = allowed.get(annotation['image_id'])
-            obj = objects.get(annotation['object_id'])
-            if image is None or not annotation['reason'].strip():
-                raise ValueError('Direct landmark needs a same-layout training image and recognizable feature')
-            if (obj is None or obj['pose']['value'] is None or obj['visual']['type']=='unknown'
-                    or not landmark_geometry_basis(obj)):
-                raise ValueError('Direct metric landmark requires placed geometry with a supported metric basis')
-            if sha(local_path(project.root,image['path'])) != image['sha256']:
-                raise ValueError('Direct landmark image changed')
-            feature_id = _digest(annotation)
-            proposals.append({'id':feature_id,'feature_id':feature_id,'image_id':image['id'],
-                'source_image_sha256':image['sha256'],'image_record_sha256':source_record_digest(image),
-                'confidence':None,'occluded':False,'detector':'agent_visual_annotation',
-                'uv_px':annotation['uv_px'],'description':annotation['reason']})
-            selections.append({'proposal_id':feature_id,'object_id':annotation['object_id'],
-                'point_m':annotation['point_m'],'sigma_px':annotation['sigma_px'],
-                'correspondence_verified':True})
-        if len({row['id'] for row in proposals}) != len(proposals):
-            raise ValueError('Duplicate direct landmark annotation')
-        folder = numbered_path(candidate.root/'observations','landmarks')
-        path = folder/'proposals.json'
-        write(path,{'schema':'real2sim.observation-proposals/1','project_id':project.info['id'],
-            'candidate':candidate.name,'scene_sha256':_scene_digest(scene),'scene_state_id':state,
-            'proposals':proposals})
-        return {**commit_observation_proposals(project,path,selections=selections),
-                'proposal_file':str(path.relative_to(project.root)),'proposal_sha256':sha(path)}
 
 
 def commit_observation_proposals(project, proposal_file, *, selections=None):
@@ -586,7 +603,7 @@ def commit_observation_proposals(project, proposal_file, *, selections=None):
             common['feature_id'] = row['feature_id']
             if row['detector']=='agent_visual_annotation':
                 common['evidence'] = [row['description']]
-                common['geometry_sha256'] = _digest({key:objects[object_id][key] for key in ('dimensions','visual')})
+                common['geometry_sha256'] = landmark_geometry_digest(objects[object_id])
                 common['geometry_basis'] = landmark_geometry_basis(objects[object_id])
             uv = selection.get('uv_px', row.get('uv_px'))
             point = {k: selection[k] for k in ('point_m', 'point_fraction') if k in selection}

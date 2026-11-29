@@ -40,6 +40,21 @@ def asset_fixture(folder):
     return folder/'block.usda'
 
 
+def test_registration_records_mesh_bounds_when_declared_estimate_differs(tmp_path):
+    from real2sim_builder.object_assets import register_object_asset, verify_object_asset
+
+    project = Project.create(tmp_path / 'scenes', 'estimate tolerance')
+    mesh = asset_fixture(tmp_path / 'asset')
+    estimate = {'value':[.05,.03,.03], 'provenance':'estimated', 'evidence':['visual estimate']}
+    record = register_object_asset(project, mesh, asset_id='block', dimensions=estimate)
+    assert record['dimensions']['value'] == pytest.approx([.03]*3)
+    assert record['dimensions']['estimate_discrepancy']['declared'] == estimate
+    assert verify_object_asset(project,record)['dimensions']['provenance'] == 'estimated'
+    for provenance in ('measured', 'calibrated'):
+        with pytest.raises(ValueError, match='bounds disagree'):
+            register_object_asset(project, mesh, asset_id='block', dimensions={**estimate,'provenance':provenance})
+
+
 def test_register_reuse_instances_remove_and_portable_export(tmp_path):
     from real2sim_builder.object_assets import register_object_asset, list_object_assets, instance_operation
     from real2sim_builder.export import export_revision,verify_package
@@ -264,21 +279,6 @@ def test_malformed_unused_manifest_is_a_catalogue_item_error(tmp_path):
     assert len(rows)==1 and rows[0]['asset_id']=='unused'and rows[0]['error']
 
 
-def test_unrelated_broken_asset_is_catalogued_without_blocking_selected_asset(tmp_path):
-    from real2sim_builder.object_assets import list_object_assets,instance_operation,register_object_asset
-    from real2sim_builder.authoring import modeling_tasks
-    from real2sim_builder.project import Project,Candidate
-    from real2sim_builder.files import write
-    p=Project.create(tmp_path/'scenes','selective');c=Candidate.create(p,'draft')
-    good=register_object_asset(p,asset_fixture(tmp_path/'asset'),asset_id='good')
-    broken=p.workspace/'object_assets/broken'/'v001'/'manifest.json';write(broken,{'invalid':'metadata'})
-    catalogue=list_object_assets(p)
-    assert len(catalogue)==2 and next(r for r in catalogue if r['asset_id']=='broken')['error']
-    instance_operation(p,good['manifest'],'block')
-    modeling_tasks(c,{'objects':{'block':{'prompt':'box','asset_manifest':good['manifest']}}},{})
-    (p.root/good['manifest']).parent.joinpath(good['entry']).write_bytes(b'corrupt')
-    import pytest
-    with pytest.raises(ValueError):instance_operation(p,good['manifest'],'block')
 def test_partial_memo_dimension_constrains_asset_without_marking_other_axes_measured(tmp_path):
     import pytest
     from real2sim_builder.project import Project
@@ -339,3 +339,73 @@ def test_catalogue_keeps_good_asset_when_version_or_payload_is_deleted(tmp_path)
     assert 'Missing asset dependency' in rows['partial']['error']
     with pytest.raises(ValueError,match='dependency changed'):
         verify_object_asset(project,partial)
+
+
+@pytest.mark.parametrize('damage', ['deleted_version', 'deleted_asset', 'corrupt_manifest'])
+def test_shared_asset_re_registration_does_not_reuse_missing_or_damaged_version(tmp_path, damage):
+    from shutil import rmtree
+    from PIL import Image
+    from real2sim_builder.object_assets import list_object_assets, register_object_asset
+
+    project = Project.create(tmp_path/'scenes', 'First project')
+    source = asset_fixture(tmp_path/'source')
+    first = register_object_asset(project, source, asset_id='block')
+    manifest = (project.root/first['manifest']).resolve()
+    assert first['version'] == 'v001'
+    if damage == 'deleted_version':
+        rmtree(manifest.parent)
+    elif damage == 'deleted_asset':
+        rmtree(manifest.parent.parent)
+    else:
+        manifest.write_text('{ broken')
+
+    Image.new('RGB', (4, 4), 'blue').save(source.parent/'texture.png')
+    other = Project.create(tmp_path/'scenes', 'Second project')
+    second = register_object_asset(other, source, asset_id='block')
+    assert second['version'] == 'v002'
+    assert second['content_sha256'] != first['content_sha256']
+    assert register_object_asset(other, source, asset_id='block') == second
+    rows = {row['version']: row for row in list_object_assets(other)}
+    assert rows['v002'] == second
+    if damage == 'corrupt_manifest':
+        assert rows['v001']['error']
+        assert manifest.read_text() == '{ broken'
+    else:
+        assert 'v001' not in rows
+
+
+def test_shared_version_reservation_allows_only_exact_restore_after_deletion(tmp_path):
+    from shutil import rmtree
+    from PIL import Image
+    from real2sim_builder.object_assets import publish_object_asset, register_object_asset
+
+    source_project = Project.create(tmp_path/'first/scenes', 'Asset source')
+    conflict_project = Project.create(tmp_path/'second/scenes', 'Different asset')
+    target = Project.create(tmp_path/'target/scenes', 'Shared library')
+    source = asset_fixture(tmp_path/'source')
+    first = register_object_asset(source_project, source, asset_id='block')
+    published = publish_object_asset(target, first['manifest'], source_project=source_project)
+    rmtree((target.root/published['manifest']).resolve().parent)
+
+    Image.new('RGB', (4, 4), 'blue').save(source.parent/'texture.png')
+    conflicting = register_object_asset(conflict_project, source, asset_id='block')
+    with pytest.raises(ValueError, match='reserved'):
+        publish_object_asset(target, conflicting['manifest'], source_project=conflict_project)
+    restored = publish_object_asset(target, first['manifest'], source_project=source_project)
+    assert restored == published
+
+
+def test_reusing_legacy_shared_version_records_it_before_a_later_deletion(tmp_path):
+    from shutil import rmtree
+    from PIL import Image
+    from real2sim_builder.object_assets import register_object_asset
+
+    project = Project.create(tmp_path/'scenes', 'Existing library')
+    source = asset_fixture(tmp_path/'source')
+    previous = register_object_asset(project, source, asset_id='block')
+    rmtree(project.workspace/'object_assets/.versions')  # Simulate a pre-upgrade library.
+    assert register_object_asset(project, source, asset_id='block') == previous
+
+    rmtree((project.root/previous['manifest']).resolve().parent)
+    Image.new('RGB', (4, 4), 'blue').save(source.parent/'texture.png')
+    assert register_object_asset(project, source, asset_id='block')['version'] == 'v002'

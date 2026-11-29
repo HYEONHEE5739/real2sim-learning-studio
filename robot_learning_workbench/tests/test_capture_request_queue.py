@@ -97,7 +97,7 @@ def test_request_uses_the_recorded_instant_and_never_a_later_frame(tmp_path,monk
         with pytest.raises(ValueError,match='request window'):freeze_capture(session,dict(command_id='late',payload={'requested_ns':t-2_000_000_000}),{})
 
 
-@pytest.mark.parametrize('case',['late_2.88','late_15.17','moving','blur','skew','no_covered_frame'])
+@pytest.mark.parametrize('case',['late_2.88','late_15.17','moving','flat_wrist','skew','no_covered_frame'])
 def test_scene_prepare_saves_camera_frames_covered_by_measured_stability(tmp_path,monkeypatch,case):
     import numpy as np
     from real2sim_builder.capture import load_session
@@ -122,9 +122,9 @@ def test_scene_prepare_saves_camera_frames_covered_by_measured_stability(tmp_pat
         gray=((np.indices((480,640))//8).sum(axis=0)%2*255).astype(np.uint8)
         sharp=np.repeat(gray[:,:,None],3,axis=2)
         for name,camera in session.cameras.items():
-            rgb=np.zeros_like(sharp) if case=='blur' and name=='wrist' else sharp
+            rgb=np.zeros_like(sharp) if case=='flat_wrist' and name=='wrist' else sharp
             late=2_880_000 if case=='late_2.88' else 15_170_000
-            if case in ('moving','blur'):late=-2_000_000
+            if case in ('moving','flat_wrist'):late=-2_000_000
             stamps=[(2,t-82_000_000),(3,t-32_000_000),(4,t+late)]
             if case=='skew':stamps=[(2,t-105_000_000)]
             if case=='no_covered_frame':stamps=stamps[-1:]
@@ -139,20 +139,25 @@ def test_scene_prepare_saves_camera_frames_covered_by_measured_stability(tmp_pat
         state,images,sequences=freeze_capture(session,command,{'side':1,'wrist':1})
         pending=session.store.prepare('aligned',state,images)
         _,samples,_=load_session(pending['staging'])
-        expected=case.startswith('late_')
+        expected=case.startswith('late_') or case=='flat_wrist'
         assert samples[0]['quality']['eligible_for_calibration'] is expected
         assert pending['eligible_for_calibration'] is expected
         result=session.store.finish(pending)
         assert result['eligible_for_calibration'] is expected
-        if expected:
+        if case=='flat_wrist':
+            wrist=next(image for image in samples[0]['images'] if image['camera']=='wrist')
+            assert wrist['blur_variance']==0 and wrist['eligible']
+            from real2sim_builder.agent_workspace import _initial_captures
+            images=session.project.read_evidence(resolve=False)['images']
+            pairs,excluded=_initial_captures(images,None,None,[],set())
+            assert set(pairs)=={'aligned'} and not excluded
+            assert all(not row['capture_quality_reasons'] for row in pairs['aligned'])
+        elif expected:
             assert sequences=={'side':3,'wrist':3}
             assert all(img['eligible'] for img in samples[0]['images'])
         elif case=='moving':
             assert state['real_stability']['arm_span_deg']>1.0
             assert any('Moving' in reason for reason in pending['quality'])
-        elif case=='blur':
-            assert samples[0]['images'][0]['eligible'] is True
-            assert any('wrist: blurred' in reason for reason in pending['quality'])
         else:
             assert any('stable measured coverage' in reason for reason in pending['quality'])
 
@@ -165,7 +170,7 @@ def test_scene_prepare_displays_eligibility_on_save_and_history_reload(tmp_path)
 
     with active_session(tmp_path,'scene_prepare') as (session,_,pending):
         result=session.store.finish(pending)
-        assert result['eligible_for_calibration'] is False
+        assert result['eligible_for_calibration'] is True
         project=session.project.root
 
     script = """
@@ -187,8 +192,7 @@ page.history_toggle.click()
 assert page.session_layout.history_dialog.isVisible()
 table=page.snapshot_table
 column=table.q_column+1
-stored=table.item(0,column).text()
-assert stored.startswith('부적격') and 'Wrist 흐림' in stored
+assert table.item(0,column).text()=='적격'
 page.update_progress({'capture_update':{'id':'fresh','phase':'RAW_SAVED','eligible_for_calibration':True}})
 assert table.item(1,column).text()=='적격'
 assert page.operation_message.isVisible() and page.operation_message.text()=='적격'
@@ -196,7 +200,7 @@ page.update_progress({'snapshot':{'id':'fresh','status':'SAVED','eligible_for_ca
     'quality':['Moving or warming-up observation','wrist: blurred or textureless image'],
     'stability':{'arm_span_deg':1.846}}})
 message=table.item(1,column).text()
-assert message.startswith('부적격') and '팔 움직임 1.85° > 1.00°' in message and 'Wrist 흐림' in message
+assert message=='부적격 (사유: 팔 움직임 1.85° > 1.00°)'
 assert page.operation_message.text()==message
 page.stop_timers()
 page.close()

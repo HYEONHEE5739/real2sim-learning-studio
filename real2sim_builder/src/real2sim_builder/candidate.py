@@ -12,6 +12,13 @@ import shutil
 
 
 _held_projects=ContextVar('builder_held_projects',default=frozenset())
+WORKSPACE_PIPELINE = 'codex-workspace/1'
+
+
+def require_workspace_candidate(root):
+    report = root / 'reconstruction.json'
+    if report.is_file() and read(report).get('pipeline') != WORKSPACE_PIPELINE:
+        raise ValueError('이전 Reconstruction 기록입니다. 새 Candidate에서 Scene 만들기를 시작하세요.')
 
 
 def project_busy(project):
@@ -190,35 +197,41 @@ class Candidate:
 
         before = {obj['id']: obj for obj in baseline['objects']}
         changes = {obj['id']: obj for obj in scene['objects']
-                   if obj['id'] in before and obj.get('object_asset') != before[obj['id']].get('object_asset')}
+                   if obj.get('object_asset') != before.get(obj['id'], {}).get('object_asset')}
         remaining = scene['assets'].keys() - baseline['assets'].keys()
         if not changes and not remaining:
             return baseline
         receipts = [*results.get('groups', {}).values(), *results.get('history', [])]
         for receipt in receipts:
             request = receipt.get('request_id')
-            if receipt.get('request_status') != 'REGISTERED' or not (request or '').startswith('review_'):
+            reused = receipt.get('selection') == 'agent_suggested_reuse'
+            if receipt.get('request_status') != 'REGISTERED' or not (reused or (request or '').startswith('review_')):
                 continue
             manifest_path = local_path(self.project.root, receipt['manifest'])
             recorded_sha = receipt['manifest_sha256']
             referenced = any(row.get('sha256') == recorded_sha for row in scene['assets'].values())
             if not referenced:
                 continue
-            if sha(manifest_path) != recorded_sha or read(manifest_path).get('generation_request_id') != request:
+            if sha(manifest_path) != recorded_sha or (not reused and read(manifest_path).get('generation_request_id') != request):
                 raise ValueError('RECONSTRUCTION_REVIEW: modeled Asset receipt or generation identity changed')
             for name in receipt['members']:
-                if name not in before or not remodelable(baseline, before[name]):
+                if name not in changes or not remodelable(scene, changes[name]):
                     continue
-                if before[name].get('object_asset',{}).get('user_selected'):
+                if before.get(name, {}).get('object_asset',{}).get('user_selected'):
                     raise ValueError('RECONSTRUCTION_REVIEW: user-selected asset is locked')
                 operation = instance_operation(self.project, receipt['manifest'], name, user_selected=False)
-                if name in changes and changes[name].get('object_asset') == operation['object_asset']:
+                if changes[name].get('object_asset') != operation['object_asset']:
+                    continue
+                if name in before:
                     operation['op'] = 'use_object_asset'
                     revised = apply(baseline, [operation], self.project.root)
                     target = next(obj for obj in revised['objects'] if obj['id'] == name)
                     for field in ('object_asset', 'visual', 'collision', 'dimensions'):
                         before[name][field] = target[field]
-                    del changes[name]
+                elif any(changes[name][field] != operation[field] for field in ('visual', 'collision')) or (
+                        changes[name]['dimensions'] != operation['dimension_record']):
+                    raise ValueError('RECONSTRUCTION_REVIEW: new instance differs from registered Agent geometry')
+                del changes[name]
                 for key, value in operation['assets'].items():
                     if key in remaining and scene['assets'][key] == value:
                         baseline['assets'][key] = value
@@ -261,11 +274,14 @@ class Candidate:
             self.save(scene)
         return {'asset': key, 'path': str(dest)}
 
-    def evaluate(self, engine='blender', renderer='software-egl', validation=False, render_only=False):
+    def evaluate(self, engine='blender', renderer='software-egl', validation=False, render_only=False, *, policy=None, thresholds=None, evaluation_ids=()):
         from real2sim_builder.rendering import Renderer
         from real2sim_builder.rendering import BlenderRenderer
         from real2sim_builder.validation import compare
         from real2sim_builder.reconstruction import validate_scene
+        policy = policy or ('independent' if validation else 'review')
+        if policy not in ('review', 'independent') or (render_only and policy == 'independent'):
+            raise ValueError('Select review or independent evaluation; rendering alone is review')
         from PIL import Image, ImageOps
         import numpy as np
         with exclusive(self.project):
@@ -273,7 +289,6 @@ class Candidate:
             scene = self.scene
             self.check_scope(scene)
             validate(scene, self.project.root, complete=engine != 'blender')
-            validation = validation or ((bool(self.project.evidence.get('capture_sessions')) or bool(self.info.get('scope'))) and (not render_only))
             folder = self.root / 'renders' / engine
             factory = BlenderRenderer if engine == 'blender' else Renderer
             model = factory(scene, self.project.root, folder, renderer)
@@ -289,8 +304,8 @@ class Candidate:
                         raise ValueError('Explicit Blender synchronization required before evaluation; canonical is metric authority')
                 model.blend = blend
             with model:
-                if validation:
-                    report, _ = validate_scene(self.project, scene, model, folder, {'mae': 0.12, 'reprojection_px': 5.0, 'silhouette_iou': 0.8})
+                if not render_only:
+                    report, _ = validate_scene(self.project, scene, model, folder, thresholds, policy=policy, evaluation_ids=evaluation_ids)
                 else:
                     rows = []
                     for index, obs in enumerate(self.project.evidence['images']):
@@ -318,18 +333,8 @@ class Candidate:
                 report.update(engine=engine, input_signature=self.project.signature(scene))
                 if engine == 'blender' and blend.exists():
                     report['blend_sha256'] = sha(blend)
-            if validation and (self.project.evidence.get('capture_sessions') or self.info.get('scope')):
-                baseline_folder = self.root / 'baseline' / engine
-                with factory(self.project.scene, self.project.root, baseline_folder, renderer) as baseline_model:
-                    baseline, _ = validate_scene(self.project, self.project.scene, baseline_model, baseline_folder, {'mae': 0.12, 'reprojection_px': 5.0, 'silhouette_iou': 0.8})
-                report['baseline'] = baseline
-                report['nonregression'] = nonregression(baseline, report, self.info.get('scope'))
             write(folder / 'metrics.json', report)
             write(self.root / 'metrics.json', report)
-            if validation:
-                import json
-                with (self.project.root / 'working/calibration_holdout_usage.jsonl').open('a') as stream:
-                    stream.write(json.dumps({'candidate': self.name, 'target': 'render_evaluation', 'holdout_observations': [r['observation'] for r in report.get('images', []) if r.get('observation') and r['split'] == 'validation']}) + '\n')
         return report
 
     def propose_observations(self, *, scene_state=None, options=None):
@@ -346,12 +351,17 @@ class Candidate:
         return commit_observation_proposals(self.project, path, selections=selections)
 
     def fit(self, target, options=None):
-        from real2sim_builder.calibration.geometry import fit
-        if target.partition(':')[0] not in ('camera','static-camera','intrinsics','distortion','bootstrap','quality'):
+        from real2sim_builder.calibration.geometry import fit, fit_groups
+        if target.partition(':')[0] not in ('camera','static-camera','intrinsics','distortion','bootstrap','quality','groups'):
             raise ValueError('Use Agent Real/Sim refinement for Scene alignment; fit is for explicit Camera calibration')
         with exclusive(self.project):
             self.require_open()
-            scene, report = fit(self.project, self.scene, target, options)
+            if target == 'groups':
+                spec = dict(options or {})
+                scene, report = fit_groups(self.project, self.scene, spec.pop('targets', ()),
+                                           spec.pop('observation_ids', ()), spec)
+            else:
+                scene, report = fit(self.project, self.scene, target, options)
             if report['status'] == 'IMPROVED':
                 self.save(scene)
             write(self.root / 'fit.json', report)
@@ -375,7 +385,9 @@ class Candidate:
             write(self.root / 'candidate.json', info)
         return info
 
-    def promote(self):
+    def promote(self, *, policy='review'):
+        if policy not in ('review', 'independent'):
+            raise ValueError('Select review or independent promotion')
         with exclusive(self.project):
             self.require_open()
             p = self.project
@@ -395,9 +407,15 @@ class Candidate:
                     raise ValueError('Explicit Blender synchronization required before promotion')
             if report.get('scope') == 'train render only' or not report.get('images'):
                 raise ValueError('Evaluate the candidate before promotion')
-            if (p.evidence.get('capture_sessions') or info.get('scope')) and (not report.get('nonregression', {}).get('passed')):
-                raise ValueError('Multi-pose promotion requires improved train metrics and non-regressing independent holdout: ' + str(report.get('nonregression')))
-            validate(scene, p.root, complete=True)
+            if policy == 'independent':
+                from .reconstruction import independent_evidence_receipt
+                receipt = report.get('independent_evidence')
+                if (report.get('evaluation_policy') != 'independent'
+                        or not report.get('independent_verification') or not receipt):
+                    raise ValueError('Independent promotion requires a passed fresh independent evaluation')
+                if receipt != independent_evidence_receipt(p, receipt['image_ids']):
+                    raise ValueError('Independent evaluation evidence changed')
+            validate(scene, p.root, complete=policy == 'independent')
             promoted = copy.deepcopy(scene)
             for asset in promoted['assets'].values():
                 source = local_path(p.root, asset['path'])
@@ -409,7 +427,7 @@ class Candidate:
                         shutil.copy2(source, target)
                     asset['path'] = target.relative_to(p.root).as_posix()
                     asset['sha256'] = sha(target)
-            validate(promoted, p.root, complete=True)
+            validate(promoted, p.root, complete=policy == 'independent')
             rollback = p.root / 'scratch/agent/rollback.json'
             current_blend = p.root / 'working/blender/current.blend'
             previous_blend = p.root / 'scratch/agent/rollback.blend'
@@ -420,7 +438,7 @@ class Candidate:
             previous = p.state
             try:
                 p.save_scene(promoted)
-                write(p.root / 'working/validation/report.json', {**report, 'passed': False, 'input_signature': p.signature(promoted), 'needs': ['Final cross-engine validation required after promotion'], 'validation_scope': 'VISUAL_ONLY'})
+                write(p.root / 'working/validation/report.json', {**report, 'passed': False, 'independent_verification': False, 'final_independent_test': 'NOT_RECORDED', 'input_signature': p.signature(promoted), 'needs': ['Final cross-engine validation required after promotion'], 'validation_scope': 'VISUAL_ONLY'})
                 p.update(status='DRAFT', stage=None, decision='CONTINUE', export=None, task='Candidate promoted; final cross-engine validation required', candidate=self.name)
                 info['status'] = 'PROMOTED'
                 write(self.root / 'candidate.json', info)
@@ -445,7 +463,7 @@ class Candidate:
                 info['status'] = 'OPEN'
                 write(self.root / 'candidate.json', info)
                 raise
-        return {'candidate': self.name, 'status': 'PROMOTED', 'acceptance': 'not yet validated'}
+        return {'candidate': self.name, 'status': 'PROMOTED', 'acceptance': 'DRAFT', 'promotion_policy': policy, 'independent_geometry_verified': policy == 'independent'}
 
 
 def rollback(project):
@@ -480,8 +498,8 @@ def restore_report(project, report):
         write(path, report)
 
 
-def nonregression(baseline, candidate, scope=None):
-    """Photometry and geometry must not trade away held-out evidence."""
+def nonregression(baseline, candidate, scope=None, *, pixel_tolerance=.001, iou_tolerance=1e-5):
+    """Check meaningful geometric changes on the same comparison evidence."""
     failures = []
     improved = False
     for split in ('train', 'validation'):
@@ -493,10 +511,10 @@ def nonregression(baseline, candidate, scope=None):
         if new['behind_camera'] > old['behind_camera']:
             failures.append(split + ' points behind camera')
         if split == 'train':
-            improved |= new['rmse_px'] < old['rmse_px'] - 1e-06
-            if new['rmse_px'] > old['rmse_px'] + 1e-06:
+            improved |= new['rmse_px'] < old['rmse_px'] - pixel_tolerance
+            if new['rmse_px'] > old['rmse_px'] + pixel_tolerance:
                 failures.append('train reprojection regressed')
-        elif new['rmse_px'] > old['rmse_px'] + 1e-06:
+        elif new['rmse_px'] > old['rmse_px'] + pixel_tolerance:
             failures.append('holdout reprojection regressed')
     old_rows = {r['image']: r for r in baseline['images']}
     if set(old_rows) != {r['image'] for r in candidate['images']}:
@@ -514,29 +532,29 @@ def nonregression(baseline, candidate, scope=None):
             for key in ('landmark_rmse_px', 'boundary_chamfer_px', 'center_error_px'):
                 a = previous.get(key)
                 b = obj.get(key)
-                if a is not None and (b is None or ((row['split'] == 'validation' or (scope and obj['object'] != scope['target_object'])) and b > a + 1e-06)):
+                if a is not None and (b is None or ((row['split'] == 'validation' or (scope and obj['object'] != scope['target_object'])) and b > a + pixel_tolerance)):
                     failures.append('Object geometry regressed or evidence lost: ' + obj['object'] + ' ' + key)
                 if row['split'] == 'train' and a is not None and (b is not None):
-                    improved |= b < a - 1e-06
-            if (row['split'] == 'validation' or (scope and obj['object'] != scope['target_object'])) and previous.get('iou') is not None and (obj.get('iou') is None or obj['iou'] < previous['iou'] - 1e-06):
+                    improved |= b < a - pixel_tolerance
+            if (row['split'] == 'validation' or (scope and obj['object'] != scope['target_object'])) and previous.get('iou') is not None and (obj.get('iou') is None or obj['iou'] < previous['iou'] - iou_tolerance):
                 failures.append('Object IoU regressed: ' + obj['object'])
         if row['split'] == 'train':
-            improved |= row['mae'] < old['mae'] - 1e-06
             continue
-        if row['mae'] > old['mae'] + 1e-06:
-            failures.append('holdout MAE regressed: ' + row['image'])
         old_masks = {r['object']: r for r in old['silhouettes']}
         for mask in row['silhouettes']:
-            previous = old_masks[mask['object']]
-            if mask['iou'] < previous['iou'] - 1e-06:
+            previous = old_masks.get(mask['object'])
+            if previous is None:
+                failures.append('Silhouette evidence changed')
+                continue
+            if mask['iou'] < previous['iou'] - iou_tolerance:
                 failures.append('holdout silhouette regressed: ' + mask['object'])
-            if previous['center_error_px'] is not None and (mask['center_error_px'] is None or mask['center_error_px'] > previous['center_error_px'] + 1e-06):
+            if previous['center_error_px'] is not None and (mask['center_error_px'] is None or mask['center_error_px'] > previous['center_error_px'] + pixel_tolerance):
                 failures.append('holdout center error regressed')
     if scope and set(scope['allow']) & {'pose', 'dimensions', 'visual', 'collision'}:
-        geometric_gain = any((o.get(k) is not None and n.get(k) is not None and (n[k] < o[k] - 1e-06) for row in candidate['images'] if row['split'] == 'train' for n in row.get('objects', []) if n['object'] == scope['target_object'] for o in old_rows.get(row['image'], {}).get('objects', []) if o['object'] == n['object'] for k in ('landmark_rmse_px', 'boundary_chamfer_px', 'center_error_px')))
+        geometric_gain = any((o.get(k) is not None and n.get(k) is not None and (n[k] < o[k] - pixel_tolerance) for row in candidate['images'] if row['split'] == 'train' for n in row.get('objects', []) if n['object'] == scope['target_object'] for o in old_rows.get(row['image'], {}).get('objects', []) if o['object'] == n['object'] for k in ('landmark_rmse_px', 'boundary_chamfer_px', 'center_error_px')))
         if not geometric_gain:
             failures.append('Scoped geometry requires object evidence improvement; global MAE alone is insufficient')
     if not improved:
         failures.append('No train improvement')
-    return {'passed': not failures, 'failures': failures, 'policy': 'train improvement and independent holdout nonregression; not final acceptance'}
+    return {'passed': not failures, 'failures': failures, 'policy': 'train improvement and held-out comparison nonregression'}
 

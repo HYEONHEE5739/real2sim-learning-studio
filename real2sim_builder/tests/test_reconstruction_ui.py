@@ -2,72 +2,6 @@ import os
 import subprocess
 from pathlib import Path
 
-def test_scene_prepare_literal_prompt_to_fake_codex_and_fresh_ui_restore(tmp_path):
-    """Real Qt save/reopen and Backend handoff; only the CLI answer is Fake."""
-    from real2sim_builder.project import Project,Candidate
-    from real2sim_builder.files import read,write,sha
-    from real2sim_builder.evidence import save_scene_memo
-    from real2sim_builder.authoring import modeling_tasks,run_codex_modeling
-    from real2sim_builder.object_assets import register_object_asset
-    from test_object_assets import asset_fixture
-    from test_scene_memo_contract import reply_for,fake_cli
-    from PIL import Image
-    p=Project.create(tmp_path/'scenes','UI memo');other=Project.create(tmp_path/'scenes','other')
-    save_scene_memo(other,'Other Scene: blue block only.')
-    image=tmp_path/'photo.png';Image.new('RGB',(40,30),'white').save(image)
-    asset=register_object_asset(p,asset_fixture(tmp_path/'asset'),asset_id='cups')
-    config={'candidate':'memo_ui','scene_state_id':'selected_capture_batch','objects':{
-        n:{'prompt':'cup','role':'receptacle','asset_group':'cups','asset_manifest':asset['manifest'],
-           'asset_group_relation':{'provenance':'estimated','status':'PROPOSED','source':'visual_inference','evidence':['prior photo guess']}}for n in('cup_left','cup_right')}}
-    write(p.root/'input/reconstruction.yaml',config)
-    text='先の説明を修正。\r\n오른쪽 컵 두 개는 똑같아. 💜\n'
-    ui_code='''
-import sys
-from pathlib import Path
-from PyQt6.QtWidgets import QApplication
-from robot_learning_workbench.ui.scene_inputs import SceneInputs
-from robot_learning_workbench.scene_preparation import scene_details,save_inputs
-from real2sim_builder.ui_reconstruction import ReconstructionDialog
-ReconstructionDialog.refresh_account=lambda self:None
-app=QApplication([]);root=Path(sys.argv[1]);panel=SceneInputs(root.parent.parent)
-if sys.argv[2]=='save':
- panel.load(scene_details(root));panel.pending=[sys.argv[3]]
- panel.notes.setPlainText('先の説明を修正。\\n오른쪽 컵 두 개는 똑같아. 💜\\n')
- saved=[]
- panel.saveRequested.connect(lambda files,text:saved.append(save_inputs(root,files,text)))
- panel.request_save();assert len(saved)==1 and len(saved[0]['inputs'])==1
-else:
- data=scene_details(root);panel.load(data)
- assert panel.note_text()=='先の説明を修正。\\r\\n오른쪽 컵 두 개는 똑같아. 💜\\n'
- panel.saveRequested.connect(lambda files,text:save_inputs(root,files,text));panel.request_save()
- d=ReconstructionDialog(root,sys.executable);config=d.configuration()
- assert config['scene_state_id']=='selected_capture_batch'
- assert set(config['objects'])=={'cup_left','cup_right'}
- assert all(s['asset_manifest']for s in config['objects'].values())
- assert config['objects']['cup_left']['asset_group_relation']['source']=='user_memo'
- d.close()
-assert not any(n.split('.')[0]in('mujoco','torch','pxr','isaaclab')for n in sys.modules)
-panel.close()
-'''
-    env=dict(os.environ,QT_QPA_PLATFORM='offscreen',XDG_CONFIG_HOME=str(tmp_path/'qt-settings'));env.pop('PYTHONHOME',None)
-    qt=Path('workbench_runs/runtime/qt/bin/python3.11').absolute()
-    result=subprocess.run([str(qt),'-B','-c',ui_code,str(p.root),'save',str(image)],env=env,capture_output=True,text=True,timeout=15)
-    assert result.returncode==0,result.stdout+result.stderr
-    # Preserve mixed line endings when loading an existing text file in Qt.
-    save_scene_memo(p,text);c=Candidate.create(p,'memo_ui')
-    # Current memo differs from the old interpretation: execution must request Codex.
-    config['scene_analysis']={'memo_sha256':'old'}
-    modeling_tasks(c,config,{})
-    fake=tmp_path/'fake_codex';fake_cli(fake,text,__import__('json').dumps(reply_for(text)))
-    run_codex_modeling(c,executable=fake,timeout_s=10)
-    before={f.relative_to(c.root).as_posix():sha(f)for f in (c.root/'modeling/codex').rglob('*')if f.is_file()}
-    result=subprocess.run([str(qt),'-B','-c',ui_code,str(p.root),'restore'],env=env,capture_output=True,text=True,timeout=15)
-    assert result.returncode==0,result.stdout+result.stderr
-    assert (p.root/'input/scene_memo.txt').read_bytes()==text.encode()
-    assert before=={f.relative_to(c.root).as_posix():sha(f)for f in (c.root/'modeling/codex').rglob('*')if f.is_file()}
-    assert (other.root/'input/scene_memo.txt').read_text()=='Other Scene: blue block only.'
-
-
 
 def qt_check(tmp_path,code):
     setup='''
@@ -99,7 +33,7 @@ initial=owner.scene
 initial['reconstruction_state']={'input_image_ids':['seen_side','seen_wrist']}
 owner.save(initial)
 identity={'scene_id':p.info['id'],'revision':'agent-review','manifest_sha256':'a'*64}
-write(owner.root/'reconstruction.json',{'pipeline':'codex-first/2','review_package':{'identity':identity}})
+write(owner.root/'reconstruction.json',{'pipeline':'codex-workspace/1','review_package':{'identity':identity}})
 write(p.root/'sealed.json',{})
 for camera in ('side','wrist'):(p.root/(camera+'.png')).touch()
 images=[{'id':camera,'snapshot_id':'fresh_capture','camera':camera,'scene_state_id':'layout',
@@ -230,6 +164,7 @@ evidence=p.evidence;evidence['images']=[{'id':'pair_side','snapshot_id':'chosen'
  'runtime_baseline':{'scene_identity':identity,'workspace_context':{'content_sha256':'a'*64}}}]
 write(p.root/'input/evidence.yaml',evidence)
 from PyQt6.QtWidgets import QSpinBox
+d._refit_selection=lambda:{'scene_state_id':'layout','source_identity':identity,'capture_ids':['chosen']}
 d.refit=True;d.rounds=QSpinBox();d.rounds.setValue(2);d.capture_ids=['chosen'];d.source_identity=identity
 d.launch();assert commands[1][0]=='refit-pairs' and '--run-modeling' not in commands[1]
 assert read(Path(commands[1][commands[1].index('--config')+1]))['refit_capture_ids']==['chosen']
@@ -293,7 +228,7 @@ def test_agent_failure_reports_actionable_account_status(tmp_path):
 d=ui.ReconstructionDialog(p.root,sys.executable)
 d.show_report({'status':'FAILED','error_code':'USAGE_LIMIT'})
 assert '계정 전환'in d.summary.toPlainText()
-d.show_report({'status':'STOPPED'});assert '이어서 실행'in d.summary.toPlainText()
+d.show_report({'status':'STOPPED','pipeline':'codex-workspace/1'});assert '이어서 실행'in d.summary.toPlainText()
 d.close()
 ''')
 
@@ -342,7 +277,8 @@ d.close()
 def test_failed_launch_never_reuses_previous_success_report(tmp_path):
     qt_check(tmp_path,'''
 d=ui.ReconstructionDialog(p.root,sys.executable)
-path=p.root/'scratch/agent'/d.candidate_name/'reconstruction.json';write(path,{'status':'VISUAL_DRAFT_REVIEWED'})
+path=p.root/'scratch/agent'/d.candidate_name/'reconstruction.json'
+write(path,{'pipeline':'codex-workspace/1','status':'DRAFT_READY'})
 d.report_mtime=path.stat().st_mtime_ns;d.finished(1)
 assert '실행 실패'in d.summary.toPlainText()and '완료'not in d.summary.toPlainText()
 d.close()
@@ -356,8 +292,8 @@ c=Candidate.create(p,'earlier');p.update(candidate='earlier')
 write(p.root/'input/reconstruction.yaml',{'candidate':'earlier','scene_state_id':'old'})
 # The latest layout is still usable when its Capture is explicitly selected.
 identity={'scene_id':'source','revision':'rev','manifest_sha256':'a'*64}
-evidence=p.evidence;evidence['images']=[{'id':'pair_side','snapshot_id':'latest','scene_state_id':'new',
- 'runtime_baseline':{'scene_identity':identity,'workspace_context':{'content_sha256':'a'*64}}}];write(p.root/'input/evidence.yaml',evidence)
+import real2sim_builder.automation as automation
+automation.select_refit_pairs=lambda *args, **kwargs:{'scene_state_id':'new','source_identity':identity,'capture_ids':['latest']}
 d=ui.ReconstructionDialog(p.root,sys.executable,refit=True,capture_ids=['latest'])
 name=d.candidate_name;assert name!='earlier'and d.configuration()['scene_state_id']=='new'
 c=Candidate.create(p,name);info=c.info;info['source_revision']={'identity':identity};write(c.root/'candidate.json',info)
@@ -373,7 +309,7 @@ def test_agent_ui_opens_existing_visual_record(tmp_path):
     qt_check(tmp_path,'''
 d=ui.ReconstructionDialog(p.root,sys.executable)
 assert hasattr(d,'evidence_button')
-assert len(d.stage_labels)==5 and d.summary.isHidden()
+assert len(d.stage_labels)==3 and d.summary.isHidden()
 assert not hasattr(d,'usage_timer') and 'Native' in d.stage_labels['fitting'][1]
 from real2sim_builder.candidate import Candidate
 from real2sim_builder.visual_evidence import record
@@ -389,7 +325,7 @@ d.close()
 def test_agent_progress_tracks_elapsed_time_and_requires_account(tmp_path):
     qt_check(tmp_path,'''
 d=ui.ReconstructionDialog(p.root,sys.executable)
-assert len(d.stage_labels)==5 and d.summary.isHidden()
+assert len(d.stage_labels)==3 and d.summary.isHidden()
 assert not hasattr(d,'usage_timer')
 commands=[];d.start_cli=lambda args:commands.append(args)
 d.pending_start=True
@@ -397,14 +333,14 @@ d.account_result({'snapshot':{'version':'test','logged_in':False,'account':{},'m
 assert not commands and '로그인' in d.summary.toPlainText()
 d.busy=lambda:True
 d.started_at=100.0;clock=[130.0];ui.time.monotonic=lambda:clock[0]
-for stage,key in [('CODEX ANALYSIS','analysis'),('CODEX_MODELING','modeling'),
-                  ('SCENE_COMPOSITION','camera'),('FITTING','fitting'),('CHECKPOINT','checkpoint')]:
+for stage,key in [('AGENT_INPUTS','analysis'),('AGENT_WORKSPACE','analysis'),
+                  ('WORKSPACE_VALIDATION','fitting'),('CHECKPOINT','checkpoint')]:
  p.update(status='RUNNING',stage=stage)
  d.update_progress()
  assert d.stage_labels[key][0].text().startswith('●')
  assert '현재 단계 00:00' in d.elapsed.text()
  clock[0]+=2;d.update_progress();assert '현재 단계 00:02' in d.elapsed.text()
-assert '이번 실행 00:40' in d.elapsed.text()
+assert '이번 실행 00:38' in d.elapsed.text()
 d.busy=lambda:False;d.close()
 ''')
 
@@ -435,7 +371,7 @@ fresh=p.root/'scratch/agent/auto_002'
 assert (fresh/'candidate.json').is_file() and not (fresh/'reconstruction/simfoundry/cache.json').exists()
 assert read(p.root/'working/control.json')['command']=='resume'
 assert cache.read_bytes()==before and not d.resume.isEnabled()
-write(fresh/'reconstruction.json',{'pipeline':'codex-first/2','status':'STOPPED'})
+write(fresh/'reconstruction.json',{'pipeline':'codex-workspace/1','status':'STOPPED'})
 p.update(candidate='auto_002')
 d.close()
 d=ui.ReconstructionDialog(p.root,sys.executable)
@@ -559,15 +495,21 @@ def test_agent_history_resumes_agent_and_keeps_historical_candidate_read_only(tm
 from real2sim_builder.candidate import Candidate
 old=Candidate.create(p,'auto_001')
 write(old.root/'reconstruction/simfoundry/cache.json',{})
-write(old.root/'reconstruction.json',{'pipeline':'simfoundry/1','status':'STOPPED','failed_stage':5})
+write(old.root/'reconstruction.json',{'pipeline':'codex-first/2','status':'STOPPED'})
 agent=Candidate.create(p,'auto_002')
-write(agent.root/'reconstruction.json',{'pipeline':'codex-first/2','status':'STOPPED'})
+write(agent.root/'reconstruction.json',{'pipeline':'codex-workspace/1','status':'STOPPED'})
 p.update(candidate=agent.name)
 d=ui.ReconstructionDialog(p.root,sys.executable)
 assert 'Agent Real2Sim' in d.windowTitle() and d.candidate.currentData()==agent.name
 assert d.resume.isEnabled()
 d.candidate.setCurrentIndex(d.candidate.findData(old.name))
 assert not d.resume.isEnabled() and '이전 Reconstruction' in d.current.text()
+try:
+    d.launch()
+except ValueError as error:
+    assert '이전 Reconstruction' in str(error)
+else:
+    raise AssertionError('Retired Candidate must not launch')
 d.candidate.setCurrentIndex(d.candidate.findData(agent.name))
 assert d.resume.isEnabled()
 d.close()

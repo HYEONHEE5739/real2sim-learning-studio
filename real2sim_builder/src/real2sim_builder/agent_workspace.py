@@ -10,7 +10,7 @@ from pathlib import Path
 import shutil
 import subprocess
 
-from .editing import PROTECTED, apply, preserve, remodelable
+from .editing import PROTECTED, apply, preserve, primitive_trial, remodelable
 from .files import digest, read, sha, write
 from .object_assets import instance_operation, register_object_asset
 from .scene import identifier, local_path, validate, value
@@ -94,6 +94,9 @@ def _asset_operation(project, submission, catalogue, memo, used_witnesses, name,
             if dimensions and dimensions['value'] != prior_dimensions['value']:
                 raise ValueError('Conflicting existing measured axes: ' + name)
             dimensions = prior_dimensions
+        elif (dimensions is None and obj['dimensions'].get('provenance') == 'estimated'
+              and obj['dimensions'].get('value') and obj['dimensions'].get('evidence')):
+            dimensions = obj['dimensions']
         generation = 'review_' + digest([name, closure, dimensions, sha(blend) if blend else None])
         record = register_object_asset(project, source, asset_id=identifier(spec.get('asset_id', name)),
                                        dimensions=dimensions, blend=blend, generation_id=generation,
@@ -113,11 +116,11 @@ def _asset_operation(project, submission, catalogue, memo, used_witnesses, name,
     return operation, receipt
 
 
-def compile_scene(project, seed, submission, catalogue, memo, *, draft=False):
+def compile_scene(project, seed, submission, catalogue, memo, *, draft=False, previous_draft=None):
     """Use the existing Scene data model without prescribing how it was made."""
     bundle = read(submission)
-    if not isinstance(bundle, dict) or set(bundle) - {'scene', 'assets', 'needs', 'decision'}:
-        raise ValueError('Submit a mapping with scene, optional assets and needs')
+    if not isinstance(bundle, dict) or set(bundle) - {'scene', 'assets', 'needs', 'decision', 'landmarks', 'remove_objects'}:
+        raise ValueError('Unexpected Scene submission fields')
     scene = bundle['scene']
     if not isinstance(scene, dict):
         raise ValueError('Submit one canonical Scene object')
@@ -208,12 +211,16 @@ def compile_scene(project, seed, submission, catalogue, memo, *, draft=False):
                 preserve(old, obj, name)
             elif not remodelable(scene, obj) or obj.get('object_asset') or not obj.get('collision_enabled', True):
                 raise ValueError('New objects require owned geometry with explicit Collision intent')
+            if old is None:
+                physics = obj.setdefault('physics', {})
+                for field in ('mass_kg', 'friction'):
+                    physics.setdefault(field, value(None))
             _protect_provenance(old, obj, name)
             if old == obj and spec is None:
                 built.append(obj)
                 continue
-            if old is None and spec is None:
-                raise ValueError('Object geometry has not been submitted')
+            if old is None and spec is None and not primitive_trial(obj):
+                raise ValueError('New objects need a registered asset or a draft primitive with matching or unresolved Collision')
             # Validate each editable instance with its actual frames and asset namespace.
             one = {**empty(name), 'frames': scene['frames'], 'assets': scene['assets'], 'objects': [obj]}
             if spec is not None:
@@ -227,6 +234,8 @@ def compile_scene(project, seed, submission, catalogue, memo, *, draft=False):
                 receipts.append(receipt)
                 if receipt.get('measurement_issue'):
                     needs.append(receipt['measurement_issue'])
+                if discrepancy := operation['dimension_record'].get('estimate_discrepancy'):
+                    needs.append(f'Object {name}: {discrepancy["warning"]}')
                 if operation['collision']['type'] == 'unknown':
                     needs.append(f'Object {name}: Visual saved. Native Physics requires Collision geometry.')
             else:
@@ -240,6 +249,7 @@ def compile_scene(project, seed, submission, catalogue, memo, *, draft=False):
             if old is not None:
                 built.append(old)
     scene['objects'] = built
+    removals = check_trial_removals(seed, previous_draft, {obj['id'] for obj in built}, bundle.get('remove_objects', {}))
     if scene.get('geometry_constraints') != seed.get('geometry_constraints'):
         original = seed.get('geometry_constraints', {})
         try:
@@ -258,12 +268,111 @@ def compile_scene(project, seed, submission, catalogue, memo, *, draft=False):
             if original:
                 scene['geometry_constraints'] = original
     validate(scene, project.root)
+    needs.extend(f'Trial removal {name}: {reason}' for name, reason in removals.items())
     return scene, needs, receipts
+
+
+def check_trial_removals(seed, prior, proposed, removals):
+    if not isinstance(removals, dict) or any(not isinstance(reason, str) or not reason.strip()
+                                            for reason in removals.values()):
+        raise ValueError('Remove each temporary object with an explicit reason')
+    if prior is None:
+        # Local previews always start from the frozen seed. The host checks the
+        # claimed removal against its saved draft before publishing.
+        if removals.keys() & ({obj['id'] for obj in seed['objects']} | proposed):
+            raise ValueError('Only prior temporary instances can be removed')
+        return removals
+    original = {obj['id'] for obj in seed['objects']}
+    temporary = {obj['id']:obj for obj in prior['objects'] if obj['id'] not in original}
+    missing = temporary.keys() - proposed
+    if missing != removals.keys():
+        raise ValueError('List omitted temporary instances and their reasons in remove_objects')
+    from .scene import support_relations
+    support = support_relations(prior)
+    confirmed = {name for name, row in support.items() if row['status'] == 'CONFIRMED'} | {
+        row['support'] for row in support.values() if row['status'] == 'CONFIRMED'}
+    workflow = prior.get('workflow', {})
+    task_objects = {workflow.get('support_surface'), workflow.get('reset', {}).get('support_object')}
+    task_objects.update(workflow.get('object_physics', {}))
+    task_objects.update(workflow.get('roles', {}))
+    task_objects.update(task.get(key) for task in workflow.get('tasks', []) for key in ('pick', 'place'))
+    for name, obj in temporary.items():
+        if name not in missing:
+            continue
+        if (not remodelable(prior, obj) or obj.get('object_asset', {}).get('user_selected')
+                or name in confirmed or name in task_objects):
+            raise ValueError('Cannot remove a protected or task-referenced instance: ' + name)
+        preserve(obj, None, name)
+    return removals
+
+
+def bind_trial_landmarks(project, scene, context, proposals, *, prior=None):
+    """Bind Agent correspondences to original training pixels and a fixed geometry basis."""
+    import numpy as np
+    from .observations import landmark_geometry_digest, landmark_in_scope, source_record_digest
+
+    if not isinstance(proposals, list):
+        raise ValueError('landmarks must be a list of training correspondences')
+    layer = copy.deepcopy((prior or scene).get('derived_observations', {}))
+    if not proposals:
+        if layer:
+            scene['derived_observations'] = layer
+        return
+    images = {row['id']:row for row in project.read_evidence(image_ids=set(context['training_ids']))['images']}
+    objects = {obj['id']:obj for obj in scene['objects']}
+    points = layer.setdefault('landmarks', [])
+    sources = layer.setdefault('sources', [])
+    for proposal in proposals:
+        if not isinstance(proposal, dict) or proposal.keys() - {
+            'image_id', 'source_image_sha256', 'uv_px', 'point_m', 'object_id', 'frame', 'description', 'sigma_px'
+        }:
+            raise ValueError('Unexpected landmark fields')
+        name = proposal.get('image_id')
+        image = images.get(name)
+        binding = scene['view_registrations'].get(name)
+        if not image or image.get('split') != 'train' or not binding:
+            raise ValueError('Landmark requires a registered training image')
+        if (image['sha256'] != proposal.get('source_image_sha256')
+                or sha(local_path(project.root, image['path'])) != image['sha256']):
+            raise ValueError('Landmark source RGB SHA differs')
+        reason = proposal.get('description')
+        uv, point = (np.asarray(proposal.get(key), float) for key in ('uv_px', 'point_m'))
+        sigma = float(proposal.get('sigma_px', 3))
+        if (not isinstance(reason, str) or not reason.strip() or uv.shape != (2,) or not np.isfinite(uv).all()
+                or np.any(uv < 0) or np.any(uv >= image['resolution']) or point.shape != (3,)
+                or not np.isfinite(point).all() or not np.isfinite(sigma) or sigma <= 0):
+            raise ValueError('Landmark needs original-grid pixels, finite local coordinates and an evidence description')
+        row = {'observation':name, 'camera':image['camera'], 'split':'train', 'provenance':'derived',
+               'source_image_sha256':image['sha256'], 'uv':uv.tolist(), 'point_m':point.tolist(),
+               'geometry_basis':'agent_visual_model', 'evidence':[reason], 'sigma_px':sigma,
+               'weight':1., 'physical_verified':False}
+        if 'object_id' in proposal and 'frame' not in proposal:
+            obj = objects.get(proposal['object_id'])
+            if not obj or obj['dimensions']['value'] is None or obj['pose']['value'] is None or obj['visual']['type'] == 'unknown':
+                raise ValueError('Landmark requires an existing, placed Object model')
+            row.update(object=obj['id'], geometry_sha256=landmark_geometry_digest(obj))
+        elif 'object_id' not in proposal and proposal.get('frame') in scene['frames']:
+            row['frame'] = proposal['frame']
+        else:
+            raise ValueError('Landmark requires one Object or one local frame')
+        if not landmark_in_scope(scene, {**image, 'comparison_scope':binding['comparison_scope']}, row):
+            raise ValueError('Landmark is outside the observation layout scope')
+        source = {'image_id':name, 'scene_state_id':image['scene_state_id'], 'source_image_sha256':image['sha256'],
+                  'image_record_sha256':source_record_digest(image)}
+        if source not in sources:
+            sources.append(source)
+        identity = ('observation', 'object', 'frame', 'point_m', 'geometry_sha256')
+        old = next((item for item in points if all(item.get(key) == row.get(key) for key in identity)), None)
+        if old is not None and old['uv'] != row['uv']:
+            raise ValueError('Existing landmark correspondence is immutable')
+        if old is None:
+            points.append(row)
+    scene['derived_observations'] = layer
 
 
 def bind_observations(project, scene, context, *, training_only=False):
     from .authoring import bind_scene_views
-    from .observations import alignment_observation, camera_type, view_quality_reasons
+    from .observations import alignment_observation, camera_type, rechecked_blur_images, view_quality_reasons
     from .scene import camera_is_mounted
 
     scene = copy.deepcopy(scene)
@@ -273,9 +382,9 @@ def bind_observations(project, scene, context, *, training_only=False):
         selected.update(context['comparison_ids'])
     cameras = {camera['id']: camera for camera in scene['cameras']}
     needs = []
-    for image in project.read_evidence(image_ids=selected)['images']:
-        if image['id'] not in selected:
-            continue
+    images = project.read_evidence(image_ids=selected, raw_image_ids=context.get('fresh_render_image_ids', ()))['images']
+    rechecked = rechecked_blur_images(project, images)
+    for image in images:
         camera = cameras.get(image['camera'])
         if not camera or any(camera[key]['value'] is None for key in ('K', 'pose', 'distortion')):
             needs.append(image['id'] + ': Camera pose and K required')
@@ -310,8 +419,9 @@ def bind_observations(project, scene, context, *, training_only=False):
                     or row.get('mapping_sha256') != model.get('mapping', {}).get('sha256')):
                 needs.append(image['id'] + ': Capture Robot/Mapping differs')
                 continue
-        if view_quality_reasons(image):
-            needs.append(image['id'] + ': ' + ', '.join(view_quality_reasons(image)))
+        reasons = view_quality_reasons(image, rechecked=rechecked)
+        if reasons:
+            needs.append(image['id'] + ': ' + ', '.join(reasons))
             continue
         if not context['refit']:
             if kind == 'external':
@@ -319,7 +429,7 @@ def bind_observations(project, scene, context, *, training_only=False):
             else:
                 camera['camera_type'] = kind
         try:
-            bind_scene_views(scene, [image], context['scene_state'], context['capture_layouts'])
+            bind_scene_views(scene, [image], context['scene_state'], context['capture_layouts'], rechecked=rechecked)
         except ValueError as error:
             if context['refit']:
                 raise
@@ -335,7 +445,7 @@ def bind_observations(project, scene, context, *, training_only=False):
 
 
 def view_coverage_issues(images, observed):
-    """Flag unusable full Scene renders before any photometric comparison."""
+    """Explain missing objects and close-up views in Native comparisons."""
     needs = []
     for row in images:
         masks = row.get('sim_silhouettes')
@@ -346,25 +456,38 @@ def view_coverage_issues(images, observed):
         missing = set(observed.get(name, ())) - {key for key, count in counts.items() if count}
         if missing:
             needs.append(name + ': observed objects absent in the render: ' + ', '.join(sorted(missing)))
-        if len(counts) > 1:
-            width, height = row['resolution']
-            if not any(counts.values()) or max(counts.values()) == width * height:
-                needs.append(name + ': full Scene view is empty or entirely occluded by one surface')
+        width, height = row['resolution']
+        if not any(counts.values()) or max(counts.values()) == width * height:
+            needs.append(name + ': full Scene view is empty or entirely occluded by one surface')
     return needs
 
 
 def freeze_inputs(project, seed, context, workspace, catalogue):
     """Copy verified bytes into a portable, read-only input Project for trials."""
+    from mimetypes import guess_type
     from .export import verify_native_closure
     from .object_assets import list_object_assets
 
     inputs = workspace / 'inputs'
     trial = inputs / 'scenes' / 'experiment'
     copied = {}
+    from .evidence import sdk_reference_image
+    registered = project.read_evidence(resolve=False)
+    registered['images'] = [sdk_reference_image(row) for row in registered['images']]
+    reserved = set(context.get('reserved_reference_ids', ())) | set(context.get('comparison_ids', ()))
+    private = [row for row in registered['images'] if row.get('id') in reserved or row.get('split') == 'validation']
+    private_rgb = {row['sha256'] for row in private if row.get('sha256')}
+    private_groups = {row['group_id'] for row in private if row.get('group_id')}
+    private.extend(row for row in registered['images'] if row.get('sha256') in private_rgb
+                   or row.get('group_id') in private_groups)
+    private_paths = {row[key] for row in private for key in ('path', 'original_path', 'source_video') if row.get(key)}
+    private_shas = {row[key] for row in private for key in ('sha256', 'source_video_sha256') if row.get(key)}
 
     def freeze(relative, expected=None):
         source = local_path(project.root, relative)
         actual = sha(source)
+        if relative in private_paths or actual in private_shas:
+            raise ValueError('Reference overlaps reserved imagery')
         if expected and actual != expected:
             raise ValueError('Frozen source SHA differs: ' + relative)
         if copied.get(relative) == actual:
@@ -418,6 +541,51 @@ def freeze_inputs(project, seed, context, workspace, catalogue):
             draw.text((x + 8, y + 237), f'View {index + 1}: {row["camera"]}', fill='white')
         sheet.save(inputs / 'phone_views.png')
     subset = {'images': images, 'motions': [], 'videos': [], 'landmarks': [], 'masks': []}
+    optional_issues = []
+    for kind in ('documents', 'robot_inputs', 'videos'):
+        for row in registered.get(kind, []):
+            if row.get('split', 'train') != 'train' or row.get('role') == 'unbound_sdk_camera_observation':
+                continue
+            relative = row['path']
+            try:
+                source = local_path(project.root, relative)
+                if not source.is_relative_to(project.root / 'input'):
+                    raise ValueError('Optional references must be registered Project inputs')
+                if relative in private_paths or (row.get('sha256') or sha(source)) in private_shas:
+                    continue
+                if source.suffix.lower() in ('.urdf', '.obj', '.usd', '.usda', '.usdc', '.mjcf', '.xml'):
+                    closure = verify_native_closure(project.root, source)
+                    if any(os.path.relpath(path, project.root) in private_paths or sha(path) in private_shas
+                           for path in closure):
+                        continue
+                    freeze_native(row)
+                else:
+                    freeze(relative, row.get('sha256'))
+            except (ValueError, OSError, RuntimeError) as error:
+                optional_issues.append(f'{Path(relative).name}: {error}')
+                continue
+            record = {**row, 'sha256':copied[relative], 'source':row.get('source') or relative,
+                      'file_type':source.suffix.lower().lstrip('.'),
+                      'media_type':guess_type(relative)[0] or 'application/octet-stream'}
+            if kind == 'videos':
+                frame_ids = []
+                for frame in registered['images']:
+                    if not (frame.get('source_video') == relative or frame.get('source_video_sha256') == copied[relative]):
+                        continue
+                    if frame.get('id') in reserved or frame.get('split', 'train') != 'train':
+                        continue
+                    try:
+                        freeze(frame['path'], frame['sha256'])
+                    except (ValueError, OSError) as error:
+                        optional_issues.append(f'{Path(frame["path"]).name}: {error}')
+                        continue
+                    frame_ids.append(frame['id'])
+                    if all(image['id'] != frame['id'] for image in images):
+                        images.append({k:frame[k] for k in ('id','path','sha256','resolution','camera','split',
+                                       'scene_state_id','timestamp','video_frame_index') if k in frame}
+                                      | {'role':'scene_video_frame', 'source_video':relative})
+                record['frame_ids'] = frame_ids
+            subset.setdefault(kind, []).append(record)
     # Capture comparison guards belong to the host verifier only.
     training_paths = {row['path'] for row in images if row['id'] in training}
     for key in ('landmarks', 'masks'):
@@ -457,8 +625,10 @@ def freeze_inputs(project, seed, context, workspace, catalogue):
     write(trial / 'working/state.json', {'status': 'DRAFT', 'stage': None, 'iteration': 0})
     write(trial / 'input/evidence.yaml', subset)
     write(inputs / 'scene.json', seed)
-    write(inputs / 'context.json', {**context, 'comparison_ids': [],
-          'input_image_ids': [row['id'] for row in images], 'catalogue': catalogue})
+    exposed = {key:item for key,item in context.items() if key != 'reserved_reference_ids'}
+    write(inputs / 'context.json', {**exposed, 'comparison_ids': [], 'reference_issues':optional_issues,
+          'input_image_ids': [row['id'] for row in images], 'catalogue': catalogue,
+          'references': {kind:subset.get(kind, []) for kind in ('documents','robot_inputs','videos')}})
     write(inputs / 'library.json', [
         {key: row[key] for key in ('manifest', 'asset_id', 'version', 'entry', 'dimensions', 'collision_status')}
         for row in list_object_assets(project) if row['manifest'] in catalogue])
@@ -479,15 +649,16 @@ def trial_result(workspace, submission, label, *, physics_steps=0, phone_views=(
     if not trial.exists():
         shutil.copytree(inputs, trial)
     project = Project(trial / 'scenes/experiment', read_only=False)
-    draft, needs, assets = compile_scene(project, read(inputs / 'scene.json'),
-                                        owned_file(work, submission), context['catalogue'], context['memo'],
-                                        draft=not context['refit'])
+    submission = owned_file(work, submission)
+    draft, needs, assets = compile_scene(project, read(inputs / 'scene.json'), submission,
+                                        context['catalogue'], context['memo'], draft=True)
     if phone_views:
         if set(phone_views) - set(context.get('phone_reference_ids', ())):
             raise ValueError('Phone preview requires a frozen phone image ID')
         context = {**context, 'scene_state': context['phone_reference_state'],
                    'training_ids': list(phone_views), 'capture_layouts': []}
     draft, missing = bind_observations(project, draft, context, training_only=True)
+    bind_trial_landmarks(project, draft, context, read(submission).get('landmarks', []))
     renderable, omitted = partial_render_scene(draft, visual_only=True)
     folder = work / 'experiments' / label
     folder.mkdir(parents=True, exist_ok=False)
@@ -608,6 +779,8 @@ def _execute_session(candidate, work, attempt, deadline, *, continuation=False, 
             'You control the modeling, execution and comparison strategy. Use shell and image viewing. '
             'Create, run, and revise your own stage-independent scripts here. '
             'Read inputs/context.json, inputs/scene.json and inputs/library.json. '
+            'Use the registered documents, robot/model references and videos in context.references when relevant. '
+            'Their paths are relative to inputs/scenes/experiment. Video frames are appearance evidence. '
             + ('Read continuation.json, WORKLOG.md and feedback.json when present. Resume from the existing scripts, '
                'geometry, renders and hypotheses. Reuse checked work and continue the open experiments. ' if continuation else '')
             + 'Open available experiment images and use the evidence to revise the proposal. '
@@ -632,9 +805,8 @@ def _execute_session(candidate, work, attempt, deadline, *, continuation=False, 
             '--json', '--output-last-message', str(attempt / 'answer.txt'),
             '--enable', 'shell_tool', '--enable', 'view_image', *options,
         ]
-        for feature in codex_cli.VISUAL_DISABLED_FEATURES:
-            if feature not in ('shell_tool', 'view_image', 'code_mode_host'):
-                command.extend(('--disable', feature))
+        for feature in codex_cli.WORKSPACE_DISABLED_FEATURES:
+            command.extend(('--disable', feature))
         images = []
         attachments = context['attachments']
         if (inputs / 'phone_views.png').is_file():
@@ -725,10 +897,14 @@ def _workspace_files(folder):
     return result
 
 
-def _initial_captures(images, requested, layout, layouts, held):
-    from .observations import camera_type, view_quality_reasons
+def _initial_captures(images, requested, layout, layouts, held, *, project=None):
+    from .observations import camera_type, rechecked_blur_images, view_quality_reasons
 
     groups, eligible, excluded = {}, {}, {}
+    rechecked = rechecked_blur_images(project, [
+        row for row in images if row.get('split') == 'train' and row['id'] not in held
+        and not (row.get('runtime_baseline') or row.get('runtime_baseline_ref'))
+    ]) if project is not None else set()
     declared = {entry['scene_state_id']: entry['status'] for entry in layouts}
     for row in images:
         if row.get('capture_manifest') and row.get('snapshot_id'):
@@ -744,9 +920,9 @@ def _initial_captures(images, requested, layout, layouts, held):
               or len({row['capture_manifest'] for row in rows}) != 1
               or not rows[0].get('scene_state_id') or len({row.get('scene_state_id') for row in rows}) != 1):
             reason = 'Incomplete or inconsistent Scene Prepare Side/Wrist pair'
-        elif any(row.get('q_measured') is None or view_quality_reasons(row) for row in rows):
+        elif any(row.get('q_measured') is None or view_quality_reasons(row, rechecked=rechecked) for row in rows):
             reason = 'Missing measured q or Capture quality: ' + ', '.join(sorted({
-                issue for row in rows for issue in view_quality_reasons(row)}))
+                issue for row in rows for issue in view_quality_reasons(row, rechecked=rechecked)}))
         elif declared.get(rows[0]['scene_state_id'], 'SAME_LAYOUT') != 'SAME_LAYOUT':
             reason = 'Different or unconfirmed physical layout'
         if reason:
@@ -833,7 +1009,7 @@ def initial_capture_availability(project, config):
     held = set(scene.get('reconstruction_state', {}).get('alignment_validation_image_ids', []))
     reserved = held | {row['id'] for row in _independent_capture_views(config, evidence)}
     groups, _ = _initial_captures(evidence, config.get('initial_capture_id'),
-        _initial_photo_state(evidence, config.get('scene_state_id')), config.get('capture_layouts', []), reserved)
+        _initial_photo_state(evidence, config.get('scene_state_id')), config.get('capture_layouts', []), reserved, project=project)
     if not groups:
         return True, False
 
@@ -875,7 +1051,7 @@ def _setup(candidate, config, scene_state, refit):
     """Bind the same validated inputs used by both Studio entry points."""
     from .automation import bind_agent_captures
     from .authoring import geometry_specs
-    from .evidence import import_robot_rig, scene_memo
+    from .evidence import import_robot_rig, scene_memo, sdk_reference_image
     from .initialization import measured_geometry
     from .observations import input_images
 
@@ -884,8 +1060,14 @@ def _setup(candidate, config, scene_state, refit):
     held = set(candidate.scene.get('reconstruction_state', {}).get('alignment_validation_image_ids', []))
     layouts = config.get('capture_layouts', [])
     initial = {}
-    evidence = project.read_evidence(resolve=False)['images']
+    evidence = [row for item in project.read_evidence(resolve=False)['images']
+                if (row := sdk_reference_image(item)).get('id')]
     independent = _independent_capture_views(config, evidence)
+    if independent:
+        from .reconstruction import _independent_inputs
+        identities = [{**row, 'split':'validation', 'eligible':True} for row in independent]
+        if not _independent_inputs(project, identities):
+            raise ValueError('Independent evaluation Capture has already been used or lacks a stable identity')
     independent_views = {row['id'] for row in independent}
     if refit:
         refit_ids = config.get('image_ids')
@@ -894,14 +1076,15 @@ def _setup(candidate, config, scene_state, refit):
         selected = set(refit_ids) if refit_ids is not None else None
         if selected is not None and selected & independent_views:
             raise ValueError('Independent evaluation Capture cannot be selected for fitting or comparison')
-        images, state, needs = input_images(project, state, image_ids=selected)
+        images, state, needs = input_images(project, state, image_ids=selected,
+                                            raw_image_ids=config.get('fresh_render_image_ids', ()))
     else:
         photo_state = _initial_photo_state(evidence, state)
         # Exclude evaluation groups (including aliases of their RGB) before opening any file.
         usable, unreadable = _usable_initial_images(project, evidence, held | independent_views)
         photos = [r for r in usable if r.get('role') == 'scene_photo' and r.get('scene_state_id') == photo_state]
         groups, excluded = _initial_captures(
-            evidence, config.get('initial_capture_id'), photo_state, layouts, held | independent_views)
+            evidence, config.get('initial_capture_id'), photo_state, layouts, held | independent_views, project=project)
         rig = config.get('robot_rig')
         path = None
         if rig:
@@ -930,7 +1113,8 @@ def _setup(candidate, config, scene_state, refit):
         capture_need = None if captures else (
             'Select a matching Capture layout or record eligible Side/Wrist RGB and measured q')
         bound = {row['id'] for row in [*photos, *captures]}
-        appearance = [row for row in usable if row['id'] not in bound and row.get('role') in ('capture', 'scene_photo')]
+        appearance = [row for row in usable if row['id'] not in bound
+                      and row.get('role') in ('capture', 'scene_photo', 'scene_video_frame', 'sdk_reference')]
         if not photos and not captures and not appearance:
             return None, ['No readable Scene image in the supplied creation inputs', *unreadable.values()]
         state = captures[0]['scene_state_id'] if captures else photo_state
@@ -983,6 +1167,8 @@ def _setup(candidate, config, scene_state, refit):
         **initial, 'refit': refit, 'scene_state': state, 'capture_layouts': layouts,
         'training_ids': [row['id'] for row in training],
         'comparison_ids': [row['id'] for row in comparison],
+        'fresh_render_image_ids': list(config.get('fresh_render_image_ids', ())),
+        'reserved_reference_ids': sorted(held | independent_views),
         'input_image_ids': sorted({row['id'] for row in related}),
         'attachments': [row['path'] for row in training] or ([row['path'] for row in appearance] if not refit else []),
         'render_options': {key: config.get('fitting', {})[key] for key in ('engine', 'renderer', 'camera_quality')
@@ -997,6 +1183,7 @@ def _publish_draft(owner, receipt_path, staged, scene, parent, needs, scores=Non
                'parent': parent, 'signature': owner.project.signature(scene), 'needs': list(needs)}
     if scores:
         receipt['scores'] = scores
+        receipt['score_basis'] = 'per-metric-evidence/1'
     # On interruption the reader can finish this replacement from the sealed scene.
     write(receipt_path, receipt)
     owner.save(scene)
@@ -1034,12 +1221,14 @@ def run_workspace(project, *, candidate, config, scene_state, refit_only):
     from scene_contract.naming import numbered_path
 
     from .automation import compare_fitting_scores, fitting_scores, retain_fitting
-    from .candidate import Candidate
+    from .candidate import Candidate, WORKSPACE_PIPELINE, require_workspace_candidate
     from .object_assets import list_object_assets
     from .validation import alignment_metrics
     from .visual_evidence import record
 
     root = project.root / 'scratch/agent' / candidate
+    report_path = root / 'reconstruction.json'
+    require_workspace_candidate(root)
     owner = (Candidate(project, candidate) if (root / 'candidate.json').exists()
              else Candidate.create(project, candidate, pending_capture_selection=True))
     owner.require_open()
@@ -1047,18 +1236,18 @@ def run_workspace(project, *, candidate, config, scene_state, refit_only):
     session = root / 'workspace'
     work = session / 'work'
     state_path = session / 'run.json'
-    report_path = root / 'reconstruction.json'
-    report = {'candidate': candidate, 'pipeline': 'codex-workspace/1', 'stages': {}, 'needs': [],
+    report = {'candidate': candidate, 'pipeline': WORKSPACE_PIPELINE, 'stages': {}, 'needs': [],
               'physical_verified': False, 'export_status': 'NOT_RUN'}
     previous = read(state_path) if state_path.is_file() else {}
     config = dict(config)
     recover_from_files = config.pop('_recover_codex_from_files', False)
-    input_config = {key: item for key, item in config.items()
-                    if key not in ('max_modeling_calls', 'modeling_timeout_s')}
     validator = digest({name: sha(Path(__file__).with_name(name)) for name in (
-        'agent_workspace.py', 'authoring.py', 'validation.py', 'scene.py', 'editing.py', 'object_assets.py')})
+        'agent_workspace.py', 'authoring.py', 'validation.py', 'scene.py', 'editing.py', 'object_assets.py',
+        'observations.py', 'rendering.py', 'automation.py', 'candidate.py')})
     commit = session / 'validated.json'
     draft_receipt = session / 'draft.json'
+    baseline_results = None
+    recovering_submission = False
     try:
         if not previous:
             write(root / 'reconstruction-config.yaml', {**config, 'agent_real2sim': True})
@@ -1072,6 +1261,18 @@ def run_workspace(project, *, candidate, config, scene_state, refit_only):
                 return report
             seed = owner.scene
             seed.setdefault('reconstruction_state', {})['input_image_ids'] = context['input_image_ids']
+            if context.get('fresh_render_image_ids'):
+                seed['reconstruction_state']['fresh_render_image_ids'] = context['fresh_render_image_ids']
+            training_ids = set(context['training_ids'])
+            if 'derived_observations' in seed:
+                layer = seed['derived_observations']
+                for key in ('landmarks', 'masks', 'sources'):
+                    if key in layer:
+                        layer[key] = [row for row in layer[key]
+                                      if (row.get('observation') or row.get('image_id')) in training_ids]
+            if 'view_registrations' in seed:
+                seed['view_registrations'] = {name: row for name, row in seed['view_registrations'].items()
+                                              if name in training_ids}
             if context.get('appearance_ids'):
                 seed['reconstruction_state']['appearance_ids'] = context['appearance_ids']
             if not refit_only:
@@ -1087,6 +1288,9 @@ def run_workspace(project, *, candidate, config, scene_state, refit_only):
             if (work / 'inputs').exists():
                 shutil.rmtree(work / 'inputs')
             freeze_inputs(project, seed, context, work, catalogue)
+            from .observations import _record_observation_usage
+            exposed = project.scene_evidence(seed)['images']
+            _record_observation_usage(project, exposed, seed, 'agent_workspace_inputs')
             source_guide = Path(__file__).resolve().parents[2] / 'agent/WORKSPACE.md'
             if not source_guide.is_file():
                 from sysconfig import get_path
@@ -1095,9 +1299,9 @@ def run_workspace(project, *, candidate, config, scene_state, refit_only):
             previous = {'context': context, 'catalogue': catalogue, 'seed_signature': seed_signature,
                         'source_revision': owner.info['source_revision'],
                         'inputs': _workspace_files(work / 'inputs'), 'attempts': 0,
-                        'config': digest(input_config)}
+                        'config': digest(config)}
             write(state_path, previous)
-        if previous['source_revision'] != owner.info['source_revision'] or previous['config'] != digest(input_config):
+        if previous['source_revision'] != owner.info['source_revision'] or previous['config'] != digest(config):
             raise ValueError('Frozen Candidate inputs/configuration changed; use a new Candidate')
         if _workspace_files(work / 'inputs') != previous['inputs']:
             raise ValueError('Immutable experiment inputs changed')
@@ -1147,7 +1351,7 @@ def run_workspace(project, *, candidate, config, scene_state, refit_only):
         # A terminated Studio may leave an atomically written submission before it
         # could collect the turn. Offer these untrusted bytes to normal validation.
         live_file = work / 'submission.json'
-        if not refit_only and previous.get('turn_pending') and not previous.get('submission') and live_file.is_file():
+        if previous.get('turn_pending') and not previous.get('submission') and live_file.is_file():
             actual = sha(owned_file(work, 'submission.json'))
             if actual != previous.get('turn_input_sha'):
                 try:
@@ -1155,10 +1359,11 @@ def run_workspace(project, *, candidate, config, scene_state, refit_only):
                 except (ValueError, OSError):
                     orphan = None
                 if isinstance(orphan, dict) and isinstance(orphan.get('scene'), dict):
-                    previous.update(submission=actual, submitted_by=previous['last_attempt'])
+                    previous.update(submission=actual, submitted_by=previous['last_attempt'], turn_pending=False)
                     shutil.copyfile(live_file, session / 'attempts' / identifier(previous['last_attempt']) / 'submission.json')
-        before = None
+                    write(state_path, previous)
         session_error = None
+        comparison_cache = {}
         while True:
             if not previous.get('submission'):
                 attempt = numbered_path(session / 'attempts', 'attempt')
@@ -1183,7 +1388,7 @@ def run_workspace(project, *, candidate, config, scene_state, refit_only):
                 try:
                     _execute_session(owner, work, attempt, None, continuation=previous['attempts'] > 1, **recovery)
                 except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
-                    if (refit_only or not live_file.is_file()
+                    if (not live_file.is_file()
                             or sha(owned_file(work, 'submission.json')) == previous.get('turn_input_sha')):
                         raise
                     try:
@@ -1193,6 +1398,7 @@ def run_workspace(project, *, candidate, config, scene_state, refit_only):
                     if not isinstance(interrupted_bundle, dict) or not interrupted_bundle.get('scene'):
                         raise
                     session_error = error
+                    recovering_submission = True
                 recover_from_files = False
                 if not (work / 'submission.json').is_file():
                     raise ValueError('Codex finished without a Scene submission; see the recorded Agent response')
@@ -1217,7 +1423,9 @@ def run_workspace(project, *, candidate, config, scene_state, refit_only):
                            if Path(name).suffix.lower() in ('.usda','.usdc','.usd','.obj','.mtl','.blend',
                                                             '.png','.jpg','.jpeg','.exr')
                            and not name.startswith(('experiments/', 'review_images/'))}
-            proposal_key = digest([bundle.get('scene'), bundle.get('assets'), asset_files, decision])
+            experiments = {name: checksum for name, checksum in outputs.items() if name.startswith('experiments/') or name == 'WORKLOG.md'}
+            proposal_key = digest([bundle.get('scene'), bundle.get('assets'), bundle.get('landmarks'),
+                                   bundle.get('remove_objects'), bundle.get('needs'), asset_files, experiments, decision])
             if proposal_key in reviewed:
                 if session_error:
                     raise session_error
@@ -1244,8 +1452,9 @@ def run_workspace(project, *, candidate, config, scene_state, refit_only):
             try:
                 if not (bundle.get('scene') or {}).get('objects'):
                     raise ValueError('Create the visible objects and propose a Scene using the supplied RGB; record estimates in needs')
+                prior = owner.scene
                 draft, needs, assets = compile_scene(project, seed, submission, previous['catalogue'], context['memo'],
-                                                     draft=not refit_only)
+                                                     draft=True, previous_draft=prior)
                 if not any(remodelable(draft, obj) and obj['visual']['type'] != 'unknown' for obj in draft['objects']):
                     raise ValueError('Submit usable visual geometry for at least one environment object')
                 report['needs'] = needs
@@ -1255,20 +1464,19 @@ def run_workspace(project, *, candidate, config, scene_state, refit_only):
                 receipts.setdefault('history', [])
                 receipts['history'].extend(row for row in assets if row not in receipts['history'])
                 owner.check_scope(draft, modeling_results=receipts)
+                preserve(prior, draft)
+                staged = validation_folder / 'draft.json'
+                write(staged, draft)
+                if refit_only and session_error:
+                    report.update(trial_draft=staged.relative_to(project.root).as_posix(),
+                                  trial_validation='NOT_RUN')
+                    record(owner, '03_first_scene', 'NOT_VERIFIED', files=[staged],
+                           summary='Recovered Refit trial before Native comparison')
                 if not refit_only:
                     report['initial_inputs'] = {key: context[key] for key in (
                         'phone_reference_ids', 'phone_reference_state', 'initial_capture_ids', 'appearance_ids',
                         'unreadable_images', 'excluded_captures') if key in context}
                     # Publish a reopenable Scene before any Camera binding, render or quality gate.
-                    prior = owner.scene
-                    preserve(prior, draft)
-                    if checkpoint:
-                        visible = {o['id'] for o in draft['objects'] if o['visual']['type'] != 'unknown'}
-                        lost = {o['id'] for o in prior['objects'] if o['visual']['type'] != 'unknown'} - visible
-                        if lost:
-                            raise ValueError('Keep previously modeled objects: ' + ', '.join(sorted(lost)))
-                    staged = validation_folder / 'draft.json'
-                    write(staged, draft)
                     write(receipts_path, receipts)
                     # After a checkpoint has comparable metrics, keep later trials
                     # independently reopenable until their observations support selection.
@@ -1284,6 +1492,7 @@ def run_workspace(project, *, candidate, config, scene_state, refit_only):
                     raise session_error
                 project.checkpoint()
                 draft, missing = bind_observations(project, draft, context)
+                bind_trial_landmarks(project, draft, context, bundle.get('landmarks', []), prior=prior)
                 report['needs'] = [*needs, *missing]
                 if context.get('initial_capture_need'):
                     report['needs'].append(context['initial_capture_need'])
@@ -1294,56 +1503,81 @@ def run_workspace(project, *, candidate, config, scene_state, refit_only):
                     previous.pop('submitted_by', None)
                     write(state_path, previous)
                     return report
-                validate(draft, project.root, complete=True)
-                options = {**context['render_options'], 'silhouette_diagnostics': True, 'native_timeout_s': None, 'partial_views': True}
+                incomplete = False
+                try:
+                    validate(draft, project.root, complete=True)
+                except ValueError as error:
+                    incomplete = True
+                    report['needs'].append('Native package readiness: ' + str(error))
+                incomplete |= any({row['id'] for row in draft[section]} != {
+                    row['id'] for row in bundle['scene'][section] if isinstance(row, dict) and 'id' in row}
+                    for section in ('objects', 'cameras'))
+                options = {**context['render_options'], 'silhouette_diagnostics': True, 'native_timeout_s': None,
+                           'partial_views': True, 'partial_scene': True}
                 comparison = validation_folder / 'comparison'
-                metrics = alignment_metrics(project, draft, comparison, options)
+                render_key = digest([project.signature(draft), options])
+                if render_key in comparison_cache:
+                    comparison, cached = comparison_cache[render_key]
+                    metrics = copy.deepcopy(cached)
+                    render_reused = True
+                else:
+                    metrics = alignment_metrics(project, draft, comparison, options)
+                    comparison_cache[render_key] = (comparison, copy.deepcopy(metrics))
+                    render_reused = False
                 metrics['validation_guards_selection'] = bool(context['comparison_ids'])
                 rendered = {row['image_id'] for row in metrics['images']}
                 required = set(context['training_ids']) | set(context['comparison_ids'])
                 report['stages']['native_comparison'] = {
-                    'views': len(rendered), 'requested': len(required), 'review': validation_folder.name}
+                    'views': len(rendered), 'requested': len(required), 'review': validation_folder.name,
+                    'render_reused': render_reused, 'comparison': comparison.relative_to(owner.root).as_posix()}
                 report['needs'] += metrics.get('needs', [])
                 issues = []
                 if required - rendered:
-                    issues.append('Missing Native observation views: ' + ', '.join(sorted(required - rendered)))
-                issues.extend(view_coverage_issues(metrics['images'], {
+                    report['needs'].append('Missing Native observation views: ' + ', '.join(sorted(required - rendered)))
+                report['needs'].extend(view_coverage_issues(metrics['images'], {
                     row['id']: row.get('observed_objects') or [] for row in project.read_evidence(resolve=False)['images']}))
-                if refit_only and not issues:
-                    if before is None:
-                        baseline, _ = bind_observations(project, seed, context)
-                        baseline_folder = root / 'fitting/baseline'
-                        saved_baseline = baseline_folder / 'metrics.json'
-                        before = read(saved_baseline) if saved_baseline.is_file() else {}
-                        if (before.get('input_signature') != project.signature(baseline)
-                                or before.get('validator') != validator):
-                            before = alignment_metrics(project, baseline, baseline_folder, options)
-                            before['validator'] = validator
-                            write(saved_baseline, before)
-                        before['validation_guards_selection'] = metrics['validation_guards_selection']
-                    report['selection'] = compare_fitting_scores(fitting_scores(metrics), fitting_scores(before))
-                    if report['selection']['status'] != 'IMPROVED':
-                        issues.append(report['selection']['reason'])
-                    elif decision == 'needs_data':
-                        issues.append('Inspect the remaining uncertainty and submit the refinement for selection when ready.')
                 scores = fitting_scores(metrics)
+                prior_scores = None if refit_only else checkpoint.get('scores')
+                before_scene = seed if refit_only else prior
+                if refit_only or (prior_scores and (checkpoint.get('score_basis') != 'per-metric-evidence/1'
+                        or draft.get('derived_observations') != prior.get('derived_observations'))):
+                    baseline, _ = bind_observations(project, before_scene, context)
+                    if 'derived_observations' in draft:
+                        baseline['derived_observations'] = draft['derived_observations']
+                    signature = project.signature(baseline)
+                    if not refit_only or baseline_results is None or baseline_results.get('input_signature') != signature:
+                        baseline_results = alignment_metrics(project, baseline, validation_folder / 'baseline', options)
+                    baseline_results['validation_guards_selection'] = metrics['validation_guards_selection']
+                    prior_scores = fitting_scores(baseline_results)
+                if prior_scores:
+                    from .observations import landmark_geometry_digest
+                    current_geometry = {obj['id']:landmark_geometry_digest(obj) for obj in draft['objects']}
+                    changed_geometry = {obj['id'] for obj in before_scene['objects']
+                                        if current_geometry.get(obj['id']) != landmark_geometry_digest(obj)}
+                    report['selection'] = compare_fitting_scores(scores, prior_scores, changed_object_geometry=changed_geometry)
+                    report['needs'].extend(report['selection']['warnings'])
+                    if report['selection']['status'] in ('REGRESSED', 'INCOMPARABLE'):
+                        issues.append(report['selection']['reason'])
+                    if (refit_only and report['selection']['status'] == 'NO_CHANGE'
+                            and all(draft.get(key) == seed.get(key) for key in (
+                                'objects', 'cameras', 'frames', 'lights', 'geometry_constraints', 'derived_observations'))):
+                        issues.append('No Scene refinement was proposed')
                 if not scores:
-                    issues.append('No comparable Native observation')
-                if not refit_only and scores and not issues:
-                    prior_scores = checkpoint.get('scores')
-                    if prior_scores:
-                        report['selection'] = compare_fitting_scores(scores, prior_scores)
-                        if report['selection']['status'] not in ('IMPROVED', 'NO_CHANGE'):
-                            issues.append(report['selection']['reason'])
-                    if not issues:
-                        checkpoint = _publish_draft(owner, draft_receipt, staged, read(staged), current,
-                                                    report['needs'], scores)
-                        current = checkpoint['signature']
-                        report['saved_draft'] = checkpoint['scene']
+                    report['needs'].append('No comparable Native observation; saved as a visual draft')
+                partial = incomplete or bool(required - rendered) or not scores
+                if issues and partial:
+                    write(validation_folder / 'bound_draft.json', draft)
+                    report['trial_draft'] = (validation_folder / 'bound_draft.json').relative_to(project.root).as_posix()
+                if not issues and (not refit_only or partial):
+                    staged = validation_folder / 'bound_draft.json'
+                    write(staged, draft)
+                    write(receipts_path, receipts)
+                    checkpoint = _publish_draft(owner, draft_receipt, staged, draft, current, report['needs'], scores)
+                    current = checkpoint['signature']
+                    report['saved_draft'] = checkpoint['scene']
                 if decision == 'checkpoint':
                     issues.append('Continue improving the saved trial using its Native comparison.')
-                if not refit_only and (any(x.startswith(('Object ', 'Camera ', 'Proposed constraints')) for x in needs)
-                                       or decision == 'needs_data'):
+                if decision == 'needs_data':
                     issues.append('Inspect the Builder feedback and refine the saved Scene or finish with remaining uncertainty.')
                 if issues:
                     raise ValueError(' | '.join(issues))
@@ -1382,8 +1616,10 @@ def run_workspace(project, *, candidate, config, scene_state, refit_only):
                                details={'issues': feedback['needs'], 'image_ids': list(previews)})
                 write(validation_folder / 'feedback.json', feedback)
                 write(work / 'feedback.json', feedback)
-                finish_partial = (not refit_only and checkpoint and decision == 'finish'
-                                  and previous.get('reviews', 0) > 0 and (validation_folder / 'draft.json').is_file())
+                finish_partial = decision == 'finish' and (
+                    (not refit_only and checkpoint and previous.get('reviews', 0) > 0
+                     and (validation_folder / 'draft.json').is_file())
+                    or (refit_only and report.get('trial_draft') and metrics is not None))
                 previous.pop('submission', None)
                 previous.pop('submitted_by', None)
                 previous['reviews'] = previous.get('reviews', 0) + 1
@@ -1403,6 +1639,16 @@ def run_workspace(project, *, candidate, config, scene_state, refit_only):
         write(state_path, previous)
         write(receipts_path, receipts)
         write(root / 'metrics.json', metrics)
+        if partial:
+            report.update(status='PARTIAL_DRAFT', workspace=str(work))
+            record(owner, '04_observation_comparison', 'NOT_VERIFIED', files=[root/'metrics.json'],
+                   images=[comparison/'previews'/name/'side_by_side.png' for name in sorted(rendered)
+                           if (comparison/'previews'/name/'side_by_side.png').is_file()],
+                   summary='Partial Native comparison saved', details={'issues':report['needs']})
+            previous.pop('submission', None)
+            previous.pop('submitted_by', None)
+            write(state_path, previous)
+            return report
         staged = session / 'validated_scene.json'
         write(staged, draft)
         report.update(status='DRAFT_READY', modeling_calls=previous['attempts'], review_calls=previous.get('reviews', 0),
@@ -1428,7 +1674,7 @@ def run_workspace(project, *, candidate, config, scene_state, refit_only):
         code = 'TIMEOUT' if isinstance(error, TimeoutError) else getattr(error, 'code', None)
         report.update(status='PAUSED' if code == 'USAGE_LIMIT' else 'FAILED', error=str(error),
                       error_code=code, workspace=str(work))
-        if previous.get('submission') and not (session / 'validated.json').is_file():
+        if previous.get('submission') and not recovering_submission and not (session / 'validated.json').is_file():
             previous.pop('submission')
             previous.pop('submitted_by', None)
             write(state_path, previous)

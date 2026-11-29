@@ -270,13 +270,11 @@ def prepare_snapshot(state, images, profile, now_ns=None):
             raise ValueError(name + ' frame is not covered by stable measured feedback')
         if not covered:warnings.append(name+': stable measured coverage unavailable; excluded from calibration')
         blur = blur_variance(rgb)
-        if blur < 10:
-            warnings.append(name + ': blurred or textureless image; excluded from calibration')
         observed.append({'camera': name, 'path': name + '.png', 'timestamp_ns': t,
                          'read_start_ns': start, 'sequence': packet['sequence'],
                          'resolution': list(rgb.shape[1::-1]), 'blur_variance': blur,
                          'q_measured': align_measured(samples, t, mapper=mapper, observation_only=observation_only, motor_specs=motor_specs),
-                         'joint_skew_ns': t - feedback_time, 'eligible': covered and blur >= 10,
+                         'joint_skew_ns': t - feedback_time, 'eligible': covered,
                          'timestamp_kind': 'host_read_interval_not_exposure'})
     # Read the recorded applied q of historical snapshots, without generating
     # that retired controller's metadata in new snapshots.

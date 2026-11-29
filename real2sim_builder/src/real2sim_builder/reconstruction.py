@@ -2,30 +2,10 @@
 from PIL import Image, ImageOps
 from pathlib import Path
 import copy
-import cv2
-from real2sim_builder.scene import empty, local_path, validate, value
-from real2sim_builder.evidence import extract_videos
+from real2sim_builder.scene import local_path, validate
 import numpy as np
 from real2sim_builder.files import read, write
 from .initialization import apply_geometry_constraints, constrain
-
-
-def analyze(project):
-    project.require_writable()
-    scene = project.scene if (project.root / 'working/current_scene.yaml').exists() else empty(project.info['name'])
-    rows = []
-    for image in project.evidence['images']:
-        project.checkpoint()
-        rgb = np.asarray(ImageOps.exif_transpose(Image.open(project.root / image['path'])).convert('RGB'))
-        hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
-        foreground = ((hsv[:, :, 1] > 65) & (hsv[:, :, 2] > 35)).astype(np.uint8)
-        count, _, stats, centers = cv2.connectedComponentsWithStats(foreground)
-        components = [{'bounds_xywh': s[:4].tolist(), 'center_uv': centers[i].tolist(), 'area_px': int(s[4]), 'role': 'unknown', 'depth_m': None, 'dimensions_m': None} for i, s in enumerate(stats) if i and s[4] > max(30, rgb.shape[0] * rgb.shape[1] * 0.0003)]
-        rows.append({'image': image['path'], 'camera': image['camera'], 'resolution': image['resolution'], 'colored_regions': components, 'metric_scale': 'unknown_without_supporting_evidence'})
-        if image.get('role') != 'reference_context' and (not any((c['id'] == image['camera'] for c in scene['cameras']))):
-            scene['cameras'].append({'id': image['camera'], 'frame': 'world', 'pose': value(None), 'K': value(None), 'resolution': image['resolution'], 'distortion': value([0.0] * 5, 'estimated')})
-    write(project.root / 'working/analysis.json', {'images': rows, 'videos': project.evidence['videos'], 'objects': [{'id': o['id'], 'role': o['role']} for o in scene['objects']], 'note': 'Image components are an inventory, not semantic identities or measured 3D geometry'})
-    return scene
 
 
 def missing_geometry(scene):
@@ -132,13 +112,111 @@ def coverage(report):
     return {'status': 'PREDICTED_COVERAGE', 'objects': objects, 'recommendations': recommendations, 'source_signature': report.get('input_signature'), 'automatic_hardware_motion': False}
 
 
-def validate_scene(project, scene, renderer, folder, thresholds):
+DEFAULT_APPROVAL_THRESHOLDS = {'mae': .12, 'reprojection_px': 5., 'silhouette_iou': .8}
+
+
+def _training_images(images):
+    return [row for row in images if row.get('split') == 'train']
+
+
+def _independent_inputs(project, images):
+    """Check reused validation observations by ID, content and capture group."""
+    import json
+    from .files import read
+    held = [row for row in images if row.get('split') == 'validation' and row.get('eligible') is not False]
+    shown = _training_images(images)
+    journal = project.root / 'working/calibration_holdout_usage.jsonl'
+    used_ids, used_groups, used_shas = set(), set(), set()
+    if journal.is_file():
+        for line in journal.read_text().splitlines():
+            if not line.strip():
+                continue
+            try:
+                use = json.loads(line)
+                used_ids.update(use.get('holdout_observations', ()))
+                used_ids.update(use.get('exposed_observations', ()))
+                used_groups.update(use.get('holdout_groups', ()))
+                used_groups.update(use.get('exposed_groups', ()))
+                used_shas.update(use.get('holdout_image_sha256', ()))
+                used_shas.update(use.get('exposed_image_sha256', ()))
+            except (ValueError, TypeError, AttributeError):
+                return False
+    for path in (project.root / 'scratch/agent').glob('*/workspace/run.json'):
+        old = read(path).get('context', {})
+        for key in ('training_ids', 'comparison_ids', 'appearance_ids', 'phone_reference_ids', 'input_image_ids'):
+            used_ids.update(old.get(key, ()))
+    registered = project.read_evidence(resolve=False)['images']
+    shown.extend(row for row in registered if row.get('id') in used_ids)
+    used_groups.update(row.get('group_id') for row in shown if row.get('group_id'))
+    used_shas.update(row.get('sha256') for row in shown if row.get('sha256'))
+    return bool(held and all(row.get('id') and row.get('sha256') and row['id'] not in used_ids
+                    and row['sha256'] not in used_shas and row.get('group_id') not in used_groups
+                    for row in held))
+
+
+def independent_evidence_receipt(project, image_ids):
+    """Bind an independent verdict to the original registered evidence bytes."""
+    from .files import digest, sha
+    wanted = set(image_ids)
+    if not wanted:
+        raise ValueError('Independent evaluation needs image identities')
+    evidence = project.read_evidence(image_ids=wanted)
+    images = sorted(evidence['images'], key=lambda row: row['id'])
+    if {row['id'] for row in images} != wanted:
+        raise ValueError('Independent evaluation images are missing')
+    for row in images:
+        if row.get('split') != 'validation' or sha(local_path(project.root, row['path'])) != row.get('sha256'):
+            raise ValueError('Independent evaluation image or split changed')
+    for row in evidence.get('masks', ()):
+        if row.get('sha256') and sha(local_path(project.root, row['path'])) != row['sha256']:
+            raise ValueError('Independent evaluation mask changed')
+    return {'image_ids': sorted(wanted), 'evidence_sha256': digest(evidence)}
+
+
+def validate_scene(project, scene, renderer, folder, thresholds=None, *, policy='diagnostic',
+                   evaluation_ids=()):
     from real2sim_builder.calibration.camera import landmark_metrics
     from real2sim_builder.validation import compare, view_object_metrics
     from .observations import annotation_evidence
-    evidence = annotation_evidence(project, scene)
+    evidence_scene = scene
+    if evaluation_ids:
+        if policy != 'independent':
+            raise ValueError('Explicit evaluation IDs require independent evaluation')
+        original = project.read_evidence(resolve=False)['images']
+        held = {row['id']:row for row in original
+                if row.get('id') in evaluation_ids and row.get('split') == 'validation'}
+        if set(held) != set(evaluation_ids) or not _independent_inputs(project, [*_training_images(original), *held.values()]):
+            raise ValueError('Select fresh registered validation IDs with disjoint groups and image content')
+        from .agent_workspace import bind_observations
+        from .automation import _verify_refit_snapshot
+        for name in {row.get('snapshot_id') for row in held.values()} - {None}:
+            recorded = [row for row in original if row.get('snapshot_id') == name]
+            _verify_refit_snapshot(project, recorded, raw_only=False)
+        evidence_scene = copy.deepcopy(scene)
+        state = evidence_scene.setdefault('reconstruction_state', {})
+        training = state.get('alignment_image_ids', [row['id'] for row in _training_images(original) if row.get('id')])
+        state.update(alignment_image_ids=training, alignment_validation_image_ids=list(held),
+                     input_image_ids=list(dict.fromkeys([*state.get('input_image_ids', training), *held])))
+        bound, failures = bind_observations(project, evidence_scene, {
+            'training_ids': [], 'comparison_ids': list(held),
+            'scene_state': state.get('id'), 'capture_layouts': [], 'refit': True,
+        })
+        if failures:
+            raise ValueError('Independent observations could not be bound: ' + ' | '.join(failures))
+        evidence_scene.setdefault('view_registrations', {}).update(bound['view_registrations'])
+    evidence = annotation_evidence(project, evidence_scene, include_selection_guards=policy != 'review')
+    if policy not in ('review', 'diagnostic', 'independent'):
+        raise ValueError('Unknown evaluation policy')
+    limits = {**DEFAULT_APPROVAL_THRESHOLDS, **(thresholds or {})}
+    if (set(limits) != set(DEFAULT_APPROVAL_THRESHOLDS) or not all(np.isfinite(v) and v >= 0 for v in limits.values())
+            or limits['silhouette_iou'] > 1 or limits['mae'] > 1):
+        raise ValueError('Invalid evaluation thresholds')
     images = evidence['images']
-    from .observations import _record_holdout_usage
+    fresh = policy == 'independent' and _independent_inputs(project, images)
+    if policy == 'review':
+        images = [row for row in images if row.get('split') == 'train']
+    from .observations import _record_holdout_usage, _record_observation_usage
+    _record_observation_usage(project, _training_images(images), scene, 'scene_review')
     _record_holdout_usage(project,images,scene,'scene_validation')
     rows = []
     rendered = {}
@@ -153,7 +231,7 @@ def validate_scene(project, scene, renderer, folder, thresholds):
             raise ValueError('Camera calibration resolution differs from evidence; rescale K explicitly')
         real = np.asarray(ImageOps.exif_transpose(Image.open(local_path(project.root, image['path']))).convert('RGB'))
         from real2sim_builder.rendering import for_observation
-        with for_observation(project, scene, image, renderer, folder / 'posed' / str(index)) as posed_renderer:
+        with for_observation(project, evidence_scene, image, renderer, folder / 'posed' / str(index)) as posed_renderer:
             sim = posed_renderer.rgb(image['camera'])
             objects, _ = view_object_metrics(project, posed_renderer.scene, image, posed_renderer, evidence)
             posed_scene = posed_renderer.scene
@@ -169,7 +247,7 @@ def validate_scene(project, scene, renderer, folder, thresholds):
                                   for obj in objects if obj['iou'] is not None]
         rows.append({'image': image['path'], 'observation': image.get('id'), 'camera': image['camera'], 'split': image['split'], 'objects': objects, **metrics})
     train = [r for r in evidence['landmarks'] if r.get('split', 'train') == 'train' and (not r.get('observation'))]
-    held = [r for r in evidence['landmarks'] if r.get('split', 'train') == 'validation' and (not r.get('observation'))]
+    held = [] if policy == 'review' else [r for r in evidence['landmarks'] if r.get('split', 'train') == 'validation' and (not r.get('observation'))]
     calibration = {'train': landmark_metrics(scene, train), 'validation': landmark_metrics(scene, held)}
     held_images = [r for r in rows if r['split'] == 'validation']
     needs = []
@@ -193,7 +271,7 @@ def validate_scene(project, scene, renderer, folder, thresholds):
     from real2sim_builder.calibration.geometry import metrics as pose_metrics
     ids = {i.get('id'): i for i in images if i.get('id')}
     pose_rows = [r for r in evidence['landmarks'] if r.get('observation') in ids]
-    multipose = {split: pose_metrics(project, scene, [r for r in pose_rows if ids[r['observation']]['split'] == split]) for split in ('train', 'validation')}
+    multipose = {split: pose_metrics(project, evidence_scene, [r for r in pose_rows if ids[r['observation']]['split'] == split]) for split in ('train', 'validation')}
     if evidence.get('capture_sessions'):
         train_groups = {i['group_id'] for i in ids.values() if i.get('eligible') and i['split'] == 'train' and i.get('group_id')}
         held_groups = {i['group_id'] for i in ids.values() if i.get('eligible') and i['split'] == 'validation' and i.get('group_id')}
@@ -212,23 +290,40 @@ def validate_scene(project, scene, renderer, folder, thresholds):
         quality = camera_quality.get(camera['id'])
         if quality and quality['state'] == 'CALIBRATED' and (quality.get('input_sha256') != camera_calibration_signature(scene, camera)):
             quality.update(state='ESTIMATED', reason='Calibration audit is stale after camera/registration/FK changes')
-    photometric = bool(held_images) and all((r['mae'] <= thresholds['mae'] for r in held_images))
-    geometric = all((m['iou'] >= thresholds['silhouette_iou'] and m['center_error_px'] is not None and (m['center_error_px'] <= thresholds['reprojection_px']) for r in held_images for m in r['silhouettes']))
+    photometric = bool(held_images) and all((r['mae'] <= limits['mae'] for r in held_images))
+    geometric = all((m['iou'] >= limits['silhouette_iou'] and m['center_error_px'] is not None and (m['center_error_px'] <= limits['reprojection_px']) for r in held_images for m in r['silhouettes']))
     if held:
-        geometric = geometric and calibration['validation']['rmse_px'] <= thresholds['reprojection_px'] and (calibration['validation']['behind_camera'] == 0)
+        geometric = geometric and calibration['validation']['rmse_px'] <= limits['reprojection_px'] and (calibration['validation']['behind_camera'] == 0)
     if multipose['validation']['count']:
-        geometric = geometric and multipose['validation']['rmse_px'] <= thresholds['reprojection_px'] and (multipose['validation']['behind_camera'] == 0)
-    report = {'camera_calibration': camera_quality, 'excluded_observations': excluded, 'multipose': multipose, 'physics_status': 'PHYSICS_NOT_VALIDATED', 'validation_scope': 'MULTIPOSE_GEOMETRY_VALIDATED' if not needs and photometric and geometric and pose_rows else 'VISUAL_ONLY', 'passed': not needs and photometric and geometric, 'images': rows, 'landmarks': calibration, 'needs': needs, 'thresholds': thresholds, 'train_mae': float(np.mean([r['mae'] for r in rows if r['split'] == 'train'])) if any((r['split'] == 'train' for r in rows)) else None, 'holdout_used_for_fitting': False, 'input_signature': project.signature(scene)}
-    # These observations support repeated draft selection, not a fresh final test.
-    report.update(independent_verification=False,final_independent_test='NOT_RECORDED')
-    if report['validation_scope']=='MULTIPOSE_GEOMETRY_VALIDATED':
-        report['validation_scope']='MULTIPOSE_GEOMETRY_DIAGNOSTIC'
+        geometric = geometric and multipose['validation']['rmse_px'] <= limits['reprojection_px'] and (multipose['validation']['behind_camera'] == 0)
+    if policy == 'independent' and not fresh:
+        needs.append({'need': 'fresh independent evaluation images',
+                      'reason': 'Validation evidence was previously used, overlaps training, or lacks stable identity'})
+    threshold_pass = bool(not needs and photometric and geometric)
+    approved = threshold_pass and fresh
+    has_geometry = bool(constrained or held or multipose['validation']['count'])
+    approved = approved and has_geometry
+    receipt = independent_evidence_receipt(project, [row['observation'] for row in held_images]) if approved else None
+    scope = ('INDEPENDENT_GEOMETRY_VALIDATED' if approved else
+             'REVIEW_DRAFT' if policy == 'review' else
+             'MULTIPOSE_GEOMETRY_DIAGNOSTIC' if threshold_pass and pose_rows else 'VISUAL_ONLY')
+    report = {
+        'camera_calibration': camera_quality, 'excluded_observations': excluded, 'multipose': multipose,
+        'physics_status': 'PHYSICS_NOT_VALIDATED', 'validation_scope': scope,
+        'passed': approved if policy == 'independent' else policy == 'diagnostic' and threshold_pass,
+        'images': rows, 'landmarks': calibration, 'needs': needs, 'thresholds': limits,
+        'threshold_passed': threshold_pass, 'evaluation_policy': policy,
+        'train_mae': float(np.mean([r['mae'] for r in rows if r['split'] == 'train'])) if any(r['split'] == 'train' for r in rows) else None,
+        'holdout_used_for_fitting': False, 'input_signature': project.signature(scene),
+        'independent_verification': approved, 'independent_evidence': receipt,
+        'final_independent_test': ('PASSED' if approved else 'FAILED' if policy == 'independent' else 'NOT_RECORDED'),
+    }
     report['diagnosis'] = diagnose(report)
     report['coverage'] = coverage(report)
     return (report, rendered)
 
 
-def evaluate_project(project, engine='blender', renderer='software-egl'):
+def evaluate_project(project, engine='blender', renderer='software-egl', *, policy='independent', thresholds=None, evaluation_ids=()):
     from real2sim_builder.rendering import Renderer
     'No fitting: final held-out evaluation, MuJoCo sanity, structural dual-engine parity.'
     from real2sim_builder.candidate import exclusive
@@ -237,11 +332,14 @@ def evaluate_project(project, engine='blender', renderer='software-egl'):
     from real2sim_builder.validation import check
     with exclusive(project):
         scene = project.scene
-        validate(scene, project.root, complete=True)
+        validate(scene, project.root, complete=policy == 'independent')
         factory = BlenderRenderer if engine == 'blender' else Renderer
         folder = project.root / 'working/validation'
         with factory(scene, project.root, project.root / 'scratch/final_render', renderer) as model:
-            report, _ = validate_scene(project, scene, model, folder, {'mae': 0.12, 'reprojection_px': 5.0, 'silhouette_iou': 0.8})
+            report, _ = validate_scene(project, scene, model, folder, thresholds, policy=policy, evaluation_ids=evaluation_ids)
+        if policy == 'review':
+            write(folder / 'review.json', report)
+            return report
         with Renderer(scene, project.root, project.root / 'scratch/final_physics', renderer) as physics:
             data = physics.mj.MjData(physics.model)
             for _ in range(20):
@@ -254,6 +352,12 @@ def evaluate_project(project, engine='blender', renderer='software-egl'):
         parity = check(scene, project.root, parity_dir / 'scene.xml', parity_dir / 'scene.usd')
         report.update(engine=engine, physics={'finite': finite, 'scope': '20 passive steps; not identified dynamics'}, cross_engine_parity=parity)
         report['passed'] = bool(report['passed'] and finite and (parity['status'] == 'PASS'))
+        report['independent_verification'] = bool(report['independent_verification'] and report['passed'])
+        if not report['passed']:
+            report['final_independent_test'] = 'FAILED'
+            if report['validation_scope'] == 'INDEPENDENT_GEOMETRY_VALIDATED':
+                report['validation_scope'] = 'VISUAL_ONLY'
+                report['geometry_validation_scope'] = 'INDEPENDENT_GEOMETRY_VALIDATED'
         if parity['status'] != 'PASS':
             report['needs'].append({'need': 'Cross-engine structural parity PASS', 'reason': str(parity)})
         write(folder / 'report.json', report)

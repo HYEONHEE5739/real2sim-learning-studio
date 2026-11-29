@@ -166,7 +166,7 @@ def test_exif_rotation_shares_one_physical_lens_in_original_pixel_coordinates(tm
 
 
 def test_fixed_side_pose_is_shared_across_exif_rotated_observations(tmp_path):
-    from real2sim_builder.authoring import apply_scene_plan
+    from real2sim_builder.authoring import bind_scene_views
     from real2sim_builder.capture import observation_scene
     from real2sim_builder.observations import register_image, registered_images
     from test_builder_export import legacy_scene
@@ -181,8 +181,8 @@ def test_fixed_side_pose_is_shared_across_exif_rotated_observations(tmp_path):
         Image.new('RGB',(160,120),(20*orientation,0,0)).save(path,exif=exif)
         register_image(p,path,camera='side',camera_type='side',scene_state='layout')
     c=Candidate.create(p,'camera')
-    apply_scene_plan(c,{'object_poses':[],'cameras':[],'needs':[]},scene_state='layout')
-    fitted=c.scene
+    fitted = bind_scene_views(c.scene, p.evidence['images'], 'layout')
+    c.save(fitted)
     assert len(fitted['cameras'])==1
     np.testing.assert_allclose(fitted['cameras'][0]['pose']['value'],cam['pose']['value'])
     images,_,_=registered_images(p,scene=fitted)

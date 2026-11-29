@@ -82,14 +82,26 @@ def register_observation_images(project, root):
             source=root/(name+'.png')
             if sha(source)!=record['image_sha256'][name]:raise ValueError('Sealed observation image changed')
             with Image.open(source)as image:resolution=list(image.size)
-            evidence['images'].append({'path':source.relative_to(project.root).as_posix(),'camera':name,'split':'train',
+            evidence['images'].append(sdk_reference_image({'path':source.relative_to(project.root).as_posix(),'camera':name,'split':'train',
                 'timestamp':record['camera_timing'][name]['read_end']['monotonic_ns'],'resolution':resolution,
                 'sha256':record['image_sha256'][name],'source':str(source),'original_name':source.name,'role':'scene_photo',
-                'eligible':False,'exclusion_reasons':['reference_camera_not_calibrated_for_pixel_fitting']})
+                'eligible':False,'exclusion_reasons':['reference_camera_not_calibrated_for_pixel_fitting']}))
         evidence.setdefault('documents',[]).append({'path':relative,'sha256':digest,'role':'unbound_sdk_camera_observation','status':'UNVERIFIED'})
         project.write_evidence(evidence)
         project.prune_missing_packages()
         project.invalidate()
+
+
+def sdk_reference_image(row):
+    """Give sealed SDK RGB a stable appearance identity, including old index rows."""
+    path = Path(row.get('path', ''))
+    if row.get('role') != 'scene_photo' or path.parts[:2] != ('input', 'observations'):
+        return row
+    from .files import digest
+    identity = digest([path.as_posix(), row.get('sha256'), row.get('camera')])[:24]
+    original = {key:val for key,val in row.items() if key not in ('q_measured', 'joint_names', 'runtime_baseline', 'runtime_baseline_ref')}
+    return {**original, 'id':row.get('id') or 'sdk_rgb_'+identity, 'role':'sdk_reference',
+            'scene_state_id':row.get('scene_state_id') or 'sdk_appearance', 'eligible':False}
 
 
 def add_video(project, path, camera='side', split='train', max_frames=12, *, role=None, scene_state=None):
@@ -110,15 +122,21 @@ def add_video(project, path, camera='side', split='train', max_frames=12, *, rol
     project.invalidate()
 
 
-def extract_videos(project,paths=None):
+def extract_videos(project,paths=None,*,skip_near_duplicates=False):
     project.require_writable()
     import cv2
-    evidence = project.evidence
+    import hashlib
+    import os
+    from tempfile import NamedTemporaryFile
+
+    evidence = project.read_evidence(resolve=False, live_only=True)
     for video in evidence['videos']:
         if paths is not None and video['path']not in paths:continue
         if video['extracted']:
             continue
-        capture = cv2.VideoCapture(str(local_path(project.root, video['path'])))
+        video_path = local_path(project.root, video['path'])
+        source_digest = sha(video_path)
+        capture = cv2.VideoCapture(str(video_path))
         try:
             count = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
             fps = float(capture.get(cv2.CAP_PROP_FPS))
@@ -132,23 +150,46 @@ def extract_videos(project,paths=None):
                 ok, frame = capture.read()
                 if not ok:
                     raise ValueError('Video frame could not be decoded')
-                small = cv2.resize(frame, (64, 48))
-                if previous is not None and np.mean(abs(small.astype(float) - previous)) < 2:
-                    continue
-                previous = small.astype(float)
-                path = project.root / 'scratch' / f'video_frame_{i}.png'
-                cv2.imwrite(str(path), frame)
-                added=add_image(project, path, video['camera'], video['split'], float(i / fps))
-                current=project.evidence
-                row=next(r for r in current['images']if r['path']==added['path']and r['camera']==video['camera'])
-                row.update(source_video=video['path'],source_video_sha256=sha(local_path(project.root,video['path'])),video_frame_index=int(i))
-                project.write_evidence(current)
+                if skip_near_duplicates:
+                    small = cv2.resize(frame, (64, 48)).astype(float)
+                    if previous is not None and np.mean(abs(small - previous)) < 2:
+                        continue
+                    previous = small
+                ok, encoded = cv2.imencode('.png', frame)
+                if not ok:
+                    raise OSError('Video frame PNG could not be encoded')
+                relative = f'input/video_frames/{source_digest}/frame_{i}.png'
+                target = project.root / relative
+                checksum = hashlib.sha256(encoded).hexdigest()
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if target.is_file():
+                    if sha(target) != checksum:
+                        raise ValueError('Previously extracted video frame changed')
+                else:
+                    with NamedTemporaryFile(dir=target.parent, delete=False) as temporary:
+                        temp = Path(temporary.name)
+                        try:
+                            temporary.write(encoded)
+                            temporary.flush()
+                            os.link(temp, target)
+                        finally:
+                            temp.unlink(missing_ok=True)
+                row = {'path':relative, 'camera':video['camera'], 'split':video['split'],
+                       'timestamp':float(i / fps), 'resolution':list(frame.shape[1::-1]),
+                       'sha256':checksum, 'source_video':video['path'], 'source_video_sha256':source_digest,
+                       'video_frame_index':int(i), 'role':'scene_photo'}
+                if video.get('role') == 'scene_video':
+                    row.update(role='scene_video_frame', id=f"{video['camera']}_video_{source_digest[:16]}_{i}",
+                               scene_state_id=video['scene_state_id'], group_id='video_'+source_digest,
+                               eligible=False)
+                if not any(r['path'] == relative and r['camera'] == video['camera'] for r in evidence['images']):
+                    evidence['images'].append(row)
             video['extracted'] = True
         finally:
             capture.release()
-    current = project.evidence
-    current['videos'] = evidence['videos']
-    project.write_evidence(current)
+    if evidence != project.read_evidence(resolve=False):
+        project.write_evidence(evidence)
+        project.invalidate()
 
 
 def asset_importer(project, scene):

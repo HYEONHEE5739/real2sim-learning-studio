@@ -124,7 +124,7 @@ def test_markerless_fit_holds_out_six_clipped_views(tmp_path,evidence):
                 if i not in (0,1,2):
                     row.pop('wrist')
                     row['q'][1] = None
-            _, report = fit_markerless(scene,tmp_path,tmp_path/'fit',rows,outer_iterations=2)
+            _, report = fit_markerless(scene,tmp_path,tmp_path/'fit',rows,outer_iterations=2,automatic_diagnostics=True)
             assert report['signals']['side']['used'] and report['signals']['wrist']['used']
             assert {'0','1','2'} <= set(report['train']) and '1' not in report['holdout']
             assert report['signals']['wrist']['holdout_count']==0
@@ -134,13 +134,13 @@ def test_markerless_fit_holds_out_six_clipped_views(tmp_path,evidence):
                 row.pop('side')
                 row.pop('mask')
                 row['q'][0] = None
-            result, report = fit_markerless(scene,tmp_path,tmp_path/'fit',rows,outer_iterations=5)
+            result, report = fit_markerless(scene,tmp_path,tmp_path/'fit',rows,outer_iterations=5,automatic_diagnostics=True)
             assert report['mode']=='wrist_only' and not report['signals']['side']['used']
             assert report['signals']['wrist']['used'] and not report['delta_T_mount_frozen']
             assert report['after']['wrist']['mean_px'] < report['before']['wrist']['mean_px']
             assert report['after']['side']['count']==0 and not result.review_ready
             return
-        result, report = fit_markerless(scene,tmp_path,tmp_path/'fit',rows,outer_iterations=5)
+        result, report = fit_markerless(scene,tmp_path,tmp_path/'fit',rows,outer_iterations=5,automatic_diagnostics=True)
         predicted_ee = np.stack([link['arm_4']@tool for link in generator.poses(result)[1]])[:,:3]
     finally:
         generator.close()
@@ -223,7 +223,7 @@ def test_markerless_without_wrist_tracks_fits_side_and_freezes_mount(tmp_path):
         generator.close()
 
     fit = tmp_path/'fit'
-    result, report = fit_markerless(scene,tmp_path,fit,rows,outer_iterations=3)
+    result, report = fit_markerless(scene,tmp_path,fit,rows,outer_iterations=3,automatic_diagnostics=True)
     assert report['mode']=='side_only' and report['wrist_tracks_count']==0
     assert report['delta_T_mount_frozen'] and report['side_locked'] and not any(result.side_delta)
     np.testing.assert_array_equal(result.mount,np.eye(4))

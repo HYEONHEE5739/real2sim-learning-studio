@@ -20,8 +20,9 @@ def point_world(scene,row,*,allow_partial_model=False):
         obj=next(o for o in scene['objects'] if o['id']==row['object'])
         if row.get('point_fraction') is None and obj['dimensions']['provenance'] in ('unknown','estimated'):
             from ..observations import landmark_geometry_basis
-            if not (allow_partial_model and row.get('geometry_basis')=='partially_measured_model'
-                    and landmark_geometry_basis(obj)=='partially_measured_model'):
+            basis = row.get('geometry_basis')
+            if not (allow_partial_model and (basis == 'agent_visual_model' or (
+                    basis == 'partially_measured_model' and landmark_geometry_basis(obj) == basis))):
                 raise ValueError('Estimated geometry cannot anchor metric calibration')
         t=world_pose(scene,obj)
     else:t=frame_world(scene,row.get('frame','world'))

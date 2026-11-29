@@ -43,10 +43,10 @@ def main(argv=None):
     p=sub.add_parser('clone');p.add_argument('source');p.add_argument('destination')
     sub.add_parser('capabilities')
     p=sub.add_parser('register-rgb');p.add_argument('project');p.add_argument('paths',nargs='+');p.add_argument('--camera',required=True);p.add_argument('--type',choices=['side','wrist','external'],required=True);p.add_argument('--scene-state',required=True);p.add_argument('--split',choices=['train','validation'],default='train');p.add_argument('--joints')
-    p=sub.add_parser('reconstruct');p.add_argument('project');p.add_argument('--candidate',required=True);p.add_argument('--config');p.add_argument('--scene-state');p.add_argument('--max-modeling-calls',type=int,default=6);p.add_argument('--max-review-calls',type=int,default=3);p.add_argument('--recover-from-files',action='store_true',help='Start a new Codex thread using this Candidate’s saved files')
+    p=sub.add_parser('reconstruct');p.add_argument('project');p.add_argument('--candidate',required=True);p.add_argument('--config');p.add_argument('--scene-state');p.add_argument('--recover-from-files',action='store_true',help='Start a new Codex thread using this Candidate’s saved files')
     p=sub.add_parser('object-asset');p.add_argument('project');p.add_argument('action',choices=['list','register','publish','instantiate']);p.add_argument('--id');p.add_argument('--path');p.add_argument('--dimensions');p.add_argument('--blend');p.add_argument('--manifest');p.add_argument('--candidate');p.add_argument('--object');p.add_argument('--pose');p.add_argument('--role',default='manipulable_object')
     p=sub.add_parser('blender-object-author');p.add_argument('project');p.add_argument('--candidate',required=True);p.add_argument('--script',required=True);p.add_argument('--objects',nargs='+',required=True)
-    p=sub.add_parser('refit-pairs');p.add_argument('project');p.add_argument('--candidate',required=True);p.add_argument('--dataset');p.add_argument('--scene-state',required=True);p.add_argument('--config');p.add_argument('--include-flagged-reason');p.add_argument('--max-modeling-calls',type=int,default=6);p.add_argument('--max-review-calls',type=int,default=3);p.add_argument('--recover-from-files',action='store_true',help='Start a new Codex thread using this Candidate’s saved files')
+    p=sub.add_parser('refit-pairs');p.add_argument('project');p.add_argument('--candidate',required=True);p.add_argument('--dataset');p.add_argument('--scene-state',required=True);p.add_argument('--config');p.add_argument('--include-flagged-reason');p.add_argument('--recover-from-files',action='store_true',help='Start a new Codex thread using this Candidate’s saved files')
     p=sub.add_parser('register-views');p.add_argument('project');p.add_argument('--candidate',required=True);p.add_argument('--anchors');p.add_argument('--scene-state')
     p=sub.add_parser('physics-check');p.add_argument('project');p.add_argument('--candidate',required=True);p.add_argument('--steps',type=int,default=500);p.add_argument('--engine',choices=['mujoco','isaac'],default='mujoco');p.add_argument('--native-worker',action='store_true',help=argparse.SUPPRESS)
     for name in ('diagnose','coverage','analyze-objects'):
@@ -55,9 +55,9 @@ def main(argv=None):
     p=sub.add_parser('auto-observe', help='Propose Candidate-local image annotations for Codex review')
     p.add_argument('project');p.add_argument('--candidate');p.add_argument('--scene-state');p.add_argument('--options')
     p.add_argument('--commit', metavar='PROPOSAL');p.add_argument('--selections', metavar='JSON')
-    p=sub.add_parser('candidate');p.add_argument('project');p.add_argument('action',choices=['create','edit','asset','render','evaluate','promote','reject','blender-build','blender-author','blender-sync','fit','constrain']);p.add_argument('name');p.add_argument('--target');p.add_argument('--options');p.add_argument('--edits');p.add_argument('--path');p.add_argument('--kind',choices=['visual','collision','textures'],default='visual');p.add_argument('--engine',choices=['blender','mujoco'],default='blender');p.add_argument('--renderer',choices=['software-egl','egl','osmesa'],default='software-egl');p.add_argument('--validation',action='store_true');p.add_argument('--target-object');p.add_argument('--allow',default='pose')
+    p=sub.add_parser('candidate');p.add_argument('project');p.add_argument('action',choices=['create','edit','asset','render','evaluate','promote','reject','blender-build','blender-author','blender-sync','fit','constrain']);p.add_argument('name');p.add_argument('--target');p.add_argument('--options');p.add_argument('--edits');p.add_argument('--path');p.add_argument('--kind',choices=['visual','collision','textures'],default='visual');p.add_argument('--engine',choices=['blender','mujoco'],default='blender');p.add_argument('--renderer',choices=['software-egl','egl','osmesa'],default='software-egl');p.add_argument('--validation',action='store_true');p.add_argument('--target-object');p.add_argument('--allow',default='pose');p.add_argument('--policy',choices=['review','independent']);p.add_argument('--evaluation-id',action='append',default=[])
     p=sub.add_parser('rollback');p.add_argument('project')
-    p=sub.add_parser('validate');p.add_argument('project');p.add_argument('--engine',choices=['blender','mujoco'],default='blender');p.add_argument('--renderer',choices=['software-egl','egl','osmesa'],default='software-egl')
+    p=sub.add_parser('validate');p.add_argument('project');p.add_argument('--engine',choices=['blender','mujoco'],default='blender');p.add_argument('--renderer',choices=['software-egl','egl','osmesa'],default='software-egl');p.add_argument('--policy',choices=['review','independent'],default='independent');p.add_argument('--options');p.add_argument('--evaluation-id',action='append',default=[])
     p=sub.add_parser('new');p.add_argument('name');p.add_argument('--projects',default='projects')
     p=sub.add_parser('add');p.add_argument('project');p.add_argument('paths',nargs='+');p.add_argument('--kind',choices=['image','reference','video','measurements','calibration','scene','robot','brief'],default='image');p.add_argument('--camera',default='side');p.add_argument('--split',choices=['train','validation'],default='train');p.add_argument('--joints');p.add_argument('--base')
     p=sub.add_parser('import-reference');p.add_argument('project');p.add_argument('--workspace',required=True);p.add_argument('--capture',required=True)
@@ -142,20 +142,15 @@ def main(argv=None):
         from .rendering import author_object_assets
         selected=Candidate(project,args.candidate);config=project.root/'input/reconstruction.yaml'
         measurements={r['id']:{'value':r['dimensions_m'],'provenance':'measured','evidence':r['evidence']}for r in read(config).get('measurements',[])}if config.is_file()else{}
-        from .authoring import record_modeling_results
-        task=selected.root/'modeling/tasks.json';groups=read(task).get('groups',{})if task.is_file()else{}
-        requests={name:groups[name]['request_id']for name in args.objects if groups.get(name,{}).get('request_id')}
-        result=author_object_assets(selected,args.script,args.objects,measurements,request_ids=requests,
-            on_registered=lambda asset:record_modeling_results(selected,[asset]))
+        result=author_object_assets(selected,args.script,args.objects,measurements)
         print(json.dumps(result,indent=2));return 0
     if args.command=='refit-pairs':
         from .automation import refit_pairs
         config=read(args.config)if args.config else None
         recovery={'recover_from_files':True} if args.recover_from_files else {}
         result=refit_pairs(project,candidate=args.candidate,dataset=args.dataset,scene_state=args.scene_state,
-            config=config,include_flagged_reason=args.include_flagged_reason,
-            max_modeling_calls=args.max_modeling_calls,max_review_calls=args.max_review_calls,**recovery)
-        print(json.dumps(result,indent=2));return 0 if result.get('review_package') or (result['status']=='PARTIAL_DRAFT' and result.get('scene_saved')) or result['status']in('DRAFT_READY','VISUAL_DRAFT_REVIEWED')else 2
+            config=config,include_flagged_reason=args.include_flagged_reason,**recovery)
+        print(json.dumps(result,indent=2));return 0 if result.get('review_package') or (result['status']=='PARTIAL_DRAFT' and result.get('scene_saved')) or result['status']=='DRAFT_READY'else 2
     if args.command=='register-rgb':
         from .observations import register_sources
         rows=register_sources(project,args.paths,camera=args.camera,camera_type=args.type,scene_state=args.scene_state,split=args.split,
@@ -165,8 +160,8 @@ def main(argv=None):
         from .automation import reconstruct
         config=read(args.config)if args.config else None
         recovery={'recover_from_files':True} if args.recover_from_files else {}
-        result=reconstruct(project,candidate=args.candidate,config=config,scene_state=args.scene_state,max_modeling_calls=args.max_modeling_calls,max_review_calls=args.max_review_calls,**recovery)
-        print(json.dumps(result,indent=2));return 0 if result.get('review_package') or result['status']in('DRAFT_READY','VISUAL_DRAFT_REVIEWED')else 2
+        result=reconstruct(project,candidate=args.candidate,config=config,scene_state=args.scene_state,**recovery)
+        print(json.dumps(result,indent=2));return 0 if result.get('review_package') or result['status']=='DRAFT_READY'else 2
     if args.command=='register-views':
         from .candidate import Candidate
         from .observations import register_views
@@ -230,7 +225,7 @@ def main(argv=None):
         print(json.dumps(rollback(project)));return 0
     if args.command=='validate':
         from .reconstruction import evaluate_project
-        result=evaluate_project(project,args.engine,args.renderer);print(json.dumps(result,indent=2));return 0 if result['passed'] else 2
+        result=evaluate_project(project,args.engine,args.renderer,policy=args.policy,thresholds=read(args.options) if args.options else None,evaluation_ids=args.evaluation_id);print(json.dumps(result,indent=2));return 0 if result['passed'] or args.policy=='review' else 2
     if args.command=='candidate':
         from .project import Candidate
         from .rendering import workspace,Unavailable
@@ -241,8 +236,8 @@ def main(argv=None):
             elif args.action=='constrain':result=c.constrain(args.options)
             elif args.action=='fit':result=c.fit(args.target,read(args.options) if args.options else None)
             elif args.action=='asset':result=c.asset(args.path,args.kind)
-            elif args.action in ('render','evaluate'):result=c.evaluate(args.engine,args.renderer,args.validation,args.action=='render')
-            elif args.action=='promote':result=c.promote()
+            elif args.action in ('render','evaluate'):result=c.evaluate(args.engine,args.renderer,args.validation,args.action=='render',policy=args.policy,thresholds=read(args.options) if args.options else None,evaluation_ids=args.evaluation_id)
+            elif args.action=='promote':result=c.promote(policy=args.policy or 'review')
             elif args.action=='reject':result=c.reject()
             else:result=workspace(c,{'blender-build':'build','blender-author':'author','blender-sync':'sync'}[args.action],args.path)
             print(json.dumps(result,indent=2));return 2 if result.get('status') in ('NEEDS_MORE_DATA','NOT_IMPROVED','REJECTED') and args.action=='fit' else 0

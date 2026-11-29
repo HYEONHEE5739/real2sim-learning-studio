@@ -20,7 +20,7 @@
 | `workspace/run.json`, `workspace/attempts/<attempt>/` | 입력·결과 SHA, 제한 시간, 명령 종결·토큰 사용량 및 마지막 응답 |
 | `fitting/final/`, `exports/` | Builder가 실제로 검증한 비교 이미지 및 게시된 Package |
 
-이전 `codex-first/2` 실행에는 각각의 분석·모델링·배치·검토 응답 Schema가 남아 있다. 해당 저장본을 분석할 때는 그 실행의 Guide와 응답을 함께 읽는다.
+현재 Scene 제작과 Real/Sim 정합은 모두 동결 입력과 `submission.json`을 사용하는 `codex-workspace/1`로 실행한다. 이전 엔진의 Candidate는 결과를 열람할 수 있고, 새로운 실행은 새 Candidate에서 시작한다.
 
 ## Real/Sim에서 찍고 정밀 정합하기
 

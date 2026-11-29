@@ -58,15 +58,18 @@ def test_photo_comparison_opens_one_virtual_camera_at_a_time_and_closes_on_failu
     from real2sim_builder.project import Project
     from real2sim_builder.candidate import Candidate
     from real2sim_builder.observations import register_image
-    from real2sim_builder.authoring import apply_scene_plan
+    from real2sim_builder.authoring import bind_scene_views
     from real2sim_builder.validation import alignment_metrics
     p=Project.create(tmp_path,'reference lifetime');scene=legacy_scene();cam=scene['cameras'][0];cam['id']='photo_0';p.save_scene(scene);c=Candidate.create(p,'auto')
-    plan={'object_poses':[],'cameras':[],'needs':[]}
+    scene['cameras'] = []
+    images = []
     for index in range(8):
         path=tmp_path/(str(index)+'.png');Image.new('RGB',(160,120),(index,20,30)).save(path)
         name='photo_'+str(index);image=register_image(p,path,camera=name,camera_type='external',scene_state='layout')
-        plan['cameras'].append({'id':name,'frame':'world','pose':cam['pose']['value'],'K':cam['K']['value'],'distortion':[0]*5,'resolution':[160,120],'image_ids':[image['id']],'evidence':['estimated photo camera']})
-    apply_scene_plan(c,plan,scene_state='layout');before=copy.deepcopy(c.scene);active=[];opened=[];closed=[]
+        images.append(image)
+        scene['cameras'].append({**cam, 'id': name, 'purpose': 'inspection'})
+    c.save(bind_scene_views(scene, images, 'layout'))
+    before=copy.deepcopy(c.scene);active=[];opened=[];closed=[]
     class Native:
         def __init__(self,scene,*a,**kw):
             names=[x['id']for x in scene['cameras']];assert len(names)==1 and not active

@@ -25,7 +25,7 @@ def capture_eligibility_text(row):
         elif 'stable measured coverage unavailable' in reason:
             reasons.append(f'{camera} 안정 시간 구간 미충족')
         elif 'blurred or textureless' in reason:
-            reasons.append(f'{camera} 흐림 또는 무늬 부족')
+            continue
         else:
             reasons.append(reason)
     return '부적격 (사유: '+(', '.join(reasons) or '캡처 품질 기준 미충족')+')'

@@ -5,8 +5,8 @@ def test_pair_cli_forwards_continuous_execution_options(tmp_path,monkeypatch):
     p=Project.create(tmp_path,'pair cli');seen=[]
     def run(project,**kwargs):seen.append(kwargs);return {'status':'NEEDS_MORE_DATA'}
     monkeypatch.setattr(automation,'refit_pairs',run)
-    assert main(['refit-pairs',str(p.root),'--candidate','pair','--scene-state','layout','--max-review-calls','1'])==2
-    assert 'run_modeling' not in seen[0] and seen[0]['max_review_calls']==1
+    assert main(['refit-pairs',str(p.root),'--candidate','pair','--scene-state','layout','--recover-from-files'])==2
+    assert seen[0]['recover_from_files'] is True
 
 
 def test_pair_mapping_allows_only_a_changed_local_port():

@@ -518,10 +518,14 @@ def support_relations(scene, supports=None):
             if not isinstance(row.get('evidence'),list)or not row['evidence']or any(not isinstance(e,str)or not e.strip()for e in row['evidence']):raise ValueError('Support evidence required')
             row.setdefault('status','PROPOSED'if row['source']=='estimated'else'CONFIRMED')
             if row['status']not in('CONFIRMED','PROPOSED')or row['source']=='estimated'and row['status']=='CONFIRMED':raise ValueError('Estimated support cannot be confirmed automatically')
-            row.setdefault('parallel',True)
+            old = relations.get(name)
+            parallel_default = (old['parallel'] if old and old['support'] == row['support']
+                                and 'support_anchor' not in row else not (name in nodes and 'support_anchor' in row))
+            row.setdefault('parallel', parallel_default)
             if type(row['parallel'])is not bool:raise ValueError('Support parallel must be boolean')
-            for key,default in (('tolerance_m',1e-6),('angle_tolerance_rad',1e-6)):
-                row.setdefault(key,default)
+            defaults = (1e-3, np.deg2rad(2)) if name in nodes else (1e-6, 1e-6)
+            for key, default in zip(('tolerance_m', 'angle_tolerance_rad'), defaults):
+                row.setdefault(key,float(default))
                 if type(row[key])not in(int,float)or not np.isfinite(row[key])or row[key]<0:raise ValueError('Finite support tolerances required')
             if 'yaw_bound_rad'in row and(type(row['yaw_bound_rad'])not in(int,float)or not np.isfinite(row['yaw_bound_rad'])or row['yaw_bound_rad']<0):raise ValueError('Finite nonnegative yaw bound required')
             if 'yaw_reference_rad'in row and(type(row['yaw_reference_rad'])not in(int,float)or not np.isfinite(row['yaw_reference_rad'])):raise ValueError('Finite yaw reference required')
@@ -534,7 +538,6 @@ def support_relations(scene, supports=None):
                 for key in ('point_m','normal'):
                     a=np.asarray(anchor[key],float)
                     if a.shape!=(3,)or not np.isfinite(a).all()or(key=='normal'and not np.isclose(np.linalg.norm(a),1)):raise ValueError('Finite contact point and unit normal required')
-            old=relations.get(name)
             if old and old!=row:
                 # A replayed declaration may omit geometric details already stored in the Scene.
                 retained={k:old[k]for k in ('contact_anchor','support_anchor','yaw_reference_rad','relative_rotation')if k in old}
@@ -549,7 +552,8 @@ def support_relations(scene, supports=None):
         if name in visiting:raise ValueError('CONSTRAINT_CONFLICT: cyclic support relations')
         if name in ordered:return
         visiting.add(name);parent=relations[name]['support']
-        if parent in relations:visit(parent)
+        if relations[name]['status'] == 'CONFIRMED' and parent in relations and relations[parent]['status'] == 'CONFIRMED':
+            visit(parent)
         visiting.remove(name);ordered[name]=relations[name]
     for name in relations:visit(name)
     return ordered
@@ -645,7 +649,7 @@ def support_metrics(scene,supports=None,root=None):
     for name,row in support_relations(scene,supports).items():
         result={'object_id':name,'support_id':row['support'],'source':row['source'],'evidence':row['evidence'],'status':row['status'],
             'allowed_dof':[]if (nodes[name]['pose']if name in nodes else scene['frames'][name]['transform'])['provenance']in('measured','calibrated')else ['support_x','support_y']+([]if row.get('yaw_bound_rad')==0 else['yaw']),'physical_verified':False}
-        if row['status']!='CONFIRMED':needs.append(name+': estimated support needs review');relations.append(result);continue
+        if row['status']!='CONFIRMED':needs.append(name+': support hypothesis needs review');relations.append(result);continue
         try:
             record=nodes[name]['pose']if name in nodes else scene['frames'][name]['transform']
             pose=None if record['value']is None else world_pose(scene,nodes[name])if name in nodes else frame_world(scene,name)

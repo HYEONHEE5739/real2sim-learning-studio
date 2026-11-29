@@ -18,11 +18,12 @@ from contextlib import contextmanager
 import numpy as np
 
 from .candidate import exclusive
-from .files import CATALOG_ERRORS, read, write, sha
+from .files import CATALOG_ERRORS, digest, read, write, sha
 from .scene import identifier, local_path, transform, value
 
 
 ARCHIVED_OBJECTS = '_archive_old_objects'
+_VERSION_NAME = re.compile(r'v[0-9]{3,}')
 
 
 def asset_manifests(project, *, catalog=False):
@@ -33,7 +34,7 @@ def asset_manifests(project, *, catalog=False):
     for base in(shared,project.root/'input/object_assets'):
         if catalog and base.is_symlink():continue
         for path in sorted(base.glob('*/*/manifest.json')):
-            if not re.fullmatch(r'v[0-9]{3,}',path.parent.name):continue
+            if not _VERSION_NAME.fullmatch(path.parent.name):continue
             relative=os.path.relpath(path,project.root)
             result.append(path)
     return result
@@ -208,6 +209,76 @@ def dimensions_match(declared,actual):
     return all(wanted is None or np.isclose(wanted,got,rtol=.02,atol=1e-5)for wanted,got in zip(declared,actual))
 
 
+def _version_names(asset):
+    return {path.name for path in asset.glob('v*') if _VERSION_NAME.fullmatch(path.name)}
+
+
+def _registration_records(project, asset, versions):
+    """Read versions independently. Damaged entries cannot participate in reuse."""
+    records = {}
+    for version in sorted(versions):
+        path = asset / version / 'manifest.json'
+        relative = os.path.relpath(path, project.root)
+        try:
+            checked = local_path(project.root, relative)
+            if checked != path:
+                continue
+            record = read(checked)
+            if (record.get('schema'), record.get('asset_id'), record.get('version'), record.get('manifest')) != (
+                'real2sim.object-asset/1', asset.name, version, relative
+            ):
+                continue
+            identity = digest(record)
+        except (*CATALOG_ERRORS, RuntimeError):
+            continue
+        records[version] = (record, identity)
+    return records
+
+
+def _find_reusable_asset(project, records, key, identity):
+    for record in records:
+        if record.get(key) != identity:
+            continue
+        try:
+            return verify_object_asset(project, record)
+        except (*CATALOG_ERRORS, RuntimeError):
+            continue
+    return None
+
+
+def _shared_version_history(project, library, asset_id):
+    """Keep issued versions outside the asset directory, under the library write lock."""
+    path = library / '.versions' / (asset_id + '.json')
+    if path.parent.is_symlink() or path.is_symlink():
+        raise ValueError('Object Library version history symlink is forbidden')
+    try:
+        saved = read(path)
+    except FileNotFoundError:
+        saved = {}
+    if not isinstance(saved, dict) or any(
+        not _VERSION_NAME.fullmatch(name) or
+        (identity is not None and (not isinstance(identity, str) or not re.fullmatch(r'[0-9a-f]{64}', identity)))
+        for name, identity in saved.items()
+    ):
+        raise ValueError(f'Invalid Object Library version history for {asset_id}')
+
+    asset = library / asset_id
+    if asset.is_symlink():
+        raise ValueError('Object asset storage symlink is forbidden')
+    active = _version_names(asset)
+    records = _registration_records(project, asset, active)
+    archived = _version_names(library / ARCHIVED_OBJECTS / 'workspace' / asset_id)
+    history = dict(saved)
+    # Bootstrap older libraries on write. Even a missing or malformed manifest
+    # occupies its version number while the version directory is visible.
+    for name in (active | archived) - history.keys():
+        history[name] = records[name][1] if name in records else None
+    if history != saved:
+        write(path, history)
+    reusable = [record for name, (record, identity) in records.items() if history[name] == identity]
+    return path, history, reusable
+
+
 def register_object_asset(project,path,*,asset_id,dimensions=None,origin='authored object origin',blend=None,generation_id=None,project_only=False,require_collision=False):
     """Own a versioned USD closure and portable derivatives; never edit sources."""
     identifier(asset_id);stage,closure=inspect_usda(path);source=Path(path).resolve()
@@ -219,14 +290,17 @@ def register_object_asset(project,path,*,asset_id,dimensions=None,origin='author
     version_input={'files':identity,'dimensions':dimensions,'origin':origin,'blend':sha(blend)if blend else None,'converter_sha256':sha(__file__)}
     source_fingerprint=__import__('hashlib').sha256(json.dumps(version_input,sort_keys=True).encode()).hexdigest()
     with library_write(project)as library:
-        base=(project.root/'input/object_assets' if project_only else library)/asset_id
+        local = project.root / 'input/object_assets' / asset_id
+        base=local if project_only else library/asset_id
         if base.is_symlink() or base.parent.is_symlink():raise ValueError('Object asset storage symlink is forbidden')
-        existing=[read(p)for p in sorted(base.glob('v[0-9]*/manifest.json'))]
-        for record in existing:
-            if record.get('source_fingerprint')==source_fingerprint:
-                if require_collision and not record['collision']:
-                    raise ValueError('Object requires explicit Collision geometry')
-                return verify_object_asset(project,record)
+        history_path, history, shared = _shared_version_history(project, library, asset_id)
+        existing = shared
+        if project_only:
+            existing = [record for record, _ in _registration_records(project, local, _version_names(local)).values()]
+        if record := _find_reusable_asset(project, existing, 'source_fingerprint', source_fingerprint):
+            if require_collision and not record['collision']:
+                raise ValueError('Object requires explicit Collision geometry')
+            return record
         base.mkdir(parents=True,exist_ok=True);pending=base/('.building-'+uuid.uuid4().hex);pending.mkdir()
         try:
             # Closure is already package-local; retaining its relative layout
@@ -241,9 +315,15 @@ def register_object_asset(project,path,*,asset_id,dimensions=None,origin='author
             owned.GetRootLayer().Save()
             visual,collision,size=_convert(owned,pending)
             if require_collision and not collision:raise ValueError('Object requires explicit Collision geometry')
-            if dimensions is not None and not dimensions_match(dimensions['value'],size):raise ValueError('USDA bounds disagree with declared object dimensions; fix Blender scale')
+            mismatch = dimensions is not None and not dimensions_match(dims, size)
+            if mismatch and dimensions['provenance'] != 'estimated':
+                raise ValueError('USDA bounds disagree with declared object dimensions; fix Blender scale')
             dimension_record=copy.deepcopy(dimensions)if dimensions else value(size,'estimated',['authored USDA mesh bounds'])
-            if dimensions and any(d is None for d in dims):
+            if mismatch:
+                dimension_record = value(size, 'estimated', ['authored USDA mesh bounds'])
+                dimension_record['estimate_discrepancy'] = {'declared':copy.deepcopy(dimensions),
+                    'warning':'Estimated dimensions differ from mesh bounds beyond the 2% relative tolerance'}
+            elif dimensions and any(d is None for d in dims):
                 dimension_record=value(size,'estimated',['authored USDA mesh bounds; only specified axes are constrained'])
                 dimension_record['constraints']=copy.deepcopy(dimensions)
             if blend:shutil.copyfile(blend,pending/'source.blend')
@@ -255,15 +335,11 @@ def register_object_asset(project,path,*,asset_id,dimensions=None,origin='author
                 'files':{p.relative_to(pending).as_posix():sha(p)for p in pending.rglob('*')if p.is_file()}}
             content={k:manifest[k]for k in('files','dimensions','origin','default_prim','units','up_axis')}
             content_sha256=__import__('hashlib').sha256(json.dumps(content,sort_keys=True).encode()).hexdigest()
-            for record in existing:
-                if record.get('content_sha256')==content_sha256:
-                    shutil.rmtree(pending);return verify_object_asset(project,record)
-            versions={p.parent.name for p in asset_manifests(project) if p.parent.parent.name==asset_id}
-            # Archived versions still occupy their original version numbers.
-            archive = library/ARCHIVED_OBJECTS
-            for base_archive in (archive/'workspace', archive/'projects'/project.info['id']):
-                versions.update(p.parent.name for p in (base_archive/asset_id).glob('*/manifest.json')
-                                if re.fullmatch(r'v[0-9]{3,}',p.parent.name))
+            if record := _find_reusable_asset(project, existing, 'content_sha256', content_sha256):
+                shutil.rmtree(pending)
+                return record
+            archived_local = library / ARCHIVED_OBJECTS / 'projects' / project.info['id'] / asset_id
+            versions = history.keys() | _version_names(local) | _version_names(archived_local)
             number=max([int(version[1:]) for version in versions]+[0])+1
             version=f'v{number:03d}';dest=base/version
             local_path(project.root,os.path.relpath(dest/'manifest.json',project.root))
@@ -271,7 +347,11 @@ def register_object_asset(project,path,*,asset_id,dimensions=None,origin='author
             manifest['semantic_sha256']=_semantic_digest(manifest)
             if generation_id:manifest['generation_request_id']=generation_id
             manifest['manifest']=os.path.relpath(dest/'manifest.json',project.root)
-            write(pending/'manifest.json',manifest);pending.rename(dest)
+            write(pending/'manifest.json',manifest)
+            if not project_only:
+                history[version] = digest(manifest)
+                write(history_path, history)
+            pending.rename(dest)
         except BaseException:
             shutil.rmtree(pending,ignore_errors=True);raise
         verify_object_asset(project,manifest)
@@ -362,19 +442,29 @@ def publish_object_asset(project,manifest,*,source_project=None):
         reference=os.path.relpath(dest/'manifest.json',project.root)
         local_path(project.root,reference)
         record={**original,'manifest':reference}
-        if dest.exists():
+        asset_id, version = original['asset_id'], original['version']
+        history_path, history, _ = _shared_version_history(project, library, asset_id)
+        identity = digest(record)
+        exists = dest.exists()
+        if exists:
             current=verify_object_asset(project,read(dest/'manifest.json'))
             if current!=record:raise ValueError('Workspace Asset ID/version collision; existing version preserved')
-            return current
-        if (library/ARCHIVED_OBJECTS/'workspace'/original['asset_id']/original['version']/'manifest.json').is_file():
+        elif version in _version_names(library/ARCHIVED_OBJECTS/'workspace'/asset_id):
             raise ValueError('Workspace Asset version is reserved by its archived manifest')
+        if version in history and history[version] != identity:
+            raise ValueError('Workspace Asset version is reserved for its original manifest')
+        if exists:
+            return current
         dest.parent.mkdir(parents=True,exist_ok=True);pending=dest.with_name('.building-'+uuid.uuid4().hex);pending.mkdir()
         try:
-            for relative,digest in original['files'].items():
+            for relative,expected_sha in original['files'].items():
                 target=pending/relative;target.parent.mkdir(parents=True,exist_ok=True)
                 shutil.copyfile(source/relative,target)
-                if sha(target)!=digest:raise ValueError('Legacy asset changed during publication')
-            write(pending/'manifest.json',record);pending.rename(dest)
+                if sha(target)!=expected_sha:raise ValueError('Legacy asset changed during publication')
+            write(pending/'manifest.json',record)
+            history[version] = identity
+            write(history_path, history)
+            pending.rename(dest)
         except BaseException:
             shutil.rmtree(pending,ignore_errors=True);raise
         return verify_object_asset(project,record)

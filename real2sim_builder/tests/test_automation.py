@@ -89,16 +89,6 @@ def test_review_export_owns_cloud_and_mask_and_cannot_promote_the_draft(tmp_path
     assert sha(destination/frozen_export['path'])==sha(frozen)
 
 
-def test_mask_selection_preferences_do_not_rebase_the_current_scene_evidence(tmp_path):
-    from real2sim_builder.authoring import save_configuration
-    from test_builder_export import legacy_scene
-    p=Project.create(tmp_path,'preferences');p.save_scene(legacy_scene());before=p.signature()
-    save_configuration(p,{'objects':{'block':{'prompt':'cube'}}})
-    c=Candidate.create(p,'correction')
-    save_configuration(p,{'objects':{'block':{'prompt':'cube'}},'selections':{'photo':{'block':1}}})
-    assert p.signature()==before==c.info['base_signature']
-
-
 def test_pair_refit_uses_manifest_source_instead_of_current_and_rejects_mixed_revisions(tmp_path,monkeypatch):
     from real2sim_builder.project import Project
     from real2sim_builder import automation
@@ -117,21 +107,23 @@ def test_pair_refit_uses_manifest_source_instead_of_current_and_rejects_mixed_re
     current=copy.deepcopy(source);current['objects'][1]['color']['value']=[.1,.9,.2]
     # Current changed independently after capture. The Pair must keep the first material.
     write(p.root/'working/current_scene.yaml',current);before=sha(p.root/'working/current_scene.yaml')
-    pair={'id':'real1','scene_state_id':'layout','split':'train','runtime_baseline':{'scene_identity':asdict(identity),
+    pair={'id':'real1','snapshot_id':'capture_1','scene_state_id':'layout','split':'train','runtime_baseline':{'scene_identity':asdict(identity),
         'workspace_context':{'content_sha256':identity.manifest_sha256}},'q_measured':[0]*6}
     seen=[]
     def connected(project,**options):
-        assert options['run_modeling'] and options['refit_only']
+        assert options['refit_only']
         seen.append(options['config'])
-        return {'status':'NEEDS_MORE_DATA','needs':[]}
+        return {'pipeline':'codex-workspace/1','status':'NEEDS_MORE_DATA','needs':[]}
     monkeypatch.setattr(automation,'run_scene_agent',connected)
-    monkeypatch.setattr('real2sim_builder.observations.input_images',lambda *args:([pair],'layout',[]))
+    monkeypatch.setattr('real2sim_builder.observations.input_images',lambda *args,**kwargs:([pair],'layout',[]))
     result=automation.refit_pairs(p,candidate='refit',scene_state='layout',config={})
     assert result['source_revision']['identity']==asdict(identity)
     assert read(p.root/'scratch/agent/refit/candidate_scene.yaml')['objects'][1]['color']==source['objects'][1]['color']
     assert sha(p.root/'working/current_scene.yaml')==before
+    write(p.root/'scratch/agent/refit/workspace/run.json', {'attempts':1})
     again=automation.refit_pairs(p,candidate='refit',scene_state='layout',config={})
     assert again['source_revision']==result['source_revision']
+    assert seen[1]==seen[0]
     assert seen[0]['agent_real2sim'] is True
     assert seen[0]['image_ids']==['real1']
     assert seen[0]['reconstruction_memo']==memo
@@ -149,13 +141,36 @@ def test_pair_refit_uses_manifest_source_instead_of_current_and_rejects_mixed_re
     monkeypatch.setattr('real2sim_builder.observations.input_images',lambda *args:([wrong],'layout',[]))
     assert automation.refit_pairs(p,candidate='wrong',scene_state='layout',config={})['code']=='PAIR_LAYOUT_MISMATCH'
     other=copy.deepcopy(pair);other['id']='real2';other['runtime_baseline']['scene_identity']['manifest_sha256']='a'*64
-    monkeypatch.setattr('real2sim_builder.observations.input_images',lambda *args:([pair,other],'layout',[]))
+    monkeypatch.setattr('real2sim_builder.observations.input_images',lambda *args,**kwargs: (
+        [row for row in (pair,other) if 'image_ids' not in kwargs or row['id'] in kwargs['image_ids']], 'layout', []))
     report=automation.refit_pairs(p,candidate='mixed',scene_state='layout',config={})
     assert report['status']=='NEEDS_MORE_DATA'and report['code']=='PAIR_SOURCE_MISMATCH'
     assert not(p.root/'scratch/agent/mixed').exists()
     selected=automation.refit_pairs(p,candidate='refit',scene_state='layout',config={'refit_source_identity':asdict(identity)})
     assert selected['source_revision']['identity']==asdict(identity)
     assert seen[-1]['image_ids']==['real1']
+
+
+def test_retired_candidate_is_never_resumed_or_changed(tmp_path, monkeypatch):
+    import pytest
+    from real2sim_builder import agent_workspace, automation
+
+    project = Project.create(tmp_path, 'retired engine')
+    owner = Candidate.create(project, 'retired')
+    write(owner.root / 'reconstruction.json', {'pipeline': 'codex-first/2', 'status': 'STOPPED'})
+    before = {path: sha(path) for path in owner.root.rglob('*') if path.is_file()}
+
+    def unexpected(*args, **kwargs):
+        pytest.fail('A retired Candidate must not reach the Codex session or Pair import')
+
+    monkeypatch.setattr(agent_workspace, '_execute_session', unexpected)
+    monkeypatch.setattr('real2sim_builder.capture.import_paired', unexpected)
+    for invoke in (lambda: automation.reconstruct(project, candidate=owner.name),
+                   lambda: automation.refit_pairs(project, candidate=owner.name, scene_state='layout',
+                                                  dataset=tmp_path / 'unused')):
+        with pytest.raises(ValueError, match='이전 Reconstruction'):
+            invoke()
+    assert {path: sha(path) for path in owner.root.rglob('*') if path.is_file()} == before
 
 
 def test_scene_memo_is_one_exact_text_with_legacy_read_only_restore(tmp_path):
@@ -176,26 +191,3 @@ def test_scene_memo_is_one_exact_text_with_legacy_read_only_restore(tmp_path):
     assert scene_memo(b)['text']==''and not scene_memo(b)['saved']
     save_scene_memo(a,'');assert scene_memo(a)['text']==''and scene_memo(a)['saved']
     assert legacy.read_bytes()=='과거 메모\r\n그대로'.encode()and sha(a.root/'input/evidence.yaml')==before
-
-
-def test_missing_scene_photos_stops_before_models_and_preserves_changed_memo(tmp_path,monkeypatch):
-    from real2sim_builder import automation, authoring
-    from real2sim_builder.evidence import save_scene_memo
-    p=Project.create(tmp_path,'memo first');save_scene_memo(p,'配置だけ変更。 Different cups now.')
-    def forbidden(*a,**kw):raise AssertionError('Models must wait for current memo interpretation')
-    monkeypatch.setattr(authoring,'run_codex_modeling',forbidden)
-    result=automation.reconstruct(p,candidate='fresh',config={'scene_analysis':{'memo_sha256':'old'},'objects':{'cup':{'prompt':'cup'}}})
-    assert result['status']=='NEEDS_MORE_DATA'
-    assert (p.root/'input/scene_memo.txt').read_text()=='配置だけ変更。 Different cups now.'
-    assert not (p.root/'scratch/agent/fresh/modeling/codex').exists()
-
-
-def test_pair_refit_disables_dimension_changes_even_when_requested(tmp_path):
-    from real2sim_builder.automation import _reconstruct
-    from test_builder_export import legacy_scene
-    p=Project.create(tmp_path,'pair geometry');p.save_scene(legacy_scene())
-    before=sha(p.root/'working/current_scene.yaml')
-    _reconstruct(p,candidate='pair',config={'fitting':{'optimize_dimensions':True}},refit_only=True)
-    frozen=read(p.root/'scratch/agent/pair/reconstruction-config.yaml')
-    assert 'optimize_dimensions' not in frozen['fitting']
-    assert sha(p.root/'working/current_scene.yaml')==before

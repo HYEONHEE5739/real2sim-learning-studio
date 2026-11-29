@@ -13,6 +13,28 @@ def test_isolated_auth_environment_never_inherits_api_keys(monkeypatch,tmp_path)
     assert cli.environment()['CODEX_HOME']==str(tmp_path/'explicit')
 
 
+def test_workspace_capabilities_require_only_active_cli_options(monkeypatch,tmp_path):
+    from types import SimpleNamespace
+
+    monkeypatch.setenv('REAL2SIM_CODEX_HOME', str(tmp_path))
+    program = str(tmp_path / 'codex')
+    responses = {
+        ('--version',): 'codex-cli fixture',
+        ('login','--help'): '--device-auth',
+        ('login','status','--help'): '',
+        ('logout','--help'): '',
+        ('exec','--help'): '--ignore-user-config --model --json --image --output-last-message',
+        ('app-server','--help'): '--listen',
+    }
+    def probe(args, **kwargs):
+        assert args[0] == program
+        return SimpleNamespace(returncode=0, stdout=responses[tuple(args[1:])], stderr='')
+
+    monkeypatch.setattr(cli.subprocess,'run',probe)
+    result = cli.capabilities(program)
+    assert result['version'] == 'codex-cli fixture' and result['app_server']
+
+
 def test_usage_keeps_buckets_and_real_windows_separate():
     data={'rateLimitsByLimitId':{'codex':{'primary':{'usedPercent':54,'windowDurationMins':300,'resetsAt':123},
          'secondary':{'usedPercent':71,'windowDurationMins':10080,'resetsAt':456}},
@@ -28,6 +50,19 @@ def test_structured_errors_not_generic_429_or_text_guess():
     assert cli.failure_code({'error':{'code':'model_not_found'}})=='MODEL_UNAVAILABLE'
     assert cli.failure_code({'error':{'code':'network_error'}})=='NETWORK_FAILED'
     assert cli.failure_code({'error':{'message':'random quota 401 mention'}})=='MODELING_FAILED'
+
+
+def test_workspace_exec_classifies_auth_failure_without_persisting_payload(tmp_path, monkeypatch):
+    import sys
+
+    monkeypatch.setenv('REAL2SIM_CODEX_HOME', str(tmp_path / 'auth'))
+    event = {'type':'error', 'error':{'code':'unauthorized','message':'sensitive-account@example.invalid synthetic-secret'}}
+    command = [sys.executable, '-c', 'import sys; print(sys.argv[1]); sys.exit(1)', json.dumps(event)]
+    with pytest.raises(cli.CodexExecutionError) as failure:
+        cli.execute(command,tmp_path,tmp_path,10,lambda:None,{},trace=True)
+    assert failure.value.code=='AUTHENTICATION_FAILED'
+    assert any(row.get('code')=='AUTHENTICATION_FAILED' for row in json.loads((tmp_path/'events.json').read_text())['events'])
+    assert all('synthetic-secret' not in path.read_text() for path in tmp_path.glob('*.json'))
 
 
 def test_selection_uses_official_model_efforts():
@@ -61,30 +96,6 @@ for line in sys.stdin:
     assert child.poll()is not None
 
 
-def test_exec_selection_and_account_home_are_recorded_without_identity(tmp_path,monkeypatch):
-    from real2sim_builder.project import Project,Candidate
-    from real2sim_builder.authoring import modeling_tasks,run_codex_modeling
-    from real2sim_builder.files import read
-    import sys
-    p=Project.create(tmp_path/'projects','selected');c=Candidate.create(p,'same_candidate')
-    modeling_tasks(c,{}, {})
-    monkeypatch.setenv('REAL2SIM_CODEX_HOME',str(tmp_path/'auth'))
-    monkeypatch.setenv('REAL2SIM_CODEX_MODEL','test-model');monkeypatch.setenv('REAL2SIM_CODEX_EFFORT','high')
-    monkeypatch.setattr(cli,'snapshot',lambda *a:{'logged_in':True,'version':'test-cli','models':[{'model':'test-model','supportedReasoningEfforts':[{'reasoningEffort':'high'}]}]})
-    fake=tmp_path/'codex';fake.write_text('#!'+sys.executable+'\n'+'''import sys,os,json
-from pathlib import Path
-a=sys.argv;assert a[a.index('--model')+1]=='test-model';assert 'model_reasoning_effort="high"'in a
-assert os.environ['CODEX_HOME'].endswith('/auth')
-r=Path(a[a.index('--cd')+1]);t=json.loads((r/'tasks.json').read_text())
-assert not list(r.rglob('auth.json'))
-Path(a[a.index('--output-last-message')+1]).write_text(json.dumps({'objects':[],'needs':[],'task':None,'scene_memo_sha256':t['scene_memo']['sha256']}))
-''');fake.chmod(0o700)
-    run_codex_modeling(c,executable=fake)
-    folder=next((c.root/'modeling/codex').iterdir());record=read(folder/'runtime.json')
-    assert record=={'model':'test-model','reasoning_effort':'high','cli_version':'test-cli'}
-    assert 'email'not in json.dumps(record)
-
-
 def test_account_switch_cannot_race_active_exec(tmp_path,monkeypatch):
     monkeypatch.setenv('REAL2SIM_CODEX_HOME',str(tmp_path/'auth'))
     with cli.auth_lock():
@@ -109,24 +120,6 @@ def test_official_exec_error_without_code_reports_explicit_usage_limit_only():
     assert cli.failure_code({'error':{'message':'random quota 401 mention'}})=='MODELING_FAILED'
 
 
-def test_analysis_reuse_requires_original_response_and_current_evidence(tmp_path):
-    from real2sim_builder.authoring import analysis_required,_codex_guidance
-    from real2sim_builder.project import Project
-    from real2sim_builder.files import write,sha
-    p=Project.create(tmp_path/'projects','analysis cache')
-    response=p.root/'scratch/answer.json';write(response,{'objects':[]})
-    signature=p.signature({'assets':[]})
-    config={'objects':{'cube':{'prompt':'cube'}},'scene_analysis':{'memo_sha256':signature['scene_memo_sha256'],
-        'evidence_sha256':signature['evidence_sha256'],'path':'scratch/answer.json','sha256':sha(response),
-        'guidance_sha256':_codex_guidance()[1]['sha256']}}
-    assert not analysis_required(config,signature['scene_memo_sha256'],project=p)
-    config['scene_analysis']['evidence_sha256']='changed'
-    assert analysis_required(config,signature['scene_memo_sha256'],project=p)
-    config['scene_analysis']['evidence_sha256']=signature['evidence_sha256']
-    response.write_text('{}')
-    assert analysis_required(config,signature['scene_memo_sha256'],project=p)
-
-
 def test_stop_reaps_owned_tools_without_stopping_another_process(tmp_path):
     import subprocess,sys,time
     other=subprocess.Popen([sys.executable,'-c','import time;time.sleep(30)'],start_new_session=True)
@@ -143,22 +136,6 @@ def test_stop_reaps_owned_tools_without_stopping_another_process(tmp_path):
         else:pytest.fail('owned tool survived Stop')
     finally:
         cli.stop_child(child);cli.stop_child(other);child.stdout.close()
-
-
-def test_structured_auth_error_log_does_not_persist_raw_account_payload(tmp_path,monkeypatch):
-    from real2sim_builder.project import Project,Candidate
-    from real2sim_builder.authoring import modeling_tasks,run_codex_modeling
-    import sys
-    monkeypatch.setenv('REAL2SIM_CODEX_HOME',str(tmp_path/'private'))
-    p=Project.create(tmp_path/'projects','private log');c=Candidate.create(p,'same')
-    modeling_tasks(c,{}, {})
-    fake=tmp_path/'codex';fake.write_text('#!'+sys.executable+'\n'+'''import json,sys
-print(json.dumps({'error':{'code':'unauthorized','message':'sensitive-account@example.invalid token=synthetic-secret'}}))
-sys.exit(1)
-''');fake.chmod(0o700)
-    with pytest.raises(cli.CodexExecutionError)as error:run_codex_modeling(c,executable=fake)
-    assert error.value.code=='AUTHENTICATION_FAILED'
-    assert all('synthetic-secret'not in f.read_text()and 'sensitive-account'not in f.read_text()for f in c.root.rglob('*')if f.is_file())
 
 
 def test_official_login_without_catalog_still_allows_explicit_model(tmp_path,monkeypatch):

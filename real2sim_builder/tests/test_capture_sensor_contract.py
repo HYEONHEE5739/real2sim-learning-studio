@@ -15,7 +15,7 @@ from real2sim_builder.capture import (
 )
 from real2sim_builder.files import read, sha, write
 from real2sim_builder.observations import registered_images
-from real2sim_builder.authoring import apply_scene_plan
+from real2sim_builder.authoring import bind_scene_views
 from real2sim_builder.project import Candidate, Project
 from real2sim_builder.scene import value, world_pose
 from real2sim_builder.files import digest
@@ -274,10 +274,9 @@ def test_writer_import_and_agent_registration_keep_sensor_identity(tmp_path, kin
     immutable = {path: sha(project.root / path) for path in
                  ('working/current_scene.yaml', 'input/evidence.yaml',
                   )}
-    result = apply_scene_plan(candidate, {'object_poses': [], 'cameras': [], 'needs': []},
-                              scene_state=manifest['scene_state_id'], agent=True)
-    assert result['status'] == 'COMPOSED_ESTIMATED' and len(result['views']) == len(images)
-    scene = candidate.scene
+    scene = bind_scene_views(candidate.scene, images, manifest['scene_state_id'])
+    candidate.save(scene)
+    assert len(scene['view_registrations']) == len(images)
     assert scene['cameras'] == scene_before['cameras']
     selected, _, _ = registered_images(project, scene=scene)
     assert len(selected) == len(images)
@@ -330,8 +329,7 @@ def test_explicit_roles_survive_nonstandard_ids_and_misleading_filenames(tmp_pat
     scene=candidate.scene
     for camera in scene['cameras']:
         camera['camera_type']='side' if camera['id']=='rgb_A' else 'wrist'
-    candidate.save(scene)
-    apply_scene_plan(candidate, {'object_poses': [], 'cameras': [], 'needs': []}, scene_state='layout',agent=True)
+    candidate.save(bind_scene_views(scene, project.evidence['images'], 'layout'))
     assert {row['camera']:row['camera_type'] for row in candidate.scene['view_registrations'].values()}=={
         'rgb_A':'side','rgb_B':'wrist'}
     assert before == _source_hashes(source)
@@ -383,3 +381,18 @@ def test_nonstandard_capture_requires_an_explicit_known_sensor_role(tmp_path, ba
         import_session(project, source)
     assert not project.evidence['images']
     assert before == _source_hashes(source)
+
+
+@pytest.mark.parametrize('warnings,raw,eligible', [
+    (['blur_or_textureless_image'], True, True),
+    (['wrist: blurred or textureless image; excluded from calibration'], True, True),
+    (['blur_or_textureless_image','capture_quality_not_static'], True, False),
+    (['blur_or_textureless_image'], False, False),
+    ([], True, False),
+])
+def test_legacy_pair_only_recovers_documented_blur_on_stable_raw_capture(warnings, raw, eligible):
+    from real2sim_builder.capture import pair_quality_eligible
+
+    quality = {'eligible':False,'warnings':warnings}
+    assert pair_quality_eligible(quality, raw_eligible=raw) is eligible
+    assert quality == {'eligible':False,'warnings':warnings}

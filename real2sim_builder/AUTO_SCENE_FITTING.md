@@ -82,11 +82,11 @@ python -m real2sim_builder.cli fit-markerless "$PROJECT" \
   --destination "$DIAGNOSTICS/markerless-result"
 ```
 
-약 80%의 Capture로 강체 위치를 먼저 맞춘 후 5축 오프셋·스케일, 세 피치축 처짐 및 Wrist 마운트를 공동 피팅한다. 처짐 입력은 공칭 URDF의 질량·관성으로 계산한 MuJoCo 중력 바이어스다. Gripper 값은 원래 측정값을 쓴다. `calibrated` 또는 `measured` 카메라·Base는 고정한다. Side 외부 기준이 모두 자유로우면 정적 World 기준점이 없는 한 공칭 Base로 좌표계를 고정한다. Side는 시간 중앙값 배경의 차분으로 윤곽을 구하며, 밝은 배경에서 Lab 색도와 HSV 채도가 거의 그대로인 밝기 변화로 그림자와 그림자가 걷힌 영역을 걸러낸다. Wrist는 세 시점 이상에서 교차 확인된 정적 SIFT 트랙을 사용한다. 각 세션의 배경과 트랙은 독립적으로 처리한다.
+약 80%의 Capture로 강체 위치를 먼저 맞춘 후 5축 오프셋·스케일, 세 피치축 처짐 및 Wrist 마운트를 공동 피팅한다. 처짐 입력은 공칭 URDF의 질량·관성으로 계산한 MuJoCo 중력 바이어스다. Gripper 값은 원래 측정값을 쓴다. `calibrated` 또는 `measured` 카메라·Base는 고정한다. Side 외부 기준이 모두 자유로우면 정적 World 기준점이 없는 한 공칭 Base로 좌표계를 고정한다. 자동 추출 실험은 `--options`에 `automatic_diagnostics: true`를 명시한다. 이 옵션에서 Side는 시간 중앙값 배경의 차분으로 윤곽을 구하며, 밝은 배경에서 Lab 색도와 HSV 채도가 거의 그대로인 밝기 변화로 그림자와 그림자가 걷힌 영역을 걸러낸다. Wrist는 세 시점 이상에서 교차 확인된 정적 SIFT 트랙을 사용한다. 각 세션의 배경과 트랙은 독립적으로 처리한다.
 
 학습에 사용할 수 있는 Side 윤곽·Wrist 정적 트랙·정적 기준점을 각각 목적 함수에 넣는다. 품질이 낮거나 빠진 카메라 프레임만 제외하므로 같은 Capture의 다른 센서는 계속 쓸 수 있다. Wrist 학습 트랙이 없으면 공칭 Wrist 마운트를 고정한다. Side와 Base가 모두 자유롭고 독립 World 기준점이 없으면 공칭 Base로 모호성을 고정한다. 독립 평가가 불가능한 경우 사용할 수 있는 자료로 피팅한 후 Holdout 지표를 비워 둔다. 최적화 신호가 모두 없으면 명목 프로필과 `NO_USABLE_EVIDENCE` 진단을 저장한다.
 
-선택적인 `--options` YAML에서 `masks`는 `세션/capture_NNN`을 원본 해상도 이진 마스크의 Project 상대 경로에 연결한다. `anchors`의 각 항목은 `capture`, `camera` (`side` 또는 `wrist`), `world_m: [X, Y, Z]`, `uv_px: [u, v]`를 사용한다. `uv_px`와 제공된 마스크는 원본 격자에서 입력하고, 프로그램이 Phase 1의 `newCameraMatrix` 격자로 옮긴다. 품질 플래그가 붙은 Capture는 기본으로 제외되고 `include_flagged: true`를 쓴 피팅은 진단 용도로만 저장한다.
+기본 피팅은 제공된 마스크와 수동 기준점을 사용한다. 선택적인 `--options` YAML에서 `masks`는 `세션/capture_NNN`을 원본 해상도 이진 마스크의 Project 상대 경로에 연결한다. `anchors`의 각 항목은 `capture`, `camera` (`side` 또는 `wrist`), `world_m: [X, Y, Z]`, `uv_px: [u, v]`를 사용한다. `uv_px`와 제공된 마스크는 원본 격자에서 입력하고, 프로그램이 Phase 1의 `newCameraMatrix` 격자로 옮긴다. 품질 플래그가 붙은 Capture는 기본으로 제외되고 `include_flagged: true`를 쓴 피팅은 진단 용도로만 저장한다.
 
 `inputs.json`에 입력과 제외 이유, `report.json`에 사용 신호·Train/Holdout·대응점 수·오차·IoU를 기록하고 보정 프로필 JSON을 저장한다. 렌더 가능한 Side Holdout이 있으면 `holdout-before.png`와 `holdout-after.png`에 같은 사진을 비교한다. 학습 사진만 있으면 `training-*.png`로 표시한다. 주황색은 Real 추출 윤곽이고 청록색은 MuJoCo 윤곽이다. 진단 저장에 성공하면 CLI 종료 코드는 0이다. `REVIEW_READY`와 `NEEDS_REVIEW`는 별도의 판정이다. Holdout 최대 Side 엣지 오차 <2px, 최대 Wrist 재투영 오차 <1.5px, 평균 오차와 IoU 비악화 및 관절 한계 준수는 실행용 프로필 적격 여부에만 반영한다. 실제 3D 손끝 오차는 독립 기준 좌표가 있어야 평가할 수 있다.
 
@@ -125,7 +125,7 @@ Workbench는 별도의 Backend Python에서 설치된 `codex` CLI를 실행한�
 
 새 모델 제작에는 Blender와 `bwrap`이 필요하다. Blender는 Workspace `runtime/reconstruction.yaml`의 `runtimes.blender.executable`을 우선하고, 이 값이 없으면 기존 실행 파일 선택 절차에서 `REAL2SIM_BLENDER`를 사용할 수 있다. Scene 만들기와 Real/Sim 정합의 CLI 작업 프로세스는 `REAL2SIM_USD_PYTHONPATH`를 우선하며, 없으면 Workspace의 `runtimes.physics.source`를 직접 읽는다. USD 경로와 그 아래 `bin`은 해당 작업 프로세스에만 적용된다. Library Worker도 같은 Workspace 설정을 읽는다.
 
-새 작업은 Candidate의 `workspace/work`에서 실행한다. `inputs/`는 읽기 전용이며 실험 코드, 변경한 자산, 비교 이미지와 제출 파일을 재개할 때 사용한다. Builder는 작업 폴더 밖에서 원본·비교 관측·등록을 관리한다. 이전 `codex-first/2` Candidate는 당시에 동결한 지침을 사용하는 구조화된 요청으로 재개한다.
+새 작업은 Candidate의 `workspace/work`에서 실행한다. `inputs/`는 읽기 전용이며 실험 코드, 변경한 자산, 비교 이미지와 제출 파일을 재개할 때 사용한다. Builder는 작업 폴더 밖에서 원본·비교 관측·등록을 관리한다. 이어서 실행은 `codex-workspace/1` Candidate의 동결 입력과 Codex 세션을 사용한다. 이전 엔진의 작업 기록은 열람할 수 있으며, 새 제작이나 정합은 새 Candidate에서 시작한다.
 
 백엔드 환경에서 실행한다. 아래 `PROJECT`, `CANDIDATE`, `REFIT_CANDIDATE`, `LAYOUT`, `NEW_PACKAGE`는 실제 값으로 바꾼다.
 

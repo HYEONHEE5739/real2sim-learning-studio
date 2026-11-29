@@ -70,6 +70,51 @@ def phone_inputs(project, folder):
     return photos
 
 
+def test_workspace_freezes_registered_reference_files_and_video_frames(tmp_path):
+    from PIL import Image
+    from real2sim_builder.agent_workspace import freeze_inputs
+    from real2sim_builder.files import read, sha
+
+    project = Project.create(tmp_path / 'scenes', 'references')
+    photos = phone_inputs(project, tmp_path)
+    records = project.evidence
+    mesh = project.root/'input/models/body.stl'
+    mesh.parent.mkdir(parents=True)
+    mesh.write_text('solid body\nendsolid body\n')
+    for section, name in [('documents','metadata/dimensions.csv'), ('documents','metadata/manual.pdf'),
+                          ('documents','metadata/notes.txt'), ('robot_inputs','models/robot.urdf'),
+                          ('videos','media/walkaround.mp4'), ('videos','media/held.mp4')]:
+        path = project.root / 'input' / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('<robot name="rig"><link name="base"><visual><geometry><mesh filename="body.stl"/>'
+                        '</geometry></visual></link></robot>' if name.endswith('.urdf') else name)
+        records.setdefault(section, []).append({'path':path.relative_to(project.root).as_posix(),
+            'sha256':sha(path), 'source':name, 'split':'train'})
+    for video in records['videos']:
+        path = project.root / 'input' / (video['sha256'][:10]+'.png')
+        Image.new('RGB', (10,10), 'red' if 'held' in video['path'] else 'green').save(path)
+        records['images'].append({**photos[0], 'id':path.stem, 'path':path.relative_to(project.root).as_posix(),
+            'resolution':[10,10], 'role':'scene_video_frame', 'sha256':sha(path),
+            'group_id':'video_'+video['sha256'], 'source_video':video['path'], 'source_video_sha256':video['sha256']})
+    project.write_evidence(records)
+    context = {'training_ids':[], 'input_image_ids':[photos[0]['id']],
+               'phone_reference_ids':[photos[0]['id']], 'reserved_reference_ids':[records['images'][-1]['id']]}
+    work = tmp_path / 'work'
+    freeze_inputs(project, empty('references'), context, work, {})
+    trial = work / 'inputs/scenes/experiment'
+    frozen = read(trial / 'input/evidence.yaml')
+    for section, count in [('documents',3), ('robot_inputs',1), ('videos',1)]:
+        assert len(frozen[section]) == count
+        for row in frozen[section]:
+            assert sha(trial / row['path']) == row['sha256'] and row['source'] and row['media_type']
+    assert sha(trial / 'input/models/body.stl') == sha(mesh)
+    frame = records['images'][-2]
+    assert frozen['videos'][0]['frame_ids'] == [frame['id']]
+    assert sha(trial / frame['path']) == frame['sha256']
+    assert not (trial / records['videos'][1]['path']).exists()
+    assert records['images'][-1]['id'] not in str(read(work / 'inputs/context.json'))
+
+
 def test_phone_only_proposal_is_saved_without_native_alignment(tmp_path, monkeypatch):
     from real2sim_builder import agent_workspace, automation
     from real2sim_builder.candidate import Candidate
@@ -172,6 +217,60 @@ def test_initial_capture_rejects_measured_q_different_from_archive(tmp_path):
     assert 'differs from the sealed record' in context['excluded_captures'][captures[0]['snapshot_id']]
 
 
+@pytest.mark.parametrize('covered', [True, False])
+def test_legacy_wrist_blur_is_rechecked_from_sealed_capture(tmp_path, covered):
+    from real2sim_builder.agent_workspace import _setup, bind_observations, initial_capture_availability
+    from real2sim_builder.candidate import Candidate
+    from real2sim_builder.files import read, sha
+    from robot_learning_workbench.ui.session_operations import saved_snapshots
+
+    project, _, captures = scene_prepare_fixture(tmp_path, 'sealed legacy quality')
+    manifest_path = project.root / captures[0]['capture_manifest']
+    manifest = read(manifest_path)
+    sample, = manifest['snapshots']
+    folder = manifest_path.parent / sample['path']
+    state_path, metadata_path = folder / 'state.json', folder / 'metadata.json'
+    state, metadata = read(state_path), read(metadata_path)
+    wrist = next(image for image in metadata['images'] if image['camera'] == 'wrist')
+    wrist.update(blur_variance=8.47, eligible=False)
+    metadata['quality_warnings'] = ['wrist: blurred or textureless image; excluded from calibration']
+    manifest['capture_policy'] = state['capture_policy'] = 'observation'
+    if not covered:
+        state['real_stability']['window_end_ns'] = wrist['timestamp_ns'] - 1
+    write(state_path, state)
+    metadata['files']['state.json'] = sha(state_path)
+    write(metadata_path, metadata)
+    sample['metadata_sha256'] = sha(metadata_path)
+    write(manifest_path, manifest)
+    evidence = project.read_evidence(resolve=False)
+    for record in evidence['capture_sessions']:
+        if record['path'] == captures[0]['capture_manifest']:
+            record['sha256'] = sha(manifest_path)
+            for file in record.get('input_files', []):
+                file['sha256'] = sha(project.root / file['path'])
+    for image in evidence['images']:
+        if image.get('capture_manifest'):
+            reasons = ['capture_quality_not_static']
+            if image['camera'] == 'wrist':
+                reasons.append('blur_or_textureless_image')
+            image['capture_quality_reasons'] = reasons
+            image['exclusion_reasons'] = ['unbound_capture_calibration', *reasons]
+    project.write_evidence(evidence)
+    protected = (manifest_path, metadata_path, state_path, project.root/'input/evidence.yaml')
+    before = [sha(file) for file in protected]
+
+    rows, errors = saved_snapshots(project)
+    assert not errors and rows[0]['eligible_for_calibration'] is covered
+    assert initial_capture_availability(project, {}) == (True, covered)
+    candidate = Candidate.create(project, 'test')
+    context, _ = _setup(candidate, {}, 'phone_layout', False)
+    assert set(context['training_ids']) == ({image['id'] for image in captures} if covered else set())
+    if covered:
+        bound, issues = bind_observations(project, candidate.scene, context)
+        assert not issues and set(bound['view_registrations']) == set(context['training_ids'])
+    assert [sha(file) for file in protected] == before
+
+
 @pytest.mark.parametrize('refit', [False, True])
 def test_workspace_prompt_and_image_arguments_reach_codex_exec(tmp_path, monkeypatch, refit):
     from types import SimpleNamespace
@@ -207,6 +306,7 @@ def test_workspace_prompt_and_image_arguments_reach_codex_exec(tmp_path, monkeyp
         assert expected in prompt
         assert [command[i + 1] for i, arg in enumerate(command) if arg == '--image'] == list(map(str, attached))
         assert 'model_instructions_file=' in ' '.join(command)
+        assert f'"{inputs}"="read"' in ' '.join(command)
         assert '--ephemeral' not in command and resume_thread_id is None
         on_thread_started('14ca2d2c-a752-4c50-b0d4-c0a99c101440')
         write(attempt / 'events.json', {'turn_completed': True})
@@ -603,12 +703,14 @@ def test_one_camera_failure_keeps_other_native_preview(tmp_path, monkeypatch):
     from real2sim_builder.files import read
     project, _, _ = scene_prepare_fixture(tmp_path,'one view fails')
     def submit(owner,work,attempt,deadline,*,continuation):
-        if continuation:
-            feedback = read(work/'feedback.json')
-            assert len(feedback['views']) == 1 and feedback['views'][0]['camera_type'] == 'side'
-            assert any('wrist offline' in need for need in feedback['needs'])
-            raise InterruptedError('after inspecting surviving view')
-        write(work/'submission.json', {'scene':read(work/'inputs/scene.json')})
+        assert not continuation
+        scene = read(work/'inputs/scene.json')
+        obj = copy.deepcopy(scene['objects'][1])
+        obj.update(id='unfinished', pose=value(None), dimensions=value(None),
+                   visual={'type':'unknown'}, collision={'type':'unknown'},
+                   color=value(None), physics={})
+        scene['objects'].append(obj)
+        write(work/'submission.json', {'scene':scene, 'decision':'finish'})
     rgb=rendering.Renderer.rgb
     def fail_wrist(self, camera):
         if camera == 'wrist':
@@ -617,7 +719,15 @@ def test_one_camera_failure_keeps_other_native_preview(tmp_path, monkeypatch):
     monkeypatch.setattr(agent_workspace,'_execute_session',submit)
     monkeypatch.setattr(rendering.Renderer,'rgb',fail_wrist)
     report=automation.reconstruct(project,candidate='view_fail')
-    assert report['status'] == 'STOPPED' and report['scene_saved'], report
+    assert report['status'] == 'PARTIAL_DRAFT' and report['scene_saved'], report
+    assert any('wrist offline' in need for need in report['needs'])
+    from real2sim_builder.candidate import Candidate
+    owner = Candidate(project,'view_fail')
+    metrics = read(owner.root/'metrics.json')
+    assert [row['camera_type'] for row in metrics['images']] == ['side']
+    assert metrics['omitted_objects'] == ['unfinished']
+    assert any(obj['id']=='unfinished' for obj in owner.scene['objects'])
+    assert 'review_package' not in report
 
 
 def test_invalid_wrist_mount_only_excludes_that_view_from_initial_fit(tmp_path):
@@ -654,18 +764,159 @@ def test_regressed_second_trial_keeps_first_scored_draft(tmp_path, monkeypatch):
     def scores(project,scene,folder,options):
         bright = scene['lights']['ambient']['value'][0] > .5
         rows = [{'image_id':im['id'], 'camera':im['camera'], 'camera_type':im['camera_type'],
-                 'split':'train', 'mae':.2 if bright and im['camera_type']=='wrist' else .1,
-                 'rmse':.1, 'edge_iou':.9,'objects':[], 'q_measured':im['q_measured']}
+                 'split':'train', 'mae':.1, 'rmse':.1, 'edge_iou':.9,
+                 'objects':[{'object_id':'block','center_error_px':2. if bright and im['camera_type']=='wrist' else 1.}],
+                 'q_measured':im['q_measured']}
                 for im in project.scene_evidence(scene)['images'] if im.get('q_measured') is not None]
         return {'images':rows,'needs':[], 'input_signature':project.signature(scene)}
     monkeypatch.setattr(agent_workspace,'_execute_session',submit)
     monkeypatch.setattr(validation,'alignment_metrics',scores)
     report=automation.reconstruct(project,candidate='guarded')
     assert report['status']=='PARTIAL_DRAFT' and len(turns)==2, report
-    assert report['selection']['status']=='INCONCLUSIVE_IMAGE_PROXY'
+    assert report['selection']['status']=='REGRESSED'
     owner=Candidate(project,'guarded')
     assert owner.scene['lights']['ambient']['value']==[.25]*3
     assert read(owner.root/'workspace/validations/review_002/draft.json')['lights']['ambient']['value']==[.65]*3
+
+
+def test_added_landmark_rechecks_previous_checkpoint_on_same_original_pixels(tmp_path, monkeypatch):
+    from real2sim_builder import agent_workspace, automation
+    from real2sim_builder.calibration.camera import project_point
+    from real2sim_builder.candidate import Candidate
+    from real2sim_builder.files import read, sha
+    from real2sim_builder.observations import annotation_evidence
+
+    project, _, captures = scene_prepare_fixture(tmp_path, 'add a landmark')
+    scene = project.scene
+    scene['objects'][1]['pose']['provenance'] = 'estimated'
+    project.save_scene(scene)
+    index = project.root/'input/evidence.yaml'
+    original = sha(index)
+    side = next(row for row in captures if row['camera'] == 'side')
+
+    def submit(owner, work, attempt, deadline, *, continuation):
+        scene = read(work/'inputs/scene.json')
+        bundle = {'scene':scene, 'decision':'checkpoint'}
+        if continuation:
+            scene['objects'][1]['pose']['value'][0][3] += .02
+            uv, _ = project_point(scene, scene['cameras'][0], {'object':'block', 'point_m':[0,0,0]})
+            bundle.update(decision='finish', landmarks=[{'image_id':side['id'], 'source_image_sha256':side['sha256'],
+                'object_id':'block', 'point_m':[0,0,0], 'uv_px':uv.tolist(), 'description':'visible reference on block'}])
+        write(work/'submission.json', bundle)
+    monkeypatch.setattr(agent_workspace,'_execute_session',submit)
+    report = automation.reconstruct(project, candidate='fit')
+    assert report['status'] == 'DRAFT_READY', report
+    assert report['selection']['status'] == 'IMPROVED' and report['selection']['geometry_evaluated']
+    owner = Candidate(project, 'fit')
+    baseline = read(owner.root/'workspace/validations/review_002/baseline/metrics.json')
+    assert any(obj['landmark_count'] == 1 for row in baseline['images'] for obj in row['objects'])
+    assert not annotation_evidence(project, owner.scene)['landmarks']
+    assert len(annotation_evidence(project, owner.scene, include_partial_model=True)['landmarks']) == 1
+    assert sha(index) == original
+
+
+def test_landmark_rejects_reserved_or_invalid_original_pixels(tmp_path):
+    from real2sim_builder.agent_workspace import _setup, bind_observations, bind_trial_landmarks
+    from real2sim_builder.candidate import Candidate
+
+    project, _, captures = scene_prepare_fixture(tmp_path, 'landmark source')
+    owner = Candidate.create(project, 'fit')
+    context, _ = _setup(owner, {}, None, False)
+    scene, _ = bind_observations(project, owner.scene, context)
+    side = next(row for row in captures if row['camera'] == 'side')
+    row = {'image_id':side['id'], 'source_image_sha256':side['sha256'], 'object_id':'block',
+           'point_m':[0,0,0], 'uv_px':[20,30], 'description':'visible feature'}
+    with pytest.raises(ValueError, match='training'):
+        bind_trial_landmarks(project, scene, {**context, 'training_ids':[]}, [row])
+    with pytest.raises(ValueError, match='original-grid'):
+        bind_trial_landmarks(project, scene, context, [{**row, 'uv_px':side['resolution']}])
+    with pytest.raises(ValueError, match='SHA differs'):
+        bind_trial_landmarks(project, scene, context, [{**row, 'source_image_sha256':'0'*64}])
+
+
+def test_refit_can_render_and_adopt_structure_from_frozen_catalogue(tmp_path, monkeypatch):
+    import numpy as np
+    from real2sim_builder import agent_workspace, automation, rendering
+    from real2sim_builder.candidate import Candidate
+    from real2sim_builder.editing import apply
+    from real2sim_builder.files import read, sha
+    from real2sim_builder.object_assets import instance_operation, register_object_asset
+    from test_object_assets import asset_fixture
+
+    project, _, captures = scene_prepare_fixture(tmp_path, 'structure')
+    evidence = project.read_evidence(resolve=False)
+    wrist, = (row for row in evidence['images'] if row['camera'] == 'wrist')
+    wrist['observed_objects'] = ['block']
+    project.write_evidence(evidence)
+    silhouettes = rendering.Renderer.visible_silhouettes
+    def occluded_wrist(renderer, camera):
+        if camera == 'wrist':
+            width, height = wrist['resolution']
+            return {'table':np.ones((height,width),bool), 'block':np.zeros((height,width),bool)}
+        return silhouettes(renderer,camera)
+    monkeypatch.setattr(rendering.Renderer,'visible_silhouettes',occluded_wrist)
+    original = register_object_asset(project, asset_fixture(tmp_path/'first'), asset_id='prop')
+    replacement = register_object_asset(project, asset_fixture(tmp_path/'second'), asset_id='prop', origin='refit origin')
+    scene = apply(project.scene, [instance_operation(project, original['manifest'], 'prop')], project.root)
+    prop = next(obj for obj in scene['objects'] if obj['id'] == 'prop')
+    prop['pose'] = value(copy.deepcopy(scene['objects'][1]['pose']['value']), 'estimated')
+    project.save_scene(scene)
+    source_before = sha(project.root/'working/current_scene.yaml')
+    owner = Candidate.create(project, 'refit', source_scene=scene, source_revision={'identity':{}})
+    bound_before = sha(owner.root/'alignment_source.yaml')
+
+    def submit(owner, work, attempt, deadline, *, continuation):
+        assert not continuation
+        scene = read(work/'inputs/scene.json')
+        missing = copy.deepcopy(scene['objects'][1])
+        missing.update(id='missing_cup', pose=value(copy.deepcopy(missing['pose']['value']), 'estimated'),
+                       dimensions=value([.03]*3, 'estimated'), color=value([.4]*3,'estimated'),
+                       physics={}, visual={'type':'sphere'}, collision={'type':'sphere'})
+        scene['objects'].append(missing)
+        scene['lights']['ambient'] = value([.23]*3,'estimated')
+        write(work/'submission.json', {'scene':scene,'assets':{'prop':{'library':replacement['manifest']}},'decision':'finish'})
+    monkeypatch.setattr(agent_workspace,'_execute_session',submit)
+    report = automation.run_scene_agent(project, candidate='refit', scene_state=captures[0]['scene_state_id'],
+                                       config={'image_ids':[row['id'] for row in captures]}, refit_only=True)
+    assert report['status'] == 'DRAFT_READY', report
+    assert len(read(owner.root/'metrics.json')['images']) == 2
+    assert any('occluded by one surface' in need for need in report['needs'])
+    assert any('observed objects absent in the render: block' in need for need in report['needs'])
+    assert owner.scene['lights']['ambient']['value'] == [.23]*3
+    assert {obj['id'] for obj in owner.scene['objects']} >= {'missing_cup', 'prop'}
+    assert next(obj for obj in owner.scene['objects'] if obj['id']=='prop')['object_asset']['version']==replacement['version']
+    assert sha(owner.root/'alignment_source.yaml') == bound_before
+    assert sha(project.root/'working/current_scene.yaml') == source_before
+
+
+def test_estimated_primitives_and_explicit_temporary_removal(tmp_path):
+    from real2sim_builder.agent_workspace import compile_scene
+
+    project = Project.create(tmp_path, 'temporary objects')
+    seed = legacy_scene()
+    scene = copy.deepcopy(seed)
+    primitive = copy.deepcopy(scene['objects'][1])
+    primitive.update(id='temporary', visual={'type':'cylinder'}, collision={'type':'unknown'},
+                     dimensions=value([.03]*3,'estimated'), pose=value(primitive['pose']['value'],'estimated'),
+                     color=value([.5]*3, 'estimated'), physics={})
+    scene['objects'].append(primitive)
+    submission = tmp_path/'submission.json'
+    write(submission, {'scene':scene})
+    prior, _, _ = compile_scene(project, seed, submission, {}, {})
+    assert prior['objects'][-1]['visual']['type']=='cylinder'
+    write(submission, {'scene':seed})
+    with pytest.raises(ValueError, match='remove_objects'):
+        compile_scene(project, seed, submission, {}, {}, previous_draft=prior)
+    write(submission, {'scene':seed, 'remove_objects':{'temporary':'duplicate reflection'}})
+    result, needs, _ = compile_scene(project, seed, submission, {}, {}, previous_draft=prior)
+    assert result == seed and any('duplicate reflection' in need for need in needs)
+    prior['objects'][-1]['object_asset'] = {'user_selected':True}
+    with pytest.raises(ValueError, match='protected'):
+        compile_scene(project, seed, submission, {}, {}, previous_draft=prior)
+    prior['objects'][-1].pop('object_asset')
+    prior['workflow'] = {'tasks':[{'pick':'temporary'}]}
+    with pytest.raises(ValueError, match='task-referenced'):
+        compile_scene(project, seed, submission, {}, {}, previous_draft=prior)
 
 
 def test_first_draft_recovers_after_process_exit_between_receipt_and_scene(tmp_path, monkeypatch):
@@ -717,3 +968,101 @@ def test_workspace_can_start_without_optional_usd_preview(monkeypatch):
     monkeypatch.setitem(sys.modules, 'pxr', None)
     runtime, _ = _runtime()
     assert runtime['python'] and runtime['preview'] is None
+
+
+def test_legacy_sdk_rgb_is_frozen_as_appearance_without_measured_q(tmp_path):
+    from PIL import Image
+    from real2sim_builder.agent_workspace import _setup, freeze_inputs
+    from real2sim_builder.candidate import Candidate
+    from real2sim_builder.files import read, sha
+    from real2sim_builder.observations import input_images
+
+    project = Project.create(tmp_path/'scenes', 'SDK reference')
+    owner = Candidate.create(project, 'sdk')
+    path = project.root/'input/observations/first/side.png'
+    path.parent.mkdir(parents=True)
+    Image.new('RGB', (40, 30), 'white').save(path)
+    raw = project.read_evidence(resolve=False)
+    raw['images'] = [{'path':path.relative_to(project.root).as_posix(), 'sha256':sha(path),
+                      'camera':'side', 'role':'scene_photo', 'split':'train',
+                      'resolution':[40, 30], 'q_measured':[.1]}]
+    project.write_evidence(raw)
+    original = sha(project.root/'input/evidence.yaml')
+    context, _ = _setup(owner, {}, None, False)
+    reference, = context['appearance_ids']
+    assert reference.startswith('sdk_rgb_')
+    assert not context['training_ids']
+    assert not input_images(project, 'sdk_appearance')[0]
+    assert project.evidence['images'][0]['id'] == reference
+    assert 'q_measured' not in project.evidence['images'][0]
+    workspace = owner.root/'work'
+    workspace.mkdir()
+    freeze_inputs(project, owner.scene, context, workspace, {})
+    assert any(sha(image) == sha(path) for image in (workspace/'inputs').rglob('*.png'))
+    assert sha(project.root/'input/evidence.yaml') == original
+
+
+def test_refit_retry_reuses_render_and_keeps_crashed_trial(tmp_path, monkeypatch):
+    from real2sim_builder import agent_workspace, automation, validation
+    from real2sim_builder.candidate import Candidate
+    from real2sim_builder.files import read, sha
+
+    project, _, captures = scene_prepare_fixture(tmp_path, 'recover refit')
+    source = project.scene
+    owner = Candidate.create(project, 'refit', source_scene=source, source_revision={'identity':{}})
+    sealed = sha(owner.root/'alignment_source.yaml')
+    original = validation.alignment_metrics
+    renders = []
+    calls = []
+
+    def count_renders(project, scene, folder, options):
+        renders.append(folder.name)
+        return original(project, scene, folder, options)
+
+    def submit(owner, work, attempt, deadline, *, continuation):
+        calls.append(attempt.name)
+        trial = read(work/'inputs/scene.json')
+        trial['lights']['ambient'] = value([.23]*3, 'estimated')
+        step = len(calls)
+        bundle = {'scene':trial, 'needs':['initial note' if step < 3 else 'updated note'], 'decision':'checkpoint'}
+        if step == 2:
+            write(work/'experiments/extra.json', {'result':'more visual evidence'})
+        if step == 4:
+            bundle['decision'] = 'finish'
+        write(work/'submission.json', bundle)
+        if step == 4:
+            raise RuntimeError('interrupted after proposal')
+
+    monkeypatch.setattr(validation, 'alignment_metrics', count_renders)
+    monkeypatch.setattr(agent_workspace, '_execute_session', submit)
+    options = {'candidate':'refit','scene_state':captures[0]['scene_state_id'],
+               'config':{'image_ids':[row['id'] for row in captures]},'refit_only':True}
+    first = automation.run_scene_agent(project, **options)
+    assert len(calls) == 4 and renders.count('comparison') == 1
+    assert first['status'] == 'FAILED' and read(project.root/first['trial_draft'])['lights']['ambient']['value'] == [.23]*3
+    assert sha(owner.root/'alignment_source.yaml') == sealed
+    restored = automation.run_scene_agent(Project(project.root), **options)
+    assert restored['status'] == 'DRAFT_READY' and len(calls) == 4, restored
+    assert owner.scene['lights']['ambient']['value'] == [.23]*3
+
+
+def test_labelled_memo_tuple_preserves_axis_and_measurement_provenance():
+    from real2sim_builder.agent_workspace import _measurement
+
+    statement = 'block 가로×세로×높이 24×30×42 mm'
+    memo = {'text': statement, 'sha256': 'a'*64}
+    row = {'id':'block', 'prompt':'block'}
+    claims = [{'field':axis, 'object_id':'block', 'subject_quote':'block', 'axis_quote':label,
+               'statement_quote':statement, 'value_quote':'24×30×42 mm', 'value':number, 'unit':'mm'}
+              for axis,label,number in zip('xyz', ('가로','세로','높이'), ('24','30','42'))]
+    geometry = {'evidence_quote':statement, 'dimensions_m':[.024,.030,.042], 'wall_m':None,
+                'measurement_claims':claims, 'provenance':'measured'}
+    from real2sim_builder.authoring import memo_dimension_claims
+    assert memo_dimension_claims(geometry, row, memo, {})
+    certified = _measurement({'measurement':{'dimensions_m':geometry['dimensions_m'],'quote':statement,
+                          'claims':claims,'subject':'block'}}, 'block', memo, {})
+    assert certified['provenance'] == 'measured' and certified['value'] == [.024,.030,.042]
+    wrong = copy.deepcopy(geometry)
+    wrong['measurement_claims'][1]['value'] = '42'
+    with pytest.raises(ValueError, match='contradicts'):
+        memo_dimension_claims(wrong, row, memo, {})

@@ -45,6 +45,6 @@
 
 ## 구형 엔진의 남은 흔적
 
-현재 제품 경로에서 SimFoundry Stage 조율과 Worker·Artifact/Resume, DA3/SAM/Comfy 기반 추론, Adaptive Geometry와 Hybrid/Joint Solver를 제거했다. 이전 진단과 저장 자료, 라이선스 고지, 과거 형식·설정을 판별하는 분기가 남아 있다. 일부 저장 필드나 `codex-first/2`라는 파이프라인 식별자만으로 현 실행이 옛 엔진을 호출한다고 판단할 수 없다. Scene 편집과 검증, Calibration 수학, Robot Capture와 FK, Blender, Library, Native Renderer와 Export는 공통 제품 기능으로 사용한다. [현재 Agent 진입과 구형 설정 처리](../../real2sim_builder/src/real2sim_builder/automation.py#L115) · [이전 관측 필드의 처리](../../real2sim_builder/src/real2sim_builder/automation.py#L916) · [이전 소스 이력과 고지](../../real2sim_builder/third_party/SIMFOUNDRY_NOTICE.md)
+SimFoundry Stage·Worker 실행기와 후속 `codex-first/2`의 역할별 실행을 제거했다. 현재 제작과 정합은 `codex-workspace/1`에 연결된다. 이전 진단과 저장 자료, 라이선스 고지는 이력으로 보존한다. Scene 편집, Calibration, Capture·FK, Blender, Library, Native Render·Export는 공통 기능이다. [현재 Agent 진입](../../real2sim_builder/src/real2sim_builder/automation.py#L150) · [이전 소스 이력과 고지](../../real2sim_builder/third_party/SIMFOUNDRY_NOTICE.md)
 
 이전 교재의 결함 사례를 추적하려면 `git show 56cb96d:docs/codebase-guide/05-bug-fixes-explained.md`에서 당시 기록을 읽을 수 있다. 지금도 사용하는 개별 보정 계산은 관련 기능의 진입점에서 확인한다. 예를 들어 알려진 3D 대응점으로 카메라를 보정하는 함수와 기존 랜드마크 검증에는 수치 계산이 남아 있다. [명시 대응점 보정](../../real2sim_builder/src/real2sim_builder/calibration/registration.py#L51) · [랜드마크 오차](../../real2sim_builder/src/real2sim_builder/calibration/camera.py#L34)

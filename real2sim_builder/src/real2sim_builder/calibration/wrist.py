@@ -42,7 +42,7 @@ def _alignment_prior(scene, prior):
     return {c['id']:c for c in old['cameras']},T,identity
 
 
-def initialize_alignment_sensors(scene, images, *, prior=None):
+def initialize_alignment_sensors(scene, images, *, prior=None, optical_seeds=None):
     """Supply renderable shared optical hypotheses without changing mesh, q or mount."""
     from ..scene import value
     prior_cameras,prior_world,prior_evidence=_alignment_prior(scene,prior) if prior else ({},None,None)
@@ -58,6 +58,12 @@ def initialize_alignment_sensors(scene, images, *, prior=None):
         old=prior_cameras.get(name)
         if old and (old['resolution']!=[w,h] or old.get('camera_type',name)!=kind):
             raise ValueError('Prior sensor identity or image grid differs')
+        seed = (optical_seeds or {}).get(name, {})
+        if camera['K']['value'] is None and 'K' in seed:
+            k = np.asarray(seed['K'], float)
+            if k.shape != (3, 3) or not np.isfinite(k).all() or min(k[0, 0], k[1, 1]) <= 0:
+                raise ValueError('Expected finite 3x3 optical seed with positive focal lengths')
+            camera['K'] = value(k.tolist(), 'estimated', ['Caller optical hypothesis'])
         if camera['K']['value'] is None:
             if old and old['K']['value'] is not None:
                 camera['K']=value(copy.deepcopy(old['K']['value']),'estimated',[prior_evidence])
@@ -69,7 +75,9 @@ def initialize_alignment_sensors(scene, images, *, prior=None):
             camera['distortion']=value([0.]*5,'estimated',['Zero-distortion optical seed'])
         if camera['pose']['value'] is not None:
             continue
-        if kind=='wrist' and camera['frame']=='robot_link_'+(scene.get('robot_rig') or {}).get('optical_frame',''):
+        if 'pose' in seed:
+            camera['pose'] = value(transform(seed['pose']).tolist(), 'estimated', ['Caller optical hypothesis'])
+        elif kind=='wrist' and camera['frame']=='robot_link_'+(scene.get('robot_rig') or {}).get('optical_frame',''):
             camera['pose']=value(np.eye(4).tolist(),'estimated',['Nominal URDF optical frame; physical hand-eye unverified'])
         elif kind=='side' and camera['frame']=='world':
             if old and old['frame']=='world' and old['pose']['value'] is not None:

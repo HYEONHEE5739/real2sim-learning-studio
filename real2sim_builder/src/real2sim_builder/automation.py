@@ -5,11 +5,15 @@ review and durable visual evidence share one resumable loop. Current
 Scenes, measured inputs and prior exports remain protected.
 """
 from scene_contract.naming import numbered_path
-from .files import digest,read,write,sha
+from .files import CATALOG_ERRORS,digest,read,write,sha
 from .candidate import Candidate,exclusive
-from .authoring import modeling_tasks,attach_modeled_assets,analysis_required
 import copy
-import subprocess
+
+
+# Ignore numerical jitter. Pixel residuals and normalized image/IoU residuals
+# use separate absolute tolerances.
+_FITTING_NOISE_PX = 1e-3
+_FITTING_NOISE_NORMALIZED = 1e-6
 
 
 def fitting_scores(metrics):
@@ -36,55 +40,85 @@ def fitting_scores(metrics):
                        'center_error_px':center_error}
             for field,value in residuals.items():
                 if value is None:continue
-                fields.append([obj.get('object_id',obj.get('object')),field,obj.get('annotation_sources',[])])
+                evidence_types = ('landmark','frame_landmark') if field == 'landmark_rmse_px' else ('real_mask',)
+                fields.append([obj.get('object_id',obj.get('object')),field,
+                               [source for source in obj.get('annotation_sources', []) if source.get('type') in evidence_types]])
                 values.append(value)
-        if not fields:
-            if row.get('comparison_scope')=='robot_context_only':
-                continue
-            # Photometric comparison remains a visual proxy when this view
-            # has no real geometry evidence. It cannot certify alignment.
-            iou=row.get('edge_iou')
-            values=[row.get('mae'),row.get('rmse'),None if iou is None else 1-iou]
+        iou=row.get('edge_iou')
+        proxy=[row.get('mae'),row.get('rmse'),None if iou is None else 1-iou]
+        if row.get('comparison_scope') != 'robot_context_only' and all(
+                isinstance(v, (int,float)) and not isinstance(v,bool) and math.isfinite(v) for v in proxy):
+            # Keep proxy coverage even when only one Scene has usable geometry.
+            if fields:
+                fields = [[None,'mae'],[None,'rmse'],[None,'edge_error']] + fields
+            values = proxy + values
+        if not values:
+            continue
         key+=json.dumps(fields,sort_keys=True)
         if key in scores or any(isinstance(v,bool)or not isinstance(v,(int,float))or not math.isfinite(v)for v in values):return {}
         scores[key]=values
     return scores
 
 
-def compare_fitting_scores(scores, previous):
-    """Explain the guard on the exact same observations and metric basis."""
+def compare_fitting_scores(scores, previous, *, changed_object_geometry=()):
+    """Protect comparable geometry and report visual proxies as diagnostics."""
     import json
 
-    if scores.keys()!=previous.keys() or any(len(scores[k])!=len(previous[k]) for k in scores):
-        return {'status':'INCOMPARABLE','reason':'Observation or score basis changed'}
+    def unpack(source):
+        metrics = {}
+        for key, values in source.items():
+            view, offset = json.JSONDecoder().raw_decode(key)
+            fields = json.loads(key[offset:])
+            for field, value in zip(fields or [[None,'mae'],[None,'rmse'],[None,'edge_error']], values, strict=True):
+                kind = 'image_proxy' if field[0] is None else 'geometry'
+                metrics[kind, key[:offset], json.dumps(field, sort_keys=True)] = (view, field, value)
+        return metrics
+
+    current, baseline = unpack(scores), unpack(previous)
+    common = current.keys() & baseline.keys()
     changes={'geometry':{'improved':[],'regressed':[]},
              'image_proxy':{'improved':[],'regressed':[]}}
-    for key,values in scores.items():
-        view,offset=json.JSONDecoder().raw_decode(key)
-        fields=json.loads(key[offset:])
-        kind='geometry' if fields else 'image_proxy'
-        fields=fields or [[None,'mae'],[None,'rmse'],[None,'edge_error']]
-        for field,before,after in zip(fields,previous[key],values,strict=True):
-            delta=after-before
-            if abs(delta)<=1e-9:
-                continue
-            changes[kind]['regressed' if delta>0 else 'improved'].append({
+    for key in sorted(common):
+        kind = key[0]
+        view, field, after = current[key]
+        before = baseline[key][2]
+        delta = after - before
+        tolerance = _FITTING_NOISE_PX if field[1].endswith('_px') else _FITTING_NOISE_NORMALIZED
+        if abs(delta) > tolerance:
+            changes[kind]['regressed' if delta > 0 else 'improved'].append({
                 'image_id':view[0],'camera_type':view[1],'object_id':field[0],'metric':field[1],
                 'before':before,'after':after,'delta':delta})
+    def protected_geometry(key):
+        if key[0] != 'geometry':
+            return False
+        field = baseline[key][1]
+        sources = field[2] if len(field) > 2 else []
+        return (field[0] not in changed_object_geometry or not sources
+                or any(row.get('geometry_basis') != 'agent_visual_model' for row in sources))
+
+    missing_geometry = any(protected_geometry(key) for key in baseline.keys() - common)
+    warnings = []
+    if changes['image_proxy']['regressed']:
+        warnings.append('RGB image proxies worsened in one or more views; inspect the overlays')
+    if current.keys() != baseline.keys():
+        warnings.append('Some view metrics have no equivalent evidence in the other Scene')
     if changes['geometry']['regressed']:
         status,reason='REGRESSED','A measured or bound geometric residual worsened'
-    elif changes['image_proxy']['regressed']:
-        status,reason='INCONCLUSIVE_IMAGE_PROXY','Image proxy worsened; no measured repeatability bound supports accepting the tradeoff'
-    elif any(group['improved'] for group in changes.values()):
-        status,reason='IMPROVED','A comparable residual improved with no other regression'
+    elif missing_geometry or not common:
+        status,reason='INCOMPARABLE','Existing geometric evidence was lost or no observations can be compared'
+    elif changes['geometry']['improved']:
+        status,reason='IMPROVED','Comparable geometry improved without a geometric regression'
+    elif changes['image_proxy']['improved']:
+        status,reason='IMPROVED','RGB proxies improved in some views without a measured geometric regression'
     else:
         status,reason='NO_CHANGE','No comparable improvement'
-    return {'status':status,'reason':reason,'changes':changes}
+    return {'status':status,'reason':reason,'changes':changes,'warnings':warnings,
+            'geometry_evaluated':any(key[0] == 'geometry' for key in common)}
 
 
 def retain_fitting(candidate,best,report):
     """Retain a valid non-regressing round and its mutable Candidate closure."""
-    import shutil,uuid
+    import shutil
     from .scene import validate
     validate(candidate.scene,candidate.project.root)
     candidate.check_scope(candidate.scene)
@@ -127,7 +161,7 @@ def retain_fitting(candidate,best,report):
     for relative in signature['files']:
         path=candidate.project.root/relative
         if path.is_relative_to(candidate.root):paths.add(path)
-    for name in ('metrics.json','reconstruction-config.yaml','review-config.yaml','fitting/codex-review.json','modeling/results.json','modeling/tasks.json'):
+    for name in ('metrics.json', 'reconstruction-config.yaml', 'modeling/results.json'):
         path=candidate.root/name
         if path.is_file():paths.add(path)
     for name in ('fitting/final/previews','physics'):
@@ -142,47 +176,19 @@ def retain_fitting(candidate,best,report):
     return folder
 
 
-def restore_fitting(candidate,folder,*,keep_pending_review=False):
-    """Validate all saved bytes before restoring only Candidate-owned files."""
-    import shutil
-    manifest=read(folder/'manifest.json')
-    for name,key in (('scene.yaml','scene_sha256'),('report.json','report_sha256')):
-        if sha(folder/name)!=manifest[key]:raise ValueError('Corrupt fitting checkpoint')
-    for relative,digest in manifest['files'].items():
-        target=(candidate.root/relative).resolve()
-        if not target.is_relative_to(candidate.root.resolve())or sha(folder/'files'/relative)!=digest:
-            raise ValueError('Corrupt fitting checkpoint file')
-    for relative,digest in manifest['signature']['files'].items():
-        path=candidate.project.root/relative
-        if not path.is_relative_to(candidate.root)and sha(path)!=digest:
-            raise ValueError('External input changed since fitting checkpoint')
-    scene=read(folder/'scene.yaml')
-    receipts=folder/'files/modeling/results.json'
-    candidate.check_scope(scene,modeling_results=read(receipts) if 'modeling/results.json' in manifest['files'] else {})
-    for relative in manifest['files']:
-        target=candidate.root/relative;target.parent.mkdir(parents=True,exist_ok=True)
-        if keep_pending_review and relative in ('review-config.yaml','modeling/tasks.json','modeling/results.json') and target.is_file():
-            continue
-        shutil.copyfile(folder/'files'/relative,target)
-    candidate.save(scene)
-    if candidate.project.signature(candidate.scene)!=manifest['signature']:raise ValueError('Fitting checkpoint signature mismatch')
-
-
-def reconstruct(project,*,candidate,config=None,scene_state=None,max_modeling_calls=6,modeling_timeout_s=900,max_review_calls=3,recover_from_files=False):
+def reconstruct(project, *, candidate, config=None, scene_state=None, recover_from_files=False):
     """Run Agent authoring with the existing Candidate and Codex lifecycle."""
     from .scene import identifier
     identifier(candidate)
-    saved=project.root/'scratch/agent'/candidate/'review-config.yaml'
-    if not saved.is_file():
-        saved=project.root/'input/reconstruction.yaml'
-    configured=copy.deepcopy(config if config is not None else read(saved) if saved.is_file() else {})
-    previous=project.root/'scratch/agent'/candidate/'reconstruction.json'
-    if previous.is_file() and read(previous).get('pipeline') not in (None,'codex-first/2','codex-workspace/1'):
-        raise ValueError('이전 Reconstruction 기록입니다. Agent 작업은 새 Candidate로 생성하세요.')
+    root = project.root / 'scratch/agent' / candidate
+    frozen = root / 'reconstruction-config.yaml'
+    resume_workspace = (root / 'workspace/run.json').is_file()
+    saved = frozen if resume_workspace and frozen.is_file() else project.root / 'input/reconstruction.yaml'
+    configured = copy.deepcopy(config if config is not None else read(saved) if saved.is_file() else {})
     for entry in configured.get('objects', {}).values():
         if entry.get('asset_manifest') and entry.get('asset_selection') != 'agent':
             entry['asset_selection'] = 'user'
-    if (previous.parent/'candidate.json').is_file():
+    if (root/'candidate.json').is_file():
         scene=Candidate(project,candidate).scene
     elif (project.root/'working/current_scene.yaml').is_file():
         scene=project.scene
@@ -197,8 +203,6 @@ def reconstruct(project,*,candidate,config=None,scene_state=None,max_modeling_ca
                 if entry.get('asset_manifest',manifest)!=manifest:
                     raise ValueError('Existing user-selected Asset Version differs: '+obj['id'])
                 entry.update(asset_manifest=manifest,asset_selection='user')
-    frozen = previous.with_name('reconstruction-config.yaml')
-    resume_workspace = (previous.parent / 'workspace/run.json').is_file()
     if 'robot_rig' not in configured:
         source = read(frozen) if resume_workspace and frozen.is_file() else project.info
         if binding := source.get('robot_rig'):
@@ -211,10 +215,6 @@ def reconstruct(project,*,candidate,config=None,scene_state=None,max_modeling_ca
         resolved = resolve_robot_rig_manifest(project, binding['path'], binding['sha256'])
         binding['path'] = relpath(resolved, project.root)
     if scene_state is not None:configured['scene_state_id']=scene_state
-    if previous.is_file() and read(previous).get('pipeline') == 'codex-first/2':
-        configured.update(max_modeling_calls=max_modeling_calls,modeling_timeout_s=modeling_timeout_s)
-        if type(max_modeling_calls)is not int or not 1<=max_modeling_calls<=30:raise ValueError('Bounded Codex call budget required')
-        if not 1<=modeling_timeout_s<=3600:raise ValueError('Bounded Codex deadline required')
     # Historical Runtime configuration is not an Agent execution input.
     configured.pop('runtimes',None)
     if 'mode' in configured.get('simulator',{}):
@@ -222,37 +222,25 @@ def reconstruct(project,*,candidate,config=None,scene_state=None,max_modeling_ca
     configured['agent_real2sim']=True
     if recover_from_files:
         configured['_recover_codex_from_files']=True
-    return run_scene_agent(project,candidate=candidate,config=configured,scene_state=scene_state,
-        run_modeling=True,max_modeling_calls=max_modeling_calls,
-        modeling_timeout_s=modeling_timeout_s,max_review_calls=max_review_calls)
+    return run_scene_agent(project, candidate=candidate, config=configured, scene_state=scene_state)
 
 
-def run_scene_agent(project, **options):
-    """Publish the selected Scene through the ordinary immutable Export path."""
+def run_scene_agent(project, *, candidate, config, scene_state=None, refit_only=False):
+    """Run the workspace and publish the selected Scene as an immutable Review Package."""
+    from dataclasses import asdict
+    from .agent_workspace import run_workspace
     from .export import export_revision, verify_package
     from .registration import register_export
     from .scene import validate
     from .rendering import blender_environment
-    from dataclasses import asdict
+
     with exclusive(project), blender_environment(project):
-        path=project.root/'scratch/agent'/options['candidate']/'reconstruction.json'
-        prior=read(path) if path.is_file() else {}
-        if prior.get('pipeline')=='codex-first/2' or not options.get('run_modeling'):
-            result=_refit_reconstruct(project,**options)
-        else:
-            from .agent_workspace import run_workspace
-            refit=options.get('refit_only',False)
-            result=run_workspace(project,candidate=options['candidate'],config=options.get('config') or {},
-                scene_state=options.get('scene_state'),refit_only=refit)
-        structural = bool(result.get('pipeline') == 'codex-workspace/1' and result.get('saved_draft')
-                          and result['status'] == 'PARTIAL_DRAFT' and not options.get('refit_only'))
-        if not structural:
-            if not options.get('run_modeling') or result.get('draft') or not result.get('selected_checkpoint'):
-                return result
-            if result['status'] not in ('DRAFT_READY','VISUAL_DRAFT_REVIEWED','BEST_RESTORED_UNVERIFIED',
-                                        'NEEDS_MORE_DATA','REVIEW_BUDGET_EXHAUSTED'):
-                return result
-        selected=Candidate(project,options['candidate'])
+        result = run_workspace(project, candidate=candidate, config=config,
+                               scene_state=scene_state, refit_only=refit_only)
+        structural = bool(result.get('saved_draft') and result['status'] == 'PARTIAL_DRAFT' and not refit_only)
+        if not structural and not (result['status'] == 'DRAFT_READY' and result.get('selected_checkpoint')):
+            return result
+        selected=Candidate(project,candidate)
         scene=selected.scene
         metrics={'images': []} if structural else read(selected.root/'metrics.json')
         rendered={row['image_id'] for row in metrics['images'] if row.get('q_measured') is not None}
@@ -281,10 +269,10 @@ def run_scene_agent(project, **options):
                     required_files=required,native_options=native, **({'structural_draft': True} if structural else {}))
             result['review_package']={'path':str(destination),'identity':asdict(identity),
                 'native_readiness':read(destination/'scene.json')['validation']['native_readiness']}
-            if result.get('pipeline')=='codex-workspace/1':result['export_status']='REVIEW_PACKAGE_READY'
+            result['export_status'] = 'REVIEW_PACKAGE_READY'
         except (ValueError,OSError,ImportError,RuntimeError) as error:
             result['needs']=[*result.get('needs',[]),'Native Export: '+str(error)]
-            if result.get('pipeline')=='codex-workspace/1':result['export_status']='FAILED'
+            result['export_status'] = 'FAILED'
         write(selected.root/'reconstruction.json',result)
         return result
 
@@ -322,583 +310,6 @@ def agent_export_inputs(project,scene):
     profile['urdf_sha256']=source['model_sha256']
     native['mapping']=PrecisionMapper(profile).metadata()
     return native,[{'source':str(original),'usage':'identity_evidence'}]
-
-
-def _refit_reconstruct(project,*,candidate,config=None,scene_state=None,run_modeling=False,max_modeling_calls=6,modeling_timeout_s=900,max_review_calls=3,refit_only=False):
-    """Keep the best comparable round even on Stop, child failure or budget exit."""
-    best=[None];result=None;failure=None
-    with exclusive(project):
-        prior_path=project.root/'scratch/agent'/candidate/'reconstruction.json'
-        prior=read(prior_path)if prior_path.is_file()else{}
-        checkpoint=prior.get('selected_checkpoint')
-        rollback=prior.get('draft_rollback')
-        if prior.get('status') in ('RUNNING','FAILED','STOPPED') and rollback:
-            from .scene import local_path
-            current=Candidate(project,candidate)
-            snapshot=local_path(project.root,rollback['path'])
-            if not snapshot.is_relative_to(current.root/'fitting/reviews') or sha(snapshot)!=rollback['sha256']:
-                raise ValueError('Invalid interrupted draft checkpoint')
-            current.save(read(snapshot))
-        if checkpoint:
-            from pathlib import Path
-            saved=Path(checkpoint).resolve()
-            if not saved.is_relative_to(project.root/'scratch/agent'/candidate/'fitting/checkpoints'):
-                raise ValueError('Checkpoint is outside this Candidate')
-            if saved.is_dir():
-                manifest=read(saved/'manifest.json')
-                from .visual_evidence import run_identity
-                current=Candidate(project,candidate)
-                if manifest.get('authoring_run')==run_identity(current):
-                    if prior.get('status')=='RUNNING' and prior.get('unfinished_experiment'):
-                        restore_fitting(current,saved)
-                    if project.signature(current.scene)==manifest['signature']:
-                        best[0]=saved
-        # A completed Stop can leave a late control message. Clear it only under the lock.
-        project.control('resume')
-        initial_result=None
-        if best[0] is not None and (prior.get('failed_stage')=='CODEX_REVIEW' or prior.get('unfinished_experiment')):
-            selected=Candidate(project,candidate)
-            frozen=selected.root/'reconstruction-config.yaml'
-            requested=config if config is not None else read(project.root/'input/reconstruction.yaml')
-            if frozen.is_file()and _fitting_configuration(requested,refit_only)==read(frozen)and scene_state in(None,requested.get('scene_state_id')):
-                restore_fitting(selected,best[0])
-                initial_result=read(best[0]/'report.json')
-        try:
-            result=_run_experiments(project,candidate=candidate,config=config,scene_state=scene_state,
-                run_modeling=run_modeling,max_modeling_calls=max_modeling_calls,modeling_timeout_s=modeling_timeout_s,
-                max_review_calls=max_review_calls,refit_only=refit_only,best=best,initial_result=initial_result)
-            return result
-        except Exception as error:
-            failure=error
-            raise
-        finally:
-            if best[0] is not None:
-                selected=Candidate(project,candidate)
-                restored=selected.project.signature(selected.scene)!=read(best[0]/'manifest.json')['signature']
-                path=selected.root/'reconstruction.json'
-                final=result if result is not None else(read(path)if path.is_file()else {'status':'FAILED'})
-                if failure is not None:final.update(status='STOPPED'if isinstance(failure,InterruptedError)else'FAILED',error=str(failure))
-                pending=selected.root/'review-config.yaml'
-                keep_pending=refit_only and final['status'] in ('STOPPED','FAILED') and pending.is_file() and bool(read(pending).get('refit_structural'))
-                restore_fitting(selected,best[0],keep_pending_review=keep_pending)
-                final['selected_checkpoint']=str(best[0]);final['restored_best']=restored
-                final['input_signature']=project.signature(selected.scene)
-                if restored:
-                    final['latest_attempt']={k:copy.deepcopy(final[k])for k in ('stages','visual_review')if k in final}
-                    saved=read(best[0]/'report.json');final['stages']=saved.get('stages',{})
-                    final['observation_metrics']=saved.get('observation_metrics',[])
-                    final.pop('visual_review',None)
-                    if final.get('status')=='VISUAL_DRAFT_REVIEWED':final['status']='BEST_RESTORED_UNVERIFIED'
-                write(path,final)
-            path=project.root/'scratch/agent'/candidate/'reconstruction.json'
-            if (path.parent/'candidate.json').is_file():
-                final=read(path)if path.is_file()else(result or {'status':'FAILED'})
-                if failure is not None:final.update(status='STOPPED'if isinstance(failure,InterruptedError)else'FAILED',error=str(failure),error_code=getattr(failure,'code',None))
-                selected=Candidate(project,candidate)
-                if project.state.get('candidate')==candidate:
-                    final.setdefault('modeling_calls',project.state.get('codex_calls',0))
-                    final.setdefault('review_calls',project.state.get('review_calls',0))
-                final['resume']={'candidate':candidate,'available':selected.info['status']=='OPEN',
-                    'input_signature':project.signature(selected.scene),'stage':project.state.get('stage'),
-                    'completed_stages':[k for k,v in final.get('stages',{}).items()if v.get('status')in('RENDERED','COMPOSED_ESTIMATED','ASSETS_READY')],
-                    'incomplete_stage':final.get('failed_stage')or project.state.get('stage')}
-                from .visual_evidence import run_identity
-                final['pipeline']='codex-first/2';final['authoring_run']=run_identity(selected)
-                if final.get('status')in('FAILED','STOPPED'):
-                    project.update(status=final['status'],stage=final.get('failed_stage')or project.state.get('stage'),
-                        error=final.get('error'),error_code=final.get('error_code'),
-                        task='Candidate and completed evidence retained; resume the unfinished stage')
-                write(path,final)
-                if result is not None:result.update(final)
-                if final.get('pipeline')=='codex-first/2':
-                    from .visual_evidence import record,finish_iteration,current_images
-                    status=final.get('status')
-                    if status in('STOPPED','FAILED'):finish_iteration(selected,status=status)
-                    metrics=read(selected.root/'metrics.json')if(selected.root/'metrics.json').is_file()else{}
-                    images=current_images(selected,kinds=('sim','side_by_side'),metrics=metrics)if metrics.get('input_signature')==project.signature(selected.scene)else[]
-                    record(selected,'06_final_comparison','STOPPED'if status=='STOPPED'else'FAILED'if status=='FAILED'else'COMPLETE'if images else'NOT_VERIFIED',
-                        images=images,files=[p for p in(path,selected.root/'metrics.json')if p.is_file()],
-                        summary='Selected best actual Scene / '+str(status)+'; independent sensor, physics and Task verification remain separate',
-                        details={'candidate_status':selected.info['status'],'selected_checkpoint':final.get('selected_checkpoint'),
-                            'restored_best':final.get('restored_best',False),'unverified':final.get('needs',[])})
-
-
-def _run_experiments(project,*,candidate,config=None,scene_state=None,run_modeling=False,max_modeling_calls=6,modeling_timeout_s=900,max_review_calls=3,refit_only=False,best=None,initial_result=None):
-    """Prepare the first Scene, then let the Agent choose bounded experiments."""
-    saved_config=project.root/'input/reconstruction.yaml'
-    config=copy.deepcopy(config if config is not None else read(saved_config)if saved_config.is_file()else{})
-    config['authoring_mode']='codex'
-    if isinstance(max_modeling_calls,bool)or not isinstance(max_modeling_calls,int)or max_modeling_calls<0:
-        raise ValueError('Nonnegative integer max_modeling_calls required')
-    if isinstance(max_review_calls,bool)or not isinstance(max_review_calls,int)or max_review_calls<0:
-        raise ValueError('Nonnegative integer max_review_calls required')
-    previous_path=project.root/'scratch/agent'/candidate/'reconstruction.json'
-    previous=read(previous_path)if previous_path.is_file()else{}
-    from .visual_evidence import run_identity
-    if previous and ((previous.get('pipeline')!='codex-first/2')or(previous.get('authoring_run')and previous['authoring_run']!=run_identity(Candidate(project,candidate)))):
-        previous={}
-    calls=previous.get('modeling_calls',0);reviews=previous.get('review_calls',0);history=previous.get('review_history',[])
-    project.update(codex_calls=calls,review_calls=reviews,candidate=candidate)
-
-    result=initial_result
-    while True:
-        if result is None:
-            result=_reconstruct(project,candidate=candidate,config=config,scene_state=scene_state,refit_only=refit_only,
-                                draft_enabled=run_modeling and max_review_calls>0)
-            prepared=project.root/'scratch/agent'/candidate/'reconstruction-config.yaml'
-            if prepared.is_file():
-                config=read(prepared)
-
-        if not run_modeling:return result
-        result.update(modeling_calls=calls,review_calls=reviews,review_history=history)
-        draft=result.get('draft')
-        if not draft and result.get('stages',{}).get('codex_review',{}).get('status')=='WAITING_FOR_CODEX_REVIEW' and result['status']not in('FAILED','STOPPED'):
-            best[0]=retain_fitting(Candidate(project,candidate),best[0],result)
-            if best[0] is not None:
-                result['selected_checkpoint']=str(best[0])
-        if result['status']not in('WAITING_FOR_CODEX_ANALYSIS','WAITING_FOR_CODEX','WAITING_FOR_CODEX_SCENE'):
-            review_stage=result.get('stages',{}).get('codex_review',{})
-            result.update(review_calls=reviews,review_history=history)
-            if draft and result['status'] not in ('FAILED','STOPPED') and (reviews>=max_review_calls or not draft['training_views']):
-                config = _finish_draft_review(Candidate(project, candidate), config)
-                result = None
-                continue
-            if review_stage.get('status')!='WAITING_FOR_CODEX_REVIEW' or result['status'] in ('FAILED','STOPPED'):
-                write(project.root/'scratch/agent'/candidate/'reconstruction.json',result)
-                return result
-            if reviews>=max_review_calls:
-                result.update(status='REVIEW_BUDGET_EXHAUSTED',stop_reason='max_review_calls')
-                write(project.root/'scratch/agent'/candidate/'reconstruction.json',result)
-                return result
-            from .authoring import run_codex_modeling
-            selected=Candidate(project,candidate)
-            # Retain each evaluated Scene before a structural replacement.
-            # This is a resumable checkpoint, not a claim of global optimum.
-            import uuid
-            folder=numbered_path(selected.root/'fitting/reviews','review')
-            write(folder/'scene.yaml',selected.scene)
-            write(folder/'metrics.json',read(selected.root/'metrics.json'))
-            try:
-                project.checkpoint()
-                modeling_tasks(selected,config or read(project.root/'input/reconstruction.yaml'),None)
-                project.update(status='RUNNING',stage='CODEX_REVIEW',codex_calls=calls,review_calls=reviews,task='Codex comparison judgment')
-                judged=run_codex_modeling(selected,timeout_s=modeling_timeout_s,review_fitting=True)
-            except Exception as error:
-                if getattr(error,'remote_attempted',False):reviews+=1;project.update(review_calls=reviews)
-                result.update(status='STOPPED'if isinstance(error,InterruptedError)else'FAILED',
-                    failed_stage='CODEX_REVIEW',error=str(error),error_code=getattr(error,'code',None),modeling_calls=calls,review_calls=reviews,review_history=history)
-                write(project.root/'scratch/agent'/candidate/'reconstruction.json',result)
-                if isinstance(error,InterruptedError):return result
-                raise
-            reviews+=1;project.update(review_calls=reviews);decision=judged['decision'];history.append(decision)
-            write(folder/'decision.json',judged)
-            result.update(review_calls=reviews,review_history=history,visual_review=decision)
-            action=decision['action']
-            if draft and action in ('complete','build_assets'):
-                groups=decision['scene_plan']['asset_groups'] if action=='build_assets' else ()
-                config = _finish_draft_review(selected, config, next_batch=groups,
-                                              feedback=judged.get('feedback'))
-                result = None
-                continue
-            if action in ('complete','needs_data'):
-                if action=='needs_data':
-                    result['needs']=list(dict.fromkeys([*result.get('needs',[]),decision['reason']]))
-                result.update(status='VISUAL_DRAFT_REVIEWED'if action=='complete'and not result.get('needs')else'NEEDS_MORE_DATA',physical_verified=False)
-                write(project.root/'scratch/agent'/candidate/'reconstruction.json',result)
-                return result
-            prior_config=config
-            config=copy.deepcopy(config or read(project.root/'input/reconstruction.yaml'))
-            if action in ('inspect_assets','observe','probe_physics','preview_asset','compare_views'):
-                key=digest([project.signature(selected.scene),action,sorted(decision['objects']),
-                            sorted(decision['evidence']),decision.get('scene_plan')])
-                prior_tool=next((step for step in history[:-1] if step.get('experiment_key')==key),None)
-                if prior_tool:
-                    decision['experiment_result']={'status':'ALREADY_EVALUATED','prior':prior_tool['experiment_result']}
-                else:
-                    decision['experiment_key']=key
-                    try:
-                        project.update(stage='AGENT_EXPERIMENT',task=action)
-                        decision['experiment_result']=_inspect_scene(selected,decision,folder,config)
-                    except (ValueError,OSError,RuntimeError,subprocess.SubprocessError) as error:
-                        if isinstance(error, InterruptedError):
-                            raise
-                        decision['experiment_result']={'status':'REJECTED','reason':str(error)}
-                write(folder/'decision.json',judged)
-                write(selected.root/'fitting/experiment.json',decision['experiment_result'])
-                write(selected.root/'reconstruction.json',result)
-                continue
-            if action in ('numeric','fit'):
-                plan=decision.get('scene_plan')
-                if action=='fit':
-                    key=digest([project.signature(selected.scene),'fit',sorted(plan['targets']),sorted(decision['evidence'])])
-                    previous_fit=next((step for step in history[:-1] if step.get('experiment_key')==key),None)
-                    if previous_fit:
-                        plan=None
-                        decision['experiment_result']={'status':'ALREADY_EVALUATED','prior':previous_fit['experiment_result']}
-                    else:
-                        decision['experiment_key']=key
-                        try:
-                            plan,fit=_fit_experiment(selected,decision)
-                        except ValueError as error:
-                            plan,fit=None,{'status':'REJECTED','reason':str(error)}
-                        decision['experiment_result']=fit
-                    write(folder/'decision.json',judged)
-                    write(selected.root/'fitting/experiment.json',decision['experiment_result'])
-                    write(selected.root/'reconstruction.json',result)
-                    if plan is None:
-                        continue
-                if plan is None:
-                    result.update(status='NEEDS_MORE_DATA',needs=['Codex correction omitted a concrete Scene plan; no Depth solver was executed'])
-                    write(selected.root/'reconstruction.json',result);return result
-                if config.get('agent_real2sim') and refit_only:
-                    from .authoring import constrain_agent_alignment_plan
-                    plan,rejected=constrain_agent_alignment_plan(selected.scene,plan)
-                    if rejected:
-                        decision['rejected_camera_edits']=rejected
-                        write(folder/'decision.json',judged)
-                        if action=='fit':
-                            decision['experiment_result']={**decision['experiment_result'],
-                                'status':'REJECTED','reason':'Joint solution exceeds the recorded camera protection'}
-                            write(selected.root/'fitting/experiment.json',decision['experiment_result'])
-                            write(selected.root/'reconstruction.json',result)
-                            continue
-                        if not any(plan.get(key) for key in ('object_poses','cameras','robot_base','lighting','physics','support_anchors')):
-                            result.update(status='NEEDS_MORE_DATA',needs=plan['needs'])
-                            write(selected.root/'reconstruction.json',result)
-                            return result
-                config['scene_plan']=plan
-            elif action=='remodel':
-                if calls>=max_modeling_calls:
-                    result.update(status='WAITING_FOR_CODEX',stop_reason='max_modeling_calls')
-                    write(project.root/'scratch/agent'/candidate/'reconstruction.json',result)
-                    return result
-                if refit_only:
-                    from .editing import remodelable
-                    allowed={o['id'] for o in selected.scene['objects'] if remodelable(selected.scene,o)}
-                    if set(decision['objects']) - allowed:
-                        result.update(status='NEEDS_MORE_DATA',needs=['Remodel request targets a protected Robot or attachment'])
-                        write(selected.root/'reconstruction.json',result)
-                        return result
-                    config['refit_structural']=True
-                config['fitting_feedback']=judged.get('feedback',{})
-                for name in decision['objects']:
-                    if name not in config.get('objects',{}):raise ValueError('No modeling configuration for '+name)
-                    _remodel_target(selected,name,config)
-                    spec=config['objects'][name]
-                    spec.pop('asset_manifest',None)
-                    spec.update(modeling_action='new',modeling_request_id='review_'+uuid.uuid4().hex)
-                    spec['modeling_notes']=str(spec.get('modeling_notes',''))+'\nFitting review: '+decision['reason']
-            from .visual_evidence import start_iteration, finish_iteration
-            start_iteration(selected,decision)
-            if action in ('numeric','fit','accept_asset','bind_observations') and config.get('agent_real2sim'):
-                from .authoring import apply_scene_plan
-                from .initialization import project_supports
-                working={**result,'status':'RUNNING','unfinished_experiment':action}
-                if draft:
-                    snapshot=folder/'scene.yaml'
-                    working['draft_rollback']={'path':snapshot.relative_to(project.root).as_posix(),
-                                               'sha256':sha(snapshot)}
-                write(selected.root/'reconstruction.json',working)
-                project.update(status='RUNNING',stage='FITTING',task='Testing Agent change against Native observations')
-                old_best=best[0]
-                previous_scene = selected.scene if draft else None
-                try:
-                    if action=='accept_asset':
-                        _accept_asset_preview(selected,decision,history,config)
-                    elif action=='bind_observations':
-                        _bind_observations(selected,decision,history)
-                    else:
-                        apply_scene_plan(selected,plan,scene_state=config.get('scene_state_id'),
-                                         image_ids=config.get('image_ids'),capture_layouts=config.get('capture_layouts',[]),agent=True)
-                    scene,_=project_supports(selected.scene,config.get('fitting',{}).get('supports'),project.root,allow_incomplete=True)
-                    selected.save(scene)
-                    trial=_evaluate_scene(selected,config,copy.deepcopy(result),refit_only=refit_only,
-                                          finish_evidence=False)
-                    if not draft and trial['status']!='DRAFT_READY':
-                        raise ValueError('; '.join(trial['needs']))
-                    if action=='fit':
-                        trial['stages']['fitting']['solver_executed']=True
-                        trial['stages']['fitting']['joint_fit']=decision['experiment_result']
-                        if refit_only:
-                            trial['stages']['pair_comparison'].update(solver_executed=True,
-                                scope='Native observation comparison after joint landmark fitting')
-                    trial_metrics=read(selected.root/'metrics.json')
-                    write(folder/'trial-metrics.json',trial_metrics)
-                    # A verified observation changes the evaluation basis,
-                    # while leaving every Scene pose and asset unchanged.
-                    if not draft:
-                        best[0]=retain_fitting(selected,None if action=='bind_observations' else old_best,trial) or old_best
-                        selection=trial.get('selection')
-                        if selection:
-                            write(folder/'trial-selection.json',selection)
-                        if best[0] is None or best[0]==old_best:
-                            raise ValueError(selection['reason'] if selection else 'No comparable checkpoint improvement')
-                        trial['selected_checkpoint']=str(best[0])
-                    elif not trial['draft']['training_views']:
-                        raise ValueError('; '.join(trial['needs']))
-                    finish_iteration(selected)
-                    result=trial
-                    decision['experiment_result']={**decision.get('experiment_result',{}),
-                        'status':'DRAFT_RENDERED' if draft else 'RETAINED'}
-                    if draft:
-                        # The saved Candidate already contains the approved edits.
-                        config['scene_plan']={'object_poses':[],'cameras':[],'needs':trial['needs']}
-                        write(selected.root/'review-config.yaml',config)
-                except ValueError as error:
-                    config=prior_config
-                    if draft:
-                        selected.save(previous_scene)
-                        result=_evaluate_scene(selected,config,copy.deepcopy(result),refit_only=refit_only)
-                    elif best[0] is None:
-                        raise
-                    else:
-                        restore_fitting(selected,best[0])
-                    finish_iteration(selected,status='NOT_VERIFIED')
-                    decision['experiment_result']={**decision.get('experiment_result',{}),
-                                                   'status':'REJECTED','reason':str(error)}
-                write(selected.root/'fitting/experiment.json',decision['experiment_result'])
-                write(folder/'decision.json',judged)
-                write(selected.root/'reconstruction.json',result)
-                continue
-            write(selected.root/'review-config.yaml',config)
-            result=None
-            continue
-        if calls>=max_modeling_calls:
-            result['stop_reason']='max_modeling_calls'
-            write(project.root/'scratch/agent'/candidate/'reconstruction.json',result)
-            return result
-        from .authoring import run_codex_modeling
-        try:
-            project.checkpoint()
-            project.update(status='RUNNING',stage='SCENE_COMPOSITION'if result['status']=='WAITING_FOR_CODEX_SCENE'else'CODEX_MODELING'if result['status']=='WAITING_FOR_CODEX'else'CODEX ANALYSIS',codex_calls=calls,review_calls=reviews,task='Codex execution')
-            kwargs={'compose_scene':True}if result['status']=='WAITING_FOR_CODEX_SCENE'else{}
-            if result.get('choose_asset_batch') and max_modeling_calls-calls>=4:
-                kwargs['choose_asset_batch'] = True
-            if result.get('draft_asset_batch'):
-                kwargs['asset_batch'] = result['draft_asset_batch']
-            modeled=run_codex_modeling(Candidate(project,candidate),timeout_s=modeling_timeout_s,**kwargs)
-        except Exception as error:
-            if getattr(error,'remote_attempted',False):calls+=1;project.update(codex_calls=calls)
-            status='STOPPED'if isinstance(error,InterruptedError)else'FAILED'
-            result.update(status=status,error=str(error),error_code=getattr(error,'code',None),failed_stage='CODEX_SCENE'if result.get('status')=='WAITING_FOR_CODEX_SCENE'else'CODEX_MODELING',modeling_calls=calls,review_calls=reviews,review_history=history)
-            write(project.root/'scratch/agent'/candidate/'reconstruction.json',result)
-            project.update(status=status,stage='CODEX_MODELING',error=str(error),task='Candidate retained; resume reconstruction')
-            if isinstance(error,InterruptedError):return result
-            raise
-        if not modeled.get('reused'):calls+=1
-        project.update(codex_calls=calls,review_calls=reviews)
-        if modeled['status']=='ANALYZED_OBJECT_PROPOSALS'and modeled.get('objects')=={}:
-            result.update(status='NEEDS_MORE_DATA',needs=modeled.get('needs',[]),modeling_calls=calls,modeling=modeled)
-            write(project.root/'scratch/agent'/candidate/'reconstruction.json',result)
-            project.update(status='NEEDS_MORE_DATA',needs=result['needs'],task='Scene analysis requires additional evidence')
-            return result
-        if modeled['status']not in('REGISTERED_UNVALIDATED','ASSETS_READY','ANALYZED_OBJECT_PROPOSALS','SCENE_COMPOSED'):
-            result.update(status=modeled['status'],modeling_calls=calls,modeling=modeled)
-            write(project.root/'scratch/agent'/candidate/'reconstruction.json',result)
-            return result
-        # Analysis writes the typed plan through the existing configuration
-        # owner. Continue with that plan, never the stale caller snapshot.
-        saved=project.root/'scratch/agent'/candidate/'review-config.yaml'
-        if not saved.is_file():saved=project.root/'input/reconstruction.yaml'
-        if modeled.get('configuration'):
-            from pathlib import Path
-            response=Path(modeled['configuration']).resolve()
-            if not response.is_relative_to(project.root):raise ValueError('Modeled configuration is outside Project')
-            saved=response
-        if saved.is_file() and(not reviews or modeled['status'] in ('ANALYZED_OBJECT_PROPOSALS','SCENE_COMPOSED')):config=read(saved)
-        result=None
-
-
-def _finish_draft_review(candidate, config, *, next_batch=(), feedback=None):
-    """Advance to more geometry while keeping the existing poses and cameras."""
-    config = copy.deepcopy(config)
-    if next_batch:
-        config['draft_asset_batch'] = list(next_batch)
-    else:
-        config['draft_review_complete'] = True
-        config.pop('draft_asset_batch', None)
-    if feedback:
-        config['fitting_feedback'] = feedback
-    config.pop('draft_review_plan', None)
-    config.pop('scene_plan', None)
-    write(candidate.root/'review-config.yaml', config)
-    return config
-
-
-def _fit_experiment(candidate, decision):
-    from .calibration.geometry import fit_groups
-    from .observations import annotation_evidence
-    scene=candidate.scene
-    targets=decision['scene_plan']['targets']
-    fitted,report=fit_groups(candidate.project,scene,targets,decision['evidence'])
-    if report['status']!='IMPROVED':
-        return None,report
-    evidence=['Joint landmark reprojection; '+', '.join(report['observation_ids'])]
-    images=[row for row in annotation_evidence(candidate.project,scene)['images']
-            if row.get('id') in report['observation_ids']]
-    camera_ids={target.split(':',1)[1] for target in targets if target.split(':',1)[0] in ('camera','intrinsics','distortion')}
-    object_ids={target.split(':',1)[1] for target in targets if target.startswith('object:')}
-    plan={'needs':[],'lighting':None,'cameras':[],'object_poses':[]}
-    for camera in fitted['cameras']:
-        if camera['id'] in camera_ids:
-            plan['cameras'].append({**{key:camera[key] for key in ('id','frame','resolution')},
-                **{key:camera[key]['value'] for key in ('pose','K','distortion')},
-                'image_ids':[row['id'] for row in images if row['camera']==camera['id']], 'evidence':evidence})
-    for obj in fitted['objects']:
-        if obj['id'] in object_ids:
-            plan['object_poses'].append({'id':obj['id'],'pose':obj['pose']['value'],
-                'image_ids':[row['id'] for row in images if row.get('comparison_scope','full_scene')=='full_scene'
-                             or obj.get('robot_attachment')],'evidence':evidence})
-    if 'base:robot_base' in targets:
-        plan['robot_base']={'pose':fitted['frames']['robot_base']['transform']['value'],
-                            'image_ids':report['observation_ids'],'evidence':evidence}
-    return plan,report
-
-
-def _remodel_target(candidate, name, config):
-    from .editing import remodelable
-    scene=candidate.scene
-    obj=next((row for row in scene['objects'] if row['id']==name),None)
-    spec=config.get('objects',{}).get(name,{})
-    if (obj is None or not remodelable(scene,obj) or obj.get('object_asset',{}).get('user_selected')
-            or (spec.get('asset_manifest') and spec.get('asset_selection')!='agent')):
-        raise ValueError('Protected or user-selected Asset Version: '+name)
-    return obj
-
-
-def _bind_observations(candidate, decision, history):
-    from pathlib import Path
-    from .observations import bind_landmarks, commit_observation_proposals
-    plan=decision['scene_plan']
-    if 'landmarks' in plan:
-        decision['experiment_result']=bind_landmarks(candidate,plan['landmarks'],decision['evidence'])
-        return
-    prior=next((step['experiment_result'] for step in reversed(history[:-1])
-                if step['action']=='observe' and step.get('experiment_result',{}).get('status')=='PROPOSED'),None)
-    if prior is None:
-        raise ValueError('Obtain image proposals before binding observations')
-    path=candidate.project.root/prior['proposal_file']
-    if sha(path)!=prior['proposal_sha256']:
-        raise ValueError('Image proposal receipt changed')
-    allowed={row['id'] for row in prior['proposals'] if row['image_id'] in decision['evidence']}
-    options=plan['selections']
-    if any(row.get('proposal_id') not in allowed for row in options):
-        raise ValueError('Select proposals from the shown training images')
-    selections=[{key:value for key,value in row.items() if value is not None} for row in options]
-    decision['experiment_result']=commit_observation_proposals(candidate.project,Path(path),selections=selections)
-
-
-def _accept_asset_preview(candidate, decision, history, config):
-    from .rendering import register_object_preview
-    from .object_assets import instance_operation
-    name=decision['objects'][0]
-    obj=_remodel_target(candidate,name,config)
-    ready=next((step['experiment_result'] for step in reversed(history[:-1])
-                if step['action']=='preview_asset' and step['objects']==[name]
-                and step.get('experiment_result',{}).get('status')=='PREVIEW_READY'),None)
-    if ready is None:
-        raise ValueError('Review a completed Blender preview before accepting an asset')
-    path=ready['receipt']
-    if sha(path)!=ready['receipt_sha256']:
-        raise ValueError('Preview receipt changed')
-    generation='review_'+ready['receipt_sha256']
-    asset=register_object_preview(candidate,path,name,asset_id=obj.get('object_asset',{}).get('asset_id'),
-                                  generation_id=generation)
-    results=candidate.root/'modeling/results.json'
-    records=read(results) if results.is_file() else {'schema':'real2sim.modeling-results/2','groups':{},'assets':{}}
-    receipt={'request_id':asset.get('generation_request_id'),'request_status':'REGISTERED','members':[name],
-             'manifest':asset['manifest'],'manifest_sha256':sha(candidate.project.root/asset['manifest'])}
-    if receipt not in records.setdefault('history',[]):
-        records['history'].append(receipt)
-        write(results,records)
-    operation=instance_operation(candidate.project,asset['manifest'],name,user_selected=False)
-    candidate.edit([{**operation,'op':'use_object_asset'}])
-    decision['experiment_result']={'asset_id':asset['asset_id'],'version':asset['version']}
-
-
-def _inspect_scene(candidate, decision, folder, config):
-    project=candidate.project
-    scene=candidate.scene
-    if decision['action']=='compare_views':
-        metrics=read(candidate.root/'metrics.json')
-        if metrics['input_signature']!=project.signature(scene):
-            raise ValueError('Native comparison inputs changed')
-        ids=set(decision['evidence']);names=set(decision['objects'])
-        rows=[{**row,'objects':[obj for obj in row.get('objects',[])
-                                if not names or obj.get('object_id') in names]}
-              for row in metrics['images'] if row['image_id'] in ids and row['split']=='train']
-        if {row['image_id'] for row in rows}!=ids:
-            raise ValueError('Select available training comparisons')
-        result={'status':'REUSED_NATIVE_COMPARISONS','views':rows}
-        crops=(decision.get('scene_plan') or {}).get('crops', [])
-        if crops:
-            from PIL import Image
-            from .scene import identifier
-            previews=candidate.root/'fitting'/('draft' if metrics.get('draft') else 'final')/'previews'
-            result['references']=[]
-            for index, crop in enumerate(crops):
-                image_id=identifier(crop['image_id'])
-                if image_id not in ids:
-                    raise ValueError('Select a training comparison for each crop')
-                left, top, right, bottom = crop['xyxy']
-                for kind in ('real', 'sim'):
-                    with Image.open(previews/image_id/(kind+'.png')) as rgb:
-                        if not (0 <= left < right <= rgb.width and 0 <= top < bottom <= rgb.height):
-                            raise ValueError('Crop lies outside the rendered observation')
-                        output=folder/f'crop_{index}_{kind}.png'
-                        rgb.crop((left,top,right,bottom)).save(output)
-                    result['references'].append({'kind':kind,'image_id':image_id,'source_xyxy':crop['xyxy'],
-                                                 'path':str(output),'sha256':sha(output)})
-        return result
-    if decision['action']=='preview_asset':
-        from .rendering import author_object_assets
-        name=decision['objects'][0]
-        obj=_remodel_target(candidate,name,config)
-        script=folder/'author.py'
-        script.write_text(decision['scene_plan']['blender_source'],encoding='utf-8')
-        dims=obj['dimensions']
-        measured=dims if dims['provenance'] in ('measured','calibrated') else dims.get('constraints')
-        preview=author_object_assets(candidate,script,[name],{name:measured},preview_only=True)
-        return {'status':preview['status'],'receipt':preview['receipt'],'receipt_sha256':sha(preview['receipt']),
-                'geometry':preview['objects'][name],
-                'references':[{'kind':kind,'path':path,'sha256':sha(path)}
-                              for kind,path in preview['previews'][name].items()]}
-    if decision['action']=='probe_physics':
-        from .rendering import render_scene
-        from .validation import physics_probe
-        from .visual_evidence import record
-        engine=config.get('fitting',{}).get('engine','mujoco')
-        report=physics_probe(project,render_scene(scene),folder/'physics',engine=engine)
-        files=[p for p in (folder/'physics').rglob('*.json') if p.is_file()]
-        ran=report.get('mujoco',{}).get('steps',0) or report.get('isaac',{}).get('physics_steps',0)
-        record(candidate,'05_physics','COMPLETE' if ran else 'NOT_VERIFIED',
-               files=files,summary='Candidate passive physics probe',details=report)
-        rows={}
-        for name in ('mujoco','isaac'):
-            rows[name]={key:value for key,value in report.get(name,{}).items()
-                        if key in ('status','steps','physics_steps','settled','initial_penetrations','final_penetrations')}
-            for kind in ('initial_penetrations','final_penetrations'):
-                if kind in rows[name]:
-                    rows[name][kind]=rows[name][kind][:12]
-        return {**rows,'status':report.get('status'),'scope':report.get('scope'),'needs':report.get('needs',[])}
-    if decision['action']=='observe':
-        import hashlib
-        from .observations import propose_observations
-        report=propose_observations(project,candidate=candidate.name,
-                                    options={'observation_ids':decision['evidence']})
-        receipt=project.root/report['proposal_file']
-        references=[]
-        for image_id in decision['evidence']:
-            preview=receipt.parent/(hashlib.sha256(image_id.encode()).hexdigest()[:20]+'_preview.png')
-            if preview.is_file():
-                references.append({'kind':image_id,'path':str(preview),'sha256':sha(preview)})
-        return {**report,'proposals':report['proposals'][:30],'references':references,
-                'proposal_sha256':sha(receipt)}
-    from .scene import support_relations
-    names=set(decision['objects'])
-    objects=[{key:row[key] for key in ('id','frame','role','dimensions','pose','visual','collision','physics')}
-             for row in scene['objects'] if not names or row['id'] in names]
-    return {'status':'INSPECTED','objects':objects,'supports':support_relations(scene)}
 
 
 def captured_robot(candidate,images,*,scene=None):
@@ -949,13 +360,14 @@ def check_agent_captures(project, scene, captures, rig=None, *, target_model_pat
     """Check measured-q, archive and Rig identity without importing or saving."""
     from .scene import local_path
     from .capture import alignment_rig_binding, load_snapshots
-    from .observations import camera_type, view_quality_reasons
+    from .observations import camera_type, rechecked_blur_images, view_quality_reasons
     model=dict(scene.get('robot_model') or {})
     sessions={row['path']:row['sha256'] for row in project.read_evidence(resolve=False).get('capture_sessions', [])}
     archives={}
     accepted=[]
+    rechecked = rechecked_blur_images(project, [image for image in captures if image.get('split') == 'train'])
     for image in captures:
-        if image.get('split')!='train' or view_quality_reasons(image):
+        if image.get('split')!='train' or view_quality_reasons(image, rechecked=rechecked):
             continue
         key=image['capture_manifest']
         if key not in archives:
@@ -997,7 +409,7 @@ def check_agent_captures(project, scene, captures, rig=None, *, target_model_pat
     return accepted,model
 
 
-def pair_source(project,images):
+def pair_source(project,images, *, source_identity=None):
     """Resolve one manifest-covered authored Revision; never substitute Current."""
     import copy
     from dataclasses import asdict
@@ -1024,7 +436,9 @@ def pair_source(project,images):
         if hint.get('identity',identity)!=identity:return None,None,'PAIR_SOURCE_MISMATCH','Pair source locator identity mismatch'
         identities.append(identity)
     if any(i!=identities[0]for i in identities):return None,None,'PAIR_SOURCE_MISMATCH','Select one source Revision per refit group'
-    identity=identities[0]
+    identity=identities[0] if identities else source_identity
+    if not identity:
+        return None,None,'PAIR_SOURCE_UNRESOLVED','Select a verified source Revision for a fresh comparison'
     paths=[project.root/r['path']for r in project.info.get('execution_packages',[])]
     paths.extend(p.parent for p in (project.root/'exports').glob('*/scene.json'))
     paths.extend(p.parent for p in (project.root/'input/refit_sources').glob('*/scene.json'))
@@ -1073,11 +487,103 @@ def pair_source(project,images):
 
 
 def select_refit_pairs(project, *, capture_ids=None, scene_state=None, source_identity=None):
-    """Resolve the complete requested Snapshot set before layout/source filtering.
+    """Keep each usable capture in one declared layout and Revision."""
+    if capture_ids is None or not capture_ids or not isinstance(capture_ids, (list, tuple)):
+        return _select_recorded_pairs(project, capture_ids=capture_ids, scene_state=scene_state, source_identity=source_identity)
+    from .observations import input_images
+    rows = project.read_evidence(resolve=False)['images']
+    groups = []
+    rejected = {}
+    codes = []
+    if any(not isinstance(name, str) or not name for name in capture_ids):
+        return {'status':'NEEDS_MORE_DATA','code':'PAIR_SOURCE_UNRESOLVED','needs':['Select valid Capture IDs']}
+    for name in dict.fromkeys(capture_ids):
+        try:
+            result = _select_recorded_pairs(project, capture_ids=[name], scene_state=scene_state, source_identity=source_identity)
+        except (*CATALOG_ERRORS, RuntimeError, StopIteration) as error:
+            result = {'code':'PAIR_SOURCE_MISMATCH','needs':[str(error)]}
+        indexed = [row for row in rows if row.get('snapshot_id') == name]
+        if not result.get('code'):
+            try:
+                images,_,_ = input_images(project, result['scene_state_id'], image_ids={r['id'] for r in result['images']})
+                if any(row.get('capture_manifest') for row in images):
+                    _verify_refit_snapshot(project, images, raw_only=False)
+                _,_,code,reason = pair_source(project, images)
+                if code:
+                    raise ValueError(reason)
+            except (*CATALOG_ERRORS, RuntimeError, StopIteration) as error:
+                result = {'code':'PAIR_SOURCE_MISMATCH','needs':[str(error)]}
+            else:
+                groups.append((name, result['scene_state_id'], result['source_identity'], images, False))
+                continue
+        # An explicitly selected source can render sealed raw captures with no
+        # historical baseline. Corrupt or foreign Pair references stay isolated.
+        if source_identity and indexed and not any(row.get('runtime_baseline') or row.get('runtime_baseline_ref') for row in indexed):
+            try:
+                layout = indexed[0]['scene_state_id']
+                if (scene_state and layout != scene_state) or any(row.get('scene_state_id') != layout for row in indexed):
+                    raise ValueError('Capture belongs to a different physical layout')
+                images,_,_ = input_images(project, layout, image_ids={r['id'] for r in indexed})
+                manifest = _verify_refit_snapshot(project, images, raw_only=True)
+                source,_,code,reason = pair_source(project, [], source_identity=source_identity)
+                if code:
+                    raise ValueError(reason)
+                model = source.get('robot_model', {})
+                if (model.get('model_sha256') != manifest['files'][manifest['robot']['path']]
+                        or model.get('joint_names') != manifest['joint_names']
+                        or model.get('mapping', {}).get('sha256') != manifest['joint_mapping']['sha256']):
+                    raise ValueError('Raw Capture does not match the source Robot and mapping')
+                groups.append((name, layout, source_identity, images, True))
+                continue
+            except (*CATALOG_ERRORS, RuntimeError, StopIteration) as error:
+                result['needs'].append(str(error))
+        rejected[name] = ' | '.join(result['needs'])
+        codes.append(result['code'])
+    needs = [f'{name}: {reason}' for name,reason in rejected.items()]
+    if not groups:
+        return {'status':'NEEDS_MORE_DATA','code':codes[0],'needs':needs}
+    if len({group[1] for group in groups}) != 1:
+        return {'status':'NEEDS_MORE_DATA','code':'PAIR_LAYOUT_MISMATCH','needs':['Select one physical layout']}
+    if any(group[2] != groups[0][2] for group in groups):
+        return {'status':'NEEDS_MORE_DATA','code':'PAIR_SOURCE_MISMATCH','needs':['Select one source Revision']}
+    return {'status':'SELECTED','images':[row for group in groups for row in group[3]],
+            'scene_state_id':groups[0][1], 'source_identity':groups[0][2], 'capture_ids':[group[0] for group in groups],
+            'fresh_render_image_ids':[row['id'] for group in groups if group[4] for row in group[3]], 'needs':needs}
 
-    Metadata-only for the UI; refit_pairs still verifies RGB, Pair and native
-    package/model/mapping closure before creating or changing a Candidate.
-    """
+
+def _verify_refit_snapshot(project, images, *, raw_only):
+    from .capture import load_snapshots, _sensor_fields
+    from .scene import local_path
+
+    sources = {(row.get('snapshot_id'), row.get('capture_manifest')) for row in images}
+    if len(sources) != 1 or not all(next(iter(sources))):
+        raise ValueError('Select one sealed Capture archive per snapshot')
+    name, relative = next(iter(sources))
+    path = local_path(project.root, relative)
+    entries = project.read_evidence(resolve=False).get('capture_sessions', [])
+    if not any(row['path'] == relative and row['sha256'] == sha(path) for row in entries):
+        raise ValueError('Capture manifest differs from registered evidence')
+    manifest, (sample,), _ = load_snapshots(path.parent, scene_state=images[0]['scene_state_id'],
+                                           snapshot_ids={name}, raw_only=raw_only)
+    if raw_only and sample['historical_pair_present']:
+        raise ValueError('Capture has a historical Pair; verify its source rather than replacing it')
+    if not sample['quality']['eligible_for_calibration']:
+        raise ValueError('Capture stability, timing or Pair quality failed')
+    sealed = {row['camera']:row for row in sample['images']}
+    if len(sealed) != len(images) or sealed.keys() != {row['camera'] for row in images}:
+        raise ValueError('Capture differs from sealed camera streams')
+    for image in images:
+        actual = sealed[image['camera']]
+        sensor = _sensor_fields(manifest, next(row for row in manifest['cameras'] if row['id'] == image['camera']))
+        if (any(image.get(key) != val for key,val in sensor.items()) or image.get('joint_names') != manifest['joint_names']
+                or any(image.get(key) != actual[key] for key in ('q_measured', 'timestamp_ns', 'resolution'))
+                or image['sha256'] != sha(path.parent / actual['path'])):
+            raise ValueError('Capture RGB or q differs from sealed source')
+    return manifest
+
+
+def _select_recorded_pairs(project, *, capture_ids=None, scene_state=None, source_identity=None):
+    """Resolve a Snapshot's index and historical Pair identity."""
     def unavailable(code,reason):return {'status':'NEEDS_MORE_DATA','code':code,'needs':[reason]}
     explicit=capture_ids is not None
     if explicit:
@@ -1142,7 +648,31 @@ def alignment_source_identity(project, owner):
     return {'scene_id':project.info['id'], 'revision':owner.name, 'manifest_sha256':sha(path)}
 
 
-def initial_alignment_source(project, name, capture_ids, layout, *, rig_manifest=None, sensor_seed=None):
+def initial_alignment_source(project, name, capture_ids, layout, *, rig_manifest=None, sensor_seed=None, excluded=None):
+    if excluded is None:
+        return _initial_alignment_source(project, name, capture_ids, layout, rig_manifest=rig_manifest, sensor_seed=sensor_seed)
+    if not capture_ids or len(set(capture_ids)) != len(capture_ids):
+        raise ValueError('Choose unique Capture IDs')
+    source = revision = None
+    observations = []
+    for capture_id in capture_ids:
+        try:
+            trial, identity, views = _initial_alignment_source(
+                project, name, [capture_id], layout, rig_manifest=rig_manifest, sensor_seed=sensor_seed)
+            if source is not None and (identity != revision or trial.get('robot_model') != source.get('robot_model')
+                    or trial['frames'] != source['frames'] or trial['cameras'] != source['cameras']):
+                raise ValueError('Capture changes the selected Rig or shared Camera contract')
+        except (*CATALOG_ERRORS, RuntimeError, StopIteration) as error:
+            excluded.append(f'{capture_id}: {error}')
+            continue
+        source, revision = trial, identity
+        observations.extend(views)
+    if not observations:
+        raise ValueError('No eligible Capture remains: ' + ' | '.join(excluded))
+    return source, revision, observations
+
+
+def _initial_alignment_source(project, name, capture_ids, layout, *, rig_manifest=None, sensor_seed=None):
     """Load the exact published support-gauge Scene and sealed observations."""
     from .scene import identifier, local_path, validate, value
     from .observations import input_images, alignment_observation, camera_type
@@ -1199,15 +729,25 @@ def initial_alignment_source(project, name, capture_ids, layout, *, rig_manifest
     verified_rig = None
     for key in sorted(ids):
         views = [im for im in images if im['snapshot_id']==key]
+        if any(im.get('runtime_baseline') and im['runtime_baseline'].get('scene_identity') != identity
+               for im in views):
+            raise ValueError('Recorded Pair comes from a different source Revision')
         names = {im['camera'] for im in views}
         if (len(names)!=len(views) or len({im['capture_manifest'] for im in views})!=1
                 or len({im['split'] for im in views})!=1):
             raise ValueError('Capture requires a single synchronized camera set')
-        folder = local_path(project.root,views[0]['capture_manifest']).parent
-        manifest,samples,_ = load_snapshots(folder,scene_state=layout)
+        relative = views[0]['capture_manifest']
+        manifest_path = local_path(project.root, relative)
+        if not any(record['path'] == relative and record['sha256'] == sha(manifest_path)
+                   for record in project.read_evidence(resolve=False).get('capture_sessions', [])):
+            raise ValueError('Capture manifest differs from registered evidence')
+        folder = manifest_path.parent
+        manifest,samples,_ = load_snapshots(folder,scene_state=layout,snapshot_ids={key})
         sample = next((r for r in samples if r['id']==key), None)
         if sample is None:
             raise ValueError('Selected Capture is missing from the sealed archive')
+        if not sample['quality']['eligible_for_calibration']:
+            raise ValueError('Capture stability, timing or Pair quality failed')
         sealed = {im['camera']:im for im in sample['images']}
         if names != sealed.keys() or len(sealed)!=len(sample['images']):
             raise ValueError('Capture selection differs from sealed camera streams')
@@ -1239,7 +779,7 @@ def initial_alignment_source(project, name, capture_ids, layout, *, rig_manifest
         for im in views:
             actual=sealed[im['camera']]
             camera_record = camera_records[im['camera']]
-            if (im['q_measured']!=actual['q_measured'] or sha(folder/actual['path'])!=im['sha256']
+            if (im['q_measured']!=actual['q_measured'] or im['timestamp_ns']!=actual['timestamp_ns'] or sha(folder/actual['path'])!=im['sha256']
                     or im.get('robot_model_sha256')!=manifest['files'][manifest['robot']['path']]
                     or im.get('mapping_sha256')!=manifest['joint_mapping']['sha256']
                     or im.get('joint_names')!=manifest['joint_names']
@@ -1279,12 +819,10 @@ def initial_alignment_source(project, name, capture_ids, layout, *, rig_manifest
                   'scene_sha256':sha(path)},images
 
 
-def refit_pairs(project,*,candidate,scene_state,dataset=None,config=None,include_flagged_reason=None,max_modeling_calls=6,max_review_calls=3,recover_from_files=False):
-    """Existing Pair reader/import -> layout-specific Candidate -> cached fitting.
-
-    Runtime Sim is diagnostic only. Measured q and original Real RGB drive the
-    new Candidate. Asset geometry is reused, not reauthored for a pose change.
-    """
+def refit_pairs(project, *, candidate, scene_state, dataset=None, config=None,
+                include_flagged_reason=None, recover_from_files=False):
+    """Use sealed Pair observations and their source Scene in the Codex workspace."""
+    from .candidate import require_workspace_candidate
     from .capture import import_paired,load_snapshots
     from .observations import input_images
     import copy
@@ -1295,6 +833,12 @@ def refit_pairs(project,*,candidate,scene_state,dataset=None,config=None,include
         project.update(status=result['status'],needs=needs,task='Pair source/layout requires review')
         return result
     with exclusive(project):
+        root = project.root / 'scratch/agent' / candidate
+        require_workspace_candidate(root)
+        workspace_exists = (root / 'workspace/run.json').is_file()
+        selection_path = root / 'reconstruction-config.yaml'
+        if workspace_exists:
+            config = {**read(selection_path), **(config or {})}
         independent = set((config or {}).get('independent_capture_ids', ()))
         requested = (config or {}).get('refit_capture_ids')
         if independent and (not requested or independent.intersection(requested)):
@@ -1309,7 +853,8 @@ def refit_pairs(project,*,candidate,scene_state,dataset=None,config=None,include
         if initial_name:
             try:
                 capture_ids=config.get('refit_capture_ids',[])
-                kwargs={}
+                excluded = []
+                kwargs={'excluded':excluded}
                 if config.get('alignment_rig_manifest'):
                     kwargs['rig_manifest']=config['alignment_rig_manifest']
                 if config.get('alignment_seed_revision'):
@@ -1321,18 +866,23 @@ def refit_pairs(project,*,candidate,scene_state,dataset=None,config=None,include
                 paired=[{**im,'split':'validation'} if im['snapshot_id'] in held_ids else im for im in paired]
                 if config.get('refit_source_identity',revision['identity'])!=revision['identity']:
                     raise ValueError('Source Scene changed since Capture selection')
-            except (ValueError, OSError, KeyError) as error:
+            except (ValueError, OSError, RuntimeError, KeyError, TypeError) as error:
                 return unavailable('ALIGNMENT_SOURCE_INPUT', [str(error)])
         else:
             selection=select_refit_pairs(project,capture_ids=(config or{}).get('refit_capture_ids'),
                 scene_state=scene_state,source_identity=(config or{}).get('refit_source_identity'))
             if selection.get('code'):return unavailable(selection['code'],selection['needs'])
-            ids={i['id']for i in selection['images']}
-            paired,_,needs=input_images(project,scene_state,image_ids=ids)
-            if {i['id']for i in paired}!=ids:return unavailable('PAIR_SOURCE_UNRESOLVED',needs+['Selected Capture observations are unavailable'])
-            source,revision,code,reason=pair_source(project,paired)
+            fresh = set(selection.get('fresh_render_image_ids', ()))
+            if requested is None:
+                ids={i['id']for i in selection['images']}
+                paired,_,needs=input_images(project,scene_state,image_ids=ids)
+                if {i['id']for i in paired}!=ids:return unavailable('PAIR_SOURCE_UNRESOLVED',needs+['Selected Capture observations are unavailable'])
+            else:
+                paired = selection['images']
+            source,revision,code,reason=pair_source(project,[row for row in paired if row['id'] not in fresh],
+                                                    source_identity=selection['source_identity'])
             if code:return unavailable(code,[reason])
-        exists=(project.root/'scratch/agent'/candidate/'candidate.json').exists()
+        exists=(root/'candidate.json').exists()
         if exists:
             selected=Candidate(project,candidate)
             if selected.info.get('source_revision')!=revision or selected.scene.get('reconstruction_state',{}).get('id')!=scene_state:
@@ -1352,278 +902,33 @@ def refit_pairs(project,*,candidate,scene_state,dataset=None,config=None,include
             write(selected.root/'reconstruction_memo.json',memo)
             config['reconstruction_memo']=memo
         config['image_ids']=[i['id']for i in paired]
+        if initial_name:
+            fresh = {row['id'] for row in paired if not row.get('runtime_baseline')}
+        config['fresh_render_image_ids'] = sorted(fresh)
+        if not initial_name:
+            config['refit_exclusions'] = selection.get('needs', [])
+        else:
+            config['refit_exclusions'] = excluded
         # Each requested Capture set is explicit. Do not silently keep the
         # previous attempt's observations just because its layout label matches.
         scene=selected.scene;ids=set(config['image_ids'])
         train=[im['id'] for im in paired if im['split']=='train']
         if not train:
             return unavailable('ALIGNMENT_NEEDS_DATA',['Select at least one training Capture'])
-        if not (selected.root/'workspace/run.json').is_file():
+        if not workspace_exists:
             scene['reconstruction_state']['alignment_image_ids']=train
             scene['reconstruction_state']['alignment_validation_image_ids']=[im['id'] for im in paired if im['split']=='validation']
             scene['view_registrations']={key:r for key,r in scene.get('view_registrations',{}).items() if key in ids}
             selected.save(scene)
         config['agent_real2sim']=True
-        saved_report=selected.root/'reconstruction.json'
-        latest=read(saved_report) if saved_report.is_file() else {}
-        pending_path=selected.root/'review-config.yaml'
-        pending=read(pending_path) if pending_path.is_file() else {}
-        from .visual_evidence import run_identity
-        resume_remodel=(latest.get('status') in ('STOPPED','FAILED') and latest.get('authoring_run')==run_identity(selected)
-                        and pending.get('refit_structural') and pending.get('scene_state_id')==scene_state
-                        and sorted(pending.get('image_ids',[]))==sorted(config['image_ids'])
-                        and sorted(pending.get('validation_capture_ids',[]))==sorted(config.get('validation_capture_ids',[]))
-                        and pending.get('fitting',{}).get('engine','mujoco')==config.get('fitting',{}).get('engine','mujoco'))
-        if resume_remodel:
-            config.update({key:pending[key] for key in ('objects','scene_plan','fitting_feedback','refit_structural')
-                           if key in pending})
-        else:
-            config.pop('refit_structural',None)
-            config.pop('fitting_feedback',None)
-            config['objects']={o['id']:{'role':o['role']} for o in source['objects']
-                               if not o.get('link') and o['role']!='reference_robot'}
-            config['scene_plan']={'object_poses':[],'cameras':[],'lighting':None,'needs':[]}
         config['capture_layouts']=[{'scene_state_id':scene_state,'status':'SAME_LAYOUT'}]
-        selection_path=selected.root/'reconstruction-config.yaml'
         if not selection_path.is_file():
             write(selection_path, config)
         if recover_from_files:
             config['_recover_codex_from_files']=True
-        result=run_scene_agent(project,candidate=candidate,config=config,scene_state=scene_state,
-            refit_only=True,run_modeling=True,max_modeling_calls=max_modeling_calls,
-            max_review_calls=max_review_calls)
+        result = run_scene_agent(project, candidate=candidate, config=config,
+                                 scene_state=scene_state, refit_only=True)
         result['source_revision']=revision
+        result['needs'] = list(dict.fromkeys([*result.get('needs', []), *config.get('refit_exclusions', [])]))
         write(selected.root/'reconstruction.json',result)
         return result
-
-
-def _fitting_configuration(config,refit_only):
-    config=copy.deepcopy(config)
-    config['authoring_mode']='codex'
-    for key in ('sam','geometry','da3','camera_initialization','selections'):config.pop(key,None)
-    fitting=config.setdefault('fitting',{})
-    for key in ('optimize_dimensions','optimize_appearance','optimize_lighting'):
-        fitting.pop(key,None)
-    if refit_only:
-        config['refit_mode']=True
-    return config
-
-
-def _reconstruct(project,*,candidate,config=None,scene_state=None,refit_only=False,draft_enabled=False):
-    """Single Codex-first authoring path; Depth and segmentation are not prerequisites."""
-    from .authoring import geometry_specs,apply_scene_plan
-    from .initialization import measured_geometry,project_supports
-    from .visual_evidence import record,finish_iteration
-    from .rendering import render_scene
-    from .scene import validate
-    config=copy.deepcopy(read(project.root/'input/reconstruction.yaml')if config is None else config)
-    config=_fitting_configuration(config,refit_only);config['authoring_mode']='codex'
-    fitting=config['fitting'];selected=Candidate(project,candidate)if(project.root/'scratch/agent'/candidate/'candidate.json').exists()else Candidate.create(project,candidate)
-    selected.require_open()
-    prior=selected.root/'reconstruction.json'
-    if prior.is_file()and read(prior).get('pipeline')!='codex-first/2'and not(selected.root/'evidence/00_prior_candidate').exists():
-        record(selected,'00_prior_candidate','REUSED',files=[p for p in(prior,selected.root/'candidate_scene.yaml',selected.root/'candidate.json',selected.root/'reconstruction-config.yaml',selected.root/'modeling/results.json')if p.is_file()],
-            summary='Existing Candidate state before Codex-first execution; original inference caches remain intact')
-    frozen=selected.root/'reconstruction-config.yaml';write(frozen,config)
-    scene=selected.scene
-    # Historical inference caches stay intact; retired generated observations do not drive this path.
-    scene.pop('reconstruction_observations',None);scene.pop('camera_predictions',None)
-    scene['reconstruction_configuration']={'path':frozen.relative_to(project.root).as_posix(),'sha256':sha(frozen),'provenance':'derived'}
-    selected.save(scene)
-    report={'candidate':candidate,'status':'NEEDS_MORE_DATA','pipeline':'codex-first/2','physical_verified':False,'stages':{},'needs':[]}
-    def progress(stage,task):
-        project.checkpoint();write(selected.root/'reconstruction.json',report);project.update(status='RUNNING',stage=stage,task=task,candidate=candidate)
-    def finish():
-        report['input_signature']=project.signature(selected.scene)
-        report['evidence_index']=str(selected.root/'evidence/index.html')
-        write(selected.root/'reconstruction.json',report);project.update(status=report['status'],needs=report['needs'],task='Candidate and visual evidence retained')
-        return report
-    try:
-        from .evidence import scene_memo
-        from .observations import input_images
-        photos,state,needs=input_images(project,scene_state or config.get('scene_state_id'))
-        config['scene_state_id']=state
-        if config.get('agent_real2sim') and not refit_only and not any(im.get('split') == 'train' for im in photos):
-            report['needs']=needs or ['Register at least one Scene image for Agent reconstruction']
-            return finish()
-        if not refit_only:
-            captures=[i for i in project.evidence['images']if i.get('capture_manifest')and i.get('q_measured')is not None]
-            rig=config.get('robot_rig')
-            if config.get('agent_real2sim') and rig:
-                from .evidence import import_robot_rig, resolve_robot_rig_manifest
-                path = (resolve_robot_rig_manifest(project, rig['path'], rig.get('sha256'))
-                        if isinstance(rig, dict) else resolve_robot_rig_manifest(project, rig))
-                report['stages']['robot_reference']=import_robot_rig(selected,path)
-                if captures:
-                    bind_agent_captures(selected,captures,path)
-            else:
-                report['stages']['robot_reference']=captured_robot(selected,captures)
-        needs_analysis=(not config.get('objects'))or(not refit_only and analysis_required(config,scene_memo(project)['sha256'],project=project))
-        if needs_analysis:
-            progress('CODEX ANALYSIS','Read Scene/Model photos and the literal Memo')
-            report['stages']['modeling']=modeling_tasks(selected,config,{})
-            report['status']=report['stages']['modeling']['status'];report['needs']=report['stages']['modeling']['needs'];return finish()
-        progress('GEOMETRY','Protect measurements and attach independently authored USDA assets')
-        geometry=geometry_specs(config,selected.scene)
-        if not refit_only:selected.save(measured_geometry(selected.scene,geometry))
-        if refit_only and not config.get('refit_structural'):
-            report['stages']['assets']={'attached':[],'scope':'Source Revision immutable asset versions reused'}
-            task=modeling_tasks(selected,config,{})
-            task.update(status='ASSETS_READY',pending=[],needs=[])
-        else:
-            report['stages']['assets']=attach_modeled_assets(selected,config,{})
-            task=modeling_tasks(selected,config,{})
-        report['stages']['modeling']=task
-        requested_batch=config.get('draft_asset_batch')
-        if requested_batch:
-            remaining=set(task['pending'])
-            batch=[name for name in requested_batch if name in remaining]
-            if batch:
-                report.update(status=task['status'],needs=task['needs'],draft_asset_batch=batch)
-                return finish()
-            config.pop('draft_asset_batch')
-            write(frozen,config)
-            write(selected.root/'review-config.yaml',config)
-        if task['status']!='ASSETS_READY':
-            ready = any(o['role']!='reference_robot' and o['visual']['type']!='unknown'
-                        for o in selected.scene['objects'])
-            early = (draft_enabled and config.get('agent_real2sim') and not refit_only
-                     and not config.get('draft_review_complete') and task['status']=='WAITING_FOR_CODEX'
-                     and (not config.get('scene_plan') or config.get('draft_review_plan')))
-            if not early or not ready:
-                report.update(status=task['status'],needs=task['needs'])
-                if early and len(task['pending'])>1:
-                    report['choose_asset_batch'] = True
-                return finish()
-            report['draft'] = {'pending_assets':task['pending']}
-        if config.get('agent_real2sim') and not refit_only and not config.get('scene_plan'):
-            # Composition must see confirmed support declarations before it can
-            # locate mesh support anchors in the real asset's local frame.
-            scene,_=project_supports(selected.scene,fitting.get('supports'),project.root,allow_incomplete=True)
-            selected.save(scene)
-            write(frozen,config)
-            modeling_tasks(selected,config,{})
-        if refit_only and not config.get('scene_plan')and selected.scene.get('cameras'):
-            source=selected.scene
-            if all(all(c[k]['value']is not None for k in('pose','K','distortion'))for c in source['cameras'])and all(o['pose']['value']is not None for o in source['objects']):
-                config['scene_plan']={'object_poses':[],'cameras':[],'lighting':None,'needs':[]}
-        from .visual_evidence import record_reused_assets
-        record_reused_assets(selected,config)
-        # Composition is another typed call at the existing Codex execution boundary.
-        if not config.get('scene_plan'):
-            report.update(status='WAITING_FOR_CODEX_SCENE',needs=['Estimate Object/Camera composition from actual images'])
-            report['stages']['composition']={'status':'WAITING_FOR_CODEX_SCENE'};return finish()
-        progress('SCENE_COMPOSITION','Apply estimated Camera/Object plan; protect q, measurements and calibration')
-        report['stages']['composition']=apply_scene_plan(selected,config['scene_plan'],scene_state=state,
-            image_ids=config.get('image_ids'),capture_layouts=config.get('capture_layouts',[]),
-            agent=config.get('agent_real2sim',False))
-        supports=copy.deepcopy(config.get('fitting',{}).get('supports',{}))
-        for name,row in selected.scene.get('geometry_constraints',{}).get('supports',{}).items():
-            if row.get('support_anchor')and name in supports:
-                original=supports[name]
-                if isinstance(original,str):original={'support':original}
-                if original.get('support_anchor')is not None and original['support_anchor']!=row['support_anchor']:raise ValueError('CONSTRAINT_CONFLICT: configured Support Anchor differs from Scene')
-                supports[name]={**original,'support_anchor':row['support_anchor']}
-        supported,physical=project_supports(selected.scene,supports,project.root,allow_incomplete=True)
-        selected.save(supported);report['stages']['physical_constraints']=physical
-        if report.get('draft'):
-            progress('FITTING','Render the available geometry before completing the remaining assets')
-            _evaluate_scene(selected,config,report,refit_only=False)
-            return finish()
-        from .scene import support_relations
-        nodes={o['id']:o for o in supported['objects']}
-        missing=[name for name,row in support_relations(supported).items()if row['status']=='CONFIRMED'and not row.get('support_anchor')and nodes[row['support']]['collision']['type']not in('box','cylinder')]
-        if missing:
-            config['composition_feedback']={'validation_error':'Explicit Support Anchors required for declared contacts: '+', '.join(missing),'previous_plan':config.pop('scene_plan')}
-            write(frozen,config);write(selected.root/'review-config.yaml',config);modeling_tasks(selected,config,{})
-            report.update(status='WAITING_FOR_CODEX_SCENE',needs=[config['composition_feedback']['validation_error']])
-            record(selected,'03_scene_composition','NEEDS_MORE_DATA',summary=report['needs'][0]);return finish()
-        try:validate(render_scene(selected.scene),project.root,complete=True)
-        except ValueError as error:
-            report['needs']=[str(error)];record(selected,'03_first_scene','NEEDS_MORE_DATA',summary=str(error));return finish()
-        progress('FITTING','Render Native multiview comparisons')
-        _evaluate_scene(selected,config,report,refit_only=refit_only)
-        return finish()
-    except InterruptedError:
-        report['status']='STOPPED';finish_iteration(selected,status='STOPPED');record(selected,'06_final_comparison','STOPPED',summary='Stop retained completed stages and the first/best Scene');return finish()
-    except Exception as error:
-        report.update(status='FAILED',error=str(error))
-        if 'CONSTRAINT_CONFLICT'in str(error):report['error_code']='CONSTRAINT_CONFLICT'
-        finish_iteration(selected,status='FAILED');record(selected,'06_final_comparison','FAILED',summary=str(error));finish();raise
-
-
-def _evaluate_scene(selected, config, report, *, refit_only, finish_evidence=True):
-    """Evaluate the current Scene without replaying authoring or reimporting its Rig."""
-    from .validation import alignment_metrics, physics_probe
-    from .visual_evidence import record, freeze_scene, finish_iteration, current_images
-    from .rendering import render_scene
-    project=selected.project
-    fitting=config.get('fitting',{})
-    draft=report.get('draft')
-    scene=selected.scene
-    if draft:
-        from .rendering import partial_render_scene
-        scene, omitted = partial_render_scene(scene)
-    comparison = selected.root/'fitting'/('draft' if draft else 'final')
-    if draft and not scene['objects']:
-        metrics={'images':[], 'needs':['Place at least one renderable Object in the Scene']}
-    else:
-        metrics=alignment_metrics(project,scene,comparison,
-                                  {**fitting, 'silhouette_diagnostics': bool(config.get('agent_real2sim')),
-                                   'training_only':bool(draft)})
-    if draft:
-        draft.update(omitted_objects=omitted, training_views=sum(row['split']=='train' for row in metrics['images']))
-        metrics.update(input_signature=project.signature(selected.scene),draft=draft)
-        write(selected.root/'metrics.json',metrics)
-        images = [comparison/'previews'/row['image_id']/'side_by_side.png'
-                  for row in metrics['images']]
-        if images:
-            record(selected,'03_partial_scene','COMPLETE',images=images,files=[selected.root/'metrics.json'],
-                   summary='Partial Native comparison before model completion',details=draft)
-        report['status']='PARTIAL_DRAFT'
-        report['needs']=metrics['needs']
-        report['stages']['codex_review']={'status':'WAITING_FOR_CODEX_REVIEW'}
-        return report
-    if config.get('agent_real2sim') and any(
-            row['split']=='train' and row.get('q_measured') is not None and row.get('use_for_best_selection',True)
-            for row in metrics['images']):
-        # A virtual phone view has its own estimated camera. It remains
-        # visible to the Agent but cannot veto a real-sensor improvement.
-        for row in metrics['images']:
-            if row.get('q_measured') is None:
-                row['use_for_best_selection']=False
-        metrics['selection_basis']='same-layout measured-q sensor observations'
-    if config.get('agent_real2sim') and refit_only:
-        held_ids=set(selected.scene.get('reconstruction_state',{}).get('alignment_validation_image_ids',[]))
-        actual_guards={row['image_id'] for row in metrics['images']
-                       if row['split']=='validation' and row.get('use_for_best_selection') is not False}
-        if held_ids-actual_guards:
-            report['status']='NEEDS_MORE_DATA'
-            report['needs']=['Selected comparison Captures could not all be rendered']
-            return report
-        metrics['validation_guards_selection']=bool(held_ids)
-    elif config.get('agent_real2sim'):
-        metrics['validation_guards_selection']=any(
-            row['split']=='validation' and row.get('use_for_best_selection',True)
-            for row in metrics['images'])
-    write(selected.root/'metrics.json',metrics)
-    if refit_only:report['stages']['pair_comparison']={'views':len(metrics['images']),'scope':'Source Camera and measured-q RGB; no Depth or geometric solver','solver_executed':False,'needs':metrics['needs']}
-    if not metrics['images']:
-        report['status']='NEEDS_MORE_DATA'
-        report['needs']=metrics['needs']or['No usable photo/sensor cameras were returned'];record(selected,'03_first_scene','NEEDS_MORE_DATA',summary='No renderable observation views');return report
-    rendered=current_images(selected,metrics=metrics)
-    first=freeze_scene(selected,'03_first_scene',images=rendered,summary='First actual Simulator Scene before iterative edits',details={'engine':fitting.get('engine','mujoco'),'units':'metres for measured assets, estimated placement/cameras','physics_steps':0,'initial_collision':'See matching 05_physics stage; NOT_VERIFIED until query finishes'})
-    report['stages']['first_scene']={'status':'RENDERED','path':str(first),'views':len(metrics['images'])}
-    if not config.get('agent_real2sim'):
-        report['stages']['physics']=physics_probe(project,render_scene(selected.scene),selected.root/'physics')
-    if finish_evidence:
-        finish_iteration(selected)
-    from .authoring import fitting_review
-    review=fitting_review(selected)
-    report['stages']['codex_review']={'status':review['status'],'wrist_observed':review['wrist_observed']}
-    report['stages']['camera_quality']=metrics.get('camera_quality',{})
-    report['observation_metrics']=[{key:row[key] for key in ('image_id','camera','split','objects')}
-                                   for row in metrics['images']]
-    report['stages']['fitting']={'status':'RENDERED_UNVERIFIED','solver_executed':False,'training_view_count':sum(i.get('split')=='train'for i in metrics['images']),'physical_verified':False}
-    report['status']='DRAFT_READY';report['needs']=list(dict.fromkeys(config.get('scene_plan',{}).get('needs',[])+metrics.get('needs',[])))
-    return report

@@ -77,12 +77,6 @@ def test_tilted_contact_orientation_is_explicitly_preserved():
     assert np.allclose(relative,r) and support_metrics(fixed)['status']=='SATISFIED'
 
 
-
-
-
-
-
-
 def test_support_diagnostic_measures_true_tilted_collision_penetration():
     from real2sim_builder.initialization import project_supports
     from real2sim_builder.scene import support_metrics,collision_extent
@@ -91,27 +85,6 @@ def test_support_diagnostic_measures_true_tilted_collision_penetration():
     row=support_metrics(s)['relations'][0]
     actual_gap=world_pose(s,obj)[2,3]-.32+collision_extent(s,obj,world_pose(s,obj)[:3,:3].T@[0,0,1])
     assert row['gap_m']==pytest.approx(actual_gap) and row['penetration_m']>0
-
-
-def test_memo_support_uses_separate_evidence_and_never_dimension_quote_as_confirmation():
-    from real2sim_builder.authoring import parse_scene_analysis
-    from test_modeling_handoff import semantic_reply
-    import hashlib
-    text='block height 60mm. block sits upright on the table.'
-    memo={'text':text,'sha256':hashlib.sha256(text.encode()).hexdigest()}
-    geometry=dict(kind='box',dimensions_m=[None,None,.06],source='user_memo',evidence_quote='block height 60mm.',evidence=[],wall_m=None,support='table')
-    answer=semantic_reply([dict(id='block',prompt='block',role='manipulable_object',geometry=geometry),dict(id='table',prompt='table',role='support_surface')],text)
-    parsed=parse_scene_analysis(answer,memo)
-    assert parsed['block']['support']['status']=='PROPOSED'
-    answer['objects'][0]['support_relation']=dict(support='table',source='user_memo',evidence_quote='block sits upright on the table.',evidence=[],parallel=True)
-    parsed=parse_scene_analysis(answer,memo)
-    assert parsed['block']['support']['status']=='CONFIRMED'
-    assert 'block sits upright' in ' '.join(parsed['block']['support']['evidence'])
-    answer['objects'][0]['support_relation']['source']='visual_inference'
-    answer['objects'][0]['support_relation']['evidence']=['visible contact']
-    assert parse_scene_analysis(answer,memo)['block']['support']['status']=='PROPOSED'
-
-
 
 
 def test_mesh_contact_uses_displaced_collision_not_visual_bounds(tmp_path):
@@ -164,12 +137,6 @@ def test_mujoco_passive_contact_of_projected_geometry(tmp_path):
     assert report['physical_verified']is False
 
 
-
-
-
-
-
-
 def test_new_asset_contact_is_recalculated_before_candidate_validation(tmp_path):
     from real2sim_builder.project import Project,Candidate
     from real2sim_builder.initialization import project_supports
@@ -208,8 +175,6 @@ def test_contact_anchor_cannot_hide_known_collision_penetration():
     with pytest.raises(ValueError,match='CONSTRAINT_CONFLICT'):validate(fixed)
 
 
-
-
 def test_yaw_limit_violation_is_not_reported_as_normal_or_roll_pitch_error():
     from real2sim_builder.initialization import project_supports
     from real2sim_builder.scene import support_metrics
@@ -218,3 +183,40 @@ def test_yaw_limit_violation_is_not_reported_as_normal_or_roll_pitch_error():
     report=support_metrics(s);row=report['relations'][0]
     assert report['status']=='CONSTRAINT_CONFLICT'
     assert row['normal_error_rad']<1e-8 and row['relative_roll_pitch_error_rad']<1e-8
+
+
+def test_support_hypothesis_and_local_contact_patch_tolerance():
+    from real2sim_builder.scene import support_metrics, support_relations
+
+    from real2sim_builder.initialization import project_supports
+
+    scene, _ = project_supports(supported())
+    row = scene['geometry_constraints']['supports']['block']
+    row.update(status='PROPOSED', source='estimated')
+    scene['objects'][1]['pose']['value'][2][3] += .05
+    assert support_metrics(scene)['status'] == 'NEEDS_REVIEW'
+    scene['objects'][1]['pose']['value'][2][3] -= .0495
+    row.update(status='CONFIRMED', source='measured',
+               support_anchor={'point_m':[0,0,.02], 'normal':[0,0,1]})
+    report = support_metrics(scene)
+    assert report['status'] == 'SATISFIED' and not report['physical_verified'], report
+    row.pop('parallel', None)
+    assert support_relations(scene)['block']['parallel'] is False
+    row['tolerance_m'] = .0001
+    assert support_metrics(scene)['status'] == 'CONSTRAINT_CONFLICT'
+
+
+def test_declared_support_transitions_to_native_contact_check(tmp_path):
+    from real2sim_builder.project import Project
+    from real2sim_builder.validation import physics_probe
+
+    project = Project.create(tmp_path/'scenes', 'support dynamics')
+    scene = legacy_scene()
+    scene['objects'][1]['physics']['mass_kg'] = value(.03, 'estimated')
+    scene['geometry_constraints'] = {'schema':'real2sim.geometry-constraints/1','units':'m','distances':[],
+        'supports':{'block':{'support':'table','source':'measured','evidence':['fixture contact']}}}
+    report = physics_probe(project, scene, tmp_path/'output', steps=120)
+    assert report['mujoco']['steps'] == 120
+    contact, = report['support_contacts']
+    assert contact['status'] == 'CONTACT_OBSERVED', contact
+    assert not report['physical_verified']

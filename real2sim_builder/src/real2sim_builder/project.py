@@ -109,11 +109,14 @@ class Project:
     def evidence(self):
         return self.read_evidence()
 
-    def read_evidence(self, *, resolve=True, image_ids=None, appearance_only=(), live_only=False):
+    def read_evidence(self, *, resolve=True, image_ids=None, appearance_only=(), live_only=False, raw_image_ids=()):
         data=read(self.root/'input/evidence.yaml')
         if live_only:
             from .capture_archive import without_missing_inputs
             data = without_missing_inputs(self, data)
+        if resolve:
+            from .evidence import sdk_reference_image
+            data['images'] = [sdk_reference_image(row) for row in data['images']]
         if image_ids is not None:
             data['images'] = [row for row in data['images'] if row.get('id') in image_ids]
             annotation_ids = set(image_ids).difference(appearance_only)
@@ -133,6 +136,9 @@ class Project:
                                  (row.get('image_id') or row.get('observation')) in annotation_ids
                                  or (not (row.get('image_id') or row.get('observation'))
                                      and row.get('image') in paths)]
+        if raw_image_ids:
+            data['images'] = [{k:v for k,v in row.items() if k not in ('runtime_baseline', 'runtime_baseline_ref')}
+                              if row.get('id') in raw_image_ids else row for row in data['images']]
         if resolve:
             from .capture import resolve_baseline_references
             return resolve_baseline_references(self,data)
@@ -141,7 +147,8 @@ class Project:
     def scene_evidence(self, scene):
         ids = scene.get('reconstruction_state', {}).get('input_image_ids')
         appearance = set(scene.get('reconstruction_state', {}).get('appearance_ids', ()))
-        return self.read_evidence(image_ids=None if ids is None else set(ids), appearance_only=appearance)
+        raw_ids = set(scene.get('reconstruction_state', {}).get('fresh_render_image_ids', ()))
+        return self.read_evidence(image_ids=None if ids is None else set(ids), appearance_only=appearance, raw_image_ids=raw_ids)
 
     def write_evidence(self, data):
         """Keep new immutable Pair references compact; legacy rows stay inline."""

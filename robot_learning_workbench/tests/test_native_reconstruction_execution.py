@@ -58,68 +58,6 @@ def test_native_review_without_robot_reports_blocker_and_has_no_authored_fallbac
     assert read(package/'provenance.json')['validation']['passed'] is False
 
 
-def test_one_wrist_mount_fits_real_urdf_fk_at_distinct_synthetic_q(tmp_path):
-    from PIL import Image
-    from real2sim_builder.authoring import apply_scene_plan
-    from real2sim_builder.calibration.camera import project_point
-    from real2sim_builder.calibration.geometry import fit_groups
-    from real2sim_builder.candidate import Candidate
-    from real2sim_builder.capture import observation_scene
-    from real2sim_builder.observations import register_image, registered_images
-
-    _,project,mapping=native_project(tmp_path)
-    scene=project.scene
-    scene['cameras'][1]['pose']['provenance']='estimated'
-    project.save_scene(scene)
-    held_id=None
-    for n,pitch in enumerate((-.12,.11,.17)):
-        path=tmp_path/f'wrist{n}.png'
-        Image.new('RGB',(640,480),(70+n,10,20)).save(path)
-        q={'q_measured':[pitch,0,0,0,0,0],'joint_names':list(JOINTS),'joint_units':['rad']*6,
-           'mapping_sha256':mapping['sha256'],'robot_model_sha256':scene['robot_model']['model_sha256'],
-           'image_timestamp_ns':n*10**9,'joint_timestamp_ns':n*10**9}
-        image=register_image(project,path,camera='wrist',camera_type='wrist',scene_state='layout',joint_record=q,
-                             split='validation' if n==2 else 'train')
-        if n==2:
-            held_id=image['id']
-    owner=Candidate.create(project,'fit')
-    scene=owner.scene
-    scene['reconstruction_state']={'id':'layout','alignment_validation_image_ids':[held_id]}
-    owner.save(scene)
-    apply_scene_plan(owner,{'object_poses':[],'cameras':[],'needs':[]},scene_state='layout')
-    truth=owner.scene
-    views,_,_=registered_images(project,scene=truth)
-    points=[{'point_m':[x,y,z],'frame':'world'}
-            for x in (-.05,.07) for y in (-.04,.06) for z in (.48,.63)]
-    measurements={}
-    for view in views:
-        posed=observation_scene(truth,view,project.root)
-        wrist=next(c for c in posed['cameras'] if c['id']=='wrist')
-        measurements[view['id']]=[]
-        for point in points:
-            uv,depth=project_point(posed,wrist,point)
-            assert depth>0
-            measurements[view['id']].append({**point,'uv':uv.tolist(),'observation':view['id'],'camera':'wrist'})
-    held=next(view for view in views if view['split']=='validation')
-    train=[view['id'] for view in views if view['split']=='train']
-    data=project.evidence
-    data['landmarks']=[row for view in train for row in measurements[view]]
-    project.write_evidence(data)
-    seed=copy.deepcopy(truth)
-    seed['cameras'][1]['pose']['value'][0][3]+=.021
-    from real2sim_builder.scene import camera_calibration_signature
-    for view in seed['view_registrations'].values():
-        view['camera_signature']=camera_calibration_signature(seed,seed['cameras'][1])
-    fitted,report=fit_groups(project,seed,['camera:wrist'],train)
-    assert report['status']=='IMPROVED' and report['before_rmse_px']>5
-    assert report['after_rmse_px']<1e-5
-    posed=observation_scene(fitted,held,project.root)
-    wrist=next(c for c in posed['cameras'] if c['id']=='wrist')
-    for point in measurements[held['id']]:
-        np.testing.assert_allclose(project_point(posed,wrist,point)[0],point['uv'],atol=1e-5)
-    assert seed['cameras'][1]['pose']['value'][0][3]==.021
-
-
 @pytest.mark.parametrize('distorted',[False,True])
 def test_new_native_pose_preserves_q_camera_identity_and_invalidates_changed_assets(tmp_path,monkeypatch,distorted):
     from robot_learning_workbench.robot.scene_render import SceneView

@@ -307,20 +307,46 @@ def metrics(project,scene,rows):
             'per_observation':{k:float(np.sqrt(np.mean(np.square(v)))) for k,v in grouped.items()}}
 
 
-def fit_groups(project, scene, targets, observation_ids):
-    """Propose shared parameter edits from verified 3D-to-image correspondences."""
+
+_POSE_PARAMETERS = ('tx', 'ty', 'tz', 'rx', 'ry', 'rz')
+_FIELD_PARAMETERS = {'K': ('fx','fy','cx','cy'), 'distortion': ('k1',),
+                     'dimensions': ('x','y','z'), 'pose': _POSE_PARAMETERS, 'transform': _POSE_PARAMETERS}
+
+
+def _fit_bounds(names, seed, radius, options, *, require_initial=True):
+    seed, radius = np.asarray(seed, float), np.asarray(radius, float)
+    variables = options.get('variables', names)
+    bounds = options.get('bounds', {})
+    if not variables or len(set(variables)) != len(variables) or set(variables) - set(names) or set(bounds) - set(variables):
+        raise ValueError('Specify distinct free parameter names and bounds for those variables')
+    indices = [names.index(name) for name in variables]
+    limits = np.array([bounds.get(names[i], (seed[i]-radius[i], seed[i]+radius[i])) for i in indices], float)
+    if (limits.shape != (len(indices), 2) or not np.isfinite(limits).all()
+            or np.any(limits[:, 0] >= limits[:, 1])):
+        raise ValueError('Expected finite increasing fit bounds')
+    if require_initial and (np.any(seed[indices] < limits[:, 0]) or np.any(seed[indices] > limits[:, 1])):
+        raise ValueError('Finite increasing bounds must contain the initial estimate')
+    for name, (lo, _) in zip(variables, limits):
+        if name in {'fx', 'fy', 'focal', 'x', 'y', 'z'} and lo <= 0:
+            raise ValueError('Focal length and dimensions must remain positive')
+    return indices, limits[:, 0], limits[:, 1]
+
+
+def fit_groups(project, scene, targets, observation_ids, options=None):
+    """Train-only joint reprojection experiment with caller-specified free parameters."""
+    options = options or {}
     from scipy.optimize import least_squares
     from ..editing import PROTECTED, remodelable
     from ..cameras import project_pixels
     from ..scene import world_pose
     from ..observations import landmark_in_scope
 
-    if not targets or len(targets)>12 or len(set(targets))!=len(targets):
-        raise ValueError('Select 1–12 distinct fitting targets')
+    if not targets or len(targets)>options.get('max_targets', 12) or len(set(targets))!=len(targets):
+        raise ValueError('Select distinct fitting targets within max_targets')
     candidate=copy.deepcopy(scene)
     cameras={row['id']:row for row in candidate['cameras']}
     objects={row['id']:row for row in candidate['objects']}
-    seeds=[];radii=[];assignments=[]
+    seeds=[];lower=[];upper=[];assignments=[];parameter_names=[]
     for target in targets:
         kind,_,name=target.partition(':')
         if kind in ('camera','intrinsics','distortion') and name in cameras:
@@ -345,9 +371,13 @@ def fit_groups(project, scene, targets, observation_ids):
         else:
             seed=np.r_[initial[:3,3],Rotation.from_matrix(initial[:3,:3]).as_rotvec()]
             radius=[.08,.08,.08,.25,.25,.25]
-        section=slice(len(seeds),len(seeds)+len(seed))
-        seeds.extend(seed);radii.extend(radius)
-        assignments.append((parameter,field,section,initial))
+        spec = options.get('groups', {}).get(target, {})
+        names = _FIELD_PARAMETERS[field]
+        indices, lo, hi = _fit_bounds(names, seed, radius, spec)
+        section = slice(len(seeds), len(seeds)+len(indices))
+        seeds.extend(seed[indices]); lower.extend(lo); upper.extend(hi)
+        parameter_names.extend(f'{target}/{names[i]}' for i in indices)
+        assignments.append((parameter, field, section, initial, seed, indices))
 
     permit_partial=all(target.startswith(('object:','camera:')) for target in targets)
     evidence=annotation_evidence(project,scene,include_partial_model=permit_partial)
@@ -361,17 +391,17 @@ def fit_groups(project, scene, targets, observation_ids):
         image=images.get(row.get('observation'))
         if image and row.get('visible',True) and row.get('weight',1)>0 and landmark_in_scope(scene,image,row):
             grouped.setdefault(row['observation'],[]).append(row)
-    if 2*sum(map(len,grouped.values()))<len(seeds):
+    if sum(map(len,grouped.values())) < max((len(seeds)+1)//2, options.get('min_train_landmarks', 1)):
         return scene,{'status':'NEEDS_MORE_DATA','reason':'More identified 3D-to-pixel correspondences required'}
     if any(target=='base:robot_base' or (target.startswith('camera:') and
            cameras[target.split(':',1)[1]]['frame'].startswith('robot_link_')) for target in targets):
         poses={tuple(images[name]['q_measured']) for name in grouped if images[name].get('q_measured') is not None}
-        if len(poses)<2:
+        if len(poses)<options.get('min_train_poses', 2):
             return scene,{'status':'NEEDS_MORE_DATA','reason':'Shared Rig parameters require landmarks at distinct measured q'}
 
     def residual(x, *, pixel_only=False):
-        for parameter,field,section,initial in assignments:
-            v=x[section]
+        for parameter,field,section,initial,seed,indices in assignments:
+            v=seed.copy(); v[indices]=x[section]
             if field=='K':
                 matrix=initial.copy()
                 matrix[[0,1,0,1],[0,1,2,2]]=v
@@ -405,10 +435,10 @@ def fit_groups(project, scene, targets, observation_ids):
                 errors.extend(np.maximum(.001-z,0)*10000)
         return (np.asarray(errors),behind) if pixel_only else errors
 
-    seed=np.array(seeds);radius=np.array(radii)
+    seed=np.array(seeds);radius=(np.asarray(upper)-lower)/2
     before,_=residual(seed,pixel_only=True)
-    solution=least_squares(residual,seed,bounds=(seed-radius,seed+radius),
-                           x_scale=radius,loss='soft_l1',f_scale=3.,max_nfev=80)
+    solution=least_squares(residual,seed,bounds=(lower,upper),
+                           x_scale=radius,loss='soft_l1',f_scale=3.,max_nfev=options.get('max_nfev', 80))
     after,behind=residual(solution.x,pixel_only=True)
     s=np.linalg.svd(solution.jac*radius,compute_uv=False)
     rank=int(np.count_nonzero(s>s[0]*1e-7))
@@ -416,7 +446,11 @@ def fit_groups(project, scene, targets, observation_ids):
     report={'targets':targets,'observation_ids':sorted(grouped),'jacobian_rank':rank,
             'partially_measured_points':sum(row.get('geometry_basis')=='partially_measured_model'
                                            for rows in grouped.values() for row in rows),
-            'parameter_count':len(seed),'condition_number':condition,'behind_camera':behind,
+            'parameter_count':len(seed),'parameter_names':parameter_names,'condition_number':condition,'behind_camera':behind,
+            'bounds':{'lower':lower,'upper':upper},
+            'uncertainty_std':np.sqrt(np.maximum(0,np.diag(np.linalg.pinv(solution.jac.T@solution.jac) *
+                np.sum(solution.fun**2)/max(1,len(solution.fun)-len(seed))))).tolist(),
+            'uncertainty_scope':'local linearized training residual; no independent test',
             'before_rmse_px':float(np.sqrt(np.mean(before**2)*2)),
             'after_rmse_px':float(np.sqrt(np.mean(after**2)*2))}
     report['per_observation']={}
@@ -464,8 +498,11 @@ def fit(project,scene,target,options=None):
     groups={observations[r['observation']]['group_id'] for r in train};hold_groups={observations[r['observation']]['group_id'] for r in held}
     if groups & hold_groups:raise ValueError('Train/holdout group leakage')
     poses={tuple(observations[r['observation']]['q_measured']) for r in train}
-    if len(poses)<2 or len(train)<8 or not held:
-        return scene,{'status':'NEEDS_MORE_DATA','need':'Two distinct measured poses with >=8 train landmarks and independent held-out pose landmarks'}
+    poses_required = options.get('min_train_poses', 2)
+    train_required = options.get('min_train_landmarks', 8)
+    holdout_required = max(1, options.get('min_holdout_landmarks', 1))
+    if len(poses)<poses_required or len(train)<max(1,train_required) or len(held)<holdout_required:
+        return scene,{'status':'NEEDS_MORE_DATA','need':f'Need {poses_required} measured poses, {train_required} train and {holdout_required} held-out landmarks'}
     if field=='distortion':
         camera_points=np.array([r['uv'] for r in train],float);k=np.asarray(node['K']['value'])
         radial=np.linalg.norm((camera_points-k[:2,2])/np.array([k[0,0],k[1,1]]),axis=1)
@@ -484,6 +521,16 @@ def fit(project,scene,target,options=None):
         t=np.asarray(node[field]['value']);seed=np.r_[t[:3,3],Rotation.from_matrix(t[:3,:3]).as_rotvec()];radius=np.r_[[.1]*3,[.4]*3]
         def assign(x):
             t=np.eye(4);t[:3,3]=x[:3];t[:3,:3]=Rotation.from_rotvec(x[3:]).as_matrix();node[field]['value']=t.tolist()
+    names = _FIELD_PARAMETERS[field]
+    indices, lower, upper = _fit_bounds(names, seed, radius, options)
+    initial = np.asarray(seed, dtype=float)
+    assign_all = assign
+    seed = seed[indices]
+    radius = (upper-lower)/2
+    def assign(x):
+        values = initial.copy()
+        values[indices] = x
+        assign_all(values)
     def residual(x):
         assign(x);result=[]
         for row in train:
@@ -493,7 +540,7 @@ def fit(project,scene,target,options=None):
             result.extend((uv-np.asarray(row['uv']))*weight);result.append(max(0,.001-z)*10000)
         return result
     before=metrics(project,scene,train);hold_before=metrics(project,scene,held)
-    solution=least_squares(residual,seed,bounds=(seed-radius,seed+radius),loss='soft_l1',max_nfev=100)
+    solution=least_squares(residual,seed,bounds=(lower,upper),loss='soft_l1',max_nfev=options.get('max_nfev', 100))
     singular=np.linalg.svd(solution.jac*radius[None,:],compute_uv=False)
     rank=int(np.linalg.matrix_rank(solution.jac));assign(solution.x)
     condition=float(singular[0]/singular[-1]) if singular[-1]>1e-12 else None
@@ -502,7 +549,7 @@ def fit(project,scene,target,options=None):
     after=metrics(project,candidate,train);hold_after=metrics(project,candidate,held)
     report={'target':target,'scaled_jacobian_singular_values':singular.tolist(),'condition_number':condition,
             'uncertainty_std':np.sqrt(np.maximum(0,np.diag(covariance))).tolist(),'uncertainty_scope':'local linearized robust residual; not hardware confidence',
-            'bounds':{'lower':(seed-radius).tolist(),'upper':(seed+radius).tolist()},'jacobian_rank':rank,'parameter_count':len(seed),'train_before':before,'train_after':after,
+            'parameter_names':[names[i] for i in indices], 'bounds':{'lower':lower.tolist(),'upper':upper.tolist()},'jacobian_rank':rank,'parameter_count':len(seed),'train_before':before,'train_after':after,
             'holdout_before':hold_before,'holdout_after':hold_after,'scope':'KINEMATIC_REPLAY_ONLY','physics_status':'PHYSICS_NOT_VALIDATED'}
     if rank<len(seed) or condition is None or condition>1e8:return scene,{**report,'status':'NEEDS_MORE_DATA','need':'Independent non-collinear measured landmarks and more diverse poses; parameter group is unobservable'}
     if after['rmse_px']>=before['rmse_px']-1e-6 or hold_after['rmse_px']>hold_before['rmse_px']+1e-6 or hold_after['behind_camera']:
@@ -518,6 +565,7 @@ def bootstrap(project,scene,name,options):
     per-snapshot camera transforms or fit geometry to compensate for K.
     """
     import cv2
+    from ..cameras import project_pixels
     from .camera import point_world
     from real2sim_builder.scene import frame_world
     candidate=copy.deepcopy(scene);node=next(c for c in candidate['cameras'] if c['id']==name)
@@ -534,8 +582,13 @@ def bootstrap(project,scene,name,options):
     base_report={'target':'bootstrap:'+name,'camera':name,'scope':'PINHOLE_SHARED_K_AND_MOUNT' if wrist else 'PINHOLE_FIXED_CAMERA',
                  'holdout_used_for_seed_selection':False,'physics_status':'PHYSICS_NOT_VALIDATED'}
     def need(reason,**extra):return scene,{**base_report,**extra,'status':'NEEDS_MORE_DATA','need':reason}
-    if len(train)<12 or len(held)<4 or (wrist and len(poses)<3):
-        return need('>=12 train and >=4 independent holdout landmarks; Wrist additionally needs >=3 diverse measured poses')
+    minimum_train = max(1, options.get('min_train_landmarks', 12))
+    minimum_holdout = max(1, options.get('min_holdout_landmarks', 4))
+    minimum_poses = options.get('min_train_poses', 3 if wrist else 1)
+    if len(train)<minimum_train or len(held)<minimum_holdout or len(poses)<minimum_poses:
+        return need(f'Need {minimum_train} train and {minimum_holdout} holdout landmarks across {minimum_poses} training poses')
+    names = ('focal', *_POSE_PARAMETERS, 'cx', 'cy')
+    parameters = {**options, 'variables': options.get('variables', names[:7])}
     # Bootstrap needs stable metric anchors, not unconstrained object estimates.
     for row in train+held:
         if row.get('object'):
@@ -551,60 +604,102 @@ def bootstrap(project,scene,name,options):
         local=(np.linalg.inv(parent)@np.r_[point,1])[:3]
         point_sets.setdefault(row['observation'],[]).append((local,row))
     points=np.asarray(points);sv=np.linalg.svd(points-points.mean(0),compute_uv=False)
-    if sv[-1]<max(sv[0]*1e-3,1e-6):
+    if 'focal' in parameters['variables'] and any(v in parameters['variables'] for v in _POSE_PARAMETERS) and (len(sv)<3 or sv[-1]<max(sv[0]*1e-3,1e-6)):
         return need('Noncoplanar metric anchors at multiple depths; planar K/depth/translation ambiguity is unresolved',point_singular_values=sv.tolist())
     if wrist:
         parents=[frame_world(observation_scene(candidate,images[i],project.root,complete=False),node['frame']) for i in observations]
         angles=[Rotation.from_matrix(a[:3,:3].T@b[:3,:3]).magnitude() for a in parents for b in parents]
-        if max(angles)<np.deg2rad(10):return need('Wrist mount initialization needs robot orientation diversity >10 degrees')
-    w,h=node['resolution'];fovs=options.get('fov_seeds_deg',[40.,60.,80.])
-    if not fovs or len(fovs)>8 or any(not 15<=float(f)<=140 for f in fovs):raise ValueError('FOV seeds must be 15..140 degrees, at most 8')
-    original=copy.deepcopy(node);aspect=float(options.get('aspect_ratio',1.))
-    if not np.isfinite(aspect) or not .5<=aspect<=2:raise ValueError('Bounded positive fy/fx aspect required')
-    # Principal point fixed to image center for stable bootstrap. Later intrinsics group unlocks it.
+        if any(v in parameters['variables'] for v in _POSE_PARAMETERS) and max(angles)<np.deg2rad(options.get('min_wrist_rotation_deg', 10)):
+            return need('Wrist mount initialization needs diverse robot orientations')
+    w,h=node['resolution']; fovs=options.get('fov_seeds_deg',[40.,60.,80.])
+    if not fovs or any(not 0<float(f)<180 for f in fovs):
+        raise ValueError('FOV seeds must be within (0, 180) degrees')
+    initial_k = node['K']['value']
+    default_aspect = 1. if initial_k is None else initial_k[1][1]/initial_k[0][0]
+    aspect=float(options.get('aspect_ratio',default_aspect))
+    if not np.isfinite(aspect) or aspect<=0:
+        raise ValueError('Positive fy/fx aspect required')
+    distortion = copy.deepcopy(node['distortion'])
+    if distortion['value'] is None:
+        distortion = value([0.]*5,'estimated')
+    default_principal = [w/2, h/2] if initial_k is None else [initial_k[0][2], initial_k[1][2]]
+    cx, cy = options.get('principal_seed_px', default_principal)
     def assign(x):
-        t=np.eye(4);t[:3,3]=x[1:4];t[:3,:3]=Rotation.from_rotvec(x[4:]).as_matrix()
-        node['pose']=value(t.tolist(),'estimated');node['K']=value([[float(x[0]),0,w/2],[0,float(x[0]*aspect),h/2],[0,0,1]],'estimated')
-        node['distortion']=value([0.]*5,'estimated')
+        t=np.eye(4);t[:3,3]=x[1:4];t[:3,:3]=Rotation.from_rotvec(x[4:7]).as_matrix()
+        node['pose']=value(t.tolist(),'estimated')
+        node['K']=value([[float(x[0]),0,float(x[7])],[0,float(x[0]*aspect),float(x[8])],[0,0,1]],'estimated')
+        node['distortion']=distortion
     def residual(x):
         assign(x);result=[]
         inv=np.linalg.inv(np.asarray(node['pose']['value']))
-        for observation,entries in point_sets.items():
+        for entries in point_sets.values():
             for p,row in entries:
                 q=(inv@np.r_[p,1])[:3];z=max(q[2],1e-6)
-                uv=[x[0]*q[0]/z+w/2,x[0]*aspect*q[1]/z+h/2]
+                uv = project_pixels(node, [[q[0],q[1],z]])[0]
                 confidence=.25 if row.get('source') in ('estimated','derived') else 1.
                 result.extend((np.asarray(uv)-row['uv'])*np.sqrt(row.get('weight',1)*confidence))
                 result.append(max(0,.001-q[2])*1e4)
         return np.asarray(result)
     solutions=[]
+    pose_seed = node['pose']['value']
+    pose_variables = set(parameters['variables']) & set(_POSE_PARAMETERS)
+    pnp_seed = options.get('pnp_seed', pose_variables == set(_POSE_PARAMETERS))
     for fov in fovs:
-        focal=w/(2*np.tan(np.deg2rad(fov)/2));k=np.array([[focal,0,w/2],[0,focal*aspect,h/2],[0,0,1]])
-        for obs,entries in point_sets.items():
-            if len(entries)<6:continue
-            xx=np.asarray([p for p,_ in entries]);uv=np.asarray([r['uv'] for _,r in entries],float)
-            ok,rv,tv=cv2.solvePnP(xx,uv,k,np.zeros(5),flags=cv2.SOLVEPNP_SQPNP)
-            if not ok:continue
-            extrinsic=np.eye(4);extrinsic[:3,:3]=cv2.Rodrigues(rv)[0];extrinsic[:3,3]=tv.ravel();pose=np.linalg.inv(extrinsic)
-            x=np.r_[focal,pose[:3,3],Rotation.from_matrix(pose[:3,:3]).as_rotvec()]
-            lower=np.r_[w/(2*np.tan(np.deg2rad(140)/2)),x[1:4]-.5,x[4:]-1.5]
-            upper=np.r_[w/(2*np.tan(np.deg2rad(15)/2)),x[1:4]+.5,x[4:]+1.5]
-            solution=least_squares(residual,x,bounds=(lower,upper),loss='soft_l1',max_nfev=150,x_scale='jac')
-            solutions.append((float(np.mean(residual(solution.x)**2)),solution,lower,upper))
-            break  # one reproducible train pose seeds each FOV, never held-out selection
-    if not solutions:return need('At least six metric correspondences in a training observation for PnP seed')
-    _,solution,lower,upper=min(solutions,key=lambda r:r[0]);assign(solution.x)
+        focal=w/(2*np.tan(np.deg2rad(fov)/2))
+        if 'focal' not in parameters['variables'] and initial_k is not None:
+            focal=initial_k[0][0]
+        k=np.array([[focal,0,cx],[0,focal*aspect,cy],[0,0,1]])
+        pose = None if pose_seed is None else np.asarray(pose_seed)
+        if pose is None or (pnp_seed and pose_variables):
+            for entries in point_sets.values():
+                if len(entries)<max(3, options.get('min_pnp_points', 6)):
+                    continue
+                xx=np.asarray([p for p,_ in entries]);uv=np.asarray([r['uv'] for _,r in entries],float)
+                ok,rv,tv=cv2.solvePnP(xx,uv,k,np.asarray(distortion['value']),flags=cv2.SOLVEPNP_SQPNP)
+                if not ok:
+                    continue
+                extrinsic=np.eye(4);extrinsic[:3,:3]=cv2.Rodrigues(rv)[0];extrinsic[:3,3]=tv.ravel()
+                pose=np.linalg.inv(extrinsic)
+                break
+        if pose is None:
+            continue
+        pose_vector = np.r_[pose[:3,3],Rotation.from_matrix(pose[:3,:3]).as_rotvec()]
+        if pose_seed is not None:
+            known = np.asarray(pose_seed)
+            nominal = np.r_[known[:3,3],Rotation.from_matrix(known[:3,:3]).as_rotvec()]
+            for j, parameter in enumerate(_POSE_PARAMETERS):
+                if parameter not in pose_variables:
+                    pose_vector[j] = nominal[j]
+        x=np.r_[focal,pose_vector,cx,cy]
+        limits = {'focal': (min(w/(2*np.tan(np.deg2rad(140)/2)), focal*.8),
+                            max(w/(2*np.tan(np.deg2rad(15)/2)), focal*1.2)),
+                  **parameters.get('bounds', {})}
+        limits = {key: limit for key, limit in limits.items()
+                  if key != 'focal' or 'focal' in parameters['variables']}
+        indices, lower, upper = _fit_bounds(names, x, [focal*.2,*([.5]*3),*([1.5]*3),15,15],
+                                           {**parameters,'bounds':limits}, require_initial=False)
+        def expanded(y):
+            full = x.copy()
+            full[indices] = y
+            return full
+        solution=least_squares(lambda y: residual(expanded(y)),np.clip(x[indices],lower,upper),bounds=(lower,upper),
+                               loss='soft_l1',max_nfev=options.get('max_nfev', 150),x_scale='jac')
+        full=expanded(solution.x)
+        solutions.append((float(np.mean(residual(full)**2)),solution,lower,upper,full))
+    if not solutions:return need('Training metric correspondences for a PnP seed or an initial shared optical pose')
+    _,solution,lower,upper,full=min(solutions,key=lambda r:r[0]);assign(full)
+    count=len(solution.x)
     radius=(upper-lower)/2;singular=np.linalg.svd(solution.jac*radius[None,:],compute_uv=False)
     rank=int(np.count_nonzero(singular>singular[0]*1e-7));condition=float(singular[0]/max(singular[-1],1e-30))
-    variance=float(np.sum(solution.fun**2)/max(1,len(solution.fun)-7))
+    variance=float(np.sum(solution.fun**2)/max(1,len(solution.fun)-count))
     std=np.sqrt(np.maximum(0,np.diag(np.linalg.pinv(solution.jac.T@solution.jac)*variance)))
     fitted=metrics(project,candidate,train)
-    report={**base_report,'train_after':fitted,'parameter_names':['fx_shared_fy_ratio','tx','ty','tz','rx','ry','rz'],
-        'fixed_parameters':['aspect_ratio','cx','cy','distortion'],'fov_seeds_deg':fovs,'selected_by':'train reprojection only',
-        'point_singular_values':sv.tolist(),'jacobian_rank':rank,'parameter_count':7,'condition_number':condition,
+    report={**base_report,'train_after':fitted,'parameter_names':['fx_shared_fy_ratio' if name=='focal' else name for name in parameters['variables']],
+        'fixed_parameters':['aspect_ratio',*[v for v in names if v not in parameters['variables']],'distortion'],'fov_seeds_deg':fovs,'selected_by':'train reprojection only',
+        'point_singular_values':sv.tolist(),'jacobian_rank':rank,'parameter_count':count,'condition_number':condition,
         'uncertainty_std':std.tolist(),'uncertainty_scope':'local linearization; not physical certification',
         'bounds':{'lower':lower.tolist(),'upper':upper.tolist()},'seed_train_costs':[r[0] for r in solutions]}
-    if rank<7 or condition>1e7 or np.max(std/radius)>.25 or fitted['behind_camera']:
+    if rank<count or condition>1e7 or np.max(std/radius)>.25 or fitted['behind_camera']:
         return need('K/depth/translation or principal point/rotation ambiguity: add metric depths and pose diversity',**report)
     held_metrics=metrics(project,candidate,held);report['holdout_after']=held_metrics
     if held_metrics['behind_camera'] or held_metrics['rmse_px']>float(options.get('reprojection_px',5.)):
@@ -618,7 +713,7 @@ def bootstrap(project,scene,name,options):
     node['K']['provenance']='optimized';node['pose']['provenance']='optimized'
     for key in ('K','pose'):node[key]['evidence']=['train-only pinhole initialization; holdout checked']
     node['calibration_quality']={'state':'ESTIMATED','intrinsic_state':'ESTIMATED','extrinsic_state':'ESTIMATED',
-        'fixed_unverified_parameters':['aspect_ratio','cx','cy','distortion'], 'independent_session_holdout':independent,
+        'fixed_unverified_parameters':report['fixed_parameters'], 'independent_session_holdout':independent,
         'metric_anchors_verified':anchors_verified,'robot_mapping_verified':mapping_verified,
         'holdout_rmse_px':held_metrics['rmse_px'],'scope':report['scope'],'physical_verified':False}
     return candidate,{**report,'status':'IMPROVED','calibration_quality':node['calibration_quality'],

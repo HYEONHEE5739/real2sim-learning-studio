@@ -212,21 +212,33 @@ def remodelable(scene, obj):
             and not (housing and (obj.get('object_asset') or {}).get('asset_id') == housing))
 
 
+def primitive_trial(obj):
+    shape = obj['visual']['type']
+    return shape in ('box', 'sphere', 'cylinder', 'unknown') and obj['collision']['type'] in (shape, 'unknown')
+
+
 def preserve_alignment(source, scene):
-    """Allow rigid instance and shared optical calibration changes only."""
+    """Protect the source rig and existing instance contract during a refit."""
     from .scene import transform
     def fixed(record, editable):
         return {key: val for key, val in record.items() if key not in editable}
 
     diagnostics = {'view_registrations', 'reconstruction_observations', 'derived_observations',
                    'reconstruction_state', 'uncertainties', 'reconstruction_configuration'}
-    if fixed(source, diagnostics | {'objects','cameras','frames'}) != fixed(scene, diagnostics | {'objects','cameras','frames'}):
+    editable_sections = diagnostics | {'objects', 'cameras', 'frames', 'lights', 'geometry_constraints'}
+    if fixed(source, editable_sections) != fixed(scene, editable_sections):
         raise ValueError('RECONSTRUCTION_REVIEW: alignment cannot change Scene structure or assets')
     for section in ('objects','cameras'):
         previous = {row['id']:row for row in source[section]}
         current = {row['id']:row for row in scene[section]}
-        if previous.keys() != current.keys() or len(current) != len(scene[section]):
+        if (not previous.keys() <= current.keys() or len(current) != len(scene[section])
+                or (section == 'cameras' and previous.keys() != current.keys())):
             raise ValueError('RECONSTRUCTION_REVIEW: alignment cannot replace '+section)
+        if section == 'objects':
+            for name in current.keys() - previous.keys():
+                obj = current[name]
+                if not remodelable(scene, obj) or (not obj.get('object_asset') and not primitive_trial(obj)):
+                    raise ValueError('RECONSTRUCTION_REVIEW: new instances need a registered asset or a draft primitive')
         for name, old in previous.items():
             row = current[name]
             editable = set()
