@@ -63,7 +63,7 @@ class CapturePage(QWidget):
         self.clean_missing_button=QPushButton('누락 참조 정리')
         self.clean_missing_button.clicked.connect(lambda:self.request_capture_removal(missing=True))
         history_actions.addWidget(self.clean_missing_button)
-        self.remove_captures_button=QPushButton('선택 캡처 삭제')
+        self.remove_captures_button=QPushButton('선택 캡처 영구 삭제')
         self.remove_captures_button.clicked.connect(self.request_capture_removal)
         history_actions.addWidget(self.remove_captures_button)
         self.history_status=QLabel();self.history_status.setTextFormat(Qt.TextFormat.PlainText)
@@ -140,7 +140,7 @@ class CapturePage(QWidget):
         self.remove_captures_button.setEnabled(idle and bool(captures or failed_ids))
         self.remove_captures_button.setToolTip(
             '촬영 연결을 종료한 뒤 정리할 수 있습니다.' if self.active() or self.finishing else
-            '저장된 캡처는 보관하고, 파일을 남기지 않은 실패 요청은 목록에서 지웁니다.')
+            '캡처 원본과 활성 참조를 삭제합니다. 파일이 없는 실패 요청은 목록에서 지웁니다.')
         self.clean_missing_button.setEnabled(idle and bool((self.project or {}).get('missing_snapshots')))
 
     def request_capture_removal(self, *, missing=False):
@@ -151,11 +151,13 @@ class CapturePage(QWidget):
         if missing:
             captures=[{'path':folder} for folder in self.project['missing_snapshots']]
             failed_ids=set()
-            message=f'원본 폴더가 없는 캡처 {len(captures)}건의 참조를 정리할까요?'
+            message=f'원본 폴더가 없는 캡처 {len(captures)}건의 참조를 정리하고 동결된 입력 복사본을 삭제할까요?'
         else:
             captures,failed_ids=self.history_selection()
             actions=[]
-            if captures:actions.append(f'저장된 캡처 {len(captures)}건을 보관 폴더로 옮깁니다.')
+            if captures:
+                actions.append(f'저장된 캡처 {len(captures)}건의 원본, 활성 참조, 동결된 입력 복사본을 영구 삭제합니다.')
+                actions.append('복구할 수 없습니다. 이 캡처를 사용한 작업을 이어서 실행하려면 새 Candidate가 필요합니다.')
             if failed_ids:actions.append(f'파일이 없는 실패 기록 {len(failed_ids)}건을 목록에서 지웁니다.')
             message='\n'.join([*actions,'계속할까요?'])
         yes=QMessageBox.StandardButton.Yes
@@ -173,7 +175,8 @@ class CapturePage(QWidget):
         self.capture_removal_pending=failed_ids
         self.capture_history_actions()
         try:
-            self.job.start('session_remove_captures',path=path,workspace=str(self.workspace),captures=captures,missing=missing)
+            self.job.start('session_remove_captures',path=path,workspace=str(self.workspace),captures=captures,
+                           missing=missing,permanent=not missing)
         except Exception as error:
             self.project_result({'ok':False,'error':{'message':str(error)}})
 
@@ -382,7 +385,7 @@ class CapturePage(QWidget):
         catalog_warning='일부 Project 자료를 읽을 수 없습니다. 진단 로그를 확인하세요.'
         status=''
         if removal:
-            status=f"누락 참조 {removal['count']}건을 정리했습니다." if removal['missing'] else f"캡처 {removal['count']}건을 보관했습니다."
+            status=f"누락 참조 {removal['count']}건을 정리했습니다." if removal['missing'] else f"캡처 {removal['count']}건을 영구 삭제했습니다."
         if dismissed:status+=f' 실패 기록 {dismissed}건을 목록에서 지웠습니다.'
         self.show_history_status('\n'.join(filter(None,(status,warning))))
         if warning or catalog_errors:

@@ -906,7 +906,13 @@ def test_invalid_wrist_mount_only_excludes_that_view_from_initial_fit(tmp_path):
         bind_observations(project, scene, {**context, 'refit': True})
 
 
-def test_regressed_second_trial_keeps_first_scored_draft(tmp_path, monkeypatch):
+@pytest.mark.parametrize(('side', 'wrist', 'expected'), [
+    (1.0, 8.0, 'REGRESSED'),
+    (1.0, 4.5, 'IMPROVED'),
+    (3.8, 4.0, 'NO_CHANGE'),
+])
+def test_second_trial_candidate_selection(tmp_path, monkeypatch, side, wrist, expected):
+    from PIL import Image
     from real2sim_builder import agent_workspace, automation, validation
     from real2sim_builder.candidate import Candidate
     from real2sim_builder.files import read
@@ -922,18 +928,36 @@ def test_regressed_second_trial_keeps_first_scored_draft(tmp_path, monkeypatch):
         bright = scene['lights']['ambient']['value'][0] > .5
         rows = [{'image_id':im['id'], 'camera':im['camera'], 'camera_type':im['camera_type'],
                  'split':'train', 'mae':.1, 'rmse':.1, 'edge_iou':.9,
-                 'objects':[{'object_id':'block','center_error_px':2. if bright and im['camera_type']=='wrist' else 1.}],
+                 'objects':[{'object_id':'block','center_error_px':(
+                     wrist if im['camera_type']=='wrist' else side) if bright else 4.0}],
                  'q_measured':im['q_measured']}
                 for im in project.scene_evidence(scene)['images'] if im.get('q_measured') is not None]
-        return {'images':rows,'needs':[], 'input_signature':project.signature(scene)}
+        result = {'images':rows,'needs':[], 'input_signature':project.signature(scene)}
+        write(folder/'metrics.json', result)
+        for row in rows:
+            preview = folder/'previews'/row['image_id']/'side_by_side.png'
+            preview.parent.mkdir(parents=True)
+            Image.new('RGB', (4, 4)).save(preview)
+        return result
     monkeypatch.setattr(agent_workspace,'_execute_session',submit)
     monkeypatch.setattr(validation,'alignment_metrics',scores)
     report=automation.reconstruct(project,candidate='guarded')
-    assert report['status']=='PARTIAL_DRAFT' and len(turns)==2, report
-    assert report['selection']['status']=='REGRESSED'
+    assert report['status'] == ('PARTIAL_DRAFT' if expected == 'REGRESSED' else 'DRAFT_READY'), report
+    assert len(turns) == 2
+    assert report['selection']['status'] == expected
     owner=Candidate(project,'guarded')
-    assert owner.scene['lights']['ambient']['value']==[.25]*3
-    assert read(owner.root/'workspace/validations/review_002/draft.json')['lights']['ambient']['value']==[.65]*3
+    assert owner.scene['lights']['ambient']['value'] == ([.65] if expected == 'IMPROVED' else [.25])*3
+    review = owner.root/'workspace/validations/review_002'
+    assert read(review/'draft.json')['lights']['ambient']['value'] == [.65]*3
+    assert (review/'comparison/metrics.json').is_file()
+    feedback = read(owner.root/'workspace/work/feedback.json')['selection']
+    assert feedback['status'] == expected
+    if expected == 'IMPROVED':
+        assert feedback['local_tradeoffs_px'][0]['camera_type'] == 'wrist'
+        assert '+0.50 px' in feedback['warnings'][0]
+    if expected == 'NO_CHANGE':
+        assert report['retained_previous_scene']
+        assert all(row['objects'][0]['center_error_px'] == 4 for row in read(owner.root/'metrics.json')['images'])
 
 
 def test_added_landmark_rechecks_previous_checkpoint_on_same_original_pixels(tmp_path, monkeypatch):

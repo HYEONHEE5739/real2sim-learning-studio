@@ -114,6 +114,43 @@ def _gravity_identity(gravity):
     return fingerprint([rows, joints])
 
 
+def _kinematics_identity(gravity):
+    """Hash the articulated chain and limits independently of link inertials."""
+    model = gravity.model
+    bodies = set()
+    joints = {}
+    for name in JOINTS:
+        index = model.joint(name).id
+        body = int(model.jnt_bodyid[index])
+        joints[name] = [model.body(body).name, int(model.jnt_type[index]),
+                        model.jnt_pos[index].tolist(), model.jnt_axis[index].tolist(),
+                        model.qpos0[model.jnt_qposadr[index]].item(), model.jnt_range[index].tolist()]
+        while body and body not in bodies:
+            bodies.add(body)
+            body = int(model.body_parentid[body])
+    frames = {model.body(i).name: [model.body(int(model.body_parentid[i])).name,
+                                  model.body_pos[i].tolist(), model.body_quat[i].tolist()] for i in bodies}
+    return fingerprint([frames, joints])
+
+
+def device_side_projection(record, camera_settings=None):
+    """Resolve the approved lens grid for this device's configured Side input."""
+    from real2sim_builder.cameras import rectification_parameters
+
+    if 'side_camera' not in record:
+        return None
+    side = record['side_camera']
+    if (not isinstance(side, dict) or set(side) != {'camera_source', 'resolution', 'K', 'distortion'}
+            or type(side['camera_source']) not in (str, int) or side['camera_source'] == ''
+            or side['resolution'] != [640, 480]):
+        raise ValueError('Invalid device Side camera calibration')
+    if camera_settings is not None and (
+            [camera_settings['width'], camera_settings['height']] != side['resolution']
+            or camera_settings['index_or_path'] != side['camera_source']):
+        raise ValueError('Device Side calibration does not match the selected camera source or resolution')
+    return rectification_parameters(side['K'], side['distortion'], side['resolution'])
+
+
 def load_device_profile(path, *, expected_sha256=None):
     raw = Path(path).read_bytes()
     if expected_sha256:
@@ -122,6 +159,7 @@ def load_device_profile(path, *, expected_sha256=None):
             raise ValueError('Device effective profile changed after Prepare')
     record = json.loads(raw)
     joint_profile(record)
+    device_side_projection(record)
     return record
 
 
@@ -139,6 +177,12 @@ def joint_profile(record):
                 or len(previous)!=64 or any(c not in '0123456789abcdef' for c in previous)):
             raise ValueError('Invalid legacy gravity binding evidence')
     profile = EffectiveJointCalibration(**record['profile'])
+    if 'kinematics_identity' in record:
+        identity = record['kinematics_identity']
+        if (not isinstance(identity, str) or len(identity) != 64
+                or any(c not in '0123456789abcdef' for c in identity)
+                or any(profile.sag_rad_per_nm) or 'gravity_revalidation' in record):
+            raise ValueError('Invalid kinematics-only device calibration identity')
     if any(profile.base_delta + profile.side_delta + profile.mount_translation_m +
            profile.mount_rotation_rad) or profile.scene_binding_sha256:
         raise ValueError('A device profile must contain only joint correction')
@@ -163,7 +207,8 @@ def configuration_mapping(configuration):
 
 
 def approve_device_profile(configuration, source, urdf, *, profile_name,
-                           source_candidate=None, fit_mean_px=None, loo_mean_px=None):
+                           source_candidate=None, fit_mean_px=None, loo_mean_px=None,
+                           side_camera=None):
     """Publish a user-approved fit beside the existing capture.yaml atomically."""
     from dataclasses import replace
 
@@ -176,7 +221,8 @@ def approve_device_profile(configuration, source, urdf, *, profile_name,
     model_digest = file_sha256(urdf)
     if profile.urdf_sha256 != model_digest or profile.mapping_sha256 != mapping['sha256']:
         raise ValueError('Fit URDF or Follower mapping does not match the approved inputs')
-    gravity_identity = _gravity_identity(GravityTorques(urdf))
+    gravity = GravityTorques(urdf)
+    gravity_identity = _gravity_identity(gravity)
     if model_digest != file_sha256(urdf):
         raise ValueError('Fit URDF changed during approval')
     portable = replace(profile, base_delta=(0.,)*6, side_delta=(0.,)*6,
@@ -190,8 +236,18 @@ def approve_device_profile(configuration, source, urdf, *, profile_name,
                   mapping_identity=_mapping_identity(mapping),
                   gravity_identity=gravity_identity,
                   profile=asdict(portable))
-    joint_profile(record)
     path = device_profile_path(configuration)
+    if not any(portable.sag_rad_per_nm):
+        record['kinematics_identity'] = _kinematics_identity(gravity)
+    if side_camera is None and path.is_file():
+        side_camera = load_device_profile(path).get('side_camera')
+    if side_camera is not None:
+        from real2sim_builder.files import read
+
+        settings = read(configuration.parent / read(configuration)['inputs']['camera_config'])['cameras']['side']
+        record['side_camera'] = side_camera
+        device_side_projection(record, settings)
+    joint_profile(record)
     atomic_json(path, record)
     return path
 
@@ -206,7 +262,10 @@ class DeviceJointAdapter:
         self.gravity = GravityTorques(urdf)
         previous=record.get('gravity_revalidation',{}).get('previous_identity')
         actual=_gravity_identity(self.gravity)
-        if actual not in (record['gravity_identity'],previous):
+        if 'kinematics_identity' in record:
+            if _kinematics_identity(self.gravity) != record['kinematics_identity']:
+                raise ValueError('Device effective calibration joint kinematics or limits differ')
+        elif actual not in (record['gravity_identity'],previous):
             raise ValueError('Device effective calibration robot dynamics differ')
         if previous and actual!=previous:
             # A fitted sag coefficient is tied to its original torque regressor.
@@ -225,7 +284,8 @@ class DeviceJointAdapter:
         return self.real_to_sim(measured)
 
     def real_to_sim(self, measured):
-        return self.profile.apply(measured, self.gravity.evaluate(measured, self.base))
+        torque = self.gravity.evaluate(measured, self.base) if any(self.profile.sag_rad_per_nm) else np.zeros(6)
+        return self.profile.apply(measured, torque)
 
     def sim_to_real(self, target, *, limits=None):
         """Solve on the bounded real joint interval using the dedicated MjData."""

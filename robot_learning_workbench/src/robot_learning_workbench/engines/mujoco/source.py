@@ -20,7 +20,7 @@ from ...data.video import AsyncVideoWriter
 
 from ...data.recording import pose7, record_frame, add_initial, command_summary, recorded_initial
 from ...commands import control_commands, step_completed, command_channels
-from ...data.publication import publish_event
+from ...data.publication import publish_event,source_progress
 from ...robot.configuration import create_leader
 
 def initial_arrays(model,data,b):
@@ -242,6 +242,7 @@ def run(plan,*,events,commands,leader=None):
         while count<opts['episodes']:
             number=max((r['attempt'] for r in history(owner.root)),default=0)+1
             seg=owner.segment('source-'+str(number));claim=owner.claim_attempt(seg);eid='source-'+str(number)
+            source_progress(events, 'resetting', count + 1)
             if retry_state is None:
                 restore_episode(model,data,b,None);placements=reset_placements(plan, model, data, b);retry_state=snapshot(model,data,b)
             else:restore_episode(model,data,b,retry_state)
@@ -253,6 +254,7 @@ def run(plan,*,events,commands,leader=None):
             data.qacc_warmstart[:]=0;data.qfrc_applied[:]=0;data.xfrc_applied[:]=0;mujoco.mj_forward(model,data)
             from ...robot.control import TargetRejected
             try:
+                source_progress(events, 'recording', count + 1)
                 ep,media,opaque,status=collect_episode(model, data, b, seg, plan=plan, episode_id=eid, frames=frames, read_target=read_target, events=events, commands=commands, realtime=True, duration_s=opts['episode_time_s'], joint_adapter=joint_adapter)
             except TargetRejected as error:
                 seg.record_attempt(claim,status='failure',diagnostics={'category':'action_safety_rejection',**error.diagnostics})
@@ -261,6 +263,7 @@ def run(plan,*,events,commands,leader=None):
                 for path in seg.folder.glob('*.mp4'):path.unlink()
                 seg.record_attempt(claim,status='cancelled' if status=='cancelled' else 'failure',diagnostics={'reason':status});seg.commit()
                 if status=='cancelled':cancelled=True;break
+                source_progress(events, 'discarded', count + 1)
             else:
                 seg.write_episode(ep,episode_id=eid,metadata={'success_source':'recording_only','saturation':command_summary(ep),'initial_snapshot':opaque,'placements':placements,'initial_state_owner':'this_source_episode','joint_correction':correction},media=media)
                 for path in media.values():Path(path).unlink()

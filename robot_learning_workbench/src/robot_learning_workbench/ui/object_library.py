@@ -50,7 +50,7 @@ class ObjectLibraryDialog(QDialog):
         self.object_id=QLineEdit();self.object_id.setPlaceholderText('새 인스턴스 / 기존 Object ID (예: cup_1)');row.addWidget(self.object_id)
         self.add=QPushButton('Candidate에 추가');row.addWidget(self.add);self.assign=QPushButton('기존 Object 버전 지정');row.addWidget(self.assign)
         actions=QHBoxLayout();layout.addLayout(actions);self.register=QPushButton('새 USDA 등록');self.publish=QPushButton('Library에 게시');self.refresh=QPushButton('새로고침')
-        self.archive = QPushButton('보관함으로 이동')
+        self.archive = QPushButton('공용 자산 영구 삭제')
         for b in(self.register,self.publish,self.refresh,self.archive):actions.addWidget(b)
         self.search.setToolTip('공용 자산과 현재 프로젝트의 로컬 자산을 이름으로 검색합니다.')
         self.version.setToolTip('미리보기와 Candidate 연결에 사용할 버전을 선택합니다.')
@@ -62,7 +62,7 @@ class ObjectLibraryDialog(QDialog):
         self.register.setToolTip('PC의 .usda 파일을 공용 Library에 등록합니다. 이미 있는 Asset ID를 입력하면 수정본을 다음 버전으로 등록합니다.')
         self.publish.setToolTip('현재 프로젝트의 로컬 자산을 공용 Library에 복사해 다른 Scene에서도 재사용할 수 있게 합니다.')
         self.refresh.setToolTip('공용 Library와 현재 프로젝트의 로컬 자산 목록을 다시 불러옵니다.')
-        self.archive.setToolTip('선택한 공용 Asset ID의 모든 버전을 보관함으로 옮깁니다. 기존 Scene이나 Candidate가 참조하면 이동을 차단합니다.')
+        self.archive.setToolTip('선택한 공용 Asset ID의 모든 버전을 영구 삭제합니다. 원본 모델 파일을 직접 쓰는 작업본이 있으면 차단합니다.')
         self.status=QLabel();self.status.setWordWrap(True);layout.addWidget(self.status)
         self.job=BackendJob(python,self);self.job.finished.connect(self.received);self.job.log.connect(self.status.setText)
         self.job.process.stateChanged.connect(self.update_library_actions)
@@ -137,13 +137,13 @@ class ObjectLibraryDialog(QDialog):
         name, _ = self.items.currentItem().data(Qt.ItemDataRole.UserRole)
         manifest = self.manifest()
         answer = QMessageBox.question(
-            self, '공용 자산 보관',
-            f'{name}의 공용 버전 전체를 보관함으로 옮길까요? 파일은 보관함에 그대로 보존되고 활성 공용 목록에서 숨겨집니다.',
+            self, '공용 자산 영구 삭제',
+            f'{name}의 공용 버전 전체를 영구 삭제할까요? 이 작업은 복구할 수 없습니다.',
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
             QMessageBox.StandardButton.Cancel,
         )
         if answer == QMessageBox.StandardButton.Yes:
-            self.call('archive', manifest=manifest)
+            self.call('delete', manifest=manifest)
     def received(self,response):
         if self.closed:return
         if self.pending:

@@ -44,7 +44,7 @@ def default_script(stage,workspace,engine):
         text+='# object / target에는 선택한 Scene의 물체 ID를 입력하세요. 다른 작업은 등록된 함수를 선언합니다.\n'
     if stage in ('datagen','simulation_evaluation'):
         text+='# objects에 사용할 선택형 작업 물체와 placement 함수를 선언하세요.\n'
-    if stage=='real_evaluation':text+='# 관측 세션 1회(episodes=1), max_frames는 관측 횟수, timeout_s는 선택한 관측 시간 제한(초)입니다.\n'
+    if stage=='real_evaluation':text+='# 라이브 세션 1회(episodes=1). execute는 enable_motion: true가 필요합니다.\n# 선택 설정: max_joint_delta_rad (기본 0.05), max_joint_speed_rad_s (기본 0.5), inference_timeout_s (기본 0.1).\n'
     if stage in ('simulation_evaluation','real_evaluation'):text+='# task_instruction에는 Policy가 수행할 실제 작업 문장을 입력하세요.\n'
     return text
 
@@ -52,8 +52,18 @@ def default_script(stage,workspace,engine):
 def rebase_paths(data,base):
     """Keep relative input/output meaning when saving the same script elsewhere."""
     for key,value in data.get('inputs',{}).items():
-        if key in ('repo_id','revision')or not value:continue
+        if key in ('repo_id','revision','scene_revision')or not value:continue
         if isinstance(value,str)and not value.startswith('hf://')and not Path(value).is_absolute():data['inputs'][key]=str((base/value).resolve())
     output=data.get('output',{}).get('directory')
     if output and not Path(output).is_absolute():data['output']['directory']=str((base/output).resolve())
     return data
+
+
+def prepared_scene_log(plan):
+    inputs = plan.get('resolved_inputs', {})
+    scene = inputs.get('scene')
+    if not scene:
+        return None
+    project = inputs.get('source_project_binding') or inputs.get('scene_project_binding') or {}
+    title = ' / '.join(part for part in (project.get('name'), scene.get('identity', {}).get('revision')) if part)
+    return '실행 Scene · ' + (title + ' · ' if title else '') + scene['path']

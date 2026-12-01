@@ -74,7 +74,11 @@ def native_profiles(package, options, image_records):
                         raise ValueError('Packaged Isaac USD has no ArticulationRoot; no static USD fallback')
                 profiles[engine]={'pose':settings}
                 row.update(status='READY',pose='READY',loader='COMPILED'if engine=='mujoco'else'DECLARATIONS_CHECKED',runtime='NOT_TESTED')
-                if physics_needs:row['needs'].extend(physics_needs)
+                bake_error = package.scene['engines'][engine].get('articulation_bake_error')
+                if physics_needs or bake_error:
+                    row['needs'].extend(physics_needs)
+                    if bake_error and bake_error not in row['needs']:
+                        row['needs'].append(bake_error)
                 else:
                     physical={**copy.deepcopy(base),'active_object_ids':dynamic}
                     if engine=='mujoco':build_model(package,ModelConfig(**physical))
@@ -120,6 +124,8 @@ def register_export(project,package_path,*,source_project_id=None):
             row={'path':root.relative_to(project.root).as_posix()if root.is_relative_to(project.root)else str(root),'scene_id':package.identity.scene_id,'revision':package.identity.revision,
                  'manifest_sha256':package.identity.manifest_sha256,'source_project_id':source_project_id or project.info['id'],'engine_config':settings}
             row.update(engine_profiles=profiles,execution_readiness=read(root/'scene.json')['validation']['native_readiness'])
+            if existing is not None and 'previous_path' in existing:
+                row['previous_path'] = existing['previous_path']
             if existing is None:
                 write(project.root/'project.yaml',{**info,'execution_packages':[*rows,row]})
             elif existing!=row:

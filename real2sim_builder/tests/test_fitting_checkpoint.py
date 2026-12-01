@@ -2,29 +2,78 @@
 import pytest
 from real2sim_builder.project import Project,Candidate
 from real2sim_builder.files import write,read
-from real2sim_builder.automation import retain_fitting
+from real2sim_builder.automation import compare_fitting_scores, fitting_scores, retain_fitting
 
 
-@pytest.mark.parametrize(('wrist_after', 'expected'), [(4.00001, 'IMPROVED'), (4.01, 'REGRESSED')])
-def test_fitting_selection_ignores_subpixel_noise_but_blocks_wrist_regression(wrist_after, expected):
-    from real2sim_builder.automation import compare_fitting_scores, fitting_scores
+def _view(image_id, camera, *errors, split='train'):
+    return {'image_id': image_id, 'camera_type': camera, 'split': split,
+            'objects': [{'object_id': f'part_{i}', 'landmark_rmse_px': error}
+                        for i, error in enumerate(errors)]}
 
-    def scores(side, wrist):
-        return fitting_scores({'validation_guards_selection': True, 'images': [
-            {'image_id': 'side', 'camera_type': 'side', 'split': 'train',
-             'objects': [{'object_id': 'block', 'center_error_px': side}]},
-            {'image_id': 'wrist', 'camera_type': 'wrist', 'split': 'validation',
-             'objects': [{'object_id': 'block', 'center_error_px': wrist}]},
-        ]})
 
-    before = scores(3.0, 4.0)
-    comparison = compare_fitting_scores(scores(1.0, wrist_after), before)
-    assert comparison['status'] == expected
-    geometry = comparison['changes']['geometry']
-    assert [row['image_id'] for row in geometry['improved']] == ['side']
-    assert [row['image_id'] for row in geometry['regressed']] == (
-        ['wrist'] if expected == 'REGRESSED' else [])
-    assert compare_fitting_scores(scores(3.0, 4.00001), before)['status'] == 'NO_CHANGE'
+def _compare(before, after, **kwargs):
+    def scores(images):
+        return fitting_scores({'validation_guards_selection': True, 'images': images})
+    return compare_fitting_scores(scores(after), scores(before), **kwargs)
+
+
+@pytest.mark.parametrize(('after', 'status'), [
+    (6.0, 'IMPROVED'), (6.01, 'REGRESSED'),  # after limit with growth > 3
+    (5.0, 'IMPROVED'), (4.00001, 'IMPROVED'),
+])
+def test_fitting_selection_allows_local_tradeoffs_up_to_absolute_limit(after, status):
+    before = [_view('side', 'side', 10.0), _view('wrist', 'wrist', 2.0)]
+    trial = [_view('side', 'side', 2.0), _view('wrist', 'wrist', after)]
+    result = _compare(before, trial)
+    assert result['status'] == status
+    assert result['pixels']['max_group_px'] == after
+    assert bool(result['local_tradeoffs_px']) == (status == 'IMPROVED')
+
+
+@pytest.mark.parametrize(('before', 'after', 'status'), [
+    (4.0, 7.0, 'IMPROVED'), (4.0, 7.01, 'REGRESSED'),
+    (2.0, 5.01, 'REGRESSED'),  # the local cap passes but the overall maximum grows
+])
+def test_fitting_selection_caps_maximum_group_error(before, after, status):
+    initial = [_view('pose1', 'side', before), _view('pose2', 'side', before)]
+    trial = [_view('pose1', 'side', 0.0), _view('pose2', 'side', after)]
+    assert _compare(initial, trial)['status'] == status
+
+
+@pytest.mark.parametrize(('after', 'status'), [(3.75, 'IMPROVED'), (3.751, 'NO_CHANGE')])
+def test_pixel_threshold_and_pixel_metrics_are_distinct_from_iou(after, status):
+    before, trial = _view('view', 'side', 4.0), _view('view', 'side', after)
+    before['objects'][0].update(iou=.8, center_error_px=4.0)
+    trial['objects'][0].update(iou=.73, center_error_px=after)
+    assert _compare([before], [trial])['status'] == status
+    trial['objects'][0]['iou'] = .69
+    assert _compare([before], [trial])['status'] == 'REGRESSED'
+    trial['objects'].clear()
+    assert _compare([before], [trial])['status'] == 'INCOMPARABLE'
+
+
+def test_fit_balances_groups_poses_and_cameras():
+    before = [_view('s1', 'side', 6, 6, 6), _view('s2', 'side', 6), _view('w1', 'wrist', 4)]
+    after = [_view('s1', 'side', 0, 0, 0), _view('s2', 'side', 6), _view('w1', 'wrist', 5)]
+    result = _compare(before, after)
+    assert result['status'] == 'IMPROVED'
+    assert result['train_pixels']['mean_before_px'] == 5
+    assert result['train_pixels']['mean_px'] == 4
+    assert result['train_pixels']['max_group_px'] == 6
+
+
+def test_comparison_mean_must_not_grow_and_allowed_tradeoffs_are_reported():
+    before = [_view('fit', 'side', 4), _view('guard', 'wrist', 2, 4, split='validation')]
+    trial = [_view('fit', 'side', 1), _view('guard', 'wrist', 2.5, 3.5, split='validation')]
+    result = _compare(before, trial)
+    assert result['status'] == 'IMPROVED'
+    assert result['comparison_pixels']['mean_delta_px'] == 0
+    assert result['local_tradeoffs_px'][0]['image_id'] == 'guard'
+    assert '+0.50 px' in result['warnings'][0]
+    trial[1]['objects'][1]['landmark_rmse_px'] = 3.6
+    assert _compare(before, trial)['status'] == 'REGRESSED'
+    trial[1]['use_for_best_selection'] = False
+    assert _compare(before, trial)['status'] == 'INCOMPARABLE'
 
 
 def metrics(p,c,error):

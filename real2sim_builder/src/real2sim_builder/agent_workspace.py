@@ -119,7 +119,8 @@ def _asset_operation(project, submission, catalogue, memo, used_witnesses, name,
 def compile_scene(project, seed, submission, catalogue, memo, *, draft=False, previous_draft=None):
     """Use the existing Scene data model without prescribing how it was made."""
     bundle = read(submission)
-    if not isinstance(bundle, dict) or set(bundle) - {'scene', 'assets', 'needs', 'decision', 'landmarks', 'remove_objects'}:
+    if not isinstance(bundle, dict) or set(bundle) - {'scene', 'assets', 'needs', 'decision', 'landmarks',
+                                                    'remove_objects', 'side_lock', 'wrist_lock'}:
         raise ValueError('Unexpected Scene submission fields')
     scene = bundle['scene']
     if not isinstance(scene, dict):
@@ -187,6 +188,7 @@ def compile_scene(project, seed, submission, catalogue, memo, *, draft=False, pr
             else:
                 preserve(old, None)
     scene['cameras'] = cameras
+    apply_device_side_intrinsics(scene)
     specs = bundle.get('assets', {})
     if not isinstance(specs, dict):
         raise ValueError('Asset submissions must map instance IDs to assets')
@@ -708,7 +710,11 @@ def trial_result(workspace, submission, label, *, physics_steps=0, phone_views=(
         shutil.copytree(inputs, trial)
     project = Project(trial / 'scenes/experiment', read_only=False)
     submission = owned_file(work, submission)
-    draft, needs, assets = compile_scene(project, read(inputs / 'scene.json'), submission,
+    seed = read(inputs / 'scene.json')
+    checkpoint = work / 'alignment_checkpoint.json'
+    if context.get('device_alignment_workflow') and checkpoint.is_file():
+        seed = _seed_with_alignment_locks(seed, read(owned_file(work, checkpoint.name))['locks'])
+    draft, needs, assets = compile_scene(project, seed, submission,
                                         context['catalogue'], context['memo'], draft=True)
     if phone_views:
         if set(phone_views) - set(context.get('phone_reference_ids', ())):
@@ -770,6 +776,11 @@ def _runtime():
             'LIBGL_ALWAYS_SOFTWARE=1', sys.executable, '-B', '-m', 'real2sim_builder.agent_workspace',
         ]) if usd_root else None,
     }
+    snap['side_lock'] = shlex.join([
+        'env', 'PYTHONPATH=' + os.pathsep.join(map(str, module_roots)),
+        'PYTHONDONTWRITEBYTECODE=1', 'MUJOCO_GL=egl', 'PYOPENGL_PLATFORM=egl',
+        'LIBGL_ALWAYS_SOFTWARE=1', sys.executable, '-B', '-m', 'real2sim_builder.calibration.side_lock',
+    ])
     paths = [Path(sys.prefix), *module_roots, '/usr', '/etc/ld.so.cache', '/etc/fonts']
     if snap['blender']:
         paths.append(Path(snap['blender']).resolve().parent)
@@ -824,7 +835,7 @@ def _execute_session(candidate, work, attempt, deadline, *, continuation=False, 
                 'Phone viewpoints are optional for shape experiments. '
                 'For Scene placement use all recorded Side/Wrist Captures in training_ids across measured poses. '
                 'Define shared Side and FK-mounted Wrist cameras with K, distortion and optical pose, '
-                'render at the measured q for each image, and revise shared Robot Base, optics and objects against the views. '
+                'render at the measured q for each image, and refine the Scene within its calibration constraints. '
                 'Use the physical Capture for arrangement when it differs from the phone reference and report the difference. '
                 'Keep calibrated inputs, sensor mount and recorded q unchanged. Use appearance_ids only to understand '
                 'shape and environment; exclude them from shared-layout, camera and measured-q fitting. '
@@ -832,6 +843,24 @@ def _execute_session(candidate, work, attempt, deadline, *, continuation=False, 
             )
         else:
             objective = 'Continue the saved Scene Prepare experiment with its frozen inputs. '
+        if context.get('inherited_alignment_locks'):
+            objective += (
+                'Start at Stage 3. The source Robot Base, Side and FK-mounted Wrist transforms and optics '
+                'are locked. Keep them fixed, along with the joint profile. Use the new paired captures to '
+                'refine environment object placement and geometry. Report any evidence of physical camera movement. ')
+        elif context.get('device_alignment_workflow'):
+            objective += (
+                'Required order for this device: lock the robot base on the horizontal World XY plane and solve Side '
+                'camera 6-DoF first, using fixed approved K, lens distortion and joint correction. Then align the '
+                'FK-mounted Wrist optical camera. Only then place or move table and objects on the support plane. '
+                'Use the Stage 1 utility with visually verified CAD landmarks for every eligible Side training pose: '
+                + runtime.get('side_lock', 'python -m real2sim_builder.calibration.side_lock')
+                + ' landmarks.json LABEL. Inspect the overlays and LOO report. Submit side_lock with landmarks and '
+                'reviewed=true and decision=checkpoint. Follow feedback.json and alignment_checkpoint.json for the '
+                'accepted camera and base, then submit wrist_lock=true with decision=checkpoint after reviewing Wrist '
+                'renders. Keep the locked base, Side and Wrist fixed during object placement. If observations are '
+                'insufficient, finish with needs so Studio retains the unresolved draft. '
+            )
         prompt.write_text(
             'Produce a Scene proposal from the attached images and the immutable inputs/. '
             'You control the modeling, execution and comparison strategy. Use shell and image viewing. '
@@ -848,7 +877,9 @@ def _execute_session(candidate, work, attempt, deadline, *, continuation=False, 
             + ('Native preview command (append submission.json and a new trial label): ' + runtime['preview']
                if runtime['preview'] else 'Native USD preview unavailable. Continue modeling with available tools and save your work.') + '\n'
             + 'Update WORKLOG.md during work with what you built, tested, ruled out and plan next. '
-            + ('Submit candidate refinements for comparison with the immutable source. ' if context['refit'] else
+            + ('Compare environment updates against the inherited locked source. ' if context.get('inherited_alignment_locks') else
+               'Save each accepted camera lock before the next alignment stage. ' if context.get('device_alignment_workflow') else
+               'Submit candidate refinements for comparison with the immutable source. ' if context['refit'] else
                'Publish a first usable submission.json atomically with decision=checkpoint and end that turn so '
                'Studio can save it and continue the same session. Improve it using your renders and Builder feedback. ')
             + 'Submit your best Scene with decision=finish after useful experiments are exhausted. '
@@ -1237,26 +1268,180 @@ def _setup(candidate, config, scene_state, refit):
 
 
 def _publish_draft(owner, receipt_path, staged, scene, parent, needs, scores=None):
+    from .automation import FITTING_SCORE_BASIS
+
     receipt = {'scene': staged.relative_to(owner.project.root).as_posix(), 'scene_sha256': sha(staged),
                'parent': parent, 'signature': owner.project.signature(scene), 'needs': list(needs)}
     if scores:
         receipt['scores'] = scores
-        receipt['score_basis'] = 'per-metric-evidence/1'
+        receipt['score_basis'] = FITTING_SCORE_BASIS
     # On interruption the reader can finish this replacement from the sealed scene.
     write(receipt_path, receipt)
     owner.save(scene)
     return receipt
 
 
+def apply_device_side_intrinsics(scene):
+    """Apply approved device optics to a newly proposed or estimated Side camera."""
+    record = scene.get('reconstruction_state', {}).get('device_joint_calibration', {})
+    optics = record.get('side_camera')
+    camera = next((row for row in scene['cameras'] if row['id'] == 'side'), None)
+    if not optics or camera is None:
+        return
+    if (camera.get('calibration_quality', {}).get('state') == 'CALIBRATED'
+            or any(camera[key]['provenance'] in PROTECTED for key in ('K', 'distortion'))):
+        return
+    evidence = [f"Device {record['device_id']} approved lens profile {record['profile_name']}",
+                'Profile SHA-256 ' + digest(record)]
+    camera.update(resolution=list(optics['resolution']),
+                  K=value(copy.deepcopy(optics['K']), 'calibrated', evidence),
+                  distortion=value(list(optics['distortion']), 'calibrated', evidence))
+    for key in ('original_K', 'original_distortion'):
+        camera.pop(key, None)
+
+
+def _seed_with_alignment_locks(seed, locks):
+    if not locks:
+        return seed
+    locked = copy.deepcopy(seed)
+    locked['frames']['robot_base'] = copy.deepcopy(locks['base'])
+    locked['cameras'] = [camera for camera in locked['cameras']
+                         if camera['id'] not in ('side', 'wrist') or camera['id'] not in locks]
+    locked['cameras'].extend(copy.deepcopy(locks[name]) for name in ('side', 'wrist') if name in locks)
+    return locked
+
+
+def _inherited_alignment_locks(scene):
+    """Bind existing, usable camera definitions to the immutable Refit source."""
+    from .scene import camera_is_mounted, frame_world, world_pose
+    import numpy as np
+
+    if not scene.get('robot_model') or 'robot_base' not in scene['frames']:
+        return None
+    cameras = {camera['id']: camera for camera in scene['cameras']}
+    side, wrist = cameras.get('side'), cameras.get('wrist')
+    if not all(camera and all(camera[key]['value'] is not None for key in ('K', 'distortion', 'pose'))
+               for camera in (side, wrist)):
+        return None
+    if scene['frames']['robot_base']['transform']['value'] is None:
+        return None
+    if not camera_is_mounted(scene, wrist['frame']):
+        return None
+    optical = scene.get('robot_rig', {}).get('optical_frame')
+    if optical and wrist['frame'] != 'robot_link_' + optical:
+        return None
+    frame = side['frame']
+    while frame is not None:
+        if frame == 'robot_base' or frame.startswith('robot_link_'):
+            return None
+        frame = scene['frames'][frame]['parent']
+    definitions = {'base': scene['frames']['robot_base'], 'side': side, 'wrist': wrist,
+                   'T_world_base': frame_world(scene, 'robot_base').tolist(),
+                   'T_world_side': world_pose(scene, side).tolist()}
+    saved = scene.get('reconstruction_state', {}).get('alignment_locks', {})
+    if all(key in saved for key in definitions):
+        if (any(saved[key] != definitions[key] for key in ('base', 'side', 'wrist'))
+                or any(not np.allclose(saved[key], definitions[key], atol=1e-9, rtol=0)
+                       for key in ('T_world_base', 'T_world_side'))):
+            raise ValueError('Source camera locks differ from its Scene definitions')
+        return copy.deepcopy(saved)
+    return copy.deepcopy(definitions)
+
+
+def _alignment_gate(project, seed, prior, draft, bundle, context, folder):
+    """Advance calibration checkpoints before the environment enters comparison."""
+    from .calibration.side_lock import align_side, robot_view
+    from .scene import camera_is_mounted, frame_world, world_pose
+    from .observations import camera_type, rechecked_blur_images, view_quality_reasons
+    from .validation import alignment_metrics
+    import numpy as np
+
+    state = copy.deepcopy(prior.get('reconstruction_state', {}).get('alignment_locks', {}))
+    cameras = {row['id']: row for row in draft['cameras']}
+    if 'side' in state:
+        if (draft['frames'].get('robot_base') != state['base'] or cameras.get('side') != state['side']
+                or not np.allclose(frame_world(draft, 'robot_base'), state['T_world_base'], atol=1e-9, rtol=0)
+                or not np.allclose(world_pose(draft, cameras['side']), state['T_world_side'], atol=1e-9, rtol=0)):
+            raise ValueError('Stage 1 Robot Base and Side camera are locked')
+    if 'wrist' in state:
+        if (cameras.get('wrist') != state['wrist']
+                or not np.allclose(world_pose(draft, cameras['wrist']), world_pose(prior, state['wrist']),
+                                   atol=1e-9, rtol=0)):
+            raise ValueError('Stage 2 Wrist optical camera is locked')
+        draft['reconstruction_state']['alignment_locks'] = state
+        return 'objects', None
+    # Existing objects keep the original placement, including parent frames.
+    environment = lambda scene: [obj for obj in scene['objects'] if remodelable(scene, obj)]
+    if environment(draft) != environment(prior):
+        raise ValueError('Lock Stage 1 Side TF and Stage 2 Wrist before changing environment objects')
+    for obj in environment(prior):
+        if (obj['pose']['value'] is not None
+                and not np.allclose(world_pose(prior, obj), world_pose(draft, obj), atol=1e-9, rtol=0)):
+            raise ValueError('Environment parent frames cannot move before the camera locks')
+    if 'side' not in state:
+        previous_wrist = next((cam for cam in prior['cameras'] if cam['id'] == 'wrist'), None)
+        if cameras.get('wrist') != previous_wrist:
+            raise ValueError('Lock Stage 1 Side TF before editing the Wrist camera')
+        submission = bundle.get('side_lock', {})
+        if (not isinstance(submission, dict) or set(submission) != {'landmarks', 'reviewed'}
+                or submission['reviewed'] is not True):
+            raise ValueError('Stage 1 requires Side CAD landmarks and visual review of the native overlays')
+        fit = align_side(project, seed, context, submission['landmarks'], folder/'side_lock')
+        if fit['status'] != 'READY_FOR_VISUAL_LOCK':
+            raise ValueError('Stage 1 Side TF remains unresolved: ' + '; '.join(fit['needs']))
+        old_base = draft['frames']['robot_base']
+        preserve(old_base, fit['base'])
+        draft['frames']['robot_base'] = fit['base']
+        if old_side := cameras.get('side'):
+            preserve(old_side, fit['side'])
+            if old_side.get('calibration_quality', {}).get('state') == 'CALIBRATED' and old_side != fit['side']:
+                raise ValueError('Cannot replace independently calibrated Side camera')
+        draft['cameras'] = [cam for cam in draft['cameras'] if cam['id'] != 'side'] + [fit['side']]
+        for obj in environment(prior):
+            if (obj['pose']['value'] is not None
+                    and not np.allclose(world_pose(prior, obj), world_pose(draft, obj), atol=1e-9, rtol=0)):
+                raise ValueError('Leveling the base would move a previously placed environment object')
+        state = {'base': fit['base'], 'side': fit['side'], 'T_world_base': frame_world(draft, 'robot_base').tolist(),
+                 'T_world_side': world_pose(draft, fit['side']).tolist(),
+                 'side_fit': {key: fit[key] for key in ('fit', 'before', 'loo_mean_px', 'loo_max_px',
+                             'source_images', 'profile_sha256')}}
+        next_stage = 'wrist'
+    else:
+        if bundle.get('wrist_lock') is not True:
+            raise ValueError('Stage 2 requires visual approval of the FK-mounted Wrist optical camera')
+        wrist = cameras.get('wrist')
+        if not wrist or not camera_is_mounted(draft, wrist['frame']):
+            raise ValueError('Stage 2 requires a Wrist camera attached to the active Rig')
+        selected = set(context['training_ids']) - set(context.get('reserved_reference_ids', ()))
+        images = project.read_evidence(image_ids=selected, raw_image_ids=context.get('fresh_render_image_ids', ()))['images']
+        rechecked = rechecked_blur_images(project, images)
+        wrist_ids = [row['id'] for row in images if camera_type(row) == 'wrist'
+                     and row.get('q_measured') is not None and not view_quality_reasons(row, rechecked=rechecked)]
+        wrist_context = {**context, 'training_ids': wrist_ids}
+        wrist_trial = robot_view(draft)
+        wrist_trial['cameras'] = [wrist]
+        trial, _ = bind_observations(project, wrist_trial, wrist_context, training_only=True)
+        metrics = alignment_metrics(project, trial, folder/'wrist_lock', {
+            **context['render_options'], 'training_only': True, 'partial_views': True,
+            'silhouette_diagnostics': True})
+        observed = {row['image_id'] for row in metrics['images'] if row['camera_type'] == 'wrist'}
+        if not observed or observed != set(wrist_ids):
+            raise ValueError('Stage 2 Wrist lock needs a valid Native render for each eligible Wrist view')
+        state.update(wrist=wrist, wrist_views=sorted(observed))
+        next_stage = 'objects'
+    draft['reconstruction_state']['alignment_locks'] = state
+    return next_stage, state
+
+
 def bind_device_joint_calibration(project, seed):
-    """Pin the selected device's joint-only correction when creating a Scene."""
+    """Pin the selected device's correction and optional Side lens when creating a Scene."""
     from robot_learning_workbench.robot.effective_profile import (
-        DeviceJointAdapter, configuration_mapping, device_profile_path, load_device_profile)
+        DeviceJointAdapter, configuration_mapping, device_profile_path, device_side_projection,
+        load_device_profile)
     from robot_learning_workbench.robot.registration import bound_configuration
     import numpy as np
 
     state = seed.setdefault('reconstruction_state', {})
-    state.pop('device_joint_calibration', None)
     model = seed.get('robot_model') or {}
     try:
         configuration = bound_configuration(project.root, project.workspace)
@@ -1269,20 +1454,25 @@ def bind_device_joint_calibration(project, seed):
                 else configuration.parent / read(configuration)['inputs']['robot_model'])
         mapping = model.get('mapping') or configuration_mapping(configuration)
         DeviceJointAdapter(record, urdf, np.eye(4), mapping)
+        if 'side_camera' in record:
+            camera_config = configuration.parent / read(configuration)['inputs']['camera_config']
+            device_side_projection(record, read(camera_config)['cameras']['side'])
     except (ImportError, OSError, ValueError, KeyError, TypeError) as error:
         return str(error)
     state['device_joint_calibration'] = record
+    if seed.get('cameras'):
+        apply_device_side_intrinsics(seed)
     return None
 
 
 def run_workspace(project, *, candidate, config, scene_state, refit_only):
     from scene_contract.naming import numbered_path
 
-    from .automation import compare_fitting_scores, fitting_scores, retain_fitting
-    from .candidate import Candidate, WORKSPACE_PIPELINE, require_workspace_candidate
+    from .automation import FITTING_SCORE_BASIS, compare_fitting_scores, fitting_scores, retain_fitting
+    from .candidate import Candidate, WORKSPACE_PIPELINE, require_workspace_candidate, source_revision_at_current_path
     from .object_assets import list_object_assets
     from .validation import alignment_metrics
-    from .visual_evidence import record
+    from .visual_evidence import rebuild_index, record
 
     root = project.root / 'scratch/agent' / candidate
     report_path = root / 'reconstruction.json'
@@ -1296,6 +1486,18 @@ def run_workspace(project, *, candidate, config, scene_state, refit_only):
     state_path = session / 'run.json'
     report = {'candidate': candidate, 'pipeline': WORKSPACE_PIPELINE, 'stages': {}, 'needs': [],
               'physical_verified': False, 'export_status': 'NOT_RUN'}
+    if refit_only:
+        report['fitting_iterations'] = sum(1 for _ in (session/'validations').glob('review_*/visual_review.json'))
+
+    def refresh_evidence(*, finished=False):
+        try:
+            rebuild_index(root, report=report if finished else {**report, 'status': 'RUNNING'})
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            # Evidence presentation can be rebuilt without rerunning the Agent.
+            report['visual_evidence_error'] = str(error)
+        else:
+            report.pop('visual_evidence_error', None)
+
     previous = read(state_path) if state_path.is_file() else {}
     config = dict(config)
     recover_from_files = config.pop('_recover_codex_from_files', False)
@@ -1305,12 +1507,13 @@ def run_workspace(project, *, candidate, config, scene_state, refit_only):
     commit = session / 'validated.json'
     draft_receipt = session / 'draft.json'
     baseline_results = None
+    baseline_comparison = None
     recovering_submission = False
     try:
         fitting = config.get('fitting', {})
         if fitting.get('engine', 'mujoco') == 'mujoco':
             from .rendering import DEFAULT_MUJOCO_RENDERER, configure_if_compatible
-            # B-10 can import MuJoCo during input preparation, before any RGB rendering.
+            # Device calibration can load MuJoCo before any RGB rendering.
             configure_if_compatible(fitting.get('renderer', DEFAULT_MUJOCO_RENDERER))
         if not previous:
             write(root / 'reconstruction-config.yaml', {**config, 'agent_real2sim': True})
@@ -1338,9 +1541,23 @@ def run_workspace(project, *, candidate, config, scene_state, refit_only):
                                               if name in training_ids}
             if context.get('appearance_ids'):
                 seed['reconstruction_state']['appearance_ids'] = context['appearance_ids']
-            if not refit_only:
+            reconstruction = seed['reconstruction_state']
+            relock = config.get('relock_cameras', False)
+            if type(relock) is not bool:
+                raise ValueError('relock_cameras must be true or false')
+            inherited = _inherited_alignment_locks(seed) if refit_only and not relock else None
+            if inherited:
+                reconstruction['alignment_locks'] = inherited
+                context['inherited_alignment_locks'] = True
+            else:
+                reconstruction.pop('alignment_locks', None)
                 if issue := bind_device_joint_calibration(project, seed):
                     context['device_joint_calibration_issue'] = issue
+            profiled = bool(reconstruction.get('device_joint_calibration', {}).get('side_camera')
+                            and seed.get('robot_model'))
+            if refit_only and relock and not profiled:
+                raise ValueError('Relocking Side and Wrist requires an approved Side lens and robot profile')
+            context['device_alignment_workflow'] = bool(inherited or profiled)
             owner.save(seed)
             seed_signature = project.signature(seed)
             catalogue = {row['manifest']: sha(local_path(project.root, row['manifest']))
@@ -1364,7 +1581,9 @@ def run_workspace(project, *, candidate, config, scene_state, refit_only):
                         'inputs': _workspace_files(work / 'inputs'), 'attempts': 0,
                         'config': digest(config)}
             write(state_path, previous)
-        if previous['source_revision'] != owner.info['source_revision'] or previous['config'] != digest(config):
+        if (source_revision_at_current_path(project, previous['source_revision'])
+                != source_revision_at_current_path(project, owner.info['source_revision'])
+                or previous['config'] != digest(config)):
             raise ValueError('Frozen Candidate inputs/configuration changed; use a new Candidate')
         if _workspace_files(work / 'inputs') != previous['inputs']:
             raise ValueError('Immutable experiment inputs changed')
@@ -1401,6 +1620,16 @@ def run_workspace(project, *, candidate, config, scene_state, refit_only):
             return report
         if current != (checkpoint['signature'] if checkpoint else previous['seed_signature']):
             raise ValueError('Candidate changed during its autonomous session')
+        saved_locks = owner.scene.get('reconstruction_state', {}).get('alignment_locks')
+        if previous['context'].get('device_alignment_workflow') and saved_locks:
+            inherited = previous['context'].get('inherited_alignment_locks')
+            if inherited:
+                report['alignment_locks'] = saved_locks
+                report['stages'].update(side_tf={'status': 'INHERITED'}, wrist_alignment={'status': 'INHERITED'})
+            write(work / 'alignment_checkpoint.json', {
+                'next_stage': 'objects' if 'wrist' in saved_locks else 'wrist',
+                'locks': saved_locks, 'source': ('Inherited from source Revision' if inherited
+                                                 else 'Builder-verified alignment checkpoint')})
         # Older sessions cleared the pending pointer on needs_data. Replay only
         # the exact archived submission that still matches the working file.
         if (not refit_only and not checkpoint and not previous.get('submission') and
@@ -1488,7 +1717,8 @@ def run_workspace(project, *, candidate, config, scene_state, refit_only):
                            and not name.startswith(('experiments/', 'review_images/'))}
             experiments = {name: checksum for name, checksum in outputs.items() if name.startswith('experiments/') or name == 'WORKLOG.md'}
             proposal_key = digest([bundle.get('scene'), bundle.get('assets'), bundle.get('landmarks'),
-                                   bundle.get('remove_objects'), bundle.get('needs'), asset_files, experiments, decision])
+                                   bundle.get('remove_objects'), bundle.get('needs'), bundle.get('side_lock'),
+                                   bundle.get('wrist_lock'), asset_files, experiments, decision])
             if proposal_key in reviewed:
                 if session_error:
                     raise session_error
@@ -1512,12 +1742,61 @@ def run_workspace(project, *, candidate, config, scene_state, refit_only):
             write(validation_folder / 'submission.json', bundle)
             metrics = None
             report.pop('selection', None)
+            report.pop('trial_comparison', None)
+            selection_feedback = None
             try:
-                if not (bundle.get('scene') or {}).get('objects'):
+                if not context.get('device_alignment_workflow') and not (bundle.get('scene') or {}).get('objects'):
                     raise ValueError('Create the visible objects and propose a Scene using the supplied RGB; record estimates in needs')
                 prior = owner.scene
-                draft, needs, assets = compile_scene(project, seed, submission, previous['catalogue'], context['memo'],
+                locks = prior.get('reconstruction_state', {}).get('alignment_locks', {})
+                trusted_seed = _seed_with_alignment_locks(seed, locks) if context.get('device_alignment_workflow') else seed
+                draft, needs, assets = compile_scene(project, trusted_seed, submission, previous['catalogue'], context['memo'],
                                                      draft=True, previous_draft=prior)
+                if context.get('device_alignment_workflow'):
+                    try:
+                        next_stage, new_lock = _alignment_gate(project, seed, prior, draft, bundle, context, validation_folder)
+                    except ValueError as error:
+                        if decision not in ('finish', 'needs_data') or session_error:
+                            raise
+                        staged = validation_folder / 'unresolved_alignment_draft.json'
+                        preserve(prior, draft)
+                        write(staged, draft)
+                        relative = staged.relative_to(project.root).as_posix()
+                        report.update(status='PARTIAL_DRAFT', trial_draft=relative, workspace=str(work),
+                                      needs=[*needs, str(error)])
+                        if not (checkpoint or {}).get('signature') and not locks:
+                            checkpoint = _publish_draft(owner, draft_receipt, staged, draft, current, report['needs'])
+                            report['saved_draft'] = checkpoint['scene']
+                        previous.pop('submission', None)
+                        previous.pop('submitted_by', None)
+                        write(state_path, previous)
+                        return report
+                    report['alignment_locks'] = draft['reconstruction_state']['alignment_locks']
+                    if new_lock is not None:
+                        stage = 'side_tf' if next_stage == 'wrist' else 'wrist_alignment'
+                        report['stages'][stage] = {'status':'LOCKED', 'review':validation_folder.name}
+                        preserve(prior, draft)
+                        staged = validation_folder / 'alignment_checkpoint.json'
+                        write(staged, draft)
+                        checkpoint = _publish_draft(owner, draft_receipt, staged, draft, current, needs)
+                        current = checkpoint['signature']
+                        report['saved_draft'] = checkpoint['scene']
+                        refresh_evidence()
+                        if decision in ('finish', 'needs_data') and next_stage == 'wrist':
+                            report.update(status='PARTIAL_DRAFT', workspace=str(work),
+                                          needs=[*needs, 'Complete Wrist optical alignment before placing objects'])
+                        alignment_feedback = {'next_stage': next_stage, 'locks': new_lock,
+                                              'source': 'Builder-verified alignment checkpoint'}
+                        write(work / 'alignment_checkpoint.json', alignment_feedback)
+                        write(work / 'feedback.json', {'status':'ALIGNMENT_CHECKPOINT', **alignment_feedback})
+                        previous.pop('submission', None)
+                        previous.pop('submitted_by', None)
+                        write(state_path, previous)
+                        if session_error:
+                            raise session_error
+                        if report.get('status') == 'PARTIAL_DRAFT':
+                            return report
+                        continue
                 if not any(remodelable(draft, obj) and obj['visual']['type'] != 'unknown' for obj in draft['objects']):
                     raise ValueError('Submit usable visual geometry for at least one environment object')
                 report['needs'] = needs
@@ -1600,18 +1879,21 @@ def run_workspace(project, *, candidate, config, scene_state, refit_only):
                 report['needs'].extend(view_coverage_issues(metrics['images'], {
                     row['id']: row.get('observed_objects') or [] for row in project.read_evidence(resolve=False)['images']}))
                 scores = fitting_scores(metrics)
-                prior_scores = None if refit_only else checkpoint.get('scores')
-                before_scene = seed if refit_only else prior
-                if refit_only or (prior_scores and (checkpoint.get('score_basis') != 'per-metric-evidence/1'
-                        or draft.get('derived_observations') != prior.get('derived_observations'))):
+                prior_scores = (checkpoint or {}).get('scores')
+                before_scene = prior if prior_scores or not refit_only else trusted_seed
+                if (refit_only and not prior_scores) or (prior_scores and (
+                        checkpoint.get('score_basis') != FITTING_SCORE_BASIS
+                        or draft.get('derived_observations') != before_scene.get('derived_observations'))):
                     baseline, _ = bind_observations(project, before_scene, context)
                     if 'derived_observations' in draft:
                         baseline['derived_observations'] = draft['derived_observations']
                     signature = project.signature(baseline)
-                    if not refit_only or baseline_results is None or baseline_results.get('input_signature') != signature:
-                        baseline_results = alignment_metrics(project, baseline, validation_folder / 'baseline', options)
+                    if baseline_results is None or baseline_results.get('input_signature') != signature:
+                        baseline_comparison = validation_folder / 'baseline'
+                        baseline_results = alignment_metrics(project, baseline, baseline_comparison, options)
                     baseline_results['validation_guards_selection'] = metrics['validation_guards_selection']
                     prior_scores = fitting_scores(baseline_results)
+                retain_previous = False
                 if prior_scores:
                     from .observations import landmark_geometry_digest
                     current_geometry = {obj['id']:landmark_geometry_digest(obj) for obj in draft['objects']}
@@ -1621,17 +1903,29 @@ def run_workspace(project, *, candidate, config, scene_state, refit_only):
                     report['needs'].extend(report['selection']['warnings'])
                     if report['selection']['status'] in ('REGRESSED', 'INCOMPARABLE'):
                         issues.append(report['selection']['reason'])
-                    if (refit_only and report['selection']['status'] == 'NO_CHANGE'
-                            and all(draft.get(key) == seed.get(key) for key in (
-                                'objects', 'cameras', 'frames', 'lights', 'geometry_constraints', 'derived_observations'))):
-                        issues.append('No Scene refinement was proposed')
+                    retain_previous = report['selection']['status'] == 'NO_CHANGE'
+                    selection_feedback = {key: report['selection'][key] for key in (
+                        'status', 'reason', 'summary', 'warnings', 'local_tradeoffs_px', 'train_pixels', 'comparison_pixels')}
+                    feedback = {'status': report['selection']['status'], 'review': validation_folder.name,
+                                'selection': selection_feedback}
+                    write(validation_folder / 'selection.json', report['selection'])
+                    write(work / 'feedback.json', feedback)
+                write(validation_folder/'visual_review.json', {
+                    'comparison': comparison.relative_to(root).as_posix(),
+                    'status': report.get('selection', {}).get('status', 'BASELINE' if scores else 'NOT_VERIFIED'),
+                })
+                if refit_only:
+                    report['fitting_iterations'] += 1
+                    write(report_path, {**report, 'status': 'RUNNING'})
+                refresh_evidence()
                 if not scores:
                     report['needs'].append('No comparable Native observation; saved as a visual draft')
                 partial = incomplete or bool(required - rendered) or not scores
-                if issues and partial:
+                if (issues and partial) or retain_previous:
                     write(validation_folder / 'bound_draft.json', draft)
                     report['trial_draft'] = (validation_folder / 'bound_draft.json').relative_to(project.root).as_posix()
-                if not issues and (not refit_only or partial):
+                if (not issues and not retain_previous
+                        and (not refit_only or partial or decision in ('checkpoint', 'needs_data'))):
                     staged = validation_folder / 'bound_draft.json'
                     write(staged, draft)
                     write(receipts_path, receipts)
@@ -1644,6 +1938,38 @@ def run_workspace(project, *, candidate, config, scene_state, refit_only):
                     issues.append('Inspect the Builder feedback and refine the saved Scene or finish with remaining uncertainty.')
                 if issues:
                     raise ValueError(' | '.join(issues))
+                if retain_previous:
+                    # Preserve the trial images in its review directory and finish with
+                    # the previous Scene and the metrics that actually belong to it.
+                    report['trial_comparison'] = comparison.relative_to(owner.root).as_posix()
+                    draft, retained_needs = bind_observations(project, before_scene, context)
+                    signature = project.signature(draft)
+                    retained_key = digest([signature, options])
+                    reused = True
+                    if baseline_results is not None and baseline_results.get('input_signature') == signature:
+                        metrics, comparison = baseline_results, baseline_comparison
+                    elif retained_key in comparison_cache:
+                        comparison, cached = comparison_cache[retained_key]
+                        metrics = copy.deepcopy(cached)
+                    else:
+                        reused = False
+                        comparison = validation_folder / 'retained'
+                        metrics = alignment_metrics(project, draft, comparison, options)
+                    metrics['validation_guards_selection'] = bool(context['comparison_ids'])
+                    rendered = {row['image_id'] for row in metrics['images']}
+                    report['stages']['native_comparison'].update(
+                        views=len(rendered), comparison=comparison.relative_to(owner.root).as_posix(),
+                        render_reused=reused)
+                    report['retained_previous_scene'] = True
+                    report['needs'].extend([*retained_needs, *metrics.get('needs', [])])
+                    partial = bool(required - rendered) or not fitting_scores(metrics)
+                    if partial:
+                        report['needs'].append('Retained Scene has incomplete Native observations')
+                    try:
+                        validate(draft, project.root, complete=True)
+                    except ValueError as error:
+                        partial = True
+                        report['needs'].append('Retained Scene Native package readiness: ' + str(error))
             except InterruptedError:
                 raise
             except (ValueError, KeyError, TypeError, RuntimeError, OSError, ImportError, subprocess.SubprocessError) as error:
@@ -1662,6 +1988,8 @@ def run_workspace(project, *, candidate, config, scene_state, refit_only):
                                    for name, rows in outcomes.items()}
                             for kind, outcomes in report['selection'].get('changes', {}).items()}
                         feedback['comparison_status'] = report['selection']['status']
+                        if selection_feedback:
+                            feedback['selection'] = selection_feedback
                     previews = {}
                     for row in feedback['views']:
                         name = identifier(row['image_id'])
@@ -1771,6 +2099,7 @@ def run_workspace(project, *, candidate, config, scene_state, refit_only):
                     write(commit, receipt)
             if best:
                 report['selected_checkpoint'] = str(best)
+        refresh_evidence(finished=True)
         write(report_path, report)
         status = report.get('status', 'FAILED')
         project.update(status=status, stage='CHECKPOINT' if status == 'DRAFT_READY' else project.state.get('stage'),

@@ -116,13 +116,12 @@ def save_materials(arguments):
 
 def _execution_metadata(project,record):
     """Catalog integrity is limited to metadata; Prepare verifies all assets."""
-    from ..data.native import file_sha256
-    from real2sim_builder.files import read
+    from real2sim_builder.files import read, sha
     scene=(project.root/record['path']/'scene.json').resolve()
     manifest=scene.parent/'manifest.json'
-    if file_sha256(manifest)!=record['manifest_sha256']:raise ValueError('Registered Manifest hash changed')
+    if sha(manifest)!=record['manifest_sha256']:raise ValueError('Registered Manifest hash changed')
     scene_files=[row for row in read(manifest)['files'] if row['path']=='scene.json']
-    if len(scene_files)!=1 or file_sha256(scene)!=scene_files[0]['sha256']:
+    if len(scene_files)!=1 or sha(scene)!=scene_files[0]['sha256']:
         raise ValueError('Registered scene.json hash changed or is missing from Manifest')
     metadata=read(scene)
     if (metadata['scene_id'],metadata['revision'])!=(record['scene_id'],record['revision']):raise ValueError('Registered Scene identity changed')
@@ -139,14 +138,19 @@ def _registered_scene_path(project, record):
         return None
 
 
-def execution_scenes(workspace, *, mode='pose'):
+def execution_scenes(workspace, *, mode='pose', project_path=None):
     import time
     begin=time.monotonic_ns()
     from ..scene_preparation import catalog_projects
     from real2sim_builder.files import read
 
+    if project_path is None:
+        projects = catalog_projects(workspace)
+    else:
+        from real2sim_builder.project import Project
+        projects = (Project(project_path, read_only=True),)
     rows=[]
-    for project in catalog_projects(workspace):
+    for project in projects:
         for record in catalog_rows(project.info,'execution_packages'):
             try:
                 scene=_registered_scene_path(project,record)
@@ -186,17 +190,37 @@ def execution_scenes(workspace, *, mode='pose'):
             rows.append({'name':project.info['name'],'revision':record['revision'],'project':str(project.root),
                          'project_id':project.info['id'],'scene_id':record['scene_id'],'scene':str(scene),
                          'engines':sorted(configs),'engine_config':configs,'manifest_sha256':record['manifest_sha256'],
-                         'valid':valid,'reason':reason,'asset_integrity':'CHECKED_AT_PREPARE'})
+                         'valid':valid,'reason':reason,'readiness':record.get('execution_readiness', {}),
+                         'asset_integrity':'CHECKED_AT_PREPARE'})
+            if previous := record.get('previous_path'):
+                rows[-1]['previous_scene'] = str(project.root / previous / 'scene.json')
     return {'scenes':rows,'catalog_ms':(time.monotonic_ns()-begin)/1e6}
+
+
+def _resolve_device_model(project, configured):
+    """Recover a missing content-addressed export from the pinned rig's verified source."""
+    from real2sim_builder.evidence import load_robot_rig, resolve_robot_rig_manifest
+    path = Path(configured)
+    selection = project.info.get('robot_rig') or {}
+    if path.exists() or not selection.get('sha256'):
+        return configured
+    asset = next((parent for parent in path.parents if parent.parent.name == 'assets'), None)
+    if asset is None or len(asset.name) != 64:
+        return configured
+    manifest = resolve_robot_rig_manifest(project, selection['path'], selection['sha256'])
+    rig = load_robot_rig(manifest)
+    if rig['source_robot_sha256'] == asset.name:
+        return str(manifest.parent / rig['source_robot'])
+    return configured
 
 
 def real_sim_setup(workspace,project,scene,engine):
     import time
     begin=time.monotonic_ns()
     from real2sim_builder.project import Project
-    from real2sim_builder.files import read
+    from real2sim_builder.files import read, relocated_export_path
     from ..robot.registration import bound_configuration
-    project=Project(project,read_only=True);scene=Path(scene).resolve();engine_key='isaac'if engine=='isaaclab'else engine
+    project=Project(project,read_only=True);scene=relocated_export_path(Path(scene).resolve()).resolve();engine_key='isaac'if engine=='isaaclab'else engine
     matches=[r for r in catalog_rows(project.info,'execution_packages') if _registered_scene_path(project,r)==scene]
     if len(matches)!=1:raise ValueError('Choose a registered executable Scene Package')
     registered=matches[0];_execution_metadata(project,registered)
@@ -209,6 +233,7 @@ def real_sim_setup(workspace,project,scene,engine):
     data=read(config);keys=('device_profile','calibration_profile','leader_device_profile','leader_calibration_profile','camera_config','robot_model','source_robot_model');inputs={k:str((config.parent/v).resolve())for k,v in data['inputs'].items()if k in keys}
     required={'device_profile','calibration_profile','camera_config','robot_model'}
     if not required<=inputs.keys():raise ValueError('Follower의 Model/Precision/Camera 구성을 확인하세요.')
+    inputs['robot_model'] = _resolve_device_model(project, inputs['robot_model'])
     settings=(project.root/settings_path).resolve()
     if not settings.is_relative_to(project.root):raise ValueError('Scene engine settings escaped selected Project')
     values=read(settings)
@@ -252,7 +277,8 @@ def execute(operation,arguments):
         from real2sim_builder.capture_archive import remove_captures
         from real2sim_builder.project import Project
         project=Project(arguments['path'])
-        removed=remove_captures(project,arguments.get('captures',()),missing=arguments.get('missing',False))
+        removed=remove_captures(project,arguments.get('captures',()),missing=arguments.get('missing',False),
+                               permanent=arguments.get('permanent',False))
         return {**catalog(project.root,arguments.get('workspace')),'capture_removal':removed}
     if operation=='session_materials':return save_materials(arguments)
     if operation=='session_robot_rig':

@@ -76,7 +76,7 @@ class PrecisionPage(QWidget):
         simulation.setFixedWidth(300)
         cards.addWidget(simulation,0,Qt.AlignmentFlag.AlignTop)
         sim_layout = QVBoxLayout(simulation)
-        hint = QLabel('B-10 등 검토한 프로필을 선택한 장치의 Sim 기본값으로 저장합니다.')
+        hint = QLabel('검토한 관절 보정 프로필을 선택한 장치의 Sim 기본값으로 저장합니다.')
         hint.setWordWrap(True)
         sim_layout.addWidget(hint)
         self.approve_effective = QPushButton('Sim 관절 보정 JSON 승인')

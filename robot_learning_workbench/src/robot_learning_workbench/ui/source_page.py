@@ -1,9 +1,9 @@
 """Live Leader → Simulation Source collection with saved YAML and R03 commands."""
 from pathlib import Path
 import hashlib
-from PyQt6.QtCore import Qt,QUrl
+from PyQt6.QtCore import QLocale,Qt,QUrl
 from PyQt6.QtGui import QImage,QPixmap,QShortcut,QKeySequence,QDesktopServices
-from PyQt6.QtWidgets import QWidget,QVBoxLayout,QHBoxLayout,QLabel,QPushButton,QComboBox,QScrollArea,QSplitter,QGridLayout,QPlainTextEdit
+from PyQt6.QtWidgets import QWidget,QVBoxLayout,QHBoxLayout,QLabel,QPushButton,QComboBox,QScrollArea,QSplitter,QGridLayout,QPlainTextEdit,QCheckBox
 from .jobs import BackendJob
 from .session_client import SessionClient
 from .source_settings import SourceSettings
@@ -14,12 +14,18 @@ class SourcePage(QWidget):
     def __init__(self,python,modules,workspace,parent=None):
         super().__init__(parent);self.stage='source';self.workspace=Path(workspace);self.modules=str(modules)
         self.ready=None;self.busy=False;self.apply_cancelled=False;self.start_after_prepare=False;self.contexts={};self.saved=set();self.pending_commands=set();self.last_error=None
+        self.episode_number = None
+        self.speech = None
         self.engine=QComboBox(self);self.engine.addItems(['mujoco','isaaclab'])
         self.client=SessionClient(python,modules,self);self.client.received.connect(self.received);self.client.preview.connect(self.show_preview);self.client.error.connect(self.show_error);self.client.terminal.connect(self.ended)
         layout=QVBoxLayout(self);layout.setContentsMargins(0,0,0,0)
         self.splitter=QSplitter(Qt.Orientation.Horizontal);layout.addWidget(self.splitter)
         self.viewer=QWidget();self.viewer.setObjectName('workspaceCanvas');viewer=QVBoxLayout(self.viewer);viewer.setContentsMargins(0,0,0,0);viewer.setSpacing(4);self.splitter.addWidget(self.viewer)
         actions=QHBoxLayout();viewer.addLayout(actions);self.state=QLabel('Recipe를 불러오거나 Scene을 선택하고 Script를 저장하세요.');self.state.setWordWrap(True);actions.addWidget(self.state,1)
+        self.voice = QCheckBox('음성 안내')
+        self.voice.setChecked(True)
+        self.voice.toggled.connect(self.voice_toggled)
+        actions.addWidget(self.voice)
         self.start_button=QPushButton('데모 기록 시작');self.start_button.setObjectName('primaryAction');actions.addWidget(self.start_button)
         self.cancel_button=QPushButton('중단');self.cancel_button.setObjectName('stopAction');actions.addWidget(self.cancel_button)
         controls=QHBoxLayout();viewer.addLayout(controls);self.commands={}
@@ -80,7 +86,9 @@ class SourcePage(QWidget):
             self.show_error('적용 중 Script가 변경되었습니다. 저장 및 적용을 다시 누르세요.');self.buttons();return
         if result.get('runnable'):
             self.ready=result;self.state.setText('실행 준비됨 · '+self.editor.path.name)
-            scene=result['plan']['resolved_inputs']['scene'];self.log.appendPlainText('실행 Scene · '+scene['path'])
+            from .pipeline_scripts import prepared_scene_log
+            if message := prepared_scene_log(result['plan']):
+                self.log.appendPlainText(message)
         else:self.show_error(result.get('reason','실행 준비가 되지 않았습니다.'))
         self.buttons()
         if start and self.ready is not None:self.start_run()
@@ -90,6 +98,8 @@ class SourcePage(QWidget):
         if any(page is not self and page.active()for page in [*getattr(self.window(),'workflows',{}).values(),*getattr(self.window(),'sessions',{}).values()]):self.show_error('다른 실행을 종료한 뒤 시작하세요.');return
         if self.ready is None:self.apply_script(self.editor.path,start=True);return
         self.contexts.clear();self.saved.clear();self.pending_commands.clear();self.last_error=None;self.state.setText('Simulation과 Leader 연결 중…')
+        self.episode_number = None
+        self.stop_speech()
         for name,view in self.previews.items():view.clear();view.setText(name+' · 연결 중')
         try:self.client.start_prepared(self.editor.path,self.ready);self.viewer.setFocus()
         except Exception as error:self.ready=None;self.show_error(str(error))
@@ -99,28 +109,91 @@ class SourcePage(QWidget):
         if not self.commands[kind].isEnabled():return
         try:
             command_id=self.client.send(kind,{'reason':'user'}if kind=='discard'else{},context=self.contexts[0]);self.pending_commands.add(command_id)
+            self.progress_text.setText('에피소드 저장 중…' if kind == 'save' else '에피소드 폐기 요청…')
             self.contexts.clear();self.buttons()
         except Exception as error:self.show_error(str(error))
 
     def cancel_run(self):
+        self.stop_speech()
         self.apply_cancelled=True;self.start_after_prepare=False;self.ready=None;self.client.cancel();self.buttons()
         if self.client.active():self.state.setText('중단 요청 · Leader와 Simulation 정리를 기다립니다.')
 
     def received(self,event):
         kind=event['kind'];payload=event['payload']
-        if kind=='status'and 'episode_id'in payload:
+        if kind == 'status' and 'source_phase' in payload.get('progress', {}):
+            self.source_progress(payload['progress'])
+        elif kind=='status'and 'episode_id'in payload:
             self.contexts[payload.get('env_index',0)]=payload
-            self.progress_text.setText('이번 실행 저장 '+str(len(self.saved))+' Episode · '+str(payload['episode_id'])+' · '+str(payload.get('tick',0))+' frame')
+            episode = f'에피소드 {self.episode_number}' if self.episode_number is not None else payload['episode_id']
+            if not self.pending_commands:
+                self.progress_text.setText(f'{episode} 기록 중 · {payload.get("tick",0)} 프레임 · 이번 실행 저장 {len(self.saved)}개')
             self.state.setText('기록 중 · '+self.editor.path.name)
         elif kind=='episode_committed':
+            first = payload['episode_id'] not in self.saved
             self.saved.add(payload['episode_id']);self.contexts.clear();self.log.appendPlainText('저장됨 · '+payload['episode_id'])
-            self.progress_text.setText('이번 실행 저장 '+str(len(self.saved))+' Episode')
+            if first and self.episode_number is not None:
+                self.progress_text.setText(f'에피소드 {self.episode_number} 저장 완료 · 이번 실행 저장 {len(self.saved)}개')
+                self.speak_source('Saved.')
         elif kind=='log':self.log.appendPlainText(payload.get('message',''))
         elif kind=='error':self.show_error(payload.get('message',str(payload)))
         elif kind=='command_ack'and payload.get('status')in('completed','rejected'):
+            pending = payload['command_id'] in self.pending_commands
             self.pending_commands.discard(payload['command_id'])
-            if payload['status']=='rejected':self.show_error(payload.get('reason','명령 거부'))
+            if payload['status']=='rejected':
+                self.show_error(payload.get('reason','명령 거부'))
+                if pending:
+                    self.speak_source('Rejected.')
         self.buttons()
+
+    def source_progress(self, progress):
+        if self.client.cancel_requested:
+            return
+        number = progress['source_episode_number']
+        self.episode_number = number
+        phase = progress['source_phase']
+        self.contexts.clear()
+        if phase == 'resetting':
+            self.progress_text.setText(f'에피소드 {number} · 환경 초기화 중…')
+            self.speak_source('Resetting.')
+        elif phase == 'recording':
+            self.progress_text.setText(f'에피소드 {number} 기록 시작')
+            self.speak_source(f'Episode {number}.')
+        elif phase == 'discarded':
+            self.progress_text.setText(f'에피소드 {number} 폐기 완료 · 다시 기록합니다.')
+            self.speak_source('Discarded.')
+
+    def speak_source(self, message):
+        if not self.voice.isChecked() or self.client.cancel_requested:
+            return
+        if self.speech is None:
+            try:
+                from PyQt6.QtTextToSpeech import QTextToSpeech
+                engines = [name for name in QTextToSpeech.availableEngines() if name != 'mock']
+                if engines:
+                    speech = QTextToSpeech(engines[0], self)
+                    locale = next((loc for loc in speech.availableLocales()
+                                   if loc.language() == QLocale.Language.English), None)
+                    if locale is not None:
+                        speech.setLocale(locale)
+                        self.speech = speech
+                    else:
+                        speech.deleteLater()
+            except ImportError:
+                pass
+        if self.speech is None or self.speech.state() == self.speech.State.Error:
+            self.voice.setToolTip('이 환경에서 영어 음성 안내를 사용할 수 없습니다.')
+            self.voice.setEnabled(False)
+            self.voice.setChecked(False)
+        else:
+            self.speech.enqueue(message)
+
+    def stop_speech(self):
+        if self.speech is not None:
+            self.speech.stop(self.speech.BoundaryHint.Immediate)
+
+    def voice_toggled(self, enabled):
+        if not enabled:
+            self.stop_speech()
 
     def show_preview(self,name,raw):
         if name in self.previews:
@@ -133,6 +206,8 @@ class SourcePage(QWidget):
     def show_error(self,message):self.last_error=message;self.state.setText(message);self.log.appendPlainText(message)
 
     def ended(self,status):
+        if status != 'completed':
+            self.stop_speech()
         self.ready=None;self.contexts.clear();self.pending_commands.clear();self.state.setText('실행 종료 · '+status+' · 저장 '+str(len(self.saved))+' Episode'+(' · '+self.last_error if status=='failed'and self.last_error else''))
         for view in self.previews.values():view.clear();view.setText('실행 종료')
         self.buttons()

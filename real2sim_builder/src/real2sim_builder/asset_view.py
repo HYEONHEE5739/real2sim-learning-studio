@@ -59,7 +59,8 @@ def library_action(project,action,**args):
     if action=='preview':return load_asset_view(project,args['manifest'])
     if action=='register':return register_object_asset(project,args['path'],asset_id=args['asset_id'])
     if action=='publish':return publish_object_asset(project,args['manifest'])
-    if action=='archive':return archive_object_asset(project,args['manifest'])
+    if action in ('archive', 'delete'):
+        return archive_object_asset(project, args['manifest'], permanent=action == 'delete')
     if action in('instantiate','assign'):
         candidate=Candidate(project,args['candidate'])if (project.root/'scratch/agent'/args['candidate']/'candidate.json').exists()else Candidate.create(project,args['candidate'])
         candidate.require_open()

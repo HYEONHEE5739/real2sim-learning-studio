@@ -8,7 +8,8 @@ def stage_support(stage: str) -> dict:
     if stage=='precision_session':return {'runnable':True,'reason':'수동 기준 자세 Raw 측정·Fit·Review·새 Profile 저장/명시 적용. 모터 Goal/Torque 없음.'}
     if stage in ('scene_capture','sdk_calibration','capture_session','paired_session','teleoperation','annotation','datagen','simulation_evaluation','train','offline_validation','hub_download','hub_upload'):
         return {'runnable':True,'reason':'지원 입력 검증 후 실행; 엔진 초기화는 실행 시 확인'}
-    if stage in ('capture','precision_calibration','real_evaluation','real_sim'):return {'runnable':True,'reason':'오프라인 보존 자료/SDK 설정 검사만 실행합니다. 실제 장치/모터/카메라를 연결하지 않습니다.'}
+    if stage=='real_evaluation':return {'runnable':True,'reason':'실물 관측과 정책 추론 · execute 모드는 명령 매핑과 명시 시작이 필요합니다'}
+    if stage in ('capture','precision_calibration','real_sim'):return {'runnable':True,'reason':'오프라인 보존 자료/SDK 설정 검사만 실행합니다. 실제 장치/모터/카메라를 연결하지 않습니다.'}
     if stage=='source':return {'runnable':True,'reason':'Recorded Target Stream 또는 Live Leader 읽기 → Simulation Source. 실제 Follower 명령 없음.'}
     return {'runnable':False,'reason':'이 단계의 실행 Runner는 구현·검증되지 않았습니다. 직접 API 기능과 구분합니다.'}
 
@@ -79,7 +80,10 @@ def prepared(path: str,modules: str) -> dict:
 
             adapter,_=pipeline_joint_adapter(plan, precision_mapper=device.precision_mapper)
             RealPolicyCalibrationAdapter(adapter, device.precision_mapper)
-        return {**support,'state':'runtime_ready','reason':'실물 읽기 전용 · Goal/Torque 쓰기 없음 · 실물 팔 구동 금지','plan':plan.summary(),'prepared_sha256':plan.sha256,'recipe_sha256':plan.recipe_sha256}
+        execute = plan.stage == 'real_evaluation' and plan.effective_settings['execution'].get('mode') == 'execute'
+        reason = ('실물 정책 명령 매핑 확인 · 시작 전 현장 안전 확인 필요' if execute
+                  else '실물 읽기 전용 · Goal/Torque 쓰기 없음')
+        return {**support,'state':'runtime_ready','reason':reason,'plan':plan.summary(),'prepared_sha256':plan.sha256,'recipe_sha256':plan.recipe_sha256}
     if plan.stage=='teleoperation':
         if plan.effective_settings['execution']['mode']=='fake_all':
             from ..robot.teleoperation import fake_device
@@ -201,7 +205,11 @@ def execute(request: dict) -> dict:
         return create_repository(**args)
     if op=='source_scenes':
         from ..scene_preparation import list_scenes
-        return {'scenes':list_scenes(args['workspace'])}
+        result = {'scenes': list_scenes(args['workspace'])}
+        if args.get('include_revisions'):
+            from .pipeline_inputs import scenes
+            result['revisions'] = scenes(args['workspace'])['scenes']
+        return result
     if op=='pipeline_task':
         from .pipeline_inputs import scene_task
         return scene_task(**args)
@@ -276,9 +284,30 @@ def execute(request: dict) -> dict:
 
 def main():
     import contextlib
+    import importlib.util
+    import subprocess
     from ..data.native import plain
     try:
-        request=json.loads(sys.stdin.read())
+        raw = sys.stdin.read()
+        request = json.loads(raw)
+        if request.get('operation') in ('prepare', 'start', 'pipeline_task') and importlib.util.find_spec('pxr') is None:
+            op = request['operation']
+            arguments = request['arguments']
+            if op == 'pipeline_task':
+                isaac = arguments['engine'] == 'isaaclab'
+            else:
+                from ..recipe import read_recipe
+                spec = read_recipe(arguments['path']).spec
+                isaac = spec.engine == 'isaaclab' and spec.stage in ('source','annotation','datagen','simulation_evaluation')
+            if isaac:
+                from real2sim_builder.cameras import isaac_usd_environment
+                # USD shared-library paths are read when the interpreter starts.
+                env = isaac_usd_environment()
+                import os
+                if env.get('PYTHONPATH') == os.environ.get('PYTHONPATH'):
+                    raise RuntimeError('NEEDS_RUNTIME: Isaac OpenUSD could not be loaded')
+                return subprocess.run([sys.executable, '-B', '-m', 'robot_learning_workbench.ui.operations'],
+                                      input=raw, text=True, env=env).returncode
         with contextlib.redirect_stdout(sys.stderr):result=execute(request)
         print(json.dumps({'ok':True,'result':plain(result)},ensure_ascii=False));return 0
     except Exception as error:

@@ -69,3 +69,34 @@ def test_changed_registered_manifest_is_not_a_normal_selectable_scene(tmp_path):
     manifest=out/'manifest.json';manifest.write_text(manifest.read_text()+'\n')
     rows=execution_scenes(workspace)['scenes']
     assert not rows or all(r.get('valid')is False and r.get('reason')for r in rows),'Changed package still appears as a normal Scene'
+
+
+def test_relocated_export_keeps_historical_locators_and_manifest_identity(tmp_path):
+    from real2sim_builder.files import relocated_export_path, sha
+    from real2sim_builder.project import Project
+    from real2sim_builder.registration import register_export
+    from real2sim_builder.scene import local_path
+    from robot_learning_workbench.recipe import _resolve
+    from types import SimpleNamespace
+
+    workspace, project = export_project(tmp_path)
+    old = project.root/'scratch/agent/auto_001/exports/review'
+    identity = export_revision(project, destination=old, revision='auto_001-review', allow_unvalidated=True)
+    current = project.root/'exports'/identity.revision
+    old.rename(current)
+    info = read(project.root/'project.yaml')
+    entry, = info['execution_packages']
+    entry.update(previous_path=entry['path'], path=current.relative_to(project.root).as_posix())
+    write(project.root/'project.yaml', info)
+    assert not old.exists()
+    assert relocated_export_path(old/'scene.json') == current/'scene.json'
+    assert local_path(project.root, str((old/'scene.json').relative_to(project.root))) == current/'scene.json'
+    assert _resolve(SimpleNamespace(base_dir=project.root), str(old/'scene.json')) == current/'scene.json'
+    register_export(Project(project.root), current)
+    row, = execution_scenes(workspace)['scenes']
+    assert row['previous_scene'] == str(old/'scene.json')
+    assert row['scene'] == str(current/'scene.json')
+    assert sha(current/'manifest.json') == identity.manifest_sha256
+    (current/'manifest.json').write_text('{}')
+    with pytest.raises(ValueError, match='identity changed'):
+        relocated_export_path(old/'scene.json')

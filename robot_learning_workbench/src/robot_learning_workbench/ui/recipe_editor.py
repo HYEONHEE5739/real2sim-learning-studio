@@ -1,8 +1,10 @@
 """Saved Recipe editor state. A buffer is never a runnable configuration."""
 from pathlib import Path
 import yaml
-from PyQt6.QtCore import pyqtSignal
-from PyQt6.QtWidgets import QWidget,QVBoxLayout,QPlainTextEdit,QLabel
+from PyQt6.QtCore import Qt,pyqtSignal,QRegularExpression
+from PyQt6.QtGui import QColor,QSyntaxHighlighter,QTextCharFormat
+from PyQt6.QtWidgets import QWidget,QVBoxLayout,QPlainTextEdit,QLabel,QDialog,QDialogButtonBox
+from .theme import COLORS
 
 
 class RecipeEditor(QWidget):
@@ -13,8 +15,12 @@ class RecipeEditor(QWidget):
         self.text.textChanged.connect(self.edited)
     def edited(self):
         self.dirty=True;self.state='편집 중';self.label.setText('편집 중 — 저장한 뒤 검사하세요');self.changed.emit()
-    def load(self,path):
-        self.path=Path(path).resolve();self.text.setPlainText(self.path.read_text());self.dirty=False;self.state='저장됨';self.label.setText('저장됨 · '+self.path.name)
+    def load(self, path, *, text=None):
+        self.path = Path(path).resolve()
+        self.text.setPlainText(self.path.read_text() if text is None else text)
+        self.dirty = False
+        self.state = '저장됨'
+        self.label.setText('저장됨 · ' + self.path.name)
     def data(self):
         result=yaml.safe_load(self.text.toPlainText())
         if not isinstance(result,dict):raise ValueError('Recipe는 YAML mapping이어야 합니다')
@@ -38,3 +44,57 @@ class RecipeEditor(QWidget):
             raise ValueError('보존 자료입니다. 다른 이름으로 저장하세요')
         target.parent.mkdir(parents=True,exist_ok=True);target.write_text(self.text.toPlainText())
         self.path=target;self.dirty=False;self.state='저장됨';self.label.setText('저장됨 · '+target.name);self.changed.emit()
+
+
+class RecipeSyntaxHighlighter(QSyntaxHighlighter):
+    """Give standalone comments and mapping keys distinct colors in Recipe YAML."""
+    def __init__(self, document):
+        super().__init__(document)
+        self.rules = (
+            (QRegularExpression(r'^\s*#.*$'), self.foreground(COLORS['muted'])),
+            (QRegularExpression(r'^\s*(?:-\s+)?([\w.-]+)(?=:(?:\s|$))'),
+             self.foreground(COLORS['accent'])),
+        )
+
+    @staticmethod
+    def foreground(color):
+        style = QTextCharFormat()
+        style.setForeground(QColor(color))
+        return style
+
+    def highlightBlock(self, text):
+        for pattern, style in self.rules:
+            match = pattern.match(text)
+            if match.hasMatch():
+                group = pattern.captureCount()
+                self.setFormat(match.capturedStart(group), match.capturedLength(group), style)
+                break
+
+
+class RecipeEditorDialog(QDialog):
+    def __init__(self, parent, save_and_apply):
+        super().__init__(parent)
+        self.setWindowTitle('Recipe · YAML 편집')
+        self.setWindowFlag(Qt.WindowType.WindowMaximizeButtonHint)
+        self.resize(960, 680)
+        layout = QVBoxLayout(self)
+        self.editor = RecipeEditor(self)
+        self.highlighter = RecipeSyntaxHighlighter(self.editor.text.document())
+        layout.addWidget(self.editor, 1)
+        buttons = QDialogButtonBox(self)
+        close_button = buttons.addButton('닫기', QDialogButtonBox.ButtonRole.RejectRole)
+        self.save_button = buttons.addButton('저장 및 적용', QDialogButtonBox.ButtonRole.ActionRole)
+        self.save_button.setObjectName('primaryAction')
+        for button in (close_button, self.save_button):
+            button.setAutoDefault(False)
+        buttons.rejected.connect(self.close)
+        self.save_button.clicked.connect(save_and_apply)
+        layout.addWidget(buttons)
+
+    def show_error(self, message):
+        if self.isVisible():
+            self.editor.label.setText(message)
+
+    def set_busy(self, busy):
+        self.editor.setEnabled(not busy)
+        self.save_button.setEnabled(not busy)

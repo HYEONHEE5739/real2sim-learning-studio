@@ -37,6 +37,12 @@ def green_pixels(rgb):
 
 def test_source_preview_and_mp4_hide_tool_marker_with_one_render_per_camera(tmp_path,monkeypatch):
     model,data,binding=marker_model();before=data.site_xpos[binding.eef_id].copy()
+    from real2sim_builder.rendering import mujoco_display_rgb
+    option = mujoco.MjvOption()
+    option.sitegroup[:] = 0
+    with mujoco.Renderer(model, height=480, width=640) as renderer:
+        renderer.update_scene(data, camera='wrist', scene_option=option)
+        expected = mujoco_display_rgb(renderer.render())
     rgba=model.site_rgba.copy();run=tmp_path/'run';run.mkdir()
     renders=[];render=mujoco.Renderer.render
     def counted(renderer,*args,**kwargs):renders.append(True);return render(renderer,*args,**kwargs)
@@ -49,6 +55,8 @@ def test_source_preview_and_mp4_hide_tool_marker_with_one_render_per_camera(tmp_
             metadata,ppm=read_preview_frame(run,camera)
             preview=np.frombuffer(ppm.split(b'\n255\n',1)[1],np.uint8).reshape(480,640,3)
             assert green_pixels(preview)==0,'tool0 leaked into the Source preview'
+            if camera == 'wrist':
+                np.testing.assert_array_equal(preview, expected)
             assert metadata['frame_index']==1
             with av.open(str(path))as container:frames=list(container.decode(video=0))
             assert len(frames)==2

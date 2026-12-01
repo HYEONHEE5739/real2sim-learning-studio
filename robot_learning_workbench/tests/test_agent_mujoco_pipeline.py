@@ -1,6 +1,7 @@
 """Offline exercise of a new automatic export using the installed wrist rig."""
 from dataclasses import replace
 from pathlib import Path
+import shutil
 from types import SimpleNamespace
 
 import numpy as np
@@ -22,7 +23,8 @@ from test_export_registration import export_project
 from test_precision_calibration import OLD, bound, device_profile_fixture
 
 
-def test_agent_export_opens_real_sim_source_and_real_eval(tmp_path, monkeypatch):
+@pytest.mark.parametrize('with_isaac', [False, True])
+def test_agent_export_opens_real_sim_source_and_real_eval(tmp_path, monkeypatch, with_isaac):
     import time
     import mujoco
     from scene_contract.package import load_scene
@@ -38,10 +40,29 @@ def test_agent_export_opens_real_sim_source_and_real_eval(tmp_path, monkeypatch)
     rig_path = runs/'robot_rigs/so101_wrist_cam/rig.yaml'
     if not rig_path.is_file():
         pytest.skip('This runtime integration uses the installed SO-101 Wrist Cam')
+    workspace, project = export_project(tmp_path)
+    if with_isaac:
+        from real2sim_builder.export import verify_native_closure, write_wrist_camera_inertia
+        from real2sim_builder.exporters.isaac_robot import author_articulation
+        rig_root = workspace / 'robot_rigs' / 'test-rig'
+        shutil.copytree(rig_path.parent, rig_root, ignore=shutil.ignore_patterns('isaac'))
+        rig_path = rig_root / 'rig.yaml'
+        companion = rig_root / 'isaac'
+        companion.mkdir()
+        nominal = rig_root / read(rig_path)['model']['path']
+        # Limit the derived dynamics URDF's lifetime to fixture asset authoring.
+        dynamics_model = rig_root / 'dynamics.urdf'
+        assert write_wrist_camera_inertia(nominal, dynamics_model)
+        asset = author_articulation(dynamics_model, companion / 'robot.usdc', nominal_sha=sha(nominal))
+        dynamics_model.unlink()
+        write(companion / 'binding.json', {'schema': 'real2sim.isaac-rig-binding/1', 'rig_sha256': sha(rig_path),
+            'asset_path': asset.name, 'files': {str(p.relative_to(rig_root)): sha(p)
+                                             for p in verify_native_closure(rig_root, asset)}})
+        project.info['robot_rig'] = {'path': '../../robot_rigs/test-rig/rig.yaml', 'sha256': sha(rig_path)}
+        write(project.root / 'project.yaml', project.info)
     rig = load_robot_rig(rig_path)
     nominal = rig_path.parent/rig['model']['path']
     source = rig_path.parent/rig['source_robot']
-    workspace, project = export_project(tmp_path)
     device_folder = workspace/'devices/so-101-device'
     device_folder.mkdir(parents=True)
     inputs = {}
@@ -125,10 +146,13 @@ def test_agent_export_opens_real_sim_source_and_real_eval(tmp_path, monkeypatch)
     assert automatic['export_status']=='REVIEW_PACKAGE_READY',automatic
     path=Path(automatic['review_package']['path'])/'scene.json'
     package=load_scene(path)
+    assert package.root == project.root / 'exports' / package.identity.revision
+    original_manifest_sha = sha(package.root / 'manifest.json')
     readiness=automatic['review_package']['native_readiness']
     assert [readiness['mujoco'][mode] for mode in ('pose','physics')]==['READY','READY'],readiness
-    assert readiness['isaac']['pose']==readiness['isaac']['physics']=='BLOCKED'
-    assert set(package.calibration['records'])=={'follower_mapping'}
+    expected_isaac = 'READY' if with_isaac else 'BLOCKED'
+    assert readiness['isaac']['pose']==readiness['isaac']['physics']==expected_isaac, readiness
+    assert set(package.calibration['records'])=={'follower_mapping','follower_command'}
     assert sha(execution_urdf(package))==sha(nominal)
     dynamics=GravityTorques(mujoco_dynamics_urdf(package))
     assert _gravity_identity(dynamics)==execution_identity
@@ -148,6 +172,97 @@ def test_agent_export_opens_real_sim_source_and_real_eval(tmp_path, monkeypatch)
     adapter,_=pipeline_joint_adapter(plan)
     q=np.array(capture['q_measured'])
     np.testing.assert_allclose(adapter.sim_to_real(adapter.real_to_sim(q)),q,atol=1e-5,rtol=0)
+
+    if with_isaac:
+        from dataclasses import asdict
+        from pxr import Usd, UsdPhysics
+        from real2sim_builder.export import export_revision, verify_package
+        from robot_learning_workbench.engines.isaac.env_cfg import execution_inputs
+
+        usd = Usd.Stage.Open(str(package.root / 'scene.usda'))
+        assert usd.GetPrimAtPath('/Scene/Robot/Joints/root_joint').HasAPI(UsdPhysics.ArticulationRootAPI)
+        pose_recipe = tmp_path / 'isaac-pose.yaml'
+        write(pose_recipe, real_sim_setup(workspace, project.root, path, 'isaaclab')['recipe'])
+        expected_pose = prepare_recipe(read_recipe(pose_recipe))
+        pose_settings = dict(read(Path(expected_pose.resolved_inputs['engine_config']['path'])))
+        assert execution_inputs(package, pose_settings, projection_adapter=True)['profile']['cameras']['wrist']['parent'] == 'wrist_camera_mount_link'
+        with pytest.raises(ValueError, match='Task Physics'):
+            execution_inputs(package, pose_settings)
+        isaac_source = read(source_recipe)
+        isaac_source['engine'] = 'isaaclab'
+        write(tmp_path / 'isaac-source.yaml', isaac_source)
+        isaac_plan = prepare_recipe(read_recipe(tmp_path / 'isaac-source.yaml'))
+        assert not create_leader(isaac_plan).bus.is_connected
+        isaac_adapter, _ = pipeline_joint_adapter(isaac_plan)
+        np.testing.assert_allclose(isaac_adapter.real_to_sim(q), adapter.real_to_sim(q), atol=1e-12, rtol=0)
+
+        # Refit uses the source's packaged bytes even after the companion is removed.
+        source_scene, revision, code, reason = automation.pair_source(project, [], source_identity=asdict(package.identity))
+        assert code is None, reason
+        refit = Candidate.create(project, 'refit_001', source_scene=source_scene, source_revision=revision)
+        refit_scene = refit.scene
+        refit_scene['view_registrations'] = scene['view_registrations']
+        refit.save(refit_scene)
+        write(refit.root / 'metrics.json', {'input_signature': project.signature(refit.scene), 'passed': False})
+        native_options, required_files = automation.agent_export_inputs(project, refit.scene)
+        (companion / 'binding.json').unlink()
+        legacy = refit.root / 'exports/review'
+        with pytest.raises(ValueError, match='frozen source geometry'):
+            export_revision(project, destination=legacy, candidate=refit.name, allow_unvalidated=True,
+                            isaac_robot_asset=asset)
+        legacy_identity = export_revision(project, destination=legacy, candidate=refit.name,
+                                          revision='legacy-refit', allow_unvalidated=True,
+                                          native_options=native_options, required_files=required_files)
+        pinned = read(source_recipe)
+        pinned['inputs']['scene_revision'] = legacy_identity.revision
+        pinned_recipe = tmp_path/'legacy-source.yaml'
+        write(pinned_recipe, pinned)
+        pinned_plan = prepare_recipe(read_recipe(pinned_recipe))
+        assert pinned_plan.scene.identity == legacy_identity
+        monkeypatch.setattr(agent_workspace, 'run_workspace', lambda *_a, **_k:
+            {'status': 'DRAFT_READY', 'selected_checkpoint': 'fitting/checkpoint_001', 'needs': []})
+        write(refit.root / 'metrics.json', {
+            'input_signature': project.signature(refit.scene), 'passed': False, 'images': []})
+        stem = 'refit_001-review-checkpoint_001'
+        collision = project.root/'exports'/stem
+        collision.mkdir()
+        (collision/'sentinel').write_text('occupied')
+        automatic_refit = automation.run_scene_agent(project, candidate=refit.name, config={}, refit_only=True)
+        assert automatic_refit['export_status'] == 'REVIEW_PACKAGE_READY', automatic_refit
+        out = Path(automatic_refit['review_package']['path'])
+        assert out == project.root/'exports'/(stem+'-02')
+        assert (collision/'sentinel').read_text() == 'occupied'
+        again = automation.run_scene_agent(project, candidate=refit.name, config={}, refit_only=True)
+        assert again['review_package']['identity'] == automatic_refit['review_package']['identity']
+        republished = verify_package(out)
+        inherited = republished.scene['robot']['bindings']['isaac']['asset_path']
+        assert (out / inherited).is_file()
+        assert Usd.Stage.Open(str(out / inherited)).GetDefaultPrim()
+        assert prepare_recipe(read_recipe(pinned_recipe)).sha256 == pinned_plan.sha256
+        verify_prepared_inputs(pinned_plan)
+        assert prepare_recipe(read_recipe(source_recipe)).scene.identity == republished.identity
+        pinned['inputs']['scene'] = str(legacy/'scene.json')
+        write(pinned_recipe, pinned)
+        assert prepare_recipe(read_recipe(pinned_recipe)).scene.identity == legacy_identity
+        pinned['inputs']['scene'] = str(project.root)
+        pinned['inputs']['scene_revision'] = ''
+        write(pinned_recipe, pinned)
+        assert prepare_recipe(read_recipe(pinned_recipe)).scene.identity == republished.identity
+        pinned['inputs']['scene_revision'] = 'missing-revision'
+        write(pinned_recipe, pinned)
+        with pytest.raises(RecipeError, match='missing-revision'):
+            prepare_recipe(read_recipe(pinned_recipe))
+        from robot_learning_workbench.ui.session_operations import execution_scenes
+        rows = execution_scenes(workspace)['scenes']
+        assert {row['revision'] for row in rows if row['valid']} >= {
+            legacy_identity.revision, republished.identity.revision}
+        for folder, identity in ((legacy, legacy_identity), (out, republished.identity)):
+            assert real_sim_setup(workspace, project.root, folder/'scene.json', 'isaaclab')['recipe']['inputs']['scene'] == str(folder/'scene.json')
+            _, source_binding, code, reason = automation.pair_source(project, [], source_identity=asdict(identity))
+            assert code is None, reason
+            assert source_binding['path'] == str(folder.relative_to(project.root))
+        assert sha(legacy/'manifest.json') == legacy_identity.manifest_sha256
+        assert sha(package.root/'manifest.json') == original_manifest_sha
 
     grids=package_rectification(package)
     model,binding=build_model(package,ModelConfig(initial_joint_rad=q.tolist(),active_object_ids=['block'],object_physics={}))
@@ -170,6 +285,17 @@ def test_agent_export_opens_real_sim_source_and_real_eval(tmp_path, monkeypatch)
     eval_plan=prepare_recipe(read_recipe(eval_recipe))
     assert eval_plan.resolved_inputs['device_observation_calibration']['value']=='follower_mapping'
     assert prepared(str(eval_recipe),None)['state']=='runtime_ready'
+    execute = read(eval_recipe)
+    execute['execution'].update(mode='execute', enable_motion=True)
+    write(tmp_path/'execute.yaml', execute)
+    execute_plan = prepare_recipe(read_recipe(tmp_path/'execute.yaml'))
+    assert execute_plan.resolved_inputs['device_command_calibration']['value']=='follower_command'
+    from robot_learning_workbench.robot.configuration import follower_command
+    _, observer = follower_observation(package, bound('follower')[0])
+    commands = package.calibration['records']
+    ambiguous_commands = replace(package, calibration={'records': {**commands, 'duplicate': commands['follower_command']}})
+    with pytest.raises(ValueError, match='one matching six-axis'):
+        follower_command(ambiguous_commands, observer)
     with pytest.raises(ValueError,match='Expected one matching Follower'):
         follower_observation(package,{**bound('follower')[0],'urdf_sha256':'f'*64})
     ambiguous=replace(package,calibration={'records':{**package.calibration['records'],

@@ -27,6 +27,11 @@ def observation_recipe(tmp_path,engine='mujoco'):
     inputs={k:v for k,v in config['inputs'].items()if not k.startswith('leader')}
     owned=saved_pose_project()
     shutil.copytree(owned/'exports/scene-v8-native',project.root/'exports/scene-v8-native',copy_function=os.link)
+    # Use the device-model copy in the fixture even if the source project was archived.
+    device_model = Path(inputs['robot_model'])
+    original_export = R/'workbench_runs/scenes'/owned.name/'exports/scene-v8-native'
+    if device_model.is_relative_to(original_export):
+        inputs['robot_model'] = str(project.root/'exports/scene-v8-native'/device_model.relative_to(original_export))
     profiles={}
     for key in('isaac','mujoco'):
         physics={**read(owned/'configuration'/(key+'.json')),'render_type':'native','simulation_mode':'physics'}

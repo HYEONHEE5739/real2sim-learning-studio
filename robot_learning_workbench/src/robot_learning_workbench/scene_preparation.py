@@ -216,27 +216,54 @@ def exclude_input(project, item):
         project.invalidate()
 
 
-def source_inputs(path,engine):
-    """Resolve a named Project's registered physics Package and Leader settings."""
-    from scene_contract.package import load_scene,SceneIdentity
-    from .robot.registration import bound_configuration
-    project=Project(path,read_only=True);engine_key='isaac'if engine=='isaaclab'else engine
-    if engine_key not in('mujoco','isaac'):raise ValueError('MuJoCo 또는 Isaac을 선택하세요.')
+def scene_registration(project, revision=None):
     records=project.info.get('execution_packages',[])
     if not records:raise ValueError('선택한 Scene에 이 엔진의 실행 Package가 등록되지 않았습니다.')
-    # Registration order is the Project's revision order; never fall back from a
-    # broken newest revision to an older Package without the user's knowledge.
-    record=records[-1];scene=(project.root/record['path']/'scene.json').resolve()
+    if revision:
+        matches = [row for row in catalog_rows(project.info, 'execution_packages') if row.get('revision') == revision]
+        if len(matches) != 1:
+            raise ValueError(f'등록된 Scene 버전이 없거나 모호합니다: {revision}')
+        return matches[0]
+    return records[-1]
+
+
+def registered_scene(project, revision=None, *, engine=None):
+    """Resolve a Project registration to its exact Package and Physics settings."""
+    from scene_contract.package import load_scene, SceneIdentity
+
+    record = scene_registration(project, revision)
+    scene = (project.root / record['path'] / 'scene.json').resolve()
+    if not scene.is_relative_to(project.root):
+        raise ValueError('Scene 실행 자산은 선택 Project 내부에 있어야 합니다.')
+    identity = SceneIdentity(record['scene_id'], record['revision'], record['manifest_sha256'])
+    package = load_scene(scene, expected=identity)
+    if engine is None:
+        return package, {'scene': str(scene)}
+    engine_key = 'isaac' if engine == 'isaaclab' else engine
+    if engine_key not in ('mujoco', 'isaac'):
+        raise ValueError('MuJoCo 또는 Isaac을 선택하세요.')
     settings_path=record.get('engine_profiles',{}).get(engine_key,{}).get('physics')
     if not settings_path:
         needs=record.get('execution_readiness',{}).get(engine_key,{}).get('needs',[])
-        raise ValueError('Native Physics 실행 준비가 부족합니다: '+'; '.join(needs))
+        raise ValueError(f"{record['revision']} · {engine_key}: Native Physics 실행 준비가 부족합니다. "
+                         + '; '.join(needs))
     settings=(project.root/settings_path).resolve()
-    if not scene.is_relative_to(project.root)or not settings.is_relative_to(project.root):raise ValueError('Scene 실행 자산은 선택 Project 내부에 있어야 합니다.')
-    package=load_scene(scene,expected=SceneIdentity(record['scene_id'],record['revision'],record['manifest_sha256']))
+    if not settings.is_relative_to(project.root):raise ValueError('Scene 실행 설정은 선택 Project 내부에 있어야 합니다.')
     if engine_key not in package.scene['engines']:raise ValueError('Scene Package가 선택 엔진을 지원하지 않습니다.')
     config=read(settings)
     if config.get('render_type')!='native'or config.get('simulation_mode')!='physics':raise ValueError('Source에는 Native Physics 설정이 필요합니다. Native Pose는 영상 비교용입니다.')
+    if config.get('scene_identity') != {'scene_id': identity.scene_id, 'revision': identity.revision,
+                                        'manifest_sha256': identity.manifest_sha256}:
+        raise ValueError('Native Physics 실행 설정의 Scene identity가 다릅니다.')
+    return package, {'scene': str(scene), 'engine_config': str(settings)}
+
+
+def source_inputs(path,engine,revision=None):
+    """Resolve the registered Physics Package and the Project's Leader settings."""
+    from .robot.registration import bound_configuration
+
+    project = path if isinstance(path, Project) else Project(path, read_only=True)
+    _, inputs = registered_scene(project, revision, engine=engine)
     workspace=project.root.parent.parent;configuration=bound_configuration(project.root,workspace)
     if configuration is None:raise ValueError('이 Scene에 장치 설정이 없습니다. Scene Prepare에서 Leader 장치 구성을 저장하세요.')
     selected=read(configuration).get('inputs',{})
@@ -244,7 +271,7 @@ def source_inputs(path,engine):
     if not device:raise ValueError('이 Scene의 장치 설정에 Leader가 없습니다.')
     leader=(configuration.parent/device).resolve()
     if read(leader).get('role')!='leader':raise ValueError('Source는 Leader만 읽으며 실제 Follower를 제어하지 않습니다.')
-    inputs={'scene':str(scene),'engine_config':str(settings),'device_profile':str(leader)}
+    inputs['device_profile'] = str(leader)
     if profile := selected.get('leader_calibration_profile'):
         inputs['leader_calibration_profile']=str((configuration.parent/profile).resolve())
         if source := selected.get('source_robot_model'):

@@ -33,12 +33,11 @@ def selection(row):
     return {'path': row['path'], 'id': row['id']}
 
 
-def test_history_popup_confirms_archives_selection_and_refreshes(project_with_captures):
+def test_history_popup_confirms_permanent_deletion_and_refreshes(project_with_captures):
     project, workspace = project_with_captures
     stored = catalog(project.root)['snapshots']
     # Same legacy sample ID in three separately registered folders.
     folders = [Path(row['path']) for row in stored]
-    contents = [{file.relative_to(root): sha(file) for file in root.rglob('*') if file.is_file()} for root in folders]
     config_sha = sha(project.root / 'project.yaml')
     script = """
 import sys, time
@@ -84,12 +83,9 @@ page.close()
     result = subprocess.run([UI, '-B', '-c', script, str(project.root), str(workspace), sys.executable],
                             env=dict(os.environ, QT_QPA_PLATFORM='offscreen'), capture_output=True, text=True, timeout=35)
     assert result.returncode == 0, result.stdout + result.stderr
-    receipt, = (project.root / '_removed_captures').glob('*/receipt.yaml')
-    archived = {row['original']: project.root / row['backup'] for row in read(receipt)['captures']}
-    for index in (0, 2):
-        assert not folders[index].exists()
-        root = archived[folders[index].relative_to(project.root).as_posix()]
-        assert {file.relative_to(root): sha(file) for file in root.rglob('*') if file.is_file()} == contents[index]
+    assert not folders[0].exists() and not folders[2].exists()
+    assert folders[1].exists()
+    assert not (project.root / '_removed_captures').exists()
     assert len(project.evidence['capture_sessions']) == 1 and len(project.evidence['images']) == 2
     assert sha(project.root / 'project.yaml') == config_sha
 
@@ -274,7 +270,8 @@ page.close()
     assert not details['snapshot_errors'] and not details['missing_snapshots']
 
 
-def test_archive_rolls_back_when_index_write_fails(project_with_captures, monkeypatch):
+@pytest.mark.parametrize('permanent', [False, True])
+def test_removal_rolls_back_when_index_write_fails(project_with_captures, monkeypatch, permanent):
     project, workspace = project_with_captures
     rows = catalog(project.root)['snapshots']
     index = project.root / 'input/evidence.yaml'
@@ -286,5 +283,5 @@ def test_archive_rolls_back_when_index_write_fails(project_with_captures, monkey
     monkeypatch.setattr(Project, 'write_evidence', fail_write)
     with pytest.raises(OSError, match='injected index failure'):
         execute('session_remove_captures', dict(path=project.root, workspace=workspace,
-                                               captures=list(map(selection, rows))))
+                                               captures=list(map(selection, rows)), permanent=permanent))
     assert sha(index) == before and all(Path(row['path']).is_dir() for row in rows)

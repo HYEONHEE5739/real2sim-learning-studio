@@ -566,8 +566,17 @@ def import_robot_rig(candidate,path,*,joints=None):
     assembly=Path(rig['path']).parent/rig['assembly']['manifest']
     parts=read(assembly)['visual'];camera_objects=[o for o in objects if o['link']==rig['mount_frame']]
     if len(camera_objects)!=len(parts):raise ValueError('Robot Rig Visual/Assembly part count differs')
+    from .robot_appearance import CAMERA_ATLAS_GAIN, CAMERA_ATLAS_SHA, PHOTO_EVIDENCE, WRIST_CAM_URDF
     for obj,part in zip(camera_objects,parts):
-        if part.get('texture'):obj['visual']['texture']=import_native_mesh(assembly.parent/part['texture'])
+        if part.get('texture'):
+            texture = import_native_mesh(assembly.parent / part['texture'])
+            obj['visual']['texture'] = texture
+            if rig['model']['sha256'] == WRIST_CAM_URDF and scene['assets'][texture]['sha256'] == CAMERA_ATLAS_SHA:
+                obj['color'] = value(list(CAMERA_ATLAS_GAIN), 'estimated', [PHOTO_EVIDENCE])
+        finish = {key: value(part[key], 'derived', [rig['assembly']['content_sha256']])
+                  for key in ('roughness', 'metallic') if part.get(key) is not None}
+        if finish:
+            obj['material'] = finish
     scene['objects'].extend(objects)
     for name,T in poses.items():scene['frames']['robot_link_'+name]={'parent':'robot_base','transform':value(T.tolist(),'derived',['URDF FK at explicit input q; no new measurement'])}
     scene['robot_model']={'format':'urdf','path':model.relative_to(candidate.project.root).as_posix(),

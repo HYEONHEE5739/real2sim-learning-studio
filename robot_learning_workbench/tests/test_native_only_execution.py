@@ -185,10 +185,12 @@ def test_registered_native_pose_flows_through_recipe_and_actual_render_child(tmp
         process.close()
 
 
-def test_native_pose_keeps_placed_recipe_objects_without_activating_physics(tmp_path):
+def test_native_pose_keeps_placed_recipe_objects_without_activating_physics(tmp_path, monkeypatch):
     import mujoco
+    import shutil
+    import xml.etree.ElementTree as ET
     from real2sim_builder.export import verify_package
-    from robot_learning_workbench.engines.mujoco.model import ModelConfig, build_model
+    from robot_learning_workbench.engines.mujoco.model import JOINTS, ModelConfig, build_model
 
     _, project, _ = native_project(tmp_path)
     scene = project.scene
@@ -200,16 +202,36 @@ def test_native_pose_keeps_placed_recipe_objects_without_activating_physics(tmp_
     export_revision(project, destination=destination, allow_unvalidated=True,
                     native_options={'initial_joint_rad': [0.]*6})
     package = verify_package(destination)
+    assert package.scene['robot']['bindings']['mujoco']['asset_path'] == 'scene.xml'
+    assert [node.get('file') for node in ET.parse(destination/'scene.xml').findall('include')] == [
+        'scene_base.xml', 'objects/block.xml']
+    moved = tmp_path/'moved-package'
+    shutil.move(destination, moved)
+    package = verify_package(moved)
+    full = mujoco.MjModel.from_xml_path(str(moved/'scene.xml'))
+    assert full.nu == len(JOINTS)
+    assert all(full.joint(name).id >= 0 for name in JOINTS)
+    from real2sim_builder.exporters import mjcf_articulation
+    def forbid_reassembly(*args, **kwargs):
+        pytest.fail('A modular package was reassembled at runtime')
+    monkeypatch.setattr(mjcf_articulation, 'assemble_scene_xml', forbid_reassembly)
     config = ModelConfig((0.,)*6, (), {})
     pose, state = build_model(package, config, pose_only=True)
     block = pose.body('block').id
     assert state.dynamic_objects == ()
-    assert pose.body_jntnum[block] == 0
+    assert pose.jnt_type[pose.body_jntadr[block]] == mujoco.mjtJoint.mjJNT_FREE
+    data = mujoco.MjData(pose)
+    before = data.qpos.copy()
+    mujoco.mj_forward(pose, data)
+    assert data.time == 0 and (data.qpos == before).all()
     assert any(pose.geom_bodyid[geom] == block and pose.geom_rgba[geom, 3] > 0
                for geom in range(pose.ngeom))
 
     physics, _ = build_model(package, config)
     assert mujoco.mj_name2id(physics, mujoco.mjtObj.mjOBJ_BODY, 'block') == -1
+    selected, selected_state = build_model(package, ModelConfig((0.,)*6, ('block',), {}))
+    assert selected_state.model_sha256 == state.model_sha256
+    assert selected.body('block').id == block
 
 
 def test_real_sim_recipe_cannot_use_registered_physics_settings(tmp_path):

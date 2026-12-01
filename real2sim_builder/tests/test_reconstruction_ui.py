@@ -22,47 +22,95 @@ ui.ReconstructionDialog.refresh_account=lambda self:None
     assert result.returncode==0,result.stdout+result.stderr
 
 
-def test_real_sim_can_select_a_published_agent_scene_for_precision(tmp_path):
+def test_refit_inputs_handoff_and_slim_dialog_resume_without_new_captures(tmp_path):
     qt_check(tmp_path,'''
-from PyQt6.QtCore import QTimer
-from PyQt6.QtWidgets import QComboBox,QInputDialog
+from types import SimpleNamespace
+from PyQt6.QtCore import Qt
+from PyQt6.QtWidgets import QCheckBox
+from scene_contract import package
+from scene_contract.package import SceneIdentity
+from real2sim_builder import automation
 from real2sim_builder.candidate import Candidate
-
-owner=Candidate.create(p,'published_agent')
-initial=owner.scene
-initial['reconstruction_state']={'input_image_ids':['seen_side','seen_wrist']}
-owner.save(initial)
-identity={'scene_id':p.info['id'],'revision':'agent-review','manifest_sha256':'a'*64}
-write(owner.root/'reconstruction.json',{'pipeline':'codex-workspace/1','review_package':{'identity':identity}})
-write(p.root/'sealed.json',{})
-for camera in ('side','wrist'):(p.root/(camera+'.png')).touch()
-images=[{'id':camera,'snapshot_id':'fresh_capture','camera':camera,'scene_state_id':'layout',
-         'capture_manifest':'sealed.json','path':camera+'.png','split':'train'} for camera in ('side','wrist')]
-images += [{**image, 'id':'seen_'+image['id'], 'snapshot_id':'prior_capture'} for image in images]
-evidence=p.read_evidence(resolve=False)
+from real2sim_builder.ui_refit_inputs import RefitInputs
+from robot_learning_workbench.ui.snapshot_table import SnapshotTable
+identity=SceneIdentity(p.info['id'],'auto_003-review','a'*64)
+package.load_scene=lambda path: SimpleNamespace(identity=identity)
+source=p.root/'exports/auto_003/scene.json'
+write(source.parent/'authored_scene.json', {'reconstruction_state': {'input_image_ids':['prior_side']}})
+images=[]
+for name in ['current', 'extra', 'prior']:
+    archive=p.root/'input/captures'/name/'capture_001'
+    for camera in ('side','wrist'):
+        rgb=archive/(camera+'.png')
+        write(rgb.with_suffix('.yaml'), {})
+        rgb.write_bytes(b'fixture')
+        manifest=archive/'capture_manifest.yaml'
+        write(manifest, {'pair_scene_identity': {'scene_id':p.info['id'],'revision':'auto_003-review','manifest_sha256':'a'*64}})
+        images.append({'id':name+'_'+camera, 'snapshot_id':name, 'scene_state_id':'layout',
+                       'camera':camera,'path':rgb.relative_to(p.root).as_posix(),
+                       'capture_manifest':manifest.relative_to(p.root).as_posix(),
+                       'split':'train', 'q_measured':[0]*6})
+evidence=p.evidence
 evidence['images']=images
 p.write_evidence(evidence)
-QInputDialog.getItem=staticmethod(lambda *args:(args[3][0], True))
-requests=[]
-class SelectedDialog:
-    def __init__(self,*args,**kw): requests.append(kw)
-    def exec(self): return None
-ui.ReconstructionDialog=SelectedDialog
-def select():
-    dialog=app.activeModalWidget()
-    if dialog:
-        roles=dialog.findChildren(QComboBox)
-        assert len(roles)==2
-        for combo in roles:
-            if combo.findData('train') >= 0:
-                combo.setCurrentIndex(combo.findData('train'))
-            else:
-                assert combo.findData('validation') >= 0 and combo.findData('independent') < 0
-        dialog.accept()
-QTimer.singleShot(0,select)
-ui.choose_alignment([p.root],sys.executable,None,engine='mujoco')
-assert requests==[{'refit':True,'engine':'mujoco','capture_ids':['fresh_capture'],
-                   'validation_capture_ids':[],'independent_capture_ids':[], 'initial_candidate':'published_agent'}]
+def validate_in_backend(*args, **kwargs):
+    raise AssertionError('Native package verification must stay in the Builder process')
+automation.select_refit_pairs=validate_in_backend
+table=SnapshotTable(paired=True)
+table.insertColumn(table.columnCount())
+table.append({'id':'current','unix_ns':1_000_000_000,'paired':True,'q_measured':[0]*6})
+inputs=RefitInputs(p,source,[],table)
+inputs.change_source()
+assert table.rowCount()==1 and inputs.defaults['current'].checkState()==Qt.CheckState.Checked
+assert inputs.advanced.isHidden() and not inputs.relock.isChecked()
+assert inputs.request()['refit_capture_ids']==['current'] and inputs.request()['relock_cameras'] is False
+inputs.defaults['current'].setCheckState(Qt.CheckState.Unchecked)
+inputs.load_captures()
+assert inputs.request()['refit_capture_ids']==[]
+inputs.defaults['current'].setCheckState(Qt.CheckState.Checked)
+inputs.advanced_button.click()
+assert not inputs.advanced.isHidden()
+assert inputs.roles['prior'].findData('train')==-1 and inputs.roles['prior'].findData('independent')==-1
+inputs.roles['prior'].setCurrentIndex(inputs.roles['prior'].findData('validation'))
+inputs.roles['extra'].setCurrentIndex(inputs.roles['extra'].findData('independent'))
+inputs.memo.setPlainText('컵 위치 조정')
+inputs.relock.setChecked(True)
+config=inputs.request()
+assert config['validation_capture_ids']==['prior'] and config['independent_capture_ids']==['extra']
+assert config['refit_memo']=='컵 위치 조정' and config['relock_cameras']
+d=ui.ReconstructionDialog(p.root,sys.executable,refit=True,source_scene=source,refit_request=config)
+assert d.start.text()=='재정합 시작' and d.resume.text()=='이어서 실행'
+assert d.start.isEnabled() and not d.resume.isEnabled()
+assert not d.findChildren(QTableWidget) and not d.findChildren(QCheckBox)
+assert d.input_summary.text()=='선택된 입력 · 정합 1건 · 비교 1건 · 독립 평가 1건 · 카메라 다시 잠금'
+commands=[];d.start_cli=lambda args:commands.append(args)
+old=Candidate.create(p,'refit_001')
+d.fresh_run=True;d.launch()
+args=commands[0]
+assert args[0]=='refit-pairs' and args[args.index('--candidate')+1]=='refit_002'
+assert read(Path(args[args.index('--config')+1]))['refit_memo']=='컵 위치 조정'
+frozen=read(Path(args[args.index('--config')+1]))
+saved=Candidate.create(p,'refit_002')
+info=saved.info;info['source_revision']={'identity':frozen['refit_source_identity']}
+write(saved.root/'candidate.json',info)
+write(saved.root/'reconstruction-config.yaml',frozen)
+write(saved.root/'workspace/run.json',{})
+d.close()
+table.reset();inputs.load_captures()
+assert table.rowCount()==0
+assert 'extra' in inputs.roles
+inputs.roles['extra'].setCurrentIndex(inputs.roles['extra'].findData('train'))
+assert inputs.request()['refit_capture_ids']==['extra','prior']
+d=ui.ReconstructionDialog(p.root,sys.executable,refit=True,source_scene=source,
+    refit_request={'refit_capture_ids':[],'validation_capture_ids':[]})
+d.start_cli=lambda args:commands.append(args)
+assert not d.start.isEnabled()
+assert d.resume.isEnabled()
+assert '저장된 입력' in d.input_summary.text()
+d.launch()
+assert read(Path(commands[1][commands[1].index('--config')+1]))==frozen
+assert not (p.root/'input/scene_memo.txt').exists()
+d.close()
 ''')
 
 
@@ -332,6 +380,11 @@ report = {
     'pipeline': WORKSPACE_PIPELINE,
     'status': 'PARTIAL_DRAFT',
     'needs': [f'검토 사항 {i}' for i in range(80)],
+    'retained_previous_scene': True,
+    'selection': {
+        'summary': 'NO_CHANGE · 균등 평균 3.90 px · 최대 그룹 오차 4.00 px',
+        'pixels': {'mean_before_px': 4.0, 'max_group_before_px': 4.0},
+    },
 }
 write(candidate.root / 'reconstruction.json', report)
 d.run_selected()
@@ -347,6 +400,8 @@ assert d.summary.window() is d.log_dialog and d.summary.isReadOnly()
 assert d.summary.viewport().height() > 300
 assert 'Scene 초안 저장' in d.summary.toPlainText()
 assert '검토 사항 79' in d.summary.toPlainText()
+assert '정합 후보 판정 · NO_CHANGE · 균등 평균 3.90 px · 최대 그룹 오차 4.00 px' in d.summary.toPlainText()
+assert '기존 Scene 유지 · 균등 평균 4.00 px' in d.summary.toPlainText()
 scrollbar = d.summary.verticalScrollBar()
 assert scrollbar.value() == scrollbar.minimum() < scrollbar.maximum()
 scrollbar.setValue(5)

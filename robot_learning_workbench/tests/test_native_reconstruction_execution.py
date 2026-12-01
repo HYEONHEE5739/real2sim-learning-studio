@@ -93,7 +93,9 @@ def test_new_native_pose_preserves_q_camera_identity_and_invalidates_changed_ass
         for attr in ('ambient', 'diffuse', 'specular'):
             np.testing.assert_array_equal(getattr(authored.vis.headlight, attr), getattr(renderer.model.vis.headlight, attr))
         monkeypatch.setattr(scene_module,'sha',lambda *_:pytest.fail('Native frame performed full Builder asset hashing'))
+        baked_intrinsics = renderer.model.cam_intrinsic.copy()
         first=renderer.render([0.]*6)
+        np.testing.assert_array_equal(renderer.model.cam_intrinsic, baked_intrinsics)
         second=renderer.render([0.]*6)
         moved=renderer.render([.1,0,0,0,0,0])
         assert first['physics_steps']==0 and first['state_application']=='native_measured_joint_state'

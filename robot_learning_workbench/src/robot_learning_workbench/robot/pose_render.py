@@ -9,14 +9,21 @@ class PoseRenderer(NativeRenderer):
     def configure_device_sync(self, path, digest, enabled):
         from scene_contract.transforms import resolve_transform
         from .calibration import execution_urdf, mujoco_dynamics_urdf
-        from .effective_profile import DeviceJointAdapter, load_device_profile
+        from .effective_profile import DeviceJointAdapter, device_side_projection, load_device_profile
 
         package = self.view.package
         record = load_device_profile(path, expected_sha256=digest)
         base = resolve_transform(package.scene['frames'], source='robot_base', target='world')
         nominal=execution_urdf(package)
         urdf=mujoco_dynamics_urdf(package) if self.view.engine=='mujoco' else nominal
-        self.device_sync=DeviceJointAdapter(record,urdf,base,self.view.mapping,gravity_reference=nominal)
+        adapter = DeviceJointAdapter(record,urdf,base,self.view.mapping,gravity_reference=nominal)
+        if grid := device_side_projection(record):
+            if self.projection['side']['resolution'] != grid['resolution']:
+                raise ValueError('Device Side calibration resolution differs from the Scene camera')
+            self.rectification['side'] = grid
+            self._rectified_projection = None
+            self.device_side_camera_digest = digest
+        self.device_sync = adapter
         self.device_sync_digest = digest
         self.device_sync_enabled = enabled
         return record['profile_name']
@@ -128,6 +135,8 @@ class PoseRenderer(NativeRenderer):
             result.update(sync_mode='effective_joint', effective_calibration_sha256=self.device_sync_digest,
                           effective_joint_rad=self.effective_joint_rad,
                           state_application='native_effective_kinematic_state')
+        if digest := getattr(self, 'device_side_camera_digest', None):
+            result['device_side_camera_profile_sha256'] = digest
         return result
 
 

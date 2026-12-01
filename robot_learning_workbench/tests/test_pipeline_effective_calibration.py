@@ -127,7 +127,7 @@ def test_source_demo_native_targets_prefer_pinned_profile_and_preserve_leader(tm
 
         def close(self): pass
 
-    def run(label, reason, offset=0., expected_profile=None, enabled=True):
+    def run(label, reason, offset=0., expected_profile=None, enabled=True, exercise_retry=False):
         recipe = tmp_path / (label + '.yaml')
         execution = {'episodes': 1, 'episode_time_s': .3, 'reset_time_s': 0.}
         if not enabled:
@@ -144,8 +144,20 @@ def test_source_demo_native_targets_prefer_pinned_profile_and_preserve_leader(tm
         else:
             assert 'device_effective_calibration' not in plan.resolved_inputs
         events = []
-        result = source.run(plan, events=events.append, commands=lambda: (), leader=LeaderFixture())
+        sent_discard = False
+        def commands():
+            nonlocal sent_discard
+            if exercise_retry and not sent_discard and events[-1]['payload'].get('tick') == 1:
+                sent_discard = True
+                return ({'kind':'discard','command_id':'retry','payload':{'reason':'user'}},)
+            return ()
+        result = source.run(plan, events=events.append, commands=commands, leader=LeaderFixture())
         assert result.completed_episodes == 1
+        phases = [(progress['source_phase'], progress['source_episode_number'])
+                  for event in events if 'source_phase' in (progress := event['payload'].get('progress', {}))]
+        assert phases == ([('resetting',1),('recording',1),('discarded',1)] if exercise_retry else []) + [
+            ('resetting',1),('recording',1)]
+        assert events[-1]['kind'] == 'episode_committed'
         catalog = load_catalog(plan.output_path)
         episode = catalog.episodes[0]
         correction = episode.metadata['joint_correction']
@@ -167,7 +179,7 @@ def test_source_demo_native_targets_prefer_pinned_profile_and_preserve_leader(tm
         assert leader_q == [.1, .05, -.06, .04, .1, -.12]
         return plan
 
-    run('missing', 'profile_missing')
+    run('missing', 'profile_missing', exercise_retry=True)
     device_profile = approve(.04, 'Fixture B-10')
     pinned_device = run('device', 'device', .04, device_profile)
     scene_entry = export('with-profile', profile=device_profile)

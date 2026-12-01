@@ -11,7 +11,7 @@ from .state import initial_state,read_sample
 from .mdp import apply_joint_targets,validate_targets
 from robot_learning_workbench.data.recording import record_frame as _record_frame, add_initial, command_summary
 from robot_learning_workbench.commands import control_commands, step_completed
-from robot_learning_workbench.data.publication import publish_event
+from robot_learning_workbench.data.publication import publish_event,source_progress
 from robot_learning_workbench.robot.configuration import create_leader
 from ...data.native import native_api,digest
 from ...data.video import AsyncVideoWriter
@@ -236,6 +236,7 @@ def run(plan,*,events,commands,leader=None):
             retry_state=None
             while count<opts['episodes']:
                 number=max((r['attempt'] for r in history(owner.root)),default=0)+1;segment=owner.segment('source-'+str(number));claim=owner.claim_attempt(segment);eid='source-'+str(number)
+                source_progress(events, 'resetting', count + 1)
                 from .state import restore_episode
                 from ...robot.control import checked_target
                 import copy
@@ -249,6 +250,7 @@ def run(plan,*,events,commands,leader=None):
                 restore_episode(env,[0],current)
                 from ...robot.control import TargetRejected
                 try:
+                    source_progress(events, 'recording', count + 1)
                     ep,media,initial,status=collect_episode(env, segment, kin, plan=plan, episode_id=eid, frames=int(np.ceil(opts['episode_time_s'] * 30)), read_target=read_target, events=events, commands=commands, duration_s=opts['episode_time_s'], realtime=True, joint_adapter=joint_adapter)
                 except TargetRejected as error:
                     segment.record_attempt(claim,status='failure',diagnostics={'category':'action_safety_rejection',**error.diagnostics})
@@ -261,6 +263,8 @@ def run(plan,*,events,commands,leader=None):
                     for path in segment.folder.glob('*.mp4'):path.unlink()
                     segment.record_attempt(claim,status='cancelled' if status=='cancelled' else 'failure',diagnostics={'reason':status});segment.commit()
                 if status=='cancelled':cancelled=True;break
+                if status=='discarded':
+                    source_progress(events, 'discarded', count + 1)
                 until=time.monotonic()+opts['reset_time_s'];state=dict(paused=False,steps=0,cancelled=False,marks=[],skipped=False,inactive=True)
                 while count<opts['episodes'] and time.monotonic()<until:
                     control_commands(commands(),state,events,tick=0,episode_id=eid)

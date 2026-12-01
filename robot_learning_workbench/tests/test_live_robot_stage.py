@@ -45,6 +45,9 @@ def test_real_observe_policy_performs_official_path_but_never_sends(tmp_path,mon
     from robot_learning_workbench import recipe
     monkeypatch.setattr(recipe,'verify_prepared_inputs',lambda _:None)
     monkeypatch.setattr(live,'open_inputs',lambda p:(device,{}))
+    monkeypatch.setattr(live,'policy_camera_grids',lambda _: {})
+    from robot_learning_workbench.robot import effective_profile
+    monkeypatch.setattr(effective_profile,'pipeline_policy_adapter',lambda *_:(None,{'enabled':False,'reason':'profile_missing'}))
     monkeypatch.setattr(policy,'policy_inputs',lambda *a:(NS(reset=lambda:calls.append('reset')),None,None,{'step':4},{'joint_order':list(JOINTS)}))
     monkeypatch.setattr(policy,'observation_batch',lambda *a,**kw:{})
     def infer(*a,**kw):
@@ -79,12 +82,121 @@ def test_real_observation_reports_actual_count_on_timeout(tmp_path,monkeypatch):
     device,_,trace=make(tmp_path);device.read_only=True
     monkeypatch.setattr(recipe,'verify_prepared_inputs',lambda _:None)
     monkeypatch.setattr(live,'open_inputs',lambda p:(device,{}))
+    monkeypatch.setattr(live,'policy_camera_grids',lambda _: {})
+    from robot_learning_workbench.robot import effective_profile
+    monkeypatch.setattr(effective_profile,'pipeline_policy_adapter',lambda *_:(None,{'enabled':False,'reason':'profile_missing'}))
     monkeypatch.setattr(live,'policy_bundle',lambda p:(NS(reset=lambda:None),None,None,{},{}))
     monkeypatch.setattr(policy,'observation_batch',lambda *a,**k:{})
     monkeypatch.setattr(policy,'infer',lambda *a,**k:np.zeros((1,6)))
     options={'mode':'observe_only','episodes':1,'max_frames':100,'timeout_s':0.05}
-    plan=NS(stage='real_evaluation',effective_settings={'execution':options},output_path=tmp_path/'out')
+    plan=NS(stage='real_evaluation',scene=None,effective_settings={'execution':options},output_path=tmp_path/'out')
     with pytest.raises(TimeoutError):live.run(plan,events=lambda _:None,commands=lambda:())
     report=json.loads((plan.output_path/'hardware-report.json').read_text())
     assert report['status']=='FAILED' and 0<report['frames']<100
     assert 'send' not in trace
+
+
+@pytest.mark.parametrize('outcome', ['execute', 'nonfinite', 'cancel', 'timeout', 'active_cancel', 'stale'])
+def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path, monkeypatch, outcome):
+    from threading import Event
+    import time
+    from robot_learning_workbench import recipe
+    from robot_learning_workbench.learning import policy
+    from robot_learning_workbench.robot import calibration, configuration, effective_profile
+
+    device, sdk, trace = make(tmp_path)
+    device.read_only = True  # Same public read-only boundary as the production SDK.
+    bus = sdk.bus
+    packets = []
+    read, write = bus.sync_read, bus.sync_write
+    bus.sync_read = lambda name, **opts: dict.fromkeys(JOINTS, bus.torque) if name == 'Torque_Enable' else read(name, **opts)
+    def write_register(name, payload, **opts):
+        assert opts == {'normalize': False, 'num_retry': 0}
+        if name == 'Goal_Position':
+            packets.append(dict(payload))
+            write(name, payload, **opts)
+        else:
+            assert name == 'Torque_Enable' and set(payload.values()) == {1}
+            bus.torque = 1
+    bus.sync_write = write_register
+    bus.torque = 0
+    initial_raw = dict(bus.present)
+    measured = device.precision_mapper.calibrated_to_observation(
+        {name: bus._normalize({motor.id: initial_raw[name]})[motor.id] for name, motor in bus.motors.items()},
+        raw=initial_raw)
+    limit = np.array(list(measured.values())) + .01
+    inverted = []
+    release = Event()
+    inference_started = Event()
+    stop_acks = []
+    class Camera:
+        metadata = {}
+        def start(self): pass
+        def close(self): pass
+        def nearest(self, *_):
+            now = time.monotonic_ns()
+            return {'rgb': np.zeros((480,640,3),np.uint8), 'sequence': 1,
+                    'read_start': {'monotonic_ns': now-1}, 'read_end': {'monotonic_ns': now}}
+
+    monkeypatch.setattr(recipe, 'verify_prepared_inputs', lambda _: None)
+    monkeypatch.setattr(live, 'open_inputs', lambda _: (device, {'side': Camera(), 'wrist': Camera()}))
+    monkeypatch.setattr(live, 'policy_bundle', lambda _: (NS(reset=lambda: None), None, None, {}, {}))
+    monkeypatch.setattr(live, 'policy_camera_grids', lambda _: dict.fromkeys(('side', 'wrist'), {}))
+    monkeypatch.setattr('real2sim_builder.cameras.rectify_rgb', lambda image, grid, **kw: image)
+    monkeypatch.setattr(policy, 'observation_batch', lambda *args, **kwargs: {})
+    monkeypatch.setattr(configuration, 'follower_command', lambda *a, **k: ('cmd', device.precision_mapper))
+    monkeypatch.setattr(calibration, 'execution_urdf', lambda _: None)
+    monkeypatch.setattr(calibration, 'joint_specs', lambda _: {})
+    monkeypatch.setattr(live, 'execution_command_bounds', lambda *_: dict(zip(JOINTS, zip(np.full(6, -3.), limit))))
+    def inverse(action):
+        inverted.append(action.copy())
+        return action - .25
+    monkeypatch.setattr(effective_profile, 'pipeline_policy_adapter',
+                        lambda *_: (NS(real_to_sim=lambda q: np.asarray(q)+.25, sim_to_real=inverse),
+                                    {'enabled': True, 'profile_name': 'P2', 'source': 'scene'}))
+    def infer(*_a, **_kw):
+        if outcome in ('cancel', 'timeout') or outcome == 'active_cancel' and packets:
+            inference_started.set()
+            release.wait(timeout=2.)
+        return np.full((1,6), np.nan if outcome=='nonfinite' else 10.)
+    monkeypatch.setattr(policy, 'infer', infer)
+    def commands():
+        if outcome in ('cancel', 'active_cancel') and inference_started.is_set() and not stop_acks:
+            return [{'kind': 'cancel', 'command_id': 'stop'}]
+        return []
+    plan = NS(stage='real_evaluation', scene=NS(), output_path=tmp_path/'out',
+              effective_settings={'execution': {'mode': 'execute', 'enable_motion': True,
+                                  'max_frames': 2 if outcome == 'active_cancel' else 1,
+                                  'max_joint_delta_rad': .05, 'max_joint_speed_rad_s': .5,
+                                  'inference_timeout_s': .05}},
+              resolved_inputs={'device_command_calibration': {'value': 'cmd'},
+                               'device_observation_calibration': {'value': 'obs'}}, input_documents={})
+    try:
+        if outcome == 'stale':
+            original = Camera.nearest
+            def stale(camera, *args):
+                packet = original(camera, *args)
+                packet['read_end']['monotonic_ns'] -= 300_000_000
+                return packet
+            monkeypatch.setattr(Camera, 'nearest', stale)
+        if outcome in ('nonfinite', 'timeout', 'stale'):
+            expected = TimeoutError if outcome == 'timeout' else ValueError
+            with pytest.raises(expected):
+                live.run(plan, events=stop_acks.append, commands=commands)
+        else:
+            result = live.run(plan, events=lambda row: stop_acks.append(row) if row['kind']=='command_ack' else None,
+                              commands=commands)
+            assert result.status == ('cancelled' if outcome in ('cancel', 'active_cancel') else 'completed')
+    finally:
+        release.set()
+    report = json.loads((plan.output_path/'hardware-report.json').read_text())
+    if outcome in ('execute', 'active_cancel'):
+        assert report['arm_commands'] == 1 and packets[0] == initial_raw and len(packets) == 2
+        np.testing.assert_array_equal(inverted[0], [10.]*6)
+        sent = np.array(report['observations'][0]['encoded_follower_target_rad'])
+        actual = np.array(list(measured.values()))
+        assert np.all(sent <= limit) and np.any(sent > actual)
+        assert np.max(abs(sent-actual)) <= .5/30
+    else:
+        assert report['arm_commands'] == 0 and packets == [] and bus.torque == 0
+    assert ('disconnect', False) in trace

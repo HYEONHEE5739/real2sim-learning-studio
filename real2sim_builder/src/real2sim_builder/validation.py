@@ -1,8 +1,10 @@
 # Reused from the original Builder metrics/parity; source SHA recorded in evidence.
 """Diagnostics do not confuse global image similarity with geometric correctness."""
 from pathlib import Path
+import shutil
+from math import ceil, isfinite
 import numpy as np
-from PIL import Image,ImageOps
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 import cv2
 
 
@@ -59,6 +61,7 @@ def compare(real,sim,folder,*,save_inputs=True,png_compress_level=6,save_images=
     for name,array in {'real':real,'sim':sim,'side_by_side':np.concatenate([real,sim],axis=1),
         'overlay':np.rint((real.astype(float)+sim)/2).astype(np.uint8),'difference':np.uint8(np.clip(error*255,0,255))}.items():
         if save_inputs or name not in ('real','sim'):Image.fromarray(array).save(folder/(name+'.png'),compress_level=png_compress_level)
+    shutil.copyfile(folder/'difference.png', folder/'diff.png')
     return metrics
 
 
@@ -91,6 +94,132 @@ def silhouette_overlay(real, silhouettes, path):
     return report
 
 
+COMPARISON_IMAGES = ('side_by_side', 'overlay', 'diff', 'outline')
+_LEGACY_COMPARISONS = {'diff': 'difference', 'outline': 'silhouette_overlay'}
+
+
+def view_pixel_label(row):
+    if 'fit' in row:
+        fit = row['fit']
+        return f"CAD mean {fit['mean_px']:.2f} px | max {fit['max_px']:.2f} px"
+    errors = [obj.get(key) for obj in [*row.get('objects', ()), *row.get('frame_landmarks', ())]
+              for key in ('landmark_rmse_px', 'center_error_px')]
+    errors = [value for value in errors if type(value) in (int, float) and isfinite(value)]
+    return f'Max group {max(errors):.2f} px' if errors else 'Geometry px unavailable'
+
+
+def _png(folder, name):
+    path = folder / (name + '.png')
+    return path if path.is_file() and not path.is_symlink() else None
+
+
+def _recover_view_images(source, output, files):
+    """Read old RGB pairs and derive only the missing presentation images."""
+    real, sim = (_png(source, name) for name in ('real', 'sim'))
+    if real and sim:
+        with Image.open(real) as a, Image.open(sim) as b:
+            pair = a.convert('RGB'), b.convert('RGB')
+    elif side_by_side := files.get('side_by_side'):
+        with Image.open(side_by_side) as combined:
+            width, height = combined.size
+            if width % 2 or width < 2:
+                return
+            pair = (combined.crop((0, 0, width//2, height)).convert('RGB'),
+                    combined.crop((width//2, 0, width, height)).convert('RGB'))
+    else:
+        return
+    if pair[0].size != pair[1].size:
+        return
+    output.mkdir(parents=True, exist_ok=True)
+    real_rgb, sim_rgb = map(np.asarray, pair)
+    arrays = {
+        'side_by_side': lambda: np.concatenate([real_rgb, sim_rgb], axis=1),
+        'overlay': lambda: np.rint((real_rgb.astype(float) + sim_rgb) / 2).astype(np.uint8),
+        'diff': lambda: np.abs(real_rgb.astype(np.int16) - sim_rgb).astype(np.uint8),
+    }
+    for name, array in arrays.items():
+        if name not in files:
+            path = output / (name + '.png')
+            Image.fromarray(array()).save(path)
+            files[name] = path
+    if 'outline' not in files:
+        # Historical RGB without ID masks can only show Sim image edges.
+        edges = cv2.Canny(cv2.cvtColor(sim_rgb, cv2.COLOR_RGB2GRAY), 70, 160) > 0
+        preview = real_rgb.copy()
+        preview[edges] = (255, 188, 51)
+        path = output / 'sim_edges.png'
+        Image.fromarray(preview).save(path)
+        files['outline'] = path
+
+
+def _contact_sheet(tiles, output, *, height=252, columns=3):
+    width, header = 336, 38
+    columns = min(columns, len(tiles))
+    sheet = Image.new('RGB', (columns * width, ceil(len(tiles)/columns) * (height+header)), '#15191e')
+    draw = ImageDraw.Draw(sheet)
+    try:
+        font = ImageFont.truetype('DejaVuSans.ttf', 12)
+    except OSError:
+        font = ImageFont.load_default()
+    for index, (row, image) in enumerate(tiles):
+        x, y = index % columns * width, index // columns * (height + header)
+        with Image.open(image) as source:
+            tile = ImageOps.contain(source.convert('RGB'), (width - 6, height - 6))
+        sheet.paste(tile, (x+(width-tile.width)//2, y+header+(height-tile.height)//2))
+        image_id = row['image_id']
+        if len(image_id) > 46:
+            image_id = image_id[:25] + '...' + image_id[-16:]
+        draw.text((x+6, y+3), image_id, font=font, fill='white')
+        caption = view_pixel_label(row)
+        if image.name == 'sim_edges.png':
+            caption += ' | RGB edges'
+        draw.text((x+6, y+20), caption, font=font, fill='#b4dffc')
+    sheet.save(output)
+
+
+def comparison_sheets(rows, previews, output, *, recover=False, reuse_sheets=None):
+    """Build presentation sheets from verified or previously saved comparison PNGs."""
+    from .scene import identifier
+
+    views = []
+    for row in rows:
+        source = previews / identifier(row['image_id'])
+        if source.is_symlink() or not source.is_dir():
+            continue
+        files = {}
+        for name in COMPARISON_IMAGES:
+            path = _png(source, name)
+            if not path and name in _LEGACY_COMPARISONS:
+                path = _png(source, _LEGACY_COMPARISONS[name])
+            if path:
+                files[name] = path
+        if recover and len(files) < len(COMPARISON_IMAGES):
+            _recover_view_images(source, output/'previews'/row['image_id'], files)
+        if files:
+            views.append((row, files))
+
+    sheets = {}
+    for camera in ('side', 'wrist'):
+        if not any(row.get('camera_type') == camera for row, _ in views):
+            continue
+        for name in COMPARISON_IMAGES:
+            tiles = [(row, files[name]) for row, files in views
+                     if row.get('camera_type') == camera and name in files]
+            if not tiles:
+                continue
+            filename = f'{camera}_{name}_sheet.png'
+            path = _png(reuse_sheets, Path(filename).stem) if reuse_sheets is not None else None
+            if path is None:
+                output.mkdir(parents=True, exist_ok=True)
+                path = output/filename
+                if name == 'side_by_side':
+                    _contact_sheet(tiles[:1], path, height=126, columns=1)
+                else:
+                    _contact_sheet(tiles, path)
+            sheets[camera, name] = path
+    return views, sheets
+
+
 def paired_diagnostics(project, observation, real, candidate, folder, scene=None, engine=None):
     """Three-way comparison; numerical clues require external agent interpretation."""
     baseline=observation.get('runtime_baseline')
@@ -120,7 +249,7 @@ def paired_diagnostics(project, observation, real, candidate, folder, scene=None
         'diagnosis':'Agent must distinguish scene mismatch from adapter/render mismatch; image metrics alone do not establish cause'}
 
 
-def view_object_metrics(project, scene, observation, renderer, evidence):
+def view_object_metrics(project, scene, observation, renderer, evidence, *, all_silhouettes=False):
     """Use one visible ID pass when the renderer provides it."""
     silhouettes = getattr(renderer, 'visible_silhouettes', None)
     if callable(silhouettes):
@@ -128,6 +257,8 @@ def view_object_metrics(project, scene, observation, renderer, evidence):
     elif callable(getattr(renderer, 'mask', None)):
         ids = {row['object'] for row in evidence.get('masks', [])
                if mask_matches_view(row, observation) and row.get('mask_kind', 'silhouette') == 'silhouette'}
+        if all_silhouettes:
+            ids.update(obj['id'] for obj in scene['objects'])
         masks = {name: renderer.mask(observation['camera'], name) for name in sorted(ids)}
     else:
         masks = {}
@@ -671,10 +802,12 @@ def alignment_metrics(project,scene,folder,options=None):
                 with render_view(posed,image['camera'])as renderer:
                     real=np.asarray(ImageOps.exif_transpose(Image.open(local_path(project.root,image['path']))).convert('RGB'))
                     metrics=compare(real,renderer.rgb(image['camera']),destination)
-                    objects,masks=view_object_metrics(project,posed,image,renderer,evidence)
-                    if options.get('silhouette_diagnostics') and masks:
+                    objects,masks=view_object_metrics(project,posed,image,renderer,evidence,all_silhouettes=True)
+                    if masks:
                         metrics['sim_silhouettes'] = silhouette_overlay(real, masks,
-                                                                      destination / 'silhouette_overlay.png')
+                                                                      destination / 'outline.png')
+                        if options.get('silhouette_diagnostics'):
+                            shutil.copyfile(destination/'outline.png', destination/'silhouette_overlay.png')
                     scope=scene.get('view_registrations',{}).get(image['id'],{}).get('comparison_scope','full_scene')
                     binding=scene.get('view_registrations',{}).get(image['id'],{})
                     cam=next(c for c in posed['cameras']if c['id']==image['camera'])
@@ -704,6 +837,7 @@ def alignment_metrics(project,scene,folder,options=None):
             'omitted_objects':omitted,
             'independent_verification':False,'final_independent_test':'NOT_RECORDED',
             'camera_quality':camera_quality(result,options.get('camera_quality'))}
+    comparison_sheets(result, folder/'previews', folder)
     write(folder/'metrics.json',report);return report
 
 

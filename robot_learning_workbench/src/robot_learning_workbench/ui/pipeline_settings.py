@@ -3,10 +3,13 @@ from pathlib import Path
 import yaml
 from PyQt6.QtCore import Qt,pyqtSignal,QProcess
 from PyQt6.QtWidgets import QWidget,QVBoxLayout,QGridLayout,QLabel,QPushButton,QLineEdit,QFileDialog,QComboBox,QDialog
-from .recipe_editor import RecipeEditor
+from .recipe_editor import RecipeEditorDialog
 from .pipeline_scripts import default_script,rebase_paths
 from .jobs import BackendJob
-from .view import add_disclosure
+from .view import update_scene_revisions
+
+
+SCENE_STAGES = ('annotation', 'datagen', 'simulation_evaluation', 'real_evaluation')
 
 
 SELECTORS={
@@ -31,10 +34,20 @@ class PipelineSettings(QWidget):
         self.directory=self.workspace/'scripts'/stage;self.version=0;self.syncing=False;self.invalid_selection=False;self.query_version=None;self.query_operation=None
         box=QVBoxLayout(self);box.setContentsMargins(12,12,12,12);box.addWidget(QLabel('실행 설정'))
         self.scene=None;self.scene_rows=[]
-        if stage in ('annotation','datagen','simulation_evaluation'):
+        if stage in SCENE_STAGES:
             self.scene=QComboBox();self.scene.addItem('Scene 선택',None);box.addWidget(self.scene)
             self.scene.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
             browse=QPushButton('폴더 선택');box.addWidget(browse);browse.clicked.connect(self.choose_scene);self.scene.currentIndexChanged.connect(self.select_scene)
+            box.addWidget(QLabel('Scene 버전 (Revision)'))
+            self.revision = QComboBox()
+            self.revision.setAccessibleName('Scene 버전 (Revision)')
+            self.revision.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            self.revision.view().setMinimumWidth(400)
+            self.revision.currentIndexChanged.connect(self.select_revision)
+            box.addWidget(self.revision)
+            self.revision_note = QLabel()
+            self.revision_note.setWordWrap(True)
+            box.addWidget(self.revision_note)
         self.selectors={}
         inputs=QGridLayout();box.addLayout(inputs)
         for index,key in enumerate(SELECTORS[stage]):
@@ -52,17 +65,30 @@ class PipelineSettings(QWidget):
             field.textEdited.connect(lambda text,s=section,k=key:self.edit_field(s,k,text))
             box.addWidget(field)
             self.form_fields[section,key] = field
+        self.real_mode = None
+        if stage == 'real_evaluation':
+            box.addWidget(QLabel('실행 모드'))
+            self.real_mode = QComboBox()
+            self.real_mode.addItem('관측 · 추론 미리보기', 'observe_only')
+            self.real_mode.addItem('실물 자율 구동', 'execute')
+            box.addWidget(self.real_mode)
+            self.real_mode.currentIndexChanged.connect(self.select_real_mode)
         self.load_button=QPushButton('Recipe 불러오기');box.addWidget(self.load_button);self.load_button.clicked.connect(self.choose_script)
         self.script_path=QLineEdit();self.script_path.setReadOnly(True);self.script_path.setPlaceholderText('아직 저장하지 않은 Script');box.addWidget(self.script_path)
-        self.editor=RecipeEditor(self);self.editor.label.hide();self.editor.text.setMinimumHeight(240)
+        self.yaml_dialog = RecipeEditorDialog(self, self.save_and_apply)
+        self.editor = self.yaml_dialog.editor
         self.editor.text.setPlainText(default_script(stage,self.workspace,engine.currentText()))
-        self.yaml_toggle=add_disclosure(box,self.editor,'YAML 코드 보기')
+        self.yaml_button = QPushButton('YAML 코드 보기')
+        self.yaml_button.clicked.connect(self.yaml_dialog.open)
+        self.error.connect(self.yaml_dialog.show_error)
+        box.addWidget(self.yaml_button)
         box.addStretch()
         self.save_button=QPushButton('저장 및 적용');self.save_button.setObjectName('primaryAction');box.addWidget(self.save_button);self.save_button.clicked.connect(self.save_and_apply)
         self.editor.changed.connect(self.edited);self.engine.currentTextChanged.connect(self.engine_changed)
         self.query=BackendJob(python,self);self.query.finished.connect(self.received)
         self.task_query=BackendJob(python,self);self.task_query.finished.connect(self.task_received)
         self.task_version=None;self.task_pending=False;self.task_modules=getattr(parent,'modules',None)
+        self.refresh_labels()
 
     def edit_field(self,section,key,text):
         try:
@@ -75,6 +101,15 @@ class PipelineSettings(QWidget):
 
     def update(self,fn):
         self.editor.update(fn)
+
+    def select_real_mode(self):
+        mode = self.real_mode.currentData()
+        if mode is not None:
+            try:
+                self.update(lambda data: data.setdefault('execution', {}).update(
+                    mode=mode, enable_motion=mode == 'execute'))
+            except (ValueError, AttributeError, yaml.YAMLError) as error:
+                self.error.emit('YAML을 먼저 수정하세요: '+str(error))
 
     def set_inputs(self,values):
         def edit(data):data.setdefault('inputs',{}).update(values)
@@ -97,23 +132,39 @@ class PipelineSettings(QWidget):
             value = group.get(key,'') if isinstance(group,dict) else ''
             if isinstance(value,str) and field.text()!=value:
                 field.setText(value)
+        if self.real_mode is not None:
+            execution = data.get('execution', {})
+            mode = execution.get('mode', 'observe_only') if isinstance(execution, dict) else None
+            blocked = self.real_mode.blockSignals(True)
+            try:
+                self.real_mode.setCurrentIndex(self.real_mode.findData(mode))
+            finally:
+                self.real_mode.blockSignals(blocked)
         if self.scene is None:return
-        engine=data.get('engine');index=self.engine.findText(engine)if isinstance(engine,str)else-1
-        blocked=self.engine.blockSignals(True)
-        try:self.engine.setCurrentIndex(index)
-        finally:self.engine.blockSignals(blocked)
+        engine=data.get('engine')
+        if self.stage != 'real_evaluation':
+            blocked=self.engine.blockSignals(True)
+            try:self.engine.setCurrentIndex(self.engine.findText(engine)if isinstance(engine,str)else-1)
+            finally:self.engine.blockSignals(blocked)
         value=inputs.get('scene');path=str((self.base()/value).resolve())if isinstance(value,str)and value else None
-        index=next((i+1 for i,row in enumerate(self.scene_rows)if row['scene']==path),0)
+        exact = next((row for row in self.scene_rows if path and path in (row['scene'], row.get('previous_scene'))), None)
+        project = exact['project'] if exact else path
+        index = self.scene.findData(project) if project else 0
         blocked=self.scene.blockSignals(True)
         try:
             name=Path(path).parent.name if path and Path(path).name=='scene.json'else Path(path).name if path else''
-            self.scene.setItemText(0,('외부 Scene · ' if Path(path).is_file() else 'Scene 누락 · ')+name if path and not index else'Scene 선택')
-            self.scene.setItemData(0,path if not index else None,Qt.ItemDataRole.ToolTipRole)
-            self.scene.setCurrentIndex(index)
+            self.scene.setItemText(0,('외부 Scene · ' if Path(path).is_file() else 'Scene 누락 · ')+name if path and index <= 0 else'Scene 선택')
+            self.scene.setItemData(0,path if index <= 0 else None,Qt.ItemDataRole.ToolTipRole)
+            self.scene.setCurrentIndex(max(0, index))
         finally:self.scene.blockSignals(blocked)
+        requested = inputs.get('scene_revision') or (exact['revision'] if exact else None)
+        update_scene_revisions(self.revision, self.revision_note,
+            [row for row in self.scene_rows if row['project'] == project],
+            requested if isinstance(requested, str) else None, engine)
 
     def set_busy(self,busy):
         self.setEnabled(not busy);self.engine.setEnabled(not busy)
+        self.yaml_dialog.set_busy(busy)
 
     def showEvent(self,event):
         super().showEvent(event)
@@ -123,35 +174,92 @@ class PipelineSettings(QWidget):
     def engine_changed(self,*_):
         if self.syncing or self.stage not in ('annotation','datagen','simulation_evaluation'):return
         try:
-            self.update(lambda data:data.__setitem__('engine',self.engine.currentText()))
-            if self.scene is not None and self.scene.currentData():self.select_scene()
+            engine = self.engine.currentText()
+            row = self.selected_revision()
+            def edit(data):
+                data['engine'] = engine
+                if row:
+                    self.set_engine_config(data['inputs'], row, engine)
+            self.update(edit)
+            self.request_task()
         except Exception as error:self.error.emit('YAML을 먼저 수정하세요: '+str(error))
 
     def select_scene(self,*_):
         if self.syncing or not self.scene.currentData():return
-        row=self.scene.currentData();key={'isaaclab':'isaac','mujoco':'mujoco'}.get(self.engine.currentText())
-        if key is None:self.refresh_labels();self.error.emit('YAML의 engine을 mujoco 또는 isaaclab으로 지정하세요.');return
-        if key not in row.get('engines',[]):self.error.emit('이 Scene은 선택 엔진을 지원하지 않습니다.');return
-        values={'scene':row['scene']}
-        config=row.get('engine_config',{}).get(key)
-        if config:values['engine_config']=config
-        try:self.set_inputs(values);self.request_task()
+        rows = [row for row in self.scene_rows if row['project'] == self.scene.currentData()]
+        if rows:
+            self.use_revision(rows[-1])
+
+    def selected_revision(self):
+        return next((row for row in self.scene_rows if row['project'] == self.scene.currentData()
+                     and row['revision'] == self.revision.currentData()), None)
+
+    def select_revision(self, *_):
+        if row := self.selected_revision():
+            self.use_revision(row)
+
+    def set_engine_config(self, inputs, row, engine):
+        key = 'isaac' if engine == 'isaaclab' else engine
+        config = row['engine_config'].get(key)
+        if config and self.stage != 'real_evaluation':
+            inputs['engine_config'] = config
+        else:
+            inputs.pop('engine_config', None)
+
+    def use_revision(self, row):
+        if self.stage != 'real_evaluation' and self.engine.currentText() not in ('mujoco', 'isaaclab'):
+            self.refresh_labels()
+            self.error.emit('YAML의 engine을 mujoco 또는 isaaclab으로 지정하세요.')
+            return
+        def edit(data):
+            inputs = data.setdefault('inputs', {})
+            inputs.update(scene=row['project'], scene_revision=row['revision'])
+            self.set_engine_config(inputs, row, data.get('engine'))
+        try:self.update(edit);self.request_task()
         except Exception as error:self.error.emit('YAML을 먼저 수정하세요: '+str(error))
 
     def choose_scene(self):
-        key={'isaaclab':'isaac','mujoco':'mujoco'}.get(self.engine.currentText())
-        if key is None:self.error.emit('YAML의 engine을 mujoco 또는 isaaclab으로 지정하세요.');return
         folder=QFileDialog.getExistingDirectory(self,'Scene Project 또는 Export 폴더',str(self.workspace/'scenes'))
         if not folder:return
         root=Path(folder);matches=[r for r in self.scene_rows if Path(r['project'])==root or Path(r['scene']).parent==root]
-        matches=[r for r in matches if key in r['engines']]
+        if (root/'project.yaml').is_file():
+            try:
+                self.refresh_project_revisions(root)
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                self.error.emit(str(error));return
+            matches = [row for row in self.scene_rows if Path(row['project']) == root.resolve()]
         if matches:
-            index=self.scene.findData(matches[-1]);self.scene.setCurrentIndex(index);self.select_scene();return
+            self.use_revision(matches[-1]);return
         if (root/'scene.json').is_file():
-            try:self.set_inputs({'scene':str(root/'scene.json')});self.request_task()
+            try:self.change_scene_path(str(root/'scene.json'));self.request_task()
             except Exception as error:self.error.emit('YAML을 먼저 수정하세요: '+str(error))
             return
         self.error.emit('등록된 실행 Scene 또는 scene.json이 있는 Export 폴더를 선택하세요.')
+
+    def change_scene_path(self, path):
+        def edit(data):
+            inputs = data.setdefault('inputs', {})
+            inputs['scene'] = path
+            inputs.pop('scene_revision', None)
+            inputs.pop('engine_config', None)
+        self.update(edit)
+
+    def load_scene_options(self):
+        blocked = self.scene.blockSignals(True)
+        try:
+            self.scene.clear()
+            self.scene.addItem('Scene 선택', None)
+            for path, name in {row['project']: row['name'] for row in self.scene_rows}.items():
+                self.scene.addItem(name, path)
+        finally:
+            self.scene.blockSignals(blocked)
+        self.refresh_labels()
+
+    def refresh_project_revisions(self, project):
+        from .pipeline_inputs import scenes
+        rows = scenes(self.workspace, project_path=str(project))['scenes']
+        self.scene_rows = [row for row in self.scene_rows if Path(row['project']) != project.resolve()] + rows
+        self.load_scene_options()
 
     def choose_input(self,key):
         from .paths import input_directory
@@ -168,7 +276,14 @@ class PipelineSettings(QWidget):
             if key=='dataset'and self.stage in ('annotation','datagen'):
                 def edit(data):
                     data.setdefault('inputs',{}).update(dataset=value,scene='');data['inputs'].pop('engine_config',None)
+                    data['inputs'].pop('scene_revision',None)
                 self.update(edit)
+            elif key == 'scene':
+                row = next((row for row in self.scene_rows if row['scene'] == str(Path(value).resolve())), None)
+                if row:
+                    self.use_revision(row)
+                else:
+                    self.change_scene_path(value)
             else:self.set_inputs({key:value})
         except Exception as error:self.error.emit('YAML을 먼저 수정하세요: '+str(error));return
         if key=='dataset'and self.stage in ('annotation','datagen'):
@@ -178,9 +293,11 @@ class PipelineSettings(QWidget):
         if not response.get('ok'):self.error.emit(response.get('error',{}).get('message','입력 조회 실패'));return
         data=response['result']
         if self.query_operation=='scenes':
-            self.scene_rows=data['scenes'];self.scene.blockSignals(True);self.scene.clear();self.scene.addItem('Scene 선택',None)
-            for row in self.scene_rows:self.scene.addItem(row['name']+' · '+row['revision'],row)
-            self.scene.blockSignals(False);self.refresh_labels();return
+            self.scene_rows = [row for row in self.scene_rows
+                               if not Path(row['project']).is_relative_to(self.workspace / 'scenes')]
+            paths = {row['project'] for row in data['scenes']}
+            self.scene_rows = [row for row in self.scene_rows if row['project'] not in paths] + data['scenes']
+            self.load_scene_options();return
         if self.query_version!=self.version:return
         self.update(lambda doc:(doc.__setitem__('engine',data['engine']),doc.setdefault('inputs',{}).update(data['inputs'])))
         self.request_task()
@@ -193,8 +310,12 @@ class PipelineSettings(QWidget):
         try:data=self.editor.data();path=data.get('inputs',{}).get('scene')
         except (ValueError,yaml.YAMLError):return
         if not path:return
+        row = self.selected_revision()
+        actual = row['scene'] if row else str((self.base()/path).resolve())
+        if row and ('isaac' if data['engine'] == 'isaaclab' else data['engine']) not in row['engines']:
+            return
         self.task_pending=False;self.task_version=self.version
-        self.task_query.start('pipeline_task',path=str((self.base()/path).resolve()),
+        self.task_query.start('pipeline_task',path=actual,
             modules=self.task_modules,stage=self.stage,engine=data['engine'])
 
     def task_received(self,response):
@@ -234,13 +355,21 @@ class PipelineSettings(QWidget):
         except Exception:
             self.invalid_selection=True;self.changed.emit();raise
         self.invalid_selection=False
+        value = data.get('inputs', {}).get('scene')
+        if self.scene is not None and isinstance(value, str) and value:
+            project = (Path(path).resolve().parent / value).resolve()
+            if (project/'project.yaml').is_file():
+                self.refresh_project_revisions(project)
         self.editor.load(path)
         self.script_path.setText(self.editor.path.name);self.script_path.setToolTip(str(self.editor.path));self.refresh_labels();self.apply_requested.emit(self.editor.path)
 
     def validate_stage(self,data):
         if not isinstance(data,dict)or data.get('stage')!=self.stage:raise ValueError('stage: '+self.stage+'인 Script를 선택하세요.')
-        if self.stage=='real_evaluation'and(data.get('execution',{}).get('mode')!='observe_only'or data.get('execution',{}).get('enable_motion',False)):
-            raise ValueError('Real Evaluation UI는 현재 observe_only만 지원합니다. 실물 자율 Rollout은 연결되지 않았습니다.')
+        if self.stage == 'real_evaluation':
+            execution = data.get('execution', {})
+            mode = execution.get('mode')
+            if mode not in ('observe_only', 'execute') or execution.get('enable_motion', False) is not (mode == 'execute'):
+                raise ValueError('Real Evaluation 실행 모드와 enable_motion 설정을 확인하세요.')
 
     def restore_run_script(self,raw,base,snapshot):
         """An archived Run becomes an unsaved draft; never edit its saved bytes."""
@@ -254,12 +383,23 @@ class PipelineSettings(QWidget):
         if not self.isEnabled():self.error.emit('현재 실행이 끝난 뒤 저장하세요.');return
         try:
             data=self.editor.data();self.validate_stage(data)
-            target,_=QFileDialog.getSaveFileName(self,'Script 저장 및 적용',str(self.editor.path or self.directory/(self.stage+'.yaml')),'YAML (*.yaml *.yml)')
+            parent = self.yaml_dialog if self.yaml_dialog.isVisible() else self
+            target,_=QFileDialog.getSaveFileName(parent,'Script 저장 및 적용',str(self.editor.path or self.directory/(self.stage+'.yaml')),'YAML (*.yaml *.yml)')
             if not target:return
             path=Path(target).resolve()
             if not path.suffix:path=path.with_suffix('.yaml')
             if path.suffix.lower()not in('.yaml','.yml'):raise ValueError('YAML 파일로 저장하세요.')
             if any(path.is_relative_to(self.workspace/name)for name in ('scenes','devices','runtime','.assets')):raise ValueError('Script는 자산 폴더 대신 scripts에 저장하세요.')
-            if path.parent!=self.base():self.editor.text.setPlainText(yaml.safe_dump(rebase_paths(data,self.base()),sort_keys=False,allow_unicode=True))
-            self.editor.save(path);self.invalid_selection=False;self.script_path.setText(path.name);self.script_path.setToolTip(str(path));self.apply_requested.emit(path)
+            row = self.selected_revision() if self.scene is not None else None
+            inputs = data.get('inputs', {})
+            pin = row and isinstance(inputs.get('scene'), str) and inputs['scene'] and not inputs.get('scene_revision') and (
+                str((self.base()/inputs['scene']).resolve()) in (row['project'], row['scene'], row.get('previous_scene')))
+            if pin:
+                inputs['scene_revision'] = row['revision']
+                if str((self.base()/inputs['scene']).resolve()) == row['project']:
+                    self.set_engine_config(inputs, row, data.get('engine'))
+            if path.parent!=self.base() or pin:self.editor.text.setPlainText(yaml.safe_dump(rebase_paths(data,self.base()),sort_keys=False,allow_unicode=True))
+            self.editor.save(path);self.invalid_selection=False;self.script_path.setText(path.name);self.script_path.setToolTip(str(path))
+            if self.yaml_dialog.isVisible():self.yaml_dialog.accept()
+            self.apply_requested.emit(path)
         except Exception as error:self.changed.emit();self.error.emit(str(error))

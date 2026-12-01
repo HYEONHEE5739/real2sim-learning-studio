@@ -56,6 +56,7 @@ class NativeRenderer:
     def __init__(self,view,directory):
         self.initialization_times_ns={'started':time.monotonic_ns()}
         self.view=view;self.env=None;self.renderer=None;self.model=None;self.binding=None;self.total_physics_steps=0;self.last_frame_steps=0
+        self.baked_mjcf = view.engine == 'mujoco' and 'modules' in view.package.scene['robot'].get('bindings', {}).get('mujoco', {})
         directory=Path(directory);directory.mkdir(parents=True,exist_ok=True)
         if view.engine=='mujoco':
             import mujoco
@@ -71,7 +72,8 @@ class NativeRenderer:
         elif view.engine=='isaac':
             from isaaclab.envs import ManagerBasedEnv
             from ..engines.isaac.env_cfg import build_env_cfg
-            try:self.env=ManagerBasedEnv(cfg=build_env_cfg(view.package,view.settings,runtime_directory=directory/'native',projection_adapter=True));self.env.reset()
+            settings = {**view.settings, 'simulation_mode': view.simulation_mode}
+            try:self.env=ManagerBasedEnv(cfg=build_env_cfg(view.package,settings,runtime_directory=directory/'native',projection_adapter=True));self.env.reset()
             except BaseException:self.close();raise
             from .calibration import execution_urdf,joint_specs
             bounds=joint_specs(execution_urdf(view.package));self.joint_limits=np.asarray([bounds[n]['limits']for n in JOINTS])
@@ -99,7 +101,7 @@ class NativeRenderer:
     def _set_comparison_projection(self, enabled):
         from real2sim_builder.cameras import mujoco_intrinsics
 
-        if enabled == self._rectified_projection:
+        if self.baked_mjcf or enabled == self._rectified_projection:
             return
         for name, camera in self.projection.items():
             params = self.rectification.get(name)
@@ -152,13 +154,11 @@ class NativeRenderer:
             from ..engines.mujoco.state import camera_pose
             from ..engines.mujoco.rendering import camera_rgb
             for name in('side','wrist'):
-                rgb = camera_rgb(self.renderer, self.data, self.binding.camera_ids[name])
-                if self.view.simulation_mode == 'pose':
-                    from real2sim_builder.rendering import mujoco_display_rgb
-                    rgb = mujoco_display_rgb(rgb)
-                images[name] = rgb.copy()
+                images[name] = camera_rgb(self.renderer, self.data, self.binding.camera_ids[name])
                 params = comparison_projection.get(name)
-                k = params['newCameraMatrix' if rectified else 'raw_K'] if params else self.view.package.scene['cameras'][name]['K']
+                k = self.view.package.scene['cameras'][name]['K']
+                if params and not self.baked_mjcf:
+                    k = params['newCameraMatrix' if rectified else 'raw_K']
                 cameras[name]={'resolution':[640,480],'K':k,'T_world_optical':camera_pose(self.model,self.data,self.binding,name).tolist()}
             applied=self.data.qpos[list(self.binding.q_indices)].copy()
             for name,row in self.view.package.scene['objects'].items():
@@ -190,7 +190,8 @@ class NativeRenderer:
             native_k, raster_k = isaac_raster if isaac_raster is not None else (cameras[name]['K'], cameras[name]['K'])
             if params and rectified:
                 if (cameras[name]['resolution'] != params['resolution'] or
-                        not np.allclose(native_k, params['newCameraMatrix'], rtol=1e-7, atol=1e-6)):
+                        (not self.baked_mjcf and
+                         not np.allclose(native_k, params['newCameraMatrix'], rtol=1e-7, atol=1e-6))):
                     raise ValueError('Native Camera differs from the rectified pixel grid')
                 output_k, output_d = params['newCameraMatrix'], [0.] * 5
             elif params:

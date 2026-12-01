@@ -9,7 +9,7 @@ def qt(script,tmp_path):
     assert result.returncode==0,result.stdout+result.stderr
 
 
-def test_workflow_has_viewer_and_one_collapsible_script_buffer(tmp_path):
+def test_workflow_has_viewer_and_one_recipe_popup_buffer(tmp_path):
     qt('''
 from pathlib import Path
 import sys
@@ -24,8 +24,10 @@ assert page.settings_scroll.width()==240
 assert page.previews.keys()=={'side','wrist'} and all(isinstance(p,CameraView)for p in page.previews.values())
 assert page.start_button.objectName()=='primaryAction' and page.cancel_button.objectName()=='stopAction'
 assert not page.editor.isVisible()and not hasattr(page,'counts')and not hasattr(page,'object_table')
-buffer=page.editor.text.toPlainText();page.settings.yaml_toggle.click();app.processEvents()
+buffer=page.editor.text.toPlainText();page.settings.yaml_button.click();app.processEvents()
 assert page.editor.isVisible()and page.editor.text.toPlainText()==buffer
+assert page.editor.window() is page.settings.yaml_dialog and page.settings.layout().indexOf(page.editor)==-1
+page.settings.yaml_dialog.close()
 assert page.loss_chart is None
 page.timer.stop();page.close()
 assert not any(n in sys.modules for n in ('torch','lerobot','isaaclab','mujoco','serial'))
@@ -206,7 +208,7 @@ def test_source_shortcuts_target_existing_r03_commands_and_keep_script_dirty(tmp
     qt('''
 from pathlib import Path
 import sys
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtWidgets import QApplication,QFileDialog
 from PyQt6.QtTest import QTest
 from PyQt6.QtCore import Qt
 from robot_learning_workbench.ui.source_page import SourcePage
@@ -215,9 +217,113 @@ seen=[];p.command=lambda kind:seen.append(kind)
 p.commands['save'].setEnabled(True);p.commands['discard'].setEnabled(True)
 p.viewer.setFocus();QTest.keyClick(p.viewer,Qt.Key.Key_Right);QTest.keyClick(p.viewer,Qt.Key.Key_Left)
 assert seen==['save','discard']
+p.settings.yaml_button.click();app.processEvents();dialog=p.settings.yaml_dialog
+assert dialog.isVisible()and p.editor.window() is dialog and p.settings.layout().indexOf(p.editor)==-1
+document=p.editor.text.document();header,body=p.editor.text.toPlainText().split('schema_version:',1)
+assert header.startswith('# Source Demo 사용 안내') and 'resume' in header
+assert 'scene.json' in header and 'red_block' in header
+assert 'placement.fixed_xy' in header and 'placement.random_workspace' in header
+assert '#' not in body
+comment=document.firstBlock().layout().formats()[0].format.foreground().color()
+key=document.findBlockByLineNumber(header.count('\\n')).layout().formats()[0].format.foreground().color()
+assert comment!=key
 p.editor.text.setPlainText(p.editor.text.toPlainText().replace('num_episodes: 10','num_episodes: 3'))
+dialog.close();p.settings.yaml_button.click();app.processEvents()
+assert dialog.isVisible()and p.editor.data()['execution']['num_episodes']==3
+dialog.close()
 assert p.editor.dirty and not p.start_button.isEnabled()
+p.settings.update_choice('single_task','Pick up the red block.')
+p.settings.update_choice('scene',str(root/'my-scene'))
+p.settings.joint_correction.setChecked(False)
+assert p.editor.text.toPlainText().startswith(header)
+target=root/'scripts'/'source'/'custom.yaml';requests=[];parents=[]
+p.job.start=lambda operation,**kw:requests.append((operation,kw))
+QFileDialog.getSaveFileName=lambda parent,*args: (parents.append(parent) or str(target),'')
+p.settings.yaml_button.click();dialog.save_button.click()
+assert parents==[dialog] and not dialog.isVisible()
+assert requests==[('prepare',{'path':str(target),'modules':'modules'})]
+assert not p.editor.dirty and 'num_episodes: 3' in target.read_text()
 p.timer.stop();p.close()
+''',tmp_path)
+    from robot_learning_workbench.recipe import read_recipe
+    doc = read_recipe(tmp_path/'scripts'/'source'/'custom.yaml')
+    assert doc.spec.execution['num_episodes'] == 3
+    assert doc.spec.execution['device_effective_enabled'] is False
+
+
+def test_source_recipe_guide_refreshes_saved_comments_without_editing_file(tmp_path):
+    qt('''
+from pathlib import Path
+import sys
+import yaml
+from PyQt6.QtWidgets import QApplication
+from robot_learning_workbench.ui.jobs import BackendJob
+from robot_learning_workbench.ui.source_page import SourcePage
+from robot_learning_workbench.ui.source_settings import SOURCE_RECIPE_GUIDE
+BackendJob.start=lambda *args,**kwargs:None
+app=QApplication([]);root=Path(sys.argv[1]);page=SourcePage('/no/worker','modules',root)
+current=page.settings.default_script()
+_,body=current.split('schema_version:',1)
+old_guide=SOURCE_RECIPE_GUIDE.split('# schema_version과 stage는',1)[0]
+old_guide+='# schema_version, stage, objects, functions는 기본값으로 둡니다.\\n\\n'
+body='# 나의 배치 메모\\nschema_version:'+body
+for name,header in (('legacy',old_guide),('plain',''),('current',SOURCE_RECIPE_GUIDE)):
+    path=root/(name+'.yaml')
+    original=header+body
+    path.write_text(original)
+    page.settings.load_script(path)
+    displayed=page.editor.text.toPlainText()
+    assert displayed==SOURCE_RECIPE_GUIDE+body,name
+    assert displayed.count('# Source Demo 사용 안내')==1
+    assert page.editor.data()==yaml.safe_load(original)
+    assert not page.editor.dirty and path.read_text()==original
+page.timer.stop();page.close()
+''',tmp_path)
+
+
+def test_source_voice_follows_worker_reset_retry_and_durable_save(tmp_path):
+    qt('''
+from pathlib import Path
+import sys
+from PyQt6.QtWidgets import QApplication
+from robot_learning_workbench.ui.jobs import BackendJob
+from robot_learning_workbench.ui.source_page import SourcePage
+BackendJob.start=lambda *args,**kwargs:None
+app=QApplication([]);page=SourcePage('/no/worker','modules',Path(sys.argv[1]))
+heard=[]
+page.speak_source=heard.append
+page.editor.path=Path('source.yaml')
+page.client.running=True
+def event(kind,**payload):page.received({'kind':kind,'payload':payload})
+def phase(name,number):
+    event('status',progress={'source_phase':name,'source_episode_number':number})
+phase('resetting',4)
+assert '초기화 중' in page.progress_text.text()
+phase('recording',4)
+for tick in range(1,5):event('status',episode_id='source-8',env_index=0,tick=tick)
+page.client.send=lambda *args,**kwargs:'discard-id'
+page.command('discard')
+event('command_ack',command_id='discard-id',status='completed',applied_tick=4)
+assert heard==['Resetting.','Episode 4.']
+phase('discarded',4);phase('resetting',4);phase('recording',4)
+event('status',episode_id='source-9',env_index=0,tick=1)
+page.client.send=lambda *args,**kwargs:'save-id'
+page.command('save')
+event('command_ack',command_id='save-id',status='completed',applied_tick=1)
+assert heard[-1]=='Episode 4.'
+event('episode_committed',episode_id='source-9')
+event('episode_committed',episode_id='source-9')
+phase('resetting',5);phase('recording',5)
+assert heard==['Resetting.','Episode 4.','Discarded.',
+               'Resetting.','Episode 4.','Saved.',
+               'Resetting.','Episode 5.']
+page.pending_commands.add('rejected-id')
+event('command_ack',command_id='rejected-id',status='rejected',reason='test')
+assert heard[-1]=='Rejected.'
+page.client.cancel_requested=True
+phase('resetting',6)
+assert heard[-1]=='Rejected.'
+page.timer.stop();page.close()
 ''',tmp_path)
 
 

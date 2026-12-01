@@ -1,5 +1,7 @@
-"""Remove project-owned captures from Evidence with a reversible archive."""
+"""Remove project-owned captures, with separate archival and permanent deletion."""
 import os
+import shutil
+import tempfile
 from collections import defaultdict
 from pathlib import Path
 from uuid import uuid4
@@ -141,13 +143,125 @@ def _reference_files(project):
         package = project.root / location
         if not package.is_dir():
             continue
-        for name in ('provenance.json', 'authored_scene.json', 'scene.json', 'manifest.json'):
+        for name in ('provenance.json', 'authored_scene.json', 'scene.json', 'manifest.json', 'calibration.json'):
             yield package / name
 
 
 def _package_reference_files(directory):
-    for name in ('provenance.json', 'authored_scene.json', 'scene.json', 'manifest.json'):
+    for name in ('provenance.json', 'authored_scene.json', 'scene.json', 'manifest.json', 'calibration.json'):
         yield from directory.glob('*/' + name)
+
+
+def _without_capture_bindings(scene, roots, identities, base):
+    """Remove editable observation bindings, keeping geometry and historical provenance."""
+    for key in ('view_registrations', 'camera_predictions'):
+        if isinstance(scene.get(key), dict):
+            scene[key] = {name: row for name, row in scene[key].items()
+                          if not _mentions([name, row], roots, identities, base)}
+    for key in ('derived_observations', 'reconstruction_observations'):
+        layer = scene.get(key, {})
+        for field, rows in layer.items():
+            if isinstance(rows, list):
+                layer[field] = [row for row in rows if not _mentions(row, roots, identities, base)]
+    state = scene.get('reconstruction_state', {})
+    for key, rows in state.items():
+        if key.endswith('_ids') and isinstance(rows, list):
+            state[key] = [row for row in rows if not _mentions(row, roots, identities, base)]
+
+
+def _purge_captures(project, roots, identities, updated):
+    """Detach editable inputs and remove owned files without rewriting published packages."""
+    from .files import sha
+
+    edits = {}
+    copies = set()
+    changed_candidates = set()
+    for path in sorted(set(_reference_files(project))):
+        if not path.is_file():
+            continue
+        rel = path.relative_to(project.root) if path.is_relative_to(project.root) else None
+        in_package = rel is None or 'exports' in rel.parts
+        if in_package:
+            if path.name in ('scene.json', 'authored_scene.json', 'calibration.json'):
+                data = read(path)
+                runtime = ([data.get(k) for k in ('assets', 'robot_model')]
+                           if path.name == 'authored_scene.json' else data)
+                if _mentions(runtime, roots, set(), path.parent):
+                    raise ValueError(f'Export가 캡처 폴더의 실행 파일을 직접 사용합니다: {path}')
+            continue
+        data = read(path)
+        if not _mentions(data, roots, identities, project.root):
+            continue
+        candidate = project.root.joinpath(*rel.parts[:3]) if rel.parts[:2] == ('scratch', 'agent') else None
+        if candidate:
+            changed_candidates.add(candidate)
+        if path.name in ('current_scene.yaml', 'candidate_scene.yaml', 'alignment_source.yaml'):
+            if _mentions([data.get(k) for k in ('assets', 'robot_model', 'reconstruction_configuration')],
+                         roots, set(), project.root):
+                raise ValueError(f'Scene 형상 또는 로봇 파일이 캡처 폴더에 있습니다: {rel}')
+            _without_capture_bindings(data, roots, identities, project.root)
+            edits[path] = data
+
+    # Frozen workspaces are historical. Keep their receipts for inspection and
+    # remove their input copies. The resume guard requires a new input snapshot.
+    for info in (project.root / 'scratch/agent').glob('*/candidate.json'):
+        candidate = info.parent
+        trial = candidate / 'workspace/work/inputs/scenes/experiment'
+        if candidate.is_symlink() or info.is_symlink():
+            continue
+        for folder in roots:
+            copy = trial / folder.relative_to(project.root)
+            if copy.exists() or copy.is_symlink():
+                copies.add(_owned_path(project, copy))
+                changed_candidates.add(candidate)
+
+    staging = Path(tempfile.mkdtemp(prefix='.capture-delete-', dir=project.root))
+    undo = []
+    moved = []
+    try:
+        for index, source in enumerate(sorted(roots | copies)):
+            target = staging / str(index)
+            if source.exists():
+                source.rename(target)
+                moved.append((source, target))
+        for path, data in edits.items():
+            _replace_for_purge(path, data, undo, staging)
+        for candidate in sorted(changed_candidates):
+            source = candidate / 'alignment_source.yaml'
+            if source in edits:
+                info = candidate / 'candidate.json'
+                _replace_for_purge(info, {**read(info), 'base_scene_sha256': sha(source)}, undo, staging)
+            if (candidate / 'workspace/run.json').is_file() or any(
+                copy.is_relative_to(candidate) for copy in copies
+            ):
+                _replace_for_purge(candidate / 'workspace/inputs_removed.yaml', {'reason': 'capture_deleted'},
+                                   undo, staging)
+        project.write_evidence(updated)
+    except BaseException:
+        for source, target in reversed(moved):
+            target.rename(source)
+        for path, original in reversed(undo):
+            if original is None:
+                path.unlink(missing_ok=True)
+            else:
+                os.replace(original, path)
+        shutil.rmtree(staging)
+        raise
+    shutil.rmtree(staging)
+    project.invalidate()
+    return {'candidates': sorted(path.name for path in changed_candidates)}
+
+
+def _replace_for_purge(path, data, undo, staging):
+    backup = staging / f'undo-{len(undo)}'
+    if path.is_symlink():
+        raise ValueError(f'Cannot edit symbolic link during Capture deletion: {path}')
+    if path.exists():
+        shutil.copy2(path, backup)
+        undo.append((path, backup))
+    else:
+        undo.append((path, None))
+    write(path, data)
 
 
 def _validate_selection(folder, records, ids):
@@ -165,7 +279,7 @@ def _validate_selection(folder, records, ids):
         raise ValueError(f'같은 원본 묶음의 촬영 기록을 모두 선택하세요: {folder.name}')
 
 
-def remove_captures(project, captures=(), *, missing=False):
+def remove_captures(project, captures=(), *, missing=False, permanent=False):
     """Archive a selection, or remove the index entries of confirmed missing directories."""
     with exclusive(project):
         evidence = project.read_evidence(resolve=False)
@@ -190,6 +304,10 @@ def remove_captures(project, captures=(), *, missing=False):
         roots = set(selected)
         removed, identities = _capture_index_entries(project, evidence, registered, roots)
         updated = _remove_index_entries(project, evidence, removed, roots, identities)
+        if permanent or missing:
+            result = _purge_captures(project, roots, identities, updated)
+            count = len(roots) if missing else sum(map(len, selected.values()))
+            return {**result, 'count': count, 'missing': missing, 'permanent': not missing}
 
         for path in sorted(set(_reference_files(project))):
             if not path.is_file():

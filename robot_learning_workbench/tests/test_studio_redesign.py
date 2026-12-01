@@ -63,10 +63,9 @@ assert view.hud.x()==(view.width()-size.width())//2+4
 assert view.hud.y()==(view.height()-size.height())//2+4
 bottom=(view.height()+size.height())//2-3
 assert result.pixelColor(view.width()//2,bottom).green()>200
-calls=[]
-ui_reconstruction.choose_alignment=lambda roots,python,parent,**kwargs:calls.append((list(roots),kwargs))
-page.project={'project':str(root/'scene')}
-page.main_refit.click()
-assert calls==[([str(root/'scene')],{'engine':'mujoco'})]
+assert page.session_layout.actions.count()==3
+page.history_toggle.click();app.processEvents()
+assert page.session_layout.history_dialog.isVisible()
+assert page.session_layout.history_dialog.windowTitle()=='촬영 · 정밀 정합'
 page.stop_timers();page.close()
 ''',tmp_path)

@@ -107,6 +107,33 @@ def test_relative_model_paths_preserve_calibration_model_bytes(tmp_path):
     assert len(verify_native_closure(out,target))==2
 
 
+def test_isaac_articulation_preserves_signed_joint_and_massless_frames(tmp_path):
+    from real2sim_builder.exporters.isaac_robot import author_articulation, verify_articulation
+    from pxr import Usd, UsdPhysics
+
+    robot = tmp_path / 'rig.urdf'
+    rigid = '<inertial><mass value="1"/><inertia ixx=".01" iyy=".02" izz=".03" ixy="0" ixz="0" iyz="0"/></inertial>'
+    robot.write_text(f'''<robot name="rig"><link name="base">{rigid}</link>
+    <link name="wrist_camera_mount_link">{rigid}<collision><geometry><box size=".1 .2 .3"/></geometry></collision></link>
+    <link name="camera_optical_frame"/>
+    <joint name="wrist" type="revolute"><parent link="base"/><child link="wrist_camera_mount_link"/>
+    <origin xyz="0 .1 .2" rpy=".1 .2 .3"/><axis xyz="0 -1 0"/>
+    <limit lower="-2" upper="1" effort="3" velocity="4"/></joint>
+    <joint name="optical" type="fixed"><parent link="wrist_camera_mount_link"/><child link="camera_optical_frame"/>
+    <origin xyz=".01 0 .02" rpy=".1 0 0"/></joint></robot>''')
+    usd = tmp_path / 'robot.usdc'
+    author_articulation(robot, usd)
+    assert verify_articulation(robot, usd)['joint_names'] == ['wrist']
+    stage = Usd.Stage.Open(str(usd))
+    optical = stage.GetPrimAtPath('/Robot/wrist_camera_mount_link/camera_optical_frame')
+    assert optical and not optical.HasAPI(UsdPhysics.RigidBodyAPI)
+    joint = UsdPhysics.RevoluteJoint.Get(stage, '/Robot/Joints/wrist')
+    joint.GetLowerLimitAttr().Set(-1.)
+    stage.GetRootLayer().Save()
+    with pytest.raises(ValueError, match='limits'):
+        verify_articulation(robot, usd)
+
+
 def project_fixture(tmp_path):
     from real2sim_builder.project import Project,write
     p=Project.create(tmp_path/'projects','workspace');p.save_scene(legacy_scene())

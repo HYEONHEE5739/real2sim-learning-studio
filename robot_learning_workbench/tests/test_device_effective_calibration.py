@@ -7,7 +7,7 @@ import time
 import numpy as np
 import pytest
 
-from real2sim_builder.agent_workspace import bind_device_joint_calibration, freeze_inputs
+from real2sim_builder.agent_workspace import bind_device_joint_calibration, compile_scene, freeze_inputs
 from real2sim_builder.capture import observation_scene
 from real2sim_builder.export import export_revision
 from real2sim_builder.files import read, sha, write
@@ -20,7 +20,15 @@ from robot_learning_workbench.ui.session_operations import real_sim_setup
 from test_native_reconstruction_execution import native_project
 
 
-def test_device_profile_flows_from_binding_to_candidate_export_and_worker(tmp_path):
+P2_CAMERA = {
+    'camera_source': 'memory:side', 'resolution': [640,480],
+    'K': [[678.4583967113678,0,319.5],[0,678.4583967113678,239.5],[0,0,1]],
+    'distortion': [.20032733099157438,0,0,0,0],
+}
+
+
+@pytest.mark.parametrize('with_side_optics', (False, True), ids=('joint-only', 'side-optics'))
+def test_device_profile_flows_from_binding_to_candidate_export_and_worker(tmp_path, with_side_optics):
     from real2sim_builder.calibration.geometry import link_transforms
     from real2sim_builder.scene import local_path
     from robot_learning_workbench.run import _command
@@ -29,27 +37,51 @@ def test_device_profile_flows_from_binding_to_candidate_export_and_worker(tmp_pa
     workspace = project.workspace
     scene = project.scene
     scene['cameras'][1]['distortion']['value'] = [.12,0.,0.,0.,0.]
+    if with_side_optics:
+        side = next(camera for camera in scene['cameras'] if camera['id']=='side')
+        for field in ('K', 'distortion', 'pose'):
+            side[field]['provenance'] = 'estimated'
     urdf = local_path(project.root, scene['robot_model']['path'])
     device = workspace / 'devices/so-101-device'
     config = device / 'capture.yaml'
     write(device/'follower_precision.json', mapping['profile'])
+    write(device/'cameras.json', {'cameras':{'side':{'index_or_path':'memory:side','width':640,'height':480}}})
     write(config, {'inputs':{'calibration_profile':'follower_precision.json',
                              'robot_model':str(urdf), 'device_profile':'follower.json',
                              'camera_config':'cameras.json'},
                    'execution':{'device_source':'memory'}})
     bind_configuration(project.root, config, workspace)
-    fit = EffectiveJointCalibration(offset_rad=(.05,.03,0.,0.,0.), sag_rad_per_nm=(0.,-.06,-.03,0.,0.),
+    sag = (0.,)*5 if with_side_optics else (0.,-.06,-.03,0.,0.)
+    fit = EffectiveJointCalibration(offset_rad=(.05,.03,0.,0.,0.), sag_rad_per_nm=sag,
                                     urdf_sha256=sha(urdf), mapping_sha256=mapping['sha256'],
                                     base_delta=(.001,0,0,0,0,0))
     fit_path = tmp_path/'fit.json'
     fit.save(fit_path)
-    path = approve_device_profile(config, fit_path, urdf, profile_name='B-10')
+    profile_name = 'P2' if with_side_optics else 'B-10'
+    path = approve_device_profile(config, fit_path, urdf, profile_name=profile_name,
+                                  side_camera=P2_CAMERA if with_side_optics else None)
     assert bound_configuration(project.root, workspace)==config
     assert load_device_profile(path)['profile']['base_delta']==[0.]*6
     phone_only = {}
     assert bind_device_joint_calibration(project, phone_only) is None
     assert phone_only['reconstruction_state']['device_joint_calibration'] == read(path)
     assert bind_device_joint_calibration(project, scene) is None
+    if with_side_optics:
+        from real2sim_builder.cameras import rectification_parameters
+        side = next(camera for camera in scene['cameras'] if camera['id']=='side')
+        assert side['K']['value'] == P2_CAMERA['K']
+        expected_grid = rectification_parameters(P2_CAMERA['K'], P2_CAMERA['distortion'], [640,480])
+        # First submission may introduce the Side camera after input freeze.
+        seed = copy.deepcopy(scene)
+        seed['cameras'] = [camera for camera in seed['cameras'] if camera['id']!='side']
+        proposed = copy.deepcopy(scene)
+        new_side = next(camera for camera in proposed['cameras'] if camera['id']=='side')
+        for field in ('K', 'distortion'):
+            new_side[field]['provenance'] = 'estimated'
+        proposal = tmp_path/'submission.json'
+        write(proposal, {'scene':proposed})
+        compiled, _, _ = compile_scene(project,seed,proposal,{},None)
+        assert next(camera for camera in compiled['cameras'] if camera['id']=='side') == side
     context = {'training_ids':[], 'comparison_ids':[], 'input_image_ids':[]}
     freeze_inputs(project, scene, context, tmp_path/'work', {})
     assert read(tmp_path/'work/inputs/effective_calibration.json') == read(path)
@@ -73,7 +105,7 @@ def test_device_profile_flows_from_binding_to_candidate_export_and_worker(tmp_pa
     entry = next(f for f in read(package/'manifest.json')['files'] if f['path']==path.name)
     assert entry['sha256']==sha(package/path.name)
     setup = real_sim_setup(workspace, project.root, package/'scene.json', 'mujoco')
-    assert setup['joint_correction']=={'available':True,'enabled':True,'name':'B-10'}
+    assert setup['joint_correction']=={'available':True,'enabled':True,'name':profile_name}
     assert setup['recipe']['inputs']['device_effective_calibration']==str(path)
     settings = Path(setup['recipe']['inputs']['engine_config'])
     registered = read(project.root/'project.yaml')['execution_packages'][0]
@@ -98,7 +130,7 @@ def test_device_profile_flows_from_binding_to_candidate_export_and_worker(tmp_pa
 
     try:
         enabled = frame()
-        assert worker.ready['joint_correction']=={'available':True,'name':'B-10'}
+        assert worker.ready['joint_correction']=={'available':True,'name':profile_name}
         np.testing.assert_allclose(enabled['applied_sim_joint_rad'],expected)
         command = _command({'kind':'sim_joint_correction','command_id':'off','payload':{'enabled':False}})
         worker.set_correction(command['payload']['enabled'])
@@ -107,12 +139,57 @@ def test_device_profile_flows_from_binding_to_candidate_export_and_worker(tmp_pa
         assert enabled['sim_cameras']['side']==disabled['sim_cameras']['side']
         assert enabled['sim_cameras']['wrist']!=disabled['sim_cameras']['wrist']
         assert disabled['comparison_projection']==enabled['comparison_projection']
+        if with_side_optics:
+            assert enabled['comparison_projection']['side']==expected_grid
+            assert enabled['sim_cameras']['side']['K']==expected_grid['newCameraMatrix']
+            assert enabled['sim_cameras']['side']['distortion']==[0.]*5
+            assert enabled['device_side_camera_profile_sha256']==disabled['device_side_camera_profile_sha256']==sha(path)
         assert 'effective_joint_rad' not in disabled and sample==original and list(measured.values())==q
     finally:
         worker.close()
     replacement = approve_device_profile(config, fit_path, urdf, profile_name='New approved profile')
     assert real_sim_setup(workspace, project.root, package/'scene.json', 'mujoco')['joint_correction']['name']=='New approved profile'
-    assert read(package/path.name)['profile_name']=='B-10' and replacement==path
+    assert read(package/path.name)['profile_name']==profile_name and replacement==path
+    if with_side_optics:
+        assert load_device_profile(replacement)['side_camera']==P2_CAMERA
+
+
+def test_kinematics_only_profile_survives_inertial_change_but_rejects_limit_change(tmp_path):
+    import xml.etree.ElementTree as ET
+    from real2sim_builder.scene import local_path
+    from robot_learning_workbench.robot.effective_profile import device_side_projection
+
+    _, project, mapping = native_project(tmp_path)
+    urdf = local_path(project.root, project.scene['robot_model']['path'])
+    config = tmp_path/'device'/'capture.yaml'
+    write(config.parent/'precision.json', mapping['profile'])
+    settings = {'index_or_path':'memory:side','width':640,'height':480}
+    write(config.parent/'cameras.json', {'cameras':{'side':settings}})
+    write(config, {'inputs':{'calibration_profile':'precision.json','camera_config':'cameras.json','robot_model':str(urdf)}})
+    profile = EffectiveJointCalibration(offset_rad=(.01,.02,.03,.04,.05), urdf_sha256=sha(urdf),
+                                        mapping_sha256=configuration_mapping(config)['sha256'])
+    source = tmp_path/'fit.json'
+    profile.save(source)
+    path = approve_device_profile(config, source, urdf, profile_name='P2', side_camera=P2_CAMERA)
+    record = load_device_profile(path)
+    assert device_side_projection(record, settings)['raw_K']==P2_CAMERA['K']
+    with pytest.raises(ValueError, match='selected camera source'):
+        device_side_projection(record, {**settings, 'index_or_path':'memory:other'})
+    model = ET.parse(urdf)
+    mass = model.find('link/inertial/mass')
+    mass.set('value', str(float(mass.get('value'))+.01))
+    changed = tmp_path/'inertial.urdf'
+    model.write(changed)
+    adapter = DeviceJointAdapter(record, changed, np.eye(4), mapping)
+    q = np.array([.01,.02,.03,.04,.05,.1])
+    np.testing.assert_array_equal(adapter.apply(q), q+np.r_[profile.offset_rad,0.])
+    np.testing.assert_allclose(adapter.sim_to_real(adapter.apply(q)), q, atol=1e-12)
+    assert q[5]==adapter.apply(q)[5]
+    limit = model.find("joint[@name='wrist_flex']/limit")
+    limit.set('upper', str(float(limit.get('upper'))-.01))
+    model.write(changed)
+    with pytest.raises(ValueError, match='kinematics or limits'):
+        DeviceJointAdapter(record, changed, np.eye(4), mapping)
 
 
 def test_device_correction_only_toggles_sim_and_preserves_saved_raw_q(tmp_path):
@@ -187,12 +264,12 @@ sent=[]
 page.client.running=True
 page.client.send=lambda kind,payload=None:sent.append((kind,payload))
 page.update_progress({'session_state':'TELEOP_ACTIVE','teleop_active':True,
-                      'joint_correction':{'available':True,'enabled':True,'name':'b10_visual_calibration'}})
+                      'joint_correction':{'available':True,'enabled':True,'name':'P2'}})
 assert page.correction_toggle.isEnabled() and page.correction_toggle.isChecked()
-assert 'B-10' in page.correction_status.text()
+assert 'P2' in page.correction_status.text()
 page.correction_toggle.click()
 assert sent==[('sim_joint_correction',{'enabled':False})]
-page.update_progress({'joint_correction':{'available':True,'enabled':False,'name':'b10_visual_calibration'}})
+page.update_progress({'joint_correction':{'available':True,'enabled':False,'name':'P2'}})
 assert not page.correction_toggle.isChecked() and '꺼짐' in page.correction_status.text()
 page.client.running=False
 ''',tmp_path)

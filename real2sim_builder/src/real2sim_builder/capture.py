@@ -45,7 +45,7 @@ def baseline_from_pair(pair,*,path,sha256,pair_path,pair_sha256):
     result=dict(path=path,sha256=sha256,pair_path=pair_path,pair_sha256=pair_sha256,
         **{k:pair[k]for k in('engine','workspace_context','quality','sim_q_measured_rad','sim_timestamp','sim_cameras')},
         joint_mapping=pair.get('joint_mapping'),runtime_profile=pair.get('runtime_profile'))
-    result.update({k:pair[k]for k in('scene_identity','source_scene','physics_steps','total_physics_steps','simulation_time_s','state_application','sim_target_joint_rad','sim_joint_delta_rad','sim_object_poses_world','comparison_projection','sync_mode','effective_joint_rad','effective_calibration_sha256')if k in pair})
+    result.update({k:pair[k]for k in('scene_identity','source_scene','physics_steps','total_physics_steps','simulation_time_s','state_application','sim_target_joint_rad','sim_joint_delta_rad','sim_object_poses_world','comparison_projection','sync_mode','effective_joint_rad','effective_calibration_sha256','device_side_camera_profile_sha256')if k in pair})
     return result
 
 

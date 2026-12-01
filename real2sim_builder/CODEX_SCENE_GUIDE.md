@@ -51,7 +51,7 @@ Scene, 원본 RGB·Memo·Capture, 실측값, URDF·Mapping·측정 q, 실제 Cal
 2. **Project 로컬 자산은 명시적으로 게시한다.** 현재 Project의 `input/object_assets/`도 목록에 포함되며, 다른 Project의 로컬 폴더는 그 목록의 대상에서 제외된다. **Library에 게시**는 `publish_object_asset()`으로 선택한 로컬 버전의 검증된 파일을 공용 위치에 복사한다. 동일 버전 재게시에는 같은 결과를 반환하며 동일 ID·버전의 다른 내용은 충돌로 처리한다. 이후에도 기존 Scene 참조는 유지된다. [목록 범위](src/real2sim_builder/object_assets.py#L26) · [공용 게시](src/real2sim_builder/object_assets.py#L429)
 3. **Scene B에서 정확한 버전을 선택한다.** Object Library를 열고 공용 Asset과 Version, 대상 Candidate 및 Object ID를 고른다. **Candidate에 추가**는 아직 Pose가 없는 새 Instance를 만든다. **기존 Object 버전 지정**은 기존 ID와 Pose를 유지하면서 버전을 연결하고 보호된 치수와의 충돌을 검사한다. 버전 확인에는 `verify_object_asset()`가 사용된다. [Library 버튼](../robot_learning_workbench/src/robot_learning_workbench/ui/object_library.py#L40) · [Candidate 연결](src/real2sim_builder/asset_view.py#L41) · [버전 검증](src/real2sim_builder/object_assets.py#L363)
 4. **선택을 가지고 초기 제작을 시작한다.** Library 버튼의 선택은 지정한 Candidate에 저장된다. Scene 제작 창의 후보 목록에서 해당 Draft를 고르고 **이어서 실행**을 누르면 선택한 버전이 모델링 설정에 전달된다. **새로 생성**을 누르면 현재 Scene 또는 빈 Scene에서 다른 Candidate를 시작한다. Builder CLI에서는 기존 Candidate 이름이나 정확한 `asset_manifest`를 사용할 수 있다. [Candidate 생성](src/real2sim_builder/candidate.py#L88) · [UI 후보 목록](src/real2sim_builder/ui_reconstruction.py#L247)
-5. **참조가 없는 공용 자산은 보관함으로 이동한다.** Object Library의 **보관함으로 이동**은 선택한 `[공용]` 자산 ID의 버전 전체를 `object_assets/_archive_old_objects/workspace/`에 보관한다. 기존 Scene·Candidate가 해당 공용 경로를 참조하면 차단한다. 현재 Project에 해당 자산의 로컬 사본이 있으면 `[로컬]`로 계속 표시된다.
+5. **공용 자산 영구 삭제**는 선택한 `[공용]` 자산 ID의 모든 활성 버전을 삭제한다. Scene이나 Candidate가 공용 원본 파일을 직접 사용하면 삭제를 차단하고 그 작업본을 표시한다. 발행 Export는 패키지 내부의 자산을 사용하며 등록된 버전 번호는 재사용하지 않는다. 현재 Project의 별도 사본은 `[로컬]`로 계속 표시된다.
 
 ### Blender, USDA, Collision
 
@@ -64,8 +64,10 @@ Scene, 원본 RGB·Memo·Capture, 실측값, URDF·Mapping·측정 q, 실제 Cal
 
 첫 초안을 저장한 뒤 Codex가 Real·Sim 오버레이와 확대 크롭을 직접 보고 대응점과 수정 대상을 결정한다. 코드는 형상 제작, 렌더링, 오버레이·크롭 생성, FK·물리 계산, 수동 대응점의 수치 최적화와 스키마 저장에 쓴다. OpenCV 색상 필터·배경 차분·자동 마스크 기반 피팅은 사용자가 해당 방법을 명시적으로 요청한 경우에만 사용한다.
 
-1. **비교 격자를 맞춘다.** 각 Capture의 해상도·K·왜곡을 확인한다. 원본 RGB는 `rectification_parameters()`와 `rectify_rgb()`로 한 번만 무왜곡화하고, 이미 보정된 영상은 기록된 `newCameraMatrix`와 함께 쓴다. 같은 해상도·주점·초점거리와 왜곡 0으로 측정 q의 Sim을 렌더한다. Real, Sim, 50% 오버레이와 베이스·손끝·물체 등 같은 좌표의 크롭을 열어 본다. 픽셀 차이는 확대 전 격자에서 읽는다.
-2. **정적 씬을 시각 정렬하고 고정한다.** 측정 q를 유지한 채 확인 가능한 고정 형상과 작업판·블럭·컵 등 실제로 있는 물체를 비교한다. 기보정 카메라 변환을 보호하고 근거가 있는 미확정 카메라 자세만 조정한다. 물체는 접촉 높이와 실측 치수를 유지하면서 지지 프레임에서 이동·회전한다. 여러 사진에서 다시 확인한 뒤 카메라와 정적 물체의 배치를 잠근다.
+P2처럼 승인된 장치 Side 렌즈와 관절 프로필이 있으면 Scene Prepare와 Refit은 [장치 보정 절차](agent/WORKSPACE.md#approved-device-alignment-in-scene-prepare-and-refit)를 따른다. 수평 로봇 베이스를 기준으로 로봇 CAD 점만 사용해 Side 카메라를 먼저 맞춘다. `real2sim_builder.calibration.side_lock`은 Side 원본 픽셀 격자에서 고정 K·왜곡과 보정된 FK를 사용한다. Side Pose와 베이스가 잠기면 FK Wrist 광학을 검토하고, 두 카메라 체크포인트가 저장되면 물체를 배치한다.
+
+1. **비교 격자를 맞춘다.** 각 Capture의 해상도·K·왜곡을 확인한다. Real과 Sim 렌더는 같은 원본 왜곡 격자 또는 같은 `newCameraMatrix` 무왜곡 격자를 사용한다. Real, Sim, 50% 오버레이와 베이스·손끝·물체 등 같은 좌표의 크롭을 열어 본다. 픽셀 차이는 확대 전 격자에서 읽는다.
+2. **가용한 근거로 카메라·로봇 기준을 정한다.** 승인된 장치 보정이 없는 경우 확인 가능한 로봇이나 정적 기준을 비교해 미확정 자세를 조정한다. 보정된 카메라 변환과 실측 치수는 보호한다.
 3. **Codex가 로봇 대응점을 직접 확인한다.** 뻗은 자세와 접은 자세의 팔꿈치·손목 힌지, 그리퍼 구멍과 손끝을 확대해 Real 픽셀과 대응하는 URDF 링크 로컬 3D 점을 기록한다. 고정 베이스의 발끝이나 모서리도 같은 방식으로 연결한다. 점을 양쪽 이미지에 표시하고 직접 열어 확인한다. 가려지거나 확실히 대응시키기 어려운 점은 빼고, 하우징 끝 같은 대리점은 실제 축 중심과 구분해 적는다.
 4. **장치 관절 보정이 없을 때 SO-ARM101의 초기 가설로 Model B를 검토한다.** 추정 가능한 베이스 6-DoF, 팔 5축 영점 오프셋 `delta_q0`, Shoulder Lift·Elbow Flex의 중력 처짐 계수 `K_sag`를 한 번에 푼다. 관절 스케일은 `s=1.0`으로 두고 베이스 국소 회전벡터의 각 성분을 ±10°로 제한한다. 측정 q에서 속도를 0으로 두고 계산한 중력 토크를 사용한다. 베이스 기준점에 더 큰 가중치를 주고 약한 L2 정규화를 적용한다. 보정 출처로 보호된 변환은 고정한다. 한 번에 한 포즈의 모든 로봇 점을 제외하고 다시 풀어 LOO(Leave-One-Pose-Out) 오차를 비교한다. 정적 기준점은 각 회차에서 공유한다. 경계값에 닿거나 베이스 Yaw와 Shoulder Pan이 상쇄되면 각각의 실제 오차는 미확정으로 기록한다. 대안은 동일 포즈와 LOO로 비교하고 관측이 지지하는 자유도만 사용한다. 가설과 추정 결과는 기존 실측 근거와 분리해 기록한다.
 5. **최종 오버레이를 보고 저장한다.** 전체 이미지와 베이스·팔꿈치·손목·그리퍼·물체 확대 크롭을 다시 열고, `WORKLOG.md`에 관측 ID, 전후 적합·LOO 오차, 악화한 자세, 파라미터와 이미지 경로를 남긴다. 검증용으로 따로 확보한 Capture는 최적화와 후보 선택에서 제외한다. Scene에 저장할 수 있는 배치와 별도 시뮬레이션 관절 프로필을 함께 기록한다. 원본 q·URDF·물리 마운트·실물 제어값은 보호한다. 약 2px 목표에 미달하거나 일부 신호가 부족해도 최선의 초안과 미해결 오차를 저장한다.
@@ -83,19 +85,23 @@ Builder는 구조적으로 유효한 초안을 먼저 보존한다. 이후 불�
 - 같은 픽셀 Grid에서 Wrist와 강체로 고정된 손바닥·고정 턱의 특징점은 팔이 움직여도 같은 픽셀에 투영된다. 가려진 특징점은 비교에서 제외한다. 움직이는 턱은 측정된 개방 상태를 반영한다. 먼저 고정 형상 위치를 비교한 뒤 물체·가림을 확인하고, 렌즈·광학 장착 변환·그리퍼 외형 오차를 구분한다.
 - 초기 Wrist Pose는 선택한 Rig의 명목 광학 프레임으로 시작한다. `codex-workspace/1`에서는 광학 근거를 인용해 미보정 Wrist의 링크 상대 Pose를 추정할 수 있다. 실측 또는 보정 출처가 있는 `optical_pose_bounds`가 있으면 해당 범위를 확인한다. 여러 관측의 q를 적용해 하나의 링크 상대 변환이 일관되는지 확인한다. 하우징의 Visual과 물리 Mount, q·URDF·보정은 각각 보호한다. 자료가 부족한 광학 보정은 미확정으로 기록한다. [Wrist 수정 검사](src/real2sim_builder/editing.py#L187)
 
-장치 공용 `effective_calibration.json`이 제공되면 관절 오프셋·스케일·처짐 계수는 고정한다. 새 씬의 카메라 자세, 로봇 베이스 6-DoF, 테이블 위 물체 배치를 맞춘다. Builder는 선택된 장치의 프로필을 Candidate와 Export에 고정하고, 측정 q와 현재 Scene의 베이스 방향으로 중력 토크를 계산해 렌더 직전 Sim FK에 적용한다. Builder 렌더러에는 원본 측정 q를 넘겨 한 번만 적용한다. Real/Sim은 현재 장치 기본값을 연결 시 읽으며 화면에서 사용 여부를 전환할 수 있다. Precision Calibration의 **Sim 관절 보정 JSON 승인**은 다음 연결과 새 Candidate가 사용할 장치 파일을 갱신한다.
+장치 공용 `effective_calibration.json`이 제공되면 관절 오프셋·스케일·처짐 계수는 고정한다. Builder 렌더러에는 원본 측정 q를 넘겨 Sim FK에 한 번만 적용한다. 장치 프로필에 승인된 `side_camera`가 있으면, 새 Candidate의 미보정 Side 카메라에 원본 K와 왜곡을 적용하고 Export에 무왜곡 실행 격자를 고정한다. Side 카메라 자세는 Scene에서 따로 맞춘다. Real/Sim은 연결 시 장치의 관절 보정과 Side 렌즈 보정을 읽고, Real 영상과 Sim 렌더에 같은 `newCameraMatrix`를 사용한다. 화면의 관절 보정 토글은 q 보정에만 적용된다. Precision Calibration의 **Sim 관절 보정 JSON 승인**은 같은 장치의 유효한 Side 렌즈 보정을 유지한다.
 
 ### Real/Sim 비교와 후보 선택
 
 - Real/Sim은 선택한 기존 Scene의 Object ID·버전·URDF를 출발점으로 사용한다. 봉인된 실제 Side/Wrist를 같은 q의 새 Native 렌더와 비교한다. `render_context`의 실제 카메라·Robot FK, 원본·Sim·Overlay·Difference, 가능한 윤곽과 가림으로 원인을 판단한다.
 - Agent는 작업 폴더에서 비교 렌더와 확대 크롭을 만들어 수정할 Pose, Camera, 형상을 결정한다. 새 형상은 자산 제출에 연결하고 사용한 영상 좌표와 Object-local 대응점은 실험 기록에 남긴다. Builder는 봉인된 Capture에서 관측 기록을 다시 구성하고 최종 Scene을 독립적으로 렌더한다.
-- 정합 Candidate에서 누락 물체를 추가하고 고정되지 않은 자산 버전과 조명을 수정할 수 있다. 검증에서는 공통 대응점·실루엣의 유의미한 퇴보를 막고, RGB 프록시의 악화와 근접면·가림은 검토 사항으로 남긴다. 미완성 형상이 있어도 렌더 가능한 부분을 비교한다. 비교용 Capture는 Builder가 후보 선택에만 사용하고 독립 Capture는 후보 선택에서도 제외한다. [비교와 채택](src/real2sim_builder/automation.py#L58)
+- 정합 Candidate에서 누락 물체를 추가하고 고정되지 않은 자산 버전과 조명을 수정할 수 있다. 미완성 형상이 있어도 렌더 가능한 부분을 비교한다. RGB 프록시의 악화와 근접면·가림은 검토 사항에 기록한다.
+- 같은 관측에서 물체·링크별 랜드마크 RMSE와 중심 오차를 뷰 안에서 요약하고, 포즈별 평균과 카메라별 평균을 차례로 계산한다. Side와 Wrist는 두 카메라의 지표가 있으면 50:50이다. 균등 평균이 0.25 px 이상 내려가면 다음 가드를 확인한다. 개별 그룹 지표가 3 px 초과 악화되면서 6 px를 초과하거나, 비교 전체 또는 비교용 Capture의 최대 그룹 지표가 3 px 초과 증가하면 채택을 막는다. 실루엣 IoU에는 0.10 초과 하락을 별도로 검사한다. 최대 그룹 지표는 객체·링크의 랜드마크 RMSE 또는 중심 오차의 최대값이다.
+- 비교용 Capture의 균등 평균 오차도 악화 없이 유지해야 한다. 독립 Capture는 최종 평가에 사용한다. 허용 범위의 0.5 px 이상 악화는 후보 판정과 Agent 피드백에 남긴다. 평균 개선이 부족하면 이전 Scene을 유지하고 이번 리뷰의 지표와 오버레이를 보존한다. [비교와 채택](src/real2sim_builder/automation.py)
 
 ## 5. Task·물리·Native Export
 
 작업 목표는 Scene Object ID와 연결하고 기존 Workbench Task·평가 코드를 사용한다. Visual 렌더·Collision 형상·수동 중력/접촉·실제 Task 성능은 각자의 근거를 갖는다. Agent는 추정 질량·마찰을 출처와 함께 제안할 수 있다. 실제 물리 Step, 접촉이나 Task가 실행되지 않았으면 해당 상태를 기록한다.
 
 검증된 Candidate에서 Builder가 기존 Exporter를 호출해 MuJoCo MJCF와 Isaac USD를 포함하는 불변 Review Package를 게시하고 Project에 등록한다. 엔진별 Native Pose와 Physics 준비 조건에는 Rig, Mapping, 센서, Calibration, 관성·Collision 또는 Articulation 바인딩이 포함된다. 부족한 항목은 엔진·모드별 이유로 남는다. Package 등록, Current Scene 채택, 실제 검증·승인은 각각 확인한다. [Export](src/real2sim_builder/export.py#L308) · [등록](src/real2sim_builder/registration.py#L91)
+
+선택한 Robot Rig에 `isaac/binding.json`이 있으면 자동 Export는 Rig SHA와 USD 의존 파일 SHA를 확인하고, MuJoCo 물리 실행 URDF와 대조한 Articulation을 `robot.bindings.isaac.asset_path`에 기록한다. Refit은 출발 Package의 바인딩을 우선 승계한다. Isaac Real/Sim은 같은 Scene의 관절 보정과 무왜곡 카메라 격자를 사용한다. Source Demo용 Physics 프로필은 같은 Package에서 별도로 준비한다. [Articulation 생성·검증](src/real2sim_builder/exporters/isaac_robot.py) · [자동 바인딩](src/real2sim_builder/export.py#L355)
 
 ## 6. Visual Evidence·Stop/Resume
 

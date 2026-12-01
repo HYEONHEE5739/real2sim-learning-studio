@@ -5,6 +5,61 @@ import subprocess
 import sys
 
 
+def test_real_sim_render_process_finds_installed_isaac_usd_without_shell_paths(tmp_path):
+    # The Studio launcher supplies project modules, with no USD paths.
+    from importlib.metadata import distribution
+    root = Path(distribution('isaacsim').locate_file('isaacsim/extscache'))
+    has_isaac_path = lambda path: Path(path).is_relative_to(root)
+    env = dict(os.environ)
+    env.pop('REAL2SIM_USD_PYTHONPATH', None)
+    for name in ('PYTHONPATH', 'LD_LIBRARY_PATH'):
+        env[name] = os.pathsep.join(path for path in env.get(name, '').split(os.pathsep)
+                                    if path and not has_isaac_path(path))
+    (tmp_path / 'sitecustomize.py').write_text("""
+import sys
+from types import ModuleType
+
+if sys.argv[0] == '-m':
+    class AppLauncher:
+        def __init__(self, **_):
+            from pxr import Usd, UsdGeom
+            self.stage = Usd.Stage.CreateInMemory()
+            camera = UsdGeom.Camera.Define(self.stage, '/Camera')
+            assert camera.GetPrim().CanApplyAPI('OmniLensDistortionOpenCvPinholeAPI')
+            (root / 'schema-ok').touch()
+            raise SystemExit(0)
+
+    from pathlib import Path
+    root = Path(sys.argv[-1])
+    sys.modules['isaaclab'] = ModuleType('isaaclab')
+    module = sys.modules['isaaclab.app'] = ModuleType('isaaclab.app')
+    module.AppLauncher = AppLauncher
+""", encoding='utf-8')
+    env['PYTHONPATH'] = os.pathsep.join(filter(None, (str(tmp_path), env['PYTHONPATH'])))
+    result = subprocess.run([sys.executable, '-B', '-c', r'''
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from robot_learning_workbench.data.native import file_sha256
+from robot_learning_workbench.robot.render_transport import RenderProcess
+
+output = Path(sys.argv[1])
+settings = output / 'settings.json'
+settings.write_text('{}')
+plan = SimpleNamespace(engine='isaac', output_path=output, scene_identity={},
+    resolved_inputs={'scene': {'path': str(output / 'scene.json')},
+                     'engine_config': {'path': str(settings), 'files': {settings.name: file_sha256(settings)}}},
+    effective_settings={'execution': {}})
+renderer = RenderProcess(plan, {'sha256': 'test'})
+try:
+    assert renderer.process.wait(timeout=12) == 0, (renderer.root / 'stdout.log').read_text()
+    assert (renderer.root / 'schema-ok').is_file()
+finally:
+    renderer.close()
+''', str(tmp_path)], capture_output=True, text=True, env=env, timeout=20)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 def test_real_render_worker_registers_lens_schema_before_app_creates_the_first_stage(tmp_path):
     result=subprocess.run([sys.executable,'-B','-c',r'''
 import json,sys,time

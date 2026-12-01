@@ -73,11 +73,11 @@ class WorkflowPage(QWidget):
         self.timer=QTimer(self);self.timer.timeout.connect(self.poll);self.timer.start(34);self.generations={}
         self.settings.changed.connect(self.invalidate);self.settings.error.connect(self.show_error);self.settings.apply_requested.connect(self.apply_script)
         if stage=='train':
-            button=QPushButton('공식 Training JSON 편집');self.settings.layout().insertWidget(self.settings.layout().indexOf(self.settings.yaml_toggle),button)
+            button=QPushButton('공식 Training JSON 편집');self.settings.layout().insertWidget(self.settings.layout().indexOf(self.settings.yaml_button),button)
             button.clicked.connect(self.edit_training_json)
         if stage in ('hub_download','hub_upload'):
             from .hub import HubActions
-            self.hub_actions=HubActions(self);self.settings.layout().insertWidget(self.settings.layout().indexOf(self.settings.yaml_toggle),self.hub_actions)
+            self.hub_actions=HubActions(self);self.settings.layout().insertWidget(self.settings.layout().indexOf(self.settings.yaml_button),self.hub_actions)
         self.buttons()
 
     def edit_training_json(self):
@@ -192,6 +192,19 @@ class WorkflowPage(QWidget):
         if any(page is not self and page.active() for page in [*getattr(self.window(),'workflows',{}).values(),*getattr(self.window(),'sessions',{}).values()]):
             self.state.setText('현재 실행 중인 worker를 종료한 뒤 시작하세요');return
         if self.ready is None:self.apply_script(self.editor.path,start=True);return
+        if self.stage == 'real_evaluation' and self.execution.get('mode') == 'execute':
+            from PyQt6.QtWidgets import QMessageBox
+            speed = self.execution.get('max_joint_speed_rad_s', .5)
+            delta = self.execution.get('max_joint_delta_rad', .05)
+            timeout = self.execution.get('inference_timeout_s', .1)
+            answer = QMessageBox.question(self, '실물 정책 구동 시작',
+                f'Follower가 실제로 움직입니다. 작업 공간을 비우고 물리 비상 정지를 준비하세요.\n\n'
+                f'관절 속도 상한 {speed:g} rad/s · 스텝 변화량 상한 {delta:g} rad · '
+                f'추론 제한 {timeout:g}초\n'
+                '중단 버튼은 새 명령 송신을 끊습니다. 실물 구동을 시작할까요?',
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+            if answer != QMessageBox.StandardButton.Yes:
+                return
         if self.stage=='hub_upload':
             from PyQt6.QtWidgets import QMessageBox
             data=self.editor.data()
@@ -220,6 +233,10 @@ class WorkflowPage(QWidget):
                 self.ready=None;self.state.setText('적용 중 Script가 변경되었습니다. 다시 저장 및 적용하세요.');self.buttons();return
             self.ready=data if data['runnable']and data['state']=='runtime_ready'else None
             self.state.setText('실행 준비됨 · '+self.editor.path.name if self.ready else data['reason']);self.buttons()
+            if self.ready:
+                from .pipeline_scripts import prepared_scene_log
+                if message := prepared_scene_log(data.get('plan', {})):
+                    self.log.appendPlainText(message)
             if start and self.ready:self.start_run()
             return
         elif self.operation=='terminal_hardware':

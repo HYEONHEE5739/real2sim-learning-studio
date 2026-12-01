@@ -2,7 +2,7 @@
 import copy,re
 from pathlib import Path
 import numpy as np
-from .files import sha
+from .files import relocated_export_path,sha
 GEOMETRY_CONSTRAINT_SCHEMA = 'real2sim.geometry-constraints/1'
 WORKFLOW_SCHEMA = 'so101.scene-workflow/1'
 
@@ -81,7 +81,7 @@ def local_path(root, relative):
             if target.is_symlink():raise ValueError('Workspace asset symlink is forbidden')
         if not target.resolve().is_relative_to(base.resolve()):raise ValueError('Workspace asset escapes Library')
         return target
-    p = (Path(root) / relative).resolve()
+    p = relocated_export_path(Path(root) / relative).resolve()
     if not p.is_relative_to(Path(root).resolve()):
         raise ValueError('Asset path escapes package')
     return p

@@ -36,7 +36,10 @@ def export(scene,root,path):
         lines.append('    }')
         if texture:
             relative=os.path.relpath(local_path(root,scene['assets'][texture]['path']),Path(path).parent)
-            lines.extend(['    def Shader "Image" {','      uniform token info:id = "UsdUVTexture"',
+            lines.extend(['    def Shader "Image" {','      uniform token info:id = "UsdUVTexture"'])
+            if obj['role'] == 'reference_robot':
+                lines.append('      float4 inputs:scale = '+tuple_string([*(obj['color']['value'] or [1.]*3), 1.]))
+            lines.extend([
                 '      asset inputs:file = @'+relative+'@','      token inputs:sourceColorSpace = "sRGB"',
                 '      float2 inputs:st.connect = <'+material+'/UV.outputs:result>','      float3 outputs:rgb','    }',
                 '    def Shader "UV" {','      uniform token info:id = "UsdPrimvarReader_float2"',

@@ -36,7 +36,7 @@ def _xml_references(tree):
         if key in node.attrib:yield node,key,str(Path(directories.get(node.tag,''))/node.get(key))
 
 
-def _expanded_xml(source,resolutions):
+def _expanded_xml(source,resolutions,*,package_root=None):
     """MJCF include is relative to the main model, including nested includes.
 
     https://mujoco.readthedocs.io/en/3.3.7/XMLreference.html#include
@@ -47,7 +47,12 @@ def _expanded_xml(source,resolutions):
     def expand(parent):
         for node in list(parent):
             if node.tag!='include':expand(node);continue
-            path=_source_path(source.parent,node.attrib['file'],resolutions)
+            ref=node.attrib['file']
+            if package_root is not None and (Path(ref).is_absolute() or ':' in ref):
+                raise ExportError('ASSET_UNRESOLVABLE',ref,'package-relative MJCF include required')
+            path=_source_path(source.parent,ref,resolutions)
+            if package_root is not None and not path.is_relative_to(package_root):
+                raise ExportError('ASSET_UNRESOLVABLE',ref,'MJCF include escapes the package')
             if path in seen:raise ExportError('ASSET_INVALID',str(path),'duplicate/cyclic MJCF include')
             if not path.is_file():raise ExportError('ASSET_MISSING',str(path),'MJCF include missing')
             seen.add(path);included.append(path);child=ET.parse(path).getroot();expand(child)
@@ -196,7 +201,9 @@ def verify_native_closure(root,entry):
             if missing:raise ExportError('ASSET_UNRESOLVABLE',str(path),str(missing))
             queue.extend(Path(p.realPath) for p in layers);queue.extend(Path(p) for p in assets)
         elif suffix in ('.xml','.mjcf','.urdf'):
-            for _,_,ref in _xml_references(ET.parse(path).getroot()):
+            tree,included = _expanded_xml(path, {}, package_root=root)
+            seen.update(included)
+            for _,_,ref in _xml_references(tree.getroot()):
                 if Path(ref).is_absolute() or ':' in ref:raise ExportError('ASSET_UNRESOLVABLE',ref,'package-relative native dependency required')
                 queue.append(path.parent/ref)
         elif suffix in ('.obj','.mtl'):
@@ -341,6 +348,12 @@ def verify_package(path):
     for binding in package.scene['robot'].get('bindings',{}).values():
         for dependency in verify_native_closure(root,binding['asset_path']):
             if dependency.relative_to(root).as_posix() not in registered:raise ExportError('ASSET_UNREGISTERED',str(dependency),'execution robot dependency missing from manifest')
+    mujoco_binding = package.scene['robot'].get('bindings', {}).get('mujoco', {})
+    if 'modules' in mujoco_binding:
+        try:
+            mjcf.verify_articulation(package, mujoco_binding)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            raise ExportError('ASSET_INVALID', 'mujoco', str(error)) from error
     dynamics=package.scene['engines'].get('mujoco',{}).get('robot_dynamics')
     if dynamics:
         for dependency in verify_native_closure(root,dynamics['asset_path']):
@@ -350,6 +363,50 @@ def verify_package(path):
         from .exporters.mjcf import load_robot_collision
         load_robot_collision(root,package.scene['robot']['collision'])
     return package
+
+
+def resolve_isaac_robot_asset(project, scene, source_revision=None):
+    """Prefer a sealed source Revision binding, then the selected rig's companion."""
+    if source_revision and source_revision.get('execution') != 'saved_scene':
+        from dataclasses import asdict
+        source_path = source_revision.get('path')
+        if source_path is None and source_revision.get('execution') == 'published_package':
+            identity = source_revision['identity']
+            matches = [row['path'] for row in project.info.get('execution_packages', ())
+                       if all(row.get(key) == value for key, value in identity.items())]
+            if len(matches) == 1:
+                source_path = matches[0]
+        if not source_path:
+            raise ExportError('INPUT_CHANGED', 'source_revision', 'Registered Refit source Package is unavailable')
+        source = verify_package(local_path(project.root, source_path))
+        if asdict(source.identity) != source_revision['identity']:
+            raise ExportError('INPUT_CHANGED', 'source_revision', 'Refit source Manifest changed')
+        inherited = source.scene['robot'].get('bindings', {}).get('isaac', {}).get('asset_path')
+        if inherited:
+            if source.scene['robot']['source_model_sha256'] != scene['robot_model']['model_sha256']:
+                raise ExportError('INPUT_CHANGED', 'robot_model', 'Inherited Isaac articulation uses a different Robot')
+            return local_path(source.root, inherited)
+    selected = project.info.get('robot_rig') or {}
+    rig_identity = scene.get('robot_rig', {}).get('rig_sha256')
+    if not rig_identity or selected.get('sha256') != rig_identity:
+        return None
+    from .evidence import load_robot_rig, resolve_robot_rig_manifest
+    manifest = resolve_robot_rig_manifest(project, selected['path'], rig_identity)
+    companion = manifest.parent / 'isaac' / 'binding.json'
+    if not companion.is_file():
+        return None
+    rig = load_robot_rig(manifest)
+    record = read(companion)
+    if (record.get('schema') != 'real2sim.isaac-rig-binding/1'
+            or record.get('rig_sha256') != rig_identity
+            or rig['model']['sha256'] != scene['robot_model']['model_sha256']):
+        raise ExportError('INPUT_CHANGED', 'isaac_robot_asset', 'Isaac companion identity differs from selected Robot Rig')
+    asset = local_path(companion.parent, record['asset_path'])
+    closure = verify_native_closure(manifest.parent, asset)
+    files = {file.relative_to(manifest.parent).as_posix(): sha(file) for file in closure}
+    if files != record.get('files'):
+        raise ExportError('INPUT_CHANGED', 'isaac_robot_asset', 'Isaac companion files differ from their manifest')
+    return asset
 
 
 def export_revision(project,*,destination,candidate=None,calibration=None,required_files=(),engine_sources=None,
@@ -368,12 +425,19 @@ def export_revision(project,*,destination,candidate=None,calibration=None,requir
     if engine_sources:raise ExportError('ENGINE_SOURCE_UNSUPPORTED','engine_sources','replacement native assets require separately verified bindings; use the Builder Native exporters')
     if destination.exists():raise ExportError('OUTPUT_EXISTS',str(destination),'new Revision destination required')
     if (project.read_only and destination.is_relative_to(project.root)) or project.root.is_relative_to(destination) or destination==project.root:raise ExportError('OUTPUT_CONFLICT',str(destination),'must not contain/replace input project')
+    source_revision = None
     if candidate is not None:
         selected=Candidate(project,candidate);scene=selected.scene;selected.check_scope(scene);report_path=selected.root/'metrics.json'
-        if selected.info.get('source_revision') and (isaac_robot_asset is not None or mujoco_robot_asset is not None or asset_resolutions):
+        source_revision = selected.info.get('source_revision')
+        if source_revision and (mujoco_robot_asset is not None or asset_resolutions):
             raise ExportError('ASSET_INVALID','robot_model','Alignment export must use the frozen source geometry')
         if not allow_unvalidated:raise ExportError('VALIDATION_REQUIRED','candidate','unpromoted candidate requires explicit review export')
     else:scene=project.scene;report_path=project.root/'working/validation/report.json'
+    if isaac_robot_asset is None or source_revision:
+        bound_asset = resolve_isaac_robot_asset(project, scene, source_revision)
+        if isaac_robot_asset is not None and Path(isaac_robot_asset).resolve() != bound_asset:
+            raise ExportError('ASSET_INVALID','robot_model','Alignment export must use the frozen source geometry')
+        isaac_robot_asset = bound_asset
     validate(scene,project.root,complete=True);signature=project.signature(scene)
     if structural_draft:
         if candidate is None or not allow_unvalidated:
@@ -460,6 +524,7 @@ def export_revision(project,*,destination,candidate=None,calibration=None,requir
             target=staging/('scene'+suffix);mapping[engine]=module.export(execution,staging,target)
             engines[engine]={'asset_path':target.relative_to(staging).as_posix(),'loader_validation':'NOT_TESTED','required_files':required}
         spec=_scene_spec(execution,scene_id,revision,mapping,model_path,required);spec['engines']=engines
+        isaac_target = None
         if isaac_robot_asset is not None:
             source=Path(isaac_robot_asset)
             source=source.resolve() if source.is_absolute() else local_path(project.root,str(source))
@@ -469,6 +534,7 @@ def export_revision(project,*,destination,candidate=None,calibration=None,requir
             stage=Usd.Stage.Open(str(target))
             if stage is None or not stage.GetDefaultPrim():raise ExportError('ASSET_INVALID','isaac_robot_asset','execution USD default prim required')
             spec['robot'].setdefault('bindings',{})['isaac']={'asset_path':target.relative_to(staging).as_posix()}
+            isaac_target = target
         if mujoco_robot_asset is not None:
             source=Path(mujoco_robot_asset);source=source.resolve()if source.is_absolute()else local_path(project.root,str(source))
             target=copy_native_asset(source,staging,copied=copied,report=derivations)
@@ -479,6 +545,12 @@ def export_revision(project,*,destination,candidate=None,calibration=None,requir
             if inertia:=write_wrist_camera_inertia(source,derived):
                 engines['mujoco']['robot_dynamics']={'asset_path':derived.relative_to(staging).as_posix(),
                     'source_model_sha256':sha(source),'wrist_camera_inertia':inertia}
+        if isaac_target is not None:
+            from .exporters.isaac_robot import SOURCE_HASH, compose_robot, verify_articulation
+            if stage.GetRootLayer().customLayerData.get(SOURCE_HASH):
+                model = engines['mujoco'].get('robot_dynamics', {}).get('asset_path', model_path)
+                verify_articulation(staging / model, isaac_target)
+                compose_robot(staging / engines['isaac']['asset_path'], isaac_target, execution)
         if working.get('robot_model')and any(p.name in('finger_convex_parts.json','usd_contact_pads.json')for p in copied):
             spec['robot']['collision']=_collision_binding(staging,copied)
         calibration=copy.deepcopy(calibration) if calibration is not None else {'schema_version':1,'records':{},'evidence':{}}
@@ -496,10 +568,23 @@ def export_revision(project,*,destination,candidate=None,calibration=None,requir
                     # The Native profile consumes encoder order. Authored Scene
                     # FK can keep the URDF's traversal order and name-keyed q.
                     spec['robot']['joint_order']=list(JOINTS)
-                    calibration['records']['follower_mapping']={'kind':'encoder_mapping','target':'robot','algorithm_id':'so101_precision_v1',
+                    observed={'kind':'encoder_mapping','target':'robot','algorithm_id':'so101_precision_v1',
                         'joint_order':list(JOINTS),'source_model_sha256':source,'execution_model_sha256':profile['urdf_sha256'],'parameters':mapping,
                         'application':{'mode':'runtime','phase':'device_observation','input_space':'follower_homed_count','output_space':'model_rad','order_index':0},
                         'validation':{'physical_verified':False},'evidence_ids':[]}
+                    calibration['records']['follower_mapping'] = observed
+                    from robot_learning_workbench.robot.calibration import joint_specs
+                    from robot_learning_workbench.robot.configuration import execution_command_bounds
+                    bounds = {name: joint['limits'] for name, joint in joint_specs(staging / model_path).items()}
+                    try:
+                        execution_command_bounds(mapper, bounds)
+                    except ValueError:
+                        pass  # Partial observation calibration remains useful.
+                    else:
+                        command = copy.deepcopy(observed)
+                        command['application'].update(phase='device_command', input_space='model_rad',
+                            output_space='follower_homed_count', input_calibration_ids=['follower_mapping'])
+                        calibration['records']['follower_command'] = command
         # Paths in explicit calibration records refer to this package. Missing model
         # bytes/parameters or baked-runtime duplicate declarations are rejected by S02.
         for name,record in calibration['records'].items():
@@ -530,7 +615,17 @@ def export_revision(project,*,destination,candidate=None,calibration=None,requir
               'original_scene':scene,'evidence':project.scene_evidence(scene),'native_assets':derivations,'calibration_execution':'declarations_only; no parameter application'})
         def manifest():
             write(staging/'manifest.json',{'schema_version':1,'files':[{'path':p.relative_to(staging).as_posix(),'size_bytes':p.stat().st_size,'sha256':sha(p)} for p in sorted(staging.rglob('*')) if p.is_file() and p!=staging/'manifest.json']})
-        manifest();load_scene(staging/'scene.json');verify_package(staging)
+        manifest();package=verify_package(staging)
+        if spec['robot'] and mujoco_robot_asset is None:
+            try:
+                baked = mjcf.export_articulation(package)
+            except ValueError as error:
+                # Incomplete robot/physics inputs may still have a useful review
+                # package. Report the bake blocker and keep its legacy Pose probe.
+                spec['engines']['mujoco']['articulation_bake_error'] = str(error)
+            else:
+                spec['robot'].setdefault('bindings', {})['mujoco'] = baked
+            write(staging/'scene.json',spec);manifest()
         # Parser loading is separate from PhysX/sensors/engine workflow validation.
         import mujoco
         m=mujoco.MjModel.from_xml_path(str(staging/spec['engines']['mujoco']['asset_path']))
@@ -539,7 +634,7 @@ def export_revision(project,*,destination,candidate=None,calibration=None,requir
         if stage is None or not stage.GetDefaultPrim():raise ExportError('ASSET_INVALID','isaac','USD stage/default prim missing')
         spec['engines']['mujoco']['loader_validation']={'status':'PARSED','ngeom':m.ngeom}
         spec['engines']['isaac']['loader_validation']={'status':'PARSED','runtime':'NOT_TESTED'}
-        write(staging/'scene.json',spec);manifest();package=verify_package(staging)
+        write(staging/'scene.json',spec);manifest();package=load_scene(staging/'scene.json')
         from .registration import native_profiles
         profiles,readiness=native_profiles(package,native_options,project.scene_evidence(scene)['images'])
         write(staging/'execution_profiles.json',profiles)

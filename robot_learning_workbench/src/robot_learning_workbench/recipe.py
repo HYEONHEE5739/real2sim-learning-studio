@@ -76,6 +76,7 @@ class RecipeDocument:
 
 
 _SIM={'source','annotation','datagen','simulation_evaluation','real_sim'}
+_PROJECT_SCENE_STAGES={'source','annotation','datagen','simulation_evaluation','real_evaluation'}
 _INPUTS={
  'precision_session':({'configuration','device_profile','robot_model'},{'calibration_profile','source_robot_model'}),
  'scene_capture':({'project','camera_config'},{'device_profile','leader_device_profile','calibration_profile','leader_calibration_profile','robot_model','source_robot_model'}),
@@ -99,7 +100,7 @@ _EXEC={
  'source':(set(),{'single_task','episodes','num_episodes','resume','env_num','num_envs','headless','episode_time_s','reset_time_s','device_effective_enabled'}),'annotation':({'mode'},{'env_num','num_envs','headless'}),
  'datagen':({'max_attempts','seed'},{'target_successes','num_episodes','resume','env_num','num_envs','headless','max_episode_steps','mimic_object','mimic_target'}),
  'simulation_evaluation':({'episodes','seed'},{'timeout_s','env_num','num_envs','headless','task_instruction'}),
- 'real_evaluation':({'episodes'},{'timeout_s','enable_motion','mode','task_instruction','max_frames','max_gripper_delta_raw','device_effective_enabled'}),'train':({'mode'},set()),
+ 'real_evaluation':({'episodes'},{'timeout_s','enable_motion','mode','task_instruction','max_frames','max_gripper_delta_raw','device_effective_enabled','max_joint_delta_rad','max_joint_speed_rad_s','inference_timeout_s'}),'train':({'mode'},set()),
  'offline_validation':(set(),{'batch_size','max_batches'}),'convert':(set(),{'task_instruction'}),'merge':(set(),{'task_instruction'}),
  'hub_upload':({'repo_type','parent_commit','private','confirm_upload'},set()),'hub_download':({'repo_type'},set()),'capture':(set(),{'episodes','mode','max_frames'}),
  'precision_calibration':({'mode'},set()),'real_sim':({'mode'},set())}
@@ -130,9 +131,11 @@ def _validate(data,path):
     if stage in _SIM or stage in ('paired_session',):
         if data.get('engine') not in ('isaaclab','mujoco'):_fail('engine','isaaclab or mujoco required',path)
     elif 'engine' in data:_fail('engine','not used by this stage',path)
-    req,opt=_INPUTS[stage];_mapping(data['inputs'],req|opt,req,'inputs',path)
+    req,opt=_INPUTS[stage]
+    _mapping(data['inputs'],req|opt|({'scene_revision'} if stage in _PROJECT_SCENE_STAGES else set()),req,'inputs',path)
     if stage=='paired_session'and('leader_device_profile'in data['inputs'])!=('leader_calibration_profile'in data['inputs']):_fail('inputs','Leader device and Precision profile must be selected together',path)
     for key,value in data['inputs'].items():
+        if key=='scene_revision' and value in ('', None):continue
         values=value if key=='datasets' else [value]
         if not isinstance(values,list) or not values or any(not isinstance(v,str) or not v.strip() for v in values):_fail('inputs.'+key,'nonempty explicit path/ID required',path)
     req,opt=_EXEC[stage];_mapping(data['execution'],req|opt,req,'execution',path)
@@ -154,6 +157,10 @@ def _validate(data,path):
             if type(value) is not bool:_fail(where,'boolean required',path)
         elif key in ('timeout_s','episode_time_s','reset_time_s'):
             if type(value) not in (int,float) or not math.isfinite(value) or (value<0 if key=='reset_time_s' else value<=0):_fail(where,'finite valid seconds required',path)
+        elif key in ('max_joint_delta_rad','max_joint_speed_rad_s','inference_timeout_s'):
+            maximum = {'max_joint_delta_rad': .05, 'max_joint_speed_rad_s': 1.5, 'inference_timeout_s': .2}[key]
+            if type(value) not in (int,float) or not 0 < value <= maximum:
+                _fail(where,f'number in (0, {maximum}] required',path)
         elif key=='gripper_target_rad':
             if type(value)not in (int,float) or not math.isfinite(value):_fail(where,'explicit finite gripper target rad required',path)
         elif key in('mimic_object','mimic_target'):
@@ -163,9 +170,15 @@ def _validate(data,path):
         elif key=='sync_mode':
             if value not in ('effective_joint','ee_ik'):_fail(where,'effective_joint or ee_ik required',path)
         elif key=='mode':
-            if value not in (('fake_all','observe_only','gripper_once') if stage=='teleoperation' else ('manual','auto') if stage=='annotation' else {'capture':('offline','observe_only','live_capture'),'precision_calibration':('offline',),'real_evaluation':('offline','observe_only','gripper_once','fake_all'),'real_sim':('offline',)}[stage] if stage in ('capture','precision_calibration','real_evaluation','real_sim') else ('scratch','finetune','resume')):_fail(where,'unsupported stage mode',path)
-    if stage=='real_evaluation' and data['execution'].get('mode')=='observe_only' and data['execution']['episodes']!=1:
-        _fail('execution.episodes','Observation-only Real Eval requires episodes=1; max_frames controls sample count',path)
+            if value not in (('fake_all','observe_only','gripper_once') if stage=='teleoperation' else ('manual','auto') if stage=='annotation' else {'capture':('offline','observe_only','live_capture'),'precision_calibration':('offline',),'real_evaluation':('offline','observe_only','execute','gripper_once','fake_all'),'real_sim':('offline',)}[stage] if stage in ('capture','precision_calibration','real_evaluation','real_sim') else ('scratch','finetune','resume')):_fail(where,'unsupported stage mode',path)
+    if stage=='real_evaluation' and data['execution'].get('mode') in ('observe_only', 'execute'):
+        if data['execution']['episodes'] != 1:
+            _fail('execution.episodes','Live Real Eval requires episodes=1; max_frames controls sample count',path)
+        execute = data['execution']['mode'] == 'execute'
+        if data['execution'].get('enable_motion', False) != execute:
+            _fail('execution.enable_motion','Explicit enable_motion is required only for execute',path)
+        if execute and not {'scene', 'calibration_profile', 'camera_config'} <= data['inputs'].keys():
+            _fail('inputs','Real execution requires Scene, Follower Precision and both cameras',path)
     if stage=='scene_capture'and data['execution']['device_source']!='hardware':_fail('execution.device_source','Scene materials use real observations; use capture_session for mapped memory tests',path)
     if stage=='sdk_calibration'and data['execution']['confirm_on_site']is not True:_fail('execution.confirm_on_site','Explicit on-site calibration approval required',path)
     if stage in ('source','datagen'):
@@ -272,8 +285,10 @@ class PreparedRun:
 
 
 def _resolve(doc,value):
+    from real2sim_builder.files import relocated_export_path
+
     path=Path(value)
-    return (doc.base_dir/path).resolve() if not path.is_absolute() else path.resolve()
+    return relocated_export_path((doc.base_dir / path).resolve()).resolve()
 
 
 def policy_model_path(path: Path|str) -> Path:
@@ -294,6 +309,19 @@ def _artifact(path):
         if file.is_symlink() and not file.is_file():_fail('inputs',f'directory/broken symlink requires explicit resolution: {file}',code='INPUT_INVALID')
         if file.is_file():entries[file.name if path.is_file() else file.relative_to(path).as_posix()]=file_sha256(file)
     return {'path':str(path),'kind':'file' if path.is_file() else 'directory','identity':_sha(_bytes(entries)),'files':entries}
+
+
+def _scene_project_binding(project, revision, *, source):
+    path = project.root / 'project.yaml'
+    if not revision:
+        return {**_artifact(path), 'root': str(project.root), 'name': project.info['name']}
+    from .scene_preparation import scene_registration
+    record = scene_registration(project, revision)
+    binding = {'id': project.info['id'], 'name': project.info['name'], 'registration': record}
+    if source:
+        binding['device_configuration'] = project.info.get('device_configuration')
+    return {'path': str(path), 'kind': 'scene_project_registration', 'identity': _sha(_bytes(binding)),
+            'root': str(project.root), 'name': project.info['name'], 'revision': revision, 'source': source}
 
 
 def _official_dataset(path):
@@ -376,18 +404,38 @@ def prepare_recipe(doc,*,scene=None,tasks=None,inputs=None):
     if spec.engine in('isaac','isaaclab')and spec.stage in('source','annotation','datagen','simulation_evaluation'):
         from .engines.isaac.env_cfg import prepare_camera_schema
         prepare_camera_schema()  # Before any Package parser opens the first USD Stage.
-    if spec.stage=='source':
-        selected=_resolve(doc,spec.inputs['scene'])
-        if selected.is_dir()and(selected/'project.yaml').is_file():
-            from .scene_preparation import source_inputs
-            binding=source_inputs(selected,spec.engine);expanded=dict(binding['inputs'])
-            for key,value in spec.inputs.items():
-                if key=='scene':continue
-                if key in expanded and _resolve(doc,value)!=Path(expanded[key]):_fail('inputs.'+key,'differs from the selected Scene binding',doc.path)
+    if spec.stage in _PROJECT_SCENE_STAGES:
+        revision = spec.inputs.get('scene_revision')
+        expanded = {key: value for key, value in spec.inputs.items() if key != 'scene_revision'}
+        selected = _resolve(doc, expanded['scene']) if 'scene' in expanded else None
+        root = selected if selected is not None and (selected/'project.yaml').is_file() else None
+        if revision and root is None and selected is not None and selected.name == 'scene.json':
+            root = next((parent for parent in selected.parents if (parent/'project.yaml').is_file()), None)
+        if revision and root is None:
+            _fail('inputs.scene_revision','Select a Scene Project folder for an explicit Revision',doc.path)
+        if root is not None:
+            from real2sim_builder.project import Project
+            from .scene_preparation import registered_scene, source_inputs
+            project = Project(root, read_only=True)
+            try:
+                if spec.stage=='source':
+                    binding=source_inputs(project,spec.engine,revision)
+                    bound=binding['inputs']
+                    resolved['source_device_configuration']=_freeze(_artifact(Path(binding['configuration'])))
+                else:
+                    _, bound = registered_scene(project, revision, engine=spec.engine)
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                _fail('inputs.scene_revision' if revision else 'inputs.scene',str(error),doc.path)
+            if selected != root and str(selected) != bound['scene']:
+                _fail('inputs.scene_revision','Revision and explicit scene.json path differ',doc.path)
+            for key,value in bound.items():
+                if key != 'scene' and key in expanded and _resolve(doc,expanded[key])!=Path(value):
+                    _fail('inputs.'+key,'differs from the selected Scene binding',doc.path)
                 expanded[key]=value
-            spec=replace(spec,inputs=_freeze(expanded))
-            resolved['source_project_binding']=_freeze(_artifact(selected/'project.yaml'))
-            resolved['source_device_configuration']=_freeze(_artifact(Path(binding['configuration'])))
+            resolved['source_project_binding' if spec.stage=='source' else 'scene_project_binding']=_freeze(
+                _scene_project_binding(project, revision, source=spec.stage=='source'))
+        spec=replace(spec,inputs=_freeze(expanded))
+    if spec.stage=='source':
         if ('device_profile'in spec.inputs)==('source_dataset'in spec.inputs):
             _fail('inputs.scene','Scene Project에서 Leader 연결을 찾을 수 없습니다. 등록된 Scene 최상위 폴더를 선택하세요.',doc.path)
     for key,value in spec.inputs.items():
@@ -469,6 +517,16 @@ def prepare_recipe(doc,*,scene=None,tasks=None,inputs=None):
         if 'device_effective_calibration' in resolved and (
                 sync_mode or resolved['device_effective_calibration']['kind'] != 'file'):
             _fail('inputs.device_effective_calibration','One device profile file without a Scene-specific sync mode is required',doc.path)
+        if profile := resolved.get('device_effective_calibration'):
+            from .robot.effective_profile import device_side_projection, load_device_profile
+            try:
+                path = Path(profile['path'])
+                record = load_device_profile(path, expected_sha256=profile['files'][path.name])
+                grid = device_side_projection(record, documents['camera_config']['cameras']['side'])
+                if grid and grid['resolution'] != list(scene.scene['cameras']['side']['resolution']):
+                    raise ValueError('Device Side calibration resolution differs from the Scene camera')
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                _fail('inputs.device_effective_calibration',str(error),doc.path)
     if spec.stage in('source','annotation','datagen','simulation_evaluation','paired_session'):
         config=documents.get('engine_config')
         required_mode='pose'if spec.stage=='paired_session'else'physics'
@@ -480,10 +538,10 @@ def prepare_recipe(doc,*,scene=None,tasks=None,inputs=None):
     if scene is not None and 'scene' not in resolved:
         scene=load_scene(scene.root/'scene.json',expected=scene.identity)
         resolved['scene']=_freeze({'kind':'scene','path':str(scene.root/'scene.json'),'identity':_plain(scene.identity)})
-    if (spec.stage=='real_evaluation' and spec.execution.get('mode')=='observe_only'
+    if (spec.stage=='real_evaluation' and spec.execution.get('mode') in ('observe_only', 'execute')
             and scene is not None and 'calibration_profile' in resolved):
         from .robot.calibration import load_profile
-        from .robot.configuration import follower_observation
+        from .robot.configuration import follower_command, follower_observation
         try:
             local=resolved['calibration_profile']
             path=Path(local['path'])
@@ -491,13 +549,16 @@ def prepare_recipe(doc,*,scene=None,tasks=None,inputs=None):
             device=documents['device_profile']
             if device.get('role')!='follower':
                 raise ValueError('Real Evaluation requires a Follower observation device')
-            observation_id,_=follower_observation(scene,profile,device.get('calibration_id'))
+            observation_id, observation = follower_observation(scene,profile,device.get('calibration_id'))
+            if spec.execution['mode'] == 'execute':
+                command_id, _ = follower_command(scene, observation, device.get('command_calibration_id'))
+                resolved['device_command_calibration'] = _freeze({'kind':'identifier','value':command_id})
         except (OSError,ValueError,KeyError,TypeError) as error:
             _fail('inputs.calibration_profile',str(error),doc.path)
         resolved['device_observation_calibration']=_freeze({'kind':'identifier','value':observation_id})
     if (scene is not None and spec.execution.get('device_effective_enabled', True)
             and (spec.stage == 'source' and 'source_dataset' not in resolved
-                 or spec.stage == 'real_evaluation' and spec.execution.get('mode') in ('observe_only', 'offline', 'gripper_once'))):
+                 or spec.stage == 'real_evaluation' and spec.execution.get('mode') in ('observe_only', 'execute', 'offline', 'gripper_once'))):
         from .robot.effective_profile import pipeline_profile, load_device_profile
         selection = pipeline_profile(scene, resolved['device_profile']['path'],
                                      configuration=resolved.get('source_device_configuration', {}).get('path'))
@@ -589,7 +650,8 @@ def prepare_recipe(doc,*,scene=None,tasks=None,inputs=None):
     if spec.stage in('capture_session','paired_session'):code_names+=['robot/teleop_loop.py']
     if spec.stage=='capture_session':code_names+=['robot/registration.py']
     if spec.stage=='paired_session':code_names+=['robot/real_sim.py','robot/scene_render.py','robot/render_transport.py','robot/render_worker.py','robot/session_devices.py','robot/configuration.py','robot/calibration.py','robot/devices.py','robot/registration.py','robot/capture.py','robot/snapshots.py','robot/pairs.py','robot/supervised.py','robot/control.py','robot/telemetry.py','engines/mujoco/model.py','engines/mujoco/state.py','engines/isaac/env_cfg.py','engines/isaac/state.py','engines/isaac/mdp.py','data/video.py']
-    if spec.stage=='source':code_names+=['scene_preparation.py','robot/registration.py','robot/capture.py']
+    if spec.stage in _PROJECT_SCENE_STAGES:code_names+=['scene_preparation.py']
+    if spec.stage=='source':code_names+=['robot/registration.py','robot/capture.py']
     if spec.stage=='real_evaluation':code_names.append('data/recording.py')
     if 'device_effective_calibration' in resolved and spec.stage in ('source', 'real_evaluation'):
         code_names.append('robot/effective_profile.py')
@@ -641,7 +703,12 @@ def verify_prepared_inputs(prepared):
                     load_catalog(entry['path'],expected=DatasetIdentity(**entry['identity']))
                 elif entry['kind']=='lerobot_dataset':
                     if _official_dataset(Path(entry['path']))['identity']!=entry['identity']:raise ValueError('official metadata or bulk sizes changed')
+                elif entry['kind']=='scene_project_registration':
+                    from real2sim_builder.project import Project
+                    project = Project(entry['root'], read_only=True)
+                    if _scene_project_binding(project, entry['revision'], source=entry['source'])['identity'] != entry['identity']:
+                        raise ValueError('Registered Scene or Project device binding changed')
                 elif _artifact(Path(entry['path']))['identity']!=entry['identity']:raise ValueError('file bytes changed')
-            except (ValueError,OSError) as exc:raise RecipeError('INPUT_CHANGED','inputs',str(exc)) from exc
+            except (ValueError,OSError,KeyError,TypeError) as exc:raise RecipeError('INPUT_CHANGED','inputs',str(exc)) from exc
     for path,digest in {**prepared.effective_settings['task_modules_sha256'],**prepared.effective_settings['code_files']}.items():
         if _sha(Path(path).read_bytes())!=digest:_fail('functions','Task code changed',code='INPUT_CHANGED')

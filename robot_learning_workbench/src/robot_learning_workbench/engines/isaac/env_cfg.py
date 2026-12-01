@@ -56,7 +56,8 @@ def execution_inputs(package, settings, *, projection_adapter=False):
     """
     from collections.abc import Mapping
     if not isinstance(settings,Mapping):raise ValueError('Explicit engine settings mapping required; Recipe preparation is a separate boundary')
-    if settings.get('render_type','native')!='native' or settings.get('simulation_mode','physics')!='physics':
+    mode = settings.get('simulation_mode', 'physics')
+    if settings.get('render_type','native')!='native' or (mode!='physics' and not (mode=='pose' and projection_adapter)):
         raise ValueError('Task Physics requires a Native Physics profile; Pose/Authored is not physics')
     if 'baseline_metadata'not in settings:return scene_execution_inputs(package,settings,projection_adapter=projection_adapter)
     identity=settings['scene_identity']
@@ -100,6 +101,31 @@ def execution_inputs(package, settings, *, projection_adapter=False):
                 dt=dt,decimation=decimation,seed=settings['seed'],scene_identity=dict(identity),source_settings=settings)
 
 
+def _cook_box_as_primitive(stage, prim):
+    """Preserve an exact convex box without PhysX cooking a thin triangle mesh."""
+    from itertools import product
+    from pxr import Gf, UsdGeom, UsdPhysics
+
+    mesh = UsdPhysics.MeshCollisionAPI(prim)
+    if not mesh or mesh.GetApproximationAttr().Get() != 'convexHull':
+        return
+    vertices = np.unique(np.asarray(UsdGeom.Mesh(prim).GetPointsAttr().Get()), axis=0)
+    if vertices.shape != (8, 3):
+        return
+    low, high = vertices.min(axis=0), vertices.max(axis=0)
+    corners = np.array(list(product(*zip(low, high))))
+    if np.any(high <= low) or not np.array_equal(corners, vertices):
+        return
+    box = np.eye(4)
+    box[:3, :3] = np.diag(high - low)
+    box[:3, 3] = (high + low) / 2
+    matrix = np.asarray(UsdGeom.Xformable(prim).GetLocalTransformation()).T @ box
+    box_prim = UsdGeom.Cube.Define(stage, prim.GetPath())
+    box_prim.CreateSizeAttr(1.)
+    box_prim.MakeMatrixXform().Set(Gf.Matrix4d(matrix.T.tolist()))
+    prim.RemoveAPI(UsdPhysics.MeshCollisionAPI)
+
+
 def write_scene_assets(package, inputs, directory):
     """Derive local USD views, excluding snapshot robots and inactive manipulands.
 
@@ -121,19 +147,31 @@ def write_scene_assets(package, inputs, directory):
             frame=provenance['frames'][frame]['parent']
         return None
     from scene_contract.objects import present_objects
-    present=set(present_objects(package.scene,inputs['active_object_ids']))
+    pose_only = inputs['source_settings'].get('simulation_mode') == 'pose'
+    derived_scene = 'baseline_metadata' not in inputs['source_settings']
+    present=set(originals if pose_only else present_objects(package.scene,inputs['active_object_ids']))
     attached=[n for n in originals if n in present and mounted(n)]
-    targets=[n for n,o in package.scene['objects'].items() if n in present and o['role']=='receptacle']
+    targets=[n for n,o in package.scene['objects'].items() if not pose_only and n in present and o['role']=='receptacle']
     bodies=list(inputs['active_object_ids'])+targets
     stage=Usd.Stage.CreateNew(str(directory/'static.usda'));prim=UsdGeom.Xform.Define(stage,'/Static').GetPrim()
     stage.SetDefaultPrim(prim);prim.GetReferences().AddReference(str(source),'/Scene')
+    anchor = stage.GetPrimAtPath('/Static/Robot/Joints/root_joint')
+    if anchor and anchor.HasAPI(UsdPhysics.ArticulationRootAPI):
+        stage.GetPrimAtPath('/Static/Robot').SetActive(False)  # The live robot is spawned separately.
     for name,obj in package.scene['objects'].items():
         path='/Static/'+name
         if name not in present or obj['role']=='reference_robot' or name in inputs['task']['dynamic'] or name in targets or name in attached:
             stage.OverridePrim(path).SetActive(False);continue
+        if pose_only:
+            frozen = stage.GetPrimAtPath(path)
+            frozen.RemoveAPI(UsdPhysics.RigidBodyAPI)
+            frozen.RemoveAPI(UsdPhysics.MassAPI)
         collision=inputs['compiled_physics']['objects'].get(name,{}).get('collision',False)
         for child in Usd.PrimRange(stage.GetPrimAtPath(path)):
-            if child.HasAPI(UsdPhysics.CollisionAPI):UsdPhysics.CollisionAPI(child).CreateCollisionEnabledAttr(collision)
+            if child.HasAPI(UsdPhysics.CollisionAPI):
+                if derived_scene and collision and child.IsA(UsdGeom.Mesh):
+                    _cook_box_as_primitive(stage, child)
+                UsdPhysics.CollisionAPI(child).CreateCollisionEnabledAttr(collision)
     for name in package.scene['cameras']:stage.OverridePrim('/Static/'+name).SetActive(False)
     stage.GetRootLayer().Save()
     result={'static':directory/'static.usda','objects':{},'mounted':{}}
@@ -151,13 +189,31 @@ def write_scene_assets(package, inputs, directory):
         material=UsdShade.Material.Define(stage,'/Object/VisualMaterial');material.GetPrim().GetReferences().AddReference(str(source),'/Scene/material_'+name)
         physical=UsdShade.Material.Define(stage,'/Object/PhysicsMaterial');mat=UsdPhysics.MaterialAPI.Apply(physical.GetPrim())
         spec=inputs['compiled_physics']['objects'].get(name,{})
+        dimensions = package.scene['objects'][name].get('task_geometry', {}).get('dimensions_m')
+        if derived_scene and name in inputs['active_object_ids'] and dimensions is not None:
+            # Match the declared-size cuboid inertia used by the MuJoCo
+            # compiler. A compound surface decomposition can otherwise shift COM.
+            size = np.asarray(dimensions, dtype=float)
+            mass = float(spec['mass_kg'])
+            inertia = UsdPhysics.MassAPI.Apply(prim)
+            inertia.CreateMassAttr(mass)
+            inertia.CreateCenterOfMassAttr(Gf.Vec3f(0.))
+            inertia.CreateDiagonalInertiaAttr(Gf.Vec3f(*(mass / 12 * (size @ size - size**2))))
+            inertia.CreatePrincipalAxesAttr(Gf.Quatf(1.))
         values=spec.get('material') or {'static_friction':1.,'dynamic_friction':1.,'restitution':0.}
         mat.CreateStaticFrictionAttr(values['static_friction']);mat.CreateDynamicFrictionAttr(values['dynamic_friction']);mat.CreateRestitutionAttr(values['restitution'])
+        UsdShade.MaterialBindingAPI.Apply(prim).Bind(physical,materialPurpose='physics')
         for child in list(Usd.PrimRange(prim)):
             if child.GetName().startswith('visual_'):UsdShade.MaterialBindingAPI.Apply(child).Bind(material)
             if child.HasAPI(UsdPhysics.CollisionAPI):
                 UsdPhysics.CollisionAPI(child).CreateCollisionEnabledAttr(bool(spec.get('collision',False)))
                 UsdShade.MaterialBindingAPI.Apply(child).Bind(physical,materialPurpose='physics')
+                if name in inputs['active_object_ids'] and child.IsA(UsdGeom.Mesh):
+                    # The dynamic MJCF path uses a convex hull of each source
+                    # collision part. PhysX needs this explicitly on mesh parts.
+                    mesh = UsdPhysics.MeshCollisionAPI.Apply(child)
+                    if mesh.GetApproximationAttr().Get() == 'none':
+                        mesh.CreateApproximationAttr('convexHull')
         stage.GetRootLayer().Save();result['mounted' if name in attached else 'objects'][name]=path
     return result
 
@@ -202,7 +258,8 @@ def build_env_cfg(package,settings,*,runtime_directory,device='cuda:0',num_envs=
     runtime=Path(runtime_directory).resolve();assets=write_scene_assets(package,inputs,runtime/'scene')
     def pose(matrix):
         matrix=np.asarray(matrix);quat=Rotation.from_matrix(matrix[:3,:3]).as_quat()
-        return tuple(matrix[:3,3]),tuple(quat[[3,0,1,2]])
+        # Lab's FrameTransformer builds tensors directly from these tuples.
+        return tuple(map(float, matrix[:3,3])), tuple(map(float, quat[[3,0,1,2]]))
     # InteractiveScene expands ENV_REGEX_NS in copied CameraCfg prim paths.
     # The unique terminal Camera name survives that expansion.
     camera_intrinsics={'Camera_'+name:np.array(row['K'],dtype=float,copy=True)for name,row in inputs['profile']['cameras'].items()}
@@ -288,7 +345,15 @@ def build_env_cfg(package,settings,*,runtime_directory,device='cuda:0',num_envs=
                 # v8 targets retain asset/PhysX offsets; .002 applies to cubes only.
                 collision_props=None if target else sim.CollisionPropertiesCfg(contact_offset=.002,rest_offset=0.)),
             init_state=RigidObjectCfg.InitialStateCfg(pos=pos,rot=quat)))
-    scene.ee_frame=FrameTransformerCfg(prim_path='{ENV_REGEX_NS}/Robot/base',debug_vis=False,target_frames=[FrameTransformerCfg.FrameCfg(prim_path='{ENV_REGEX_NS}/Robot/tool0',name='tool0')])
+    tool = inputs.get('tool_attachment')
+    tool_path, tool_offset = 'tool0', {}
+    if tool:
+        tool_path = tool['parent']
+        position, orientation = pose(tool['transform'])
+        from isaaclab.sensors.frame_transformer.frame_transformer_cfg import OffsetCfg
+        tool_offset = {'offset': OffsetCfg(pos=position, rot=orientation)}
+    scene.ee_frame=FrameTransformerCfg(prim_path='{ENV_REGEX_NS}/Robot/base',debug_vis=False,target_frames=[
+        FrameTransformerCfg.FrameCfg(prim_path='{ENV_REGEX_NS}/Robot/'+tool_path,name='tool0',**tool_offset)])
     scene.dome_light=AssetBaseCfg(prim_path='/World/Light',spawn=sim.DomeLightCfg(intensity=1000.,color=(.75,.75,.75)))
     for view,camera in inputs['profile']['cameras'].items():
         width,height=camera['resolution'];pos,quat=pose(camera['T_parent_camera'])
@@ -316,6 +381,8 @@ def build_env_cfg(package,settings,*,runtime_directory,device='cuda:0',num_envs=
     cfg=ManagerBasedEnvCfg();cfg.scene=scene;cfg.actions=Actions();cfg.observations=Observations();cfg.events=Events()
     cfg.sim.dt=inputs['dt'];cfg.decimation=cfg.sim.render_interval=inputs['decimation'];cfg.sim.device=device;cfg.seed=inputs['seed']
     cfg.workbench_joint_order=inputs['joint_order'];cfg.workbench_scene_identity=inputs['scene_identity'];cfg.workbench_active_objects=inputs['active_object_ids'];cfg.workbench_inputs=inputs
+    if tool:
+        cfg.workbench_tool_attachment = tool
     import xml.etree.ElementTree as ET
     model=ET.parse(inputs['robot_urdf']).getroot()
     cfg.workbench_joint_limits_rad=tuple(tuple(float(model.find("joint[@name='"+name+"']/limit").get(key)) for key in ('lower','upper')) for name in inputs['joint_order'])
@@ -350,6 +417,20 @@ def scene_execution_inputs(package,settings,*,projection_adapter=False):
         if name in active and(type(mass)not in(int,float)or not math.isfinite(mass)or mass<=0):raise ValueError(name+': dynamic object requires explicit positive mass_kg')
         compiled[name]={'collision':override.get('collision',obj['role']!='reference_robot'),'mass_kg':mass,'material':override.get('material',{'static_friction':1. if friction is None else friction,'dynamic_friction':1. if friction is None else friction,'restitution':0.})}
     authored=json.loads((package.root/'authored_scene.json').read_text())if(package.root/'authored_scene.json').is_file()else json.loads((package.root/'provenance.json').read_text())['original_scene']
+    # Datums with no mass are Xforms in the rig USD. Use their rigid ancestor
+    # as the sensor body while preserving the exact authored optical transform.
+    from pxr import Sdf
+    from real2sim_builder.exporters.isaac_robot import SOURCE_HASH
+    layer = Sdf.Layer.FindOrOpen(str(package.root / asset))
+    datums = {}
+    if layer and layer.customLayerData.get(SOURCE_HASH):
+        import xml.etree.ElementTree as ET
+        robot = ET.parse(urdf).getroot()
+        for joint in robot.findall("joint[@type='fixed']"):
+            child = joint.find('child').get('link')
+            link = robot.find(f"link[@name='{child}']")
+            if link.find('inertial') is None or child == 'tool0' and link.find('visual') is None:
+                datums[child] = joint.find('parent').get('link')
     cameras={};rows={c['id']:c for c in authored['cameras']}
     for name,camera in package.scene['cameras'].items():
         if name not in ('side','wrist'):continue  # Photo cameras remain package references, not live sensors.
@@ -362,8 +443,13 @@ def scene_execution_inputs(package,settings,*,projection_adapter=False):
         while frame is not None:
             if frame.startswith('robot_link_'):parent=frame.removeprefix('robot_link_');break
             frame=authored['frames'][frame]['parent']
+        parent = datums.get(parent, parent)
         local=resolve_transform(package.scene['frames'],source=camera['frame_id'],target='robot_link_'+parent if parent!='world'else'world')
         cameras[name]={'parent':parent,'T_parent_camera':local.tolist(),'resolution':list(camera['resolution']),'K':camera['K']}
     if not {'side','wrist'}<=cameras.keys():raise ValueError('Scene must declare Side/Wrist cameras')
     profile={'robot_base':{'T_world':resolve_transform(package.scene['frames'],source='robot_base',target='world').tolist()},'cameras':cameras}
-    return {'profile':profile,'task':{'dynamic':list(active)},'physics':{},'compiled_physics':{'objects':compiled},'robot_usd':package.root/asset,'robot_urdf':urdf,'joint_order':JOINTS,'initial_joint_rad':q,'active_object_ids':active,'dt':dt,'decimation':decimation,'seed':settings.get('seed',0),'scene_identity':identity,'source_settings':settings}
+    result = {'profile':profile,'task':{'dynamic':list(active)},'physics':{},'compiled_physics':{'objects':compiled},'robot_usd':package.root/asset,'robot_urdf':urdf,'joint_order':JOINTS,'initial_joint_rad':q,'active_object_ids':active,'dt':dt,'decimation':decimation,'seed':settings.get('seed',0),'scene_identity':identity,'source_settings':settings}
+    if parent := datums.get('tool0'):
+        local = resolve_transform(package.scene['frames'], source='robot_link_tool0', target='robot_link_'+parent)
+        result['tool_attachment'] = {'parent': parent, 'transform': local.tolist()}
+    return result

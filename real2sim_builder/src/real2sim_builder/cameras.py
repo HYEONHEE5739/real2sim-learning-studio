@@ -33,6 +33,31 @@ _PINHOLE_PREFIX='omni:lensdistortion:opencvPinhole:'
 _PINHOLE_COEFFICIENTS=('k1','k2','p1','p2','k3','k4','k5','k6','s1','s2','s3','s4')
 
 
+def _isaac_extension_cache():
+    from importlib.metadata import distribution, PackageNotFoundError
+
+    try:
+        return Path(distribution('isaacsim').locate_file('isaacsim/extscache'))
+    except PackageNotFoundError as error:
+        raise RuntimeError('NEEDS_RUNTIME: Isaac Sim is not installed in the backend Python') from error
+
+
+def isaac_usd_environment():
+    """Give a new native worker the USD Python and library paths from its Isaac SDK."""
+    import os
+
+    roots = [path for path in _isaac_extension_cache().glob('omni.usd.libs-*')
+             if (path / 'pxr').is_dir() and (path / 'bin').is_dir()]
+    if len(roots) != 1:
+        raise RuntimeError('NEEDS_RUNTIME: expected one complete OpenUSD runtime in the installed Isaac Sim')
+    env = os.environ.copy()
+    for name, directory in (('PYTHONPATH', roots[0]), ('LD_LIBRARY_PATH', roots[0] / 'bin')):
+        path = str(directory)
+        existing = env.get(name, '').split(os.pathsep)
+        env[name] = os.pathsep.join([path, *(entry for entry in existing if entry and entry != path)])
+    return env
+
+
 def prepare_camera_schema():
     """Register installed lens/PhysX schemas before Kit/the first USD Stage.
 
@@ -41,10 +66,7 @@ def prepare_camera_schema():
     This is Child bootstrap only: no Kit import, install or calibration edits.
     https://docs.omniverse.nvidia.com/kit/docs/omni.usd.schema.omni_lens_distortion/latest/index.html
     """
-    from importlib.metadata import distribution,PackageNotFoundError
-    try:root=Path(distribution('isaacsim').locate_file('isaacsim/extscache'))
-    except PackageNotFoundError as error:
-        raise RuntimeError('NEEDS_RUNTIME: installed Isaac Sim lens schema resources are required')from error
+    root = _isaac_extension_cache()
     plugins=list(root.glob('omni.usd.schema.omni_lens_distortion-*/usd_plugins'))
     if len(plugins)!=1 or not(plugins[0]/'plugInfo.json').is_file():
         raise RuntimeError('NEEDS_RUNTIME: one installed omni.usd.schema.omni_lens_distortion USD resource plugin is required')

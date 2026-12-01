@@ -64,6 +64,61 @@ def _bind_synthetic_configuration(workspace, project):
     return configuration
 
 
+def test_permanent_capture_removal_preserves_published_export(tmp_path):
+    import shutil
+
+    import mujoco
+    from real2sim_builder.candidate import Candidate, require_workspace_candidate
+    from real2sim_builder.capture import import_session
+    from real2sim_builder.export import verify_package
+    from real2sim_builder.files import sha
+    from robot_learning_workbench.recipe import prepare_recipe, read_recipe
+    from robot_learning_workbench.robot.calibration import JOINTS
+    from robot_learning_workbench.ui.session_operations import catalog, execute
+    from test_session_snapshots import snapshot
+
+    workspace, project, _ = native_project(tmp_path)
+    capture = project.root / 'input/captures/capture_001'
+    capture.parent.mkdir(exist_ok=True)
+    model = tmp_path / 'capture.urdf'
+    model.write_text('<robot>' + ''.join(f'<joint name="{name}" type="revolute"/>' for name in JOINTS) + '</robot>')
+    snapshot(capture, model)
+    import_session(project, capture)
+    image_ids = [row['id'] for row in project.evidence['images']]
+    report = project.root / 'working/validation/report.json'
+    write(report, {**read(report), 'input_signature': project.signature()})
+    dest = project.root / 'exports/review'
+    identity = export_revision(project, destination=dest, allow_unvalidated=True,
+                               native_options={'initial_joint_rad': [0.] * 6})
+    assert image_ids[0] in (dest / 'provenance.json').read_text()
+    before = {path.relative_to(dest): sha(path) for path in dest.rglob('*') if path.is_file()}
+
+    owner = Candidate.create(project, 'used_capture')
+    scene = owner.scene
+    scene['view_registrations'] = {name: {'camera': 'side'} for name in image_ids}
+    scene.setdefault('reconstruction_state', {})['input_image_ids'] = image_ids
+    write(owner.root / 'candidate_scene.yaml', scene)
+    frozen = owner.root / 'workspace/work/inputs/scenes/experiment' / capture.relative_to(project.root)
+    shutil.copytree(capture, frozen)
+    _bind_synthetic_configuration(workspace, project)
+    row, = catalog(project.root)['snapshots']
+    result = execute('session_remove_captures', dict(path=project.root, workspace=workspace,
+                     captures=[{'path': row['path'], 'id': row['id']}], permanent=True))
+    assert result['snapshots'] == [] and result['capture_removal']['permanent']
+    assert not capture.exists() and not frozen.exists()
+    assert not (project.root / '_removed_captures').exists()
+    assert not project.evidence['images'] and not project.evidence['capture_sessions']
+    assert owner.scene['view_registrations'] == {} and owner.scene['reconstruction_state']['input_image_ids'] == []
+    with pytest.raises(ValueError, match='캡처가 삭제'):
+        require_workspace_candidate(owner.root)
+    assert verify_package(dest).identity == identity
+    assert {path.relative_to(dest): sha(path) for path in dest.rglob('*') if path.is_file()} == before
+    assert mujoco.MjModel.from_xml_path(str(dest / 'scene.xml')).ngeom > 0
+    recipe = workspace / 'post-deletion.yaml'
+    write(recipe, real_sim_setup(workspace, project.root, dest/'scene.json', 'mujoco')['recipe'])
+    assert prepare_recipe(read_recipe(recipe)).scene.identity == identity
+
+
 def test_execution_scene_catalog_lists_registered_packages_without_full_validation(exported_scene, monkeypatch):
     workspace, project, first, first_identity = exported_scene
     second = project.root / "exports" / "second-review"

@@ -3,6 +3,7 @@
 # https://openusd.org/release/api/class_usd_geom_camera.html
 """Compile the canonical description directly to MJCF. No USD dependency."""
 from pathlib import Path
+import copy
 import xml.etree.ElementTree as ET
 import os
 import json
@@ -110,6 +111,145 @@ def export(scene,root,path):
             principal=numbers(intrinsic[2:]))
     ET.indent(model);ET.ElementTree(model).write(path,encoding='unicode',xml_declaration=True)
     return {o['id']:'/worldbody/'+o['id'] for o in scene['objects']}
+
+
+_ASSET_ATTRIBUTES = ('mesh', 'material', 'texture')
+
+
+def _asset_references(tree):
+    return {(key, node.attrib[key]) for node in tree.iter()
+            for key in _ASSET_ATTRIBUTES if key in node.attrib}
+
+
+def _used_assets(assets, bodies):
+    references = _asset_references(bodies)
+    for asset in assets:
+        if (asset.tag, asset.get('name')) in references:
+            references.update(_asset_references(asset))
+    return [asset for asset in assets if (asset.tag, asset.get('name')) in references]
+
+
+def _write_xml(path, root):
+    ET.indent(root)
+    ET.ElementTree(root).write(path, encoding='utf-8', xml_declaration=True)
+
+
+def export_articulation(package):
+    """Bake a relocatable base and selectable world-body modules in staging."""
+    from scene_contract.objects import spawn_mode
+    from robot_learning_workbench.engines.mujoco.model import ModelConfig
+    from .mjcf_articulation import assemble_scene_xml
+
+    objects = package.scene['objects']
+    dynamic = tuple(name for name, obj in objects.items() if obj['role'] == 'task_object')
+    cfg = ModelConfig((0.,) * 6, dynamic, {})
+    base, *_ = assemble_scene_xml(package, cfg, legacy_state=False)
+    world = base.find('worldbody')
+    by_name = {body.get('name'): body for body in world.findall('body')}
+    selectable = [name for name, obj in objects.items() if spawn_mode(obj) == 'recipe']
+    for name in selectable:
+        if name not in by_name:
+            raise ValueError(f'{name}: independently selectable objects require a top-level body')
+    for name in dynamic:
+        body = by_name.get(name)
+        if body is None or body.find('freejoint') is None:
+            raise ValueError(f'{name}: task object requires an independent free body')
+
+    root = package.root
+    assets = base.find('asset')
+    for node in assets:
+        if file := node.get('file'):
+            node.set('file', Path(file).relative_to(root).as_posix())
+    entry = ET.Element('mujoco', model='so101_scene')
+    ET.SubElement(entry, 'include', file='scene_base.xml')
+    modules = {}
+    if selectable:
+        (root / 'objects').mkdir()
+    for index, name in enumerate(selectable):
+        body = by_name[name]
+        world.remove(body)
+        module = ET.Element('mujocoinclude')
+        module_assets = ET.SubElement(module, 'asset')
+        module_assets.extend(copy.deepcopy(_used_assets(assets, body)))
+        ET.SubElement(module, 'worldbody').append(body)
+        # Names are local to neither include nor asset file. Shared geometry
+        # gets a private declaration per module with the same on-disk bytes.
+        renames = {(a.tag, a.get('name')): f'object_{index}_{a.get("name")}' for a in module_assets}
+        for node in module_assets:
+            node.set('name', renames[(node.tag, node.get('name'))])
+        for node in module.iter():
+            for key in _ASSET_ATTRIBUTES:
+                identity = (key, node.get(key))
+                if identity in renames:
+                    node.set(key, renames[identity])
+        path = f'objects/{name}.xml'
+        _write_xml(root / path, module)
+        modules[name] = {'asset_path': path}
+        ET.SubElement(entry, 'include', file=path)
+    assets[:] = _used_assets(assets, world)
+    _write_xml(root / 'scene_base.xml', base)
+    _write_xml(root / 'scene.xml', entry)
+    return {
+        'asset_path': 'scene.xml',
+        'base_body': world.find('body').get('name'),
+        'eef_site': 'tool0',
+        'finger_bodies': ['robot_gripper', 'robot_jaw'],
+        'modules': {'base': {'asset_path': 'scene_base.xml'}, 'objects': modules},
+    }
+
+
+def verify_articulation(package, binding):
+    import mujoco
+    from collections.abc import Mapping
+    from ..cameras import mujoco_intrinsics
+    from scene_contract.objects import spawn_mode
+    from robot_learning_workbench.robot.calibration import JOINTS
+
+    root = package.root
+    modules = binding['modules']
+    if not isinstance(modules, Mapping) or set(modules) != {'base', 'objects'}:
+        raise ValueError('Modular MJCF requires a base and an object-module mapping')
+    base = modules['base']['asset_path']
+    objects = modules['objects']
+    selectable = [name for name, obj in package.scene['objects'].items() if spawn_mode(obj) == 'recipe']
+    entry = binding['asset_path']
+    if (entry != package.scene['engines']['mujoco']['asset_path'] or entry != 'scene.xml'
+            or base != 'scene_base.xml' or not isinstance(objects, Mapping) or list(objects) != selectable
+            or any(row['asset_path'] != f'objects/{name}.xml' for name, row in objects.items())):
+        raise ValueError('Modular MJCF paths must match the Scene object declarations')
+    includes = [node.get('file') for node in ET.parse(root / entry).findall('include')]
+    if includes != [base, *(objects[name]['asset_path'] for name in selectable)]:
+        raise ValueError('Modular MJCF entry must include the declared base and object modules in order')
+    for name in selectable:
+        module = ET.parse(root / objects[name]['asset_path']).getroot()
+        if [body.get('name') for body in module.findall('worldbody/body')] != [name]:
+            raise ValueError(f'{name}: MJCF module must declare its own object body')
+    for path in (entry, base):
+        model = mujoco.MjModel.from_xml_path(str(root / path))
+        if (len(JOINTS) != model.nu or set(package.scene['robot']['joint_order']) != set(JOINTS)
+                or np.count_nonzero(model.jnt_type == mujoco.mjtJoint.mjJNT_HINGE) != len(JOINTS)):
+            raise ValueError(f'{path}: six robot hinge joints and six actuators required')
+        for name in JOINTS:
+            joint = model.joint(name).id
+            actuator = model.actuator('target_' + name).id
+            if (model.jnt_type[joint] != mujoco.mjtJoint.mjJNT_HINGE
+                    or model.actuator_trntype[actuator] != mujoco.mjtTrn.mjTRN_JOINT
+                    or model.actuator_trnid[actuator, 0] != joint):
+                raise ValueError(f'{path}: invalid robot joint or actuator binding for {name}')
+        for name, row in package.scene['cameras'].items():
+            index = model.camera(name).id
+            if (not np.array_equal(model.cam_resolution[index], row['resolution'])
+                    or not np.allclose(model.cam_intrinsic[index], mujoco_intrinsics(
+                        row['K'], row['resolution']), rtol=1e-7, atol=1e-6)):
+                raise ValueError(f'{path}: camera {name} differs from the published pixel grid')
+        for name in selectable:
+            body = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, name)
+            if (body >= 0) != (path == entry):
+                raise ValueError(f'{path}: invalid selectable body membership for {name}')
+            if body >= 0 and package.scene['objects'][name]['role'] == 'task_object':
+                if (model.body_jntnum[body] != 1
+                        or model.jnt_type[model.body_jntadr[body]] != mujoco.mjtJoint.mjJNT_FREE):
+                    raise ValueError(f'{path}: {name} does not have exactly one free joint')
 
 
 def load_robot_collision(root,binding):

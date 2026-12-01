@@ -62,6 +62,7 @@ def test_agent_reconstruction_renders_and_reopens_native_package(tmp_path, monke
     report=automation.reconstruct(project,candidate='draft',scene_state='phone_layout',config={})
     assert report['status']=='DRAFT_READY',report
     package=verify_package(report['review_package']['path'])
+    assert package.root == project.root/'exports'/package.identity.revision
     assert report['review_package']['identity']==asdict(package.identity)
     assert set(package.scene['engines'])=={'mujoco','isaac'}
     assert package.scene['engines']['mujoco']['loader_validation']['status']=='PARSED'
@@ -105,7 +106,7 @@ def test_agent_precision_reuses_source_and_rerenders_a_review_correction(tmp_pat
         evidence['landmarks'].append({**point,'observation':image['id'],'uv':uv.tolist()})
     project.write_evidence(evidence)
     owner=Candidate.create(project,'precision',source_scene=source,
-                           source_revision={'identity':{'revision':'synthetic-source'}})
+                           source_revision={'identity':{'revision':'synthetic-source'},'execution':'saved_scene'})
     training=ids[:1] if guard_previous_view else ids
     if guard_previous_view:
         active=owner.scene
@@ -140,6 +141,8 @@ def test_agent_precision_reuses_source_and_rerenders_a_review_correction(tmp_pat
     assert report['status']=='DRAFT_READY',report
     assert turns == [False, True] and report['review_calls'] == 1
     assert report['selection']['status']=='IMPROVED' and report.get('review_package'),report
+    from pathlib import Path
+    assert Path(report['review_package']['path']).parent == project.root/'exports'
     assert owner.scene['objects'][1]['pose']['value']==truth['objects'][1]['pose']['value']
     assert owner.scene['objects'][1]['collision']==source['objects'][1]['collision']
     assert owner.scene['cameras']==source['cameras']

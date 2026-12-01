@@ -470,8 +470,8 @@ def publish_object_asset(project,manifest,*,source_project=None):
         return verify_object_asset(project,record)
 
 
-def archive_object_asset(project, manifest):
-    """Hide one shared Asset ID and preserve all its issued versions."""
+def archive_object_asset(project, manifest, *, permanent=False):
+    """Remove one shared Asset ID from the catalogue and reserve its issued versions."""
     import fcntl
     from .candidate import _legacy_owner_active
     from .capture_archive import _mentions
@@ -484,7 +484,7 @@ def archive_object_asset(project, manifest):
         asset_id = identifier(source.name)
         archive = library / ARCHIVED_OBJECTS / 'workspace'
         destination = archive / asset_id
-        if any(path.is_symlink() for path in (archive.parent, archive, destination)):
+        if not permanent and any(path.is_symlink() for path in (archive.parent, archive, destination)):
             raise ValueError('Object Library archive symlink is forbidden')
 
         roots = {project.root, *(path.parent for path in (project.workspace / 'scenes').glob('*/project.yaml')
@@ -498,9 +498,9 @@ def archive_object_asset(project, manifest):
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as error:
-                raise RuntimeError(f'{root.name} 작업을 마친 뒤 자산을 보관하세요.') from error
+                raise RuntimeError(f'{root.name} 작업을 마친 뒤 자산을 정리하세요.') from error
             if _legacy_owner_active(working / 'run.lock'):
-                raise RuntimeError(f'{root.name} 작업을 마친 뒤 자산을 보관하세요.')
+                raise RuntimeError(f'{root.name} 작업을 마친 뒤 자산을 정리하세요.')
         for root in sorted(roots):
             candidates = root / 'scratch/agent'
             references = [root / 'working/current_scene.yaml', root / 'input/reconstruction.yaml']
@@ -518,6 +518,9 @@ def archive_object_asset(project, manifest):
 
         versions = sorted(_version_names(source), key=lambda name: int(name[1:]))
         _shared_version_history(project, library, asset_id)
+        if permanent:
+            shutil.rmtree(source)
+            return {'status': 'DELETED', 'asset_id': asset_id, 'versions': versions}
         archive.mkdir(parents=True, exist_ok=True)
         if not destination.exists():
             source.rename(destination)

@@ -5,6 +5,7 @@ Blender worker is invoked only through an already installed executable.
 """
 import sys
 from contextlib import contextmanager,ExitStack
+from functools import lru_cache
 
 DEFAULT_MUJOCO_RENDERER = 'software-egl'
 
@@ -498,12 +499,17 @@ def partial_render_scene(scene, *, visual_only=False):
     return result, sorted({obj['id'] for obj in scene['objects']} - visible)
 
 
-def mujoco_display_rgb(rgb):
-    """Apply the display transfer shared by Builder and Workbench Pose."""
+@lru_cache(maxsize=1)
+def _mujoco_srgb_table():
     import numpy as np
-    linear = rgb.astype(float) / 255.
+    linear = np.arange(256, dtype=float) / 255.
     display = np.where(linear <= .0031308, 12.92 * linear, 1.055 * linear**(1/2.4) - .055)
     return np.rint(np.clip(display, 0, 1) * 255).astype(np.uint8)
+
+
+def mujoco_display_rgb(rgb):
+    """Convert the native uint8 camera buffer to observation/display RGB."""
+    return _mujoco_srgb_table()[rgb]
 
 
 class Renderer:

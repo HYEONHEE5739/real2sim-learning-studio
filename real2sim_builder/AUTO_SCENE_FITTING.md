@@ -19,10 +19,10 @@ flowchart LR
 | 버튼 | 사용 방법 | 실제 실행 경로 |
 |---|---|---|
 | Scene Prepare · **Scene 입력** | 추가한 파일과 `Robot Model` 선택은 즉시 저장한다. `Scene 메모`는 입력을 멈춘 뒤 또는 탭·프로젝트를 벗어나거나 앱을 닫을 때 저장한다. | Workbench의 `session_materials`에서 파일 등록, 메모 저장, Rig 연결을 실행한다. **선택 자료 제외**는 입력 목록에서 자료를 빼며 파일은 보관한다. |
+| Scene Prepare · **촬영 기록 → 선택 캡처 영구 삭제** | 확인 후 선택된 원본 캡처, 활성 관측 참조, Agent에 동결된 원본 복사본을 삭제한다. 해당 작업의 동결된 관측을 다시 구성하려면 새 Candidate를 시작한다. 발행 Export는 기존 Manifest와 패키지 내 실행 파일을 사용한다. | `session_remove_captures` → `capture_archive.remove_captures` |
 | Scene Prepare · **Scene 만들기** | 작업 창에서 계정·모델·추론 강도를 확인하고 **새로 생성** 또는 **이어서 실행**을 선택한다. 물체 모델, 초기 배치, 렌더 검토, 결과 저장을 진행한다. | `SceneInputs.open_reconstruction` → `ReconstructionDialog` → Backend Python의 `real2sim_builder.cli reconstruct` → `automation.reconstruct` |
 | Scene Prepare · **Object Library · 3D 보기** | 등록된 USD/USDA의 표면·Collision과 버전을 확인한다. 인스턴스를 추가하거나 버전을 지정할 때는 적용할 Candidate를 선택한다. | `ObjectLibraryDialog` → 기존 Library Worker와 `object_assets.py` |
-| Real/Sim · **촬영 자료로 Scene 재정합** | 등록된 실행 Scene을 선택한다. 촬영 종료 후 **촬영 기록 / Scene 재정합**을 열고 현재 Source Revision과 일치하는 Pair 행을 선택한다. 수정 메모는 원 Scene Memo와 별도로 저장된다. | `RealSimPage.open_refinement` → `select_refit_pairs`, `save_reconstruction_memo` → `ReconstructionDialog` → `refit-pairs` |
-| Real/Sim · **저장한 Scene으로 정밀 정합** | 배치가 저장된 Candidate 또는 검증된 Review Package를 고르고 Capture별로 **정합**, **별도 비교** 또는 **기존 결과 비교**, **제외**를 지정한다. | `RealSimPage.open_initial_alignment` → `choose_alignment` → `refit-pairs` |
+| Real/Sim · **촬영 · 정밀 정합** | 기준 Scene과 이번 세션의 적격 Pair가 기본 선택된다. 개선 메모를 입력하고 **정밀 정합하기**를 눌러 실행 창을 연다. 이전 촬영, 비교·독립 평가 입력, 카메라 재잠금은 촬영 창의 고급 옵션에서 지정한다. 현재 촬영 0건이어도 실행 창의 저장된 작업과 결과를 열 수 있다. | `RealSimPage.open_reconstruction` → `ReconstructionDialog` → `refit-pairs` |
 | 작업 창 · **제작 기록 / 결과 이미지 보기** | 선택한 Candidate의 저장 이미지·적용 변경·상태를 연다. | `ReconstructionDialog.open_evidence` → `evidence/index.html` |
 
 버튼과 선택 화면은 [Scene 만들기 UI](../docs/auto-reconstruction-ui.md)를 참고한다. 구현 진입점은 [SceneInputs](../robot_learning_workbench/src/robot_learning_workbench/ui/scene_inputs.py), [RealSimPage](../robot_learning_workbench/src/robot_learning_workbench/ui/real_sim_page.py), [ReconstructionDialog](src/real2sim_builder/ui_reconstruction.py), [automation.py](src/real2sim_builder/automation.py)에 있다.
@@ -117,7 +117,9 @@ execution:
 | Model Library | `<workspace>/object_assets/<asset_id>/vNNN/manifest.json`. `asset_id`, 버전, 내용 SHA를 구분한다. 동일한 내용은 기존 버전을 재사용한다. Project의 기존 `input/object_assets/`도 Library에서 조회한다. |
 | 현재 작업 Scene | `PROJECT/working/current_scene.yaml`. 생성과 정합은 아래 Candidate에서 진행하며 Candidate를 Current로 채택하려면 명시적인 Promote가 필요하다. 실행 승인과 물리 검증 상태는 별개다. |
 | Candidate·진행·제작 기록 | `PROJECT/scratch/agent/<name>/candidate_scene.yaml`, `candidate.json`, `reconstruction.json`. 제작 결과는 `modeling/`, 비교와 보존 Scene은 `fitting/`, 결과 이미지 색인은 `evidence/index.html`에 둔다. 현재 작업은 `PROJECT/working/state.json`에서 확인한다. |
-| 내보낸 실행 Revision | Agent의 Review Package는 `PROJECT/scratch/agent/<name>/exports/review-checkpoint_NNN/`에 저장된다. 수동 Export는 새 목적지를 지정한다. 등록은 `project.yaml`, 엔진별 Pose/Physics 실행 설정은 `PROJECT/configuration/`에 기록된다. |
+| 내보낸 실행 Revision | 새 Review Package는 `PROJECT/exports/<revision>/`에 자동 저장된다. 이전 `scratch/agent/<name>/exports/` 패키지도 등록된 위치에서 계속 사용한다. 등록은 `project.yaml`, 엔진별 Pose/Physics 실행 설정은 `PROJECT/configuration/`에 기록된다. |
+
+제작 기록은 최종 상태·픽셀 오차와 카메라별 비교 시트를 상단에 표시한다. 그 아래에서 Side 잠금, Wrist 잠금, Builder의 배치·정합 검토 회차를 펼쳐 볼 수 있다. 각 회차의 개별 뷰도 펼침 목록에서 확인한다. 이미 종료한 Candidate의 기록을 다시 만들 때는 Builder 환경에서 `python -m real2sim_builder.visual_evidence <candidate_dir> --backup-legacy`를 실행한다. 저장된 비교 이미지와 지표에서 페이지와 필요한 시트를 생성한다.
 
 ## 실행·중단·재개
 
@@ -153,6 +155,8 @@ fitting:
 - **중단**은 기존 제어 파일을 통해 소유 프로세스 그룹에 전달한다. 새 Workspace 제작·정합에는 고정된 시간 및 횟수 상한이 없다. 사용량 소진은 `PAUSED`, 사용자 중단은 `STOPPED`로 남긴다. 한도가 충전되거나 공식 로그인으로 계정을 전환한 뒤 같은 후보에서 이어서 실행한다. 계정을 전환하면 같은 로컬 대화를 현재 로그인으로 재개하며, 서비스가 새 계정의 요청을 허용해야 한다. 시도 수·오류·기존 대화 재개 또는 파일 복구 여부는 UI에서 확인한다. [세션 저장과 실제 검증](../docs/reviews/agent-codex-session-resume.md)
 
 ## MuJoCo·Isaac Export와 실행 준비
+
+Workspace Pipeline의 실행 설정에서 프로젝트와 **Scene 버전 (Revision)**을 선택한다. 저장한 Recipe는 `inputs.scene_revision`으로 그 버전을 고정한다. 프로젝트 폴더만 저장된 옛 Recipe는 준비할 때 마지막 등록 버전을 사용한다.
 
 Agent의 부분 렌더와 분석은 `workspace/work/experiments/`에 있다. Builder가 다시 계산한 선택 관측의 비교 영상과 지표는 `fitting/final`에 있다. Real 마스크가 없는 Object는 IoU가 비어 있다. 지정한 비교용 Capture는 Builder의 채택 검사에만 들어간다. 검증을 통과한 신규 USDA는 Workspace 공용 `object_assets/`에 버전으로 등록되며, 이 버전은 제작 Project를 삭제해도 남는다. 과거 Project 로컬 버전의 공용 복원은 **Library에 게시**를 사용한다.
 

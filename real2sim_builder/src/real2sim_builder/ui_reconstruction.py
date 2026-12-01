@@ -7,11 +7,11 @@ from pathlib import Path
 import tempfile
 import time
 from PyQt6.QtGui import QDesktopServices
-from PyQt6.QtCore import QUrl,QProcess,QProcessEnvironment,QThread,QTimer,QSettings,pyqtSignal
+from PyQt6.QtCore import QSignalBlocker,QUrl,QProcess,QProcessEnvironment,QThread,QTimer,QSettings,pyqtSignal
 from PyQt6.QtWidgets import (QDialog,QDialogButtonBox,QVBoxLayout,QHBoxLayout,QLabel,QComboBox,
-    QPushButton,QPlainTextEdit,QGroupBox,QProgressBar,QMessageBox)
+    QPushButton,QPlainTextEdit,QGroupBox,QProgressBar,QMessageBox,QScrollArea,QWidget)
 from .project import Project
-from .files import CATALOG_ERRORS,catalog_mapping,catalog_rows,read,write,sha
+from .files import CATALOG_ERRORS,catalog_mapping,catalog_rows,read,write
 from .candidate import Candidate, WORKSPACE_PIPELINE, catalog_candidates, require_workspace_candidate
 from . import codex_cli
 
@@ -39,98 +39,14 @@ def saved_configuration(project,candidate):
     return result
 
 
-def choose_alignment(project_roots, python, parent, *, engine=None):
-    """Select a frozen Scene and assign complete Captures to fit or validation."""
-    from PyQt6.QtWidgets import QDialogButtonBox, QFormLayout, QInputDialog, QScrollArea, QWidget
-    options = {}
-    for root in project_roots:
-        try:
-            project=Project(root,read_only=True)
-        except CATALOG_ERRORS:
-            continue
-        for folder,_ in catalog_candidates(project):
-            path=folder/'candidate_scene.yaml'
-            try:
-                receipt=path.parent/'reconstruction.json'
-                report=read(receipt) if receipt.is_file() else {}
-                scene=read(path)
-                eligible=bool(report.get('review_package') or (scene.get('objects') and
-                    all(obj['pose']['value'] is not None for obj in scene['objects'])))
-                if eligible:
-                    options[f'{Path(root).name} / {path.parent.name}'] = Path(root), path.parent.name, report, scene.get('reconstruction_state', {}).get('input_image_ids', [])
-            except CATALOG_ERRORS:
-                continue
-    title = 'Real/Sim 정밀 정합'
-    if not options:
-        raise ValueError('정밀 정합에 사용할 저장 Scene이 없습니다.')
-    choice, ok = QInputDialog.getItem(parent,title,'시작할 Scene',sorted(options),0,False)
-    if not ok:
-        return
-    root, name, report, source_image_ids = options[choice]
-    used = set(report.get('capture_selection',{}).get('all',[]))
-    records = {}
-    missing = set()
-    from .scene import local_path
-    for im in catalog_rows(catalog_mapping(root/'input/evidence.yaml'),'images'):
-        key=im.get('snapshot_id')
-        if not isinstance(key,str) or not key or not im.get('capture_manifest'):
-            continue
-        try:
-            if not all(isinstance(im[k],str) and im[k] for k in ('id','camera','capture_manifest','scene_state_id','snapshot_id')):
-                raise ValueError('Invalid Capture metadata')
-            if not all(local_path(root,im[k]).is_file() for k in ('capture_manifest','path')):
-                raise ValueError('Missing Capture file')
-        except (*CATALOG_ERRORS,RuntimeError):
-            missing.add(key)
-            continue
-        if im['id'] in source_image_ids:
-            used.add(key)
-        records.setdefault(key,[]).append(im)
-    dialog = QDialog(parent)
-    dialog.setWindowTitle(title)
-    layout = QVBoxLayout(dialog)
-    layout.addWidget(QLabel('같은 배치에서 촬영한 Capture를 선택하세요.'))
-    scroll = QScrollArea()
-    scroll.setWidgetResizable(True)
-    content = QWidget()
-    rows = QFormLayout(content)
-    selectors = {}
-    for key, images in sorted(records.items()):
-        if (key in missing or len({im['camera'] for im in images})!=len(images)
-                or len({im['capture_manifest'] for im in images})!=1
-                or len({im['scene_state_id'] for im in images})!=1):
-            continue
-        role = QComboBox()
-        role.addItem('제외', None)
-        if key not in used and all(im.get('split')!='validation' for im in images):
-            role.addItem('정합','train')
-        role.addItem('기존 결과 비교' if key in used else '별도 비교', 'validation')
-        if key not in used:
-            role.addItem('독립 평가용으로 제외', 'independent')
-        rows.addRow(f"{images[0]['scene_state_id']} / {key}",role)
-        selectors[key] = role
-    if not selectors:
-        raise ValueError('새로 사용할 Capture가 없습니다.')
-    scroll.setWidget(content)
-    layout.addWidget(scroll)
-    buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok|QDialogButtonBox.StandardButton.Cancel)
-    buttons.accepted.connect(dialog.accept)
-    buttons.rejected.connect(dialog.reject)
-    layout.addWidget(buttons)
-    if dialog.exec():
-        chosen = [key for key,role in selectors.items() if role.currentData() in ('train', 'validation')]
-        validation = [key for key in chosen if selectors[key].currentData()=='validation']
-        independent = [key for key,role in selectors.items() if role.currentData()=='independent']
-        if len(validation)==len(chosen):
-            raise ValueError('정합에 사용할 Capture를 하나 이상 선택하세요.')
-        ReconstructionDialog(root,python,parent,refit=True,engine=engine,capture_ids=chosen,
-                             validation_capture_ids=validation,independent_capture_ids=independent,initial_candidate=name).exec()
-
-
 class ReconstructionDialog(QDialog):
-    def __init__(self,project,python,parent=None,*,refit=False,source_scene=None,capture_ids=None,engine=None,initial_candidate=None,validation_capture_ids=None,independent_capture_ids=None):
+    def __init__(self,project,python,parent=None,*,refit=False,source_scene=None,capture_ids=None,engine=None,
+                 initial_candidate=None,validation_capture_ids=None,independent_capture_ids=None,
+                 refit_request=None):
         super().__init__(parent)
         self.project=Project(project);self.python=str(python);self.refit=refit
+        self.refit_request = copy.deepcopy(refit_request)
+        self.refit_engine = engine
         self.source_identity=None
         self.initial_candidate=initial_candidate
         self.validation_capture_ids=list(validation_capture_ids or [])
@@ -139,12 +55,11 @@ class ReconstructionDialog(QDialog):
             raise ValueError('Select a single alignment source')
         self.capture_ids=list(capture_ids or[])
         if source_scene:
-            from scene_contract.package import load_scene
-            from dataclasses import asdict
-            path=Path(source_scene).resolve()
-            if not path.is_relative_to(self.project.root):raise ValueError('Refit source belongs to another Project')
-            self.source_identity=asdict(load_scene(path).identity)
-        selection=self._refit_selection()if refit else None
+            self.source_identity = self._package_identity(source_scene)
+            if refit and capture_ids is not None:
+                self._refit_selection()
+        elif refit:
+            self.source_identity = self._refit_selection()['source_identity']
         if Path(codex_cli.environment()['CODEX_HOME']).is_relative_to(self.project.root):raise ValueError('Codex 인증 폴더는 Project 밖에 있어야 합니다.')
         self.process=QProcess(self);self.auth_process=QProcess(self)
         self.query=None;self.account=None;self.pending_start=False;self.pending_close=False
@@ -165,24 +80,32 @@ class ReconstructionDialog(QDialog):
         self.fresh_run=False
         self.recover_from_files=False
         active=state.get('candidate')
+        self.candidate=QComboBox()
+        self.candidate.setAccessibleName('Scene 실행 기록')
         if refit:
-            fitting=saved.get('fitting')
-            name=self._saved_refit_candidate(selection, engine or (fitting.get('engine') if isinstance(fitting,dict) else None))
-        identifier(name)
-        if refit:
-            self.candidate=QLabel(name)
+            self._load_refit_history()
         else:
-            self.candidate=QComboBox()
-            self.candidate.setAccessibleName('Scene 실행 기록')
+            identifier(name)
             self.load_run_history(active,name)
         self.setWindowTitle('Agent Real2Sim · 정밀 정합' if refit else 'Agent Real2Sim · Scene 만들기')
         from .ui_theme import apply_style
         apply_style(self)
-        layout=QVBoxLayout(self);layout.setSpacing(14)
+        layout=QVBoxLayout(self);layout.setSpacing(8)
         title=QLabel(self.windowTitle());title.setObjectName('dashboardTitle');layout.addWidget(title)
-        cli=QGroupBox('Codex CLI');form=QVBoxLayout(cli);layout.addWidget(cli)
-        self.login_status=QLabel('로그인 상태 확인 중…');form.addWidget(self.login_status)
-        self.version=QLabel();form.addWidget(self.version)
+        self.inputs_scroll = QScrollArea()
+        self.inputs_scroll.setWidgetResizable(True)
+        self.inputs_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        self.inputs_scroll.setMinimumHeight(200)
+        content = QWidget()
+        inputs_layout = QVBoxLayout(content)
+        inputs_layout.setContentsMargins(0, 0, 0, 0)
+        inputs_layout.setSpacing(8)
+        self.inputs_scroll.setWidget(content)
+        layout.addWidget(self.inputs_scroll, 1)
+        cli=QGroupBox('Codex CLI');form=QVBoxLayout(cli);inputs_layout.addWidget(cli)
+        account_row = QHBoxLayout();form.addLayout(account_row)
+        self.login_status=QLabel('로그인 상태 확인 중…');account_row.addWidget(self.login_status,1)
+        self.version=QLabel();account_row.addWidget(self.version)
         models=QHBoxLayout();form.addLayout(models)
         self.model=QComboBox();self.model.setEditable(True);self.model.setMinimumWidth(270)
         self.effort=QComboBox()
@@ -195,16 +118,20 @@ class ReconstructionDialog(QDialog):
         self.refresh=QPushButton('사용량 새로고침');self.refresh.clicked.connect(lambda:self.refresh_account());row.addWidget(self.refresh)
         self.login=QPushButton('로그인');self.login.clicked.connect(self.authenticate);row.addWidget(self.login)
         self.login.setToolTip('공식 로그인으로 계정을 전환합니다. 이어서 실행하면 저장된 대화가 현재 로그인으로 재개됩니다.')
-        scene=QGroupBox('Scene');scene_layout=QVBoxLayout(scene);layout.addWidget(scene)
-        scene_layout.addWidget(QLabel(self.project.info['name']));scene_layout.addWidget(self.candidate)
-        if selection and selection.get('needs'):
-            eligible = len(selection['capture_ids'])
-            skipped = len(self.capture_ids) - eligible
-            note = QLabel(f'정합 입력 {eligible}건 · 제외 {skipped}건')
-            note.setToolTip('\n'.join(selection['needs']))
-            scene_layout.addWidget(note)
-        evidence = QLabel('선택한 Real/Sim Capture의 Side/Wrist와 측정 q로 정밀 정합합니다.' if refit else
+        self.logout = QPushButton('로그아웃')
+        self.logout.clicked.connect(lambda: self.authenticate(logout=True))
+        self.logout.hide()
+        row.addWidget(self.logout)
+        scene=QGroupBox('Scene');scene_layout=QVBoxLayout(scene);inputs_layout.addWidget(scene)
+        work_row = QHBoxLayout();scene_layout.addLayout(work_row)
+        work_row.addWidget(QLabel(self.project.info['name']))
+        work_row.addWidget(self.candidate, 1)
+        if refit:
+            source = self.source_identity['revision'] if self.source_identity else ''
+            scene_layout.addWidget(QLabel(f'기준 Scene · {source}'))
+        evidence = QLabel('' if refit else
                           '여러 각도의 휴대폰 사진과 메모로 모델을 만들고, 같은 배치의 Scene Prepare Capture 전체의 Side/Wrist와 측정 q로 배치를 맞춥니다.')
+        self.input_summary = evidence
         evidence.setWordWrap(True)
         scene_layout.addWidget(evidence)
         progress=QGroupBox('Scene 제작 진행 상황');steps=QVBoxLayout(progress);layout.addWidget(progress)
@@ -214,19 +141,17 @@ class ReconstructionDialog(QDialog):
                 ('checkpoint','검토 결과 저장' if refit else 'Scene 초안 저장'))
         for key,title in titles:
             label=QLabel('○ '+title);steps.addWidget(label);self.stage_labels[key]=(label,title)
-        self.refit_engine=engine
         self.current=QLabel('저장된 작업 확인 중…');self.current.setWordWrap(True);steps.addWidget(self.current)
+        self.pixel_summary=QLabel();self.pixel_summary.setWordWrap(True);self.pixel_summary.hide();steps.addWidget(self.pixel_summary)
         self.elapsed=QLabel();steps.addWidget(self.elapsed);self.elapsed.hide()
         row=QHBoxLayout();layout.addLayout(row)
-        self.start=QPushButton('재정합 시작 / 이어서 실행' if refit else '새로 생성')
+        self.start=QPushButton('재정합 시작' if refit else '새로 생성')
         self.start.setObjectName('primaryAction')
-        self.start.clicked.connect(lambda: self.run(fresh=not self.refit));row.addWidget(self.start)
-        self.resume=None
-        if not refit:
-            self.start.setToolTip('현재 Scene 입력으로 새 Candidate를 생성합니다.')
-            self.resume=QPushButton('이어서 실행');self.resume.clicked.connect(lambda: self.run())
-            self.resume.setToolTip('표시된 Candidate의 저장된 Codex 대화와 작업을 이어서 실행합니다.')
-            row.addWidget(self.resume)
+        self.start.clicked.connect(lambda: self.run(fresh=True));row.addWidget(self.start)
+        self.start.setToolTip('현재 입력으로 새 Candidate를 생성합니다.')
+        self.resume=QPushButton('이어서 실행');self.resume.clicked.connect(lambda: self.run())
+        self.resume.setToolTip('표시된 Candidate의 저장된 입력과 Codex 대화로 이어서 실행합니다.')
+        row.addWidget(self.resume)
         self.file_recovery=QPushButton('작업 파일로 복구')
         self.file_recovery.setToolTip('이전 대화는 보존하고, 저장된 작업 파일로 새 Codex 대화를 시작합니다.')
         self.file_recovery.clicked.connect(lambda: self.run(recover_from_files=True))
@@ -261,9 +186,24 @@ class ReconstructionDialog(QDialog):
         self.auth_process.finished.connect(self.auth_finished);self.auth_process.errorOccurred.connect(self.auth_error)
         self.timer=QTimer(self);self.timer.setInterval(1000);self.timer.timeout.connect(self.update_progress);self.timer.start()
 
-        if not refit:self.candidate.currentIndexChanged.connect(self.run_selected)
+        self.candidate.currentIndexChanged.connect(self.run_selected)
         self.clear_account();self.update_progress();self.controls();QTimer.singleShot(0,self.refresh_account)
-        self.resize(800, self.sizeHint().height())
+        self.resize(800, self._preferred_height())
+
+    def _preferred_height(self):
+        scroll = self.inputs_scroll
+        content = scroll.widget()
+        content.layout().activate()
+        content.setMinimumHeight(content.sizeHint().height())
+        self.layout().activate()
+        height = self.height() + content.minimumHeight() - scroll.viewport().height() if self.isVisible() else (
+            self.layout().sizeHint().height() - scroll.sizeHint().height() + content.minimumHeight())
+        return min(height, self.screen().availableGeometry().height() - 40)
+
+    def _fit_account_panel(self):
+        height = self._preferred_height()
+        if self.height() < height:
+            self.resize(self.width(), height)
 
     @property
     def candidate_name(self):
@@ -315,6 +255,15 @@ class ReconstructionDialog(QDialog):
         self.update_progress()
         self.controls()
 
+    def _package_identity(self, source):
+        from dataclasses import asdict
+        from scene_contract.package import load_scene
+
+        path = Path(source).resolve()
+        if not path.is_relative_to(self.project.root):
+            raise ValueError('Refit source belongs to another Project')
+        return asdict(load_scene(path).identity)
+
     def _refit_selection(self):
         if self.initial_candidate:
             rows=[r for r in self.project.read_evidence(resolve=False)['images']
@@ -331,46 +280,84 @@ class ReconstructionDialog(QDialog):
         if selected.get('code'):raise ValueError(selected['code']+': '+'; '.join(selected['needs']))
         return selected
 
-    def _saved_refit_candidate(self, selection, engine):
+    def _load_refit_history(self):
         parent = self.project.root/'scratch/agent'
-        matches=[]
-        for folder,info in catalog_candidates(self.project):
-            path=folder/'reconstruction-config.yaml'
-            if path.is_symlink():continue
+        engine = 'isaac' if self.refit_engine == 'isaaclab' else self.refit_engine or 'mujoco'
+        history = []
+        for folder, info in catalog_candidates(self.project):
+            path = folder/'reconstruction-config.yaml'
+            if path.is_symlink() or not path.is_file():
+                continue
             try:
-                source=info.get('source_revision') or {}
+                source = info.get('source_revision') or {}
                 report = catalog_mapping(folder/'reconstruction.json')
                 if (folder/'reconstruction.json').is_file() and report.get('pipeline') != WORKSPACE_PIPELINE:
                     continue
-                config=catalog_mapping(path)
-                if (info.get('status') == 'OPEN' and source.get('identity') == selection['source_identity']
-                        and source.get('initial_candidate') == self.initial_candidate
-                        and config.get('scene_state_id') == selection['scene_state_id']
-                        and sorted(config.get('refit_capture_ids', [])) == sorted(self.capture_ids or selection['capture_ids'])
-                        and sorted(config.get('validation_capture_ids', [])) == sorted(self.validation_capture_ids)
-                        and sorted(config.get('independent_capture_ids', [])) == sorted(self.independent_capture_ids)
-                        and config.get('fitting', {}).get('engine', 'mujoco') == ('isaac' if engine == 'isaaclab' else engine or 'mujoco')):
-                    matches.append((path.stat().st_mtime_ns,folder.name))
+                config = catalog_mapping(path)
+                if (self.source_identity and source.get('identity') == self.source_identity
+                        and config.get('fitting', {}).get('engine', 'mujoco') == engine
+                        and (self.refit_request is not None or sorted(config.get('refit_capture_ids', [])) == sorted(self.capture_ids))):
+                    history.append((path.stat().st_mtime_ns, folder.name, report))
             except CATALOG_ERRORS:
                 continue
-        if matches:
-            return max(matches)[1]
-        return numbered_path(parent, 'refit').name
+        with QSignalBlocker(self.candidate):
+            self.candidate.clear()
+            for _, name, report in sorted(history, reverse=True):
+                self.candidate.addItem(self.run_caption(name, report), name)
+            if not history:
+                self.candidate.addItem('새 정밀 정합', numbered_path(parent, 'refit').name)
+        self.history_names = {name for _, name, _ in history}
 
     def configuration(self,candidate=None):
-        result=saved_configuration(self.project,candidate or self.candidate_name)
+        name = candidate or self.candidate_name
+        result=saved_configuration(self.project,name)
         if self.refit:
+            if (self.project.root/'scratch/agent'/name/'workspace/run.json').is_file():
+                return result
             if self.refit_engine:result.setdefault('fitting',{})['engine']='isaac'if self.refit_engine=='isaaclab'else self.refit_engine
-            selected=self._refit_selection()
-            result['refit_source_identity']=selected['source_identity']
-            result['refit_capture_ids']=self.capture_ids
             for key in ('initial_scene_candidate','validation_capture_ids','independent_capture_ids'):
                 result.pop(key,None)
+            if self.refit_request is not None:
+                if not self._has_refit_inputs():
+                    raise ValueError('촬영 · 정밀 정합 창에서 정합 입력을 선택하세요.')
+                result.update(self.refit_request, refit_source_identity=self.source_identity)
+                return result
+            selected = self._refit_selection()
+            result['refit_source_identity']=selected['source_identity']
+            result['refit_capture_ids']=self.capture_ids
             if self.initial_candidate:result['initial_scene_candidate']=self.initial_candidate
             if self.validation_capture_ids:result['validation_capture_ids']=list(self.validation_capture_ids)
             if self.independent_capture_ids:result['independent_capture_ids']=list(self.independent_capture_ids)
             result['scene_state_id']=selected['scene_state_id']
         return result
+
+    def _has_refit_inputs(self):
+        if self.refit_request is None:
+            return bool(self.capture_ids)
+        request = self.refit_request
+        return bool(request.get('scene_state_id') and
+                    set(request['refit_capture_ids']) - set(request['validation_capture_ids']))
+
+    def _update_refit_summary(self, root):
+        path = root/'reconstruction-config.yaml'
+        saved = catalog_mapping(path) if (root/'workspace/run.json').is_file() else {}
+        request = saved or self.refit_request or {
+            'refit_capture_ids': self.capture_ids, 'validation_capture_ids': self.validation_capture_ids,
+            'independent_capture_ids': self.independent_capture_ids,
+        }
+        validation = len(request.get('validation_capture_ids', ()))
+        training = len(request.get('refit_capture_ids', ())) - validation
+        independent = len(request.get('independent_capture_ids', ()))
+        if training == 0 and not saved:
+            self.input_summary.setText('새 정합 입력 0건 · 이전 작업을 선택하거나 촬영 창에서 입력을 추가하세요.')
+            return
+        parts = [f'정합 {training}건']
+        if validation:
+            parts.append(f'비교 {validation}건')
+        if independent:
+            parts.append(f'독립 평가 {independent}건')
+        parts.append('카메라 다시 잠금' if request.get('relock_cameras') else '카메라 잠금 유지')
+        self.input_summary.setText(('저장된 입력 · ' if saved else '선택된 입력 · ') + ' · '.join(parts))
 
     def busy(self):return self.process.state()!=QProcess.ProcessState.NotRunning
 
@@ -378,14 +365,18 @@ class ReconstructionDialog(QDialog):
         auth=self.auth_process.state()!=QProcess.ProcessState.NotRunning
         query=self.query is not None
         locked=self.busy()or auth or self.pending_start
-        self.start.setEnabled(not locked and not query)
+        self.start.setEnabled(not locked and not query and (not self.refit or self._has_refit_inputs()))
         root=self.project.root/'scratch/agent'/self.candidate_name
+        if self.refit:
+            self._update_refit_summary(root)
         path=root/'reconstruction.json'
         report=catalog_mapping(path)
         if self.resume is not None:
             self.candidate.setEnabled(not locked)
             info=catalog_mapping(root/'candidate.json') if (root/'candidate_scene.yaml').is_file() else {}
             resumable = report.get('pipeline') == WORKSPACE_PIPELINE if path.is_file() else self.library_draft(root, info)
+            if self.refit:
+                resumable = (root/'workspace/run.json').is_file() and report.get('export_status') != 'REVIEW_PACKAGE_READY'
             self.resume.setEnabled(not locked and not query and info.get('status')=='OPEN' and resumable)
         can_recover = (report.get('pipeline') == WORKSPACE_PIPELINE
                        and report.get('status') == 'FAILED' and (root/'workspace/codex-session.json').is_file()
@@ -395,10 +386,12 @@ class ReconstructionDialog(QDialog):
         self.file_recovery.setEnabled(can_recover and not locked and not query)
         self.model.setEnabled(not locked);self.effort.setEnabled(not locked)
         self.login.setEnabled(not locked and not query);self.refresh.setEnabled(not auth and not query)
+        self.logout.setEnabled(not locked and not query)
         self.stop.setEnabled(self.busy())
 
     def clear_account(self):
         self.account=None;self.login_status.setText('로그인 상태 · 조회 불가');self.render_usage([])
+        self.logout.hide()
 
     def render_usage(self,rows):
         while self.usage_rows.count():
@@ -408,15 +401,21 @@ class ReconstructionDialog(QDialog):
         for row in rows:
             minutes=row['minutes'];period='5시간'if minutes==300 else'주간'if minutes==10080 else str(minutes)+'분'if minutes else'기간 미제공'
             scope=row.get('model')or'적용 모델 미확인'
-            self.usage_rows.addWidget(QLabel(f"{row['name']} · {scope} · {period} 한도     {row['remaining']:g}% 남음"))
-            bar=QProgressBar();bar.setRange(0,100);bar.setValue(round(row['remaining']));bar.setTextVisible(False);bar.setMaximumHeight(8)
-            self.usage_rows.addWidget(bar)
             reset=row.get('resets_at')
             if isinstance(reset,(float,int)):
                 remaining=max(0,int(reset-time.time()));days,remain=divmod(remaining,86400);hours,remain=divmod(remain,3600)
                 text=f'초기화까지 {days}일 {hours}시간 {remain//60}분 · '+time.strftime('%m/%d %H:%M',time.localtime(reset))
             else:text='초기화 시각 · 조회 불가'
-            self.usage_rows.addWidget(QLabel(text))
+            line = QWidget()
+            labels = QHBoxLayout(line)
+            labels.setContentsMargins(0,0,0,0)
+            labels.addWidget(QLabel(f"{row['name']} · {scope} · {period} 한도     {row['remaining']:g}% 남음"), 1)
+            labels.addWidget(QLabel(text))
+            self.usage_rows.addWidget(line)
+            bar=QProgressBar();bar.setRange(0,100);bar.setValue(round(row['remaining']));bar.setTextVisible(False)
+            bar.setStyleSheet('QProgressBar { min-height: 8px; max-height: 8px; }')
+            bar.setFixedHeight(8)
+            self.usage_rows.addWidget(bar)
 
     def refresh_account(self):
         if self.query is not None or self.auth_process.state()!=QProcess.ProcessState.NotRunning:return
@@ -439,7 +438,9 @@ class ReconstructionDialog(QDialog):
         logged=self.account['logged_in'];identity=self.account.get('account')or{}
         self.login_status.setText(('로그인됨'if logged else'로그인 필요')+' · '+' · '.join(str(identity[k])for k in ('email','planType')if identity.get(k)))
         self.login.setText('계정 전환'if logged else'로그인')
+        self.logout.setVisible(logged)
         self.render_usage(self.account.get('usage',[]))
+        QTimer.singleShot(0, self._fit_account_panel)
         selected=self.model.currentText()or str(self.preferences.value('model',''))
         self.model.blockSignals(True);self.model.clear()
         for model in self.account['models']:self.model.addItem(model['model'])
@@ -453,7 +454,9 @@ class ReconstructionDialog(QDialog):
             if not logged:self.summary.setPlainText('Builder Codex 로그인 후 이어서 실행하세요.')
             else:
                 try:self.launch()
-                except Exception as error:self.summary.setPlainText(str(error))
+                except Exception as error:
+                    self.summary.setPlainText(str(error))
+                    self.open_log()
         self.controls()
 
     def model_changed(self,*_):
@@ -467,14 +470,15 @@ class ReconstructionDialog(QDialog):
             if index>=0:self.effort.setCurrentIndex(index)
         else:self.effort.addItem('CLI 기본값 · 지원 여부 미확인',None)
 
-    def authenticate(self):
+    def authenticate(self, *, logout=False):
         if self.busy()or self.pending_start or self.query is not None:return
         try:
             program=codex_cli.executable();codex_cli.capabilities(program)
             guard=codex_cli.auth_lock(exclusive=True);guard.__enter__();self.auth_guard=guard
             switch=bool(self.account and self.account['logged_in'])
             self.generation+=1;self.clear_account();self.model.clear();self.effort.clear()
-            self.auth_action='logout'if switch else'login'
+            self.auth_action='logout' if switch or logout else 'login'
+            self.auth_relogin = switch and not logout
             self.auth_process.setProcessEnvironment(self.cli_environment())
             self.auth_process.start(program,[self.auth_action]);self.controls()
             self.summary.setPlainText('공식 Codex 인증 절차를 진행하세요. 인증 정보는 이 Project에 저장하지 않습니다.')
@@ -493,7 +497,7 @@ class ReconstructionDialog(QDialog):
         self.summary.appendPlainText(data.decode(errors='replace')[-4000:])
 
     def auth_finished(self,code,*_):
-        if self.auth_action=='logout'and code==0 and not self.pending_close:
+        if self.auth_action=='logout' and self.auth_relogin and code==0 and not self.pending_close:
             self.auth_action='login';self.auth_process.start(codex_cli.executable(),['login']);return
         self.release_auth();self.controls();self.refresh_account()
 
@@ -505,7 +509,11 @@ class ReconstructionDialog(QDialog):
 
     def run(self,*,fresh=False,recover_from_files=False):
         if self.busy()or self.query is not None or self.pending_start:return
-        if not self.refit and not fresh and not self.resume.isEnabled():return
+        if not fresh and not self.resume.isEnabled():return
+        if self.refit and fresh and not self._has_refit_inputs():
+            self.summary.setPlainText('촬영 · 정밀 정합 창에서 정합 입력을 선택하세요.')
+            self.open_log()
+            return
         if fresh and not self.refit:
             from .agent_workspace import initial_capture_availability
             name=numbered_path(self.project.root/'scratch/agent','auto').name
@@ -525,7 +533,8 @@ class ReconstructionDialog(QDialog):
         self.pending_start=True;self.refresh_account();self.controls()
 
     def launch(self):
-        name=numbered_path(self.project.root/'scratch/agent','auto').name if self.fresh_run else self.candidate_name
+        prefix = 'refit' if self.refit else 'auto'
+        name=numbered_path(self.project.root/'scratch/agent',prefix).name if self.fresh_run else self.candidate_name
         require_workspace_candidate(self.project.root/'scratch/agent'/name)
         if not self.refit and not self.fresh_run:
             owner=Candidate(self.project,name)
@@ -540,10 +549,11 @@ class ReconstructionDialog(QDialog):
         from real2sim_builder.candidate import project_busy
         if project_busy(self.project):raise ValueError('이 Project가 실행 중입니다. 기존 작업 종료 후 재개하세요.')
         if self.fresh_run:
-            from .candidate import exclusive
-            with exclusive(self.project):
-                Candidate.create(self.project,name,pending_capture_selection=True)
-                self.project.control('resume')
+            if not self.refit:
+                from .candidate import exclusive
+                with exclusive(self.project):
+                    Candidate.create(self.project,name,pending_capture_selection=True)
+                    self.project.control('resume')
             index=self.candidate.findData(name)
             if index<0:
                 self.candidate.insertItem(0,name+' · 실행 전',name)
@@ -554,7 +564,7 @@ class ReconstructionDialog(QDialog):
         if self.temporary:self.temporary.cleanup()
         self.temporary=tempfile.TemporaryDirectory(prefix='real2sim-reconstruct-')
         path=Path(self.temporary.name)/'configuration.yaml';write(path,config)
-        args=['refit-pairs'if self.refit else'reconstruct',str(self.project.root),'--candidate',self.candidate_name,'--config',str(path)]
+        args=['refit-pairs'if self.refit else'reconstruct',str(self.project.root),'--candidate',name,'--config',str(path)]
         if self.refit:args+=['--scene-state',config.get('scene_state_id','')]
         if self.recover_from_files:
             args.append('--recover-from-files')
@@ -632,7 +642,12 @@ class ReconstructionDialog(QDialog):
             count=state.get('codex_calls',0) if self.busy() else report.get('modeling_calls',0)
             calls=f'Codex 시도 {count}회'
             self.current.setText(f"현재 작업: {labels.get(stage,report.get('status','대기'))} · {calls}")
-            if not self.refit and report:
+            if self.refit and 'fitting_iterations' in report:
+                self.current.setText(self.current.text() + f" · 정합 검토 {report['fitting_iterations']}회")
+            summary = (report.get('selection') or {}).get('summary', '')
+            self.pixel_summary.setText(summary)
+            self.pixel_summary.setVisible(bool(summary))
+            if report:
                 caption=self.run_caption(self.candidate_name,report)
                 if caption!=self.candidate.currentText():
                     self.candidate.setItemText(self.candidate.currentIndex(),caption)
@@ -679,6 +694,16 @@ class ReconstructionDialog(QDialog):
         comparison=report.get('stages',{}).get('native_comparison')
         if comparison:
             self.summary.appendPlainText(f"Native 비교 영상 {comparison['views']} / {comparison['requested']}개 · 제작 기록에서 확인")
+        selection = report.get('selection', {})
+        if selection.get('summary'):
+            self.summary.appendPlainText('정합 후보 판정 · ' + selection['summary'])
+            if report.get('retained_previous_scene'):
+                pixels = selection.get('pixels')
+                retained = '기존 Scene 유지'
+                if pixels:
+                    retained += (f" · 균등 평균 {pixels['mean_before_px']:.2f} px"
+                                 f" · 최대 그룹 오차 {pixels['max_group_before_px']:.2f} px")
+                self.summary.appendPlainText(retained)
         if report.get('draft'):
             pending=report['draft']['pending_assets']
             self.summary.appendPlainText('부분 Scene · 제작 대기 자산 '+', '.join(pending))

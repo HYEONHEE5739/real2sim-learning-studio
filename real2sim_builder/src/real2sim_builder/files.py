@@ -76,6 +76,40 @@ def sha(path):
     return digest.hexdigest()
 
 
+def relocated_export_path(path):
+    """Resolve the former location of an identity-preserving Project export move."""
+    path = Path(path)
+    parts = path.parts
+    if 'scratch' not in parts:
+        return path
+    for index in range(len(parts) - 4):
+        if parts[index:index + 2] == ('scratch', 'agent') and parts[index + 3] == 'exports':
+            break
+    else:
+        return path
+    root = Path(*parts[:index])
+    index_path = root / 'project.yaml'
+    if not index_path.is_file():
+        return path
+    former = Path(*parts[index:index + 5]).as_posix()
+    matches = [row for row in catalog_rows(read(index_path), 'execution_packages')
+               if row.get('previous_path') == former]
+    if not matches:
+        return path
+    if len(matches) != 1:
+        raise ValueError('Ambiguous relocated Scene Package: ' + former)
+    row = matches[0]
+    current = root / row['path']
+    if (Path(row['path']).parts != ('exports', row['revision']) or current.is_symlink()
+            or current.parent.resolve() != root.resolve() / 'exports'
+            or sha(current / 'manifest.json') != row['manifest_sha256']):
+        raise ValueError('Relocated Scene Package identity changed: ' + former)
+    target = current.joinpath(*parts[index + 5:])
+    if not target.resolve().is_relative_to(current.resolve()):
+        raise ValueError('Relocated Scene path escapes its package: ' + former)
+    return target
+
+
 
 def digest(value):
     """SHA256 of canonical JSON for structured evidence."""

@@ -8,6 +8,10 @@ PROTECTED = {'measured', 'calibrated'}
 
 
 def preserve(before, after, path='scene'):
+    if path.endswith('.reconstruction_state.alignment_locks'):
+        # The workspace owns this review receipt. The actual camera, base and
+        # calibrated fields still go through their normal protection checks.
+        return
     if path.endswith('.geometry_constraints.supports') and isinstance(before,dict):
         from .scene import support_relations
         # Validate normalized semantics, allowing only initial derived references

@@ -2,7 +2,7 @@
 
 SDK: LeRobot0.4.1 SO101Follower.send_action / MotorsBus.sync_write(num_retry=0).
 Only an explicit session teleop_start command activates Leader control.
-No configure, automatic homing, connection-time activation, or Policy control.
+Policy control uses a separate capability after the Real Evaluation preflight.
 """
 import time
 import numpy as np
@@ -141,3 +141,75 @@ class Teleoperation:
         except Exception as error:
             if attempt is not None:attempt.update(command_sent='unknown'if send_attempted else False,effect='unknown'if send_attempted else'not_applied',error=str(error),send_end_ns=time.monotonic_ns())
             self.stop();raise DeviceError('teleoperation',str(error),effect='unknown'if send_attempted else'not_applied')from error
+
+
+class PolicyActuation:
+    """Write preflighted raw goals with the existing read-only SDK connection."""
+
+    def __init__(self, follower, bounds, step_limit):
+        self.follower = follower
+        self.bounds = np.array([bounds[name] for name in JOINTS])
+        self.step_limit = step_limit
+        self.previous = None
+        self.active = False
+        self.stopped = False
+
+    def stop(self):
+        self.stopped = True
+        self.active = False
+        self.follower.stop()
+
+    def send(self, target, measured, guard):
+        from .control import encode_model_target
+
+        follower = self.follower
+        if self.stopped or not follower._connected:
+            raise ValueError('Policy command channel is stopped or disconnected')
+        measured = np.asarray(measured, dtype=float)
+        previous = measured if self.previous is None else self.previous
+        low, high = self.bounds.T
+        if self.previous is None and np.any((measured < low) | (measured > high)):
+            raise ValueError('Initial Follower feedback is outside the safe command range')
+        lower = np.maximum.reduce([low, measured - self.step_limit, previous - self.step_limit])
+        upper = np.minimum.reduce([high, measured + self.step_limit, previous + self.step_limit])
+        if np.any(lower > upper):
+            raise ValueError('Measured Follower and previous goal have no common safe step')
+        # Reserve half an encoder count before SDK quantization, then check the
+        # actual integer payload against the full interval.
+        margin = np.array([abs(follower.profile['joints'][name]['rad_per_count']) / 2 for name in JOINTS])
+        inset = np.minimum(margin, (upper - lower) / 2)
+        requested = np.clip(target, lower + inset, upper - inset)
+        encoded, _, _ = encode_model_target(requested, follower=follower,
+                                             model_bounds=dict(zip(JOINTS, self.bounds)))
+        if np.any((encoded < lower - 1e-10) | (encoded > upper + 1e-10)):
+            raise ValueError('Quantized goal falls outside the joint or step limit')
+        bus = follower.bus
+        raw = {name: follower.last_encoded_goal_raw[bus.motors[name].id] for name in JOINTS}
+        if not self.active:
+            follower._check_identity(hardware=True)
+            mode = bus.sync_read('Operating_Mode', normalize=False)
+            torque = bus.sync_read('Torque_Enable', normalize=False)
+            if mode != dict.fromkeys(JOINTS, 0) or set(torque) != set(JOINTS) or any(
+                    value not in (0, 1) for value in torque.values()):
+                raise ValueError('Policy needs known torque state and position mode on every motor')
+            present = dict(follower.last_raw)
+            if bus.sync_read('Present_Position', normalize=False) != present:
+                raise ValueError('Follower moved during policy activation')
+            guard()
+            bus.sync_write('Goal_Position', present, normalize=False, num_retry=0)
+            if bus.sync_read('Goal_Position', normalize=False) != present:
+                raise ValueError('Policy hold target readback differs')
+            if not all(torque.values()):
+                guard()
+                bus.sync_write('Torque_Enable', dict.fromkeys(JOINTS, 1), normalize=False, num_retry=0)
+                if bus.sync_read('Torque_Enable', normalize=False) != dict.fromkeys(JOINTS, 1):
+                    raise ValueError('Policy torque activation readback differs')
+            self.active = True
+        guard()
+        try:
+            bus.sync_write('Goal_Position', raw, normalize=False, num_retry=0)
+        except Exception as error:
+            self.stop()
+            raise DeviceError('policy_goal', str(error), effect='unknown') from error
+        self.previous = encoded
+        return encoded

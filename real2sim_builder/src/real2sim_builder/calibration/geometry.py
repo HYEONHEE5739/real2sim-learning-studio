@@ -178,6 +178,9 @@ def link_transforms(urdf, joints):
 
 def reference_geometry(urdf, joints, import_asset, frame='robot_base', recorded_links=None):
     root = ET.parse(urdf).getroot()
+    from ..robot_appearance import LEGACY_UNASSIGNED_COLOR, photographed_surfaces
+    surfaces = photographed_surfaces(root, sha(urdf))
+    named_colors = {m.get('name'): m.find('color') for m in root.findall('material')}
     poses = {k:transform(v) for k,v in recorded_links.items()} if recorded_links else link_transforms(urdf,joints)
     result = []
     for link in root.findall('link'):
@@ -200,13 +203,18 @@ def reference_geometry(urdf, joints, import_asset, frame='robot_base', recorded_
                 elif cylinder is not None: dims=[2*float(cylinder.get('radius'))]*2+[float(cylinder.get('length'))]; geom={'type':'cylinder'}
                 else: raise ValueError('Unsupported URDF visual')
             color=visual.find('material/color')
-            rgb=np.fromstring(color.get('rgba'),sep=' ')[:3].tolist() if color is not None else [.55,.3,.8]
+            material = visual.find('material')
+            if color is None and material is not None:
+                color = named_colors.get(material.get('name'))
+            rgb = np.fromstring(color.get('rgba'), sep=' ')[:3].tolist() if color is not None else LEGACY_UNASSIGNED_COLOR.copy()
             result.append({'id':'robot_'+link.get('name')+'_'+str(i),'role':'reference_robot','frame':frame,
                 'pose':value((poses[link.get('name')]@origin(visual.find('origin'))).tolist(),'derived',[str(urdf)]),
                 'dimensions':value(dims,'derived',[str(urdf)]),'visual':geom,'collision':{'type':'unknown'},
                 'color':value(rgb,'estimated'),'physics':{'mass_kg':value(None),'friction':value(None)},
                 'collision_enabled':False,'link':link.get('name'),
                 'link_local_pose':origin(visual.find('origin')).tolist()})
+            obj = result[-1]
+            obj.update(surfaces.get(obj['id'], {}))
     return result,poses
 
 

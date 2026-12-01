@@ -10,6 +10,10 @@ def publish_event(output,episode_id,events):
     events({'kind':'episode_committed','payload':{'episode_id':episode_id,'dataset_path':str(catalog.root),'dataset_identity':asdict(catalog.identity)}})
 
 
+def source_progress(events, phase, episode_number):
+    events({'kind': 'status', 'payload': {'progress': {
+        'source_phase': phase, 'source_episode_number': episode_number}}})
+
 
 def publish_annotation(owner,seg,claim,ep,media,report,catalog,original,events):
     from ..recipe import _plain

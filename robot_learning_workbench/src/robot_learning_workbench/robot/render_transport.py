@@ -39,7 +39,18 @@ class RenderProcess:
                                          enabled=self.correction_enabled)
         atomic_json(self.root/'config.json',config)
         self.startup_times_ns['parent_inputs_checked']=time.monotonic_ns()
-        self.log=(self.root/'stdout.log').open('wb');self.process=subprocess.Popen([sys.executable,'-B','-m','robot_learning_workbench.robot.render_worker',str(self.root)],stdout=self.log,stderr=subprocess.STDOUT,start_new_session=True)
+        env = None
+        if self.engine == 'isaac':
+            from real2sim_builder.cameras import isaac_usd_environment
+            env = isaac_usd_environment()
+        self.log = (self.root/'stdout.log').open('wb')
+        try:
+            self.process = subprocess.Popen(
+                [sys.executable, '-B', '-m', 'robot_learning_workbench.robot.render_worker', str(self.root)],
+                stdout=self.log, stderr=subprocess.STDOUT, start_new_session=True, env=env)
+        except OSError:
+            self.log.close()
+            raise
         self.startup_times_ns['spawned']=time.monotonic_ns()
 
     def observe(self,q):

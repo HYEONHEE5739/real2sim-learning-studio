@@ -16,6 +16,8 @@ WORKSPACE_PIPELINE = 'codex-workspace/1'
 
 
 def require_workspace_candidate(root):
+    if (root / 'workspace/inputs_removed.yaml').is_file():
+        raise ValueError('제작에 사용한 캡처가 삭제되었습니다. 새 Candidate에서 Scene 만들기를 시작하세요.')
     report = root / 'reconstruction.json'
     if report.is_file() and read(report).get('pipeline') != WORKSPACE_PIPELINE:
         raise ValueError('이전 Reconstruction 기록입니다. 새 Candidate에서 Scene 만들기를 시작하세요.')
@@ -97,6 +99,13 @@ def catalog_candidates(project):
             except ValueError:
                 continue
             yield folder, info
+
+
+def source_revision_at_current_path(project, revision):
+    if not revision or not revision.get('path'):
+        return revision
+    path = local_path(project.root, revision['path'])
+    return {**revision, 'path': path.relative_to(project.root).as_posix()}
 
 
 class Candidate:

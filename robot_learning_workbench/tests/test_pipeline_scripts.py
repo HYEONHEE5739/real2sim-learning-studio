@@ -25,7 +25,7 @@ def test_default_scripts_follow_existing_recipe_schema(tmp_path,stage):
     if stage=='real_evaluation':assert data['execution']['mode']=='observe_only'and data['execution']['enable_motion']is False
 
 
-def test_every_page_uses_visible_yaml_and_keeps_drafts_when_switching(tmp_path):
+def test_every_page_opens_yaml_popup_and_keeps_drafts_when_switching(tmp_path):
     qt('''
 import sys,yaml
 from pathlib import Path
@@ -34,14 +34,51 @@ from robot_learning_workbench.ui.workflow import WorkflowPage
 app=QApplication([])
 for stage in ('annotation','datagen','train','simulation_evaluation','offline_validation','hub_download','hub_upload','real_evaluation'):
  p=WorkflowPage(stage,'/no/worker','modules');p.resize(1320,900);p.show();app.processEvents()
+ assert not p.editor.isVisible()
+ p.settings.yaml_button.click();app.processEvents()
+ dialog=p.settings.yaml_dialog
+ assert dialog.isWindow()and dialog.isVisible()and dialog.width()>=700
+ assert p.settings.layout().indexOf(p.editor)==-1 and p.editor.window() is dialog
  assert p.editor.isVisible()and yaml.safe_load(p.editor.text.toPlainText())['stage']==stage
  assert not any(hasattr(p,name)for name in ('counts','placement','object_table','dataset_resume','training_settings','hub_settings','mode','output'))
  assert p.settings.load_button.text()=='Recipe 불러오기'and p.settings.save_button.text()=='저장 및 적용'
  p.editor.text.appendPlainText('# keep my draft');text=p.editor.text.toPlainText()
+ dialog.close();assert not dialog.isVisible()
  p.hide();p.show();assert p.editor.text.toPlainText()==text
+ p.settings.yaml_button.click();app.processEvents()
+ assert dialog.isVisible()and p.editor.text.toPlainText()==text
+ dialog.close()
  assert not p.start_button.isEnabled()
  p.timer.stop();p.close()
 assert not any(name in sys.modules for name in ('torch','mujoco','isaaclab','lerobot','serial'))
+''',tmp_path)
+
+
+def test_real_eval_mode_selection_requires_start_confirmation(tmp_path):
+    qt('''
+import sys
+from pathlib import Path
+from PyQt6.QtWidgets import QApplication, QMessageBox
+from robot_learning_workbench.ui.workflow import WorkflowPage
+app=QApplication([])
+p=WorkflowPage('real_evaluation','/no/worker','modules')
+mode=p.settings.real_mode
+assert mode.currentData()=='observe_only'
+mode.setCurrentIndex(mode.findData('execute'))
+data=p.editor.data();p.settings.validate_stage(data);p.sync_execution(data)
+assert data['execution']['enable_motion'] is True
+path=Path(sys.argv[1])/'eval.yaml'
+path.write_text(p.editor.text.toPlainText());p.editor.load(path)
+p.ready={'recipe_sha256':'a','prepared_sha256':'b'}
+messages=[];requests=[]
+p.job.start=lambda *args,**kw:requests.append((args,kw))
+QMessageBox.question=lambda *args: (messages.append(args[2]) or QMessageBox.StandardButton.No)
+p.start_run()
+assert not requests and '0.5 rad/s' in messages[0] and '비상 정지' in messages[0]
+QMessageBox.question=lambda *args: QMessageBox.StandardButton.Yes
+p.start_run()
+assert requests[0][0]==('start',)
+p.timer.stop();p.close()
 ''',tmp_path)
 
 
@@ -53,16 +90,18 @@ from PyQt6.QtWidgets import QApplication,QFileDialog
 from robot_learning_workbench.ui.workflow import WorkflowPage
 app=QApplication([]);root=Path(sys.argv[1]);r=root/'r.yaml'
 r.write_text('schema_version: 1\\nstage: annotation\\nengine: mujoco\\ninputs: {dataset: ./source, scene: ./scene/scene.json}\\nexecution: {mode: auto}\\noutput: {directory: ./annotation}\\nfunctions: {acceptance: {function: pick_place.annotation, params: {object: red, target: cup}}}\\n')
-original=r.read_bytes();p=WorkflowPage('annotation','/no/worker','modules');requests=[]
+original=r.read_bytes();p=WorkflowPage('annotation','/no/worker','modules');p.show();app.processEvents();requests=[]
 p.job.start=lambda operation,**kw:requests.append((operation,kw))
 p.settings.load_script(r)
 assert r.read_bytes()==original and p.busy and requests[-1][0]=='prepare'
 sha=hashlib.sha256(original).hexdigest()
 p.job_finished({'ok':True,'result':{'runnable':True,'state':'runtime_ready','reason':'ready','recipe_sha256':sha,'prepared_sha256':'plan'}})
 assert p.start_button.isEnabled()and all(op=='prepare'for op,_ in requests)
+p.settings.yaml_button.click();app.processEvents()
 p.editor.text.appendPlainText('# edit');assert p.ready is None and not p.start_button.isEnabled()
 target=root/'scripts'/'annotation'/'new.yaml';QFileDialog.getSaveFileName=lambda *a,**k:(str(target),'')
-p.settings.save_and_apply();saved=yaml.safe_load(target.read_text())
+p.settings.yaml_dialog.save_button.click();saved=yaml.safe_load(target.read_text())
+assert not p.settings.yaml_dialog.isVisible()
 assert Path(saved['inputs']['dataset'])==root/'source'and Path(saved['output']['directory'])==root/'annotation'
 assert r.read_bytes()==original and not p.editor.dirty and p.busy
 p.cancel_run();p.job_finished({'ok':True,'result':{'runnable':True,'state':'runtime_ready','reason':'late','recipe_sha256':hashlib.sha256(target.read_bytes()).hexdigest(),'prepared_sha256':'late'}})

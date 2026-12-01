@@ -28,3 +28,52 @@ def test_evidence_index_escapes_model_text_and_records_files_sha(tmp_path):
     html=(candidate.root/'evidence/index.html').read_text()
     assert '<script>bad()'not in html and '&lt;script&gt;'in html
     assert entry['status']=='FAILED'and not entry['images']
+
+
+def test_rebuild_dashboard_from_saved_views_with_legacy_rgb_fallback(tmp_path):
+    from real2sim_builder.files import write
+    from real2sim_builder.visual_evidence import rebuild_index
+
+    candidate = tmp_path/'auto_003'
+    root = candidate/'evidence'
+    root.mkdir(parents=True)
+    (root/'index.html').write_text('legacy')
+    write(candidate/'candidate.json', {})
+    write(candidate/'reconstruction.json', {'status': 'DRAFT_READY'})
+    source = candidate/'fitting/final'
+    review = candidate/'workspace/validations/review_003'
+    rows = [
+        {'image_id': f'pose_{i}', 'camera_type': camera, 'split': 'train',
+         'objects': [{'object_id': 'cup', 'landmark_rmse_px': float(i + 1)}]}
+        for i, camera in enumerate(['side']*4 + ['wrist'])
+    ]
+    metrics = {'input_signature': {'scene_sha256': 'fixture'}, 'images': rows}
+    for folder in (source, review/'comparison'):
+        write(folder/'metrics.json', metrics)
+        for row in rows:
+            dest = folder/'previews'/row['image_id']
+            dest.mkdir(parents=True)
+            Image.new('RGB', (24, 8), 'blue').save(dest/'side_by_side.png')
+    write(review/'baseline/metrics.json', {**metrics, 'images': [
+        {**r, 'objects': [{'object_id':'cup', 'landmark_rmse_px': 6.0}]} for r in rows]})
+    write(review/'selection.json', {'status':'IMPROVED'})
+    write(candidate/'workspace/work/experiments/not_official/metrics.json', metrics)
+    source_files = {p: sha(p) for p in candidate.rglob('*') if p.is_file() and root not in p.parents}
+
+    page_path = rebuild_index(candidate, backup_legacy=True)
+    page = page_path.read_text()
+    assert (root/'index.legacy.html').read_text() == 'legacy'
+    assert page.index('FINAL_SUMMARY') < page.index('03_iteration_001')
+    assert 'IMPROVED' in page and '-2.25 px' in page and '개별 뷰 상세 보기' in page
+    assert 'not_official' not in page
+    assert 'Native 실루엣 미저장' in page
+    assert {p.name for p in (root/'dashboard/final').glob('*.png')} == {
+        f'{camera}_{view}_sheet.png' for camera in ('side', 'wrist')
+        for view in ('side_by_side', 'overlay', 'diff', 'outline')
+    }
+    with Image.open(root/'dashboard/final/side_overlay_sheet.png') as sheet:
+        assert sheet.size == (3*336, 2*290)
+    assert all(sha(p) == checksum for p, checksum in source_files.items())
+    assert not (source/'previews/pose_0/overlay.png').exists()
+    rebuild_index(candidate, backup_legacy=True)
+    assert (root/'index.legacy.html').read_text() == 'legacy'

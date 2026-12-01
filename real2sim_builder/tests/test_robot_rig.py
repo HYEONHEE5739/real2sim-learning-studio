@@ -195,3 +195,33 @@ def test_textured_rig_reference_geometry_exports_complete_material_closure(tmp_p
     package=verify_package(output)
     assert sha(output/package.scene['robot']['asset_path'])==rig['model']['sha256']
     assert list(output.rglob('*.mtl')) and list(output.rglob('*.png'))
+
+
+def test_named_materials_respect_the_pinned_rig_and_explicit_colors(tmp_path, monkeypatch):
+    from real2sim_builder import robot_appearance
+    from real2sim_builder.calibration.geometry import reference_geometry
+
+    model = tmp_path/'colors.urdf'
+    root = ET.Element('robot', name='fixture')
+    material = ET.SubElement(root, 'material', name='3d_printed')
+    ET.SubElement(material, 'color', rgba='1 .82 .12 1')
+    link = ET.SubElement(root, 'link', name='base')
+    for name, rgba in [('3d_printed', None), ('sts3215', None), ('3d_printed', '0 .6 .3 1')]:
+        visual = ET.SubElement(link, 'visual')
+        ET.SubElement(ET.SubElement(visual, 'geometry'), 'box', size='.01 .02 .03')
+        material = ET.SubElement(visual, 'material', name=name)
+        if rgba:
+            ET.SubElement(material, 'color', rgba=rgba)
+    ET.ElementTree(root).write(model)
+    native, _ = reference_geometry(model, {}, None)
+    assert native[0]['color']['value'] == [1., .82, .12]
+    assert native[2]['color']['value'] == [0., .6, .3]
+    monkeypatch.setattr(robot_appearance, 'WRIST_CAM_URDF', sha(model))
+    fitted, _ = reference_geometry(model, {}, None)
+    for old, new in zip(native, fitted):
+        assert {k: v for k,v in old.items() if k not in ('color','material')} == {
+            k: v for k,v in new.items() if k not in ('color','material')}
+    assert fitted[2] == native[2]
+    printed, servo = [o['color']['value'] for o in fitted[:2]]
+    assert printed[2] > printed[0] > printed[1] > max(servo)
+    assert fitted[1]['material']['metallic']['value'] == 0

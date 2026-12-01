@@ -203,7 +203,7 @@ def start(request,*,run_root=None):
             if existing.kind!='native' or existing.execution.get('stage')!=doc.spec.stage or existing.execution.get('engine')!=expected_engine:_fail('RESUME_INCOMPATIBLE','output','matching recording stage/engine required')
         if (doc.spec.objects or doc.spec.functions) and (req.task_modules_path is None or req.expected_modules_sha256 is None):_fail('TASK_MODULES_INVALID','task_modules','explicit list and expected bytes SHA required')
         for key,value in doc.spec.inputs.items():
-            if key in ('repo_id','revision') or isinstance(value,tuple) or value.startswith('hf://'):continue
+            if key in ('repo_id','revision','scene_revision') or isinstance(value,tuple) or value.startswith('hf://'):continue
             source=(doc.base_dir/value).resolve()
             boundary=source.parent if key=='scene' else source if source.is_dir() else None
             if boundary is not None and output.is_relative_to(boundary):_fail('OUTPUT_EXISTS','output','immutable input boundary')

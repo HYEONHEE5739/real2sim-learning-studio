@@ -4,7 +4,8 @@ from pathlib import Path
 import time,yaml
 from PyQt6.QtGui import QImage,QPixmap
 from PyQt6.QtCore import QTimer,QSize
-from PyQt6.QtWidgets import QWidget,QVBoxLayout,QHBoxLayout,QGridLayout,QLabel,QPushButton,QComboBox,QPlainTextEdit,QAbstractItemView
+from PyQt6.QtWidgets import (QAbstractItemView,QComboBox,QGridLayout,QHBoxLayout,QLabel,
+                             QPlainTextEdit,QPushButton,QTableWidgetItem,QVBoxLayout,QWidget)
 from .jobs import BackendJob
 from .session_client import SessionClient
 from .snapshot_table import SnapshotTable
@@ -44,16 +45,12 @@ class RealSimPage(QWidget):
             lambda enabled: self.send('sim_joint_correction', {'enabled':enabled}))
         actions=self.session_layout.actions;self.connect_button=QPushButton('Real/Sim 연결 · Teleop');self.capture_button=QPushButton('Capture');self.stop_button=QPushButton('중단')
         self.connect_button.setObjectName('primaryAction');self.stop_button.setObjectName('stopAction')
-        self.main_refit = QPushButton('Scene 정밀 재정합')
-        self.main_refit.setToolTip('저장된 Scene과 정합에 사용할 Capture를 선택합니다.')
-        self.main_refit.clicked.connect(self.open_initial_alignment)
-        for b in(self.connect_button,self.main_refit,self.capture_button,self.stop_button):actions.addWidget(b,1)
-        self.main_refit.setMinimumHeight(42)
+        for b in(self.connect_button,self.capture_button,self.stop_button):actions.addWidget(b,1)
         for b,icon in[(self.connect_button,'connect'),(self.capture_button,'capture'),(self.stop_button,'stop')]:b.setIcon(action_icon(icon));b.setIconSize(QSize(21,21));b.setMinimumHeight(42)
         self.connect_button.clicked.connect(self.connect_session);self.capture_button.clicked.connect(lambda:self.send('session_snapshot'));self.stop_button.clicked.connect(self.cancel_run)
         self.capture_hint=QLabel('Scene과 엔진을 선택하세요.');self.capture_hint.setWordWrap(True);box.addWidget(self.capture_hint)
         self.operation_message=QLabel();self.operation_message.setWordWrap(True);box.addWidget(self.operation_message);self.operation_message.hide()
-        self.history_toggle=QPushButton('촬영 기록')
+        self.history_toggle=QPushButton('촬영 · 정밀 정합 (0)')
         self.history_toggle.setObjectName('ghostAction')
         self.history_panel=QWidget();details=QVBoxLayout(self.history_panel);details.setContentsMargins(0,0,0,0)
         details.addWidget(QLabel('이번 실행의 Paired Capture · Real Side / Sim Side / Real Wrist / Sim Wrist'))
@@ -61,14 +58,21 @@ class RealSimPage(QWidget):
         self.snapshot_table=SnapshotTable(paired=True,parent=self);self.snapshot_table.error.connect(self.show_error);details.addWidget(self.snapshot_table,1)
         self.snapshot_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.snapshot_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.refinement_memo=QPlainTextEdit();self.refinement_memo.setFixedHeight(64)
-        self.memo_source=None
-        self.refinement_memo.setPlaceholderText('Reconstruction Memo · 그리퍼 크기, 물체 위치, 가림, 충돌 등 개선할 점. 원본 Scene 메모는 유지됩니다.')
-        details.addWidget(self.refinement_memo)
-        refinement=QHBoxLayout();details.addLayout(refinement)
-        self.refit_button=QPushButton('현재 세션 촬영으로 재정합');self.refit_button.clicked.connect(self.open_refinement);refinement.addWidget(self.refit_button,1)
-        self.initial_refit=QPushButton('저장된 Scene으로 정밀 정합');self.initial_refit.clicked.connect(self.open_initial_alignment);refinement.addWidget(self.initial_refit,1)
-        self.session_layout.set_history(self.history_toggle,self.history_panel,self.snapshot_table)
+        self.snapshot_table.insertColumn(self.snapshot_table.columnCount())
+        self.snapshot_table.setHorizontalHeaderItem(self.snapshot_table.columnCount()-1, QTableWidgetItem('정합 사용'))
+        self.snapshot_table.setColumnWidth(self.snapshot_table.columnCount()-1, 86)
+        self.session_layout.set_history(self.history_toggle,self.history_panel,self.snapshot_table,title='촬영 · 정밀 정합')
+        self.refit_inputs = None
+        self.refit_source_key = None
+        self.refit_message = QLabel()
+        self.refit_message.setWordWrap(True)
+        self.refit_message.hide()
+        details.addWidget(self.refit_message)
+        self.refit_button = QPushButton('정밀 정합하기')
+        self.refit_button.setObjectName('primaryAction')
+        self.refit_button.clicked.connect(self.open_reconstruction)
+        self.session_layout.history_dialog.layout().addWidget(self.refit_button)
+        self.history_toggle.clicked.connect(self.refresh_refit_inputs)
         self.log=QPlainTextEdit();self.log.hide();box.addWidget(self.log);self.buttons()
         self.catalog_signature=None;self.setup_stamp=None;self.pending_setup_stamp=None;self.catalog_timer=QTimer(self);self.catalog_timer.setInterval(1500);self.catalog_timer.timeout.connect(self.refresh_scenes);self.catalog_timer.start()
         self.refresh_scenes()
@@ -78,33 +82,79 @@ class RealSimPage(QWidget):
             self.preview_grid.removeWidget(panel);panel.hide()
         for i,name in enumerate(names):
             self.preview_grid.addWidget(self.previews[name],i//2,i%2);self.previews[name].show()
-    def open_initial_alignment(self):
-        if self.active():return
-        from real2sim_builder.ui_reconstruction import choose_alignment
-        try:
-            roots=[self.project['project']] if self.project else (self.workspace/'scenes').glob('*')
-            choose_alignment(roots,self.job.python,self,engine=self.engine.currentData())
-        except (OSError,KeyError,ValueError) as error:self.show_error(str(error))
+    def refresh_refit_inputs(self):
+        from real2sim_builder.files import CATALOG_ERRORS
 
-    def open_refinement(self):
-        if self.active()or not self.project:return
+        selected = self.scene_combo.currentData()
+        if not selected:
+            if self.refit_inputs:
+                self.refit_inputs.hide()
+            self.refit_message.setText('Real/Sim에서 기준 Scene을 선택하세요.')
+            self.refit_message.show()
+            return
         try:
-            from dataclasses import asdict
-            from scene_contract.package import load_scene
-            from real2sim_builder.automation import select_refit_pairs
-            from real2sim_builder.evidence import save_reconstruction_memo
-            from real2sim_builder.project import Project
+            options = [self.scene_combo.itemData(i) for i in range(self.scene_combo.count())]
+            engine = self.engine.currentData()
+            native_engine = 'isaac' if engine == 'isaaclab' else engine
+            options = [row for row in options if row and row['project'] == selected['project']
+                       and native_engine in row.get('engines', [])]
+            key = (selected['project'], selected['scene'], tuple(row['scene'] for row in options))
+            if self.refit_inputs is None or key != self.refit_source_key:
+                from real2sim_builder.project import Project
+                from real2sim_builder.ui_refit_inputs import RefitInputs
+                if self.refit_inputs:
+                    self.refit_inputs.hide()
+                    self.refit_inputs.deleteLater()
+                    self.refit_inputs = None
+                self.refit_inputs = RefitInputs(Project(selected['project']), selected['scene'], options, self.snapshot_table)
+                self.refit_source_key = key
+                layout = self.history_panel.layout()
+                layout.insertWidget(layout.indexOf(self.refit_message), self.refit_inputs)
+                self.refit_inputs.source.currentIndexChanged.connect(self.refresh_refit_source)
+                self.refresh_refit_source()
+            else:
+                self.refit_inputs.show()
+                if self.refit_inputs.identity:
+                    self.refit_inputs.load_captures()
+                    self.refit_message.hide()
+                else:
+                    self.refresh_refit_source()
+        except (*CATALOG_ERRORS, RuntimeError) as error:
+            self.refit_message.setText(str(error))
+            self.refit_message.show()
+
+    def refresh_refit_source(self):
+        try:
+            self.refit_inputs.change_source()
+            self.refit_message.hide()
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError) as error:
+            self.refit_message.setText(str(error))
+            self.refit_message.show()
+
+    def open_reconstruction(self):
+        if self.active() or not self.refit_inputs or not self.refit_inputs.identity:
+            return
+        try:
             from real2sim_builder.ui_reconstruction import ReconstructionDialog
-            project=Project(self.project['project']);source=self.scene_combo.currentData()['scene']
-            # Current SnapshotStore row IDs are archive snapshot IDs, not
-            # dataset paths or observation-image IDs. Never substitute all rows.
-            capture_ids=[self.rows[i.row()]['id']for i in sorted(self.snapshot_table.selectionModel().selectedRows(),key=lambda i:i.row())]
-            selected=select_refit_pairs(project,capture_ids=capture_ids,source_identity=asdict(load_scene(source).identity))
-            if selected.get('code'):raise ValueError(selected['code']+': '+'; '.join(selected['needs']))
-            save_reconstruction_memo(project,self.refinement_memo.toPlainText(),source)
-            dialog=ReconstructionDialog(self.project['project'],self.job.python,self,refit=True,source_scene=source,capture_ids=capture_ids,engine=self.engine.currentData())
+            self.refit_inputs.load_captures()
+            request = self.refit_inputs.request()
+            dialog = ReconstructionDialog(self.refit_inputs.project.root, self.job.python,
+                self.session_layout.history_dialog, refit=True, source_scene=self.refit_inputs.source.currentData(),
+                refit_request=request, engine=self.engine.currentData())
             dialog.exec()
-        except Exception as error:self.show_error(str(error));return
+        except Exception as error:
+            self.refit_message.setText(str(error))
+            self.refit_message.show()
+
+    def sync_capture_history(self):
+        self.history_toggle.setText(f'촬영 · 정밀 정합 ({len(self.rows)})')
+        if self.session_layout.history_dialog.isVisible():
+            self.refresh_refit_inputs()
+
+    def reset_capture_history(self):
+        self.snapshot_table.reset()
+        self.run_folder.hide()
+        self.sync_capture_history()
     @property
     def rows(self):return self.snapshot_table.rows
     def active(self):return self.client.active()
@@ -145,9 +195,7 @@ class RealSimPage(QWidget):
         starting=self.request_control or self.start_pending
         ready=not starting and self.client.running and not self.client.cancel_requested and self.last_progress.get('session_state')=='OBSERVING'and self.last_progress.get('teleoperation_available',False)
         self.scene_combo.setEnabled(idle);self.engine.setEnabled(idle);self.connect_button.setEnabled(idle and self.template is not None or bool(ready))
-        if hasattr(self,'refit_button'):self.refit_button.setEnabled(idle and self.project is not None)
-        if hasattr(self,'initial_refit'):self.initial_refit.setEnabled(idle)
-        self.main_refit.setEnabled(idle)
+        self.refit_button.setEnabled(idle and self.scene_combo.currentData() is not None)
         self.connect_button.setText('Teleop 활성'if self.last_progress.get('teleop_active') else'Teleop 시작 중…'if starting else'Teleop 다시 시작'if ready else'Real/Sim 연결 · Teleop')
         self.capture_button.setEnabled(self.client.running and not self.client.cancel_requested and self.last_progress.get('capture_request_allowed',False))
         waiting=self.last_progress.get('capture_pending')and not self.last_progress.get('capture_request_allowed')
@@ -162,7 +210,7 @@ class RealSimPage(QWidget):
         toggle.setChecked(bool(status.get('enabled',False)))
         toggle.blockSignals(False)
         if available:
-            label = 'B-10' if status['name']=='b10_visual_calibration' else status['name']
+            label = status['name']
             suffix = (' · 적용 중' if status.get('enabled') else ' · 꺼짐') if active else ' · 연결 시 적용'
             self.correction_status.setText(label + suffix)
         else:
@@ -177,7 +225,7 @@ class RealSimPage(QWidget):
         row=self.scene_combo.currentData()
         if not row:
             self.template=None;self.project=None;self.last_progress={};self.buttons()
-            self.selection_key=None;self.snapshot_table.reset();self.run_folder.hide();return
+            self.selection_key=None;self.reset_capture_history();return
         if row:
             allowed=row.get('engines',[])
             self.engine.blockSignals(True)
@@ -194,7 +242,7 @@ class RealSimPage(QWidget):
             stamp=(selection,self.file_stamps(watched),self.correction_stamp())
             if self.template is not None and stamp==self.setup_stamp:self.buttons();return
             self.template=None;self.project=None;self.last_progress={};self.buttons();self.pending_setup_stamp=stamp
-            if selection!=self.selection_key:self.snapshot_table.reset();self.run_folder.hide()
+            if selection!=self.selection_key:self.reset_capture_history()
             self.selection_key=selection
             self.job.start('session_real_setup',workspace=str(self.workspace),project=row['project'],scene=row['scene'],engine=self.engine.currentData())
     def loaded(self,response):
@@ -214,15 +262,6 @@ class RealSimPage(QWidget):
             self.setup_stamp=self.pending_setup_stamp
             self.template=result['recipe'];self.project={'project':result['project'],'name':result['name']}
             self.selected_correction = result.get('joint_correction', {})
-            from real2sim_builder.files import catalog_mapping
-            path=Path(result['project'])/'working/reconstruction_memo.json'
-            record=catalog_mapping(path)
-            selected=Path(self.scene_combo.currentData()['scene']).parent
-            source=record.get('source_package')
-            if not isinstance(source,str) or selected.name!=Path(source).name or not isinstance(record.get('text'),str):
-                record={}
-            if self.memo_source!=str(selected):
-                self.refinement_memo.setPlainText(record.get('text',''));self.memo_source=str(selected)
             self.capture_hint.setText('연결할 준비가 되었습니다.');self.capture_hint.show();self.operation_message.hide();self.buttons()
     def connect_session(self):
         if not self.client.running:self.start_pending=False
@@ -234,7 +273,7 @@ class RealSimPage(QWidget):
             data=copy.deepcopy(self.template);self.request_control='leader_device_profile'in data['inputs']
             key=numbered_path(self.workspace/'real_sim','real_sim_'+time.strftime('%Y%m%d'),digits=2).name;root=self.workspace/'real_sim';root.mkdir(parents=True,exist_ok=True)
             data['output']={'directory':str(root/key)};path=root/(key+'.yaml');path.write_text(yaml.safe_dump(data,sort_keys=False,allow_unicode=True))
-            self.last_progress={};self.operation_message.hide();self.recipe_path=path;self.client.connect_session(path);self.snapshot_table.reset();self.run_folder.hide()
+            self.last_progress={};self.operation_message.hide();self.recipe_path=path;self.client.connect_session(path);self.reset_capture_history()
             self.state.setText('CONNECTING · Scene/Follower/Camera 준비 중');self.buttons()
         except Exception as error:self.show_error(str(error))
     def send(self,kind,payload=None):
@@ -267,10 +306,14 @@ class RealSimPage(QWidget):
         if p.get('render_timing'):
             for n in('sim_side','sim_wrist'):self.previews[n].set_camera_status('SIM '+n[4:].upper()+f" · render {p['render_timing']['render_ms']:.0f}ms · age {p['render_timing']['age_ms']:.0f}ms")
         if progress.get('capture_update'):
-            self.snapshot_table.append(progress['capture_update']);self.history_toggle.setText(f'촬영 기록 ({len(self.rows)})')
+            update = progress['capture_update']
+            self.snapshot_table.append(update)
+            self.history_toggle.setText(f'촬영 · 정밀 정합 ({len(self.rows)})')
+            if update.get('phase') in ('REGISTERED', 'FAILED'):
+                self.sync_capture_history()
         if progress.get('snapshot'):
             snapshot=progress['snapshot'];self.snapshot_table.append(snapshot)
-            self.history_toggle.setText(f'촬영 기록 ({len(self.rows)})')
+            self.sync_capture_history()
             folder=Path(snapshot['path']).parent
             self.run_folder.setText('Capture 저장 폴더 · '+folder.name);self.run_folder.setToolTip(str(folder));self.run_folder.show()
         if progress.get('error'):self.show_error(progress['error'])
@@ -289,6 +332,7 @@ class RealSimPage(QWidget):
     def ended(self,status):
         self.start_pending=False;self.request_control=False
         self.snapshot_table.finish_pending('연결 종료: 최종 저장·등록 완료를 확인하지 못했습니다. 원본 저장 경로를 확인하세요.')
+        self.sync_capture_history()
         handle=self.client.handle
         if status in('completed','cancelled')and handle and self.recipe_path and self.recipe_path.stem==Path(handle['output_path']).name and not Path(handle['output_path']).exists():
             try:self.recipe_path.unlink(missing_ok=True)

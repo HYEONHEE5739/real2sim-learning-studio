@@ -84,7 +84,11 @@ def read_sample(env,env_index,phase,tick,*,episode_id='episode',object_id=None):
     robot=env.scene['robot'];index=env_index;joints=[robot.joint_names.index(n) for n in env.cfg.workbench_joint_order]
     def cpu(value):return value.detach().cpu().numpy().copy()
     base=_matrix(cpu(robot.data.root_pose_w[index]));inverse=np.linalg.inv(base)
-    tool=robot.body_names.index('tool0');eef=inverse@_matrix(cpu(robot.data.body_link_pose_w[index,tool]))
+    attachment = getattr(env.cfg, 'workbench_tool_attachment', None)
+    tool = robot.body_names.index(attachment['parent'] if attachment else 'tool0')
+    eef = inverse @ _matrix(cpu(robot.data.body_link_pose_w[index, tool]))
+    if attachment:
+        eef = eef @ np.asarray(attachment['transform'])
     poses={n:inverse@_matrix(cpu(o.data.root_pose_w[index])) for n,o in env.scene.rigid_objects.items()}
     pick=object_id;forces=[];contact=[False,False];grasp={}
     if pick is not None:

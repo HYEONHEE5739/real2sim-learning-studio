@@ -102,3 +102,27 @@ def test_execution_requires_packaged_isaac_usd_without_importer_fallback():
     scene=dict(package.scene);robot=dict(scene['robot']);robot.pop('bindings',None);scene['robot']=robot
     with pytest.raises(ValueError,match='execution USD'):
         execution_inputs(replace(package,scene=scene),inputs)
+
+
+def test_thin_convex_box_uses_exact_primitive_in_derived_isaac_scene():
+    from itertools import product
+    import numpy as np
+    from pxr import Gf, Usd, UsdGeom, UsdPhysics
+    from robot_learning_workbench.engines.isaac.env_cfg import _cook_box_as_primitive
+
+    stage = Usd.Stage.CreateInMemory()
+    points = [Gf.Vec3f(*point) for point in product((-.06, .06), (-.09, .09), (0., .0002))]
+    mesh = UsdGeom.Mesh.Define(stage, '/Support')
+    mesh.CreatePointsAttr(points)
+    mesh.AddTranslateOp().Set(Gf.Vec3d(1., 2., 3.))
+    prim = mesh.GetPrim()
+    UsdPhysics.CollisionAPI.Apply(prim)
+    UsdPhysics.MeshCollisionAPI.Apply(prim).CreateApproximationAttr('convexHull')
+
+    _cook_box_as_primitive(stage, prim)
+
+    assert prim.IsA(UsdGeom.Cube) and prim.HasAPI(UsdPhysics.CollisionAPI)
+    assert not prim.HasAPI(UsdPhysics.MeshCollisionAPI)
+    transform = np.asarray(UsdGeom.Xformable(prim).GetLocalTransformation()).T
+    np.testing.assert_allclose(np.diag(transform)[:3], [.12, .18, .0002], rtol=1e-7)
+    np.testing.assert_allclose(transform[:3, 3], [1., 2., 3.0001], rtol=0, atol=1e-10)

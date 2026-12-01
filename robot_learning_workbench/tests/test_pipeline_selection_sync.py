@@ -3,6 +3,46 @@ import pytest
 from test_pipeline_scripts import qt
 
 
+def test_source_and_followup_use_project_revision_selector_and_save_explicit_pin(tmp_path):
+    qt('''
+from pathlib import Path
+import sys,yaml
+from PyQt6.QtWidgets import QApplication,QComboBox,QFileDialog
+from robot_learning_workbench.ui.jobs import BackendJob
+from robot_learning_workbench.ui.source_settings import SourceSettings
+from robot_learning_workbench.ui.pipeline_settings import PipelineSettings
+app=QApplication([]);workspace=Path(sys.argv[1]);root=workspace/'scenes/project';project=str(root)
+BackendJob.start=lambda *a,**kw:None
+rows=[dict(project=project,name='Work Bench',revision=rev,scene=str(root/path/'scene.json'),
+           engines=engines,engine_config={key:str(root/(rev+'-'+key+'.json')) for key in engines})
+      for rev,path,engines in [('old','scratch/agent/a/exports/old',['mujoco']),
+                               ('new','exports/new',['mujoco','isaac'])]]
+for stage in ('source','datagen','real_evaluation'):
+ engine=QComboBox();engine.addItems(['isaaclab','mujoco'])
+ if stage=='source':
+    settings=SourceSettings('/no/worker',workspace,engine)
+    settings.scenes_loaded({'ok':True,'result':{'scenes':[{'name':'Work Bench','project':project}],'revisions':rows}})
+ else:
+    settings=PipelineSettings(stage,'/no/worker',workspace,engine)
+    settings.query_operation='scenes';settings.received({'ok':True,'result':{'scenes':rows}})
+ settings.scene.setCurrentIndex(1)
+ assert settings.revision.currentData()=='new'
+ assert settings.revision.currentText()=='new · MuJoCo / Isaac'
+ settings.revision.setCurrentIndex(1)
+ assert settings.revision.currentData()=='old'
+ if stage!='real_evaluation':
+    assert 'Isaac 실행 준비 안 됨' in settings.revision_note.text()
+    engine.setCurrentText('mujoco')
+    assert settings.revision_note.text()=='MuJoCo'
+ target=workspace/'saved'/f'{stage}.yaml';calls=[];settings.apply_requested.connect(calls.append)
+ QFileDialog.getSaveFileName=lambda *a,**kw:(str(target),'')
+ settings.save_and_apply()
+ data=yaml.safe_load(target.read_text())
+ assert calls==[target] and data['inputs']['scene']==project and data['inputs']['scene_revision']=='old'
+ settings.close()
+''',tmp_path)
+
+
 @pytest.mark.parametrize('stage',['annotation','datagen','simulation_evaluation'])
 def test_yaml_engine_edit_then_scene_selection_uses_the_edited_engine(tmp_path,stage):
     qt('''
@@ -41,10 +81,11 @@ app=QApplication([]);root=Path(sys.argv[1]);p=WorkflowPage('datagen','/no/worker
 script=root/'script.yaml';script.write_text(yaml.safe_dump(p.editor.data()));p.editor.load(script)
 rows=[{'name':'Scene','revision':rev,'project':str(root/'project'),'scene':str(root/rev/'scene.json'),'engines':['mujoco'],'engine_config':{}}for rev in ('old','new')]
 s.query_operation='scenes';s.received({'ok':True,'result':{'scenes':rows}})
-for value,index in (('./old/scene.json',1),('./new/scene.json',2),('./outside/scene.json',0),('',0)):
+for value,index,revision in (('./old/scene.json',1,'old'),('./new/scene.json',1,'new'),('./outside/scene.json',0,None),('',0,None)):
  data=p.editor.data();data['inputs']['scene']=value
  text=yaml.safe_dump(data,sort_keys=False)+'# retain this comment\\n';p.editor.text.setPlainText(text)
  assert s.scene.currentIndex()==index
+ assert s.revision.currentData()==revision
  if value and index==0:
   assert str(root/'outside/scene.json')==s.scene.itemData(0,Qt.ItemDataRole.ToolTipRole)
   assert 'outside' in s.scene.currentText()

@@ -120,3 +120,45 @@ def follower_observation(package, profile, calibration_id=None):
     if len(matches)!=1:
         raise ValueError('Expected one matching Follower device_observation Calibration for the selected Precision and execution URDF')
     return matches[0]
+
+
+def follower_command(package, observation, calibration_id=None):
+    """Select an explicitly packaged inverse of the same six-axis Precision map."""
+    from .calibration import JOINTS, joint_specs, execution_urdf, mapper_from_scene
+    from .registration import mapping_coordinates_equal
+
+    records = package.calibration['records']
+    names = (calibration_id,) if calibration_id else records
+    matches = []
+    for name in names:
+        record = records.get(name, {})
+        app = record.get('application', {})
+        if (record.get('kind'), app.get('phase'), app.get('input_space'), app.get('output_space')) != (
+                'encoder_mapping', 'device_command', 'model_rad', 'follower_homed_count'):
+            continue
+        if tuple(record.get('joint_order', ())) != JOINTS:
+            continue
+        try:
+            mapper = mapper_from_scene(package, name, role='follower', phase='device_command')
+        except (KeyError, ValueError):
+            if calibration_id:
+                raise
+            continue
+        if mapping_coordinates_equal(mapper.metadata(), observation.metadata()):
+            bounds = {name: joint['limits'] for name, joint in joint_specs(execution_urdf(package)).items()}
+            execution_command_bounds(mapper, bounds)
+            matches.append((name, mapper))
+    if len(matches) != 1:
+        raise ValueError('Expected one matching six-axis Follower device_command Calibration for this observation mapping and URDF')
+    return matches[0]
+
+
+def execution_command_bounds(mapper, bounds):
+    """Require reviewed references and a single reversible motor interval per axis."""
+    from .calibration import JOINTS
+
+    joints = mapper.profile['joints']
+    if set(joints) != set(JOINTS) or any(joint['status'] not in ('REVIEWED_MANUAL', 'VALIDATED_MANUAL')
+                                         for joint in joints.values()):
+        raise ValueError('Follower command calibration needs reviewed references for all six joints')
+    return mapper.command_limits(bounds)

@@ -68,12 +68,12 @@ class LiveSessionLayout(QVBoxLayout):
 
     def set_action_area(self,widget):self.action_area=widget
 
-    def set_history(self,toggle,widget,table):
+    def set_history(self,toggle,widget,table,*,title=None):
         table.setMinimumHeight(70);table.setMaximumHeight(16777215)
         table.setSizePolicy(QSizePolicy.Policy.Expanding,QSizePolicy.Policy.Expanding)
         table.setSizeAdjustPolicy(QAbstractScrollArea.SizeAdjustPolicy.AdjustIgnored)
         table.setVerticalScrollMode(table.ScrollMode.ScrollPerPixel)
-        self.history_dialog=self.add_popup(toggle,widget,toggle.text())
+        self.history_dialog=self.add_popup(toggle,widget,title or toggle.text())
 
     def add_popup(self,button,widget,title,size=(1100,600)):
         dialog=QDialog(self.page);dialog.setWindowTitle(title);dialog.resize(*size)
@@ -190,6 +190,39 @@ class LiveCameraView(CameraView):
         try:dialog.exec()
         finally:self._expanded=None;dialog.deleteLater()
         event.accept()
+
+
+def update_scene_revisions(combo, note, rows, revision, engine=None):
+    """Show newest registrations first and keep an explicit missing pin visible."""
+    labels = {'mujoco': 'MuJoCo', 'isaac': 'Isaac'}
+    blocked = combo.blockSignals(True)
+    try:
+        combo.clear()
+        for row in reversed(rows):
+            engines = ' / '.join(labels[key] for key in labels if key in row['engines'])
+            combo.addItem(row['revision'] + ' · ' + (engines or '실행 준비 안 됨'), row['revision'])
+            combo.setItemData(combo.count() - 1, row['scene'], Qt.ItemDataRole.ToolTipRole)
+        index = combo.findData(revision) if revision else 0
+        if revision and index < 0:
+            combo.addItem(revision + ' · 등록 없음', revision)
+            index = combo.count() - 1
+        if not combo.count():
+            combo.addItem('Scene 버전 없음')
+        combo.setCurrentIndex(index)
+    finally:
+        combo.blockSignals(blocked)
+    selected = combo.currentData()
+    row = next((row for row in rows if row['revision'] == selected), None)
+    key = 'isaac' if engine == 'isaaclab' else engine
+    message = ' / '.join(labels[key] for key in labels if row and key in row['engines'])
+    if selected and row is None:
+        message = 'Recipe에 고정된 Scene 버전을 찾을 수 없습니다.'
+    elif row and key in labels and key not in row['engines']:
+        needs = (row.get('readiness') or {}).get(key, {}).get('needs') or ()
+        message = labels[key] + ' 실행 준비 안 됨 · ' + ('; '.join(needs) or 'Physics 설정 없음')
+    note.setText(message)
+    note.setVisible(bool(message))
+    return row
 
 
 def add_disclosure(layout, content, text):

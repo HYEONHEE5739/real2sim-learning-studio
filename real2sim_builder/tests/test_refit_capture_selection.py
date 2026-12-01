@@ -266,7 +266,7 @@ def test_real_qt_selection_candidate_reuse_and_cli_backend_contract(tmp_path, mo
 
 
 def gui_probe(tmp_path, mode):
-    from PyQt6.QtWidgets import QApplication, QAbstractItemView
+    from PyQt6.QtWidgets import QApplication
     from real2sim_builder import ui_reconstruction as ui, cli
     from robot_learning_workbench.ui.real_sim_page import RealSimPage
     app = QApplication([])
@@ -302,15 +302,18 @@ def gui_probe(tmp_path, mode):
             page.stop_timers()
             page.project = {'project':str(project.root), 'name':project.info['name']}
             page.scene_combo.blockSignals(True)
-            page.scene_combo.addItem('source', {'scene':str(package/'scene.json')})
+            page.scene_combo.addItem('source', {'project': str(project.root), 'scene':str(package/'scene.json'),
+                                                'revision': identity['revision'], 'engines': ['mujoco']})
             page.scene_combo.blockSignals(False)
             for row in rows:
                 page.snapshot_table.append(row)
-            page.snapshot_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-            page.snapshot_table.selectRow(chosen)
-            page.refit_button.setEnabled(True)
+            from PyQt6.QtCore import Qt
+            page.buttons()
+            page.history_toggle.click()
+            for key, checkbox in page.refit_inputs.defaults.items():
+                checkbox.setCheckState(Qt.CheckState.Checked if key == rows[chosen]['id'] else Qt.CheckState.Unchecked)
             page.refit_button.click()
-            assert seen, page.operation_message.text()
+            assert seen, page.refit_message.text()
             config = seen[0]['config']
             expected = rows[chosen]['id']
             assert config['refit_capture_ids'] == [expected], config
@@ -368,12 +371,57 @@ def gui_probe(tmp_path, mode):
     chosen_package = package if mode != 'new_source' else project.root/'exports/second'
     dialog = original_dialog(project.root, sys.executable, refit=True,
                              source_scene=chosen_package/'scene.json', capture_ids=selected)
-    assert (dialog.candidate.text() == 'existing_a') is (mode == 'reuse_a')
+    assert (dialog.candidate_name == 'existing_a') is (mode == 'reuse_a')
     assert dialog.configuration()['scene_state_id'] == ('layout_a' if mode == 'reuse_a' else 'layout_b')
     assert (project.root/'scratch/agent/existing_a/candidate_scene.yaml').read_bytes() == candidate_before
     assert _immutable(project) == before
     dialog.close()
 
+
+
+def test_refit_binding_reorders_named_radians_only_for_the_pinned_rig():
+    names = list(JOINTS)
+    target = list(reversed(names))
+    image = {'joint_names': names, 'q_measured': [float(i) for i in range(len(names))],
+             'joint_units': ['rad']*len(names), 'robot_model_sha256': 'source', 'mapping_sha256': 'mapping'}
+    scene = {'robot_rig': {'rig_sha256':'rig'}, 'robot_model': {
+        'joint_names':target, 'model_sha256':'target', 'source_robot_sha256':'source',
+        'mapping':{'sha256':'mapping'}, 'capture_kinematics':{
+            'status':'KINEMATICS_COMPATIBLE', 'rig_sha256':'rig', 'source_model_sha256':'source',
+            'target_model_sha256':'target', 'mapping_sha256':'mapping',
+            'source_joint_names':names, 'target_joint_names':target}}}
+    original = copy.deepcopy(image)
+    aligned = automation._bound_refit_observation(scene, image)
+    assert aligned['joint_names'] == target and aligned['q_measured'] == list(reversed(image['q_measured']))
+    assert image == original
+    with pytest.raises(ValueError, match='verified named-radian Rig binding'):
+        automation._bound_refit_observation(scene, {**image, 'mapping_sha256':'other'})
+    scene['robot_rig']['rig_sha256'] = 'other'
+    with pytest.raises(ValueError, match='invalid Capture Rig binding'):
+        automation._bound_refit_observation(scene, image)
+
+
+def test_refit_package_keeps_comparison_and_memo_separate_from_training(tmp_path, monkeypatch):
+    project, _, identity, _ = _fixture(tmp_path, same_layout=True)
+    before = _immutable(project)
+
+    def check_inputs(project, **options):
+        candidate = Candidate(project, options['candidate'])
+        state = candidate.scene['reconstruction_state']
+        assert len(state['alignment_image_ids']) == len(state['alignment_validation_image_ids']) == 2
+        assert all('capture_a' in name for name in state['alignment_image_ids'])
+        assert all('capture_b' in name for name in state['alignment_validation_image_ids'])
+        memo = read(candidate.root/'reconstruction_memo.json')
+        assert memo['source_identity'] == identity and memo['text'] == 'Refine the red block pose'
+        return _agent(project, **options)
+
+    monkeypatch.setattr(automation, 'run_scene_agent', check_inputs)
+    result = automation.refit_pairs(project, candidate='split', scene_state='layout_a', config={
+        'refit_capture_ids': ['capture_a', 'capture_b'], 'validation_capture_ids': ['capture_b'],
+        'refit_source_identity': identity, 'refit_memo': 'Refine the red block pose'})
+    assert result['status'] == 'DRAFT_READY', result
+    assert _immutable(project) == before
+    assert not (project.root/'working/reconstruction_memo.json').exists()
 
 
 def test_refit_uses_sealed_raw_without_pair_and_isolates_a_corrupt_pair(tmp_path, monkeypatch):

@@ -451,3 +451,29 @@ def test_archive_shared_asset_checks_other_projects_and_preserves_version_histor
     library_action(first, 'archive', manifest=v3['manifest'])
     assert sorted(p.name for p in archive.iterdir()) == ['v001','v002','v003']
     assert sha(archive/'v001/manifest.json') == original
+
+
+def test_delete_shared_asset_keeps_packaged_copy_and_reserves_versions(tmp_path):
+    from real2sim_builder.asset_view import library_action
+    from real2sim_builder.object_assets import instance_operation, register_object_asset
+
+    project = Project.create(tmp_path/'scenes', 'Library owner')
+    asset = asset_fixture(tmp_path/'source')
+    record = register_object_asset(project, asset, asset_id='cup')
+    owner = Candidate.create(project, 'authoring')
+    owner.edit([instance_operation(project, record['manifest'], 'cup_on_table')])
+    with pytest.raises(ValueError, match='기존 Scene/Candidate'):
+        library_action(project, 'delete', manifest=record['manifest'])
+    import shutil
+    shutil.rmtree(owner.root)
+    path = (project.root / record['manifest']).resolve()
+    export = project.root / 'exports/portable'
+    shutil.copytree(path.parent, export/'assets/copied')
+    write(export/'authored_scene.json', {'assets': {'copied': {'path': 'assets/copied/manifest.json'}}})
+    write(export/'provenance.json', {'original': record['manifest']})
+    before = {p: sha(p) for p in export.rglob('*') if p.is_file()}
+    assert library_action(project, 'delete', manifest=record['manifest'])['status'] == 'DELETED'
+    assert not path.parent.parent.exists() and library_action(project, 'list')['assets'] == []
+    assert not (project.workspace / 'object_assets/_archive_old_objects').exists()
+    assert {p: sha(p) for p in before} == before
+    assert register_object_asset(project, asset, asset_id='cup')['version'] == 'v002'
