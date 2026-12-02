@@ -97,6 +97,24 @@ def verify_files(root: Path, entries: tuple[FileEntry, ...]) -> None:
             raise SceneError("SCENE_INTEGRITY_MISMATCH", field + ".path", "required file missing or unreadable", path) from exc
 
 
+def read_verified_file(package, name: str) -> bytes:
+    """Read and hash the exact bytes consumed by an asset parser."""
+    field = "scene.asset_path"
+    path = _path(package.root, name, field)
+    entry = next((item for item in package.files if item.path == name), None)
+    if entry is None:
+        raise SceneError("SCENE_INTEGRITY_MISMATCH", field, "file is absent from the Manifest", path)
+    try:
+        if not stat.S_ISREG(path.stat().st_mode):
+            raise SceneError("SCENE_INTEGRITY_MISMATCH", field, "expected a regular file", path)
+        data = path.read_bytes()
+    except OSError as exc:
+        raise SceneError("SCENE_INTEGRITY_MISMATCH", field, "required file missing or unreadable", path) from exc
+    if len(data) != entry.size_bytes or hashlib.sha256(data).hexdigest() != entry.sha256:
+        raise SceneError("SCENE_INTEGRITY_MISMATCH", field, "file size or SHA-256 mismatch", path)
+    return data
+
+
 @dataclass(frozen=True)
 class SceneIdentity:
     scene_id: str

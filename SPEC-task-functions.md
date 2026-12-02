@@ -32,6 +32,7 @@ P/B 실제 루트는 [이관 근거](docs/migration-validation.md#1-원본과-�
 
 - FUNCTIONS 선언·plain predicate·tracker factory·acceptance·placement는 interfaces.md 5절을 따른다. Episode/env별 상태를 분리하고 반복 tick 갱신/누락 tick/latch를 보존한다.
 - Annotation/Production DataGen은 Placement AND latched StableGrasp; 기본 Evaluation은 Placement. Source에 성공 gate를 추가하지 않는다.
+- 기본 컵 판정 `contained_and_settled`는 Scene의 `task_geometry`를 사용한다. 벽 두께 `wall_m`이 없으면 Builder와 Workbench가 동일한 충돌 단면 계산을 사용한다. 컵 로컬 +Z 기준 바닥 윗면 `floor_z_m`, 바닥 아랫면 `floor_bottom_z_m`, 입구 `rim_z_m` 및 높이별 `[z, 내반경, 외반경]`인 `radial_sections_m`의 단위는 m이다. 내반경은 충돌 단면 안에 들어가는 중심 원의 반경이다. 새 Export는 결과를 저장하며 기존 패키지에서는 Manifest에 검증된 충돌 메시를 읽어 Prepare 메모리에 계산한다. 명시된 치수 계약이 없는 단일 볼록 덩어리나 열린 벽은 기본 컵 판정의 대상이 될 수 없다.
 - Fixed는 XY 보정 없이 오류, Random은 허용된 재추출 한도 소진 시 run 중단. Task 수행 실패·IK 재생성 예산은 별도다.
 - 작업 대상 생성 목록, Metadata default 자세, frame/작업면, collision 기반 높이와 v8 규칙을 구분한다. 네 anchor 방식은 신규 제공 기능에서 제외하되 과거 기록 의미는 유지한다.
 

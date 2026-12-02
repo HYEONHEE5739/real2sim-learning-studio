@@ -249,11 +249,11 @@ def _scene_spec(scene,scene_id,revision,mapping,model_path,required):
     objects={};supports={}
     for obj in scene['objects']:
         fid=_frame_name(frames,'object_',obj['id']);frames[fid]={'parent':aliases[obj['frame']],'state':'reference','T_parent_from_frame':obj['pose']['value']}
-        task_geometry={'dimensions_m':obj['dimensions']['value']}
+        task_geometry={'dimensions_m':obj['dimensions']['value'], **copy.deepcopy(obj.get('task_geometry', {}))}
         collision=obj['collision']
         if collision['type']=='container':
-            task_geometry['wall_m']=collision['wall']['value']
-            if 'bottom_diameter_m' in collision:task_geometry['bottom_diameter_m']=collision['bottom_diameter_m']
+            task_geometry.setdefault('wall_m',collision['wall']['value'])
+            if 'bottom_diameter_m' in collision:task_geometry.setdefault('bottom_diameter_m',collision['bottom_diameter_m'])
         from scene_contract.objects import spawn_mode
         objects[obj['id']]={'spawn':spawn_mode(obj),'name':obj['id'],'role':'task_object' if obj['role']=='manipulable_object' else obj['role'],'frame_id':fid,
             'visual':geom(obj,'visual'),'collision':geom(obj,'collision'),'physics':copy.deepcopy(obj['physics']),'task_geometry':task_geometry,
@@ -524,6 +524,24 @@ def export_revision(project,*,destination,candidate=None,calibration=None,requir
             target=staging/('scene'+suffix);mapping[engine]=module.export(execution,staging,target)
             engines[engine]={'asset_path':target.relative_to(staging).as_posix(),'loader_validation':'NOT_TESTED','required_files':required}
         spec=_scene_spec(execution,scene_id,revision,mapping,model_path,required);spec['engines']=engines
+        from scene_contract.container_geometry import UnsupportedContainer, infer_container_geometry
+
+        for obj in working['objects']:
+            if obj['role'] != 'receptacle':
+                continue
+            exported = spec['objects'][obj['id']]
+            geometry = exported['task_geometry']
+            if geometry.get('wall_m') is None:
+                try:
+                    inferred = infer_container_geometry(
+                        exported['collision'], lambda path: local_path(staging, path).read_bytes(),
+                        frames=spec['frames'], object_frame=exported['frame_id'])
+                except UnsupportedContainer as error:
+                    geometry['container_inference_issue'] = str(error)
+                else:
+                    geometry.pop('container_inference_issue', None)
+                    geometry.update({key: value for key, value in inferred.items() if geometry.get(key) is None})
+            obj['task_geometry'] = copy.deepcopy(geometry)
         isaac_target = None
         if isaac_robot_asset is not None:
             source=Path(isaac_robot_asset)

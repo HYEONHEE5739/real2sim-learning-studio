@@ -1,4 +1,41 @@
 """v8 Task calculations. No simulation, device, writer or UI ownership."""
+# TODO(pick_place): Future opt-in guards and task extensions.
+# Add only when observed in real rollouts or required by a new task; keep
+# defaults backward-compatible so existing acceptance criteria do not shift.
+#
+# 1. False-positive guards (highest priority when rolling out policies):
+#    - Release check: require gripper contact release before placement success
+#      (current `release_evidence` is diagnostic-only).
+#    - Target upright check: verify container/target tilt stays within a limit
+#      so a tipped-over cup containing the object does not pass.
+#    - Scene disturbance check: optional penalty/failure if distractor objects
+#      or neighboring containers are knocked over or pushed off the workspace.
+#    - Continuous grasp / drop-and-push guard: prevent latched `StableGrasp`
+#      from accepting mid-air drops followed by pushing into the target.
+#
+# 2. Placement geometry & relation extensions:
+#    - Non-circular containers (boxes, trays, shelves): polygon/rectangular
+#      cross-section cavity support in `container_geometry.py`.
+#    - Tall objects protruding above rim (pens, sticks): support CoM or
+#      lower-segment containment instead of requiring all 8 corners below `rim`.
+#    - Orientation constraint: upright/aligned target pose tolerance.
+#    - Stacking support check: confirm contact/support on target top surface,
+#      not merely inside `bounds_m` while leaning on a wall.
+#    - Insertion / slot tasks (peg-in-hole): coupled position, axis alignment,
+#      and insertion depth checks.
+#
+# 3. Grasp variants:
+#    - Asymmetric / scooping / hook grasps that do not satisfy symmetric
+#      left+right finger contact in `StableGrasp`.
+#    - Region-specific grasp constraints (e.g., cup rim or handle) and
+#      pre-grasp push/repositioning workflows.
+#
+# 4. Multi-step & episode completion:
+#    - Multi-object sequential pick-and-place (including stacked items inside
+#      a single container exceeding `rim`).
+#    - Post-place retreat check: require EEF clearance above target after
+#      release for clean episode termination and camera visibility.
+
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import ClassVar, Literal
@@ -96,11 +133,14 @@ class StableGrasp:
 
 @dataclass(frozen=True)
 class PlacementGeometry:
-    """Historical task dimensions, not collision mesh/support geometry."""
+    """Target-local dimensions or the measured collision cavity when available."""
     object_dimensions_m: tuple[float, float, float]
     target_dimensions_m: tuple[float, float, float]
     wall_m: float
     bottom_diameter_m: float | None = None
+    floor_z_m: float | None = None
+    rim_z_m: float | None = None
+    radial_sections_m: tuple[tuple[float, float, float], ...] = ()
 
 
 def numpy_corners(object_pose, target_pose, dimensions_m):
@@ -149,11 +189,27 @@ def placement_details(points, linear_velocity, geometry, *, relation='contained_
             bounds = np.asarray(bounds_m)
         inside = all_true((points >= bounds[0]) & (points <= bounds[1]))
         return dict(height_ok=inside,wall_ok=inside,speed_ok=speed_ok,success=inside and speed_ok,speed_m_s=speed)
-    h=geometry.target_dimensions_m[2];top=geometry.target_dimensions_m[0]/2
-    bottom=(geometry.bottom_diameter_m if geometry.bottom_diameter_m is not None else top*2)/2
-    radius=bottom+(top-bottom)*(points[:,2]+h/2)/h-geometry.wall_m
+    z = points[:, 2]
+    h = geometry.target_dimensions_m[2]
+    floor = geometry.floor_z_m if geometry.floor_z_m is not None else -h / 2 + geometry.wall_m
+    rim = geometry.rim_z_m if geometry.rim_z_m is not None else h / 2
+    if geometry.radial_sections_m:
+        if tensor:
+            profile = torch.as_tensor(geometry.radial_sections_m, dtype=points.dtype, device=points.device)
+            heights, radii = profile[:, 0].contiguous(), profile[:, 1]
+            upper = torch.searchsorted(heights, z.contiguous()).clamp(1, len(heights) - 1)
+            lower = upper - 1
+            fraction = ((z - heights[lower]) / (heights[upper] - heights[lower])).clamp(0., 1.)
+            radius = radii[lower] + fraction * (radii[upper] - radii[lower])
+        else:
+            profile = np.asarray(geometry.radial_sections_m, dtype=points.dtype if points.dtype.kind == 'f' else float)
+            radius = np.interp(z, profile[:, 0], profile[:, 1])
+    else:
+        top = geometry.target_dimensions_m[0] / 2
+        bottom = top if geometry.bottom_diameter_m is None else geometry.bottom_diameter_m / 2
+        radius = bottom + (top - bottom) * (z + h / 2) / h - geometry.wall_m
     excess=norm(points[:,:2])-radius
-    height_ok=bool(points[:,2].min() > -h/2+geometry.wall_m-.002 and points[:,2].max() < h/2)
+    height_ok=bool(z.min() > floor - .002 and z.max() < rim)
     wall_ok=all_true(excess <= .001)
     return dict(height_ok=height_ok,wall_ok=wall_ok,speed_ok=speed_ok,
                 success=height_ok and wall_ok and speed_ok,speed_m_s=speed,
@@ -202,12 +258,13 @@ class PickPlaceParams:
 
 
 def validate_params(params,scene):
-    """Bind immutable task geometry from the already validated Scene; no file I/O."""
+    """Bind task geometry, resolving missing cup fields from sealed collision assets."""
     if isinstance(params,GraspParams):return
     if scene is None:raise ValueError('placement requires Scene task_geometry')
     objects=scene.scene['objects']
     pick=objects[params.object].get('task_geometry',{})
-    target=objects[params.target].get('task_geometry',{})
+    target_object = objects[params.target]
+    target = target_object.get('task_geometry', {})
     dimensions=tuple(pick.get('dimensions_m',()))
     cup_dimensions=tuple(target.get('dimensions_m',()))
     if len(dimensions)!=3 or not all(np.isfinite(v) and v>0 for v in dimensions):
@@ -216,17 +273,40 @@ def validate_params(params,scene):
     if params.relation=='contained_and_settled':
         if len(cup_dimensions)!=3 or not all(np.isfinite(v) and v>0 for v in cup_dimensions):
             raise ValueError('target task_geometry.dimensions_m must be positive finite XYZ')
+        if target.get('wall_m') is None:
+            from scene_contract.container_geometry import infer_container_geometry
+            from scene_contract.package import read_verified_file
+
+            if any('collision' in binding for binding in target_object.get('bindings', {}).values()):
+                raise ValueError('Default cup containment needs a common collision representation')
+            inferred = infer_container_geometry(target_object.get('collision'), lambda path: read_verified_file(scene, path),
+                frames=scene.scene.get('frames'), object_frame=target_object.get('frame_id'))
+            target = {**inferred, **{key: value for key, value in target.items() if value is not None}}
         wall=target.get('wall_m');bottom=target.get('bottom_diameter_m',cup_dimensions[0])
         if wall is None or not np.isfinite(wall) or wall<0 or not np.isfinite(bottom) or bottom<=0:
             raise ValueError('target task_geometry wall/bottom data required')
+        profile = target.get('radial_sections_m') or ()
+        floor, rim = target.get('floor_z_m'), target.get('rim_z_m')
+        if (any(v is not None and (type(v) not in (int, float) or not np.isfinite(v)) for v in (floor, rim))
+                or floor is not None and rim is not None and floor >= rim):
+            raise ValueError('Invalid cup floor or rim')
+        if len(profile):
+            rows = np.asarray(profile)
+            if (rows.ndim != 2 or rows.shape[1] != 3 or len(rows) < 2 or rows.dtype.kind not in 'iuf'
+                    or not np.isfinite(rows).all() or np.any(np.diff(rows[:, 0]) <= 0)
+                    or np.any(rows[:, 1] <= 0) or np.any(rows[:, 1] >= rows[:, 2])
+                    or floor is None or rim is None or rows[0, 0] < floor or rows[-1, 0] > rim):
+                raise ValueError('Invalid cup radial section profile')
+        geometry = PlacementGeometry(dimensions, cup_dimensions, wall, bottom, floor, rim,
+                                     tuple(tuple(row) for row in profile))
     elif params.relation=='inside_region_and_settled':
         bounds=np.asarray(params.bounds_m)
         if bounds.shape!=(2,3) or bounds.dtype.kind not in 'fiu' or not np.isfinite(bounds).all() or (bounds[0]>bounds[1]).any():
             raise ValueError('explicit target-local region bounds required')
-        wall=0.;bottom=None
+        geometry = PlacementGeometry(dimensions, cup_dimensions, 0.)
     else:raise ValueError('unknown placement relation')
     # Private derived cache: it is not a dataclass input field or a Recipe option.
-    object.__setattr__(params,'_geometry',PlacementGeometry(dimensions,cup_dimensions,wall,bottom))
+    object.__setattr__(params,'_geometry',geometry)
 
 
 def v8_metrics(sample,*,params):

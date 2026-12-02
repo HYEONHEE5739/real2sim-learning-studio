@@ -660,6 +660,10 @@ def prepare_recipe(doc,*,scene=None,tasks=None,inputs=None):
     if spec.stage in _SIM or spec.stage=='paired_session':
         from scene_contract import objects as object_membership
         p=Path(object_membership.__file__);code_files[str(p)]=_sha(p.read_bytes())
+    if spec.stage in ('annotation', 'datagen', 'simulation_evaluation'):
+        from scene_contract import container_geometry
+        p = Path(container_geometry.__file__)
+        code_files[str(p)] = _sha(p.read_bytes())
     if spec.stage in ('capture','real_sim','real_evaluation','scene_capture','capture_session','paired_session'):
         from .robot.offline import capture_reader
         capture=capture_reader()
