@@ -685,12 +685,17 @@ def prepare_recipe(doc,*,scene=None,tasks=None,inputs=None):
     if 'device_effective_calibration' in resolved and spec.stage in ('source', 'real_evaluation'):
         code_names.append('robot/effective_profile.py')
     if spec.stage=='paired_session':code_names+=['engines/mujoco/rendering.py','robot/pose_render.py']
-    code_files={str(p):_sha(p.read_bytes()) for name in code_names if (p:=Path(__file__).parent/name).is_file()}
+    if spec.stage in ('annotation', 'datagen', 'simulation_evaluation'):
+        code_names.append('attempt_progress.py')
+    code_root = Path(__file__).parent
+    if spec.stage == 'datagen':
+        code_names.extend(path.relative_to(code_root).as_posix()
+                          for path in sorted((code_root / 'generation/reference').glob('*.py')))
+    code_files={str(p):_sha(p.read_bytes()) for name in code_names if (p:=code_root/name).is_file()}
     if spec.stage in _SIM or spec.stage=='paired_session':
         from scene_contract import objects as object_membership
         p=Path(object_membership.__file__);code_files[str(p)]=_sha(p.read_bytes())
     if spec.stage in ('annotation', 'datagen', 'simulation_evaluation'):
-        code_names += ['attempt_progress.py']
         from scene_contract import container_geometry
         p = Path(container_geometry.__file__)
         code_files[str(p)] = _sha(p.read_bytes())

@@ -266,3 +266,40 @@ def test_workflow_identity_distinguishes_same_basename(tmp_path, scene, monkeypa
     assert updated.sha256 != original.sha256
     with pytest.raises(r.RecipeError, match='changed'):
         r.verify_prepared_inputs(original)
+
+
+@pytest.mark.parametrize('stage', ['annotation', 'datagen', 'simulation_evaluation'])
+def test_workflow_inputs_pin_attempt_progress_and_mimic_reference(tmp_path, scene, monkeypatch, stage):
+    (tmp_path/'policy').mkdir()
+    (tmp_path/'policy/config.json').write_text('{"type":"act"}')
+    dataset(tmp_path, scene)
+    doc = (
+        annotation_doc(tmp_path) if stage == 'annotation' else
+        source_doc(tmp_path, stage=stage, inputs={
+            'scene': 'scene/scene.json',
+            **({'dataset': 'data'} if stage == 'datagen' else {'policy': 'policy'}),
+        }, execution={
+            'seed': 1047, **({'max_attempts': 2, 'target_successes': 1} if stage == 'datagen' else {'episodes': 1}),
+        }, functions={
+            'acceptance' if stage == 'datagen' else 'success': {
+                'function': 'pick_place.v8_datagen' if stage == 'datagen' else 'pick_place.v8_evaluation',
+                'params': {'object': 'cube_red', 'target': 'cup'},
+            }
+        })
+    )
+    tasks = registry()
+    before = r.prepare_recipe(doc, scene=scene, tasks=tasks, inputs={})
+    base = Path(r.__file__).parent
+    sources = before.effective_settings['code_files']
+    changed = base/'attempt_progress.py'
+    assert str(changed) in sources
+    if stage == 'datagen':
+        assert all(str(path) in sources for path in (base/'generation/reference').glob('*.py'))
+        changed = base/'generation/reference/data_generator.py'
+    read_bytes = Path.read_bytes
+    monkeypatch.setattr(Path, 'read_bytes', lambda path: read_bytes(path) + (b'\n' if path == changed else b''))
+    after = r.prepare_recipe(doc, scene=scene, tasks=tasks, inputs={})
+    assert after.code_identity != before.code_identity
+    with pytest.raises(r.RecipeError, match='Task code changed') as exc:
+        r.verify_prepared_inputs(before)
+    assert exc.value.code == 'INPUT_CHANGED'

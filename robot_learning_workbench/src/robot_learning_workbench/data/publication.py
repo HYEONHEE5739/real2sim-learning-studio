@@ -17,7 +17,7 @@ def source_progress(events, phase, episode_number):
 
 def publish_annotation(owner,seg,claim,ep,media,report,catalog,original,events):
     from .lineage import source_reference
-    summary={k:v for k,v in report.items() if k not in ('trace','source_initial_snapshot','replay_initial_snapshot')}
+    summary={k:v for k,v in report.items() if k not in ('trace','source_initial_snapshot','replay_initial_snapshot','source_initial_state')}
     if ep is not None:
         eid='annotation-'+str(claim['attempt']-1)
         seg.write_episode(ep,episode_id=eid,metadata={**report,'source_lineage':source_reference(catalog,original),'source_metadata':original.metadata},media=media)
@@ -25,12 +25,12 @@ def publish_annotation(owner,seg,claim,ep,media,report,catalog,original,events):
         seg.record_attempt(claim,status='success',episode_id=eid,diagnostics=summary);seg.commit();publish_event(owner.root,eid,events)
     else:
         seg.record_attempt(claim,status='cancelled' if report['status']=='cancelled' else 'failure',diagnostics=summary);seg.commit()
-    return ep is not None,{k:v for k,v in report.items() if k not in ('trace','source_initial_snapshot','replay_initial_snapshot')}
+    return ep is not None,summary
 
 
 
 def publish_generation(owner,segment,claim,ep,media,report,catalog,kin,events):
-    """One Native publisher for single and concurrent MuJoCo attempts."""
+    """Publish a completed generation attempt from either engine."""
     from ..recipe import _plain
     summary={k:v for k,v in report.items() if k!='ik_diagnostics'}
     rows=report['ik_diagnostics'];summary['ik_summary']={'applied_steps':len(rows),'native_nonconverged_steps':sum(not r['converged'] for r in rows),'pose_diagnostic_failed_steps':sum(not r['common_pose_passed'] for r in rows)}

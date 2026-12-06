@@ -119,6 +119,12 @@ def test_factory_post_step_update_and_pre_step_snapshot_are_distinct():
     assert other.completed is False
 
 
+def test_stable_grasp_accepts_ulp_difference_in_30_hz_control_period():
+    tracker=create_stable_grasp(params=GraspParams('red'),episode=dict(episode_id='episode',env_index=0,control_dt_s=1/30))
+    signals=[tracker.update(sample(tick)|{'dt_s':(1/210)*7}).value for tick in range(7)]
+    assert signals==[False]*6+[True]
+
+
 @pytest.mark.parametrize('change',[
     {'phase':'pre_step'},{'tick':True},{'episode_id':'wrong'},{'env_index':1},{'dt_s':.01},
     {'contacts':{'left':None,'right':True,'source_definition':'mujoco_body_pair_dist_le_0'}},

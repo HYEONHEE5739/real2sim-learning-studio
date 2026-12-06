@@ -88,6 +88,29 @@ def test_exit_without_terminal_task_record_keeps_existing_failure_contract(tmp_p
     assert status.exit_code == code
 
 
+def test_launcher_exit_before_worker_handoff_is_observed(tmp_path):
+    folder = tmp_path / 'unlaunched-worker'
+    folder.mkdir()
+    run._status(folder, 'prepared', 'preparing')
+    with subprocess.Popen([sys.executable, '-B', '-c', 'raise SystemExit(7)']) as launcher:
+        run._monitor(launcher, folder, execution_child=False)
+    state = run.read_status(folder)
+    assert state.status == 'failed' and state.exit_code == 7
+    assert state.error['code'] == 'WORKER_EXITED'
+    assert json.loads((folder / 'process_exit.json').read_text())['pid'] == launcher.pid
+
+
+def test_launcher_exit_cannot_replace_execution_exit_after_handoff(tmp_path):
+    folder = tmp_path / 'pending-execution-worker'
+    folder.mkdir()
+    run._status(folder, 'prepared', 'preparing')
+    with subprocess.Popen([sys.executable, '-B', '-c', 'raise SystemExit(7)']) as launcher:
+        run._exclusive(folder / 'execution.launch', {'pid': launcher.pid})
+        run._monitor(launcher, folder, execution_child=False)
+    assert run.read_status(folder).exit_code is None
+    assert not (folder / 'process_exit.json').exists()
+
+
 def test_signal_termination_preserves_the_actual_negative_exit_code(tmp_path):
     folder = tmp_path / 'worker'
     terminal_record(folder, 'completed')

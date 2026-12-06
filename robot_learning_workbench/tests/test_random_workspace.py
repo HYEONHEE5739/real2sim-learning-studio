@@ -203,7 +203,7 @@ def test_isaac_partial_reset_error_marks_per_object_application_unknown(tmp_path
     plan=_random_plan(tmp_path)
     initial={'rigid_object':{n:{'root_pose':np.array([[0.,0.,0.,1.,0.,0.,0.]]),'root_velocity':np.zeros((1,6))} for n in plan.object_order}}
     import torch
-    env=SimpleNamespace(scene=SimpleNamespace(env_origins=torch.zeros((1,3))),cfg=SimpleNamespace(workbench_inputs={'compiled_physics':{'objects':{}}}))
+    env=SimpleNamespace(scene=SimpleNamespace(env_origins=torch.zeros((1,3))),cfg=SimpleNamespace(workbench_inputs={'active_object_ids':plan.object_order,'compiled_physics':{'objects':{}}}))
     with patch('robot_learning_workbench.engines.isaac.source.initial_state',return_value=initial), \
          patch('robot_learning_workbench.engines.isaac.state.restore_episode',side_effect=RuntimeError('SDK partial write')), \
          patch.object(np.random,'default_rng',return_value=np.random.Generator(np.random.PCG64(9))):

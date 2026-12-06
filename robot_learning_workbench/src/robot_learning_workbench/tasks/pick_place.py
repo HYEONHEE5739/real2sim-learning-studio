@@ -37,6 +37,8 @@
 #      release for clean episode termination and camera visibility.
 
 from dataclasses import dataclass, field
+from math import isclose
+from numbers import Real
 from types import MappingProxyType
 from typing import ClassVar, Literal
 
@@ -63,7 +65,9 @@ class StableGrasp:
         if sample.get('phase')!='post_step':_invalid('phase','grasp updates require post_step')
         tick=sample.get('tick')
         if type(tick) is not int or tick<0:_invalid('tick','expected nonnegative integer tick')
-        if (sample.get('episode_id'),sample.get('env_index'),sample.get('dt_s'))!=(self.episode_id,self.env_index,self.dt):
+        dt=sample.get('dt_s')
+        if ((sample.get('episode_id'),sample.get('env_index'))!=(self.episode_id,self.env_index)
+                or not isinstance(dt,Real) or isinstance(dt,bool) or not isclose(dt,self.dt,rel_tol=1e-9)):
             _invalid('episode','tracker belongs to a different episode/env/control period')
         values=sample.get('grasp_inputs',{});contacts=sample.get('contacts',{})
         if values.get('object_id')!=self.object_id:_invalid('grasp_inputs.object_id','wrong tracked object')

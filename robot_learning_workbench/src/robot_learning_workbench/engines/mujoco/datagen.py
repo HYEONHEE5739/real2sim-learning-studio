@@ -43,6 +43,7 @@ def generate_attempt(plan,model,data,b,pool,kin,segment,claim,*,events,commands,
     from ...data.native import native_api
     from ...data.video import AsyncVideoWriter
     from ...tasks.pick_place import release_evidence
+    from ...tasks.evaluation import trackers_for
     from ...tasks.execution import contact_object,add_placement_points,placement_signal,recorded_signals,update_signals,metrics,predicate
     from robot_learning_workbench.engines.mujoco.source import initial_arrays
     from robot_learning_workbench.data.recording import add_initial, record_frame
@@ -50,9 +51,7 @@ def generate_attempt(plan,model,data,b,pool,kin,segment,claim,*,events,commands,
     from .state import read_sample,snapshot
     from .control import step,command_target
     eid='datagen-'+str(claim['attempt']);ep=native_api()[0]();ep.seed=claim['seed'];add_initial(ep,initial_arrays(model,data,b));initial=snapshot(model,data,b)
-    context={'episode_id':eid,'env_index':env_index,'control_dt_s':1/30};signals={};trackers={}
-    for role,binding in plan.function_bindings.items():
-        if binding.kind=='tracker':trackers[role.split('.',1)[1]]=plan.tasks.functions[binding.name].callable(params=binding.params,episode=context)
+    signals={};trackers=trackers_for(plan,eid,control_dt_s=float(model.opt.timestep)*b.decimation,env_index=env_index)
     acceptance=plan.function_bindings['acceptance']
     def sample(phase,tick):
         row=read_sample(model,data,b,phase,tick,episode_id=eid,env_index=env_index,object_id=contact_object(plan));row['signals']=dict(signals)

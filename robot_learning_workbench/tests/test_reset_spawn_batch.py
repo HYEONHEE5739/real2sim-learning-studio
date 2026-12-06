@@ -8,7 +8,7 @@ import pytest
 from scene_contract.package import SceneIdentity
 from robot_learning_workbench.engines.mujoco.source import reset_placements
 from robot_learning_workbench.engines.mujoco.state import snapshot
-from robot_learning_workbench.tasks.placement import PlacementParams, SurfaceParams, validate_params
+from robot_learning_workbench.tasks.placement import PlacementParams, SurfaceParams, WorkspaceParams, validate_params
 from robot_learning_workbench.tasks.registry import TaskError, load_registry
 
 
@@ -103,6 +103,49 @@ def test_legacy_random_avoids_fixed_cup_and_preserves_clearance(monkeypatch):
     np.testing.assert_allclose(state.xpos[model.body('red').id], [0., 0., .025])
 
 
+@pytest.mark.parametrize('engine_name', ['mujoco', 'isaac'])
+@pytest.mark.parametrize('obstacle_role', ['background', 'workspace'])
+def test_mixed_placement_checks_colliders_for_fixed_siblings(monkeypatch, engine_name, obstacle_role):
+    plan, model, simulation, engine = contact_batch((0., .11))
+    scene = plan.scene.scene
+    scene['objects']['cup']['role'] = obstacle_role
+    scene['objects']['paper'] = {'role': 'workspace', 'frame_id': 'paper', 'collision': {
+        'kind': 'primitive', 'primitive': 'box', 'dimensions_m': [.4, .4, .0005],
+    }}
+    scene['frames']['paper'] = {**scene['frames']['world'], 'parent': 'world'}
+    red = plan.function_bindings['objects.red.placement']
+    red.params = WorkspaceParams('red', 'paper', 'desk', 'paper')
+    red.name = 'placement.random_workspace'
+    validate_params(red.params, plan.scene)
+    validate_params(plan.function_bindings['objects.blue.placement'].params, plan.scene)
+    monkeypatch.setattr(np.random, 'default_rng', lambda: SimpleNamespace(uniform=lambda *args: [0., 0.]))
+    if engine_name == 'mujoco':
+        before = snapshot(model, simulation, engine)
+        with pytest.raises(TaskError, match='objects.blue.placement: projected_overlap_or_separation'):
+            reset_placements(plan, model, simulation, engine)
+        assert snapshot(model, simulation, engine) == before
+    else:
+        import torch
+        from robot_learning_workbench.engines.isaac import source, state
+
+        env = SimpleNamespace(scene=SimpleNamespace(env_origins=torch.zeros((1, 3))),
+                              cfg=SimpleNamespace(workbench_inputs={'active_object_ids': plan.object_order,
+                                  'compiled_physics': {'objects': {
+                                      name: {'collision': True} for name in scene['objects']
+                                  }}}))
+        initial = {'rigid_object': {
+            name: {'root_pose': np.array([[*simulation.xpos[model.body(name).id], 1., 0., 0., 0.]]),
+                   'root_velocity': np.zeros((1, 6))}
+            for name in plan.object_order
+        }}
+        writes = []
+        monkeypatch.setattr(source, 'initial_state', lambda *args: writes[-1] if writes else initial)
+        monkeypatch.setattr(state, 'restore_episode', lambda _env, _ids, payload: writes.append(payload))
+        with pytest.raises(TaskError, match='objects.blue.placement: projected_overlap_or_separation'):
+            source.reset_placements(plan, env)
+        assert not writes
+
+
 @pytest.mark.parametrize('collider', ['planned_block', 'native_only'])
 def test_rejected_batch_preserves_entire_mujoco_state(monkeypatch, collider):
     second = (.04, 0.) if collider == 'planned_block' else (0., .11)
@@ -123,7 +166,7 @@ def test_isaac_plan_writes_one_environment_and_restores_snapshot_on_error(monkey
     plan, _, _, _ = contact_batch((.12, 0.))
     origins = torch.tensor([[0., 0., 0.], [1.25, .75, 0.]])
     env = SimpleNamespace(scene=SimpleNamespace(env_origins=origins),
-                          cfg=SimpleNamespace(workbench_inputs={'compiled_physics': {'objects': {
+                          cfg=SimpleNamespace(workbench_inputs={'active_object_ids': plan.object_order, 'compiled_physics': {'objects': {
                               name: {'collision': True} for name in plan.scene.scene['objects']
                           }}}))
     origin = origins[1].numpy()

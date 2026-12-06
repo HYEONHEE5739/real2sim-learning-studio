@@ -34,7 +34,7 @@ def rollout(plan,model,data,b,kin,policy_bundle,segment,claim,*,events,commands,
     benchmark = benchmark if benchmark is not None else InferenceBenchmark()
     eid='evaluation-'+str(claim['attempt']);ep=native_api()[0]();ep.seed=claim['seed'];add_initial(ep,initial_arrays(model,data,b))
     initial=snapshot(model,data,b)
-    signals={};trackers=trackers_for(plan,eid,env_index=env_index);state={};videos={};previous=None;latencies=[];tick=0;placed=False;grasp=False
+    signals={};trackers=trackers_for(plan,eid,control_dt_s=float(model.opt.timestep)*b.decimation,env_index=env_index);state={};videos={};previous=None;latencies=[];tick=0;placed=False;grasp=False
     report=dict(env_index=env_index,success=False,category='max_steps',steps=0,first_grasp_post_tick=None,first_placement_post_tick=None,initial_snapshot=initial,policy_reset=True,physics_effect='not_started',recipe_sha256=plan.recipe_sha256)
     controls=dict(paused=False,steps=0,cancelled=False,marks=[],skipped=False)
     def sample(phase,t):
@@ -133,9 +133,9 @@ def run(plan,*,events,commands):
     summary={};cancelled=False
     try:
         write_experiment_manifest(plan, policy_record=bundle[3])
-        if plan.effective_settings['execution'].get('num_envs',1)>1:return rollout_parallel(plan,owner,model,b,kin,bundle,execution,events=events,commands=commands,benchmark=benchmark)
         attempts=history(owner.root)
         if len(attempts)>=execution['episodes']:raise ValueError('Cumulative evaluation attempts must exceed prior attempts')
+        if plan.effective_settings['execution'].get('num_envs',1)>1:return rollout_parallel(plan,owner,model,b,kin,bundle,execution,events=events,commands=commands,benchmark=benchmark)
         while len(history(owner.root))<execution['episodes']:
             number=max((a['attempt'] for a in history(owner.root)),default=0)+1;segment=owner.segment('evaluation-'+str(number));claim=owner.claim_attempt(segment)
             started=time.perf_counter()

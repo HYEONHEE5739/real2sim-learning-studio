@@ -32,8 +32,10 @@ def evaluation_execution(plan,execution,record):
 
 
 
-def trackers_for(plan,eid,*,env_index=0):
-    return {role.split('.',1)[1]:plan.tasks.functions[b.name].callable(params=b.params,episode={'episode_id':eid,'env_index':env_index,'control_dt_s':1/30}) for role,b in plan.function_bindings.items() if b.kind=='tracker'}
+def trackers_for(plan,eid,*,control_dt_s,env_index=0):
+    episode={'episode_id':eid,'env_index':env_index,'control_dt_s':control_dt_s}
+    return {role.split('.',1)[1]:plan.tasks.functions[b.name].callable(params=b.params,episode=episode.copy())
+            for role,b in plan.function_bindings.items() if b.kind=='tracker'}
 
 
 

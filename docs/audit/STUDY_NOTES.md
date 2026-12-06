@@ -437,3 +437,65 @@
 “공식 Trainer 로그가 두 번에 나뉘어 들어와도 한 줄로 복원해 `loss`와 gradient norm을 검사합니다. `2K`처럼 반올림된 번호는 출력 주기와 시작 스텝으로 해석합니다. NaN을 발견하면 자식 프로세스를 끊고, 이상이 처음 기록된 스텝보다 이른 완료 체크포인트를 봉인합니다. 판정은 Trainer가 실제로 출력한 지표를 근거로 합니다.”
 
 **검증 범위.** 지정 파일 36건과 신규 회귀 27건을 포함해 오프라인 집중 테스트 157건을 통과했다. 실물 평가 저장은 모의 장치와 MP4로 검증했다. 실제 HDF5·Parquet·PyAV 사용과 공식 학습 로그·체크포인트 처리까지 확인했다. 추가 시험에서 필요한 과거 외부 픽스처의 누락과 기존 Curation 입력 계약 충돌이 확인돼 해당 사례의 통과는 확인하지 못했다. 외부 영상의 1 ms CFR 수용은 Workbench 변환과 리뷰에서 확인했다. 영상 변환 후 공식 LeRobot 학습 루프에서의 재생까지는 시험하지 않았다.
+
+## P0-09 · 시뮬레이션 실행 경계, 배치와 Native 기록
+
+### 1. 구현 상세
+
+**Isaac 병렬 실행과 자원 수명.** Isaac Lab의 `ManagerBasedEnv`는 여러 환경을 한 번에 PhysX로 스텝한다. 한 환경의 Python 제너레이터는 스텝 전 관측을 기록하고 모델 라디안 6축 목표를 넘긴 뒤, 그 목표가 실제 적용되면 스텝 후 상태를 기록한다. 인코더나 실행 코드가 예외를 던지면 실패 시도와 원인을 Native에 저장하고 예외를 워커로 전달한다. 다른 환경의 진행 중 스트림도 닫는다. 환경별 IK는 실행 중인 `env.cfg.workbench_inputs['robot_urdf']`에 바인딩한다. 평가의 `ExitStack`은 Env를 닫은 뒤 임시 USD 레이어와 Native 작성자 락을 순서대로 정리한다. [Isaac DataGen](../../robot_learning_workbench/src/robot_learning_workbench/engines/isaac/datagen.py) · [Isaac 평가](../../robot_learning_workbench/src/robot_learning_workbench/engines/isaac/evaluation.py) · [Isaac Source](../../robot_learning_workbench/src/robot_learning_workbench/engines/isaac/source.py)
+
+**초기 배치와 충돌.** Recipe 선택으로 생성하는 물체는 Scene의 `spawn: recipe`와 상위 물체의 활성 여부를 따른다. Isaac 배치 검사도 USD 조립과 동일한 `present_objects()`로 현재 존재하는 물체만 장애물로 사용한다. `random_workspace`에서 지지면과 배경을 빼는 기존 규칙은 해당 함수의 검사에만 적용한다. 같은 Recipe에서 `fixed_xy`로 놓는 다른 물체는 배경·작업면의 실제 충돌 검사를 거친다. 배치 근거에는 로컬 좌표, 월드 변환, 엔진에 적용된 값과 검사 결과가 남는다. Isaac의 float32 실제 payload도 월드 기준으로 환산해 검사한다. [배치 공통 코드](../../robot_learning_workbench/src/robot_learning_workbench/tasks/placement.py) · [MuJoCo Source](../../robot_learning_workbench/src/robot_learning_workbench/engines/mujoco/source.py)
+
+**제어 주기와 데이터.** MuJoCo에서는 `timestep × decimation`, Isaac에서는 `env.step_dt`가 초 단위 제어 주기다. 두 엔진에서 트래커 생성 시 그 값을 전달한다. 30 Hz 설정을 유지하면서 부동소수점 오차에는 상대 허용치 `1e-9`를 적용한다. 공용 HDF5 레코더는 스텝 전 6축 위치와 속도를 `obs/policy/joint_pos`, `obs/policy/joint_vel`에 저장하고 목표값은 `joint_targets`에 기록한다. DataGen의 스텝 후 접촉 여부는 `states/finger_contact`의 좌·우 불리언 2개다. Isaac은 기존 월드 접촉력 진단도 유지한다. Annotation은 공용 발행기에서 원본 에피소드의 `source_metadata`와 `source_lineage`를 함께 기록한다. [공용 기록](../../robot_learning_workbench/src/robot_learning_workbench/data/recording.py) · [Native 발행](../../robot_learning_workbench/src/robot_learning_workbench/data/publication.py) · [StableGrasp](../../robot_learning_workbench/src/robot_learning_workbench/tasks/pick_place.py)
+
+**Prepare·Run·리뷰.** Recipe의 `PreparedRun.code_identity`에 진행 집계와 Mimic 참조 코드의 SHA-256을 포함한다. 시작 단계는 Scene 프로젝트 또는 패키지와 입력 Dataset 각각의 경계를 해석한 뒤 출력과 실행 기록의 위치를 검사한다. 사라진 이전 실행 폴더를 가리키는 예약은 Linux `flock`으로 Native 작성자가 비활성임을 확인한 경우에만 재개한다. Launcher의 인계 기록이 있으면 Launcher 자체의 종료 코드로 실행 자식의 상태를 덮어쓰지 않는다. MuJoCo 배치 미리보기는 두 번째 Scene을 그리기 전에 이전 EGL 렌더러를 닫는다. [Prepare](../../robot_learning_workbench/src/robot_learning_workbench/recipe.py) · [Run](../../robot_learning_workbench/src/robot_learning_workbench/run.py) · [배치 미리보기](../../robot_learning_workbench/src/robot_learning_workbench/engines/mujoco/placement_worker.py)
+
+### 2. 무슨 문제가 있었나
+
+| 이슈 | 독립 판정 | 원인과 재현 |
+| --- | --- | --- |
+| `BUG-021` | **ACCEPTED** | Isaac DataGen의 env 0 인코더 예외가 일반 배치 실패처럼 처리돼 다른 시도가 계속될 수 있었다. 회귀 테스트는 실패 기록 2건을 남기고 원 예외를 상위로 전달하는지 확인했다. |
+| `BUG-022` | **ACCEPTED** | Sim Eval의 `env.close()`에 도달하기 전에 활성 `static.usda`가 삭제됐다. 초기화·종료 예외를 주입해 레이어가 Env 종료 시점까지 존재하고 마지막에 락을 반환하는지 확인했다. |
+| `BUG-023` | **ACCEPTED** | Isaac의 물성 목록에는 비활성 물체도 들어 있다. 물성 목록 전체를 장애물로 사용해 실제로 비어 있는 블록 위치를 거절했다. |
+| `BUG-024` | **ACCEPTED** | 병렬 평가가 존재하지 않는 설정 속성 대신 원시 Recipe 설정을 다시 읽었다. 평가·DataGen·기록 Source의 환경별 IK를 실행 Env의 URDF에 연결했다. |
+| `BUG-025` | **ACCEPTED** | Scene 프로젝트 입력의 경계를 한 단계 넓게 잡아 형제 출력까지 차단했다. Merge 입력 튜플에서는 입력 내부 출력이 예약 전에 걸리지 않았다. |
+| `BUG-043` | **ACCEPTED** | 진행 모듈이 SHA 사전 생성 뒤 목록에 추가됐고, `generation/reference/`가 빠져 있었다. |
+| `BUG-044` | **PARTIAL** | 최신 `num_episodes` Recipe의 배치 실패 조기 종료, Fixed 배치 근거 누락, 혼합 배치의 장애물 필터, MuJoCo 병렬 누적 예산을 수정했다. 구형 `target_successes` Isaac Random의 fresh worker당 1회 정책 변경은 문서화된 동작이라 **REJECTED**로 판정했다. [Random 실행 규칙](../random-placement-horizontal.md) |
+| `BUG-045` | **ACCEPTED** | `1/210 × 7`과 `1/30`의 한 ULP 차이로 30 Hz 설정을 거부했다. 회귀에서 0.20초의 StableGrasp 래치와 실제 MuJoCo 수집 3프레임을 확인했다. |
+| `BUG-046` | **ACCEPTED** | MuJoCo의 스텝 전 속도, Isaac DataGen의 좌·우 접촉, Isaac Annotation의 원 Source 메타데이터가 누락됐다. |
+| `BUG-047` | **PARTIAL** | EGL 재열기, 관측 가능한 초기 워커 종료, 삭제된 Resume 예약, 이미 관측한 Task 모듈의 변경, 상대·심볼릭 경로를 수정했다. 자식 인계와 종료 관측자가 모두 불명인 경우는 `unknown`을 유지한다. Registry가 처음 보기 전에 외부에서 실행한 모듈 소스의 과거 바이트는 복원하지 않는다. |
+
+### 3. 설계 의도와 트레이드오프
+
+- **배치 실패와 실행 실패를 다르게 처리한다.** 모양상 들어가지 않는 시작 후보는 한 번의 실패로 기록하고 최신 Recipe의 남은 예산을 사용한다. 인코더나 SDK 예외에서는 상태를 신뢰할 수 없으므로 작업을 종료한다. 둘 다 저장된 시도 기록에 원인이 남는다.
+- **실제 조립 상태를 조회한다.** 이미 실행 중인 환경에 바인딩된 URDF와 활성 목록을 재사용하면 원시 Recipe를 두 번째 해석하면서 생기는 차이를 막을 수 있다. 위치 검사는 각 함수에 적용되는 지지면·충돌 계약을 따른다.
+- **기록 필드는 의미가 같은 경우에 공유한다.** 위치와 속도는 같은 스텝 전 관측에 속하고 좌·우 접촉은 같은 스텝 후 상태에 속한다. 엔진이 제공하는 Isaac 접촉력의 진단값을 MuJoCo용 임의 수치로 채우지 않는다.
+- **종료와 소스의 증거를 보존한다.** 워커를 실제로 기다린 프로세스가 기록한 종료 코드만 사용한다. Registry는 첫 관측 해시와 달라진 Task 모듈을 같은 프로세스에서 갱신하지 않는다. 이미 만들어진 Registry가 옛 함수와 새 전역 상태를 함께 쓰는 위험을 피한다. [작업 등록기](../../robot_learning_workbench/src/robot_learning_workbench/tasks/registry.py)
+
+### 4. 변경 전과 후의 흐름
+
+| 경로 | 변경 전 | 변경 후 |
+| --- | --- | --- |
+| Isaac 병렬 실패 | 제너레이터 예외 → 실패 시도 기록 → 다음 시도 | 예외 → 실패 시도 기록 → 동료 스트림 종료 → 워커 실패 |
+| 배치 검사 | 전체 물성 목록이나 전역 역할 필터 → 배치 | 실제 생성된 물체와 함수별 규칙 → 후보 및 엔진 payload 검사 → 배치 |
+| 기록 | 엔진별 누락된 관측·계보 → 분석에서 분기 | 공용 스텝 전 속도·스텝 후 접촉·Source 메타데이터 → Native 저장 |
+| 실행 경계 | Setup 착수 또는 새 출력 생성 후 경계 발견 | 경로 정규화와 입력 경계 확인 → 예약 → 워커 인계 및 실제 종료 관측 |
+
+### 5. 핵심 개념
+
+- **벡터 환경** — 같은 시뮬레이터에서 여러 환경의 목표를 모아 하나의 물리 스텝으로 처리한다. 각 슬롯의 관측·명령·실패를 따로 기록해야 한다.
+- **ULP** — 부동소수점으로 표현되는 이웃 숫자 사이의 한 단계다. 30 Hz를 만드는 산식이 다르더라도 스텝 시간의 아주 작은 표현 오차가 생길 수 있다.
+- **Pre-step과 Post-step** — 제어 목표를 만들 때 본 관측과 적용한 뒤 실제로 일어난 상태를 구분하는 시점이다. 학습과 성공 판정이 같은 프레임의 다른 의미를 혼동하지 않게 한다.
+- **종료 상태와 인계** — Launcher와 실행 자식은 서로 다른 프로세스다. 누가 해당 프로세스를 관측했는지 확인하면 종료 코드와 시뮬레이션 결과를 혼동하지 않는다.
+
+### 6. 면접 예상 질문과 30초 답변
+
+**Q. 동일 Recipe가 MuJoCo와 Isaac에서 다른 위치를 거절한 이유는 무엇이었나요?**
+
+“Isaac 배치 검사가 실행 중인 물체 대신 패키지에 물성이 정의된 물체 전체를 봤습니다. USD 조립과 배치 검사의 활성 판정을 같은 함수로 통일하고, Random 작업판 배치의 예외는 그 함수가 사용하는 장애물 검사에 한정했습니다. 그래서 실제로 존재하는 충돌체만 검사하면서 Fixed 배치의 충돌 보호를 유지했습니다.”
+
+**Q. 병렬 시뮬레이션에서 환경 하나가 실패하면 다른 환경은 어떻게 되나요?**
+
+“배치 후보가 불가능하면 해당 시도를 실패로 기록합니다. 인코더나 시뮬레이터 실행 예외가 발생하면 해당 시도를 봉인하고 다른 슬롯의 진행 중 스트림을 닫은 뒤 워커에도 같은 오류를 전달합니다. 평가 종료 시에는 USD 레이어를 읽고 있는 Env를 먼저 닫고 임시 파일과 Native 락을 정리합니다.”
+
+**검증 범위.** 지정 7개 파일 175건과 신규 회귀 37건을 포함한 오프라인 집중 테스트 394건을 통과했다. 실제 MuJoCo 스텝과 EGL 렌더, OpenUSD, 오프스크린 Qt, HDF5 발행 및 로컬 자식 프로세스 종료를 확인했다. Isaac의 실패 전파와 자원 정리, 병렬 환경별 호출은 모의 환경에서 확인했다. 실제 Isaac Kit·PhysX와 물리 로봇 구동은 이번 검증 범위에 포함되지 않았다.

@@ -9,13 +9,12 @@ from .state import initial_state,restore_episode,read_sample,validate_initial,_m
 from .mdp import apply_joint_targets,validate_targets
 from robot_learning_workbench.data.recording import add_initial
 from robot_learning_workbench.commands import control_commands, step_completed
-from robot_learning_workbench.data.publication import publish_event
-from robot_learning_workbench.tasks.evaluation import accept_annotation
+from robot_learning_workbench.data.publication import publish_annotation
+from robot_learning_workbench.tasks.evaluation import accept_annotation, trackers_for
 from robot_learning_workbench.data.recording import recorded_initial, validate_recording, validate_source_ranges
 from ...data.native import native_api,open_native,load_catalog,NativeRun
 from ...data.video import AsyncVideoWriter
 from ...data.recording import record_metrics
-from ...data.lineage import source_reference
 
 
 def task_sample(env,plan,phase,tick,episode_id,signals,*,env_index=0):
@@ -81,9 +80,8 @@ def replay_steps(plan,env,source,segment,*,source_execution,events,commands,env_
     targets=recorded.data['joint_targets'].numpy();goals=recorded.data['obs']['datagen_info']['target_eef_pose']['tool0'].numpy()
     bounds=np.broadcast_to(env.cfg.workbench_joint_limits_rad,(len(targets),6,2));applied_targets=validate_targets(targets,bounds)
     ep=native_api()[0]();ep.seed=recorded.seed;add_initial(ep,initial_state(env,env_index,relative=True))
-    base=np.asarray(env.cfg.workbench_inputs['profile']['robot_base']['T_world']);signals={};trackers={};eid=source.episode_id
-    for role,binding in plan.function_bindings.items():
-        if binding.kind=='tracker':trackers[role.split('.',1)[1]]=plan.tasks.functions[binding.name].callable(params=binding.params,episode={'episode_id':eid,'env_index':env_index,'control_dt_s':env.step_dt})
+    base=np.asarray(env.cfg.workbench_inputs['profile']['robot_base']['T_world']);signals={};eid=source.episode_id
+    trackers=trackers_for(plan,eid,control_dt_s=env.step_dt,env_index=env_index)
     controls=dict(paused=False,steps=0,cancelled=False,marks=[],skipped=False);videos={};previous=None;first=None;trace=[];tick=0
     acceptance=plan.function_bindings['acceptance']
     start=task_sample(env,plan,'episode_start',0,eid,signals,env_index=env_index);update_signals(plan,start,trackers,signals);record_metrics(ep,metrics(plan,start),'episode_start')
@@ -132,6 +130,15 @@ def validate_source(catalog):
     if not catalog.episodes:raise ValueError('Nonempty complete Source episodes required')
 
 
+def _publish_replay(owner,seg,claim,ep,media,report,catalog,source,events):
+    report={name:value for name,value in report.items() if name!='trace'}
+    if ep is not None:
+        report['restore_policy']='fixed robot base from Scene; observed root telemetry preserved; joints and object state restored'
+    else:
+        for path in seg.folder.glob('*.mp4'):path.unlink()
+    return publish_annotation(owner,seg,claim,ep,media,report,catalog,source,events)
+
+
 def run(plan,*,events,commands):
     import tempfile
     from isaaclab.envs import ManagerBasedEnv
@@ -164,14 +171,8 @@ def run(plan,*,events,commands):
                         if isinstance(error,TargetRejected):
                             seg.record_attempt(claim,status='failure',diagnostics={'category':'action_safety_rejection',**error.diagnostics});seg.commit()
                         raise
-                    summary={k:v for k,v in report.items() if k not in ('trace','source_initial_state')};reports.append(summary)
-                    if ep is not None:
-                        eid='annotation-'+str(index);seg.write_episode(ep,episode_id=eid,metadata={**{k:v for k,v in report.items() if k!='trace'},'restore_policy':'fixed robot base from Scene; observed root telemetry preserved; joints and object state restored','source_lineage':source_reference(catalog,source)},media=media)
-                        for p in media.values():Path(p).unlink()
-                        seg.record_attempt(claim,status='success',episode_id=eid,diagnostics=summary);seg.commit();saved+=1;publish_event(owner.root,eid,events)
-                    else:
-                        for p in seg.folder.glob('*.mp4'):p.unlink()
-                        seg.record_attempt(claim,status='cancelled' if report['status']=='cancelled' else 'failure',diagnostics=summary);seg.commit()
+                    accepted,summary=_publish_replay(owner,seg,claim,ep,media,report,catalog,source,events)
+                    saved+=int(accepted);reports.append(summary)
                     if report['status']=='cancelled':cancelled=True;break
             return StageResult('cancelled' if cancelled else 'completed',(str(plan.output_path),),saved,attempt_result_summary(owner, {'attempts':len(reports),'reports':reports}))
         finally:
@@ -200,14 +201,9 @@ def replay_vector(plan,owner,env,catalog,*,events,commands):
                 seg,claim,source=pending.pop(i);streams.pop(i);ready.pop(i,None)
                 if isinstance(result,Exception):
                     seg.record_attempt(claim,status='failure',diagnostics={'env_index':i,'reason':str(result),'effect':getattr(result,'effect','unknown')});seg.commit();raise result
-                ep,media,report=result;report['env_index']=i;summary={k:v for k,v in report.items() if k not in ('trace','source_initial_state')};reports.append(summary)
-                if ep is not None:
-                    eid='annotation-'+str(claim['attempt']-1);seg.write_episode(ep,episode_id=eid,metadata={**{k:v for k,v in report.items() if k!='trace'},'source_lineage':source_reference(catalog,source)},media=media)
-                    for p in media.values():Path(p).unlink()
-                    seg.record_attempt(claim,status='success',episode_id=eid,diagnostics=summary);saved+=1
-                else:seg.record_attempt(claim,status='cancelled' if report['status']=='cancelled' else 'failure',diagnostics=summary)
-                seg.commit()
-                if ep is not None:publish_event(owner.root,eid,send)
+                ep,media,report=result;report['env_index']=i
+                accepted,summary=_publish_replay(owner,seg,claim,ep,media,report,catalog,source,send)
+                saved+=int(accepted);reports.append(summary)
                 cancelled|=report['status']=='cancelled'
                 if not cancelled:schedule(i)
             if cancelled:break

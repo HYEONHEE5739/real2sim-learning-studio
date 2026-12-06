@@ -380,3 +380,15 @@ def test_empty_declaration_module_still_has_source_identity(task_module):
     registry=load_registry((name,))
     assert not registry.functions
     assert str(__import__('pathlib').Path(sys.modules[name].__file__).resolve()) in registry.source_sha256
+
+
+def test_changed_task_module_is_not_revalidated_from_old_import_cache(task_module):
+    name = task_module()
+    first = load_registry((name,))
+    assert first.functions['test.check'].params_type().threshold == 0.03
+    assert load_registry((name,)).functions['test.check'].callable is first.functions['test.check'].callable
+
+    task_module(MODULE.replace('0.03', '0.08'))
+    with pytest.raises(TaskError, match='restart') as exc:
+        load_registry((name,))
+    assert exc.value.code == 'TASK_IMPORT_ERROR'

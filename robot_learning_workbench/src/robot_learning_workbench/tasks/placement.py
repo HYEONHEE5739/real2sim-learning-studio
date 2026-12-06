@@ -673,6 +673,7 @@ FUNCTIONS.update({
 
 
 WORKSPACE_RULE = 'workspace_entropy_v1'
+_WORKSPACE_IGNORED_ROLES = ('reference_robot', 'background', 'workspace')
 
 
 @dataclass(frozen=True)
@@ -758,7 +759,7 @@ def _validate_workspace_params(params,scene):
     if np.any(low>=high):raise ValueError('No positive-area workspace remaining for object footprint')
     others={};errors={}
     for name,obj in objects.items():
-        if name==params.object or name==support_id or obj['role'] in ('reference_robot','background','workspace'):continue
+        if name==params.object or name==support_id or obj['role'] in _WORKSPACE_IGNORED_ROLES:continue
         try:others[name]=_workspace_parts(scene,name)
         except (ValueError,KeyError,TypeError) as error:errors[name]=str(error)
     context=dict(parts=parts,rotation=rotation,bounds=(low,high),support_pose=support_pose,other_parts=others,other_errors=errors,
@@ -831,13 +832,18 @@ def workspace_reset_poses(plan: "PreparedRun",occupied_world: Mapping[str,np.nda
     return plan_reset_poses(plan, occupied_world, order=order)
 
 
+def _workspace_obstacles(context, occupied):
+    return ((name, pose) for name, pose in occupied.items()
+            if name != context['support_id'] and context['roles'].get(name) not in _WORKSPACE_IGNORED_ROLES)
+
+
 def _placement_occupied(scene, params, occupied_world, world_from_frame):
     inverse = np.linalg.inv(world_from_frame)
     context = getattr(params, '_context', None) or {}
     if isinstance(params, (ContactParams, PlacementParams)):
         return {n: inverse @ pose for n, pose in occupied_world.items() if n not in context['support_objects']}
     if isinstance(params, WorkspaceParams):
-        return {n: inverse @ pose for n, pose in occupied_world.items() if n != context['support_id']}
+        return {n: inverse @ pose for n, pose in _workspace_obstacles(context, occupied_world)}
     return {n: inverse @ pose for n, pose in occupied_world.items() if scene.scene['objects'][n]['role'] == 'task_object'}
 
 
@@ -917,8 +923,8 @@ def validate_workspace_payload(plan: "PreparedRun",poses_world: list[tuple[str,n
         if np.any(local[:,:2]<support_vertices[:,:2].min(axis=0)) or np.any(local[:,:2]>support_vertices[:,:2].max(axis=0)):
             _fail('INVALID_PLACEMENT',name,'Native pose payload outside actual support',stage='native_payload',applied=False)
         footprint=_hull(vertices[:,:2])
-        for other,value in actual.items():
-            if other in (name,context['support_id']):continue
+        for other,value in _workspace_obstacles(context, actual):
+            if other == name:continue
             if other not in context['other_parts']:
                 _fail('INVALID_PLACEMENT',name,'Unverified native payload obstacle',occupied_object_id=other,applied=False)
             local=inverse@value;v=np.concatenate(context['other_parts'][other])@local[:3,:3].T+local[:3,3]

@@ -37,6 +37,8 @@ def record_frame(episode,sample,target_pose,target,*,time_s,requested=None,signa
         add('commands/saturation_mask',np.asarray(info['saturation_mask'],dtype=np.bool_))
         add('commands/saturation_delta_rad',np.asarray(info['delta_rad'],dtype=np.float64))
     add('obs/timestamp',np.array([time_s],dtype=np.float64));add('obs/policy/joint_pos',sample['joint_positions'])
+    if 'joint_velocities' in sample:
+        add('obs/policy/joint_vel',sample['joint_velocities'])
     add('obs/policy/ee_state',pose7(sample['eef_pose']))
     add('obs/datagen_info/eef_pose/tool0',sample['eef_pose'].astype(np.float32))
     add('obs/datagen_info/target_eef_pose/tool0',target_pose.astype(np.float32))

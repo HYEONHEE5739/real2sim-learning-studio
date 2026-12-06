@@ -129,11 +129,10 @@ def replay_episode(plan,model,data,b,source,segment,*,events,commands,env_index=
     targets=values['joint_targets'].numpy();goals=values['obs']['datagen_info']['target_eef_pose']['tool0'].numpy()
     applied_targets=np.stack([command_target(target,b) for target in targets])
     eid=source.episode_id;controls=dict(paused=False,steps=0,cancelled=False,marks=[],skipped=False)
-    trackers={};signals={};videos={};previous=None;first_grasp=None;trace=[]
+    from ...tasks.evaluation import trackers_for
+    trackers=trackers_for(plan,eid,control_dt_s=float(model.opt.timestep)*b.decimation,env_index=env_index)
+    signals={};videos={};previous=None;first_grasp=None;trace=[]
     episode=native_api()[0]();episode.seed=recorded.seed;add_initial(episode,initial_arrays(model,data,b))
-    context={'episode_id':eid,'env_index':env_index,'control_dt_s':1/30}
-    for role,binding in plan.function_bindings.items():
-        if binding.kind=='tracker':trackers[role.split('.',1)[1]]=plan.tasks.functions[binding.name].callable(params=binding.params,episode=context)
     acceptance=plan.function_bindings['acceptance']
     def sample(phase,tick):
         row=read_sample(model,data,b,phase,tick,episode_id=eid,env_index=env_index,object_id=contact_object(plan));row['signals']=dict(signals)

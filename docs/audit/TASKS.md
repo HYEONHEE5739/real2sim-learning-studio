@@ -145,7 +145,7 @@
   - `BUG-049`의 관리형 `test` 분할 추가 제안은 현재 `train/val` 계약을 근거로 `REJECTED`로 판정했다. [P0-08 학습 노트](STUDY_NOTES.md#p0-08--데이터-발행-검증-세트-독립성-학습-체크포인트)
 
 ### P0-09. Isaac/MuJoCo 시뮬레이션 엔진·Run·Recipe 버그 및 패리티 수정
-- [ ] **관련 Issue:** `BUG-021`, `BUG-022`, `BUG-023`, `BUG-024`, `BUG-025`, `BUG-043`, `BUG-044`, `BUG-045`, `BUG-046`, `BUG-047`
+- [x] **관련 Issue:** `BUG-021`, `BUG-022`, `BUG-023`, `BUG-024`, `BUG-025`, `BUG-043`, `BUG-044`, `BUG-045`, `BUG-046`, `BUG-047`
 - **수정 대상 파일:**
   - `robot_learning_workbench/src/robot_learning_workbench/engines/isaac/{datagen,evaluation,source,annotation}.py`
   - `robot_learning_workbench/src/robot_learning_workbench/engines/mujoco/{source,evaluation,placement_worker}.py`
@@ -157,6 +157,8 @@
 - **선행 조건:** `P0-05`와 `run.py` 병합 주의
 - **완료 검증 테스트:**
   - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_simulation_evaluation.py --test robot_learning_workbench/tests/test_task_objects.py --test robot_learning_workbench/tests/test_pick_place.py --test robot_learning_workbench/tests/test_recipe_preparation.py --test robot_learning_workbench/tests/test_run_claims.py --test robot_learning_workbench/tests/test_worker_exit_status.py --test robot_learning_workbench/tests/test_scene_migration.py`
+  - 지정 파일 175건 및 신규 회귀 37건을 포함한 집중 테스트 394건과 `git diff --check` 통과.
+  - 구형 Isaac Random의 fresh worker당 1회 동작과 종료 관측 근거가 없는 경우의 `unknown` 판정을 유지했다. [P0-09 학습 노트](STUDY_NOTES.md#p0-09--시뮬레이션-실행-경계-배치와-native-기록)
 
 ### P0-10. `scene_contract`, 패키징 의존성, ROS 2 `rosbag_bridge`, SimVLA `image_mask` 및 로봇 세션 핸들 정리
 - [ ] **관련 Issue:** `BUG-033`, `BUG-035`, `BUG-041`, `BUG-042`, `BUG-052`

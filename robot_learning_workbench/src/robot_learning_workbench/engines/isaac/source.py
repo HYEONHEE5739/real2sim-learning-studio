@@ -9,7 +9,7 @@ import time
 import numpy as np
 from .state import initial_state,read_sample
 from .mdp import apply_joint_targets,validate_targets
-from robot_learning_workbench.data.recording import record_frame as _record_frame, add_initial, command_summary
+from robot_learning_workbench.data.recording import record_frame, add_initial, command_summary
 from robot_learning_workbench.commands import control_commands, step_completed
 from robot_learning_workbench.data.publication import publish_event,source_progress
 from robot_learning_workbench.robot.configuration import create_leader
@@ -20,12 +20,6 @@ from ...data.video import AsyncVideoWriter
 def validate_settings(settings):
     physics=settings.get('isaac',{'physics_timestep_s':1/300,'decimation':10})
     if not np.isclose(physics['physics_timestep_s']*physics['decimation'],1/30):raise ValueError('Isaac collection needs explicit 30Hz control settings')
-
-
-def record_frame(episode,sample,target_pose,target,*,time_s,base,requested=None,signals=None,previous_pose=None,command_requested=None,command_limits=None):
-    import torch
-    _record_frame(episode,sample,target_pose,target,time_s=time_s,base=base,requested=requested,signals=signals,previous_pose=previous_pose,command_requested=command_requested,command_limits=command_limits)
-    episode.add('obs/policy/joint_vel',torch.from_numpy(sample['joint_velocities'].copy()))
 
 
 def pose_delta_action(previous,current,gripper):
@@ -50,7 +44,7 @@ def collection_steps(env,segment,kin,*,episode_id,frames,read_target,events,comm
     from ...tasks.evaluation import trackers_for
     from ...tasks.execution import contact_object,add_placement_points,recorded_signals,update_signals,metrics
     from ...data.recording import record_metrics
-    trackers=trackers_for(plan,episode_id,env_index=env_index)if plan else{};signals={}
+    trackers=trackers_for(plan,episode_id,control_dt_s=env.step_dt,env_index=env_index)if plan else{};signals={}
     controls=dict(paused=False,steps=0,cancelled=False,marks=[],skipped=False);videos={};previous=None;tick=0
     if plan:
         start=read_sample(env,env_index,'episode_start',0,episode_id=episode_id,object_id=contact_object(plan));add_placement_points(plan,start);update_signals(plan,start,trackers,signals);record_metrics(ep,metrics(plan,start),'episode_start')
@@ -127,6 +121,7 @@ def execution_contract(plan,settings):
     from ...data.native import file_sha256
     return dict(**({'single_task':plan.effective_settings['execution']['single_task']}if plan.effective_settings['execution'].get('single_task')else{}),**({'source_functions':{k:_plain(b)for k,b in plan.function_bindings.items()if b.kind!='placement'}}if any(b.kind!='placement'for b in plan.function_bindings.values())else{}),task_objects=list(plan.effective_settings.get('task_objects',plan.object_order)),stage=plan.stage,engine='isaac',scene_identity=_plain(plan.scene_identity),calibration=_plain(plan.scene.calibration),model_sha256=model_identity(plan.scene,settings),urdf_sha256=file_sha256(execution_inputs(plan.scene,settings)['robot_urdf']),
         model_config={k:v for k,v in settings.items() if k!='package_root'},active_objects=list(settings['active_object_ids']),static_environment=[name for name in present_objects(plan.scene.scene,settings['active_object_ids']) if name not in settings['active_object_ids']],partition='unpartitioned',
+        placements={role:_plain(binding) for role,binding in plan.function_bindings.items() if binding.kind=='placement'},
         task_code=_plain(plan.effective_settings['task_modules_sha256']),workflow_code=workflow_sources(plan.effective_settings['code_files']),
         rng_policy='entropy_placement_per_call_v1',recording=dict(position_target_policy='saturation_inward_v1',joint_targets_role='applied',joint_order=list(plan.scene.scene['robot']['joint_order']),units='m_rad_s',pose_frame='robot_base',observation_phase='pre_step',task_phase='post_step',
         **({'collection_units':['rad']*5+['fraction'], 'collection_gripper_endpoints_rad':[0.,float(np.deg2rad(100))],
@@ -152,11 +147,13 @@ def reset_placements(plan,env,*,env_index=0):
         return result
 
     workspace = uses_workspace_random(plan)
-    ignored_roles = ('reference_robot', 'background', 'workspace') if workspace else ('reference_robot',)
     occupied = {}
     scene = plan.scene.scene
-    for name, spec in env.cfg.workbench_inputs['compiled_physics']['objects'].items():
-        if name in plan.object_order or not spec.get('collision') or scene['objects'][name]['role'] in ignored_roles:
+    inputs = env.cfg.workbench_inputs
+    present = set(present_objects(scene, inputs['active_object_ids']))
+    for name, spec in inputs['compiled_physics']['objects'].items():
+        if (name in plan.object_order or not spec.get('collision')
+                or scene['objects'][name]['role'] == 'reference_robot' or name not in present):
             continue
         if name in initial['rigid_object']:
             occupied[name] = canonical(initial['rigid_object'][name]['root_pose'][0])
@@ -366,7 +363,6 @@ def collect_vector(plan,owner,env,kin,catalog,opts,*,events,commands):
     """Independent numerical Source streams, one official vector physics step."""
     from .mdp import advance_streams
     from .state import restore_episode
-    from .env_cfg import execution_inputs
     from robot_learning_workbench.commands import command_channels
     from robot_learning_workbench.data.recording import recorded_initial
     from ...generation.mimic import bind_kinematics
@@ -376,7 +372,7 @@ def collect_vector(plan,owner,env,kin,catalog,opts,*,events,commands):
     from ...robot.calibration import JOINTS
     n=env.num_envs
     if len(catalog.episodes)<n:raise ValueError('Multi-env Source needs at least env_num explicit Source streams')
-    urdf=execution_inputs(plan.scene,catalog.execution['model_config'])['robot_urdf']
+    urdf=env.cfg.workbench_inputs['robot_urdf']
     kinematics=[bind_kinematics(urdf,model_sha256=kin.model_sha256,joint_order=JOINTS) for _ in range(n)]
     baseline=[initial_state(env,i) for i in range(n)];polls,send=command_channels(commands,events,n,vector=True)
     count=len(load_catalog(owner.root).episodes);attempt=max((r['attempt'] for r in history(owner.root)),default=0);available=list(range(n));streams={};pending={};ready={};cancelled=False

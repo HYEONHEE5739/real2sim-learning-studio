@@ -53,6 +53,105 @@ def test_different_requests_cannot_reserve_same_output(tmp_path,monkeypatch):
     assert len(calls)==1
 
 
+def test_project_scene_input_allows_sibling_output(tmp_path, monkeypatch):
+    project = tmp_path / 'project'
+    project.mkdir()
+    (project / 'project.yaml').write_text('{}')
+    path = tmp_path / 'source.yaml'
+    path.write_text('''schema_version: 1
+stage: source
+engine: mujoco
+inputs: {scene: project}
+execution: {episodes: 1}
+output: {directory: demo}
+''')
+    req = w.StartRequest('scene-sibling', path, read_recipe(path).sha256, 'source', tmp_path / 'demo')
+    calls = []
+    monkeypatch.setattr(w.subprocess, 'Popen', lambda *args, **kwargs: calls.append(args))
+    handle = w.start(req)
+    assert len(calls) == 1 and w.read_status(handle.run_dir).status == 'prepared'
+
+
+@pytest.mark.parametrize('explicit_run_root', [False, True])
+def test_merge_refuses_output_inside_any_input_dataset(tmp_path, monkeypatch, explicit_run_root):
+    for name in ('source_a', 'source_b'):
+        (tmp_path / name).mkdir()
+    path = tmp_path / 'merge.yaml'
+    path.write_text('''schema_version: 1
+stage: merge
+inputs: {datasets: [source_a, source_b]}
+execution: {}
+output: {directory: source_b/outputs/merged}
+''')
+    output = tmp_path / 'source_b/outputs/merged'
+    req = w.StartRequest('merge-inside-input', path, read_recipe(path).sha256, 'merge', output)
+    monkeypatch.setattr(w.subprocess, 'Popen', lambda *args, **kwargs: pytest.fail('immutable input would be written'))
+    with pytest.raises(w.RunError, match='immutable input boundary') as exc:
+        w.start(req, run_root=tmp_path/'runs' if explicit_run_root else None)
+    assert exc.value.code == 'OUTPUT_EXISTS'
+    assert not output.parent.exists()
+
+
+@pytest.mark.parametrize('active_writer', [False, True])
+def test_resume_with_deleted_run_directory_checks_native_writer(tmp_path, monkeypatch, active_writer):
+    from robot_learning_workbench.data.native import NativeRun
+
+    project = tmp_path / 'inputs/project'
+    project.mkdir(parents=True)
+    path = tmp_path / 'source.yaml'
+    path.write_text('''schema_version: 1
+stage: source
+engine: mujoco
+inputs: {scene: inputs/project}
+execution: {resume: true, num_episodes: 1}
+output: {directory: datasets/demo}
+''')
+    output = tmp_path / 'datasets/demo'
+    req = w.StartRequest('resume-deleted-run', path, read_recipe(path).sha256, 'source', output)
+    calls = []
+    monkeypatch.setattr(w.subprocess, 'Popen', lambda *args, **kwargs: calls.append(args))
+    with NativeRun(output, {'stage': 'source', 'engine': 'mujoco'}):
+        reservation = w.output_reservation_path(output)
+        previous = {'run_dir': str(tmp_path / 'deleted-run')}
+        w._exclusive(reservation, previous)
+        if active_writer:
+            with pytest.raises(w.RunError, match='writer is still active'):
+                w.start(req)
+            assert not calls and w._read(reservation) == previous
+            return
+    handle = w.start(req)
+    assert len(calls) == 1 and w._read(reservation)['run_id'] == handle.run_id
+
+
+def test_resume_does_not_replace_reservation_for_corrupt_existing_run(tmp_path, monkeypatch):
+    from robot_learning_workbench.data.native import NativeRun
+
+    (tmp_path / 'project').mkdir()
+    path = tmp_path / 'source.yaml'
+    path.write_text('''schema_version: 1
+stage: source
+engine: mujoco
+inputs: {scene: project}
+execution: {resume: true, num_episodes: 1}
+output: {directory: datasets/demo}
+''')
+    output = tmp_path / 'datasets/demo'
+    with NativeRun(output, {'stage': 'source', 'engine': 'mujoco'}):
+        pass
+    existing = tmp_path / 'opaque-run'
+    existing.mkdir()
+    (existing / 'run.json').write_text('{')
+    reservation = w.output_reservation_path(output)
+    previous = {'run_dir': str(existing)}
+    w._exclusive(reservation, previous)
+    monkeypatch.setattr(w.subprocess, 'Popen', lambda *args, **kwargs: pytest.fail('unverified claimant would be launched'))
+    req = w.StartRequest('resume-corrupt-run', path, read_recipe(path).sha256, 'source', output)
+    with pytest.raises(w.RunError) as exc:
+        w.start(req)
+    assert exc.value.code == 'RUN_STATE_UNKNOWN'
+    assert w._read(reservation) == previous
+
+
 @pytest.mark.skipif(sys.platform!='linux',reason='Linux MuJoCo GL backends')
 @pytest.mark.parametrize(('env_num','configured','nvidia_ready','expected'),[
     (2,None,True,'egl'),

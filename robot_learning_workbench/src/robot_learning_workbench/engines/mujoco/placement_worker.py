@@ -37,29 +37,41 @@ def main():
     try:
         for line in sys.stdin:
             command={}
+            replacement=None
             try:
                 command=json.loads(line)
                 if command['op']=='open':
                     args=command['args']
-                    preview=PlacementPreview(load_revision(args['path'],args['revision']),args['objects'])
-                    result=dict(revision=preview.package.identity.revision,project=args['project'],
-                                surfaces=list(preview.surfaces),
-                                entries=[dict(id=name,role=spec['role'],editable=name in preview.editable)
-                                         for name,spec in preview.specs.items()])
+                    replacement=PlacementPreview(load_revision(args['path'],args['revision']),args['objects'])
+                    current=replacement
+                    result=dict(revision=current.package.identity.revision,project=args['project'],
+                                surfaces=list(current.surfaces),
+                                entries=[dict(id=name,role=spec['role'],editable=name in current.editable)
+                                         for name,spec in current.specs.items()])
+                    if preview is not None:
+                        preview.close()
+                        preview = None
                 else:
                     if preview is None:
                         raise ValueError('Scene Revision부터 여세요.')
                     handle(preview,command)
+                    current=preview
                     result={}
-                rgb=preview.draw()
+                rgb=current.draw()
                 buffer=BytesIO()
                 Image.fromarray(rgb).save(buffer,format='PNG',compress_level=1)
-                result.update(ok=True, state=preview.state(), image=base64.b64encode(buffer.getvalue()).decode('ascii'))
+                result.update(ok=True, state=current.state(), image=base64.b64encode(buffer.getvalue()).decode('ascii'))
+                if replacement is not None:
+                    preview=replacement
             except (ValueError, KeyError, IndexError, TypeError, OSError, RuntimeError) as error:
                 result=dict(ok=False,message=str(error),state=preview.state() if preview and command.get('op')!='open' else None)
+            finally:
+                if replacement is not None and replacement is not preview:
+                    replacement.close()
             print(json.dumps(result,allow_nan=False),flush=True)
     finally:
-        if preview:preview.close()
+        if preview is not None:
+            preview.close()
 
 
 if __name__=='__main__':

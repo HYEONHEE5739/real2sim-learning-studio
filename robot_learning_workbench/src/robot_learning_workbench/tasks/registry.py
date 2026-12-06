@@ -10,6 +10,7 @@ from pathlib import Path
 import types
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Callable, Literal, Union, get_args, get_origin, get_type_hints
+from weakref import WeakKeyDictionary
 
 import yaml
 
@@ -97,6 +98,10 @@ class TaskRegistry:
     functions: Mapping[str, FunctionSpec]
     source_sha256: Mapping[str, str]
     validators: Mapping[str, Callable]
+
+# Remember the first observed source for a loaded module without preventing it
+# from being garbage-collected. Replacing live code would invalidate older registries.
+_loaded_sources = WeakKeyDictionary()
 
 def _freeze(value):
     if isinstance(value, Mapping):
@@ -221,7 +226,13 @@ def _record_source(obj, sources, name):
         source = inspect.getsourcefile(obj)
         if source:
             path = Path(source).resolve()
-            sources[str(path)] = hashlib.sha256(path.read_bytes()).hexdigest()
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            module = obj if inspect.ismodule(obj) else inspect.getmodule(obj)
+            if module is not None:
+                first = _loaded_sources.setdefault(module, {}).setdefault(path, digest)
+                if first != digest:
+                    raise TaskError('TASK_IMPORT_ERROR', name, 'Task source changed after import; restart the process', str(path))
+            sources[str(path)] = digest
     except (OSError, TypeError) as exc:
         raise TaskError('TASK_IMPORT_ERROR', name, 'cannot identify Task source') from exc
 

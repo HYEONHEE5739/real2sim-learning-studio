@@ -13,7 +13,7 @@ import sys
 import threading
 import time
 import uuid
-from .recipe import RecipeError,Issue,read_recipe,verify_prepared_inputs,_plain,_bytes,_sha
+from .recipe import RecipeError,Issue,read_recipe,verify_prepared_inputs,_plain,_bytes,_sha,_resolve
 
 
 class RunError(RecipeError):pass
@@ -155,9 +155,14 @@ def _monitor(process,run_dir,*,execution_child=True):
     code=process.wait()
     try:
         current=_read(run_dir/'run.json')
-        # A starter also reaps its launcher. Only the actual execution PID may
-        # supply worker exit metadata (including direct legacy/test launches).
-        if not execution_child and current.get('worker_identity',{}).get('pid')!=process.pid:return code
+        if not execution_child:
+            worker_pid = (current.get('worker_identity') or {}).get('pid')
+            # After the durable handoff, the launcher cannot report the child's
+            # exit even if the child has not saved its identity yet.
+            if worker_pid != process.pid and (worker_pid is not None or any(
+                (run_dir / name).exists() for name in ('execution.launch', 'worker.claim', 'process_exit.json')
+            )):
+                return code
         if current['status'] not in ('completed','cancelled','failed'):
             _status(run_dir,'failed','terminal',error={'code':'WORKER_EXITED','message':f'worker exited with {code} before terminal record','issues':[],'effect':'unknown'})
     except (RunError,OSError):
@@ -174,14 +179,50 @@ def output_reservation_path(output):
     return output.parent / ('.workbench-output-' + _sha(str(output).encode()) + '.json')
 
 
+def _validate_output_boundaries(doc, output, run_root):
+    for key, value in doc.spec.inputs.items():
+        if key in ('repo_id', 'revision', 'scene_revision'):
+            continue
+        for item in value if isinstance(value, tuple) else (value,):
+            if item.startswith('hf://'):
+                continue
+            source = _resolve(doc, item)
+            boundary = source.parent if key == 'scene' and source.is_file() else source
+            if output.is_relative_to(boundary) or run_root.is_relative_to(boundary):
+                _fail('OUTPUT_EXISTS', 'output', 'immutable input boundary')
+
+
+def _validate_resume_reservation(reservation, output):
+    previous = Path(reservation['run_dir'])
+    try:
+        status = read_status(previous)
+    except RunError:
+        if previous.exists():
+            raise
+        from .data.native import DataError, _inactive
+        try:
+            with _inactive(output):
+                pass
+        except DataError as error:
+            if error.code != 'RUN_ACTIVE':
+                raise
+            _fail('OUTPUT_EXISTS', 'output', 'previous Native writer is still active')
+        except OSError as error:
+            raise RunError('RUN_STATE_UNKNOWN', str(output), 'cannot verify that the Native writer is inactive') from error
+    else:
+        if status.status not in ('completed', 'cancelled', 'failed', 'unknown'):
+            _fail('OUTPUT_EXISTS', 'output', 'reserved by another active run')
+
+
 def start(request,*,run_root=None):
     _identifier(request.request_id)
     req=replace(request,recipe_path=Path(request.recipe_path).resolve(),output_path=Path(request.output_path).absolute(),
         task_modules_path=Path(request.task_modules_path).resolve() if request.task_modules_path else None)
-    root=Path(run_root).absolute() if run_root else req.output_path.parent/'.workbench-runs'
+    root=Path(run_root).resolve() if run_root else req.output_path.resolve().parent/'.workbench-runs'
     claim=root/'requests'/(_sha(req.request_id.encode())+'.json');pre_doc=None
     if not claim.exists():
         pre_doc=read_recipe(req.recipe_path,expected_stage=req.expected_stage)
+        _validate_output_boundaries(pre_doc, req.output_path.resolve(), root)
     (root/'requests').mkdir(parents=True,exist_ok=True)
     payload=_sha(_bytes(req));run_id=uuid.uuid4().hex;run_dir=root/run_id
     try:fd=os.open(claim,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
@@ -208,11 +249,6 @@ def start(request,*,run_root=None):
             expected_engine='isaac' if doc.spec.engine=='isaaclab' else doc.spec.engine
             if existing.kind!='native' or existing.execution.get('stage')!=doc.spec.stage or existing.execution.get('engine')!=expected_engine:_fail('RESUME_INCOMPATIBLE','output','matching recording stage/engine required')
         if (doc.spec.objects or doc.spec.functions) and (req.task_modules_path is None or req.expected_modules_sha256 is None):_fail('TASK_MODULES_INVALID','task_modules','explicit list and expected bytes SHA required')
-        for key,value in doc.spec.inputs.items():
-            if key in ('repo_id','revision','scene_revision') or isinstance(value,tuple) or value.startswith('hf://'):continue
-            source=(doc.base_dir/value).resolve()
-            boundary=source.parent if key=='scene' else source if source.is_dir() else None
-            if boundary is not None and output.is_relative_to(boundary):_fail('OUTPUT_EXISTS','output','immutable input boundary')
         output.parent.mkdir(parents=True,exist_ok=True)
         reservation=output_reservation_path(output)
         with reservation.with_suffix('.lock').open('a+b') as reservation_lock:
@@ -221,8 +257,7 @@ def start(request,*,run_root=None):
                 old=_read(reservation)
                 if not appending:
                     _fail('OUTPUT_EXISTS','output','already reserved; choose a new output directory')
-                if read_status(old['run_dir']).status not in ('completed','cancelled','failed','unknown'):
-                    _fail('OUTPUT_EXISTS','output','reserved by another active run')
+                _validate_resume_reservation(old, output)
                 _atomic(reservation,info)
             else:_exclusive(reservation,info)
         for folder in ('commands','acks'):(run_dir/folder).mkdir()

@@ -2,10 +2,11 @@
 
 https://isaac-sim.github.io/IsaacLab/v2.3.0/source/api/lab/isaaclab.envs.html
 """
-from ...attempt_progress import attach_progress, attempt_result_summary
+from contextlib import ExitStack
 from pathlib import Path
 import time,resource,tempfile
 import numpy as np
+from ...attempt_progress import attach_progress, attempt_result_summary
 from .annotation import task_sample
 from .state import initial_state,restore_episode
 from .mdp import apply_joint_targets,validate_targets
@@ -38,7 +39,7 @@ def rollout_steps(plan,env,kin,bundle,segment,claim,*,events,commands,env_index=
     benchmark = benchmark if benchmark is not None else InferenceBenchmark()
     ep=native_api()[0]();ep.seed=claim['seed'];add_initial(ep,initial_state(env,env_index,relative=True))
     base=np.asarray(env.cfg.workbench_inputs['profile']['robot_base']['T_world']);bounds=np.array(env.cfg.workbench_joint_limits_rad)
-    signals={};trackers=trackers_for(plan,eid,env_index=env_index);state={};videos={};previous=None;latencies=[];tick=0;placed=False;grasp=False
+    signals={};trackers=trackers_for(plan,eid,control_dt_s=env.step_dt,env_index=env_index);state={};videos={};previous=None;latencies=[];tick=0;placed=False;grasp=False
     report=dict(env_index=env_index,initial_frame='scene_world',engine_env_origin=env.scene.env_origins[env_index].cpu().numpy().tolist(),success=False,category='max_steps',steps=0,first_grasp_post_tick=None,first_placement_post_tick=None,policy_reset=True,physics_effect='not_started',recipe_sha256=plan.recipe_sha256)
     controls=dict(paused=False,steps=0,cancelled=False,marks=[],skipped=False)
     def sample(phase,t):return task_sample(env,plan,phase,t,eid,signals,env_index=env_index)
@@ -122,15 +123,19 @@ def run(plan,*,events,commands):
     execution=evaluation_execution(plan,execution_contract(plan,settings),bundle[3]);previous=plan.resolved_inputs.get('resume_dataset')
     owner=resume_to(previous['path'],plan.output_path,execution) if previous else NativeRun(plan.output_path,execution)
     from ...tasks.evaluation import evaluation_provenance
-    owner.evaluation_provenance = evaluation_provenance(plan)
-    attach_progress(owner, events, plan.effective_settings['execution'].get('num_envs', 1), total_episodes=execution['episodes'])
     benchmark = InferenceBenchmark()
-    env=None;summary={};cancelled=False
-    try:
-        write_experiment_manifest(plan, policy_record=bundle[3])
-        if len(history(owner.root))>=execution['episodes']:raise ValueError('Cumulative evaluation attempts must exceed prior attempts')
-        with tempfile.TemporaryDirectory(prefix='isaac-evaluation-',dir=plan.output_path.parent) as temporary:
-            env=ManagerBasedEnv(cfg=build_env_cfg(plan.scene,settings,num_envs=plan.effective_settings['execution'].get('num_envs',1),runtime_directory=Path(temporary)/'runtime'));env.reset()
+    summary={};cancelled=False
+    with ExitStack() as resources:
+        resources.callback(owner.close)
+        owner.evaluation_provenance = evaluation_provenance(plan)
+        attach_progress(owner, events, plan.effective_settings['execution'].get('num_envs', 1), total_episodes=execution['episodes'])
+        try:
+            write_experiment_manifest(plan, policy_record=bundle[3])
+            if len(history(owner.root))>=execution['episodes']:raise ValueError('Cumulative evaluation attempts must exceed prior attempts')
+            temporary=resources.enter_context(tempfile.TemporaryDirectory(prefix='isaac-evaluation-',dir=plan.output_path.parent))
+            env=ManagerBasedEnv(cfg=build_env_cfg(plan.scene,settings,num_envs=plan.effective_settings['execution'].get('num_envs',1),runtime_directory=Path(temporary)/'runtime'))
+            resources.callback(env.close)
+            env.reset()
             benchmark.watch_cuda(env.device)
             if env.num_envs>1:return rollout_vector(plan,owner,env,kin,bundle,execution,events=events,commands=commands,benchmark=benchmark)
             reference=initial_state(env)
@@ -147,28 +152,22 @@ def run(plan,*,events,commands):
                 if fatal is not None:raise fatal
                 if report['category']=='cancelled':cancelled=True;break
             return StageResult('cancelled' if cancelled else 'completed',(str(owner.root),),len(load_catalog(owner.root).episodes),attempt_result_summary(owner, summary))
-    finally:
-        try:
+        finally:
             summary = benchmark.summary()
             summary['command_delivery_scope'] = 'native batched target application and physics step'
             atomic_json(owner.root/'inference_benchmark.json', summary)
-        finally:
-            try:
-                if env is not None:env.close()
-            finally:owner.close()
 
 
 def rollout_vector(plan,owner,env,kin,bundle,execution,*,events,commands,benchmark=None):
     from ...learning.policy import fork_policy_bundle
     from .mdp import advance_streams
     from .source import abort_streams
-    from .env_cfg import execution_inputs
     from robot_learning_workbench.commands import command_channels
     from ...generation.mimic import bind_kinematics
     from ...robot.calibration import JOINTS
     from ...run import StageResult
     n=env.num_envs;polls,send=command_channels(commands,events,n,vector=True);bundles=[fork_policy_bundle(bundle) for _ in range(n)]
-    urdf=execution_inputs(plan.scene,env.cfg.workbench_settings if hasattr(env.cfg,'workbench_settings') else plan.input_documents['engine_config'])['robot_urdf']
+    urdf=env.cfg.workbench_inputs['robot_urdf']
     kinematics=[bind_kinematics(urdf,model_sha256=kin.model_sha256,joint_order=JOINTS) for _ in range(n)];references=[initial_state(env,i) for i in range(n)]
     number=max((r['attempt'] for r in history(owner.root)),default=0);streams={};pending={};ready={};delivery_ms={};available=list(range(n));cancelled=False;summary={}
     try:

@@ -48,7 +48,7 @@ def collect_episode(model,data,b,segment,*,episode_id,frames,read_target,events,
     from ...tasks.evaluation import trackers_for
     from ...tasks.execution import contact_object,add_placement_points,recorded_signals,update_signals,metrics
     from ...data.recording import record_metrics
-    trackers=trackers_for(plan,episode_id,env_index=env_index)if plan else{};signals={}
+    trackers=trackers_for(plan,episode_id,control_dt_s=float(model.opt.timestep)*b.decimation,env_index=env_index)if plan else{};signals={}
     controls=dict(paused=False,steps=0,cancelled=False,marks=[],skipped=False)
     videos={};previous=None;fk=mujoco.MjData(model);count=0
     if plan:
@@ -141,7 +141,8 @@ def resolved_model_config(plan,recorded=None):
         values['active_object_ids']=list(active_objects(plan.scene.scene,plan.object_order,values['active_object_ids']))
     if isinstance(values.get('initial_joint_rad'),dict):values['initial_joint_rad']=[values['initial_joint_rad'][n]for n in JOINTS]
     cfg=ModelConfig(**values)
-    if cfg.width!=640 or cfg.height!=480 or cfg.physics_timestep_s*cfg.decimation!=1/30:raise ValueError('Side/Wrist 640x480 at 30Hz required')
+    if cfg.width!=640 or cfg.height!=480 or not np.isclose(cfg.physics_timestep_s*cfg.decimation,1/30,rtol=1e-9,atol=0):
+        raise ValueError('Side/Wrist 640x480 at 30Hz required')
     if plan.stage=='source' and not set(plan.object_order)<=set(cfg.active_object_ids):raise ValueError('Source placement objects must be active in the Model')
     return cfg
 
@@ -155,7 +156,6 @@ def reset_placements(plan,model,data,b):
     if not plan.object_order:
         return {}
     workspace = uses_workspace_random(plan)
-    ignored_roles = ('reference_robot', 'background', 'workspace') if workspace else ('reference_robot',)
     collision_bodies = set(model.geom_bodyid[(model.geom_contype != 0) | (model.geom_conaffinity != 0)])
 
     def body_pose(body):
@@ -166,7 +166,7 @@ def reset_placements(plan,model,data,b):
 
     occupied = {name: body_pose(body) for name, body in b.object_body_ids.items()
                 if name not in plan.object_order and body in collision_bodies
-                and plan.scene.scene['objects'][name]['role'] not in ignored_roles}
+                and plan.scene.scene['objects'][name]['role'] != 'reference_robot'}
     planner = workspace_reset_poses if workspace else plan_reset_poses
     poses, records = planner(plan, occupied)
     payloads = []
