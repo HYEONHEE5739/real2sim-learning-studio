@@ -41,6 +41,34 @@ def writer_ready():
     return os.getpid()
 
 
+def start_snapshot_writer(writer, *, timeout=30):
+    """Wait for the startup job or stop its owned process before unwinding."""
+    try:
+        writer.submit(writer_ready).result(timeout=timeout)
+    except BaseException as error:
+        try:
+            if kill_workers := getattr(writer, 'kill_workers', None):
+                kill_workers()
+            else:
+                # CPython < 3.14 does not expose pool termination. Take the
+                # owned handles before shutdown clears them.
+                workers = tuple((getattr(writer, '_processes', None) or {}).values())
+                try:
+                    for worker in workers:
+                        try:
+                            worker.kill()
+                        except ProcessLookupError:
+                            pass
+                finally:
+                    writer.shutdown(wait=False, cancel_futures=True)
+        except Exception as cleanup_error:
+            error.add_note(f'Capture save worker cleanup failed: {cleanup_error}')
+        if isinstance(error, TimeoutError):
+            raise TimeoutError(f'Capture save worker did not initialize within {timeout:g}s') from error
+        raise
+    return writer
+
+
 def save_snapshot(operation,*args,**kwargs):
     """Run the existing transaction in its persistent, single save owner."""
     if operation=='materials':

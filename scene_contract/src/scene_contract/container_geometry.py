@@ -54,6 +54,10 @@ def _mesh_edges(path, data):
                 or faces.ndim != 2 or faces.shape[1] != 3 or not len(faces)
                 or faces.dtype.kind not in 'iu' or faces.min() < 0 or faces.max() >= len(vertices)):
             raise ValueError('Invalid collision vertices or triangles')
+        binary_stl = vertices.dtype.kind == 'f' and vertices.dtype.itemsize == 4
+        vertices = vertices.astype(np.float64, copy=False)
+        # Each endpoint contributes at most half a float32 rounding step to an edge.
+        edge_noise = np.finfo(np.float32).eps * np.linalg.norm(np.max(np.abs(vertices), axis=0)) if binary_stl else 0.
         vertices, ids = np.unique(vertices, axis=0, return_inverse=True)
         faces = ids[faces]
         if len(vertices) < 4 or np.linalg.matrix_rank(vertices - vertices[0], tol=_EPS) != 3:
@@ -64,14 +68,25 @@ def _mesh_edges(path, data):
         if not np.all(use_count == 2) or len(np.unique(faces)) != len(vertices):
             raise ValueError('Collision part must be a closed surface')
         a, b, c = vertices[faces].transpose(1, 0, 2)
-        normal = np.cross(b - a, c - a)
+        first, second = b - a, c - a
+        normal = np.cross(first, second)
         length = np.linalg.norm(normal, axis=1)
         if np.any(length < _EPS ** 2):
             raise ValueError('Degenerate collision face')
-        for origin, axis in zip(a, normal / length[:, None]):
-            distance = (vertices - origin) @ axis
-            if distance.min() < -_EPS and distance.max() > _EPS:
-                raise ValueError('Collision part must be convex')
+        for origin, u, v, axis, area in zip(a, first, second, normal / length[:, None], length):
+            offset = vertices - origin
+            distance = offset @ axis
+            if distance.min() >= -_EPS or distance.max() <= _EPS:
+                continue
+            if edge_noise:
+                # Bound perturbations to det(u, v, offset) from quantized vertices.
+                # Thin triangles amplify plane error when we divide by their area.
+                first_order = area + np.linalg.norm(np.cross(u, offset), axis=1) + np.linalg.norm(np.cross(v, offset), axis=1)
+                higher_order = np.linalg.norm(u) + np.linalg.norm(v) + np.linalg.norm(offset, axis=1) + edge_noise
+                tolerance = np.maximum(_EPS, edge_noise * (first_order + edge_noise * higher_order) / area)
+                if not np.any(distance < -tolerance) or not np.any(distance > tolerance):
+                    continue
+            raise ValueError('Collision part must be convex')
         return vertices, edges
     except (ValueError, KeyError, TypeError, IndexError, AttributeError) as error:
         raise UnsupportedContainer(f'{path}: {error}') from error

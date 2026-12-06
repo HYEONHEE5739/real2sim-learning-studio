@@ -47,7 +47,8 @@ class FlowV1:
         # ========== Step 1: Get vision features ==========
         # Flatten images: [B, V, C, H, W] -> [B*V, C, H, W]
         flat_images = pixel_values.flatten(0, 1)
-        flat_mask = image_mask.view(-1).bool()
+        valid_view_mask = image_mask.bool()
+        flat_mask = valid_view_mask.flatten()
 
         # Get valid images
         valid_images = flat_images[flat_mask]  # [num_valid, C, H, W]
@@ -85,16 +86,12 @@ class FlowV1:
         full_image_features[flat_mask] = image_features
         full_image_features = full_image_features.view(B, V, num_patches, hidden_size)
 
-        # Count valid views per sample for proper concatenation
-        valid_per_sample = image_mask.sum(dim=1).int()  # [B]
-
         batch_inputs_embeds = []
         max_seq_len = 0
 
         for b in range(B):
             # Get valid image features for this sample
-            num_valid = valid_per_sample[b].item()
-            sample_image_feats = full_image_features[b, :num_valid]  # [num_valid, num_patches, D]
+            sample_image_feats = full_image_features[b, valid_view_mask[b]]  # [num_valid, num_patches, D]
             sample_image_feats = sample_image_feats.reshape(-1, hidden_size)  # [num_valid*num_patches, D]
 
             # Get text embeddings for this sample

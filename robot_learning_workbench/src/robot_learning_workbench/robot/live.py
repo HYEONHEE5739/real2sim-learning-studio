@@ -7,7 +7,7 @@ import time
 import numpy as np
 from ..data.native import DataError,atomic_json
 from .calibration import JOINTS,load_profile,mapper_from_scene
-from .devices import CameraReader,close_devices,DeviceError
+from .devices import CameraReader,camera_device_path,close_devices,DeviceError
 from .configuration import create_observer, execution_command_bounds, follower_observation, same_precision_device
 from .capture import observed_positions,Stability
 if TYPE_CHECKING:
@@ -57,8 +57,7 @@ def open_inputs(plan: 'PreparedRun') -> tuple['Follower',dict[str,CameraReader]]
         for name,settings in config.items():
             cfg=OpenCVCameraConfig(**settings)
             if (cfg.width,cfg.height)!=(640,480) or cfg.fps!=30:raise ValueError('Original RGB640x480/30FPS required')
-            path=Path('/dev/video'+str(cfg.index_or_path)) if isinstance(cfg.index_or_path,int) else Path(cfg.index_or_path)
-            paths.append(path.resolve());cameras[name]=CameraReader.from_config(cfg)
+            paths.append(camera_device_path(cfg.index_or_path));cameras[name]=CameraReader.from_config(cfg)
         if len(set(paths))!=2:raise ValueError('Side/Wrist cannot be the same camera')
     return device,cameras
 

@@ -34,3 +34,20 @@ def test_raw_sdk_observer_has_no_motor_write_or_precision_requirement(tmp_path):
     device=SimpleNamespace(bus=Bus());o=SDKObservation(device,{'role':'follower'},tmp_path/'cal.json');o.connected=True
     native,interval=o.read();assert set(native)==set(JOINTS)and o.last_raw['gripper']==2048
     assert not hasattr(o,'send')and not hasattr(o,'activate')
+
+
+@pytest.mark.parametrize('wrist',[0,'/dev/video0'])
+def test_camera_only_session_rejects_index_and_device_alias(tmp_path,monkeypatch,wrist):
+    from pathlib import Path
+    from robot_learning_workbench.robot import scene_observation
+    from robot_learning_workbench.robot.devices import CameraReader
+
+    alias=tmp_path/'camera-by-id'
+    alias.symlink_to(Path('/dev/video0'))
+    settings={'width':640,'height':480,'fps':30}
+    config={'cameras':{'side':{**settings,'index_or_path':str(alias)},
+                       'wrist':{**settings,'index_or_path':wrist}}}
+    plan=SimpleNamespace(input_documents={'camera_config':config})
+    monkeypatch.setattr(CameraReader,'from_config',lambda _ : object())
+    with pytest.raises(ValueError,match='distinct cameras'):
+        scene_observation.construct(plan)

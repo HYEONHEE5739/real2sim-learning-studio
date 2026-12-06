@@ -1,7 +1,7 @@
 """Unbound camera/SDK observations for Scene preparation; no model or command authority."""
 from pathlib import Path
 import time,hashlib,copy,uuid
-from .devices import stamp,close_devices,serial_lease
+from .devices import camera_device_path,close_devices,disconnect_read_only_bus,serial_lease,stamp
 from .calibration import JOINTS,values
 from ..data.native import atomic_json,file_sha256
 
@@ -22,7 +22,12 @@ class SDKObservation:
             if not self.device.is_calibrated:raise ValueError('SDK calibration/register mismatch; no automatic writes')
             if set(self.bus.motors)!=set(JOINTS):raise ValueError('SO101 joint mapping mismatch')
             self.connected=True
-        except BaseException:self.close();raise
+        except BaseException as error:
+            try:
+                self.close()
+            except BaseException as cleanup:
+                error.add_note(f'SDK observation cleanup failed: {cleanup}')
+            raise
     def read(self):
         if not self.connected:raise ValueError('Observation device disconnected')
         begin=stamp();raw=self.bus.sync_read('Present_Position',normalize=False);values(raw)
@@ -30,7 +35,7 @@ class SDKObservation:
         return values({n:native[self.bus.motors[n].id]for n in JOINTS}),{'start':begin,'end':stamp()}
     def close(self):
         try:
-            if self.device.is_connected:self.bus.disconnect(disable_torque=False)
+            disconnect_read_only_bus(self.bus)
         finally:
             self.connected=False
             if self.lease:self.lease.close();self.lease=None
@@ -61,7 +66,7 @@ def construct(plan):
         from lerobot.cameras.opencv.configuration_opencv import OpenCVCameraConfig
         cfg=OpenCVCameraConfig(**settings)
         if(cfg.width,cfg.height,cfg.fps)!=(640,480,30):raise ValueError('Original640x480 requested30FPS required')
-        paths.append(str(Path(str(cfg.index_or_path)).resolve()));cameras[name]=CameraReader.from_config(cfg)
+        paths.append(camera_device_path(cfg.index_or_path));cameras[name]=CameraReader.from_config(cfg)
     if len(set(paths))!=2:raise ValueError('Select distinct cameras')
     return devices,cameras
 
@@ -164,9 +169,9 @@ def run(plan,*,events,commands):
     from ..data import video
     verify_prepared_inputs(plan);devices,cameras=construct(plan);project=Project(plan.resolved_inputs['project']['root']);plan.output_path.mkdir()
     from collections import deque
-    from .snapshots import snapshot_writer,writer_ready,save_snapshot
+    from .snapshots import snapshot_writer,start_snapshot_writer,save_snapshot
     session_id=plan.output_path.name.replace('-','_')
-    writer=snapshot_writer(project=project,session_id=session_id)
+    writer=None
     last_heartbeat=time.monotonic_ns();rows=[];sequences={};jobs={};failures=[];cancelled=False;error=None;finished=False;feedback_history=deque(maxlen=90)
     tick=0
     def emit(*,tick=None,**p):
@@ -187,7 +192,7 @@ def run(plan,*,events,commands):
                     phase='FAILED',error=str(exc),q_measured=[])
                 failures.append(retained);ack(job['command'],'rejected',str(exc));emit(capture_update=retained)
     try:
-        writer.submit(writer_ready).result(timeout=30)
+        writer=start_snapshot_writer(snapshot_writer(project=project,session_id=session_id))
         for d in devices.values():d.connect()
         for c in cameras.values():c.start()
         emit(capture_reason='SDK native units only; model rad unavailable'if devices else'Camera reference capture; robot/model not required')
@@ -237,6 +242,7 @@ def run(plan,*,events,commands):
     finally:
         try:close_devices({**devices,**cameras})
         finally:
-            writer.shutdown(wait=True);poll_saved()
+            if writer is not None:writer.shutdown(wait=True)
+            poll_saved()
             atomic_json(plan.output_path/'session-report.json',{'snapshots':rows,'failed_captures':failures,'error':error,'model_state':None,'action':None,'command_sent':False,'hardware_connected':bool(devices),'physical_verified':False})
     return StageResult('cancelled'if cancelled else'completed',(str(plan.output_path),),0,{'snapshots':len(rows),'command_sent':False})

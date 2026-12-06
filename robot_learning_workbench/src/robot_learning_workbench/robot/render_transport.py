@@ -129,13 +129,36 @@ class RenderProcess:
         return warnings
 
     def close(self):
+        from contextlib import suppress
         import signal,subprocess
-        (self.root/'stop').touch()
+
+        if self.log.closed:
+            return
+
+        def signal_group(sig):
+            try:
+                os.killpg(self.process.pid, sig)
+            except ProcessLookupError:
+                return False
+            return True
+
         try:
-            if self.process.poll()is None:
-                try:self.process.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    os.killpg(self.process.pid,signal.SIGTERM)
-                    try:self.process.wait(timeout=5)
-                    except subprocess.TimeoutExpired:os.killpg(self.process.pid,signal.SIGKILL);self.process.wait(timeout=5)
-        finally:self.log.close()
+            try:
+                with suppress(FileNotFoundError):
+                    (self.root/'stop').touch()
+                with suppress(subprocess.TimeoutExpired):
+                    self.process.wait(timeout=2)
+            finally:
+                # The dedicated group can outlive the process that launched it.
+                if signal_group(signal.SIGTERM):
+                    deadline = time.monotonic() + 5
+                    self.process.poll()
+                    while signal_group(0):
+                        if time.monotonic() >= deadline:
+                            signal_group(signal.SIGKILL)
+                            break
+                        time.sleep(.02)
+                        self.process.poll()
+                self.process.wait(timeout=5)
+        finally:
+            self.log.close()

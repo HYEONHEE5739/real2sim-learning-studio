@@ -60,3 +60,46 @@ def test_second_observer_cannot_share_an_active_serial_identity(tmp_path):
     try:
         with pytest.raises(DeviceError):two.connect()
     finally:one.close();two.close()
+
+
+def test_sdk_follower_holds_kernel_exclusivity_on_a_pseudoterminal(tmp_path):
+    import errno
+    import os
+    import pty
+    from types import SimpleNamespace
+    from robot_learning_workbench.robot.devices import Follower
+
+    master,slave=pty.openpty()
+    port=os.ttyname(slave)
+    os.close(slave)
+    observer=None
+    try:
+        device,sdk,trace=make(tmp_path,port=port)
+
+        class SerialBus(type(sdk.bus)):
+            __module__='lerobot.motors.feetech.fixture'
+
+            def connect(self):
+                self.fd=os.open(self.port,os.O_RDWR|os.O_NOCTTY)
+                self.is_connected=True
+
+            def close_port(self):
+                os.close(self.fd)
+                super().close_port()
+
+        sdk.bus.__class__=SerialBus
+        sdk.bus.port_handler=SimpleNamespace(ser=SimpleNamespace(fileno=lambda:sdk.bus.fd),
+                                              closePort=sdk.bus.close_port)
+        observer=Follower(sdk,profile=device.profile,calibration_path=device.calibration_path,
+                          identity=device.identity,model_hash=device.profile['urdf_sha256'])
+        observer.connect()
+        with pytest.raises(OSError) as error:
+            peer=os.open(port,os.O_RDWR|os.O_NOCTTY)
+            os.close(peer)
+        assert error.value.errno==errno.EBUSY
+        observer.close()
+        os.close(os.open(port,os.O_RDWR|os.O_NOCTTY))
+        assert ('disconnect',False) in trace and 'disable' not in trace
+    finally:
+        if observer is not None:observer.close()
+        os.close(master)

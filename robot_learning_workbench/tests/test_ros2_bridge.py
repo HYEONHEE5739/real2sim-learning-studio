@@ -7,6 +7,8 @@ import sqlite3
 import subprocess
 from dataclasses import asdict
 from hashlib import sha256
+from importlib.util import module_from_spec, spec_from_file_location
+import sys
 from types import SimpleNamespace
 
 import numpy as np
@@ -82,7 +84,7 @@ def test_ros_export_rejects_lerobot_before_reading_scene(contract, monkeypatch, 
     catalog = SimpleNamespace(episodes=[ep], execution={'scene_identity': {
         'scene_id': 'fixture', 'revision': 'v1', 'manifest_sha256': '0' * 64}})
     monkeypatch.setattr(review, 'load_catalog', lambda _: catalog)
-    monkeypatch.setattr(review, '_chunks', lambda *_: iter([np.array([0., .04])]))
+    monkeypatch.setattr(review, '_chunks', lambda *_: (values for values in (np.array([0., .04]),)))
     scene = tmp_path / 'scene' / 'scene.json'
     loaded = []
 
@@ -154,7 +156,7 @@ def test_real_ros_export_uses_recorded_policy_pose_for_joints_and_tf(contract, m
         execution={'engine': 'real', 'stage': 'real_evaluation', 'scene_identity': asdict(identity),
                    'urdf_sha256': urdf_hash, 'recording': {'joint_order': contract.JOINTS, 'units': 'model_rad'}})
     monkeypatch.setattr(review, 'load_catalog', lambda _: catalog)
-    monkeypatch.setattr(review, '_chunks', lambda *_: iter([times]))
+    monkeypatch.setattr(review, '_chunks', lambda *_: (values for values in (times,)))
     monkeypatch.setattr(review, '_video_frames', lambda ep, camera, start, stop: (
         (index, times[index], np.zeros((1, 1, 3), dtype=np.uint8)) for index in range(start, stop)))
     monkeypatch.setattr(export_episode, 'load_scene', lambda *_a, **_kw: package)
@@ -177,7 +179,8 @@ def test_real_ros_export_uses_recorded_policy_pose_for_joints_and_tf(contract, m
         assert wrist['xyz_m'] == pytest.approx(np.linalg.solve(expected['tool0'], expected['link_5'])[:3, 3])
 
 
-def test_system_ros2_bag_round_trip_and_deleted_image_detection(contract, tmp_path):
+@pytest.mark.parametrize('boundary_stamps', [False, True])
+def test_system_ros2_bag_round_trip_and_deleted_image_detection(contract, tmp_path, boundary_stamps):
     # ROS is optional for Workbench tests. Verify it in its own interpreter.
     system_python = Path('/usr/bin/python3')
     setup = Path('/opt/ros/humble/setup.bash')
@@ -194,6 +197,10 @@ def test_system_ros2_bag_round_trip_and_deleted_image_detection(contract, tmp_pa
     bundle.mkdir()
     pixels = b'\x0a\x1b\x2c'
     clock = contract.recorded_times([0., .04], {'side': [.004, .044], 'wrist': [0., .04]})
+    if boundary_stamps:
+        # Versioned indexes allow zero and missing camera stamps independently.
+        clock = [dict(joint_ns=4_000_000, camera_ns={'side': 0, 'wrist': 4_000_000}),
+                 dict(joint_ns=44_000_000, camera_ns={'side': None, 'wrist': 44_000_000})]
     def edge(parent, child):
         return dict(parent=parent, child=child, xyz_m=[0., 0., 0.], quat_xyzw=[0., 0., 0., 1.])
     description = b'<robot name="fixture"><link name="robot_base"/></robot>'
@@ -222,7 +229,10 @@ def test_system_ros2_bag_round_trip_and_deleted_image_detection(contract, tmp_pa
     assert created.returncode == 0, created.stderr
     checked = cli('verify', bag)
     assert checked.returncode == 0, checked.stderr + checked.stdout
-    assert json.loads(checked.stdout)['timing']['/side/image']['max_abs_skew_ms'] == 4.
+    timing = json.loads(checked.stdout)['timing']['/side/image']
+    assert timing['max_abs_skew_ms'] == 4.
+    assert timing['median_signed_skew_ms'] == (-4. if boundary_stamps else 4.)
+    assert timing['unavailable_source_stamps'] == int(boundary_stamps)
     broken = tmp_path/'missing'
     shutil.copytree(bag, broken)
     with sqlite3.connect(next(broken.glob('*.db3'))) as db:
@@ -233,3 +243,101 @@ def test_system_ros2_bag_round_trip_and_deleted_image_detection(contract, tmp_pa
     report = json.loads(checked.stdout)
     assert report['timing']['/side/image']['missing_frames'] == 1
     assert report['issues']['image_info_alignment'] == 1
+
+
+@pytest.fixture
+def replay_bridge(contract, monkeypatch):
+    # Exercise the actual callback and ownership logic without a DDS graph.
+    for name, classes in {
+        'builtin_interfaces.msg': ('Time',),
+        'geometry_msgs.msg': ('TransformStamped',),
+        'rclpy.serialization': ('deserialize_message', 'serialize_message'),
+        'sensor_msgs.msg': ('CameraInfo', 'Image', 'JointState'),
+        'std_msgs.msg': ('Header', 'String'),
+        'tf2_msgs.msg': ('TFMessage',),
+        'rosgraph_msgs.msg': ('Clock',),
+    }.items():
+        monkeypatch.setitem(sys.modules, name, SimpleNamespace(**dict.fromkeys(classes, object)))
+    ros = SimpleNamespace()
+    tf = SimpleNamespace()
+    monkeypatch.setitem(sys.modules, 'rclpy', ros)
+    monkeypatch.setitem(sys.modules, 'rclpy.qos', SimpleNamespace(
+        QoSProfile=lambda **options: options,
+        ReliabilityPolicy=SimpleNamespace(BEST_EFFORT=1, RELIABLE=2),
+        DurabilityPolicy=SimpleNamespace(TRANSIENT_LOCAL=1, VOLATILE=2),
+    ))
+    monkeypatch.setitem(sys.modules, 'rclpy.time',
+                        SimpleNamespace(Time=SimpleNamespace(from_msg=lambda stamp: stamp)))
+    monkeypatch.setitem(sys.modules, 'rosbag2_py', SimpleNamespace())
+    monkeypatch.setitem(sys.modules, 'tf2_ros', tf)
+    spec = spec_from_file_location('workbench_test_rosbag_bridge', BRIDGE/'rosbag_bridge.py')
+    bridge = module_from_spec(spec)
+    spec.loader.exec_module(bridge)
+    monkeypatch.setattr(bridge, 'read_index', lambda _: {'rows': [{}], 'cameras': {}})
+    return bridge, ros, tf
+
+
+@pytest.mark.parametrize('failed', ['create_node', 'buffer', 'destroy_node'])
+def test_probe_releases_ros_resources_after_failure(replay_bridge, tmp_path, failed):
+    bridge, ros, tf = replay_bridge
+    lifecycle = []
+    ros.init = lambda: lifecycle.append('init')
+    ros.shutdown = lambda: lifecycle.append('shutdown')
+    ros.spin_once = lambda *_, **__: None
+
+    def phase(name, value=None):
+        lifecycle.append(name)
+        if failed == name:
+            raise RuntimeError(f'{name} failed')
+        return value
+
+    ros.create_node = lambda _: phase('create_node', SimpleNamespace(
+        destroy_node=lambda: phase('destroy_node'),
+        create_subscription=lambda *_: None,
+    ))
+    tf.Buffer = lambda: phase('buffer', SimpleNamespace(can_transform=lambda *_: False))
+    with pytest.raises(RuntimeError, match=f'{failed} failed'):
+        bridge.probe_replay(tmp_path, 0)
+    assert lifecycle == (['init', 'create_node', 'shutdown'] if failed == 'create_node' else
+                         ['init', 'create_node', 'buffer', 'destroy_node', 'shutdown'])
+
+
+def test_probe_does_not_accept_or_index_an_empty_tf_message(replay_bridge, tmp_path, monkeypatch):
+    bridge, ros, tf = replay_bridge
+    monkeypatch.setattr(bridge, 'read_index', lambda _: {'rows': [{}, {}], 'cameras': {}})
+    callbacks = {}
+    observed_transforms = []
+    used_stamps = []
+    prior_stamp = object()
+    valid = SimpleNamespace(header=SimpleNamespace(stamp=prior_stamp))
+    ros.init = ros.shutdown = lambda: None
+    ros.create_node = lambda _: SimpleNamespace(
+        create_subscription=lambda _, topic, callback, qos: callbacks.update({topic: callback}),
+        destroy_node=lambda: None,
+    )
+
+    def spin(*_, **__):
+        for topic, callback in callbacks.items():
+            if topic == '/tf':
+                callback(SimpleNamespace(transforms=[valid]))
+                callback(SimpleNamespace(transforms=[]))
+            elif topic == '/tf_static':
+                callback(SimpleNamespace(transforms=[valid]))
+            else:
+                callback(object())
+                if topic not in bridge.STATIC_TOPICS:
+                    callback(object())
+
+    ros.spin_once = spin
+    tf.Buffer = lambda: SimpleNamespace(
+        set_transform=lambda msg, _: observed_transforms.append(msg),
+        set_transform_static=lambda *_: None,
+        can_transform=lambda _, frame, stamp: used_stamps.append(stamp) or True,
+    )
+    ticks = iter([0., .1, .1, .1, 2.])
+    monkeypatch.setattr(bridge, 'time', SimpleNamespace(monotonic=lambda: next(ticks)))
+    report = bridge.probe_replay(tmp_path, 1)
+    assert not report['ok']
+    assert report['topic_counts']['/tf'] == 2
+    assert observed_transforms == [valid]
+    assert used_stamps == [prior_stamp, prior_stamp]

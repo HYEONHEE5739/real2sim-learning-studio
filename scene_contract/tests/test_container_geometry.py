@@ -1,10 +1,11 @@
 """Analytic tapered cup sections with an independently sized floor."""
 import json
+import struct
 
 import numpy as np
 import pytest
 
-from scene_contract.container_geometry import UnsupportedContainer, infer_container_geometry
+from scene_contract.container_geometry import UnsupportedContainer, collision_mesh_vertices, infer_container_geometry
 
 
 def prism(lower, upper):
@@ -69,3 +70,25 @@ def test_single_solid_collision_hull_is_rejected():
     collision, assets = cup()
     with pytest.raises(UnsupportedContainer, match='single convex collision solid'):
         infer_container_geometry(collision['parts'][0], assets.__getitem__)
+
+
+@pytest.mark.parametrize('concave', [False, True])
+def test_rotated_binary_stl_accounts_for_float32_vertex_quantization(concave):
+    angles = np.arange(64) * (2 * np.pi / 64)
+    circle = .03 * np.c_[np.cos(angles), np.sin(angles)]
+    vertices = np.vstack((np.c_[circle, np.full(64, -.03)], np.c_[circle, np.full(64, .03)]))
+    if concave:
+        vertices[68, :2] *= .9
+    rotation, _ = np.linalg.qr(np.random.default_rng(4).normal(size=(3, 3)))
+    vertices = vertices @ rotation
+    mesh = json.loads(prism(vertices[:64], vertices[64:]))
+    triangles = vertices[mesh['triangles']]
+    data = bytes(80) + struct.pack('<I', len(triangles)) + b''.join(
+        struct.pack('<12fH', 0., 0., 0., *triangle.ravel(), 0) for triangle in triangles)
+    if concave:
+        with pytest.raises(UnsupportedContainer, match='must be convex'):
+            collision_mesh_vertices('cylinder.stl', data)
+    else:
+        actual = collision_mesh_vertices('cylinder.stl', data)
+        assert actual.dtype == np.float64
+        np.testing.assert_array_equal(actual, np.unique(vertices.astype(np.float32), axis=0))

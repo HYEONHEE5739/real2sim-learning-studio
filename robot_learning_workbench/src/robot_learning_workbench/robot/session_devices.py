@@ -4,7 +4,7 @@ import time
 import numpy as np
 from .calibration import JOINTS,load_profile,profile_for_model,joint_specs,raw_from_native
 from .configuration import create_observer
-from .devices import CameraReader
+from .devices import CameraReader,camera_device_path
 from ..data.native import file_sha256
 
 
@@ -66,7 +66,7 @@ def construct_cameras(plan):
         from lerobot.cameras.opencv.configuration_opencv import OpenCVCameraConfig
         cfg=OpenCVCameraConfig(**settings)
         if(cfg.width,cfg.height,cfg.fps)!=(640,480,30):raise ValueError('Capture requires original640x480 RGB at requested30Hz')
-        paths.append(str(Path('/dev/video'+str(cfg.index_or_path)if isinstance(cfg.index_or_path,int)else cfg.index_or_path).resolve()))
+        paths.append(camera_device_path(cfg.index_or_path))
         cameras[name]=CameraReader(MemoryCamera(name),device='memory:'+name)if memory else CameraReader.from_config(cfg)
         cameras[name].metadata['synthetic_input']=memory
     if len(set(paths))!=2:raise ValueError('Side/Wrist cannot share a camera device')

@@ -4,8 +4,8 @@ from collections import deque
 from .capture import Stability,observed_positions,snapshot_state
 from .devices import close_devices,DeviceError
 from .supervised import Teleoperation
-from .teleop_loop import TeleoperationLoop
-from .snapshots import SnapshotStore,snapshot_writer,writer_ready,CaptureQueue
+from .teleop_loop import TeleoperationLoop,control_diagnostics
+from .snapshots import SnapshotStore,snapshot_writer,start_snapshot_writer,CaptureQueue
 from .calibration import JOINTS
 from ..data.native import atomic_json
 
@@ -40,7 +40,8 @@ class HardwareSession:
     def connect(self):
         self.state='CONNECTING';self.emit()
         try:
-            self.writer.submit(writer_ready).result(timeout=30)
+            writer, self.writer = self.writer, None
+            self.writer = start_snapshot_writer(writer)
             for device in self.devices.values():device.connect()
             for camera in self.cameras.values():camera.start()
             self.state='OBSERVING';self.emit(device_source=self.plan.effective_settings['execution']['device_source'],identities={n:d.identity for n,d in self.devices.items()})
@@ -85,8 +86,8 @@ class HardwareSession:
             if command['kind']=='session_heartbeat':
                 t=command['payload']['timestamp_ns']
                 if 0<=time.monotonic_ns()-t<=1_000_000_000:
-                    self.last_heartbeat=t
-                    if self.teleoperation:self.teleoperation.last_heartbeat_ns=t
+                    self.last_heartbeat=max(self.last_heartbeat,t)
+                    if self.teleoperation:self.teleoperation.heartbeat(t)
         commands=[c for c in commands if c['kind']!='session_heartbeat'];stops=[c for c in commands if c['kind']in('cancel','session_disconnect','session_finish','teleop_stop')]
         if stops:
             for c in commands:
@@ -99,20 +100,36 @@ class HardwareSession:
         key=command['command_id']
         if key in self.seen:return
         self.seen.add(key);kind=command['kind'];payload=command['payload']
+        if self.terminal:self.ack(command,'rejected','Session is disconnected');return
+        if kind=='cancel':
+            self.cancelled=True
+            if self.control:self.control.request_stop()
+            # ACK the cancellation request. Terminal state reports cleanup.
+            try:self.ack(command)
+            finally:self.close()
+            return
+        if kind=='teleop_stop':
+            try:
+                stop=self.control.stop() if self.control else None
+                if not stop or stop['state']!='unknown':self.record_control()
+            except Exception as error:
+                self.ack(command,'rejected',str(error))
+                raise DeviceError('teleop_stop',str(error),effect='unknown') from error
+            self.state='OBSERVING'
+            if stop and stop['state']=='unknown':
+                reason='Follower stop not confirmed: '+'; '.join(stop['errors'])
+                self.ack(command,'rejected',reason);self.emit(error=reason)
+            else:
+                self.ack(command);self.emit()
+            return
         try:
-            if self.terminal:self.ack(command,'rejected','Session is disconnected');return
-            if kind in('cancel','session_disconnect','session_finish'):
-                self.cancelled=kind=='cancel';self.finished=kind=='session_finish';self.close()
+            if kind in('session_disconnect','session_finish'):
+                self.finished=kind=='session_finish';self.close()
             elif kind=='teleop_start':
                 if self.control is None:raise ValueError('Leader/Precision 구성이 필요합니다. Follower 관측과 Snapshot은 계속 사용할 수 있습니다.')
                 from .telemetry import Recorder
                 if not hasattr(self,'recorder'):self.recorder=Recorder(self.plan,self.devices['follower'])
                 self.control.start(key);self.state='TELEOP_ACTIVE';self.emit()
-            elif kind=='teleop_stop':
-                stop = self.control.stop() if self.control else None
-                if stop and stop['state'] == 'unknown':
-                    raise DeviceError('teleop_stop', '; '.join(stop['errors']), effect='unknown')
-                self.record_control();self.state='OBSERVING';self.emit()
             elif kind=='session_snapshot':
                 if self.closing or self.state not in('OBSERVING','TELEOP_ACTIVE'):raise ValueError('Session is not ready for Capture')
                 self.capture_queue.request(command);return
@@ -123,8 +140,10 @@ class HardwareSession:
         except Exception as error:
             if self.terminal:
                 self.ack(command,'rejected',str(error));raise
+            if isinstance(error,DeviceError)and self.control:self.control.request_stop()
+            self.ack(command,'rejected',str(error))
             if isinstance(error,DeviceError)and self.control:self.control.stop()
-            self.state='TELEOP_ACTIVE'if self.teleop_active else'OBSERVING';self.ack(command,'rejected',str(error));self.emit(error=str(error),pending_captures=self.capture_queue.pending_records())
+            self.state='TELEOP_ACTIVE'if self.teleop_active else'OBSERVING';self.emit(error=str(error),pending_captures=self.capture_queue.pending_records())
 
     def poll_capture(self):
         self.capture_queue.poll()
@@ -133,7 +152,8 @@ class HardwareSession:
         if self.terminal:return
         self.closing=True;self.state='DISCONNECTING';self.emit();errors=[]
         try:
-            if self.control:self.control.stop()
+            stop=self.control.stop() if self.control else None
+            if stop and stop['state']=='unknown':errors.append('Follower stop not confirmed: '+'; '.join(stop['errors']))
         except Exception as error:errors.append(str(error))
         stopped=not(self.control and self.control.thread and self.control.thread.is_alive())
         if stopped:
@@ -148,7 +168,8 @@ class HardwareSession:
         # Close devices first, then join the bounded, already-owned save work.
         try:
             try:self.capture_queue.close()
-            finally:self.writer.shutdown(wait=True)
+            finally:
+                if self.writer is not None:self.writer.shutdown(wait=True)
         except Exception as error:errors.append(str(error))
         self.terminal=True;self.state='FAILED'if errors else'DISCONNECTED';self.emit(cleanup_errors=errors)
         if errors:raise DeviceError('session_close','; '.join(errors),effect='unknown')
@@ -175,6 +196,6 @@ def run(plan,*,events,commands):
     finally:
         try:session.close()
         finally:atomic_json(plan.output_path/'session-report.json',dict(state=session.state,error=error,project_id=session.project.info['id'],snapshots=session.snapshots,
-            pending_snapshot=next((r['pending']for r in session.capture_queue.pending_records()if r.get('pending')),None),pending_captures=session.capture_queue.pending_records(),pending_control_rows=len(session.control.rows)if session.control else 0,unwritten_control_records=list(session.control.rows)if session.control else[],control_record_error=session.control.recording_error if session.control else None,teleoperation_activation=session.teleoperation.last_activation if session.teleoperation else None,teleoperation_last_attempt=session.teleoperation.last_attempt if session.teleoperation else None,device_source=plan.effective_settings['execution']['device_source'],motion_verified=False,
+            pending_snapshot=next((r['pending']for r in session.capture_queue.pending_records()if r.get('pending')),None),pending_captures=session.capture_queue.pending_records(),**control_diagnostics(session.control),device_source=plan.effective_settings['execution']['device_source'],motion_verified=False,
             stop_policy='hold_present_release_session_torque_on_disconnect', motion_stop=devices['follower'].supervised_stop))
     return StageResult('cancelled'if session.cancelled else'completed',(str(plan.output_path),),0,{'snapshots':len(session.snapshots),'disconnected':True,'task_finished':session.finished})

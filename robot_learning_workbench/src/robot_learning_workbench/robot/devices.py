@@ -65,6 +65,32 @@ def serial_lease(port):
     return lock
 
 
+def disconnect_read_only_bus(bus):
+    """Close even a partially opened SDK connection without writing torque."""
+    if not bus.is_connected:
+        return
+    try:
+        bus.disconnect(disable_torque=False)
+    except BaseException as error:
+        if bus.is_connected:
+            try:
+                bus.port_handler.closePort()
+            except BaseException as fallback:
+                error.add_note(f'Closing the serial port also failed: {fallback}')
+        raise
+
+
+def camera_device_path(index_or_path):
+    """Identify V4L2 index and symlink aliases without opening the camera."""
+    path = Path(f'/dev/video{index_or_path}') if isinstance(index_or_path, int) else Path(index_or_path)
+    return path.resolve()
+
+
+def set_serial_exclusive(bus, enabled):
+    import fcntl,termios
+    fcntl.ioctl(bus.port_handler.ser.fileno(),termios.TIOCEXCL if enabled else termios.TIOCNXCL)
+
+
 class Follower:
     """Read-only connect, explicit hold/configure activation and native commands."""
     role='follower'
@@ -95,8 +121,9 @@ class Follower:
         self._closed=False; self._connected=False; self._activated=False; self._sending=False
         self.last_raw=None; self.last_encoded_goal_raw=None; self._last_goal_ns=None
         self.cleanup=None; self.metadata={'native_units':{n:'percent_0_100' if n=='gripper' else 'calibration_relative_degree' for n in JOINTS}}
-        self.read_only=bool(read_only or any(c.__module__.startswith('lerobot.') for c in type(self.bus).__mro__))
-        self._port_lock=None
+        self._sdk_bus=any(c.__module__.startswith('lerobot.') for c in type(self.bus).__mro__)
+        self.read_only=bool(read_only or self._sdk_bus)
+        self._port_lock=None;self._kernel_lock=False
         self._supervised_hold_pending = False
         self._torque_enabled_by_session = set()
         self.torque_commands = 0
@@ -133,6 +160,9 @@ class Follower:
             if self.read_only:
                 self._port_lock=serial_lease(self.bus.port)
             self.bus.connect()  # Official device.connect would configure/calibrate.
+            if self._sdk_bus:
+                set_serial_exclusive(self.bus,True)
+                self._kernel_lock=True
             self._check_identity(hardware=True)
             if self.role=='follower' and set(self.device.action_features) != {n+'.pos' for n in JOINTS}: raise ValueError('Unexpected action schema')
             lo=self.bus._normalize({cal.id:cal.range_min for cal in self.bus.calibration.values()})
@@ -275,6 +305,16 @@ class Follower:
             self.stop()  # No replay of a command whose physical effect is unknown.
             raise DeviceError('send',str(exc),effect='unknown') from exc
 
+    def _unlock_port(self,errors):
+        if not self._kernel_lock:
+            return
+        try:
+            set_serial_exclusive(self.bus,False)
+        except BaseException as error:
+            errors.append(str(error))
+        finally:
+            self._kernel_lock=False
+
     def close(self):
         if self._closed: return self.cleanup
         errors=[]; self._sending=False; self._activated=False
@@ -291,6 +331,7 @@ class Follower:
                     released = self._release_supervised_torque()
                 except Exception as exc:
                     errors.append(str(exc))
+                self._unlock_port(errors)
                 self.bus.disconnect(disable_torque=legacy_release)
             elif self._torque_enabled_by_session and not errors:
                 errors.append('Follower disconnected before session-owned torque release')
@@ -298,7 +339,9 @@ class Follower:
         finally:
             # Official disconnect may fail before closePort after torque timeout.
             try:
-                if self.bus.is_connected: self.bus.port_handler.closePort()
+                if self.bus.is_connected:
+                    self._unlock_port(errors)
+                    self.bus.port_handler.closePort()
             except BaseException as exc: errors.append(str(exc))
             self._closed=True; self._connected=False
             if self._port_lock is not None:self._port_lock.close();self._port_lock=None
@@ -409,9 +452,8 @@ class CalibrationDevice:
     def connect(self):
         if self._closed or self.bus.is_connected: raise DeviceError('calibration_connect','Already open or closed',effect='not_applied')
         try:
-            import fcntl,termios
             self.bus.connect()
-            if self.kernel_exclusive:fcntl.ioctl(self.bus.port_handler.ser.fileno(),termios.TIOCEXCL)
+            if self.kernel_exclusive:set_serial_exclusive(self.bus,True)
             self.exclusive=True
             if not self.unchanged(): raise ValueError('Device/calibration identity mismatch')
         except BaseException as exc:
@@ -465,8 +507,7 @@ class CalibrationDevice:
         errors=[]
         try:
             if self.exclusive and self.kernel_exclusive:
-                import fcntl,termios
-                fcntl.ioctl(self.bus.port_handler.ser.fileno(),termios.TIOCNXCL)
+                set_serial_exclusive(self.bus,False)
         except BaseException as exc:errors.append(str(exc))
         finally:
             self.exclusive=False

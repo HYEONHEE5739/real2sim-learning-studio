@@ -499,3 +499,62 @@
 “배치 후보가 불가능하면 해당 시도를 실패로 기록합니다. 인코더나 시뮬레이터 실행 예외가 발생하면 해당 시도를 봉인하고 다른 슬롯의 진행 중 스트림을 닫은 뒤 워커에도 같은 오류를 전달합니다. 평가 종료 시에는 USD 레이어를 읽고 있는 Env를 먼저 닫고 임시 파일과 Native 락을 정리합니다.”
 
 **검증 범위.** 지정 7개 파일 175건과 신규 회귀 37건을 포함한 오프라인 집중 테스트 394건을 통과했다. 실제 MuJoCo 스텝과 EGL 렌더, OpenUSD, 오프스크린 Qt, HDF5 발행 및 로컬 자식 프로세스 종료를 확인했다. Isaac의 실패 전파와 자원 정리, 병렬 환경별 호출은 모의 환경에서 확인했다. 실제 Isaac Kit·PhysX와 물리 로봇 구동은 이번 검증 범위에 포함되지 않았다.
+
+## P0-10 · 패키지 경계, 관측·제어 자원, ROS 2 및 SimVLA
+
+### 1. 구현 상세
+
+**설치와 Scene 파일.** Builder의 PyQt 워커는 사용자가 선택한 Python과 소스 디렉터리 목록으로 자식 프로세스를 시작한다. 소스 체크아웃에서는 목록에 Builder·Scene Contract·Workbench가 함께 들어간다. 배포 메타데이터의 `ui`·`simulation` extra는 직접 사용하는 Builder를 선언한다. 기본 학습 CLI는 일반 경로 해석에 Builder를 로드하지 않고, 이관된 구형 Export 경로에서만 기존 Manifest 해석기를 호출한다. `copy_named()`는 크기와 SHA-256으로 같은 파일을 식별한 뒤 준비된 파일을 발행한다. 디렉터리의 복사 준비 파일과 조회 중 사라진 항목은 기존 사본 후보에서 제외된다. 번호 경로는 점이 포함된 이름에도 확장자를 따로 붙이는 방식으로 다음 후보를 검사한다. [Builder UI](../../real2sim_builder/src/real2sim_builder/ui.py) · [Workbench 의존성](../../robot_learning_workbench/pyproject.toml) · [Recipe 경로](../../robot_learning_workbench/src/robot_learning_workbench/recipe.py) · [Scene 파일 이름](../../scene_contract/src/scene_contract/naming.py)
+
+**Scene 기하와 스키마.** 컵 내벽의 볼록 충돌 파트는 STL 정점과 삼각형에서 복원한다. 이진 STL의 float32 정점을 float64로 변환해 교차곱과 부호 있는 평면 거리를 계산한다. 입력에서 이미 생긴 좌표 양자화와 얇은 삼각형의 법선 오차를 평면별 오차 상한으로 반영한다. 작업 단위는 미터이며 닫힌 면·부피·볼록성 검증은 유지한다. Scene 물체가 JSON 객체인지, 부모 ID가 문자열인지 먼저 검사하고 그 뒤 부모 그래프의 누락·순환을 탐색한다. [컨테이너 기하](../../scene_contract/src/scene_contract/container_geometry.py) · [Scene 검증](../../scene_contract/src/scene_contract/package.py)
+
+**세션과 장치 소유권.** Capture 저장 워커는 별도 프로세스로 시작한다. 장치 연결 전 준비 응답이 30초를 넘기면 해당 풀의 자식 프로세스를 종료하고 실패로 정리한다. Native renderer는 전용 프로세스 그룹을 사용해 리더가 끝난 뒤에도 남은 자식에 종료 신호를 보낼 수 있다. 제어 스레드는 Stop Event를 확인하며, SDK I/O가 진행 중일 때 상태 보고용 락을 계속 잡지 않는다. 취소 ACK 전에 이후 Goal 전송을 차단하고, 정지 검증과 자원 정리의 결과는 별도 terminal 상태로 남긴다. 마지막 제어 보고서에는 완료된 시도와 미기록 행의 일관된 사본을 쓴다. [Capture 저장 워커](../../robot_learning_workbench/src/robot_learning_workbench/robot/snapshots.py) · [렌더 프로세스](../../robot_learning_workbench/src/robot_learning_workbench/robot/render_transport.py) · [제어 스레드](../../robot_learning_workbench/src/robot_learning_workbench/robot/teleop_loop.py)
+
+**SDK 포트와 카메라.** SO-101 SDK 경계는 프로세스 간 `flock`과 Linux `TIOCEXCL`을 사용한다. Follower를 닫을 때는 필요한 소유 토크 처리 뒤 커널 잠금을 풀고 포트를 닫는다. 포트 초기화 실패가 발생하면 실제 열린 경우만 토크 유지 모드로 닫고, SDK 종료가 실패하면 `closePort()`를 시도한다. 측정·제어의 6축 모델 라디안, P2 보정, 승인된 토크 계약은 그대로 적용된다. 카메라의 정수 `0`, 경로 `/dev/video0`, 해당 장치의 심볼릭 링크는 동일한 장치로 비교한다. [장치 소유권](../../robot_learning_workbench/src/robot_learning_workbench/robot/devices.py) · [SDK 보정 절차](../../robot_learning_workbench/src/robot_learning_workbench/robot/sdk_calibration.py) · [Scene 관측](../../robot_learning_workbench/src/robot_learning_workbench/robot/scene_observation.py)
+
+**ROS 2와 정책 입력.** ROS 2 브리지는 rosbag2 SQLite의 메시지 저장 시각과 `Image`·`CameraInfo` 헤더의 카메라 시각을 따로 사용한다. 둘 다 나노초이며 `None`인 카메라 시각만 행 기준 시각으로 보완한다. 재생에서 빈 TF 메시지는 검증 실패로 남기고 노드와 ROS 컨텍스트를 정리한다. SimVLA V1·V2는 PyTorch에서 배치×뷰 마스크로 선택된 영상 특징만 원래 슬롯 순서로 언어 토큰 앞에 배치한다. `[False, True]`는 두 번째 카메라를 뜻하며, 첫 슬롯의 패딩은 토큰으로 들어가지 않는다. [ROS 2 브리지](../../adapters/ros2/rosbag_bridge.py) · [SimVLA V1](../../lerobot_policy_simvla/src/lerobot_policy_simvla/upstream/flow_v1.py) · [SimVLA V2](../../lerobot_policy_simvla/src/lerobot_policy_simvla/upstream/flow_v2.py)
+
+### 2. 무슨 문제가 있었나
+
+| 이슈 | 독립 판정 | 원인과 재현 |
+| --- | --- | --- |
+| `BUG-033` | **ACCEPTED** | 별도 Python에서 Builder 워커가 Workbench 모듈을 찾지 못했다. UI·시뮬레이션 extras에는 런타임에 직접 쓰는 Builder 의존성이 빠져 있었다. |
+| `BUG-035` | **ACCEPTED** | 동시 복사 중 다른 작업의 `.copy-*` 파일이 동일 내용으로 선택되면 반환 직후 사라졌다. 디렉터리 열거와 파일 해시 계산 사이에 사라진 파일도 스캔을 중단시켰다. |
+| `BUG-041` | **ACCEPTED** | 렌더 그룹의 리더 조기 종료와 저장 워커 초기화 지연을 실제 합성 프로세스로 재현했다. Stop 예외가 취소 ACK를 막거나 물리 효과를 `not_applied`로 표시하는 경우를 함께 수정했다. Physics renderer에는 Pose 전용 보정 API가 없음을 직접 워커 테스트로 확인했다. |
+| `BUG-042` | **ACCEPTED** | SDK 연결 오류가 무조건 호출된 disconnect 오류에 가려졌다. 정수 카메라 인덱스와 같은 장치의 symlink가 동시에 선택됐고, 커널 잠금이 없는 가상 시리얼 포트는 다른 열기를 허용했다. |
+| `BUG-052` | **ACCEPTED** | 점이 든 번호 경로의 반복, 회전 STL의 양자화로 인한 오거부, Scene 오류 타입 누출, ROS 2의 `0 ns` 덮어쓰기·빈 TF·초기화 정리, SimVLA 비연속 마스크 오류를 재현했다. |
+
+### 3. 설계 의도와 트레이드오프
+
+- **취소 의도와 실제 효과를 따로 기록한다.** Stop Event는 다음 Goal을 끊을 수 있지만 이미 SDK에 전달 중인 명령의 결과를 확정할 수 없다. 취소 ACK는 요청 처리를 증명하고 실제 hold·포트 종료는 별도 관측으로 확인한다. 아직 제어 스레드가 포트를 쓰고 있으면 종료 경로에서 동시에 disconnect하지 않는다.
+- **초기화 실패에만 저장 풀 강제 종료를 적용한다.** 이 단계에는 저장 중인 사용자 캡처가 없다. 이미 시작·봉인된 캡처 작업의 정상 종료 및 복구 계약을 유지한다. Python 3.14 이전에는 공개 프로세스 풀 종료 API가 없어 해당 풀의 소유 프로세스 핸들을 사용한다.
+- **커널 잠금과 SDK 오류의 의미를 보존한다.** 앱의 advisory lock에 더해 커널에서 추가 시리얼 열기를 제한한다. 연결 실패 후 포트 정리 오류도 기록하되 원래 연결 예외를 보존한다. 커널 잠금은 이미 열려 있는 외부 핸들을 끊는 기능이 아니다.
+- **정밀도와 단위는 입력 스키마에 맞춘다.** STL 검사는 float32 반올림 범위만 반영하고, ROS 시계의 `0`과 누락을 구분한다. SimVLA는 카메라 선택에 사용한 마스크를 토큰 선택에도 적용한다. 정책 구조와 체크포인트 키는 유지한다.
+
+### 4. 변경 전과 후의 흐름
+
+| 경로 | 변경 전 | 변경 후 |
+| --- | --- | --- |
+| 실행 종료 | 초기화 타임아웃 → 저장 풀 무기한 대기, 또는 리더 종료 → 렌더 자식 누락 | 초기화 실패로 소유 워커 종료 → 나머지 장치 정리, 렌더 그룹 별도 정리 |
+| 세션 취소 | SDK stop → ACK 또는 예외로 ACK 누락 | Stop Event → 요청 ACK → 정지 검증과 cleanup 결과 |
+| Scene 검증 | 임시 사본 스캔, 고정 허용 오차, 타입 예외 누출 | 영구 경로만 스캔 → 입력 정밀도 범위 내 기하 검증 → 구조화된 Scene 오류 |
+| ROS·정책 입력 | 값의 참·거짓으로 시계 선택, 카메라 순서의 앞부분 사용 | `None` 여부로 시계 선택, 마스크가 지목한 슬롯 사용 |
+
+### 5. 핵심 개념
+
+- **프로세스 그룹** — 여러 자식 프로세스에 함께 종료 신호를 전달하는 OS 단위다. 리더가 끝나도 자식이 남을 수 있다.
+- **`flock`과 `TIOCEXCL`** — 하나는 같은 규칙을 쓰는 앱 간 파일 락이고, 다른 하나는 Linux 커널에서 시리얼 장치의 후속 열기를 제한하는 모드다.
+- **볼록성 검사의 평면 거리** — 볼록 물체의 면 하나를 연장한 평면에서 다른 정점은 같은 쪽에 있어야 한다. 저장 정밀도가 만든 작은 부호 오차를 정량화해야 정상 메시를 거절하지 않는다.
+- **뷰 마스크** — 카메라 슬롯을 남길지 표시하는 불리언 배열이다. 유효 뷰의 개수와 각 뷰의 위치가 모두 입력을 결정한다.
+
+### 6. 면접 예상 질문과 30초 답변
+
+**Q. 로봇에서 취소 ACK가 왔는데 실제 정지가 확인되지 않을 수 있나요?**
+
+“ACK는 취소 요청을 처리했고 후속 Goal을 차단했다는 의미입니다. 이미 진행 중인 SDK 호출이나 hold readback은 별도로 확인합니다. 정지를 검증할 수 없으면 워커 종료 보고서에 실패와 `unknown`을 남기고, SDK가 아직 사용 중인 포트를 다른 스레드에서 동시에 닫지 않습니다.”
+
+**Q. 일부 카메라가 누락될 때 SimVLA의 영상과 언어 입력은 어떻게 구성하나요?**
+
+“뷰별 불리언 마스크로 실제 영상만 인코딩합니다. 배치에서 그 결과를 모을 때도 같은 마스크를 써서 원래 카메라 슬롯 순서를 보존합니다. 두 번째 뷰만 들어오면 그 토큰만 언어 앞에 놓입니다. CPU 테스트로 선택된 입력에만 그래디언트가 흐르는 것도 확인했습니다.”
+
+**검증 범위.** 지정 7개 파일 171건과 신규 회귀 41건을 포함한 오프라인 집중 테스트 총 323건을 통과했다. 로컬 자식 프로세스와 Linux 가상 시리얼 포트, ROS 2 Humble 메시지 직렬화·SQLite 기록, MuJoCo 워커와 오프스크린 Qt를 사용했다. SimVLA는 CPU에서 합성 인코더로 두 버전의 마스크와 역전파를 검증했다. 실물 로봇과 Isaac Kit 실행, 실제 정책 체크포인트 추론은 이번 검증 범위 밖이다.

@@ -21,6 +21,8 @@ def run(root):
         startup['scene_loaded']=time.monotonic_ns()
         if view.identity!=config['identity']:raise ValueError('Scene changed before render child startup')
         comparison=view.simulation_mode=='pose'
+        if 'effective_sync' in config and not comparison:
+            raise ValueError('Scene effective sync requires Native Pose mode')
         if comparison:
             from .pose_render import create_pose_renderer
         factory=create_pose_renderer if comparison else create_renderer
@@ -29,7 +31,9 @@ def run(root):
             if 'effective_sync' in config:
                 renderer.configure_effective_sync(**config['effective_sync'])
             correction = {'available': False}
-            if 'device_sync' in config:
+            if 'device_sync' in config and not comparison:
+                correction['reason'] = 'Device joint correction requires Native Pose mode'
+            elif 'device_sync' in config:
                 try:
                     name = renderer.configure_device_sync(**config['device_sync'])
                     correction = {'available': True, 'name': name}

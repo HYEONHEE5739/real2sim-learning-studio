@@ -196,6 +196,43 @@ def test_disconnect_cleanup_failure_is_not_normal_worker_completion(tmp_path,mon
     assert s.state=='FAILED'and s.terminal
 
 
+@pytest.mark.parametrize('paired',[False,True])
+def test_cancel_ack_confirms_intent_even_when_stop_effect_is_unknown(paired):
+    from types import SimpleNamespace
+    from threading import Event
+    from robot_learning_workbench.robot.devices import DeviceError
+    from robot_learning_workbench.robot.real_sim import RealSimSession
+    from robot_learning_workbench.robot.session import HardwareSession
+
+    cls=RealSimSession if paired else HardwareSession
+    session=cls.__new__(cls)
+    session.cancelled=False;session.terminal=False;session.closing=False
+    session.seen=set();session.state='TELEOP_ACTIVE';session.teleoperation=None
+    session.devices={};session.cameras={};session.renderer=None
+    session.capture_queue=SimpleNamespace(close=lambda:None)
+    session.writer=SimpleNamespace(shutdown=lambda **_:None)
+    requested=Event()
+    error=DeviceError('teleop_stop','SDK timed out',effect='unknown')
+
+    def stop():
+        assert requested.is_set()
+        raise error
+
+    session.control=SimpleNamespace(request_stop=requested.set,stop=stop,
+                                    thread=SimpleNamespace(is_alive=lambda:True),recording_error=None)
+    events=[]
+    def receive(event):
+        assert requested.is_set() and not session.terminal
+        events.append(event)
+    session.events=receive;session.emit=lambda **_:None
+    command={'kind':'cancel','command_id':'stop-during-io','payload':{}}
+    with pytest.raises(DeviceError) as report:
+        session.dispatch([command])
+    assert report.value.effect=='unknown'
+    assert session.terminal and session.cancelled and session.state=='FAILED'
+    assert len(events)==1 and events[0]['payload']['status']=='completed'
+
+
 def test_retry_cannot_replace_pending_snapshot_command_during_save(tmp_path):
     from concurrent.futures import Future
     from robot_learning_workbench.robot.session import HardwareSession

@@ -4,6 +4,7 @@ import hashlib
 import os
 import re
 import shutil
+import stat
 import tempfile
 
 
@@ -36,9 +37,17 @@ def copy_named(source,parent):
         with path.open('rb')as stream:
             for block in iter(lambda:stream.read(1024*1024),b''):h.update(block)
         return h.digest()
+    source_size=source.stat().st_size
     expected=digest(source)
-    for file in parent.iterdir():
-        if file.is_file()and not file.is_symlink()and file.stat().st_size==source.stat().st_size and digest(file)==expected:return file
+    for file in sorted(parent.iterdir()):
+        if file.name.startswith('.copy-'):
+            continue
+        try:
+            info=file.lstat()
+            if stat.S_ISREG(info.st_mode) and info.st_size==source_size and digest(file)==expected:
+                return file
+        except FileNotFoundError:
+            continue
     with tempfile.NamedTemporaryFile(dir=parent,prefix='.copy-',delete=False)as temporary:
         pending=Path(temporary.name)
     try:
@@ -53,8 +62,11 @@ def copy_named(source,parent):
 def numbered_path(parent,prefix,*,digits=3,suffix=''):
     parent=Path(parent);index=1
     while True:
-        path=parent/(prefix+'_'+str(index).zfill(digits)+suffix)
-        if not path.exists()and not path.with_suffix('.yaml').exists()and not path.with_suffix('').exists():return path
+        stem=prefix+'_'+str(index).zfill(digits)
+        path=parent/(stem+suffix)
+        candidates=(path,parent/(stem+'.yaml'),parent/stem)
+        if not any(candidate.exists() or candidate.is_symlink() for candidate in candidates):
+            return path
         index+=1
 
 

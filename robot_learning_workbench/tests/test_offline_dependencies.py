@@ -12,6 +12,12 @@ def test_capture_dependency_is_optional_and_declared():
     assert not any('real2sim-builder' in x for x in config['project']['dependencies'])
 
 
+@pytest.mark.parametrize('extra', ['ui', 'simulation'])
+def test_builder_is_declared_by_features_with_runtime_imports(extra):
+    config = tomllib.loads((Path(__file__).resolve().parents[1] / 'pyproject.toml').read_text())
+    assert 'real2sim-builder>=0.1,<0.2' in config['project']['optional-dependencies'][extra]
+
+
 def test_capture_dependency_error_is_clear_and_precedes_output(tmp_path,monkeypatch):
     from dataclasses import replace
     p=replace(plan(tmp_path,'precision_calibration'),stage='capture');original=importlib.import_module
@@ -46,6 +52,28 @@ assert not any(n.startswith('real2sim_builder') for n in sys.modules)
 '''
     result=subprocess.run([sys.executable,'-B','-c',code,str(tmp_path)],capture_output=True,text=True)
     assert result.returncode==0,result.stdout+result.stderr
+
+
+def test_legacy_export_paths_still_check_relocated_identity(tmp_path):
+    from types import SimpleNamespace
+
+    from real2sim_builder.files import sha, write
+    from robot_learning_workbench.recipe import _resolve
+
+    current = tmp_path / 'exports/published'
+    current.mkdir(parents=True)
+    manifest = current / 'manifest.json'
+    manifest.write_text('{}')
+    former = 'scratch/agent/auto_001/exports/review'
+    write(tmp_path / 'project.yaml', {'execution_packages': [{
+        'previous_path': former, 'path': 'exports/published', 'revision': 'published',
+        'manifest_sha256': sha(manifest),
+    }]})
+    doc = SimpleNamespace(base_dir=tmp_path)
+    assert _resolve(doc, former + '/scene.json') == current / 'scene.json'
+    manifest.write_text('{"changed": true}')
+    with pytest.raises(ValueError, match='identity changed'):
+        _resolve(doc, former + '/scene.json')
 
 
 def test_device_profile_sdk_calibration_bytes_are_pinned(tmp_path):

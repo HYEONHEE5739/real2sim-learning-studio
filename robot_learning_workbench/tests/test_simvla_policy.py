@@ -103,3 +103,68 @@ def test_workbench_creates_distinct_simvla_recipe_defaults(tmp_path):
         assert created['policy']['variant'] == variant
         assert created['policy']['type'] == 'simvla'
         assert not created['policy']['push_to_hub']
+
+
+@pytest.fixture(params=['v1', 'v2'])
+def encode_views(request):
+    from lerobot_policy_simvla.upstream.flow_v1 import FlowV1
+    from lerobot_policy_simvla.upstream.flow_v2 import FlowV2
+
+    def vision(*, pixel_values, **_):
+        view = pixel_values[:, 0, 0, 0]
+        patches = pixel_values.new_tensor([[1., 2.], [3., 4.]])
+        return SimpleNamespace(last_hidden_state=view[:, None, None] * patches)
+
+    def embed(input_ids):
+        return torch.stack((input_ids, -input_ids), dim=-1).float()
+
+    if request.param == 'v2':
+        encoder = FlowV2()
+        encoder.vision_model = vision
+        encoder.text_embedding = embed
+        return lambda images, mask, words: encoder.forward_vlm(
+            images, mask, words, torch.ones_like(words))
+
+    class TextEncoder:
+        def get_input_embeddings(self):
+            return embed
+
+        def __call__(self, *, inputs_embeds, attention_mask, **_):
+            self.attention_mask = attention_mask
+            return SimpleNamespace(last_hidden_state=inputs_embeds)
+
+    encoder = FlowV1()
+    lm = TextEncoder()
+    encoder.vlm = SimpleNamespace(model=SimpleNamespace(vision_model=vision, text_model=lm))
+
+    def encode(images, mask, words):
+        encoded = encoder.forward_vlm_efficient(images, mask, words)
+        return {**encoded, 'vlm_attention_mask': lm.attention_mask.bool()}
+
+    return encode
+
+
+def test_simvla_packs_only_selected_camera_slots_in_batch_order(encode_views):
+    images = torch.arange(1., 10.).reshape(3, 3, 1, 1, 1).requires_grad_()
+    mask = torch.tensor([[False, True, False], [True, False, True], [False, False, False]])
+    words = torch.tensor([[10], [11], [12]])
+
+    encoded = encode_views(images, mask, words)
+    torch.testing.assert_close(encoded['vlm_features'], torch.tensor([
+        [[2., 4.], [6., 8.], [10., -10.], [0., 0.], [0., 0.]],
+        [[4., 8.], [12., 16.], [6., 12.], [18., 24.], [11., -11.]],
+        [[12., -12.], [0., 0.], [0., 0.], [0., 0.], [0., 0.]],
+    ]))
+    torch.testing.assert_close(encoded['vlm_attention_mask'], torch.tensor([
+        [True, True, True, False, False],
+        [True, True, True, True, True],
+        [True, False, False, False, False],
+    ]))
+    encoded['vlm_features'].sum().backward()
+    torch.testing.assert_close(images.grad.reshape(3, 3), mask.float() * 10.)
+
+
+def test_simvla_rejects_batch_without_any_valid_camera(encode_views):
+    with pytest.raises(ValueError, match='At least one image view'):
+        encode_views(torch.zeros(2, 3, 1, 1, 1), torch.zeros(2, 3, dtype=torch.bool),
+                     torch.ones(2, 1, dtype=torch.long))

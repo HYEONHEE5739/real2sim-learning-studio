@@ -34,7 +34,8 @@ class FlowV2:
 
         # Only the valid views go through the vision tower.
         flat_images = pixel_values.flatten(0, 1)        # [B*V, C, H, W]
-        flat_mask = image_mask.view(-1).bool()
+        valid_view_mask = image_mask.bool()
+        flat_mask = valid_view_mask.flatten()
         valid_images = flat_images[flat_mask]            # [N_valid, C, H, W]
 
         if valid_images.shape[0] == 0:
@@ -62,19 +63,16 @@ class FlowV2:
         full_image_features[flat_mask] = image_features
         full_image_features = full_image_features.view(B, V, num_patches, hidden_size)
 
-        valid_per_sample = image_mask.sum(dim=1).int()   # [B]
-
         batch_embeds = []
         batch_lens = []
         max_seq_len = 0
 
         for b in range(B):
-            n_valid = valid_per_sample[b].item()
-            sample_img = full_image_features[b, :n_valid].reshape(-1, hidden_size)
+            sample_img = full_image_features[b, valid_view_mask[b]].reshape(-1, hidden_size)
             sample_txt = text_features[b]
             combined = torch.cat([sample_img, sample_txt], dim=0)
             batch_embeds.append(combined)
-            batch_lens.append((n_valid * num_patches, sample_txt.shape[0]))
+            batch_lens.append((sample_img.shape[0], sample_txt.shape[0]))
             max_seq_len = max(max_seq_len, combined.shape[0])
 
         out_dtype = batch_embeds[0].dtype if len(batch_embeds) > 0 else dtype

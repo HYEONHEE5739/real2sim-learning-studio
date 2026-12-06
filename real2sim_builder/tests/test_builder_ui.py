@@ -56,6 +56,34 @@ window.close();print('actual worker import success; no device connection')
     assert result.returncode==0,result.stdout+result.stderr
 
 
+def test_builder_worker_finds_workbench_source_from_selected_python(tmp_path):
+    code = '''
+from pathlib import Path
+import os
+import sys
+from PyQt6.QtWidgets import QApplication
+from real2sim_builder.ui import Window
+
+app = QApplication([])
+window = Window(Path(sys.argv[1]))
+window.timer.stop()
+window.python.setText(sys.argv[2])
+window.start_worker(['-B','-c',
+    'from robot_learning_workbench.robot.calibration import JOINTS; assert len(JOINTS) == 6'], 'probe')
+assert window.process.waitForFinished(10000)
+assert window.process.exitCode() == 0, window.log.toPlainText()
+paths = window.process.processEnvironment().value('PYTHONPATH').split(os.pathsep)
+assert sys.argv[3] in paths
+window.close()
+'''
+    import sys
+
+    source = Path(__file__).resolve().parents[2] / 'robot_learning_workbench/src'
+    result = subprocess.run([str(UI_PYTHON), '-B', '-c', code, str(tmp_path), sys.executable, str(source)],
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 def test_ui_does_not_hide_corrupt_reload_or_overwrite_existing_export(tmp_path):
     code='''
 from PyQt6.QtWidgets import QApplication

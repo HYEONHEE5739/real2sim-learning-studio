@@ -32,8 +32,16 @@ def _freeze(v):
 
 def workflow_sources(files):
     from importlib.util import find_spec
-    roots=[Path(find_spec(name).origin).parent for name in
-           ('robot_learning_workbench','real2sim_builder','scene_contract') if find_spec(name)]
+    roots=[]
+    for name in ('robot_learning_workbench','real2sim_builder','scene_contract'):
+        try:
+            spec=find_spec(name)
+        except ModuleNotFoundError as error:
+            if name!='real2sim_builder' or error.name!=name:
+                raise
+            continue
+        if spec is not None:
+            roots.append(Path(spec.origin).parent)
     result={}
     for filename,digest in files.items():
         path=Path(filename).resolve()
@@ -285,10 +293,11 @@ class PreparedRun:
 
 
 def _resolve(doc,value):
-    from real2sim_builder.files import relocated_export_path
-
-    path=Path(value)
-    return relocated_export_path((doc.base_dir / path).resolve()).resolve()
+    path=(doc.base_dir / Path(value)).resolve()
+    if any(parent.name=='exports' and parent.parts[-4:-2]==('scratch','agent') for parent in path.parents):
+        from real2sim_builder.files import relocated_export_path
+        return relocated_export_path(path).resolve()
+    return path
 
 
 def policy_model_path(path: Path|str) -> Path:

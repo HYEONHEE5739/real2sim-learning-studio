@@ -5,6 +5,7 @@ Only an explicit session teleop_start command activates Leader control.
 Policy control uses a separate capability after the Real Evaluation preflight.
 """
 import time
+from threading import Lock
 import numpy as np
 from .calibration import JOINTS, joint_angle
 from .capture import observed_positions
@@ -20,10 +21,21 @@ class Teleoperation:
     def __init__(self,leader,follower,*,model_bounds,session_id):
         self.leader=leader;self.follower=follower;self.bounds=model_bounds;self.session_id=session_id
         self.active=False;self.consumed=set()
-        self.last_heartbeat_ns=time.monotonic_ns();self.last_tick_ns=None;self.last_raw_goal=None;self.sequence=0;self.last_attempt=None;self.last_activation=None;self.last_feedback=None;self.cancelled=lambda:False
+        self._heartbeat_lock=Lock()
+        self._heartbeat_ns=time.monotonic_ns();self.last_tick_ns=None;self.last_raw_goal=None;self.sequence=0;self.last_attempt=None;self.last_activation=None;self.last_feedback=None;self.cancelled=lambda:False
         self.last_goal_rad = None
 
-    def heartbeat(self):self.last_heartbeat_ns=time.monotonic_ns()
+    @property
+    def last_heartbeat_ns(self):
+        with self._heartbeat_lock:return self._heartbeat_ns
+
+    @last_heartbeat_ns.setter
+    def last_heartbeat_ns(self,timestamp_ns):
+        with self._heartbeat_lock:self._heartbeat_ns=timestamp_ns
+
+    def heartbeat(self,timestamp_ns=None):
+        with self._heartbeat_lock:
+            self._heartbeat_ns=max(self._heartbeat_ns,time.monotonic_ns() if timestamp_ns is None else timestamp_ns)
 
     def feedback(self):
         native,interval=self.follower.read();q=observed_positions(self.follower.precision_mapper,native,raw=self.follower.last_raw,motor_specs=self.follower.motor_specs)
@@ -166,10 +178,11 @@ class Teleoperation:
         send_attempted=False;attempt=None
         try:
             now=time.monotonic_ns()
+            heartbeat_age=now-self.last_heartbeat_ns
             attempt=dict(sequence=self.sequence+1,tick_begin_ns=now,command_sent=False,effect='not_applied',
-                         timing_ms={'heartbeat_age':(now-self.last_heartbeat_ns)/1e6,'control_gap':(now-self.last_tick_ns)/1e6})
+                         timing_ms={'heartbeat_age':heartbeat_age/1e6,'control_gap':(now-self.last_tick_ns)/1e6})
             self.last_attempt=attempt
-            if now-self.last_heartbeat_ns>1_500_000_000 or now-self.last_tick_ns>200_000_000:raise ValueError('Stale session heartbeat/control cycle')
+            if heartbeat_age>1_500_000_000 or now-self.last_tick_ns>200_000_000:raise ValueError('Stale session heartbeat/control cycle')
             self.leader._check_identity();self.follower._check_identity()
             checked=time.monotonic_ns()
             _,feedback,q=self.feedback()

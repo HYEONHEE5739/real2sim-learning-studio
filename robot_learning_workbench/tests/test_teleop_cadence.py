@@ -90,3 +90,52 @@ def test_failed_capture_worker_report_preserves_unwritten_control_payloads(tmp_p
     report=json.loads((plan.output_path/'session-report.json').read_text())
     assert report['state']=='FAILED'and report['pending_control_rows']==1
     assert report['unwritten_control_records']==[row],'Worker exit must retain attempted target/SDK/timing diagnostics'
+
+
+def test_session_report_snapshots_only_completed_control_diagnostics():
+    from threading import Event
+    from robot_learning_workbench.robot.teleop_loop import TeleoperationLoop,control_diagnostics
+
+    entered,release=Event(),Event()
+
+    class Controller:
+        last_feedback={}
+        last_activation={'started':True}
+        last_attempt=None
+
+        def start(self,*,command_id):pass
+
+        def tick(self):
+            self.last_attempt={'effect':'pending-sdk-result'}
+            entered.set()
+            assert release.wait(3)
+            self.last_attempt['effect']='sdk_returned'
+            return {'target':[.1]*6}
+
+        def stop(self):
+            return {'state':'held'}
+
+    loop=TeleoperationLoop(Controller())
+    loop.start('start')
+    try:
+        assert entered.wait(3)
+        before=control_diagnostics(loop)
+        assert before['teleoperation_last_attempt'] is None and before['pending_control_rows']==0
+    finally:
+        loop.request_stop();release.set();loop.stop()
+    complete=control_diagnostics(loop)
+    assert complete['teleoperation_last_attempt']=={'effect':'sdk_returned'}
+    assert complete['pending_control_rows']==1
+    complete['unwritten_control_records'][0]['target'].clear()
+    assert control_diagnostics(loop)['unwritten_control_records']==[{'target':[.1]*6}]
+
+
+def test_heartbeat_preserves_latest_accepted_timestamp(tmp_path):
+    from test_supervised_session import controller
+
+    control,leader,follower,*_=controller(tmp_path)
+    try:
+        latest=control.last_heartbeat_ns+10
+        control.heartbeat(latest);control.heartbeat(latest-1)
+        assert control.last_heartbeat_ns==latest
+    finally:leader.close();follower.close()

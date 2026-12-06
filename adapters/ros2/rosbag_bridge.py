@@ -1,6 +1,7 @@
 """Record and inspect Workbench episode topics with system ROS 2 Python."""
 import argparse
 from collections import Counter, defaultdict
+from contextlib import ExitStack
 from hashlib import sha256
 import json
 import math
@@ -100,7 +101,9 @@ def _write(folder, bundle, index):
                     data = (bundle/name/f'{number:08}.rgb').read_bytes()
                     if sha256(data).hexdigest() != row['image_sha256'][name]:
                         raise ValueError(f'Frame {number} {name} RGB integrity mismatch')
-                    image, info = camera_messages(index['cameras'][name], row['camera_ns'][name] or ns, data)
+                    camera_ns = row['camera_ns'][name]
+                    image, info = camera_messages(index['cameras'][name],
+                                                  ns if camera_ns is None else camera_ns, data)
                     publish(f'/{name}/image', image, ns)
                     publish(f'/{name}/camera_info', info, ns)
     finally:
@@ -259,20 +262,28 @@ def probe_replay(folder, timeout, *, reliable_images=False):
     target = {topic: 1 if topic in STATIC_TOPICS else count for topic in TOPICS}
     observed = Counter()
     init()
-    node = create_node('workbench_bag_probe')
-    buffer = Buffer()
-    latest_tf_stamp = None
-    first_quiet = None
-    def consume(topic, msg):
-        nonlocal latest_tf_stamp
-        observed[topic] += 1
-        if topic in ('/tf', '/tf_static'):
-            apply = buffer.set_transform_static if topic == '/tf_static' else buffer.set_transform
-            for transform in msg.transforms:
-                apply(transform, 'workbench_bag')
-            if topic == '/tf':
-                latest_tf_stamp = msg.transforms[0].header.stamp
-    try:
+    with ExitStack() as resources:
+        resources.callback(shutdown)
+        node = create_node('workbench_bag_probe')
+        resources.callback(node.destroy_node)
+        buffer = Buffer()
+        latest_tf_stamp = None
+        first_quiet = None
+        empty_tf = False
+
+        def consume(topic, msg):
+            nonlocal latest_tf_stamp, empty_tf
+            observed[topic] += 1
+            if topic in ('/tf', '/tf_static'):
+                if not msg.transforms:
+                    empty_tf = True
+                    return
+                apply = buffer.set_transform_static if topic == '/tf_static' else buffer.set_transform
+                for transform in msg.transforms:
+                    apply(transform, 'workbench_bag')
+                if topic == '/tf':
+                    latest_tf_stamp = msg.transforms[0].header.stamp
+
         for topic, cls in {**TOPICS, '/clock': Clock}.items():
             best_effort = topic == '/clock' or topic in IMAGE_TOPICS and not reliable_images
             profile = QoSProfile(depth=128, reliability=ReliabilityPolicy.BEST_EFFORT if
@@ -293,11 +304,9 @@ def probe_replay(folder, timeout, *, reliable_images=False):
         at = RosTime.from_msg(latest_tf_stamp) if latest_tf_stamp is not None else RosTime()
         frames = ['robot_base', 'eef', *(info['frame_id'] for info in index['cameras'].values())]
         resolved = {frame: bool(buffer.can_transform('world', frame, at)) for frame in frames}
-        return {'ok': all(observed[key] == n for key, n in target.items()) and bool(observed['/clock'])
-                and all(resolved.values()), 'topic_counts': dict(observed), 'world_tf_resolved': resolved}
-    finally:
-        node.destroy_node()
-        shutdown()
+        return {'ok': not empty_tf and all(observed[key] == n for key, n in target.items())
+                and bool(observed['/clock']) and all(resolved.values()),
+                'topic_counts': dict(observed), 'world_tf_resolved': resolved}
 
 
 def main():

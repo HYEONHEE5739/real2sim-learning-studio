@@ -99,6 +99,25 @@ def test_scene_identity_uses_manifest_bytes_and_survives_move(package_dir, tmp_p
     with pytest.raises(TypeError): loaded.scene["validation"]["geometry"] = "VALIDATED"
 
 
+@pytest.mark.parametrize(('objects', 'field'), [
+    ({'box': []}, 'objects.box'),
+    ({'box': None}, 'objects.box'),
+    ({'child': {'parent_object': 'box'}, 'box': []}, 'objects.box'),
+    ({'box': {'parent_object': ['box']}}, 'objects.box.parent_object'),
+    ({'box': {'parent_object': 1}}, 'objects.box.parent_object'),
+])
+def test_malformed_object_declarations_have_scene_error_fields(package_dir, objects, field):
+    path = package_dir / 'scene.json'
+    scene = json.loads(path.read_text())
+    scene['objects'] = objects
+    write_json(path, scene)
+    manifest(package_dir)
+    with pytest.raises(SceneError) as raised:
+        load_scene(path)
+    assert raised.value.code == 'SCENE_INVALID'
+    assert raised.value.issues[0].field == field
+
+
 @pytest.mark.parametrize("field,value,code", [("revision","v9","SCENE_REVISION_MISSING"),
     ("scene_id","different","SCENE_REVISION_MISSING"), ("manifest_sha256","0"*64,"SCENE_INTEGRITY_MISMATCH")])
 def test_expected_identity_never_selects_latest(package_dir, field, value, code):

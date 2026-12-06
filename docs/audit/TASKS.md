@@ -161,7 +161,7 @@
   - 구형 Isaac Random의 fresh worker당 1회 동작과 종료 관측 근거가 없는 경우의 `unknown` 판정을 유지했다. [P0-09 학습 노트](STUDY_NOTES.md#p0-09--시뮬레이션-실행-경계-배치와-native-기록)
 
 ### P0-10. `scene_contract`, 패키징 의존성, ROS 2 `rosbag_bridge`, SimVLA `image_mask` 및 로봇 세션 핸들 정리
-- [ ] **관련 Issue:** `BUG-033`, `BUG-035`, `BUG-041`, `BUG-042`, `BUG-052`
+- [x] **관련 Issue:** `BUG-033`, `BUG-035`, `BUG-041`, `BUG-042`, `BUG-052`
 - **수정 대상 파일:**
   - `scene_contract/src/scene_contract/{naming,container_geometry,package}.py`
   - `real2sim_builder/src/real2sim_builder/ui.py`
@@ -172,6 +172,8 @@
 - **선행 조건:** `P0-05` 이후 `session.py`/`scene_observation.py` 순차 진행 권장
 - **완료 검증 테스트:**
   - `python3 .agents/skills/verify-real2sim/scripts/check.py --test scene_contract/tests/test_storage_names.py --test scene_contract/tests/test_container_geometry.py --test scene_contract/tests/test_scene_package.py --test robot_learning_workbench/tests/test_ros2_bridge.py --test robot_learning_workbench/tests/test_simvla_policy.py --test robot_learning_workbench/tests/test_sdk_setup.py --test robot_learning_workbench/tests/test_session_runtime.py`
+  - 지정 7개 파일 171건과 신규 회귀 41건을 포함한 집중 테스트 총 323건과 `git diff --check` 통과.
+  - 로컬 프로세스 그룹 종료, Linux 가상 시리얼 포트의 배타 열기, ROS 2 메시지 직렬화, MuJoCo 워커 경계를 검증했다. [P0-10 학습 노트](STUDY_NOTES.md#p0-10--패키지-경계-관측제어-자원-ros-2-및-simvla)
 
 ### P0-11. Qt Studio UI 크래시·교착·리소스 누수·상태 고착 일괄 수정
 - [ ] **관련 Issue:** `BUG-036`, `BUG-037`, `BUG-038`, `BUG-053`
