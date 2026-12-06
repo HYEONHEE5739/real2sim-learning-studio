@@ -14,9 +14,8 @@ from robot_learning_workbench.ui.jobs import BackendJob
 app=QApplication([]);root=Path(sys.argv[1]);root.mkdir(exist_ok=True,parents=True)
 BackendJob.start=lambda *a,**k:None
 w=Window('/no/worker',root/'modules',root/'workspace');failures=[];records=[]
-scenes=Path.cwd()/'workbench_runs/scenes';recorded=scenes/'pickplace-colorblock'
-if not (recorded/'project.yaml').is_file():recorded=scenes/'_archive_old_scenes'/recorded.name
-source=recorded/'input/captures/real_sim_20261117_03/capture_001'
+source=(Path.cwd()/'workbench_runs/scenes/colorblock-pickplace'
+        /'input/captures/real_sim_20261130_01/capture_001')
 replay=os.environ.get('R2S_LAYOUT_SCREENSHOTS')=='1'
 frame=QPixmap(640,480);frame.fill(QColor(30,160,130))
 def settle():

@@ -77,6 +77,11 @@ def _mesh_edges(path, data):
         raise UnsupportedContainer(f'{path}: {error}') from error
 
 
+def collision_mesh_vertices(path, data):
+    """Read the vertices of a closed, convex collision solid in metres."""
+    return _mesh_edges(path,data)[0]
+
+
 def _hull(points):
     points = sorted(set(map(tuple, points)))
 

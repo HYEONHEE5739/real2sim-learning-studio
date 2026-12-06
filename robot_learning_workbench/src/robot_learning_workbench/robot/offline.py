@@ -81,11 +81,16 @@ def _encoding_follower(profile: dict, config: 'SO101FollowerConfig', calibration
     return follower
 
 
-def _reject_command(plan: 'PreparedRun', report: dict, error: Exception) -> None:
+def _reject_command(plan: 'PreparedRun', report: dict, error: Exception, recording=None) -> None:
     report['status']='REJECTED'
     report['policy']['command_preflight']={**getattr(error,'command_preflight',{}),
         'encoding_possible':False,'reason':str(error),'code':getattr(error,'code',type(error).__name__)}
-    plan.output_path.mkdir();atomic_json(plan.output_path/'offline-inspection.json',report)
+    if recording is None:
+        plan.output_path.mkdir();atomic_json(plan.output_path/'offline-inspection.json',report)
+    else:
+        from ..data.real_evaluation import save_real_evaluation
+        report['error'] = str(error)
+        save_real_evaluation(recording, report, 'offline-inspection.json')
 
 
 def run(plan,*,events,commands):
@@ -100,6 +105,8 @@ def run(plan,*,events,commands):
             events({'kind':'command_ack','payload':{'command_id':cmd['command_id'],'status':'completed'}})
             return StageResult('cancelled',(),0,{'hardware_connected':False})
     device=_plain(plan.input_documents['device_profile']);cfg=sdk_configuration(device)
+    from ..data.real_evaluation import RealEvaluationRecording, save_real_evaluation
+    recording = RealEvaluationRecording(plan) if plan.stage == 'real_evaluation' else None
     report=dict(stage=plan.stage,mode='offline',hardware_connected=False,physical_verified=False,
                 status='CODE_READY',sdk_config_class=type(cfg).__module__+'.'+type(cfg).__name__,
                 scope='preserved-input inspection; not hardware operation',inputs=_plain(plan.resolved_inputs))
@@ -155,11 +162,17 @@ def run(plan,*,events,commands):
             observation = adapter.real_to_sim(measured) if adapter else measured
             batch=observation_batch(observation,images,joint_order=manifest['joint_names'],task=opts.get('task_instruction'))
             action=infer(policy,pre,post,batch,contract=contract)[0]
-            report['policy']={'step':record['step'],'action_model_rad':action.tolist(),'command_sent':False,
+            report['identity'] = device.get('identity')
+            report['mapping'] = observation_mapper.metadata()
+            report['camera_metadata'] = manifest['cameras']
+            report['policy']={'step':record['step'],'action_model_rad':action.tolist(),'command_sent':False,'control_contract':contract,
                               'q_measured':measured.tolist(),'policy_observation_model_rad':observation.tolist()}
             real_target = adapter.sim_to_real(action) if adapter else action
             if adapter:
                 report['policy']['real_command_preview_rad'] = real_target.tolist()
+            observation_row = dict(timestamp_ns=sample['timestamp_ns'], q_measured=measured.tolist(),
+                                   policy_observation_model_rad=observation.tolist(), policy_action_model_rad=action.tolist(),
+                                   real_command_preview_rad=real_target.tolist(), command_sent=False)
             command_id=device.get('command_calibration_id')
             if not command_id:report.update(status='PARTIAL',command_binding='missing explicit device_command calibration ID')
             else:
@@ -178,10 +191,17 @@ def run(plan,*,events,commands):
                         follower=_encoding_follower(profile,cfg,Path(plan.resolved_inputs['motor_calibration']['path']))
                         _,native,checked=encode_model_target(real_target,follower=follower,model_bounds={n:s['limits'] for n,s in joint_specs(models[0]).items()})
                     except (ValueError,DeviceError) as error:
-                        _reject_command(plan,report,error)
+                        recording.add(observation_row, images)
+                        _reject_command(plan,report,error,recording)
                         raise
                     report['policy'].update(native_target=native,sdk_goal_raw=follower.last_encoded_goal_raw,command_preflight=checked)
                     report['command_binding']='encoding verified offline; no hardware safety approval or command send'
+            recording.add(observation_row, images)
     if plan.stage=='precision_calibration' and 'joint_reviews' not in report:raise ValueError('Explicit preserved calibration_profile required')
-    plan.output_path.mkdir();path=plan.output_path/'offline-inspection.json';atomic_json(path,report)
-    return StageResult('completed',(str(path),),0,{'status':report['status'],'hardware_connected':False,'physical_verified':False})
+    path=plan.output_path/'offline-inspection.json'
+    if recording is not None:
+        saved = save_real_evaluation(recording, report, path.name)
+    else:
+        plan.output_path.mkdir();atomic_json(path,report)
+        saved = 0
+    return StageResult('completed',(str(path),),saved,{'status':report['status'],'hardware_connected':False,'physical_verified':False})

@@ -50,12 +50,19 @@ def publish_generation(owner,segment,claim,ep,media,report,catalog,kin,events):
 
 
 def publish_attempt(owner,segment,claim,ep,media,report,events):
+    report = {**getattr(owner, 'evaluation_provenance', {}), 'engine': owner.execution['engine'], **report}
+    status='cancelled' if report['category']=='cancelled' else 'success' if report['success'] else 'failure'
+    report['status'] = status
+    if status == 'failure':
+        report['failure_reason'] = report['category']
+        if report['category'] == 'max_steps' and report.get('grasp_tracked'):
+            report['failure_reason'] = ('grasp_failure' if not report.get('grasp_latched') else
+                                        'drop_failure' if report.get('drop_step') is not None else 'place_failure')
     eid='evaluation-'+str(claim['attempt']);saved=None
     if ep is not None:
         ep.success=report['success'];segment.write_episode(ep,episode_id=eid,metadata={**report,'success_source':report.get('success_function','simulation_place_condition')},media=media)
         for path in media.values():Path(path).unlink()
         saved=eid
-    status='cancelled' if report['category']=='cancelled' else 'success' if report['success'] else 'failure'
     summary_report={k:v for k,v in report.items() if k!='initial_snapshot'}
     segment.record_attempt(claim,status=status,episode_id=saved,diagnostics=summary_report);segment.commit()
     if saved:publish_event(owner.root,eid,events)

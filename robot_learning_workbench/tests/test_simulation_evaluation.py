@@ -126,6 +126,12 @@ def test_injected_large_second_action_is_saturated_and_recorded_before_real_engi
     assert read_array(episode,'joint_targets')[1,0]==steps[1][0]<100.
     assert episode.metadata['saturation']['saturated_steps']==1
     np.testing.assert_array_equal(read_array(episode,'commands/applied_joint_rad'),np.stack(steps))
+    from robot_learning_workbench.data.curation import inspect_dataset, filter_episodes
+    inspected = inspect_dataset(plan.output_path)
+    assert inspected['evaluation']['failures'] == 1
+    assert inspected['evaluation']['policy_checkpoint'] == plan.resolved_inputs['policy']['path']
+    assert inspected['evaluation']['engine'] == 'mujoco'
+    assert episode.episode_id in filter_episodes(plan.output_path, recorded_success=False, category='max_steps')
 
 
 def test_isaac_close_error_still_closes_native_owner(tmp_path,monkeypatch):

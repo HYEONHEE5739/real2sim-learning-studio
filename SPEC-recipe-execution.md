@@ -34,6 +34,7 @@ P/B 실제 루트는 [이관 근거](docs/migration-validation.md#1-원본과-�
 - control 메시지와 stdout 로그를 분리한다. command ID·대상 Episode·applied tick으로 중복/지연 명령을 거부한다.
 - Native publish 완료와 terminal 기록은 Preview 채널 손실과 분리한다. 작업 오류와 정상 Task 실패를 구분한다.
 - 실행 output 신규 예약은 공식 Trainer Resume 규칙을 임의 덮어쓰지 않는다. 공식 checkpoint 입력/출력 제약을 해당 버전에서 확인하고 충돌을 보고한다.
+- Studio가 생성하는 장치 세션 Recipe는 출력 폴더, 같은 번호의 Recipe, 기존 실행의 출력 예약 기록을 확인한 뒤 비어 있는 번호로 저장한다. 캡처 없이 끝난 Real/Sim 세션의 임시 Recipe가 정리된 뒤에도 그 실행의 출력 번호는 건너뛴다.
 - DataGen의 고정 Pinocchio DLS + Best Effort는 사용자 선택값이 아니다. `ik_solver`, `ik_failure_policy` 및 DLS/안전 한도 override 필드는 `RECIPE_INVALID`와 field 위치로 거부한다. 고정 정책과 같은 값도 허용하지 않으며 숨은 UI/CLI override·자동 변환을 만들지 않는다. 시스템은 실제 고정 IK identity/값을 effective_settings/결과에 기록한다.
 
 구체 타입·호출은 [Interface](docs/interfaces.md), 저장 필드는 [데이터 계약](docs/data-contracts.md)을 따른다. 같은 오류/Schema를 이 문서에 별도 버전으로 정의하지 않는다. 외부 입력 경계에서 검증하고 정상 Task 실패를 예외/구현 실패로 바꾸지 않는다.

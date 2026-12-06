@@ -303,7 +303,7 @@ def run_scene_agent(project, *, candidate, config, scene_state=None, refit_only=
     """Run the workspace and publish the selected Scene as an immutable Review Package."""
     from dataclasses import asdict
     from .agent_workspace import run_workspace
-    from .export import export_revision, resolve_isaac_robot_asset, verify_package
+    from .export import export_revision, resolve_fingertip_urdf, verify_package
     from .registration import register_export
     from .scene import validate
     from .rendering import blender_environment
@@ -332,6 +332,8 @@ def run_scene_agent(project, *, candidate, config, scene_state=None, refit_only=
             native, required = agent_export_inputs(project,scene)
             stem = selected.name + '-review-' + review_id
             signature = project.signature(scene)
+            fingertip_model = resolve_fingertip_urdf(project, scene, selected.info.get('source_revision'))
+            fingertip_sha = sha(fingertip_model) if fingertip_model is not None else None
             export_root = project.root / 'exports'
             if export_root.is_symlink():
                 raise ValueError('Project exports must be a local directory')
@@ -349,17 +351,17 @@ def run_scene_agent(project, *, candidate, config, scene_state=None, refit_only=
                         provenance = read(destination / 'provenance.json')
                         if (package.identity.scene_id == project.info['id'] and package.identity.revision == revision
                                 and provenance.get('candidate') == selected.name
-                                and provenance.get('input_signature') == signature):
+                                and provenance.get('input_signature') == signature
+                                and provenance.get('fingertip_urdf_sha256') == fingertip_sha):
                             register_export(project, destination)
                             identity = package.identity
                             break
                     except (*CATALOG_ERRORS, RuntimeError):
                         pass
                 if recorded is None and not (destination.exists() or destination.is_symlink()):
-                    isaac_robot = resolve_isaac_robot_asset(project, scene, selected.info.get('source_revision'))
                     identity = export_revision(project, destination=destination, candidate=selected.name,
                         revision=revision, allow_unvalidated=True, required_files=required, native_options=native,
-                        isaac_robot_asset=isaac_robot, structural_draft=structural)
+                        structural_draft=structural)
                     break
                 suffix += 1
             result['review_package']={'path':str(destination),'identity':asdict(identity),

@@ -39,7 +39,7 @@ SOURCE_RECIPE_GUIDE = _SOURCE_RECIPE_INTRO + """# schema_version과 stage는 기
 # colorblock-pickplace의 예시는 red_block, green_block, blue_block입니다.
 # Model Library의 이름이나 작업 문장(single_task)에는 생성 목록을 지정하는 효과가 없습니다.
 # spawn이 recipe인 물체는 이 목록에 넣었을 때 생성됩니다.
-# desk, paper, cup_far처럼 환경에 기본 배치된 물체는 Scene 정의대로 들어옵니다.
+# desk, paper, cup_1, cup_2처럼 환경에 기본 배치된 물체는 Scene 정의대로 들어옵니다.
 # task_object는 생성 여부와 별개로 Curation에서 분석할 작업 대상을 지정합니다.
 # 이 값을 명시하면 true인 물체만 작업 대상입니다. 전부 생략하면 이 목록 전체가 대상입니다.
 #
@@ -51,6 +51,12 @@ SOURCE_RECIPE_GUIDE = _SOURCE_RECIPE_INTRO + """# schema_version과 stage는 기
 # placement.contact_fixed_xy  실제 충돌면을 기준으로 지정한 xy_m에 놓을 때.
 # placement.contact_random_xy 실제 충돌면을 기준으로 지지면 안의 위치를 무작위로 고를 때.
 # contact 함수는 region_xy_m이 있는 볼록 평면 support와 지원되는 충돌 형상이 필요합니다.
+# 3D 물체 배치 버튼에서 지지면을 선택하고 위치를 옮기면 fixed_xy/random_xy를 작성합니다.
+# rules: collision_contact가 있으면 기존 3 mm 여유 대신 실제 충돌면에 닿도록 배치합니다.
+# min_center_distance_m: 0.05를 각 블록에 설정하면 지지면 위 중심 간 직선거리가 최소 50 mm입니다.
+# 작업판을 고르면 support와 함께 surface_object에 작업판 ID가 기록됩니다.
+# Random Area의 bounds_m은 해당 frame에서 [[x_min, y_min], [x_max, y_max]]입니다.
+# yaw_rad는 frame의 로컬 Z축 기준 각도(rad)입니다. 0이면 frame 축에 맞춰 놓습니다.
 # placement.random_workspace  작업판 안에서만 무작위로 놓을 때. workspace는 작업판 ID,
 # frame은 작업판의 frame_id입니다. 평행한 박스 충돌면의 작업판·지지면을 사용합니다.
 # 메시 지지면·작업판을 쓰는 refit_001-isaac-mujoco에서는 아래 fixed_xy 예제를 사용합니다.
@@ -106,8 +112,13 @@ class SourceSettings(QWidget):
         self.joint_correction.toggled.connect(lambda enabled:self.update_choice('device_effective_enabled',enabled))
         self.load_button=QPushButton('Recipe 불러오기');box.addWidget(self.load_button)
         self.script_path=QLineEdit();self.script_path.setReadOnly(True);self.script_path.setPlaceholderText('아직 저장하지 않은 Source Script');box.addWidget(self.script_path)
-        self.yaml_dialog = RecipeEditorDialog(self, self.save_and_apply)
+        from .placement_editor import open_placement
+        placement = lambda: open_placement(self, python, self.editor.path.parent if self.editor.path else self.directory)
+        self.yaml_dialog = RecipeEditorDialog(self, self.save_and_apply, placement=placement)
         self.editor = self.yaml_dialog.editor
+        self.placement_button = QPushButton('3D 물체 배치')
+        self.placement_button.clicked.connect(placement)
+        box.addWidget(self.placement_button)
         self.yaml_button = QPushButton('YAML 코드 보기')
         self.yaml_button.clicked.connect(self.yaml_dialog.open)
         self.error.connect(self.yaml_dialog.show_error)
@@ -135,7 +146,7 @@ class SourceSettings(QWidget):
         return SOURCE_RECIPE_GUIDE + text
 
     def set_busy(self,busy):
-        for widget in(self.scene,self.open_scene,self.revision,self.task_text,self.joint_correction,self.load_button,self.save_button,self.yaml_button,self.engine):widget.setEnabled(not busy)
+        for widget in(self.scene,self.open_scene,self.revision,self.task_text,self.joint_correction,self.load_button,self.save_button,self.yaml_button,self.placement_button,self.engine):widget.setEnabled(not busy)
         self.yaml_dialog.set_busy(busy)
 
     def scenes_loaded(self,response):
@@ -277,13 +288,13 @@ class SourceSettings(QWidget):
         self.sync_script(data)
         self.apply_requested.emit(self.editor.path)
 
-    def save_and_apply(self):
+    def save_and_apply(self, *, dialog=None):
         try:
             data=self.editor.data()
             if data.get('stage')!='source':raise ValueError('stage: source를 유지하세요.')
             if 'source_dataset'in data.get('inputs',{}):raise ValueError('저장 Target Stream 대신 Scene을 선택하세요. 재생은 Data Curation을 사용하세요.')
             initial=self.editor.path or self.directory/'source.yaml'
-            parent = self.yaml_dialog if self.yaml_dialog.isVisible() else self
+            parent = dialog or (self.yaml_dialog if self.yaml_dialog.isVisible() else self)
             path,_=QFileDialog.getSaveFileName(parent,'Source Script 저장 및 적용',str(initial),'YAML Script (*.yaml *.yml)')
             if not path:return
             target=Path(path)
@@ -305,4 +316,8 @@ class SourceSettings(QWidget):
             self.editor.save(target);self.sync_script(data)
             if self.yaml_dialog.isVisible():self.yaml_dialog.accept()
             self.apply_requested.emit(self.editor.path)
-        except Exception as error:self.changed.emit();self.error.emit(str(error))
+            return True
+        except Exception as error:
+            self.changed.emit();self.error.emit(str(error))
+            if dialog is not None:raise
+        return False

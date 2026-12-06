@@ -176,10 +176,11 @@ def link_transforms(urdf, joints):
     return poses
 
 
-def reference_geometry(urdf, joints, import_asset, frame='robot_base', recorded_links=None):
+def reference_geometry(urdf, joints, import_asset, frame='robot_base', recorded_links=None, *, nominal_sha=None):
     root = ET.parse(urdf).getroot()
+    from ..fingertip_pads import PAD
     from ..robot_appearance import LEGACY_UNASSIGNED_COLOR, photographed_surfaces
-    surfaces = photographed_surfaces(root, sha(urdf))
+    surfaces = photographed_surfaces(root, nominal_sha or sha(urdf))
     named_colors = {m.get('name'): m.find('color') for m in root.findall('material')}
     poses = {k:transform(v) for k,v in recorded_links.items()} if recorded_links else link_transforms(urdf,joints)
     result = []
@@ -215,6 +216,9 @@ def reference_geometry(urdf, joints, import_asset, frame='robot_base', recorded_
                 'link_local_pose':origin(visual.find('origin')).tolist()})
             obj = result[-1]
             obj.update(surfaces.get(obj['id'], {}))
+            if visual.get('name') == PAD:
+                obj['rig_fingertip_pad'] = True
+                obj['material'] = {'roughness': value(.95, 'estimated'), 'metallic': value(0., 'estimated')}
     return result,poses
 
 

@@ -78,3 +78,9 @@ v006 제작 당시 실제 MuJoCo 3.3.7 Native URDF 로딩·기존 관절 6개·O
 **카메라 Asset v001은 기존 auto-version Scene·체크포인트가 참조하므로 보존했다.** 이를 삭제하면 기존 자료가 깨진다. 구형 Robot Rig 선택 항목은 남아 있지 않다. 기존 Scene/Input/Capture/q/Calibration/Export와 최종 형상 파일은 보존하며 Commit/Push하지 않았다. 이번 이름 표시·선택 변경의 테스트와 SHA 보존 근거는 workbench_runs/diagnostics/wrist_camera_finalization_20261116_001/에 기록한다.
 
 이름 표시·툴팁의 수정 전 RED를 확인했고, 관련 Rig/Stage 전달/UI 선택 테스트 **35 passed / 실패0 / skipped0**, 실제 exit0을 확인했다. 전체 회귀는 반복하지 않았다. 삭제 후 실제 v006 URDF와 최종 검토 Scene을 MuJoCo Native Loader로 다시 열었고 의존 파일 50개를 확인했다. 보호 ledger 18,357개 중 위 Metadata 2개만 변경됐고 18,355개는 SHA/크기 불변, 누락·신규0이다. 최종 Rig의 고정 의존 파일 45개와 외부 원본 URDF도 불변이다. 이번에는 센서/물리 검증·모델 추론·하드웨어 실행을 하지 않았다.
+
+## 공용 손끝 패드
+
+공용 `robot_rigs/so101_wrist_cam/` 아래의 `so101_wrist_cam.fingertips.urdf`가 양쪽 아이보리 패드의 외형과 충돌 메시에 대한 실행용 정의다. `fingertip_pads/binding.json`은 원래 `rig.yaml`과 좌표용 URDF, 실행용 URDF 및 의존 메시의 SHA-256을 고정한다. 손끝마다 기존 충돌 메시를 8개의 볼록한 조각으로 바꾸고 곡면 패드의 볼록 충돌 메시를 하나 추가했다. 패드 마찰 계수는 시뮬레이션 추정값이다.
+
+Workspace 간 복사에는 공용 리그 폴더 전체가 필요하다. Builder는 원래 좌표용 URDF와 실행용 URDF를 대조하고 Scene 만들기 및 Refit Export에서 두 엔진 모델을 굽는다. 새 패키지의 `robot.fingertip_urdf`에서 사용한 모델을 확인할 수 있다.

@@ -28,6 +28,52 @@ def test_mujoco_datagen_runner_exists_before_engine_connection():
     assert callable(datagen.run)
 
 
+@pytest.mark.parametrize('env_count', [2, 4])
+def test_parallel_datagen_routes_commands_and_records_cancelled_attempts(tmp_path, monkeypatch, env_count):
+    from threading import Barrier
+    from types import SimpleNamespace
+    import mujoco
+    from robot_learning_workbench.commands import control_commands
+    from robot_learning_workbench.data.native import NativeRun, history, load_catalog
+    from robot_learning_workbench.engines.mujoco import datagen, source, state
+
+    monkeypatch.setattr(state, 'restore_episode', lambda *a: None)
+    monkeypatch.setattr(source, 'reset_placements', lambda *a: {})
+    monkeypatch.setattr(datagen, 'execution_urdf', lambda scene: None)
+    monkeypatch.setattr(datagen.mimic, 'bind_kinematics', lambda *a, **k: object())
+
+    all_envs = Barrier(env_count)
+    def generate(plan, model, data, binding, pool, kin, segment, claim, *, events, commands, env_index):
+        all_envs.wait(timeout=5)
+        controls = {'paused': False, 'cancelled': False}
+        control_commands(commands(), controls, events, tick=0, episode_id=f"datagen-{claim['attempt']}", env_index=env_index)
+        return None, {}, {'status': 'cancelled' if controls['cancelled'] else 'failure',
+                          'category': 'interrupted', 'paused': controls['paused'], 'ik_diagnostics': []}
+
+    monkeypatch.setattr(datagen, 'generate_attempt', generate)
+    messages = iter([[
+        {'kind': 'pause', 'command_id': 'pause', 'env_index': env_count - 1},
+        {'kind': 'cancel', 'command_id': 'cancel'},
+    ]])
+    events = []
+    output = tmp_path / 'datagen'
+    model = mujoco.MjModel.from_xml_string('<mujoco/>')
+    with NativeRun(output, {'stage': 'datagen', 'seed': 7}) as owner:
+        result = datagen.run_parallel(
+            SimpleNamespace(scene=None), owner, model, SimpleNamespace(urdf_sha256='rig'), None, None, None,
+            {'num_envs': env_count, 'target_successes': env_count, 'max_attempts': env_count},
+            events=events.append, commands=lambda: next(messages, []),
+        )
+
+    rows = history(output)
+    assert result.status == 'cancelled'
+    assert len(rows) == env_count and not load_catalog(output).episodes
+    assert {row['status'] for row in rows} == {'cancelled'}
+    assert {row['diagnostics']['env_index'] for row in rows} == set(range(env_count))
+    assert [row['diagnostics']['env_index'] for row in rows if row['diagnostics']['paused']] == [env_count - 1]
+    assert sorted(event['payload']['command_id'] for event in events) == ['cancel', 'pause']
+
+
 def test_historical_annotation_with_different_compiled_model_is_rejected(tmp_path):
     import yaml
     from robot_learning_workbench.engines.mujoco import datagen

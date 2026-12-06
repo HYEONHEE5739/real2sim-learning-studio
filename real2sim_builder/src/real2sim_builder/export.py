@@ -359,14 +359,22 @@ def verify_package(path):
         for dependency in verify_native_closure(root,dynamics['asset_path']):
             if dependency.relative_to(root).as_posix() not in registered:
                 raise ExportError('ASSET_UNREGISTERED',str(dependency),'MuJoCo dynamics dependency missing from manifest')
+    if padded := package.scene['robot'].get('fingertip_urdf'):
+        from .fingertip_pads import verify_fingertip_model
+        from robot_learning_workbench.robot.calibration import mujoco_dynamics_urdf, package_asset
+        for dependency in verify_native_closure(root, padded):
+            if dependency.relative_to(root).as_posix() not in registered:
+                raise ExportError('ASSET_UNREGISTERED', str(dependency), 'fingertip URDF dependency missing from manifest')
+        verify_fingertip_model(root / package.scene['robot']['asset_path'], root / padded)
+        if padded_dynamics := package.scene['robot'].get('fingertip_dynamics_urdf'):
+            verify_fingertip_model(mujoco_dynamics_urdf(package), package_asset(package, padded_dynamics))
     if package.scene['robot'].get('collision'):
         from .exporters.mjcf import load_robot_collision
         load_robot_collision(root,package.scene['robot']['collision'])
     return package
 
 
-def resolve_isaac_robot_asset(project, scene, source_revision=None):
-    """Prefer a sealed source Revision binding, then the selected rig's companion."""
+def _source_revision_package(project, source_revision):
     if source_revision and source_revision.get('execution') != 'saved_scene':
         from dataclasses import asdict
         source_path = source_revision.get('path')
@@ -381,6 +389,40 @@ def resolve_isaac_robot_asset(project, scene, source_revision=None):
         source = verify_package(local_path(project.root, source_path))
         if asdict(source.identity) != source_revision['identity']:
             raise ExportError('INPUT_CHANGED', 'source_revision', 'Refit source Manifest changed')
+        return source
+    return None
+
+
+def resolve_fingertip_urdf(project, scene, source_revision=None):
+    """Keep a sealed Refit's model; use the shared Rig for new or legacy Scenes."""
+    from .evidence import resolve_robot_rig_manifest
+    from .fingertip_pads import shared_fingertip_model
+
+    model = scene.get('robot_model', {})
+    rig = scene.get('robot_rig')
+    if not rig or model.get('format') != 'urdf':
+        return None
+    source = _source_revision_package(project, source_revision)
+    path = None
+    if source and (padded := source.scene['robot'].get('fingertip_urdf')):
+        if source.scene['robot']['source_model_sha256'] != model['model_sha256']:
+            raise ExportError('INPUT_CHANGED', 'robot_model', 'Refit fingertip model uses a different Robot')
+        path = local_path(source.root, padded)
+    else:
+        selected = project.info.get('robot_rig') or {}
+        rig_sha = rig.get('rig_sha256')
+        if rig_sha and selected.get('sha256') == rig_sha:
+            manifest = resolve_robot_rig_manifest(project, selected['path'], rig_sha)
+            if read(manifest)['model']['sha256'] == model['model_sha256']:
+                path = shared_fingertip_model(manifest)
+    if (expected := rig.get('fingertip_urdf_sha256')) and (path is None or sha(path) != expected):
+        raise ExportError('INPUT_CHANGED', 'robot_model', 'Fingertip URDF differs from the Candidate inputs')
+    return path
+
+
+def resolve_isaac_robot_asset(project, scene, source_revision=None):
+    """Prefer a sealed source Revision binding, then the selected rig's companion."""
+    if source := _source_revision_package(project, source_revision):
         inherited = source.scene['robot'].get('bindings', {}).get('isaac', {}).get('asset_path')
         if inherited:
             if source.scene['robot']['source_model_sha256'] != scene['robot_model']['model_sha256']:
@@ -433,7 +475,11 @@ def export_revision(project,*,destination,candidate=None,calibration=None,requir
             raise ExportError('ASSET_INVALID','robot_model','Alignment export must use the frozen source geometry')
         if not allow_unvalidated:raise ExportError('VALIDATION_REQUIRED','candidate','unpromoted candidate requires explicit review export')
     else:scene=project.scene;report_path=project.root/'working/validation/report.json'
-    if isaac_robot_asset is None or source_revision:
+    fingertip_model = resolve_fingertip_urdf(project, scene, source_revision)
+    if fingertip_model is not None:
+        if mujoco_robot_asset is not None or isaac_robot_asset is not None:
+            raise ExportError('ASSET_INVALID', 'robot_model', 'Both engines must use the selected shared fingertip URDF')
+    elif isaac_robot_asset is None or source_revision:
         bound_asset = resolve_isaac_robot_asset(project, scene, source_revision)
         if isaac_robot_asset is not None and Path(isaac_robot_asset).resolve() != bound_asset:
             raise ExportError('ASSET_INVALID','robot_model','Alignment export must use the frozen source geometry')
@@ -543,7 +589,7 @@ def export_revision(project,*,destination,candidate=None,calibration=None,requir
                     geometry.update({key: value for key, value in inferred.items() if geometry.get(key) is None})
             obj['task_geometry'] = copy.deepcopy(geometry)
         isaac_target = None
-        if isaac_robot_asset is not None:
+        if isaac_robot_asset is not None and fingertip_model is None:
             source=Path(isaac_robot_asset)
             source=source.resolve() if source.is_absolute() else local_path(project.root,str(source))
             if source.suffix.lower() not in ('.usd','.usda','.usdc'):raise ExportError('ASSET_INVALID','isaac_robot_asset','native execution USD required')
@@ -563,13 +609,34 @@ def export_revision(project,*,destination,candidate=None,calibration=None,requir
             if inertia:=write_wrist_camera_inertia(source,derived):
                 engines['mujoco']['robot_dynamics']={'asset_path':derived.relative_to(staging).as_posix(),
                     'source_model_sha256':sha(source),'wrist_camera_inertia':inertia}
+        if fingertip_model is not None:
+            from .fingertip_pads import verify_fingertip_model
+            from .exporters.isaac_robot import author_articulation
+
+            padded = copy_native_asset(fingertip_model, staging, copied=copied, report=derivations)
+            verify_fingertip_model(staging / model_path, padded)
+            spec['robot']['fingertip_urdf'] = padded.relative_to(staging).as_posix()
+            dynamics = padded.with_name(padded.stem + '.dynamics.urdf')
+            if write_wrist_camera_inertia(padded, dynamics):
+                spec['robot']['fingertip_dynamics_urdf'] = dynamics.relative_to(staging).as_posix()
+            else:
+                dynamics = padded
+            isaac_target = author_articulation(dynamics, staging / 'robot_fingertips.usdc',
+                                              nominal_sha=working['robot_model']['model_sha256'])
+            spec['robot'].setdefault('bindings', {})['isaac'] = {
+                'asset_path': isaac_target.relative_to(staging).as_posix()}
+            from pxr import Usd
+            stage = Usd.Stage.Open(str(isaac_target))
         if isaac_target is not None:
             from .exporters.isaac_robot import SOURCE_HASH, compose_robot, verify_articulation
             if stage.GetRootLayer().customLayerData.get(SOURCE_HASH):
-                model = engines['mujoco'].get('robot_dynamics', {}).get('asset_path', model_path)
+                model = spec['robot'].get('fingertip_dynamics_urdf') or spec['robot'].get('fingertip_urdf')
+                if model is None:
+                    model = engines['mujoco'].get('robot_dynamics', {}).get('asset_path', model_path)
                 verify_articulation(staging / model, isaac_target)
                 compose_robot(staging / engines['isaac']['asset_path'], isaac_target, execution)
-        if working.get('robot_model')and any(p.name in('finger_convex_parts.json','usd_contact_pads.json')for p in copied):
+        if (fingertip_model is None and working.get('robot_model')
+                and any(p.name in ('finger_convex_parts.json', 'usd_contact_pads.json') for p in copied)):
             spec['robot']['collision']=_collision_binding(staging,copied)
         calibration=copy.deepcopy(calibration) if calibration is not None else {'schema_version':1,'records':{},'evidence':{}}
         if not any(r['kind']=='encoder_mapping'for r in calibration['records'].values()):
@@ -630,7 +697,8 @@ def export_revision(project,*,destination,candidate=None,calibration=None,requir
         (staging/'scene_memo.txt').write_bytes(memo['text'].encode('utf-8'))
         memo_record={'path':'scene_memo.txt','sha256':memo['sha256'],'saved':memo['saved']}
         write(staging/'provenance.json',{'scene_memo':memo_record,'project':copy.deepcopy(project.info),'candidate':candidate,'input_signature':signature,'validation':report,
-              'original_scene':scene,'evidence':project.scene_evidence(scene),'native_assets':derivations,'calibration_execution':'declarations_only; no parameter application'})
+              'original_scene':scene,'evidence':project.scene_evidence(scene),'native_assets':derivations,'calibration_execution':'declarations_only; no parameter application',
+              **({'fingertip_urdf_sha256':sha(fingertip_model)} if fingertip_model is not None else {})})
         def manifest():
             write(staging/'manifest.json',{'schema_version':1,'files':[{'path':p.relative_to(staging).as_posix(),'size_bytes':p.stat().st_size,'sha256':sha(p)} for p in sorted(staging.rglob('*')) if p.is_file() and p!=staging/'manifest.json']})
         manifest();package=verify_package(staging)

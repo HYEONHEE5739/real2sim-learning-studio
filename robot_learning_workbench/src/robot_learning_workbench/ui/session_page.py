@@ -1,6 +1,5 @@
-from scene_contract.naming import numbered_path
 """Scene material Capture with explicit start/stop Leader Teleoperation."""
-import json,math,time
+import json,math
 from pathlib import Path
 import yaml
 from PyQt6.QtCore import Qt,QSize,QProcess
@@ -12,6 +11,7 @@ from .snapshot_table import SnapshotTable,capture_eligibility_text
 from .device_setup import DeviceSetup
 from .scene_inputs import SceneInputs
 from .jobs import BackendJob
+from .paths import save_session_recipe
 from .theme import action_icon
 
 
@@ -409,12 +409,11 @@ class CapturePage(QWidget):
             if any(p is not self and p.active()for p in getattr(self.window(),'sessions',{}).values())or any(p.active()for p in getattr(self.window(),'workflows',{}).values()):raise ValueError('다른 Worker를 먼저 종료하세요')
             data=self.settings.recipe();data['stage']='scene_capture'if data['stage']=='scene_capture'else'capture_session';data['inputs']['project']=self.project['project'];data.pop('engine',None)
             self.last_progress={};self.operation_message.clear();self.operation_message.hide();self.teleop_hint.hide()
-            key=numbered_path(self.workspace/'capture','session_'+time.strftime('%Y%m%d'),digits=2).name;root=self.workspace/'capture';root.mkdir(exist_ok=True)
-            data['output']={'directory':str(root/key)};path=root/(key+'.yaml');path.write_text(yaml.safe_dump(data,sort_keys=False,allow_unicode=True))
+            path = save_session_recipe(self.workspace / 'capture', 'session', data)
             # This click authorizes exactly one start after connection readiness.
             self.request_control=data['stage']=='capture_session'and 'leader_device_profile'in data['inputs']
             self.client.connect_session(path)
-            group='observations'if data['stage']=='scene_capture'else'captures';folder=Path(self.project['project'])/'input'/group/key
+            group='observations'if data['stage']=='scene_capture'else'captures';folder=Path(self.project['project'])/'input'/group/path.stem
             self.session_label.setText('이번 실행 저장 폴더\n'+str(folder));self.session_label.setToolTip(str(folder))
             self.buttons(False);self.state.setText('입력 검사 / CONNECTING')
         except Exception as error:self.request_control=False;self.show_error(str(error))

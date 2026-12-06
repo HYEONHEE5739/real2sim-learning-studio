@@ -25,8 +25,25 @@ class RecipeEditor(QWidget):
         result=yaml.safe_load(self.text.toPlainText())
         if not isinstance(result,dict):raise ValueError('Recipe는 YAML mapping이어야 합니다')
         return result
+
+    def set_data(self, data, *, template=None):
+        """Retain the leading YAML guide when selectors regenerate the mapping."""
+        if template is None:
+            template = self.text.toPlainText()
+        header = []
+        for line in template.splitlines(keepends=True):
+            if line.strip() and not line.lstrip().startswith('#'):
+                break
+            header.append(line)
+        prefix = ''.join(header)
+        if prefix and not prefix.endswith('\n'):
+            prefix += '\n'
+        self.text.setPlainText(prefix + yaml.safe_dump(data, sort_keys=False, allow_unicode=True))
+
     def update(self,fn):
-        data=self.data();fn(data);self.text.setPlainText(yaml.safe_dump(data,sort_keys=False,allow_unicode=True))
+        data = self.data()
+        fn(data)
+        self.set_data(data)
     def save(self,path=None):
         target=Path(path).resolve() if path else self.path
         if target is None:raise ValueError('저장 위치를 선택하세요')
@@ -72,7 +89,7 @@ class RecipeSyntaxHighlighter(QSyntaxHighlighter):
 
 
 class RecipeEditorDialog(QDialog):
-    def __init__(self, parent, save_and_apply):
+    def __init__(self, parent, save_and_apply, *, placement=None):
         super().__init__(parent)
         self.setWindowTitle('Recipe · YAML 편집')
         self.setWindowFlag(Qt.WindowType.WindowMaximizeButtonHint)
@@ -89,6 +106,12 @@ class RecipeEditorDialog(QDialog):
             button.setAutoDefault(False)
         buttons.rejected.connect(self.close)
         self.save_button.clicked.connect(save_and_apply)
+        if placement is not None:
+            self.placement_button = buttons.addButton('3D 물체 배치', QDialogButtonBox.ButtonRole.ActionRole)
+            self.placement_button.setAutoDefault(False)
+            self.placement_button.clicked.connect(placement)
+        else:
+            self.placement_button = None
         layout.addWidget(buttons)
 
     def show_error(self, message):
@@ -98,3 +121,5 @@ class RecipeEditorDialog(QDialog):
     def set_busy(self, busy):
         self.editor.setEnabled(not busy)
         self.save_button.setEnabled(not busy)
+        if self.placement_button is not None:
+            self.placement_button.setEnabled(not busy)

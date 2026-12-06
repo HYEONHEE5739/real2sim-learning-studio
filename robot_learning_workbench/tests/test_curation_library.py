@@ -18,11 +18,56 @@ def library(tmp_path):
     writer.close();paths={}
     for stage in ('source','annotation','datagen'):
         with native.NativeRun(workspace/stage/('my-'+stage),execution(stage))as run:
-            segment=run.segment('one');segment.write_episode(episode(4),episode_id='episode-1',
+            segment=run.segment('one');segment.write_episode(episode(4),episode_id='source-11' if stage=='source' else 'episode-1',
                 metadata={'success_source':'recording_only'if stage=='source'else'physical_task'},media={'side':video,'wrist':video});segment.commit()
         paths[stage]=run.root
     paths['lerobot']=lerobot.materialize(paths['source'],workspace/'dataset'/'official',task='Pick the red cube')
     return workspace,paths
+
+
+def test_evaluation_catalog_filters_and_qt_summary(tmp_path):
+    import json
+    from test_pipeline_scripts import qt
+    from robot_learning_workbench.data.curation import filter_episodes, inspect_dataset
+    from robot_learning_workbench.data.publication import publish_attempt
+
+    root = tmp_path / 'evaluation' / 'sim'
+    cfg = {**execution('simulation_evaluation'), 'seed': 1, 'engine': 'mujoco'}
+    with native.NativeRun(root, cfg) as owner:
+        owner.evaluation_provenance = {'policy_checkpoint': '/models/ACT', 'policy_type': 'act'}
+        for index, passed in enumerate((True, False)):
+            seg = owner.segment(f'evaluation-{index + 1}')
+            claim = owner.claim_attempt(seg)
+            report = {'success': passed, 'category': 'task_success' if passed else 'max_steps',
+                      'grasp_tracked': True, 'grasp_latched': False, 'steps': 2}
+            publish_attempt(owner, seg, claim, episode(2), {}, report, lambda row: None)
+    inspection = inspect_dataset(root)
+    assert inspection['evaluation']['failure_reasons'] == {'grasp_failure': 1}
+    assert filter_episodes(root, recorded_success=True) == ('evaluation-1',)
+    assert filter_episodes(root, recorded_success=False, category='grasp_failure') == ('evaluation-2',)
+    with pytest.raises(ValueError, match='Evaluation recordings'):
+        lerobot.merge([root, root], tmp_path / 'train')
+    state = execute({'operation': 'curation_editor', 'arguments': {'workspace': str(tmp_path), 'path': str(root)}})
+    (tmp_path / 'editor.json').write_text(json.dumps(state))
+    qt('''
+import json,sys
+from pathlib import Path
+from PyQt6.QtWidgets import QApplication
+from robot_learning_workbench.ui.curation import CurationPage
+app = QApplication([])
+root = Path(sys.argv[1])
+page = CurationPage('/no/worker', root)
+page.request_plot = lambda: None
+page.seek = lambda frame: None
+page.job.start = lambda *args, **kwargs: None
+page.load_source(str(root/'evaluation'/'sim'))
+page.finished({'ok': True, 'result': json.loads((root/'editor.json').read_text())})
+assert '성공률 50.0%' in page.evaluation_summary.text()
+assert 'grasp_failure 1' in page.evaluation_summary.text()
+assert not page.buttons['LeRobot Export'].isEnabled()
+page.filter.setCurrentIndex(page.filter.findData('grasp_failure'))
+assert page.episode_list.item(0).isHidden() and not page.episode_list.item(1).isHidden()
+''', tmp_path)
 
 
 def test_catalog_discovers_source_annotation_datagen_and_official_and_reviews_each(library,tmp_path):
@@ -156,6 +201,9 @@ p.filter.setCurrentText('Source Demo')
 assert '전체 2개 중 1개 포함'in p.selection_count.text()
 p.datasets.choices.setCurrentIndex(index(original))
 wait(lambda:p.source==str(original)and not p.busy and len(p.rows)==1)
+assert p.episode_list.item(0).text().splitlines()[0]=='Episode 1'
+assert p.episode_list.item(0).data(Qt.ItemDataRole.UserRole)=='source-11'
+assert p.table.item(0,1).text()=='Episode 1'
 assert '전체 1개 중 1개 포함'in p.selection_count.text()
 assert not hasattr(p,'export_scope')
 p.datasets.kind.addItem('비어 있는 종류','absent');p.datasets.kind.setCurrentIndex(p.datasets.kind.count()-1)

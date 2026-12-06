@@ -1,6 +1,7 @@
 """ACT simulation evaluation: Placement termination, no gripper/grasp success gate."""
 
 
+from ...attempt_progress import attach_progress, attempt_result_summary
 from pathlib import Path
 import time,resource
 import numpy as np
@@ -66,7 +67,7 @@ def rollout(plan,model,data,b,kin,policy_bundle,segment,claim,*,events,commands,
                 ep.add('obs/physics_timestamp',torch.tensor(float(data.time),dtype=torch.float64))
                 for name,writer in videos.items():writer.write(rgb[name])
                 phase='physics';applying=True;step(model,data,b,target);applying=False
-                phase='task';after=sample('post_step',tick);placed,grasp=post_evaluation(plan,after,trackers,signals,state,initial_positions,report)
+                phase='task';after=sample('post_step',tick);placed,grasp=post_evaluation(plan,after,trackers,signals,state,initial_positions,report,command=target)
                 ep.add('states/joint_pos',torch.from_numpy(after['joint_positions'].copy()))
                 ep.add('states/joint_vel',torch.from_numpy(data.qvel[list(b.v_indices)].copy()))
                 ep.add('states/finger_contact',torch.tensor([after.get('contacts',{}).get('left',False),after.get('contacts',{}).get('right',False)],dtype=torch.bool))
@@ -110,6 +111,9 @@ def run(plan,*,events,commands):
     kin=bind_kinematics(execution_urdf(plan.scene),model_sha256=b.urdf_sha256,joint_order=JOINTS)
     execution=evaluation_execution(plan,execution_contract(plan,b,cfg),bundle[3]);previous=plan.resolved_inputs.get('resume_dataset')
     owner=resume_to(previous['path'],plan.output_path,execution) if previous else NativeRun(plan.output_path,execution)
+    from ...tasks.evaluation import evaluation_provenance
+    owner.evaluation_provenance = evaluation_provenance(plan)
+    attach_progress(owner, events, plan.effective_settings['execution'].get('num_envs', 1), total_episodes=execution['episodes'])
     summary={};cancelled=False
     try:
         if plan.effective_settings['execution'].get('num_envs',1)>1:return rollout_parallel(plan,owner,model,b,kin,bundle,execution,events=events,commands=commands)
@@ -127,13 +131,13 @@ def run(plan,*,events,commands):
             summary=publish_attempt(owner,segment,claim,ep,media,report,events)
             if fatal is not None:raise fatal
             if report['category']=='cancelled':cancelled=True;break
-        return StageResult('cancelled' if cancelled else 'completed',(str(owner.root),),len(load_catalog(owner.root).episodes),summary)
+        return StageResult('cancelled' if cancelled else 'completed',(str(owner.root),),len(load_catalog(owner.root).episodes),attempt_result_summary(owner, summary))
     finally:owner.close()
 
 
 def rollout_parallel(plan,owner,model,b,kin,bundle,execution,*,events,commands):
     """Independent policy queues and MjData, one immutable Native publisher."""
-    import copy,mujoco
+    import mujoco
     from concurrent.futures import ThreadPoolExecutor,wait,FIRST_COMPLETED
     from robot_learning_workbench.commands import command_channels
     from robot_learning_workbench.engines.mujoco.source import reset_placements
@@ -141,8 +145,9 @@ def rollout_parallel(plan,owner,model,b,kin,bundle,execution,*,events,commands):
     from ...generation.mimic import bind_kinematics
     from ...robot.calibration import execution_urdf,JOINTS
     from ...run import StageResult
+    from ...learning.policy import fork_policy_bundle
     n=plan.effective_settings['execution']['num_envs'];states=[mujoco.MjData(model) for _ in range(n)]
-    bundles=[copy.deepcopy(bundle) for _ in range(n)];kinematics=[bind_kinematics(execution_urdf(plan.scene),model_sha256=b.urdf_sha256,joint_order=JOINTS) for _ in range(n)]
+    bundles=[fork_policy_bundle(bundle) for _ in range(n)];kinematics=[bind_kinematics(execution_urdf(plan.scene),model_sha256=b.urdf_sha256,joint_order=JOINTS) for _ in range(n)]
     polls,send=command_channels(commands,events,n);number=max((a['attempt'] for a in history(owner.root)),default=0);available=list(range(n));pending={};cancelled=False;fatal=None;summary={}
     def evaluate(i,segment,claim):
         started=time.perf_counter()
@@ -165,6 +170,6 @@ def rollout_parallel(plan,owner,model,b,kin,bundle,execution,*,events,commands):
                     if error is not None:fatal=fatal or error;send.stop()
         finally:send.stop()
     if fatal is not None:raise fatal
-    return StageResult('cancelled' if cancelled else 'completed',(str(owner.root),),len(load_catalog(owner.root).episodes),{**summary,'env_num':n})
+    return StageResult('cancelled' if cancelled else 'completed',(str(owner.root),),len(load_catalog(owner.root).episodes),attempt_result_summary(owner, {**summary,'env_num':n}))
 
 

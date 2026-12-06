@@ -78,6 +78,75 @@ client.timer.stop()
 ''',tmp_path)
 
 
+def test_reopening_studio_skips_a_closed_real_sim_session_with_no_captures(tmp_path):
+    qt('''
+import json
+from pathlib import Path
+import subprocess
+import sys
+from unittest.mock import patch
+
+from PyQt6.QtWidgets import QApplication
+from robot_learning_workbench import run
+from robot_learning_workbench.recipe import read_recipe
+from robot_learning_workbench.ui.real_sim_page import RealSimPage
+
+app = QApplication([])
+workspace = Path(sys.argv[1])
+started = []
+
+def open_page():
+    page = RealSimPage('/no/worker', [], workspace)
+    page.stop_timers()
+    page.template = {
+        'schema_version': 1, 'stage': 'paired_session', 'engine': 'mujoco',
+        'inputs': {key: str(workspace / 'inputs' / (key + '.json')) for key in (
+            'project', 'scene', 'engine_config', 'device_profile',
+            'calibration_profile', 'camera_config', 'robot_model')},
+        'execution': {'device_source': 'memory'},
+    }
+
+    def start(path):
+        recipe = read_recipe(path)
+        output = Path(recipe.spec.output['directory'])
+        request = run.StartRequest(f'connection-{len(started)}', path, recipe.sha256,
+                                   recipe.spec.stage, output)
+        handle = run.start(request)
+        started.append((path, output, handle))
+        page.client.handle = {'output_path': str(output)}
+
+    page.client.connect_session = start
+    return page
+
+real_popen = subprocess.Popen
+def spawn(args, *positional, **kwargs):
+    if '--monitor' in args:
+        return object()
+    return real_popen(args, *positional, **kwargs)
+
+with patch.object(run.subprocess, 'Popen', side_effect=spawn):
+    first = open_page()
+    first.connect_session()
+    assert started, first.operation_message.text()
+    recipe, output, handle = started[0]
+    run._status(handle.run_dir, 'cancelled', 'terminal')
+    first.ended('cancelled')
+    first.close()
+    assert not recipe.exists() and not output.exists()
+    reservation, = output.parent.glob('.workbench-output-*.json')
+    old_record = reservation.read_bytes()
+    assert json.loads(old_record)['run_id'] == handle.run_id
+
+    second = open_page()
+    second.connect_session()
+    assert len(started) == 2, second.operation_message.text()
+    assert started[1][1] == output.with_name(output.name.removesuffix('_01') + '_02')
+    assert reservation.read_bytes() == old_record
+    assert run.read_status(handle.run_dir).status == 'cancelled'
+    second.close()
+''',tmp_path)
+
+
 def test_stop_while_start_reply_is_pending_cancels_the_claimed_worker(tmp_path):
     qt('''
 from pathlib import Path
@@ -100,9 +169,12 @@ from robot_learning_workbench.ui.real_sim_page import RealSimPage
 app=QApplication([]);p=RealSimPage('/no/worker',[],Path(sys.argv[1]));p.catalog_timer.stop();p.client.timer.stop()
 simulation={'applied_sim_joint_rad':[0.]*6,'sim_joint_delta_rad':[0.]*6,'physics_steps':0,'state_application':'native_measured_joint_state'}
 p.update_progress({'session_state':'OBSERVING','simulation':simulation})
-assert 'Native Pose'in p.simulated.text()and '물리 실행 없음'in p.simulated.text()
+assert 'Native Pose'in p.simulated.text()and '물체 배치 고정'in p.simulated.text()
+simulation={**simulation,'state_application':'native_effective_kinematic_state'}
+p.update_progress({'session_state':'OBSERVING','simulation':simulation})
+assert 'Native Pose'in p.simulated.text()and '물체 배치 고정'in p.simulated.text()
 simulation={**simulation,'physics_steps':10,'state_application':'native_physics_joint_target'}
 p.update_progress({'session_state':'OBSERVING','simulation':simulation})
-assert 'Native Physics'in p.simulated.text()and '물리 실행 없음'not in p.simulated.text()
+assert 'Native Physics'in p.simulated.text()and '물체 배치 고정'not in p.simulated.text()
 p.close();app.processEvents()
 ''',tmp_path)

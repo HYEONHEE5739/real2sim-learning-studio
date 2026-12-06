@@ -6,7 +6,7 @@ from PyQt6.QtCore import Qt,QTimer,QElapsedTimer
 from PyQt6.QtGui import QPixmap,QImage,QColor
 from PyQt6.QtWidgets import QWidget,QVBoxLayout,QHBoxLayout,QPushButton,QLabel,QFileDialog,QTableWidget,QTableWidgetItem,QAbstractItemView,QSpinBox,QComboBox,QScrollArea,QSplitter,QGridLayout,QListWidget,QListWidgetItem,QTabWidget,QDoubleSpinBox,QInputDialog,QHeaderView,QDialog
 from .jobs import BackendJob
-from .dataset_picker import DatasetPicker
+from .dataset_picker import DatasetPicker, EVAL_LABELS
 from .revision_picker import RevisionPicker
 from .dataset_merge import DatasetMergeDialog
 from .review_client import ReviewClient
@@ -30,6 +30,11 @@ class CurationPage(QWidget):
         self.datasets.selected.connect(self.load_source);self.datasets.cleared.connect(lambda:self.load_source(''))
         self.revisions=RevisionPicker(self);layout.addWidget(self.revisions);self.revisions.selected.connect(self.load_source)
         self.state=QLabel('Episode 검토 · 영상과 기록 확인 · 원본 보존');self.state.setWordWrap(True);layout.addWidget(self.state)
+        self.evaluation_summary = QLabel()
+        self.evaluation_summary.setWordWrap(True)
+        self.evaluation_summary.setTextFormat(Qt.TextFormat.PlainText)
+        self.evaluation_summary.hide()
+        layout.addWidget(self.evaluation_summary)
         self.page_scroll=QScrollArea();self.page_scroll.setWidgetResizable(True);layout.addWidget(self.page_scroll,1);content=QWidget();page=QVBoxLayout(content);page.setContentsMargins(0,0,0,0);page.setSpacing(10);self.page_scroll.setWidget(content)
         self.splitter=QSplitter();self.splitter.setMinimumHeight(380);page.addWidget(self.splitter,1)
         self.episode_panel=QWidget();left=QVBoxLayout(self.episode_panel);self.splitter.addWidget(self.episode_panel);left.addWidget(QLabel('Episode 목록'))
@@ -51,6 +56,10 @@ class CurationPage(QWidget):
         playbar=QHBoxLayout();review.addLayout(playbar);self.play_button=QPushButton('재생');self.play_button.clicked.connect(self.toggle_play);playbar.addWidget(self.play_button)
         self.timeline=EventTimeline();self.timeline.setRange(0,0);self.timeline.valueChanged.connect(self.seek);self.timeline.eventPicked.connect(self.seek);playbar.addWidget(self.timeline,1)
         self.clock_label=QLabel('0.00s / 0.00s');playbar.addWidget(self.clock_label);self.rate=QComboBox();self.rate.addItems(['0.25×','0.5×','1×','2×']);self.rate.setCurrentIndex(2);self.rate.currentIndexChanged.connect(self.restart_clock);playbar.addWidget(self.rate)
+        self.frame_signals = QLabel()
+        self.frame_signals.setWordWrap(True)
+        self.frame_signals.hide()
+        review.addWidget(self.frame_signals)
         self.splitter.setSizes([300,1050]);self.splitter.setStretchFactor(1,1)
         self.analysis_toggle,self.analysis_panel,analysis=self.fold(page,'상세 분석 · 초기 물체 배치 / 품질 / 관절 움직임')
         self.overview=QualityOverview();analysis.addWidget(self.overview);self.overview.selected.connect(self.select_episode);self.scatter=self.overview.scatter
@@ -97,6 +106,12 @@ class CurationPage(QWidget):
         if self.loading or self.source_only:return
         self.table.item(self.episode_list.row(item),0).setCheckState(item.checkState())
 
+    def episode_label(self, index):
+        row = self.rows[index]
+        if row['success_source'] == 'recording_only':
+            return f'Episode {index+1}'
+        return row['selection_id']
+
     def refresh_list(self):
         self.episode_list.blockSignals(True)
         try:
@@ -105,8 +120,10 @@ class CurationPage(QWidget):
                 label=outcome(row);flags=row.get('quality',{}).get('flags',[])
                 role=self.table.item(i,6).text()or'미분할';item=self.episode_list.item(i)
                 if item is None:item=QListWidgetItem();self.episode_list.addItem(item)
-                item.setText(row['selection_id']+'\n'+label+' · '+role+('\n확인 필요 · '+', '.join(flags)if flags else''));item.setData(Qt.ItemDataRole.UserRole,row['selection_id'])
-                item.setForeground(QColor('#efb467'if flags else'#dce5ee'));item.setToolTip('확인 필요는 불량 판정이나 자동 제외가 아닙니다.\n'+', '.join(flags)if flags else label)
+                item.setText(self.episode_label(i)+'\n'+label+' · '+role+('\n확인 필요 · '+', '.join(flags)if flags else''));item.setData(Qt.ItemDataRole.UserRole,row['selection_id'])
+                item.setForeground(QColor('#efb467'if flags else'#dce5ee'))
+                hint = '확인 필요는 불량 판정이나 자동 제외가 아닙니다.\n'+', '.join(flags) if flags else label
+                item.setToolTip(f"ID {row['selection_id']}\n{hint}")
                 if not self.source_only:item.setFlags(item.flags()|Qt.ItemFlag.ItemIsUserCheckable);item.setCheckState(self.table.item(i,0).checkState())
         finally:self.episode_list.blockSignals(False)
         self.apply_filter()
@@ -116,9 +133,39 @@ class CurationPage(QWidget):
         for i,row in enumerate(self.rows):
             role=self.table.item(i,6).text();kind=self.filter.currentIndex();recording=row['success_source']=='recording_only'
             visible=kind==0 or kind==1 and not recording and row['recorded_success']is True or kind==2 and not recording and row['recorded_success']is False or kind==3 and recording or kind in(4,5)and role==self.filter.currentText()or kind==6 and bool(row.get('quality',{}).get('flags'))
+            if kind >= 7:
+                visible = self.filter.currentData() in (row.get('failure_reason'), row.get('category')) and row['recorded_success'] is False
             self.episode_list.item(i).setHidden(not visible)
         total=len(self.rows);included=sum(self.table.item(i,0).checkState()==Qt.CheckState.Checked for i in range(total));shown=sum(not self.episode_list.item(i).isHidden()for i in range(total))
         self.selection_count.setText(f'전체 {total}개 중 {included}개 포함 · 제외 {total-included} · 표시 {shown}')
+
+    def show_evaluation_summary(self, summary):
+        self.filter.blockSignals(True)
+        while self.filter.count() > 7:
+            self.filter.removeItem(self.filter.count() - 1)
+        self.filter.setCurrentIndex(0)
+        if summary:
+            reason_counts = summary['failure_reasons']
+            for reason in sorted(reason_counts):
+                self.filter.addItem('실패 사유 · ' + reason, reason)
+            rate = summary['success_rate']
+            score = f'{rate:.1%}' if rate is not None else '판정 미기록'
+            policy = summary.get('policy_checkpoint') or summary.get('policy_checkpoint_step') or '미기록'
+            text = (f"[{EVAL_LABELS[summary['stage']]}] {summary.get('engine') or '—'} · 시도 {summary['attempts']} · "
+                    f"성공 {summary['successes']} · 실패 {summary['failures']} · 취소 {summary['cancelled']} · 성공률 {score}\n"
+                    f"정책 {summary.get('policy_type') or ''} {policy}")
+            if summary['unscored']:
+                text += f" · 판정 미기록 {summary['unscored']}"
+            if reason_counts:
+                text += '\n실패 사유 · ' + ' · '.join(f'{key} {value}' for key, value in sorted(reason_counts.items()))
+            if summary['unrecorded_attempts']:
+                text += f" · 영상/관절 기록이 없는 시도 {summary['unrecorded_attempts']}"
+            self.evaluation_summary.setText(text)
+        self.filter.blockSignals(False)
+        self.evaluation_summary.setVisible(bool(summary))
+        for label in ('Train/Val 분할', 'LeRobot Export'):
+            if label in self.buttons:
+                self.buttons[label].setEnabled(not summary)
 
     def frame_range(self,index=None):
         index=self.table.currentRow()if index is None else index
@@ -201,7 +248,8 @@ class CurationPage(QWidget):
         self.geometry_note.setVisible(bool(info.get('scene_note')));self.geometry_note.setText('연결 가능한 원 Scene 모델이 없습니다. 영상·기록된 경로는 확인할 수 있습니다.');self.geometry_note.setToolTip(info.get('scene_note',''))
         self.trajectory.setToolTip(info.get('scene_note','')or'기록된 측정 관절·물체 자세와 원 Scene의 표시용 축약 Mesh. Physics 재실행 아님.')
         self.overview.regions=info.get('regions',{});self.overview.refresh();self.update_plot_cursor()
-        self.sync_timeline_events();self.metrics.setText('기록 Target · '+data['target_unit']+' · '+str(data['frames'])+' frame'+(' · 그래프 최대512점 표본'if data['sampled']else'')+'\n'+data['event_phase'])
+        target_label = '기록된 정책 출력 · 적용 명령과 별도' if data.get('target_phase') == 'policy_output_not_applied' else '기록 Target'
+        self.sync_timeline_events();self.metrics.setText(target_label+' · '+data['target_unit']+' · '+str(data['frames'])+' frame'+(' · 그래프 최대512점 표본'if data['sampled']else'')+'\n'+data['event_phase'])
 
     def sync_timeline_events(self):
         if self.plot_data is None:return
@@ -220,6 +268,12 @@ class CurationPage(QWidget):
         self.last_review={k:v for k,v in result.items()if k!='images'};self._syncing_review=True
         self.timeline.setValue(value);self.update_clock(value);self._syncing_review=False
         self.update_plot_cursor()
+        signals = result.get('signals', {})
+        labels = {'states/grasp_latched': '잡기', 'states/placement': '배치', 'states/task_success': '작업 성공',
+                  'obs/events/command_sent': '명령 송신'}
+        values = [f"{label} {'✓' if signals[key] else '—'}" for key, label in labels.items() if key in signals]
+        self.frame_signals.setText(' · '.join(values))
+        self.frame_signals.setVisible(bool(values))
         if self.playing and value>=self.timeline.maximum():self.stop_playback()
         for camera,label in self.images.items():
             raw=result['images'].get(camera)
@@ -242,8 +296,10 @@ class CurationPage(QWidget):
         if self.busy:self.pending_source=path;return
         self.close_review();self.source=None;self.original_source=None;self.original_identity=None;self.revision_record=None;self.revisions.reset();self.rows=[];self.last_review={};self.plot_data=None;self.timestamps=[];self.plot_busy=False
         self.loading=True;self.table.setRowCount(0);self.episode_list.clear();self.overview.set_rows([]);self.loading=False;self.apply_filter()
+        self.show_evaluation_summary(None)
         self.actions.row=None;self.trajectory.row=None;self.trajectory.set_scene({});self.actions.update();self.trajectory.update()
         self.metrics.clear();self.geometry_note.hide()
+        self.frame_signals.hide()
         self._syncing_review=True;self.timeline.setRange(0,0);self.timeline.set_events({});self._syncing_review=False
         self.filter.setCurrentIndex(0)
         self.episode_title.setText('Dataset을 불러오는 중…');self.task_label.setText('작업 설명 · 불러오는 중…');self.clock_label.setText('0.00s / 0.00s')
@@ -269,7 +325,7 @@ class CurationPage(QWidget):
         try:
             low,high=self.frame_range(index)
             self.timeline.setRange(0,max(0,high-low-1));self.timeline.setValue(0)
-            self.episode_list.setCurrentRow(index);self.episode_title.setText(self.rows[index]['selection_id']+' · 원본 ['+str(low)+', '+str(high)+')')
+            self.episode_list.setCurrentRow(index);self.episode_title.setText(self.episode_label(index)+' · 원본 ['+str(low)+', '+str(high)+')')
         except ValueError as error:self.state.setText(str(error));return
         finally:self._syncing_review=False
         self.overview.select(index);self.last_review={};self.request_plot();self.seek(0)
@@ -287,13 +343,15 @@ class CurationPage(QWidget):
             self.source=result['path'];self.original_source=result['original_path'];self.original_identity=result['original_identity'];self.revision_record=result['revision']
             self.datasets.show_original(result['original']);self.revisions.set_source(self.original_source,self.revision_record,result['revisions'])
             self.rows=result['inspection']['episodes'];self.overview.set_rows(self.rows,result.get('task_objects',()));self.loading=True;self.table.setRowCount(len(self.rows))
+            self.show_evaluation_summary(result['inspection'].get('evaluation'))
             try:
                 for i,row in enumerate(self.rows):
                     check=QTableWidgetItem();check.setFlags(Qt.ItemFlag.ItemIsEnabled|(Qt.ItemFlag.ItemIsUserCheckable if not self.source_only else Qt.ItemFlag(0)));check.setCheckState(Qt.CheckState.Checked if row['included']else Qt.CheckState.Unchecked);self.table.setItem(i,0,check)
                     label=outcome(row)+' · Env '+str(row.get('env_index','?'))
-                    values=[row['selection_id'],*row['edit_range'],row['original_frames'],label,row['edit_split']or'']
+                    values=[self.episode_label(i),*row['edit_range'],row['original_frames'],label,row['edit_split']or'']
                     for j,value in enumerate(values,1):
                         item=QTableWidgetItem(str(value))
+                        if j==1:item.setToolTip(f"ID {row['selection_id']}")
                         if j==2:item.setData(Qt.ItemDataRole.UserRole,row['selection_range'])
                         if j in(2,3,4):item.setToolTip(f"원본 전체: {row['original_frames']} frame · 편집 가능: [{row['selection_range'][0]}, {row['selection_range'][1]})")
                         if j in (1,4,5):item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)

@@ -29,6 +29,23 @@ def inputs(tmp_path,scene,engine,declared):
     return plan,load_catalog(owner.root)
 
 
+@pytest.mark.parametrize(('selected', 'recorded', 'recipe_value', 'recorded_value'), [
+    ('isaac', 'mujoco', 'isaaclab', 'mujoco'),
+    ('mujoco', 'isaac', 'mujoco', 'isaaclab'),
+])
+def test_datagen_engine_mismatch_identifies_recipe_fix(tmp_path, scene, selected, recorded,
+                                                   recipe_value, recorded_value):
+    plan, _ = inputs(tmp_path, scene, recorded, None)
+    module = import_module('robot_learning_workbench.engines.' + selected + '.datagen')
+    with pytest.raises(recipe.RecipeError) as error:
+        module.load_inputs(replace(plan, engine=selected))
+    assert error.value.code == 'INPUT_CONFLICT'
+    assert '02 Annotation' in str(error.value)
+    assert f'engine: {recipe_value}' in str(error.value)
+    assert f'engine: {recorded_value}' in str(error.value)
+    assert not plan.output_path.exists()
+
+
 @pytest.mark.parametrize('engine',['mujoco','isaac'])
 @pytest.mark.parametrize('field',['mass_kg','dynamic_friction'])
 def test_both_datagen_loaders_reject_conflicting_explicit_physics_before_source_selection(tmp_path,scene,engine,field,monkeypatch):
@@ -117,3 +134,29 @@ def test_extra_dynamic_object_survives_annotation_to_generation(tmp_path,scene,e
     generated=recipe._plain(datagen_settings(plan,annotation))
     assert annotation.execution['task_objects']==['cube_red']
     assert generated['active_object_ids']==source.execution['active_objects']
+
+
+def test_registered_datagen_uses_annotation_physics_without_a_placement_override(tmp_path, scene, monkeypatch):
+    from pathlib import Path
+    from robot_learning_workbench import scene_preparation
+    from robot_learning_workbench.data.recording import datagen_settings
+
+    _, catalog = inputs(tmp_path, scene, 'mujoco', None)
+    project = tmp_path / 'selected-project'
+    project.mkdir()
+    (project / 'project.yaml').write_text('schema: real2sim.project/1\nid: selected\n')
+    profile = tmp_path / 'registered-physics.json'
+    profile.write_text(json.dumps(catalog.execution['model_config']))
+    monkeypatch.setattr(scene_preparation, 'registered_scene',
+                        lambda *_args, **_kwargs: (scene, {
+                            'scene': str(scene.root / 'scene.json'), 'engine_config': str(profile),
+                        }))
+    monkeypatch.setattr(recipe, '_scene_project_binding', lambda *_args, **_kwargs: {})
+    doc = source_doc(tmp_path, stage='datagen', engine='mujoco',
+                     inputs={'scene': str(project), 'dataset': str(catalog.root)},
+                     functions={'acceptance': {'function': 'pick_place.v8_datagen',
+                                               'params': {'object': 'cube_red', 'target': 'cup'}}},
+                     execution={'seed': 1047, 'num_episodes': 1, 'max_attempts': 2})
+    plan = recipe.prepare_recipe(doc, scene=scene, tasks=registry())
+    assert 'engine_config' not in plan.input_documents
+    assert datagen_settings(plan, catalog).active_object_ids == ['cube_red']

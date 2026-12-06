@@ -37,8 +37,8 @@ def trackers_for(plan,eid,*,env_index=0):
 
 
 
-def post_evaluation(plan,row,trackers,signals,state,initial_positions,report):
-    from ..tasks.pick_place import object_metrics
+def post_evaluation(plan,row,trackers,signals,state,initial_positions,report,command=None):
+    from ..tasks.pick_place import object_metrics, release_evidence
     from .execution import update_signals,success_at
     update_signals(plan,row,trackers,signals)
     binding=plan.function_bindings['success'];placed=success_at(plan,row)
@@ -48,6 +48,15 @@ def post_evaluation(plan,row,trackers,signals,state,initial_positions,report):
         if value and report.get(key) is None:report[key]=row['tick']
     if binding.name in('pick_place.v8_evaluation','pick_place.placement'):
         report['metrics']=object_metrics(plan.object_order,binding.params.object,{n:p[:3,3] for n,p in row['object_poses'].items()},row['eef_pose'][:3,3],state,grasp,placed,initial_positions)
+        grasp_binding = plan.function_bindings.get('signals.grasp')
+        report['grasp_tracked'] = bool(grasp_binding and grasp_binding.name == 'pick_place.stable_grasp')
+        if report['grasp_tracked'] and grasp and command is not None and row.get('grasp_inputs') is not None:
+            contacts = row.get('contacts', {})
+            evidence = release_evidence(trackers['grasp'], row['grasp_inputs']['relative'],
+                                        (contacts.get('left', False), contacts.get('right', False)),
+                                        command, row['tick'], 30, *state.get('release_evidence', (None, None, False, 0, None)))
+            state['release_evidence'] = evidence
+            report['drop_step'] = evidence[-1]
     report['success_function']=binding.name
     for role,b in plan.function_bindings.items():
         if b.kind=='metrics'and b.phase==row['phase']:report.setdefault('declared_metrics',{})[role]=plan.tasks.functions[b.name].callable(row,params=b.params)
@@ -56,4 +65,10 @@ def post_evaluation(plan,row,trackers,signals,state,initial_positions,report):
 
 
 def report_limit(plan):return max(1,int(np.ceil(plan.effective_settings['execution'].get('timeout_s',10)*30)))
+
+
+def evaluation_provenance(plan):
+    return dict(policy_checkpoint=plan.resolved_inputs['policy']['path'],
+                policy_type=plan.input_documents.get('policy_config', {}).get('type'),
+                task_instruction=plan.effective_settings['execution'].get('task_instruction'))
 

@@ -72,3 +72,56 @@ def test_device_profile_identity_mismatch_is_not_approved(tmp_path):
     p=prepare_recipe(read_recipe(tmp_path/'recipe.yaml'))
     with pytest.raises(ValueError,match='identity'):run(p,events=lambda _:None,commands=lambda:())
     assert not p.output_path.exists()
+def test_offline_real_policy_creates_review_only_native_catalog(tmp_path, monkeypatch):
+    from types import SimpleNamespace as NS
+    import numpy as np
+    import pytest
+    from PIL import Image
+    from robot_learning_workbench import recipe
+    from robot_learning_workbench.data.curation import discover_datasets, inspect_dataset
+    from robot_learning_workbench.data.lerobot import materialize
+    from robot_learning_workbench.data.review import EpisodeReview
+    from robot_learning_workbench.learning import policy
+    from robot_learning_workbench.robot import effective_profile, offline
+    from robot_learning_workbench.robot.calibration import JOINTS
+
+    captured = tmp_path / 'capture'
+    captured.mkdir()
+    images = []
+    for camera in ('side', 'wrist'):
+        Image.new('RGB', (64, 48), '#505050').save(captured / f'{camera}.png')
+        images.append({'camera': 'real_' + camera, 'path': f'{camera}.png'})
+    manifest = {'clock': 'monotonic', 'joint_names': list(JOINTS), 'schema': 'capture',
+                'cameras': [{'id': name, 'resolution': [64, 48]} for name in ('side', 'wrist')]}
+    sample = {'timestamp_ns': 100, 'q_measured': [0.1] * 6, 'images': images}
+    monkeypatch.setattr(recipe, 'verify_prepared_inputs', lambda _: None)
+    monkeypatch.setattr(offline, 'capture_reader', lambda: NS(load_session=lambda _: (manifest, [sample], None)))
+    monkeypatch.setattr(offline, 'sdk_configuration', lambda _: NS())
+    monkeypatch.setattr(offline, 'capture_binding', lambda *args: [])
+    monkeypatch.setattr(offline, 'mapper_from_scene', lambda *a, **kw: NS(metadata=lambda: {}))
+    monkeypatch.setattr(effective_profile, 'pipeline_policy_adapter', lambda *a: (None, {'enabled': False, 'reason': 'profile_missing'}))
+    monkeypatch.setattr(policy, 'policy_inputs', lambda *a: (None, None, None, {'step': 42}, {}))
+    monkeypatch.setattr(policy, 'observation_batch', lambda *a, **kw: {})
+    monkeypatch.setattr(policy, 'infer', lambda *a, **kw: np.full((1, 6), 0.2))
+    output = tmp_path / 'evaluation' / 'offline'
+    plan = NS(stage='real_evaluation', output_path=output, scene_identity=None,
+              scene=NS(scene={'robot': {'model_sha256': '0'*64, 'joint_order': list(JOINTS)}}),
+              effective_settings={'execution': {'mode': 'offline'}},
+              input_documents={'device_profile': {'calibration_id': 'mapping'}, 'policy_config': {'type': 'act'}},
+              resolved_inputs={'capture_session': {'path': str(captured)}, 'policy': {'path': '/models/act'}})
+    result = offline.run(plan, events=lambda _: None, commands=lambda: ())
+    assert result.completed_episodes == 1
+    assert [row['category'] for row in discover_datasets(tmp_path)] == ['real_evaluation']
+    inspection = inspect_dataset(output)
+    assert inspection['evaluation']['unscored'] == 1
+    assert inspection['evaluation']['policy_checkpoint'] == '/models/act'
+    review = EpisodeReview(output, inspection['episodes'][0]['selection_id'])
+    try:
+        frame = review.frame(0)
+        assert frame['values']['joint_targets'] == [0.2] * 6
+        assert frame['signals']['obs/events/command_sent'] is False
+        assert set(frame['rgb']) == {'side', 'wrist'}
+    finally:
+        review.close()
+    with pytest.raises(ValueError, match='Evaluation recordings'):
+        materialize(output, tmp_path/'train')

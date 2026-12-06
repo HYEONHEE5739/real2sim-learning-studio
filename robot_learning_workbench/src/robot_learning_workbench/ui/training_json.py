@@ -38,14 +38,19 @@ class TrainingJsonDialog(QDialog):
             data=self.page.editor.data();dataset=data['inputs'].get('dataset');output=data['output'].get('directory')
             if not dataset or not output:raise ValueError('먼저 YAML에서 Dataset과 출력 위치를 지정하세요.')
             self.operation='create';base=self.page.settings.base()
-            self.job.start('training_config',policy_type=self.model.currentText(),dataset=str((base/dataset).resolve()),output=str((base/output).resolve()))
+            policy_type,variant=self.model.currentData() or (self.model.currentText(),None)
+            self.job.start('training_config',policy_type=policy_type,variant=variant,dataset=str((base/dataset).resolve()),output=str((base/output).resolve()))
         except Exception as error:self.status.setText(str(error))
 
     def received(self,response):
         if not response.get('ok'):self.status.setText(response.get('error',{}).get('message','공식 Config 조회 실패'));return
         if self.operation=='catalog':
             for row in response['result']['policies']:
-                self.model.addItem(row['type']);self.model.model().item(self.model.count()-1).setEnabled(row.get('error')is None)
+                if row['type']=='simvla' and row.get('error') is None:
+                    for variant in ('v1_small','v1_large','v2'):
+                        self.model.addItem(f'SimVLA · {variant}',('simvla',variant))
+                else:
+                    self.model.addItem(row['type']);self.model.model().item(self.model.count()-1).setEnabled(row.get('error')is None)
         else:self.text.setPlainText(json.dumps(response['result']['config'],ensure_ascii=False,indent=2))
 
     def save(self):

@@ -543,6 +543,7 @@ def import_robot_rig(candidate,path,*,joints=None):
     """
     from .export import copy_native_asset
     from .calibration.geometry import reference_geometry
+    from .fingertip_pads import shared_fingertip_model
     import copy
     rig=load_robot_rig(path);scene=candidate.scene;existing=scene.get('robot_model')
     if existing:
@@ -562,7 +563,8 @@ def import_robot_rig(candidate,path,*,joints=None):
         scene['assets'][key]={'path':snapshot.relative_to(candidate.project.root).as_posix(),
             'sha256':digest,'source':str(Path(path).resolve())}
         return key
-    objects,poses=reference_geometry(model,states,import_native_mesh)
+    padded = shared_fingertip_model(rig['path'])
+    objects,poses=reference_geometry(padded or model,states,import_native_mesh,nominal_sha=sha(model))
     assembly=Path(rig['path']).parent/rig['assembly']['manifest']
     parts=read(assembly)['visual'];camera_objects=[o for o in objects if o['link']==rig['mount_frame']]
     if len(camera_objects)!=len(parts):raise ValueError('Robot Rig Visual/Assembly part count differs')
@@ -585,6 +587,8 @@ def import_robot_rig(candidate,path,*,joints=None):
     scene['robot_rig']={k:copy.deepcopy(rig[k])for k in('schema','name','assembly','mount_link','mount_frame','optical_frame',
         'T_link_mount','T_mount_optical','mount_status','calibration_status','intrinsics','distortion','source_robot_sha256','evidence')}
     scene['robot_rig'].update(rig_sha256=sha(rig['path']),model_sha256=sha(model),physical_verified=False)
+    if padded is not None:
+        scene['robot_rig']['fingertip_urdf_sha256'] = sha(padded)
     candidate.save(scene)
     return {'status':'IMPORTED','physical_verified':False,'rig':scene['robot_rig']}
 

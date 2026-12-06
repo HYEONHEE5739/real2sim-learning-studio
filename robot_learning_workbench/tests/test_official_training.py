@@ -122,6 +122,35 @@ def test_log_parsing_and_nonfinite_step_are_separate():
     assert nonfinite_step('step:1,003 loss:nan\nstep:1,002 loss:inf')==1002
 
 
+def test_training_metrics_keep_all_rounded_log_steps(tmp_path):
+    import json
+    from robot_learning_workbench.learning.train import read_training_metrics
+
+    output = tmp_path / 'run'
+    output.with_suffix('.training-intent.json').write_text(json.dumps({'config': {'log_freq': 200}}))
+    output.with_suffix('.official.log').write_text('\n'.join(
+        f'step:{label} loss:{loss}\n'
+        for label, loss in [('200', 6.29), ('400', 2.88), ('600', 2.45), ('800', 2.14),
+                            ('1K', 1.83), ('1K', 1.64), ('1K', 1.48), ('2K', 1.32)]
+    ))
+    rows = read_training_metrics(output)
+    assert [row['step'] for row in rows] == list(range(200, 1601, 200))
+    assert [row['loss'] for row in rows[-3:]] == [1.64, 1.48, 1.32]
+
+
+def test_resumed_training_metrics_use_frozen_checkpoint_step(tmp_path):
+    import json
+    from robot_learning_workbench.learning.train import read_training_metrics
+
+    output = tmp_path / 'run'
+    output.with_suffix('.training-intent.json').write_text(json.dumps({'config': {'log_freq': 200, 'resume': True}}))
+    state = output.with_suffix('.resume-input') / 'training_state'
+    state.mkdir(parents=True)
+    (state / 'training_step.json').write_text('{"step": 10010}')
+    output.with_suffix('.official.log').write_text('step:10K loss:0.41\nstep:10K loss:0.40\nstep:11K loss:0.37\n')
+    assert [row['step'] for row in read_training_metrics(output)] == [10200, 10400, 10600]
+
+
 def test_known_bad_control_meaning_rejected_before_official_training(tmp_path):
     import json,shutil,os,yaml
     from robot_learning_workbench.recipe import prepare_recipe,read_recipe

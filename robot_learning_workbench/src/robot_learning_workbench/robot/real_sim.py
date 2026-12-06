@@ -66,7 +66,7 @@ class RealSimSession:
             load_effective_sync(load_scene(plan.resolved_inputs['scene']['path']),mode,path,
                                 profile['files'][path.name],self.follower.precision_mapper.metadata()['sha256'])
         self.project=Project(plan.resolved_inputs['project']['root']);self.history=deque(maxlen=180);self.stability=Stability();self.packets={}
-        self.preview_sequences={}
+        self.preview_sequences={};self.observation_tick=0
         self.store=SnapshotStore(self.project,session_id=plan.output_path.name.replace('-','_'),model=plan.resolved_inputs['robot_model']['path'],mapping=self.follower.precision_mapper.metadata())
         self.state='DISCONNECTED';self.terminal=False;self.closing=False;self.cancelled=False;self.renderer=None;self.snapshots=[];self.seen=set();self.last_heartbeat=time.monotonic_ns()
         self.writer=snapshot_writer(self.store);self.capture_queue=CaptureQueue(self,paired=True)
@@ -76,11 +76,13 @@ class RealSimSession:
             bounds={n:e['limits']for n,e in joint_specs(plan.resolved_inputs['robot_model']['path']).items()}
             self.teleoperation=Teleoperation(devices['leader'],self.follower,model_bounds=bounds,session_id=plan.output_path.name)
             self.control=TeleoperationLoop(self.teleoperation)
-    def emit(self,**progress):
-        self.events({'kind':'status','payload':{'progress':{'session_state':self.state,'device_source':self.plan.effective_settings['execution']['device_source'],
+    def emit(self,*,tick=None,**progress):
+        payload={'progress':{'session_state':self.state,'device_source':self.plan.effective_settings['execution']['device_source'],
             'teleop_active':bool(self.teleoperation and self.teleoperation.active),'teleoperation_available':self.teleoperation is not None,
             'teleoperation_reason':''if self.teleoperation else'Leader/Precision 구성이 없어 관측만 가능합니다. Capture의 장치 설정에서 Leader를 선택하세요.',
-            **self.capture_queue.progress(),'snapshots':len(self.snapshots),**progress}}})
+            **self.capture_queue.progress(),'snapshots':len(self.snapshots),**progress}}
+        if tick is not None:payload['tick']=tick
+        self.events({'kind':'status','payload':payload})
     def ack(self,c,status='completed',reason=None):
         self.events({'kind':'command_ack','payload':{'command_id':c['command_id'],'status':status,**({'reason':reason}if reason else{})}})
     def connect(self):
@@ -185,11 +187,12 @@ class RealSimSession:
         reason=capture_reason(self.history,self.stability,self.packets,self.store.last_sequences,busy=False)
         correction = (getattr(self.renderer,'ready',None) or {}).get('joint_correction',{})
         correction = {**correction, 'enabled':bool(correction.get('available') and getattr(self.renderer,'correction_enabled',False))}
-        self.emit(q_measured=self.history[-1]['q_measured'],capture_ready=not reason,capture_reason=reason or'최신 측정 관절값으로 Real/Sim Capture할 수 있습니다',
+        self.emit(tick=self.observation_tick,q_measured=self.history[-1]['q_measured'],capture_ready=not reason,capture_reason=reason or'최신 측정 관절값으로 Real/Sim Capture할 수 있습니다',
             joint_correction=correction,
             simulation=None if self.renderer.last_live is None else {key:self.renderer.last_live[key] for key in ('applied_sim_joint_rad','sim_target_joint_rad','sim_joint_delta_rad','physics_steps','simulation_time_s','state_application','sync_mode','effective_joint_rad','effective_calibration_sha256')if key in self.renderer.last_live},
             camera_timing={n:None if p is None else {**self.cameras[n].statistics(),'age_ms':(time.monotonic_ns()-p['read_end']['monotonic_ns'])/1e6,'joint_skew_ms':(p['read_end']['monotonic_ns']-t)/1e6}for n,p in self.packets.items()},
             render_timing=None if self.renderer.last_live is None else {'render_ms':self.renderer.last_live['render_ms'],'age_ms':(time.monotonic_ns()-self.renderer.last_live['sim_timestamp']['monotonic_ns'])/1e6})
+        self.observation_tick+=1
         self.poll_save()
     def poll_save(self):
         self.capture_queue.poll()

@@ -2,6 +2,7 @@
 
 https://isaac-sim.github.io/IsaacLab/v2.3.0/source/api/lab/isaaclab.envs.html
 """
+from ...attempt_progress import attach_progress, attempt_result_summary
 from pathlib import Path
 import time,resource,tempfile
 import numpy as np
@@ -64,7 +65,7 @@ def rollout_steps(plan,env,kin,bundle,segment,claim,*,events,commands,env_index=
             phase='physics';applying=True
             yield target
             applying=False
-            phase='task';after=sample('post_step',tick);placed,grasp=post_evaluation(plan,after,trackers,signals,state,initial_positions,report)
+            phase='task';after=sample('post_step',tick);placed,grasp=post_evaluation(plan,after,trackers,signals,state,initial_positions,report,command=target)
             ep.add('states/joint_pos',torch.from_numpy(after['joint_positions'].copy()));ep.add('states/joint_vel',torch.from_numpy(after['joint_velocities'].copy()))
             ep.add('states/finger_contact',torch.tensor([after['contacts']['left'],after['contacts']['right']],dtype=torch.bool));ep.add('states/contact_force_w',torch.from_numpy(after['contacts']['force_w'].copy()))
             ep.add('states/grasp_latched',torch.tensor([grasp],dtype=torch.uint8));ep.add('states/placement',torch.tensor([placement_signal(plan,after)],dtype=torch.uint8));ep.add('states/task_success',torch.tensor([placed],dtype=torch.uint8))
@@ -105,6 +106,9 @@ def run(plan,*,events,commands):
     bundle=policy_inputs(plan,sha);kin=bind_kinematics(urdf,model_sha256=sha,joint_order=JOINTS)
     execution=evaluation_execution(plan,execution_contract(plan,settings),bundle[3]);previous=plan.resolved_inputs.get('resume_dataset')
     owner=resume_to(previous['path'],plan.output_path,execution) if previous else NativeRun(plan.output_path,execution)
+    from ...tasks.evaluation import evaluation_provenance
+    owner.evaluation_provenance = evaluation_provenance(plan)
+    attach_progress(owner, events, plan.effective_settings['execution'].get('num_envs', 1), total_episodes=execution['episodes'])
     env=None;summary={};cancelled=False
     try:
         if len(history(owner.root))>=execution['episodes']:raise ValueError('Cumulative evaluation attempts must exceed prior attempts')
@@ -124,7 +128,7 @@ def run(plan,*,events,commands):
                 summary=publish_attempt(owner,segment,claim,ep,media,report,events)
                 if fatal is not None:raise fatal
                 if report['category']=='cancelled':cancelled=True;break
-            return StageResult('cancelled' if cancelled else 'completed',(str(owner.root),),len(load_catalog(owner.root).episodes),summary)
+            return StageResult('cancelled' if cancelled else 'completed',(str(owner.root),),len(load_catalog(owner.root).episodes),attempt_result_summary(owner, summary))
     finally:
         try:
             if env is not None:env.close()
@@ -132,7 +136,7 @@ def run(plan,*,events,commands):
 
 
 def rollout_vector(plan,owner,env,kin,bundle,execution,*,events,commands):
-    import copy
+    from ...learning.policy import fork_policy_bundle
     from .mdp import advance_streams
     from .source import abort_streams
     from .env_cfg import execution_inputs
@@ -140,7 +144,7 @@ def rollout_vector(plan,owner,env,kin,bundle,execution,*,events,commands):
     from ...generation.mimic import bind_kinematics
     from ...robot.calibration import JOINTS
     from ...run import StageResult
-    n=env.num_envs;polls,send=command_channels(commands,events,n,vector=True);bundles=[copy.deepcopy(bundle) for _ in range(n)]
+    n=env.num_envs;polls,send=command_channels(commands,events,n,vector=True);bundles=[fork_policy_bundle(bundle) for _ in range(n)]
     urdf=execution_inputs(plan.scene,env.cfg.workbench_settings if hasattr(env.cfg,'workbench_settings') else plan.input_documents['engine_config'])['robot_urdf']
     kinematics=[bind_kinematics(urdf,model_sha256=kin.model_sha256,joint_order=JOINTS) for _ in range(n)];references=[initial_state(env,i) for i in range(n)]
     number=max((r['attempt'] for r in history(owner.root)),default=0);streams={};pending={};ready={};available=list(range(n));cancelled=False;summary={}
@@ -150,7 +154,7 @@ def rollout_vector(plan,owner,env,kin,bundle,execution,*,events,commands):
                 i=available.pop(0);number+=1;segment=owner.segment('evaluation-'+str(number));claim=owner.claim_attempt(segment);started=time.perf_counter()
                 try:restore_episode(env,[i],references[i]);placements=reset_placements(plan, env, env_index=i)
                 except Exception as error:
-                    report=execution_failure(error,phase='reset',steps=0);report.pop('_exception',None);publish_attempt(owner,segment,claim,None,{},report,send);raise
+                    report=execution_failure(error,phase='reset',steps=0);report.pop('_exception',None);report['env_index']=i;publish_attempt(owner,segment,claim,None,{},report,send);raise
                 streams[i]=rollout_steps(plan,env,kinematics[i],bundles[i],segment,claim,events=send,commands=polls[i],env_index=i);pending[i]=(segment,claim,started,placements)
             if not streams:break
             send.refresh()
@@ -160,9 +164,9 @@ def rollout_vector(plan,owner,env,kin,bundle,execution,*,events,commands):
                 segment,claim,started,placements=pending.pop(i);streams.pop(i);ready.pop(i,None);available.append(i)
                 if isinstance(result,Exception):report=execution_failure(result,phase='physics',steps=0,applying=True);ep=None;media={}
                 else:ep,media,report=result
-                fatal=report.pop('_exception',None);elapsed=time.perf_counter()-started;report.update(placements=placements,elapsed_s=elapsed,actual_fps=report['steps']/elapsed)
+                fatal=report.pop('_exception',None);elapsed=time.perf_counter()-started;report.update(env_index=i,placements=placements,elapsed_s=elapsed,actual_fps=report['steps']/elapsed)
                 summary=publish_attempt(owner,segment,claim,ep,media,report,send);cancelled|=report['category']=='cancelled'
                 if fatal is not None:raise fatal
             if cancelled:break
     finally:abort_streams(streams,pending,cancelled=cancelled)
-    return StageResult('cancelled' if cancelled else 'completed',(str(owner.root),),len(load_catalog(owner.root).episodes),{**summary,'env_num':n})
+    return StageResult('cancelled' if cancelled else 'completed',(str(owner.root),),len(load_catalog(owner.root).episodes),attempt_result_summary(owner, {**summary,'env_num':n}))

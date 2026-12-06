@@ -246,3 +246,130 @@ def test_preview_accepts_full_resolution_env_timing_metadata(tmp_path):
     state={'preview_seq':0};value={'camera':'side','slot':1,'generation':1,'frame_index':0,'time_s':0.,'env_index':3,'shape':[480,640,3],'published_monotonic_ns':4}
     _stage_event(tmp_path,state,{'kind':'preview','payload':value})
     assert state['preview']['payload']['env_index']==3
+
+
+def test_isaac_annotation_worker_coalesces_frame_progress(tmp_path, scene, monkeypatch):
+    from robot_learning_workbench.engines.isaac import env_cfg
+    monkeypatch.setattr(env_cfg, 'prepare_camera_schema', lambda: None)
+    dataset(tmp_path, scene)
+    doc = annotation_doc(tmp_path)
+    doc.path.write_text(doc.path.read_text().replace('engine: mujoco', 'engine: isaaclab'))
+    from robot_learning_workbench.recipe import read_recipe
+    doc = read_recipe(doc.path)
+    modules = Path(__file__).resolve().parents[1] / 'task_modules.yaml'
+    with monkeypatch.context() as patch:
+        from types import SimpleNamespace
+        patch.setattr(w.subprocess, 'Popen', lambda *a, **kw: SimpleNamespace(pid=os.getpid()))
+        patch.setattr(w, '_worker_environment', lambda *a: {})
+        handle = w.start(w.StartRequest('isaac-progress', doc.path, doc.sha256, 'annotation',
+                                        tmp_path / 'annotation', modules, w._sha(modules.read_bytes())))
+
+    def runner(plan, *, events, commands):
+        assert plan.engine == 'isaac'
+        from robot_learning_workbench.data.publication import source_progress
+        with monkeypatch.context() as patch:
+            patch.setattr(w.time, 'monotonic', lambda: 20.)
+            for tick in range(8):
+                events({'kind': 'status', 'payload': {'episode_id': 'a', 'env_index': 0,
+                         'tick': tick, 'progress': {'frames': tick}}})
+            source_progress(events, 'resetting', 2)
+        return w.StageResult('completed')
+
+    assert w.execute(w.load_worker_request(handle.run_dir), _runner=runner).status == 'completed'
+    payloads = [row['payload'] for row in w.read_events(handle.run_dir).items if row['kind'] == 'status']
+    assert [row['tick'] for row in payloads if 'tick' in row] == [0]
+    assert any(row.get('progress', {}).get('source_phase') == 'resetting' for row in payloads)
+
+
+@pytest.mark.parametrize(('stage', 'engine', 'inputs', 'execution', 'functions'), [
+    ('source', 'mujoco', {'scene': 'scene/scene.json'}, {'episodes': 1}, {}),
+    ('simulation_evaluation', 'mujoco', {'scene': 'scene/scene.json', 'policy': 'policy'},
+     {'episodes': 1, 'seed': 7},
+     {'success': {'function': 'pick_place.placement', 'params': {}}}),
+    ('real_sim', 'mujoco', {'scene': 'scene/scene.json', 'device_profile': 'device.json'},
+     {'mode': 'offline'}, {}),
+    ('paired_session', 'isaaclab',
+     {key: 'scene/' + key for key in ('project', 'scene', 'engine_config', 'device_profile',
+                              'calibration_profile', 'camera_config', 'robot_model')},
+     {'device_source': 'memory'}, {}),
+])
+def test_frame_status_throttle_keeps_commands_immediate(tmp_path, monkeypatch, stage, engine,
+                                                        inputs, execution, functions):
+    from types import SimpleNamespace
+    from robot_learning_workbench import recipe
+    from robot_learning_workbench.commands import control_commands, step_completed
+
+    output = tmp_path / 'output'
+    path = tmp_path / 'recipe.yaml'
+    spec = dict(schema_version=1, stage=stage, engine=engine, inputs=inputs,
+                execution=execution, output={'directory': 'output'})
+    if functions:
+        spec['functions'] = functions
+    path.write_text(json.dumps(spec))
+    doc = recipe.read_recipe(path)
+    modules = Path(__file__).resolve().parents[1] / 'task_modules.yaml'
+    with monkeypatch.context() as patch:
+        patch.setattr(w.subprocess, 'Popen', lambda *a, **kw: SimpleNamespace(pid=os.getpid()))
+        patch.setattr(w, '_worker_environment', lambda *args: {})
+        handle = w.start(w.StartRequest('frame-status', path, doc.sha256, stage, output,
+                                        modules, w._sha(modules.read_bytes())))
+    prepared = SimpleNamespace(stage=stage, engine='isaac' if engine == 'isaaclab' else engine,
+                               output_path=output, summary=lambda: {})
+    monkeypatch.setattr(recipe, 'prepare_recipe', lambda *a, **kw: prepared)
+    monkeypatch.setattr(w, 'verify_prepared_inputs', lambda plan: None)
+    sim_episode = stage in ('source', 'simulation_evaluation')
+    target = {'episode_id': 'a', 'env_index': 0} if sim_episode else {}
+    controls = dict(paused=False, steps=0, cancelled=False)
+
+    def runner(plan, *, events, commands):
+        monkeypatch.setattr(w.time, 'monotonic', lambda: 20.)
+        seen_ticks = []
+
+        def tick(number):
+            events({'kind': 'status', 'payload': {**target, 'tick': number, 'progress': {'frames': number}}})
+            statuses = w.read_events(handle.run_dir).items
+            seen_ticks[:] = [row['payload']['tick'] for row in statuses if row['kind'] == 'status'
+                             and 'tick' in row['payload']]
+
+        def accept(number, kind, payload=None):
+            command = dict(target, command_id=kind, kind=kind, payload=payload or {})
+            assert w.send_command(handle, command).status == 'queued'
+            tick(number)
+            assert seen_ticks == [0]
+            rows = commands()
+            assert rows == (command,)
+            assert w.send_command(handle, command).status == 'accepted'
+            if sim_episode:
+                control_commands(rows, controls, events, tick=number, **target)
+            else:
+                events({'kind': 'command_ack', 'payload': {'command_id': kind, 'status': 'completed'}})
+            return command
+
+        tick(0)
+        assert commands() == ()
+        if sim_episode:
+            pause = accept(1, 'pause')
+            assert controls['paused'] and w.send_command(handle, pause).applied_tick == 1
+            step = accept(2, 'step', {'count': 1})
+            assert w.send_command(handle, step).status == 'accepted'
+            step_completed(controls, events, 2)
+            assert w.send_command(handle, step).applied_tick == 2
+            resume = accept(3, 'resume')
+            assert not controls['paused'] and w.send_command(handle, resume).applied_tick == 3
+            if stage == 'source':
+                save = accept(4, 'save')
+                assert controls['save'] and w.send_command(handle, save).applied_tick == 4
+                discard = accept(5, 'discard')
+                assert controls['discard'] and w.send_command(handle, discard).applied_tick == 5
+        if stage == 'paired_session':
+            stop = accept(6, 'teleop_stop')
+            assert w.send_command(handle, stop).status == 'completed'
+            events({'kind': 'status', 'payload': {'progress': {'session_state': 'OBSERVING'}}})
+            assert w.read_status(handle.run_dir).progress['session_state'] == 'OBSERVING'
+        cancel = accept(7, 'cancel')
+        assert w.send_command(handle, cancel).status == 'completed'
+        assert w.read_status(handle.run_dir).phase == 'stopping'
+        return w.StageResult('cancelled')
+
+    assert w.execute(w.load_worker_request(handle.run_dir), _runner=runner).status == 'cancelled'
+    assert w.read_status(handle.run_dir).phase == 'terminal'

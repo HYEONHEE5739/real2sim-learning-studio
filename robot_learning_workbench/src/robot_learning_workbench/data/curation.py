@@ -5,6 +5,8 @@ import os
 import uuid
 from .native import Catalog,DatasetIdentity,DataError,atomic_json,read_json,digest,load_catalog
 
+EVALUATION_STAGES = {'simulation_evaluation': 'Sim Eval', 'real_evaluation': 'Real Eval'}
+
 
 def discover_datasets(workspace):
     """Read published Workspace results through the existing canonical readers.
@@ -14,7 +16,7 @@ def discover_datasets(workspace):
     """
     rows=[]
     from .lerobot import _publication_pending
-    for category,directory in (('source','source'),('annotation','annotation'),('datagen','datagen'),('lerobot','dataset')):
+    for category,directory in (('source','source'),('annotation','annotation'),('datagen','datagen'),('lerobot','dataset'),('evaluation','evaluation')):
         base=Path(workspace).resolve()/directory
         if not base.is_dir():continue
         for current,children,_ in os.walk(base,followlinks=False):
@@ -197,9 +199,12 @@ def inspect_dataset(source,*,split=None):
                 success=bool(attrs['success']) if 'success' in attrs else None;seed=int(attrs['seed']) if 'seed' in attrs else None
         if ep.source_root not in cache:cache[ep.source_root]=load_catalog(ep.source_root)
         base=cache[ep.source_root]
+        if base.execution.get('stage') in EVALUATION_STAGES and 'success' in metadata:
+            success = metadata['success']
         rows.append(dict(selection_id=ep.selection_id or ep.episode_id,episode_id=ep.episode_id,selection_range=[ep.start,ep.num_frames if ep.stop is None else ep.stop],
             original_frames=ep.num_frames,env_index=metadata.get('env_index'),recorded_success=success,success_scope='original_episode_not_trimmed_task_reassessment',seed=seed,
-            category=metadata.get('category') or metadata.get('status'),success_source=metadata.get('success_source'),
+            category=metadata.get('category') or metadata.get('status'),failure_reason=metadata.get('failure_reason'),
+            success_source=metadata.get('success_source'),
             source_identity=asdict(base.identity),source_lineage=metadata.get('source_lineage'),
             historical_source_partition=metadata.get('source_partition',metadata.get('legacy_attributes',{}).get('source_partition',base.execution.get('partition'))),
             split=next((name for name,ids in (catalog.splits or {}).items() if (ep.selection_id or ep.episode_id) in ids),None),
@@ -211,15 +216,40 @@ def inspect_dataset(source,*,split=None):
     if base.kind=='native':
         attempts=history(base.root);pending=recover_unlocked(base.root);record=read_json(base.root/'run.json')
         runs=[dict(identity=asdict(base.identity),closed=record['closed'])]
-    return dict(scope=_scope(catalog,split,episodes),selected_frames=_scope(catalog,split,episodes)['frames'],episodes=rows,
+    result = dict(scope=_scope(catalog,split,episodes),selected_frames=_scope(catalog,split,episodes)['frames'],episodes=rows,
                 source_attempts=attempts,unresolved_source_intents=pending,attempt_scope='original_native_run' if base.kind=='native' else 'unavailable_in_official_projection',source_runs=runs,
                 original_curated_materialized=catalog.kind,parent_identity=(catalog.metadata or {}).get('parent_identity'))
+    if base.execution.get('stage') in EVALUATION_STAGES:
+        result['evaluation'] = evaluation_summary(base.execution, attempts)
+    return result
+
+
+def evaluation_summary(execution, attempts):
+    from collections import Counter
+    counts = Counter(row['status'] for row in attempts)
+    details = [row.get('diagnostics', {}) for row in attempts]
+    failures = Counter(detail.get('failure_reason') or detail.get('category') or 'unknown'
+                       for row, detail in zip(attempts, details) if row['status'] in ('failure', 'ik_failure'))
+    stage = execution['stage']
+    denominator = len(attempts) if stage == 'simulation_evaluation' else 0
+    return {
+        'stage': stage, 'attempts': len(attempts), 'successes': counts['success'],
+        'failures': counts['failure'] + counts['ik_failure'], 'unscored': counts['unscored'],
+        'cancelled': counts['cancelled'], 'failure_reasons': dict(failures),
+        'success_rate': counts['success'] / denominator if denominator else None,
+        'unrecorded_attempts': sum(row.get('episode_id') is None for row in attempts),
+        'engine': execution.get('engine'),
+        'policy_checkpoint': next((d['policy_checkpoint'] for d in details if d.get('policy_checkpoint')), None),
+        'policy_checkpoint_step': execution.get('policy_checkpoint_step'),
+        'policy_type': next((d['policy_type'] for d in details if d.get('policy_type')), None),
+    }
 
 
 def filter_episodes(source,*,recorded_success=None,category=None,split=None):
     if recorded_success is not None and type(recorded_success) is not bool:raise DataError('CURATION_INVALID','recorded_success','bool or None required')
     return tuple(row['selection_id'] for row in inspect_dataset(source,split=split)['episodes']
-                 if (recorded_success is None or row['recorded_success'] is recorded_success) and (category is None or row['category']==category))
+                 if (recorded_success is None or row['recorded_success'] is recorded_success) and
+                 (category is None or category in (row['category'], row['failure_reason'])))
 
 
 def _field_semantics(catalog,name):
@@ -231,6 +261,8 @@ def _field_semantics(catalog,name):
     if name in ('joint_targets','obs/policy/joint_pos','commands/applied_joint_rad','commands/requested_joint_rad','commands/saturation_delta_rad','states/joint_pos','observation.state','action'):
         unit='rad' if recording.get('units') in ('m_rad_s','model_rad') or contract else 'unknown'
         phase='post_step' if name.startswith('states/') else 'pre_step' if name in ('obs/policy/joint_pos','observation.state') else 'command_for_step_t'
+        if name == 'joint_targets' and recording.get('joint_targets_role') == 'policy_preview':
+            phase = 'policy_output_not_applied'
     elif name in ('obs/policy/joint_vel','states/joint_vel'):unit='rad/s' if recording.get('units') in ('m_rad_s','model_rad') else 'unknown';phase='pre_step' if name.startswith('obs/') else 'post_step'
     elif name.startswith(('obs/events/','states/grasp','states/placement','states/finger_contact')):unit='bool';phase='pre_step' if name.startswith('obs/') else 'post_step'
     elif name=='states/contact_force_w':unit='N';phase='post_step';frame='world'

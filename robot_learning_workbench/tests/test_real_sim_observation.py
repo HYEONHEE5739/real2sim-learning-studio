@@ -1,9 +1,11 @@
+import shutil
 from pathlib import Path
 import json,yaml
 import pytest
 from real2sim_builder.project import Project
 from robot_learning_workbench.recipe import read_recipe,prepare_recipe
 R=Path(__file__).resolve().parents[2]
+POSE_REVISION = 'refit_001-fingertip-contact-review'
 
 
 def saved_device_recipe():
@@ -13,38 +15,23 @@ def saved_device_recipe():
     return recipe
 
 
-def saved_pose_project():
-    scenes = R/'workbench_runs/scenes'
-    active = scenes/'pickplace-colorblock'
-    return active if (active/'project.yaml').is_file() else scenes/'_archive_old_scenes'/active.name
+def copy_pose_revision(project):
+    from real2sim_builder.registration import register_export
+
+    source = R / 'workbench_runs/scenes/colorblock-pickplace/exports' / POSE_REVISION
+    destination = project.root / 'exports' / POSE_REVISION
+    shutil.copytree(source, destination)
+    return destination / 'scene.json', register_export(project, destination)
 
 
 def observation_recipe(tmp_path,engine='mujoco'):
-    import shutil,os,copy
-    from real2sim_builder.files import read,write
     project=Project.create(tmp_path/'projects','Scene observation')
     config=saved_device_recipe()
     inputs={k:v for k,v in config['inputs'].items()if not k.startswith('leader')}
-    owned=saved_pose_project()
-    shutil.copytree(owned/'exports/scene-v8-native',project.root/'exports/scene-v8-native',copy_function=os.link)
-    # Use the device-model copy in the fixture even if the source project was archived.
-    device_model = Path(inputs['robot_model'])
-    original_export = R/'workbench_runs/scenes'/owned.name/'exports/scene-v8-native'
-    if device_model.is_relative_to(original_export):
-        inputs['robot_model'] = str(project.root/'exports/scene-v8-native'/device_model.relative_to(original_export))
-    profiles={}
-    for key in('isaac','mujoco'):
-        physics={**read(owned/'configuration'/(key+'.json')),'render_type':'native','simulation_mode':'physics'}
-        pose={**physics,'simulation_mode':'pose','active_object_ids':[]} if key=='mujoco' else {**physics,'simulation_mode':'pose'}
-        write(project.root/'configuration'/(key+'.json'),physics)
-        write(project.root/'configuration'/(key+'-pose.json'),pose)
-        profiles[key]={'pose':'configuration/'+key+'-pose.json','physics':'configuration/'+key+'.json'}
-    info=read(project.root/'project.yaml');info['execution_packages']=copy.deepcopy(read(owned/'project.yaml')['execution_packages'])
-    for row in info['execution_packages']:
-        if Path(row['path']).name=='scene-v8-native':
-            row['engine_profiles']=profiles;row['engine_config']={k:v['pose']for k,v in profiles.items()}
-    write(project.root/'project.yaml',info)
-    inputs.update(project=str(project.root),scene=str(project.root/'exports/scene-v8-native/scene.json'),engine_config=str(project.root/'configuration'/('isaac-pose.json'if engine=='isaaclab'else'mujoco-pose.json')))
+    scene, record = copy_pose_revision(project)
+    engine_key = 'isaac' if engine == 'isaaclab' else engine
+    inputs.update(project=str(project.root), scene=str(scene),
+                  engine_config=str(project.root / record['engine_profiles'][engine_key]['pose']))
     data={'schema_version':1,'stage':'paired_session','engine':engine,'inputs':inputs,'execution':{'device_source':'memory'},'output':{'directory':str(tmp_path/'observation')}}
     path=tmp_path/'observation.yaml';path.write_text(yaml.safe_dump(data));return path,project,data
 
@@ -83,10 +70,12 @@ def test_interactive_renderer_advances_physics_and_does_not_teleport_joints(tmp_
     from robot_learning_workbench.robot.scene_render import SceneView,create_renderer
     from robot_learning_workbench.robot.session_devices import construct
     path,project,_=observation_recipe(tmp_path);plan=prepare_recipe(read_recipe(path));devices,_,_=construct(plan)
-    view=SceneView(plan.scene.root/'scene.json',plan.engine,Path(plan.resolved_inputs['engine_config']['path']).with_name('mujoco.json'),devices['follower'].precision_mapper.metadata())
+    (registration,) = project.info['execution_packages']
+    settings = project.root / registration['engine_profiles']['mujoco']['physics']
+    view=SceneView(plan.scene.root/'scene.json',plan.engine,settings,devices['follower'].precision_mapper.metadata())
     with create_renderer(view,tmp_path/'physics') as renderer:
         q=np.array(renderer.binding.initial_joint_rad)
-        qi,_=renderer.binding.object_indices['cube_red']
+        qi,_=renderer.binding.object_indices['red_block']
         renderer.data.qpos[qi+2]+=.03
         raised=float(renderer.data.qpos[qi+2]);initial_time=float(renderer.data.time)
         first=renderer.render(q)
@@ -99,7 +88,7 @@ def test_interactive_renderer_advances_physics_and_does_not_teleport_joints(tmp_
         assert response['sim_target_joint_rad']==pytest.approx(target)
         assert response['state_application']=='native_physics_joint_target'
         assert response['total_physics_steps']>first['total_physics_steps']
-        assert response['sim_object_poses_world']['cube_red']
+        assert response['sim_object_poses_world']['red_block']
         assert np.isfinite(response['sim_joint_delta_rad']).all()
 
 
@@ -164,6 +153,10 @@ def test_follower_motion_updates_native_scene_and_pair_uses_four_images_without_
             assert time.monotonic()<deadline,(s.state,[e['payload']for e in events if e['kind']=='command_ack'or e['kind']=='status'and e['payload'].get('progress',{}).get('error')][-3:])
     try:
         s.connect();until(lambda:s.state=='OBSERVING')
+        statuses = [event['payload'] for event in events if event['kind'] == 'status']
+        assert any('tick' in row and 'q_measured' in row['progress'] for row in statuses)
+        assert any('tick' not in row and row['progress'].get('connection_phase') == 'ready'
+                   for row in statuses)
         before=s.renderer.last_live['files']['side']['sha256'];q=dict(zip(JOINTS,s.history[-1]['q_measured']));q['shoulder_pan']+=.15
         native=follower.precision_mapper.urdf_to_calibrated(q)
         measured_raw={n:round(raw_from_native(native[n],follower.motor_specs[n]))for n in JOINTS};original_read=follower.bus.sync_read
@@ -210,3 +203,24 @@ def test_renderer_rejects_settings_changed_after_prepare_before_spawn(tmp_path,m
 def test_legacy_finite_real_sim_is_inspection_only(tmp_path):
     path,project,data=observation_recipe(tmp_path);data['stage']='real_sim';data['inputs']={'scene':data['inputs']['scene'],'device_profile':data['inputs']['device_profile']};data['execution']={'mode':'observe_only','max_frames':3};path.write_text(yaml.safe_dump(data))
     with pytest.raises(ValueError,match='mode|unknown'):read_recipe(path)
+
+
+def test_isaac_worker_preview_replaces_latest_request_at_camera_rate(tmp_path, monkeypatch):
+    from robot_learning_workbench.robot import render_transport
+
+    renderer = render_transport.RenderProcess.__new__(render_transport.RenderProcess)
+    renderer.root = tmp_path
+    renderer.engine = 'isaac'
+    renderer.last_request = renderer.number = 0
+    now = 1_000_000_000
+    monkeypatch.setattr(render_transport.time, 'monotonic_ns', lambda: now)
+    renderer.observe([0.] * 6)
+    now += 20_000_000
+    renderer.observe([.1] * 6)
+    latest = tmp_path / 'latest.json'
+    assert json.loads(latest.read_text())['q'] == [0.] * 6
+
+    now += 20_000_000
+    renderer.observe([.2] * 6)
+    assert json.loads(latest.read_text())['q'] == [.2] * 6
+    assert sorted(path.name for path in tmp_path.iterdir()) == ['latest.json']

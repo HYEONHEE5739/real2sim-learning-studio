@@ -42,6 +42,18 @@ class AsyncVideoWriter:
                 return
             except queue.Full:continue
 
+    def offer(self, image):
+        """Optional live recording must never block a command or stop check."""
+        self._raise_if_failed()
+        if self._closed or image.dtype != np.uint8 or image.shape != (self.height, self.width, 3):
+            raise ValueError('Invalid RGB frame for live recording')
+        try:
+            self._queue.put_nowait(np.array(image, copy=True, order='C'))
+        except queue.Full:
+            return False
+        self.frames += 1
+        return True
+
     def close(self):
         if not self._closed:
             self._closed=True

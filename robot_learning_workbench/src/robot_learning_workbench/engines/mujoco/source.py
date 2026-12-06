@@ -148,53 +148,49 @@ def resolved_model_config(plan,recorded=None):
 
 def reset_placements(plan,model,data,b):
     from .state import reset_object_poses
-    from ...tasks.placement import PlacementRequest,checked_placement
-    from scene_contract.transforms import resolve_transform
-    from ...tasks.placement import uses_workspace_random,workspace_reset_poses,validate_workspace_payload
-    if uses_workspace_random(plan):
-        occupied={}
-        for name,body in b.object_body_ids.items():
-            if plan.scene.scene['objects'][name]['role'] in ('reference_robot','background','workspace'):continue
-            if any(model.geom_contype[g] and model.geom_bodyid[g]==body for g in range(model.ngeom)):
-                pose=np.eye(4);pose[:3,:3]=data.xmat[body].reshape(3,3);pose[:3,3]=data.xpos[body];occupied[name]=pose
-        poses,records=workspace_reset_poses(plan,occupied)
-        from scipy.spatial.transform import Rotation
-        payloads=[]
-        for name,pose in poses:
-            # Match reset_object_poses' exact matrix -> quaternion -> matrix path.
-            payload=pose.copy();quat=Rotation.from_matrix(pose[:3,:3]).as_quat();payload[:3,:3]=Rotation.from_quat(quat).as_matrix()
-            payloads.append((name,payload));records[name]['payload_world_pose']=payload.tolist()
-        try:validate_workspace_payload(plan,payloads,occupied)
-        except Exception as error:
-            error.placement_records=records;raise
-        try:reset_object_poses(model,data,b,poses)
-        except Exception as error:
-            if isinstance(error,ValueError) and str(error)=='Reset pose penetrates Collision geometry':
-                from ...tasks.placement import _fail
-                _fail('INVALID_PLACEMENT',plan.object_order[0],'Native collision query rejected batch; integration state rolled back',
-                      placements=records,physical_collision_checked=True,effect='rolled_back')
-            for record in records.values():record['applied']='unknown'
-            error.placement_records=records;raise
-        for name,_ in poses:
-            body=b.object_body_ids[name];observed=np.eye(4);observed[:3,:3]=data.xmat[body].reshape(3,3);observed[:3,3]=data.xpos[body]
-            records[name].update(applied=True,applied_world_pose=observed.tolist(),observed_world_pose=observed.tolist(),physical_collision_checked=True)
-        return records
-    records={}
-    sample=read_sample(model,data,b,'pre_step',0)
-    occupied={name:b.world_from_robot_base@sample['object_poses'][name] for name in b.dynamic_objects}
-    for name in plan.object_order:
-        binding=plan.function_bindings['objects.'+name+'.placement'];params=binding.params
-        frame=params.frame;world_from_frame=resolve_transform(plan.scene.scene['frames'],source=frame,target='world')
-        poses={key:np.linalg.inv(world_from_frame)@value for key,value in occupied.items() if key!=name}
-        request=PlacementRequest(name,frame,params.support,occupied_poses=poses,rules_id=getattr(params,'rules',None),**dict(binding.request_fields))
-        result=checked_placement(request,plan.tasks.functions[binding.name].callable(request,params=params))
-        if getattr(params,'rules',None)=='v8_preserved':
-            from ...tasks.placement import validate_v8_pose
-            context=params._context
-            validate_v8_pose(result.pose,context['object_dimensions'],context['support_pose'],context['support_dimensions'],object_id=name)
-        pose=world_from_frame@result.pose
-        reset_object_poses(model,data,b,[(name,pose)]);occupied[name]=pose
-        records[name]={'object_id':name,'requested_world_pose':pose.tolist(),'applied_world_pose':pose.tolist(),'applied':True}
+    from ...tasks.placement import (_fail, plan_reset_poses, uses_workspace_random, validate_placement_payload,
+                                    validate_workspace_payload, workspace_reset_poses)
+    from scipy.spatial.transform import Rotation
+
+    if not plan.object_order:
+        return {}
+    workspace = uses_workspace_random(plan)
+    ignored_roles = ('reference_robot', 'background', 'workspace') if workspace else ('reference_robot',)
+    collision_bodies = set(model.geom_bodyid[(model.geom_contype != 0) | (model.geom_conaffinity != 0)])
+
+    def body_pose(body):
+        pose = np.eye(4)
+        pose[:3, :3] = data.xmat[body].reshape(3, 3)
+        pose[:3, 3] = data.xpos[body]
+        return pose
+
+    occupied = {name: body_pose(body) for name, body in b.object_body_ids.items()
+                if name not in plan.object_order and body in collision_bodies
+                and plan.scene.scene['objects'][name]['role'] not in ignored_roles}
+    planner = workspace_reset_poses if workspace else plan_reset_poses
+    poses, records = planner(plan, occupied)
+    payloads = []
+    for name, pose in poses:
+        # Match reset_object_poses' exact matrix -> quaternion -> matrix path.
+        payload = pose.copy()
+        payload[:3, :3] = Rotation.from_quat(Rotation.from_matrix(pose[:3, :3]).as_quat()).as_matrix()
+        payloads.append((name, payload))
+        records[name]['payload_world_pose'] = payload.tolist()
+    try:
+        validate_placement_payload(plan, payloads, occupied)
+        if workspace:
+            validate_workspace_payload(plan, payloads, occupied)
+        reset_object_poses(model, data, b, poses)
+    except Exception as error:
+        if isinstance(error, ValueError) and str(error) == 'Reset pose penetrates Collision geometry':
+            _fail('INVALID_PLACEMENT', plan.object_order[0], 'Native collision query rejected batch; integration state rolled back',
+                  placements=records, physical_collision_checked=True, effect='rolled_back')
+        error.placement_records = records
+        raise
+    for name, _ in poses:
+        observed = body_pose(b.object_body_ids[name]).tolist()
+        records[name].update(applied=True, applied_world_pose=observed, observed_world_pose=observed,
+                             physical_collision_checked=True)
     return records
 
 
@@ -239,9 +235,11 @@ def run(plan,*,events,commands,leader=None):
                                         motor_specs=getattr(device,'motor_specs',None))
             return np.array([measured[n] for n in JOINTS])
         retry_state=None
+        retry=0
         while count<opts['episodes']:
             number=max((r['attempt'] for r in history(owner.root)),default=0)+1
             seg=owner.segment('source-'+str(number));claim=owner.claim_attempt(seg);eid='source-'+str(number)
+            active_id = f'{eid}-retry-{retry}' if retry else eid
             source_progress(events, 'resetting', count + 1)
             if retry_state is None:
                 restore_episode(model,data,b,None);placements=reset_placements(plan, model, data, b);retry_state=snapshot(model,data,b)
@@ -255,22 +253,25 @@ def run(plan,*,events,commands,leader=None):
             from ...robot.control import TargetRejected
             try:
                 source_progress(events, 'recording', count + 1)
-                ep,media,opaque,status=collect_episode(model, data, b, seg, plan=plan, episode_id=eid, frames=frames, read_target=read_target, events=events, commands=commands, realtime=True, duration_s=opts['episode_time_s'], joint_adapter=joint_adapter)
+                ep,media,opaque,status=collect_episode(model, data, b, seg, plan=plan, episode_id=active_id, frames=frames, read_target=read_target, events=events, commands=commands, realtime=True, duration_s=opts['episode_time_s'], joint_adapter=joint_adapter)
             except TargetRejected as error:
                 seg.record_attempt(claim,status='failure',diagnostics={'category':'action_safety_rejection',**error.diagnostics})
                 seg.commit();raise
-            if status in ('cancelled','discarded'):
-                for path in seg.folder.glob('*.mp4'):path.unlink()
-                seg.record_attempt(claim,status='cancelled' if status=='cancelled' else 'failure',diagnostics={'reason':status});seg.commit()
-                if status=='cancelled':cancelled=True;break
+            if status=='discarded':
+                seg.discard_source_attempt(claim)
+                retry+=1
                 source_progress(events, 'discarded', count + 1)
+            elif status=='cancelled':
+                for path in seg.folder.glob('*.mp4'):path.unlink()
+                seg.record_attempt(claim,status='cancelled',diagnostics={'reason':status});seg.commit()
+                cancelled=True;break
             else:
                 seg.write_episode(ep,episode_id=eid,metadata={'success_source':'recording_only','saturation':command_summary(ep),'initial_snapshot':opaque,'placements':placements,'initial_state_owner':'this_source_episode','joint_correction':correction},media=media)
                 for path in media.values():Path(path).unlink()
-                seg.record_attempt(claim,status='success',episode_id=eid);seg.commit();count+=1;retry_state=None;publish_event(owner.root,eid,events)
+                seg.record_attempt(claim,status='success',episode_id=eid);seg.commit();count+=1;retry_state=None;retry=0;publish_event(owner.root,eid,events)
             until=time.monotonic()+opts['reset_time_s'];control=dict(paused=False,steps=0,cancelled=False,marks=[],skipped=False,inactive=True)
             while count<opts['episodes'] and time.monotonic()<until:
-                control_commands(commands(),control,events,tick=frames,episode_id=eid)
+                control_commands(commands(),control,events,tick=frames,episode_id=active_id)
                 if control['cancelled']:cancelled=True;break
                 time.sleep(.01)
             if cancelled:break

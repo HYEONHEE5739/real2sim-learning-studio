@@ -16,6 +16,7 @@ def run(root):
             prepare_camera_schema();startup['camera_schema_registered']=time.monotonic_ns()
             from isaaclab.app import AppLauncher
             launcher=AppLauncher(headless=True,enable_cameras=True,device='cuda:0',fast_shutdown=False)
+            startup['kit_ready']=time.monotonic_ns()
         view=SceneView(config['scene'],config['engine'],config['settings'],config['mapping'])
         startup['scene_loaded']=time.monotonic_ns()
         if view.identity!=config['identity']:raise ValueError('Scene changed before render child startup')
@@ -62,8 +63,14 @@ def run(root):
                 seen['capture.json'if capture else'latest.json']=request['id'];last_target=request['q']
                 # Same sequential scheduling; retain boundaries needed to distinguish
                 # an in-flight live render from frozen-render computation and IPC.
+                # Disposable Isaac previews use uncompressed RGB. Frozen Pair
+                # images retain PNG encoding and the existing timing record.
+                suffix = '.ppm' if not capture and config['engine']=='isaac' else '.png'
+                image_options = {'compress_level': 1} if suffix == '.png' else {}
+                encoding_times = {}
                 timing=dict(requested=request['requested_ns'],request_read=request_read_ns,
-                    render_started=time.monotonic_ns(),previous_job=previous_job,png={})
+                    render_started=time.monotonic_ns(),previous_job=previous_job)
+                timing[suffix[1:]]=encoding_times
                 if correction['available']:
                     renderer.device_sync_enabled = request.get('correction_enabled', config['device_sync']['enabled'])
                 result=renderer.render(last_target,rectified=True) if capture else renderer.render(last_target)
@@ -71,9 +78,9 @@ def run(root):
                 folder=root/'captures'/request['id']if capture else root/'live'/str(generation%2);folder.mkdir(parents=True,exist_ok=True)
                 files={}
                 for name,rgb in result.pop('images').items():
-                    path=folder/(name+'.png');temporary=path.with_suffix('.tmp.png');row=dict(encode_started=time.monotonic_ns())
-                    Image.fromarray(rgb).save(temporary,compress_level=1);os.replace(temporary,path);row['encoded']=time.monotonic_ns()
-                    row['sha_started']=time.monotonic_ns();files[name]={'path':str(path),'sha256':file_sha256(path)};row['sha_completed']=time.monotonic_ns();timing['png'][name]=row
+                    path=folder/(name+suffix);temporary=path.with_suffix('.tmp'+suffix);row=dict(encode_started=time.monotonic_ns())
+                    Image.fromarray(rgb).save(temporary,**image_options);os.replace(temporary,path);row['encoded']=time.monotonic_ns()
+                    row['sha_started']=time.monotonic_ns();files[name]={'path':str(path),'sha256':file_sha256(path)};row['sha_completed']=time.monotonic_ns();encoding_times[name]=row
                 timing['result_ready']=time.monotonic_ns()
                 result.update(id=request['id'],requested_ns=request['requested_ns'],generation=generation,files=files,render_transport_times_ns=timing)
                 if capture:atomic_json(root/'capture-result.json',result)

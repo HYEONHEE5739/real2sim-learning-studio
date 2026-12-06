@@ -103,6 +103,8 @@ Builder는 구조적으로 유효한 초안을 먼저 보존한다. 이후 불�
 
 선택한 Robot Rig에 `isaac/binding.json`이 있으면 자동 Export는 Rig SHA와 USD 의존 파일 SHA를 확인하고, MuJoCo 물리 실행 URDF와 대조한 Articulation을 `robot.bindings.isaac.asset_path`에 기록한다. Refit은 출발 Package의 바인딩을 우선 승계한다. Isaac Real/Sim은 같은 Scene의 관절 보정과 무왜곡 카메라 격자를 사용한다. Source Demo용 Physics 프로필은 같은 Package에서 별도로 준비한다. [Articulation 생성·검증](src/real2sim_builder/exporters/isaac_robot.py) · [자동 바인딩](src/real2sim_builder/export.py#L355)
 
+SO-101 Wrist Cam 공용 리그의 `fingertip_pads/binding.json`은 아이보리 패드와 분할된 손끝 충돌 메시를 포함한 `so101_wrist_cam.fingertips.urdf`를 지정한다. Scene 만들기는 패드를 로봇 외형으로 불러오고, 자동 Export는 이 URDF에서 MuJoCo MJCF와 Isaac USD를 생성한다. 해당 URDF가 이미 포함된 Revision에서 Refit하면 패키지 안의 동일한 URDF를 승계한다. 기존 Revision에서 같은 공용 리그로 Refit하면 새 Export에 패드를 포함한다. 캡처, Precision 매핑, P2는 원래 좌표용 URDF를 계속 사용한다. 기존 실행 패키지와 Recipe는 각자 기록한 Revision을 사용한다. [공용 리그 설정](../docs/wrist-camera-rig.md)
+
 ## 6. Visual Evidence·Stop/Resume
 
 Candidate의 `evidence/index.html`과 `index.json`은 최초 Scene, 실제 렌더, 전후 변화, 자산 버전, 중단과 실패를 기록한다. 점이나 Box 주석, 실제 Blender 미리보기, Simulator 이미지의 출처를 표시한다. 실패한 렌더와 미확인 관측에는 상태와 사유를 남긴다.

@@ -6,6 +6,10 @@ from .plots import ReviewPlot
 
 def outcome(row):
     if row['success_source']=='recording_only':return 'Source Demo · 성공 판정 전'
+    if row['success_source']=='no_measured_task_verdict' and row['recorded_success'] is False:
+        return '실행 실패 · ' + (row.get('failure_reason') or '원인 미기록')
+    if row['recorded_success'] is False and row.get('failure_reason'):
+        return '작업 실패 · ' + row['failure_reason']
     return '작업 성공'if row['recorded_success']is True else'작업 실패'if row['recorded_success']is False else'판정 미기록'
 
 

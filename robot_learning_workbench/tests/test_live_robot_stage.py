@@ -22,9 +22,11 @@ def test_observe_runner_uses_measured_state_and_never_activates_or_sends(tmp_pat
     monkeypatch.setattr(recipe,'verify_prepared_inputs',lambda _:None)
     monkeypatch.setattr(live,'open_inputs',lambda p:(device,{'side':Camera(),'wrist':Camera()}))
     p=NS(stage='capture',effective_settings={'execution':{'mode':'observe_only','max_frames':3}},input_documents={},resolved_inputs={},scene=None,output_path=tmp_path/'out')
-    out=live.run(p,events=lambda _:None,commands=lambda:())
+    events=[]
+    out=live.run(p,events=events.append,commands=lambda:())
     record=json.loads((p.output_path/'hardware-report.json').read_text())
     assert out.status=='completed' and record['frames']==3 and record['arm_commands']==0
+    assert [row['payload']['tick'] for row in events if row['kind']=='status']==[0,1,2]
     assert all(r['command_sent'] is False for r in record['observations'])
     assert not any(x in ('disable','configure','send','enable')for x in trace)
     assert ('disconnect',False)in trace
@@ -44,8 +46,18 @@ def test_real_observe_policy_performs_official_path_but_never_sends(tmp_path,mon
     device,_,trace=make(tmp_path);device.read_only=True;calls=[]
     from robot_learning_workbench import recipe
     monkeypatch.setattr(recipe,'verify_prepared_inputs',lambda _:None)
-    monkeypatch.setattr(live,'open_inputs',lambda p:(device,{}))
-    monkeypatch.setattr(live,'policy_camera_grids',lambda _: {})
+    class Camera:
+        metadata = {'device': 'memory'}
+        def start(self): pass
+        def close(self): pass
+        def nearest(self, target_ns=None):
+            import time
+            stamp = time.monotonic_ns()
+            return {'rgb': np.full((48, 64, 3), 60, np.uint8), 'sequence': 1,
+                    'read_start': {'monotonic_ns': stamp-1}, 'read_end': {'monotonic_ns': stamp}}
+    monkeypatch.setattr(live,'open_inputs',lambda p:(device,{name: Camera() for name in ('side', 'wrist')}))
+    monkeypatch.setattr(live,'policy_camera_grids',lambda _: dict.fromkeys(('side', 'wrist'), {}))
+    monkeypatch.setattr('real2sim_builder.cameras.rectify_rgb',lambda image,*a,**kw:image)
     from robot_learning_workbench.robot import effective_profile
     monkeypatch.setattr(effective_profile,'pipeline_policy_adapter',lambda *_:(None,{'enabled':False,'reason':'profile_missing'}))
     monkeypatch.setattr(policy,'policy_inputs',lambda *a:(NS(reset=lambda:calls.append('reset')),None,None,{'step':4},{'joint_order':list(JOINTS)}))
@@ -66,6 +78,23 @@ def test_real_observe_policy_performs_official_path_but_never_sends(tmp_path,mon
     assert record['command_sent'] is False
     assert record['status']==('FAILED'if fail_second else'HARDWARE_READ_VERIFIED')
     if fail_second:assert 'second inference'in record['error']
+    from robot_learning_workbench.data.curation import inspect_dataset
+    from robot_learning_workbench.data.review import EpisodeReview
+    from robot_learning_workbench.data.lerobot import materialize
+    inspected=inspect_dataset(p.output_path)
+    assert inspected['evaluation']['failures']==int(fail_second)
+    entry=inspected['episodes'][0]
+    assert entry['recorded_success'] is (False if fail_second else None)
+    assert set(entry['cameras'])=={'side','wrist'}
+    review=EpisodeReview(p.output_path,entry['selection_id'])
+    try:
+        frame=review.frame(0)
+        assert set(frame['rgb'])=={'side','wrist'}
+        assert frame['values']['joint_targets']==[.2]*6
+    finally:
+        review.close()
+    with pytest.raises(ValueError,match='Evaluation recordings'):
+        materialize(p.output_path,tmp_path/'training')
 
 
 def test_observe_only_rejects_multiple_episodes_before_loading_policy(tmp_path,monkeypatch):

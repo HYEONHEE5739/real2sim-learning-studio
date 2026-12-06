@@ -1,7 +1,9 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 import json
+import os
 from pathlib import Path
+import sys
 import pytest
 from robot_learning_workbench import run as w
 from robot_learning_workbench.recipe import read_recipe
@@ -49,6 +51,145 @@ def test_different_requests_cannot_reserve_same_output(tmp_path,monkeypatch):
     req=request(tmp_path);w.start(req)
     with pytest.raises(w.RunError):w.start(replace(req,request_id='second'))
     assert len(calls)==1
+
+
+@pytest.mark.skipif(sys.platform!='linux',reason='Linux MuJoCo GL backends')
+@pytest.mark.parametrize(('env_num','configured','nvidia_ready','expected'),[
+    (2,None,True,'egl'),
+    (4,'glfw',True,'egl'),
+    (2,'egl',True,'egl'),
+    (4,None,False,'egl'),
+    (2,None,None,'egl'),
+    (2,'egl',False,'egl'),
+    (2,'osmesa',True,'osmesa'),
+    (1,'glfw',True,'glfw'),
+])
+def test_annotation_worker_launch_uses_a_thread_safe_renderer(tmp_path,monkeypatch,env_num,configured,nvidia_ready,expected):
+    if configured is None:
+        monkeypatch.delenv('MUJOCO_GL',raising=False)
+    else:
+        monkeypatch.setenv('MUJOCO_GL',configured)
+    for name in ('PYOPENGL_PLATFORM','LIBGL_ALWAYS_SOFTWARE','__EGL_VENDOR_LIBRARY_FILENAMES',
+                 '__EGL_VENDOR_LIBRARY_DIRS','MUJOCO_EGL_DEVICE_ID'):
+        monkeypatch.delenv(name,raising=False)
+    icd=tmp_path/'10_nvidia.json'
+    if nvidia_ready is not None:
+        icd.touch()
+    monkeypatch.setattr(w,'_EGL_VENDOR_DIRS',(tmp_path,))
+    probes=[]
+
+    def probe(environment):
+        probes.append(environment)
+        return nvidia_ready
+
+    monkeypatch.setattr(w,'_probe_nvidia_egl',probe)
+    recipe=tmp_path/'annotation.yaml'
+    recipe.write_text(f"""schema_version: 1
+stage: annotation
+engine: mujoco
+inputs: {{dataset: source, scene: scene/scene.json}}
+execution: {{mode: auto, env_num: {env_num}, headless: true}}
+output: {{directory: output}}
+functions:
+  acceptance: {{function: pick_place.annotation, params: {{object: red_block, target: cup_1}}}}
+""")
+    modules=tmp_path/'task_modules.yaml'
+    modules.write_text('modules: []\n')
+    launches=[]
+
+    class Process:
+        pid=123456
+
+    def launch(*args,**kwargs):
+        launches.append(kwargs['env'])
+        return Process()
+
+    monkeypatch.setattr(w.subprocess,'Popen',launch)
+    w.start(w.StartRequest('annotation',recipe,read_recipe(recipe).sha256,'annotation',tmp_path/'output',
+                           modules,w._sha(modules.read_bytes())))
+    assert launches[0].get('MUJOCO_GL')==expected
+    if env_num>1:
+        assert launches[0]['PYOPENGL_PLATFORM']==expected
+    if env_num>1 and expected=='egl':
+        assert len(probes)==int(nvidia_ready is not None)
+        if probes:
+            assert probes[0]['__EGL_VENDOR_LIBRARY_FILENAMES']==str(icd)
+            assert 'LIBGL_ALWAYS_SOFTWARE' not in probes[0]
+        if nvidia_ready:
+            assert launches[0]['__EGL_VENDOR_LIBRARY_FILENAMES']==str(icd)
+            assert 'LIBGL_ALWAYS_SOFTWARE' not in launches[0]
+        else:
+            assert launches[0]['LIBGL_ALWAYS_SOFTWARE']=='1'
+    else:
+        assert probes==[]
+    assert os.environ.get('MUJOCO_GL')==configured
+    assert 'PYOPENGL_PLATFORM' not in os.environ
+
+
+@pytest.mark.skipif(sys.platform!='linux',reason='Linux MuJoCo GL backends')
+@pytest.mark.parametrize(('setting','value'),[
+    ('LIBGL_ALWAYS_SOFTWARE','1'),
+    ('__EGL_VENDOR_LIBRARY_FILENAMES','/custom/egl.json'),
+    ('__EGL_VENDOR_LIBRARY_DIRS','/custom'),
+    ('MUJOCO_EGL_DEVICE_ID','0'),
+])
+def test_parallel_egl_respects_explicit_renderer_selection(tmp_path,monkeypatch,setting,value):
+    from types import SimpleNamespace
+    monkeypatch.setenv('MUJOCO_GL','egl')
+    for name in ('LIBGL_ALWAYS_SOFTWARE','__EGL_VENDOR_LIBRARY_FILENAMES',
+                 '__EGL_VENDOR_LIBRARY_DIRS','MUJOCO_EGL_DEVICE_ID'):
+        monkeypatch.delenv(name,raising=False)
+    monkeypatch.setenv(setting,value)
+    (tmp_path/'10_nvidia.json').touch()
+    monkeypatch.setattr(w,'_EGL_VENDOR_DIRS',(tmp_path,))
+    monkeypatch.setattr(w,'_probe_nvidia_egl',lambda _:pytest.fail('Explicit EGL selector was ignored'))
+    spec=SimpleNamespace(engine='mujoco',stage='datagen',execution={'env_num':4})
+    output=w._worker_environment(spec)
+    assert output[setting]==value
+    assert output['MUJOCO_GL']==output['PYOPENGL_PLATFORM']=='egl'
+
+
+def test_nvidia_probe_timeout_is_unavailable(monkeypatch):
+    def timeout(command,**kwargs):
+        raise w.subprocess.TimeoutExpired(command,kwargs['timeout'])
+
+    monkeypatch.setattr(w.subprocess,'run',timeout)
+    assert not w._probe_nvidia_egl({})
+
+
+def test_frame_progress_coalesces_per_env_and_keeps_command_context_current(tmp_path,monkeypatch):
+    root=tmp_path/'run';root.mkdir()
+    (root/'commands').mkdir();(root/'acks').mkdir()
+    w._status(root,'running','running')
+    state=dict(seq=0,context={},seen_commands=set(),command_seq=0,preview=None,frame_progress={})
+    now=0.
+    monkeypatch.setattr(w.time,'monotonic',lambda:now)
+
+    def progress(env,episode,tick):
+        w._stage_event(root,state,{'kind':'status','payload':{
+            'episode_id':episode,'env_index':env,'tick':tick,'progress':{'frames':tick}}})
+
+    progress(0,'a',0)
+    progress(1,'b',0)
+    now=.01
+    progress(0,'a',1)
+    assert state['env_contexts'][0]['tick']==1
+    assert [event['payload']['tick'] for event in w.read_events(root).items]==[0,0]
+
+    command={'command_id':'mark-a','kind':'mark','episode_id':'a','env_index':0,
+             'payload':{'event':'grasp','frame':1}}
+    w._atomic(root/'commands'/'mark-a.json',{
+        'protocol_version':1,'run_id':root.name,'seq':1,'payload':command})
+    assert w._poll_commands(root,state,'annotation')==(command,)
+    w._stage_event(root,state,{'kind':'command_ack','payload':{
+        'command_id':'mark-a','status':'completed','applied_tick':1}})
+    assert w._read(root/'acks'/'mark-a.json')['applied_tick']==1
+
+    progress(1,'c',0)  # Episode changes publish immediately, even inside the interval.
+    now=.26
+    progress(0,'a',2)
+    statuses=[event['payload'] for event in w.read_events(root).items if event['kind']=='status']
+    assert [(event['episode_id'],event['tick']) for event in statuses]==[('a',0),('b',0),('c',0),('a',2)]
 
 
 def test_actual_invalid_training_config_is_failed_before_output(tmp_path):

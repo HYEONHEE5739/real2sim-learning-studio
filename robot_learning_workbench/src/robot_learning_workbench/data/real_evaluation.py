@@ -1,0 +1,137 @@
+"""Reviewable Native recordings of real observations and policy outputs."""
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from .native import NativeRun, atomic_json, native_api, plain
+
+
+class RealEvaluationRecording:
+    def __init__(self, plan):
+        self.plan = plan
+        self.rows = []
+        self.writers = {}
+        self.media_error = None
+        self.temp = None
+        self.finalized = False
+
+    def add(self, row, images):
+        self.rows.append(row)
+        if not images or self.media_error:
+            return
+        try:
+            from .video import AsyncVideoWriter
+            if not self.writers:
+                self.temp = TemporaryDirectory(prefix='workbench-real-eval-video-')
+                for name, image in images.items():
+                    height, width = image.shape[:2]
+                    self.writers[name] = AsyncVideoWriter(
+                        Path(self.temp.name) / (name + '.mp4'), width=width, height=height)
+            if set(self.writers) != set(images):
+                raise ValueError('Camera selection changed during recording')
+            for name, writer in self.writers.items():
+                if not writer.offer(images[name]):
+                    raise RuntimeError('Live video encoder did not keep up')
+        except Exception as error:
+            self.media_error = str(error)
+
+    def _media(self):
+        if self.media_error:
+            return {}
+        try:
+            for writer in self.writers.values():
+                writer.close()
+                if writer.frames != len(self.rows):
+                    raise ValueError('Recorded camera and joint counts differ')
+        except Exception as error:
+            self.media_error = str(error)
+            return {}
+        return {name: writer.video_path for name, writer in self.writers.items()}
+
+    def close(self):
+        for writer in self.writers.values():
+            if not writer._closed:
+                writer.abort()
+        if self.temp is not None:
+            self.temp.cleanup()
+
+    def save(self, report):
+        import torch
+        from ..robot.calibration import JOINTS
+
+        plan = self.plan
+        policy = report.get('policy', {})
+        instruction = plan.effective_settings['execution'].get('task_instruction')
+        checkpoint = getattr(plan, 'resolved_inputs', {}).get('policy', {}).get('path')
+        policy_type = getattr(plan, 'input_documents', {}).get('policy_config', {}).get('type')
+        execution = dict(stage='real_evaluation', engine='real', review_only=True, single_task=instruction,
+                         scene_identity=plain(getattr(plan, 'scene_identity', None)),
+                         urdf_sha256=(policy.get('control_contract') or {}).get('robot_model_sha256'),
+                         policy_checkpoint_step=policy.get('step'), mode=report.get('mode'),
+                         recording=dict(units='model_rad', fps=30, joint_order=list(JOINTS),
+                                        joint_targets_role='policy_preview', timestamp_clock='measured_monotonic_relative'))
+        source_status = report['status']
+        failed = source_status in ('FAILED', 'REJECTED')
+        cancelled = source_status in ('cancelled', 'CANCELLED', 'APPROVAL_TIMEOUT')
+        status = 'failure' if failed else 'cancelled' if cancelled else 'unscored'
+        category = (report.get('failure_reason', 'execution_error') if failed else 'approval_timeout' if source_status == 'APPROVAL_TIMEOUT' else
+                    'cancelled' if cancelled else 'observation_only' if report.get('mode') in ('observe_only', 'offline') else 'task_not_scored')
+        media = self._media()
+        diagnostics = dict(status=status, success=False if failed else None, task_success=None,
+                           category=category, success_source='no_measured_task_verdict',
+                           policy_checkpoint=checkpoint, policy_type=policy_type, engine='real',
+                           task_instruction=instruction, steps=len(self.rows), command_sent=report.get('command_sent', False),
+                           execution_mode=report.get('mode'), gripper_command=report.get('motion'),
+                           device_identity=report.get('identity'), calibration=report.get('mapping'),
+                           joint_correction=report.get('joint_correction'), camera_metadata=report.get('camera_metadata'),
+                           policy_camera_projection_sha256=report.get('policy_camera_projection_sha256'))
+        if failed:
+            diagnostics.update(failure_reason=category, error=report.get('error'))
+        if self.media_error:
+            diagnostics['media_error'] = self.media_error
+            report['native_media_error'] = self.media_error
+        with NativeRun(plan.output_path, execution) as owner:
+            segment = owner.segment('real-evaluation-1')
+            claim = owner.claim_attempt(segment)
+            episode_id = None
+            if self.rows:
+                episode, _ = native_api()
+                ep = episode()
+                ep.success = False  # Native HDF5 stores a bool; diagnostics.success preserves unknown.
+                start_ns = self.rows[0]['timestamp_ns']
+                for row in self.rows:
+                    def tensor(key):
+                        return torch.tensor(row[key], dtype=torch.float64)
+                    ep.add('actions', tensor('policy_action_model_rad'))
+                    ep.add('joint_targets', tensor('policy_action_model_rad'))
+                    ep.add('obs/policy/joint_pos', tensor('q_measured'))
+                    ep.add('obs/timestamp', torch.tensor((row['timestamp_ns'] - start_ns) / 1e9, dtype=torch.float64))
+                    ep.add('obs/evaluation/policy_observation_rad', tensor('policy_observation_model_rad'))
+                    ep.add('obs/events/command_sent', torch.tensor(row.get('command_sent') is True))
+                    for key in ('real_command_preview_rad', 'encoded_follower_target_rad'):
+                        values = row.get(key)
+                        ep.add('obs/evaluation/' + key, torch.tensor(values or [0.] * 6, dtype=torch.float64))
+                        ep.add('obs/evaluation/' + key + '_available', torch.tensor(values is not None))
+                episode_id = 'real-evaluation-1'
+                segment.write_episode(ep, episode_id=episode_id, metadata=diagnostics, media=media)
+            segment.record_attempt(claim, status=status, episode_id=episode_id, diagnostics=diagnostics)
+            segment.commit()
+        return int(episode_id is not None)
+
+
+def save_real_evaluation(recording, report, filename):
+    """Keep the existing hardware report available even if Native publication fails."""
+    output = recording.plan.output_path
+    try:
+        if recording.finalized:
+            return 0
+        recording.finalized = True
+        return recording.save(report)
+    except Exception as error:
+        report['native_recording_error'] = str(error)
+        if report.get('status') not in ('FAILED', 'REJECTED'):
+            raise
+        return 0
+    finally:
+        output.mkdir(parents=True, exist_ok=True)
+        atomic_json(output / filename, report)
+        recording.close()

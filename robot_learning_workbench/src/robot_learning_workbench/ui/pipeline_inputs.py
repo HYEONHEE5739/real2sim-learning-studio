@@ -26,8 +26,6 @@ def dataset_inputs(workspace,path,stage):
     if row is None:raise ValueError('입력 데이터와 정확히 일치하는 Scene Package를 찾지 못했습니다. 기록된 Scene을 명시적으로 선택하세요.')
     engine=catalog.execution.get('engine');engine='isaaclab'if engine=='isaac'else engine
     inputs={'dataset':str(catalog.root),'scene':row['scene']}
-    if stage=='datagen':
-        config=row['engine_config'].get('isaac'if engine=='isaaclab'else engine)
-        if not config:raise ValueError('기록된 Scene 엔진 설정을 찾지 못했습니다.')
-        inputs['engine_config']=config
+    if stage=='datagen' and not row['engine_config'].get('isaac' if engine=='isaaclab' else engine):
+        raise ValueError('기록된 Scene 엔진 설정을 찾지 못했습니다.')
     return {'inputs':inputs,'engine':engine}

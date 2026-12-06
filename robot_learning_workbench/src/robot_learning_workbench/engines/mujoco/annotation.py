@@ -1,4 +1,5 @@
 """Recorded-source MuJoCo replay, post-step Tasks and Native Annotation publish."""
+from ...attempt_progress import attach_progress, attempt_result_summary
 from pathlib import Path
 from ...recipe import workflow_sources
 from dataclasses import asdict
@@ -207,6 +208,7 @@ def run(plan,*,events,commands):
     execution['recording']={**execution['recording'],'position_target_policy':'saturation_inward_v1','joint_targets_role':'applied'}
     saved=0;cancelled=False;reports=[]
     with NativeRun(plan.output_path,execution) as owner:
+        attach_progress(owner, events, plan.effective_settings['execution'].get('num_envs', 1), total_episodes=len(catalog.episodes))
         if plan.effective_settings['execution'].get('num_envs',1)>1:return replay_parallel(plan,owner,model,b,catalog,events=events,commands=commands)
         for ordinal,original in enumerate(catalog.episodes):
             seg=owner.segment('annotation-'+str(ordinal),request={'source':original.episode_id,'dataset':_plain(catalog.identity)})
@@ -214,7 +216,7 @@ def run(plan,*,events,commands):
             ep,media,report=replay_episode(plan,model,data,b,original,seg,events=events,commands=commands)
             accepted,summary=publish_annotation(owner,seg,claim,ep,media,report,catalog,original,events);saved+=int(accepted);reports.append(summary)
             if report['status']=='cancelled':cancelled=True;break
-    return StageResult('cancelled' if cancelled else 'completed',(str(plan.output_path),),saved,{'attempts':len(reports),'reports':reports})
+    return StageResult('cancelled' if cancelled else 'completed',(str(plan.output_path),),saved,attempt_result_summary(owner, {'attempts':len(reports),'reports':reports}))
 
 
 def replay_parallel(plan,owner,model,b,catalog,*,events,commands):
@@ -246,6 +248,6 @@ def replay_parallel(plan,owner,model,b,catalog,*,events,commands):
                     if not cancelled and fatal is None:schedule(threads,i)
         finally:send.stop()
     if fatal is not None:raise fatal
-    return StageResult('cancelled' if cancelled else 'completed',(str(owner.root),),saved,{'env_num':n,'attempts':len(reports),'reports':reports})
+    return StageResult('cancelled' if cancelled else 'completed',(str(owner.root),),saved,attempt_result_summary(owner, {'env_num':n,'attempts':len(reports),'reports':reports}))
 
 

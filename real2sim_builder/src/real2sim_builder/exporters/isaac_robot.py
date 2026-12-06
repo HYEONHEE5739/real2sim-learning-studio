@@ -133,7 +133,8 @@ def _appearance(stage, body, mesh, color, roughness, path):
 
 def author_articulation(urdf, destination, *, nominal_sha=None):
     """Bake URDF coordinates into USD, retaining fixed masses and optical datums."""
-    from pxr import Gf, Usd, UsdGeom, UsdPhysics
+    from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics, UsdShade
+    from ..fingertip_pads import PAD
     from ..robot_appearance import photographed_surfaces
 
     urdf, destination = Path(urdf).resolve(), Path(destination).resolve()
@@ -180,7 +181,24 @@ def author_articulation(urdf, destination, *, nominal_sha=None):
                     finish = finishes.get(f'robot_{name}_{index}')
                     _appearance(stage, geometry, mesh,
                                 finish['color']['value'] if finish else color,
-                                finish['material']['roughness']['value'] if finish else .6, destination)
+                                finish['material']['roughness']['value'] if finish else
+                                .95 if part.get('name') == PAD else .6, destination)
+                elif part.get('name') == PAD or part.get('name', '').startswith('finger_hull_'):
+                    prim = geometry.GetPrim()
+                    prim.AddAppliedSchema('PhysxCollisionAPI')
+                    prim.CreateAttribute('physxCollision:contactOffset', Sdf.ValueTypeNames.Float, custom=False).Set(.0005)
+                    prim.CreateAttribute('physxCollision:restOffset', Sdf.ValueTypeNames.Float, custom=False).Set(0.)
+                    if part.get('name') == PAD:
+                        prim.SetCustomDataByKey('urdf_collision_name', PAD)
+                        contact = UsdShade.Material.Define(stage, root.GetPath().AppendChild('FingertipContact'))
+                        physics = UsdPhysics.MaterialAPI.Apply(contact.GetPrim())
+                        physics.CreateStaticFrictionAttr(1.)
+                        physics.CreateDynamicFrictionAttr(1.)
+                        physics.CreateRestitutionAttr(0.)
+                        contact.GetPrim().AddAppliedSchema('PhysxMaterialAPI')
+                        contact.GetPrim().CreateAttribute('physxMaterial:frictionCombineMode',
+                                                          Sdf.ValueTypeNames.Token, custom=False).Set('max')
+                        UsdShade.MaterialBindingAPI.Apply(prim).Bind(contact, materialPurpose='physics')
     joint_root = root.GetPath().AppendChild('Joints')
     anchor = UsdPhysics.FixedJoint.Define(stage, joint_root.AppendChild('root_joint'))
     anchor.CreateBody1Rel().SetTargets([bodies[base]])

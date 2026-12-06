@@ -168,6 +168,12 @@ def _monitor(process,run_dir,*,execution_child=True):
     return code
 
 
+def output_reservation_path(output):
+    """Locate the durable reservation shared by CLI and session setup."""
+    output = Path(output).resolve()
+    return output.parent / ('.workbench-output-' + _sha(str(output).encode()) + '.json')
+
+
 def start(request,*,run_root=None):
     _identifier(request.request_id)
     req=replace(request,recipe_path=Path(request.recipe_path).resolve(),output_path=Path(request.output_path).absolute(),
@@ -208,19 +214,22 @@ def start(request,*,run_root=None):
             boundary=source.parent if key=='scene' else source if source.is_dir() else None
             if boundary is not None and output.is_relative_to(boundary):_fail('OUTPUT_EXISTS','output','immutable input boundary')
         output.parent.mkdir(parents=True,exist_ok=True)
-        reservation=output.parent/('.workbench-output-'+_sha(str(output).encode())+'.json')
+        reservation=output_reservation_path(output)
         with reservation.with_suffix('.lock').open('a+b') as reservation_lock:
             fcntl.flock(reservation_lock,fcntl.LOCK_EX)
             if reservation.exists():
                 old=_read(reservation)
-                if not appending or read_status(old['run_dir']).status not in ('completed','cancelled','failed','unknown'):_fail('OUTPUT_EXISTS','output','reserved by another active run')
+                if not appending:
+                    _fail('OUTPUT_EXISTS','output','already reserved; choose a new output directory')
+                if read_status(old['run_dir']).status not in ('completed','cancelled','failed','unknown'):
+                    _fail('OUTPUT_EXISTS','output','reserved by another active run')
                 _atomic(reservation,info)
             else:_exclusive(reservation,info)
         for folder in ('commands','acks'):(run_dir/folder).mkdir()
         wire=WorkerRequest(req,run_id,run_dir,sys.executable,uuid.uuid4().hex);_atomic(run_dir/'worker_request.json',_plain(wire))
         info['worker_request_sha256']=_sha((run_dir/'worker_request.json').read_bytes());_atomic(claim,info)
         with (run_dir/'stdout.log').open('ab',buffering=0) as log:
-            process=subprocess.Popen([sys.executable,'-B','-m','robot_learning_workbench.cli','worker','--monitor',str(run_dir)],env=_worker_environment(),stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT,close_fds=True)
+            process=subprocess.Popen([sys.executable,'-B','-m','robot_learning_workbench.cli','worker','--monitor',str(run_dir)],env=_worker_environment(doc.spec),stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT,close_fds=True)
         spawn={'worker_token':wire.worker_token,'process_spawn_returned':True,'exit_monitored':True}
         if type(getattr(process,'pid',None)) is int:
             try:
@@ -256,9 +265,21 @@ def load_worker_request(run_dir):
     return WorkerRequest(StartRequest(**req),data['run_id'],Path(data['run_dir']),data['python_executable'],data['worker_token'])
 
 
+def _update_event_context(state,payload):
+    context={k:payload[k] for k in ('episode_id','env_index','tick') if k in payload}
+    state['context'].update(context)
+    if 'env_index' in context:
+        state.setdefault('env_contexts',{}).setdefault(context['env_index'],{}).update(context)
+
+
 def _append_event(run_dir,state,kind,payload):
     seq=state['seq']+1;event={'protocol_version':1,'run_id':run_dir.name,'seq':seq,'kind':kind,'payload':_plain(payload)}
     raw=_bytes(event)
+    if len(raw)>65536 and kind=='status' and 'per_env' in payload.get('progress', {}):
+        # Large vectors expose the complete snapshot through run.json.
+        progress = {k: v for k,v in event['payload']['progress'].items() if k!='per_env'}
+        event['payload']['progress'] = {**progress, 'per_env_in_run_record': True}
+        raw = _bytes(event)
     if len(raw)>65536:_fail('PROTOCOL_INVALID','event','control message exceeds 64KiB; images use Preview channel')
     with (run_dir/'events.jsonl').open('ab') as stream:
         offset=stream.tell();stream.write(raw+b'\n');stream.flush();os.fsync(stream.fileno())
@@ -267,10 +288,7 @@ def _append_event(run_dir,state,kind,payload):
     if kind=='status':
         for key in ('status','phase','progress'):
             if key in payload:current[key]=_plain(payload[key])
-        for key in ('episode_id','env_index','tick'):
-            if key in payload:state['context'][key]=payload[key]
-        if 'env_index' in payload:
-            state.setdefault('env_contexts',{}).setdefault(payload['env_index'],{}).update({k:payload[k] for k in ('episode_id','env_index','tick') if k in payload})
+        _update_event_context(state,payload)
     if state.get('preview') is not None:current['latest_preview']=state['preview']
     _atomic(run_dir/'run.json',current)
     return event
@@ -422,6 +440,10 @@ def _poll_commands(root,state,stage,*,plan=None):
     return tuple(out)
 
 
+_FRAME_PROGRESS_INTERVAL_S = .25
+_NATIVE_SIMULATION_STAGES = ('source', 'annotation', 'datagen', 'simulation_evaluation')
+
+
 def _stage_event(root,state,event):
     if not isinstance(event,dict) or set(event)!={'kind','payload'} or not isinstance(event['payload'],dict):_fail('PROTOCOL_INVALID','event','kind/payload required')
     kind=event['kind'];payload=event['payload'];_validate_event_payload(kind,payload);_bytes(payload)
@@ -435,22 +457,48 @@ def _stage_event(root,state,event):
         if payload.get('status')=='accepted'and command['kind']in('session_snapshot','session_import')and set(payload)=={'command_id','status'}:
             return _ack(root,state,cid,'accepted')
         if payload.get('status')!='completed' or (command['kind'] in ('mark','skip','step','save','discard') and (type(tick) is not int or tick<0)):_fail('PROTOCOL_INVALID','command_ack','completion/applied tick required')
-        return _ack(root,state,cid,'completed',applied_tick=tick)
+        receipt = _ack(root,state,cid,'completed',applied_tick=tick)
+        book = state.get('attempt_progress')
+        if book is not None and command['kind'] in ('pause', 'resume'):
+            from .attempt_progress import update_progress
+            target = command.get('env_index')
+            for index, row in book['per_env'].items():
+                if row['state'] in ('running', 'paused') and (target is None or index == target or state.get('vector_pause')):
+                    row['state'] = 'paused' if command['kind'] == 'pause' else 'running'
+            _append_event(root,state,'status',update_progress(state, {}))
+        return receipt
     if kind=='preview':
         if set(payload)-{'camera','slot','generation','frame_index','time_s','env_index','shape','published_monotonic_ns'} or not {'camera','slot','generation','frame_index','time_s'}<=set(payload) or any(type(payload[k]) is not int or payload[k]<0 for k in ('slot','generation','frame_index')):_fail('PROTOCOL_INVALID','preview','metadata only; slot/generation/frame required')
         state['preview_seq']+=1;state['preview']={'protocol_version':1,'run_id':root.name,'seq':state['preview_seq'],'kind':kind,'payload':payload};return
     if kind not in ('status','log','error','episode_committed'):_fail('PROTOCOL_INVALID','kind','unknown worker event')
     if kind=='status' and (set(payload)-{'status','phase','progress','episode_id','env_index','tick'} or payload.get('status','running')!='running' or payload.get('phase','running') not in ('running','stopping')):_fail('PROTOCOL_INVALID','status','stage may report progress, not terminal completion')
+    progress=state.get('frame_progress')
+    if (progress is not None and kind=='status' and payload.get('phase','running')=='running'
+            and {'progress','tick'}<=payload.keys()):
+        # Only ticked telemetry is coalesced. Missing IDs denote a single
+        # observation stream; unticked lifecycle transitions stay durable.
+        env=payload.get('env_index')
+        episode=payload.get('episode_id')
+        now=time.monotonic()
+        last=progress.get(env)
+        if last is not None and episode==last[0] and now-last[1]<_FRAME_PROGRESS_INTERVAL_S:
+            # Command validation still sees the current frame.
+            _update_event_context(state,payload)
+            return
+        progress[env]=(episode,now)
     if kind=='episode_committed':
         from .data.native import load_catalog,DatasetIdentity
         dataset=load_catalog(payload['dataset_path'],expected=DatasetIdentity(**payload['dataset_identity']))
         if not any(e.episode_id==payload['episode_id'] for e in dataset.episodes):_fail('PROTOCOL_INVALID','episode_id','not in a published Native segment')
+    if kind=='status':
+        from .attempt_progress import update_progress
+        payload=update_progress(state,payload)
     return _append_event(root,state,kind,payload)
 
 
-def _run_stage(plan,*,events,commands):
+def _run_stage(plan,*,events,commands,runtime=None):
     package=Path(__file__).parent
-    if plan.stage in ('source','annotation','datagen','simulation_evaluation'):
+    if plan.stage in _NATIVE_SIMULATION_STAGES:
         filename='evaluation' if plan.stage=='simulation_evaluation' else plan.stage
         module=f'engines.{plan.engine}.{filename}';function='run'
     elif plan.stage=='paired_session':module='robot.real_sim';function='run'
@@ -469,18 +517,32 @@ def _run_stage(plan,*,events,commands):
     if not (package/Path(*module.split('.'))).with_suffix('.py').is_file():_fail('STAGE_UNAVAILABLE','stage',module+' is not implemented')
     launcher=None
     try:
-        if plan.engine=='isaac' and plan.stage in ('source','annotation','datagen','simulation_evaluation'):
+        if plan.engine=='isaac' and plan.stage in _NATIVE_SIMULATION_STAGES:
             from isaaclab.app import AppLauncher
-            # SimulationApp5.1 fast_shutdown=True may exit the process inside
-            # close(), before execute() publishes its terminal run record.
-            # Official config: isaacsim.simulation_app.SimulationApp.
-            launcher=AppLauncher(headless=plan.effective_settings['execution'].get('headless',False),enable_cameras=True,device='cuda:0',fast_shutdown=False)
+            # Kit may exit inside close(). Supervised workers persist their
+            # outcome after the stage closes its datasets, videos and devices.
+            deferred=runtime is not None
+            launcher=AppLauncher(headless=plan.effective_settings['execution'].get('headless',False),enable_cameras=True,device='cuda:0',fast_shutdown=deferred)
+            if deferred:
+                runtime.callback(launcher.app.close)
+                launcher=None
         return getattr(importlib.import_module('.'+module,package='robot_learning_workbench'),function)(plan,events=events,commands=commands)
     finally:
         if launcher is not None:launcher.app.close()
 
 
 def execute(request,*,_runner=None):
+    from contextlib import ExitStack
+    with ExitStack() as runtime:
+        result=_execute(request,_runner=_runner,runtime=runtime)
+        if result.status=='failed' and 'carb.settings' in sys.modules:
+            # Fast Kit shutdown exits with code zero. Let the CLI return the
+            # failure code after a normal close when the stage failed.
+            sys.modules['carb.settings'].get_settings().set_bool('/app/fastShutdown',False)
+        return result
+
+
+def _execute(request,*,_runner,runtime):
     root=Path(request.run_dir).resolve();_identifier(request.run_id)
     if Path(request.python_executable).resolve()!=Path(sys.executable).resolve():_fail('REQUEST_CONFLICT','python_executable','different worker interpreter')
     if root.name!=request.run_id or _plain(load_worker_request(root))!=_plain(request):_fail('REQUEST_CONFLICT','worker','worker request differs from saved intent')
@@ -489,7 +551,8 @@ def execute(request,*,_runner=None):
         _fail('INPUT_CHANGED','worker_request','saved request identity changed')
     try:_exclusive(root/'worker.claim',{'worker_token':request.worker_token,'identity':_worker_identity()})
     except FileExistsError:_fail('RUN_STATE_UNKNOWN','worker','worker claim already exists; no restart/replay')
-    state={'seq':0,'context':{},'seen_commands':set(),'command_seq':0,'preview_seq':0,'preview':None};lock=threading.RLock();started=False
+    state={'seq':0,'context':{},'seen_commands':set(),'command_seq':0,'preview_seq':0,'preview':None,'frame_progress':{}}
+    lock=threading.RLock();started=False
     _status(root,'prepared','preparing',worker_identity=_worker_identity(),fixture_runner=_runner is not None)
     def events(event):
         with lock:return _stage_event(root,state,event)
@@ -510,15 +573,25 @@ def execute(request,*,_runner=None):
             if _sha(module_path.read_bytes())!=_sha(raw_modules):_fail('INPUT_CHANGED','task_modules','module list changed during import')
             with (root/'task_modules.yaml').open('xb') as f:f.write(raw_modules);f.flush();os.fsync(f.fileno())
         plan=prepare_recipe(doc,scene=None,tasks=tasks,inputs={})
+        state['vector_pause'] = (plan.engine == 'isaac' and doc.spec.stage in ('annotation','datagen','simulation_evaluation')
+                                 and doc.spec.execution.get('env_num', doc.spec.execution.get('num_envs', 1)) > 1)
         if request.request.expected_prepared_sha256 is not None and request.request.expected_prepared_sha256!=plan.sha256:_fail('INPUT_CHANGED','prepared','validated plan/input identities changed')
         with (root/'recipe.yaml').open('xb') as f:f.write(doc.raw);f.flush();os.fsync(f.fileno())
         _atomic(root/'prepared.json',plan.summary());_sync(root)
         _append_event(root,state,'status',{'status':'prepared','phase':'preparing'})
         verify_prepared_inputs(plan)
+        if _runner is None and _parallel_mujoco(doc.spec) and os.environ.get('MUJOCO_GL','').strip().lower()=='egl':
+            # Initialize MuJoCo's process-wide EGL display before renderer
+            # threads create their own contexts. The contexts still render in parallel.
+            from mujoco import GLContext
+            GLContext(16,16).free()
         _append_event(root,state,'status',{'status':'running','phase':'running'})
         started=True
         with preview_session(root,events):
-            result=(_runner or _run_stage)(plan,events=events,commands=commands)
+            if _runner is None:
+                result=_run_stage(plan,events=events,commands=commands,runtime=runtime)
+            else:
+                result=_runner(plan,events=events,commands=commands)
         if not isinstance(result,StageResult) or not isinstance(result.output_refs,(tuple,list)) or result.status not in ('completed','cancelled') or type(result.completed_episodes) is not int or result.completed_episodes<0 or not isinstance(result.attempt_summary,dict):
             _fail('STAGE_RESULT_INVALID','stage','concrete StageResult with valid counters required')
         for ref in result.output_refs:
@@ -530,6 +603,8 @@ def execute(request,*,_runner=None):
             dataset=load_catalog(plan.output_path)
             if len(dataset.episodes)<result.completed_episodes:_fail('STAGE_RESULT_INVALID','completed_episodes','more than published Native Episodes')
         outcome=RunResult(request.run_id,result.status,tuple(result.output_refs));_atomic(root/'result.json',_plain(outcome))
+        from .attempt_progress import finish_progress
+        result.attempt_summary.update(finish_progress(state, root))
         _status(root,result.status,'terminal',output_refs=_plain(result.output_refs),completed_episodes=result.completed_episodes,attempt_summary=result.attempt_summary)
         _append_event(root,state,'status',{'status':result.status,'phase':'terminal'});return outcome
     except Exception as exc:
@@ -537,22 +612,80 @@ def execute(request,*,_runner=None):
         traceback.print_exc()
         error=_error(exc,'unknown' if started and getattr(exc,'code',None)!='STAGE_UNAVAILABLE' else 'not_started')
         result=RunResult(request.run_id,'failed',error=error)
-        _atomic(root/'result.json',_plain(result));_status(root,'failed','terminal',error=error)
+        from .attempt_progress import finish_progress
+        final_progress = finish_progress(state, root)
+        _atomic(root/'result.json',_plain(result));_status(root,'failed','terminal',error=error,**({'attempt_summary': final_progress} if final_progress else {}))
         try:_append_event(root,state,'error',error);_append_event(root,state,'status',{'status':'failed','phase':'terminal'})
         except (OSError,RunError):pass
         return result
 
 
-def _worker_environment():
+def _parallel_mujoco(recipe):
+    return (sys.platform=='linux' and recipe is not None and recipe.engine=='mujoco'
+            and recipe.stage in ('source','annotation','datagen','simulation_evaluation')
+            and recipe.execution.get('env_num',recipe.execution.get('num_envs',1))>1)
+
+
+_EGL_VENDOR_DIRS = (Path('/etc/glvnd/egl_vendor.d'),Path('/usr/share/glvnd/egl_vendor.d'))
+
+
+def _probe_nvidia_egl(environment):
+    # Driver initialization can fail or crash even when the ICD is installed.
+    # Exercise a real frame in a disposable interpreter before the worker starts.
+    probe = """import mujoco
+from OpenGL import EGL
+model = mujoco.MjModel.from_xml_string('<mujoco/>')
+with mujoco.Renderer(model, width=16, height=16) as renderer:
+    renderer.update_scene(mujoco.MjData(model))
+    renderer.render()
+    vendor = EGL.eglQueryString(EGL.eglGetCurrentDisplay(), EGL.EGL_VENDOR)
+    if not vendor or b'NVIDIA' not in vendor:
+        raise SystemExit(1)
+"""
+    try:
+        result = subprocess.run([sys.executable,'-B','-c',probe],env=environment,
+                                stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,timeout=10)
+    except (OSError,subprocess.TimeoutExpired):
+        return False
+    return result.returncode==0
+
+
+def _parallel_egl_environment(environment):
+    from real2sim_builder.rendering import DEFAULT_MUJOCO_RENDERER,mujoco_environment
+
+    environment.update(MUJOCO_GL='egl',PYOPENGL_PLATFORM='egl')
+    if any(environment.get(key) for key in
+           ('__EGL_VENDOR_LIBRARY_FILENAMES','__EGL_VENDOR_LIBRARY_DIRS','MUJOCO_EGL_DEVICE_ID')):
+        return environment
+    if environment.get('LIBGL_ALWAYS_SOFTWARE','').strip().lower() not in ('1','true'):
+        for directory in _EGL_VENDOR_DIRS:
+            for icd in sorted(directory.glob('*nvidia*.json')):
+                candidate = mujoco_environment('egl')
+                candidate['__EGL_VENDOR_LIBRARY_FILENAMES'] = str(icd)
+                if _probe_nvidia_egl(candidate):
+                    return candidate
+    return mujoco_environment(DEFAULT_MUJOCO_RENDERER)
+
+
+def _worker_environment(recipe=None):
     # Source checkouts and installed packages use the same interpreter/environment.
     # Propagate only the two project package locations, not arbitrary UI sys.path entries.
     import importlib.util
+    environment=os.environ.copy()
+    if _parallel_mujoco(recipe):
+        backend=environment.get('MUJOCO_GL','').lower().strip()
+        if backend=='osmesa':
+            environment['PYOPENGL_PLATFORM']=backend
+        elif backend in ('','egl','glfw','glx','enable','enabled','on','true','1'):
+            # Concurrent renderer creation races GLFW's global X11 error handler.
+            environment=_parallel_egl_environment(environment)
     roots=[str(Path(__file__).parent.parent)]
     spec=importlib.util.find_spec('scene_contract')
     if spec is not None and spec.origin:roots.append(str(Path(spec.origin).parent.parent))
-    current=os.environ.get('PYTHONPATH')
+    current=environment.get('PYTHONPATH')
     if current:roots.append(current)
-    return {**os.environ,'PYTHONPATH':os.pathsep.join(roots),'PYTHONDONTWRITEBYTECODE':'1'}
+    return {**environment,'PYTHONPATH':os.pathsep.join(roots),'PYTHONDONTWRITEBYTECODE':'1'}
 
 
 def _validate_event_payload(kind,payload):

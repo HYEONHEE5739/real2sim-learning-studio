@@ -9,6 +9,42 @@ from ..data.lerobot import control_contract,_pinned
 from ..robot.calibration import JOINTS
 
 
+def register_policy_type(name):
+    if name == 'simvla':
+        try:
+            import lerobot_policy_simvla
+        except ModuleNotFoundError as error:
+            if error.name != 'lerobot_policy_simvla':
+                raise
+            raise DataError('POLICY_UNSUPPORTED','policy','Install lerobot_policy_simvla in the Workbench backend environment') from error
+
+        return lerobot_policy_simvla.SimVLAConfig
+    return None
+
+
+def make_policy_config(name, *, variant=None):
+    config = register_policy_type(name)
+    if config:
+        variant = variant or 'v1_small'
+        cache = Path.home()/'.cache/lerobot-policy-simvla'
+        backbone = cache/('siglip2' if variant=='v2' else 'smolvlm')
+        tokenizer = cache/'bert'
+        return config(variant=variant,
+                      backbone_path=str(backbone) if (backbone/'config.json').is_file() else '',
+                      tokenizer_path=str(tokenizer) if variant=='v2' and (tokenizer/'tokenizer_config.json').is_file() else '')
+    from lerobot.policies.factory import make_policy_config as official_config
+
+    return official_config(name)
+
+
+def fork_policy_bundle(bundle):
+    from copy import deepcopy
+
+    policy, pre, post, record, contract = bundle
+    fork = getattr(policy, 'fork_for_rollout', None)
+    return (fork(), deepcopy(pre), deepcopy(post), record, contract) if fork else deepcopy(bundle)
+
+
 def _training_config(config,*,config_path=None,validate=True,features=False):
     """Official0.4.1 config semantics, without constructing a Policy/Trainer.
 
@@ -18,6 +54,7 @@ def _training_config(config,*,config_path=None,validate=True,features=False):
     nonexistent output, then retain the declared output in the returned config.
     """
     _pinned()
+    register_policy_type(config.get('policy', {}).get('type'))
     import sys,tempfile,json
     from lerobot.policies import factory
     from lerobot.configs.train import TrainPipelineConfig
@@ -198,7 +235,10 @@ def policy_catalog() -> list[dict]:
     from dataclasses import fields
     import draccus
     from lerobot.configs.policies import PreTrainedConfig
-    from lerobot.policies.factory import make_policy_config
+    from lerobot.policies import factory  # noqa: F401  Registers the built-in configs.
+    from importlib.util import find_spec
+    if find_spec('lerobot_policy_simvla') is not None:
+        register_policy_type('simvla')
     rows=[]
     for name in sorted(PreTrainedConfig.get_known_choices()):
         try:
@@ -218,10 +258,12 @@ def load_policy(path: Path|str,*,expected: str|None=None,device: str='cpu'):
     else:
         required=['config.json','model.safetensors','policy_preprocessor.json','policy_postprocessor.json']
         if any(not (folder/name).is_file() for name in required):raise DataError('CHECKPOINT_INCOMPLETE','policy','Official local model/config/processors required')
-        files={p.name:file_sha256(p) for p in folder.iterdir() if p.is_file()}
+        paths=folder.rglob('*') if read_json(folder/'config.json').get('type')=='simvla' else folder.iterdir()
+        files={p.relative_to(folder).as_posix():file_sha256(p) for p in paths if p.is_file()}
         if expected is not None and digest(files)!=expected:raise DataError('INPUT_CHANGED','policy','Official artifact identity differs')
         record={'external_official':True,'control_contract':None,'files':files,'step':None}
     config=read_json(folder/'config.json')
+    register_policy_type(config.get('type'))
     if config.get('type')=='smolvla' and not record.get('external_official'):
         from .smol_compat import identity
         if record.get('smol_compatibility')!=identity():raise DataError('POLICY_INCOMPATIBLE','smol_compatibility','Pinned loss patch identity differs or missing')
@@ -242,8 +284,12 @@ def load_policy(path: Path|str,*,expected: str|None=None,device: str='cpu'):
         enable()
         cfg.load_vlm_weights=False
     if hasattr(cfg,'pretrained_backbone_weights'):cfg.pretrained_backbone_weights=None
-    policy_class=get_policy_class(config['type'])
-    policy=policy_class.from_pretrained(folder,config=cfg,local_files_only=True);policy.to(device).eval();policy.reset()
+    if config['type']=='simvla':
+        from lerobot_policy_simvla.modeling_simvla import SimVLAPolicy
+        policy=SimVLAPolicy.from_pretrained(folder,config=cfg,load_ema=True)
+    else:
+        policy=get_policy_class(config['type']).from_pretrained(folder,config=cfg,local_files_only=True)
+    policy.to(device).eval();policy.reset()
     contract=record.get('control_contract')
     if contract:
         expected_features={'observation.state':(6,)}
@@ -274,7 +320,9 @@ def policy_inputs(plan,urdf_sha256):
     from ..recipe import _plain
     from ..data.recording import policy_joint_contract
 
-    policy,pre,post,record=load_policy(plan.resolved_inputs['policy']['path'],device='cpu')
+    policy_config=plan.input_documents.get('policy_config',{})
+    device=policy_config.get('inference_device','cpu') if policy_config.get('type')=='simvla' else 'cpu'
+    policy,pre,post,record=load_policy(plan.resolved_inputs['policy']['path'],device=device)
     if (hasattr(policy.config,'tokenizer_max_length') or hasattr(policy.config,'vlm_model_name') or hasattr(policy.config,'tokenizer_assets_repo')) and not plan.effective_settings['execution'].get('task_instruction'):raise DataError('POLICY_INCOMPATIBLE','task_instruction','Language-conditioned Policy needs explicit instruction')
     contract=record.get('control_contract') or _plain(plan.input_documents.get('policy_contract'))
     expected=dict(schema_version=1,scene_identity=_plain(plan.scene_identity),calibration_sha256=digest(_plain(plan.scene.calibration)),robot_model_sha256=urdf_sha256,

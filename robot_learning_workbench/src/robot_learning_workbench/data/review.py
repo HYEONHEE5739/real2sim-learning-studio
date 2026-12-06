@@ -51,12 +51,22 @@ class EpisodeReview:
         else:
             single=replace(ep,start=index,stop=index+1)
             values={field:next(_chunks((single,),field,1,self.official))[0].tolist()for field in self.fields}
-        objects={};eef=None
+        objects={};eef=None;signals={}
         if self.file is not None:
             for name,field in self.group.get('obs/datagen_info/object_pose',{}).items():objects[name]=field[index].tolist()
             if 'obs/datagen_info/eef_pose/tool0'in self.group:eef=self.group['obs/datagen_info/eef_pose/tool0'][index,:3,3].tolist()
+            if self.catalog.execution.get('stage') in ('simulation_evaluation', 'real_evaluation'):
+                for key in ('commands/requested_joint_rad', 'obs/evaluation/policy_observation_rad',
+                            'obs/evaluation/real_command_preview_rad', 'obs/evaluation/encoded_follower_target_rad'):
+                    available = key + '_available'
+                    if key in self.group and (available not in self.group or self.group[available][index].item()):
+                        values[key] = self.group[key][index].tolist()
+                for key in ('obs/events/grasp', 'obs/events/place', 'obs/events/command_sent',
+                            'states/grasp_latched', 'states/placement', 'states/task_success'):
+                    if key in self.group:
+                        signals[key] = bool(np.asarray(self.group[key][index]).any())
         return dict(selection_id=ep.selection_id or ep.episode_id,selection_frame=frame,original_frame=index,
-                    timestamp_s=float(self.timestamps[frame]),values=values,rgb=images,video_pts_s=pts,object_poses=objects,eef=eef,
+                    timestamp_s=float(self.timestamps[frame]),values=values,rgb=images,video_pts_s=pts,object_poses=objects,eef=eef,signals=signals,
                     robot_poses=self.scene.robot.poses(dict(zip(self.scene.joints,values[self.fields[0]])))if self.scene is not None else{})
 
     def close(self):
@@ -109,6 +119,6 @@ def episode_plot(source: str, selection_id: str) -> dict:
     state_semantics=curation._field_semantics(catalog,state_field)
     comparable=semantics['unit']=='rad'and state_semantics['unit']=='rad'and bool(semantics['joint_order'])and semantics['joint_order']==state_semantics['joint_order']
     return dict(selection_id=selection_id,frames=total,original_range=[ep.start,ep.start+total],indices=indices.tolist(),
-                targets=values.tolist(),states=states,state_unit=state_semantics['unit'],state_joint_order=state_semantics['joint_order'],state_action_comparable=comparable,timestamps=times.tolist(),target_unit=semantics['unit'],joint_order=semantics['joint_order'],
+                targets=values.tolist(),states=states,state_unit=state_semantics['unit'],state_joint_order=state_semantics['joint_order'],state_action_comparable=comparable,timestamps=times.tolist(),target_unit=semantics['unit'],target_phase=semantics['phase'],joint_order=semantics['joint_order'],
                 eef=eef,object_paths=object_paths,eef_frame=catalog.execution.get('recording',{}).get('pose_frame','unknown'),eef_unit='m'if catalog.execution.get('recording',{}).get('units')=='m_rad_s'else'unknown',events=events,event_times_s=event_times,event_phase='recorded pre-step latch; not new Task evaluation',sampled=len(indices)<total)
 

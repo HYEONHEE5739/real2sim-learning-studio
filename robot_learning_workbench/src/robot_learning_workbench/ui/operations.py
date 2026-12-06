@@ -74,6 +74,9 @@ def prepared(path: str,modules: str) -> dict:
         if 'calibration_profile'not in plan.resolved_inputs:raise ValueError('선택한 Precision Profile이 필요합니다')
         if plan.stage=='real_evaluation' and plan.scene is None:
             raise ValueError('Policy 관측 실행에 사용할 Scene Package(scene.json)를 선택하세요.')
+        if plan.stage=='real_evaluation' and plan.input_documents.get('policy_config',{}).get('type')=='simvla':
+            from ..learning.policy import register_policy_type
+            register_policy_type('simvla')
         device,_=open_inputs(plan)  # Constructors only: no connection, camera start or motor writes.
         if 'device_effective_calibration' in plan.resolved_inputs:
             from ..robot.effective_profile import RealPolicyCalibrationAdapter, pipeline_joint_adapter
@@ -132,12 +135,14 @@ def prepared(path: str,modules: str) -> dict:
         from ..learning.train import training_command
         training_command(plan)
     elif plan.stage=='simulation_evaluation':
-        from ..learning.policy import checkpoint_record
+        from ..learning.policy import checkpoint_record,register_policy_type
         path=Path(plan.resolved_inputs['policy']['path'])
         if (path/'workbench-checkpoint.json').is_file():checkpoint_record(path)
         from lerobot.configs.policies import PreTrainedConfig
         from lerobot.policies import factory
-        if plan.input_documents['policy_config'].get('type') not in PreTrainedConfig.get_known_choices():raise ValueError('설치된 LeRobot에 등록되지 않은 Policy입니다')
+        name=plan.input_documents['policy_config'].get('type')
+        register_policy_type(name)
+        if name not in PreTrainedConfig.get_known_choices():raise ValueError('설치된 LeRobot에 등록되지 않은 Policy입니다')
     return {**support,'state':'runtime_ready','plan':plan.summary(),'prepared_sha256':plan.sha256,'recipe_sha256':plan.recipe_sha256}
 
 
@@ -169,10 +174,10 @@ def execute(request: dict) -> dict:
         from ..data.curation import position_distribution
         return position_distribution(args['source'],args['object_id'],scene=load_scene(args['scene']),frame=args['frame'],split=args.get('split'))
     if op=='training_config':
-        from lerobot.policies.factory import make_policy_config
+        from ..learning.policy import make_policy_config
         from lerobot.configs.train import TrainPipelineConfig
         from lerobot.configs.default import DatasetConfig
-        cfg=TrainPipelineConfig(dataset=DatasetConfig(repo_id='local/dataset',root=Path(args['dataset'])),policy=make_policy_config(args['policy_type']),output_dir=Path(args['output']),eval_freq=0)
+        cfg=TrainPipelineConfig(dataset=DatasetConfig(repo_id='local/dataset',root=Path(args['dataset'])),policy=make_policy_config(args['policy_type'],variant=args.get('variant')),output_dir=Path(args['output']),eval_freq=0)
         cfg.policy.push_to_hub=False
         if hasattr(cfg.policy,'pretrained_backbone_weights'):cfg.policy.pretrained_backbone_weights=None
         return {'config':cfg.to_dict()}
@@ -244,6 +249,7 @@ def execute(request: dict) -> dict:
         saved=save_revision(**args)
         return {'datasets':[{'role':role,'path':str(catalog.root),'episodes':len(catalog.episodes)}for role,catalog in saved.items()]}
     if op=='catalog':
+        from ..attempt_progress import saved_attempt_progress
         from ..data.curation import inspect_dataset
         from ..data.native import load_catalog,task_object_ids
         catalog=load_catalog(args['path'])
@@ -253,7 +259,8 @@ def execute(request: dict) -> dict:
         inspection=inspect_dataset(catalog);quality=motion_quality(catalog)
         for row in inspection['episodes']:row['quality']=quality[row['selection_id']]
         return {'path':str(catalog.root),'kind':catalog.kind,'inspection':inspection,'task_descriptions':descriptions,
-                'active_objects':catalog.execution.get('active_objects',[]),'task_objects':list(task_object_ids(catalog.execution)),'engine':catalog.execution.get('engine')}
+                'active_objects':catalog.execution.get('active_objects',[]),'task_objects':list(task_object_ids(catalog.execution)),'engine':catalog.execution.get('engine'),
+                'attempt_progress':saved_attempt_progress(inspection['source_attempts'], catalog.execution)}
     if op=='frame':
         from ..data.curation import review_frame
         from ..data.native import load_catalog

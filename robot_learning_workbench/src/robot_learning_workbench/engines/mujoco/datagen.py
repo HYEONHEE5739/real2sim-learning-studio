@@ -3,12 +3,13 @@
 Sources: MuJoCo3.3.7 Python API and pinned Isaac Lab2.3 Mimic calculation subset.
 https://mujoco.readthedocs.io/en/3.3.7/python.html
 """
+from ...attempt_progress import attach_progress, attempt_result_summary
 from pathlib import Path
 import numpy as np
 from ...generation import mimic
 from ...data.native import load_catalog,open_native,file_sha256
 from .rendering import camera_rgb
-from robot_learning_workbench.data.recording import validate_recording,datagen_settings
+from robot_learning_workbench.data.recording import validate_recording,datagen_settings,validate_datagen_annotation
 from ...robot.calibration import JOINTS,execution_urdf
 from ...data.recording import record_metrics
 
@@ -17,7 +18,7 @@ from ...data.publication import publish_generation
 
 def load_inputs(plan):
     catalog=load_catalog(plan.resolved_inputs['dataset']['path'])
-    if catalog.execution.get('stage')!='annotation' or catalog.execution.get('engine')!='mujoco':raise ValueError('Verified MuJoCo Annotation input required')
+    validate_datagen_annotation('mujoco',catalog)
     validate_recording(catalog.execution.get('recording',{}))
     if 'partition' not in catalog.execution or catalog.execution['partition'] is None:raise ValueError('Explicit Annotation partition identity required')
     cfg=datagen_settings(plan,catalog)
@@ -148,6 +149,7 @@ def run(plan,*,events,commands):
     previous=plan.resolved_inputs.get('resume_dataset')
     if previous and len(load_catalog(previous['path']).episodes)>=opts['target_successes']:raise ValueError('Cumulative generation target must exceed previous successes')
     owner=resume_to(previous['path'],plan.output_path,execution) if previous else NativeRun(plan.output_path,execution,append=opts.get('resume',False))
+    attach_progress(owner, events, opts.get('num_envs', 1), target_successes=opts['target_successes'], max_attempts=opts['max_attempts'])
     cancelled=False
     try:
         if opts.get('num_envs',1)>1:return run_parallel(plan,owner,model,b,pool,catalog,kin,opts,events=events,commands=commands)
@@ -173,7 +175,7 @@ def run(plan,*,events,commands):
             report['placements']=placements
             count+=int(publish_generation(owner,segment,claim,ep,media,report,catalog,kin,events))
             if report['status']=='cancelled':cancelled=True;break
-        return StageResult('cancelled' if cancelled else 'completed',(str(owner.root),),count,{'existing_episodes':opts.get('previous_episodes',0),'added_episodes':count-opts.get('previous_episodes',0),'attempts':attempt,'target_reached':count>=opts['target_successes'],'budget_exhausted':attempt>=opts['max_attempts'],'history':history(owner.root)})
+        return StageResult('cancelled' if cancelled else 'completed',(str(owner.root),),count,attempt_result_summary(owner, {'existing_episodes':opts.get('previous_episodes',0),'added_episodes':count-opts.get('previous_episodes',0),'attempts':attempt,'target_reached':count>=opts['target_successes'],'budget_exhausted':attempt>=opts['max_attempts'],'history':history(owner.root)}))
     finally:owner.close()
 
 
@@ -184,12 +186,12 @@ def run_parallel(plan,owner,model,b,pool,catalog,kin,opts,*,events,commands):
     from robot_learning_workbench.commands import command_channels
     from robot_learning_workbench.engines.mujoco.source import reset_placements
     from .state import restore_episode
-    from ...tasks.placement import uses_workspace_random
     from ...tasks.registry import TaskError
     from ...data.native import history
     from ...run import StageResult
     n=opts['num_envs'];states=[mujoco.MjData(model) for _ in range(n)]
     kinematics=[mimic.bind_kinematics(execution_urdf(plan.scene),model_sha256=b.urdf_sha256,joint_order=JOINTS) for _ in range(n)]
+    polls,send=command_channels(commands,events,n)
     def generate(i,segment,claim):
         started=time.perf_counter();data=states[i];placements=None
         try:
@@ -220,6 +222,6 @@ def run_parallel(plan,owner,model,b,pool,catalog,kin,opts,*,events,commands):
                     if error is not None:fatal=fatal or error;send.stop()
         finally:send.stop()
     if fatal is not None:raise fatal
-    return StageResult('cancelled' if cancelled else 'completed',(str(owner.root),),count,{'env_num':n,'execution_mode':'concurrent_mjdata_threads','existing_episodes':opts.get('previous_episodes',0),'added_episodes':count-opts.get('previous_episodes',0),'attempts':attempt,'target_reached':count>=opts['target_successes'],'budget_exhausted':attempt>=opts['max_attempts'],'history':history(owner.root)})
+    return StageResult('cancelled' if cancelled else 'completed',(str(owner.root),),count,attempt_result_summary(owner, {'env_num':n,'execution_mode':'concurrent_mjdata_threads','existing_episodes':opts.get('previous_episodes',0),'added_episodes':count-opts.get('previous_episodes',0),'attempts':attempt,'target_reached':count>=opts['target_successes'],'budget_exhausted':attempt>=opts['max_attempts'],'history':history(owner.root)}))
 
 

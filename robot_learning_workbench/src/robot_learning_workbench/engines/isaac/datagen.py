@@ -2,12 +2,13 @@
 
 https://isaac-sim.github.io/IsaacLab/v2.3.0/source/api/lab/isaaclab.envs.html
 """
+from ...attempt_progress import attach_progress, attempt_result_summary
 from pathlib import Path
 import numpy as np
 from ...generation import mimic
 from ...data.native import load_catalog,open_native,file_sha256
 from .source import model_identity
-from robot_learning_workbench.data.recording import validate_recording,datagen_settings
+from robot_learning_workbench.data.recording import validate_recording,datagen_settings,validate_datagen_annotation
 from ...robot.calibration import JOINTS
 from ...data.recording import record_metrics
 
@@ -15,7 +16,7 @@ from ...data.recording import record_metrics
 def load_inputs(plan):
     from .env_cfg import execution_inputs
     catalog=load_catalog(plan.resolved_inputs['dataset']['path'])
-    if catalog.execution.get('stage')!='annotation' or catalog.execution.get('engine')!='isaac':raise ValueError('Verified Isaac Annotation input required')
+    validate_datagen_annotation('isaac',catalog)
     validate_recording(catalog.execution.get('recording',{}))
     if 'partition' not in catalog.execution or catalog.execution['partition'] is None:raise ValueError('Explicit input partition identity required')
     settings=datagen_settings(plan,catalog)
@@ -151,6 +152,7 @@ def run(plan,*,events,commands):
     with tempfile.TemporaryDirectory(prefix='isaac-datagen-',dir=plan.output_path.parent) as temporary:
         try:
             owner=resume_to(previous['path'],plan.output_path,execution) if previous else NativeRun(plan.output_path,execution,append=opts.get('resume',False))
+            attach_progress(owner, events, opts.get('num_envs', 1), target_successes=opts['target_successes'], max_attempts=opts['max_attempts'])
             count=len(load_catalog(owner.root).episodes);attempt=max((r['attempt'] for r in history(owner.root)),default=0)
             env=ManagerBasedEnv(cfg=build_env_cfg(plan.scene,settings,num_envs=opts.get('num_envs',1),runtime_directory=Path(temporary)/'runtime'));env.reset()
             if env.num_envs>1:return run_vector(plan,owner,env,pool,catalog,kin,opts,events=events,commands=commands)
@@ -185,7 +187,7 @@ def run(plan,*,events,commands):
                     segment.record_attempt(claim,status=status,diagnostics=summary);segment.commit()
                 if report['status']=='cancelled':cancelled=True;break
                 if random_poses and 'num_episodes' not in opts:break  # Historical one-attempt contract.
-            return StageResult('cancelled' if cancelled else 'completed',(str(owner.root),),count,{'existing_episodes':opts.get('previous_episodes',0),'added_episodes':count-opts.get('previous_episodes',0),'attempts':attempt,'target_reached':count>=opts['target_successes'],'budget_exhausted':attempt>=opts['max_attempts'],'fresh_worker_required':random_poses and 'num_episodes' not in opts and count<opts['target_successes'] and attempt<opts['max_attempts'],'history':history(owner.root)})
+            return StageResult('cancelled' if cancelled else 'completed',(str(owner.root),),count,attempt_result_summary(owner, {'existing_episodes':opts.get('previous_episodes',0),'added_episodes':count-opts.get('previous_episodes',0),'attempts':attempt,'target_reached':count>=opts['target_successes'],'budget_exhausted':attempt>=opts['max_attempts'],'fresh_worker_required':random_poses and 'num_episodes' not in opts and count<opts['target_successes'] and attempt<opts['max_attempts'],'history':history(owner.root)}))
         finally:
             try:
                 if env is not None:env.close()
@@ -236,4 +238,4 @@ def run_vector(plan,owner,env,pool,catalog,kin,opts,*,events,commands):
     finally:
         from .source import abort_streams
         abort_streams(streams,pending,cancelled=cancelled)
-    return StageResult('cancelled' if cancelled else 'completed',(str(owner.root),),count,{'env_num':n,'execution_mode':'official_vector_scene','existing_episodes':opts.get('previous_episodes',0),'added_episodes':count-opts.get('previous_episodes',0),'attempts':attempt,'target_reached':count>=opts['target_successes'],'budget_exhausted':attempt>=opts['max_attempts'],'history':history(owner.root)})
+    return StageResult('cancelled' if cancelled else 'completed',(str(owner.root),),count,attempt_result_summary(owner, {'env_num':n,'execution_mode':'official_vector_scene','existing_episodes':opts.get('previous_episodes',0),'added_episodes':count-opts.get('previous_episodes',0),'attempts':attempt,'target_reached':count>=opts['target_successes'],'budget_exhausted':attempt>=opts['max_attempts'],'history':history(owner.root)}))

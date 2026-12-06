@@ -1,12 +1,11 @@
-from scene_contract.naming import numbered_path
 """Scene/engine selection, supervised Leader control and measured Follower→Sim views."""
 from pathlib import Path
-import time,yaml
 from PyQt6.QtGui import QImage,QPixmap
 from PyQt6.QtCore import QTimer,QSize
 from PyQt6.QtWidgets import (QAbstractItemView,QComboBox,QGridLayout,QHBoxLayout,QLabel,
                              QPlainTextEdit,QPushButton,QTableWidgetItem,QVBoxLayout,QWidget)
 from .jobs import BackendJob
+from .paths import save_session_recipe
 from .session_client import SessionClient
 from .snapshot_table import SnapshotTable
 from .view import LiveCameraView,LiveSessionLayout,LiveCameraArea,ToggleSwitch
@@ -267,12 +266,11 @@ class RealSimPage(QWidget):
         if not self.client.running:self.start_pending=False
         try:
             if self.client.running:self.start_teleoperation();return
+            if self.active():return
             if any(p is not self and p.active()for p in getattr(self.window(),'sessions',{}).values())or any(p.active()for p in getattr(self.window(),'workflows',{}).values()):raise ValueError('다른 장치/Simulation Session을 먼저 중단하세요.')
             if self.template is None:raise ValueError('실행 Scene을 선택하세요.')
-            import copy
-            data=copy.deepcopy(self.template);self.request_control='leader_device_profile'in data['inputs']
-            key=numbered_path(self.workspace/'real_sim','real_sim_'+time.strftime('%Y%m%d'),digits=2).name;root=self.workspace/'real_sim';root.mkdir(parents=True,exist_ok=True)
-            data['output']={'directory':str(root/key)};path=root/(key+'.yaml');path.write_text(yaml.safe_dump(data,sort_keys=False,allow_unicode=True))
+            self.request_control = 'leader_device_profile' in self.template['inputs']
+            path = save_session_recipe(self.workspace / 'real_sim', 'real_sim', self.template)
             self.last_progress={};self.operation_message.hide();self.recipe_path=path;self.client.connect_session(path);self.reset_capture_history()
             self.state.setText('CONNECTING · Scene/Follower/Camera 준비 중');self.buttons()
         except Exception as error:self.show_error(str(error))
@@ -298,8 +296,13 @@ class RealSimPage(QWidget):
         if p.get('q_measured'):self.measured.setText('Follower 측정값 (rad) · '+', '.join(f'{q:.4f}'for q in p['q_measured']))
         if p.get('simulation'):
             simulation=p['simulation'];delta=max(abs(q)for q in simulation['sim_joint_delta_rad'])
-            mode={'native_measured_joint_state':'Native Pose · 물리 실행 없음 · ',
-                'native_physics_joint_target':'Native Physics · 실제 관절값 (rad) · '}.get(simulation.get('state_application'),'Sim 관절값 (rad) · ')
+            application = simulation.get('state_application')
+            if application in ('native_measured_joint_state', 'native_effective_kinematic_state'):
+                mode = 'Native Pose · 물체 배치 고정 · Sim 관절값 (rad) · '
+            elif application == 'native_physics_joint_target':
+                mode = 'Native Physics · 실제 관절값 (rad) · '
+            else:
+                mode = 'Sim 관절값 (rad) · '
             self.simulated.setText(mode+', '.join(f'{q:.4f}'for q in simulation['applied_sim_joint_rad'])+f' · 최대 추종 차이 {delta:.4f}rad')
         for n,timing in p.get('camera_timing',{}).items():
             if timing:self.previews[n].set_camera_status(('MEMORY 'if p.get('device_source')=='memory'else'REAL ')+n.upper()+f" · {timing.get('received_fps',0)or 0:.1f}FPS · age {timing['age_ms']:.0f}ms · Δt {timing['joint_skew_ms']:.0f}ms")

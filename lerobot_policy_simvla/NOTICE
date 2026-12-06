@@ -1,0 +1,8 @@
+This plugin contains adapted code from SimVLA (LUOyk1999/SimVLA, Apache-2.0,
+commit 0bf12c7209c13aa31bab7957d4f9bd2acd703539) and SimVLA 2.0
+(LUOyk1999/SimVLA2, Apache-2.0, commit 2c11f1e0030e3484e0b77696b0ccde2ea3480712).
+
+SimVLA 2.0 models/transformer.py (Mlp, Attention) adapts PyTorch Image Models
+(timm), https://github.com/huggingface/pytorch-image-models, Apache-2.0.
+Local changes include SO-101 IO, local-only backbone loading, padding masks,
+and activation checkpointing. See the headers of the adapted source files.

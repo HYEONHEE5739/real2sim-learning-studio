@@ -5,7 +5,7 @@ import uuid
 import time
 from PyQt6.QtCore import Qt,QTimer,QUrl,QProcess
 from PyQt6.QtGui import QImage,QPixmap,QDesktopServices
-from PyQt6.QtWidgets import QWidget,QVBoxLayout,QHBoxLayout,QLabel,QPushButton,QFileDialog,QComboBox,QSpinBox,QPlainTextEdit,QGridLayout,QSplitter,QScrollArea,QDialog,QProgressBar
+from PyQt6.QtWidgets import QWidget,QVBoxLayout,QHBoxLayout,QLabel,QPushButton,QFileDialog,QComboBox,QSpinBox,QPlainTextEdit,QGridLayout,QSplitter,QScrollArea,QDialog,QProgressBar,QTreeWidget,QTreeWidgetItem
 from .pipeline_settings import PipelineSettings
 from .jobs import BackendJob
 from .operations import run_outcome
@@ -48,6 +48,15 @@ class WorkflowPage(QWidget):
             env_row=QHBoxLayout();box.addLayout(env_row);env_row.addWidget(QLabel('Preview Env'));env_row.addWidget(self.preview_env);env_row.addStretch()
         self.progress_bar=QProgressBar();self.progress_bar.setRange(0,1);self.progress_bar.setValue(0);self.progress_bar.setFormat('Worker 대기');self.progress_text=QLabel('');self.progress_text.setWordWrap(True)
         if stage in ('annotation','datagen','train','simulation_evaluation','real_evaluation'):box.addWidget(self.progress_bar);box.addWidget(self.progress_text)
+        self.env_progress = None
+        if stage in ('annotation', 'datagen', 'simulation_evaluation'):
+            self.env_progress = QTreeWidget()
+            self.env_progress.setHeaderLabels(['환경', '시도', '성공', '실패', '상태', 'Episode', '프레임'])
+            self.env_progress.setRootIsDecorated(False)
+            self.env_progress.setUniformRowHeights(True)
+            self.env_progress.setMaximumHeight(120)
+            self.env_progress.hide()
+            box.addWidget(self.env_progress)
         self.media_splitter=QSplitter(Qt.Orientation.Vertical);box.addWidget(self.media_splitter,1)
         self.preview_card=QWidget();self.preview_card.setObjectName('previewCard');grid=QGridLayout(self.preview_card)
         grid.setContentsMargins(0,0,0,0);grid.setSpacing(4);self.media_splitter.addWidget(self.preview_card)
@@ -104,6 +113,11 @@ class WorkflowPage(QWidget):
             self.show_error('입력 데이터의 Scene 조회가 끝난 뒤 적용하세요.');return
         try:
             data=self.editor.data();self.settings.validate_stage(data);self.sync_execution(data)
+            if self.env_progress is not None:
+                self.handle = None
+                self.saved_attempt_progress = {}
+                self.show_attempt_progress({})
+                self.progress_text.clear()
             self.ready=None;self.stop_requested=False;self.cancel_command_id=None;self.cancel_queued=False;self.start_after_prepare=start;self.busy=True;self.operation='prepare';self.state.setText('Script와 입력 준비 중…');self.buttons()
             self.job.start('prepare',path=str(path),modules=self.modules)
         except Exception as error:self.busy=False;self.start_after_prepare=False;self.show_error(str(error));self.buttons()
@@ -120,12 +134,47 @@ class WorkflowPage(QWidget):
         self.manual_controls.setVisible(self.stage=='annotation'and self.execution.get('mode')=='manual')
         if self.stage=='annotation':self.mark_event.clear();self.mark_event.addItems(list(data.get('functions',{}).get('signals',{}))or['grasp'])
 
+    def show_attempt_progress(self, progress):
+        if self.env_progress is None:
+            return False
+        summary = progress.get('summary')
+        if not summary:
+            self.env_progress.clear()
+            self.env_progress.hide()
+            self._shown_env_progress = None
+            return False
+        attempts, successes, failures = (summary.get(key, 0) for key in ('attempts', 'successes', 'failures'))
+        rate = f' · 성공률 {successes / attempts:.1%}' if attempts and self.stage != 'annotation' else ''
+        if self.stage == 'datagen':
+            text = f"성공 {successes} / 목표 {summary.get('target_successes') or '—'} · 시도 {attempts} / 최대 {summary.get('max_attempts') or '—'} · 실패 {failures}"
+        else:
+            success_label = '채택' if self.stage == 'annotation' else '성공'
+            text = f"완료 {attempts} / 전체 {summary.get('total_episodes') or '—'} · {success_label} {successes} · 실패 {failures}"
+        for key, label in (('skipped', '스킵'), ('cancelled', '취소')):
+            if summary.get(key):
+                text += f" · {label} {summary[key]}"
+        self.progress_text.setText(text + rate)
+        rows = progress.get('per_env', [])
+        if rows != getattr(self, '_shown_env_progress', None):
+            self._shown_env_progress = rows
+            self.env_progress.clear()
+            states = {'running': '실행 중', 'paused': '일시정지', 'idle': '대기', 'done': '종료'}
+            for row in rows:
+                item = QTreeWidgetItem([f"Env {row['env_index']}", str(row['attempts']), str(row['successes']),
+                                        str(row['failures']), states.get(row['state'], row['state']),
+                                        row.get('episode_id') or '—', str(row['frames'])])
+                item.setToolTip(4, f"스킵 {row['skipped']} · 취소 {row['cancelled']}")
+                self.env_progress.addTopLevelItem(item)
+        self.env_progress.setVisible(len(rows) > 1)
+        return True
+
     def display_hardware_result(self,data):
         self.log.appendPlainText('최근 Run '+str(data.get('status'))+' · 측정 '+str(data.get('frames',0))+' frame · command_sent='+str(data.get('command_sent',False)))
     def show_loss(self):
         if self.stage!='train':return
         if not hasattr(self,'loss_dialog'):
             self.loss_dialog=QDialog(self);self.loss_dialog.setWindowTitle('학습 Loss · 공식 로그');self.loss_dialog.resize(1000,600);QVBoxLayout(self.loss_dialog).addWidget(self.loss_chart)
+        self.loss_chart.refresh()
         self.loss_chart.show();self.loss_dialog.show();self.loss_dialog.raise_()
 
     def hideEvent(self,event):
@@ -174,6 +223,8 @@ class WorkflowPage(QWidget):
             self.ready=None;self.pending_step_id=None;self.stop_requested=status.phase=='stopping';self.cancel_command_id=None;self.cancel_queued=self.stop_requested
             self.settings.restore_run_script(raw,doc.base_dir,snapshot);self.sync_execution(self.editor.data())
             self.context={};self.env_contexts={};self.handle={'run_id':wire.run_id,'request_id':req.request_id,'run_dir':str(path),'output_path':str(req.output_path)};self.after_seq=0;self.generations.clear()
+            self.saved_attempt_progress = {}
+            if self.loss_chart:self.loss_chart.set_output(req.output_path)
             self.state.setText('기존 Run · '+status.status);self.buttons();self.poll()
         except Exception as error:self.state.setText(str(error))
     def active(self):
@@ -212,6 +263,11 @@ class WorkflowPage(QWidget):
             if QMessageBox.question(self,'Hub 업로드',str(data['inputs'].get('artifact',''))+' → '+str(data['inputs'].get('repo_id',''))+'\n이 Script로 업로드할까요?',QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes:return
         for name,label in self.previews.items():label.clear();label.setText(name+' · 새 Run 대기')
         self.handle=None;self.context={};self.env_contexts={};self.after_seq=0;self.generations.clear()
+        if self.loss_chart:self.loss_chart.set_output(None)
+        if self.env_progress is not None:
+            self.show_attempt_progress({})
+            self.progress_text.clear()
+            self.saved_attempt_progress = {}
         self.stop_requested=False;self.cancel_command_id=None;self.cancel_queued=False
         self.request_id=uuid.uuid4().hex;self.operation='start';self.busy=True;self.start_button.setEnabled(False);self.state.setText('worker 시작 준비 중…')
         self.buttons()
@@ -248,8 +304,13 @@ class WorkflowPage(QWidget):
                     if n in labels:labels[n].setPixmap(QPixmap(path).scaled(640,480,Qt.AspectRatioMode.KeepAspectRatio))
         elif self.operation=='terminal_catalog':
             self.log.appendPlainText('저장 결과 재개방 확인 · 완료 Episode '+str(len(data['inspection']['episodes']))+' / 미완료 intent '+str(len(data['inspection']['unresolved_source_intents'])))
+            self.saved_attempt_progress = data.get('attempt_progress', {})
+            if self.stage == 'annotation' and self.saved_attempt_progress and self.observed_status == 'completed':
+                summary = self.saved_attempt_progress['summary']
+                summary['total_episodes'] = summary['attempts']
         elif self.operation=='start':
             self.handle=data;self.observed_status=None;self.pending_step_id=None;self.context={};self.env_contexts={};self.owned_runs.add(data['run_dir']);self.dataset_state='미확인';self.after_seq=0;self.generations.clear();self.operation=None
+            if self.loss_chart:self.loss_chart.set_output(data['output_path'])
             if self.stop_requested:self.send_cancel()
             else:self.state.setText('worker 실행 중')
         self.operation=None;self.buttons()
@@ -275,12 +336,12 @@ class WorkflowPage(QWidget):
         try:
             record=json.loads((Path(self.handle['run_dir'])/'run.json').read_text());status=read_status(self.handle['run_dir'])
             self.observed_status=status.status
+            if self.loss_chart and self.loss_chart.isVisible():self.loss_chart.refresh()
             page=read_events(self.handle['run_dir'],self.after_seq,100);self.after_seq=page.next_seq
             for event in page.items:
                 payload=event['payload']
                 if event['kind']=='log':
                     self.log.appendPlainText(payload.get('message',''))
-                    if self.loss_chart:self.loss_chart.add_text(payload.get('message',''))
                 if event['kind']=='status':
                     self.context=payload
                     if 'env_index' in payload:
@@ -292,7 +353,11 @@ class WorkflowPage(QWidget):
                 if event['kind']=='error':self.log.appendPlainText(json.dumps(payload,ensure_ascii=False))
             outcome=run_outcome({**record,'status':status.status,'exit_code':status.exit_code,'process_error':status.process_error});self.outcome=outcome
             terminal=outcome['worker_finished']or status.status=='unknown';self.progress_bar.setRange(0,1 if terminal else 0);self.progress_bar.setValue(1 if status.status=='completed'else 0);self.progress_bar.setFormat('Worker '+status.status)
-            self.progress_text.setText('Episode '+str(outcome['completed_episodes'])+' · Attempt '+str(outcome['attempts']if outcome['attempts']is not None else'미집계')+' · Env '+str(self.context.get('env_index','—'))+' / tick '+str(self.context.get('tick','—'))+(' · 목표 미달'if outcome['goal_reached']is False else''))
+            progress = record.get('progress') or {}
+            if not progress.get('summary'):
+                progress = outcome['summary'] if outcome['summary'].get('summary') else getattr(self, 'saved_attempt_progress', {})
+            if not self.show_attempt_progress(progress):
+                self.progress_text.setText('Episode '+str(outcome['completed_episodes'])+' · Attempt '+str(outcome['attempts']if outcome['attempts']is not None else'미집계')+' · Env '+str(self.context.get('env_index','—'))+' / tick '+str(self.context.get('tick','—'))+(' · 목표 미달'if outcome['goal_reached']is False else''))
             observed_frames=(record.get('attempt_summary') or {}).get('frames', (record.get('progress') or {}).get('measured_frames'))
             if self.stage=='real_evaluation' and observed_frames is not None:
                 self.progress_text.setText(f'관측 {observed_frames} 프레임')
@@ -347,6 +412,14 @@ class WorkflowPage(QWidget):
     def open_result(self):
         if self.handle:
             path=Path(self.handle['output_path'])
+            if self.stage in ('simulation_evaluation', 'real_evaluation') and (path/'run.json').is_file():
+                window = self.window()
+                if hasattr(window, 'curation_dialog'):
+                    window.curation.datasets.last_path = str(path)
+                    window.curation.load_source(str(path))
+                    window.curation_dialog.show()
+                    window.curation_dialog.raise_()
+                    return
             if path.exists():QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
             else:self.show_error(f'저장된 결과 경로가 누락되었습니다 · {path}')
     def show_training_result(self):

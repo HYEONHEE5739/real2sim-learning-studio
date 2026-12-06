@@ -303,7 +303,11 @@ def materialize(source: Catalog|Path|str|Sequence[Catalog|Path|str],output: Path
     catalogs=[s if isinstance(s,Catalog) else load_catalog(s) for s in catalogs]
     if checkpoint:checkpoint()
     if not catalogs:raise DataError('MERGE_INCOMPATIBLE','sources','Empty source list')
-    for cat in catalogs:load_catalog(cat.root,expected=cat.identity)
+    from .curation import EVALUATION_STAGES
+    for cat in catalogs:
+        load_catalog(cat.root, expected=cat.identity)
+        if cat.execution.get('stage') in EVALUATION_STAGES:
+            raise DataError('EVALUATION_DATASET', 'dataset', 'Evaluation recordings are for review and cannot be converted or merged into training data')
     catalog=catalogs[0];merged=len(catalogs)>1;contracts=[control_contract(cat) for cat in catalogs]
     if merged and any(cat.execution.get('archive_only') for cat in catalogs):raise DataError('MERGE_INCOMPATIBLE','origin','Archive per-Episode origin is unproven; use the original saved selection')
     if merged and (any(c is None for c in contracts) or any(c!=contracts[0] for c in contracts[1:])):

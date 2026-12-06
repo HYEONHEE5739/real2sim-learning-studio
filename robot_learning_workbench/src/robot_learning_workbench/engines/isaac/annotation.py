@@ -1,16 +1,17 @@
 """Native Isaac Source replay and post-step Task acceptance; no IK execution."""
+from ...attempt_progress import attach_progress, attempt_result_summary
 from pathlib import Path
 from ...recipe import workflow_sources
 import time
 import numpy as np
 from .source import record_frame,settings_for,model_identity
-from .state import initial_state,restore_episode,read_sample
+from .state import initial_state,restore_episode,read_sample,validate_initial,_matrix
 from .mdp import apply_joint_targets,validate_targets
 from robot_learning_workbench.data.recording import add_initial
 from robot_learning_workbench.commands import control_commands, step_completed
 from robot_learning_workbench.data.publication import publish_event
 from robot_learning_workbench.tasks.evaluation import accept_annotation
-from robot_learning_workbench.data.recording import validate_recording, validate_source_ranges
+from robot_learning_workbench.data.recording import recorded_initial, validate_recording, validate_source_ranges
 from ...data.native import native_api,open_native,load_catalog,NativeRun
 from ...data.video import AsyncVideoWriter
 from ...data.recording import record_metrics
@@ -36,19 +37,46 @@ def task_sample(env,plan,phase,tick,episode_id,signals,*,env_index=0):
     return row
 
 
-def replay_episode(plan,env,source,segment,*,events,commands):
+def _initial_for_replay(initial,source_execution,scene,rigid_objects):
+    """MuJoCo records fixed background bodies that Isaac spawns from the Scene."""
+    if source_execution.get('engine')!='mujoco':
+        return initial
+    recorded=initial['rigid_object']
+    extra=set(recorded)-set(rigid_objects)
+    if not extra:
+        return initial
+    fixed_objects=set(source_execution.get('static_environment',()))-set(source_execution['active_objects'])
+    unexpected=extra-(fixed_objects&scene['objects'].keys())
+    if unexpected:
+        raise ValueError('Unexpected Source object state: '+', '.join(sorted(unexpected)))
+    # Only omit telemetry for fixed assets already loaded from the same bound
+    # Scene. The strict restore still checks every Isaac body and robot state.
+    from scene_contract.transforms import resolve_transform
+    validated=validate_initial(initial,1,recorded)
+    for name in sorted(extra):
+        state=validated['rigid_object'][name]
+        frame=scene['objects'][name]['frame_id']
+        authored=resolve_transform(scene['frames'],source=frame,target='world')
+        if np.any(state['root_velocity']!=0) or not np.allclose(
+                _matrix(state['root_pose'][0]),authored,rtol=0,atol=1e-5):
+            raise ValueError('Fixed Source object differs from Scene: '+name)
+    return {**initial,'rigid_object':{name:value for name,value in recorded.items() if name not in extra}}
+
+
+def replay_episode(plan,env,source,segment,*,source_execution,events,commands):
     from .mdp import complete_episode
-    return complete_episode(env,replay_steps(plan,env,source,segment,events=events,commands=commands))
+    return complete_episode(env,replay_steps(plan,env,source,segment,source_execution=source_execution,events=events,commands=commands))
 
 
-def replay_steps(plan,env,source,segment,*,events,commands,env_index=0):
+def replay_steps(plan,env,source,segment,*,source_execution,events,commands,env_index=0):
     import torch
     from ...tasks.execution import placement_signal,recorded_signals,update_signals,metrics,annotation_events,predicate
     handler=open_native(source)
     try:recorded=handler.load_episode(source.key,'cpu')
     finally:handler.close()
-    def arrays(value):return {k:arrays(v) if isinstance(v,dict) else v.numpy().copy() for k,v in value.items()}
-    original=arrays(recorded.data['initial_state']);restore_episode(env,[env_index],original,is_relative=True)
+    original=recorded_initial(recorded)
+    replay_initial=_initial_for_replay(original,source_execution,plan.scene.scene,env.scene.rigid_objects)
+    restore_episode(env,[env_index],replay_initial,is_relative=True)
     targets=recorded.data['joint_targets'].numpy();goals=recorded.data['obs']['datagen_info']['target_eef_pose']['tool0'].numpy()
     bounds=np.broadcast_to(env.cfg.workbench_joint_limits_rad,(len(targets),6,2));applied_targets=validate_targets(targets,bounds)
     ep=native_api()[0]();ep.seed=recorded.seed;add_initial(ep,initial_state(env,env_index,relative=True))
@@ -125,10 +153,11 @@ def run(plan,*,events,commands):
         try:
             env=ManagerBasedEnv(cfg=build_env_cfg(plan.scene,settings,num_envs=plan.effective_settings['execution'].get('num_envs',1),runtime_directory=Path(temporary)/'runtime'));env.reset()
             with NativeRun(plan.output_path,execution) as owner:
+                attach_progress(owner, events, plan.effective_settings['execution'].get('num_envs', 1), total_episodes=len(catalog.episodes))
                 if env.num_envs>1:return replay_vector(plan,owner,env,catalog,events=events,commands=commands)
                 for index,source in enumerate(catalog.episodes):
                     seg=owner.segment('annotation-'+str(index),request={'source_dataset':_plain(catalog.identity),'episode':source.episode_id});claim=owner.claim_attempt(seg)
-                    try:ep,media,report=replay_episode(plan,env,source,seg,events=events,commands=commands)
+                    try:ep,media,report=replay_episode(plan,env,source,seg,source_execution=catalog.execution,events=events,commands=commands)
                     except Exception as error:
                         from ...robot.control import TargetRejected
                         if isinstance(error,TargetRejected):
@@ -143,7 +172,7 @@ def run(plan,*,events,commands):
                         for p in seg.folder.glob('*.mp4'):p.unlink()
                         seg.record_attempt(claim,status='cancelled' if report['status']=='cancelled' else 'failure',diagnostics=summary);seg.commit()
                     if report['status']=='cancelled':cancelled=True;break
-            return StageResult('cancelled' if cancelled else 'completed',(str(plan.output_path),),saved,{'attempts':len(reports),'reports':reports})
+            return StageResult('cancelled' if cancelled else 'completed',(str(plan.output_path),),saved,attempt_result_summary(owner, {'attempts':len(reports),'reports':reports}))
         finally:
             if env is not None:env.close()
 
@@ -159,7 +188,7 @@ def replay_vector(plan,owner,env,catalog,*,events,commands):
         item=next(sources,None)
         if item is None:return
         ordinal,source=item;seg=owner.segment('annotation-'+str(ordinal),request={'source_dataset':_plain(catalog.identity),'episode':source.episode_id});claim=owner.claim_attempt(seg)
-        streams[i]=replay_steps(plan,env,source,seg,events=send,commands=polls[i],env_index=i);pending[i]=(seg,claim,source)
+        streams[i]=replay_steps(plan,env,source,seg,source_execution=catalog.execution,events=send,commands=polls[i],env_index=i);pending[i]=(seg,claim,source)
     try:
         for i in range(n):schedule(i)
         while streams:
@@ -170,7 +199,7 @@ def replay_vector(plan,owner,env,catalog,*,events,commands):
                 seg,claim,source=pending.pop(i);streams.pop(i);ready.pop(i,None)
                 if isinstance(result,Exception):
                     seg.record_attempt(claim,status='failure',diagnostics={'env_index':i,'reason':str(result),'effect':getattr(result,'effect','unknown')});seg.commit();raise result
-                ep,media,report=result;summary={k:v for k,v in report.items() if k not in ('trace','source_initial_state')};reports.append(summary)
+                ep,media,report=result;report['env_index']=i;summary={k:v for k,v in report.items() if k not in ('trace','source_initial_state')};reports.append(summary)
                 if ep is not None:
                     eid='annotation-'+str(claim['attempt']-1);seg.write_episode(ep,episode_id=eid,metadata={**{k:v for k,v in report.items() if k!='trace'},'source_lineage':{'dataset':_plain(catalog.identity),'episode_id':source.episode_id,'key':source.key}},media=media)
                     for p in media.values():Path(p).unlink()
@@ -182,4 +211,4 @@ def replay_vector(plan,owner,env,catalog,*,events,commands):
                 if not cancelled:schedule(i)
             if cancelled:break
     finally:abort_streams(streams,pending,cancelled=cancelled)
-    return StageResult('cancelled' if cancelled else 'completed',(str(owner.root),),saved,{'env_num':n,'attempts':len(reports),'reports':reports})
+    return StageResult('cancelled' if cancelled else 'completed',(str(owner.root),),saved,attempt_result_summary(owner, {'env_num':n,'attempts':len(reports),'reports':reports}))

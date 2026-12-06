@@ -1,20 +1,20 @@
-import copy,os,shutil
 from pathlib import Path
 import pytest
 from real2sim_builder.project import Project
 from real2sim_builder.files import read,write
 from robot_learning_workbench.robot.registration import save_configuration,bind_configuration
 from robot_learning_workbench.ui.session_operations import real_sim_setup
-from test_real_sim_observation import saved_device_recipe,saved_pose_project
+from test_real_sim_observation import copy_pose_revision,saved_device_recipe
 
 
 def test_real_sim_setup_checks_registered_manifest_before_selecting_scene(tmp_path):
-    source=saved_pose_project();p=Project.create(tmp_path/'scenes','Chosen Scene')
-    shutil.copytree(source/'exports/scene-v8-native',p.root/'exports/scene-v8-native',copy_function=os.link)
-    for engine in('mujoco','isaac'):write(p.root/'configuration'/(engine+'.json'),read(source/'configuration'/(engine+'.json')))
-    record=copy.deepcopy(read(source/'project.yaml')['execution_packages'][0]);record['manifest_sha256']='0'*64;info=read(p.root/'project.yaml');info['execution_packages']=[record];write(p.root/'project.yaml',info)
+    p=Project.create(tmp_path/'scenes','Chosen Scene')
+    scene, record = copy_pose_revision(p)
+    info = read(p.root/'project.yaml')
+    info['execution_packages'] = [{**record, 'manifest_sha256': '0'*64}]
+    write(p.root/'project.yaml',info)
     config=save_configuration(tmp_path,'devices',saved_device_recipe());bind_configuration(p.root,config,tmp_path)
-    with pytest.raises(ValueError,match='[Ii]dentity|[Mm]anifest|[Rr]evision'):real_sim_setup(tmp_path,p.root,p.root/'exports/scene-v8-native/scene.json','mujoco')
+    with pytest.raises(ValueError,match='[Ii]dentity|[Mm]anifest|[Rr]evision'):real_sim_setup(tmp_path,p.root,scene,'mujoco')
 
 
 def test_missing_content_addressed_model_resolves_only_from_pinned_identical_rig(tmp_path, monkeypatch):

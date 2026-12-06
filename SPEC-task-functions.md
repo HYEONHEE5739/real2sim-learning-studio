@@ -74,3 +74,7 @@ Pose는 인자 없는 `np.random.default_rng()`만 사용한다. Pose Seed·RNG 
 물체별1000회 유한 후보 검사 후 INVALID_PLACEMENT를 기록하며, 검증된 전체 batch만 적용한다. native XYZ/Quaternion dtype 변환 후에도 strict Geometry 경계를 검사한다. 무효 Pose를 적용하거나 좌표 보정/한계 확대/관절 Clipping으로 통과시키지 않는다. 기존 T04의 contact_pose/hull/polygon_distance를 재사용하며 새 Manager/Framework는 없다. 실제 곡면/오목·robot link collision은 offline Footprint 검사와 구분한다.
 
 [구현·경계·실제 엔진 검증](docs/random-placement-horizontal.md). 기존 T03/v8_preserved·T04/collision_contact의 조사/기대값을 새 Random 규칙으로 바꾼 것이 아니다.
+
+일반 배치에서는 이번에 다시 놓을 물체의 기존 자세를 점유 목록에서 먼저 뺀다. 고정 충돌 물체와 앞서 계획한 새 자세를 기준으로 Recipe 순서대로 후보를 검사하고 전체 배치를 한 번에 적용한다. `separation_m`은 블록 충돌 외곽 사이의 간격이고, `collision_contact`의 선택적 `min_center_distance_m`은 지지면 위 블록 중심 사이의 직선거리다. 두 값의 단위는 m이다.
+
+Native Source·Datagen의 기록된 시작 위치를 읽기 전용으로 집계할 때는 `python -m robot_learning_workbench.data.placement_coverage --help`를 사용한다. 기록에 사용된 `scene.json`, 물체 ID, 작업판 프레임, XY 하한·상한을 지정하면 격자별 건수와 범위 밖 또는 기록이 누락된 에피소드를 확인할 수 있다.

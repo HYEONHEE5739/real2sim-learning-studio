@@ -68,7 +68,8 @@ def reset_object_poses(model,data,bindings,poses):
         for name,pose in poses:
             if name not in bindings.object_indices:raise ValueError('Only selected free objects may be reset')
             pose=transform(pose);q,v=bindings.object_indices[name];xyzw=Rotation.from_matrix(pose[:3,:3]).as_quat()
-            data.qpos[q:q+7]=[*pose[:3,3],*xyzw[[3,0,1,2]]];data.qvel[v:v+6]=0;data.qacc_warmstart[:]=0;changed.add(bindings.object_body_ids[name]);mujoco.mj_forward(model,data)
+            data.qpos[q:q+7]=[*pose[:3,3],*xyzw[[3,0,1,2]]];data.qvel[v:v+6]=0;changed.add(bindings.object_body_ids[name])
+        data.qacc_warmstart[:]=0;mujoco.mj_forward(model,data)
         if any(c.dist< -1e-6 and (int(model.geom_bodyid[c.geom1]) in changed or int(model.geom_bodyid[c.geom2]) in changed) for c in data.contact):raise ValueError('Reset pose penetrates Collision geometry')
     except BaseException:
         restore_episode(model,data,bindings,before);raise

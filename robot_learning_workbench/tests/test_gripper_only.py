@@ -129,7 +129,7 @@ def test_policy_gripper_path_uses_only_the_official_gripper_output(tmp_path,monk
     monkeypatch.setattr(policy,'observation_batch',lambda joints,*a,**kw:seen.append(joints) or {})
     monkeypatch.setattr(policy,'infer',lambda *a,**kw:np.array([[100.,100.,100.,100.,100.,target]]))
     from test_precision_calibration import CURRENT
-    p=NS(stage='real_evaluation',scene=NS(scene={'robot':{'model_sha256':f.profile['urdf_sha256']}},files=[NS(path=CURRENT.name,sha256=f.profile['urdf_sha256'])],root=CURRENT.parent),input_documents={'device_profile':{'command_calibration_id':'explicit'}},resolved_inputs={},output_path=tmp_path/'policy',effective_settings={'execution':{'mode':'gripper_once','max_gripper_delta_raw':1}})
+    p=NS(stage='real_evaluation',engine='mujoco',scene=NS(scene={'robot':{'model_sha256':f.profile['urdf_sha256']}},files=[NS(path=CURRENT.name,sha256=f.profile['urdf_sha256'])],root=CURRENT.parent),input_documents={'device_profile':{'command_calibration_id':'explicit'}},resolved_inputs={},output_path=tmp_path/'policy',effective_settings={'execution':{'mode':'gripper_once','max_gripper_delta_raw':1}})
     if corrected:
         from real2sim_builder.files import sha, write
         from robot_learning_workbench.robot.calibration import EffectiveJointCalibration
@@ -146,6 +146,7 @@ def test_policy_gripper_path_uses_only_the_official_gripper_output(tmp_path,monk
         p.resolved_inputs['device_effective_calibration'] = {
             'path': str(approved), 'files': {approved.name: sha(approved)}, 'source': 'device'}
         p.scene.scene['robot']['asset_path'] = CURRENT.name
+        p.scene.scene['engines'] = {'mujoco': {}}
         p.scene.scene['frames'] = {
             name: {'parent': parent, 'T_parent_from_frame': np.eye(4).tolist(), 'state': 'reference'}
             for name, parent in (('world', None), ('robot_base', 'world'))}
@@ -161,3 +162,7 @@ def test_policy_gripper_path_uses_only_the_official_gripper_output(tmp_path,monk
     delta = np.asarray(seen[0]) - result.attempt_summary['q_measured']
     np.testing.assert_allclose(delta, (.05 if corrected else 0.,0.,0.,0.,0.,0.), atol=1e-12)
     assert proposals[0]['requested_model_rad'] == target
+    from robot_learning_workbench.data.curation import inspect_dataset
+    review = inspect_dataset(p.output_path)
+    assert result.completed_episodes == 1 and review['evaluation']['unscored'] == 1
+    assert set(review['episodes'][0]['cameras']) == {'side', 'wrist'}

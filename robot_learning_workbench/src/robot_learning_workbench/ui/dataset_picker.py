@@ -3,6 +3,7 @@ from PyQt6.QtCore import QProcess,pyqtSignal
 from PyQt6.QtWidgets import QWidget,QVBoxLayout,QHBoxLayout,QComboBox,QLabel
 from .jobs import BackendJob
 
+EVAL_LABELS = {'simulation_evaluation': 'Sim Eval', 'real_evaluation': 'Real Eval'}
 
 class DatasetPicker(QWidget):
     selected=pyqtSignal(str)
@@ -12,7 +13,7 @@ class DatasetPicker(QWidget):
         super().__init__(parent);self.workspace=str(workspace);self.rows=[];self.last_path=None
         layout=QVBoxLayout(self);layout.setContentsMargins(0,0,0,0);row=QHBoxLayout();layout.addLayout(row)
         self.kind=QComboBox();row.addWidget(self.kind)
-        for label,key in [('전체',''),('Source','source'),('Annotation','annotation'),('DataGen','datagen'),('LeRobot Dataset','lerobot')]:self.kind.addItem(label,key)
+        for label,key in [('전체',''),('Source','source'),('Annotation','annotation'),('DataGen','datagen'),('LeRobot Dataset','lerobot'),*((label,key) for key,label in EVAL_LABELS.items())]:self.kind.addItem(label,key)
         self.choices=QComboBox();self.choices.setMinimumContentsLength(15);row.addWidget(self.choices,1)
         self.status=QLabel('저장된 Dataset을 찾습니다.');self.status.setWordWrap(True);layout.addWidget(self.status)
         self.job=BackendJob(python,self);self.job.finished.connect(self.finished)
@@ -33,11 +34,12 @@ class DatasetPicker(QWidget):
         self.rows=response['result']['datasets'];self.filter_rows()
 
     def filter_rows(self,*_):
-        previous=self.choices.currentData();path=previous['path']if previous else None
+        previous=self.choices.currentData();path=self.last_path or (previous['path']if previous else None)
         rows=[r for r in self.rows if not self.kind.currentData()or r['category']==self.kind.currentData()]
         self.choices.blockSignals(True);self.choices.clear()
         for row in rows:
             label=f"{row['name']} · {row['episodes']} Episode / {row['frames']} frame"
+            if row['category'] in EVAL_LABELS:label=f"[{EVAL_LABELS[row['category']]}] {label}"
             if not row['readable']:label+=' · 읽기 오류'
             self.choices.addItem(label,row)
         index=next((i for i,r in enumerate(rows)if r['path']==path),next((i for i,r in enumerate(rows)if r['readable']and r['episodes']),0))

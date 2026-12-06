@@ -181,6 +181,45 @@ def test_projected_separation_boundary(tmp_path,delta,allowed):
         with pytest.raises(TaskError):p.contact_fixed_xy(req(xy_m=(0,0),occupied_poses={'blue':obstacle}),params=params)
 
 
+@pytest.mark.parametrize('direction', [(1., 0.), (2**-.5, 2**-.5)])
+@pytest.mark.parametrize('distance_m', [.0499, .05])
+def test_minimum_center_distance_is_radial_for_parallel_blocks(tmp_path, direction, distance_m):
+    block = spec_box((.024, .024, .024))
+    scene = write_scene(tmp_path, collision=[block], extra_objects={
+        'blue': {'role': 'task_object', 'frame_id': 'object', 'collision': [block]},
+    })
+    params = bind(scene, min_center_distance_m=.05)
+    obstacle = np.eye(4)
+    obstacle[:2, 3] = np.asarray(direction) * distance_m
+    obstacle[2, 3] = .012
+    request = req(xy_m=(0., 0.), occupied_poses={'blue': obstacle})
+    if distance_m < .05:
+        with pytest.raises(TaskError, match='center_distance_below_minimum'):
+            p.contact_fixed_xy(request, params=params)
+    else:
+        assert p.contact_fixed_xy(request, params=params).diagnostics['min_center_distance_m'] == .05
+
+
+def test_random_center_distance_uses_collision_center_and_retries(tmp_path, monkeypatch):
+    block = spec_box((.024, .024, .024))
+    scene = write_scene(tmp_path, collision=[spec_box((.024, .024, .024), (.01, 0., 0.))], extra_objects={
+        'blue': {'role': 'task_object', 'frame_id': 'object', 'collision': [block]},
+    })
+    params = bind(scene, min_center_distance_m=.05)
+    obstacle = np.eye(4)
+    obstacle[:3, 3] = [.06, 0., .012]
+    draws = iter(([.0001, 0.], [0., 0.]))
+
+    class Samples:
+        def uniform(self, low, high):
+            return next(draws)
+
+    monkeypatch.setattr(p.np.random, 'default_rng', Samples)
+    result = p.contact_random_xy(req(occupied_poses={'blue': obstacle}), params=params)
+    assert result.attempts == 2
+    np.testing.assert_array_equal(result.pose[:2, 3], [0., 0.])
+
+
 def test_random_budget_and_consumption(monkeypatch,tmp_path):
     class Zero:
         calls=0

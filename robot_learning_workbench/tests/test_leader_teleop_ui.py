@@ -8,6 +8,7 @@ import sys
 from PyQt6.QtWidgets import QApplication
 from robot_learning_workbench.ui.app import Window
 app=QApplication([]);w=Window('/no/worker',Path(sys.argv[1])/'modules',Path(sys.argv[1])/'workspace');w.tabs.setCurrentIndex(1);w.show();app.processEvents();p=w.sessions['real_sim']
+p.client.timer.stop()  # The test supplies progress directly, without a worker handle.
 p.client.running=True;p.client.stage='paired_session';sent=[];p.client.send=lambda kind,payload=None:sent.append((kind,payload));p.request_control=True
 p.update_progress({'session_state':'CONNECTING','teleoperation_available':True});app.processEvents();assert sent==[]
 p.update_progress({'session_state':'OBSERVING','teleoperation_available':True});app.processEvents()

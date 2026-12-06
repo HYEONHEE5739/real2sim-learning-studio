@@ -372,8 +372,28 @@ def _function_bindings(doc,scene,tasks,selected,engine):
                 try:matrix[:3,:3]=raw;validate_transform(matrix)
                 except (ValueError,TypeError) as exc:raise RecipeError('RECIPE_INVALID','objects.'+name+'.orientation',str(exc),doc.path) from exc
             request[key]=value
-        if decl['function'] in ('placement.fixed_xy','placement.contact_fixed_xy') and 'xy_m' not in request:_fail('objects.'+name+'.xy_m','Fixed XY requires explicit position',doc.path)
+        if values.get('rules')=='collision_contact' and decl['function'] in ('placement.fixed_xy','placement.random_xy'):
+            decl['function']=decl['function'].replace('placement.', 'placement.surface_', 1)
+        if 'yaw_rad' in values:
+            from .tasks.placement import XY_FUNCTIONS, yaw_matrix
+            if decl['function'] in XY_FUNCTIONS:
+                field='objects.'+name+'.yaw_rad'
+                if 'orientation' in request:_fail(field,'Specify yaw_rad or orientation, not both',doc.path)
+                try:request['orientation']=yaw_matrix(values.pop('yaw_rad')).tolist()
+                except ValueError as error:raise RecipeError('RECIPE_INVALID',field,str(error),doc.path) from error
+        if decl['function'] in ('placement.fixed_xy','placement.contact_fixed_xy','placement.surface_fixed_xy') and 'xy_m' not in request:_fail('objects.'+name+'.xy_m','Fixed XY requires explicit position',doc.path)
+        if decl['function']=='placement.surface_fixed_xy' and 'bounds_m' in values:_fail('objects.'+name+'.bounds_m','Bounds are only used for random placement',doc.path)
         role='objects.'+name+'.placement';result[role]=_bind(tasks,scene,spec.stage,engine,selected,role,decl,params_extra={'object':name},request_fields=request)
+        if decl['function'] in ('placement.surface_fixed_xy','placement.surface_random_xy'):
+            from .tasks.placement import PlacementRequest, contact_fixed_xy, placement_region
+            params=result[role].params
+            if 'xy_m' in request and decl['function']=='placement.surface_random_xy':
+                _fail('objects.'+name+'.xy_m','Random placement takes bounds, not a fixed position',doc.path)
+            if decl['function']=='placement.surface_fixed_xy':
+                contact_fixed_xy(PlacementRequest(name,params.frame,params.support,rules_id=params.rules,**request),params=params)
+            else:
+                rotation=request.get('orientation',params._context['object_pose'][:3,:3])
+                placement_region(params._context,rotation,params)
     for role,decl in spec.functions.items():
         if role=='signals':
             for name,provider in decl.items():
@@ -429,6 +449,10 @@ def prepare_recipe(doc,*,scene=None,tasks=None,inputs=None):
             if selected != root and str(selected) != bound['scene']:
                 _fail('inputs.scene_revision','Revision and explicit scene.json path differ',doc.path)
             for key,value in bound.items():
+                if spec.stage == 'datagen' and key == 'engine_config' and key not in expanded:
+                    # The registered profile establishes readiness. DataGen uses
+                    # the engine configuration recorded with the Annotation.
+                    continue
                 if key != 'scene' and key in expanded and _resolve(doc,expanded[key])!=Path(value):
                     _fail('inputs.'+key,'differs from the selected Scene binding',doc.path)
                 expanded[key]=value
@@ -464,6 +488,8 @@ def prepare_recipe(doc,*,scene=None,tasks=None,inputs=None):
                 identity=_plain(actual.identity);entry={'kind':'scene','path':str(path),'identity':identity}
             elif key in ('dataset','datasets','resume_dataset','source_dataset') and ((path/'run.json').is_file() or (path.is_file() and path.suffix=='.json' and _json_input(path)[0].get('kind')=='curated_native')):
                 data=load_catalog(path)
+                if spec.stage in ('convert', 'merge') and data.execution.get('stage') in ('simulation_evaluation', 'real_evaluation'):
+                    _fail('inputs.'+key,'Evaluation recordings are review-only',doc.path,code='EVALUATION_DATASET')
                 if spec.stage in ('train','offline_validation'):_fail('inputs.'+key,'explicit exact Native LeRobot materialization required; no episodes= selection fallback',doc.path,code='MATERIALIZATION_REQUIRED')
                 if key=='dataset':dataset=data
                 entry={'kind':'native_dataset','path':str(data.root),'identity':_plain(data.identity)}
@@ -480,6 +506,9 @@ def prepare_recipe(doc,*,scene=None,tasks=None,inputs=None):
                     folder=policy_model_path(path);config_path=folder/'config.json'
                     config,digest=_json_input(config_path)
                     if entry['files'][config_path.relative_to(path).as_posix()]!=digest:_fail('inputs.policy','changed config',doc.path,code='INPUT_CHANGED')
+                    if (config.get('type')=='simvla' and spec.stage in ('simulation_evaluation','real_evaluation')
+                            and not spec.execution.get('task_instruction')):
+                        _fail('execution.task_instruction','SimVLA requires a task instruction',doc.path)
                     documents['policy_config']=_freeze(config)
                 if key=='dataset' and spec.stage in ('train','offline_validation') and (not path.is_dir() or not (path/'meta/info.json').is_file()):
                     _fail('inputs.dataset','official Dataset metadata required; legacy inputs need explicit conversion',doc.path)
@@ -652,7 +681,7 @@ def prepare_recipe(doc,*,scene=None,tasks=None,inputs=None):
     if spec.stage=='paired_session':code_names+=['robot/real_sim.py','robot/scene_render.py','robot/render_transport.py','robot/render_worker.py','robot/session_devices.py','robot/configuration.py','robot/calibration.py','robot/devices.py','robot/registration.py','robot/capture.py','robot/snapshots.py','robot/pairs.py','robot/supervised.py','robot/control.py','robot/telemetry.py','engines/mujoco/model.py','engines/mujoco/state.py','engines/isaac/env_cfg.py','engines/isaac/state.py','engines/isaac/mdp.py','data/video.py']
     if spec.stage in _PROJECT_SCENE_STAGES:code_names+=['scene_preparation.py']
     if spec.stage=='source':code_names+=['robot/registration.py','robot/capture.py']
-    if spec.stage=='real_evaluation':code_names.append('data/recording.py')
+    if spec.stage=='real_evaluation':code_names.extend(('data/recording.py','data/real_evaluation.py','data/native.py','data/video.py'))
     if 'device_effective_calibration' in resolved and spec.stage in ('source', 'real_evaluation'):
         code_names.append('robot/effective_profile.py')
     if spec.stage=='paired_session':code_names+=['engines/mujoco/rendering.py','robot/pose_render.py']
@@ -661,6 +690,7 @@ def prepare_recipe(doc,*,scene=None,tasks=None,inputs=None):
         from scene_contract import objects as object_membership
         p=Path(object_membership.__file__);code_files[str(p)]=_sha(p.read_bytes())
     if spec.stage in ('annotation', 'datagen', 'simulation_evaluation'):
+        code_names += ['attempt_progress.py']
         from scene_contract import container_geometry
         p = Path(container_geometry.__file__)
         code_files[str(p)] = _sha(p.read_bytes())

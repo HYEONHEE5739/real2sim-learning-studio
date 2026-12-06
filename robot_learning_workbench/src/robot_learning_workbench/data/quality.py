@@ -13,13 +13,13 @@ from .curation import _chunks,_field_semantics,_parent
 from .native import task_object_ids
 
 
-def initial_positions(catalog,ep):
-    """Task-object positions at the original Episode start, never the Trim start."""
+def initial_positions(catalog,ep,*,object_ids=None):
+    """Object positions at the original Episode start, never the Trim start."""
     if ep.format!='isaac_hdf5':return ep.metadata.get('initial_objects',{})
     recording=catalog.execution.get('recording',{})
     if recording.get('pose_frame')!='robot_base'or recording.get('units')!='m_rad_s':return{}
     import h5py
-    result={};names=task_object_ids(catalog.execution)
+    result={};names=task_object_ids(catalog.execution) if object_ids is None else object_ids
     with h5py.File(ep.file,'r')as file:
         objects=file['data/'+ep.key].get('obs/datagen_info/object_pose',{})
         for name in names:

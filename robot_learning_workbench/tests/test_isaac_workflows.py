@@ -85,6 +85,49 @@ def test_multi_episode_isaac_annotation_keeps_original_initial_contract():
     with pytest.raises(ValueError,match='Nonempty'):validate_source(SimpleNamespace(execution=contract,episodes=[]))
 
 
+@pytest.mark.parametrize('case',['portable','moved','unknown','missing','same_engine'])
+def test_annotation_only_projects_verified_mujoco_background_state(case):
+    from robot_learning_workbench.engines.isaac.annotation import _initial_for_replay
+    from robot_learning_workbench.engines.isaac.state import validate_initial
+
+    def body(position):
+        return {'root_pose':np.array([[*position,1.,0,0,0]]),'root_velocity':np.zeros((1,6))}
+
+    desk=np.eye(4);desk[:3,3]=[.1,.2,.3]
+    scene={'objects':{'desk':{'frame_id':'object_desk'}},'frames':{
+        'world':{'parent':None,'T_parent_from_frame':np.eye(4),'state':'reference'},
+        'object_desk':{'parent':'world','T_parent_from_frame':desk,'state':'reference'},
+    }}
+    source={'engine':'mujoco','active_objects':['red_block'],'static_environment':['desk','cup_1']}
+    initial={'articulation':{'robot':{**body([0,0,0]),'joint_position':np.zeros((1,6)),
+                                    'joint_velocity':np.zeros((1,6))}},
+             'rigid_object':{'desk':body([.1,.2,.3]),'cup_1':body([.4,.5,0]),'red_block':body([.3,.2,0])}}
+    names=('red_block','cup_1')
+    if case=='moved':
+        initial['rigid_object']['desk']['root_pose'][0,0]=.2
+        with pytest.raises(ValueError,match='Fixed Source object differs'):
+            _initial_for_replay(initial,source,scene,names)
+    elif case=='unknown':
+        initial['rigid_object']['unknown']=body([0,0,0])
+        with pytest.raises(ValueError,match='Unexpected Source object state: unknown'):
+            _initial_for_replay(initial,source,scene,names)
+    elif case in ('missing','same_engine'):
+        if case=='missing':
+            del initial['rigid_object']['red_block']
+        else:
+            source['engine']='isaac'
+        state=_initial_for_replay(initial,source,scene,names)
+        with pytest.raises(ValueError,match='Complete robot and exact object state required'):
+            validate_initial(state,1,names)
+    else:
+        state=validate_initial(_initial_for_replay(initial,source,scene,names),1,names)
+        assert set(state['rigid_object'])==set(names)
+        assert set(initial['rigid_object'])=={'desk',*names}
+        for name in names:
+            np.testing.assert_array_equal(state['rigid_object'][name]['root_pose'],
+                                          initial['rigid_object'][name]['root_pose'])
+
+
 def test_isaac_worker_shutdown_returns_before_terminal_publication(monkeypatch):
     import sys,types
     from types import SimpleNamespace
@@ -102,3 +145,49 @@ def test_isaac_worker_shutdown_returns_before_terminal_publication(monkeypatch):
     plan=SimpleNamespace(stage='annotation',engine='isaac',effective_settings={'execution':{'headless':True}})
     assert run._run_stage(plan,events=lambda e:None,commands=lambda:()) is result
     assert closed==[True]
+
+
+@pytest.mark.parametrize('stage',['source','annotation','datagen','simulation_evaluation'])
+def test_supervised_isaac_worker_defers_kit_exit(monkeypatch,stage):
+    import sys
+    from contextlib import ExitStack
+    from types import SimpleNamespace
+    from robot_learning_workbench import run
+
+    closed = []
+
+    class Launcher:
+        def __init__(self, **settings):
+            assert settings['fast_shutdown'] is True
+            self.app = self
+
+        def close(self):
+            closed.append(True)
+
+    monkeypatch.setitem(sys.modules, 'isaaclab.app', SimpleNamespace(AppLauncher=Launcher))
+    result = run.StageResult('completed', (), 0, {})
+    monkeypatch.setattr(run.importlib, 'import_module',
+                        lambda *a, **kw: SimpleNamespace(run=lambda *a, **kw: result))
+    plan = SimpleNamespace(stage=stage, engine='isaac', effective_settings={'execution': {}})
+    with ExitStack() as runtime:
+        assert run._run_stage(plan, events=lambda e: None, commands=lambda: (), runtime=runtime) is result
+        assert not closed
+    assert closed == [True]
+
+
+def test_failed_isaac_run_switches_to_normal_teardown_after_writing_result(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    from robot_learning_workbench import run
+
+    steps=[]
+    def execute(request,*,_runner,runtime):
+        runtime.callback(steps.append,'close')
+        steps.append('saved')
+        return run.RunResult('run','failed')
+
+    settings=SimpleNamespace(set_bool=lambda name,value:steps.append((name,value)))
+    monkeypatch.setitem(sys.modules,'carb.settings',SimpleNamespace(get_settings=lambda:settings))
+    monkeypatch.setattr(run,'_execute',execute)
+    assert run.execute(None).status=='failed'
+    assert steps==['saved',('/app/fastShutdown',False),'close']

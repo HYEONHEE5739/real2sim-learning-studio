@@ -9,6 +9,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from scene_contract.transforms import resolve_transform
+from ..fingertip_pads import PAD
 
 KP=(55.,30.,25.,12.,7.,4.)
 KD=(.7,.8,.7,.5,.5,.3)
@@ -102,6 +103,11 @@ def robot_xml(urdf, base_pose, finger_convex, contact_pads, *, pose_only=False):
                     ET.SubElement(assets, 'mesh', name=meshes[key], file=str(path), scale=scale)
                     source_hashes[str(path)] = hashlib.sha256(path.read_bytes()).hexdigest()
                 attributes = {'name': f'{name}_{kind}_{index}', 'type': 'mesh', 'mesh': meshes[key], **pose_attrs(origin(geom.find('origin')))}
+                pad = geom.get('name') == PAD
+                if pad:
+                    attributes['name'] = f'{name}_fingertip_pad'
+                    if kind == 'collision':
+                        attributes['name'] += '_contact'
                 if kind == 'collision' and name in ('gripper', 'jaw')and finger_convex is not None:
                     entry = convex_parts.get((name, index))
                     if not entry or entry['source_sha256'] != source_hashes[str(path)]:
@@ -116,8 +122,13 @@ def robot_xml(urdf, base_pose, finger_convex, contact_pads, *, pose_only=False):
                 if kind == 'visual':
                     material = geom.find('material')
                     attributes.update(contype='0', conaffinity='0', group='2', rgba=materials.get(material.get('name') if material is not None else '', '.7 .7 .7 1'))
+                    if pad:
+                        attributes['rgba'] = material.find('color').get('rgba')
                 else:
                     attributes.update(contype='2', conaffinity='1', group='3', rgba='0 0 0 0')
+                    if pad:
+                        attributes.update(mass='0', friction='1 .005 .0001', priority='1',
+                                          condim='4', solref='.004 1', solimp='.95 .99 .001')
                 ET.SubElement(body, 'geom', **attributes)
         for child_joint in joints:
             if child_joint.find('parent').get('link') == name:
@@ -237,8 +248,16 @@ def assemble_scene_xml(scene, cfg, *, projection_adapter=False, pose_only=False,
     canonical=json.loads(package_asset(scene,'authored_scene.json').read_text())if (scene.root/'authored_scene.json').is_file()else json.loads(package_asset(scene,'provenance.json').read_text())['original_scene']
     objects={obj['id']:obj for obj in canonical['objects']};frames=scene.scene['frames']
     base=resolve_transform(frames,source='robot_base',target='world')
-    urdf=execution_urdf(scene);collision=_collision_inputs(scene)
-    robot,limits,_=robot_xml(mujoco_dynamics_urdf(scene),base,collision['finger_convex_parts'],collision['contact_pads'],pose_only=pose_only)
+    urdf=execution_urdf(scene)
+    binding = scene.scene['robot']
+    padded = binding.get('fingertip_dynamics_urdf') or binding.get('fingertip_urdf')
+    if padded:
+        model = package_asset(scene, padded)
+        collision = {'finger_convex_parts': None, 'contact_pads': {'schema': 'so101.usd-contact-pads/1', 'pads': []}}
+    else:
+        model = mujoco_dynamics_urdf(scene)
+        collision = _collision_inputs(scene)
+    robot,limits,_=robot_xml(model,base,collision['finger_convex_parts'],collision['contact_pads'],pose_only=pose_only)
     limits=np.asarray(limits)
     native_path=package_asset(scene,scene.scene['engines']['mujoco']['asset_path']);authored=ET.parse(native_path).getroot()
     output=ET.Element('mujoco',model='so101_workbench')
@@ -257,10 +276,14 @@ def assemble_scene_xml(scene, cfg, *, projection_adapter=False, pose_only=False,
     output.append(assets);world=robot.find('worldbody');output.append(world);output.append(robot.find('actuator'))
     ET.SubElement(world,'light',pos='0 0 1',dir='-.3 -.4 -1',directional='true',castshadow='false',ambient='.25 .25 .25',diffuse='.5 .5 .5',specular='.05 .05 .05')
     dynamic=tuple(cfg.active_object_ids);replaced={obj['link'] for obj in objects.values() if obj['role']=='reference_robot'}
+    authored_pads = {obj['link'] for obj in objects.values() if obj.get('rig_fingertip_pad')}
     for body in world.findall('.//body'):
-        if body.get('name').removeprefix('robot_') in replaced:
+        link = body.get('name').removeprefix('robot_')
+        if link in replaced:
             for geom in list(body.findall('geom')):
-                if '_visual_' in geom.get('name',''):body.remove(geom)
+                if ('_visual_' in geom.get('name','')
+                        or link in authored_pads and geom.get('name') == f'{link}_fingertip_pad'):
+                    body.remove(geom)
     def world_pose(name):return resolve_transform(frames,source=scene.scene['objects'][name]['frame_id'],target='world')
     def mounted(frame):
         while frame!='world':

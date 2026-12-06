@@ -30,6 +30,21 @@ def box_triangles(dimensions):
     return vertices[np.array([[0,1,3],[0,3,2],[4,6,7],[4,7,5],[0,4,5],[0,5,1],[2,3,7],[2,7,6],[0,2,6],[0,6,4],[1,5,7],[1,7,3]])]
 
 
+def object_triangles(root, visual):
+    parts = visual['parts'] if visual['kind'] == 'compound' else (visual,)
+    triangles = []
+    for part in parts:
+        transform = np.asarray(part.get('local_transform', np.eye(4)))
+        scale = np.asarray(part.get('scale', [1, 1, 1]))
+        if part['kind'] == 'mesh':
+            vertices, faces = mesh_data(root / part['asset_path'])
+            mesh = preview_triangles(vertices * scale, faces)
+        else:
+            mesh = box_triangles(np.asarray(part['dimensions_m']) * scale)
+        triangles.append(mesh @ transform[:3, :3].T + transform[:3, 3])
+    return np.concatenate(triangles)
+
+
 class RobotVisual:
     def __init__(self,urdf):
         self.urdf=Path(urdf);self.parts=[];root=ET.parse(urdf).getroot()
@@ -86,11 +101,7 @@ class ReviewScene:
         self.robot=RobotVisual(path);self.joints=catalog.execution['recording']['joint_order'];self.objects={}
         for name,obj in self.package.scene['objects'].items():
             if obj['role']not in('task_object','receptacle'):continue
-            visual=obj['visual'];transform=np.array(visual.get('local_transform',np.eye(4)));scale=np.array(visual.get('scale',[1,1,1]))
-            if visual['kind']=='mesh':
-                vertices,faces=mesh_data(self.package.root/visual['asset_path']);triangles=preview_triangles(vertices*scale,faces)
-            else:triangles=box_triangles(np.array(visual['dimensions_m'])*scale)
-            triangles=triangles@transform[:3,:3].T+transform[:3,3]
+            triangles = object_triangles(self.package.root, obj['visual'])
             color='#e46b64'if 'red'in name else'#6685de'if 'blue'in name else'#55b99b'if 'green'in name else'#deb970'
             self.objects[name]=dict(triangles=triangles.tolist(),color=color)
 

@@ -4,7 +4,7 @@ import yaml
 from PyQt6.QtCore import Qt,pyqtSignal,QProcess
 from PyQt6.QtWidgets import QWidget,QVBoxLayout,QGridLayout,QLabel,QPushButton,QLineEdit,QFileDialog,QComboBox,QDialog
 from .recipe_editor import RecipeEditorDialog
-from .pipeline_scripts import default_script,rebase_paths
+from .pipeline_scripts import default_script,rebase_paths,with_recipe_guide
 from .jobs import BackendJob
 from .view import update_scene_revisions
 
@@ -75,7 +75,14 @@ class PipelineSettings(QWidget):
             self.real_mode.currentIndexChanged.connect(self.select_real_mode)
         self.load_button=QPushButton('Recipe 불러오기');box.addWidget(self.load_button);self.load_button.clicked.connect(self.choose_script)
         self.script_path=QLineEdit();self.script_path.setReadOnly(True);self.script_path.setPlaceholderText('아직 저장하지 않은 Script');box.addWidget(self.script_path)
-        self.yaml_dialog = RecipeEditorDialog(self, self.save_and_apply)
+        placement = None
+        if stage in ('datagen','simulation_evaluation'):
+            from .placement_editor import open_placement
+            placement = lambda: open_placement(self, python, self.base())
+            button = QPushButton('3D 물체 배치')
+            button.clicked.connect(placement)
+            box.addWidget(button)
+        self.yaml_dialog = RecipeEditorDialog(self, self.save_and_apply, placement=placement)
         self.editor = self.yaml_dialog.editor
         self.editor.text.setPlainText(default_script(stage,self.workspace,engine.currentText()))
         self.yaml_button = QPushButton('YAML 코드 보기')
@@ -201,7 +208,7 @@ class PipelineSettings(QWidget):
     def set_engine_config(self, inputs, row, engine):
         key = 'isaac' if engine == 'isaaclab' else engine
         config = row['engine_config'].get(key)
-        if config and self.stage != 'real_evaluation':
+        if config and self.stage not in ('datagen', 'real_evaluation'):
             inputs['engine_config'] = config
         else:
             inputs.pop('engine_config', None)
@@ -351,7 +358,9 @@ class PipelineSettings(QWidget):
     def load_script(self,path):
         if not self.isEnabled():raise ValueError('현재 실행이 끝난 뒤 Script를 변경하세요.')
         try:
-            data=yaml.safe_load(Path(path).read_text());self.validate_stage(data)
+            text = Path(path).read_text(encoding='utf-8-sig')
+            data = yaml.safe_load(text)
+            self.validate_stage(data)
         except Exception:
             self.invalid_selection=True;self.changed.emit();raise
         self.invalid_selection=False
@@ -360,7 +369,7 @@ class PipelineSettings(QWidget):
             project = (Path(path).resolve().parent / value).resolve()
             if (project/'project.yaml').is_file():
                 self.refresh_project_revisions(project)
-        self.editor.load(path)
+        self.editor.load(path, text=with_recipe_guide(self.stage, text))
         self.script_path.setText(self.editor.path.name);self.script_path.setToolTip(str(self.editor.path));self.refresh_labels();self.apply_requested.emit(self.editor.path)
 
     def validate_stage(self,data):
@@ -373,17 +382,18 @@ class PipelineSettings(QWidget):
 
     def restore_run_script(self,raw,base,snapshot):
         """An archived Run becomes an unsaved draft; never edit its saved bytes."""
-        data=rebase_paths(yaml.safe_load(raw),base)
+        text = raw.decode('utf-8-sig')
+        data = rebase_paths(yaml.safe_load(text), base)
         self.editor.path=None;self.invalid_selection=False
-        self.editor.text.setPlainText(yaml.safe_dump(data,sort_keys=False,allow_unicode=True))
+        self.editor.set_data(data, template=with_recipe_guide(self.stage, text))
         self.script_path.setText('Run snapshot · '+snapshot.parent.name);self.script_path.setToolTip(str(snapshot))
         self.refresh_labels()
 
-    def save_and_apply(self):
+    def save_and_apply(self, *, dialog=None):
         if not self.isEnabled():self.error.emit('현재 실행이 끝난 뒤 저장하세요.');return
         try:
             data=self.editor.data();self.validate_stage(data)
-            parent = self.yaml_dialog if self.yaml_dialog.isVisible() else self
+            parent = dialog or (self.yaml_dialog if self.yaml_dialog.isVisible() else self)
             target,_=QFileDialog.getSaveFileName(parent,'Script 저장 및 적용',str(self.editor.path or self.directory/(self.stage+'.yaml')),'YAML (*.yaml *.yml)')
             if not target:return
             path=Path(target).resolve()
@@ -398,8 +408,15 @@ class PipelineSettings(QWidget):
                 inputs['scene_revision'] = row['revision']
                 if str((self.base()/inputs['scene']).resolve()) == row['project']:
                     self.set_engine_config(inputs, row, data.get('engine'))
-            if path.parent!=self.base() or pin:self.editor.text.setPlainText(yaml.safe_dump(rebase_paths(data,self.base()),sort_keys=False,allow_unicode=True))
+            if path.parent != self.base() or pin:
+                rebased = rebase_paths(data, self.base())
+                if rebased != self.editor.data():
+                    self.editor.set_data(rebased)
             self.editor.save(path);self.invalid_selection=False;self.script_path.setText(path.name);self.script_path.setToolTip(str(path))
             if self.yaml_dialog.isVisible():self.yaml_dialog.accept()
             self.apply_requested.emit(path)
-        except Exception as error:self.changed.emit();self.error.emit(str(error))
+            return True
+        except Exception as error:
+            self.changed.emit();self.error.emit(str(error))
+            if dialog is not None:raise
+        return False

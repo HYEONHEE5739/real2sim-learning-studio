@@ -125,6 +125,26 @@ def replay_settings(plan,catalog):
     return settings
 
 
+def validate_datagen_annotation(engine, catalog):
+    """DataGen must inherit the Physics used to validate the demonstrations."""
+    from ..recipe import _fail
+
+    if catalog.execution.get('stage') != 'annotation':
+        _fail('inputs.dataset', '02 Annotation 결과 폴더를 선택하세요.', code='INPUT_CONFLICT')
+    recorded_engine = catalog.execution.get('engine')
+    if recorded_engine != engine:
+        names = {'isaac': 'isaaclab', 'mujoco': 'mujoco'}
+        selected = names[engine]
+        recorded = names.get(recorded_engine) if isinstance(recorded_engine, str) else None
+        if recorded is None:
+            _fail('inputs.dataset', f'Annotation 엔진을 확인할 수 없습니다. 02 Annotation에서 engine: {selected}로 다시 생성하세요.',
+                  code='INPUT_CONFLICT')
+        _fail('inputs.dataset', f'{catalog.root.name}의 Annotation은 engine: {recorded}로 생성됐습니다. '
+              f'이 Dataset을 사용하려면 Datagen도 engine: {recorded}로 설정하세요. '
+              f'engine: {selected}를 사용하려면 02 Annotation을 같은 엔진으로 재생한 결과를 선택하세요.',
+              code='INPUT_CONFLICT')
+
+
 def datagen_settings(plan,catalog):
     """Use Annotation settings and reject a conflicting explicit declaration.
 

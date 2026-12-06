@@ -273,7 +273,7 @@ class NativeRun:
         limit=self.execution.get('max_attempts')
         if limit is not None and number>limit:raise DataError('BUDGET_EXHAUSTED','attempt','global max attempts reached')
         claim={'attempt':number,'intent_id':segment.claim['intent_id'],'state':'claimed'}
-        if self.execution['stage']not in('source','annotation'):
+        if self.execution['stage']not in('source','annotation','real_evaluation'):
             base=self.execution.get('seed')
             if type(base)is not int or base<0:raise DataError('DATA_INVALID','seed','explicit seed required')
             claim['seed']=int(np.random.SeedSequence([base,number]).generate_state(1)[0])if self.execution['stage']=='datagen'else(base+number-1)%2**32
@@ -322,7 +322,8 @@ class NativeSegment:
 
     def record_attempt(self,claim,*,status,episode_id=None,diagnostics=None):
         if self.closed or claim['intent_id']!=self.claim['intent_id']:raise DataError('DATA_INVALID','attempt','wrong owner/closed segment')
-        if status not in ('success','failure','ik_failure','cancelled','interrupted'):raise DataError('DATA_INVALID','status','unknown attempt outcome')
+        if status not in ('success','failure','ik_failure','cancelled','interrupted','unscored'):raise DataError('DATA_INVALID','status','unknown attempt outcome')
+        if status=='unscored' and self.owner.execution['stage']!='real_evaluation':raise DataError('DATA_INVALID','status','unscored is reserved for Real Evaluation')
         if status=='success' and not any(row['episode_id']==episode_id for row in self.rows.values()):raise DataError('DATA_INVALID','attempt','success needs a pending real Episode')
         actual=read_json(self.owner.root/'attempts'/f'{claim["attempt"]:08d}.json')
         if actual!=claim:raise DataError('REQUEST_CONFLICT','attempt','claim identity changed')
@@ -384,13 +385,41 @@ class NativeSegment:
             self.published=True
             refs=tuple(NativeEpisode(row['episode_id'],target/'data.hdf5',key,row['num_frames'],row['metadata'],
                        {camera:{**info,'path':str(target/info['path'])} for camera,info in row['media'].items()},self.owner.root) for key,row in self.rows.items())
-            self.result=PublishedSegment(target,refs);return self.result
+            self.result=PublishedSegment(target,refs)
         except BaseException:self.failed=True;raise
+        if callback := getattr(self.owner, 'attempt_published', None):
+            for row in self.attempts:
+                callback(row)
+        return self.result
 
     def abort(self):
         if self.published:return
         try:self.handler.close()
         finally:self.closed=True;self.failed=True
+
+    def discard_source_attempt(self, claim):
+        """Remove a live Source retry before any Episode or outcome is published."""
+        owner = self.owner
+        ordinal = f'{owner._ordinal-1:08d}-{self.claim["intent_id"]}'
+        if (owner.execution['stage'] != 'source' or self.closed or self.rows or self.attempts
+                or owner._pending[-1:] != [self] or self.claim['target'] != f'segments/{ordinal}'):
+            raise DataError('DATA_INVALID', 'discard', 'latest unpublished Source recording required')
+        intent = owner.root / '.claims' / (self.claim['intent_id'] + '.json')
+        attempt = owner.root / 'attempts' / f'{claim["attempt"]:08d}.json'
+        if (claim['intent_id'] != self.claim['intent_id'] or read_json(intent) != self.claim
+                or read_json(attempt) != claim):
+            raise DataError('REQUEST_CONFLICT', 'discard', 'recording claim changed')
+        self.abort()
+        shutil.rmtree(self.folder)
+        _sync(self.folder.parent)
+        # Retire the intent before releasing the numeric attempt. A crash before
+        # both are retired still leaves a recoverable, uncompleted claim.
+        intent.unlink()
+        _sync(intent.parent)
+        attempt.unlink()
+        _sync(attempt.parent)
+        owner._pending.pop()
+        owner._ordinal -= 1
 
 
 def _inactive(root):

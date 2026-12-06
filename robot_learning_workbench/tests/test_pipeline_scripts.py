@@ -15,6 +15,9 @@ def test_default_scripts_follow_existing_recipe_schema(tmp_path,stage):
     from robot_learning_workbench.ui.pipeline_scripts import default_script
     from robot_learning_workbench.recipe import read_recipe
     text=default_script(stage,tmp_path,'mujoco');data=yaml.safe_load(text)
+    assert text.splitlines()[0].startswith('# ')
+    assert text.splitlines()[0].endswith('사용 안내')
+    assert text.index('output.directory') < text.index('schema_version: 1')
     for key,value in data['inputs'].items():
         if not value:data['inputs'][key]='owner/repo'if key=='repo_id'else'/explicit/'+key
     if stage=='hub_upload':data['execution']['parent_commit']='0'*40
@@ -89,23 +92,33 @@ from pathlib import Path
 from PyQt6.QtWidgets import QApplication,QFileDialog
 from robot_learning_workbench.ui.workflow import WorkflowPage
 app=QApplication([]);root=Path(sys.argv[1]);r=root/'r.yaml'
-r.write_text('schema_version: 1\\nstage: annotation\\nengine: mujoco\\ninputs: {dataset: ./source, scene: ./scene/scene.json}\\nexecution: {mode: auto}\\noutput: {directory: ./annotation}\\nfunctions: {acceptance: {function: pick_place.annotation, params: {object: red, target: cup}}}\\n')
+r.write_text('# keep my task note\\nschema_version: 1\\nstage: annotation\\nengine: mujoco\\ninputs: {dataset: ./source, scene: ./scene/scene.json}\\nexecution: {mode: auto}\\noutput: {directory: ./annotation}\\nfunctions: {acceptance: {function: pick_place.annotation, params: {object: red, target: cup}}}\\n')
 original=r.read_bytes();p=WorkflowPage('annotation','/no/worker','modules');p.show();app.processEvents();requests=[]
 p.job.start=lambda operation,**kw:requests.append((operation,kw))
 p.settings.load_script(r)
 assert r.read_bytes()==original and p.busy and requests[-1][0]=='prepare'
+assert p.editor.text.toPlainText().startswith('# Annotation 사용 안내')
+assert '# keep my task note' in p.editor.text.toPlainText()
 sha=hashlib.sha256(original).hexdigest()
 p.job_finished({'ok':True,'result':{'runnable':True,'state':'runtime_ready','reason':'ready','recipe_sha256':sha,'prepared_sha256':'plan'}})
 assert p.start_button.isEnabled()and all(op=='prepare'for op,_ in requests)
 p.settings.yaml_button.click();app.processEvents()
+p.settings.set_inputs({'dataset':'./source'})
+assert '# Annotation 사용 안내' in p.editor.text.toPlainText()
+assert '# keep my task note' in p.editor.text.toPlainText()
 p.editor.text.appendPlainText('# edit');assert p.ready is None and not p.start_button.isEnabled()
 target=root/'scripts'/'annotation'/'new.yaml';QFileDialog.getSaveFileName=lambda *a,**k:(str(target),'')
 p.settings.yaml_dialog.save_button.click();saved=yaml.safe_load(target.read_text())
 assert not p.settings.yaml_dialog.isVisible()
+assert target.read_text().count('# Annotation 사용 안내')==1
+assert '# keep my task note' in target.read_text()
 assert Path(saved['inputs']['dataset'])==root/'source'and Path(saved['output']['directory'])==root/'annotation'
 assert r.read_bytes()==original and not p.editor.dirty and p.busy
 p.cancel_run();p.job_finished({'ok':True,'result':{'runnable':True,'state':'runtime_ready','reason':'late','recipe_sha256':hashlib.sha256(target.read_bytes()).hexdigest(),'prepared_sha256':'late'}})
 assert p.ready is None and not p.busy and all(op=='prepare'for op,_ in requests)
+p.settings.restore_run_script(target.read_bytes(),target.parent,target)
+assert p.editor.text.toPlainText().count('# Annotation 사용 안내')==1
+assert '# keep my task note' in p.editor.text.toPlainText()
 p.timer.stop();p.close()
 ''',tmp_path)
 
@@ -121,7 +134,7 @@ def test_recorded_dataset_uses_exact_scene_not_latest(tmp_path,monkeypatch):
     monkeypatch.setattr(pipeline_inputs,'scenes',lambda workspace:{'scenes':[old,latest]})
     result=pipeline_inputs.dataset_inputs(tmp_path,run.root,'annotation')
     assert result['inputs']=={'dataset':str(run.root),'scene':'/old/scene.json'}
-    assert pipeline_inputs.dataset_inputs(tmp_path,run.root,'datagen')['inputs']['engine_config']=='/old/model.json'
+    assert pipeline_inputs.dataset_inputs(tmp_path,run.root,'datagen')['inputs']==result['inputs']
     monkeypatch.setattr(pipeline_inputs,'scenes',lambda workspace:{'scenes':[latest]})
     with pytest.raises(ValueError,match='정확히 일치'):pipeline_inputs.dataset_inputs(tmp_path,run.root,'annotation')
 

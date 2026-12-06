@@ -1,7 +1,9 @@
-"""UI suggestions only. Explicit Recipe paths and Native layouts remain authoritative."""
+"""UI output paths and generated session Recipes."""
+from itertools import count
 from pathlib import Path
 import os
 import sys
+import time
 
 GROUPS={'teleoperation':'source','scene':'scenes','source':'source','annotation':'annotation','datagen':'datagen',
         'curation':'curation','convert':'dataset','merge':'dataset','train':'policy',
@@ -14,6 +16,33 @@ def output_path(workspace,stage,name=None):
     group=GROUPS[stage];name=name or numbered_path(Path(workspace)/group,stage).name
     if not isinstance(name,str) or not name.strip() or name in ('.','..') or Path(name).name!=name or '/' in name or '\\' in name:raise ValueError('One explicit Run name required')
     return Path(workspace).resolve()/group/name
+
+
+def save_session_recipe(directory, prefix, recipe):
+    """Give a fresh session a numbered Recipe and an unused output path."""
+    import yaml
+    from ..run import output_reservation_path
+
+    root = Path(directory).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime('%Y%m%d')
+    for index in count(1):
+        output = root / f'{prefix}_{stamp}_{index:02d}'
+        if output.exists() or output.is_symlink():
+            continue
+        reservation = output_reservation_path(output)
+        if reservation.exists() or reservation.is_symlink():
+            continue
+        path = output.with_suffix('.yaml')
+        content = yaml.safe_dump({**recipe, 'output': {'directory': str(output)}},
+                                 sort_keys=False, allow_unicode=True)
+        try:
+            stream = path.open('x', encoding='utf-8')
+        except FileExistsError:
+            continue
+        with stream:
+            stream.write(content)
+        return path
 
 
 def input_directory(workspace,stage,key):

@@ -2,11 +2,11 @@
 
 https://github.com/huggingface/lerobot/blob/v0.4.1/src/lerobot/scripts/lerobot_train.py
 """
-import os,sys,re,time,subprocess,signal
+import math,os,sys,re,time,subprocess,signal
 from pathlib import Path
 from ..data.native import DataError,atomic_json,load_catalog,DatasetIdentity,read_json
 from ..data.lerobot import _pinned,control_contract
-from .policy import checkpoint_record,seal_checkpoint,_training_config,_resolved_request,_resume_config_matches
+from .policy import checkpoint_record,seal_checkpoint,_training_config,_resolved_request,_resume_config_matches,register_policy_type
 
 
 def validate_config(config: dict,*,dataset: Path,output: Path,mode: str) -> None:
@@ -15,6 +15,17 @@ def validate_config(config: dict,*,dataset: Path,output: Path,mode: str) -> None
     if p.get('type')=='smolvla':
         if not p.get('vlm_model_name') or not (Path(p['vlm_model_name'])/'config.json').is_file():raise DataError('TRAIN_CONFIG_INVALID','vlm_model_name','Explicit cached local VLM snapshot required; no network fallback')
         if p.get('adapt_to_pi_aloha',False) or p.get('use_delta_joint_actions_aloha',False):raise DataError('TRAIN_CONFIG_INVALID','action','Absolute model-rad contract required')
+    if p.get('type')=='simvla':
+        register_policy_type('simvla')
+        if not config.get('use_policy_training_preset',True):
+            raise DataError('TRAIN_CONFIG_INVALID','optimizer','SimVLA requires the grouped policy optimizer preset')
+        if mode=='scratch':
+            backbone=Path(p.get('backbone_path') or '')
+            if not backbone.is_absolute() or not (backbone/'config.json').is_file() or not list(backbone.glob('model*.safetensors')):
+                raise DataError('TRAIN_CONFIG_INVALID','backbone_path','Select an absolute local SimVLA backbone snapshot')
+            tokenizer=Path(p.get('tokenizer_path') or ('' if p.get('variant')=='v2' else backbone))
+            if not tokenizer.is_absolute() or not (tokenizer/'tokenizer_config.json').is_file():
+                raise DataError('TRAIN_CONFIG_INVALID','tokenizer_path','Select an absolute local tokenizer snapshot')
     if not config.get('output_dir') or Path(config['output_dir']).resolve()!=output.resolve():raise DataError('TRAIN_CONFIG_INVALID','output_dir','Explicit new output must match Recipe')
     if not d.get('root') or Path(d['root']).resolve()!=dataset.resolve() or not isinstance(d.get('repo_id'),str):raise DataError('TRAIN_CONFIG_INVALID','dataset','Explicit local Dataset must match Recipe')
     if d.get('episodes') is not None or d.get('streaming') or d.get('revision'):raise DataError('TRAIN_CONFIG_INVALID','dataset','Use exact local materialization; no episodes filter/network revision')
@@ -47,7 +58,9 @@ def training_command(plan) -> tuple[list[str],dict]:
         folder=policy_model_path(plan.resolved_inputs['policy']['path'])
         if folder!=Path(config['policy']['pretrained_path']).resolve():raise DataError('TRAIN_CONFIG_INVALID','policy','Recipe and official pretrained_path differ')
         if folder.name=='pretrained_model' and (folder.parent/'workbench-checkpoint.json').is_file():checkpoint_record(folder.parent)
-    path=Path(plan.resolved_inputs['training_config']['path']);module='robot_learning_workbench.learning.smol_compat' if config['policy']['type']=='smolvla' else 'lerobot.scripts.lerobot_train';args=[sys.executable,'-B','-m',module,'--config_path='+str(path)]
+    path=Path(plan.resolved_inputs['training_config']['path'])
+    module={'smolvla':'robot_learning_workbench.learning.smol_compat','simvla':'lerobot_policy_simvla.train'}.get(config['policy']['type'],'lerobot.scripts.lerobot_train')
+    args=[sys.executable,'-B','-m',module,'--config_path='+str(path)]
     if mode=='resume':
         if 'checkpoint' not in plan.resolved_inputs:raise DataError('RESUME_INCOMPATIBLE','checkpoint','Explicit closed local checkpoint required')
         root=Path(plan.resolved_inputs['checkpoint']['path']);record=checkpoint_record(root)
@@ -96,12 +109,60 @@ def stop_child(process) -> int:
         os.killpg(process.pid,signal.SIGKILL);return process.wait()
 
 
-def parse_metrics(text: str) -> list[dict]:
-    metrics=[]
-    for step,value in re.findall(r'step:([\d,]+).*?loss:([+\-\deE.]+)',text):
-        try:metrics.append({'step':int(step.replace(',','')),'loss':float(value)})
-        except ValueError:continue  # Official raw log remains available; optional display parser.
+_STEP_SCALES = {suffix: 1000 ** power for power, suffix in enumerate('KMBTQ', 1)}
+
+
+def parse_metrics(text: str, *, log_freq: int | None = None, initial_step: int = 0) -> list[dict]:
+    """Recover exact steps from a complete log when its labels agree with the saved cadence."""
+    entries = re.findall(r'\bstep:(\d[\d,]*(?:\.\d+)?[KMBTQ]?)\s+[^\n]*?\bloss:(\S+)', text)
+    steps = []
+    if type(log_freq) is int and log_freq > 0 and type(initial_step) is int and initial_step >= 0:
+        first = (initial_step // log_freq + 1) * log_freq
+        steps = [first + index * log_freq for index in range(len(entries))]
+        for (label, _), step in zip(entries, steps):
+            scale = _STEP_SCALES.get(label[-1])
+            if scale:
+                number = label[:-1]
+                precision = len(number.partition('.')[2])
+                matches = scale <= step < 1000 * scale and float(number.replace(',', '')) == round(step / scale, precision)
+            else:
+                matches = label.replace(',', '') == str(step)
+            if not matches:
+                steps = []
+                break
+
+    metrics = []
+    for index, (label, value) in enumerate(entries):
+        try:
+            loss = float(value)
+            if not math.isfinite(loss):
+                continue
+            scale = _STEP_SCALES.get(label[-1])
+            if steps:
+                metrics.append({'step': steps[index], 'loss': loss})
+            elif scale:
+                metrics.append({'step': int(float(label[:-1].replace(',', '')) * scale), 'loss': loss, 'approximate': True})
+            else:
+                metrics.append({'step': int(label.replace(',', '')), 'loss': loss})
+        except (ValueError, OverflowError):
+            continue
     return metrics
+
+
+def read_training_metrics(output: Path, *, text: str | None = None) -> list[dict]:
+    if text is None:
+        log = output.with_name(output.name + '.official.log')
+        text = log.read_text(errors='replace')
+    try:
+        config = read_json(output.with_name(output.name + '.training-intent.json'))['config']
+        log_freq = config['log_freq']
+        initial_step = 0
+        if config.get('resume'):
+            state = output.with_name(output.name + '.resume-input') / 'training_state/training_step.json'
+            initial_step = read_json(state)['step']
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return parse_metrics(text)
+    return parse_metrics(text, log_freq=log_freq, initial_step=initial_step)
 
 
 def nonfinite_step(text: str) -> int|None:
@@ -164,7 +225,7 @@ def train(plan,*,events,commands):
             if process.poll() is None:
                 stop_child(process)
     text=log.read_text(errors='replace')
-    metrics=parse_metrics(text)
+    metrics=read_training_metrics(plan.output_path,text=text)
     nonfinite=nonfinite or bool(re.search(r'\b(?:loss|grdn):(?:nan|[+-]?inf)\b',text,re.I))
     if nonfinite:
         bad=nonfinite_step(text)

@@ -14,6 +14,20 @@ def test_registered_configs_come_from_official_factory():
     assert 'horizon' in diffusion['fields']
 
 
+def test_policy_catalog_registers_official_configs_in_a_fresh_backend():
+    import json
+    import subprocess
+    import sys
+
+    command = [sys.executable, '-B', '-c',
+               'import json; from robot_learning_workbench.learning.policy import policy_catalog; '
+               'print(json.dumps({row["type"]: row["error"] for row in policy_catalog()}))']
+    choices = json.loads(subprocess.check_output(command, text=True))
+    assert choices['act'] is None
+    assert choices['smolvla'] is None
+    assert choices['diffusion'] is None
+
+
 def test_diffusion_training_not_rejected_as_unknown(tmp_path):
     config=dict(policy=dict(type='diffusion',push_to_hub=False,pretrained_backbone_weights=None),dataset=dict(root=str(tmp_path/'data'),repo_id='local/data'),output_dir=str(tmp_path/'out'),steps=1,batch_size=1,save_freq=1,log_freq=1,eval_freq=0)
     train.validate_config(config,dataset=tmp_path/'data',output=tmp_path/'out',mode='scratch')

@@ -3,6 +3,27 @@ import pytest
 from test_pipeline_scripts import qt
 
 
+def test_training_loss_uses_only_the_current_runs_official_log(tmp_path):
+    qt('''
+import json,sys
+from pathlib import Path
+from PyQt6.QtWidgets import QApplication
+from robot_learning_workbench.ui.workflow import WorkflowPage
+
+app=QApplication([]);root=Path(sys.argv[1]);page=WorkflowPage('train','/no/worker','modules');page.timer.stop()
+for name,text in [('old','step:200 loss:0.05\\nstep:400 loss:0.02\\n'),('new','step:200 loss:6.29\\n')]:
+    output=root/name
+    output.with_suffix('.official.log').write_text(text)
+    output.with_suffix('.training-intent.json').write_text(json.dumps({'config': {'log_freq': 200}}))
+    page.operation='start'
+    page.job_finished({'ok': True, 'result': {'run_dir': str(root/(name+'-run')), 'output_path': str(output)}})
+    page.show_loss()
+    expected=([0.05,0.02] if name=='old' else [6.29])
+    assert [point['loss'] for point in page.loss_chart.points]==expected
+assert not page.loss_chart.grab().isNull()
+''',tmp_path)
+
+
 @pytest.mark.parametrize('previous',[False,True])
 def test_stop_during_start_targets_only_the_late_new_run(tmp_path,previous):
     qt('''
@@ -99,7 +120,8 @@ from robot_learning_workbench.ui.workflow import WorkflowPage
 from robot_learning_workbench.ui.app import Window
 app=QApplication([]);p=WorkflowPage('offline_validation','/no/worker','modules');p.timer.stop()
 p.operation='start';p.busy=True
-owner=SimpleNamespace(workflows={'validation':p},sessions={},closing=False,close=lambda:None,statusBar=lambda:SimpleNamespace(showMessage=lambda text:None))
+capture=SimpleNamespace(active=lambda:False,after_materials_save=None)
+owner=SimpleNamespace(workflows={'validation':p},sessions={'capture':capture},closing=False,close=lambda:None,statusBar=lambda:SimpleNamespace(showMessage=lambda text:None))
 event=SimpleNamespace(ignore=lambda:None)
 with patch('robot_learning_workbench.ui.app.QTimer.singleShot'):Window.closeEvent(owner,event)
 assert p.stop_requested and p.handle is None

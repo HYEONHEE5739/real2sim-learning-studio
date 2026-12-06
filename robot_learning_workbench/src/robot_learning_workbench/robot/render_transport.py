@@ -55,7 +55,10 @@ class RenderProcess:
 
     def observe(self,q):
         now=time.monotonic_ns()
-        if now-self.last_request<100_000_000:return
+        # The Isaac renderer already consumes only the newest request and limits
+        # Pose updates to 30 Hz. Feed it at that rate instead of capping it at 10 Hz.
+        interval_ns = 1_000_000_000 // 30 if self.engine == 'isaac' else 100_000_000
+        if now-self.last_request<interval_ns:return
         self.number+=1;self.last_request=now;write_preview(self.root/'latest.json',{'id':'live_'+str(self.number),'q':list(q),'requested_ns':now,
             'correction_enabled':getattr(self,'correction_enabled',False)})
 

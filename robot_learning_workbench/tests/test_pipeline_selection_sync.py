@@ -63,7 +63,11 @@ for engine,key in (('isaaclab','isaac'),('mujoco','mujoco')):
  assert p.editor.text.toPlainText()==text and s.version==version+1
  assert p.ready is None and p.editor.dirty and not p.start_button.isEnabled()
  s.scene.setCurrentIndex(0);s.scene.setCurrentIndex(1)
- assert p.editor.data()['inputs']['engine_config']==row['engine_config'][key]
+ inputs=p.editor.data()['inputs']
+ if p.stage=='datagen':
+  assert 'engine_config' not in inputs  # Annotation supplies the actual physics.
+ else:
+  assert inputs['engine_config']==row['engine_config'][key]
  assert p.editor.data()['engine']==engine
 assert not any(n in sys.modules for n in ('mujoco','isaaclab','torch','serial'))
 p.timer.stop();p.close()
@@ -121,20 +125,25 @@ p.timer.stop();p.close()
 ''',tmp_path)
 
 
-def test_engine_dropdown_still_updates_yaml_and_registered_scene_config(tmp_path):
+@pytest.mark.parametrize('stage',['datagen','simulation_evaluation'])
+def test_engine_dropdown_still_updates_yaml_and_registered_scene_config(tmp_path,stage):
     qt('''
 import sys
 from pathlib import Path
 from PyQt6.QtWidgets import QApplication
 from robot_learning_workbench.ui.workflow import WorkflowPage
-app=QApplication([]);root=Path(sys.argv[1]);p=WorkflowPage('datagen','/no/worker','modules');s=p.settings
+app=QApplication([]);root=Path(sys.argv[1]);p=WorkflowPage(STAGE,'/no/worker','modules');s=p.settings
 row={'name':'Scene','revision':'r','project':str(root),'scene':str(root/'scene.json'),'engines':['mujoco','isaac'],
      'engine_config':{'mujoco':str(root/'mj.json'),'isaac':str(root/'is.json')}}
 s.query_operation='scenes';s.received({'ok':True,'result':{'scenes':[row]}});s.scene.setCurrentIndex(1)
 for engine,key in (('isaaclab','isaac'),('mujoco','mujoco')):
  p.engine.setCurrentText(engine)
  assert p.editor.data()['engine']==engine
- assert p.editor.data()['inputs']['engine_config']==row['engine_config'][key]
+ inputs=p.editor.data()['inputs']
+ if p.stage=='datagen':
+  assert 'engine_config' not in inputs
+ else:
+  assert inputs['engine_config']==row['engine_config'][key]
  assert s.scene.currentIndex()==1
 p.timer.stop();p.close()
-''',tmp_path)
+'''.replace('STAGE',repr(stage)),tmp_path)

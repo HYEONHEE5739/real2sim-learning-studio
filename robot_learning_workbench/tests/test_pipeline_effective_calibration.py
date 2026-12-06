@@ -144,12 +144,17 @@ def test_source_demo_native_targets_prefer_pinned_profile_and_preserve_leader(tm
         else:
             assert 'device_effective_calibration' not in plan.resolved_inputs
         events = []
-        sent_discard = False
+        discarded_id = None
+        sent_stale_save = False
         def commands():
-            nonlocal sent_discard
-            if exercise_retry and not sent_discard and events[-1]['payload'].get('tick') == 1:
-                sent_discard = True
-                return ({'kind':'discard','command_id':'retry','payload':{'reason':'user'}},)
+            nonlocal discarded_id, sent_stale_save
+            payload = events[-1]['payload']
+            if exercise_retry and discarded_id is None and payload.get('tick') == 1:
+                discarded_id = payload['episode_id']
+                return ({'kind':'discard','command_id':'retry','episode_id':discarded_id,'payload':{'reason':'user'}},)
+            if discarded_id is not None and not sent_stale_save and payload.get('tick') == 0:
+                sent_stale_save = True
+                return ({'kind':'save','command_id':'stale-save','episode_id':discarded_id},)
             return ()
         result = source.run(plan, events=events.append, commands=commands, leader=LeaderFixture())
         assert result.completed_episodes == 1
@@ -160,6 +165,14 @@ def test_source_demo_native_targets_prefer_pinned_profile_and_preserve_leader(tm
         assert events[-1]['kind'] == 'episode_committed'
         catalog = load_catalog(plan.output_path)
         episode = catalog.episodes[0]
+        assert episode.episode_id == 'source-1'
+        assert len(list((plan.output_path / 'segments').iterdir())) == 1
+        assert len(list((plan.output_path / 'attempts').iterdir())) == 1
+        assert len(list((plan.output_path / '.claims').iterdir())) == 1
+        assert not list((plan.output_path / '.staging').iterdir())
+        if exercise_retry:
+            assert any(event['kind'] == 'command_ack' and event['payload']['command_id'] == 'stale-save'
+                       and event['payload']['status'] == 'rejected' for event in events)
         correction = episode.metadata['joint_correction']
         assert correction['enabled'] == bool(offset)
         if expected_profile is not None:
