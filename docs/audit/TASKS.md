@@ -52,7 +52,7 @@
   - [P0-03 학습 노트](STUDY_NOTES.md#p0-03--real-eval-제어-주기-카메라-입력과-작업자-정리)
 
 ### P0-04. P2 프로필 일관성 수정 (Workbench `pipeline_profile`, System ID `load_rig`, ROS 2 `/tf` & LeRobot 크래시, `sim_to_real` 수렴)
-- [ ] **관련 Issue:** `BUG-011`, `BUG-012`, `BUG-034`, `BUG-039`, `BUG-040`
+- [x] **관련 Issue:** `BUG-011` ACCEPTED, `BUG-012` ACCEPTED, `BUG-034` ACCEPTED, `BUG-039` ACCEPTED, `BUG-040` ACCEPTED
 - **수정 대상 파일:**
   - `robot_learning_workbench/src/robot_learning_workbench/robot/effective_profile.py`
   - `robot_learning_workbench/src/robot_learning_workbench/robot/configuration.py`
@@ -64,6 +64,8 @@
 - **선행 조건:** 없음 (`P0-03`과 `live.py`/`offline.py` 병합 주의)
 - **완료 검증 테스트:**
   - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_pipeline_effective_calibration.py --test robot_learning_workbench/tests/test_system_id.py --test robot_learning_workbench/tests/test_ros2_bridge.py --test robot_learning_workbench/tests/test_robot_offline_stages.py`
+  - 지정 38건 통과, 신규 회귀 8건 포함. 관련 라이브·그리퍼·장치 프로필 53건 추가 통과. 과거 Scene과 당시 장치 구성이 필요한 기존 테스트 1건은 건너뛰었다. 보관된 `auto_005` 원본 적합값으로 10포즈를 별도로 재생해 최대 역변환 왕복 오차 `7.31e-7 rad`를 확인했다.
+  - [P0-04 학습 노트](STUDY_NOTES.md#p0-04--관절-보정-출처-장치-식별과-ros-2-재생)
 
 ### P0-05. 250ms 이벤트 스로틀링 정합성 (세션 `tick` 누락 해소 + UI 수동 어노테이션 `step`/`mark` 동기화)
 - [ ] **관련 Issue:** `BUG-015`, `BUG-016`

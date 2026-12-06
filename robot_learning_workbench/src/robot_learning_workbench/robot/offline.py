@@ -62,7 +62,9 @@ def _encoding_follower(profile: dict, config: 'SO101FollowerConfig', calibration
     from lerobot.motors.motors_bus import MotorsBus
     from lerobot.motors.feetech.feetech import FeetechMotorsBus
     from .devices import Follower
-    raw=calibration_path.read_bytes();identity=profile['identity']
+    raw=calibration_path.read_bytes()
+    identity={**profile['identity'], 'port':str(Path(config.port).resolve())}
+    profile={**profile, 'identity':identity}
     if hashlib.sha256(raw).hexdigest()!=identity['calibration_sha256']:raise ValueError('Motor calibration file identity changed')
     motors={n:Motor(i+1,'sts3215',MotorNormMode.RANGE_0_100 if n=='gripper' else MotorNormMode.DEGREES) for i,n in enumerate(JOINTS)}
     data=json.loads(raw)
@@ -113,8 +115,14 @@ def run(plan,*,events,commands):
                 scope='preserved-input inspection; not hardware operation',inputs=_plain(plan.resolved_inputs))
     profile=None
     if 'calibration_profile' in plan.resolved_inputs:
+        from .configuration import precision_device_id
         profile=load_profile(plan.resolved_inputs['calibration_profile']['path'],role=device['role'])
-        if any(profile['identity'].get(k)!=getattr(cfg,k) for k in ('id','port')):raise ValueError('Selected device/config and Calibration identity differ')
+        selected_id = precision_device_id(device['role'], cfg.id, device.get('calibration_path'))
+        if profile['identity'].get('id') != selected_id:
+            raise ValueError('Selected device/config and Calibration identity differ')
+        if motor := plan.resolved_inputs.get('motor_calibration'):
+            if motor['files'][Path(motor['path']).name] != profile['identity']['calibration_sha256']:
+                raise ValueError('SDK motor Calibration SHA-256 differs from Precision identity')
         report['joint_reviews']={n:{k:v for k,v in review_joint(e).items() if k in ('status','review','reason')} for n,e in profile['joints'].items()}
         report['profile_physical_verified']=profile.get('physical_verified',False)
     if plan.stage in ('capture','real_sim','real_evaluation'):
@@ -197,7 +205,10 @@ def run(plan,*,events,commands):
             else:
                 # Even an offline encoder preflight requires the command-phase record.
                 mapper=mapper_from_scene(plan.scene,command_id,role='follower',phase='device_command')
-                if profile is None or mapper.profile!=profile:raise ValueError('Selected Calibration and Scene command binding identity/model differ')
+                from .calibration import PrecisionMapper
+                from .registration import mapping_coordinates_equal
+                if profile is None or not mapping_coordinates_equal(mapper.metadata(), PrecisionMapper(profile).metadata()):
+                    raise ValueError('Selected Calibration and Scene command binding identity/model differ')
                 if 'motor_calibration' not in plan.resolved_inputs:
                     report.update(status='PARTIAL',command_binding='device_profile.calibration_path missing; SDK encoding not verified')
                 else:

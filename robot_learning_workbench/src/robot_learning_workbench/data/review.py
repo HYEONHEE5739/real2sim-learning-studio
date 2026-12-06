@@ -9,7 +9,7 @@ from .curation import _episode,_chunks,_video_frames
 class EpisodeReview:
     def __init__(self,source,selection_id,*,workspace=None,scene_cache=None):
         self.catalog=load_catalog(source);self.episode=_episode(self.catalog,selection_id)
-        self.official={};self.decoders={};self.current={};self.file=None
+        self.official={};self.decoders={};self.current={};self.file=None;self.group=None
         ep=self.episode;self.stop=ep.num_frames if ep.stop is None else ep.stop
         self.fields=('observation.state','action')if ep.format=='lerobot'else('obs/policy/joint_pos','joint_targets')
         clock='timestamp'if ep.format=='lerobot'else'obs/timestamp'

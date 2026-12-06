@@ -4,6 +4,43 @@ import numpy as np
 import pytest
 
 
+def test_system_id_prefers_manifest_p2_over_newer_local_profile(tmp_path):
+    from adapters.system_id.mujoco_replay import load_rig
+    from real2sim_builder.export import export_revision
+    from real2sim_builder.files import read, sha, write
+    from robot_learning_workbench.robot.calibration import EffectiveJointCalibration
+    from robot_learning_workbench.robot.effective_profile import approve_device_profile
+    from test_native_reconstruction_execution import native_project
+
+    workspace, project, mapping = native_project(tmp_path)
+    scene = project.scene
+    model = project.root / scene['robot_model']['path']
+    device = workspace / 'devices/custom-follower'
+    device.mkdir(parents=True)
+    config = device / 'capture.yaml'
+    write(config, {'inputs': {'robot_model': str(model), 'calibration_profile': 'precision.json'}})
+    write(device / 'precision.json', mapping['profile'], json_format=True)
+
+    def approve(offset):
+        fit = tmp_path / 'fit.json'
+        EffectiveJointCalibration(offset_rad=(offset, 0., 0., 0., 0.),
+                                  urdf_sha256=sha(model), mapping_sha256=mapping['sha256']).save(fit)
+        return approve_device_profile(config, fit, model, profile_name='P2')
+
+    scene.setdefault('reconstruction_state', {})['device_joint_calibration'] = read(approve(.04))
+    project.save_scene(scene)
+    write(project.root / 'working/validation/report.json', {'passed': False, 'input_signature': project.signature()})
+    output = project.root / 'exports' / 'pinned'
+    export_revision(project, destination=output, revision='pinned', allow_unvalidated=True,
+                    native_options={'initial_joint_rad': [0.]*6})
+    pinned = output / 'effective_calibration.json'
+    newer = approve(.09)
+    assert sha(newer) != sha(pinned)
+    rig = load_rig(project.root, 'pinned', config)
+    assert rig.identity['device_profile_sha256'] == sha(pinned)
+    np.testing.assert_allclose(rig.adapter.real_to_sim(np.zeros(6)), [.04, 0., 0., 0., 0., 0.])
+
+
 @pytest.mark.parametrize('shape', ['step', 'ramp', 'sine'])
 def test_excitation_is_slow_single_axis_and_returns_to_start(shape):
     from adapters.system_id.trajectory import trajectory, MAX_SPEED, MAX_ACCELERATION

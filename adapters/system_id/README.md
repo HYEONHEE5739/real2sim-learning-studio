@@ -1,6 +1,6 @@
 # SO-101 동적 System ID
 
-이 도구는 한 축의 저속 시험 궤적을 생성하고, 기록된 Follower 명령과 피드백을 MuJoCo 응답과 비교합니다. Scene Revision, 실행 URDF, MuJoCo 설정, Follower Precision 및 활성 P2 프로필 SHA를 묶어 보관합니다. 세 명령은 모두 오프라인에서 동작합니다.
+이 도구는 한 축의 저속 시험 궤적을 생성하고, 기록된 Follower 명령과 피드백을 MuJoCo 응답과 비교합니다. Scene Revision, 실행 URDF, MuJoCo 설정, Follower Precision 및 P2 프로필 SHA를 묶어 보관합니다. Scene 매니페스트에 고정된 보정을 우선 사용하며, 스냅샷이 없는 경우 Workbench와 같은 장치 프로필 선택 규칙을 따릅니다. 세 명령은 모두 오프라인에서 동작합니다.
 
 ## 오프라인 예제
 

@@ -122,7 +122,14 @@ def _export(review, package, folder, limit):
             dynamic_cameras[child] = (parent.removeprefix('robot_link_'), pose)
     count = min(limit, len(review.timestamps)) if limit is not None else len(review.timestamps)
     stamps = recorded_times(review.timestamps[:count], camera_timestamps(review, count, real=real))
-    start_q = dict(zip(JOINTS, review.group[review.fields[0]][review.episode.start], strict=True))
+    measured_field = review.fields[0]
+    policy_field = 'obs/evaluation/policy_observation_rad'
+    correction = review.episode.metadata.get('joint_correction') or {}
+    joint_field = policy_field if real and policy_field in review.group else measured_field
+    if real and correction.get('enabled') is True and joint_field == measured_field:
+        raise ValueError('Real episode declares joint correction but lacks corrected policy observations')
+    joint_space = 'real_model_rad' if real and joint_field == measured_field else 'sim_model_rad'
+    start_q = dict(zip(JOINTS, review.group[joint_field][review.episode.start], strict=True))
     first_poses = link_transforms(urdf, start_q)
     for parent, child, kind in edges:
         if kind == 'fixed':
@@ -133,7 +140,9 @@ def _export(review, package, folder, limit):
     with (folder/'frames.jsonl').open('w', encoding='utf-8') as stream:
         for index, timing in enumerate(stamps):
             row = review.frame(index)
-            q = row['values'][review.fields[0]]
+            q = row['values'][joint_field]
+            if real and joint_field != measured_field:
+                timing['q_measured_rad'] = row['values'][measured_field]
             poses = link_transforms(urdf, dict(zip(JOINTS, q, strict=True)))
             transforms = [tf(parent, child, np.linalg.solve(poses[parent], poses[child]))
                           for parent, child, kind in edges if kind != 'fixed']
@@ -161,10 +170,13 @@ def _export(review, package, folder, limit):
 
     profile = next((file for file in package.files if file.path == 'effective_calibration.json'), None)
     profile_meta = None
-    if profile is not None:
+    if profile is not None and not real:
         record = json.loads(package_asset(package, profile.path).read_text())
         profile_meta = {'name': record.get('profile_name'), 'sha256': profile.sha256}
-    header = dict(schema=SCHEMA, joint_units='rad', joint_order=JOINTS, cameras=cameras, static_tf=static,
+    if real and correction.get('enabled') is True:
+        profile_meta = {'name': correction.get('profile_name'), 'sha256': correction.get('sha256')}
+    header = dict(schema=SCHEMA, joint_units='rad', joint_order=JOINTS, joint_space=joint_space,
+                  joint_source=joint_field, cameras=cameras, static_tf=static,
                   robot_description_sha256=sha256(description_raw).hexdigest(),
                   recorded_eef_max_delta_m=max_eef_delta_m, recorded_eef_max_angle_rad=max_eef_angle_rad,
                   dynamic_edges=[[edge['parent'], edge['child']] for edge in transforms], rows=stamps,
@@ -184,6 +196,8 @@ def export_episode(dataset, episode_id, scene, output, *, limit=None):
     output = new_output(output, dataset, Path(scene).parent)
     review = EpisodeReview(dataset, episode_id)
     try:
+        if review.group is None:
+            raise ValueError('Native HDF5 with six model-radian joints and both recorded cameras required')
         recorded = review.catalog.execution.get('scene_identity')
         if not recorded:
             raise ValueError('Native recording must pin the Scene identity')

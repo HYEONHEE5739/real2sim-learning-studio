@@ -8,7 +8,7 @@ import numpy as np
 from ..data.native import DataError,atomic_json
 from .calibration import JOINTS,load_profile,mapper_from_scene
 from .devices import CameraReader,close_devices,DeviceError
-from .configuration import create_observer, execution_command_bounds, follower_observation
+from .configuration import create_observer, execution_command_bounds, follower_observation, same_precision_device
 from .capture import observed_positions,Stability
 if TYPE_CHECKING:
     from ..recipe import PreparedRun
@@ -46,8 +46,9 @@ def open_inputs(plan: 'PreparedRun') -> tuple['Follower',dict[str,CameraReader]]
         else:
             if not spec.get('calibration_id'):raise ValueError('Explicit observation Calibration ID required')
             mapper=mapper_from_scene(plan.scene,spec['calibration_id'],role=spec['role'],phase='device_observation')
-        if mapper.profile['identity']!=profile['identity']:raise ValueError('Selected profile and Scene observation identity differ')
-        profile=mapper.profile
+        if not same_precision_device(mapper.profile['identity'], profile['identity']):
+            raise ValueError('Selected profile and Scene observation identity differ')
+        profile = {**mapper.profile, 'identity': {**mapper.profile['identity'], 'port': profile['identity']['port']}}
     device=create_observer(spec,profile);cameras={}
     if 'camera_config' in plan.input_documents:
         config=_plain(plan.input_documents['camera_config'])['cameras']

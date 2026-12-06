@@ -23,6 +23,10 @@ def pipeline_profile(package, device_path, *, configuration=None):
     if packaged is not None:
         return package.root / FILENAME, 'scene', packaged.sha256
 
+    for anchor in (configuration, device_path):
+        if anchor is not None and (local := device_profile_path(anchor)).is_file():
+            return local, 'device', None
+
     anchor = Path(configuration or device_path)
     devices = next((folder for folder in anchor.parents if folder.name == 'devices'), None)
     if devices is None:
@@ -305,15 +309,34 @@ class DeviceJointAdapter:
         scale = np.r_[self.profile.scale, 1.]
         offset = np.r_[self.profile.offset_rad, 0.]
         estimate = np.clip((target - offset) / scale, lower, upper)
+        if not any(self.profile.sag_rad_per_nm):
+            return estimate
+
+        def projected_update(q):
+            return np.clip(q + (target - self.real_to_sim(q)) / scale, lower, upper)
+
         for _ in range(10):
-            residual = target - self.real_to_sim(estimate)
-            updated = np.clip(estimate + residual / scale, lower, upper)
+            updated = projected_update(estimate)
             # Removing the outward residual at a bound allows saturation while
             # still checking the radian residual on axes that can move.
             if np.max(np.abs(scale * (updated - estimate))) <= 1e-6:
                 return estimate
             estimate = updated
-        raise ValueError('Effective joint inverse did not converge within 10 iterations')
+
+        from scipy.optimize import root
+
+        # Solve the projected equation with a finite-difference Jacobian when
+        # the fixed-point map is too slow or fails to contract. Gravity is
+        # evaluated only inside the real command limits, even at trial points.
+        def residual(q):
+            return scale * (q - projected_update(np.clip(q, lower, upper)))
+
+        solved = root(residual, estimate, method='hybr', options={'maxfev': 80})
+        if np.isfinite(solved.x).all():
+            estimate = np.clip(solved.x, lower, upper)
+            if np.max(np.abs(residual(estimate))) <= 1e-6:
+                return estimate
+        raise ValueError('Effective joint inverse did not converge within the bounded solve')
 
 
 class RealPolicyCalibrationAdapter:

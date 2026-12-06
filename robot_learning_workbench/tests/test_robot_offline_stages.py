@@ -72,6 +72,112 @@ def test_device_profile_identity_mismatch_is_not_approved(tmp_path):
     p=prepare_recipe(read_recipe(tmp_path/'recipe.yaml'))
     with pytest.raises(ValueError,match='identity'):run(p,events=lambda _:None,commands=lambda:())
     assert not p.output_path.exists()
+
+
+def test_precision_offline_leader_uses_saved_calibration_filename_identity(tmp_path):
+    from robot_learning_workbench.robot.offline import run
+    from test_precision_calibration import device_profile_fixture
+
+    profile, _ = bound('leader')
+    precision = tmp_path / 'precision.json'
+    precision.write_text(json.dumps(profile))
+    device_path = Path(device_profile_fixture(tmp_path, 'leader'))
+    spec = json.loads(device_path.read_text())
+    assert profile['identity']['id'] == spec['sdk']['id'] + '.json'
+    assert Path(spec['calibration_path']).name == profile['identity']['id']
+    path = tmp_path / 'recipe.yaml'
+    output = tmp_path / 'out'
+    path.write_text(yaml.safe_dump({
+        'schema_version': 1, 'stage': 'precision_calibration',
+        'inputs': {'device_profile': str(device_path), 'calibration_profile': str(precision)},
+        'execution': {'mode': 'offline'}, 'output': {'directory': str(output)},
+    }))
+
+    result = run(prepare_recipe(read_recipe(path)), events=lambda _: None, commands=lambda: ())
+    report = json.loads((output / 'offline-inspection.json').read_text())
+    assert result.status == 'completed' and report['hardware_connected'] is False
+    assert report['sdk_config_class'].endswith('SO101LeaderConfig')
+    assert set(report['joint_reviews']) == set(profile['joints'])
+
+
+def test_follower_scene_observation_survives_port_change_without_relaxing_identity(tmp_path, monkeypatch):
+    from copy import deepcopy
+    from hashlib import sha256
+
+    from real2sim_builder.export import export_revision
+    from robot_learning_workbench.robot import configuration, live
+    from scene_contract.package import load_scene
+    from test_native_reconstruction_execution import native_project
+
+    _, project, mapping = native_project(tmp_path)
+    destination = project.root / 'exports' / 'observation'
+    export_revision(project, destination=destination, allow_unvalidated=True,
+                    native_options={'initial_joint_rad': [0.] * 6})
+    package = load_scene(destination / 'scene.json')
+    original = mapping['profile']
+    local_port = '/dev/ttyACM90'
+    assert original['identity']['port'] != local_port
+    local = deepcopy(original)
+    local['identity']['port'] = local_port
+
+    calibration_id, mapper = configuration.follower_observation(package, local)
+    assert mapper.profile['identity'] == original['identity']
+    assert mapper.profile['joints'] == local['joints']
+    for identity_change in ('id', 'calibration_sha256', 'motors'):
+        incompatible = deepcopy(local)
+        if identity_change == 'motors':
+            incompatible['identity']['motors']['gripper']['id'] = 8
+        else:
+            incompatible['identity'][identity_change] = 'a' * 64
+        with pytest.raises(ValueError, match='matching Follower'):
+            configuration.follower_observation(package, incompatible, calibration_id)
+
+    path = tmp_path / 'precision.json'
+    path.write_text(json.dumps(local))
+    spec = {'role': 'follower', 'sdk': {'port': local_port}}
+    camera_config = {'cameras': {
+        name: {'index_or_path': index, 'width': 640, 'height': 480, 'fps': 30}
+        for index, name in enumerate(('side', 'wrist'))
+    }}
+    live_plan = SimpleNamespace(
+        scene=package,
+        input_documents={'device_profile': spec, 'camera_config': camera_config},
+        resolved_inputs={
+            'calibration_profile': {'path': str(path), 'files': {path.name: sha256(path.read_bytes()).hexdigest()}},
+            'device_observation_calibration': {'value': calibration_id},
+        },
+    )
+    monkeypatch.setattr(live.CameraReader, 'from_config', lambda cfg: cfg)
+    monkeypatch.setattr(live, 'create_observer', lambda device, profile: (device, profile))
+    (selected, applied), cameras = live.open_inputs(live_plan)
+    assert selected['sdk']['port'] == applied['identity']['port'] == local_port
+    assert applied['joints'] == mapper.profile['joints']
+    assert set(cameras) == {'side', 'wrist'}
+    assert mapper.profile['identity'] == original['identity']
+
+
+def test_offline_command_encoding_does_not_require_historical_serial_endpoint(tmp_path, monkeypatch):
+    from lerobot.motors.feetech.feetech import FeetechMotorsBus
+    from robot_learning_workbench.robot.offline import _encoding_follower, sdk_configuration
+    from test_precision_calibration import device_profile_fixture
+
+    profile, _ = bound('follower')
+    spec = json.loads(Path(device_profile_fixture(tmp_path, 'follower')).read_text())
+    spec['sdk']['port'] = '/dev/ttyACM90'
+    original_identity = profile['identity'].copy()
+    assert spec['sdk']['port'] != original_identity['port']
+
+    def unexpected_connection(*_args, **_kwargs):
+        pytest.fail('Offline encoding must not connect to a serial endpoint')
+
+    monkeypatch.setattr(FeetechMotorsBus, 'connect', unexpected_connection)
+
+    encoder = _encoding_follower(profile, sdk_configuration(spec), Path(spec['calibration_path']))
+    assert encoder.identity == {**original_identity, 'port': spec['sdk']['port']}
+    assert profile['identity'] == original_identity
+    assert set(encoder.limits) == set(profile['joints'])
+
+
 @pytest.mark.parametrize('camera_offset_ns', [0, 201_000_000], ids=['recorded-pair', 'stale-pair'])
 def test_offline_real_policy_creates_review_only_native_catalog(tmp_path, monkeypatch, camera_offset_ns):
     from types import SimpleNamespace as NS
