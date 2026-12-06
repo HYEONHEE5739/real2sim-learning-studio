@@ -160,5 +160,5 @@ def execution_command_bounds(mapper, bounds):
     joints = mapper.profile['joints']
     if set(joints) != set(JOINTS) or any(joint['status'] not in ('REVIEWED_MANUAL', 'VALIDATED_MANUAL')
                                          for joint in joints.values()):
-        raise ValueError('Follower command calibration needs reviewed references for all six joints')
+        raise ValueError('Command calibration needs reviewed references for all six joints')
     return mapper.command_limits(bounds)

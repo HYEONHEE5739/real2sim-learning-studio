@@ -11,7 +11,7 @@
 ## P0 — 실물 안전 · 데이터 손상 · 명백한 버그 (`BUG-*`)
 
 ### P0-01. 실물 로봇 Teleoperation 안전 게이트 보강 (URDF unwrap 반전, 무램프 점프, 부분 캘리브레이션 차단)
-- [ ] **관련 Issue:** `BUG-001`, `BUG-002`, `BUG-007`
+- [x] **관련 Issue:** `BUG-001` ACCEPTED, `BUG-002` ACCEPTED, `BUG-007` ACCEPTED
 - **수정 대상 파일:**
   - `robot_learning_workbench/src/robot_learning_workbench/robot/calibration.py`
   - `robot_learning_workbench/src/robot_learning_workbench/robot/supervised.py`
@@ -21,6 +21,9 @@
 - **완료 검증 테스트:**
   - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_precision_calibration.py --test robot_learning_workbench/tests/test_teleoperation.py --test robot_learning_workbench/tests/test_teleop_contract.py`
   - 신규 회귀 테스트 포함: `wrist_roll` `anchor_raw=-30°`에서 `+161°` 입력 시 반대 극한 반전 방지, 초기 편차 초과/급변위 슬루 제한, 5축 부분 프로필 시작 거부.
+  - 지정 3개 파일과 관련 모의 장치·세션 테스트를 합쳐 75건 통과, 3건 실패. 추가·갱신한 회귀 14건은 모두 통과했다.
+  - 실패 3건은 변경 전 `47d9a52`에서도 재현했다. Fake Native 기록 2건은 격리된 `/dev`에서 저장된 포트를 같은 경로로 해석하지 못했고, 추가 Real/Sim 통합 테스트 1건은 Native Pose에서 물리 스텝이 0인 상태에서 `physics_steps > 0`을 기대했다.
+  - 구현과 검증 범위는 [P0-01 학습 노트](STUDY_NOTES.md#p0-01--so-101-실물-teleoperation-시작과-추종-한계)에 정리했다.
 
 ### P0-02. E-Stop/취소/예외 시 안전 정지·토크 소유 추적 및 `PolicyActuation` 스텝 교집합 개선
 - [ ] **관련 Issue:** `BUG-003`, `BUG-008`

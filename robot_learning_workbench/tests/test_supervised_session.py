@@ -3,7 +3,7 @@ import copy,time
 import numpy as np
 import pytest
 from test_robot_lifecycle import make
-from robot_learning_workbench.robot.calibration import JOINTS,raw_from_native
+from robot_learning_workbench.robot.calibration import JOINTS,PrecisionMapper,joint_angle,raw_from_native
 
 
 def devices(tmp_path):
@@ -27,6 +27,79 @@ def controller(tmp_path):
     l,f,lt,ft,registers=devices(tmp_path)
     control=Teleoperation(l,f,model_bounds={n:e['limits']for n,e in f.profile['joints'].items()},session_id='session')
     return control,l,f,lt,ft,registers
+
+
+def move_leader_pan(leader, delta_rad):
+    native, _ = leader.read()
+    q = leader.precision_mapper.calibrated_to_urdf(native)
+    q['shoulder_pan'] += delta_rad
+    new_native = leader.precision_mapper.urdf_to_calibrated(q)
+    leader.bus.present['shoulder_pan'] = round(
+        raw_from_native(new_native['shoulder_pan'], leader.motor_specs['shoulder_pan']))
+
+
+def test_start_rejects_large_leader_follower_gap_before_any_write(tmp_path):
+    control, leader, follower, leader_trace, follower_trace, _ = controller(tmp_path)
+    try:
+        move_leader_pan(leader, .60)
+        with pytest.raises(Exception, match='Initial Leader/Follower displacement'):
+            control.start(command_id='start')
+        assert not control.active
+        assert not any(entry.startswith('write_') for entry in (*leader_trace, *follower_trace))
+    finally:
+        leader.close()
+        follower.close()
+
+
+def test_tick_limiter_caps_encoded_goals_from_feedback_and_previous_goal(tmp_path):
+    control, leader, follower, _, trace, _ = controller(tmp_path)
+    try:
+        control.start(command_id='start')
+        move_leader_pan(leader, .45)
+        first = control.tick()
+        assert trace.count('send') == 1
+        assert first['requested_model_rad']['shoulder_pan'] - first['measured_model_rad'][0] > .40
+        for name, measured, applied in zip(JOINTS, first['measured_model_rad'], first['applied_model_rad']):
+            motor_id = follower.bus.motors[name].id
+            entry = follower.precision_mapper.profile['joints'][name]
+            assert joint_angle(entry, first['sdk_goal_raw'][motor_id]) == applied
+            assert abs(applied - measured) <= .05
+        assert first['saturation']['delta_rad'][0] < -.39
+        # Keep feedback stationary, then reverse Leader input before the servo
+        # catches up. Goals may neither run ahead nor jump between SDK writes.
+        move_leader_pan(leader, -.90)
+        reverse = control.tick()
+        assert reverse['requested_model_rad']['shoulder_pan'] < reverse['measured_model_rad'][0] - .40
+        for measured, applied, last in zip(reverse['measured_model_rad'], reverse['applied_model_rad'], first['applied_model_rad']):
+            assert abs(applied - measured) <= .05
+            assert abs(applied - last) <= .05
+    finally:
+        leader.close()
+        follower.close()
+
+
+@pytest.mark.parametrize('role', ['leader', 'follower'])
+@pytest.mark.parametrize('fault', ['missing_joint', 'unreviewed_joint'])
+def test_teleoperation_requires_reviewed_precision_on_all_axes_before_actuation(tmp_path, role, fault):
+    control, leader, follower, leader_trace, follower_trace, _ = controller(tmp_path)
+    try:
+        device = leader if role == 'leader' else follower
+        profile = copy.deepcopy(device.precision_mapper.profile)
+        if fault == 'missing_joint':
+            del profile['joints']['gripper']
+        else:
+            profile['joints']['shoulder_pan']['status'] = 'CALIBRATED_MANUAL'
+        device.profile = profile
+        device.precision_mapper = PrecisionMapper(profile)
+        device._mapping_hash = device.precision_mapper.metadata()['sha256']
+        assert len(control.feedback()[2]) == 6
+        with pytest.raises(Exception, match='reviewed references for all six joints'):
+            control.start(command_id='start')
+        assert not control.active
+        assert not any(entry.startswith('write_') for entry in (*leader_trace, *follower_trace))
+    finally:
+        leader.close()
+        follower.close()
 
 
 def test_observing_does_not_activate_and_start_command_is_one_use(tmp_path):

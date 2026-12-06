@@ -393,9 +393,10 @@ class PrecisionMapper:
             try: q[joint] = self._forward(position, joint)
             except ValueError as exc:
                 if 'Position outside URDF limits' not in str(exc): raise
-                # Out-of-model measurements on the reference encoder branch are
-                # evidence, not permission to send an out-of-limit motor goal.
-                x = unwrap(position, entry['anchor_raw'], entry['motor']['resolution'])
+                # Use the URDF interval to choose the side of short overtravel.
+                # A reference near one endpoint can wrap a sample just beyond the other.
+                low, high = joint_raw_limits(entry)
+                x = unwrap(position, (low + high) / 2, entry['motor']['resolution'])
                 q[joint] = entry['rad_per_count']*(x-entry['anchor_raw']) + entry['reference_angle_rad']
         return q
 

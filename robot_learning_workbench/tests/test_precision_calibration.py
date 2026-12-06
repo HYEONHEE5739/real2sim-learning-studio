@@ -81,6 +81,71 @@ def test_observation_outside_limits_is_retained_but_command_rejected(role):
     with pytest.raises(ValueError):mapper.urdf_to_calibrated(observed)
     with pytest.raises(ValueError,match='mismatch'):mapper.calibrated_to_observation({**native,'shoulder_pan':native['shoulder_pan']+1},raw=raw)
 
+
+@pytest.fixture(params=[1, -1], ids=['upper-limit', 'lower-limit'])
+def wrist_roll_reference_branch(request):
+    direction = request.param
+    name = 'wrist_roll'
+    period = 4096
+    radians_per_count = math.tau / period
+    anchor_raw = 2048 - 340 * direction
+    anchor_angle = math.radians(-30 * direction)
+    limits = [-math.radians(160), math.radians(160)]
+    motor = {
+        'resolution': period, 'mode': 'DEGREES', 'apply_drive_mode': True,
+        'calibration_hash': 'wrist-roll-fixture',
+        'calibration': {'range_min': 0, 'range_max': period - 1},
+    }
+    references = [
+        {
+            'joint': name, 'split': 'train', 'raw': anchor_raw + offset,
+            'angle_rad': anchor_angle + offset * radians_per_count,
+            'calibration_hash': motor['calibration_hash'],
+        }
+        for offset in (0, 1000)
+    ]
+    reviewed = c.review_joint(c.fit_joint(references, motor, name, limits))
+    return direction, c.PrecisionMapper({'schema': c.SCHEMA, 'joints': {name: reviewed}})
+
+
+@pytest.mark.parametrize('include_raw', [True, False], ids=['raw-and-native', 'native-only'])
+def test_wrist_roll_overtravel_keeps_the_correct_limit_side(wrist_roll_reference_branch, include_raw):
+    from robot_learning_workbench.robot.control import checked_target
+
+    direction, mapper = wrist_roll_reference_branch
+    name = 'wrist_roll'
+    entry = mapper.profile['joints'][name]
+    target_angle = math.radians(161 * direction)
+    position = round(entry['anchor_raw'] + (target_angle - entry['reference_angle_rad']) / entry['rad_per_count'])
+    raw = {**dict.fromkeys(c.JOINTS, 0), name: position}
+    native = {**dict.fromkeys(c.JOINTS, 0.), name: c.native_from_raw(position, entry['motor'])}
+
+    observed = mapper.calibrated_to_observation(native, raw=raw if include_raw else None)
+
+    assert observed[name] == pytest.approx(target_angle, abs=abs(entry['rad_per_count']) / 2)
+    bounds = mapper.command_limits({joint: entry['limits'] for joint in c.JOINTS})
+    encoded = checked_target(
+        [observed[joint] for joint in c.JOINTS], limits=[bounds[joint] for joint in c.JOINTS],
+        applied_dtype=np.float64)
+    assert encoded[c.JOINTS.index(name)] == bounds[name][int(direction > 0)]
+    with pytest.raises(ValueError, match='command outside URDF limits'):
+        mapper.urdf_to_calibrated(observed)
+
+
+def test_wrist_roll_rejects_near_half_turn_from_urdf_midpoint(wrist_roll_reference_branch):
+    _, mapper = wrist_roll_reference_branch
+    name = 'wrist_roll'
+    entry = mapper.profile['joints'][name]
+    period = entry['motor']['resolution']
+    midpoint = sum(c.joint_raw_limits(entry)) / 2
+    position = round(midpoint + period / 2) % period
+    raw = {**dict.fromkeys(c.JOINTS, 0), name: position}
+    native = {**dict.fromkeys(c.JOINTS, 0.), name: c.native_from_raw(position, entry['motor'])}
+
+    with pytest.raises(ValueError, match='half-turn'):
+        mapper.calibrated_to_observation(native, raw=raw)
+
+
 @pytest.mark.parametrize('bad',['schema','joint_order','profile','hash'])
 def test_tampered_mapping_is_never_defaulted(bad):
     _,m=bound('follower'); meta=m.metadata()
