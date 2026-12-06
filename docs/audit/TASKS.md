@@ -39,7 +39,7 @@
   - 공유 정지 결과가 Scene Prepare·Real/Sim의 ACK와 보고서에도 반영된다. 상세 근거는 [P0-02 학습 노트](STUDY_NOTES.md#p0-02--실물-제어-정지와-정책-추종)에 기록했다.
 
 ### P0-03. 실물 정책 30Hz 주기 보정, `gripper_trial`/`offline` 왜곡 보정, 추론 스레드 및 녹화 정리
-- [ ] **관련 Issue:** `BUG-009`, `BUG-010`, `BUG-013`, `BUG-014`
+- [x] **관련 Issue:** `BUG-009` ACCEPTED, `BUG-010` ACCEPTED, `BUG-013` ACCEPTED, `BUG-014` ACCEPTED
 - **수정 대상 파일:**
   - `robot_learning_workbench/src/robot_learning_workbench/robot/live.py`
   - `robot_learning_workbench/src/robot_learning_workbench/robot/offline.py`
@@ -48,6 +48,8 @@
 - **완료 검증 테스트:**
   - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_robot_lifecycle.py --test robot_learning_workbench/tests/test_robot_offline_stages.py`
   - 신규 회귀 테스트 포함: `CameraReader.close()` 스레드 생존 중 `disconnect()` 미호출, `execute=True` ~30Hz 주기 유지, `gripper_trial()` `rectify_rgb` 및 200ms 신선도 검사, `BaseException` 시 `recording.close()` 호출.
+  - 지정 파일 35건, 관련 경로와 신규 회귀를 포함한 집중 테스트 118건을 통과했다. 15 ms 모의 추론에서 명령 간격 중앙값은 52.13 ms에서 33.39 ms로 줄었다. 실물 포트 미사용.
+  - [P0-03 학습 노트](STUDY_NOTES.md#p0-03--real-eval-제어-주기-카메라-입력과-작업자-정리)
 
 ### P0-04. P2 프로필 일관성 수정 (Workbench `pipeline_profile`, System ID `load_rig`, ROS 2 `/tf` & LeRobot 크래시, `sim_to_real` 수렴)
 - [ ] **관련 Issue:** `BUG-011`, `BUG-012`, `BUG-034`, `BUG-039`, `BUG-040`

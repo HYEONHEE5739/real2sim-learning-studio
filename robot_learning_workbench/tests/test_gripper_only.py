@@ -107,26 +107,51 @@ def test_approval_is_invalidated_before_any_goal_write(tmp_path,hazard):
     assert not any(isinstance(x,tuple)and x[0]=='write_one'for x in trace)
 
 
-@pytest.mark.parametrize('corrected', [False, True], ids=['without-profile', 'with-b10'])
-def test_policy_gripper_path_uses_only_the_official_gripper_output(tmp_path,monkeypatch,corrected):
+@pytest.mark.parametrize(('corrected', 'stale'), [(False, False), (True, False), (False, True)],
+                         ids=['without-profile', 'with-b10', 'stale-synchronized-pair'])
+def test_policy_gripper_path_uses_only_the_official_gripper_output(tmp_path,monkeypatch,corrected,stale):
     from types import SimpleNamespace as NS
     from robot_learning_workbench.robot import live,configuration
     from robot_learning_workbench import recipe
     from robot_learning_workbench.learning import policy
+    from real2sim_builder.cameras import rectification_parameters, rectify_rgb
     import numpy as np
     f,sdk,trace,raw=follower(tmp_path);entry=f.profile['joints']['gripper']
     target=(raw+1-entry['anchor_raw'])*entry['rad_per_count']+entry['reference_angle_rad']
-    import time
+    raw_image = np.tile(np.arange(640, dtype=np.uint16) % 251, (480, 1)).astype(np.uint8)
+    raw_image = np.repeat(raw_image[:, :, None], 3, axis=2)
+    grid = rectification_parameters([[400, 0, 319.5], [0, 400, 239.5], [0, 0, 1]], [.25, 0, 0, 0, 0], (640, 480))
+    rectified = rectify_rgb(raw_image, grid, cached=True)
+    assert not np.array_equal(raw_image, rectified)
+    camera_requests = []
+    if stale:
+        read = f.read
+        def delayed_read():
+            native, interval = read()
+            interval['end']['monotonic_ns'] -= 205_000_000
+            return native, interval
+        monkeypatch.setattr(f, 'read', delayed_read)
     class Camera:
         def start(self):pass
-        def nearest(self,*a):return {'rgb':np.zeros((480,640,3),np.uint8),'read_end':{'monotonic_ns':time.monotonic_ns()}}
+        def nearest(self, target_ns=None):
+            camera_requests.append(target_ns)
+            stamp = time.monotonic_ns() if target_ns is None else target_ns
+            if stale and target_ns is None:
+                stamp -= 205_000_000
+            return {'rgb': raw_image.copy(), 'read_end': {'monotonic_ns': stamp}}
         def close(self):pass
     monkeypatch.setattr(live,'open_inputs',lambda _: (f,{'side':Camera(),'wrist':Camera()}))
     monkeypatch.setattr(configuration,'bind_gripper_command',lambda *a: {})
     monkeypatch.setattr(recipe,'verify_prepared_inputs',lambda _:None)
+    monkeypatch.setattr(live,'policy_camera_grids',lambda _: dict.fromkeys(('side', 'wrist'), grid))
     monkeypatch.setattr(policy,'policy_inputs',lambda *a:(NS(reset=lambda:None),None,None,{'step':4},{'joint_order':list(JOINTS)}))
     seen=[]
-    monkeypatch.setattr(policy,'observation_batch',lambda joints,*a,**kw:seen.append(joints) or {})
+    used_pixels = []
+    def observation(joints, pixels, **kwargs):
+        seen.append(joints)
+        used_pixels.append(pixels)
+        return {}
+    monkeypatch.setattr(policy,'observation_batch',observation)
     monkeypatch.setattr(policy,'infer',lambda *a,**kw:np.array([[100.,100.,100.,100.,100.,target]]))
     from test_precision_calibration import CURRENT
     p=NS(stage='real_evaluation',engine='mujoco',scene=NS(scene={'robot':{'model_sha256':f.profile['urdf_sha256']}},files=[NS(path=CURRENT.name,sha256=f.profile['urdf_sha256'])],root=CURRENT.parent),input_documents={'device_profile':{'command_calibration_id':'explicit'}},resolved_inputs={},output_path=tmp_path/'policy',effective_settings={'execution':{'mode':'gripper_once','max_gripper_delta_raw':1}})
@@ -156,7 +181,18 @@ def test_policy_gripper_path_uses_only_the_official_gripper_output(tmp_path,monk
     def events(e):
         if 'gripper_proposal'in e.get('payload',{}).get('progress',{}):proposals.append(e['payload']['progress']['gripper_proposal'])
     def commands():return ({'kind':'gripper_approve','command_id':'one','payload':{'proposal_sha256':fingerprint(proposals[0]),'target_raw':proposals[0]['target_raw'],'supervised':True,'clear':True,'stop_ready':True}},)if proposals else ()
+    if stale:
+        import json
+        with pytest.raises(TimeoutError, match='stale'):
+            live.run(p, events=events, commands=commands)
+        report = json.loads((p.output_path / 'gripper-report.json').read_text())
+        assert report['status'] == 'FAILED' and not report['command_sent']
+        assert not used_pixels and not proposals and all(request is not None for request in camera_requests[-2:])
+        return
     result=live.run(p,events=events,commands=commands)
+    assert len(used_pixels) == 1 and all(request is not None for request in camera_requests[-2:])
+    for pixels in used_pixels[0].values():
+        np.testing.assert_array_equal(pixels, rectified)
     assert result.status=='completed' and len([x for x in trace if isinstance(x,tuple)and x[0]=='write_one'])==1
     assert result.attempt_summary['joint_correction']['enabled'] is corrected
     delta = np.asarray(seen[0]) - result.attempt_summary['q_measured']

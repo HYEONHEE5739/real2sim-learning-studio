@@ -142,6 +142,9 @@ def run(plan,*,events,commands):
             from ..learning.benchmark import InferenceBenchmark
             from ..learning.policy import policy_inputs,observation_batch,infer
             from .effective_profile import pipeline_policy_adapter, log_pipeline_correction
+            from .live import policy_camera_grids, require_policy_camera_time
+            from ..data.native import digest
+            from real2sim_builder.cameras import rectify_rgb
             from PIL import Image
             robot=plan.scene.scene['robot'];urdf=robot.get('model_sha256')
             if not urdf:
@@ -155,17 +158,23 @@ def run(plan,*,events,commands):
             log_pipeline_correction(events, correction)
             policy,pre,post,record,contract=policy_inputs(plan,urdf)
             sample=samples[0];images={}
+            grids = policy_camera_grids(plan.scene)
+            report['policy_camera_projection_sha256'] = digest(grids)
             from real2sim_builder.scene import local_path
             for image in sample['images']:
                 name=image['camera'].removeprefix('real_')
-                if name not in ('side','wrist'):raise ValueError('Explicit Side/Wrist camera mapping required')
-                images[name]=np.asarray(Image.open(local_path(root,image['path'])).convert('RGB'))
+                if name not in grids or name in images:raise ValueError('Explicit Side/Wrist camera mapping required')
+                require_policy_camera_time(name, image.get('timestamp_ns'), sample['timestamp_ns'])
+                with Image.open(local_path(root,image['path'])) as pixels:
+                    images[name] = np.asarray(pixels.convert('RGB'))
+            if set(images) != set(grids):raise ValueError('Explicit Side/Wrist camera mapping required')
             measured = np.asarray(sample['q_measured'])
             benchmark = InferenceBenchmark()
             timing = benchmark.frame()
             with timing.measure('preprocessing'):
                 observation = adapter.real_to_sim(measured) if adapter else measured
-                batch=observation_batch(observation,images,joint_order=manifest['joint_names'],task=opts.get('task_instruction'))
+                policy_images = {name: rectify_rgb(rgb, grids[name], cached=True) for name, rgb in images.items()}
+                batch=observation_batch(observation,policy_images,joint_order=manifest['joint_names'],task=opts.get('task_instruction'))
             action=infer(policy,pre,post,batch,contract=contract,timing=timing)[0]
             report['identity'] = device.get('identity')
             report['mapping'] = observation_mapper.metadata()

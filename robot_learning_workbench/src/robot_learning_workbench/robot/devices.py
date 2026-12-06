@@ -530,6 +530,15 @@ class CameraReader:
                 with self.lock:self.frames.append(packet)
         except BaseException as exc:
             if not self.stop.is_set():self.error=repr(exc)
+        finally:
+            self._disconnect_camera()
+
+    def _disconnect_camera(self):
+        try:
+            if self.camera.is_connected:
+                self.camera.disconnect()
+        except BaseException as error:
+            self._close_error = DeviceError('camera_close', str(error), effect='unknown')
 
     def statistics(self):
         with self.lock:
@@ -545,23 +554,15 @@ class CameraReader:
             return {**copy.deepcopy({k:v for k,v in frame.items() if k!='rgb'}),'rgb':frame['rgb'].copy()}
 
     def close(self):
-        if self._closed:
-            if self._close_error:raise self._close_error
-            return
-        self.stop.set();errors=[]
-        try:
-            if self.thread:self.thread.join(timeout=.5)
-        except BaseException as exc:errors.append(str(exc))
-        try:
-            if self.camera.is_connected:self.camera.disconnect()
-        except BaseException as exc:errors.append(str(exc))
-        finally:
-            if self.thread:
-                try:
-                    self.thread.join(timeout=1.)
-                    if self.thread.is_alive():errors.append('Camera thread is still alive')
-                except BaseException as exc:errors.append(str(exc))
-            self._closed=True
-        if errors:
-            self._close_error=DeviceError('camera_close','; '.join(errors),effect='unknown')
+        self.stop.set()
+        first_close = not self._closed
+        self._closed = True
+        if self.thread is not None and self.thread.ident is not None:
+            self.thread.join(timeout=1.5)
+            if self.thread.is_alive():
+                raise DeviceError('camera_close', 'Camera thread is still alive; release deferred until read returns', effect='unknown')
+        elif first_close:
+            # A thread that never started cannot own the connected camera.
+            self._disconnect_camera()
+        if self._close_error:
             raise self._close_error

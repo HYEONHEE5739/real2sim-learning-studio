@@ -286,3 +286,47 @@ def test_feedback_and_sdk_encoding_do_not_add_hardware_calibration_reads(tmp_pat
     def unexpected_check(_):raise AssertionError('Unexpected extra hardware calibration read')
     monkeypatch.setattr(type(sdk),'is_calibrated',property(unexpected_check))
     native,_=f.read();f.encode_goal(native)
+
+
+def test_camera_close_waits_for_blocked_read_before_disconnect():
+    from threading import Event
+
+    import numpy as np
+
+    reading = Event()
+    unblock = Event()
+    disconnect_calls = []
+    camera = NS(is_connected=False)
+
+    def connect():
+        camera.is_connected = True
+
+    def read():
+        reading.set()
+        if not unblock.wait(timeout=10):
+            raise TimeoutError('Test did not unblock camera read')
+        reading.clear()
+        return np.zeros((1, 1, 3), dtype=np.uint8)
+
+    def disconnect():
+        disconnect_calls.append(reading.is_set())
+        camera.is_connected = False
+
+    camera.connect = connect
+    camera.read = read
+    camera.disconnect = disconnect
+    reader = d.CameraReader(camera, device='blocked-test', resolution=(1, 1))
+    reader.start()
+    try:
+        assert reading.wait(timeout=2)
+        with pytest.raises(d.DeviceError, match='Camera thread is still alive'):
+            reader.close()
+        assert reader.thread.is_alive()
+        assert disconnect_calls == []
+    finally:
+        unblock.set()
+        reader.thread.join(timeout=2)
+
+    assert not reader.thread.is_alive()
+    assert disconnect_calls == [False]
+    assert not camera.is_connected

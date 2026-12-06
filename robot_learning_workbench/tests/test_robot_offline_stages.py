@@ -72,7 +72,8 @@ def test_device_profile_identity_mismatch_is_not_approved(tmp_path):
     p=prepare_recipe(read_recipe(tmp_path/'recipe.yaml'))
     with pytest.raises(ValueError,match='identity'):run(p,events=lambda _:None,commands=lambda:())
     assert not p.output_path.exists()
-def test_offline_real_policy_creates_review_only_native_catalog(tmp_path, monkeypatch):
+@pytest.mark.parametrize('camera_offset_ns', [0, 201_000_000], ids=['recorded-pair', 'stale-pair'])
+def test_offline_real_policy_creates_review_only_native_catalog(tmp_path, monkeypatch, camera_offset_ns):
     from types import SimpleNamespace as NS
     import numpy as np
     import pytest
@@ -82,15 +83,22 @@ def test_offline_real_policy_creates_review_only_native_catalog(tmp_path, monkey
     from robot_learning_workbench.data.lerobot import materialize
     from robot_learning_workbench.data.review import EpisodeReview
     from robot_learning_workbench.learning import policy
-    from robot_learning_workbench.robot import effective_profile, offline
+    from robot_learning_workbench.robot import effective_profile, live, offline
+    from real2sim_builder.cameras import rectification_parameters, rectify_rgb
     from robot_learning_workbench.robot.calibration import JOINTS
 
     captured = tmp_path / 'capture'
     captured.mkdir()
     images = []
+    raw_image = np.tile(np.arange(64, dtype=np.uint8) * 4, (48, 1))
+    raw_image = np.repeat(raw_image[:, :, None], 3, axis=2)
+    grid = rectification_parameters([[38, 0, 31.5], [0, 38, 23.5], [0, 0, 1]], [.25, 0, 0, 0, 0], (64, 48))
+    rectified = rectify_rgb(raw_image, grid, cached=True)
+    assert not np.array_equal(raw_image, rectified)
     for camera in ('side', 'wrist'):
-        Image.new('RGB', (64, 48), '#505050').save(captured / f'{camera}.png')
-        images.append({'camera': 'real_' + camera, 'path': f'{camera}.png'})
+        Image.fromarray(raw_image).save(captured / f'{camera}.png')
+        images.append({'camera': 'real_' + camera, 'path': f'{camera}.png',
+                       'timestamp_ns': 100 + (camera_offset_ns if camera == 'wrist' else 0)})
     manifest = {'clock': 'monotonic', 'joint_names': list(JOINTS), 'schema': 'capture',
                 'cameras': [{'id': name, 'resolution': [64, 48]} for name in ('side', 'wrist')]}
     sample = {'timestamp_ns': 100, 'q_measured': [0.1] * 6, 'images': images}
@@ -101,7 +109,9 @@ def test_offline_real_policy_creates_review_only_native_catalog(tmp_path, monkey
     monkeypatch.setattr(offline, 'mapper_from_scene', lambda *a, **kw: NS(metadata=lambda: {}))
     monkeypatch.setattr(effective_profile, 'pipeline_policy_adapter', lambda *a: (None, {'enabled': False, 'reason': 'profile_missing'}))
     monkeypatch.setattr(policy, 'policy_inputs', lambda *a: (None, None, None, {'step': 42}, {}))
-    monkeypatch.setattr(policy, 'observation_batch', lambda *a, **kw: {})
+    monkeypatch.setattr(live, 'policy_camera_grids', lambda _: dict.fromkeys(('side', 'wrist'), grid))
+    used_pixels = []
+    monkeypatch.setattr(policy, 'observation_batch', lambda q, pixels, **kw: used_pixels.append(pixels) or {})
     monkeypatch.setattr(policy, 'infer', lambda *a, **kw: np.full((1, 6), 0.2))
     output = tmp_path / 'evaluation' / 'offline'
     plan = NS(stage='real_evaluation', output_path=output, scene_identity=None,
@@ -109,7 +119,15 @@ def test_offline_real_policy_creates_review_only_native_catalog(tmp_path, monkey
               effective_settings={'execution': {'mode': 'offline'}},
               input_documents={'device_profile': {'calibration_id': 'mapping'}, 'policy_config': {'type': 'act'}},
               resolved_inputs={'capture_session': {'path': str(captured)}, 'policy': {'path': '/models/act'}})
+    if camera_offset_ns:
+        with pytest.raises((ValueError, TimeoutError), match='[Ss]kew'):
+            offline.run(plan, events=lambda _: None, commands=lambda: ())
+        assert not used_pixels
+        return
     result = offline.run(plan, events=lambda _: None, commands=lambda: ())
+    for pixels in used_pixels[0].values():
+        np.testing.assert_array_equal(pixels, rectified)
+    np.testing.assert_array_equal(np.asarray(Image.open(captured / 'side.png')), raw_image)
     assert result.completed_episodes == 1
     assert [row['category'] for row in discover_datasets(tmp_path)] == ['real_evaluation']
     inspection = inspect_dataset(output)
