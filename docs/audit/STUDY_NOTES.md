@@ -320,3 +320,62 @@
 “Candidate 교체 전 Scene을 먼저 검증하고, 적용할 Scene의 해시와 부모 시그니처를 영수증에 기록합니다. 검증이 거절되면 앞선 영수증을 유지합니다. 검증된 Scene 교체 직전에 프로세스가 종료됐으면 재개가 같은 파일을 확인해 이어서 적용합니다. 이후 체크포인트 저장에서 실패해도 보고서와 Project에 실패 상태를 기록합니다.”
 
 **검증 범위.** Agent QUICK 24건과 지정 파일 99건을 포함한 집중 테스트 163건을 통과했다. 두 선택에는 중복 케이스가 있다. 로컬 자식 프로세스와 합성 Capture를 사용해 리포트 상태, MuJoCo 비교 렌더, OpenUSD 패키지 검사, Candidate 복구를 확인했다. 공식 Codex CLI·외부 API·실물 로봇을 사용한 시험은 범위에 포함되지 않았다.
+
+## P0-07 · 캡처 식별, 카메라 검증과 Native 렌더·Export
+
+### 1. 구현 상세
+
+**캡처와 사진 좌표계.** Builder의 `capture.py`는 봉인된 RGB와 측정값을 로드한 뒤 프로젝트 인덱스에 뷰를 추가한다. 새 스냅샷은 카메라 보정이 없어도 원본 데이터셋의 `dataset_id`, 스냅샷 ID와 카메라를 기준으로 알아본다. 이전 인덱스는 등록된 Capture Manifest의 데이터셋 정보로 대조하므로 옛 ID를 다시 쓰지 않는다. 같은 대상을 다른 학습 분할이나 다른 RGB 해시로 재등록하는 요청을 차단한다. 사진 제안과 미리보기는 Pillow의 `ImageOps.exif_transpose()`로 등록 당시의 픽셀 그리드를 사용한다. `register-views`가 Scene에 `REGISTERED_ESTIMATED`를 기록하면 CLI도 정상 종료 코드 `0`을 반환한다. [캡처 로더](../../real2sim_builder/src/real2sim_builder/capture.py) · [뷰 등록과 EXIF](../../real2sim_builder/src/real2sim_builder/observations.py) · [CLI](../../real2sim_builder/src/real2sim_builder/cli.py)
+
+**카메라 투영과 구조 패리티.** `validation.check()`는 MJCF가 기록한 `focal`과 `principal`을 Exporter와 같은 픽셀 중심 식으로 비교한다. 이 식에는 0.5 px 보정이 있다. 모델 렌더에 필요한 핀홀 격자는 원본 K와 렌즈 왜곡으로부터 만들어 파생 Scene에 적용한다. 구조 검증은 OpenUSD의 `/Scene`에서 일반 부품과 Library 참조 자산을 각각 해당 구조로 확인한다. MJCF의 `offwidth/offheight`는 내보낸 카메라의 폭·높이 최대값을 수용한다. [구조 검증](../../real2sim_builder/src/real2sim_builder/validation.py) · [Scene 평가](../../real2sim_builder/src/real2sim_builder/reconstruction.py) · [모듈형 MJCF](../../real2sim_builder/src/real2sim_builder/exporters/mjcf_articulation.py)
+
+**렌더러와 외형.** Isaac 렌더러는 카메라의 Replicator Render Product와 해상도 캐시를 함께 해제한다. 설치된 Isaac Lab의 `clear_instance()`는 standalone STOP 구독도 해제한다. 이 작업이 정지보다 먼저 수행돼야 콜백이 렌더 루프에 들어가지 않으므로 기존 `ExitStack` 순서를 유지했다. MuJoCo는 변경될 카메라 `mj_name2id()` 결과를 먼저 검증한다. Blender의 ID 라벨은 정수 ID를 RGB 바이트에 저장한다. 이 패스에만 한 픽셀당 한 샘플과 좁은 박스 필터를 적용하고, 디노이즈·디더링을 끈 뒤 본래 렌더 설정을 복구한다. USD의 복합 형상은 부품에 선언된 색·텍스처·PBR 속성을 보존한다. [Isaac 렌더](../../real2sim_builder/src/real2sim_builder/isaac_render.py) · [MuJoCo와 Blender 렌더](../../real2sim_builder/src/real2sim_builder/rendering.py) · [USD Export](../../real2sim_builder/src/real2sim_builder/exporters/usd.py)
+
+**보정과 캡처 적격 판정.** SciPy의 최소제곱이 카메라 광학 깊이 0 부근을 시험할 때 수치 투영에 하한을 적용한다. 실제 깊이는 따로 전달해 최종 포즈가 카메라 뒤에 놓이는지 판정한다. 관절값이 없는 정적 사진은 고정 카메라의 기하 보정 근거가 될 수 있다. Wrist에 필요한 실측 q와 FK 조건은 기존대로 확인한다. Markerless 자동 진단을 끈 경우 Wrist 트랙 탐색이 임시 분할을 바꾸지 않으며, 학습 목적함수는 실제 학습 앵커 수로 정규화한다. Refit UI도 과거 선명도만으로 거부됐던 캡처의 봉인 Manifest, 시간 및 정지 근거를 백엔드와 같은 방식으로 확인한다. [카메라 보정](../../real2sim_builder/src/real2sim_builder/calibration/camera.py) · [랜드마크 기하](../../real2sim_builder/src/real2sim_builder/calibration/geometry.py) · [Markerless](../../real2sim_builder/src/real2sim_builder/calibration/markerless.py) · [Refit 선택기](../../real2sim_builder/src/real2sim_builder/ui_refit_inputs.py)
+
+### 2. 무슨 문제가 있었나
+
+| 이슈 | 원인과 재현 |
+| --- | --- |
+| `BUG-006` | 검증기가 실제 Export 속성과 다른 `focalpixel`·`principalpixel`을 읽었고, 픽셀 중심 보정도 누락됐다. |
+| `BUG-027` | 예전 미보정 캡처의 ID가 세션과 Manifest 해시에 의존했다. 성장한 데이터셋에서 기존 뷰 2건까지 다시 등록했고, `snap_1_a`의 접두사 때문에 별도 `snap_1`도 누락될 수 있었다. |
+| `BUG-028` | EXIF 90° 사진은 해상도 오류로 중단됐고, 180° 사진은 이미지 크기가 같아 반전된 픽셀을 그대로 썼다. |
+| `BUG-029` | 뷰 등록이 성공해도 CLI가 `REGISTERED_ESTIMATED`를 성공 코드로 해석하지 않아 `2`를 반환했다. |
+| `BUG-030` | Library가 참조 프림으로 내보낸 물체에서 인라인 메시 개수를 요구했다. 별도로 구조 검증에서 왜곡이 있는 원본을 MuJoCo Export에 전달했다. |
+| `BUG-031` | 자동 진단을 끈 상태에서도 Wrist 트랙 탐색이 실행됐다. 왜곡 계수가 미정인 `null`인 경우 무왜곡 파라미터 계산도 실패했다. |
+| `BUG-032` | Isaac 카메라 교체 후 해상도가 남았고, MuJoCo 조명 적용이 프레임버퍼 크기를 덮어썼다. Blender ID 패스에서는 화면 밖 물체에 속하는 ID 픽셀 150개가 생기는 장면을 재현했다. |
+| `BUG-051` | Pair `same_q` 진단, 투영 깊이, 정적 사진의 `q=None`, 잘못된 용기 두께, 없는 MuJoCo 카메라의 음수 인덱스, USD 부품 재질, 구워진 보정의 상대 자산 경로, 학습 앵커 정규화, 과거 캡처 적격 판정은 재현해 수정했다. Isaac 종료 순서 변경 제안은 설치된 Isaac Lab의 STOP 콜백 구현을 근거로 `REJECTED`로 판정했다. |
+
+### 3. 설계 의도와 트레이드오프
+
+- **파일과 관측의 신원을 분리한다.** 스냅샷을 추가할 때 Manifest 해시는 달라질 수 있다. 원래 데이터셋과 정확한 스냅샷 ID로 기존 관측을 찾아야 중복을 피할 수 있으며, RGB 해시와 분할 검사는 그대로 필요하다.
+- **수치적으로 유한한 계산과 물리적으로 유효한 결과를 함께 요구한다.** 최적화 중에는 깊이 분모를 안전한 값으로 계산한다. 결과를 저장할 때는 실제 깊이·표식·독립 비교 근거로 검증한다. 왜곡 정보가 비어 있으면 미정 상태를 보고한다.
+- **렌더 이미지와 정수 라벨의 목적을 구분한다.** RGB 이미지는 부드러운 경계가 유용하지만, ID 라벨은 픽셀이 속한 물체를 정확히 식별해야 한다. 부품별 색상·PBR을 검증하는 과정에서도 실제 카메라 격자와 기하의 계약을 함께 확인한다.
+
+### 4. 변경 전과 후의 흐름
+
+| 경로 | 변경 전 | 변경 후 |
+| --- | --- | --- |
+| 캡처 등록 | 세션 해시와 접두사 → 중복 등록 또는 정상 뷰 누락 | 데이터셋·정확한 스냅샷 ID → 기존 RGB와 분할 확인 → 새로운 뷰만 등록 |
+| 사진과 구조 검증 | 원본 JPEG 순서로 읽기, 서로 다른 카메라 속성으로 패리티 검사 | 등록된 EXIF 그리드로 읽기 → 핀홀 격자와 Exporter의 카메라 속성으로 검사 |
+| 최적화 | `null`을 수치 배열로 해석하거나 깊이 0으로 나눔 | 미정 입력은 보류 → 유한 잔차 계산 → 실제 깊이와 독립 비교 평가 |
+| 렌더와 UI | 혼합된 RGB ID, 이전 카메라 캐시, 과거 캡처 미재검사 | 분류용 라벨 패스, 카메라 자원과 캐시 함께 해제, 봉인 근거에 따른 적격 판정 |
+
+### 5. 핵심 개념
+
+- **EXIF Orientation** — JPEG의 원시 픽셀 배열을 화면에서 어느 방향으로 보여줄지 기록한다. 특징점 좌표와 렌더 비교가 같은 방향을 사용해야 한다.
+- **광학 깊이** — 카메라 광학축 방향의 거리다. 투영 계산에서는 분모에 들어가므로, 수치 안정성과 카메라 앞에 있는지를 따로 확인한다.
+- **ID 패스** — 픽셀마다 색 대신 물체 ID를 저장한 이미지다. 섞인 ID 색은 실제 장면에 없는 분류를 만들 수 있다.
+- **관측 식별과 무결성** — 데이터셋·스냅샷·카메라는 관측을 찾아내고, 파일 해시는 해당 관측의 바이트가 같은지 확인한다.
+
+### 6. 면접 예상 질문과 30초 답변
+
+**Q. 스마트폰 사진과 시뮬레이터가 서로 다른 픽셀 좌표를 쓰면 어떻게 확인하나요?**
+
+“사진 등록과 픽셀 제안에 같은 EXIF 회전을 적용합니다. 렌더용 핀홀 격자는 원래 K와 왜곡에서 파생하고, Export와 구조 검증이 같은 픽셀 중심 계산을 씁니다. 그래서 90°·180° JPEG 회귀와 렌더 카메라 수치 대조로 입력과 출력 모두를 검사할 수 있습니다.”
+
+**Q. 렌더가 성공했는데 물체 마스크가 틀릴 수 있나요?**
+
+“프리뷰는 서브픽셀 샘플을 평균해 자연스럽게 보이지만, 물체 번호를 RGB로 인코딩했을 때 그 평균이 다른 번호를 만들 수 있습니다. 라벨을 렌더할 때는 픽셀마다 단일 레이블이 나오도록 샘플링과 색 후처리를 따로 설정하고, 그 뒤 원래 RGB 렌더 설정을 복원했습니다.”
+
+**검증 범위.** QUICK 13건과 지정 파일 83건을 포함한 집중 테스트 229건을 통과했다. 실제 MuJoCo에서 1280×720 렌더와 프레임버퍼를 확인했다. Blender 5.2.2의 회귀 장면에서 화면 밖 물체의 잘못된 라벨은 150픽셀에서 0픽셀로 줄었고, 비교한 본 렌더의 중심 RGB는 `[110, 74, 56]`이었다. Isaac 카메라 교체는 실제 OpenUSD 스테이지와 모의 Replicator로 160×120에서 192×144까지 확인했다. Isaac Sim Kit·PhysX 구동과 실물 로봇 검증은 범위에 포함되지 않았다.

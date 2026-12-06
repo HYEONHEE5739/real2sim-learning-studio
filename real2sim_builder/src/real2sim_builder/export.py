@@ -680,7 +680,8 @@ def export_revision(project,*,destination,candidate=None,calibration=None,requir
             if app['mode']=='baked':
                 relocated=[]
                 for path in app['asset_paths']:
-                    source=Path(path);source=source.resolve() if source.is_absolute() else (project.root/path).resolve()
+                    source=Path(path)
+                    source=(source if source.is_absolute() else local_path(project.root, path)).resolve()
                     if source not in copied:copy_native_asset(source,staging,copied=copied,report=derivations)
                     relocated.append(copied[source].relative_to(staging).as_posix())
                 app['asset_paths']=relocated

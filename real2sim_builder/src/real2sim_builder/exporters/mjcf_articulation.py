@@ -363,7 +363,12 @@ def assemble_scene_xml(scene, cfg, *, projection_adapter=False, pose_only=False,
             apply_visual_gamma(state_model, cfg.visual_color_gamma)
         state_xml = ET.tostring(state_model, encoding='unicode').replace(str(scene.root), 'package:')
         model_sha = hashlib.sha256((state_xml + scene.identity.manifest_sha256).encode()).hexdigest()
-    _apply_revision_lighting(output, authored, cfg.width, cfg.height)
+    width, height = cfg.width, cfg.height
+    if not legacy_state and scene.scene['cameras']:
+        resolutions = [camera['resolution'] for camera in scene.scene['cameras'].values()]
+        width = max(size[0] for size in resolutions)
+        height = max(size[1] for size in resolutions)
+    _apply_revision_lighting(output, authored, width, height)
     _restore_unassigned_robot_colors(output, objects, urdf, canonical)
     apply_visual_gamma(output, cfg.visual_color_gamma)
     return output, model_sha, limits, urdf, base

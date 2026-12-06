@@ -69,6 +69,55 @@ def test_external_world_pose_is_derived_from_metric_anchors_without_changing_sou
     assert all(sha(path)==row['sha256']for path,row in zip(paths,rows))
 
 
+@pytest.mark.parametrize('orientation', [3, 6])
+def test_observation_proposals_use_registered_exif_pixel_grid(tmp_path, monkeypatch, orientation):
+    import hashlib
+    from PIL import ImageOps
+    from real2sim_builder import observations
+    from real2sim_builder.files import sha
+
+    project = Project.create(tmp_path/'scenes', 'Camera orientation')
+    path = tmp_path/'phone.jpg'
+    rgb = Image.new('RGB', (80, 48), 'black')
+    rgb.paste('white', (1, 3, 15, 13))
+    exif = Image.Exif()
+    exif[274] = orientation
+    rgb.save(path, exif=exif)
+    image = observations.register_image(project, path, camera='phone', camera_type='external', scene_state='layout')
+    original = sha(path)
+    with Image.open(path) as raw:
+        expected = np.asarray(ImageOps.exif_transpose(raw).convert('RGB'))
+    monkeypatch.setattr(observations, 'registered_images', lambda *_a, **_kw: ([image], 'layout', []))
+    report = observations.propose_observations(project, candidate='preview')
+    prefix = hashlib.sha256(image['id'].encode()).hexdigest()[:20]
+    preview = (project.root/report['proposal_file']).with_name(prefix+'_preview.png')
+    with Image.open(preview) as rendered:
+        np.testing.assert_array_equal(np.asarray(rendered), expected)
+    assert sha(path) == original
+
+
+def test_register_views_cli_returns_zero_for_estimated_registration(tmp_path, capsys):
+    import json
+    from real2sim_builder import cli
+    from real2sim_builder.observations import register_image
+
+    project = Project.create(tmp_path/'scenes', 'Registration CLI')
+    path = tmp_path/'side.png'
+    Image.new('RGB', (80, 60)).save(path)
+    camera_field = lambda value_: value(value_, 'calibrated', ['fixture calibrated camera'])
+    scene = empty('CLI')
+    scene['cameras'] = [{'id': 'side', 'frame': 'world', 'resolution': [80, 60],
+                         'pose': camera_field(np.eye(4).tolist()),
+                         'K': camera_field([[120, 0, 40], [0, 120, 30], [0, 0, 1]]),
+                         'distortion': camera_field([0.]*5)}]
+    project.save_scene(scene)
+    register_image(project, path, camera='side', camera_type='side', scene_state='layout')
+    Candidate.create(project, 'target')
+    result = cli.main(['register-views', str(project.root), '--candidate', 'target', '--scene-state', 'layout'])
+    assert json.loads(capsys.readouterr().out)['status'] == 'REGISTERED_ESTIMATED'
+    assert result == 0
+
+
 def test_unknown_intrinsic_and_unanchored_da3_pose_stay_unregistered(tmp_path):
     from real2sim_builder.observations import register_image,register_views
     p=Project.create(tmp_path,'unknown');path=tmp_path/'phone.png';Image.new('RGB',(80,60)).save(path)

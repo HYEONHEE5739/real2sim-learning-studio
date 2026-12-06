@@ -20,31 +20,44 @@ def export(scene,root,path):
     lines.append('  custom string canonical_frames = '+json.dumps(json.dumps(scene['frames'],sort_keys=True)))
     def xform(t,indent='    '):
         lines.extend([indent+'matrix4d xformOp:transform = '+matrix(t),indent+'uniform token[] xformOpOrder = ["xformOp:transform"]'])
+
+    def add_material(prim, obj, *, part=None, friction=None, indent='  '):
+        part = part or {}
+        texture = part.get('texture', obj['visual'].get('texture'))
+        color = part.get('color', obj['color']['value'] or [.5]*3)
+        properties = obj.get('material', {})
+        roughness = part.get('roughness', properties.get('roughness', {}).get('value', .6))
+        metallic = part.get('metallic', properties.get('metallic', {}).get('value', 0.))
+        mat_api = ' (prepend apiSchemas = ["PhysicsMaterialAPI"])' if friction is not None else ''
+        lines.append(indent+'def Material '+json.dumps(prim.rsplit('/', 1)[-1])+mat_api+' {')
+        defs = []
+        if friction is not None:
+            defs.extend(['  float physics:staticFriction = '+str(friction), '  float physics:dynamicFriction = '+str(friction)])
+        defs.extend(['  token outputs:surface.connect = <'+prim+'/Surface.outputs:surface>',
+            '  def Shader "Surface" {', '    uniform token info:id = "UsdPreviewSurface"',
+            '    color3f inputs:diffuseColor = '+tuple_string(color),
+            '    float inputs:roughness = '+str(roughness), '    float inputs:metallic = '+str(metallic), '    token outputs:surface'])
+        if texture:
+            defs.append('    color3f inputs:diffuseColor.connect = <'+prim+'/Image.outputs:rgb>')
+        defs.append('  }')
+        if texture:
+            relative = os.path.relpath(local_path(root, scene['assets'][texture]['path']), Path(path).parent)
+            defs.extend(['  def Shader "Image" {', '    uniform token info:id = "UsdUVTexture"'])
+            tint = part.get('color')
+            if tint is None and obj['role'] == 'reference_robot':
+                tint = obj['color']['value'] or [1.]*3
+            if tint is not None:
+                defs.append('    float4 inputs:scale = '+tuple_string([*tint, 1.]))
+            defs.extend([
+                '    asset inputs:file = @'+relative+'@', '    token inputs:sourceColorSpace = "sRGB"',
+                '    float2 inputs:st.connect = <'+prim+'/UV.outputs:result>', '    float3 outputs:rgb', '  }',
+                '  def Shader "UV" {', '    uniform token info:id = "UsdPrimvarReader_float2"',
+                '    token inputs:varname = "st"', '    float2 outputs:result', '  }'])
+        lines.extend(indent+line for line in [*defs, '}'])
+
     for obj in scene['objects']:
         material='/Scene/material_'+obj['id']
-        friction=obj['physics']['friction']['value']
-        mat_api=' (prepend apiSchemas = ["PhysicsMaterialAPI"])' if friction is not None else ''
-        lines.append('  def Material '+json.dumps('material_'+obj['id'])+mat_api+' {')
-        if friction is not None:lines.extend(['    float physics:staticFriction = '+str(friction),'    float physics:dynamicFriction = '+str(friction)])
-        texture=obj['visual'].get('texture')
-        lines.extend(['    token outputs:surface.connect = <'+material+'/Surface.outputs:surface>',
-            '    def Shader "Surface" {','      uniform token info:id = "UsdPreviewSurface"',
-            '      color3f inputs:diffuseColor = '+tuple_string(obj['color']['value'] or [.5]*3),
-            '      float inputs:roughness = '+str(obj.get('material',{}).get('roughness',{}).get('value',.6)), '      float inputs:metallic = '+str(obj.get('material',{}).get('metallic',{}).get('value',0.)),'      token outputs:surface'])
-        if texture:
-            lines.append('      color3f inputs:diffuseColor.connect = <'+material+'/Image.outputs:rgb>')
-        lines.append('    }')
-        if texture:
-            relative=os.path.relpath(local_path(root,scene['assets'][texture]['path']),Path(path).parent)
-            lines.extend(['    def Shader "Image" {','      uniform token info:id = "UsdUVTexture"'])
-            if obj['role'] == 'reference_robot':
-                lines.append('      float4 inputs:scale = '+tuple_string([*(obj['color']['value'] or [1.]*3), 1.]))
-            lines.extend([
-                '      asset inputs:file = @'+relative+'@','      token inputs:sourceColorSpace = "sRGB"',
-                '      float2 inputs:st.connect = <'+material+'/UV.outputs:result>','      float3 outputs:rgb','    }',
-                '    def Shader "UV" {','      uniform token info:id = "UsdPrimvarReader_float2"',
-                '      token inputs:varname = "st"','      float2 outputs:result','    }'])
-        lines.append('  }')
+        add_material(material, obj, friction=obj['physics']['friction']['value'])
         mass=obj['physics']['mass_kg']['value'];dynamic=obj['role']=='manipulable_object' and mass is not None and mass>0
         schemas=(["PhysicsRigidBodyAPI","PhysicsMassAPI"]if dynamic else[])+(["MaterialBindingAPI"]if obj.get('object_asset')else[])
         api=' (prepend apiSchemas = '+json.dumps(schemas)+')'if schemas else''
@@ -62,6 +75,10 @@ def export(scene,root,path):
                 continue
             for i,part in enumerate(parts(obj,field)):
                 kind=part['type'];dtype={'box':'Cube','sphere':'Sphere','cylinder':'Cylinder','mesh':'Mesh'}[kind]
+                texture = part.get('texture', obj['visual'].get('texture')) if field == 'visual' else None
+                material_override = (field == 'visual' and obj['visual']['type'] == 'compound'
+                                     and any(key in part for key in ('color', 'roughness', 'metallic', 'texture')))
+                part_material = f'/Scene/{obj["id"]}/{field}_{i}/Material' if material_override else material
                 api=' (prepend apiSchemas = ["PhysicsCollisionAPI", "MaterialBindingAPI"])' if field=='collision' else ' (prepend apiSchemas = ["MaterialBindingAPI"])'
                 lines.append('    def '+dtype+' '+json.dumps(field+'_'+str(i))+api+' {')
                 t=part['pose'].copy();dims=part['dimensions']
@@ -84,9 +101,11 @@ def export(scene,root,path):
                             from ..calibration.geometry import obj_data
                             _,_,st=obj_data(local_path(root,scene['assets'][part['asset']]['path']))
                         lines.append('      texCoord2f[] primvars:st = ['+', '.join(tuple_string(v) for v in st)+'] (interpolation = "vertex")')
-                lines.append('      rel material:binding'+(':physics' if field=='collision' else '')+' = <'+material+'>')
-                if field=='visual':lines.append('      color3f[] primvars:displayColor = ['+tuple_string(obj['color']['value'] or [.5]*3)+']')
+                lines.append('      rel material:binding'+(':physics' if field=='collision' else '')+' = <'+part_material+'>')
+                if field=='visual':lines.append('      color3f[] primvars:displayColor = ['+tuple_string(part.get('color', obj['color']['value'] or [.5]*3))+']')
                 else:lines.extend(['      token visibility = "invisible"','      bool physics:collisionEnabled = true'])
+                if material_override:
+                    add_material(part_material, obj, part=part, indent='      ')
                 lines.append('    }')
         lines.append('  }')
     from real2sim_builder.cameras import OPTICAL_TO_RENDER

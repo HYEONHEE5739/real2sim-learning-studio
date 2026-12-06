@@ -579,7 +579,7 @@ def fit_markerless(scene, root, folder, rows, *, anchors=(), outer_iterations=4,
             needed.add(holdout_side[0])
         if not train_anchors and holdout_anchors:
             needed.add(holdout_anchors[0][0])
-        if held and not train_tracks and len(wrist_views)>=3:
+        if automatic_diagnostics and held and not train_tracks and len(wrist_views)>=3:
             tracks = holdout_tracks or supported_tracks(
                 wrist_tracks(fitter.rgb['wrist'],groups,wrist_views,wrist_exclusions),nominal[2],fitter.K['wrist'])
             if tracks:
@@ -665,7 +665,7 @@ def fit_markerless(scene, root, folder, rows, *, anchors=(), outer_iterations=4,
             if train_tracks:
                 loss += .8*score['wrist']['mean_px']
             if train_anchors:
-                loss += float(np.linalg.norm(anchor_errors(pose,train_anchors),axis=1).sum())/len(train)
+                loss += float(np.linalg.norm(anchor_errors(pose,train_anchors),axis=1).mean())
             if not (train_side and train_tracks):
                 loss += prior_strength**2*float(vector@vector)
             return loss
@@ -697,7 +697,7 @@ def fit_markerless(scene, root, folder, rows, *, anchors=(), outer_iterations=4,
                         wrist_errors = train_projector.residual(wrist,fitter.K['wrist'])
                         terms.append(.8*wrist_errors.ravel()/np.sqrt(len(wrist_errors)))
                     if train_anchors:
-                        terms.append(anchor_errors(pose,train_anchors).ravel()/np.sqrt(len(landmarks)))
+                        terms.append(anchor_errors(pose,train_anchors).ravel()/np.sqrt(len(train_anchors)))
                     if with_prior:
                         terms.extend((prior_strength*vector[free],1000*limits))
                     return np.concatenate(terms)

@@ -119,6 +119,19 @@ def image_quality_reasons(sample,image):
     return reasons
 
 
+def _snapshot_archive_index(project, destination, manifest, samples):
+    paths = set(manifest['files'])
+    for sample in samples:
+        metadata = sample['metadata_path']
+        paths.add(metadata)
+        paths.update((Path(metadata).parent / path).as_posix()
+                     for path in snapshot_metadata((destination / metadata).parent)['files'])
+    return {'schema': manifest['schema'], 'dataset_id': manifest['source_dataset_id'],
+            'scene_state_id': manifest['scene_state_id'], 'snapshot_ids': [sample['id'] for sample in samples],
+            'input_files': [{'path': (destination / path).relative_to(project.root).as_posix(),
+                             'sha256': sha(destination / path)} for path in sorted(paths)]}
+
+
 def register_unbound(project, destination, manifest, samples, *, evidence=None):
     """Archive measured input before a base/camera calibration exists.
 
@@ -130,7 +143,8 @@ def register_unbound(project, destination, manifest, samples, *, evidence=None):
         for image in sample['images']:
             relative=(destination/image['path']).relative_to(project.root).as_posix()
             quality=image_quality_reasons(sample,image)
-            row=dict(role='capture',id=manifest['session_id']+'_'+sample['id']+'_'+image['camera'],path=relative,camera=image['camera'],
+            dataset = manifest.get('source_dataset_id', manifest['session_id'])
+            row=dict(role='capture',id=f"{dataset}_{sample['id']}_{image['camera']}",path=relative,camera=image['camera'],
                      split=sample.get('split',manifest['split']),group_id=sample.get('group_id',manifest['group_id']),session_id=manifest['session_id'],
                      sha256=sha(project.root/relative),timestamp_ns=image['timestamp_ns'],resolution=image['resolution'],
                      scene_state_id=manifest.get('scene_state_id'),snapshot_id=sample['id'],
@@ -138,6 +152,8 @@ def register_unbound(project, destination, manifest, samples, *, evidence=None):
                      exclusion_reasons=['unbound_capture_calibration',*quality],capture_quality_reasons=quality,quality_override=manifest.get('quality_override'),
                      capture_manifest=(destination/'capture_manifest.yaml').relative_to(project.root).as_posix())
             row.update(sensors[image['camera']])
+            if sample.get('metadata_path'):
+                row.update(source_dataset_id=dataset, snapshot_metadata=(destination / sample['metadata_path']).relative_to(project.root).as_posix())
             if image.get('runtime_baseline'):
                 row['runtime_baseline']=copy.deepcopy(image['runtime_baseline'])
                 for key in ('path','pair_path'):row['runtime_baseline'][key]=(destination/image['runtime_baseline'][key]).relative_to(project.root).as_posix()
@@ -145,12 +161,11 @@ def register_unbound(project, destination, manifest, samples, *, evidence=None):
             evidence['images'].append(row);observed.append(row)
     source=dict(id=manifest['session_id'],path=(destination/'capture_manifest.yaml').relative_to(project.root).as_posix(),sha256=sha(destination/'capture_manifest.yaml'),
         status='NEEDS_MORE_DATA',needs=['robot_base','camera_intrinsics','camera_extrinsics'],source_robot_sha256=manifest['source_robot_sha256'],schema=manifest['schema'],dataset_id=manifest.get('source_dataset_id'))
-    paths=set(manifest['files'])
-    for sample in samples:
-        if sample.get('metadata_path'):
-            metadata=sample['metadata_path'];paths.add(metadata)
-            paths.update((Path(metadata).parent/p).as_posix()for p in snapshot_metadata((destination/metadata).parent)['files'])
-    source['input_files']=[dict(path=(destination/p).relative_to(project.root).as_posix(),sha256=sha(destination/p))for p in sorted(paths)]
+    if manifest['purpose'] == 'snapshot':
+        source.update(_snapshot_archive_index(project, destination, manifest, samples))
+    else:
+        source['input_files'] = [{'path': (destination / path).relative_to(project.root).as_posix(),
+                                  'sha256': sha(destination / path)} for path in sorted(manifest['files'])]
     evidence.setdefault('capture_sessions',[]).append(source)
     project.write_evidence(evidence);project.invalidate()
     report=dict(imported=len(observed),eligible=0,status='NEEDS_MORE_DATA',scope='ARCHIVED_OBSERVATIONS_ONLY',physical_verified=False)
@@ -434,20 +449,13 @@ def _import_session(project, root, max_skew_ns=100000000, loaded=None, *, eviden
                 observation['runtime_baseline']['pair_path'] = (destination / image['runtime_baseline']['pair_path']).relative_to(project.root).as_posix()
                 observation['runtime_baseline_ref']=baseline_reference(observation['runtime_baseline'],image['camera'])
             if sample.get('metadata_path'):
+                observation['source_dataset_id'] = m['source_dataset_id']
                 observation['snapshot_metadata'] = (destination / sample['metadata_path']).relative_to(project.root).as_posix()
             evidence['images'].append(observation)
             observed.append(observation)
     source = {'id': m['session_id'], 'path': (destination / 'capture_manifest.yaml').relative_to(project.root).as_posix(), 'sha256': sha(destination / 'capture_manifest.yaml')}
     if m['purpose'] == 'snapshot':
-        source.update(schema=m['schema'], dataset_id=m['source_dataset_id'], scene_state_id=m['scene_state_id'], snapshot_ids=[s['id'] for s in samples])
-        paths = set(m['files'])
-        for sample in samples:
-            metadata_path = sample['metadata_path']
-            paths.add(metadata_path)
-            folder = Path(metadata_path).parent
-            for path in snapshot_metadata((destination/metadata_path).parent)['files']:
-                paths.add((folder / path).as_posix())
-        source['input_files'] = [{'path': (destination / p).relative_to(project.root).as_posix(), 'sha256': sha(destination / p)} for p in sorted(paths)]
+        source.update(_snapshot_archive_index(project, destination, m, samples))
     if m.get('quality_override'):
         source['quality_override'] = m['quality_override']
     if m.get('calibration_reconciliation'):
@@ -878,17 +886,43 @@ def _import_snapshots_transaction(project, root, validation=(), scene_state=None
         if reconciliation:
             m['calibration_reconciliation'] = str(reconciliation)
         evidence=project.read_evidence(resolve=False, live_only=True);existing = evidence['images']
+        dataset = m['source_dataset_id']
+        sessions = evidence.get('capture_sessions', [])
+        archive_datasets = {row['path']: row.get('dataset_id') for row in sessions}
+        by_snapshot = {}
+        used_ids = {row.get('id') for row in existing}
+        for row in existing:
+            snapshot, camera = row.get('snapshot_id'), row.get('camera')
+            if not snapshot or not camera:
+                continue
+            source = archive_datasets.get(row.get('capture_manifest')) or row.get('source_dataset_id')
+            if source == dataset or (source is None and row.get('id') == f'{dataset}_{snapshot}_{camera}'):
+                by_snapshot.setdefault(snapshot, []).append(row)
         new = []
         for sample in samples:
-            prefix = m['source_dataset_id'] + '_' + sample['id'] + '_'
-            previous = [i for i in existing if i.get('id', '').startswith(prefix)]
+            snapshot = sample['id']
+            previous = by_snapshot.get(snapshot, ())
             if previous:
                 if any((i['split'] != sample['split'] for i in previous)):
                     raise ValueError('Cannot reassign imported snapshot split; use a new project before fitting')
+                incoming = {image['camera']: sha(root / image['path']) for image in sample['images']}
+                if any(row['sha256'] != incoming.get(row['camera']) for row in previous):
+                    raise ValueError('Imported snapshot RGB identity changed')
                 continue
+            ids = {f"{dataset}_{snapshot}_{image['camera']}" for image in sample['images']}
+            if ids & used_ids:
+                raise ValueError('Capture view ID collides with a different snapshot identity')
+            used_ids.update(ids)
             new.append(sample)
         if not new:
             raise ValueError('No new snapshots to import')
+        prior = [row for row in sessions if row['id'] == m['session_id']]
+        if prior and all(row.get('dataset_id') == dataset for row in prior):
+            # A newer external archive may declare the same session ID. Keep
+            # the original copied manifest and give this import its own record.
+            if root.is_relative_to((project.root / 'input/captures').resolve()):
+                raise ValueError('Registered snapshot archive has changed; import from a separate source directory')
+            m['session_id'] += '_' + sha(root / 'capture_manifest.yaml')[:12]
         representatives = [(np.asarray(i['q_measured']), i['group_id'], i['split']) for i in existing if i.get('eligible') and i.get('q_measured')]
         for sample in new:
             q = np.asarray(sample['q_measured'])

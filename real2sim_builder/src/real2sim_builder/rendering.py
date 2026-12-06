@@ -174,11 +174,38 @@ def _blender_render(folder):
             projections.append({'camera': camera['r2s_id'], 'object': obj['r2s_id'], 'uv': [float(ndc.x * w), float((1 - ndc.y) * h)]})
         scene.render.filepath = str(folder / (camera['r2s_id'] + '.png'))
         bpy.ops.render.render(write_still=True)
-    old = [(o, list(o.data.materials), [p.material_index for p in o.data.polygons]) for o in objects]
-    scene.view_settings.view_transform = 'Raw'
-    background = scene.world.node_tree.nodes.get('Background')
-    background.inputs['Color'].default_value = (0, 0, 0, 1)
+    with ExitStack() as restore:
+        # Sample each pixel once and write the packed labels as raw bytes.
+        # Averaging neighboring samples or dithering can create a different ID.
+        for owner, key, target in (
+            (scene.render, 'engine', 'CYCLES'),
+            (scene.cycles, 'device', 'CPU'),
+            (scene.cycles, 'samples', 1),
+            (scene.cycles, 'use_denoising', False),
+            (scene.cycles, 'pixel_filter_type', 'BOX'),
+            (scene.cycles, 'filter_width', .01),
+            (scene.render, 'dither_intensity', 0),
+            (scene.render, 'use_compositing', False),
+            (scene.render, 'use_sequencer', False),
+            (scene.view_settings, 'view_transform', 'Raw'),
+            (scene.view_settings, 'exposure', 0),
+            (scene.view_settings, 'gamma', 1),
+            (scene.view_settings, 'use_curve_mapping', False),
+        ):
+            restore.callback(setattr, owner, key, getattr(owner, key))
+            setattr(owner, key, target)
+        _blender_render_labels(folder, cameras, objects, restore)
+    return {'projections': projections}
+
+
+def _blender_render_labels(folder, cameras, objects, restore):
+    scene = bpy.context.scene
+    background = scene.world.node_tree.nodes.get('Background').inputs['Color']
+    restore.callback(setattr, background, 'default_value', tuple(background.default_value))
+    background.default_value = (0, 0, 0, 1)
     for index, obj in enumerate(objects, 1):
+        restore.callback(_blender_restore_materials, obj, list(obj.data.materials),
+                         [p.material_index for p in obj.data.polygons])
         rgb = [index >> shift & 255 for shift in (0, 8, 16)]
         mat = bpy.data.materials.new('id_' + str(index))
         mat.use_nodes = True
@@ -204,13 +231,14 @@ def _blender_render(folder):
         labels = rgb[:, :, 0] + 256 * rgb[:, :, 1] + 65536 * rgb[:, :, 2]
         for index, obj in enumerate(objects, 1):
             np.save(folder / (camera['r2s_id'] + '__' + obj['r2s_id'] + '.npy'), labels == index)
-    for obj, mats, indices in old:
-        obj.data.materials.clear()
-        for mat in mats:
-            obj.data.materials.append(mat)
-        for polygon, index in zip(obj.data.polygons, indices):
-            polygon.material_index = index
-    return {'projections': projections}
+
+
+def _blender_restore_materials(obj, mats, indices):
+    obj.data.materials.clear()
+    for mat in mats:
+        obj.data.materials.append(mat)
+    for polygon, index in zip(obj.data.polygons, indices):
+        polygon.material_index = index
 
 def _blender_synchronize(folder):
     assets = folder / 'assets'
@@ -552,6 +580,10 @@ class Renderer:
             # This refreshes bounding volumes/inertias too; no stale collision bounds.
             replacement=Renderer(scene,self.root,self.scratch,self.mode)
             self.close();self.__dict__.update(replacement.__dict__)
+        camera_ids = {camera['id']: self.mj.mj_name2id(self.model, self.mj.mjtObj.mjOBJ_CAMERA, camera['id'])
+                      for camera in scene['cameras']}
+        if missing := [name for name, cid in camera_ids.items() if cid < 0]:
+            raise ValueError('Renderer cameras changed; recompile explicitly: ' + ', '.join(missing))
         for obj in scene['objects']:
             self._body_pose(obj['id'],world_pose(scene,obj))
             for index,part in enumerate(parts(obj,'visual')):
@@ -568,7 +600,7 @@ class Renderer:
             pose=np.asarray(light['pose']['value']);self.model.light_pos[lid]=pose[:3,3];self.model.light_dir[lid]=-pose[:3,2]
             self.model.light_diffuse[lid]=np.asarray(light['color']['value'])*float(light['energy']['value'])/1000
         for camera in scene['cameras']:
-            cid=self.mj.mj_name2id(self.model,self.mj.mjtObj.mjOBJ_CAMERA,camera['id'])
+            cid=camera_ids[camera['id']]
             pose=world_pose(scene,camera)@OPTICAL_TO_RENDER;q=Rotation.from_matrix(pose[:3,:3]).as_quat()
             self.model.cam_pos[cid]=pose[:3,3];self.model.cam_quat[cid]=np.r_[q[3],q[:3]]
             k=np.asarray(camera['K']['value']);w,h=camera['resolution']

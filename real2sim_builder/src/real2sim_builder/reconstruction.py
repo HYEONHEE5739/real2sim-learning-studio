@@ -75,7 +75,8 @@ def diagnose(report):
         hypotheses.append({'cause': 'adapter_or_engine_appearance', 'confidence': 'tentative', 'experiment': 'Compare same-pose projected landmarks/ID silhouettes and world transforms before changing canonical geometry'})
     if not vectors:
         hypotheses.append({'cause': 'geometry_evidence_missing', 'confidence': 'known_missing_evidence', 'experiment': 'Provide real object masks or image landmarks with explicit annotation provenance; global MAE is appearance evidence'})
-    if any((not p.get('identity', {}).get('same_q', True) for p in pairs)):
+    q_checks = [p.get('identity', {}).get('checks', {}) for p in pairs]
+    if any(row.get('same_q') is False and row.get('joint_max_abs_delta_rad') is not None for row in q_checks):
         hypotheses.insert(0, {'cause': 'tracking_or_timing', 'confidence': 'metadata_hypothesis', 'experiment': 'Use static measured-q replay; do not automatically change geometry to compensate for moving plant/time differences'})
     if report.get('camera_calibration'):
         for camera, quality in report['camera_calibration'].items():
@@ -330,6 +331,7 @@ def evaluate_project(project, engine='blender', renderer='software-egl', *, poli
     from real2sim_builder.rendering import BlenderRenderer
     from real2sim_builder.exporters import mjcf as mujoco, usd
     from real2sim_builder.validation import check
+    from real2sim_builder.cameras import pinhole_scene
     with exclusive(project):
         scene = project.scene
         validate(scene, project.root, complete=policy == 'independent')
@@ -347,9 +349,10 @@ def evaluate_project(project, engine='blender', renderer='software-egl', *, poli
             finite = bool(np.isfinite(data.qpos).all() and np.isfinite(data.qvel).all())
         parity_dir = project.root / 'scratch/final_parity'
         parity_dir.mkdir(parents=True, exist_ok=True)
-        mujoco.export(scene, project.root, parity_dir / 'scene.xml')
-        usd.export(scene, project.root, parity_dir / 'scene.usd')
-        parity = check(scene, project.root, parity_dir / 'scene.xml', parity_dir / 'scene.usd')
+        pinhole = pinhole_scene(scene)
+        mujoco.export(pinhole, project.root, parity_dir / 'scene.xml')
+        usd.export(pinhole, project.root, parity_dir / 'scene.usd')
+        parity = check(pinhole, project.root, parity_dir / 'scene.xml', parity_dir / 'scene.usd')
         report.update(engine=engine, physics={'finite': finite, 'scope': '20 passive steps; not identified dynamics'}, cross_engine_parity=parity)
         report['passed'] = bool(report['passed'] and finite and (parity['status'] == 'PASS'))
         report['independent_verification'] = bool(report['independent_verification'] and report['passed'])

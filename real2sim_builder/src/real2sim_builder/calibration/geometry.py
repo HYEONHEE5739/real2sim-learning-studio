@@ -63,7 +63,10 @@ def parts(obj, field):
     wall=geom['wall']['value']
     if wall is None:
         raise ValueError('Container collision wall thickness is unresolved')
-    wall=float(wall);x,y,z=dims
+    wall=float(wall)
+    if dims.shape != (3,) or not np.isfinite(dims).all() or not 0 < wall < min(dims)/2:
+        raise ValueError('Invalid open container wall thickness or dimensions')
+    x,y,z=dims
     def box(size,xyz,angle=0):
         pose=np.eye(4);pose[:3,3]=xyz;pose[:3,:3]=Rotation.from_euler('z',angle).as_matrix()
         return {'type':'box','pose':pose,'dimensions':np.asarray(size)}
@@ -300,6 +303,7 @@ from real2sim_builder.capture import observation_scene
 from real2sim_builder.scene import value, cameras_audited, camera_calibration_signature
 from .camera import project_point
 from real2sim_builder.observations import annotation_evidence
+from ..cameras import CLIP
 
 
 def metrics(project,scene,rows):
@@ -313,7 +317,7 @@ def metrics(project,scene,rows):
         image=observations[row['observation']]
         if not image.get('eligible',False):continue
         posed=observation_scene(scene,image,project.root,complete=False);camera=next(c for c in posed['cameras'] if c['id']==image['camera'])
-        uv,z=project_point(posed,camera,row);err=float(np.linalg.norm(uv-np.asarray(row['uv'])))
+        uv,z=project_point(posed,camera,row,minimum_depth=CLIP[0]);err=float(np.linalg.norm(uv-np.asarray(row['uv'])))
         errors.append(err);behind+=int(z<=0);grouped.setdefault(image['id'],[]).append(err)
     return {'count':len(errors),'rmse_px':float(np.sqrt(np.mean(np.square(errors)))) if errors else None,'behind_camera':behind,
             'per_observation':{k:float(np.sqrt(np.mean(np.square(v)))) for k,v in grouped.items()}}
@@ -323,6 +327,13 @@ def metrics(project,scene,rows):
 _POSE_PARAMETERS = ('tx', 'ty', 'tz', 'rx', 'ry', 'rz')
 _FIELD_PARAMETERS = {'K': ('fx','fy','cx','cy'), 'distortion': ('k1',),
                      'dimensions': ('x','y','z'), 'pose': _POSE_PARAMETERS, 'transform': _POSE_PARAMETERS}
+
+
+def _training_pose_count(images, *, fixed_camera=False):
+    poses = {tuple(image['q_measured']) for image in images if image.get('q_measured') is not None}
+    static_only = (fixed_camera and bool(images) and not poses
+                   and all(not image.get('session_id') and image.get('camera_type') != 'wrist' for image in images))
+    return (1 if static_only else len(poses)), static_only
 
 
 def _fit_bounds(names, seed, radius, options, *, require_initial=True):
@@ -484,6 +495,8 @@ def fit_groups(project, scene, targets, observation_ids, options=None):
 
 
 def fit(project,scene,target,options=None):
+    from ..scene import camera_is_mounted
+
     options=options or {}
     candidate=copy.deepcopy(scene);kind,name=target.split(':',1)
     if kind == 'static-camera':
@@ -503,18 +516,27 @@ def fit(project,scene,target,options=None):
         node=next(o for o in candidate['objects'] if o['id']==name);field='dimensions' if kind=='dimensions' else 'pose'
     else:raise ValueError('Fit one camera/intrinsics/base/object/dimensions group')
     if node[field]['provenance'] in ('measured','calibrated'):raise ValueError('Measured/calibrated parameter locked')
-    observations={i.get('id'):i for i in annotation_evidence(project,scene)['images'] if i.get('id')}
-    rows=[r for r in annotation_evidence(project,scene)['landmarks'] if r.get('observation') in observations and observations[r['observation']]['eligible'] and r.get('visible',True) and r.get('weight',1)>0]
+    evidence = annotation_evidence(project,scene)
+    observations={i.get('id'):i for i in evidence['images'] if i.get('id')}
+    rows=[r for r in evidence['landmarks'] if r.get('observation') in observations and observations[r['observation']]['eligible'] and r.get('visible',True) and r.get('weight',1)>0]
     if kind in ('camera','intrinsics','distortion'):rows=[r for r in rows if observations[r['observation']]['camera']==name]
     train=[r for r in rows if observations[r['observation']]['split']=='train'];held=[r for r in rows if observations[r['observation']]['split']=='validation']
     groups={observations[r['observation']]['group_id'] for r in train};hold_groups={observations[r['observation']]['group_id'] for r in held}
     if groups & hold_groups:raise ValueError('Train/holdout group leakage')
-    poses={tuple(observations[r['observation']]['q_measured']) for r in train}
-    poses_required = options.get('min_train_poses', 2)
+    cameras = {camera['id']:camera for camera in scene['cameras']}
+    active_cameras = {observations[r['observation']]['camera'] for r in train+held}
+    fixed_camera = (kind != 'base' and all(not camera_is_mounted(scene,cameras[c]['frame']) for c in active_cameras))
+    pose_count, static_only = _training_pose_count(
+        [observations[i] for i in {r['observation'] for r in train}], fixed_camera=fixed_camera)
+    poses_required = options.get('min_train_poses', 1 if static_only else 2)
     train_required = options.get('min_train_landmarks', 8)
     holdout_required = max(1, options.get('min_holdout_landmarks', 1))
-    if len(poses)<poses_required or len(train)<max(1,train_required) or len(held)<holdout_required:
-        return scene,{'status':'NEEDS_MORE_DATA','need':f'Need {poses_required} measured poses, {train_required} train and {holdout_required} held-out landmarks'}
+    if pose_count<poses_required or len(train)<max(1,train_required) or len(held)<holdout_required:
+        pose_kind = 'fixed-camera pose' if static_only and poses_required == 1 else 'measured poses'
+        return scene,{'status':'NEEDS_MORE_DATA','need':f'Need {poses_required} {pose_kind}, {train_required} train and {holdout_required} held-out landmarks'}
+    if node[field]['value'] is None or any(cameras[c][parameter]['value'] is None
+                                         for c in active_cameras for parameter in ('K','distortion')):
+        return scene,{'status':'NEEDS_MORE_DATA','need':'Initialize shared camera pose and lens before scoped fitting'}
     if field=='distortion':
         camera_points=np.array([r['uv'] for r in train],float);k=np.asarray(node['K']['value'])
         radial=np.linalg.norm((camera_points-k[:2,2])/np.array([k[0,0],k[1,1]]),axis=1)
@@ -548,8 +570,8 @@ def fit(project,scene,target,options=None):
         for row in train:
             image=observations[row['observation']];posed=observation_scene(candidate,image,project.root,complete=False)
             camera=next(c for c in posed['cameras'] if c['id']==image['camera'])
-            uv,z=project_point(posed,camera,row);weight=np.sqrt(row.get('weight',1.))
-            result.extend((uv-np.asarray(row['uv']))*weight);result.append(max(0,.001-z)*10000)
+            uv,z=project_point(posed,camera,row,minimum_depth=CLIP[0]);weight=np.sqrt(row.get('weight',1.))
+            result.extend((uv-np.asarray(row['uv']))*weight);result.append(max(0,CLIP[0]-z)*10000)
         return result
     before=metrics(project,scene,train);hold_before=metrics(project,scene,held)
     solution=least_squares(residual,seed,bounds=(lower,upper),loss='soft_l1',max_nfev=options.get('max_nfev', 100))
@@ -564,7 +586,9 @@ def fit(project,scene,target,options=None):
             'parameter_names':[names[i] for i in indices], 'bounds':{'lower':lower.tolist(),'upper':upper.tolist()},'jacobian_rank':rank,'parameter_count':len(seed),'train_before':before,'train_after':after,
             'holdout_before':hold_before,'holdout_after':hold_after,'scope':'KINEMATIC_REPLAY_ONLY','physics_status':'PHYSICS_NOT_VALIDATED'}
     if rank<len(seed) or condition is None or condition>1e8:return scene,{**report,'status':'NEEDS_MORE_DATA','need':'Independent non-collinear measured landmarks and more diverse poses; parameter group is unobservable'}
-    if after['rmse_px']>=before['rmse_px']-1e-6 or hold_after['rmse_px']>hold_before['rmse_px']+1e-6 or hold_after['behind_camera']:
+    if after['behind_camera'] or hold_after['behind_camera']:
+        return scene,{**report,'status':'REJECTED','reason':'Train and holdout landmarks require positive optical depth'}
+    if after['rmse_px']>=before['rmse_px']-1e-6 or hold_after['rmse_px']>hold_before['rmse_px']+1e-6:
         return scene,{**report,'status':'REJECTED','reason':'Train did not improve or independent holdout regressed'}
     node[field]['provenance']='optimized';node[field]['evidence'].append('multi-pose train-only robust landmark fit; independent holdout checked')
     return candidate,{**report,'status':'IMPROVED'}
@@ -579,7 +603,7 @@ def bootstrap(project,scene,name,options):
     import cv2
     from ..cameras import project_pixels
     from .camera import point_world
-    from real2sim_builder.scene import frame_world
+    from real2sim_builder.scene import camera_is_mounted, frame_world
     candidate=copy.deepcopy(scene);node=next(c for c in candidate['cameras'] if c['id']==name)
     if node['K']['provenance'] in ('measured','calibrated') or node['pose']['provenance'] in ('measured','calibrated'):
         raise ValueError('Bootstrap requires unknown/estimated K and pose; use scoped fitting for unlocked fields')
@@ -588,16 +612,16 @@ def bootstrap(project,scene,name,options):
     train=[r for r in rows if images[r['observation']]['split']=='train'];held=[r for r in rows if images[r['observation']]['split']=='validation']
     train_groups={images[r['observation']]['group_id'] for r in train};held_groups={images[r['observation']]['group_id'] for r in held}
     if train_groups & held_groups:raise ValueError('Train/holdout group leakage')
-    wrist=node['frame'].startswith('robot_link_')
+    wrist=camera_is_mounted(scene,node['frame'])
     observations=sorted({r['observation'] for r in train})
-    poses={tuple(images[i].get('q_measured',[])) for i in observations}
+    pose_count, _ = _training_pose_count([images[i] for i in observations], fixed_camera=not wrist)
     base_report={'target':'bootstrap:'+name,'camera':name,'scope':'PINHOLE_SHARED_K_AND_MOUNT' if wrist else 'PINHOLE_FIXED_CAMERA',
                  'holdout_used_for_seed_selection':False,'physics_status':'PHYSICS_NOT_VALIDATED'}
     def need(reason,**extra):return scene,{**base_report,**extra,'status':'NEEDS_MORE_DATA','need':reason}
     minimum_train = max(1, options.get('min_train_landmarks', 12))
     minimum_holdout = max(1, options.get('min_holdout_landmarks', 4))
     minimum_poses = options.get('min_train_poses', 3 if wrist else 1)
-    if len(train)<minimum_train or len(held)<minimum_holdout or len(poses)<minimum_poses:
+    if len(train)<minimum_train or len(held)<minimum_holdout or pose_count<minimum_poses:
         return need(f'Need {minimum_train} train and {minimum_holdout} holdout landmarks across {minimum_poses} training poses')
     names = ('focal', *_POSE_PARAMETERS, 'cx', 'cy')
     parameters = {**options, 'variables': options.get('variables', names[:7])}
@@ -646,11 +670,11 @@ def bootstrap(project,scene,name,options):
         inv=np.linalg.inv(np.asarray(node['pose']['value']))
         for entries in point_sets.values():
             for p,row in entries:
-                q=(inv@np.r_[p,1])[:3];z=max(q[2],1e-6)
+                q=(inv@np.r_[p,1])[:3];z=max(q[2],CLIP[0])
                 uv = project_pixels(node, [[q[0],q[1],z]])[0]
                 confidence=.25 if row.get('source') in ('estimated','derived') else 1.
                 result.extend((np.asarray(uv)-row['uv'])*np.sqrt(row.get('weight',1)*confidence))
-                result.append(max(0,.001-q[2])*1e4)
+                result.append(max(0,CLIP[0]-q[2])*1e4)
         return np.asarray(result)
     solutions=[]
     pose_seed = node['pose']['value']
@@ -759,7 +783,7 @@ def assess_camera(project,scene,name,options):
         if r.get('object'):
             obj=next(o for o in scene['objects'] if o['id']==r['object'])
             if any(obj[k]['provenance'] not in ('measured','calibrated') for k in ('pose','dimensions')):return missing('Metric object anchors must be locked and measured')
-    if node['K']['value'] is None or node['pose']['value'] is None:return missing('Initialize camera first')
+    if any(node[field]['value'] is None for field in ('K','pose','distortion')):return missing('Initialize camera and lens first')
     k=np.asarray(node['K']['value']);t=np.asarray(node['pose']['value'])
     x=np.r_[k[0,0],k[1,1],k[0,2],k[1,2],t[:3,3],Rotation.from_matrix(t[:3,:3]).as_rotvec()]
     def residual(params):
@@ -769,7 +793,7 @@ def assess_camera(project,scene,name,options):
         result=[]
         for r in train:
             posed=observation_scene(proposal,images[r['observation']],project.root,complete=False)
-            uv,z=project_point(posed,camera,r);result.extend(uv-r['uv'])
+            uv,z=project_point(posed,camera,r,minimum_depth=CLIP[0]);result.extend(uv-r['uv'])
         return np.asarray(result)
     scale=np.r_[x[:2]*.2,[30,30],[.1]*3,[.4]*3];step=np.maximum(abs(x)*1e-6,1e-6)
     jac=np.column_stack([(residual(x+np.eye(10)[i]*step[i])-residual(x-np.eye(10)[i]*step[i]))/(2*step[i]) for i in range(10)])
@@ -780,7 +804,7 @@ def assess_camera(project,scene,name,options):
     std=np.sqrt(np.maximum(0,np.diag(np.linalg.pinv(jac.T@jac)*variance)))
     if rank<10 or condition>1e7 or np.max(std/scale)>.25:return missing('Full K/pose remains unobservable or uncertain; supply noncoplanar depths and broader image coverage',jacobian_rank=rank,condition_number=condition,uncertainty_std=std.tolist())
     before=metrics(project,scene,train);validation=metrics(project,scene,held)
-    if validation['behind_camera'] or validation['rmse_px']>float(options.get('reprojection_px',5.)):
+    if before['behind_camera'] or validation['behind_camera'] or validation['rmse_px']>float(options.get('reprojection_px',5.)):
         return scene,{'status':'REJECTED','target':'quality:'+name,'holdout_after':validation}
     node['calibration_quality']={'state':'CALIBRATED','intrinsic_state':'CALIBRATED','extrinsic_state':'CALIBRATED',
         'scope':'independent metric reprojection pinhole audit; not external physical certification',
@@ -827,8 +851,10 @@ def undistort_evidence(project):
     for camera in scene['cameras']:
         already_rectified = 'original_K' in camera
         raw_distortion = camera['original_distortion'] if already_rectified else camera['distortion']
+        if raw_distortion['value'] is None or camera['K']['value'] is None:
+            continue
         distortion = np.asarray(raw_distortion['value'], float)
-        if not np.any(distortion) or camera['K']['value'] is None:
+        if not np.any(distortion):
             continue
         images = [row for row in evidence['images'] if row['camera'] == camera['id']
                   and row.get('role') != 'model_reference']

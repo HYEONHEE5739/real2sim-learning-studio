@@ -166,7 +166,7 @@ def main(argv=None):
         from .candidate import Candidate
         from .observations import register_views
         result=register_views(Candidate(project,args.candidate),read(args.anchors)if args.anchors else None,scene_state=args.scene_state)
-        print(json.dumps(result,indent=2));return 0 if result['status']in('DRAFT_READY','VISUAL_DRAFT_REVIEWED')else 2
+        print(json.dumps(result,indent=2));return 0 if result['status']in('REGISTERED_ESTIMATED','DRAFT_READY','VISUAL_DRAFT_REVIEWED')else 2
     if args.command=='physics-check':
         from .candidate import Candidate
         from .validation import physics_probe

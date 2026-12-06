@@ -290,6 +290,54 @@ def test_markerless_static_anchors_fit_without_images_and_empty_run_saves_identi
     assert EffectiveJointCalibration.load(empty_path/'effective_calibration.json') == result
 
 
+def test_disabled_markerless_wrist_diagnostics_do_not_touch_holdout(tmp_path, monkeypatch):
+    from real2sim_builder.calibration import markerless
+
+    scene = _rig(tmp_path)
+    rgb = np.zeros((480,640,3), np.uint8)
+    rows = [dict(id=str(i), group='layout', q=[None, [.02*i, 0., 0., 0., 0., .2]], wrist=rgb)
+            for i in range(6)]
+    train, holdout = markerless.split_poses(rows)
+    calls = []
+
+    def tracks(*_):
+        calls.append('diagnostics')
+        return []
+
+    monkeypatch.setattr(markerless, 'wrist_tracks', tracks)
+    _, report = markerless.fit_markerless(scene, tmp_path, tmp_path/'fit', rows)
+
+    assert not calls
+    assert report['train_indices'] == train and report['holdout_indices'] == holdout
+    assert report['wrist_tracks_count'] == 0
+
+
+def test_markerless_anchor_fit_is_independent_of_held_anchors_and_unobserved_train_frames(tmp_path, monkeypatch):
+    from real2sim_builder.calibration import markerless
+
+    scene = _rig(tmp_path)
+    camera = scene['cameras'][0]
+    camera['pose']['provenance'] = 'estimated'
+    optical = np.array([[x,y,z] for x in (-.12,.12) for y in (-.08,.09) for z in (.55,.68)])
+    pose = np.asarray(camera['pose']['value'])
+    world = optical @ pose[:3,:3].T + pose[:3,3]
+    k = np.asarray(camera['K']['value'])
+    pixels = optical[:,:2] / optical[:,2:3] * k.diagonal()[:2] + k[:2,2] + [8., -5.]
+    training = [dict(capture='train', world_m=xyz, uv_px=uv) for xyz,uv in zip(world,pixels,strict=True)]
+    holdout = [dict(anchor, capture='held') for anchor in training]
+    rows = [dict(id=name, group='layout') for name in ('train','held')]
+    monkeypatch.setattr(markerless, 'split_poses', lambda rows: ([0]+list(range(2,len(rows))),[1]))
+
+    first, report = markerless.fit_markerless(scene, tmp_path, tmp_path/'first', rows, anchors=training+holdout)
+    second, repeated = markerless.fit_markerless(scene, tmp_path, tmp_path/'second', rows+[dict(id='unused',group='layout')],
+                                                anchors=training+holdout*3)
+
+    assert report['signals']['anchors']['train_count'] == repeated['signals']['anchors']['train_count'] == 8
+    assert report['signals']['anchors']['holdout_count'] == 8 and repeated['signals']['anchors']['holdout_count'] == 24
+    np.testing.assert_allclose(first.side_delta, second.side_delta, atol=1e-12, rtol=0)
+    assert report['stages'] == repeated['stages']
+
+
 def test_capture_rows_excludes_only_the_unusable_camera(tmp_path,monkeypatch):
     from types import SimpleNamespace
     from PIL import Image

@@ -624,6 +624,7 @@ def isaac_physics_worker(project,candidate,folder,steps):
 def check(scene,root,mjcf,usd):
     from .project import world_pose,local_path,render_pose
     from .calibration.geometry import parts,mesh_data
+    from .cameras import mujoco_intrinsics
     failures=[];checks=[]
     def equal(name,actual,expected):
         a=np.asarray(actual);b=np.asarray(expected)
@@ -633,11 +634,16 @@ def check(scene,root,mjcf,usd):
     def pose(node):
         t=np.eye(4);t[:3,3]=np.fromstring(node.get('pos','0 0 0'),sep=' ')
         q=np.fromstring(node.get('quat','1 0 0 0'),sep=' ');t[:3,:3]=Rotation.from_quat(np.r_[q[1:],q[0]]).as_matrix();return t
+    def numeric_attribute(node, name):
+        try:
+            return [float(item) for item in node.get(name, '').split()]
+        except ValueError:
+            return []
     tree=ET.parse(mjcf).getroot();bodies={b.get('name'):b for b in tree.findall('worldbody/body')}
     ids={o['id'] for o in scene['objects']};truth('mujoco object IDs/count',set(bodies)==ids)
     meshes={m.get('name'):m for m in tree.findall('asset/mesh')}
     try:
-        from pxr import Usd,UsdGeom
+        from pxr import Usd,UsdGeom,UsdShade
     except ImportError:
         return {'status':'UNAVAILABLE','reason':'pxr USD bindings required for structural parity (Isaac runtime not required)', 'failures':failures}
     stage=Usd.Stage.Open(str(usd))
@@ -663,42 +669,71 @@ def check(scene,root,mjcf,usd):
         truth(name+' USD dynamic intent',bool(prim.GetAttribute('physics:rigidBodyEnabled').Get())==dynamic)
         expected_count=sum(len(parts(obj,f)) for f in ('visual','collision'))
         equal(name+' MJCF part count',len(body.findall('geom')),expected_count)
-        equal(name+' USD part count',len(list(prim.GetChildren())),expected_count)
+        library = obj.get('object_asset')
+        if library:
+            asset = local_path(root, scene['assets'][library['entry_asset']]['path'])
+            child = prim.GetChild('Asset')
+            declared = child.GetMetadata('references') if child else None
+            references = declared.GetAppliedItems() if declared else []
+            truth(name+' USD part count', [p.GetName() for p in prim.GetChildren()] == ['Asset'])
+            truth(name+' USD asset reference',
+                  len(references) == 1 and references[0].assetPath
+                  and (Path(usd).parent / references[0].assetPath).resolve() == asset.resolve()
+                  and str(references[0].primPath) == library['default_prim']
+                  and any(spec.layer.realPath and Path(spec.layer.realPath).resolve() == asset.resolve()
+                          and str(spec.path) == library['default_prim'] for spec in child.GetPrimStack()))
+        else:
+            equal(name+' USD part count',len(list(prim.GetChildren())),expected_count)
         for field in ('visual','collision'):
             for i,part in enumerate(parts(obj,field)):
                 label=name+'_'+field+'_'+str(i);node=body.find("geom[@name='"+label+"']")
-                sub=stage.GetPrimAtPath('/Scene/'+name+'/'+field+'_'+str(i))
-                if node is None or not sub: failures.append(label+' missing');continue
+                if node is None:failures.append(label+' MJCF part missing');continue
+                kind=part['type'];dims=part['dimensions']
                 equal(label+' MJCF local pose',pose(node),part['pose'])
-                expected=part['pose'].copy();kind=part['type'];dims=part['dimensions']
-                if kind=='box':expected[:3,:3]=expected[:3,:3]@np.diag(dims/2)
-                equal(label+' USD local pose/scale',np.asarray(UsdGeom.Xformable(sub).GetLocalTransformation()).T,expected)
-                truth(label+' primitive kind',node.get('type')==kind and sub.GetTypeName()=={'box':'Cube','sphere':'Sphere','cylinder':'Cylinder','mesh':'Mesh'}[kind])
+                truth(label+' MJCF primitive kind',node.get('type')==kind)
                 if kind in ('box','sphere','cylinder'):
                     expected_size=dims/2 if kind=='box' else [dims[0]/2] if kind=='sphere' else [dims[0]/2,dims[2]/2]
-                    equal(label+' MJCF dimensions',np.fromstring(node.get('size'),sep=' '),expected_size)
-                    if kind=='box':equal(label+' USD size',UsdGeom.Cube(sub).GetSizeAttr().Get(),2.)
-                    elif kind=='sphere':equal(label+' USD radius',UsdGeom.Sphere(sub).GetRadiusAttr().Get(),dims[0]/2)
-                    else:
-                        equal(label+' USD radius',UsdGeom.Cylinder(sub).GetRadiusAttr().Get(),dims[0]/2)
-                        equal(label+' USD height',UsdGeom.Cylinder(sub).GetHeightAttr().Get(),dims[2])
+                    equal(label+' MJCF dimensions',numeric_attribute(node, 'size'),expected_size)
                 else:
-                    mesh=meshes[node.get('mesh')];asset=local_path(root,scene['assets'][part['asset']]['path'])
-                    truth(label+' visual asset reference',(Path(mjcf).parent/mesh.get('file')).resolve()==asset)
-                    scale=part.get('scale',[1,1,1]);equal(label+' mesh scale',np.fromstring(mesh.get('scale','1 1 1'),sep=' '),scale)
-                    vertices,faces=mesh_data(asset);usdmesh=UsdGeom.Mesh(sub)
-                    equal(label+' USD mesh vertices',usdmesh.GetPointsAttr().Get(),vertices*np.asarray(scale))
-                    equal(label+' USD mesh faces',usdmesh.GetFaceVertexIndicesAttr().Get(),faces.ravel())
-                texture=obj['visual'].get('texture') if field=='visual' else None
+                    asset=local_path(root,scene['assets'][part['asset']]['path'])
+                    scale=part.get('scale',[1,1,1]);mesh=meshes.get(node.get('mesh'))
+                    truth(label+' MJCF mesh asset reference',mesh is not None and mesh.get('file') and
+                          (Path(mjcf).parent/mesh.get('file')).resolve()==asset.resolve())
+                    if mesh is not None:
+                        equal(label+' mesh scale',numeric_attribute(mesh, 'scale') if 'scale' in mesh.attrib else [1,1,1],scale)
+                texture=part.get('texture', obj['visual'].get('texture')) if field=='visual' else None
                 if texture:
                     material=tree.find("asset/material[@name='"+node.get('material','')+"']")
                     tex=tree.find("asset/texture[@name='"+material.get('texture','')+"']") if material is not None else None
                     expected_asset=local_path(root,scene['assets'][texture]['path'])
-                    truth(label+' MJCF texture reference',tex is not None and (Path(mjcf).parent/tex.get('file')).resolve()==expected_asset)
-                    shader=stage.GetPrimAtPath('/Scene/material_'+name+'/Image')
-                    usd_texture=shader.GetAttribute('inputs:file').Get() if shader else None
-                    truth(label+' USD texture reference',usd_texture is not None and (Path(usd).parent/usd_texture.path).resolve()==expected_asset)
+                    truth(label+' MJCF texture reference',tex is not None and tex.get('file') and
+                          (Path(mjcf).parent/tex.get('file')).resolve()==expected_asset.resolve())
                 truth(label+' collision meaning',(node.get('contype')=='1')==(field=='collision'))
+                if library:
+                    continue  # USD uses the exact authored Asset's separate Visual and Collision.
+                sub=prim.GetChild(field+'_'+str(i))
+                if not sub:failures.append(label+' USD part missing');continue
+                correct_kind=sub.GetTypeName()=={'box':'Cube','sphere':'Sphere','cylinder':'Cylinder','mesh':'Mesh'}[kind]
+                truth(label+' USD primitive kind', correct_kind)
+                if not correct_kind:continue
+                expected=part['pose'].copy()
+                if kind=='box':expected[:3,:3]=expected[:3,:3]@np.diag(dims/2)
+                equal(label+' USD local pose/scale',np.asarray(UsdGeom.Xformable(sub).GetLocalTransformation()).T,expected)
+                if kind=='box':equal(label+' USD size',UsdGeom.Cube(sub).GetSizeAttr().Get(),2.)
+                elif kind=='sphere':equal(label+' USD radius',UsdGeom.Sphere(sub).GetRadiusAttr().Get(),dims[0]/2)
+                elif kind=='cylinder':
+                    equal(label+' USD radius',UsdGeom.Cylinder(sub).GetRadiusAttr().Get(),dims[0]/2)
+                    equal(label+' USD height',UsdGeom.Cylinder(sub).GetHeightAttr().Get(),dims[2])
+                else:
+                    vertices,faces=mesh_data(asset);usdmesh=UsdGeom.Mesh(sub)
+                    equal(label+' USD mesh vertices',usdmesh.GetPointsAttr().Get(),vertices*np.asarray(scale))
+                    equal(label+' USD mesh faces',usdmesh.GetFaceVertexIndicesAttr().Get(),faces.ravel())
+                if texture:
+                    bound,_=UsdShade.MaterialBindingAPI(sub).ComputeBoundMaterial()
+                    shader=bound.GetPrim().GetChild('Image') if bound else None
+                    usd_texture=shader.GetAttribute('inputs:file').Get() if shader else None
+                    truth(label+' USD texture reference',usd_texture is not None and
+                          (Path(usd).parent/usd_texture.path).resolve()==expected_asset.resolve())
                 truth(label+' USD collision meaning',bool(sub.GetAttribute('physics:collisionEnabled').Get())==(field=='collision'))
     cameras={c.get('name'):c for c in tree.findall('worldbody/camera')}
     truth('camera IDs',set(cameras)=={c['id'] for c in scene['cameras']})
@@ -708,9 +743,11 @@ def check(scene,root,mjcf,usd):
         if node is None or not usd_cam:failures.append(name+' camera missing');continue
         equal(name+' MJCF camera pose',pose(node),render_pose(scene,c))
         equal(name+' USD camera pose',np.asarray(UsdGeom.Xformable(usd_cam).ComputeLocalToWorldTransform(Usd.TimeCode.Default())).T,render_pose(scene,c))
-        equal(name+' resolution',np.fromstring(node.get('resolution'),sep=' '),[w,h])
-        equal(name+' MJCF focal pixels',np.fromstring(node.get('focalpixel'),sep=' '),[k[0,0],k[1,1]])
-        equal(name+' MJCF principal pixels',np.fromstring(node.get('principalpixel'),sep=' '),[w/2-k[0,2],k[1,2]-h/2])
+        expected = mujoco_intrinsics(k, (w, h))
+        equal(name+' resolution',numeric_attribute(node, 'resolution'),[w,h])
+        equal(name+' MJCF sensor size',numeric_attribute(node, 'sensorsize'),[w,h])
+        equal(name+' MJCF focal pixels',numeric_attribute(node, 'focal'),expected[:2])
+        equal(name+' MJCF principal pixels',numeric_attribute(node, 'principal'),expected[2:])
         focal=usd_cam.GetFocalLengthAttr().Get();ha=usd_cam.GetHorizontalApertureAttr().Get();va=usd_cam.GetVerticalApertureAttr().Get()
         equal(name+' USD focal pixels',[w*focal/ha,h*focal/va],[k[0,0],k[1,1]])
         equal(name+' USD principal pixels',[w/2-usd_cam.GetHorizontalApertureOffsetAttr().Get()*w/ha,h/2+usd_cam.GetVerticalApertureOffsetAttr().Get()*h/va],[k[0,2],k[1,2]])

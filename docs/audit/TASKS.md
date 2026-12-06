@@ -102,7 +102,7 @@
   - [P0-06 학습 노트](STUDY_NOTES.md#p0-06--scene-제작-중단-저장-복구와-산출물-무결성)
 
 ### P0-07. Builder 구조 검증(`validation.check`), Export(`offwidth`, USD), 렌더러(Isaac/Blender) 및 캘리브레이션 버그 수정
-- [ ] **관련 Issue:** `BUG-006`, `BUG-027`, `BUG-028`, `BUG-029`, `BUG-030`, `BUG-031`, `BUG-032`, `BUG-051`
+- [x] **관련 Issue:** `BUG-006` ACCEPTED, `BUG-027` ACCEPTED, `BUG-028` ACCEPTED, `BUG-029` ACCEPTED, `BUG-030` ACCEPTED, `BUG-031` ACCEPTED, `BUG-032` ACCEPTED, `BUG-051` PARTIAL
 - **수정 대상 파일:**
   - `real2sim_builder/src/real2sim_builder/validation.py`
   - `real2sim_builder/src/real2sim_builder/reconstruction.py`
@@ -120,8 +120,10 @@
   - `real2sim_builder/src/real2sim_builder/ui_refit_inputs.py`
 - **선행 조건:** 없음
 - **완료 검증 테스트:**
-  - `python3 .agents/skills/verify-real2sim/scripts/check.py --quick native-export --quick initial-alignment --quick precision-alignment`
+  - `python3 .agents/skills/verify-real2sim/scripts/check.py --level quick native-export`를 실행하고 같은 방식으로 `initial-alignment`, `precision-alignment`를 각각 검사한다.
   - `python3 .agents/skills/verify-real2sim/scripts/check.py --test real2sim_builder/tests/test_builder_export.py --test real2sim_builder/tests/test_builder_calibration.py --test real2sim_builder/tests/test_capture_sensor_contract.py`
+  - QUICK 13건(2 / 8 / 3) 통과. 지정 3개 파일 83건을 포함해 집중 테스트 229건 통과. 실제 MuJoCo 1280×720 렌더, 실제 Blender 라벨, OpenUSD와 모의 Replicator의 카메라 교체를 확인했다.
+  - `BUG-051`의 Isaac 종료 순서 변경 제안은 설치된 Isaac Lab의 STOP 구독 해제 순서를 확인해 `REJECTED`로 판정했다. 나머지 세부 항목을 수정했다. [P0-07 학습 노트](STUDY_NOTES.md#p0-07--캡처-식별-카메라-검증과-native-렌더export)
 
 ### P0-08. 데이터 무결성·누수 차단·학습 안정성 수정 (`EXDEV`, `source_lineage`, `nonfinite_step`, 원자적 LeRobot 발행, 핸들/FPS/CFR/provenance)
 - [ ] **관련 Issue:** `BUG-017`, `BUG-018`, `BUG-019`, `BUG-020`, `BUG-048`, `BUG-049`

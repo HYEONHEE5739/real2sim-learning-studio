@@ -93,7 +93,7 @@ class RefitInputs(QWidget):
         for view in self.project.read_evidence(resolve=False)['images']:
             if view.get('snapshot_id') and view.get('capture_manifest'):
                 groups.setdefault(view['snapshot_id'], []).append(view)
-        checks = rechecked_blur_images(self.project, [v for key in sessions for v in groups.get(key, ())])
+        checks = rechecked_blur_images(self.project, [view for views in groups.values() for view in views])
         previous_checks = {}
         column = self.current.columnCount() - 1
         for key, (index, _) in sessions.items():

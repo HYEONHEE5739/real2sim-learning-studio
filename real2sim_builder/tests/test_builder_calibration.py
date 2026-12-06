@@ -225,6 +225,137 @@ def test_zero_distortion_rectification_is_idempotent(tmp_path,scene):
     undistort_evidence(p);assert p.signature()==before
 
 
+def test_rectification_leaves_unknown_distortion_and_raw_rgb_unchanged(tmp_path, scene):
+    from real2sim_builder.calibration.geometry import undistort_evidence
+    from PIL import Image
+
+    project = Project.create(tmp_path/'projects', 'unmeasured lens')
+    scene['cameras'][0]['distortion'] = value(None)
+    project.save_scene(scene)
+    source = tmp_path/'side.png'
+    Image.new('RGB', (160,120)).save(source)
+    row = add_image(project, source, 'side', 'train')
+    before = project.signature()
+
+    undistort_evidence(project)
+
+    assert project.signature() == before
+    assert project.evidence['images'][0]['path'] == row['path']
+    assert project.scene['cameras'][0]['distortion'] == value(None)
+
+
+@pytest.mark.parametrize('fitter', ['camera', 'object'])
+def test_camera_and_object_fit_leave_unsupported_unknown_distortion_unchanged(scene, fitter):
+    points = np.array([[x, y, z] for x in (-.02, .02) for y in (-.02, .02) for z in (-.01, .01)])
+    camera = scene['cameras'][0]
+    rows = [{'camera': 'side', 'object': 'block', 'point_m': point.tolist(), 'split': 'train',
+             'uv': project_point(scene, camera, {'object':'block','point_m':point.tolist()})[0].tolist()}
+            for point in points]
+    camera['distortion'] = value(None)
+    target = camera if fitter == 'camera' else scene['objects'][1]
+    target['pose'] = value(None)
+    before = copy.deepcopy(scene)
+
+    fitted, report = (fit_cameras if fitter == 'camera' else fit_geometry)(scene, rows)
+
+    assert scene == fitted == before and not report
+
+
+@pytest.mark.parametrize('wall', [0., -.002, float('nan'), .07])
+def test_container_parts_reject_invalid_wall_dimensions(scene, wall):
+    from real2sim_builder.calibration.geometry import parts
+
+    obj = scene['objects'][1]
+    obj['dimensions'] = value([.1, .1, .12], 'measured')
+    obj['collision'] = {'type': 'container', 'wall': value(wall, 'measured')}
+
+    with pytest.raises(ValueError, match='wall'):
+        parts(obj, 'collision')
+
+
+@pytest.mark.parametrize('target', ['intrinsics:camera', 'bootstrap:camera'])
+def test_static_images_without_measured_q_can_fit_fixed_camera(tmp_path, target):
+    project, scene = fixture(tmp_path)
+    evidence = project.read_evidence(resolve=False)
+    for row in evidence['images']:
+        row['q_measured'] = None
+    project.write_evidence(evidence)
+    pose = np.eye(4)
+    pose[:3,3] = [.03,-.015,.02]
+    scene['cameras'][0].update(pose=value(pose.tolist(), 'estimated'),
+                               K=value([[470,0,320],[0,400 if target.startswith('intrinsics') else 470,240],[0,0,1]], 'estimated'))
+    options = ({'variables':['fx'], 'bounds':{'fx':[350,520]}} if target.startswith('intrinsics')
+               else {'variables':['focal'], 'bounds':{'focal':[350,520]}, 'pnp_seed':False, 'aspect_ratio':1.})
+
+    result, report = fit(project, scene, target, options)
+
+    assert report['status'] == 'IMPROVED', report
+    assert result['cameras'][0]['K']['value'][0][0] == pytest.approx(400, abs=.01)
+    assert all(row['q_measured'] is None for row in project.evidence['images'])
+
+
+def test_missing_joint_measurements_cannot_supply_a_wrist_fit_pose(tmp_path):
+    project, scene = fixture(tmp_path, wrist=True)
+    evidence = project.read_evidence(resolve=False)
+    for row in evidence['images']:
+        row['q_measured'] = None
+    project.write_evidence(evidence)
+
+    fitted, report = fit(project, scene, 'bootstrap:camera', {'min_train_poses':1})
+
+    assert fitted == scene and report['status'] == 'NEEDS_MORE_DATA'
+
+
+def test_camera_pose_solver_checks_positive_depth_after_finite_intermediate_projection(scene, monkeypatch):
+    from types import SimpleNamespace
+    from real2sim_builder.calibration import camera as calibration
+
+    camera = scene['cameras'][0]
+    points = [[.1, .1, 0], [.1, -.1, 0], [-.1, .1, .1], [-.1, -.1, .2]]
+    camera['pose'] = value(np.eye(4).tolist(), 'estimated')
+    rows = [{'camera':'side', 'point_m':point, 'uv':[80,60]} for point in points]
+    before = copy.deepcopy(scene)
+
+    def solve(residual, x, **kwargs):
+        at_plane = np.asarray(residual(x))
+        assert np.isfinite(at_plane).all() and at_plane[2] > 0
+        return SimpleNamespace(x=x, jac=np.eye(6), cost=1., success=True)
+
+    monkeypatch.setattr(calibration, 'least_squares', solve)
+
+    fitted, report = fit_cameras(scene, rows)
+
+    assert fitted == scene == before
+    assert report[0]['decision'] == 'REJECTED'
+    assert 'depth' in report[0]['reason']
+
+
+def test_single_group_fit_rejects_nonpositive_training_depth(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from real2sim_builder.calibration import geometry
+
+    project, scene = fixture(tmp_path)
+    camera = scene['cameras'][0]
+    camera.update(pose=value(np.eye(4).tolist(), 'estimated'),
+                  K=value([[800,0,320],[0,400,240],[0,0,1]], 'estimated'))
+    evidence = project.read_evidence(resolve=False)
+    first = evidence['landmarks'][0]
+    first.update(point_m=[.01, 0., 0.], uv=[470,240])
+    project.write_evidence(evidence)
+
+    def solve(residual, x, **kwargs):
+        assert np.isfinite(residual(x)).all()
+        params = np.array([400.])
+        return SimpleNamespace(x=params, jac=np.ones((2,1)), fun=np.ones(2), success=True)
+
+    monkeypatch.setattr(geometry, 'least_squares', solve)
+
+    fitted, report = fit(project, scene, 'intrinsics:camera', {'variables':['fx'], 'bounds':{'fx':[350,900]}})
+
+    assert fitted == scene and report['status'] == 'REJECTED', report
+    assert report['train_after']['behind_camera'] == 1
+
+
 def test_passive_friction_identification_retains_measured_mass_requirement(scene,tmp_path):
     from real2sim_builder.calibration.physics import trajectory,fit
     scene['objects'][1]['physics']['mass_kg']=value(.12,'measured');scene['objects'][1]['physics']['friction']=value(.7,'measured')

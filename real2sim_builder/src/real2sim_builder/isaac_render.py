@@ -17,7 +17,7 @@ class IsaacRenderer:
         import omni.usd
         from .exporters.usd import export
         self.scene=copy.deepcopy(scene);self.cameras={};self.frames={};self.sim=None;self.stage=None;self.products=[];self.camera_product_paths={}
-        self.resolutions={c['id']:c['resolution']for c in scene['cameras']}
+        self.resolutions={}
         self.data_types=tuple(data_types)
         try:
             self.sim=sim.SimulationContext(sim.SimulationCfg(dt=1/30,device='cuda:0'))
@@ -71,6 +71,10 @@ class IsaacRenderer:
                 set_attr(shader,'inputs:diffuseColor',Gf.Vec3f(*(obj['color']['value']or[.5]*3)))
                 for field,default in(('roughness',.6),('metallic',0.)):
                     set_attr(shader,'inputs:'+field,float(obj.get('material',{}).get(field,{}).get('value',default)))
+        camera_views = {c['id']: c for c in scene['cameras']}
+        recreate_products = set(self.cameras) != set(camera_views)
+        if recreate_products:
+            self.release_cameras()
         self.raster_intrinsics = {}
         for camera in scene['cameras']:
             name=camera['id'];w,h=camera['resolution']
@@ -92,9 +96,8 @@ class IsaacRenderer:
             set_attr(name,'xformOp:transform',Gf.Matrix4d(*np.asarray(light['pose']['value']).T.ravel().tolist()))
             set_attr(name,'inputs:intensity',float(light['energy']['value']))
             set_attr(name,'inputs:color',Gf.Vec3f(*light['color']['value']))
-        self.camera_views={c['id']:c for c in scene['cameras']}
-        if set(self.cameras)!=set(self.camera_views):
-            self.release_cameras()
+        self.camera_views = camera_views
+        if recreate_products:
             import omni.replicator.core as rep
             for camera in scene['cameras']:
                 name=camera['id'];w,h=camera['resolution']
@@ -146,6 +149,7 @@ class IsaacRenderer:
         """Release requested view products, retaining compiled geometry/context."""
         from contextlib import ExitStack
         self.frames.clear()
+        self.resolutions.clear()
         cameras,self.cameras=self.cameras,{};products,self.products=self.products,[]
         paths,self.camera_product_paths=self.camera_product_paths,{}
         with ExitStack()as cleanup:
