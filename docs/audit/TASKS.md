@@ -1,0 +1,293 @@
+# Codebase Audit — Prioritized Execution Tasks (`TASKS.md`)
+
+- **기준 커밋 / 브랜치:** `6458b77` (`feat/agent-real2sim`)
+- **원칙:**
+  - 각 항목은 Codex가 독립적으로 수정·검증할 수 있는 단위로 구성함.
+  - 기존 데이터 포맷·외부 계약·라이브러리 버전을 유지하며, `AGENTS.md` 규칙에 따라 범위가 지정된 테스트(`.agents/skills/verify-real2sim/scripts/check.py`의 기능 키 또는 `--test 파일[::테스트]`)로 완료를 검증함.
+  - 실물 로봇 구동 및 외부 API/라이브 Codex 호출 없이 오프라인 픽스처·메모리 디바이스로 검증함.
+
+---
+
+## P0 — 실물 안전 · 데이터 손상 · 명백한 버그 (`BUG-*`)
+
+### P0-01. 실물 로봇 Teleoperation 안전 게이트 보강 (URDF unwrap 반전, 무램프 점프, 부분 캘리브레이션 차단)
+- [ ] **관련 Issue:** `BUG-001`, `BUG-002`, `BUG-007`
+- **수정 대상 파일:**
+  - `robot_learning_workbench/src/robot_learning_workbench/robot/calibration.py`
+  - `robot_learning_workbench/src/robot_learning_workbench/robot/supervised.py`
+  - `robot_learning_workbench/src/robot_learning_workbench/robot/session_devices.py`
+  - `robot_learning_workbench/src/robot_learning_workbench/robot/real_sim.py`
+- **선행 조건:** 없음
+- **완료 검증 테스트:**
+  - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_precision_calibration.py --test robot_learning_workbench/tests/test_teleoperation.py --test robot_learning_workbench/tests/test_teleop_contract.py`
+  - 신규 회귀 테스트 포함: `wrist_roll` `anchor_raw=-30°`에서 `+161°` 입력 시 반대 극한 반전 방지, 초기 편차 초과/급변위 슬루 제한, 5축 부분 프로필 시작 거부.
+
+### P0-02. E-Stop/취소/예외 시 안전 정지·토크 소유 추적 및 `PolicyActuation` 스텝 교집합 개선
+- [ ] **관련 Issue:** `BUG-003`, `BUG-008`
+- **수정 대상 파일:**
+  - `robot_learning_workbench/src/robot_learning_workbench/robot/devices.py`
+  - `robot_learning_workbench/src/robot_learning_workbench/robot/supervised.py`
+  - `robot_learning_workbench/src/robot_learning_workbench/robot/live.py`
+- **선행 조건:** `P0-01`과 동일 파일(`supervised.py`) 수정 → 순차 진행 권장
+- **완료 검증 테스트:**
+  - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_robot_lifecycle.py --test robot_learning_workbench/tests/test_supervised_session.py --test robot_learning_workbench/tests/test_position_saturation.py`
+  - 신규 회귀 테스트 포함: 토크 인가 직후 실패 시 능동 정지(`Goal_Position=Present_Position`)/안전 해제 및 `torque_commands` 집계, 중력 처짐(0.04 rad) 하 `PolicyActuation.send()` 정상 수렴.
+
+### P0-03. 실물 정책 30Hz 주기 보정, `gripper_trial`/`offline` 왜곡 보정, 추론 스레드 및 녹화 정리
+- [ ] **관련 Issue:** `BUG-009`, `BUG-010`, `BUG-013`, `BUG-014`
+- **수정 대상 파일:**
+  - `robot_learning_workbench/src/robot_learning_workbench/robot/live.py`
+  - `robot_learning_workbench/src/robot_learning_workbench/robot/offline.py`
+  - `robot_learning_workbench/src/robot_learning_workbench/robot/devices.py`
+- **선행 조건:** `P0-02` 이후 진행 권장 (`live.py`, `devices.py` 충돌 방지)
+- **완료 검증 테스트:**
+  - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_robot_lifecycle.py --test robot_learning_workbench/tests/test_robot_offline_stages.py`
+  - 신규 회귀 테스트 포함: `CameraReader.close()` 스레드 생존 중 `disconnect()` 미호출, `execute=True` ~30Hz 주기 유지, `gripper_trial()` `rectify_rgb` 및 200ms 신선도 검사, `BaseException` 시 `recording.close()` 호출.
+
+### P0-04. P2 프로필 일관성 수정 (Workbench `pipeline_profile`, System ID `load_rig`, ROS 2 `/tf` & LeRobot 크래시, `sim_to_real` 수렴)
+- [ ] **관련 Issue:** `BUG-011`, `BUG-012`, `BUG-034`, `BUG-039`, `BUG-040`
+- **수정 대상 파일:**
+  - `robot_learning_workbench/src/robot_learning_workbench/robot/effective_profile.py`
+  - `robot_learning_workbench/src/robot_learning_workbench/robot/configuration.py`
+  - `robot_learning_workbench/src/robot_learning_workbench/robot/live.py`
+  - `robot_learning_workbench/src/robot_learning_workbench/robot/offline.py`
+  - `robot_learning_workbench/src/robot_learning_workbench/data/review.py`
+  - `adapters/system_id/mujoco_replay.py`
+  - `adapters/ros2/export_episode.py`
+- **선행 조건:** 없음 (`P0-03`과 `live.py`/`offline.py` 병합 주의)
+- **완료 검증 테스트:**
+  - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_pipeline_effective_calibration.py --test robot_learning_workbench/tests/test_system_id.py --test robot_learning_workbench/tests/test_ros2_bridge.py --test robot_learning_workbench/tests/test_robot_offline_stages.py`
+
+### P0-05. 250ms 이벤트 스로틀링 정합성 (세션 `tick` 누락 해소 + UI 수동 어노테이션 `step`/`mark` 동기화)
+- [ ] **관련 Issue:** `BUG-015`, `BUG-016`
+- **수정 대상 파일:**
+  - `robot_learning_workbench/src/robot_learning_workbench/robot/session.py`
+  - `robot_learning_workbench/src/robot_learning_workbench/robot/scene_observation.py`
+  - `robot_learning_workbench/src/robot_learning_workbench/robot/precision.py`
+  - `robot_learning_workbench/src/robot_learning_workbench/run.py`
+  - `robot_learning_workbench/src/robot_learning_workbench/ui/workflow.py`
+- **선행 조건:** 없음
+- **완료 검증 테스트:**
+  - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_worker_protocol.py --test robot_learning_workbench/tests/test_session_runtime.py --test robot_learning_workbench/tests/test_step_command_conflicts.py --test robot_learning_workbench/tests/test_ui_contracts.py`
+
+### P0-06. Agent Workspace Stop 무시(`InterruptedError`) 및 Replay 영수증 선기록 Bricking 수정
+- [ ] **관련 Issue:** `BUG-004`, `BUG-005`, `BUG-026`, `BUG-050`
+- **수정 대상 파일:**
+  - `real2sim_builder/src/real2sim_builder/agent_workspace.py`
+  - `real2sim_builder/src/real2sim_builder/codex_cli.py`
+  - `real2sim_builder/src/real2sim_builder/evidence.py`
+  - `real2sim_builder/src/real2sim_builder/project.py`
+  - `real2sim_builder/src/real2sim_builder/visual_evidence.py`
+  - `real2sim_builder/src/real2sim_builder/candidate.py`
+  - `real2sim_builder/src/real2sim_builder/initialization.py`
+  - `real2sim_builder/src/real2sim_builder/files.py`
+  - `real2sim_builder/src/real2sim_builder/object_assets.py`
+  - `real2sim_builder/src/real2sim_builder/cli.py`
+- **선행 조건:** 없음
+- **완료 검증 테스트:**
+  - `python3 .agents/skills/verify-real2sim/scripts/check.py --quick agent-reconstruction`
+  - `python3 .agents/skills/verify-real2sim/scripts/check.py --test real2sim_builder/tests/test_agent_workspace.py --test real2sim_builder/tests/test_codex_cli.py --test real2sim_builder/tests/test_object_assets.py`
+
+### P0-07. Builder 구조 검증(`validation.check`), Export(`offwidth`, USD), 렌더러(Isaac/Blender) 및 캘리브레이션 버그 수정
+- [ ] **관련 Issue:** `BUG-006`, `BUG-027`, `BUG-028`, `BUG-029`, `BUG-030`, `BUG-031`, `BUG-032`, `BUG-051`
+- **수정 대상 파일:**
+  - `real2sim_builder/src/real2sim_builder/validation.py`
+  - `real2sim_builder/src/real2sim_builder/reconstruction.py`
+  - `real2sim_builder/src/real2sim_builder/capture.py`
+  - `real2sim_builder/src/real2sim_builder/observations.py`
+  - `real2sim_builder/src/real2sim_builder/cli.py`
+  - `real2sim_builder/src/real2sim_builder/calibration/markerless.py`
+  - `real2sim_builder/src/real2sim_builder/calibration/geometry.py`
+  - `real2sim_builder/src/real2sim_builder/calibration/camera.py`
+  - `real2sim_builder/src/real2sim_builder/isaac_render.py`
+  - `real2sim_builder/src/real2sim_builder/rendering.py`
+  - `real2sim_builder/src/real2sim_builder/exporters/mjcf_articulation.py`
+  - `real2sim_builder/src/real2sim_builder/exporters/usd.py`
+  - `real2sim_builder/src/real2sim_builder/export.py`
+  - `real2sim_builder/src/real2sim_builder/ui_refit_inputs.py`
+- **선행 조건:** 없음
+- **완료 검증 테스트:**
+  - `python3 .agents/skills/verify-real2sim/scripts/check.py --quick native-export --quick initial-alignment --quick precision-alignment`
+  - `python3 .agents/skills/verify-real2sim/scripts/check.py --test real2sim_builder/tests/test_builder_export.py --test real2sim_builder/tests/test_builder_calibration.py --test real2sim_builder/tests/test_capture_sensor_contract.py`
+
+### P0-08. 데이터 무결성·누수 차단·학습 안정성 수정 (`EXDEV`, `source_lineage`, `nonfinite_step`, 원자적 LeRobot 발행, 핸들/FPS/CFR/provenance)
+- [ ] **관련 Issue:** `BUG-017`, `BUG-018`, `BUG-019`, `BUG-020`, `BUG-048`, `BUG-049`
+- **수정 대상 파일:**
+  - `robot_learning_workbench/src/robot_learning_workbench/data/real_evaluation.py`
+  - `robot_learning_workbench/src/robot_learning_workbench/data/native.py`
+  - `robot_learning_workbench/src/robot_learning_workbench/data/lerobot.py`
+  - `robot_learning_workbench/src/robot_learning_workbench/data/curation.py`
+  - `robot_learning_workbench/src/robot_learning_workbench/data/review.py`
+  - `robot_learning_workbench/src/robot_learning_workbench/data/quality.py`
+  - `robot_learning_workbench/src/robot_learning_workbench/data/validation.py`
+  - `robot_learning_workbench/src/robot_learning_workbench/data/revisions.py`
+  - `robot_learning_workbench/src/robot_learning_workbench/learning/validate.py`
+  - `robot_learning_workbench/src/robot_learning_workbench/learning/train.py`
+- **선행 조건:** 없음
+- **완료 검증 테스트:**
+  - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_validation_episode_lineage.py --test robot_learning_workbench/tests/test_training_resume.py --test robot_learning_workbench/tests/test_split_revision_datasets.py --test robot_learning_workbench/tests/test_quality_target_identity.py`
+
+### P0-09. Isaac/MuJoCo 시뮬레이션 엔진·Run·Recipe 버그 및 패리티 수정
+- [ ] **관련 Issue:** `BUG-021`, `BUG-022`, `BUG-023`, `BUG-024`, `BUG-025`, `BUG-043`, `BUG-044`, `BUG-045`, `BUG-046`, `BUG-047`
+- **수정 대상 파일:**
+  - `robot_learning_workbench/src/robot_learning_workbench/engines/isaac/{datagen,evaluation,source,annotation}.py`
+  - `robot_learning_workbench/src/robot_learning_workbench/engines/mujoco/{source,evaluation,placement_worker}.py`
+  - `robot_learning_workbench/src/robot_learning_workbench/data/recording.py`
+  - `robot_learning_workbench/src/robot_learning_workbench/tasks/{pick_place,evaluation,placement,registry}.py`
+  - `robot_learning_workbench/src/robot_learning_workbench/run.py`
+  - `robot_learning_workbench/src/robot_learning_workbench/recipe.py`
+  - `robot_learning_workbench/src/robot_learning_workbench/scene_migration.py`
+- **선행 조건:** `P0-05`와 `run.py` 병합 주의
+- **완료 검증 테스트:**
+  - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_simulation_evaluation.py --test robot_learning_workbench/tests/test_task_objects.py --test robot_learning_workbench/tests/test_pick_place.py --test robot_learning_workbench/tests/test_recipe_preparation.py --test robot_learning_workbench/tests/test_run_claims.py --test robot_learning_workbench/tests/test_worker_exit_status.py --test robot_learning_workbench/tests/test_scene_migration.py`
+
+### P0-10. `scene_contract`, 패키징 의존성, ROS 2 `rosbag_bridge`, SimVLA `image_mask` 및 로봇 세션 핸들 정리
+- [ ] **관련 Issue:** `BUG-033`, `BUG-035`, `BUG-041`, `BUG-042`, `BUG-052`
+- **수정 대상 파일:**
+  - `scene_contract/src/scene_contract/{naming,container_geometry,package}.py`
+  - `real2sim_builder/src/real2sim_builder/ui.py`
+  - `robot_learning_workbench/pyproject.toml`
+  - `adapters/ros2/rosbag_bridge.py`
+  - `lerobot_policy_simvla/src/lerobot_policy_simvla/upstream/{flow_v1,flow_v2}.py`
+  - `robot_learning_workbench/src/robot_learning_workbench/robot/{render_transport,render_worker,session,real_sim,teleop_loop,sdk_calibration,scene_observation,devices}.py`
+- **선행 조건:** `P0-05` 이후 `session.py`/`scene_observation.py` 순차 진행 권장
+- **완료 검증 테스트:**
+  - `python3 .agents/skills/verify-real2sim/scripts/check.py --test scene_contract/tests/test_storage_names.py --test scene_contract/tests/test_container_geometry.py --test scene_contract/tests/test_scene_package.py --test robot_learning_workbench/tests/test_ros2_bridge.py --test robot_learning_workbench/tests/test_simvla_policy.py --test robot_learning_workbench/tests/test_sdk_setup.py --test robot_learning_workbench/tests/test_session_runtime.py`
+
+### P0-11. Qt Studio UI 크래시·교착·리소스 누수·상태 고착 일괄 수정
+- [ ] **관련 Issue:** `BUG-036`, `BUG-037`, `BUG-038`, `BUG-053`
+- **수정 대상 파일:**
+  - `robot_learning_workbench/src/robot_learning_workbench/ui/{app,session_client,session_page,real_sim_page,object_library,scene_inputs,workflow,snapshot_table,pipeline_settings,curation,review_client,review_worker,source_settings,source_page,recipe_editor,device_setup,plots}.py`
+- **선행 조건:** `P0-05`와 `ui/workflow.py` 순차 진행 권장
+- **완료 검증 테스트:**
+  - `python3 .agents/skills/verify-real2sim/scripts/check.py --quick ui-integration`
+  - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_workbench_window.py --test robot_learning_workbench/tests/test_ui_contracts.py --test robot_learning_workbench/tests/test_source_safety_ui.py --test robot_learning_workbench/tests/test_scene_prepare_autosave.py --test robot_learning_workbench/tests/test_real_sim_page.py --test robot_learning_workbench/tests/test_precision_ui.py`
+
+---
+
+## P1 — 확인된 성능 병목 · 리소스 누수 (`PERF-*`)
+
+### P1-01. MuJoCo `mujoco.Renderer`/EGL 슬롯 재사용 + 순수 FK `mj_kinematics` 전환 + IK/메시 핫루프 최적화
+- [ ] **관련 Issue:** `PERF-001`, `PERF-014`
+- **수정 대상 파일:**
+  - `robot_learning_workbench/src/robot_learning_workbench/engines/mujoco/{source,annotation,datagen,evaluation}.py`
+  - `robot_learning_workbench/src/robot_learning_workbench/generation/mimic.py`
+  - `robot_learning_workbench/src/robot_learning_workbench/tasks/placement.py`
+  - `real2sim_builder/src/real2sim_builder/validation.py`
+- **선행 조건:** `P0-09` 완료 권장
+- **완료 검증 테스트:**
+  - `python3 .agents/skills/verify-real2sim/scripts/check.py --quick native-simulation --test robot_learning_workbench/tests/test_simulation_evaluation.py --test robot_learning_workbench/tests/test_placement.py`
+
+### P1-02. Isaac 스텝 루프 GPU→CPU 동기화 스톰 제거, 비관측 RGB 복사 스킵, 리셋 중복 제거
+- [ ] **관련 Issue:** `PERF-002`, `PERF-014`
+- **수정 대상 파일:**
+  - `robot_learning_workbench/src/robot_learning_workbench/engines/isaac/{state,annotation,mdp,env_cfg,source,datagen,evaluation}.py`
+  - `robot_learning_workbench/src/robot_learning_workbench/tasks/pick_place.py`
+- **선행 조건:** `P0-09` 완료 권장
+- **완료 검증 테스트:**
+  - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_pick_place.py --test robot_learning_workbench/tests/test_simulation_evaluation.py`
+
+### P1-03. SimVLA 학습/추론 CUDA 동기화·CPU EMA 병목·VRAM 메가배치 해소 및 정책 추론 디바이스/동기화 개선
+- [ ] **관련 Issue:** `PERF-003`, `PERF-004`, `PERF-017` (실측 후 배치 추론 여부 결정), `PERF-018`
+- **수정 대상 파일:**
+  - `lerobot_policy_simvla/src/lerobot_policy_simvla/upstream/{flow_v1,flow_v2}.py`
+  - `lerobot_policy_simvla/src/lerobot_policy_simvla/{modeling_simvla,train}.py`
+  - `robot_learning_workbench/src/robot_learning_workbench/learning/{policy,validate}.py`
+- **선행 조건:** `P0-10` (`flow_v1`/`flow_v2` `image_mask` 수정) 완료
+- **완료 검증 테스트:**
+  - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_simvla_policy.py --test robot_learning_workbench/tests/test_policy_requested_device.py --test robot_learning_workbench/tests/test_policy_contract.py`
+
+### P1-04. 실시간 Teleoperation 핫루프 해싱/SysFS 제거, 카메라/프리뷰 중복 복사 제거, `run.py` 멀티-env `fsync` 병합
+- [ ] **관련 Issue:** `PERF-005`, `PERF-013`, `PERF-015` (카메라/프리뷰 구간)
+- **수정 대상 파일:**
+  - `robot_learning_workbench/src/robot_learning_workbench/robot/{supervised,devices,calibration,render_transport}.py`
+  - `robot_learning_workbench/src/robot_learning_workbench/run.py`
+- **선행 조건:** `P0-01`, `P0-05` 완료
+- **완료 검증 테스트:**
+  - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_teleop_cadence.py --test robot_learning_workbench/tests/test_worker_protocol.py --test robot_learning_workbench/tests/test_session_runtime.py`
+
+### P1-05. 데이터 I/O 최적화 ($O(N^2)$ 카탈로그 재스캔 제거, LeRobot 비디오 seek, HDF5 재오픈 제거, `quality.py` 벡터화)
+- [ ] **관련 Issue:** `PERF-006`, `PERF-007`, `PERF-015` (데이터 구간)
+- **수정 대상 파일:**
+  - `robot_learning_workbench/src/robot_learning_workbench/data/{publication,native,lerobot,curation,review,quality,validation}.py`
+- **선행 조건:** `P0-08` 완료
+- **완료 검증 테스트:**
+  - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_quality_target_identity.py --test robot_learning_workbench/tests/test_split_revision_datasets.py --test robot_learning_workbench/tests/test_validation_episode_lineage.py`
+
+### P1-06. Real2Sim Builder 성능 최적화 (`_workspace_files` 가지치기, `codex_cli` 배치 flush, 렌더/FK/검증 캐싱, ROS 2/Scene Package 중복 읽기 제거)
+- [ ] **관련 Issue:** `PERF-008`, `PERF-009`, `PERF-010`, `PERF-016`, `PERF-018`
+- **수정 대상 파일:**
+  - `real2sim_builder/src/real2sim_builder/{agent_workspace,codex_cli,rendering,isaac_render,reconstruction,automation,capture,project,scene,export,cameras}.py`
+  - `real2sim_builder/src/real2sim_builder/calibration/{geometry,markerless}.py`
+  - `adapters/ros2/export_episode.py`
+  - `scene_contract/src/scene_contract/package.py`
+- **선행 조건:** `P0-06`, `P0-07` 완료
+- **완료 검증 테스트:**
+  - `python3 .agents/skills/verify-real2sim/scripts/check.py --quick agent-reconstruction --quick native-export --test scene_contract/tests/test_scene_package.py --test robot_learning_workbench/tests/test_ros2_bridge.py`
+
+### P1-07. Qt Studio & Builder UI 메인 스레드 블로킹 및 유휴 타이머 최적화
+- [ ] **관련 Issue:** `PERF-011`, `PERF-012`, `PERF-017` (`ReviewPlot`/`PlacementEditor`)
+- **수정 대상 파일:**
+  - `robot_learning_workbench/src/robot_learning_workbench/ui/{workflow,session_client,real_sim_page,snapshot_table,asset_viewport,collision_wireframe,session_results,learning,pipeline_settings,device_setup,review_client,dataset_input,plots,placement_editor}.py`
+  - `real2sim_builder/src/real2sim_builder/{ui,ui_refit_inputs}.py`
+- **선행 조건:** `P0-11` 완료
+- **완료 검증 테스트:**
+  - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_scene_selection_performance.py --test robot_learning_workbench/tests/test_workbench_window.py --test robot_learning_workbench/tests/test_placement_editor.py`
+
+---
+
+## P2 — 점진적 모듈화 · 중복 제거 (`ARCH-*`)
+
+### P2-01. `real2sim_builder` ↔ `robot_learning_workbench` 양방향 순환 의존성 해소
+- [ ] **관련 Issue:** `ARCH-001`
+- **수정 대상 파일:**
+  - `scene_contract/src/scene_contract/` (신규 소형 계약 모듈: SO-101 `JOINTS`, URDF 해석, P2 `EffectiveJointCalibration`/`GravityTorques`/`PrecisionMapper` 순수 수학 이관)
+  - `robot_learning_workbench/src/robot_learning_workbench/robot/{calibration,effective_profile}.py` (하위 호환 re-export 유지)
+  - `real2sim_builder/src/real2sim_builder/{agent_workspace,automation,capture,export,registration,calibration/markerless,calibration/side_lock,exporters/mjcf,exporters/mjcf_articulation}.py`
+- **선행 조건:** `P0-04`, `P0-06`, `P0-07` 완료
+- **완료 검증 테스트:**
+  - AST 정적 검사로 `real2sim_builder -> robot_learning_workbench` import 0건 확인
+  - `python3 .agents/skills/verify-real2sim/scripts/check.py --quick agent-reconstruction --quick native-export --test scene_contract/tests/test_scene_package.py --test robot_learning_workbench/tests/test_pipeline_effective_calibration.py`
+
+### P2-02. MuJoCo ↔ Isaac 공통 단계 헬퍼 추출로 엔진 패리티 구조화
+- [ ] **관련 Issue:** `ARCH-002`
+- **수정 대상 파일:**
+  - `robot_learning_workbench/src/robot_learning_workbench/engines/common.py` (신규)
+  - `robot_learning_workbench/src/robot_learning_workbench/engines/mujoco/{source,annotation,datagen,evaluation}.py`
+  - `robot_learning_workbench/src/robot_learning_workbench/engines/isaac/{source,annotation,datagen,evaluation}.py`
+  - `robot_learning_workbench/src/robot_learning_workbench/recipe.py` (`code_names` 반영)
+- **선행 조건:** `P0-09`, `P1-01`, `P1-02` 완료
+- **완료 검증 테스트:**
+  - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_simulation_evaluation.py --test robot_learning_workbench/tests/test_recipe_preparation.py --test robot_learning_workbench/tests/test_random_workspace.py`
+
+### P2-03. 거대 God-Module 점진 분리 (`agent_workspace`, `rendering`, `run`, `recipe`, `tasks/placement`)
+- [ ] **관련 Issue:** `ARCH-003`
+- **수정 대상 파일:**
+  - `real2sim_builder/src/real2sim_builder/{agent_workspace,automation,visual_evidence,rendering}.py` (+ 추출 모듈 `fitting_scores.py`, `workspace_inputs.py`, `submission_compiler.py`)
+  - `robot_learning_workbench/src/robot_learning_workbench/{run,recipe,tasks/placement}.py` (+ 추출 모듈 `ipc.py`, `preview.py`, `tasks/geometry2d.py`)
+- **선행 조건:** `P0-06`, `P0-09`, `P1-06` 완료 (기존 public 심볼 re-export 유지)
+- **완료 검증 테스트:**
+  - `python3 .agents/skills/verify-real2sim/scripts/check.py --quick agent-reconstruction --test robot_learning_workbench/tests/test_worker_protocol.py --test robot_learning_workbench/tests/test_recipe.py --test robot_learning_workbench/tests/test_placement.py`
+
+### P2-04. UI-도메인 결합 완화 및 중복 유틸·세션·RPC 클라이언트 통합
+- [ ] **관련 Issue:** `ARCH-004`, `ARCH-006`
+- **수정 대상 파일:**
+  - `robot_learning_workbench/src/robot_learning_workbench/ui/{recipe_editor,jobs,operations,pipeline_settings,source_settings,session_page,real_sim_page,review_client,placement_editor}.py`
+  - `robot_learning_workbench/src/robot_learning_workbench/robot/{session,real_sim,session_devices,scene_observation,live}.py`
+  - `real2sim_builder/src/real2sim_builder/{files,observations,project,scene,object_assets,capture,capture_archive,visual_evidence,exporters/mjcf,exporters/mjcf_articulation}.py`
+  - `adapters/{ros2/contract.py,system_id/records.py}`
+- **선행 조건:** `P0-11`, `P1-07` 완료
+- **완료 검증 테스트:**
+  - `python3 .agents/skills/verify-real2sim/scripts/check.py --quick ui-integration --test robot_learning_workbench/tests/test_workbench_window.py --test robot_learning_workbench/tests/test_pipeline_selection_sync.py --test robot_learning_workbench/tests/test_ros2_bridge.py --test robot_learning_workbench/tests/test_system_id.py`
+
+### P2-05. `data/` 레이어 경계 정리, SimVLA v1/v2 중복 통합, `adapters/ros2` 패키지화 및 데드 코드 정리
+- [ ] **관련 Issue:** `ARCH-005`, `ARCH-007`, `ARCH-008`, `ARCH-009`
+- **수정 대상 파일:**
+  - `robot_learning_workbench/src/robot_learning_workbench/data/{native,lerobot,curation,lineage,recording,real_evaluation}.py` (+ `io_primitives.py`, `video_io.py`)
+  - `robot_learning_workbench/src/robot_learning_workbench/learning/smol_compat.py`
+  - `lerobot_policy_simvla/src/lerobot_policy_simvla/upstream/{transformer_v1,transformer_v2,flow_v1,flow_v2}.py` (`state_dict` 키 불변 유지)
+  - `adapters/ros2/{__init__.py,export_episode.py,rosbag_bridge.py}`
+  - `ARCH-009` 확정 데드 코드 대상 파일 (`candidate.py`, `capture_archive.py` 등)
+- **선행 조건:** `P0-08`, `P1-03`, `P1-05` 완료
+- **완료 검증 테스트:**
+  - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_simvla_policy.py --test robot_learning_workbench/tests/test_smol_compat.py --test robot_learning_workbench/tests/test_validation_episode_lineage.py --test robot_learning_workbench/tests/test_ros2_bridge.py`

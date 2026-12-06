@@ -1,0 +1,23 @@
+{
+  "mujoco-head-vs-phase3": {
+    "obs/policy/joint_pos": 9.786434396197308e-07,
+    "joint_targets": 1.430511474609375e-06,
+    "commands/applied_joint_rad": 1.430511474609375e-06,
+    "states/task_success": 0.0,
+    "states/physics_timestamp": 0.0
+  },
+  "isaac-head-repeat": {
+    "obs/policy/joint_pos": 0.0014812946319580078,
+    "joint_targets": 0.002044081687927246,
+    "commands/applied_joint_rad": 0.002044081687927246,
+    "states/task_success": 0.0,
+    "states/physics_timestamp": 0.0
+  },
+  "isaac-head-vs-phase3": {
+    "obs/policy/joint_pos": 0.0030417442321777344,
+    "joint_targets": 0.0033779144287109375,
+    "commands/applied_joint_rad": 0.0033779144287109375,
+    "states/task_success": 0.0,
+    "states/physics_timestamp": 0.0
+  }
+}

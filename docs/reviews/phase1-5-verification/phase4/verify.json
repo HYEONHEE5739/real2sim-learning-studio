@@ -1,0 +1,117 @@
+{
+  "ok": true,
+  "clock": {
+    "ros_epoch": "episode_relative_rebased",
+    "source": "recorded_simulation_control_time",
+    "camera_fallback": "row_joint_stamp_for_unavailable_source_stamp",
+    "bag_order": "joint_row_time"
+  },
+  "source": {
+    "dataset": {
+      "dataset_id": "80d71a9e31aa41d8aceb804a94252013",
+      "metadata_sha256": "3b5441f78fb18ddc184577d6944450f6da19af29bc953f4e05784d096e6021c3"
+    },
+    "scene": {
+      "scene_id": "project_ebc58cd4b861484ba63a2d47622877b0",
+      "revision": "refit_001-cup-ids",
+      "manifest_sha256": "87dceb9d30ebedebb17468f8512160b52dacd9966c7468db790f1b881fb5492b"
+    },
+    "episode": "source-1",
+    "urdf_sha256": "c5d8128a0b5a9ef531ae91ca80764f4658c8f95a892a61c7446f0a52bac22272",
+    "calibration_profile": {
+      "name": "P2",
+      "sha256": "58c948e6f4e7e45d43df77e6e41b6e5691969a62cb2f086481c7addd67906d49"
+    }
+  },
+  "recorded_eef_max_delta_m": 7.449244329903595e-09,
+  "recorded_eef_max_angle_rad": 1.722598791178342e-08,
+  "tolerance_ms": 20.0,
+  "topic_counts": {
+    "/robot_description": 1,
+    "/tf_static": 1,
+    "/joint_states": 60,
+    "/tf": 60,
+    "/side/image": 60,
+    "/side/camera_info": 60,
+    "/wrist/image": 60,
+    "/wrist/camera_info": 60
+  },
+  "timing": {
+    "/joint_states": {
+      "expected_frames": 60,
+      "received_frames": 60,
+      "missing_frames": 0,
+      "missing_rate": 0.0,
+      "duplicate_rows": 0,
+      "unexpected_rows": 0,
+      "stamp_mismatches": 0,
+      "unavailable_source_stamps": 0,
+      "nonincreasing_stamps": 0,
+      "median_signed_skew_ms": 0.0,
+      "p95_abs_skew_ms": 0.0,
+      "max_abs_skew_ms": 0.0,
+      "out_of_tolerance": 0
+    },
+    "/side/image": {
+      "expected_frames": 60,
+      "received_frames": 60,
+      "missing_frames": 0,
+      "missing_rate": 0.0,
+      "duplicate_rows": 0,
+      "unexpected_rows": 0,
+      "stamp_mismatches": 0,
+      "unavailable_source_stamps": 0,
+      "nonincreasing_stamps": 0,
+      "median_signed_skew_ms": 0.0,
+      "p95_abs_skew_ms": 0.0,
+      "max_abs_skew_ms": 0.0,
+      "out_of_tolerance": 0
+    },
+    "/wrist/image": {
+      "expected_frames": 60,
+      "received_frames": 60,
+      "missing_frames": 0,
+      "missing_rate": 0.0,
+      "duplicate_rows": 0,
+      "unexpected_rows": 0,
+      "stamp_mismatches": 0,
+      "unavailable_source_stamps": 0,
+      "nonincreasing_stamps": 0,
+      "median_signed_skew_ms": 0.0,
+      "p95_abs_skew_ms": 0.0,
+      "max_abs_skew_ms": 0.0,
+      "out_of_tolerance": 0
+    },
+    "/side/camera_info": {
+      "expected_frames": 60,
+      "received_frames": 60,
+      "missing_frames": 0,
+      "missing_rate": 0.0,
+      "duplicate_rows": 0,
+      "unexpected_rows": 0,
+      "stamp_mismatches": 0,
+      "unavailable_source_stamps": 0,
+      "nonincreasing_stamps": 0,
+      "median_signed_skew_ms": 0.0,
+      "p95_abs_skew_ms": 0.0,
+      "max_abs_skew_ms": 0.0,
+      "out_of_tolerance": 0
+    },
+    "/wrist/camera_info": {
+      "expected_frames": 60,
+      "received_frames": 60,
+      "missing_frames": 0,
+      "missing_rate": 0.0,
+      "duplicate_rows": 0,
+      "unexpected_rows": 0,
+      "stamp_mismatches": 0,
+      "unavailable_source_stamps": 0,
+      "nonincreasing_stamps": 0,
+      "median_signed_skew_ms": 0.0,
+      "p95_abs_skew_ms": 0.0,
+      "max_abs_skew_ms": 0.0,
+      "out_of_tolerance": 0
+    }
+  },
+  "issues": {}
+}

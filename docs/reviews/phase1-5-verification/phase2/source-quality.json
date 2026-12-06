@@ -1,0 +1,805 @@
+{
+  "report_only": true,
+  "dataset": "/home/hyeonhee/imitation_learnig_project/workbench_runs/source/red_to_cup_1_20ep",
+  "split": null,
+  "velocity_jump_threshold_rad_s": 5.0,
+  "summary": {
+    "episodes": 10,
+    "unreadable": 0,
+    "episode_length_frames": {
+      "min": 301.0,
+      "median": 330.5,
+      "p95": 374.59999999999997,
+      "max": 380.0
+    },
+    "episode_duration_s": {
+      "min": 9.999999999999936,
+      "median": 10.983333333333423,
+      "p95": 12.453333333333653,
+      "max": 12.633333333333681
+    },
+    "nonfinite_values": 0
+  },
+  "episodes": [
+    {
+      "episode_id": "source-1",
+      "frames": 380,
+      "clock": {
+        "expected_frames": 380,
+        "clock_frames": 380,
+        "estimated_missing": 0,
+        "duplicates": 0,
+        "backwards": 0,
+        "frame_indices": null,
+        "step_error_ms": {
+          "min": 0.0,
+          "median": 3.670674875166924e-12,
+          "p95": 5.2111093218343285e-12,
+          "max": 5.2111093218343285e-12
+        }
+      },
+      "duration_s": 12.633333333333681,
+      "nonfinite": {
+        "obs/timestamp": 0,
+        "obs/policy/joint_pos": 0,
+        "joint_targets": 0,
+        "commands/saturation_mask": 0
+      },
+      "missing_fields": [],
+      "bad_shapes": {},
+      "joint_motion": {
+        "obs/policy/joint_pos": {
+          "peak_abs_velocity_rad_s": 3.645682224185892,
+          "velocity_jump_events": 0
+        },
+        "joint_targets": {
+          "peak_abs_velocity_rad_s": 4.725159682229109,
+          "velocity_jump_events": 0
+        }
+      },
+      "saturation": {
+        "saturated_frames": 289,
+        "joint_events": 329
+      },
+      "timing_coverage": {
+        "cameras": {
+          "side": {
+            "measured_capture_skew_ms": null,
+            "video": {
+              "expected_frames": 380,
+              "missing_frames": 0,
+              "duplicate_frames": 0,
+              "off_grid_frames": 0,
+              "missing_pts": 0,
+              "video_to_joint_clock_skew_ms": {
+                "min": 0.0,
+                "median": 7.904787935331115e-11,
+                "p95": 3.3928415632544784e-10,
+                "max": 3.7569947153315297e-10
+              }
+            }
+          },
+          "wrist": {
+            "measured_capture_skew_ms": null,
+            "video": {
+              "expected_frames": 380,
+              "missing_frames": 0,
+              "duplicate_frames": 0,
+              "off_grid_frames": 0,
+              "missing_pts": 0,
+              "video_to_joint_clock_skew_ms": {
+                "min": 0.0,
+                "median": 7.904787935331115e-11,
+                "p95": 3.3928415632544784e-10,
+                "max": 3.7569947153315297e-10
+              }
+            }
+          }
+        },
+        "missing_views": []
+      }
+    },
+    {
+      "episode_id": "source-2",
+      "frames": 368,
+      "clock": {
+        "expected_frames": 368,
+        "clock_frames": 368,
+        "estimated_missing": 0,
+        "duplicates": 0,
+        "backwards": 0,
+        "frame_indices": null,
+        "step_error_ms": {
+          "min": 0.0,
+          "median": 3.670674875166924e-12,
+          "p95": 5.2111093218343285e-12,
+          "max": 5.2111093218343285e-12
+        }
+      },
+      "duration_s": 12.233333333333618,
+      "nonfinite": {
+        "obs/timestamp": 0,
+        "obs/policy/joint_pos": 0,
+        "joint_targets": 0,
+        "commands/saturation_mask": 0
+      },
+      "missing_fields": [],
+      "bad_shapes": {},
+      "joint_motion": {
+        "obs/policy/joint_pos": {
+          "peak_abs_velocity_rad_s": 3.4206824119761916,
+          "velocity_jump_events": 0
+        },
+        "joint_targets": {
+          "peak_abs_velocity_rad_s": 4.597454907807453,
+          "velocity_jump_events": 0
+        }
+      },
+      "saturation": {
+        "saturated_frames": 289,
+        "joint_events": 340
+      },
+      "timing_coverage": {
+        "cameras": {
+          "side": {
+            "measured_capture_skew_ms": null,
+            "video": {
+              "expected_frames": 368,
+              "missing_frames": 0,
+              "duplicate_frames": 0,
+              "off_grid_frames": 0,
+              "missing_pts": 0,
+              "video_to_joint_clock_skew_ms": {
+                "min": 0.0,
+                "median": 7.016609515630989e-11,
+                "p95": 3.3573144264664734e-10,
+                "max": 3.7569947153315297e-10
+              }
+            }
+          },
+          "wrist": {
+            "measured_capture_skew_ms": null,
+            "video": {
+              "expected_frames": 368,
+              "missing_frames": 0,
+              "duplicate_frames": 0,
+              "off_grid_frames": 0,
+              "missing_pts": 0,
+              "video_to_joint_clock_skew_ms": {
+                "min": 0.0,
+                "median": 7.016609515630989e-11,
+                "p95": 3.3573144264664734e-10,
+                "max": 3.7569947153315297e-10
+              }
+            }
+          }
+        },
+        "missing_views": []
+      }
+    },
+    {
+      "episode_id": "source-3",
+      "frames": 329,
+      "clock": {
+        "expected_frames": 329,
+        "clock_frames": 329,
+        "estimated_missing": 0,
+        "duplicates": 0,
+        "backwards": 0,
+        "frame_indices": null,
+        "step_error_ms": {
+          "min": 0.0,
+          "median": 3.670674875166924e-12,
+          "p95": 5.2111093218343285e-12,
+          "max": 5.2111093218343285e-12
+        }
+      },
+      "duration_s": 10.933333333333415,
+      "nonfinite": {
+        "obs/timestamp": 0,
+        "obs/policy/joint_pos": 0,
+        "joint_targets": 0,
+        "commands/saturation_mask": 0
+      },
+      "missing_fields": [],
+      "bad_shapes": {},
+      "joint_motion": {
+        "obs/policy/joint_pos": {
+          "peak_abs_velocity_rad_s": 3.723929998070151,
+          "velocity_jump_events": 0
+        },
+        "joint_targets": {
+          "peak_abs_velocity_rad_s": 5.7042468235903785,
+          "velocity_jump_events": 0
+        }
+      },
+      "saturation": {
+        "saturated_frames": 251,
+        "joint_events": 293
+      },
+      "timing_coverage": {
+        "cameras": {
+          "side": {
+            "measured_capture_skew_ms": null,
+            "video": {
+              "expected_frames": 329,
+              "missing_frames": 0,
+              "duplicate_frames": 0,
+              "off_grid_frames": 0,
+              "missing_pts": 0,
+              "video_to_joint_clock_skew_ms": {
+                "min": 0.0,
+                "median": 5.773159728050814e-11,
+                "p95": 3.3928415632544784e-10,
+                "max": 3.7569947153315297e-10
+              }
+            }
+          },
+          "wrist": {
+            "measured_capture_skew_ms": null,
+            "video": {
+              "expected_frames": 329,
+              "missing_frames": 0,
+              "duplicate_frames": 0,
+              "off_grid_frames": 0,
+              "missing_pts": 0,
+              "video_to_joint_clock_skew_ms": {
+                "min": 0.0,
+                "median": 5.773159728050814e-11,
+                "p95": 3.3928415632544784e-10,
+                "max": 3.7569947153315297e-10
+              }
+            }
+          }
+        },
+        "missing_views": []
+      }
+    },
+    {
+      "episode_id": "source-4",
+      "frames": 330,
+      "clock": {
+        "expected_frames": 330,
+        "clock_frames": 330,
+        "estimated_missing": 0,
+        "duplicates": 0,
+        "backwards": 0,
+        "frame_indices": null,
+        "step_error_ms": {
+          "min": 0.0,
+          "median": 3.670674875166924e-12,
+          "p95": 5.2111093218343285e-12,
+          "max": 5.2111093218343285e-12
+        }
+      },
+      "duration_s": 10.966666666666754,
+      "nonfinite": {
+        "obs/timestamp": 0,
+        "obs/policy/joint_pos": 0,
+        "joint_targets": 0,
+        "commands/saturation_mask": 0
+      },
+      "missing_fields": [],
+      "bad_shapes": {},
+      "joint_motion": {
+        "obs/policy/joint_pos": {
+          "peak_abs_velocity_rad_s": 4.440582082862679,
+          "velocity_jump_events": 0
+        },
+        "joint_targets": {
+          "peak_abs_velocity_rad_s": 4.885907179274057,
+          "velocity_jump_events": 0
+        }
+      },
+      "saturation": {
+        "saturated_frames": 257,
+        "joint_events": 323
+      },
+      "timing_coverage": {
+        "cameras": {
+          "side": {
+            "measured_capture_skew_ms": null,
+            "video": {
+              "expected_frames": 330,
+              "missing_frames": 0,
+              "duplicate_frames": 0,
+              "off_grid_frames": 0,
+              "missing_pts": 0,
+              "video_to_joint_clock_skew_ms": {
+                "min": 0.0,
+                "median": 5.795364188543317e-11,
+                "p95": 3.3928415632544784e-10,
+                "max": 3.7569947153315297e-10
+              }
+            }
+          },
+          "wrist": {
+            "measured_capture_skew_ms": null,
+            "video": {
+              "expected_frames": 330,
+              "missing_frames": 0,
+              "duplicate_frames": 0,
+              "off_grid_frames": 0,
+              "missing_pts": 0,
+              "video_to_joint_clock_skew_ms": {
+                "min": 0.0,
+                "median": 5.795364188543317e-11,
+                "p95": 3.3928415632544784e-10,
+                "max": 3.7569947153315297e-10
+              }
+            }
+          }
+        },
+        "missing_views": []
+      }
+    },
+    {
+      "episode_id": "source-5",
+      "frames": 340,
+      "clock": {
+        "expected_frames": 340,
+        "clock_frames": 340,
+        "estimated_missing": 0,
+        "duplicates": 0,
+        "backwards": 0,
+        "frame_indices": null,
+        "step_error_ms": {
+          "min": 0.0,
+          "median": 3.670674875166924e-12,
+          "p95": 5.2111093218343285e-12,
+          "max": 5.2111093218343285e-12
+        }
+      },
+      "duration_s": 11.30000000000014,
+      "nonfinite": {
+        "obs/timestamp": 0,
+        "obs/policy/joint_pos": 0,
+        "joint_targets": 0,
+        "commands/saturation_mask": 0
+      },
+      "missing_fields": [],
+      "bad_shapes": {},
+      "joint_motion": {
+        "obs/policy/joint_pos": {
+          "peak_abs_velocity_rad_s": 4.174090755589663,
+          "velocity_jump_events": 0
+        },
+        "joint_targets": {
+          "peak_abs_velocity_rad_s": 5.321125768274608,
+          "velocity_jump_events": 0
+        }
+      },
+      "saturation": {
+        "saturated_frames": 254,
+        "joint_events": 295
+      },
+      "timing_coverage": {
+        "cameras": {
+          "side": {
+            "measured_capture_skew_ms": null,
+            "video": {
+              "expected_frames": 340,
+              "missing_frames": 0,
+              "duplicate_frames": 0,
+              "off_grid_frames": 0,
+              "missing_pts": 0,
+              "video_to_joint_clock_skew_ms": {
+                "min": 0.0,
+                "median": 6.039613253960852e-11,
+                "p95": 3.3928415632544784e-10,
+                "max": 3.7569947153315297e-10
+              }
+            }
+          },
+          "wrist": {
+            "measured_capture_skew_ms": null,
+            "video": {
+              "expected_frames": 340,
+              "missing_frames": 0,
+              "duplicate_frames": 0,
+              "off_grid_frames": 0,
+              "missing_pts": 0,
+              "video_to_joint_clock_skew_ms": {
+                "min": 0.0,
+                "median": 6.039613253960852e-11,
+                "p95": 3.3928415632544784e-10,
+                "max": 3.7569947153315297e-10
+              }
+            }
+          }
+        },
+        "missing_views": []
+      }
+    },
+    {
+      "episode_id": "source-6",
+      "frames": 341,
+      "clock": {
+        "expected_frames": 341,
+        "clock_frames": 341,
+        "estimated_missing": 0,
+        "duplicates": 0,
+        "backwards": 0,
+        "frame_indices": null,
+        "step_error_ms": {
+          "min": 0.0,
+          "median": 3.670674875166924e-12,
+          "p95": 5.2111093218343285e-12,
+          "max": 5.2111093218343285e-12
+        }
+      },
+      "duration_s": 11.333333333333478,
+      "nonfinite": {
+        "obs/timestamp": 0,
+        "obs/policy/joint_pos": 0,
+        "joint_targets": 0,
+        "commands/saturation_mask": 0
+      },
+      "missing_fields": [],
+      "bad_shapes": {},
+      "joint_motion": {
+        "obs/policy/joint_pos": {
+          "peak_abs_velocity_rad_s": 4.34086276511564,
+          "velocity_jump_events": 0
+        },
+        "joint_targets": {
+          "peak_abs_velocity_rad_s": 6.385350921929529,
+          "velocity_jump_events": 0
+        }
+      },
+      "saturation": {
+        "saturated_frames": 262,
+        "joint_events": 284
+      },
+      "timing_coverage": {
+        "cameras": {
+          "side": {
+            "measured_capture_skew_ms": null,
+            "video": {
+              "expected_frames": 341,
+              "missing_frames": 0,
+              "duplicate_frames": 0,
+              "off_grid_frames": 0,
+              "missing_pts": 0,
+              "video_to_joint_clock_skew_ms": {
+                "min": 0.0,
+                "median": 6.039613253960852e-11,
+                "p95": 3.3928415632544784e-10,
+                "max": 3.7569947153315297e-10
+              }
+            }
+          },
+          "wrist": {
+            "measured_capture_skew_ms": null,
+            "video": {
+              "expected_frames": 341,
+              "missing_frames": 0,
+              "duplicate_frames": 0,
+              "off_grid_frames": 0,
+              "missing_pts": 0,
+              "video_to_joint_clock_skew_ms": {
+                "min": 0.0,
+                "median": 6.039613253960852e-11,
+                "p95": 3.3928415632544784e-10,
+                "max": 3.7569947153315297e-10
+              }
+            }
+          }
+        },
+        "missing_views": []
+      }
+    },
+    {
+      "episode_id": "source-7",
+      "frames": 314,
+      "clock": {
+        "expected_frames": 314,
+        "clock_frames": 314,
+        "estimated_missing": 0,
+        "duplicates": 0,
+        "backwards": 0,
+        "frame_indices": null,
+        "step_error_ms": {
+          "min": 0.0,
+          "median": 3.670674875166924e-12,
+          "p95": 5.2111093218343285e-12,
+          "max": 5.2111093218343285e-12
+        }
+      },
+      "duration_s": 10.433333333333337,
+      "nonfinite": {
+        "obs/timestamp": 0,
+        "obs/policy/joint_pos": 0,
+        "joint_targets": 0,
+        "commands/saturation_mask": 0
+      },
+      "missing_fields": [],
+      "bad_shapes": {},
+      "joint_motion": {
+        "obs/policy/joint_pos": {
+          "peak_abs_velocity_rad_s": 4.333368573946904,
+          "velocity_jump_events": 0
+        },
+        "joint_targets": {
+          "peak_abs_velocity_rad_s": 4.794581811437159,
+          "velocity_jump_events": 0
+        }
+      },
+      "saturation": {
+        "saturated_frames": 239,
+        "joint_events": 255
+      },
+      "timing_coverage": {
+        "cameras": {
+          "side": {
+            "measured_capture_skew_ms": null,
+            "video": {
+              "expected_frames": 314,
+              "missing_frames": 0,
+              "duplicate_frames": 0,
+              "off_grid_frames": 0,
+              "missing_pts": 0,
+              "video_to_joint_clock_skew_ms": {
+                "min": 0.0,
+                "median": 5.88418203051333e-11,
+                "p95": 3.405276061130279e-10,
+                "max": 3.7569947153315297e-10
+              }
+            }
+          },
+          "wrist": {
+            "measured_capture_skew_ms": null,
+            "video": {
+              "expected_frames": 314,
+              "missing_frames": 0,
+              "duplicate_frames": 0,
+              "off_grid_frames": 0,
+              "missing_pts": 0,
+              "video_to_joint_clock_skew_ms": {
+                "min": 0.0,
+                "median": 5.88418203051333e-11,
+                "p95": 3.405276061130279e-10,
+                "max": 3.7569947153315297e-10
+              }
+            }
+          }
+        },
+        "missing_views": []
+      }
+    },
+    {
+      "episode_id": "source-8",
+      "frames": 321,
+      "clock": {
+        "expected_frames": 321,
+        "clock_frames": 321,
+        "estimated_missing": 0,
+        "duplicates": 0,
+        "backwards": 0,
+        "frame_indices": null,
+        "step_error_ms": {
+          "min": 0.0,
+          "median": 3.670674875166924e-12,
+          "p95": 5.2111093218343285e-12,
+          "max": 5.2111093218343285e-12
+        }
+      },
+      "duration_s": 10.666666666666707,
+      "nonfinite": {
+        "obs/timestamp": 0,
+        "obs/policy/joint_pos": 0,
+        "joint_targets": 0,
+        "commands/saturation_mask": 0
+      },
+      "missing_fields": [],
+      "bad_shapes": {},
+      "joint_motion": {
+        "obs/policy/joint_pos": {
+          "peak_abs_velocity_rad_s": 4.106609035288407,
+          "velocity_jump_events": 0
+        },
+        "joint_targets": {
+          "peak_abs_velocity_rad_s": 4.520605707926465,
+          "velocity_jump_events": 0
+        }
+      },
+      "saturation": {
+        "saturated_frames": 260,
+        "joint_events": 308
+      },
+      "timing_coverage": {
+        "cameras": {
+          "side": {
+            "measured_capture_skew_ms": null,
+            "video": {
+              "expected_frames": 321,
+              "missing_frames": 0,
+              "duplicate_frames": 0,
+              "off_grid_frames": 0,
+              "missing_pts": 0,
+              "video_to_joint_clock_skew_ms": {
+                "min": 0.0,
+                "median": 5.773159728050814e-11,
+                "p95": 3.3928415632544784e-10,
+                "max": 3.7569947153315297e-10
+              }
+            }
+          },
+          "wrist": {
+            "measured_capture_skew_ms": null,
+            "video": {
+              "expected_frames": 321,
+              "missing_frames": 0,
+              "duplicate_frames": 0,
+              "off_grid_frames": 0,
+              "missing_pts": 0,
+              "video_to_joint_clock_skew_ms": {
+                "min": 0.0,
+                "median": 5.773159728050814e-11,
+                "p95": 3.3928415632544784e-10,
+                "max": 3.7569947153315297e-10
+              }
+            }
+          }
+        },
+        "missing_views": []
+      }
+    },
+    {
+      "episode_id": "source-9",
+      "frames": 301,
+      "clock": {
+        "expected_frames": 301,
+        "clock_frames": 301,
+        "estimated_missing": 0,
+        "duplicates": 0,
+        "backwards": 0,
+        "frame_indices": null,
+        "step_error_ms": {
+          "min": 0.0,
+          "median": 3.670674875166924e-12,
+          "p95": 5.2111093218343285e-12,
+          "max": 5.2111093218343285e-12
+        }
+      },
+      "duration_s": 9.999999999999936,
+      "nonfinite": {
+        "obs/timestamp": 0,
+        "obs/policy/joint_pos": 0,
+        "joint_targets": 0,
+        "commands/saturation_mask": 0
+      },
+      "missing_fields": [],
+      "bad_shapes": {},
+      "joint_motion": {
+        "obs/policy/joint_pos": {
+          "peak_abs_velocity_rad_s": 4.037300321536028,
+          "velocity_jump_events": 0
+        },
+        "joint_targets": {
+          "peak_abs_velocity_rad_s": 5.7468158297381065,
+          "velocity_jump_events": 0
+        }
+      },
+      "saturation": {
+        "saturated_frames": 226,
+        "joint_events": 243
+      },
+      "timing_coverage": {
+        "cameras": {
+          "side": {
+            "measured_capture_skew_ms": null,
+            "video": {
+              "expected_frames": 301,
+              "missing_frames": 0,
+              "duplicate_frames": 0,
+              "off_grid_frames": 0,
+              "missing_pts": 0,
+              "video_to_joint_clock_skew_ms": {
+                "min": 0.0,
+                "median": 6.217248937900877e-11,
+                "p95": 3.4283687000424834e-10,
+                "max": 3.7569947153315297e-10
+              }
+            }
+          },
+          "wrist": {
+            "measured_capture_skew_ms": null,
+            "video": {
+              "expected_frames": 301,
+              "missing_frames": 0,
+              "duplicate_frames": 0,
+              "off_grid_frames": 0,
+              "missing_pts": 0,
+              "video_to_joint_clock_skew_ms": {
+                "min": 0.0,
+                "median": 6.217248937900877e-11,
+                "p95": 3.4283687000424834e-10,
+                "max": 3.7569947153315297e-10
+              }
+            }
+          }
+        },
+        "missing_views": []
+      }
+    },
+    {
+      "episode_id": "source-10",
+      "frames": 331,
+      "clock": {
+        "expected_frames": 331,
+        "clock_frames": 331,
+        "estimated_missing": 0,
+        "duplicates": 0,
+        "backwards": 0,
+        "frame_indices": null,
+        "step_error_ms": {
+          "min": 0.0,
+          "median": 3.670674875166924e-12,
+          "p95": 5.2111093218343285e-12,
+          "max": 5.2111093218343285e-12
+        }
+      },
+      "duration_s": 11.000000000000092,
+      "nonfinite": {
+        "obs/timestamp": 0,
+        "obs/policy/joint_pos": 0,
+        "joint_targets": 0,
+        "commands/saturation_mask": 0
+      },
+      "missing_fields": [],
+      "bad_shapes": {},
+      "joint_motion": {
+        "obs/policy/joint_pos": {
+          "peak_abs_velocity_rad_s": 3.3890492882753533,
+          "velocity_jump_events": 0
+        },
+        "joint_targets": {
+          "peak_abs_velocity_rad_s": 3.6986773973943814,
+          "velocity_jump_events": 0
+        }
+      },
+      "saturation": {
+        "saturated_frames": 276,
+        "joint_events": 350
+      },
+      "timing_coverage": {
+        "cameras": {
+          "side": {
+            "measured_capture_skew_ms": null,
+            "video": {
+              "expected_frames": 331,
+              "missing_frames": 0,
+              "duplicate_frames": 0,
+              "off_grid_frames": 0,
+              "missing_pts": 0,
+              "video_to_joint_clock_skew_ms": {
+                "min": 0.0,
+                "median": 5.81756864903582e-11,
+                "p95": 3.3928415632544784e-10,
+                "max": 3.7569947153315297e-10
+              }
+            }
+          },
+          "wrist": {
+            "measured_capture_skew_ms": null,
+            "video": {
+              "expected_frames": 331,
+              "missing_frames": 0,
+              "duplicate_frames": 0,
+              "off_grid_frames": 0,
+              "missing_pts": 0,
+              "video_to_joint_clock_skew_ms": {
+                "min": 0.0,
+                "median": 5.81756864903582e-11,
+                "p95": 3.3928415632544784e-10,
+                "max": 3.7569947153315297e-10
+              }
+            }
+          }
+        },
+        "missing_views": []
+      }
+    }
+  ]
+}

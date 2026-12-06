@@ -1,0 +1,20 @@
+{
+  "ok": true,
+  "topic_counts": {
+    "/clock": 283,
+    "/joint_states": 60,
+    "/tf": 60,
+    "/tf_static": 1,
+    "/robot_description": 1,
+    "/wrist/image": 60,
+    "/side/image": 60,
+    "/side/camera_info": 60,
+    "/wrist/camera_info": 60
+  },
+  "world_tf_resolved": {
+    "robot_base": true,
+    "eef": true,
+    "side_camera_optical_frame": true,
+    "wrist_camera_optical_frame": true
+  }
+}
