@@ -7,7 +7,7 @@ from dataclasses import asdict
 from datetime import datetime,timezone
 from pathlib import Path
 from real2sim_builder.files import CATALOG_ERRORS
-import re,os,fcntl,shutil,tempfile
+import re,os,fcntl,shutil,uuid
 from . import curation
 from .native import DatasetIdentity,DataError,load_catalog,read_json,digest,task_object_ids
 
@@ -98,7 +98,9 @@ def save_revision(workspace,source,name,*,parent=None,expected_original=None,**s
         fcntl.flock(lock,fcntl.LOCK_EX)
         number=max((int(match[1])for path in folder.iterdir()if(match:=pattern.fullmatch(path.name))),default=0)+1
         meta=dict(name=name,number=number,created_at=datetime.now(timezone.utc).isoformat(),parent_id=parent_id)
-        staging=Path(tempfile.mkdtemp(prefix='.pending-',dir=folder));published=None
+        staging = folder / f'.pending-{uuid.uuid4().hex}'
+        staging.mkdir()
+        published=None
         try:
             whole=curation.save_curation(staging/'selection.json',selected,revision=meta,flatten=True,**selection)
             groups={role:ids for role,ids in(whole.splits or{}).items()if ids}
@@ -108,12 +110,20 @@ def save_revision(workspace,source,name,*,parent=None,expected_original=None,**s
             ids={ep.selection_id or ep.episode_id for ep in whole.episodes}
             if set(groups)-{'train','val'}or set(id_ for values in groups.values()for id_ in values)!=ids:
                 raise DataError('CURATION_INVALID','Split','포함 Episode의 Split을 모두 train 또는 val로 지정하세요. 모두 빈칸이면 일반 Revision으로 저장합니다.')
+            ranges = {ep.selection_id or ep.episode_id: (ep.start, ep.stop) for ep in whole.episodes}
+            provenance = selection.get('split_provenance')
+            if provenance is not None:
+                provenance = dict(provenance)
+                for field in ('train_fraction', 'actual_train_fraction'):
+                    if field in provenance:
+                        provenance['group_'+field] = provenance.pop(field)
             for role in('train','val'):
                 if role in groups:
-                    provenance = selection.get('split_provenance')
-                    split_record = {**provenance, 'selection_identity': asdict(whole.identity), 'splits': {role: groups[role]}} if provenance else None
-                    curation.save_curation(staging/f'{role}.json',whole,order=groups[role],splits={role:groups[role]},
-                                           split_provenance=split_record,revision={**meta,'split':role},flatten=True)
+                    membership = {role: groups[role]}
+                    split_record = {**provenance, 'splits': membership} if provenance is not None else None
+                    curation.save_curation(staging/f'{role}.json', selected, order=groups[role], splits=membership,
+                                           frame_ranges={id_: ranges[id_] for id_ in groups[role]},
+                                           split_provenance=split_record, revision={**meta,'split':role}, flatten=True)
             (staging/'selection.json').unlink()
             target=folder/f'{name}_r{number:03d}'
             if target.exists():raise DataError('OUTPUT_EXISTS',str(target),'new Revision version required')

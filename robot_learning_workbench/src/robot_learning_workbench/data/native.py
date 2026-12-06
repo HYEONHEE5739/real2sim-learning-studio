@@ -3,8 +3,9 @@
 No array serializer, Dataset index, per-Episode descriptor or legacy-format reader.
 Isaac Lab 2.3 EpisodeData/handler are imported only when their data API is needed.
 """
-from dataclasses import dataclass
 from collections.abc import Mapping
+from contextlib import ExitStack
+from dataclasses import dataclass
 from pathlib import Path
 import base64
 import hashlib
@@ -213,6 +214,23 @@ def share_file(source,target,*,independent=False):
         except OSError as exc:raise DataError('SHARING_UNAVAILABLE',str(source),'same-filesystem hardlink required; request independent copy explicitly') from exc
 
 
+def _media_header(source, camera, count):
+    import av
+
+    try:
+        with av.open(str(source)) as container:
+            if not container.streams.video:
+                raise DataError('DATA_INVALID', camera, 'finalized video stream required')
+            stream = container.streams.video[0]
+            if stream.frames != count:
+                raise DataError('DATA_INVALID', camera, 'finalized video/frame count mismatch')
+            if not stream.average_rate or stream.average_rate <= 0 or min(stream.height, stream.width) <= 0:
+                raise DataError('DATA_INVALID', camera, 'positive video FPS and dimensions required')
+            return {'frames': count, 'fps': str(stream.average_rate), 'shape': [stream.height, stream.width, 3]}
+    except (av.error.FFmpegError, OSError) as exc:
+        raise DataError('DATA_INVALID', camera, 'could not open finalized video') from exc
+
+
 @dataclass(frozen=True)
 class PublishedSegment:
     path:Path
@@ -231,12 +249,19 @@ class NativeRun:
             return
         try:self.root.mkdir(parents=True,exist_ok=False)
         except FileExistsError as exc:raise DataError('OUTPUT_EXISTS',str(output),'new output required') from exc
-        self._lock=(self.root/'.writer.lock').open('xb');fcntl.flock(self._lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        for name in ('segments','.staging','.claims','attempts'):(self.root/name).mkdir()
-        self.metadata=plain(metadata or {})
-        atomic_json(self.root/'provenance.json.gz',self.metadata,exclusive=True)
-        self.record={'kind':'native_run','schema_version':1,'dataset_id':uuid.uuid4().hex,'execution':read_execution,'closed':False,'metadata_file':'provenance.json.gz'}
-        atomic_json(self.root/'run.json',self.record,exclusive=True)
+        self._lock = (self.root / '.writer.lock').open('xb')
+        try:
+            fcntl.flock(self._lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            for name in ('segments', '.staging', '.claims', 'attempts'):
+                (self.root / name).mkdir()
+            self.metadata = plain(metadata or {})
+            atomic_json(self.root / 'provenance.json.gz', self.metadata, exclusive=True)
+            self.record = {'kind': 'native_run', 'schema_version': 1, 'dataset_id': uuid.uuid4().hex,
+                           'execution': read_execution, 'closed': False, 'metadata_file': 'provenance.json.gz'}
+            atomic_json(self.root / 'run.json', self.record, exclusive=True)
+        except BaseException:
+            self._lock.close()
+            raise
         self._pending=[];self._ordinal=0;self._episode_ordinal=0;self._episode_ids=set();self._closed=False
 
     def _append_existing(self,metadata):
@@ -299,8 +324,9 @@ class NativeRun:
     def close(self):
         if self._closed:return
         try:
-            for segment in self._pending:
-                if not segment.published:segment.abort()
+            with ExitStack() as pending:
+                for segment in self._pending:
+                    pending.callback(segment.abort)
             self.record['closed']=True;atomic_json(self.root/'run.json',self.record)
         finally:self._lock.close();self._closed=True
 
@@ -335,10 +361,12 @@ class NativeSegment:
         if self.closed or self.failed:raise DataError('DATA_INVALID','segment','not writable')
         episode_id=_id(episode_id or uuid.uuid4().hex)
         if episode_id in self.owner._episode_ids:raise DataError('EPISODE_CONFLICT',episode_id,'duplicate run Episode identity')
+        key = f'demo_{self.handler.demo_count}'
+        media_folder = self.folder / 'media' / key
         try:
             episode.pre_export()
             if 'actions' not in episode.data or len(episode.data['actions'])<1:raise DataError('DATA_INVALID','actions','nonempty official actions required')
-            count=len(episode.data['actions']);key=f'demo_{self.handler.demo_count}'
+            count=len(episode.data['actions'])
             def lengths(data,prefix=''):
                 for name,value in data.items():
                     field=prefix+name
@@ -346,24 +374,27 @@ class NativeSegment:
                     elif field.split('/')[0] in ('actions','joint_targets','obs','states','collection','ik') and (not hasattr(value,'shape') or not value.shape or value.shape[0]!=count):
                         raise DataError('DATA_INVALID',field,'known time-series count mismatch')
             lengths(episode.data)
-            self.handler.write_episode(episode)  # Installed official gzip/Tensor implementation.
-            stored={}
-            for camera,item in (media or {}).items():
-                _id(camera);info={'path':str(item)} if isinstance(item,(str,Path)) else dict(item)
-                source=Path(info['path']);target=self.folder/'media'/key/(camera+'.mp4')
-                import av
-                with av.open(str(source)) as container:
-                    stream=container.streams.video[0]
-                    if stream.frames!=count:raise DataError('DATA_INVALID',camera,'finalized video/frame count mismatch')
-                    header={'frames':count,'fps':str(stream.average_rate),'shape':[stream.height,stream.width,3]}
-                share_file(source,target,independent=independent_media)
-                stored[camera]={**header,'path':target.relative_to(self.folder).as_posix(),'size_bytes':target.stat().st_size}
             ep_metadata={'pool_key':f'demo_{self.owner._episode_ordinal}','official_success':episode.success,**plain(metadata or {})}
+            sources = {}
+            for camera, item in (media or {}).items():
+                _id(camera)
+                source = Path(item if isinstance(item, (str, Path)) else item['path'])
+                sources[camera] = (source, _media_header(source, camera, count))
+            stored = {}
+            for camera, (source, header) in sources.items():
+                target = media_folder / (camera + '.mp4')
+                share_file(source, target, independent=independent_media)
+                stored[camera] = {**header, 'path': target.relative_to(self.folder).as_posix(),
+                                  'size_bytes': target.stat().st_size}
+            self.handler.write_episode(episode)  # Installed official gzip/Tensor implementation.
             self.owner._episode_ordinal+=1
             self.owner._episode_ids.add(episode_id)
             self.rows[key]={'episode_id':episode_id,'num_frames':count,'metadata':ep_metadata,'media':stored}
             return key  # Pending, never a completion acknowledgement.
-        except BaseException:self.failed=True;raise
+        except BaseException:
+            self.failed = True
+            shutil.rmtree(media_folder, ignore_errors=True)
+            raise
 
     def commit(self):
         if self.published:return self.result
@@ -386,6 +417,7 @@ class NativeSegment:
             refs=tuple(NativeEpisode(row['episode_id'],target/'data.hdf5',key,row['num_frames'],row['metadata'],
                        {camera:{**info,'path':str(target/info['path'])} for camera,info in row['media'].items()},self.owner.root) for key,row in self.rows.items())
             self.result=PublishedSegment(target,refs)
+            self.owner._pending.remove(self)
         except BaseException:self.failed=True;raise
         if callback := getattr(self.owner, 'attempt_published', None):
             for row in self.attempts:
@@ -394,8 +426,14 @@ class NativeSegment:
 
     def abort(self):
         if self.published:return
-        try:self.handler.close()
-        finally:self.closed=True;self.failed=True
+        try:
+            if not self.closed:
+                self.handler.close()
+        finally:
+            self.closed = True
+            self.failed = True
+            if self in self.owner._pending:
+                self.owner._pending.remove(self)
 
     def discard_source_attempt(self, claim):
         """Remove a live Source retry before any Episode or outcome is published."""
@@ -418,16 +456,20 @@ class NativeSegment:
         _sync(intent.parent)
         attempt.unlink()
         _sync(attempt.parent)
-        owner._pending.pop()
         owner._ordinal -= 1
 
 
 def _inactive(root):
     import fcntl
+    lock = (root / '.writer.lock').open('rb')
     try:
-        lock=(root/'.writer.lock').open('rb');fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-    except BlockingIOError as exc:raise DataError('RUN_ACTIVE',str(root),'source writer is still active') from exc
-    else:return lock
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BaseException as exc:
+        lock.close()
+        if isinstance(exc, BlockingIOError):
+            raise DataError('RUN_ACTIVE', str(root), 'source writer is still active') from exc
+        raise
+    return lock
 
 
 def history(root):

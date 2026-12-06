@@ -1,10 +1,9 @@
 """Report-only checks of recorded clocks, frame alignment and joint telemetry."""
-from fractions import Fraction
-
 import numpy as np
 
 from .curation import _chunks, _field_semantics, select_split
 from .native import DataError, read_array
+from .video import frame_seconds, parse_fps
 
 
 def _read(episode, name, official):
@@ -67,9 +66,9 @@ def _video_clock(info, start, count, timestamps):
     """Compare decoded presentation timestamps by ordinal, without decoding to RGB."""
     import av
 
-    fps = float(Fraction(info['fps']))
+    fps = float(parse_fps(info['fps']))
     offset = float(info.get('from_timestamp', 0.))
-    if not np.isfinite(fps) or fps <= 0 or not np.isfinite(offset):
+    if not np.isfinite(offset):
         raise ValueError('Video clock requires finite FPS and starting PTS')
     first, last = offset + start/fps, offset + (start + count)/fps
     seen, skew = set(), []
@@ -78,10 +77,10 @@ def _video_clock(info, start, count, timestamps):
         stream = container.streams.video[0]
         container.seek(int(first / float(stream.time_base)), stream=stream, backward=True)
         for frame in container.decode(video=0):
-            if frame.pts is None:
+            pts = frame_seconds(frame)
+            if pts is None:
                 missing_pts += 1
                 continue
-            pts = float(frame.pts * frame.time_base)
             if pts < first - .5/fps:
                 continue
             if pts >= last - .5/fps:
@@ -125,10 +124,8 @@ def _episode_report(catalog, episode, official, *, inspect_video, velocity_jump)
     if not rate and episode.media:
         rate = next(iter(episode.media.values())).get('fps')
     try:
-        fps = float(Fraction(rate))
-    except (TypeError, ValueError, ZeroDivisionError):
-        fps = None
-    if fps is not None and (not np.isfinite(fps) or fps <= 0):
+        fps = float(parse_fps(rate))
+    except ValueError:
         fps = None
     index_field = None
     indices = None
@@ -157,7 +154,7 @@ def _episode_report(catalog, episode, official, *, inspect_video, velocity_jump)
         measured[field] = dict(peak_abs_velocity_rad_s=float(np.max(abs(velocity[valid]))) if valid.any() else None,
                                velocity_jump_events=int((jumps > velocity_jump).any(axis=1).sum()))
     timing = {}
-    for camera in ('side', 'wrist'):
+    for camera in dict.fromkeys(('side', 'wrist', *episode.media)):
         prefix = 'obs/camera_timing/' + camera
         captures = read(prefix + '/timestamp_s', 1, optional=True) if native else None
         available = read(prefix + '/available', 1, optional=True) if captures is not None else None
@@ -173,7 +170,7 @@ def _episode_report(catalog, episode, official, *, inspect_video, velocity_jump)
         video = None
         if inspect_video and camera in episode.media:
             try:
-                video = _video_clock(episode.media[camera], episode.start, expected, times)
+                video = _video_clock(episode.media[camera], episode.start, expected, clock)
             except (OSError, ValueError, TypeError, ZeroDivisionError, IndexError, KeyError) as error:
                 video = {'error': str(error)}
         timing[camera] = dict(measured_capture_skew_ms=shared, repeated_capture_timestamps=repeated_capture, video=video)

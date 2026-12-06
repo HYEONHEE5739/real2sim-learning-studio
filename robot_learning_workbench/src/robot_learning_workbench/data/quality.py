@@ -7,7 +7,7 @@ Revision thresholds use the original Dataset so excluding peers does not relabel
 unchanged Episodes. Trimmed metrics are still measured over the selected range.
 These hints never change recorded success, include/exclude, or split assignments.
 """
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 import numpy as np
 from .curation import _chunks,_field_semantics,_parent
 from .native import task_object_ids
@@ -42,12 +42,14 @@ def episode_quality(catalog,ep,official):
             recording=catalog.execution.get('recording',{});metric_poses=recording.get('pose_frame')=='robot_base'and recording.get('units')=='m_rad_s'
         if _field_semantics(catalog,target)['unit']!='rad':result['reason']='관절 단위 근거 없음';return result
         eef_key='obs/datagen_info/eef_pose/tool0'
-        eef=_chunks((ep,),eef_key,2048,official)if group is not None and metric_poses and eef_key in group else None
+        eef=stack.enter_context(closing(_chunks((ep,),eef_key,2048,official)))if group is not None and metric_poses and eef_key in group else None
         object_key='obs/datagen_info/object_pose/'+str(pick)
-        objects=_chunks((ep,),object_key,2048,official)if pick is not None and group is not None and metric_poses and object_key in group else None
+        objects=stack.enter_context(closing(_chunks((ep,),object_key,2048,official)))if pick is not None and group is not None and metric_poses and object_key in group else None
         if objects is not None:result['target_metric_status']='AVAILABLE'
         last_t=last_q=last_v=last_ee=last_obj=None;first=None;last=None;idle=cmd_idle=count=acc_count=0;accsum=np.zeros(6);movement=0.;initial_z=top_z=None
-        for values,times in zip(_chunks((ep,),target,2048,official),_chunks((ep,),clock,2048,official)):
+        targets = stack.enter_context(closing(_chunks((ep,), target, 2048, official)))
+        timestamps = stack.enter_context(closing(_chunks((ep,), clock, 2048, official)))
+        for values,times in zip(targets, timestamps):
             times=np.asarray(times).reshape(-1);values=np.asarray(values)
             if values.shape!=(len(times),6)or not np.isfinite(times).all()or not np.isfinite(values).all():raise ValueError('Invalid aligned motion quality data')
             ee=next(eef)[:,:3,3]if eef is not None else None;obj=next(objects)[:,:3,3]if objects is not None else None

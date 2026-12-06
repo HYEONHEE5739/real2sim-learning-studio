@@ -126,7 +126,7 @@
   - `BUG-051`의 Isaac 종료 순서 변경 제안은 설치된 Isaac Lab의 STOP 구독 해제 순서를 확인해 `REJECTED`로 판정했다. 나머지 세부 항목을 수정했다. [P0-07 학습 노트](STUDY_NOTES.md#p0-07--캡처-식별-카메라-검증과-native-렌더export)
 
 ### P0-08. 데이터 무결성·누수 차단·학습 안정성 수정 (`EXDEV`, `source_lineage`, `nonfinite_step`, 원자적 LeRobot 발행, 핸들/FPS/CFR/provenance)
-- [ ] **관련 Issue:** `BUG-017`, `BUG-018`, `BUG-019`, `BUG-020`, `BUG-048`, `BUG-049`
+- [x] **관련 Issue:** `BUG-017`, `BUG-018`, `BUG-019`, `BUG-020`, `BUG-048`, `BUG-049`
 - **수정 대상 파일:**
   - `robot_learning_workbench/src/robot_learning_workbench/data/real_evaluation.py`
   - `robot_learning_workbench/src/robot_learning_workbench/data/native.py`
@@ -141,6 +141,8 @@
 - **선행 조건:** 없음
 - **완료 검증 테스트:**
   - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_validation_episode_lineage.py --test robot_learning_workbench/tests/test_training_resume.py --test robot_learning_workbench/tests/test_split_revision_datasets.py --test robot_learning_workbench/tests/test_quality_target_identity.py`
+  - 지정 4개 파일 36건과 신규 회귀 27건을 포함한 집중 테스트 157건 통과. 공식 학습 집중 검증과 `git diff --check` 통과.
+  - `BUG-049`의 관리형 `test` 분할 추가 제안은 현재 `train/val` 계약을 근거로 `REJECTED`로 판정했다. [P0-08 학습 노트](STUDY_NOTES.md#p0-08--데이터-발행-검증-세트-독립성-학습-체크포인트)
 
 ### P0-09. Isaac/MuJoCo 시뮬레이션 엔진·Run·Recipe 버그 및 패리티 수정
 - [ ] **관련 Issue:** `BUG-021`, `BUG-022`, `BUG-023`, `BUG-024`, `BUG-025`, `BUG-043`, `BUG-044`, `BUG-045`, `BUG-046`, `BUG-047`

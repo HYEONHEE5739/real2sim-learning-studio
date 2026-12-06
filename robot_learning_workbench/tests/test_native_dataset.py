@@ -1,6 +1,7 @@
 """Official Native data files and minimal publish lifecycle, no engine/device."""
-import copy,json,os
+import copy,errno,json,os
 from pathlib import Path
+from types import SimpleNamespace
 import numpy as np
 import pytest
 from robot_learning_workbench.data import native as n
@@ -52,6 +53,90 @@ def test_partial_official_write_cannot_publish_or_hide_prior_commits(tmp_path,mo
     with pytest.raises(n.DataError):segment.commit()
     run.close();assert [e.episode_id for e in n.load_catalog(run.root).episodes]==['one']
     assert (run.root/'segments/00000000-first/data.hdf5').read_bytes()==before
+
+
+def test_new_run_releases_writer_lock_when_initialization_fails(tmp_path, monkeypatch):
+    root = tmp_path / 'run'
+
+    def fail(*args, **kwargs):
+        raise OSError('provenance write failed')
+
+    monkeypatch.setattr(n, 'atomic_json', fail)
+    with pytest.raises(OSError, match='provenance write failed') as error:
+        n.NativeRun(root, execution())
+    # Keep the failed constructor and its lock reachable through the traceback.
+    with n._inactive(root) as lock:
+        assert not lock.closed and error.traceback
+
+
+def test_published_segments_are_no_longer_pending(tmp_path):
+    with n.NativeRun(tmp_path / 'run', execution()) as run:
+        pending = run.segment('pending')
+        for number in range(3):
+            segment = run.segment(f'batch-{number}')
+            segment.write_episode(episode())
+            assert segment.commit() is segment.commit()
+            assert run._pending == [pending]
+    assert pending.closed
+    assert len(n.load_catalog(run.root).episodes) == 3
+
+
+@pytest.mark.parametrize('failure', ['frame_count', 'cross_mount'])
+def test_invalid_or_unstageable_media_cannot_mutate_hdf5(tmp_path, monkeypatch, failure):
+    from robot_learning_workbench.data.video import AsyncVideoWriter
+
+    media = {}
+    for camera, frames in [('side', 3), ('wrist', 2 if failure == 'frame_count' else 3)]:
+        path = tmp_path / f'{camera}.mp4'
+        writer = AsyncVideoWriter(path, width=16, height=16)
+        for _ in range(frames):
+            writer.write(np.zeros((16, 16, 3), dtype=np.uint8))
+        writer.close()
+        media[camera] = path
+
+    link = os.link
+
+    def link_side_only(source, target):
+        if Path(source).stem == 'wrist':
+            raise OSError(errno.EXDEV, 'simulated filesystem boundary')
+        return link(source, target)
+
+    with n.NativeRun(tmp_path / 'run', execution()) as run:
+        segment = run.segment('batch')
+        segment.write_episode(episode(), episode_id='good')
+        if failure == 'cross_mount':
+            monkeypatch.setattr(os, 'link', link_side_only)
+        with pytest.raises(n.DataError) as error:
+            segment.write_episode(episode(), episode_id='bad', media=media)
+        assert error.value.code == ('DATA_INVALID' if failure == 'frame_count' else 'SHARING_UNAVAILABLE')
+        assert segment.handler.demo_count == 1
+        assert not list(segment.folder.rglob('*.mp4'))
+        with pytest.raises(n.DataError, match='failed/closed segment'):
+            segment.commit()
+
+
+def test_real_evaluation_publishes_camera_media_across_filesystems(tmp_path, monkeypatch):
+    from robot_learning_workbench.data.real_evaluation import RealEvaluationRecording
+
+    def cross_mount(*args, **kwargs):
+        raise OSError(errno.EXDEV, 'simulated filesystem boundary')
+
+    # Other Native callers retain their same-filesystem hardlink contract.
+    monkeypatch.setattr(os, 'link', cross_mount)
+    plan = SimpleNamespace(output_path=tmp_path / 'real-run', effective_settings={'execution': {}})
+    recording = RealEvaluationRecording(plan)
+    row = dict(timestamp_ns=0, q_measured=[0.] * 6, policy_action_model_rad=[0.] * 6,
+               policy_observation_model_rad=[0.] * 6)
+    try:
+        recording.add(row, {'side': np.zeros((16, 16, 3), dtype=np.uint8)})
+        assert recording.save({'status': 'COMPLETE', 'mode': 'observe_only'}) == 1
+        temporary_media = Path(recording.temp.name) / 'side.mp4'
+        media = n.load_catalog(plan.output_path).episodes[0].media['side']
+        assert media['frames'] == 1 and media['fps'] == '30'
+        assert n.file_sha256(media['path']) == n.file_sha256(temporary_media)
+    finally:
+        recording.close()
+    assert not temporary_media.exists() and Path(media['path']).is_file()
 
 
 def test_attempt_seed_budget_and_resume_share_closed_native_files(tmp_path):

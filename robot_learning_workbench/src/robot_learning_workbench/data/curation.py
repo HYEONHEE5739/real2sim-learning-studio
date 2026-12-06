@@ -1,4 +1,5 @@
 """Permanent selections of Native data. No payload copy and no implicit unexclude."""
+from contextlib import closing
 from dataclasses import asdict,replace
 from pathlib import Path
 import os
@@ -69,8 +70,7 @@ def save_curation(path,source,*,exclude=(),order=None,frame_ranges=None,splits=N
         assigned.extend(values)
     if len(assigned)!=len(set(assigned)):raise DataError('CURATION_INVALID','splits','membership overlaps')
     _split_origins(tuple(by_id[id_] for id_ in ids),resolved_splits)
-    if sum(bool(values) for values in resolved_splits.values()) > 1:
-        _check_lineage_assignments(source, {id_: role for role, values in resolved_splits.items() for id_ in values})
+    _check_lineage_assignments(source, resolved_splits)
     document={'kind':'curated_native','schema_version':1,'view_id':uuid.uuid4().hex,
         'source':{'path':os.path.relpath(source.root,path.parent),'identity':asdict(source.identity)},
         'selections':selections,'splits':resolved_splits}
@@ -88,6 +88,11 @@ def save_curation(path,source,*,exclude=(),order=None,frame_ranges=None,splits=N
         original=source
         while original.kind=='curated':original=_parent(original)
         document['source']={'path':os.path.relpath(original.root,path.parent),'identity':asdict(original.identity)}
+        if split_provenance is not None and original.identity != source.identity:
+            document['split_provenance'] = {
+                **split_provenance, 'selection_identity': asdict(original.identity),
+                'allocation_input_identity': asdict(source.identity),
+            }
     path.parent.mkdir(parents=True,exist_ok=True);atomic_json(path,document,exclusive=True)
     return load_curation(path)
 
@@ -125,6 +130,7 @@ def load_curation(path,*,expected=None,relocations=None,_seen=None):
     assigned=[x for values in document['splits'].values() for x in values]
     if len(set(assigned))!=len(assigned) or not set(assigned)<=selected:raise DataError('CURATION_INVALID','splits','overlap/unknown saved membership')
     _split_origins(episodes,document['splits'])
+    _check_lineage_assignments(parent, document['splits'])
     current=DatasetIdentity(document['view_id'],digest(document))
     if expected is not None and current!=expected:raise DataError('INPUT_CHANGED',str(path),'Curation revision changed')
     provenance=document.get('split_provenance')
@@ -329,9 +335,12 @@ def _source_ancestry(catalog, episodes):
             for ep in episodes}
 
 
-def _check_lineage_assignments(catalog, assignments):
+def _check_lineage_assignments(catalog, splits):
+    if sum(bool(values) for values in splits.values()) < 2:
+        return
     from .lineage import require_disjoint_lineage
 
+    assignments = {id_: role for role, values in splits.items() for id_ in values}
     episodes = [ep for ep in catalog.episodes if (ep.selection_id or ep.episode_id) in assignments]
     ancestry = _source_ancestry(catalog, episodes)
     require_disjoint_lineage((role, *ancestry[id_]) for id_, role in assignments.items())
@@ -379,18 +388,30 @@ def _video_frames(ep,camera,start,stop):
     https://pyav.org/docs/stable/api/container.html#av.container.InputContainer.seek
     """
     import av,numpy as np
+    from .video import frame_seconds, parse_fps, timestamp_tolerance
+
     if camera not in ep.media:raise DataError('CURATION_VIDEO_MISSING',camera,'Camera not recorded')
-    info=ep.media[camera];fps=float(info['fps']);offset=float(info.get('from_timestamp',0.))
-    if not np.isfinite(fps) or fps<=0 or not np.isfinite(offset):raise DataError('CURATION_INVALID',camera,'Finite video clock required')
+    info=ep.media[camera]
+    try:
+        fps = float(parse_fps(info.get('fps')))
+        offset = float(info.get('from_timestamp', 0.0))
+    except (TypeError, ValueError) as error:
+        raise DataError('CURATION_INVALID', camera, 'Finite video clock required') from error
+    if not np.isfinite(offset):
+        raise DataError('CURATION_INVALID', camera, 'Finite video clock required')
     with av.open(str(info['path'])) as container:
         stream=container.streams.video[0];first=offset+start/fps
+        # A coarse tick may absorb rounding, but cannot match two frame ordinals.
+        tolerance = min(timestamp_tolerance(stream), 0.49 / fps)
         container.seek(int(first/float(stream.time_base)),stream=stream,backward=True)
         index=start
         for frame in container.decode(video=0):
-            if frame.pts is None:raise DataError('CURATION_VIDEO_MISSING',camera,'Decoded frame PTS unavailable')
-            timestamp=float(frame.pts*frame.time_base);expected=offset+index/fps
-            if timestamp<expected-1e-5:continue
-            if abs(timestamp-expected)>1e-5:raise DataError('CURATION_VIDEO_MISSING',camera,'Selected frame missing or non-CFR timing; no nearest fallback')
+            timestamp = frame_seconds(frame)
+            if timestamp is None:raise DataError('CURATION_VIDEO_MISSING',camera,'Decoded frame PTS unavailable')
+            expected=offset+index/fps
+            if index == start and timestamp < expected - tolerance:
+                continue
+            if abs(timestamp-expected)>tolerance:raise DataError('CURATION_VIDEO_MISSING',camera,'Selected frame missing or non-CFR timing; no nearest fallback')
             rgb=frame.to_ndarray(format='rgb24')
             if list(rgb.shape)!=list(info['shape']) or rgb.dtype!=np.uint8:raise DataError('CURATION_INVALID',camera,'Decoded RGB shape/dtype differs')
             yield index,timestamp,rgb
@@ -406,10 +427,14 @@ def review_frame(source,selection_id,frame,*,cameras=None,fields=None):
     if type(frame) is not int or not 0<=frame<stop-ep.start:raise DataError('CURATION_INVALID','frame','Selection-relative frame outside half-open range')
     index=ep.start+frame;single=replace(ep,start=index,stop=index+1)
     fields=fields if fields is not None else ('observation.state','action') if ep.format=='lerobot' else ('obs/policy/joint_pos','joint_targets')
-    values={name:next(_chunks((single,),name,1,{}))[0].copy() for name in fields}
+    values = {}
+    for name in fields:
+        with closing(_chunks((single,), name, 1, {})) as chunks:
+            values[name] = next(chunks)[0].copy()
     cameras=tuple(ep.media) if cameras is None else tuple(cameras);rgb={};pts={}
     for name in cameras:
-        _,pts[name],rgb[name]=next(_video_frames(ep,name,index,index+1))
+        with closing(_video_frames(ep, name, index, index+1)) as frames:
+            _, pts[name], rgb[name] = next(frames)
     return dict(selection_id=selection_id,selection_frame=frame,original_frame=index,values=values,rgb=rgb,video_pts_s=pts,source_identity=asdict(catalog.identity),frame_convention='zero_based_selection_and_original_ordinals')
 
 
@@ -420,10 +445,11 @@ def rgb_statistics(source,camera,*,split=None,stride=1):
     catalog=_catalog(source);episodes=select_split(catalog,split);count=0;decoded=0;pixels=0;total=np.zeros(3);square=np.zeros(3);low=np.full(3,255);high=np.zeros(3)
     for ep in episodes:
         stop=ep.num_frames if ep.stop is None else ep.stop
-        for index,_,rgb in _video_frames(ep,camera,ep.start,stop):
-            decoded+=1
-            if (index-ep.start)%stride:continue
-            image=rgb.reshape(-1,3).astype(np.float64);total+=image.sum(0);square+=np.square(image).sum(0);low=np.minimum(low,image.min(0));high=np.maximum(high,image.max(0));pixels+=len(image);count+=1
+        with closing(_video_frames(ep, camera, ep.start, stop)) as frames:
+            for index,_,rgb in frames:
+                decoded+=1
+                if (index-ep.start)%stride:continue
+                image=rgb.reshape(-1,3).astype(np.float64);total+=image.sum(0);square+=np.square(image).sum(0);low=np.minimum(low,image.min(0));high=np.maximum(high,image.max(0));pixels+=len(image);count+=1
     if not count:raise DataError('CURATION_VIDEO_MISSING',camera,'No selected RGB frames')
     mean=total/pixels
     return dict(scope=_scope(catalog,split,episodes),camera=camera,decoded_frames=decoded,sampled_frames=count,sampled=stride!=1,stride=stride,unit='uint8_rgb_0_255',

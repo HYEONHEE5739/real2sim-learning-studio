@@ -25,8 +25,8 @@ def evaluate(plan,*,events,commands):
         training=load_catalog(record['dataset_path'],expected=DatasetIdentity(**record['dataset_identity']))
         if dataset.identity==training.identity:raise DataError('DATA_LEAKAGE','validation','Training Dataset is not independent validation')
         overlap=episode_overlap(training,dataset)
-        if overlap:raise DataError('DATA_LEAKAGE','validation','Original train/validation Episodes or Native aliases overlap')
-        if overlap is None and contract is not None:raise DataError('DATA_LEAKAGE','validation','Original Episode/Resume lineage is unproven')
+        if overlap:raise DataError('DATA_LEAKAGE','validation','Train/validation Episodes, Native aliases or source ancestry overlap')
+        if overlap is None and contract is not None:raise DataError('DATA_LEAKAGE','validation','Original Episode/Resume/source lineage is unproven')
     from lerobot.datasets.utils import dataset_to_policy_features
     metadata=read_json(dataset.root/'meta/info.json');available=dataset_to_policy_features(metadata['features'])
     inputs=policy.config.input_features or {};outputs=policy.config.output_features or {}

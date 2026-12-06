@@ -119,7 +119,8 @@ class RealEvaluationRecording:
                         ep.add('obs/evaluation/' + key, torch.tensor(values or [0.] * 6, dtype=torch.float64))
                         ep.add('obs/evaluation/' + key + '_available', torch.tensor(values is not None))
                 episode_id = 'real-evaluation-1'
-                segment.write_episode(ep, episode_id=episode_id, metadata=diagnostics, media=media)
+                segment.write_episode(ep, episode_id=episode_id, metadata=diagnostics,
+                                      media=media, independent_media=True)
             segment.record_attempt(claim, status=status, episode_id=episode_id, diagnostics=diagnostics)
             segment.commit()
         return int(episode_id is not None)

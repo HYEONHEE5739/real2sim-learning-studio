@@ -1,4 +1,5 @@
-"""Bounded new RGB -> MP4 recording using PyAV; no Dataset reader/index/hash layer."""
+"""Shared video clock helpers and bounded RGB to MP4 recording using PyAV."""
+import math
 import queue
 import threading
 import time
@@ -9,6 +10,32 @@ import numpy as np
 
 
 _preview_sink=None  # Owned only by the current worker preview_session.
+
+
+def parse_fps(value):
+    """Read a finite positive FPS, including a PyAV ratio such as '30000/1001'."""
+    try:
+        rate = Fraction(str(value))
+        if 0 < float(rate) < math.inf:
+            return rate
+    except (ValueError, ZeroDivisionError, OverflowError):
+        pass
+    raise ValueError('Finite positive video FPS required')
+
+
+def frame_seconds(frame):
+    """Return seconds for a decoded presentation timestamp when available."""
+    if frame.pts is None or frame.time_base is None or frame.time_base <= 0:
+        return None
+    timestamp = float(frame.pts * frame.time_base)
+    return timestamp if math.isfinite(timestamp) else None
+
+
+def timestamp_tolerance(stream):
+    """Allow one presentation-clock tick of quantization when checking CFR."""
+    if stream.time_base is None or stream.time_base <= 0:
+        raise ValueError('Finite positive video time base required')
+    return max(1e-5, float(stream.time_base))
 
 
 class AsyncVideoWriter:

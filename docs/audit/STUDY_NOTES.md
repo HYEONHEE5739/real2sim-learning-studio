@@ -379,3 +379,61 @@
 “프리뷰는 서브픽셀 샘플을 평균해 자연스럽게 보이지만, 물체 번호를 RGB로 인코딩했을 때 그 평균이 다른 번호를 만들 수 있습니다. 라벨을 렌더할 때는 픽셀마다 단일 레이블이 나오도록 샘플링과 색 후처리를 따로 설정하고, 그 뒤 원래 RGB 렌더 설정을 복원했습니다.”
 
 **검증 범위.** QUICK 13건과 지정 파일 83건을 포함한 집중 테스트 229건을 통과했다. 실제 MuJoCo에서 1280×720 렌더와 프레임버퍼를 확인했다. Blender 5.2.2의 회귀 장면에서 화면 밖 물체의 잘못된 라벨은 150픽셀에서 0픽셀로 줄었고, 비교한 본 렌더의 중심 RGB는 `[110, 74, 56]`이었다. Isaac 카메라 교체는 실제 OpenUSD 스테이지와 모의 Replicator로 160×120에서 192×144까지 확인했다. Isaac Sim Kit·PhysX 구동과 실물 로봇 검증은 범위에 포함되지 않았다.
+
+## P0-08 · 데이터 발행, 검증 세트 독립성, 학습 체크포인트
+
+### 1. 구현 상세
+
+**Native 에피소드 기록.** 실물 평가 레코더는 PyAV로 임시 MP4를 작성하고, Native 저장소는 설치된 Isaac Lab의 `EpisodeData`와 HDF5 작성기를 사용한다. 한 에피소드는 `obs/policy/joint_pos`의 6축 측정 관절값, `joint_targets`의 6축 목표값, `obs/timestamp`의 초 단위 시계, 카메라별 MP4와 봉인 메타데이터로 연결된다. 저장소는 먼저 모든 영상의 프레임 수·FPS·해상도를 확인하고 영상 파일을 스테이징한 뒤 HDF5에 배열을 기록한다. `NativeRun`의 단일 작성자 `flock`은 초기화에서 예외가 나도 반환되고, 끝난 세그먼트는 메모리 대기열에서 빠진다. 실물 평가처럼 비공개 임시 MP4를 넘기는 경로는 명시적으로 사본을 만든다. [실물 Eval 저장](../../robot_learning_workbench/src/robot_learning_workbench/data/real_evaluation.py) · [Native 저장소](../../robot_learning_workbench/src/robot_learning_workbench/data/native.py)
+
+**공식 LeRobot 발행과 영상 시간.** 변환기는 공식 LeRobot의 Parquet 메타데이터와 학습 특징 `observation.state`, `action`을 사용한다. MP4는 가능한 경우 재인코딩 없이 가져온다. PyAV의 FPS는 `Fraction`으로 해석하고, PTS에 영상의 time base를 곱해 초 단위로 비교한다. 영상마다 프레임 간격과 첫 프레임부터의 누적 간격을 검사한다. 해상도·FPS와 카메라 ID 집합은 그대로 대조하며, 카메라 딕셔너리의 입력 순서는 검증 결과에 영향을 주지 않는다. 영상과 관절의 시계 스큐는 각 에피소드의 실제 관측 시각을 기준으로 보고한다. 최종 폴더 이름은 데이터와 완료 마커를 동기 저장한 뒤 디렉터리 rename으로 공개한다. [LeRobot 변환](../../robot_learning_workbench/src/robot_learning_workbench/data/lerobot.py) · [PyAV 공용 도구](../../robot_learning_workbench/src/robot_learning_workbench/data/video.py) · [시계 검증](../../robot_learning_workbench/src/robot_learning_workbench/data/validation.py)
+
+**Curation과 독립 검증.** `source_lineage`는 파생 데이터가 사용한 원본 `dataset_id`·`episode_id`를, `source_session_id`는 원본 촬영 세션을 연결한다. Curation 선택을 저장한 뒤 다시 열 때도 교차 분할을 검사한다. 평가기는 HDF5 별칭과 기존 Resume 계보 검사에 더해 해당 원본과 세션의 공유 여부를 확인한다. 이 게이트는 정책의 첫 추론 전에 적용된다. 공식 분할의 메타데이터는 실제로 남는 부모 데이터의 정체성과 Train/Val 배정 비율을 기록한다. 미리보기의 HDF5·PyAV 스코프는 첫 프레임만 읽거나 초기화가 실패해도 명시적으로 닫는다. [Curation](../../robot_learning_workbench/src/robot_learning_workbench/data/curation.py) · [리뷰](../../robot_learning_workbench/src/robot_learning_workbench/data/review.py) · [분할 발행](../../robot_learning_workbench/src/robot_learning_workbench/data/revisions.py) · [오프라인 평가](../../robot_learning_workbench/src/robot_learning_workbench/learning/validate.py)
+
+**학습 감독.** Workbench는 공식 Trainer를 Python 자식 프로세스로 실행하고 로그를 바이트 오프셋으로 따라간다. 줄바꿈이 아직 오지 않은 로그 끝은 다음 읽기까지 보관한다. `step:2K`와 `step:1.5K`는 각각 step 2,000과 1,500을 나타낸다. 공식 로그의 반올림 때문에 `step:1K`가 여러 번 등장하면 저장된 `log_freq`와 Resume 시작 스텝으로 실제 번호를 복원한다. 주기를 확정할 수 없으면 가능한 가장 이른 이상 스텝을 봉인 상한으로 써서 손상 위험이 있는 체크포인트를 승격하지 않는다. [Trainer 감독](../../robot_learning_workbench/src/robot_learning_workbench/learning/train.py)
+
+### 2. 무슨 문제가 있었나
+
+| 이슈 | 독립 판정 | 원인과 재현 |
+| --- | --- | --- |
+| `BUG-017` | **ACCEPTED** | 임시 녹화와 결과 디렉터리의 파일시스템이 다르면 `os.link()`가 `EXDEV`를 반환했다. 실제 평가 저장 경로를 가상 Follower와 임시 MP4로 재현했다. |
+| `BUG-018` | **ACCEPTED** | 두 DataGen 데이터셋에 독립된 UID가 붙어 있어도 같은 시연이나 촬영 세션에서 파생될 수 있다. 두 경우 모두 수정 전 정책 추론까지 진행됐다. 기존 Curation 선택 JSON을 다시 읽는 경로에서도 역할 간 원본 참조 충돌을 검사한다. |
+| `BUG-019` | **ACCEPTED** | `2K`가 2로 읽혀 정상 step 1,000 체크포인트가 봉인되지 않을 수 있었다. `lo`와 `ss:nan`이 다른 읽기에 들어오면 실시간 감시도 이상을 놓쳤다. |
+| `BUG-020` | **ACCEPTED** | 최종 폴더가 보이는 시점에도 마커가 `staging`이었다. rename 직후 읽는 테스트에서 미완료 상태를 재현했다. |
+| `BUG-048` | **ACCEPTED** | 초기화 실패 시 파일 락을 유지했고, 끝난 세그먼트는 대기열에 남았다. 카메라 프레임 수 오류나 파일 복사 실패가 HDF5 기록 뒤 드러나면 부분 에피소드가 생겼다. 중간 종료하는 파일·영상 순회에는 자원 해제를 연결했다. |
+| `BUG-049` | **PARTIAL** | 분수 FPS 파싱, 1 ms 격자에서 정상 30fps에 생기는 약 0.33 ms 양자화, 카메라 키 순서, 실측 시계 누락과 분할 발행의 임시 참조·비율·권한을 수정했다. 관리용 Split의 `train/val` 전용 계약은 문서와 UI에 명시돼 있어 `test` 추가 제안은 **REJECTED**로 판정했다. [관리용 분할 계약](../curation-split-datasets.md) |
+
+### 3. 설계 의도와 트레이드오프
+
+- **복사 비용을 평가 영상 경로에 제한한다.** 비공개 임시 영상은 어차피 녹화가 끝나면 지워지는 파일이다. 이 영상을 소유 저장소로 복사하면 마운트 경계를 안전하게 넘는다. 상호 공유를 요청한 일반 Native 저장에서 하드링크가 불가능하면 명시적인 독립 사본이 필요하다는 기존 계약을 적용한다.
+- **완료된 이름만 외부에서 읽게 한다.** 운영 파일의 완성 상태를 미리 저장하고 같은 상위 디렉터리에서 rename한다. rename까지 가지 못한 `.staging`은 진단에 남고 일반 Dataset 조회에서 제외된다. [발행 순서](../../robot_learning_workbench/src/robot_learning_workbench/data/lerobot.py)
+- **통계 유효성은 원본 관측을 기준으로 판단한다.** 다른 파생 파일의 행 번호나 우연히 같은 관절 배열만으로는 원본을 판별할 수 없다. 원본 에피소드·촬영 세션과 Resume 계보를 확인해 데이터 누수와 실제로 독립적인 에피소드를 구분한다.
+- **시간 양자화와 가변 FPS를 구분한다.** 시간 그리드 한 틱 수준의 반올림을 수용하고, PTS가 누락되거나 증가하지 않는 영상 및 허용 범위를 넘어 드리프트하는 영상은 차단한다. 공식 LeRobot 발행의 정수 FPS 계약을 유지하므로 실제 `30000/1001` 영상의 학습용 발행에는 명시적 시간 변환이 필요하다.
+
+### 4. 변경 전과 후의 흐름
+
+| 경로 | 변경 전 | 변경 후 |
+| --- | --- | --- |
+| Native 기록 | HDF5 기록 → 영상 검사와 링크 → 실패 시 부분 에피소드 | 영상 검사와 스테이징 → HDF5 → 세그먼트 발행 → 대기열 해제 |
+| LeRobot 발행 | 최종 폴더 공개 → 완료 마커 기록 | 스테이징에서 파일과 완료 마커 동기 저장 → rename → 최종 폴더 공개 |
+| 독립 평가 | UID와 Resume 확인 → 추론 | UID·Resume·원본 시연·세션 확인 → 공유 근거가 있으면 추론 차단 |
+| 학습 감독 | 그때 읽은 로그 조각 검사 → 축약 번호 오독 | 완성된 줄 검사 → 주기 해석 → 자식 종료 → 이상 관측 전 체크포인트 봉인 |
+
+### 5. 핵심 개념
+
+- **`EXDEV`와 하드링크** — 하드링크는 같은 파일시스템 안에서 하나의 파일 데이터를 여러 이름으로 가리킨다. 임시 영상과 결과물이 서로 다른 마운트에 있으면 독립 복사가 필요하다.
+- **원자적 공개** — 데이터와 마커를 저장한 폴더를 한 번에 새 이름으로 바꾼다. 조회자는 발행 전에는 준비 중인 폴더만, 발행 뒤에는 완료된 폴더를 찾는다.
+- **데이터 누수** — 과거 학습에 쓰인 실제 관측의 정보를 검증 세트에서도 재사용해 성능을 과대평가하는 문제다. 파일이 다르더라도 조상 시연이나 세션이 같으면 발견할 수 있다.
+- **PTS와 time base** — PTS는 영상 프레임을 보여줄 시점을 정수로 기록한다. time base가 1 ms면 30fps의 33.33 ms 간격이 33 ms와 34 ms로 기록될 수 있다.
+
+### 6. 면접 예상 질문과 30초 답변
+
+**Q. DataGen이 만든 파일이 서로 다른데 왜 검증에 쓰면 안 되나요?**
+
+“파일마다 새 에피소드 ID가 붙지만 원본 시연을 공유할 수 있습니다. 저장된 원본 에피소드와 촬영 세션을 기존 Resume·UID 검사에 합쳐 확인했습니다. 예를 들어 같은 시연을 두 번 변형해 Train과 Val을 만들면, 첫 정책 추론 전에 차단합니다.”
+
+**Q. Trainer가 발산하면 정상 체크포인트를 어떻게 보존하나요?**
+
+“공식 Trainer 로그가 두 번에 나뉘어 들어와도 한 줄로 복원해 `loss`와 gradient norm을 검사합니다. `2K`처럼 반올림된 번호는 출력 주기와 시작 스텝으로 해석합니다. NaN을 발견하면 자식 프로세스를 끊고, 이상이 처음 기록된 스텝보다 이른 완료 체크포인트를 봉인합니다. 판정은 Trainer가 실제로 출력한 지표를 근거로 합니다.”
+
+**검증 범위.** 지정 파일 36건과 신규 회귀 27건을 포함해 오프라인 집중 테스트 157건을 통과했다. 실물 평가 저장은 모의 장치와 MP4로 검증했다. 실제 HDF5·Parquet·PyAV 사용과 공식 학습 로그·체크포인트 처리까지 확인했다. 추가 시험에서 필요한 과거 외부 픽스처의 누락과 기존 Curation 입력 계약 충돌이 확인돼 해당 사례의 통과는 확인하지 못했다. 외부 영상의 1 ms CFR 수용은 Workbench 변환과 리뷰에서 확인했다. 영상 변환 후 공식 LeRobot 학습 루프에서의 재생까지는 시험하지 않았다.

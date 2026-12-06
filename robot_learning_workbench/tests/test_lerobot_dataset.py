@@ -193,3 +193,67 @@ def test_known_workbench_recording_with_reversed_order_cannot_become_generic_pro
     src=source(tmp_path);bad=copy.deepcopy(src.execution);bad['recording']['joint_order'].reverse()
     with pytest.raises(n.DataError):l.materialize(replace(src,execution=bad),tmp_path/'bad-order',task='pick red cube')
     assert not (tmp_path/'bad-order.staging').exists()
+
+
+def _millisecond_video(path, ticks, *, rate=30):
+    from fractions import Fraction
+    import av
+
+    with av.open(str(path), 'w', options={'video_track_timescale': '1000'}) as container:
+        stream = container.add_stream('libx264', rate=rate)
+        stream.width = stream.height = 32
+        stream.pix_fmt = 'yuv420p'
+        stream.codec_context.time_base = Fraction(1, 1000)
+        for index, tick in enumerate(ticks):
+            frame = av.VideoFrame.from_ndarray(np.full((32, 32, 3), 30 * index, np.uint8), format='rgb24')
+            frame.pts = tick
+            frame.time_base = Fraction(1, 1000)
+            for packet in stream.encode(frame):
+                container.mux(packet)
+        for packet in stream.encode():
+            container.mux(packet)
+    return {'path': str(path), 'fps': str(rate), 'shape': [32, 32, 3]}
+
+
+@pytest.mark.parametrize('fps', ['30', '30000/1001'])
+def test_video_window_parses_fractional_rate_and_accepts_millisecond_cfr(tmp_path, fps):
+    from fractions import Fraction
+    import av
+
+    rate = Fraction(fps)
+    info = _millisecond_video(tmp_path / 'cfr.mp4', [round(i * 1000 / rate) for i in range(5)], rate=rate)
+    with av.open(info['path']) as container:
+        assert container.streams.video[0].time_base == Fraction(1, 1000)
+    first, end, stats = l._video_window(info, 0, 5)
+    assert first == 0.
+    assert end == pytest.approx(.133 + 1 / float(rate))
+    assert stats['count'].item() == 5
+
+
+def test_video_window_rejects_variable_rate_and_missing_pts(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    from fractions import Fraction
+    from types import SimpleNamespace
+
+    info = _millisecond_video(tmp_path / 'vfr.mp4', [0, 33, 67, 111, 144])
+    with pytest.raises(n.DataError, match='non-CFR'):
+        l._video_window(info, 0, 5)
+    container = SimpleNamespace(streams=SimpleNamespace(video=[SimpleNamespace(time_base=Fraction(1, 1000))]),
+                                decode=lambda **kwargs: iter([SimpleNamespace(pts=None)]))
+    monkeypatch.setattr(l.av, 'open', lambda path: nullcontext(container))
+    with pytest.raises(n.DataError, match='PTS'):
+        l._video_window(info, 0, 5)
+
+
+def test_materialize_accepts_reordered_cameras_and_equivalent_rate_metadata(tmp_path):
+    from dataclasses import replace
+
+    catalog = source(tmp_path)
+    side = _millisecond_video(tmp_path / 'side.mp4', [0, 33, 67])
+    wrist = _millisecond_video(tmp_path / 'wrist.mp4', [0, 33, 67])
+    ep0, ep1 = catalog.episodes
+    reordered = replace(catalog, episodes=(replace(ep0, media={'side': side, 'wrist': wrist}),
+        replace(ep1, media={'wrist': {**wrist, 'fps': '30/1'}, 'side': {**side, 'fps': '60/2'}})))
+    output = l.materialize(reordered, tmp_path / 'official', task='pick red cube')
+    reopened = l.lerobot_catalog(output)
+    assert all(set(episode.media) == {'side', 'wrist'} for episode in reopened.episodes)

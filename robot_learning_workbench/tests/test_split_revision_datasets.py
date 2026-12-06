@@ -1,4 +1,5 @@
 """Split saves are independent Dataset inputs, published as one versioned group."""
+from dataclasses import asdict
 from pathlib import Path
 import json
 import pytest
@@ -73,3 +74,33 @@ def test_legacy_combined_revision_remains_readable_and_resaves_as_two_files(tmp_
     assert all(catalog.root.parent.name=='selected_r002'for catalog in saved.values())
     assert [len(saved[role].episodes)for role in('train','val')]==[2,1]
     assert native.file_sha256(old_path)==before and len(native.load_catalog(old_path).episodes)==3
+
+
+@pytest.mark.parametrize('selected_view', [False, True])
+def test_split_provenance_keeps_a_real_input_identity_and_labels_group_ratio(tmp_path, selected_view):
+    workspace = tmp_path / 'space'
+    original = dataset(workspace / 'source/demo')
+    source = curation.save_curation(tmp_path / 'chosen.json', original, exclude=['e1']) if selected_view else original
+    allocation = curation.split_dataset(source, seed=4)
+    saved = revisions.save_revision(workspace, source, 'generated', splits=allocation['splits'],
+                                    split_provenance=allocation)
+    if selected_view:
+        source.root.unlink()
+
+    for role, catalog in saved.items():
+        result = native.load_catalog(catalog.root)
+        provenance = result.metadata['split_provenance']
+        assert provenance['selection_identity'] == asdict(original.identity)
+        assert provenance.get('allocation_input_identity', asdict(original.identity)) == asdict(source.identity)
+        assert provenance['splits'] == {role: allocation['splits'][role]}
+        assert provenance['group_actual_train_fraction'] == allocation['actual_train_fraction']
+        assert 'actual_train_fraction' not in provenance
+
+
+def test_split_folder_has_normal_workspace_directory_permissions(tmp_path):
+    workspace = tmp_path / 'space'
+    source = dataset(workspace / 'source/demo')
+    ordinary = tmp_path / 'ordinary'
+    ordinary.mkdir()
+    saved = revisions.save_revision(workspace, source, 'selected', splits={'train': ['e0', 'e1'], 'val': ['e2']})
+    assert saved['train'].root.parent.stat().st_mode == ordinary.stat().st_mode
