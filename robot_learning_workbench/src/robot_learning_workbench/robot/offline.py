@@ -81,7 +81,7 @@ def _encoding_follower(profile: dict, config: 'SO101FollowerConfig', calibration
     return follower
 
 
-def _reject_command(plan: 'PreparedRun', report: dict, error: Exception, recording=None) -> None:
+def _reject_command(plan: 'PreparedRun', report: dict, error: Exception, recording=None, *, policy_record=None) -> None:
     report['status']='REJECTED'
     report['policy']['command_preflight']={**getattr(error,'command_preflight',{}),
         'encoding_possible':False,'reason':str(error),'code':getattr(error,'code',type(error).__name__)}
@@ -90,7 +90,7 @@ def _reject_command(plan: 'PreparedRun', report: dict, error: Exception, recordi
     else:
         from ..data.real_evaluation import save_real_evaluation
         report['error'] = str(error)
-        save_real_evaluation(recording, report, 'offline-inspection.json')
+        save_real_evaluation(recording, report, 'offline-inspection.json', policy_record=policy_record)
 
 
 def run(plan,*,events,commands):
@@ -107,6 +107,7 @@ def run(plan,*,events,commands):
     device=_plain(plan.input_documents['device_profile']);cfg=sdk_configuration(device)
     from ..data.real_evaluation import RealEvaluationRecording, save_real_evaluation
     recording = RealEvaluationRecording(plan) if plan.stage == 'real_evaluation' else None
+    record = None
     report=dict(stage=plan.stage,mode='offline',hardware_connected=False,physical_verified=False,
                 status='CODE_READY',sdk_config_class=type(cfg).__module__+'.'+type(cfg).__name__,
                 scope='preserved-input inspection; not hardware operation',inputs=_plain(plan.resolved_inputs))
@@ -138,6 +139,7 @@ def run(plan,*,events,commands):
             report.update(status='PARTIAL',policy={'inference_performed':False,'command_sent':False},command_binding='Capture coordinates not bound to selected Scene; no inference or command conversion')
         elif plan.stage=='real_evaluation':
             if plan.scene is None:raise ValueError('Explicit Scene required for offline Policy binding')
+            from ..learning.benchmark import InferenceBenchmark
             from ..learning.policy import policy_inputs,observation_batch,infer
             from .effective_profile import pipeline_policy_adapter, log_pipeline_correction
             from PIL import Image
@@ -159,15 +161,21 @@ def run(plan,*,events,commands):
                 if name not in ('side','wrist'):raise ValueError('Explicit Side/Wrist camera mapping required')
                 images[name]=np.asarray(Image.open(local_path(root,image['path'])).convert('RGB'))
             measured = np.asarray(sample['q_measured'])
-            observation = adapter.real_to_sim(measured) if adapter else measured
-            batch=observation_batch(observation,images,joint_order=manifest['joint_names'],task=opts.get('task_instruction'))
-            action=infer(policy,pre,post,batch,contract=contract)[0]
+            benchmark = InferenceBenchmark()
+            timing = benchmark.frame()
+            with timing.measure('preprocessing'):
+                observation = adapter.real_to_sim(measured) if adapter else measured
+                batch=observation_batch(observation,images,joint_order=manifest['joint_names'],task=opts.get('task_instruction'))
+            action=infer(policy,pre,post,batch,contract=contract,timing=timing)[0]
             report['identity'] = device.get('identity')
             report['mapping'] = observation_mapper.metadata()
             report['camera_metadata'] = manifest['cameras']
             report['policy']={'step':record['step'],'action_model_rad':action.tolist(),'command_sent':False,'control_contract':contract,
                               'q_measured':measured.tolist(),'policy_observation_model_rad':observation.tolist()}
-            real_target = adapter.sim_to_real(action) if adapter else action
+            with timing.measure('postprocessing'):
+                real_target = adapter.sim_to_real(action) if adapter else action
+            timing.finish()
+            report['inference_benchmark'] = benchmark.summary()
             if adapter:
                 report['policy']['real_command_preview_rad'] = real_target.tolist()
             observation_row = dict(timestamp_ns=sample['timestamp_ns'], q_measured=measured.tolist(),
@@ -194,7 +202,7 @@ def run(plan,*,events,commands):
                         _,native,checked=encode_model_target(real_target,follower=follower,model_bounds={n:s['limits'] for n,s in joint_specs(models[0]).items()})
                     except (ValueError,DeviceError) as error:
                         recording.add(observation_row, images)
-                        _reject_command(plan,report,error,recording)
+                        _reject_command(plan,report,error,recording,policy_record=record)
                         raise
                     report['policy'].update(native_target=native,sdk_goal_raw=follower.last_encoded_goal_raw,command_preflight=checked)
                     report['command_binding']='encoding verified offline; no hardware safety approval or command send'
@@ -202,7 +210,7 @@ def run(plan,*,events,commands):
     if plan.stage=='precision_calibration' and 'joint_reviews' not in report:raise ValueError('Explicit preserved calibration_profile required')
     path=plan.output_path/'offline-inspection.json'
     if recording is not None:
-        saved = save_real_evaluation(recording, report, path.name)
+        saved = save_real_evaluation(recording, report, path.name, policy_record=record)
     else:
         plan.output_path.mkdir();atomic_json(path,report)
         saved = 0

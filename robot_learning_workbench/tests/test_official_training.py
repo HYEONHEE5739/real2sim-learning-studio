@@ -110,9 +110,15 @@ def test_final_log_preserves_closed_checkpoint_and_frozen_config(tmp_path,monkey
     from lerobot.policies.act.configuration_act import ACTConfig
     from lerobot.configs.train import TrainPipelineConfig
     monkeypatch.setattr(module.subprocess,'Popen',ExitedChild)
+    monkeypatch.setattr('robot_learning_workbench.learning.experiment._git_commit', lambda: 'a'*40)
     if nonfinite:
         with pytest.raises(ValueError,match='Nonfinite'):module.train(plan,events=lambda row:None,commands=lambda:())
-    else:assert module.train(plan,events=lambda row:None,commands=lambda:()).status=='completed'
+    else:
+        assert module.train(plan,events=lambda row:None,commands=lambda:()).status=='completed'
+    evidence = json.loads((plan.output_path/'experiment_manifest.json').read_text())
+    assert evidence['policy_type'] == 'act' and evidence['dataset_version'] == 'v3.0'
+    assert evidence['checkpoint_path'] == str(plan.output_path/'checkpoints/000001')
+    assert evidence['dataset_sha256'] == plan.resolved_inputs['dataset']['identity']
     assert (plan.output_path/'checkpoints/000001/workbench-checkpoint.json').is_file()
 
 

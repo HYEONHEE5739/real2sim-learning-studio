@@ -360,8 +360,9 @@ def test_offline_policy_uses_b10_without_opening_any_device(tmp_path, pipeline_s
     measured = [.33, -.16, .11, .02, -.14, .3]
     target = np.array([.21, .12, -.23, .04, .05, .1])
     from robot_learning_workbench.robot.calibration import JOINTS
-    manifest = {'joint_names': list(JOINTS), 'clock': {}, 'schema': 'fixture'}
-    monkeypatch.setattr(capture, 'load_session', lambda _: (manifest, [{'q_measured': measured, 'images': []}], []))
+    manifest = {'joint_names': list(JOINTS), 'clock': {}, 'schema': 'fixture', 'cameras': []}
+    sample = {'q_measured': measured, 'images': [], 'timestamp_ns': 1}
+    monkeypatch.setattr(capture, 'load_session', lambda _: (manifest, [sample], []))
     monkeypatch.setattr(offline, 'capture_binding', lambda *_: [])
     monkeypatch.setattr(offline, 'sdk_configuration', lambda *_: SimpleNamespace())
     monkeypatch.setattr(policy, 'policy_inputs', lambda *_: (None, None, None, {'step': 1}, {}))

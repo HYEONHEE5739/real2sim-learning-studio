@@ -332,6 +332,7 @@ _COMMANDS={'gripper_approve':{'proposal_sha256','target_raw','supervised','clear
 _SESSION_COMMANDS={'session_snapshot':{'requested_ns','policy'},'session_disconnect':set(),'session_finish':set(),'teleop_stop':set(),
                    'teleop_start':set(),'session_import':{'snapshot_id'},'sim_joint_correction':{'enabled'}}
 _COMMANDS.update(_SESSION_COMMANDS)
+_COMMANDS['policy_approve'] = {'workspace_clear', 'emergency_stop_ready'}
 _PRECISION_COMMANDS={'precision_select':{'joint'},'precision_record':{'joint','angle_rad'},'precision_save':{'path','overwrite'},'precision_remove':{'reference_id'}}
 _COMMANDS.update(_PRECISION_COMMANDS)
 _COMMANDS['calibration_response']={'prompt_id','response'}
@@ -358,6 +359,8 @@ def _command(command):
         if kind=='precision_save'and(not isinstance(payload['path'],str)or not payload['path'].strip()or type(payload['overwrite'])is not bool):_fail('PROTOCOL_INVALID',kind,'Precision file path and explicit overwrite flag required')
         if kind=='precision_remove':_identifier(payload['reference_id'])
     if kind=='gripper_approve' and (set(payload)!=_COMMANDS[kind] or not isinstance(payload.get('proposal_sha256'),str) or len(payload['proposal_sha256'])!=64 or type(payload.get('target_raw'))is not int or any(type(payload.get(k))is not bool for k in ('supervised','clear','stop_ready'))):_fail('PROTOCOL_INVALID','gripper_approve','Exact SHA/target and explicit safety confirmations required')
+    if kind == 'policy_approve' and (set(payload) != _COMMANDS[kind] or any(type(value) is not bool for value in payload.values())):
+        _fail('PROTOCOL_INVALID', kind, 'Explicit workspace and emergency-stop confirmations required')
     if kind=='step' and (type(payload.get('count')) is not int or not 1<=payload['count']<=1000):_fail('PROTOCOL_INVALID','step.count','expected 1..1000')
     if kind=='mark' and (not isinstance(payload.get('event'),str) or type(payload.get('frame')) is not int or payload['frame']<0):_fail('PROTOCOL_INVALID','mark','event and nonnegative frame required')
     if kind in ('mark','skip','save','discard') and not command.get('episode_id'):_fail('PROTOCOL_INVALID','episode_id','explicit target required')
@@ -413,6 +416,8 @@ def _poll_commands(root,state,stage,*,plan=None):
     if stage=='sdk_calibration':allowed.add('calibration_response')
     if plan is not None and plan.stage==stage and stage in('teleoperation','real_evaluation'):
         opts=plan.effective_settings['execution'];device=plan.input_documents.get('device_profile',{})
+        if stage == 'real_evaluation' and opts.get('mode') == 'execute' and opts.get('enable_motion') is True:
+            allowed.add('policy_approve')
         if (opts.get('mode')=='gripper_once'and not opts.get('enable_motion')and plan.scene is not None
                 and isinstance(device.get('command_calibration_id'),str)and device['command_calibration_id']
                 and type(opts.get('max_gripper_delta_raw'))is int and opts['max_gripper_delta_raw']>0):

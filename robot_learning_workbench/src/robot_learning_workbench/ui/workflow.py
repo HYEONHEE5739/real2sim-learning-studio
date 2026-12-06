@@ -244,6 +244,7 @@ class WorkflowPage(QWidget):
         if any(page is not self and page.active() for page in [*getattr(self.window(),'workflows',{}).values(),*getattr(self.window(),'sessions',{}).values()]):
             self.state.setText('현재 실행 중인 worker를 종료한 뒤 시작하세요');return
         if self.ready is None:self.apply_script(self.editor.path,start=True);return
+        self.policy_approval_pending = False
         if self.stage == 'real_evaluation' and self.execution.get('mode') == 'execute':
             from PyQt6.QtWidgets import QMessageBox
             speed = self.execution.get('max_joint_speed_rad_s', .5)
@@ -253,10 +254,13 @@ class WorkflowPage(QWidget):
                 f'Follower가 실제로 움직입니다. 작업 공간을 비우고 물리 비상 정지를 준비하세요.\n\n'
                 f'관절 속도 상한 {speed:g} rad/s · 스텝 변화량 상한 {delta:g} rad · '
                 f'추론 제한 {timeout:g}초\n'
-                '중단 버튼은 새 명령 송신을 끊습니다. 실물 구동을 시작할까요?',
+                '첫 명령은 측정 자세를 유지한 뒤 속도를 점진적으로 높입니다.\n'
+                '중단 버튼을 누르면 새 명령을 멈추고 마지막 목표를 유지합니다.\n'
+                '작업 공간이 안전하고 물리 비상 정지가 준비됐습니까?',
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
             if answer != QMessageBox.StandardButton.Yes:
                 return
+            self.policy_approval_pending = True
         if self.stage=='hub_upload':
             from PyQt6.QtWidgets import QMessageBox
             data=self.editor.data()
@@ -313,6 +317,18 @@ class WorkflowPage(QWidget):
             self.handle=data;self.observed_status=None;self.pending_step_id=None;self.context={};self.env_contexts={};self.owned_runs.add(data['run_dir']);self.dataset_state='미확인';self.after_seq=0;self.generations.clear();self.operation=None
             if self.loss_chart:self.loss_chart.set_output(data['output_path'])
             if self.stop_requested:self.send_cancel()
+            elif getattr(self, 'policy_approval_pending', False):
+                from ..run import RunHandle, send_command
+
+                self.policy_approval_pending = False
+                handle = RunHandle(data['run_id'], data['request_id'], Path(data['run_dir']))
+                try:
+                    send_command(handle, {'command_id': uuid.uuid4().hex, 'kind': 'policy_approve',
+                                          'payload': {'workspace_clear': True, 'emergency_stop_ready': True}})
+                    self.state.setText('운영자 승인 전달 · 실물 실행 준비 중')
+                except Exception as error:
+                    self.cancel_run()
+                    self.show_error('운영자 승인 전달 실패 · '+str(error))
             else:self.state.setText('worker 실행 중')
         self.operation=None;self.buttons()
     def cancel_run(self):

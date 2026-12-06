@@ -16,10 +16,12 @@ from robot_learning_workbench.data.publication import publish_event
 from ...data.publication import publish_attempt
 from ...tasks.evaluation import evaluation_result, evaluation_execution, trackers_for, post_evaluation, report_limit
 from ...learning.policy import policy_inputs
+from ...learning.benchmark import InferenceBenchmark
+from ...learning.experiment import write_experiment_manifest
 from ...run import execution_failure
 from ...run import abort_videos
 
-def rollout(plan,model,data,b,kin,policy_bundle,segment,claim,*,events,commands,env_index=0):
+def rollout(plan,model,data,b,kin,policy_bundle,segment,claim,*,events,commands,env_index=0,benchmark=None):
     """Each recorded pre-step row has one real, accepted physics command."""
     import mujoco,torch
     from .state import read_sample,snapshot
@@ -28,6 +30,8 @@ def rollout(plan,model,data,b,kin,policy_bundle,segment,claim,*,events,commands,
     from ...data.video import AsyncVideoWriter
     from ...tasks.execution import placement_signal,recorded_signals,update_signals,success_at,metrics
     policy,pre,post,record,contract=policy_bundle;policy.reset()
+    timing = None
+    benchmark = benchmark if benchmark is not None else InferenceBenchmark()
     eid='evaluation-'+str(claim['attempt']);ep=native_api()[0]();ep.seed=claim['seed'];add_initial(ep,initial_arrays(model,data,b))
     initial=snapshot(model,data,b)
     signals={};trackers=trackers_for(plan,eid,env_index=env_index);state={};videos={};previous=None;latencies=[];tick=0;placed=False;grasp=False
@@ -49,16 +53,21 @@ def rollout(plan,model,data,b,kin,policy_bundle,segment,claim,*,events,commands,
                 if controls['cancelled'] or controls['skipped']:
                     report.update(category='cancelled',steps=tick);return None,{},report
                 if controls['paused'] and not controls['steps']:time.sleep(.01);continue
+                timing = benchmark.frame()
                 phase='observation';before=sample('pre_step',tick);update_signals(plan,before,trackers,signals);placed=success_at(plan,before)
                 if placed:report.update(success=True,category='task_success');break
                 rgb={}
                 phase='camera'
                 for name in ('side','wrist'):rgb[name]=camera_rgb(renderer,data,name).copy()
-                phase='policy';batch=observation_batch(before['joint_positions'],rgb,joint_order=before['joint_order'],task=plan.effective_settings['execution'].get('task_instruction'));started=time.perf_counter()
+                phase='policy'
+                with timing.measure('preprocessing'):
+                    batch=observation_batch(before['joint_positions'],rgb,joint_order=before['joint_order'],task=plan.effective_settings['execution'].get('task_instruction'))
+                started=time.perf_counter()
                 try:
-                    original=infer(policy,pre,post,batch,contract=contract)[0]
-                    target=preflight_action(original,limits=b.limits,applied_dtype=np.float64)
-                    target=command_target(target,b)  # Keep the actual engine's final preflight.
+                    original=infer(policy,pre,post,batch,contract=contract,timing=timing)[0]
+                    with timing.measure('postprocessing'):
+                        target=preflight_action(original,limits=b.limits,applied_dtype=np.float64)
+                        target=command_target(target,b)
                 except ActionRejected as error:
                     error.diagnostics['applied_dtype']='float64';report.update(category='action_safety_rejection',rejection={'tick':tick,**error.diagnostics});break
                 report.setdefault('declared_metrics',{}).update(metrics(plan,before))
@@ -66,7 +75,11 @@ def rollout(plan,model,data,b,kin,policy_bundle,segment,claim,*,events,commands,
                 record_frame(ep,before,goal,target,time_s=tick/30,base=b.world_from_robot_base,signals={**recorded_signals(signals),'grasp':grasp,'place':placement_signal(plan,before)},previous_pose=previous,command_requested=original,command_limits=b.limits)
                 ep.add('obs/physics_timestamp',torch.tensor(float(data.time),dtype=torch.float64))
                 for name,writer in videos.items():writer.write(rgb[name])
-                phase='physics';applying=True;step(model,data,b,target);applying=False
+                phase='physics';applying=True
+                with timing.measure('command_delivery'):
+                    step(model,data,b,target)
+                timing.finish()
+                applying=False
                 phase='task';after=sample('post_step',tick);placed,grasp=post_evaluation(plan,after,trackers,signals,state,initial_positions,report,command=target)
                 ep.add('states/joint_pos',torch.from_numpy(after['joint_positions'].copy()))
                 ep.add('states/joint_vel',torch.from_numpy(data.qvel[list(b.v_indices)].copy()))
@@ -90,6 +103,8 @@ def rollout(plan,model,data,b,kin,policy_bundle,segment,claim,*,events,commands,
         report.update(execution_failure(error,phase=phase,steps=tick,applying=applying))
         return None,{},report
     finally:
+        if timing is not None:
+            timing.finish()
         from robot_learning_workbench.data.recording import command_summary
         try:report['saturation']=command_summary(ep)
         except Exception as error:report['saturation']={'status':'unavailable','reason':str(error)}
@@ -114,9 +129,11 @@ def run(plan,*,events,commands):
     from ...tasks.evaluation import evaluation_provenance
     owner.evaluation_provenance = evaluation_provenance(plan)
     attach_progress(owner, events, plan.effective_settings['execution'].get('num_envs', 1), total_episodes=execution['episodes'])
+    benchmark = InferenceBenchmark()
     summary={};cancelled=False
     try:
-        if plan.effective_settings['execution'].get('num_envs',1)>1:return rollout_parallel(plan,owner,model,b,kin,bundle,execution,events=events,commands=commands)
+        write_experiment_manifest(plan, policy_record=bundle[3])
+        if plan.effective_settings['execution'].get('num_envs',1)>1:return rollout_parallel(plan,owner,model,b,kin,bundle,execution,events=events,commands=commands,benchmark=benchmark)
         attempts=history(owner.root)
         if len(attempts)>=execution['episodes']:raise ValueError('Cumulative evaluation attempts must exceed prior attempts')
         while len(history(owner.root))<execution['episodes']:
@@ -125,17 +142,21 @@ def run(plan,*,events,commands):
             try:
                 restore_episode(model,data,b,None);reset_placements(plan, model, data, b)
             except Exception as error:ep,media,report=None,{},execution_failure(error,phase='reset',steps=0)
-            else:ep,media,report=rollout(plan,model,data,b,kin,bundle,segment,claim,events=events,commands=commands)
+            else:ep,media,report=rollout(plan,model,data,b,kin,bundle,segment,claim,events=events,commands=commands,benchmark=benchmark)
             fatal=report.pop('_exception',None)
             report.update(elapsed_s=time.perf_counter()-started,actual_fps=report['steps']/(time.perf_counter()-started))
             summary=publish_attempt(owner,segment,claim,ep,media,report,events)
             if fatal is not None:raise fatal
             if report['category']=='cancelled':cancelled=True;break
         return StageResult('cancelled' if cancelled else 'completed',(str(owner.root),),len(load_catalog(owner.root).episodes),attempt_result_summary(owner, summary))
-    finally:owner.close()
+    finally:
+        try:
+            atomic_json(owner.root/'inference_benchmark.json', benchmark.summary())
+        finally:
+            owner.close()
 
 
-def rollout_parallel(plan,owner,model,b,kin,bundle,execution,*,events,commands):
+def rollout_parallel(plan,owner,model,b,kin,bundle,execution,*,events,commands,benchmark=None):
     """Independent policy queues and MjData, one immutable Native publisher."""
     import mujoco
     from concurrent.futures import ThreadPoolExecutor,wait,FIRST_COMPLETED
@@ -153,7 +174,7 @@ def rollout_parallel(plan,owner,model,b,kin,bundle,execution,*,events,commands):
         started=time.perf_counter()
         try:restore_episode(model,states[i],b,None);placements=reset_placements(plan, model, states[i], b)
         except Exception as error:ep,media,report=None,{},execution_failure(error,phase='reset',steps=0);placements=None
-        else:ep,media,report=rollout(plan,model,states[i],b,kinematics[i],bundles[i],segment,claim,events=send,commands=polls[i],env_index=i)
+        else:ep,media,report=rollout(plan,model,states[i],b,kinematics[i],bundles[i],segment,claim,events=send,commands=polls[i],env_index=i,benchmark=benchmark)
         duration=time.perf_counter()-started;report.update(env_index=i,placements=placements,elapsed_s=duration,actual_fps=report['steps']/duration)
         return ep,media,report
     with ThreadPoolExecutor(max_workers=n,thread_name_prefix='mujoco-evaluation') as threads:

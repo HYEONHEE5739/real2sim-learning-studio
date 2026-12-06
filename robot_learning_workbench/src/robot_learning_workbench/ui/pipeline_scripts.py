@@ -129,6 +129,8 @@ RECIPE_GUIDES = {
 # execution.task_instruction에는 정책에 전달할 실제 작업 문장을 씁니다.
 # 처음에는 observe_only와 enable_motion: false에서 관측과 추론을 확인합니다.
 # execute는 명령 매핑 검증과 시작 확인이 필요하며 enable_motion: true와 함께 설정됩니다.
+# 승인 후에는 현재 자세에서 출발해 처음 0.25초 동안 허용 변화량을 높입니다.
+# 활성 관절 보정 프로필을 사용합니다. 앱의 중단 버튼은 새 목표 송신을 끊습니다.
 # episodes는 1, max_frames는 최대 추론 프레임 수입니다. timeout_s는 전체 시간 제한(초)입니다.
 # 필요할 때 max_joint_delta_rad(기본 0.05), max_joint_speed_rad_s(기본 0.5),
 # inference_timeout_s(기본 0.1)로 실행 한계를 지정합니다.

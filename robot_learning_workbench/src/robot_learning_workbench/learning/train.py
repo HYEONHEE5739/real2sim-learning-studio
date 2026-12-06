@@ -6,6 +6,7 @@ import math,os,sys,re,time,subprocess,signal
 from pathlib import Path
 from ..data.native import DataError,atomic_json,load_catalog,DatasetIdentity,read_json
 from ..data.lerobot import _pinned,control_contract
+from .experiment import write_experiment_manifest
 from .policy import checkpoint_record,seal_checkpoint,_training_config,_resolved_request,_resume_config_matches,register_policy_type
 
 
@@ -175,7 +176,8 @@ def train(plan,*,events,commands):
     from ..run import StageResult
     verify_prepared_inputs(plan);args,config=training_command(plan)
     if plan.output_path.exists():raise DataError('OUTPUT_EXISTS','output','New training output required')
-    dataset_identity=vars(load_catalog(plan.resolved_inputs['dataset']['path']).identity)
+    dataset = load_catalog(plan.resolved_inputs['dataset']['path'])
+    dataset_identity=vars(dataset.identity)
     args=freeze_inputs(plan,args,config)
     # Validate through official parser before starting any optimization process.
     config_path=Path(next(a.split('=',1)[1] for a in args if a.startswith('--config_path=')))
@@ -230,9 +232,11 @@ def train(plan,*,events,commands):
     if nonfinite:
         bad=nonfinite_step(text)
         if bad is not None:seal_finished(maximum=bad-1)
+        if plan.output_path.exists():
+            write_experiment_manifest(plan, dataset=dataset, training_config=resolved, checkpoints=checkpoints)
         raise DataError('TRAIN_NONFINITE','loss','Nonfinite official metric; previously sealed finite checkpoints preserved',effect='unknown')
     # Editable source config is for the next run; this child used frozen bytes.
-    load_catalog(plan.resolved_inputs['dataset']['path'],expected=DatasetIdentity(**dataset_identity))
+    dataset = load_catalog(plan.resolved_inputs['dataset']['path'], expected=DatasetIdentity(**dataset_identity))
     for folder in sorted((plan.output_path/'checkpoints').glob('[0-9]*')):
         if folder.is_dir():
             if (folder/'workbench-checkpoint.json').exists():continue
@@ -241,7 +245,10 @@ def train(plan,*,events,commands):
                 if code==0 and not cancelled:raise
                 continue
             checkpoints.append({'path':str(folder),'step':record['step']})
+    if plan.output_path.exists():
+        write_experiment_manifest(plan, dataset=dataset, training_config=resolved, checkpoints=checkpoints)
     if not cancelled and code:raise DataError('TRAIN_PROCESS_FAILED','official_trainer',f'Exit {code}; see {log}',effect='unknown')
     if not cancelled and (not checkpoints or checkpoints[-1]['step']!=config['steps']):raise DataError('CHECKPOINT_INCOMPLETE','training','Final closed checkpoint missing')
-    if plan.output_path.exists():atomic_json(plan.output_path/'training-result.json',{'cancelled':cancelled,'exit_code':code,'metrics':metrics,'checkpoints':checkpoints,'argv':args,'elapsed_s':time.perf_counter()-started,'child_peak_rss_mib':peak_rss_kib/1024})
+    if plan.output_path.exists():
+        atomic_json(plan.output_path/'training-result.json',{'cancelled':cancelled,'exit_code':code,'metrics':metrics,'checkpoints':checkpoints,'argv':args,'elapsed_s':time.perf_counter()-started,'child_peak_rss_mib':peak_rss_kib/1024})
     return StageResult('cancelled' if cancelled else 'completed',tuple(c['path'] for c in checkpoints),0,{'metrics':metrics,'checkpoints':checkpoints,'official_exit_code':code})

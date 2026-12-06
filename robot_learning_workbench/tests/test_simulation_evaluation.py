@@ -79,13 +79,15 @@ def test_execution_error_preserves_structured_identity_and_trace(capsys):
     assert 'wrong model' in capsys.readouterr().err
 
 
-def prepared_evaluation(tmp_path):
+def prepared_evaluation(tmp_path, *, envs=None):
     import json,yaml
     from robot_learning_workbench.recipe import read_recipe,prepare_recipe
     from robot_learning_workbench.tasks.registry import load_registry
     root=Path(__file__).resolve().parents[2]
     spec=yaml.safe_load((root/'docs/evidence/p01-rollout/mujoco-first.yaml').read_text());spec['output']['directory']=str(tmp_path/'out')
     spec['execution']['timeout_s']=.1
+    if envs is not None:
+        spec['execution'].update(env_num=envs, episodes=2)
     from checkpoint_fixture import official_checkpoint
     spec['inputs']['policy']=str(official_checkpoint(Path(spec['inputs']['policy'])))
     p=tmp_path/'evaluation.yaml';p.write_text(yaml.safe_dump(spec,sort_keys=False))
@@ -134,6 +136,30 @@ def test_injected_large_second_action_is_saturated_and_recorded_before_real_engi
     assert episode.episode_id in filter_episodes(plan.output_path, recorded_success=False, category='max_steps')
 
 
+@pytest.mark.parametrize('envs', [1, 2])
+def test_native_mujoco_evaluation_writes_benchmark_and_manifest(tmp_path, envs, record_property):
+    from robot_learning_workbench.engines.mujoco import evaluation
+    from robot_learning_workbench.data.native import load_catalog, read_json
+
+    plan = prepared_evaluation(tmp_path, envs=envs)
+    result = evaluation.run(plan, events=lambda _: None, commands=lambda: ())
+    assert result.status == 'completed'
+    catalog = load_catalog(plan.output_path)
+    assert len(catalog.episodes) == 2
+    benchmark = read_json(plan.output_path/'inference_benchmark.json')
+    assert benchmark['control_cycles'] == sum(episode.num_frames for episode in catalog.episodes)
+    assert benchmark['latency_ms']['command_delivery']['samples'] == benchmark['control_cycles']
+    assert benchmark['latency_ms']['model_forward']['samples'] == 2
+    assert benchmark['latency_ms']['queued_action']['samples'] == 4
+    assert benchmark['control_deadline_misses'] <= benchmark['control_cycles']
+    manifest = read_json(plan.output_path/'experiment_manifest.json')
+    assert manifest['seed'] == plan.effective_settings['execution']['seed']
+    assert manifest['scene_revision'] == plan.scene_identity['revision']
+    for stage in ('preprocessing', 'model_forward', 'postprocessing', 'command_delivery'):
+        record_property(stage + '_p50_ms', benchmark['latency_ms'][stage]['p50'])
+    record_property('control_deadline_misses', benchmark['control_deadline_misses'])
+
+
 def test_isaac_close_error_still_closes_native_owner(tmp_path,monkeypatch):
     """Lifecycle unit only: no fake engine success or rollout acceptance."""
     import sys,types
@@ -152,8 +178,9 @@ def test_isaac_close_error_still_closes_native_owner(tmp_path,monkeypatch):
     monkeypatch.setattr(mimic,'bind_kinematics',lambda *args,**kwargs:None)
     closed=[]
     class Owner:
-        root=tmp_path/'unused'
-        def __init__(self,*args):pass
+        def __init__(self, path, *_):
+            self.root = path
+            self.root.mkdir()
         def close(self):closed.append('owner')
     class Env:
         def __init__(self,**kwargs):pass

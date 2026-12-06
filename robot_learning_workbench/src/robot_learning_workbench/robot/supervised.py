@@ -146,11 +146,14 @@ class Teleoperation:
 class PolicyActuation:
     """Write preflighted raw goals with the existing read-only SDK connection."""
 
+    ramp_s = .25
+
     def __init__(self, follower, bounds, step_limit):
         self.follower = follower
         self.bounds = np.array([bounds[name] for name in JOINTS])
         self.step_limit = step_limit
         self.previous = None
+        self.ramp_started = None
         self.active = False
         self.stopped = False
 
@@ -166,12 +169,16 @@ class PolicyActuation:
         if self.stopped or not follower._connected:
             raise ValueError('Policy command channel is stopped or disconnected')
         measured = np.asarray(measured, dtype=float)
+        target = np.asarray(target, dtype=float)
         previous = measured if self.previous is None else self.previous
         low, high = self.bounds.T
-        if self.previous is None and np.any((measured < low) | (measured > high)):
-            raise ValueError('Initial Follower feedback is outside the safe command range')
-        lower = np.maximum.reduce([low, measured - self.step_limit, previous - self.step_limit])
-        upper = np.minimum.reduce([high, measured + self.step_limit, previous + self.step_limit])
+        if not np.isfinite([target, measured]).all() or np.any((measured < low) | (measured > high)):
+            raise ValueError('Follower feedback or target is invalid or feedback is outside the safe command range')
+        # Hold the observed pose on the first tick, then ramp the command budget.
+        fraction = 0. if self.ramp_started is None else min(1., (time.monotonic() - self.ramp_started) / self.ramp_s)
+        step = self.step_limit * fraction
+        lower = np.maximum.reduce([low, measured - step, previous - step])
+        upper = np.minimum.reduce([high, measured + step, previous + step])
         if np.any(lower > upper):
             raise ValueError('Measured Follower and previous goal have no common safe step')
         # Reserve half an encoder count before SDK quantization, then check the
@@ -212,4 +219,6 @@ class PolicyActuation:
             self.stop()
             raise DeviceError('policy_goal', str(error), effect='unknown') from error
         self.previous = encoded
+        if self.ramp_started is None:
+            self.ramp_started = time.monotonic()
         return encoded

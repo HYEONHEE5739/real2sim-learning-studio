@@ -54,6 +54,24 @@ def test_command_dedup_unsupported_and_cooperative_cancel(tmp_path,monkeypatch):
     assert w.send_command(handle,cancel).status=='completed'
 
 
+@pytest.mark.parametrize('mode', ['execute', 'observe_only'])
+def test_policy_approval_command_is_only_dispatched_for_live_execution(tmp_path, monkeypatch, mode):
+    from types import SimpleNamespace
+
+    handle, _ = claim_without_spawn(tmp_path, monkeypatch)
+    command = {'command_id': 'safety-confirmation', 'kind': 'policy_approve',
+               'payload': {'workspace_clear': True, 'emergency_stop_ready': True}}
+    with pytest.raises(w.RunError, match='confirmations'):
+        w.send_command(handle, {**command, 'payload': {'workspace_clear': True}})
+    assert w.send_command(handle, command).status == 'queued'
+    plan = SimpleNamespace(stage='real_evaluation', input_documents={},
+                           effective_settings={'execution': {'mode': mode, 'enable_motion': mode == 'execute'}})
+    state = {'command_seq': 0, 'seen_commands': set(), 'context': {}, 'seq': 0}
+    rows = w._poll_commands(handle.run_dir, state, plan.stage, plan=plan)
+    assert rows == ((command,) if mode == 'execute' else ())
+    assert w.send_command(handle, command).status == ('accepted' if mode == 'execute' else 'rejected')
+
+
 def test_recipe_edit_after_one_read_does_not_override_current_plan(tmp_path,monkeypatch):
     handle,req=claim_without_spawn(tmp_path,monkeypatch)
     def runner(plan,*,events,commands):

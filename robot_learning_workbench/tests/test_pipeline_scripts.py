@@ -59,7 +59,7 @@ assert not any(name in sys.modules for name in ('torch','mujoco','isaaclab','ler
 
 def test_real_eval_mode_selection_requires_start_confirmation(tmp_path):
     qt('''
-import sys
+import json,sys
 from pathlib import Path
 from PyQt6.QtWidgets import QApplication, QMessageBox
 from robot_learning_workbench.ui.workflow import WorkflowPage
@@ -81,6 +81,12 @@ assert not requests and '0.5 rad/s' in messages[0] and '비상 정지' in messag
 QMessageBox.question=lambda *args: QMessageBox.StandardButton.Yes
 p.start_run()
 assert requests[0][0]==('start',)
+run=Path(sys.argv[1])/'run1';run.mkdir();(run/'commands').mkdir()
+(run/'run.json').write_text(json.dumps(dict(run_id='run1',request_id='request1',status='running',phase='running')))
+p.job_finished({'ok':True,'result':dict(run_id='run1',request_id='request1',run_dir=str(run),output_path=str(run/'out'))})
+command=json.loads(next((run/'commands').glob('*.json')).read_text())['payload']
+assert command['kind']=='policy_approve'
+assert command['payload']==dict(workspace_clear=True,emergency_stop_ready=True)
 p.timer.stop();p.close()
 ''',tmp_path)
 

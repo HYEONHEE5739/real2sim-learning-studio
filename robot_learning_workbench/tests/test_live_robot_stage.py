@@ -38,6 +38,22 @@ def test_full_real_motion_is_rejected_before_any_connection(tmp_path,monkeypatch
     with pytest.raises(ValueError,match='ARM_MOTION_NOT_APPROVED'):live.run(p,events=lambda _:None,commands=lambda:())
 
 
+def test_policy_command_bounds_intersect_urdf_and_motor_ranges(tmp_path):
+    device, _, trace = make(tmp_path)
+    mapper = device.precision_mapper
+    urdf_bounds = {name: tuple(mapper.profile['joints'][name]['limits']) for name in JOINTS}
+    motor_bounds = live.execution_command_bounds(mapper, urdf_bounds)
+    assert all(lo >= urdf_bounds[name][0] and hi <= urdf_bounds[name][1]
+               for name, (lo, hi) in motor_bounds.items())
+    mid = float(np.mean(motor_bounds['elbow_flex']))
+    limited = live.execution_command_bounds(mapper, {**urdf_bounds, 'elbow_flex': (mid, motor_bounds['elbow_flex'][1])})
+    assert limited['elbow_flex'][0] >= mid
+    high = motor_bounds['elbow_flex'][1]
+    with pytest.raises(ValueError, match='no common model/motor command range'):
+        live.execution_command_bounds(mapper, {**urdf_bounds, 'elbow_flex': (high+1, high+2)})
+    assert trace == []
+
+
 @pytest.mark.parametrize('fail_second',[False,True])
 def test_real_observe_policy_performs_official_path_but_never_sends(tmp_path,monkeypatch,fail_second):
     # Fake optical/device boundary; actual loop must call policy_inputs/infer/reset.
@@ -122,14 +138,17 @@ def test_real_observation_reports_actual_count_on_timeout(tmp_path,monkeypatch):
     monkeypatch.setattr(policy,'observation_batch',lambda *a,**k:{})
     monkeypatch.setattr(policy,'infer',lambda *a,**k:np.zeros((1,6)))
     options={'mode':'observe_only','episodes':1,'max_frames':100,'timeout_s':0.05}
-    plan=NS(stage='real_evaluation',scene=None,effective_settings={'execution':options},output_path=tmp_path/'out')
+    plan=NS(stage='real_evaluation',scene=None,effective_settings={'execution':options},output_path=tmp_path/'out',
+            input_documents={},resolved_inputs={})
     with pytest.raises(TimeoutError):live.run(plan,events=lambda _:None,commands=lambda:())
     report=json.loads((plan.output_path/'hardware-report.json').read_text())
     assert report['status']=='FAILED' and 0<report['frames']<100
     assert 'send' not in trace
 
 
-@pytest.mark.parametrize('outcome', ['execute', 'nonfinite', 'cancel', 'timeout', 'active_cancel', 'stale'])
+@pytest.mark.parametrize('outcome', ['execute', 'nonfinite', 'cancel', 'timeout', 'active_cancel', 'stale',
+                                    'no_approval', 'rejected_approval', 'missing_p2', 'unsafe_feedback',
+                                    'cancel_after_send'])
 def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path, monkeypatch, outcome):
     from threading import Event
     import time
@@ -180,26 +199,35 @@ def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path,
     monkeypatch.setattr(configuration, 'follower_command', lambda *a, **k: ('cmd', device.precision_mapper))
     monkeypatch.setattr(calibration, 'execution_urdf', lambda _: None)
     monkeypatch.setattr(calibration, 'joint_specs', lambda _: {})
-    monkeypatch.setattr(live, 'execution_command_bounds', lambda *_: dict(zip(JOINTS, zip(np.full(6, -3.), limit))))
+    lower = np.array(list(measured.values())) + .005 if outcome == 'unsafe_feedback' else np.full(6, -3.)
+    monkeypatch.setattr(live, 'execution_command_bounds', lambda *_: dict(zip(JOINTS, zip(lower, limit))))
     def inverse(action):
         inverted.append(action.copy())
         return action - .25
     monkeypatch.setattr(effective_profile, 'pipeline_policy_adapter',
-                        lambda *_: (NS(real_to_sim=lambda q: np.asarray(q)+.25, sim_to_real=inverse),
+                        lambda *_: (None if outcome == 'missing_p2' else NS(real_to_sim=lambda q: np.asarray(q)+.25, sim_to_real=inverse),
                                     {'enabled': True, 'profile_name': 'P2', 'source': 'scene'}))
     def infer(*_a, **_kw):
-        if outcome in ('cancel', 'timeout') or outcome == 'active_cancel' and packets:
+        if outcome in ('cancel', 'timeout') or outcome == 'active_cancel' and len(packets) == 3:
             inference_started.set()
             release.wait(timeout=2.)
         return np.full((1,6), np.nan if outcome=='nonfinite' else 10.)
     monkeypatch.setattr(policy, 'infer', infer)
+    monkeypatch.setattr(live, '_POLICY_APPROVAL_TIMEOUT_S', .02, raising=False)
+    sent_approval = False
     def commands():
-        if outcome in ('cancel', 'active_cancel') and inference_started.is_set() and not stop_acks:
+        nonlocal sent_approval
+        if outcome != 'no_approval' and not sent_approval:
+            sent_approval = True
+            return [{'kind': 'policy_approve', 'command_id': 'approve',
+                     'payload': {'workspace_clear': outcome != 'rejected_approval', 'emergency_stop_ready': True}}]
+        if (outcome in ('cancel', 'active_cancel') and inference_started.is_set()
+                or outcome == 'cancel_after_send' and len(packets) == 2):
             return [{'kind': 'cancel', 'command_id': 'stop'}]
         return []
     plan = NS(stage='real_evaluation', scene=NS(), output_path=tmp_path/'out',
               effective_settings={'execution': {'mode': 'execute', 'enable_motion': True,
-                                  'max_frames': 2 if outcome == 'active_cancel' else 1,
+                                  'max_frames': 3 if outcome == 'active_cancel' else 2 if outcome == 'execute' else 1,
                                   'max_joint_delta_rad': .05, 'max_joint_speed_rad_s': .5,
                                   'inference_timeout_s': .05}},
               resolved_inputs={'device_command_calibration': {'value': 'cmd'},
@@ -212,24 +240,52 @@ def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path,
                 packet['read_end']['monotonic_ns'] -= 300_000_000
                 return packet
             monkeypatch.setattr(Camera, 'nearest', stale)
-        if outcome in ('nonfinite', 'timeout', 'stale'):
-            expected = TimeoutError if outcome == 'timeout' else ValueError
+        if outcome in ('no_approval', 'rejected_approval'):
+            with pytest.raises(Exception, match='operator approval'):
+                live.run(plan, events=stop_acks.append, commands=commands)
+            assert packets == [] and 'connect' not in trace and not plan.output_path.exists()
+            return
+        if outcome in ('nonfinite', 'timeout', 'stale', 'missing_p2', 'unsafe_feedback'):
+            expected = TimeoutError if outcome in ('timeout', 'stale') else ValueError
             with pytest.raises(expected):
                 live.run(plan, events=stop_acks.append, commands=commands)
         else:
             result = live.run(plan, events=lambda row: stop_acks.append(row) if row['kind']=='command_ack' else None,
                               commands=commands)
-            assert result.status == ('cancelled' if outcome in ('cancel', 'active_cancel') else 'completed')
+            assert result.status == ('cancelled' if outcome in ('cancel', 'active_cancel', 'cancel_after_send')
+                                     else 'completed')
     finally:
         release.set()
     report = json.loads((plan.output_path/'hardware-report.json').read_text())
     if outcome in ('execute', 'active_cancel'):
-        assert report['arm_commands'] == 1 and packets[0] == initial_raw and len(packets) == 2
+        assert report['arm_commands'] == 2
+        assert packets[0] == initial_raw and packets[1] == initial_raw
         np.testing.assert_array_equal(inverted[0], [10.]*6)
         sent = np.array(report['observations'][0]['encoded_follower_target_rad'])
         actual = np.array(list(measured.values()))
-        assert np.all(sent <= limit) and np.any(sent > actual)
-        assert np.max(abs(sent-actual)) <= .5/30
+        np.testing.assert_allclose(sent, actual, atol=1e-10)
+        second = np.array(report['observations'][1]['encoded_follower_target_rad'])
+        assert np.all(second <= limit) and np.max(abs(second-actual)) <= .5/30
+        assert np.any(second > actual)
+        if outcome == 'active_cancel':
+            assert len(packets) == 3
+            assert any(row['payload']['command_id'] == 'stop' for row in stop_acks)
+        assert report['operator_approval']['command_id'] == 'approve'
+        assert report['inference_benchmark']['latency_ms']['command_delivery']['samples'] == report['arm_commands']
+        from robot_learning_workbench.data.native import load_catalog
+        catalog = load_catalog(plan.output_path)
+        assert catalog.execution['review_only'] and catalog.episodes[0].num_frames == report['arm_commands']
+        evidence = json.loads((plan.output_path/'experiment_manifest.json').read_text())
+        assert evidence['calibration_profile']['profile_name'] == 'P2'
     else:
-        assert report['arm_commands'] == 0 and packets == [] and bus.torque == 0
-    assert ('disconnect', False) in trace
+        if outcome == 'cancel_after_send':
+            from robot_learning_workbench.data.native import load_catalog, read_array
+            catalog = load_catalog(plan.output_path)
+            assert report['arm_commands'] == 1 and len(packets) == 2
+            assert read_array(catalog.episodes[0], 'obs/events/command_sent').tolist() == [True]
+        else:
+            assert report['arm_commands'] == 0 and packets == [] and bus.torque == 0
+    if outcome == 'missing_p2':
+        assert trace == []
+    else:
+        assert ('disconnect', False) in trace

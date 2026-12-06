@@ -299,18 +299,31 @@ def load_policy(path: Path|str,*,expected: str|None=None,device: str='cpu'):
     return policy,pre,post,record
 
 
-def predict(policy,pre,post,batch: dict):
+def predict(policy,pre,post,batch: dict,*,timing=None):
     """Official inference without granting any robot command binding."""
     import torch
-    with torch.inference_mode():action=post(policy.select_action(pre(batch)))
-    result=action.detach().cpu().numpy()
+    with torch.inference_mode():
+        if timing is None:
+            action=post(policy.select_action(pre(batch)))
+            result=action.detach().cpu().numpy()
+        else:
+            index = timing.benchmark.watch_cuda(getattr(getattr(policy, 'config', None), 'device', None))
+            synchronize = None if index is None else lambda: torch.cuda.synchronize(index)
+            with timing.measure('preprocessing', synchronize=synchronize):
+                inputs = pre(batch)
+            depth = action_queue_depth(policy)
+            stage = 'action_selection_unknown' if depth is None else 'queued_action' if depth else 'model_forward'
+            with timing.measure(stage, synchronize=synchronize):
+                action = policy.select_action(inputs)
+            with timing.measure('postprocessing'):
+                result = post(action).detach().cpu().numpy()
     if result.ndim!=2 or result.dtype.kind not in 'fiu' or not np.isfinite(result).all():raise ValueError('Finite batched official Policy output required')
     return result
 
 
-def infer(policy,pre,post,batch: dict,*,contract: dict,limits=None):
+def infer(policy,pre,post,batch: dict,*,contract: dict,limits=None,timing=None):
     if contract is None:raise ValueError('Explicit Policy control contract required')
-    result=predict(policy,pre,post,batch)
+    result=predict(policy,pre,post,batch,timing=timing)
     try:return validate_action(result,joint_order=contract['joint_order'],units='model_rad',limits=limits)
     except ValueError as error:raise ActionRejected(str(error),action_diagnostics(result)) from error
 

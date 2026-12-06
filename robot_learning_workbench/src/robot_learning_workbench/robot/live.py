@@ -76,13 +76,43 @@ def policy_camera_grids(package):
 
 
 _CONTROL_PERIOD_S = 1 / 30
+_POLICY_APPROVAL_TIMEOUT_S = 15
+_POLICY_APPROVAL_FIELDS = ('workspace_clear', 'emergency_stop_ready')
 
 
 class _PolicyCancelled(Exception):
     pass
 
 
-def _start_inference(infer, args, contract):
+def _await_policy_approval(events, commands):
+    """Accept the operator's confirmation for this run before opening devices."""
+    deadline = time.monotonic() + _POLICY_APPROVAL_TIMEOUT_S
+    events({'kind': 'log', 'payload': {'level': 'info', 'message': 'Waiting for Real Eval operator approval'}})
+    while time.monotonic() < deadline:
+        approval = None
+        pending = list(commands())
+        cancelled = any(command['kind'] == 'cancel' for command in pending)
+        for command in pending:
+            kind = command['kind']
+            payload = {'command_id': command['command_id']}
+            if kind == 'cancel':
+                payload['status'] = 'completed'
+            elif not cancelled and approval is None and kind == 'policy_approve' and all(
+                    command.get('payload', {}).get(key) is True for key in _POLICY_APPROVAL_FIELDS):
+                approval = dict.fromkeys(_POLICY_APPROVAL_FIELDS, True)
+                approval.update(command_id=command['command_id'], approved_monotonic_ns=time.monotonic_ns())
+                payload['status'] = 'completed'
+            else:
+                reason = 'Cancel takes priority' if cancelled else 'One explicit workspace and emergency-stop confirmation required'
+                payload.update(status='rejected', reason=reason)
+            events({'kind': 'command_ack', 'payload': payload})
+        if cancelled or approval is not None:
+            return None if cancelled else approval
+        time.sleep(.003)
+    raise DataError('ARM_MOTION_NOT_APPROVED', 'execution', 'Real Eval requires operator approval for this run')
+
+
+def _start_inference(infer, args, contract, timing):
     """A slow inference cannot own the command channel or delay processing Stop."""
     from concurrent.futures import Future
     from threading import Thread
@@ -91,7 +121,7 @@ def _start_inference(infer, args, contract):
 
     def compute():
         try:
-            future.set_result(infer(*args, contract=contract))
+            future.set_result(infer(*args, contract=contract, timing=timing))
         except BaseException as error:
             future.set_exception(error)
 
@@ -114,13 +144,20 @@ def run(plan: 'PreparedRun', *, events: Callable[[dict],None], commands: Callabl
     verify_prepared_inputs(plan)
     frames=opts.get('max_frames',1)
     if type(frames)is not int or frames<1:raise ValueError('Positive observation max_frames required')
+    approval = _await_policy_approval(events, commands) if execute else None
+    if execute and approval is None:
+        return StageResult('cancelled', (), 0, {'frames': 0, 'arm_commands': 0, 'command_sent': False})
     policy=None
     if plan.stage=='real_evaluation':
+        from ..learning.benchmark import InferenceBenchmark
         from ..learning.policy import observation_batch,infer,action_queue_depth
         policy,pre,post,record,contract=policy_bundle(plan)
         policy.reset()
+        benchmark = InferenceBenchmark()
     device,cameras=open_inputs(plan);owned={'device':device,**cameras};rows=[];images=[];cancelled=False
     report=dict(mode=mode,hardware_connected=False,physical_verified=False,arm_commands=0,torque_commands=0,command_sent=False,frames=0)
+    if approval is not None:
+        report['operator_approval'] = approval
     from ..data.real_evaluation import RealEvaluationRecording, save_real_evaluation
     recording = RealEvaluationRecording(plan) if policy is not None else None
     if policy is not None:
@@ -133,6 +170,7 @@ def run(plan: 'PreparedRun', *, events: Callable[[dict],None], commands: Callabl
     limit=opts.get('timeout_s') if plan.stage=='real_evaluation' else None
     actuation = None
     pending = None
+    timing_span = None
     stopped = False
     phase = 'device'
 
@@ -147,7 +185,7 @@ def run(plan: 'PreparedRun', *, events: Callable[[dict],None], commands: Callabl
                 events({'kind':'command_ack','payload':{'command_id':command['command_id'],'status':'completed'}})
             else:
                 events({'kind':'command_ack','payload':{'command_id':command['command_id'],'status':'rejected',
-                    'reason':'This live stage accepts cancel only'}})
+                'reason':'Only cancel is accepted during live operation'}})
         return stopped
 
     def check_deadline():
@@ -155,6 +193,12 @@ def run(plan: 'PreparedRun', *, events: Callable[[dict],None], commands: Callabl
             raise _PolicyCancelled
         if limit is not None and time.monotonic()-started >= limit:
             raise TimeoutError('Real Evaluation session deadline exceeded')
+
+    def save_evaluation():
+        if timing_span is not None:
+            timing_span.finish()
+        report['inference_benchmark'] = benchmark.summary()
+        return save_real_evaluation(recording, report, 'hardware-report.json', policy_record=record)
 
     try:
         policy_calibration = None
@@ -164,6 +208,8 @@ def run(plan: 'PreparedRun', *, events: Callable[[dict],None], commands: Callabl
             report['joint_correction'] = correction
             log_pipeline_correction(events, correction)
         if execute:
+            if policy_calibration is None:
+                raise ValueError('Six-axis policy execution requires the active joint calibration')
             from .calibration import execution_urdf, joint_specs
             from .configuration import follower_command
             from .supervised import PolicyActuation
@@ -180,7 +226,8 @@ def run(plan: 'PreparedRun', *, events: Callable[[dict],None], commands: Callabl
                 raise ValueError('Policy execution requires both live cameras')
             report['motion_limits'] = {'command_calibration_id': command_id, 'joint_rad': bounds,
                 'max_joint_delta_rad': delta, 'max_joint_speed_rad_s': speed,
-                'effective_delta_rad': step_limit, 'inference_timeout_s': inference_limit}
+                'effective_delta_rad': step_limit, 'inference_timeout_s': inference_limit,
+                'initial_ramp_s': actuation.ramp_s, 'stop_behavior': 'no_new_goals_hold_last_target'}
             check_deadline()
         device.connect();report['hardware_connected']=True
         for camera in cameras.values():camera.start()
@@ -189,12 +236,14 @@ def run(plan: 'PreparedRun', *, events: Callable[[dict],None], commands: Callabl
             if execute:
                 check_deadline()
             if limit is not None and time.monotonic()-started>=limit:raise TimeoutError('Observation timeout waiting for camera')
-            if time.monotonic()>deadline:raise ValueError('Camera startup timeout')
+            if time.monotonic()>deadline:raise TimeoutError('Camera startup timeout')
             time.sleep(.01)
         for index in range(frames):
             if limit is not None and time.monotonic()-started>=limit:
                 raise TimeoutError('Observation timeout before requested frame count')
             begin=time.monotonic()
+            if policy is not None:
+                timing_span = benchmark.frame()
             cancelled = poll_stop()
             if cancelled:break
             phase = 'device'
@@ -206,10 +255,10 @@ def run(plan: 'PreparedRun', *, events: Callable[[dict],None], commands: Callabl
             phase = 'camera'
             for name,camera in cameras.items():
                 packet=camera.nearest(t)
-                if packet is None:raise ValueError(name+': no frame')
+                if packet is None:raise TimeoutError(name+': no frame')
                 stamp=packet['read_end']['monotonic_ns']
-                eligible=abs(stamp-t)<=100_000_000 and time.monotonic_ns()-stamp<=200_000_000
-                if not eligible and plan.stage=='real_evaluation':raise ValueError(name+': stale/skewed Camera/Joint observations; no inference')
+                eligible=abs(stamp-t)<=100_000_000 and 0<=time.monotonic_ns()-stamp<=200_000_000
+                if not eligible and plan.stage=='real_evaluation':raise TimeoutError(name+': stale/skewed Camera/Joint observations; no inference')
                 if execute and (packet['rgb'].shape != (480,640,3) or packet['rgb'].dtype != np.uint8):
                     raise ValueError(name+': invalid live RGB frame')
                 rgb[name]=packet['rgb'];timing[name]={'timestamp_ns':stamp,'read_start_ns':packet['read_start']['monotonic_ns'],'sequence':packet['sequence'],'joint_skew_ns':stamp-t,'eligible':eligible}
@@ -218,14 +267,18 @@ def run(plan: 'PreparedRun', *, events: Callable[[dict],None], commands: Callabl
             if policy is not None:
                 phase = 'policy'
                 measured = rows[-1]['q_measured']
-                observation = policy_calibration.real_to_sim(measured).tolist() if policy_calibration else measured
-                rows[-1]['policy_observation_model_rad'] = observation
-                pixels={name:rectify_rgb(image,grids[name],cached=True) for name,image in rgb.items()}
-                batch=observation_batch(observation,pixels,joint_order=JOINTS,task=opts.get('task_instruction'))
                 inference_start=time.monotonic()
+                with timing_span.measure('preprocessing'):
+                    observation = policy_calibration.real_to_sim(measured).tolist() if policy_calibration else measured
+                    rows[-1]['policy_observation_model_rad'] = observation
+                    pixels={name:rectify_rgb(image,grids[name],cached=True) for name,image in rgb.items()}
+                    batch=observation_batch(observation,pixels,joint_order=JOINTS,task=opts.get('task_instruction'))
                 if execute:
-                    pending = _start_inference(infer, (policy, pre, post, batch), contract)
                     inference_deadline = inference_start + inference_limit
+                    check_deadline()
+                    if time.monotonic() >= inference_deadline:
+                        raise TimeoutError('Policy preprocessing deadline exceeded')
+                    pending = _start_inference(infer, (policy, pre, post, batch), contract, timing_span)
                     while not pending.done():
                         check_deadline()
                         if time.monotonic() >= inference_deadline:
@@ -238,13 +291,14 @@ def run(plan: 'PreparedRun', *, events: Callable[[dict],None], commands: Callabl
                     if action.shape != (6,) or action.dtype.kind not in 'fiu' or not np.isfinite(action).all():
                         raise ValueError('Nonfinite or invalid six-axis Policy action')
                 else:
-                    action=infer(policy,pre,post,batch,contract=contract)[0]
+                    action=infer(policy,pre,post,batch,contract=contract,timing=timing_span)[0]
                 rows[-1].update(policy_action_model_rad=action.tolist(),inference_s=time.monotonic()-inference_start,
                     observation_latency_s=(time.monotonic_ns()-t)/1e9,policy_queue_depth=action_queue_depth(policy))
                 if policy_calibration:
-                    rows[-1]['real_command_preview_rad'] = policy_calibration.sim_to_real(action).tolist()
+                    with timing_span.measure('postprocessing'):
+                        rows[-1]['real_command_preview_rad'] = policy_calibration.sim_to_real(action).tolist()
                 if execute:
-                    target = np.asarray(rows[-1].get('real_command_preview_rad', action), dtype=float)
+                    target = np.asarray(rows[-1]['real_command_preview_rad'], dtype=float)
                     if target.shape != (6,) or not np.isfinite(target).all():
                         raise ValueError('Nonfinite or invalid inverse-calibrated Follower target')
                     check_deadline()
@@ -264,12 +318,20 @@ def run(plan: 'PreparedRun', *, events: Callable[[dict],None], commands: Callabl
                                 not 0 <= now-row['timestamp_ns'] <= 200_000_000 for row in timing.values()):
                             raise TimeoutError('Camera or Follower feedback expired before Policy goal')
 
-                    goal = actuation.send(target, command_q, guard)
+                    with timing_span.measure('command_delivery'):
+                        goal = actuation.send(target, command_q, guard)
+                    benchmark.command_dispatched()
                     rows[-1].update(command_feedback_model_rad=command_q.tolist(), command_feedback_interval=command_feedback,
                                     encoded_follower_target_rad=goal.tolist(), command_sent=True,
                                     command_applied='unverified')
                     report.update(arm_commands=report['arm_commands']+1, command_sent=True)
-                    guard()
+                    try:
+                        guard()
+                    except (_PolicyCancelled, TimeoutError):
+                        timing_span.finish()
+                        recording.add(rows[-1], rgb)
+                        raise
+                timing_span.finish()
             if recording is not None:
                 recording.add(rows[-1], rgb)
             if rgb:
@@ -322,7 +384,7 @@ def run(plan: 'PreparedRun', *, events: Callable[[dict],None], commands: Callabl
             save_session(plan.output_path,model=model,mapping=device.precision_mapper.metadata(),samples=rows,images=images,metadata=metadata,scene=plan.scene)
         elif recording is None:plan.output_path.mkdir()
         if recording is not None:
-            saved = save_real_evaluation(recording, report, 'hardware-report.json')
+            saved = save_evaluation()
         else:
             atomic_json(plan.output_path/'hardware-report.json',report)
             saved = 0
@@ -330,7 +392,7 @@ def run(plan: 'PreparedRun', *, events: Callable[[dict],None], commands: Callabl
                            {key: report[key] for key in ('frames','arm_commands','command_sent')})
     except _PolicyCancelled:
         report.update(status='cancelled', frames=len(rows), observations=rows)
-        saved = save_real_evaluation(recording, report, 'hardware-report.json') if recording is not None else 0
+        saved = save_evaluation() if recording is not None else 0
         if recording is None:
             plan.output_path.mkdir(exist_ok=True)
             atomic_json(plan.output_path/'hardware-report.json',report)
@@ -344,13 +406,15 @@ def run(plan: 'PreparedRun', *, events: Callable[[dict],None], commands: Callabl
         report.update(status='FAILED',frames=len(rows),elapsed_s=time.monotonic()-started,observations=rows,error=str(error),
                       failure_reason='timeout' if isinstance(error, TimeoutError) else phase + '_error')
         if recording is not None:
-            save_real_evaluation(recording, report, 'hardware-report.json')
+            save_evaluation()
         else:
             plan.output_path.mkdir(exist_ok=True)
             atomic_json(plan.output_path/'hardware-report.json',report)
         raise
     finally:
         try:
+            if actuation is not None and not actuation.stopped:
+                actuation.stop()
             close_devices(owned)
         finally:
             if policy is not None and (pending is None or pending.done()):policy.reset()
@@ -368,6 +432,7 @@ def gripper_trial(plan: 'PreparedRun', *, events: Callable[[dict],None], command
     if (plan.stage=='teleoperation' and 'gripper_target_rad'not in opts) or 'max_gripper_delta_raw'not in opts:raise ValueError('Explicit direction/target and small displacement budget required; no default motion')
     device,cameras=open_inputs(plan);report={'command_sent':False,'arm_commands':0,'torque_commands':0,'status':'BLOCKED'}
     policy=None
+    record=None
     from ..data.real_evaluation import RealEvaluationRecording, save_real_evaluation
     recording = RealEvaluationRecording(plan) if plan.stage == 'real_evaluation' else None
     try:
@@ -379,7 +444,8 @@ def gripper_trial(plan: 'PreparedRun', *, events: Callable[[dict],None], command
         if len(models)!=1:raise ValueError('Exact command mapping URDF required')
         requested=opts.get('gripper_target_rad')
         if plan.stage=='real_evaluation':
-            from ..learning.policy import observation_batch,infer,action_queue_depth
+            from ..learning.benchmark import InferenceBenchmark
+            from ..learning.policy import observation_batch,infer
             from .effective_profile import pipeline_joint_adapter, log_pipeline_correction
             joint_adapter, correction = pipeline_joint_adapter(plan, precision_mapper=device.precision_mapper)
             report['joint_correction'] = correction
@@ -395,9 +461,14 @@ def gripper_trial(plan: 'PreparedRun', *, events: Callable[[dict],None], command
             packets={n:c.nearest()for n,c in cameras.items()}
             if any(abs(p['read_end']['monotonic_ns']-interval['end']['monotonic_ns'])>100_000_000 for p in packets.values()):raise ValueError('Camera/Joint skew; no Policy command')
             measured = [q[n] for n in JOINTS]
-            observation = joint_adapter.real_to_sim(measured).tolist() if joint_adapter else measured
-            batch=observation_batch(observation,{n:p['rgb']for n,p in packets.items()},joint_order=JOINTS,task=opts.get('task_instruction'))
-            action=infer(policy,pre,post,batch,contract=contract)[0]
+            benchmark = InferenceBenchmark()
+            timing = benchmark.frame()
+            with timing.measure('preprocessing'):
+                observation = joint_adapter.real_to_sim(measured).tolist() if joint_adapter else measured
+                batch=observation_batch(observation,{n:p['rgb']for n,p in packets.items()},joint_order=JOINTS,task=opts.get('task_instruction'))
+            action=infer(policy,pre,post,batch,contract=contract,timing=timing)[0]
+            timing.finish()
+            report['inference_benchmark'] = benchmark.summary()
             report.update(mode='gripper_once', q_measured=measured, policy_observation_model_rad=observation,
                           policy={'step': record.get('step'), 'control_contract': contract},
                           identity=device.identity, mapping=device.precision_mapper.metadata(),
@@ -433,7 +504,15 @@ def gripper_trial(plan: 'PreparedRun', *, events: Callable[[dict],None], command
                 else:
                     ok=kind=='gripper_approve' and payload.get('proposal_sha256')==fingerprint(proposal) and payload.get('target_raw')==proposal['target_raw'] and all(payload.get(k)is True for k in ('supervised','clear','stop_ready'))
                     if ok:
-                        report['motion']=send_gripper_once(device,proposal,approved=True);report['command_sent']=True;approved=True
+                        if recording is not None:
+                            delivery = benchmark.frame()
+                            with delivery.measure('command_delivery'):
+                                motion = send_gripper_once(device,proposal,approved=True)
+                            delivery.finish(active_cycle=False)
+                            report['inference_benchmark'] = benchmark.summary()
+                        else:
+                            motion = send_gripper_once(device,proposal,approved=True)
+                        report['motion']=motion;report['command_sent']=True;approved=True
                         if recording is not None:observation_row['command_sent'] = True
                 ack={'command_id':command['command_id'],'status':'completed'if ok else'rejected'}
                 if not ok:ack['reason']='Exact current proposal and explicit supervised/clear/stop-ready approval required'
@@ -441,7 +520,7 @@ def gripper_trial(plan: 'PreparedRun', *, events: Callable[[dict],None], command
             if not approved and not cancelled:time.sleep(.05)
         report['status']='SINGLE_COMMAND_VERIFIED'if approved else 'CANCELLED'if cancelled else'APPROVAL_TIMEOUT'
         if recording is not None:
-            saved = save_real_evaluation(recording, report, 'gripper-report.json')
+            saved = save_real_evaluation(recording, report, 'gripper-report.json', policy_record=record)
         else:
             plan.output_path.mkdir();atomic_json(plan.output_path/'gripper-report.json',report)
             saved = 0
@@ -449,7 +528,7 @@ def gripper_trial(plan: 'PreparedRun', *, events: Callable[[dict],None], command
     except DeviceError as error:
         report.update(status='FAILED',effect=error.effect,command_sent='unknown'if error.effect=='unknown'else report['command_sent'],error=str(error))
         if recording is not None:
-            save_real_evaluation(recording, report, 'gripper-report.json')
+            save_real_evaluation(recording, report, 'gripper-report.json', policy_record=record)
         else:
             plan.output_path.mkdir(exist_ok=True);atomic_json(plan.output_path/'gripper-report.json',report)
         raise

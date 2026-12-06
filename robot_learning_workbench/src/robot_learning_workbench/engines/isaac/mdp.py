@@ -2,6 +2,7 @@
 
 https://isaac-sim.github.io/IsaacLab/v2.3.0/source/api/lab/isaaclab.envs.mdp.html
 """
+import time
 
 def ee_state(env):
     import torch
@@ -53,7 +54,7 @@ def validate_post_state(env):
         if any(not torch.isfinite(value).all() for value in values):raise RuntimeError('Nonfinite Isaac physics state after command; effect unknown')
 
 
-def advance_streams(env,streams,ready,*,pause_check=None):
+def advance_streams(env,streams,ready,*,pause_check=None,delivery_ms=None):
     """Advance concrete per-env generators around one official vector physics step.
 
     A yielded target owns its recorded pre-step row. Keep it pending while another
@@ -65,30 +66,37 @@ def advance_streams(env,streams,ready,*,pause_check=None):
     for index,stream in tuple(streams.items()):
         if index in ready:continue
         try:
-            target=next(stream)
+            target=next(stream) if delivery_ms is None else stream.send(delivery_ms.pop(index, None))
             if target is not None:ready[index]=target
         except StopIteration as done:finished[index]=done.value
         except Exception as error:finished[index]=error
     if finished:return finished,False
     if not ready or (pause_check is not None and pause_check()):
-        import time
         time.sleep(.005)
         return {},False
     robot=env.scene['robot'];ids=[robot.joint_names.index(n) for n in env.cfg.workbench_joint_order]
     targets=robot.data.joint_pos_target[:,ids].detach().cpu().numpy().copy()
     for index,target in ready.items():targets[index]=target
-    apply_joint_targets(env,targets);ready.clear()
+    started = time.perf_counter_ns() if delivery_ms is not None else None
+    apply_joint_targets(env,targets)
+    if started is not None:
+        delivery_ms.update(dict.fromkeys(ready, (time.perf_counter_ns() - started) / 1e6))
+    ready.clear()
     return {},True
 
 
-def complete_episode(env,steps):
+def complete_episode(env,steps,*,measure_delivery=False):
     """Single-env execution of the same concrete pre/physics/post iterator."""
+    delivery_ms = None
     try:
         while True:
-            try:target=next(steps)
+            try:target=steps.send(delivery_ms) if measure_delivery else next(steps)
             except StopIteration as done:return done.value
+            delivery_ms = None
             if target is None:
-                import time
                 time.sleep(.01);continue
+            started = time.perf_counter_ns() if measure_delivery else None
             apply_joint_targets(env,target[None])
+            if started is not None:
+                delivery_ms = (time.perf_counter_ns() - started) / 1e6
     finally:steps.close()

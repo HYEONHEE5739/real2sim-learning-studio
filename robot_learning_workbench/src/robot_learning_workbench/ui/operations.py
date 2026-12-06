@@ -70,8 +70,11 @@ def prepared(path: str,modules: str) -> dict:
         return {**support,'state':'runtime_ready','reason':'Fake 6축 Policy · 메모리 장치/합성 RGB만 사용 · 실물 포트/명령 없음','plan':plan.summary(),'prepared_sha256':plan.sha256,'recipe_sha256':plan.recipe_sha256}
     if plan.stage in ('capture','precision_calibration','real_evaluation','real_sim') and plan.effective_settings['execution'].get('mode')!='offline':
         from ..robot.live import open_inputs
+        execute = plan.stage == 'real_evaluation' and plan.effective_settings['execution'].get('mode') == 'execute'
         if plan.effective_settings['execution'].get('max_frames',1)<1:raise ValueError('양수 max_frames를 지정하세요')
         if 'calibration_profile'not in plan.resolved_inputs:raise ValueError('선택한 Precision Profile이 필요합니다')
+        if execute and 'device_effective_calibration' not in plan.resolved_inputs:
+            raise ValueError('실물 자율 구동에는 활성 관절 보정 프로필이 필요합니다.')
         if plan.stage=='real_evaluation' and plan.scene is None:
             raise ValueError('Policy 관측 실행에 사용할 Scene Package(scene.json)를 선택하세요.')
         if plan.stage=='real_evaluation' and plan.input_documents.get('policy_config',{}).get('type')=='simvla':
@@ -83,7 +86,6 @@ def prepared(path: str,modules: str) -> dict:
 
             adapter,_=pipeline_joint_adapter(plan, precision_mapper=device.precision_mapper)
             RealPolicyCalibrationAdapter(adapter, device.precision_mapper)
-        execute = plan.stage == 'real_evaluation' and plan.effective_settings['execution'].get('mode') == 'execute'
         reason = ('실물 정책 명령 매핑 확인 · 시작 전 현장 안전 확인 필요' if execute
                   else '실물 읽기 전용 · Goal/Torque 쓰기 없음')
         return {**support,'state':'runtime_ready','reason':reason,'plan':plan.summary(),'prepared_sha256':plan.sha256,'recipe_sha256':plan.recipe_sha256}
