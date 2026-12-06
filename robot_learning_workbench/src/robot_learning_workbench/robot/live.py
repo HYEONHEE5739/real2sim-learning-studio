@@ -407,7 +407,9 @@ def gripper_trial(plan: 'PreparedRun', *, events: Callable[[dict],None], command
             report['policy_action_model_rad']=action.tolist();requested=float(action[5])
             observation_row = dict(timestamp_ns=interval['end']['monotonic_ns'], q_measured=measured,
                                    policy_observation_model_rad=observation,
-                                   policy_action_model_rad=action.tolist(), command_sent=False)
+                                   policy_action_model_rad=action.tolist(), command_sent=False,
+                                   camera_timing={name: {'timestamp_ns': packet['read_end']['monotonic_ns']}
+                                                  for name, packet in packets.items()})
             recording.add(observation_row, {name: packet['rgb'] for name, packet in packets.items()})
         proposal=gripper_proposal(device,requested,model_bounds={n:s['limits']for n,s in joint_specs(models[0]).items()},max_delta_raw=opts['max_gripper_delta_raw'])
         report['proposal']=proposal

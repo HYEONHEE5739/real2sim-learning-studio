@@ -16,11 +16,11 @@ def source_progress(events, phase, episode_number):
 
 
 def publish_annotation(owner,seg,claim,ep,media,report,catalog,original,events):
-    from ..recipe import _plain
+    from .lineage import source_reference
     summary={k:v for k,v in report.items() if k not in ('trace','source_initial_snapshot','replay_initial_snapshot')}
     if ep is not None:
         eid='annotation-'+str(claim['attempt']-1)
-        seg.write_episode(ep,episode_id=eid,metadata={**report,'source_lineage':{'dataset':_plain(catalog.identity),'episode_id':original.episode_id,'key':original.key},'source_metadata':original.metadata},media=media)
+        seg.write_episode(ep,episode_id=eid,metadata={**report,'source_lineage':source_reference(catalog,original),'source_metadata':original.metadata},media=media)
         for path in media.values():Path(path).unlink()
         seg.record_attempt(claim,status='success',episode_id=eid,diagnostics=summary);seg.commit();publish_event(owner.root,eid,events)
     else:

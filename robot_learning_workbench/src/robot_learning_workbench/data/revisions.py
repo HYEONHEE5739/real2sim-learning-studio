@@ -110,7 +110,10 @@ def save_revision(workspace,source,name,*,parent=None,expected_original=None,**s
                 raise DataError('CURATION_INVALID','Split','포함 Episode의 Split을 모두 train 또는 val로 지정하세요. 모두 빈칸이면 일반 Revision으로 저장합니다.')
             for role in('train','val'):
                 if role in groups:
-                    curation.save_curation(staging/f'{role}.json',whole,order=groups[role],splits={role:groups[role]},revision={**meta,'split':role},flatten=True)
+                    provenance = selection.get('split_provenance')
+                    split_record = {**provenance, 'selection_identity': asdict(whole.identity), 'splits': {role: groups[role]}} if provenance else None
+                    curation.save_curation(staging/f'{role}.json',whole,order=groups[role],splits={role:groups[role]},
+                                           split_provenance=split_record,revision={**meta,'split':role},flatten=True)
             (staging/'selection.json').unlink()
             target=folder/f'{name}_r{number:03d}'
             if target.exists():raise DataError('OUTPUT_EXISTS',str(target),'new Revision version required')

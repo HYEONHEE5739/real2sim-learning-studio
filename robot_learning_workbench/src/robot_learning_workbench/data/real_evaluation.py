@@ -66,7 +66,8 @@ class RealEvaluationRecording:
         execution = dict(stage='real_evaluation', engine='real', review_only=True, single_task=instruction,
                          scene_identity=plain(getattr(plan, 'scene_identity', None)),
                          urdf_sha256=(policy.get('control_contract') or {}).get('robot_model_sha256'),
-                         policy_checkpoint_step=policy.get('step'), mode=report.get('mode'),
+                         policy_checkpoint=checkpoint, policy_checkpoint_step=policy.get('step'),
+                         policy_type=policy_type, mode=report.get('mode'),
                          recording=dict(units='model_rad', fps=30, joint_order=list(JOINTS),
                                         joint_targets_role='policy_preview', timestamp_clock='measured_monotonic_relative'))
         source_status = report['status']
@@ -107,6 +108,12 @@ class RealEvaluationRecording:
                     ep.add('obs/timestamp', torch.tensor((row['timestamp_ns'] - start_ns) / 1e9, dtype=torch.float64))
                     ep.add('obs/evaluation/policy_observation_rad', tensor('policy_observation_model_rad'))
                     ep.add('obs/events/command_sent', torch.tensor(row.get('command_sent') is True))
+                    for name in ('side', 'wrist'):
+                        prefix = 'obs/camera_timing/' + name
+                        stamp = row.get('camera_timing', {}).get(name, {}).get('timestamp_ns')
+                        ep.add(prefix + '/available', torch.tensor(type(stamp) is int))
+                        ep.add(prefix + '/timestamp_s',
+                               torch.tensor((stamp-start_ns)/1e9 if type(stamp) is int else 0., dtype=torch.float64))
                     for key in ('real_command_preview_rad', 'encoded_follower_target_rad'):
                         values = row.get(key)
                         ep.add('obs/evaluation/' + key, torch.tensor(values or [0.] * 6, dtype=torch.float64))

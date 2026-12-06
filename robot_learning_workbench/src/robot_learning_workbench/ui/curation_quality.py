@@ -13,6 +13,49 @@ def outcome(row):
     return '작업 성공'if row['recorded_success']is True else'작업 실패'if row['recorded_success']is False else'판정 미기록'
 
 
+def validation_text(report):
+    summary = report['summary']
+    lines = [f"총 {summary['episodes']}개 · 읽기 오류 {summary['unreadable']}개 · NaN/Inf {summary['nonfinite_values']}개"]
+    length = summary.get('episode_length_frames')
+    if length:
+        lines.append(f"길이(프레임) · 최소 {length['min']:g} · 중앙값 {length['median']:g} · 최대 {length['max']:g}")
+    lines.append(f"급격한 관절 속도 변화 참고 기준 {report['velocity_jump_threshold_rad_s']:g} rad/s")
+    for ep in report['episodes']:
+        lines.extend(['', f"{ep['episode_id']} · {ep['frames']} 프레임"])
+        if 'error' in ep:
+            lines.append(ep['error'])
+            continue
+        clock = ep['clock']
+        missing = clock['estimated_missing']
+        lines.append(f"프레임 누락 {'미확인' if missing is None else missing} · 중복 {clock['duplicates']} · 시각 역행 {clock['backwards']}")
+        bad = [f'{name} {count}' for name, count in ep['nonfinite'].items() if count]
+        absent = ep['missing_fields'] + list(ep['bad_shapes'])
+        if bad:
+            lines.append('NaN/Inf · ' + ', '.join(bad))
+        if absent:
+            lines.append('기록 누락/형식 불일치 · ' + ', '.join(absent))
+        saturation = ep['saturation']
+        lines.append(f"포화 {saturation['saturated_frames']} 프레임" if saturation else '포화 기록 없음')
+        lines.extend(f"{name} · 속도 급변 {metric['velocity_jump_events']}회"
+                     for name, metric in ep['joint_motion'].items())
+        for camera, clocks in ep['timing_coverage']['cameras'].items():
+            measured, video = clocks['measured_capture_skew_ms'], clocks['video']
+            line = f"{camera} · 실제 촬영 시차 p95 {measured['p95']:.2f} ms" if measured else f'{camera} · 실제 촬영 시차 미기록'
+            if clocks.get('repeated_capture_timestamps') is not None:
+                line += f" · 촬영 시각 반복 {clocks['repeated_capture_timestamps']}회"
+            if video and 'error' in video:
+                line += f" · 영상 읽기 오류 {video['error']}"
+            elif video:
+                line += f" · 영상 누락 {video['missing_frames']} · 중복 {video['duplicate_frames']}"
+                skew = video['video_to_joint_clock_skew_ms']
+                if skew:
+                    line += f" · 영상 PTS↔관절 시계 p95 {skew['p95']:.2f} ms"
+            elif camera in ep['timing_coverage']['missing_views']:
+                line += ' · 영상 미기록'
+            lines.append(line)
+    return '\n'.join(lines)
+
+
 class QualityOverview(QWidget):
     selected=pyqtSignal(int)
 

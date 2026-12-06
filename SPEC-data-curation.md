@@ -76,3 +76,10 @@ python3 -m pytest robot_learning_workbench/tests/test_curation.py robot_learning
 [C01/C02](docs/curation-bundle.md)는 기존 Native C 선택/재로드·공식 L03 Export/Merge를 재사용했다. AC01/02의 선택/필터/split·정확한 선택 통계·frame/unit·좌표 변환과 AC03의 원본 보존/참조·이동/독립 Export/공식 소비 경계를 실제4 Episode 및 과거50 Episode로 검증했다. 새 Workbench UI는 구현하지 않았다.
 
 선택 통계와 원본 outcome/전체 run attempt는 구분하며 trimmed Episode의 성공을 재판정하지 않는다. seed/rule·부모 identity와 명시 relocation은 작은 Revision JSON에 보존하고 source partition을 현재배정으로 재명명하지 않는다. unknown 단위·누락 field/frame을 추측하거나 자동 Merge/추천하지 않는다. 영상 UI 조작·장시간/대용량 부하와 전체 content dedup은 미검증이다.
+
+## 실행 결과와 Dataset 검토
+
+- Annotation, Datagen, Sim Eval은 Native 시도 발행 완료 시 전체·환경별 카운터를 즉시 갱신한다. 프레임 진행 이벤트는 기존 250 ms 간격을 유지하며, 최신 명령 대상과 프레임 수는 메모리에서 갱신한다. 최종 카운터는 worker `run.json`에 남긴다.
+- Sim Eval과 Real Eval은 평가 데이터로 표시한다. 실패 사유와 기존 기록을 검토할 수 있으며 LeRobot 학습 데이터 변환·병합에서 제외한다. 물리 성공 판정을 기록하지 않은 Real Eval은 미판정으로 표시한다. 정책 목표, 실제 측정값, 송신 여부는 구분한다.
+- Data Curation의 **품질 검사**는 저장된 선택만 읽어 시간축·영상 프레임·관절값·포화를 보고한다. 영상 PTS와 관절 시계의 차이, 실제 카메라 취득 시차를 구분한다. 반복되는 프레임 인덱스와 PTS를 중복으로 센다. 사진 픽셀이 같은 정지 프레임은 정상일 수 있다. 기록하지 않은 항목은 미기록으로 표시한다.
+- 새 Train/Val 분할은 명시된 원본 Source 에피소드와 세션을 공유하는 에피소드들을 묶는다. 여러 Source를 사용한 Datagen 에피소드는 연결된 모든 그룹을 함께 묶는다. 목표 비율과 실현 비율이 다를 수 있으며, 독립 그룹이 하나뿐이거나 파생 데이터의 계보가 불완전하면 분할을 중단한다. 생성된 배정 근거를 Revision에 기록하고 LeRobot materialization에도 계보를 전달한다.

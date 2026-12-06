@@ -49,6 +49,8 @@ def test_evaluation_catalog_filters_and_qt_summary(tmp_path):
         lerobot.merge([root, root], tmp_path / 'train')
     state = execute({'operation': 'curation_editor', 'arguments': {'workspace': str(tmp_path), 'path': str(root)}})
     (tmp_path / 'editor.json').write_text(json.dumps(state))
+    quality = execute({'operation': 'quality_report', 'arguments': {'source': str(root)}})
+    (tmp_path / 'quality.json').write_text(json.dumps(quality))
     qt('''
 import json,sys
 from pathlib import Path
@@ -67,6 +69,13 @@ assert 'grasp_failure 1' in page.evaluation_summary.text()
 assert not page.buttons['LeRobot Export'].isEnabled()
 page.filter.setCurrentIndex(page.filter.findData('grasp_failure'))
 assert page.episode_list.item(0).isHidden() and not page.episode_list.item(1).isHidden()
+assert page.quality_button.isEnabled()
+page.validate_quality()
+assert page.operation == 'quality_report'
+page.finished({'ok': True, 'result': json.loads((root/'quality.json').read_text())})
+assert '총 2개' in page.quality_report_text.toPlainText()
+assert page.quality_report_text.isReadOnly()
+assert not page.dirty
 ''', tmp_path)
 
 

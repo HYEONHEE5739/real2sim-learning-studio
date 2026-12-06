@@ -172,7 +172,9 @@ def run(plan,*,events,commands):
                 report['policy']['real_command_preview_rad'] = real_target.tolist()
             observation_row = dict(timestamp_ns=sample['timestamp_ns'], q_measured=measured.tolist(),
                                    policy_observation_model_rad=observation.tolist(), policy_action_model_rad=action.tolist(),
-                                   real_command_preview_rad=real_target.tolist(), command_sent=False)
+                                   real_command_preview_rad=real_target.tolist(), command_sent=False,
+                                   camera_timing={image['camera'].removeprefix('real_'): {'timestamp_ns': image.get('timestamp_ns')}
+                                                  for image in sample['images']})
             command_id=device.get('command_calibration_id')
             if not command_id:report.update(status='PARTIAL',command_binding='missing explicit device_command calibration ID')
             else:

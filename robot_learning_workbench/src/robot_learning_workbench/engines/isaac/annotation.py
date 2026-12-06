@@ -15,6 +15,7 @@ from robot_learning_workbench.data.recording import recorded_initial, validate_r
 from ...data.native import native_api,open_native,load_catalog,NativeRun
 from ...data.video import AsyncVideoWriter
 from ...data.recording import record_metrics
+from ...data.lineage import source_reference
 
 
 def task_sample(env,plan,phase,tick,episode_id,signals,*,env_index=0):
@@ -165,7 +166,7 @@ def run(plan,*,events,commands):
                         raise
                     summary={k:v for k,v in report.items() if k not in ('trace','source_initial_state')};reports.append(summary)
                     if ep is not None:
-                        eid='annotation-'+str(index);seg.write_episode(ep,episode_id=eid,metadata={**{k:v for k,v in report.items() if k!='trace'},'restore_policy':'fixed robot base from Scene; observed root telemetry preserved; joints and object state restored','source_lineage':{'dataset':_plain(catalog.identity),'episode_id':source.episode_id,'key':source.key}},media=media)
+                        eid='annotation-'+str(index);seg.write_episode(ep,episode_id=eid,metadata={**{k:v for k,v in report.items() if k!='trace'},'restore_policy':'fixed robot base from Scene; observed root telemetry preserved; joints and object state restored','source_lineage':source_reference(catalog,source)},media=media)
                         for p in media.values():Path(p).unlink()
                         seg.record_attempt(claim,status='success',episode_id=eid,diagnostics=summary);seg.commit();saved+=1;publish_event(owner.root,eid,events)
                     else:
@@ -201,7 +202,7 @@ def replay_vector(plan,owner,env,catalog,*,events,commands):
                     seg.record_attempt(claim,status='failure',diagnostics={'env_index':i,'reason':str(result),'effect':getattr(result,'effect','unknown')});seg.commit();raise result
                 ep,media,report=result;report['env_index']=i;summary={k:v for k,v in report.items() if k not in ('trace','source_initial_state')};reports.append(summary)
                 if ep is not None:
-                    eid='annotation-'+str(claim['attempt']-1);seg.write_episode(ep,episode_id=eid,metadata={**{k:v for k,v in report.items() if k!='trace'},'source_lineage':{'dataset':_plain(catalog.identity),'episode_id':source.episode_id,'key':source.key}},media=media)
+                    eid='annotation-'+str(claim['attempt']-1);seg.write_episode(ep,episode_id=eid,metadata={**{k:v for k,v in report.items() if k!='trace'},'source_lineage':source_reference(catalog,source)},media=media)
                     for p in media.values():Path(p).unlink()
                     seg.record_attempt(claim,status='success',episode_id=eid,diagnostics=summary);saved+=1
                 else:seg.record_attempt(claim,status='cancelled' if report['status']=='cancelled' else 'failure',diagnostics=summary)

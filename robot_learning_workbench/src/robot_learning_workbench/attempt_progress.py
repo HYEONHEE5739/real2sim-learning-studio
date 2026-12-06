@@ -65,11 +65,24 @@ def _complete(book, completion):
     row = book['per_env'].setdefault(index, _environment(index))
     row['attempts'] += 1
     row[completion['counter']] += 1
+    if completion['frames'] is not None:
+        row['frames'] = completion['frames']
+    elif row['state'] not in ('running', 'paused'):
+        row['frames'] = 0
     row['state'] = 'idle'
     if completion['episode_id'] is not None:
         row['episode_id'] = completion['episode_id']
-    if completion['frames'] is not None:
-        row['frames'] = completion['frames']
+
+
+def observe_frame(state, payload):
+    book = state.get('attempt_progress')
+    if book is None or not {'tick', 'env_index'} <= payload.keys():
+        return
+    index = payload['env_index']
+    row = book['per_env'].setdefault(index, _environment(index))
+    episode_id = payload.get('episode_id')
+    paused = row['state'] == 'paused' and row['episode_id'] == episode_id
+    row.update(state='paused' if paused else 'running', episode_id=episode_id, frames=payload['tick'])
 
 
 def update_progress(state, payload):
@@ -82,11 +95,7 @@ def update_progress(state, payload):
         return payload
     if completion := progress.get('_completed_attempt'):
         _complete(book, completion)
-    if 'tick' in payload and 'env_index' in payload:
-        index = payload['env_index']
-        row = book['per_env'].setdefault(index, _environment(index))
-        paused = row['state'] == 'paused' and row['episode_id'] == payload.get('episode_id')
-        row.update(state='paused' if paused else 'running', episode_id=payload.get('episode_id'), frames=payload['tick'])
+    observe_frame(state, payload)
     book['legacy'].update({key: value for key, value in progress.items()
                            if key not in ('_completed_attempt', 'summary', 'per_env')})
     return {**payload, 'progress': {**book['legacy'], **snapshot(book)}}

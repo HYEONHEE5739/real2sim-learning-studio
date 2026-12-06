@@ -1,7 +1,7 @@
 import pytest
 
 
-@pytest.mark.parametrize('count', [1, 3])
+@pytest.mark.parametrize('count', [1, 2])
 @pytest.mark.parametrize('stage,limits', [
     ('annotation', {'total_episodes': 5}),
     ('datagen', {'target_successes': 3, 'max_attempts': 5}),
@@ -29,6 +29,7 @@ def test_attempt_counters_survive_frame_throttle_and_terminal(tmp_path, monkeypa
             seq = state['seq']
             events({'kind': 'status', 'payload': {**payload, 'tick': 1}})
             assert state['seq'] == seq
+            assert state['env_contexts'][env]['tick'] == 1
             segment = owner.segment(episode_id)
             claim = owner.claim_attempt(segment)
             saved = episode_id if status == 'success' else None
@@ -42,6 +43,7 @@ def test_attempt_counters_survive_frame_throttle_and_terminal(tmp_path, monkeypa
             assert 'tick' not in event['payload']
             assert event['payload']['progress']['summary']['attempts'] == index + 1
             assert event['payload']['progress']['frames'] == 0
+            assert event['payload']['progress']['per_env'][env]['frames'] == 1
 
     final = finish_progress(state, root)
     assert final['summary'] == {**limits, 'attempts': 5, 'successes': 1, 'failures': 2, 'skipped': 1, 'cancelled': 1}
@@ -89,4 +91,10 @@ assert page.show_attempt_progress({'summary': summary, 'per_env': rows[:1]})
 assert page.env_progress.isHidden()
 assert not page.show_attempt_progress({})
 assert page.env_progress.topLevelItemCount() == 0
+for stage, rate in [('annotation', '채택률'), ('datagen', '성공률')]:
+    stage_page = WorkflowPage(stage, '/no/worker', 'modules')
+    stage_page.timer.stop()
+    assert stage_page.show_attempt_progress({'summary': summary, 'per_env': rows})
+    assert f'{rate} 50.0%' in stage_page.progress_text.text()
+    assert stage_page.env_progress.topLevelItemCount() == 2
 ''', tmp_path)

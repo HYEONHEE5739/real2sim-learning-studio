@@ -483,7 +483,9 @@ def _stage_event(root,state,event):
         last=progress.get(env)
         if last is not None and episode==last[0] and now-last[1]<_FRAME_PROGRESS_INTERVAL_S:
             # Command validation still sees the current frame.
+            from .attempt_progress import observe_frame
             _update_event_context(state,payload)
+            observe_frame(state, payload)
             return
         progress[env]=(episode,now)
     if kind=='episode_committed':

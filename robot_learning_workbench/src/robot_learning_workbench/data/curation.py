@@ -69,6 +69,8 @@ def save_curation(path,source,*,exclude=(),order=None,frame_ranges=None,splits=N
         assigned.extend(values)
     if len(assigned)!=len(set(assigned)):raise DataError('CURATION_INVALID','splits','membership overlaps')
     _split_origins(tuple(by_id[id_] for id_ in ids),resolved_splits)
+    if sum(bool(values) for values in resolved_splits.values()) > 1:
+        _check_lineage_assignments(source, {id_: role for role, values in resolved_splits.items() for id_ in values})
     document={'kind':'curated_native','schema_version':1,'view_id':uuid.uuid4().hex,
         'source':{'path':os.path.relpath(source.root,path.parent),'identity':asdict(source.identity)},
         'selections':selections,'splits':resolved_splits}
@@ -239,9 +241,9 @@ def evaluation_summary(execution, attempts):
         'success_rate': counts['success'] / denominator if denominator else None,
         'unrecorded_attempts': sum(row.get('episode_id') is None for row in attempts),
         'engine': execution.get('engine'),
-        'policy_checkpoint': next((d['policy_checkpoint'] for d in details if d.get('policy_checkpoint')), None),
+        'policy_checkpoint': next((d['policy_checkpoint'] for d in details if d.get('policy_checkpoint')), execution.get('policy_checkpoint')),
         'policy_checkpoint_step': execution.get('policy_checkpoint_step'),
-        'policy_type': next((d['policy_type'] for d in details if d.get('policy_type')), None),
+        'policy_type': next((d['policy_type'] for d in details if d.get('policy_type')), execution.get('policy_type')),
     }
 
 
@@ -318,18 +320,51 @@ def _split_origins(episodes,splits):
             owners[key]=role
 
 
+def _source_ancestry(catalog, episodes):
+    from .lerobot import _origin
+    from .lineage import episode_lineage
+
+    cache = {}
+    return {ep.selection_id or ep.episode_id: episode_lineage(ep, catalog.execution.get('stage'), _origin(ep, cache))
+            for ep in episodes}
+
+
+def _check_lineage_assignments(catalog, assignments):
+    from .lineage import require_disjoint_lineage
+
+    episodes = [ep for ep in catalog.episodes if (ep.selection_id or ep.episode_id) in assignments]
+    ancestry = _source_ancestry(catalog, episodes)
+    require_disjoint_lineage((role, *ancestry[id_]) for id_, role in assignments.items())
+
+
 def split_dataset(source,*,train_fraction=.8,seed=0,assignments=None):
-    """Original v8 explicit/seeded Episode allocation; never alter payload or global RNG."""
+    """Allocate connected source lineages as indivisible groups."""
     import numpy as np
+    from .lineage import closest_train_groups, lineage_groups, require_disjoint_lineage
+
     catalog=_catalog(source);ids=[ep.selection_id or ep.episode_id for ep in catalog.episodes]
     if type(train_fraction) not in (float,int) or not np.isfinite(train_fraction) or not 0<train_fraction<1 or type(seed) is not int or seed<0 or len(ids)<2:raise DataError('CURATION_INVALID','split','At least two Episodes and finite ratio/seed required')
+    if catalog.execution.get('stage') in EVALUATION_STAGES:
+        raise DataError('EVALUATION_DATASET', 'split', 'Evaluation recordings are for review')
+    ancestry = _source_ancestry(catalog, catalog.episodes)
+    groups = lineage_groups({id_: keys for id_, (keys, _) in ancestry.items()})
     if assignments is None:
+        if len(groups) < 2:
+            raise DataError('CURATION_INVALID', 'source_lineage', 'At least two independent source lineage groups are required')
         count=max(1,min(len(ids)-1,int(len(ids)*train_fraction+.5)))
-        train=set(np.random.default_rng(seed).choice(ids,count,replace=False));assignments={id_:('train' if id_ in train else 'val') for id_ in ids}
+        rng = np.random.default_rng(seed)
+        if len(groups) == len(ids):
+            train = set(rng.choice(ids, count, replace=False))
+        else:
+            shuffled = [groups[index] for index in rng.permutation(len(groups))]
+            train = closest_train_groups(shuffled, count, len(ids))
+        assignments={id_:('train' if id_ in train else 'val') for id_ in ids}
     if not isinstance(assignments,dict) or set(assignments)!=set(ids) or any(not isinstance(role,str) for role in assignments.values()) or set(assignments.values())!={'train','val'}:raise DataError('CURATION_INVALID','assignments','Cover each selected Episode with train or val; both nonempty')
     splits={role:[id_ for id_ in ids if assignments[id_]==role] for role in ('train','val')};_split_origins(catalog.episodes,splits)
+    require_disjoint_lineage((role, *ancestry[id_]) for id_, role in assignments.items())
     return dict(splits=splits,seed=seed,train_fraction=float(train_fraction),selection_identity=asdict(catalog.identity),
-                rule='v8_episode_choice_without_replacement_round_half_up',lineage_scope='known original Episode identity only; shared task/source ancestry is not proof of independence')
+                rule='source_lineage_connected_components_v1', lineage_scope='recorded original source episodes and sessions',
+                lineage_groups=len(groups), actual_train_fraction=len(splits['train'])/len(ids))
 
 
 def _episode(catalog,selection_id):

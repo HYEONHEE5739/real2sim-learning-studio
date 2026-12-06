@@ -7,7 +7,7 @@ from robot_learning_workbench.data import native as n,lerobot as l,curation as c
 ROOT=Path(__file__).resolve().parents[2]
 
 
-def source(tmp_path,name='source',engine='mujoco',dtype='float64'):
+def source(tmp_path,name='source',engine='mujoco',dtype='float64',episode_metadata=None):
     import torch
     # Declared synthetic numerical fixture, not a physical robot/simulation trial.
     meta=json.loads((ROOT/'docs/evidence/l03-lerobot/input-contracts.json').read_text())[engine]['execution']
@@ -16,9 +16,33 @@ def source(tmp_path,name='source',engine='mujoco',dtype='float64'):
         for i in range(2):
             e=n.native_api()[0]();q=np.arange(18,dtype=dtype).reshape(3,6)/100+i
             e.data={'actions':torch.zeros((3,7),dtype=torch.float64),'obs':{'policy':{'joint_pos':torch.from_numpy(q)},'timestamp':torch.arange(3,dtype=torch.float64).reshape(-1,1)/30},'joint_targets':torch.from_numpy(q.astype('float64')+.25),'states':{'joint_pos':torch.from_numpy(q+10)},'ik':{'applied_joint_rad':torch.from_numpy(q+.5)}}
-            e.success=True;seg.write_episode(e,episode_id='ep'+str(i))
+            metadata = episode_metadata if episode_metadata is not None else {
+                'source_lineage': {'dataset': {'dataset_id': f'fixture-{name}'}, 'episode_id': f'source-{i}'}}
+            e.success=True;seg.write_episode(e,episode_id='ep'+str(i),metadata=metadata)
         seg.commit()
     return n.load_catalog(run.root)
+
+
+def test_materialization_preserves_lineage_and_saturation_without_training_features(tmp_path):
+    from robot_learning_workbench.data.validation import validate_dataset
+
+    metadata = {'source_lineage': {'dataset': {'dataset_id': 'original'}, 'episode_id': 'one'},
+                'saturation': {'steps': 3, 'saturated_steps': 1, 'joint_events': 2}}
+    original = source(tmp_path, episode_metadata=metadata)
+    official = l.materialize(original, tmp_path/'official', task='Pick and place')
+    output = n.load_catalog(official)
+    assert all(ep.metadata['source_lineage'] == metadata['source_lineage'] for ep in output.episodes)
+    with pytest.raises(n.DataError, match='two independent'):
+        c.split_dataset(output)
+    report = validate_dataset(official, inspect_video=False)
+    assert all(row['saturation']['saturated_frames'] == 1 for row in report['episodes'])
+    info = json.loads((official/'meta/info.json').read_text())
+    assert 'commands/saturation_mask' not in info['features']
+
+    train = c.save_curation(tmp_path/'train.json', original, order=['ep0'], splits={'train': ['ep0']})
+    val = c.save_curation(tmp_path/'val.json', original, order=['ep1'], splits={'val': ['ep1']})
+    with pytest.raises(n.DataError, match='Shared source ancestry'):
+        l.merge([train, val], tmp_path/'merged')
 
 
 def test_control_contract_is_measured_pre_state_and_recorded_absolute_model_rad(tmp_path):

@@ -241,6 +241,9 @@ def execute(request: dict) -> dict:
     if op=='curation_editor':
         from ..data.revisions import editor_catalog
         return editor_catalog(**args)
+    if op=='quality_report':
+        from ..data.validation import validate_dataset
+        return validate_dataset(**args)
     if op=='curation_revisions':
         from ..data.revisions import revision_choices
         return revision_choices(**args)

@@ -144,7 +144,8 @@ class WorkflowPage(QWidget):
             self._shown_env_progress = None
             return False
         attempts, successes, failures = (summary.get(key, 0) for key in ('attempts', 'successes', 'failures'))
-        rate = f' · 성공률 {successes / attempts:.1%}' if attempts and self.stage != 'annotation' else ''
+        rate_label = '채택률' if self.stage == 'annotation' else '성공률'
+        rate = f' · {rate_label} {successes / attempts:.1%}' if attempts else f' · {rate_label} —'
         if self.stage == 'datagen':
             text = f"성공 {successes} / 목표 {summary.get('target_successes') or '—'} · 시도 {attempts} / 최대 {summary.get('max_attempts') or '—'} · 실패 {failures}"
         else:

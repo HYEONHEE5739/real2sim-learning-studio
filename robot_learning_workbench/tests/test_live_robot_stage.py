@@ -93,6 +93,10 @@ def test_real_observe_policy_performs_official_path_but_never_sends(tmp_path,mon
         assert frame['values']['joint_targets']==[.2]*6
     finally:
         review.close()
+    from robot_learning_workbench.data.validation import validate_dataset
+    timing = validate_dataset(p.output_path)['episodes'][0]['timing_coverage']['cameras']
+    assert all(timing[name]['measured_capture_skew_ms'] is not None for name in ('side', 'wrist'))
+    assert all(timing[name]['video']['missing_frames'] == 0 for name in ('side', 'wrist'))
     with pytest.raises(ValueError,match='Evaluation recordings'):
         materialize(p.output_path,tmp_path/'training')
 

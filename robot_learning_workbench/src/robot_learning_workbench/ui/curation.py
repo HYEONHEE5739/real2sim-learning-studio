@@ -4,13 +4,13 @@ from pathlib import Path
 import uuid
 from PyQt6.QtCore import Qt,QTimer,QElapsedTimer
 from PyQt6.QtGui import QPixmap,QImage,QColor
-from PyQt6.QtWidgets import QWidget,QVBoxLayout,QHBoxLayout,QPushButton,QLabel,QFileDialog,QTableWidget,QTableWidgetItem,QAbstractItemView,QSpinBox,QComboBox,QScrollArea,QSplitter,QGridLayout,QListWidget,QListWidgetItem,QTabWidget,QDoubleSpinBox,QInputDialog,QHeaderView,QDialog
+from PyQt6.QtWidgets import QWidget,QVBoxLayout,QHBoxLayout,QPushButton,QLabel,QFileDialog,QTableWidget,QTableWidgetItem,QAbstractItemView,QSpinBox,QComboBox,QScrollArea,QSplitter,QGridLayout,QListWidget,QListWidgetItem,QTabWidget,QDoubleSpinBox,QInputDialog,QHeaderView,QDialog,QPlainTextEdit
 from .jobs import BackendJob
 from .dataset_picker import DatasetPicker, EVAL_LABELS
 from .revision_picker import RevisionPicker
 from .dataset_merge import DatasetMergeDialog
 from .review_client import ReviewClient
-from .curation_quality import QualityOverview,outcome
+from .curation_quality import QualityOverview,outcome,validation_text
 from .curation_table import FrameRangeDelegate,SplitDelegate
 
 
@@ -24,6 +24,12 @@ class CurationPage(QWidget):
         self._syncing_review=False;self.playing=False;self.plot_busy=False;self.plot_data=None;self.timestamps=[];self.elapsed=QElapsedTimer();self.play_start=0;self.last_requested=None
         layout=QVBoxLayout(self);layout.setSpacing(10);header=QHBoxLayout();layout.addLayout(header)
         title=QLabel('Source 검토'if source_only else'Data Curation');title.setStyleSheet('font-size:22px; font-weight:600;');header.addWidget(title);header.addStretch()
+        self.split_provenance = None
+        self.quality_button = QPushButton('품질 검사')
+        self.quality_button.setToolTip('저장된 영상과 관절 기록의 프레임·시각·수치 이상을 읽기 전용으로 검사합니다.')
+        self.quality_button.setEnabled(False)
+        self.quality_button.clicked.connect(self.validate_quality)
+        header.addWidget(self.quality_button)
         for text,fn in [('데이터 열기',self.choose_source),('Revision 열기',self.choose_revision)]:
             button=QPushButton(text);button.clicked.connect(fn);header.addWidget(button)
         self.datasets=DatasetPicker(python,self.workspace,self);layout.addWidget(self.datasets)
@@ -79,6 +85,7 @@ class CurationPage(QWidget):
             self.split_seed=QSpinBox();self.split_seed.setRange(0,2147483647);self.split_seed.setMaximumWidth(160)
             ratio.addWidget(QLabel('Train 비율'));ratio.addWidget(self.train_ratio);ratio.addWidget(QLabel('Split Seed'));ratio.addWidget(self.split_seed)
             button=QPushButton('Train/Val 배치 미리보기');button.clicked.connect(self.split);ratio.addWidget(button,1);self.buttons['Train/Val 분할']=button
+            button.setToolTip('같은 Source 에피소드나 수집 세션에서 파생된 항목을 한쪽에 함께 배치합니다.')
         else:self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.task_label=QLabel('작업 설명 · single_task: Dataset을 선택하세요.');self.task_label.setWordWrap(True);self.task_label.setTextFormat(Qt.TextFormat.PlainText)
         footer=QGridLayout();layout.addLayout(footer)
@@ -282,7 +289,7 @@ class CurationPage(QWidget):
 
     def perform(self,operation,**arguments):
         if self.busy:self.state.setText('현재 작업이 끝난 뒤 실행하세요');return
-        self.busy=True;self.datasets.setEnabled(operation=='curation_editor');self.revisions.setEnabled(False);self.splitter.setEnabled(False);self.operation=operation;self.state.setText('Dataset 불러오는 중…'if operation=='curation_editor'else operation+' 처리 중…');self.job.start(operation,**arguments)
+        self.busy=True;self.datasets.setEnabled(operation=='curation_editor');self.revisions.setEnabled(False);self.splitter.setEnabled(False);self.quality_button.setEnabled(False);self.operation=operation;self.state.setText('Dataset 불러오는 중…'if operation=='curation_editor'else '품질 검사 중…'if operation=='quality_report'else operation+' 처리 중…');self.job.start(operation,**arguments)
     def choose_source(self):
         p=QFileDialog.getExistingDirectory(self,'Dataset 최상위 폴더 선택 · run.json 또는 meta/info.json',str(self.workspace))
         if p:self.load_source(p)
@@ -297,6 +304,8 @@ class CurationPage(QWidget):
         self.close_review();self.source=None;self.original_source=None;self.original_identity=None;self.revision_record=None;self.revisions.reset();self.rows=[];self.last_review={};self.plot_data=None;self.timestamps=[];self.plot_busy=False
         self.loading=True;self.table.setRowCount(0);self.episode_list.clear();self.overview.set_rows([]);self.loading=False;self.apply_filter()
         self.show_evaluation_summary(None)
+        self.split_provenance = None
+        self.quality_button.setEnabled(False)
         self.actions.row=None;self.trajectory.row=None;self.trajectory.set_scene({});self.actions.update();self.trajectory.update()
         self.metrics.clear();self.geometry_note.hide()
         self.frame_signals.hide()
@@ -331,6 +340,7 @@ class CurationPage(QWidget):
         self.overview.select(index);self.last_review={};self.request_plot();self.seek(0)
     def finished(self,response):
         self.busy=False;self.datasets.setEnabled(True);self.revisions.setEnabled(self.source is not None);self.splitter.setEnabled(True)
+        self.quality_button.setEnabled(self.source is not None)
         pending=self.pending_source;self.pending_source=None
         if pending is not None and not(self.operation=='curation_editor'and response.get('ok')and response['result']['path']==pending):
             self.load_source(pending);return
@@ -341,6 +351,7 @@ class CurationPage(QWidget):
             self.close_review();self.plot_data=None;self.actions.row=None;self.trajectory.row=None;self.trajectory.set_scene({});self.last_review={};self.timestamps=[]
             descriptions=result.get('task_descriptions',[]);self.task_label.setText('작업 설명 · single_task: '+' / '.join(value or'미기록'for value in descriptions));self.task_label.setToolTip('Source에서 저장한 작업 문장입니다. Export와 Merge는 Episode의 문장을 그대로 사용합니다.')
             self.source=result['path'];self.original_source=result['original_path'];self.original_identity=result['original_identity'];self.revision_record=result['revision']
+            self.quality_button.setEnabled(True)
             self.datasets.show_original(result['original']);self.revisions.set_source(self.original_source,self.revision_record,result['revisions'])
             self.rows=result['inspection']['episodes'];self.overview.set_rows(self.rows,result.get('task_objects',()));self.loading=True;self.table.setRowCount(len(self.rows))
             self.show_evaluation_summary(result['inspection'].get('evaluation'))
@@ -371,7 +382,12 @@ class CurationPage(QWidget):
                 for i,row in enumerate(self.rows):
                     if row['selection_id'] in ids:self.table.item(i,6).setText(role)
             self.loading=False;self.edited();self.analysis_toggle.setChecked(True)
+            self.split_provenance = result
+            if 'lineage_groups' in result:
+                self.state.setText(f"Source 계보 그룹 {result['lineage_groups']}개 · 실제 Train {result['actual_train_fraction']:.1%} · Revision 저장 대기")
             QTimer.singleShot(0,lambda:self.page_scroll.ensureWidgetVisible(self.overview.scatter,0,12))
+        elif self.operation=='quality_report':
+            self.show_quality_report(result)
         elif self.operation=='save_revision':
             saved=result['datasets'];summary='저장 완료 · '+' / '.join(f"{row['role']}: {row['episodes']} Episode"for row in saved)
             self.load_source(saved[0]['path'],notice=summary)
@@ -403,12 +419,30 @@ class CurationPage(QWidget):
                 if self.table.item(i,0).checkState()!=Qt.CheckState.Checked:
                     exclude.append(id_)
                 elif role:splits.setdefault(role,[]).append(id_)
+            provenance = self.split_provenance
+            if provenance is not None and provenance['splits'] != splits:
+                provenance = None
             self.perform('save_revision',workspace=str(self.workspace),source=self.source,name=name,
                          parent=self.source if self.revision_record else None,expected_original=self.original_identity,
-                         order=order,exclude=exclude,frame_ranges=ranges,splits=splits)
+                         order=order,exclude=exclude,frame_ranges=ranges,splits=splits,split_provenance=provenance)
         except ValueError as error:self.state.setText(str(error))
     def split(self):
         if self.stable():self.perform('split',source=self.source,train_fraction=self.train_ratio.value()/100,seed=self.split_seed.value())
+    def validate_quality(self):
+        if not self.busy and self.stable():
+            self.perform('quality_report', source=self.source)
+
+    def show_quality_report(self, report):
+        if not hasattr(self, 'quality_dialog'):
+            self.quality_dialog = QDialog(self)
+            self.quality_dialog.setWindowTitle('데이터 품질 검사')
+            self.quality_dialog.resize(840, 580)
+            self.quality_report_text = QPlainTextEdit()
+            self.quality_report_text.setReadOnly(True)
+            QVBoxLayout(self.quality_dialog).addWidget(self.quality_report_text)
+        self.quality_report_text.setPlainText(validation_text(report))
+        self.quality_dialog.show()
+        self.quality_dialog.raise_()
     def export(self):
         if not self.stable():return
         parent=QFileDialog.getExistingDirectory(self,'새 Export 출력 상위 폴더',str(self.workspace/'dataset'))

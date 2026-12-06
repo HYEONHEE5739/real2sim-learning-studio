@@ -135,9 +135,14 @@ def lerobot_catalog(root,*,expected=None):
                           'from_timestamp':row[f'videos/{key}/from_timestamp'],'to_timestamp':row[f'videos/{key}/to_timestamp'],'size_bytes':path.stat().st_size}
         metadata={'official_episode_index':index,'dataset_from_index':row['dataset_from_index'],'official_episode_metadata':row,
                   'initial_objects':json.loads(row.get('workbench/initial_objects_json','{}')),
-                  'task_objects':json.loads(row.get('workbench/task_objects_json','[]'))}
+                  'task_objects':json.loads(row.get('workbench/task_objects_json','[]')),
+                  'source_lineage':json.loads(row.get('workbench/source_lineage_json') or 'null'),
+                  'lineage_stage':row.get('workbench/lineage_stage'),
+                  'source_session_id':row.get('workbench/source_session_id'),
+                  'saturation':json.loads(row.get('workbench/saturation_json') or 'null')}
         episodes.append(NativeEpisode(id_,root/meta.get_data_file_path(index),str(index),row['length'],metadata,media,root,format='lerobot'))
-    return Catalog(root,identity,tuple(episodes),provenance.get('execution',{}),'lerobot',splits=splits or None,metadata=provenance)
+    return Catalog(root,identity,tuple(episodes),provenance.get('execution',{}),'lerobot',splits=splits or None,
+                   metadata={**provenance, 'fps':meta.fps})
 
 
 def create_staging(output,*,features,fps,repo_id='workbench/native'):
@@ -314,6 +319,8 @@ def materialize(source: Catalog|Path|str|Sequence[Catalog|Path|str],output: Path
         raise DataError('MERGE_INCOMPATIBLE','control_contract','Scene/Calibration/model/state/action/camera/control meanings differ or are unproven')
     pairs=[(cat,ep) for cat in catalogs for ep in select_split(cat,split)]
     chosen=[ep for _,ep in pairs];origins={};memberships={};seen=set();aliases=set();family_origins=[]
+    from .lineage import episode_lineage, require_disjoint_lineage
+    lineage_memberships = []
     for cat in catalogs:
         for ep in cat.episodes:
             origin=_origin(ep,origins);role=_split_name(cat,ep)
@@ -321,10 +328,12 @@ def materialize(source: Catalog|Path|str|Sequence[Catalog|Path|str],output: Path
                 if not origin['lineage_known'] or not origin['engine']:raise DataError('MERGE_INCOMPATIBLE','origin','Explicit original domain and Resume lineage required')
                 family_origins.append(origin)
             if role:
+                lineage_memberships.append((role, *episode_lineage(ep, cat.execution.get('stage'), origin)))
                 for identity in _origin_keys(origin):
                     if identity:
                         if identity in memberships and memberships[identity]!=role:raise DataError('CURATION_INVALID','splits','Same original Episode crosses saved splits')
                         memberships[identity]=role
+    require_disjoint_lineage(lineage_memberships)
     # Native Resume stores a parent run, not each inherited Episode creator.
     # Copies have new inodes. One canonical resumed Dataset per domain avoids
     # guessing which Episodes were inherited across separate Resume branches.
@@ -452,8 +461,13 @@ def materialize(source: Catalog|Path|str|Sequence[Catalog|Path|str],output: Path
             output_id=origin['uid']+':'+origin['episode_id'] if merged else ep.episode_id
             ep_meta.update({'workbench/source_episode_id':output_id,'workbench/source_original_episode_id':str(source_ids[0]),'workbench/source_dataset_id':str(dataset_ids[0]),'workbench/source_episode_uid':str(episode_uids[0]),'workbench/source_engine':origin.get('engine') or '', 'workbench/source_parent_dataset_id':origin.get('parent') or '', 'workbench/source_native_alias':origin.get('native_alias'),'workbench/source_split':_split_name(source_catalog,ep) or '', 'workbench/source_start':ep.start,'workbench/source_stop':stop})
             from .quality import initial_positions
+            from .validation import saturation_for_export
             ep_meta['workbench/initial_objects_json']=json.dumps(initial_positions(source_catalog,ep),allow_nan=False)
             ep_meta['workbench/task_objects_json']=json.dumps(ep.metadata.get('task_objects',task_object_ids(source_catalog.execution)))
+            ep_meta['workbench/source_lineage_json'] = json.dumps(ep.metadata.get('source_lineage'), allow_nan=False)
+            ep_meta['workbench/lineage_stage'] = ep.metadata.get('lineage_stage') or source_catalog.execution.get('stage') or ''
+            ep_meta['workbench/source_session_id'] = ep.metadata.get('source_session_id') or ep.metadata.get('session_id') or ''
+            ep_meta['workbench/saturation_json'] = json.dumps(saturation_for_export(ep), allow_nan=False)
             ds.meta.save_episode(index,nframes,[task_text],stats,ep_meta)
             if checkpoint:checkpoint()
         write_info(ds.meta.info,ds.root)
