@@ -97,6 +97,10 @@ class Follower:
         self.cleanup=None; self.metadata={'native_units':{n:'percent_0_100' if n=='gripper' else 'calibration_relative_degree' for n in JOINTS}}
         self.read_only=bool(read_only or any(c.__module__.startswith('lerobot.') for c in type(self.bus).__mro__))
         self._port_lock=None
+        self._supervised_hold_pending = False
+        self._torque_enabled_by_session = set()
+        self.torque_commands = 0
+        self.supervised_stop = None
 
     def _check_identity(self, *, hardware=False):
         if getattr(self,'usb_identity',None):
@@ -174,10 +178,76 @@ class Follower:
             except DeviceError: pass
             raise DeviceError('activate',str(exc),effect='unknown',cleanup=self.cleanup) from exc
 
+    def _begin_supervised_motion(self):
+        if self.role != 'follower' or not self._connected:
+            raise ValueError('Supervised motion requires a connected Follower')
+        if self.supervised_stop and self.supervised_stop['state'] == 'unknown':
+            raise ValueError('Follower stop was not verified; reconnect before starting motion')
+        self.supervised_stop = None
+        self._supervised_hold_pending = True
+
+    def _enable_supervised_torque(self, joints):
+        if not self._supervised_hold_pending:
+            raise ValueError('Supervised goal authority is not active')
+        # A write can reach the motor even when its acknowledgement is lost.
+        self._torque_enabled_by_session.update(joints)
+        self.torque_commands += len(joints)
+        self.bus.sync_write('Torque_Enable', dict.fromkeys(joints, 1), normalize=False, num_retry=0)
+
+    def _release_supervised_torque(self):
+        owned = [n for n in JOINTS if n in self._torque_enabled_by_session]
+        if owned:
+            if not self.bus.is_connected:
+                raise ValueError('Follower disconnected before session-owned torque release')
+            self.bus.sync_write('Torque_Enable', dict.fromkeys(owned, 0), normalize=False, num_retry=0)
+            torque = self.bus.sync_read('Torque_Enable', normalize=False)
+            if any(torque.get(n) != 0 for n in owned):
+                raise ValueError('Session-owned Follower torque release not confirmed')
+            self._torque_enabled_by_session.difference_update(owned)
+        return owned
+
     def stop(self):
-        """No bus write: prohibit new goals, hold the last hardware target."""
+        """End goal authority and attempt a verified hold for supervised motion."""
         self._sending=False; self._last_goal_ns=None
         self._gripper_proposal=None
+        if not self._supervised_hold_pending:
+            return self.supervised_stop
+        self._supervised_hold_pending = False
+        powered = set(JOINTS)
+        held = []
+        released = []
+        errors = []
+        try:
+            if not self.bus.is_connected:
+                raise ValueError('Follower disconnected before stop hold')
+            torque = self.bus.sync_read('Torque_Enable', normalize=False)
+            if set(torque) != set(JOINTS) or any(v not in (0, 1) for v in torque.values()):
+                raise ValueError('Unknown Follower torque state at stop')
+            powered = {n for n in JOINTS if torque[n]}
+            if powered:
+                mode = self.bus.sync_read('Operating_Mode', normalize=False)
+                present = self.bus.sync_read('Present_Position', normalize=False)
+                goal = {n: present[n] for n in JOINTS if n in powered}
+                if any(mode.get(n) != 0 or type(raw) is not int or
+                       not self.bus.calibration[n].range_min <= raw <= self.bus.calibration[n].range_max
+                       for n, raw in goal.items()):
+                    raise ValueError('Invalid position mode or raw Follower feedback at stop')
+                self.bus.sync_write('Goal_Position', goal, normalize=False, num_retry=0)
+                readback = self.bus.sync_read('Goal_Position', normalize=False)
+                if any(readback.get(n) != raw for n, raw in goal.items()):
+                    raise ValueError('Stop hold Goal readback differs')
+                held = list(goal)
+            state = 'held' if held else 'unpowered'
+        except Exception as error:
+            errors.append(str(error))
+            try:
+                released = self._release_supervised_torque()
+            except Exception as release_error:
+                errors.append(str(release_error))
+            state = 'released' if powered.issubset(released) else 'unknown'
+        self.supervised_stop = {'state': state, 'held_joints': held,
+                                'released_joints': released, 'errors': errors}
+        return self.supervised_stop
 
     def encode_goal(self,target):
         from .control import encode_goal
@@ -208,9 +278,22 @@ class Follower:
     def close(self):
         if self._closed: return self.cleanup
         errors=[]; self._sending=False; self._activated=False
-        release=self.role!='calibration' and not self.read_only
+        supervised = self._supervised_hold_pending or self.supervised_stop is not None
+        legacy_release=self.role!='calibration' and not self.read_only and not supervised
+        release = legacy_release or bool(self._torque_enabled_by_session)
+        released = []
         try:
-            if self.bus.is_connected: self.bus.disconnect(disable_torque=release)
+            stop = self.stop()
+            if stop and stop['state'] == 'unknown':
+                errors.extend(stop['errors'])
+            if self.bus.is_connected:
+                try:
+                    released = self._release_supervised_torque()
+                except Exception as exc:
+                    errors.append(str(exc))
+                self.bus.disconnect(disable_torque=legacy_release)
+            elif self._torque_enabled_by_session and not errors:
+                errors.append('Follower disconnected before session-owned torque release')
         except BaseException as exc: errors.append(str(exc))
         finally:
             # Official disconnect may fail before closePort after torque timeout.
@@ -220,7 +303,9 @@ class Follower:
             self._closed=True; self._connected=False
             if self._port_lock is not None:self._port_lock.close();self._port_lock=None
         closed=not self.bus.is_connected
-        self.cleanup=CleanupResult(closed,release,'unknown' if errors else ('unmeasured' if release else 'preserved'),tuple(errors))
+        torque_state = ('unknown' if errors or self._torque_enabled_by_session else
+                        'released_owned' if released else 'unmeasured' if legacy_release else 'preserved')
+        self.cleanup=CleanupResult(closed,release,torque_state,tuple(errors))
         if errors or not closed: raise DeviceError('disconnect','; '.join(errors) or 'Port state unknown',cleanup=self.cleanup)
         return self.cleanup
 

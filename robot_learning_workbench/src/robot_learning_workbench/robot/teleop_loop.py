@@ -31,11 +31,14 @@ class TeleoperationLoop:
                     self.latest=feedback;self.feedback_history.append(feedback);self.rows.append(row)
                 self.stopped.wait(max(0,1/30-(time.monotonic()-begin)))
         except Exception as error:
-            self.control.stop()
             with self.lock:
                 if not self.stopped.is_set():self.error=str(error)
         finally:
-            self.control.stop()
+            stop = self.control.stop()
+            if stop and stop['state'] == 'unknown':
+                with self.lock:
+                    reason = 'Follower stop not confirmed: ' + '; '.join(stop['errors'])
+                    self.error = f'{self.error}; {reason}' if self.error else reason
     def sample(self):
         with self.lock:
             running=self.thread and self.thread.is_alive()
@@ -76,4 +79,5 @@ class TeleoperationLoop:
         if self.thread and self.thread.is_alive():
             self.thread.join(timeout=1)
             if self.thread.is_alive():raise DeviceError('teleop_stop','SDK cycle did not stop; command effect unknown',effect='unknown')
-        with self.lock:self.control.stop()
+        with self.lock:
+            return self.control.stop()

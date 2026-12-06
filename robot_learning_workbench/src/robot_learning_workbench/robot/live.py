@@ -174,14 +174,27 @@ def run(plan: 'PreparedRun', *, events: Callable[[dict],None], commands: Callabl
     stopped = False
     phase = 'device'
 
+    def stop_actuation():
+        if actuation is None:
+            return None
+        result = actuation.stop()
+        report['torque_commands'] = device.torque_commands
+        if result is not None:
+            report['motion_stop'] = result
+        return result
+
     def poll_stop():
         nonlocal stopped
         for command in commands():
             kind = command['kind']
             if kind == 'cancel':
-                if actuation is not None:
-                    actuation.stop()
                 stopped = True
+                result = stop_actuation()
+                if result and result['state'] == 'unknown':
+                    reason = 'Follower stop not confirmed: ' + '; '.join(result['errors'])
+                    events({'kind':'command_ack','payload':{'command_id':command['command_id'],
+                            'status':'rejected','reason':reason}})
+                    raise DeviceError('policy_stop', reason, effect='unknown')
                 events({'kind':'command_ack','payload':{'command_id':command['command_id'],'status':'completed'}})
             else:
                 events({'kind':'command_ack','payload':{'command_id':command['command_id'],'status':'rejected',
@@ -227,7 +240,8 @@ def run(plan: 'PreparedRun', *, events: Callable[[dict],None], commands: Callabl
             report['motion_limits'] = {'command_calibration_id': command_id, 'joint_rad': bounds,
                 'max_joint_delta_rad': delta, 'max_joint_speed_rad_s': speed,
                 'effective_delta_rad': step_limit, 'inference_timeout_s': inference_limit,
-                'initial_ramp_s': actuation.ramp_s, 'stop_behavior': 'no_new_goals_hold_last_target'}
+                'initial_ramp_s': actuation.ramp_s, 'max_tracking_error_rad': actuation.max_tracking_error_rad,
+                'stop_behavior': 'hold_present_release_session_torque_on_disconnect'}
             check_deadline()
         device.connect();report['hardware_connected']=True
         for camera in cameras.values():camera.start()
@@ -352,8 +366,9 @@ def run(plan: 'PreparedRun', *, events: Callable[[dict],None], commands: Callabl
                         time.sleep(min(.003, remaining))
                 else:
                     time.sleep(max(0,_CONTROL_PERIOD_S-(time.monotonic()-begin)))
-        if actuation is not None:
-            actuation.stop()
+        stop_result = stop_actuation()
+        if stop_result and stop_result['state'] == 'unknown':
+            raise DeviceError('policy_stop', '; '.join(stop_result['errors']), effect='unknown')
         report.update(frames=len(rows),observations=rows,identity=device.identity,mapping=device.precision_mapper.metadata(),
             camera_metadata={n:c.metadata for n,c in cameras.items()},elapsed_s=time.monotonic()-started,
             measured_hz=len(rows)/(time.monotonic()-started),
@@ -391,6 +406,7 @@ def run(plan: 'PreparedRun', *, events: Callable[[dict],None], commands: Callabl
         return StageResult('cancelled'if cancelled else 'completed',(str(plan.output_path),),saved,
                            {key: report[key] for key in ('frames','arm_commands','command_sent')})
     except _PolicyCancelled:
+        stop_actuation()
         report.update(status='cancelled', frames=len(rows), observations=rows)
         saved = save_evaluation() if recording is not None else 0
         if recording is None:
@@ -399,8 +415,7 @@ def run(plan: 'PreparedRun', *, events: Callable[[dict],None], commands: Callabl
         return StageResult('cancelled',(str(plan.output_path),),saved,
                            {key: report[key] for key in ('frames','arm_commands','command_sent')})
     except Exception as error:
-        if actuation is not None:
-            actuation.stop()
+        stop_actuation()
         if getattr(error, 'effect', None) == 'unknown':
             report['command_effect'] = 'unknown'
         report.update(status='FAILED',frames=len(rows),elapsed_s=time.monotonic()-started,observations=rows,error=str(error),
@@ -414,7 +429,7 @@ def run(plan: 'PreparedRun', *, events: Callable[[dict],None], commands: Callabl
     finally:
         try:
             if actuation is not None and not actuation.stopped:
-                actuation.stop()
+                stop_actuation()
             close_devices(owned)
         finally:
             if policy is not None and (pending is None or pending.done()):policy.reset()

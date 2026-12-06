@@ -116,10 +116,16 @@ class RealSimSession:
             self.seen.add(c['command_id'])
             if stops and c not in stops:self.ack(c,'rejected','Stop/cancel takes precedence');continue
             if c in stops:
-                if self.control:self.control.stop();self.collect_control()
+                stop = self.control.stop() if self.control else None
+                if self.control:self.collect_control()
                 if c['kind']=='teleop_stop':
                     if self.state=='TELEOP_ACTIVE':self.state='OBSERVING'
-                    self.ack(c);self.emit();continue
+                    if stop and stop['state'] == 'unknown':
+                        self.last_error = 'Follower stop not confirmed: ' + '; '.join(stop['errors'])
+                        self.ack(c,'rejected',self.last_error);self.emit(error=self.last_error)
+                    else:
+                        self.ack(c);self.emit()
+                    continue
                 self.cancelled|=c['kind']=='cancel';self.close();self.ack(c);continue
             if c['kind']=='teleop_start':
                 try:
@@ -252,7 +258,8 @@ def run(plan,*,events,commands):
             'pending_control_rows':len(session.control.rows)if session and session.control else 0,'control_record_error':session.control.recording_error if session and session.control else None,
             'unwritten_control_records':list(session.control.rows)if session and session.control else[],
             'recent_control_records':list(session.control_history)if session else[],
-            'teleoperation_activation':session.teleoperation.last_activation if session and session.teleoperation else None,'teleoperation_last_attempt':session.teleoperation.last_attempt if session and session.teleoperation else None,'motion_verified':False,'stop_policy':'preserve_torque_no_new_goal'}
+            'teleoperation_activation':session.teleoperation.last_activation if session and session.teleoperation else None,'teleoperation_last_attempt':session.teleoperation.last_attempt if session and session.teleoperation else None,'motion_verified':False,
+            'stop_policy':'hold_present_release_session_torque_on_disconnect','motion_stop':devices['follower'].supervised_stop}
             report['connection_times_ns']=session.connection_times_ns if session else{}
             if report['error']or report['snapshots']or report['pending_snapshot']or report['pending_control_rows']or report['state']=='FAILED':
                 atomic_json(plan.output_path/'session-report.json',report)

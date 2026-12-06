@@ -89,6 +89,8 @@ class Teleoperation:
         if self.active:raise ValueError('Teleoperation already active')
         if not isinstance(command_id,str)or not command_id:raise ValueError('Explicit teleop_start command required')
         if command_id in self.consumed:raise ValueError('Start command already consumed')
+        if self.follower.supervised_stop and self.follower.supervised_stop['state'] == 'unknown':
+            raise ValueError('Follower stop was not verified; reconnect before starting motion')
         for device in (self.leader, self.follower):
             try:
                 execution_command_bounds(device.precision_mapper, self.bounds)
@@ -126,8 +128,9 @@ class Teleoperation:
             current['initial_displacement_rad'] = (target - measured).tolist()
             self._check_start_pose(current, measured)
             goals, goal_rad = self._activation_goals(current, measured, current['raw'])
+            if self.cancelled()or time.monotonic_ns()-begin>200_000_000:raise ValueError('Initial Goal cancelled or deadline exceeded; no Follower commands')
+            self.follower._begin_supervised_motion()
             if initialize:
-                if self.cancelled()or time.monotonic_ns()-begin>200_000_000:raise ValueError('Initial Goal cancelled or deadline exceeded; no Follower commands')
                 initial_goal={n:goals[n] for n in initialize}
                 self.last_activation['effect']='unknown'
                 self.follower.bus.sync_write('Goal_Position',initial_goal,normalize=False,num_retry=0)
@@ -143,8 +146,8 @@ class Teleoperation:
                 if self.follower.bus.sync_read('Operating_Mode',normalize=False)!=current['mode']:raise ValueError('Follower position mode changed during activation')
                 if self.cancelled()or time.monotonic_ns()-begin>200_000_000:raise ValueError('Activation cancelled or deadline exceeded; torque remains unchanged')
                 self.last_activation['effect']='unknown'
-                self.follower.bus.sync_write('Torque_Enable',dict.fromkeys(JOINTS,1),normalize=False,num_retry=0)
-                if any(v!=1 for v in self.follower.bus.sync_read('Torque_Enable',normalize=False).values()):raise ValueError('Torque activation readback differs')
+                self.follower._enable_supervised_torque(initialize)
+                if self.follower.bus.sync_read('Torque_Enable',normalize=False) != dict.fromkeys(JOINTS,1):raise ValueError('Torque activation readback differs')
                 self.last_activation['follower_torque_enabled']=True
             if time.monotonic_ns()-begin>200_000_000:raise ValueError('Torque activation deadline exceeded; no Goal commands')
             self.last_raw_goal = {self.follower.bus.motors[n].id: goals[n] for n in JOINTS}
@@ -156,6 +159,7 @@ class Teleoperation:
 
     def stop(self):
         self.active=False
+        return self.follower.stop()
 
     def tick(self):
         if not self.active:raise DeviceError('teleoperation','Teleoperation start command is required',effect='not_applied')
@@ -205,6 +209,7 @@ class PolicyActuation:
     """Write preflighted raw goals with the existing read-only SDK connection."""
 
     ramp_s = .25
+    max_tracking_error_rad = .15
 
     def __init__(self, follower, bounds, step_limit):
         self.follower = follower
@@ -218,9 +223,16 @@ class PolicyActuation:
     def stop(self):
         self.stopped = True
         self.active = False
-        self.follower.stop()
+        return self.follower.stop()
 
     def send(self, target, measured, guard):
+        try:
+            return self._send(target, measured, guard)
+        except BaseException:
+            self.stop()
+            raise
+
+    def _send(self, target, measured, guard):
         from .control import encode_model_target
 
         follower = self.follower
@@ -232,13 +244,14 @@ class PolicyActuation:
         low, high = self.bounds.T
         if not np.isfinite([target, measured]).all() or np.any((measured < low) | (measured > high)):
             raise ValueError('Follower feedback or target is invalid or feedback is outside the safe command range')
+        tracking = self.max_tracking_error_rad
+        if np.any(np.abs(previous - measured) > tracking):
+            raise ValueError(f'Follower tracking error exceeds {tracking:.2f} rad')
         # Hold the observed pose on the first tick, then ramp the command budget.
         fraction = 0. if self.ramp_started is None else min(1., (time.monotonic() - self.ramp_started) / self.ramp_s)
         step = self.step_limit * fraction
-        lower = np.maximum.reduce([low, measured - step, previous - step])
-        upper = np.minimum.reduce([high, measured + step, previous + step])
-        if np.any(lower > upper):
-            raise ValueError('Measured Follower and previous goal have no common safe step')
+        lower = np.maximum.reduce([low, measured - tracking, previous - step])
+        upper = np.minimum.reduce([high, measured + tracking, previous + step])
         # Reserve half an encoder count before SDK quantization, then check the
         # actual integer payload against the full interval.
         margin = np.array([abs(follower.profile['joints'][name]['rad_per_count']) / 2 for name in JOINTS])
@@ -261,12 +274,14 @@ class PolicyActuation:
             if bus.sync_read('Present_Position', normalize=False) != present:
                 raise ValueError('Follower moved during policy activation')
             guard()
+            follower._begin_supervised_motion()
             bus.sync_write('Goal_Position', present, normalize=False, num_retry=0)
             if bus.sync_read('Goal_Position', normalize=False) != present:
                 raise ValueError('Policy hold target readback differs')
-            if not all(torque.values()):
+            initialize = [n for n in JOINTS if not torque[n]]
+            if initialize:
                 guard()
-                bus.sync_write('Torque_Enable', dict.fromkeys(JOINTS, 1), normalize=False, num_retry=0)
+                follower._enable_supervised_torque(initialize)
                 if bus.sync_read('Torque_Enable', normalize=False) != dict.fromkeys(JOINTS, 1):
                     raise ValueError('Policy torque activation readback differs')
             self.active = True
@@ -274,7 +289,6 @@ class PolicyActuation:
         try:
             bus.sync_write('Goal_Position', raw, normalize=False, num_retry=0)
         except Exception as error:
-            self.stop()
             raise DeviceError('policy_goal', str(error), effect='unknown') from error
         self.previous = encoded
         if self.ramp_started is None:

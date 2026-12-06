@@ -26,7 +26,7 @@
   - 구현과 검증 범위는 [P0-01 학습 노트](STUDY_NOTES.md#p0-01--so-101-실물-teleoperation-시작과-추종-한계)에 정리했다.
 
 ### P0-02. E-Stop/취소/예외 시 안전 정지·토크 소유 추적 및 `PolicyActuation` 스텝 교집합 개선
-- [ ] **관련 Issue:** `BUG-003`, `BUG-008`
+- [x] **관련 Issue:** `BUG-003` ACCEPTED, `BUG-008` ACCEPTED
 - **수정 대상 파일:**
   - `robot_learning_workbench/src/robot_learning_workbench/robot/devices.py`
   - `robot_learning_workbench/src/robot_learning_workbench/robot/supervised.py`
@@ -35,6 +35,8 @@
 - **완료 검증 테스트:**
   - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_robot_lifecycle.py --test robot_learning_workbench/tests/test_supervised_session.py --test robot_learning_workbench/tests/test_position_saturation.py`
   - 신규 회귀 테스트 포함: 토크 인가 직후 실패 시 능동 정지(`Goal_Position=Present_Position`)/안전 해제 및 `torque_commands` 집계, 중력 처짐(0.04 rad) 하 `PolicyActuation.send()` 정상 수렴.
+  - 지정 3개 파일 70건 통과. Real Eval과 Teleop 활성화·스레드 경계까지 포함해 총 98건 통과, 신규 회귀 8건 통과. 실물 포트 미사용.
+  - 공유 정지 결과가 Scene Prepare·Real/Sim의 ACK와 보고서에도 반영된다. 상세 근거는 [P0-02 학습 노트](STUDY_NOTES.md#p0-02--실물-제어-정지와-정책-추종)에 기록했다.
 
 ### P0-03. 실물 정책 30Hz 주기 보정, `gripper_trial`/`offline` 왜곡 보정, 추론 스레드 및 녹화 정리
 - [ ] **관련 Issue:** `BUG-009`, `BUG-010`, `BUG-013`, `BUG-014`

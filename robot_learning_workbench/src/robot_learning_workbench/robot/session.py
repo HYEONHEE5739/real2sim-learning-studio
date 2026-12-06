@@ -106,7 +106,9 @@ class HardwareSession:
                 if not hasattr(self,'recorder'):self.recorder=Recorder(self.plan,self.devices['follower'])
                 self.control.start(key);self.state='TELEOP_ACTIVE';self.emit()
             elif kind=='teleop_stop':
-                if self.control:self.control.stop()
+                stop = self.control.stop() if self.control else None
+                if stop and stop['state'] == 'unknown':
+                    raise DeviceError('teleop_stop', '; '.join(stop['errors']), effect='unknown')
                 self.record_control();self.state='OBSERVING';self.emit()
             elif kind=='session_snapshot':
                 if self.closing or self.state not in('OBSERVING','TELEOP_ACTIVE'):raise ValueError('Session is not ready for Capture')
@@ -170,5 +172,6 @@ def run(plan,*,events,commands):
     finally:
         try:session.close()
         finally:atomic_json(plan.output_path/'session-report.json',dict(state=session.state,error=error,project_id=session.project.info['id'],snapshots=session.snapshots,
-            pending_snapshot=next((r['pending']for r in session.capture_queue.pending_records()if r.get('pending')),None),pending_captures=session.capture_queue.pending_records(),pending_control_rows=len(session.control.rows)if session.control else 0,unwritten_control_records=list(session.control.rows)if session.control else[],control_record_error=session.control.recording_error if session.control else None,teleoperation_activation=session.teleoperation.last_activation if session.teleoperation else None,teleoperation_last_attempt=session.teleoperation.last_attempt if session.teleoperation else None,device_source=plan.effective_settings['execution']['device_source'],motion_verified=False,stop_policy='preserve_torque_no_new_goal'))
+            pending_snapshot=next((r['pending']for r in session.capture_queue.pending_records()if r.get('pending')),None),pending_captures=session.capture_queue.pending_records(),pending_control_rows=len(session.control.rows)if session.control else 0,unwritten_control_records=list(session.control.rows)if session.control else[],control_record_error=session.control.recording_error if session.control else None,teleoperation_activation=session.teleoperation.last_activation if session.teleoperation else None,teleoperation_last_attempt=session.teleoperation.last_attempt if session.teleoperation else None,device_source=plan.effective_settings['execution']['device_source'],motion_verified=False,
+            stop_policy='hold_present_release_session_torque_on_disconnect', motion_stop=devices['follower'].supervised_stop))
     return StageResult('cancelled'if session.cancelled else'completed',(str(plan.output_path),),0,{'snapshots':len(session.snapshots),'disconnected':True,'task_finished':session.finished})

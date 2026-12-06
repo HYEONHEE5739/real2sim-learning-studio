@@ -148,7 +148,7 @@ def test_real_observation_reports_actual_count_on_timeout(tmp_path,monkeypatch):
 
 @pytest.mark.parametrize('outcome', ['execute', 'nonfinite', 'cancel', 'timeout', 'active_cancel', 'stale',
                                     'no_approval', 'rejected_approval', 'missing_p2', 'unsafe_feedback',
-                                    'cancel_after_send'])
+                                    'cancel_after_send', 'activation_ack_lost', 'hold_readback_lost'])
 def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path, monkeypatch, outcome):
     from threading import Event
     import time
@@ -161,17 +161,26 @@ def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path,
     bus = sdk.bus
     packets = []
     read, write = bus.sync_read, bus.sync_write
-    bus.sync_read = lambda name, **opts: dict.fromkeys(JOINTS, bus.torque) if name == 'Torque_Enable' else read(name, **opts)
+    def read_register(name, **opts):
+        if name == 'Torque_Enable':
+            return dict.fromkeys(JOINTS, bus.torque)
+        if name == 'Goal_Position' and outcome == 'hold_readback_lost' and len(packets) == 3:
+            raise TimeoutError('Stop hold readback lost')
+        return read(name, **opts)
+    bus.sync_read = read_register
     def write_register(name, payload, **opts):
         assert opts == {'normalize': False, 'num_retry': 0}
         if name == 'Goal_Position':
             packets.append(dict(payload))
             write(name, payload, **opts)
         else:
-            assert name == 'Torque_Enable' and set(payload.values()) == {1}
-            bus.torque = 1
+            assert name == 'Torque_Enable' and len(set(payload.values())) == 1
+            bus.torque = next(iter(payload.values()))
+            if bus.torque == 1 and outcome == 'activation_ack_lost':
+                bus.present['shoulder_pan'] += 5
+                raise TimeoutError('Torque enable acknowledgement lost')
     bus.sync_write = write_register
-    bus.torque = 0
+    bus.torque = int(outcome == 'hold_readback_lost')
     initial_raw = dict(bus.present)
     measured = device.precision_mapper.calibrated_to_observation(
         {name: bus._normalize({motor.id: initial_raw[name]})[motor.id] for name, motor in bus.motors.items()},
@@ -222,7 +231,7 @@ def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path,
             return [{'kind': 'policy_approve', 'command_id': 'approve',
                      'payload': {'workspace_clear': outcome != 'rejected_approval', 'emergency_stop_ready': True}}]
         if (outcome in ('cancel', 'active_cancel') and inference_started.is_set()
-                or outcome == 'cancel_after_send' and len(packets) == 2):
+                or outcome in ('cancel_after_send', 'hold_readback_lost') and len(packets) == 2):
             return [{'kind': 'cancel', 'command_id': 'stop'}]
         return []
     plan = NS(stage='real_evaluation', scene=NS(), output_path=tmp_path/'out',
@@ -245,9 +254,12 @@ def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path,
                 live.run(plan, events=stop_acks.append, commands=commands)
             assert packets == [] and 'connect' not in trace and not plan.output_path.exists()
             return
-        if outcome in ('nonfinite', 'timeout', 'stale', 'missing_p2', 'unsafe_feedback'):
-            expected = TimeoutError if outcome in ('timeout', 'stale') else ValueError
+        if outcome in ('nonfinite', 'timeout', 'stale', 'missing_p2', 'unsafe_feedback', 'activation_ack_lost'):
+            expected = TimeoutError if outcome in ('timeout', 'stale', 'activation_ack_lost') else ValueError
             with pytest.raises(expected):
+                live.run(plan, events=stop_acks.append, commands=commands)
+        elif outcome == 'hold_readback_lost':
+            with pytest.raises(live.DeviceError, match='Stop hold readback lost'):
                 live.run(plan, events=stop_acks.append, commands=commands)
         else:
             result = live.run(plan, events=lambda row: stop_acks.append(row) if row['kind']=='command_ack' else None,
@@ -268,7 +280,7 @@ def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path,
         assert np.all(second <= limit) and np.max(abs(second-actual)) <= .5/30
         assert np.any(second > actual)
         if outcome == 'active_cancel':
-            assert len(packets) == 3
+            assert len(packets) == 4
             assert any(row['payload']['command_id'] == 'stop' for row in stop_acks)
         assert report['operator_approval']['command_id'] == 'approve'
         assert report['inference_benchmark']['latency_ms']['command_delivery']['samples'] == report['arm_commands']
@@ -281,11 +293,23 @@ def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path,
         if outcome == 'cancel_after_send':
             from robot_learning_workbench.data.native import load_catalog, read_array
             catalog = load_catalog(plan.output_path)
-            assert report['arm_commands'] == 1 and len(packets) == 2
+            assert report['arm_commands'] == 1 and len(packets) == 3
             assert read_array(catalog.episodes[0], 'obs/events/command_sent').tolist() == [True]
+        elif outcome == 'activation_ack_lost':
+            assert report['arm_commands'] == 0
+            assert packets == [initial_raw, bus.present]
+        elif outcome == 'hold_readback_lost':
+            assert report['command_effect'] == 'unknown' and report['motion_stop']['state'] == 'unknown'
+            assert report['torque_commands'] == 0 and bus.torque == 1
+            assert any(row['payload'].get('command_id') == 'stop' and row['payload']['status'] == 'rejected'
+                       for row in stop_acks)
         else:
             assert report['arm_commands'] == 0 and packets == [] and bus.torque == 0
     if outcome == 'missing_p2':
         assert trace == []
     else:
         assert ('disconnect', False) in trace
+    if outcome in ('execute', 'active_cancel', 'cancel_after_send', 'activation_ack_lost'):
+        assert report['torque_commands'] == 6
+        assert packets[-1] == bus.present
+        assert bus.torque == 0
