@@ -127,7 +127,11 @@ def run(plan,*,events,commands):
     from ..recipe import verify_prepared_inputs
     from ..run import StageResult
     verify_prepared_inputs(plan);session=construct(plan,events=events);plan.output_path.mkdir();joint=JOINTS[0];seen=set();cancelled=False;error=None;heartbeat=time.monotonic_ns()
-    def emit(**payload):events({'kind':'status','payload':{'progress':{'precision_state':'CONNECTED','role':session.role,**payload}}})
+    tick=0
+    def emit(*,tick=None,**progress):
+        payload={'progress':{'precision_state':'CONNECTED','role':session.role,**progress}}
+        if tick is not None:payload['tick']=tick
+        events({'kind':'status','payload':payload})
     def ack(c,status='completed',reason=None):events({'kind':'command_ack','payload':{'command_id':c['command_id'],'status':status,**({'reason':reason}if reason else{})}})
     deferred=[]
     def stop_requested():
@@ -160,7 +164,9 @@ def run(plan,*,events,commands):
                 except Exception as failure:ack(c,'rejected',str(failure));emit(error=str(failure))
             if not running:break
             if time.monotonic_ns()-heartbeat>3_000_000_000:raise TimeoutError('Precision UI heartbeat lost; closing calibration device')
-            emit(current_measurement=session.measure(joint));time.sleep(max(0,.1-(time.monotonic()-begin)))
+            emit(tick=tick,current_measurement=session.measure(joint))
+            tick+=1
+            time.sleep(max(0,.1-(time.monotonic()-begin)))
     except Exception as failure:error=str(failure);raise
     finally:
         try:session.close()

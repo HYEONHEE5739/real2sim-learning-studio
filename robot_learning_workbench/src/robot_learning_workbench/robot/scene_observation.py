@@ -168,9 +168,13 @@ def run(plan,*,events,commands):
     session_id=plan.output_path.name.replace('-','_')
     writer=snapshot_writer(project=project,session_id=session_id)
     last_heartbeat=time.monotonic_ns();rows=[];sequences={};jobs={};failures=[];cancelled=False;error=None;finished=False;feedback_history=deque(maxlen=90)
-    def emit(**p):events({'kind':'status','payload':{'progress':{'session_state':'OBSERVING','teleop_active':False,'device_source':'hardware','teleoperation_available':False,
-        'teleoperation_reason':'관측 전용 구성 · Teleoperation에는 검증된 Model/Precision 결합과 명령 제한이 필요합니다.','capture_request_allowed':not finished and len(jobs)<2,
-        'capture_queue_size':len(jobs),'capture_queue_capacity':2,'capture_pending':bool(jobs),**p}}})
+    tick=0
+    def emit(*,tick=None,**p):
+        payload={'progress':{'session_state':'OBSERVING','teleop_active':False,'device_source':'hardware','teleoperation_available':False,
+            'teleoperation_reason':'관측 전용 구성 · Teleoperation에는 검증된 Model/Precision 결합과 명령 제한이 필요합니다.','capture_request_allowed':not finished and len(jobs)<2,
+            'capture_queue_size':len(jobs),'capture_queue_capacity':2,'capture_pending':bool(jobs),**p}}
+        if tick is not None:payload['tick']=tick
+        events({'kind':'status','payload':payload})
     def ack(c,status='completed',reason=None):events({'kind':'command_ack','payload':{'command_id':c['command_id'],'status':status,**({'reason':reason}if reason else{})}})
     def poll_saved():
         for key,job in list(jobs.items()):
@@ -188,6 +192,7 @@ def run(plan,*,events,commands):
         for c in cameras.values():c.start()
         emit(capture_reason='SDK native units only; model rad unavailable'if devices else'Camera reference capture; robot/model not required')
         while not finished:
+            begin=time.monotonic()
             batch=list(commands());stops=[c for c in batch if c['kind']in('cancel','session_disconnect','session_finish')]
             for c in batch:
                 k=c['kind']
@@ -224,9 +229,10 @@ def run(plan,*,events,commands):
                 for n,p in packets.items():
                     if p is not None:video._preview_sink(n,p['rgb'],p['sequence'],0.,0)
             ready=all(p is not None and now-p['read_end']['monotonic_ns']<=200000000 and p['sequence']>sequences.get(n,-1)for n,p in packets.items())
-            emit(capture_ready=ready,sdk_feedback=feedback,camera_timing={n:None if packet is None else {**cameras[n].statistics(),'age_ms':(now-packet['read_end']['monotonic_ns'])/1e6,'joint_skew_ms':(packet['read_end']['monotonic_ns']-feedback['interval']['end']['monotonic_ns'])/1e6 if feedback else None}for n,packet in packets.items()})
+            emit(tick=tick,capture_ready=ready,sdk_feedback=feedback,camera_timing={n:None if packet is None else {**cameras[n].statistics(),'age_ms':(now-packet['read_end']['monotonic_ns'])/1e6,'joint_skew_ms':(packet['read_end']['monotonic_ns']-feedback['interval']['end']['monotonic_ns'])/1e6 if feedback else None}for n,packet in packets.items()})
+            tick+=1
             poll_saved()
-            time.sleep(1/30)
+            time.sleep(max(0,1/30-(time.monotonic()-begin)))
     except Exception as exc:error=str(exc);raise
     finally:
         try:close_devices({**devices,**cameras})

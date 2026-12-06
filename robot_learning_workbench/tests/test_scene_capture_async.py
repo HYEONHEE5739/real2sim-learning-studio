@@ -65,4 +65,8 @@ def test_scene_observation_accepts_two_clicks_and_updates_preview_while_writer_s
     assert not __import__('pathlib').Path('/proc',str(writer_pid)).exists()
     saved=[e['payload']['progress']['snapshot']for e in events if 'snapshot'in e.get('payload',{}).get('progress',{})]
     assert len(saved)==2 and all(row['q_measured']==[]and row['request']['requested_ns']<=row['request']['observed_ns']for row in saved)
+    statuses = [event['payload'] for event in events if event['kind'] == 'status']
+    ticks = [payload.get('tick') for payload in statuses if 'capture_ready' in payload['progress']]
+    assert ticks and ticks == list(range(len(ticks)))
+    assert all('tick' not in payload for payload in statuses if 'snapshot' in payload['progress'] or 'capture_update' in payload['progress'])
     assert len(project.evidence['images'])==4 and len(project.evidence['documents'])==2

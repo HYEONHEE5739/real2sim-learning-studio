@@ -19,18 +19,20 @@ class HardwareSession:
         self.project=Project(plan.resolved_inputs['project']['root']);self.session_id=plan.output_path.name.replace('-','_')
         self.store=SnapshotStore(self.project,session_id=self.session_id,model=plan.resolved_inputs['robot_model']['path'],mapping=devices['follower'].precision_mapper.metadata())
         self.writer=snapshot_writer(self.store);self.capture_queue=CaptureQueue(self)
-        self.teleoperation=None;self.control=None
+        self.teleoperation=None;self.control=None;self.observation_tick=0
         if 'leader'in devices:
             self.teleoperation=Teleoperation(devices['leader'],devices['follower'],model_bounds=bounds,session_id=self.session_id);self.control=TeleoperationLoop(self.teleoperation)
 
     @property
     def teleop_active(self):return bool(self.teleoperation and self.teleoperation.active)
 
-    def emit(self,**progress):
+    def emit(self,*,tick=None,**progress):
         reason=''if self.teleoperation else'Leader를 선택하면 Teleoperation을 준비할 수 있습니다. 현재는 Follower 관측/Capture입니다.'
-        self.events({'kind':'status','payload':{'progress':{'session_state':self.state,'teleop_active':self.teleop_active,
+        payload={'progress':{'session_state':self.state,'teleop_active':self.teleop_active,
             'teleoperation_available':self.teleoperation is not None,'teleoperation_reason':reason,
-            **self.capture_queue.progress(),'snapshots':len(self.snapshots),**progress}}})
+            **self.capture_queue.progress(),'snapshots':len(self.snapshots),**progress}}
+        if tick is not None:payload['tick']=tick
+        self.events({'kind':'status','payload':payload})
 
     def ack(self,command,status='completed',reason=None):
         self.events({'kind':'command_ack','payload':{'command_id':command['command_id'],'status':status,**({'reason':reason}if reason else{})}})
@@ -62,8 +64,9 @@ class HardwareSession:
         if video._preview_sink is not None:
             for name,packet in self.packets.items():
                 if packet is not None:video._preview_sink(name,packet['rgb'],packet['sequence'],(t-self.history[0]['timestamp_ns'])/1e9,0)
-        self.emit(feedback_gap_ms=(self.history[-1]['timestamp_ns']-self.history[-2]['timestamp_ns'])/1e6 if len(self.history)>1 else None,q_measured=self.history[-1]['q_measured'],raw=self.history[-1]['raw'],capture_ready=self.capture_ready(),capture_reason=self.capture_error,
+        self.emit(tick=self.observation_tick,feedback_gap_ms=(self.history[-1]['timestamp_ns']-self.history[-2]['timestamp_ns'])/1e6 if len(self.history)>1 else None,q_measured=self.history[-1]['q_measured'],raw=self.history[-1]['raw'],capture_ready=self.capture_ready(),capture_reason=self.capture_error,
                   camera_timing={n:None if p is None else {**self.cameras[n].statistics(),'sequence':p['sequence'],'age_ms':(time.monotonic_ns()-p['read_end']['monotonic_ns'])/1e6,'joint_skew_ms':(p['read_end']['monotonic_ns']-t)/1e6}for n,p in self.packets.items()})
+        self.observation_tick+=1
     def record_control(self):
         if self.control is None:return
         error=self.control.record_to(getattr(self,'recorder',None))

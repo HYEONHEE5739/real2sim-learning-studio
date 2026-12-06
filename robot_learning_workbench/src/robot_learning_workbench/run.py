@@ -463,6 +463,11 @@ def _stage_event(root,state,event):
             return _ack(root,state,cid,'accepted')
         if payload.get('status')!='completed' or (command['kind'] in ('mark','skip','step','save','discard') and (type(tick) is not int or tick<0)):_fail('PROTOCOL_INVALID','command_ack','completion/applied tick required')
         receipt = _ack(root,state,cid,'completed',applied_tick=tick)
+        if command['kind'] == 'step' and state.get('stage') == 'annotation':
+            # A manual step completes while playback is paused. Publish its
+            # next status immediately, then resume coalescing that environment.
+            env = command.get('env_index', state['context'].get('env_index'))
+            state['frame_progress'].pop(env, None)
         book = state.get('attempt_progress')
         if book is not None and command['kind'] in ('pause', 'resume'):
             from .attempt_progress import update_progress
@@ -558,7 +563,8 @@ def _execute(request,*,_runner,runtime):
         _fail('INPUT_CHANGED','worker_request','saved request identity changed')
     try:_exclusive(root/'worker.claim',{'worker_token':request.worker_token,'identity':_worker_identity()})
     except FileExistsError:_fail('RUN_STATE_UNKNOWN','worker','worker claim already exists; no restart/replay')
-    state={'seq':0,'context':{},'seen_commands':set(),'command_seq':0,'preview_seq':0,'preview':None,'frame_progress':{}}
+    state={'seq':0,'context':{},'seen_commands':set(),'command_seq':0,'preview_seq':0,'preview':None,'frame_progress':{},
+           'stage':request.request.expected_stage}
     lock=threading.RLock();started=False
     _status(root,'prepared','preparing',worker_identity=_worker_identity(),fixture_runner=_runner is not None)
     def events(event):

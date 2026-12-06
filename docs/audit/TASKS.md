@@ -68,7 +68,7 @@
   - [P0-04 학습 노트](STUDY_NOTES.md#p0-04--관절-보정-출처-장치-식별과-ros-2-재생)
 
 ### P0-05. 250ms 이벤트 스로틀링 정합성 (세션 `tick` 누락 해소 + UI 수동 어노테이션 `step`/`mark` 동기화)
-- [ ] **관련 Issue:** `BUG-015`, `BUG-016`
+- [x] **관련 Issue:** `BUG-015` ACCEPTED, `BUG-016` ACCEPTED
 - **수정 대상 파일:**
   - `robot_learning_workbench/src/robot_learning_workbench/robot/session.py`
   - `robot_learning_workbench/src/robot_learning_workbench/robot/scene_observation.py`
@@ -78,6 +78,8 @@
 - **선행 조건:** 없음
 - **완료 검증 테스트:**
   - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_worker_protocol.py --test robot_learning_workbench/tests/test_session_runtime.py --test robot_learning_workbench/tests/test_step_command_conflicts.py --test robot_learning_workbench/tests/test_ui_contracts.py`
+  - 지정 61건과 관련 집중 테스트 20건 통과. 모의 Capture 관측 9건 중 2건을 250 ms 경계에 따라 저장했고, Qt에서 `pause` → `step` → `mark` 및 이전 에피소드의 지연 ACK 격리를 검증했다.
+  - [P0-05 학습 노트](STUDY_NOTES.md#p0-05--세션-진행-기록과-수동-어노테이션-동기화)
 
 ### P0-06. Agent Workspace Stop 무시(`InterruptedError`) 및 Replay 영수증 선기록 Bricking 수정
 - [ ] **관련 Issue:** `BUG-004`, `BUG-005`, `BUG-026`, `BUG-050`
