@@ -1,0 +1,68 @@
+Panels:
+  - Class: rviz_common/Displays
+    Name: Displays
+Visualization Manager:
+  Global Options:
+    Background Color: 30; 33; 37
+    Fixed Frame: world
+    Frame Rate: 30
+  Displays:
+    - Class: rviz_default_plugins/Grid
+      Name: Work surface axes
+      Reference Frame: world
+      Cell Size: 0.10
+      Plane Cell Count: 12
+      Enabled: true
+    - Class: rviz_default_plugins/RobotModel
+      Name: SO-101
+      Description Source: Topic
+      Description Topic:
+        Value: /robot_description
+        Depth: 1
+        Durability Policy: Transient Local
+        Reliability Policy: Reliable
+        History Policy: Keep Last
+      Visual Enabled: true
+      Collision Enabled: false
+      Enabled: true
+    - Class: rviz_default_plugins/TF
+      Name: Scene frames
+      Frame Timeout: 15
+      Show Arrows: true
+      Show Axes: true
+      Show Names: false
+      Marker Scale: 0.35
+      Enabled: true
+    - Class: rviz_default_plugins/Image
+      Name: Side Camera
+      Topic:
+        Value: /side/image
+        Depth: 5
+        Durability Policy: Volatile
+        Reliability Policy: Best Effort
+        History Policy: Keep Last
+      Transport Hint: raw
+      Enabled: true
+    - Class: rviz_default_plugins/Image
+      Name: Wrist Camera
+      Topic:
+        Value: /wrist/image
+        Depth: 5
+        Durability Policy: Volatile
+        Reliability Policy: Best Effort
+        History Policy: Keep Last
+      Transport Hint: raw
+      Enabled: true
+  Views:
+    Current:
+      Class: rviz_default_plugins/Orbit
+      Distance: 0.88
+      Focal Point:
+        X: 0
+        Y: -0.22
+        Z: 0.13
+      Pitch: 0.53
+      Yaw: 0.94
+Window Geometry:
+  Width: 1260
+  Height: 800

@@ -1,0 +1,11 @@
+# Opt-in reliable image playback for checking complete DDS delivery on one machine.
+/side/image:
+  history: keep_last
+  depth: 20
+  reliability: reliable
+  durability: volatile
+/wrist/image:
+  history: keep_last
+  depth: 20
+  reliability: reliable
+  durability: volatile
