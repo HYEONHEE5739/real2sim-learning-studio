@@ -89,5 +89,10 @@ class SnapshotTable(QTableWidget):
             record=self.rows[row]
             raw_saved=record.get('phase')=='FAILED'and record.get('path')and(Path(record['path'])/'COMPLETE').is_file()
             if record.get('phase')not in(None,'REGISTERED')and record.get('status')!='SAVED'and not raw_saved:return
-            try:ResultsDialog(self.rows[row],self).exec()
+            try:
+                dialog=ResultsDialog(record,self)
+                try:
+                    dialog.exec()
+                finally:
+                    dialog.deleteLater()
             except Exception as error:self.error.emit(str(error))

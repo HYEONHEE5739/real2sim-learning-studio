@@ -55,7 +55,11 @@ class SceneInputs(QWidget):
     def open_library(self):
         if self.project_path and self.backend_python:
             from .object_library import ObjectLibraryDialog
-            ObjectLibraryDialog(self.project_path,self.backend_python,self).exec()
+            dialog=ObjectLibraryDialog(self.project_path,self.backend_python,self)
+            try:
+                dialog.exec()
+            finally:
+                dialog.deleteLater()
 
     def note_text(self):
         text=self.notes.toPlainText()
@@ -142,7 +146,11 @@ class SceneInputs(QWidget):
     def open_reconstruction(self):
         if not self.project_path or not self.backend_python:return
         from real2sim_builder.ui_reconstruction import ReconstructionDialog
-        dialog=ReconstructionDialog(self.project_path,self.backend_python,self);dialog.exec()
+        dialog=ReconstructionDialog(self.project_path,self.backend_python,self)
+        try:
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
     def choose(self,role='scene_photo'):
         if not self.project_path or self.saving:return
         project_path=self.project_path

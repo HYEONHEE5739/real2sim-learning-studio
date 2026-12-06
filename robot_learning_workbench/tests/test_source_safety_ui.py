@@ -6,9 +6,10 @@ from robot_learning_workbench.engines.mujoco import source
 
 
 def test_source_saturates_gripper_without_changing_requested():
-    b=SimpleNamespace(limits=np.tile([-4.,4.],(6,1)))
+    limits=np.tile([-4.,4.],(6,1));limits[5]=[-0.17,0.9]
+    b=SimpleNamespace(limits=limits)
     raw=np.array([0.,0.,0.,0.,0.,-1.]);target=source.source_target(raw,b)
-    assert target[5]==0. and raw[5]==-1.
+    assert target[5]==limits[5,0] and raw[5]==-1.
 
 
 def test_native_dtype_uses_inward_saturation_for_rounding_overshoot():

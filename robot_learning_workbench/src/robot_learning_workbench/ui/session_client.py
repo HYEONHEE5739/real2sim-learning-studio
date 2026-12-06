@@ -11,11 +11,13 @@ class SessionClient(QObject):
     preview=pyqtSignal(str,bytes)
     terminal=pyqtSignal(str)
     error=pyqtSignal(str)
+    log=pyqtSignal(str)
     def __init__(self,python,modules,parent=None):
         super().__init__(parent);self.modules=str(modules);self.handle=None;self.busy=False;self.running=False;self.phase=None;self.cursor=0;self.generations={};self.heartbeat=0;self.cancel_requested=False
         self.exit_pending=None
+        self.stop_kind=None
         self.startup_times_ns={}
-        self.job=BackendJob(python,self);self.job.finished.connect(self.done);self.job.log.connect(self.error)
+        self.job=BackendJob(python,self);self.job.finished.connect(self.done);self.job.log.connect(self.log)
         self.timer=QTimer(self);self.timer.setInterval(80);self.timer.timeout.connect(self.poll);self.timer.start()
     def active(self):return self.busy or self.running
     def connect_session(self,path):
@@ -23,7 +25,15 @@ class SessionClient(QObject):
         import yaml
         self.stage=yaml.safe_load(Path(path).read_text())['stage']
         self.startup_times_ns={'prepare_started':time.monotonic_ns()};self.progress.emit({'connection_phase':'scene_check','session_state':'CONNECTING'})
-        self.path=str(path);self.busy=True;self.phase='prepare';self.cancel_requested=False;self.job.start('prepare',path=self.path,modules=self.modules)
+        self.path=str(path);self.phase='prepare';self.cancel_requested=False;self.stop_kind=None
+        self.start_job('prepare',path=self.path,modules=self.modules)
+
+    def start_job(self,operation,**arguments):
+        self.busy=True
+        try:
+            self.job.start(operation,**arguments)
+        except (OSError, RuntimeError, ValueError) as error:
+            self.done({'ok':False,'error':{'message':str(error)}})
     def done(self,response):
         self.busy=False
         if not response.get('ok'):self.error.emit(response.get('error',{}).get('message','Backend error'));self.terminal.emit('failed');return
@@ -32,20 +42,27 @@ class SessionClient(QObject):
             self.startup_times_ns['prepared']=time.monotonic_ns()
             if self.cancel_requested:self.terminal.emit('cancelled');return
             if not result.get('runnable'):self.error.emit(result['reason']);self.terminal.emit('failed');return
-            self.start_prepared(self.path,result)
+            try:
+                self.start_prepared(self.path,result)
+            except (OSError, RuntimeError, ValueError) as error:
+                self.error.emit(str(error))
+                self.terminal.emit('failed')
         elif self.phase=='start':
             self.startup_times_ns['worker_spawn_received']=time.monotonic_ns()
             self.progress.emit({'client_startup_times_ns':dict(self.startup_times_ns)})
             self.handle=result;self.running=True;self.cursor=0;self.generations.clear();self.heartbeat=0;self.exit_pending=None
-            if self.cancel_requested:self.send('cancel')
+            if self.cancel_requested:
+                kind=self.stop_kind or 'cancel'
+                self.cancel_requested=False
+                self.request_stop(kind)
     def start_prepared(self,path,prepared):
         if self.active():raise ValueError('기존 실행 종료를 기다리세요')
         import yaml
         self.path=str(path);self.stage=yaml.safe_load(Path(path).read_text())['stage']
         if not hasattr(self,'startup_times_ns'):self.startup_times_ns={}
         self.startup_times_ns['worker_spawn_requested']=time.monotonic_ns()
-        self.busy=True;self.phase='start';self.cancel_requested=False
-        self.job.start('start',path=self.path,modules=self.modules,request_id=uuid.uuid4().hex,expected_recipe_sha256=prepared['recipe_sha256'],expected_prepared_sha256=prepared['prepared_sha256'])
+        self.phase='start';self.cancel_requested=False;self.stop_kind=None
+        self.start_job('start',path=self.path,modules=self.modules,request_id=uuid.uuid4().hex,expected_recipe_sha256=prepared['recipe_sha256'],expected_prepared_sha256=prepared['prepared_sha256'])
 
     def send(self,kind,payload=None,*,context=None):
         if not self.running:raise ValueError('연결된 Session이 없습니다')
@@ -76,12 +93,16 @@ class SessionClient(QObject):
                 return
             status=observed.status
             if status in('completed','failed','cancelled','unknown'):
+                self.running=False
                 # Drain final saved-snapshot/ACK events before publishing terminal.
-                while self.read_events():pass
+                try:
+                    while self.read_events():pass
+                except (OSError, ValueError, KeyError, TypeError) as error:
+                    self.log.emit('최종 이벤트 조회 실패 · '+str(error))
                 if status=='unknown':
                     import shutil
                     shutil.rmtree(Path(self.handle['run_dir'])/'preview',ignore_errors=True)
-                self.running=False;self.terminal.emit(status)
+                self.terminal.emit(status)
                 if observed.process_error:self.error.emit('작업 '+status+' · '+observed.process_error['message'])
                 elif observed.exit_code is None and status!='unknown':
                     spawn=Path(self.handle['run_dir'])/'spawn.json'
@@ -109,9 +130,19 @@ class SessionClient(QObject):
             if event['kind']=='status':self.progress.emit(event['payload'].get('progress',{}))
         return len(page.items)
     def cancel(self):
-        self.cancel_requested=True
-        if self.running:self.send('cancel')
+        self.request_stop('cancel')
 
     def finish(self):
+        self.request_stop('session_finish')
+
+    def request_stop(self,kind):
+        if self.cancel_requested or not self.active():
+            return
         self.cancel_requested=True
-        if self.running:self.send('session_finish')
+        self.stop_kind=kind
+        if self.running:
+            try:
+                self.send(kind)
+            except (OSError, RuntimeError, ValueError) as error:
+                self.cancel_requested=False
+                self.error.emit('중단 요청 전달 실패 · '+str(error))

@@ -92,7 +92,11 @@ class WorkflowPage(QWidget):
 
     def edit_training_json(self):
         from .training_json import TrainingJsonDialog
-        dialog=TrainingJsonDialog(self);dialog.exec()
+        dialog=TrainingJsonDialog(self)
+        try:
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
 
     def show_error(self,message):
         self.state.setText(message);self.log.appendPlainText(message)
@@ -329,6 +333,8 @@ class WorkflowPage(QWidget):
     def job_finished(self,response):
         self.busy=False
         if self.operation=='terminal_catalog':self.dataset_state='저장 검증 통과' if response.get('ok') else '저장 검증 실패: '+response.get('error',{}).get('message','오류')
+        if self.operation=='terminal_hardware' and not response.get('ok'):
+            self.dataset_state='실물 결과 검증 실패: '+response.get('error',{}).get('message','오류')
         if not response.get('ok'):
             self.ready=None;self.operation=None;self.start_after_prepare=False;self.state.setText(response.get('error',{}).get('message','Backend 오류'));self.buttons();return
         data=response['result']
@@ -396,6 +402,27 @@ class WorkflowPage(QWidget):
             receipt=send_command(RunHandle(h['run_id'],h['request_id'],Path(h['run_dir'])),{'command_id':self.cancel_command_id,'kind':'cancel','payload':{}})
             self.cancel_queued=True;self.state.setText('취소 요청 '+receipt.status+' · 실제 종료를 기다립니다')
         except Exception as error:self.show_error('취소 전달 실패 · 다시 중단을 눌러 재시도하세요: '+str(error))
+
+    def verify_terminal_output(self):
+        if self.busy or getattr(self,'_verified_terminal',None)==self.handle['run_id']:
+            return
+        output=Path(self.handle['output_path'])
+        if self.stage=='real_evaluation' and (output/'hardware-report.json').is_file():
+            operation,command='terminal_hardware','hardware_result'
+        elif self.stage in ('annotation','datagen','simulation_evaluation') or (
+                self.stage=='real_evaluation' and (output/'run.json').is_file()):
+            operation,command='terminal_catalog','catalog'
+        else:
+            return
+        self._verified_terminal=self.handle['run_id']
+        self.operation=operation
+        self.busy=True
+        try:
+            self.job.start(command,path=str(output))
+        except (OSError, RuntimeError, ValueError) as error:
+            self.job_finished({'ok':False,'error':{'message':str(error)}})
+            self.log.appendPlainText(self.dataset_state)
+
     def poll(self):
         if not self.handle or self.operation in('prepare','start'):return
         from ..run import read_status,read_events,read_preview_frame
@@ -440,10 +467,8 @@ class WorkflowPage(QWidget):
                 if status.status=='unknown' and self.handle['run_dir'] in self.owned_runs:
                     import shutil
                     shutil.rmtree(Path(self.handle['run_dir'])/'preview',ignore_errors=True)
-                if (self.stage in ('annotation','datagen','simulation_evaluation') or self.stage=='real_evaluation' and (Path(self.handle['output_path'])/'run.json').is_file()) and getattr(self,'_verified_terminal',None)!=self.handle['run_id'] and not self.busy:
-                    self._verified_terminal=self.handle['run_id'];self.operation='terminal_catalog';self.busy=True;self.job.start('catalog',path=self.handle['output_path'])
-                if self.stage=='real_evaluation' and getattr(self,'_verified_terminal',None)!=self.handle['run_id'] and not self.busy and any((Path(self.handle['output_path'])/name).is_file()for name in ('hardware-report.json',)):
-                    self._verified_terminal=self.handle['run_id'];self.operation='terminal_hardware';self.busy=True;self.job.start('hardware_result',path=self.handle['output_path'])
+                if not getattr(self.window(),'closing',False):
+                    self.verify_terminal_output()
                 if getattr(self,'_preview_terminal_cleared',None)!=self.handle['run_id']:
                     for name,label in self.previews.items():label.clear();label.setText(name+' · Live Preview 종료')
                     self._preview_terminal_cleared=self.handle['run_id']

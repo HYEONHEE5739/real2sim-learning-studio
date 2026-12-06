@@ -3,7 +3,7 @@ from scene_contract.naming import numbered_path
 import json
 from pathlib import Path
 import yaml
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt,QTimer
 from PyQt6.QtWidgets import QDialog,QWidget,QVBoxLayout,QHBoxLayout,QFormLayout,QLineEdit,QPushButton,QLabel,QComboBox,QFileDialog,QMessageBox,QInputDialog
 from .recipe_editor import RecipeEditor
 from .jobs import BackendJob
@@ -144,9 +144,33 @@ class DeviceSetup(QDialog):
         except Exception as error:self.status.setText(str(error))
     def calibration_progress(self,progress):
         prompt=progress.get('calibration_prompt')
-        if prompt:
-            response,ok=QInputDialog.getText(self,'공식 SDK · '+prompt['role'],prompt['text'])
-            self.calibration_client.send('calibration_response',{'prompt_id':prompt['id'],'response':response})if ok else self.calibration_client.cancel()
+        client=self.calibration_client
+        if not prompt or not client.running or client.cancel_requested:
+            return
+        identity=(client.handle['run_id'],prompt['id'])
+        if identity==getattr(self,'calibration_prompt_identity',None):
+            return
+        self.calibration_prompt_identity=identity
+        QTimer.singleShot(0,lambda:self.show_calibration_prompt(identity,prompt))
+
+    def show_calibration_prompt(self,identity,prompt):
+        client=self.calibration_client
+        def current():
+            return (client.running and not client.cancel_requested
+                    and client.handle['run_id']==identity[0]
+                    and self.calibration_prompt_identity==identity)
+        if not current():
+            return
+        response,ok=QInputDialog.getText(self,'공식 SDK · '+prompt['role'],prompt['text'])
+        if not current():
+            return
+        try:
+            if ok:
+                client.send('calibration_response',{'prompt_id':prompt['id'],'response':response})
+            else:
+                client.cancel()
+        except (OSError, RuntimeError, ValueError) as error:
+            self.status.setText(str(error))
     def accept(self):
         if self.calibration_client.active():self.calibration_client.cancel();self.status.setText('Calibration Worker 종료를 기다립니다');return
         super().accept()

@@ -558,3 +558,58 @@
 “뷰별 불리언 마스크로 실제 영상만 인코딩합니다. 배치에서 그 결과를 모을 때도 같은 마스크를 써서 원래 카메라 슬롯 순서를 보존합니다. 두 번째 뷰만 들어오면 그 토큰만 언어 앞에 놓입니다. CPU 테스트로 선택된 입력에만 그래디언트가 흐르는 것도 확인했습니다.”
 
 **검증 범위.** 지정 7개 파일 171건과 신규 회귀 41건을 포함한 오프라인 집중 테스트 총 323건을 통과했다. 로컬 자식 프로세스와 Linux 가상 시리얼 포트, ROS 2 Humble 메시지 직렬화·SQLite 기록, MuJoCo 워커와 오프스크린 Qt를 사용했다. SimVLA는 CPU에서 합성 인코더로 두 버전의 마스크와 역전파를 검증했다. 실물 로봇과 Isaac Kit 실행, 실제 정책 체크포인트 추론은 이번 검증 범위 밖이다.
+
+## P0-11 · Studio UI의 명령·종료·편집 복구
+
+### 1. 구현 상세
+
+**Qt와 장치 세션의 경계.** Studio는 PyQt6의 `QProcess`로 Backend를 실행하고, `SessionClient`의 80 ms `QTimer`가 R03 Run의 상태와 이벤트를 읽는다. Backend의 stdout은 JSON 응답에 쓰고 stderr의 진단은 별도 `log` 시그널로 보낸다. Real/Sim과 Scene Prepare의 연결 판정은 세션 이벤트를 읽으며 진단 문자열을 제어 승인에 사용하지 않는다. Worker가 terminal 상태를 기록하면 먼저 UI의 `running`을 내리고, 남은 캡처 목록과 ACK 이벤트는 그 뒤에 읽는다. Real/Sim의 카메라 시간은 ms 단위로 표시한다. 관절 시각 차이 `joint_skew_ms`가 없는 카메라는 수신 시각 정보만 보여준다. [세션 클라이언트](../../robot_learning_workbench/src/robot_learning_workbench/ui/session_client.py) · [Real/Sim 표시](../../robot_learning_workbench/src/robot_learning_workbench/ui/real_sim_page.py)
+
+**창과 자원의 수명.** 종료 시작 시 목록 타이머와 Curation 재생을 멈추고, 각 활성 페이지에 한 번만 중단을 요청한다. 소유한 조회 프로세스에 `terminate()`를 호출한 뒤 1초 이후에도 남아 있으면 `kill()`할 수 있다. 장치 세션과 저장 프로세스에는 기존 완료 절차를 적용한다. 15초 동안 완료를 확인하지 못하면 창을 유지하고 조작을 복구한다. 재정합과 Object Library에서 Escape도 종료 경로를 거친다. 일회성 모달은 반환값을 읽은 뒤 `deleteLater()`를 예약한다. Object Library는 선택한 버전의 Manifest 경로와 표시할 프레임의 경로가 일치할 때만 썸네일을 갱신한다. [메인 창](../../robot_learning_workbench/src/robot_learning_workbench/ui/app.py) · [Object Library](../../robot_learning_workbench/src/robot_learning_workbench/ui/object_library.py)
+
+**Recipe와 자동 저장.** Source 화면 선택기는 PyYAML이 기록한 토큰 범위로 빈 스칼라를 채우고 새 문서가 매핑으로 파싱될 때만 편집 버퍼를 교체한다. 디스크 저장은 UTF-8 텍스트를 `QSaveFile`에 쓴 뒤 `commit()`으로 반영한다. Scene Prepare 메모의 기존 650 ms debounce는 장치 보정이나 다른 파일 작업이 진행 중일 때 입력을 유지한다. 작업이 끝나거나 실패해 쓰기 경계가 다시 열리면 대기 중인 입력을 저장한다. SDK 팝업은 polling 슬롯이 빠져나온 뒤 열리며, Run ID와 prompt ID로 응답 대상을 확인한다. [Source 선택기](../../robot_learning_workbench/src/robot_learning_workbench/ui/source_settings.py) · [Recipe 편집기](../../robot_learning_workbench/src/robot_learning_workbench/ui/recipe_editor.py) · [Scene 입력](../../robot_learning_workbench/src/robot_learning_workbench/ui/session_page.py) · [장치 설정](../../robot_learning_workbench/src/robot_learning_workbench/ui/device_setup.py)
+
+**Curation과 Pipeline.** 리뷰 워커의 JSON-line 요청은 `id`, `epoch`, `seek`, 프레임 번호를 전달한다. 영상은 기존 mmap Preview를 이용한다. JSON 응답을 해석할 수 없으면 현재 요청을 해제하고 대기 중인 최신 요청을 보낸다. 다른 요청 ID의 응답은 현재 요청을 해제하지 않는다. Curation의 편집 구간은 정수 `[start, end)`로 검사하고 잘못된 범위에서 재생을 멈춘다. 궤적 뷰는 에피소드 행의 객체 참조를 보관하고 프레임의 변환 메시가 달라질 때 표시 범위를 다시 계산한다. Pipeline의 Real Evaluation 결과는 물리 명령·관측 근거가 든 전용 리포트를 우선 검사한다. Source의 저장·폐기 명령은 ACK가 오기까지 같은 에피소드의 읽기 컨텍스트를 보존한다. [리뷰 클라이언트](../../robot_learning_workbench/src/robot_learning_workbench/ui/review_client.py) · [Curation](../../robot_learning_workbench/src/robot_learning_workbench/ui/curation.py) · [Pipeline](../../robot_learning_workbench/src/robot_learning_workbench/ui/workflow.py)
+
+### 2. 무슨 문제가 있었나
+
+| 이슈 | 독립 판정 | 현상과 원인 |
+| --- | --- | --- |
+| `BUG-036` | **ACCEPTED** | 코덱 진단이 error 슬롯을 타면 예약된 Teleop이 취소됐다. 창 닫기 재시도마다 취소 명령이 다시 발행됐으며 조회 프로세스가 종료되지 않으면 창도 계속 대기했다. |
+| `BUG-037` | **ACCEPTED** | Escape에서 Object Library의 OpenGL 정리 슬롯을 거치지 않았다. 부모에 남은 모달과 고해상도 미리보기는 반복해서 쌓였다. 리뷰 스트림의 잘못된 JSON 한 줄 때문에 다음 프레임 요청을 보내지 못했다. |
+| `BUG-038` | **ACCEPTED** | `scene:` 뒤에 공백 없이 값을 붙여 YAML 매핑을 깨뜨렸다. SDK 응답 창을 띄운 사이 Worker가 종료되면 이미 끝난 세션에 명령을 보내 UI에서 예외가 발생했다. |
+| `BUG-053` | **ACCEPTED** | 메모 타이머가 일찍 멈춰 쓰기 차단 해제 뒤 저장이 다시 시작되지 않았다. 검사 Worker 시작 실패가 `busy`를 남겼고, Real Evaluation의 일반 카탈로그가 전용 리포트 처리를 가렸다. 카메라 시간의 `None`, 잘못 입력한 프레임 범위, 이전 메시의 경계 캐시, 다른 자산의 썸네일, Source 명령 거부 후 컨텍스트 손실도 확인했다. |
+
+### 3. 설계 의도와 트레이드오프
+
+- **요청 처리와 종료 확인을 구분한다.** 중단은 세션 채널을 통해 전달한다. UI의 제한 시간은 기다리던 창을 조작 가능한 상태로 되돌리는 기준이다. 아직 진행 중인 하드웨어 정지·저장 결과의 판정을 바꾸는 데 사용하지 않는다.
+- **텍스트 편집과 저장은 각각 검증한다.** YAML에는 설명 주석과 들여쓰기가 있다. 선택기 변경은 가능하면 해당 스칼라만 바꾸고, 파싱에 성공한 문서를 편집기에 표시한다. 디스크 저장은 임시 파일 발행이 성공한 시점에만 UI에 저장 완료로 표시한다.
+- **리뷰 복구에는 원래 요청 신원을 사용한다.** `id`는 어느 디코딩 요청의 응답인지, `epoch`는 어떤 에피소드 선택인지, `seek`는 어느 탐색 동작인지 구분한다. 요청을 다시 보낼 수 있게 열면서 이전 프레임이 현재 화면을 덮는 것도 막는다.
+
+### 4. 변경 전과 후의 흐름
+
+| 경로 | 변경 전 | 변경 후 |
+| --- | --- | --- |
+| Teleop과 앱 종료 | stderr → 오류 슬롯 → 예약된 제어 취소, 또는 닫기 재시도 → 중단 명령 반복 | stderr → 진단 로그, 닫기 → 중단 한 번 → 조회 프로세스 정리 → 실제 종료 확인 또는 창 복구 |
+| 메모와 Recipe | 이동·장치 보정 → debounce 정지 → 저장 대기 고착, 또는 빈 YAML 값에 문자열 삽입 → 파싱 오류 | 입력 유지 → 쓰기 경계 복구 → 저장 재개, 또는 스칼라 변경 → 파싱 확인 → 원자적 파일 반영 |
+| Curation | 깨진 응답 → 미완료 요청 유지 → 다음 프레임 미전송 | 깨진 응답 → 오류 표시 및 요청 해제 → 최신 프레임 요청 |
+| 작업 결과 | 종료 확인 작업 시작 실패 → `busy` 고착 | 시작 실패 → 검증 실패 표시 → 조작 복구 |
+
+### 5. 핵심 개념
+
+- **Qt 시그널과 이벤트 루프** — 백그라운드 프로세스의 출력과 버튼 이벤트가 UI 슬롯으로 들어오는 통로다. 모달 창의 중첩 이벤트 루프에서는 호출이 돌아오기 전에 Worker 상태가 바뀔 수 있다.
+- **멱등 중단** — 같은 활성 Run에서 이미 요청을 보냈으면 다시 누르거나 창을 여러 번 닫아도 새 명령을 보낼 필요가 없다. 전달 자체가 실패하면 다시 시도할 수 있다.
+- **원자적 발행** — 읽는 쪽은 완성된 이전 파일이나 완성된 새 파일을 본다. 저장 중간에 일부만 쓰인 YAML이 실행 준비에 전달되는 것을 방지한다.
+- **응답 상관관계** — 요청 번호로 각 응답을 원래 프레임 요청과 연결한다. 빠른 탐색과 이전 응답이 교차하더라도 올바른 에피소드만 화면에 반영한다.
+
+### 6. 면접 예상 질문과 30초 답변
+
+**Q. UI가 종료 중 멈췄을 때 어떤 프로세스를 강제로 종료하나요?**
+
+“UI가 소유한 조회만 강제 종료 대상으로 삼았습니다. 장치와 데이터 저장은 명령 채널로 중단을 한 번 전달하고 실제 완료를 기다립니다. 정해진 시간 안에 확인되지 않으면 앱을 다시 조작할 수 있게 열어 둡니다. UI가 응답하는 것과 로봇 정지를 확인하는 것을 분리한 설계입니다.”
+
+**Q. Curation에서 탐색 슬라이더를 빨리 움직이면 이전 영상이 왜 화면을 덮지 않나요?**
+
+“리뷰 워커에는 동시에 요청 하나만 보냅니다. 이전 요청을 처리하는 동안에는 가장 최근 탐색 위치를 하나 보관합니다. 응답은 요청 번호와 에피소드·탐색 세대를 확인한 뒤에만 표시합니다. 해석할 수 없는 응답이 오면 해당 요청을 해제하고 최신 위치를 다시 보낼 수 있습니다.”
+
+**검증 범위.** 오프스크린 Qt 집중 테스트 92건에 지정 두 범위 44건과 신규 회귀 22건이 포함됐다. 로컬 프로세스로 종료 지연과 읽기·쓰기 작업의 분리를 검증했고, Curation에 저장 영상 픽스처를 사용했다. OpenGL 자원 정리 호출은 대역 뷰포트로 확인했다. 실제 OpenGL 드라이버의 GPU 자원 회수, 실물 장치와 온라인 Agent 실행은 검증 범위 밖이다. 기존 두 테스트의 픽스처에 UI 요청 인자와 모델 그리퍼 한계를 각각 명시해 에러 직렬화와 원본 명령 보존을 검사했다.

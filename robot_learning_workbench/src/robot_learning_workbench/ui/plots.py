@@ -16,7 +16,7 @@ class ReviewPlot(QWidget):
     def __init__(self, mode):
         super().__init__();self.mode=mode;self.rows=[];self.row=None
         self.yaw=.7;self.pitch=.55;self.drag=None;self.screen=[];self.zoom=1.0
-        self.frame=0;self.payload={};self.sample_frame=0;self.bounds_key=None;self.cached_bounds=None
+        self.frame=0;self.payload={};self.sample_frame=0;self.bounds_row=None;self.cached_bounds=None
         self.action_lines=[];self.action_row=None;self.scene={};self.parts=[];self.mesh=None;self.selected=-1;self.setMouseTracking(mode in('actions','scatter'))
         self.setMinimumSize(240,200)
     def set_view(self, name):
@@ -24,17 +24,17 @@ class ReviewPlot(QWidget):
         self.yaw,self.pitch={'3D':(.7,.65),'XY':(0.,0.),'XZ':(0.,np.pi/2),'YZ':(np.pi/2,np.pi/2)}[name]
         self.update()
     def bounds(self):
-        key=(id(self.row),id(self.scene))
-        if self.bounds_key==key:return self.cached_bounds
-        points=list(self.row.get('ee')or[])
+        if self.cached_bounds is not None and self.bounds_row is self.row:return self.cached_bounds
+        row=self.row or {}
+        points=list(row.get('ee')or[])
         if self.scene.get('bounds'):points.extend(self.scene['bounds'])
-        for name,poses in self.row.get('object_paths',{}).items():
+        for name,poses in row.get('object_paths',{}).items():
             if name in self.scene.get('objects',{}):points.extend(np.array(poses)[:,:3,3])
         if self.mesh is not None:
             vertices=self.mesh[0].reshape(-1,3);points.extend([vertices.min(0),vertices.max(0)])
         xyz=np.asarray(points or[[0.,0.,0.]],dtype=float);lo,hi=xyz.min(0),xyz.max(0)
         pad=np.maximum((hi-lo)*.04,.005)
-        self.bounds_key=key;self.cached_bounds=(lo-pad,hi+pad)
+        self.bounds_row=self.row;self.cached_bounds=(lo-pad,hi+pad)
         return self.cached_bounds
     def project(self, points):
         p=np.asarray(points,dtype=float)
@@ -82,7 +82,7 @@ class ReviewPlot(QWidget):
         return '#efb467' if row['flags'] else '#55d6b0'
 
     def set_scene(self,scene):
-        self.scene=scene;self.parts=[];self.mesh=None
+        self.scene=scene;self.parts=[];self.mesh=None;self.cached_bounds=None
         for part in scene.get('robot',[]):self.parts.append((part['link'],np.array(part['triangles']), '#46434e'if part['dark']else'#a66bd4',True))
         for name,part in scene.get('objects',{}).items():self.parts.append((name,np.array(part['triangles']),part['color'],False))
 
@@ -124,6 +124,7 @@ class ReviewPlot(QWidget):
                 if pose is None or not len(vertices):continue
                 pose=np.asarray(pose);triangles.append(vertices@pose[:3,:3].T+pose[:3,3]);colors.extend([color]*len(vertices))
             self.mesh=(np.concatenate(triangles),colors)if triangles else None
+            self.cached_bounds=None
         self.update()
     def paintEvent(self,event):
         self.action_lines=[];self.action_row=None

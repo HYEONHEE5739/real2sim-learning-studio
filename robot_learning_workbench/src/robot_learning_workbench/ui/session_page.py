@@ -83,6 +83,8 @@ class CapturePage(QWidget):
         right.addStretch(1);self.session_label=QLabel('세션 없음');self.session_label.setWordWrap(True);right.addWidget(self.session_label)
         note=QLabel('종료: 로봇·카메라 연결 해제, Torque 유지');note.setWordWrap(True);note.setObjectName('mutedLabel');right.addWidget(note)
         self.diagnostics_button=QPushButton('진단 로그');self.diagnostics_button.setObjectName('ghostAction');self.log=QPlainTextEdit();self.log.setReadOnly(True)
+        self.client.log.connect(self.log.appendPlainText)
+        self.settings.calibration_client.log.connect(self.log.appendPlainText)
         self.log_dialog=self.session_layout.add_popup(self.diagnostics_button,self.log,'진단 로그',(1000,600))
         self.buttons(False)
         self.catalog_job=BackendJob(python,self);self.catalog_job.finished.connect(self.projects_loaded)
@@ -263,13 +265,13 @@ class CapturePage(QWidget):
         self.flush_materials()
 
     def flush_materials(self):
-        self.materials.memo_timer.stop()
         if self.materials_write is not None or self.job.process.state()!=QProcess.ProcessState.NotRunning:
             return False
+        if self.active() or self.finishing:
+            return not self.materials.has_unsaved_materials()
+        self.materials.memo_timer.stop()
         if not self.project or not self.materials.has_unsaved_materials():
             return True
-        if self.active() or self.finishing:
-            return False
         changes=self.materials.changes()
         self.materials_write=changes
         self.materials.set_saving(True)
@@ -352,7 +354,10 @@ class CapturePage(QWidget):
         if not response.get('ok'):
             message=response.get('error',{}).get('message','Project error')
             if removing is not None:self.show_history_status(message)
-            self.buttons(False);self.show_error(message);return
+            self.buttons(False);self.show_error(message)
+            if not self.materials.save_error and not self.materials.memo_timer.isActive():
+                self.continue_after_save()
+            return
         data=response['result']
         if 'project'not in data:return
         changed=self.project is None or self.project['project']!=data['project']
@@ -427,10 +432,17 @@ class CapturePage(QWidget):
         except Exception as error:self.show_error(str(error))
     def finish(self):
         self.request_control=False;self.finishing=True;self.state.setText('종료 중…')
-        self.client.finish();self.settings.calibration_client.cancel();self.buttons(False)
+        self.client.finish();self.settings.calibration_client.cancel()
+        if self.client.active() and not self.client.cancel_requested:
+            self.finishing=False
+            self.state.setText('종료 요청을 다시 시도하세요')
+        self.buttons(False)
     def calibration_ended(self,status):
         if self.finishing and not self.active():self.ended(status)
-        else:self.buttons(self.client.running)
+        else:
+            self.buttons(self.client.running)
+            if not self.materials.save_error and not self.materials.memo_timer.isActive():
+                self.continue_after_save()
     def update_progress(self,progress):
         if progress.get('teleop_active') or progress.get('error'):self.start_pending=False
         self.last_progress.update(progress);p=self.last_progress;state=p.get('session_state','CONNECTING');connected=state in('OBSERVING','TELEOP_ACTIVE','CAPTURING');self.buttons(connected);self.state.setText('종료 중…'if self.finishing else state)

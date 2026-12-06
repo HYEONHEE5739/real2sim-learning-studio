@@ -39,9 +39,11 @@ page=RealSimPage('/no/worker',[],root);page.stop_timers()
 row={'project':str(project.root),'revision':'auto_003','scene':str(project.root/'exports/source/scene.json'),'engines':['mujoco']}
 page.scene_combo.blockSignals(True);page.scene_combo.addItem('selected',row);page.scene_combo.blockSignals(False)
 seen=[]
+disposed=[]
 class Dialog:
  def __init__(self,*args,**kw):seen.append((args,kw))
  def exec(self):pass
+ def deleteLater(self):disposed.append(True)
 ui_reconstruction.ReconstructionDialog=Dialog
 page.buttons()
 assert page.session_layout.actions.count()==3
@@ -55,6 +57,7 @@ page.refit_inputs.memo.setPlainText('컵 위치 조정')
 page.refit_inputs.relock.setChecked(True)
 page.refit_button.click()
 assert seen[0][0][2] is popup
+assert disposed==[True]
 assert seen[0][1]=={'refit':True,'source_scene':row['scene'],'engine':'mujoco',
                     'refit_request':{'scene_state_id':None,'refit_capture_ids':[],
                     'validation_capture_ids':[],'independent_capture_ids':[],

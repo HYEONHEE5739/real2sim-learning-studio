@@ -6,11 +6,20 @@ import json
 from PyQt6.QtCore import QObject,QProcess,pyqtSignal
 
 
+_READ_ONLY = {
+    'catalog', 'curation_datasets', 'curation_editor', 'curation_revisions',
+    'episode_plot', 'frame', 'hardware_result', 'pipeline_dataset', 'pipeline_scenes',
+    'policy_catalog', 'positions', 'precision_profile', 'quality_report',
+    'session_devices', 'session_execution_scenes', 'session_project', 'session_real_setup',
+    'source_scenes',
+}
+
+
 class BackendJob(QObject):
     finished=pyqtSignal(object)
     log=pyqtSignal(str)
     def __init__(self,python,parent=None):
-        super().__init__(parent);self.python=python;self.process=QProcess(self);self.buffer=bytearray()
+        super().__init__(parent);self.python=python;self.process=QProcess(self);self.buffer=bytearray();self.read_only=False
         self.process.readyReadStandardOutput.connect(lambda:self.buffer.extend(bytes(self.process.readAllStandardOutput())))
         self.process.readyReadStandardError.connect(lambda:self.log.emit(bytes(self.process.readAllStandardError()).decode(errors='replace')))
         self.process.finished.connect(self.done)
@@ -20,6 +29,8 @@ class BackendJob(QObject):
         if error==QProcess.ProcessError.FailedToStart:self.finished.emit({'ok':False,'error':{'message':message}})
     def start(self,operation,**arguments):
         if self.process.state()!=QProcess.ProcessState.NotRunning:raise RuntimeError('이 작업이 끝난 뒤 다시 실행하세요')
+        self.read_only = operation in _READ_ONLY or (
+            operation == 'object_library' and arguments.get('action') in ('preview', 'list'))
         from PyQt6.QtCore import QProcessEnvironment
         env=QProcessEnvironment.systemEnvironment()
         if operation=='object_library':

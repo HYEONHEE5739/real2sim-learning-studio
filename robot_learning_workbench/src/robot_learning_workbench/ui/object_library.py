@@ -100,10 +100,17 @@ class ObjectLibraryDialog(QDialog):
         dialog.exec()
         dialog.deleteLater()
     def call(self,action,**args):
+        if self.closed:return
         if self.job.process.state()!=QProcess.ProcessState.NotRunning:
             if action in('preview','list'):self.pending=(action,args)
             return
-        self.operation=action;self.status.setText('처리 중…');self.job.start('object_library',project=self.project,action=action,**args)
+        self.operation=action
+        self.requested_manifest=args.get('manifest') if action=='preview' else None
+        self.status.setText('처리 중…')
+        try:
+            self.job.start('object_library',project=self.project,action=action,**args)
+        except (OSError, RuntimeError, ValueError) as error:
+            self.status.setText(str(error))
     def manifest(self):return self.version.currentData()
     def populate(self):
         self.items.clear();query=self.search.text().casefold()
@@ -122,6 +129,7 @@ class ObjectLibraryDialog(QDialog):
         self.version.blockSignals(False);self.preview()
     def preview(self):
         self.update_library_actions()
+        self.rendered_manifest=None
         self.view.load(None);self.details.setText('선택한 버전 검증/로딩 중…');self.advanced_details.clear();self.advanced_details.setToolTip('')
         if self.manifest():self.call('preview',manifest=self.manifest())
         else:self.details.setText('Object를 선택하세요.')
@@ -146,6 +154,9 @@ class ObjectLibraryDialog(QDialog):
             self.call('delete', manifest=manifest)
     def received(self,response):
         if self.closed:return
+        if (result:=getattr(self,'close_result',None)) is not None:
+            self.done(result)
+            return
         if self.pending:
             action,args=self.pending;self.pending=None;QTimer.singleShot(0,lambda:self.call(action,**args))
             if self.operation=='preview':return
@@ -154,6 +165,9 @@ class ObjectLibraryDialog(QDialog):
         if self.operation=='list':
             self.assets=data['assets'];self.candidate.clear();self.candidate.addItems(data['candidates']or['library_draft']);self.populate();self.status.setText('버전은 불변입니다. 선택한 Candidate에만 추가/지정됩니다.')
         elif self.operation=='preview':
+            if self.requested_manifest!=self.manifest():
+                return
+            self.rendered_manifest=self.requested_manifest
             self.view.load(data)
             size=' × '.join('?'if v is None else f'{v*1000:g}'for v in data['dimensions']['value'])+' mm'
             validation={'AUTHORED_UNVALIDATED':'미검증','UNRESOLVED':'형상 미확정'}.get(data['collision_status'],'미확인')
@@ -180,6 +194,8 @@ class ObjectLibraryDialog(QDialog):
     def toggle_advanced(self,checked):
         self.advanced_panel.setVisible(checked);self.advanced.setText(('▾ 'if checked else'▸ ')+'Advanced / Debug')
     def thumbnail(self,image):
+        if self.closed or not self.manifest() or self.manifest()!=self.rendered_manifest:
+            return
         item=self.items.currentItem()
         if item:item.setIcon(QIcon(QPixmap.fromImage(image.scaled(96,96,Qt.AspectRatioMode.KeepAspectRatio))))
     def edit(self,action):
@@ -189,4 +205,20 @@ class ObjectLibraryDialog(QDialog):
         if not file:return
         name,ok=QInputDialog.getText(self,'Object Identity','Asset ID (명시적 새 자산/새 버전)')
         if ok and name.strip():self.call('register',path=file,asset_id=name.strip())
-    def closeEvent(self,event):self.closed=True;self.view.close();self.job.stop();super().closeEvent(event)
+    def done(self,result):
+        if self.closed:return
+        process=self.job.process
+        active=process.state()!=QProcess.ProcessState.NotRunning
+        if active and self.operation not in ('preview','list'):
+            self.close_result=result
+            self.pending=None
+            self.status.setText('자산 저장이 끝나면 창을 닫습니다.')
+            return
+        self.closed=True
+        self.pending=None
+        self.view.close()
+        self.job.stop()
+        if active and not process.waitForFinished(500):
+            process.kill()
+            process.waitForFinished(500)
+        super().done(result)

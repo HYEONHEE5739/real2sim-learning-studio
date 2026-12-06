@@ -43,6 +43,7 @@ class SourcePage(QWidget):
         self.settings=SourceSettings(python,workspace,self.engine,self);self.editor=self.settings.editor;self.settings_scroll.setWidget(self.settings);self.splitter.addWidget(self.settings_scroll)
         self.splitter.setChildrenCollapsible(False);self.splitter.setStretchFactor(0,1);self.splitter.setStretchFactor(1,0);self.splitter.setSizes([850,240])
         self.job=BackendJob(python,self);self.job.finished.connect(self.prepared);self.job.log.connect(self.log.appendPlainText)
+        self.client.log.connect(self.log.appendPlainText)
         self.settings.changed.connect(self.invalidate);self.settings.error.connect(self.show_error);self.settings.apply_requested.connect(self.apply_script)
         self.start_button.clicked.connect(self.start_run);self.cancel_button.clicked.connect(self.cancel_run);self.result_button.clicked.connect(self.open_result)
         self.viewer.setFocusPolicy(Qt.FocusPolicy.StrongFocus);self.shortcuts=[]
@@ -110,7 +111,7 @@ class SourcePage(QWidget):
         try:
             command_id=self.client.send(kind,{'reason':'user'}if kind=='discard'else{},context=self.contexts[0]);self.pending_commands.add(command_id)
             self.progress_text.setText('에피소드 저장 중…' if kind == 'save' else '에피소드 폐기 요청…')
-            self.contexts.clear();self.buttons()
+            self.buttons()
         except Exception as error:self.show_error(str(error))
 
     def cancel_run(self):
@@ -143,6 +144,8 @@ class SourcePage(QWidget):
                 self.show_error(payload.get('reason','명령 거부'))
                 if pending:
                     self.speak_source('Rejected.')
+            elif pending:
+                self.contexts.clear()
         self.buttons()
 
     def source_progress(self, progress):

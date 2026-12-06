@@ -749,6 +749,9 @@ class ReconstructionDialog(QDialog):
         self.report_started=True;self.update_progress();self.controls();self.refresh_account()
         if self.pending_close and self.query is None:self.close()
 
+    def reject(self):
+        self.close()
+
     def closeEvent(self,event):
         if self.busy()or self.query is not None or self.auth_process.state()!=QProcess.ProcessState.NotRunning:
             self.pending_close=True;self.request_stop()

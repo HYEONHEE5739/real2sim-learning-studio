@@ -274,7 +274,10 @@ class PipelineSettings(QWidget):
         if key=='dataset'and self.stage in ('annotation','datagen'):
             from .dataset_input import DatasetInputDialog
             dialog=DatasetInputDialog(self.python,self.workspace,self.stage,self)
-            value=dialog.path if dialog.exec()==QDialog.DialogCode.Accepted else''
+            try:
+                value=dialog.path if dialog.exec()==QDialog.DialogCode.Accepted else''
+            finally:
+                dialog.deleteLater()
         elif key in ('dataset','policy','checkpoint','artifact'):
             value=QFileDialog.getExistingDirectory(self,LABELS[key],str(input_directory(self.workspace,self.stage,key)))
         else:value,_=QFileDialog.getOpenFileName(self,LABELS[key],str(self.workspace),'JSON / YAML (*.json *.yaml *.yml)')

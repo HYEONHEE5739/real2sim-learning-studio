@@ -85,8 +85,11 @@ def test_training_start_preserves_prepare_without_task_modules(tmp_path,monkeypa
 
 def test_backend_error_serializes_recipe_issues_without_losing_cause(monkeypatch,capsys):
     import io,json
+    from types import SimpleNamespace
+    from robot_learning_workbench import recipe
     from robot_learning_workbench.recipe import RecipeError
-    monkeypatch.setattr(operations.sys,'stdin',io.StringIO('{"operation":"prepare"}'))
+    monkeypatch.setattr(operations.sys,'stdin',io.StringIO('{"operation":"prepare","arguments":{"path":"fixture.yaml"}}'))
+    monkeypatch.setattr(recipe,'read_recipe',lambda path:SimpleNamespace(spec=SimpleNamespace(stage='train',engine=None)))
     def fail(_):raise RecipeError('INPUT_CONFLICT','inputs.training_config.resume','differs from saved mode')
     monkeypatch.setattr(operations,'execute',fail)
     assert operations.main()==2

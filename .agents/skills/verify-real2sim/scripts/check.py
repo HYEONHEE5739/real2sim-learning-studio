@@ -91,7 +91,7 @@ CHECKS = {
         "Qt Scene Prepare and Real/Sim routes dispatch the existing Agent CLI",
         [BUILDER + "test_reconstruction_ui.py::test_launch_always_continuous_and_passes_same_auth_and_model",
          BUILDER + "test_reconstruction_ui.py::test_agent_history_resumes_agent_and_keeps_historical_candidate_read_only",
-         BUILDER + "test_reconstruction_ui.py::test_real_sim_can_select_a_published_agent_scene_for_precision"],
+         BUILDER + "test_reconstruction_ui.py::test_refit_inputs_handoff_and_slim_dialog_resume_without_new_captures"],
     ),
     ("runtime", "ui-integration"): (
         "Offscreen Qt Candidate creation, reopen and Stop control with CLI launch intercepted",

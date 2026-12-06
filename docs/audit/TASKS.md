@@ -176,13 +176,15 @@
   - 로컬 프로세스 그룹 종료, Linux 가상 시리얼 포트의 배타 열기, ROS 2 메시지 직렬화, MuJoCo 워커 경계를 검증했다. [P0-10 학습 노트](STUDY_NOTES.md#p0-10--패키지-경계-관측제어-자원-ros-2-및-simvla)
 
 ### P0-11. Qt Studio UI 크래시·교착·리소스 누수·상태 고착 일괄 수정
-- [ ] **관련 Issue:** `BUG-036`, `BUG-037`, `BUG-038`, `BUG-053`
+- [x] **관련 Issue:** `BUG-036`, `BUG-037`, `BUG-038`, `BUG-053`
 - **수정 대상 파일:**
   - `robot_learning_workbench/src/robot_learning_workbench/ui/{app,session_client,session_page,real_sim_page,object_library,scene_inputs,workflow,snapshot_table,pipeline_settings,curation,review_client,review_worker,source_settings,source_page,recipe_editor,device_setup,plots}.py`
 - **선행 조건:** `P0-05`와 `ui/workflow.py` 순차 진행 권장
 - **완료 검증 테스트:**
-  - `python3 .agents/skills/verify-real2sim/scripts/check.py --quick ui-integration`
+  - `python3 .agents/skills/verify-real2sim/scripts/check.py --level quick ui-integration`
   - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_workbench_window.py --test robot_learning_workbench/tests/test_ui_contracts.py --test robot_learning_workbench/tests/test_source_safety_ui.py --test robot_learning_workbench/tests/test_scene_prepare_autosave.py --test robot_learning_workbench/tests/test_real_sim_page.py --test robot_learning_workbench/tests/test_precision_ui.py`
+  - 지정 두 범위 44건과 신규 회귀 22건을 포함한 집중 테스트 총 92건 및 `git diff --check` 통과.
+  - 폐기된 `ui-integration` 테스트 이름을 현재 Refit 선택·재개 테스트로 교체했다. [P0-11 학습 노트](STUDY_NOTES.md#p0-11--studio-ui의-명령종료편집-복구)
 
 ---
 

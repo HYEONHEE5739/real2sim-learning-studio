@@ -176,17 +176,28 @@ class CurationPage(QWidget):
 
     def frame_range(self,index=None):
         index=self.table.currentRow()if index is None else index
+        if not 0<=index<len(self.rows):
+            raise ValueError('Episode를 선택하세요.')
         parent_low,parent_high=self.rows[index]['selection_range']
-        try:low,high=(int(self.table.item(index,col).text())for col in(2,3))
+        cells=[self.table.item(index,col) for col in (2,3)]
+        try:low,high=(int(cell.text() if cell is not None else '') for cell in cells)
         except ValueError:raise ValueError('시작·끝 프레임은 정수로 입력하세요.')from None
         if not parent_low<=low<high<=parent_high:
             raise ValueError(f'편집 가능한 구간은 [{parent_low}, {parent_high})이며 시작은 끝보다 작아야 합니다.')
         return low,high
 
+    def review_range(self,index=None):
+        try:
+            return self.frame_range(index)
+        except ValueError as error:
+            self.review_error(str(error))
+            return None
+
     def update_plot_cursor(self):
         index=self.table.currentRow()
         if index<0 or index>=len(self.rows):return
-        frame=self.timeline.value()+self.frame_range()[0]-self.rows[index]['selection_range'][0]
+        if not (bounds:=self.review_range(index)):return
+        frame=self.timeline.value()+bounds[0]-self.rows[index]['selection_range'][0]
         self.actions.set_frame(frame);payload=getattr(self,'last_review',{})
         self.trajectory.set_frame(frame,payload if payload.get('selection_id')==self.rows[index]['selection_id']else None)
 
@@ -201,7 +212,8 @@ class CurationPage(QWidget):
     def update_clock(self,value):
         index=self.table.currentRow()
         if index<0 or not self.timestamps:return
-        offset=self.frame_range()[0]-self.rows[index]['selection_range'][0]
+        if not (bounds:=self.review_range(index)):return
+        offset=bounds[0]-self.rows[index]['selection_range'][0]
         times=self.timestamps[offset:offset+self.timeline.maximum()+1]
         if times:self.clock_label.setText(f'{times[min(value,len(times)-1)]-times[0]:.2f}s / {times[-1]-times[0]:.2f}s · {value+1} frame')
 
@@ -210,7 +222,7 @@ class CurationPage(QWidget):
 
     def toggle_play(self):
         if self.playing:self.stop_playback();return
-        if not self.timestamps or self.plot_busy:return
+        if not self.timestamps or self.plot_busy or not self.review_range():return
         if self.timeline.value()==self.timeline.maximum():self.seek(0)
         self.playing=True;self.play_button.setText('일시정지');self.restart_clock();self.play_timer.start()
 
@@ -218,7 +230,8 @@ class CurationPage(QWidget):
         import bisect
         index=self.table.currentRow()
         if index<0 or not self.timestamps:return
-        offset=self.frame_range()[0]-self.rows[index]['selection_range'][0]
+        if not (bounds:=self.review_range(index)):return
+        offset=bounds[0]-self.rows[index]['selection_range'][0]
         stamp=self.timestamps[offset+self.play_start]+self.elapsed.elapsed()/1000*[.25,.5,1,2][self.rate.currentIndex()]
         value=min(self.timeline.maximum(),max(0,bisect.bisect_right(self.timestamps,stamp)-1-offset))
         if value!=self.last_requested:self.reader.request(offset+value);self.last_requested=value
@@ -238,11 +251,11 @@ class CurationPage(QWidget):
         self.close_review();super().closeEvent(event)
 
     def close_review(self):
-        self.stop_playback();self.reader.close()
+        self.plot_busy=False;self.stop_playback();self.reader.close()
 
     def request_plot(self):
         i=self.table.currentRow()
-        if i<0 or not self.source:return
+        if i<0 or not self.source or not self.review_range(i):return
         self.plot_busy=True;self.timestamps=[];self.last_requested=None;self.last_review={}
         self.reader.select(self.source,self.rows[i]['selection_id'])
 
@@ -260,7 +273,8 @@ class CurationPage(QWidget):
 
     def sync_timeline_events(self):
         if self.plot_data is None:return
-        shift=self.frame_range()[0]-self.plot_data['original_range'][0]
+        if not (bounds:=self.review_range()):return
+        shift=bounds[0]-self.plot_data['original_range'][0]
         events={key:value-shift for key,value in self.plot_data['events'].items()if 0<=value-shift<=self.timeline.maximum()}
         self.timeline.set_events(events,self.timestamps[shift:shift+self.timeline.maximum()+1]or None)
 
@@ -270,7 +284,8 @@ class CurationPage(QWidget):
     def review_finished(self,result):
         i=self.table.currentRow()
         if i<0 or result['selection_id']!=self.rows[i]['selection_id']:return
-        value=result['original_frame']-self.frame_range()[0]
+        if not (bounds:=self.review_range(i)):return
+        value=result['original_frame']-bounds[0]
         if not 0<=value<=self.timeline.maximum():return
         self.last_review={k:v for k,v in result.items()if k!='images'};self._syncing_review=True
         self.timeline.setValue(value);self.update_clock(value);self._syncing_review=False
@@ -324,6 +339,9 @@ class CurationPage(QWidget):
             except ValueError as error:self.stop_playback();self.state.setText(str(error));return
             if item.row()==self.table.currentRow():
                 self._syncing_review=True;self.timeline.setRange(0,high-low-1);self._syncing_review=False
+                if self.reader.context!=(self.source,self.rows[item.row()]['selection_id']) or (
+                        not self.timestamps and not self.plot_busy):
+                    self.request_plot()
                 self.sync_timeline_events();self.seek(0)
         self.state.setText('선택 편집 중 · 새 Revision으로 저장한 뒤 Export하세요');self.refresh_list()
     def selection_changed(self):
@@ -403,8 +421,8 @@ class CurationPage(QWidget):
         if not self.source:return
         i=self.table.currentRow()
         if i<0:self.state.setText('Episode를 선택하세요');return
-        try:low,high=self.frame_range(i)
-        except ValueError as error:self.state.setText(str(error));return
+        if not (bounds:=self.review_range(i)):return
+        low,high=bounds
         self.last_requested=self.timeline.value();self.reader.request(low-self.rows[i]['selection_range'][0]+self.timeline.value(),manual=True)
     def save_revision(self):
         if not self.original_source or self.busy:return
@@ -450,7 +468,10 @@ class CurationPage(QWidget):
     def merge(self):
         if self.busy:self.state.setText('현재 작업이 끝난 뒤 실행하세요');return
         dialog=DatasetMergeDialog(self.job.python,self.workspace,self.datasets.rows,self)
-        if dialog.exec()!=QDialog.DialogCode.Accepted:return
-        sources=dialog.paths
+        try:
+            if dialog.exec()!=QDialog.DialogCode.Accepted:return
+            sources=dialog.paths
+        finally:
+            dialog.deleteLater()
         parent=QFileDialog.getExistingDirectory(self,'새 Dataset Merge 출력 상위 폴더',str(self.workspace/'dataset'))
         if parent:self.perform('merge',sources=sources,output=str(Path(parent)/numbered_path(parent,'merged').name))

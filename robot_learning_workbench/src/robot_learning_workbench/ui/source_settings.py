@@ -213,8 +213,16 @@ class SourceSettings(QWidget):
             if selected is None:
                 if section:data.setdefault(section,{})[key]=value
                 else:data[key]=value
-                self.editor.text.setPlainText(text[:root.start_mark.index]+yaml.safe_dump(data,sort_keys=False,allow_unicode=True))
-            else:self.editor.text.setPlainText(text[:selected.start_mark.index]+json.dumps(value,ensure_ascii=False)+text[selected.end_mark.index:])
+                candidate=text[:root.start_mark.index]+yaml.safe_dump(data,sort_keys=False,allow_unicode=True)
+            else:
+                start,end=selected.start_mark.index,selected.end_mark.index
+                literal=json.dumps(value,ensure_ascii=False)
+                if start==end and start and text[start-1]==':':
+                    literal=' '+literal
+                candidate=text[:start]+literal+text[end:]
+            if not isinstance(yaml.safe_load(candidate),dict):
+                raise ValueError('Recipe는 YAML mapping이어야 합니다')
+            self.editor.text.setPlainText(candidate)
         except Exception as error:self.changed.emit();self.error.emit('YAML 편집 내용을 먼저 수정하세요: '+str(error))
 
     def sync_execution_fields(self):

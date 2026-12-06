@@ -1,7 +1,7 @@
 """Saved Recipe editor state. A buffer is never a runnable configuration."""
 from pathlib import Path
 import yaml
-from PyQt6.QtCore import Qt,pyqtSignal,QRegularExpression
+from PyQt6.QtCore import Qt,pyqtSignal,QRegularExpression,QIODevice,QSaveFile
 from PyQt6.QtGui import QColor,QSyntaxHighlighter,QTextCharFormat
 from PyQt6.QtWidgets import QWidget,QVBoxLayout,QPlainTextEdit,QLabel,QDialog,QDialogButtonBox
 from .theme import COLORS
@@ -59,7 +59,17 @@ class RecipeEditor(QWidget):
             owner=owner.parentWidget()
         if protected_destination(target,backend_python=backend) or ('docs' in target.parts and 'evidence' in target.parts and target.exists()):
             raise ValueError('보존 자료입니다. 다른 이름으로 저장하세요')
-        target.parent.mkdir(parents=True,exist_ok=True);target.write_text(self.text.toPlainText())
+        target.parent.mkdir(parents=True,exist_ok=True)
+        file=QSaveFile(str(target))
+        if not file.open(QIODevice.OpenModeFlag.WriteOnly):
+            raise OSError(file.errorString())
+        content=self.text.toPlainText().encode('utf-8')
+        if file.write(content)!=len(content):
+            reason=file.errorString()
+            file.cancelWriting()
+            raise OSError(reason)
+        if not file.commit():
+            raise OSError(file.errorString())
         self.path=target;self.dirty=False;self.state='저장됨';self.label.setText('저장됨 · '+target.name);self.changed.emit()
 
 
