@@ -505,7 +505,9 @@ def archive_object_asset(project, manifest, *, permanent=False):
             candidates = root / 'scratch/agent'
             references = [root / 'working/current_scene.yaml', root / 'input/reconstruction.yaml']
             for name in ('candidate_scene.yaml', 'alignment_source.yaml', 'reconstruction-config.yaml',
-                         'workspace/validations/*/draft.json', 'workspace/validations/*/bound_draft.json'):
+                         'workspace/validated_scene.json', 'workspace/validations/*/draft.json',
+                         'workspace/validations/*/bound_draft.json', 'workspace/validations/*/alignment_checkpoint.json',
+                         'workspace/validations/*/unresolved_alignment_draft.json', 'fitting/checkpoints/*/scene.yaml'):
                 references.extend(candidates.glob('*/' + name))
             # Exported packages own their payload. Inspect actual Scene paths,
             # not provenance that names a former library origin.

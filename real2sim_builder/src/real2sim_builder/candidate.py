@@ -286,13 +286,11 @@ class Candidate:
     def evaluate(self, engine='blender', renderer='software-egl', validation=False, render_only=False, *, policy=None, thresholds=None, evaluation_ids=()):
         from real2sim_builder.rendering import Renderer
         from real2sim_builder.rendering import BlenderRenderer
-        from real2sim_builder.validation import compare
         from real2sim_builder.reconstruction import validate_scene
         policy = policy or ('independent' if validation else 'review')
         if policy not in ('review', 'independent') or (render_only and policy == 'independent'):
             raise ValueError('Select review or independent evaluation; rendering alone is review')
-        from PIL import Image, ImageOps
-        import numpy as np
+        from PIL import Image
         with exclusive(self.project):
             self.require_open()
             scene = self.scene
@@ -316,29 +314,26 @@ class Candidate:
                 if not render_only:
                     report, _ = validate_scene(self.project, scene, model, folder, thresholds, policy=policy, evaluation_ids=evaluation_ids)
                 else:
+                    from real2sim_builder.rendering import for_observation
+
                     rows = []
-                    for index, obs in enumerate(self.project.evidence['images']):
-                        if obs['split'] != 'train' or obs.get('eligible') is False:
+                    cameras = {camera['id']: camera for camera in scene['cameras']}
+                    for index, obs in enumerate(self.project.scene_evidence(scene)['images']):
+                        if obs['split'] != 'train' or obs.get('eligible') is False or obs.get('role') == 'appearance_reference':
                             continue
-                        camera = next((c for c in scene['cameras'] if c['id'] == obs['camera']))
+                        camera = cameras.get(obs['camera'])
+                        if camera is None:
+                            raise ValueError(f"Camera {obs['camera']} has no binding in this Scene")
                         if camera['resolution'] != obs['resolution']:
                             raise ValueError('Camera/evidence resolution mismatch')
                         target = folder / 'previews' / f"{index:03d}_{obs['camera']}"
                         target.mkdir(parents=True, exist_ok=True)
-                        from real2sim_builder.rendering import for_observation
                         with for_observation(self.project, scene, obs, model, folder / 'posed' / str(index)) as posed:
                             sim = posed.rgb(obs['camera'])
                         Image.fromarray(sim).save(target / (engine + '.png'))
-                        metrics = {}
-                        if not render_only:
-                            real = np.asarray(ImageOps.exif_transpose(Image.open(local_path(self.project.root, obs['path']))).convert('RGB'))
-                            metrics = compare(real, sim, target)
-                            from real2sim_builder.validation import paired_diagnostics
-                            paired = paired_diagnostics(self.project, obs, real, sim, target / 'paired')
-                            if paired:
-                                metrics['paired_diagnostics'] = paired
-                        rows.append({'image': obs['path'], 'camera': obs['camera'], **metrics})
-                    report = {'images': rows, 'scope': 'train render only' if render_only else 'train comparison', 'train_mae': float(np.mean([r['mae'] for r in rows])) if rows and (not render_only) else None, 'passed': False, 'needs': ['Independent held-out validation is required for acceptance']}
+                        rows.append({'image': obs['path'], 'camera': obs['camera']})
+                    report = {'images': rows, 'scope': 'train render only', 'train_mae': None, 'passed': False,
+                              'needs': ['Independent held-out validation is required for acceptance']}
                 report.update(engine=engine, input_signature=self.project.signature(scene))
                 if engine == 'blender' and blend.exists():
                     report['blend_sha256'] = sha(blend)

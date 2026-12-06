@@ -155,6 +155,39 @@ def test_stale_candidate_and_report_rejected(tmp_path, scene):
     with pytest.raises(ValueError, match='base is stale'):
         c.promote()
 
+def test_render_only_uses_scene_input_views(tmp_path, monkeypatch):
+    from real2sim_builder import rendering
+
+    p = setup_project(tmp_path, measured_scene())
+    outside_view = tmp_path / 'another_camera.png'
+    Image.new('RGB', (160, 120), 'blue').save(outside_view)
+    add_image(p, outside_view, 'other_camera')
+    appearance_view = tmp_path / 'appearance_only.png'
+    Image.new('RGB', (160, 120), 'red').save(appearance_view)
+    add_image(p, appearance_view, 'appearance_camera', context_only=True)
+    evidence = p.read_evidence(resolve=False)
+    selected, excluded, appearance = evidence['images']
+    selected['id'], excluded['id'], appearance['id'] = 'used', 'excluded', 'appearance'
+    p.write_evidence(evidence)
+    owner = Candidate.create(p, 'review')
+    scene = owner.scene
+    scene['reconstruction_state'] = {'input_image_ids': ['used', 'appearance'], 'appearance_ids': ['appearance']}
+    owner.save(scene)
+
+    class FixtureRenderer:
+        def __init__(self, *_): pass
+        def __enter__(self): return self
+        def __exit__(self, *_): pass
+        def rgb(self, camera):
+            assert camera == 'side'
+            return np.zeros((120, 160, 3), dtype=np.uint8)
+
+    monkeypatch.setattr(rendering, 'Renderer', FixtureRenderer)
+    report = owner.evaluate('mujoco', render_only=True)
+    assert report['images'] == [{'image': selected['path'], 'camera': 'side'}]
+    assert report['scope'] == 'train render only' and report['train_mae'] is None
+
+
 def test_promotion_exception_restores_canonical(tmp_path, scene, monkeypatch):
     p = setup_project(tmp_path, scene)
     c = Candidate.create(p, 'rollback_failure')

@@ -99,8 +99,13 @@ def relocated_export_path(path):
     if len(matches) != 1:
         raise ValueError('Ambiguous relocated Scene Package: ' + former)
     row = matches[0]
-    current = root / row['path']
-    if (Path(row['path']).parts != ('exports', row['revision']) or current.is_symlink()
+    revision, stored_path = row.get('revision'), row.get('path')
+    if (not isinstance(revision, str) or revision in ('', '.', '..') or Path(revision).name != revision
+            or '\\' in revision or '\0' in revision or not isinstance(stored_path, str)
+            or Path(stored_path).parts != ('exports', revision)):
+        raise ValueError('Relocated Scene Package requires an export directory and revision name: ' + former)
+    current = root / stored_path
+    if (current.is_symlink()
             or current.parent.resolve() != root.resolve() / 'exports'
             or sha(current / 'manifest.json') != row['manifest_sha256']):
         raise ValueError('Relocated Scene Package identity changed: ' + former)

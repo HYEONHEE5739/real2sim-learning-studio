@@ -1267,6 +1267,27 @@ def _setup(candidate, config, scene_state, refit):
     }, []
 
 
+def _publish_scene_receipt(owner, path, receipt, scene):
+    # Only a valid transition may become replayable. Keep the receipt-first
+    # order so a killed process can finish an already validated replacement.
+    owner.project.require_writable()
+    owner.require_open()
+    validate(scene, owner.project.root)
+    owner.check_scope(scene)
+    preserve(owner.scene, scene)
+    owner.project.checkpoint()
+    previous = read(path) if path.is_file() else None
+    write(path, receipt)
+    try:
+        owner.save(scene)
+    except (InterruptedError, ValueError, KeyError, TypeError):
+        if previous is None:
+            path.unlink(missing_ok=True)
+        else:
+            write(path, previous)
+        raise
+
+
 def _publish_draft(owner, receipt_path, staged, scene, parent, needs, scores=None):
     from .automation import FITTING_SCORE_BASIS
 
@@ -1275,10 +1296,31 @@ def _publish_draft(owner, receipt_path, staged, scene, parent, needs, scores=Non
     if scores:
         receipt['scores'] = scores
         receipt['score_basis'] = FITTING_SCORE_BASIS
-    # On interruption the reader can finish this replacement from the sealed scene.
-    write(receipt_path, receipt)
-    owner.save(scene)
+    _publish_scene_receipt(owner, receipt_path, receipt, scene)
     return receipt
+
+
+def _replace_final_comparison(project, source, final):
+    from tempfile import TemporaryDirectory
+
+    if final.parent.is_symlink() or final.is_symlink() or (final.exists() and not final.is_dir()):
+        raise ValueError('Final comparison must be a local directory')
+    final.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=final.parent, prefix='.comparison-') as directory:
+        staged = Path(directory) / 'new'
+        backup = Path(directory + '-previous')
+        shutil.copytree(source, staged)
+        project.checkpoint()
+        if final.exists():
+            final.rename(backup)
+        try:
+            staged.rename(final)
+        except OSError:
+            if backup.exists():
+                backup.rename(final)
+            raise
+        if backup.exists():
+            shutil.rmtree(backup)
 
 
 def apply_device_side_intrinsics(scene):
@@ -1679,6 +1721,8 @@ def run_workspace(project, *, candidate, config, scene_state, refit_only):
                 recovery = {'recover_from_files': True} if recover_from_files else {}
                 try:
                     _execute_session(owner, work, attempt, None, continuation=previous['attempts'] > 1, **recovery)
+                except InterruptedError:
+                    raise
                 except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
                     if (not live_file.is_file()
                             or sha(owned_file(work, 'submission.json')) == previous.get('turn_input_sha')):
@@ -1692,6 +1736,7 @@ def run_workspace(project, *, candidate, config, scene_state, refit_only):
                     session_error = error
                     recovering_submission = True
                 recover_from_files = False
+                project.checkpoint()
                 if not (work / 'submission.json').is_file():
                     raise ValueError('Codex finished without a Scene submission; see the recorded Agent response')
                 submission = owned_file(work, 'submission.json')
@@ -1700,6 +1745,7 @@ def run_workspace(project, *, candidate, config, scene_state, refit_only):
                 previous['submitted_by'] = attempt.name
                 shutil.copyfile(submission, attempt / 'submission.json')
                 write(state_path, previous)
+            project.checkpoint()
             submission = owned_file(work, 'submission.json')
             if sha(submission) != previous['submission']:
                 raise ValueError('Completed Scene submission was changed')
@@ -2021,7 +2067,7 @@ def run_workspace(project, *, candidate, config, scene_state, refit_only):
                 continue
             break
         final = root / 'fitting/final'
-        shutil.copytree(comparison, final, dirs_exist_ok=True)
+        _replace_final_comparison(project, comparison, final)
         comparison = final
         project.checkpoint()
         # The Agent workspace is untrusted. Record output hashes but never
@@ -2050,10 +2096,9 @@ def run_workspace(project, *, candidate, config, scene_state, refit_only):
         report['stages']['first_scene'] = {'status': 'RENDERED', 'views': len(rendered)}
         # The validated receipt precedes Candidate publication. A completed
         # submission and validation never require another online call.
-        write(commit, {'scene': staged.relative_to(project.root).as_posix(),
-                       'scene_sha256': sha(staged), 'signature': project.signature(draft), 'report': report,
-                       'validator': validator})
-        owner.save(draft)
+        _publish_scene_receipt(owner, commit, {'scene': staged.relative_to(project.root).as_posix(),
+                               'scene_sha256': sha(staged), 'signature': project.signature(draft), 'report': report,
+                               'validator': validator}, draft)
         images = [comparison / 'previews' / name / 'side_by_side.png' for name in sorted(rendered)]
         record(owner, '03_first_scene', 'COMPLETE', images=images, files=[root / 'metrics.json'],
                summary='Native comparisons of the validated Agent Scene')
@@ -2076,35 +2121,49 @@ def run_workspace(project, *, candidate, config, scene_state, refit_only):
         report.setdefault('review_calls', previous.get('reviews', 0))
         report['resume'] = {'candidate': candidate, 'available': True}
         if previous.get('last_attempt'):
-            latest_runtime = session / 'attempts' / identifier(previous['last_attempt']) / 'runtime.json'
-            if latest_runtime.is_file():
-                runtime = read(latest_runtime)
-                report['codex_session'] = {key: runtime[key] for key in (
-                    'session_mode', 'session_fallback_reason', 'thread_id', 'previous_thread_id') if key in runtime}
+            try:
+                latest_runtime = session / 'attempts' / identifier(previous['last_attempt']) / 'runtime.json'
+                if latest_runtime.is_file():
+                    runtime = read(latest_runtime)
+                    if not isinstance(runtime, dict):
+                        raise ValueError('Expected a runtime metadata mapping')
+                    report['codex_session'] = {key: runtime[key] for key in (
+                        'session_mode', 'session_fallback_reason', 'thread_id', 'previous_thread_id') if key in runtime}
+            except (OSError, ValueError, TypeError) as error:
+                report['runtime_metadata_error'] = str(error)
         if report.get('saved_draft'):
             report['scene_saved'] = True
         if report.get('status') == 'DRAFT_READY':
-            receipt = read(commit)
-            selected = receipt.get('checkpoint')
-            if selected:
-                best = local_path(project.root, selected)
-                manifest = read(best / 'manifest.json')
-                if (manifest['signature'] != receipt['signature']
-                        or sha(best / 'scene.yaml') != manifest['scene_sha256']):
-                    raise ValueError('Retained checkpoint diverged from the validated Scene')
-            else:
-                best = retain_fitting(owner, None, report)
+            try:
+                project.checkpoint()
+                receipt = read(commit)
+                selected = receipt.get('checkpoint')
+                if selected:
+                    best = local_path(project.root, selected)
+                    manifest = read(best / 'manifest.json')
+                    if (manifest['signature'] != receipt['signature']
+                            or sha(best / 'scene.yaml') != manifest['scene_sha256']):
+                        raise ValueError('Retained checkpoint diverged from the validated Scene')
+                else:
+                    best = retain_fitting(owner, None, report)
+                    if best:
+                        receipt['checkpoint'] = best.relative_to(project.root).as_posix()
+                        write(commit, receipt)
                 if best:
-                    receipt['checkpoint'] = best.relative_to(project.root).as_posix()
-                    write(commit, receipt)
-            if best:
-                report['selected_checkpoint'] = str(best)
+                    report['selected_checkpoint'] = str(best)
+            except InterruptedError:
+                report.update(status='STOPPED')
+            except (OSError, ValueError, KeyError, TypeError, RuntimeError) as error:
+                report.update(status='FAILED', error='Could not retain the validated checkpoint: ' + str(error),
+                              error_code='CHECKPOINT_FAILED')
         refresh_evidence(finished=True)
-        write(report_path, report)
         status = report.get('status', 'FAILED')
-        project.update(status=status, stage='CHECKPOINT' if status == 'DRAFT_READY' else project.state.get('stage'),
-                       candidate=candidate, task='Agent workspace retained',
-                       error=report.get('error'), error_code=report.get('error_code'), needs=report['needs'])
+        try:
+            write(report_path, report)
+        finally:
+            project.update(status=status, stage='CHECKPOINT' if status == 'DRAFT_READY' else project.state.get('stage'),
+                           candidate=candidate, task='Agent workspace retained',
+                           error=report.get('error'), error_code=report.get('error_code'), needs=report['needs'])
 
 
 if __name__ == '__main__':

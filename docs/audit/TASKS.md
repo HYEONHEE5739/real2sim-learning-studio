@@ -82,7 +82,7 @@
   - [P0-05 학습 노트](STUDY_NOTES.md#p0-05--세션-진행-기록과-수동-어노테이션-동기화)
 
 ### P0-06. Agent Workspace Stop 무시(`InterruptedError`) 및 Replay 영수증 선기록 Bricking 수정
-- [ ] **관련 Issue:** `BUG-004`, `BUG-005`, `BUG-026`, `BUG-050`
+- [x] **관련 Issue:** `BUG-004` ACCEPTED, `BUG-005` ACCEPTED, `BUG-026` ACCEPTED, `BUG-050` ACCEPTED
 - **수정 대상 파일:**
   - `real2sim_builder/src/real2sim_builder/agent_workspace.py`
   - `real2sim_builder/src/real2sim_builder/codex_cli.py`
@@ -96,8 +96,10 @@
   - `real2sim_builder/src/real2sim_builder/cli.py`
 - **선행 조건:** 없음
 - **완료 검증 테스트:**
-  - `python3 .agents/skills/verify-real2sim/scripts/check.py --quick agent-reconstruction`
+  - `python3 .agents/skills/verify-real2sim/scripts/check.py --level quick agent-reconstruction`
   - `python3 .agents/skills/verify-real2sim/scripts/check.py --test real2sim_builder/tests/test_agent_workspace.py --test real2sim_builder/tests/test_codex_cli.py --test real2sim_builder/tests/test_object_assets.py`
+  - QUICK 24건 통과. 지정 3개 파일 99건을 포함해 저장·비교 기록·지지 관계·패키지 호환 집중 테스트 163건 통과. QUICK과 집중 테스트에는 중복 케이스가 있다.
+  - [P0-06 학습 노트](STUDY_NOTES.md#p0-06--scene-제작-중단-저장-복구와-산출물-무결성)
 
 ### P0-07. Builder 구조 검증(`validation.check`), Export(`offwidth`, USD), 렌더러(Isaac/Blender) 및 캘리브레이션 버그 수정
 - [ ] **관련 Issue:** `BUG-006`, `BUG-027`, `BUG-028`, `BUG-029`, `BUG-030`, `BUG-031`, `BUG-032`, `BUG-051`

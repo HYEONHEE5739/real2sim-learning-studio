@@ -8,7 +8,7 @@ from tempfile import NamedTemporaryFile
 from urllib.parse import quote
 from .files import catalog_mapping,digest,read,write,sha
 from .candidate import exclusive
-from .scene import identifier
+from .scene import identifier, local_path
 from scene_contract.naming import numbered_path
 
 
@@ -27,18 +27,30 @@ def record(candidate,stage,status,*,images=(),files=(),summary='',details=None):
     identifier("stage_"+stage)
     if status not in ('RUNNING','COMPLETE','FAILED','STOPPED','REUSED','NOT_VERIFIED','NEEDS_MORE_DATA'):
         raise ValueError('Unknown visual evidence status')
+    project_root = candidate.project.root
+    roots = (project_root, candidate.project.workspace / 'object_assets')
     prepared=[]
     for kind,paths in (('images',images),('files',files)):
         for raw in paths:
             path=Path(raw)
             if not path.is_absolute():path=candidate.root/path
-            if path.is_symlink()or any(p.is_symlink()for p in path.parents if p!=candidate.project.root.parent):
+            if not any(path.is_relative_to(root) for root in roots):
+                # Rebase external aliases of the known roots. Symlinks within
+                # the Project or Library still belong to the untrusted path.
+                for parent in reversed(path.parents):
+                    if (base := parent.resolve()) in roots:
+                        path = base / path.relative_to(parent)
+                        break
+                else:
+                    raise ValueError('Evidence is outside Project')
+            if any(p.is_symlink() for p in (path, *path.parents) if any(p.is_relative_to(root) for root in roots)):
                 raise ValueError('Evidence symlink is forbidden')
-            if not path.resolve().is_relative_to(candidate.project.root.resolve()):
-                from .scene import local_path
-                try:checked=local_path(candidate.project.root,os.path.relpath(path,candidate.project.root))
-                except ValueError:raise ValueError('Evidence is outside Project')from None
-                if checked.resolve()!=path.resolve():raise ValueError('Evidence is outside Project')
+            try:
+                checked = local_path(project_root, os.path.relpath(path, project_root))
+            except ValueError:
+                raise ValueError('Evidence is outside Project') from None
+            if checked.resolve() != path.resolve():
+                raise ValueError('Evidence is outside Project')
             if not path.is_file():raise ValueError('Missing evidence file: '+str(path))
             if kind=='images':
                 from PIL import Image

@@ -265,3 +265,58 @@
 “버튼을 누를 때 명령 ID와 환경·에피소드를 기억합니다. 완료 ACK가 오면 확인된 `applied_tick`으로 그 환경의 프레임을 갱신합니다. 중간에 다른 프리뷰로 이동하거나 에피소드가 바뀌어도 해당 프레임이 잘못 열린 상태로 표시되지 않습니다.”
 
 **검증 범위.** 지정 4개 파일 61건과 관련 집중 테스트 20건을 통과했다. 기존 테스트 3건은 수정 전 커밋에서도 실패함을 확인했고, 현재의 Capture 큐·동결 시각 계약과 Real Eval 권한 안내에 맞게 기대값을 갱신했다. 관측 9건 중 2건이 기록되는지는 제어된 시계와 메모리 장치로 재현했다. 실물 제어 주기와 저장장치 지연은 이 수치에 포함되지 않는다.
+
+## P0-06 · Scene 제작 중단, 저장 복구와 산출물 무결성
+
+### 1. 구현 상세
+
+**Agent와 Builder의 경계.** `agent_workspace.py`는 Candidate의 `workspace/work`에서 받은 `submission.json`을 읽어 검증한 뒤 Scene을 저장한다. Studio 중단 명령은 Project의 제어 파일로 들어오고, `Project.checkpoint()`가 이를 소비하면 `InterruptedError`를 발생시킨다. 이 예외는 일반적인 자식 프로세스 실패 복구를 건너뛰고 `STOPPED`로 전달된다. 작업 폴더의 미검증 제출은 보존된다. 사용자가 다시 실행하면 남은 파일의 SHA-256을 확인한 뒤 정상 검증을 거친다. [Agent 흐름](../../real2sim_builder/src/real2sim_builder/agent_workspace.py) · [제어 파일 처리](../../real2sim_builder/src/real2sim_builder/project.py)
+
+**Scene 영수증과 체크포인트.** `draft.json`과 `validated.json`은 각각 준비된 Scene 파일 경로, 파일 SHA-256과 입력 시그니처를 담는다. 초안은 부모 시그니처도 기록한다. Builder는 Scene 스키마, Candidate의 수정 범위, 원본 보존 조건을 확인한 뒤 영수증을 기록하고 Candidate를 교체한다. 교체 전 검증이 일시적으로 중단된 경우에는 앞선 영수증을 유지한다. 검증된 영수증을 쓴 직후 프로세스가 종료됐으면 재개 시 그 Scene을 확인해 교체를 마칠 수 있다. 최종 비교 이미지는 별도 폴더에 모두 복사한 뒤 `fitting/final`을 교체한다. 체크포인트 보존에서 실패하면 발행을 막고 보고서와 Project 양쪽에 `FAILED`를 기록한다. 보고서 재생성에만 필요한 메타데이터 오류는 별도 필드에 남긴다. [작성과 재생](../../real2sim_builder/src/real2sim_builder/agent_workspace.py) · [Candidate 수정 계약](../../real2sim_builder/src/real2sim_builder/candidate.py)
+
+**Codex 자식 프로세스의 출력.** Python `subprocess`로 실행한 자식은 텍스트 이벤트를 임시 파일에 JSONL로 쓴다. 부모는 `os.pread()`로 자식의 파일 위치를 건드리지 않고 읽는다. 실행 중 한 번에 최대 `8 × 64 KiB`씩 읽어 중단 요청을 확인할 기회를 남긴다. 종료 판정 직전과 프로세스 그룹 정리 뒤에는 각각 `fstat()`으로 확인한 파일 끝까지 읽는다. 계정과 사용량을 조회하는 별도 AppServer는 JSON-RPC 표준입출력을 쓰며, 닫힌 파이프를 만났을 때 보고서에 조회 실패를 반환한다. [CLI 프로세스와 AppServer](../../real2sim_builder/src/real2sim_builder/codex_cli.py)
+
+**프로젝트 파일과 참조.** 메타데이터를 가져올 때는 `flock` 배타 잠금 아래에서 Scene·마스크·Evidence를 검증해 두 문서를 임시 위치에 준비한다. `os.replace()`로 개별 파일을 교체하며, 두 번째 파일 교체가 오류를 반환하면 첫 문서를 원래 바이트로 복원한다. 조회 시 계산되는 SDK 역할과 ID는 원래 인덱스 행에 써 넣지 않는다. 프로젝트 복제는 `working/`에 대한 공유 잠금을 복사가 끝날 때까지 유지한다. 이전 Export 경로의 매핑은 현재 Revision 이름과 Manifest SHA-256을 확인한다. Visual Evidence는 Project 또는 공용 Library의 루트 안에 있는 파일만 인정한다. 작업 폴더의 별칭과 해당 루트 내부의 심볼릭링크를 구분한다. [메타데이터 가져오기](../../real2sim_builder/src/real2sim_builder/evidence.py) · [프로젝트 저장](../../real2sim_builder/src/real2sim_builder/project.py) · [이관된 Export 경로](../../real2sim_builder/src/real2sim_builder/files.py) · [Visual Evidence](../../real2sim_builder/src/real2sim_builder/visual_evidence.py)
+
+### 2. 무슨 문제가 있었나
+
+| 이슈 | 독립 판정 | 원인과 재현 |
+| --- | --- | --- |
+| `BUG-004` | **ACCEPTED** | `InterruptedError`가 `OSError`의 하위 클래스여서, Stop 직전에 새 `submission.json`이 생성되면 도중 실패 복구로 넘어가 Candidate가 갱신됐다. 이제 해당 턴은 `STOPPED`이고 제출은 다음 실행에서만 검증된다. |
+| `BUG-005` | **ACCEPTED** | `Candidate.save()`가 거절하기 전에 새로운 영수증이 저장돼 다음 실행에서도 같은 무효 Scene을 재생했다. 최초 검증 실패는 영수증 발행 전에 차단되고, 교체 중 다시 거절되면 직전 영수증으로 복원된다. |
+| `BUG-026` | **ACCEPTED** | 첫 종료 읽기가 512 KiB에서 끝났다. 약 600 KiB 뒤의 완료 이벤트가 종료 판정에서, 약 1,200 KiB 뒤의 완료 이벤트는 최종 기록에서도 빠졌다. 두 시점의 출력 끝까지 읽는 방식으로 확인했다. |
+| `BUG-050` | **ACCEPTED** | 보존 실패 후 `RUNNING`이 남고 과거 비교 이미지가 섞이는 문제를 재현했다. 별도로 잠금 없는 복제·입력 편집, 메타데이터 실패 후 Current Scene 변경, 루트 별칭 거절, Scene 범위 밖 카메라 접근, 잘못된 지지 프레임 적용, AppServer 파이프 종료, 잘못된 Revision 경로, 체크포인트 자산 참조 누락을 각각 검증했다. |
+
+### 3. 설계 의도와 트레이드오프
+
+- **유효한 Scene에만 재생 권한을 부여한다.** `Candidate.save()`보다 무조건 먼저 영수증을 쓰면 잘못된 Scene이 재생되고, 무조건 나중에 쓰면 정상 Scene 교체 직후 종료했을 때 승인 근거를 잃는다. 선검증과 실패 시 복원을 함께 적용해 두 경우를 다룬다.
+- **프로젝트 파일과 저장된 비교 결과를 섞지 않는다.** 렌더 전용 검토는 Scene의 관측 범위에 있는 카메라를 사용한다. 지지 관계를 적용할 때는 앞선 단계에서 이미 보정한 프레임을 이어서 사용한다. 공용 자산의 보관과 삭제 전에는 활동 중인 Scene뿐 아니라 재개 가능한 검증·정합 체크포인트도 확인한다. [지지면 계산](../../real2sim_builder/src/real2sim_builder/initialization.py) · [공용 자산 참조](../../real2sim_builder/src/real2sim_builder/object_assets.py)
+- **오류 복원 범위를 구분한다.** Scene과 Evidence 각각의 파일 교체는 원자적이고, 두 번째 교체가 예외로 실패하는 경우의 복원을 검사했다. 두 교체 사이에 `SIGKILL`이나 전원 차단이 발생하는 상황까지 하나의 파일시스템 트랜잭션으로 묶지는 않는다. 실패한 가져오기의 원본 파일 사본이 미등록 상태로 남을 수 있다.
+
+### 4. 변경 전과 후의 흐름
+
+| 경로 | 변경 전 | 변경 후 |
+| --- | --- | --- |
+| Stop 직후 제출 | 제출 생성 → Stop 예외 → 일반 복구에서 Scene 적용 | 제출 생성 → Stop 예외 → `STOPPED` → 사용자 재개 → 보존된 제출 검증 |
+| 저장과 재개 | 영수증 기록 → Scene 거절 → 재개 시 무효 Scene 재생 | Scene 선검증 → 영수증 기록 → Scene 교체 → 거절 시 영수증 복원 |
+| CLI 종료 | 일정량 읽기 → 판정 → 일정량 추가 읽기 | 출력 끝 기록 → 판정 전 끝까지 읽기 → 그룹 정리 후 새 출력 끝까지 읽기 |
+| 메타데이터와 복제 | Current Scene 적용 후 Evidence 확인, 잠금 확인 후 따로 복사 | 잠금 유지 → 문서 검증·준비 → 게시 및 필요 시 복원, 원본 공유 잠금에서 복사 |
+
+### 5. 핵심 개념
+
+- **재생 영수증** — 이미 검증한 변경을 다른 프로세스에서 이어서 적용할 수 있게 하는 기록이다. 이전 상태와 파일 해시를 대조해야 같은 Scene을 안전하게 다시 쓸 수 있다.
+- **협력적 취소** — 사용자 중단 신호를 작업 코드의 검사 지점에서 확인하고 진행 중인 변경을 멈추는 방식이다. Python 예외 계층에서 일반 파일 오류와 구분해야 한다.
+- **파일 잠금과 TOCTOU** — 상태를 검사한 시점과 실제 파일을 읽는 시점 사이에 다른 프로세스가 내용을 바꿀 수 있다. 복제 중 공유 잠금을 유지하면 다른 작업의 동시 쓰기를 막을 수 있다.
+- **원자적 파일 교체** — 임시 파일에서 쓰기를 마친 뒤 대상 이름으로 교체해, 독자가 절반만 기록된 JSON이나 YAML을 읽을 가능성을 없앤다.
+
+### 6. 면접 예상 질문과 30초 답변
+
+**Q. Agent가 Scene 제출을 끝낸 직후 취소하면 어떻게 처리하나요?**
+
+“제출은 아직 Agent의 제안 파일입니다. 중단 예외를 일반 오류 복구와 분리해 Candidate와 발행 상태를 갱신하지 않습니다. 제출은 작업 폴더에 남겨 다음 실행에서 파일 해시와 Scene 수정 범위를 검증하고 이어서 사용할 수 있게 했습니다.”
+
+**Q. Scene 발행이 중간에 실패할 때 어떻게 같은 작업을 복구하나요?**
+
+“Candidate 교체 전 Scene을 먼저 검증하고, 적용할 Scene의 해시와 부모 시그니처를 영수증에 기록합니다. 검증이 거절되면 앞선 영수증을 유지합니다. 검증된 Scene 교체 직전에 프로세스가 종료됐으면 재개가 같은 파일을 확인해 이어서 적용합니다. 이후 체크포인트 저장에서 실패해도 보고서와 Project에 실패 상태를 기록합니다.”
+
+**검증 범위.** Agent QUICK 24건과 지정 파일 99건을 포함한 집중 테스트 163건을 통과했다. 두 선택에는 중복 케이스가 있다. 로컬 자식 프로세스와 합성 Capture를 사용해 리포트 상태, MuJoCo 비교 렌더, OpenUSD 패키지 검사, Candidate 복구를 확인했다. 공식 Codex CLI·외부 API·실물 로봇을 사용한 시험은 범위에 포함되지 않았다.

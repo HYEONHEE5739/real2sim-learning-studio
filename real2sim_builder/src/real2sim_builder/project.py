@@ -1,10 +1,12 @@
 """Builder Project lifecycle and public authoring API; role modules own algorithms."""
 from pathlib import Path
 import hashlib
+import fcntl
 import json
 import os
 import re
 import shutil
+from tempfile import TemporaryDirectory
 import time
 import uuid
 from .scene import (
@@ -153,13 +155,16 @@ class Project:
     def write_evidence(self, data):
         """Keep new immutable Pair references compact; legacy rows stay inline."""
         self.require_writable()
+        write(self.root/'input/evidence.yaml', self._stored_evidence(data), json_format=True)
+
+    def _stored_evidence(self, data):
         from .capture import compact_baseline_references
         from .capture_archive import without_missing_inputs
         # JSON is valid YAML and the established Reader already supports it.
         # Repeated additions avoid YAML parse/format overhead; old YAML-only
         # scalar types use the safe fallback instead of changing their meaning.
         kept = without_missing_inputs(self, data)
-        write(self.root/'input/evidence.yaml',compact_baseline_references(self,kept),json_format=True)
+        return compact_baseline_references(self, kept)
 
     def existing_package_records(self, records):
         """Omit absent package roots while retaining records for strict verification."""
@@ -288,21 +293,53 @@ class Project:
         write(self.root / 'working/current_scene.yaml', scene)
         self.invalidate()
 
+    def _save_scene_and_evidence(self, scene, evidence):
+        """Stage the validated metadata import under the caller's project lock."""
+        self.require_writable()
+        scene_path = self.root / 'working/current_scene.yaml'
+        evidence_path = self.root / 'input/evidence.yaml'
+        with TemporaryDirectory(prefix='.metadata-', dir=self.root) as temporary:
+            stage = Path(temporary)
+            staged_scene = stage / scene_path.name
+            staged_evidence = stage / evidence_path.name
+            previous_scene = stage / 'previous_scene.yaml'
+            write(staged_scene, scene)
+            write(staged_evidence, self._stored_evidence(evidence), json_format=True)
+            if scene_path.exists():
+                shutil.copyfile(scene_path, previous_scene)
+            try:
+                staged_scene.replace(scene_path)
+                staged_evidence.replace(evidence_path)
+            except BaseException:
+                if not staged_scene.exists() and staged_evidence.exists():
+                    if previous_scene.exists():
+                        previous_scene.replace(scene_path)
+                    else:
+                        scene_path.unlink()
+                raise
+        self.invalidate()
+
 
 def clone_project(source, destination):
     """Copy an existing authoring project to a new owned workspace, never edit it."""
     original=Project(source,read_only=True)
-    from real2sim_builder.candidate import project_busy
-    if project_busy(original):
-        raise RuntimeError('Source project has an active or unresolved owner; cannot freeze a clone')
+    from .candidate import _legacy_owner_active
     destination=Path(destination).resolve()
     if destination.is_relative_to(original.root) or original.root.is_relative_to(destination):
         raise ValueError('Project clone requires a separate output directory')
     if destination.exists():
         raise FileExistsError(destination)
-    destination.parent.mkdir(parents=True,exist_ok=True)
     temporary=destination.with_name('.'+destination.name+'.building-'+uuid.uuid4().hex)
+    working=original.root/'working'
+    fd=os.open(working,os.O_RDONLY)
     try:
+        try:
+            fcntl.flock(fd,fcntl.LOCK_SH|fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise RuntimeError('Source project has an active owner; cannot freeze a clone') from error
+        if _legacy_owner_active(working/'run.lock'):
+            raise RuntimeError('Source project has an unresolved owner; cannot freeze a clone')
+        destination.parent.mkdir(parents=True,exist_ok=True)
         shutil.copytree(original.root,temporary,symlinks=False)
         write(temporary/'working/owner.json',{'schema':'real2sim.builder-owner/1','project_id':original.info['id']})
         # Working ownership locks are not copied as live process claims.
@@ -324,5 +361,6 @@ def clone_project(source, destination):
         os.rename(temporary,destination)
         return Project(destination)
     finally:
+        os.close(fd)
         if temporary.exists():shutil.rmtree(temporary)
 

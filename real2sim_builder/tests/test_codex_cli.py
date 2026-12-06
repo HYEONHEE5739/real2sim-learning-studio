@@ -96,6 +96,39 @@ for line in sys.stdin:
     assert child.poll()is not None
 
 
+@pytest.mark.parametrize('closed_after', ['initialize', 'account/read'])
+def test_snapshot_reports_closed_app_server_without_losing_login_status(tmp_path, monkeypatch, closed_after):
+    import sys
+
+    fake = tmp_path / 'codex-fixture'
+    fake.write_text(f'#!{sys.executable}\n' + '''import json, os, sys
+if sys.argv[1:] == ['login', 'status']:
+    raise SystemExit(0)
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request['method']
+    if method == 'initialized':
+        continue
+    if method == ''' + repr(closed_after) + ''':
+        os.close(0)
+    result = {'account': {'type': 'chatgpt', 'planType': 'pro'}} if method == 'account/read' else {}
+    print(json.dumps({'id': request['id'], 'result': result}), flush=True)
+    if method == ''' + repr(closed_after) + ''':
+        break
+''')
+    fake.chmod(0o755)
+    monkeypatch.setenv('REAL2SIM_CODEX_HOME', str(tmp_path / 'private'))
+    monkeypatch.setattr(cli, 'capabilities', lambda _: {'version': 'fixture', 'app_server': True})
+
+    result = cli.snapshot(str(fake))
+
+    assert result['logged_in'] is True
+    assert result['models'] == [] and result['usage'] == []
+    assert result['models_error'] and result['usage_error']
+    if closed_after == 'account/read':
+        assert result['account']['type'] == 'chatgpt'
+
+
 def test_account_switch_cannot_race_active_exec(tmp_path,monkeypatch):
     monkeypatch.setenv('REAL2SIM_CODEX_HOME',str(tmp_path/'auth'))
     with cli.auth_lock():
@@ -173,6 +206,32 @@ def test_unlimited_workspace_exec_detects_quota_even_when_cli_exits_zero(tmp_pat
     events = read(tmp_path / 'events.json')
     assert events['events'][0]['timeout_s'] is None
     assert events['events'][-1]['returncode'] == 0
+
+
+@pytest.mark.parametrize(('padding_kib', 'recoverable_error'), [(600, True), (1200, False)])
+def test_workspace_exec_consumes_finished_output_before_deciding_turn_result(tmp_path, padding_kib, recoverable_error):
+    import subprocess
+    import sys
+
+    def already_finished(command, **kwargs):
+        child = subprocess.Popen(command, **kwargs)
+        child.wait(timeout=10)
+        return child
+
+    fixture = '''import json, sys
+if sys.argv[2] == 'True':
+    print(json.dumps({'type': 'error', 'error': {'code': 'network_error'}}))
+for _ in range(int(sys.argv[1])):
+    print('x' * 1023)
+print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 7, 'output_tokens': 3}}))
+'''
+    command = [sys.executable, '-c', fixture, str(padding_kib), str(recoverable_error)]
+    cli.execute(command, tmp_path, tmp_path, 10, lambda: None, {}, launcher=already_finished, trace=True)
+
+    trace = json.loads((tmp_path / 'events.json').read_text())
+    assert trace['turn_completed'] is True
+    assert trace['usage'] == {'input_tokens': 7, 'output_tokens': 3}
+    assert trace['events'][-2]['event'] == 'turn.completed'
 
 
 def test_unlimited_workspace_exec_still_reaps_its_child_on_stop(tmp_path):

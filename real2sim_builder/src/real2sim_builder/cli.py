@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import sys
+from .candidate import exclusive
 from .files import workspace_runtime
 from .project import Project,read,write
 
@@ -114,7 +115,6 @@ def main(argv=None):
     project=Project(args.project)
     if args.command=='rectify-evidence':
         from .calibration.geometry import undistort_evidence
-        from .candidate import exclusive
         with exclusive(project):
             undistort_evidence(project)
         return 0
@@ -168,7 +168,7 @@ def main(argv=None):
         result=register_views(Candidate(project,args.candidate),read(args.anchors)if args.anchors else None,scene_state=args.scene_state)
         print(json.dumps(result,indent=2));return 0 if result['status']in('DRAFT_READY','VISUAL_DRAFT_REVIEWED')else 2
     if args.command=='physics-check':
-        from .candidate import Candidate,exclusive
+        from .candidate import Candidate
         from .validation import physics_probe
         selected=Candidate(project,args.candidate)
         if args.engine=='isaac'and args.native_worker:
@@ -197,7 +197,6 @@ def main(argv=None):
         print(json.dumps(result, indent=2));return 2 if result['status'] == 'NEEDS_MORE_DATA' else 0
     if args.command=='import-capture':
         from .project import import_session
-        from .project import exclusive
         with exclusive(project):
             if read(Path(args.session)/'capture_manifest.yaml').get('schema')=='real2sim.snapshot/1':
                 from .project import import_snapshots
@@ -206,7 +205,6 @@ def main(argv=None):
         print(json.dumps(result,indent=2));return 0
     if args.command in ('import-snapshots','import-paired'):
         from .project import import_snapshots, import_paired
-        from .project import exclusive
         with exclusive(project):
             if args.command=='import-paired':result=import_paired(project,args.dataset,args.validation,args.scene_state,reconciliation=args.reconciliation,include_flagged_reason=args.include_flagged_reason)
             else:result=import_snapshots(project,args.dataset,args.validation,args.scene_state)
@@ -243,21 +241,20 @@ def main(argv=None):
             print(json.dumps(result,indent=2));return 2 if result.get('status') in ('NEEDS_MORE_DATA','NOT_IMPROVED','REJECTED') and args.action=='fit' else 0
         except Unavailable as exc:
             print(json.dumps({'status':'UNAVAILABLE','engine':'blender','reason':str(exc)}));return 3
-    from real2sim_builder.candidate import project_busy
-    if args.command in ('add','import-reference') and project_busy(project):
-        raise RuntimeError('Stop/resume the reconstruction worker before changing this project input')
     if args.command=='add':
         from . import project as evidence
-        for path in args.paths:
-            if args.kind=='brief':evidence.save_scene_memo(project,Path(path).read_bytes().decode('utf-8'))
-            elif args.kind in ('image','reference'):evidence.add_image(project,path,args.camera,args.split,context_only=args.kind=='reference')
-            elif args.kind=='video':evidence.add_video(project,path,args.camera,args.split)
-            elif args.kind=='scene':evidence.import_scene(project,path)
-            elif args.kind in ('calibration','measurements'):evidence.import_metadata(project,path,args.kind)
-            elif args.kind=='robot':evidence.import_robot(project,path,read(args.joints) if args.joints else {},read(args.base) if args.base else None)
+        with exclusive(project):
+            for path in args.paths:
+                if args.kind=='brief':evidence.save_scene_memo(project,Path(path).read_bytes().decode('utf-8'))
+                elif args.kind in ('image','reference'):evidence.add_image(project,path,args.camera,args.split,context_only=args.kind=='reference')
+                elif args.kind=='video':evidence.add_video(project,path,args.camera,args.split)
+                elif args.kind=='scene':evidence.import_scene(project,path)
+                elif args.kind in ('calibration','measurements'):evidence.import_metadata(project,path,args.kind)
+                elif args.kind=='robot':evidence.import_robot(project,path,read(args.joints) if args.joints else {},read(args.base) if args.base else None)
     elif args.command=='import-reference':
         from .project import import_reference
-        import_reference(project,args.workspace,args.capture)
+        with exclusive(project):
+            import_reference(project,args.workspace,args.capture)
     elif args.command=='control':project.control(args.action)
     elif args.command=='status':print(json.dumps(project.state,indent=2))
     elif args.command=='export':
