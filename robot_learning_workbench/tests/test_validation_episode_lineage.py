@@ -81,7 +81,7 @@ def _evaluate(monkeypatch,tmp_path,training,validation,*,external=False,checkpoi
     if checkpoint is not None:
         from robot_learning_workbench.learning.policy import checkpoint_record
         record=checkpoint_record(checkpoint)
-    monkeypatch.setattr(validate,'load_policy',lambda *args:(policy,None,None,record))
+    monkeypatch.setattr(validate,'load_policy',lambda *args,**kwargs:(policy,None,None,record))
     import robot_learning_workbench.recipe as recipe
     monkeypatch.setattr(recipe,'verify_prepared_inputs',lambda plan:None)
     calls=[]

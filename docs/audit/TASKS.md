@@ -216,7 +216,7 @@
   - RTX 4060의 합성 16환경에서 스텝 후 샘플이 14.16 → 2.99 ms로 줄었다. 실제 Isaac 2환경에서 초기 배치 리셋 4 → 2회와 관절·물체 상태 일치를 확인했다. [P1-02 학습 노트](STUDY_NOTES.md#p1-02--isaac-관측-전송과-에피소드-리셋)
 
 ### P1-03. SimVLA 학습/추론 CUDA 동기화·CPU EMA 병목·VRAM 메가배치 해소 및 정책 추론 디바이스/동기화 개선
-- [ ] **관련 Issue:** `PERF-003`, `PERF-004`, `PERF-017` (실측 후 배치 추론 여부 결정), `PERF-018`
+- [x] **관련 Issue:** `PERF-003`, `PERF-004`, `PERF-017` (실측 후 배치 추론 여부 결정), `PERF-018`
 - **수정 대상 파일:**
   - `lerobot_policy_simvla/src/lerobot_policy_simvla/upstream/{flow_v1,flow_v2}.py`
   - `lerobot_policy_simvla/src/lerobot_policy_simvla/{modeling_simvla,train}.py`
@@ -224,6 +224,8 @@
 - **선행 조건:** `P0-10` (`flow_v1`/`flow_v2` `image_mask` 수정) 완료
 - **완료 검증 테스트:**
   - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_simvla_policy.py --test robot_learning_workbench/tests/test_policy_requested_device.py --test robot_learning_workbench/tests/test_policy_contract.py`
+  - 지정 30건과 신규 회귀 9건을 포함한 집중 테스트 87건 및 `git diff --check` 통과.
+  - RTX 4060에서 합성 누적 배치의 추가 VRAM 225.0 → 56.3 MiB. 실제 ACT 4환경 가중치 공유와 동시 배치 후보를 계측했다. 축소 SimVLA v2의 CUDA 학습·체크포인트 재개와 변경 전후 출력 일치를 확인했다. [P1-03 학습 노트](STUDY_NOTES.md#p1-03--simvla-마이크로배치와-정책-추론-메모리)
 
 ### P1-04. 실시간 Teleoperation 핫루프 해싱/SysFS 제거, 카메라/프리뷰 중복 복사 제거, `run.py` 멀티-env `fsync` 병합
 - [ ] **관련 Issue:** `PERF-005`, `PERF-013`, `PERF-015` (카메라/프리뷰 구간)

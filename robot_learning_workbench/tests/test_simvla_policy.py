@@ -123,7 +123,7 @@ def encode_views(request):
         encoder.vision_model = vision
         encoder.text_embedding = embed
         return lambda images, mask, words: encoder.forward_vlm(
-            images, mask, words, torch.ones_like(words))
+            images, mask, words, words.ne(0))
 
     class TextEncoder:
         def get_input_embeddings(self):
@@ -168,3 +168,81 @@ def test_simvla_rejects_batch_without_any_valid_camera(encode_views):
     with pytest.raises(ValueError, match='At least one image view'):
         encode_views(torch.zeros(2, 3, 1, 1, 1), torch.zeros(2, 3, dtype=torch.bool),
                      torch.ones(2, 1, dtype=torch.long))
+
+
+def test_dense_simvla_camera_path_matches_all_valid_mask(encode_views):
+    image = torch.arange(1., 7.).reshape(2, 3, 1, 1, 1).requires_grad_()
+    words = torch.tensor([[11, 0], [12, 13]])
+    dense = encode_views(image, None, words)
+    masked = encode_views(image, torch.ones(2, 3, dtype=torch.bool), words)
+    torch.testing.assert_close(dense, masked, atol=0, rtol=0)
+    grad = torch.autograd.grad(dense['vlm_features'].sum(), image)[0]
+    torch.testing.assert_close(grad, torch.full_like(image, 10))
+
+
+def test_simvla_tokenization_is_reused_across_batch_orders():
+    calls = []
+
+    def tokenize(texts, *, max_length, **kwargs):
+        calls.append((texts, max_length))
+        ids = torch.tensor([[len(text), 0] for text in texts])
+        return {'input_ids': ids, 'attention_mask': ids.ne(0)}
+
+    policy = SimVLAPolicy.__new__(SimVLAPolicy)
+    torch.nn.Module.__init__(policy)
+    policy.config = SimpleNamespace(tokenizer_max_length=8)
+    policy.tokenizer = tokenize
+
+    ids, attention = policy._task_tokens(('red block', 'cup', 'cup'))
+    swapped, swapped_attention = policy._task_tokens(('cup', 'red block'))
+    assert calls == [(['red block', 'cup'], 8)]
+    torch.testing.assert_close(swapped, ids[[1, 0]])
+    torch.testing.assert_close(swapped_attention, attention[[1, 0]])
+    policy.config.tokenizer_max_length = 16
+    policy._task_tokens(('cup',))
+    assert calls[-1] == (['cup'], 16)
+
+
+def test_accumulated_update_preprocesses_one_microbatch_at_a_time():
+    from contextlib import nullcontext
+    from lerobot_policy_simvla import train
+
+    events = []
+    class Policy(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.tensor(2.))
+
+        def forward(self, data, *, scalar_metrics=True):
+            assert not scalar_metrics
+            events.append(('forward', data['task']))
+            keep = ~data['action_is_pad']
+            loss = ((self.weight - data['action']).square() * keep).sum() / keep.sum().clamp_min(1)
+            return loss, {}
+
+        def update(self):
+            events.append('ema')
+
+    policy = Policy()
+    optimizer = torch.optim.SGD(policy.parameters(), lr=.25)
+    scheduler = SimpleNamespace(step=lambda: events.append('scheduler'))
+    accelerator = SimpleNamespace(autocast=nullcontext, backward=lambda loss: loss.backward(),
+        clip_grad_norm_=torch.nn.utils.clip_grad_norm_, unwrap_model=lambda policy, **_: policy)
+
+    def process(data):
+        events.append(('pre', data['task']))
+        return data
+
+    def sample(values, padding, labels):
+        return dict(action=torch.tensor(values), action_is_pad=torch.tensor(padding), task=labels)
+
+    raw = (sample([[3., 40.]], [[False, True]], ['first']),
+           sample([[4., 5.], [7., 80.]], [[False, False], [False, True]], ['second', 'third']))
+    metrics, log = train.update_accumulated(2, SimpleNamespace(), policy,
+        train.Microbatches(raw, process), optimizer, 0., accelerator, lr_scheduler=scheduler)
+    assert events == [('pre', ['first', 'second']), ('forward', ['first', 'second']),
+                      ('pre', ['third']), ('forward', ['third']), 'scheduler', 'ema']
+    # Four valid action rows: residuals -1, -2, -3 and -5. Padding contributes nothing.
+    torch.testing.assert_close(policy.weight, torch.tensor(3.375))
+    assert metrics.loss == pytest.approx(39 / 4)
+    assert log['velocity_loss'] == metrics.loss

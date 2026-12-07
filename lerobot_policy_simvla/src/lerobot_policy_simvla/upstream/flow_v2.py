@@ -11,7 +11,7 @@ class FlowV2:
     def forward_vlm(
         self,
         pixel_values: torch.FloatTensor,                     # [B, V, C, H, W]
-        image_mask: torch.Tensor,                            # [B, V]
+        image_mask: torch.Tensor | None,                            # [B, V]
         input_ids: torch.LongTensor,                         # [B, L]
         text_attention_mask: Optional[torch.Tensor] = None,  # [B, L], BERT-style 1/0
     ) -> Dict[str, torch.Tensor]:
@@ -34,9 +34,14 @@ class FlowV2:
 
         # Only the valid views go through the vision tower.
         flat_images = pixel_values.flatten(0, 1)        # [B*V, C, H, W]
-        valid_view_mask = image_mask.bool()
-        flat_mask = valid_view_mask.flatten()
-        valid_images = flat_images[flat_mask]            # [N_valid, C, H, W]
+        # The policy already validated both registered cameras. None encodes
+        # that fixed layout without a device-to-host boolean-mask shape query.
+        flat_mask = None
+        valid_images = flat_images
+        if image_mask is not None:
+            valid_view_mask = image_mask.bool()
+            flat_mask = valid_view_mask.flatten()
+            valid_images = flat_images[flat_mask]
 
         if valid_images.shape[0] == 0:
             raise ValueError("At least one image view must be valid.")
@@ -53,6 +58,15 @@ class FlowV2:
         image_features = vision_out.last_hidden_state    # [N_valid, num_patches, D]
 
         text_features = self.text_embedding(input_ids)
+
+        if flat_mask is None:
+            visual = image_features.reshape(B, V * image_features.shape[1], image_features.shape[2])
+            out = {"vlm_features": torch.cat((visual, text_features), dim=1)}
+            if text_attention_mask is not None:
+                attend = torch.ones(visual.shape[:2], device=device, dtype=torch.bool)
+                text = text_attention_mask.to(device=device, dtype=torch.bool)
+                out["vlm_attention_mask"] = torch.cat((attend, text), dim=1)
+            return out
 
         # Put the image features back in their [B, V] slots, then concatenate each
         # sample's valid views with its text.
@@ -103,7 +117,7 @@ class FlowV2:
         self,
         input_ids: torch.LongTensor,        # [B, L]
         image_input: torch.FloatTensor,      # [B, V, C, H, W]
-        image_mask: torch.Tensor,            # [B, V]
+        image_mask: torch.Tensor | None,            # [B, V]
         proprio: torch.Tensor,               # [B, dim_proprio]
         action: torch.Tensor,                # [B, T, dim_action]
         action_valid: Optional[torch.Tensor] = None,   # [B] valid action rows
@@ -148,6 +162,7 @@ class FlowV2:
         beta_dist = torch.distributions.Beta(
             torch.tensor(1.5, device=device),
             torch.tensor(1.0, device=device),
+            validate_args=False,
         )
         t = beta_dist.sample((B,)) * 0.999 + 0.001
 
@@ -172,7 +187,7 @@ class FlowV2:
         self,
         input_ids: torch.LongTensor,
         image_input: torch.FloatTensor,
-        image_mask: torch.Tensor,
+        image_mask: torch.Tensor | None,
         proprio: torch.Tensor,
         steps: int = 10,
         attention_mask: Optional[torch.Tensor] = None,

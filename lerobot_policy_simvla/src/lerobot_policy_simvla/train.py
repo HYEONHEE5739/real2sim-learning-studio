@@ -1,5 +1,6 @@
 """Standalone SimVLA CLI using the pinned LeRobot trainer and checkpoint writer."""
 from contextlib import nullcontext
+from dataclasses import dataclass, replace
 from functools import partial
 from itertools import islice
 import time
@@ -10,6 +11,60 @@ from lerobot.configs.train import TrainPipelineConfig
 from .configuration_simvla import SimVLAConfig
 
 
+@dataclass(frozen=True)
+class Microbatches:
+    rows: tuple
+    preprocessor: object = None
+
+
+class _DeferredPreprocessor:
+    """Keep LeRobot's checkpointable pipeline and prepare one raw batch at a time."""
+
+    def __init__(self, processor):
+        self.processor = processor
+
+    def __call__(self, batch):
+        if isinstance(batch, Microbatches):
+            return replace(batch, preprocessor=self.processor)
+        return self.processor(batch)
+
+    def save_pretrained(self, *args, **kwargs):
+        return self.processor.save_pretrained(*args, **kwargs)
+
+
+def _split_batch(batch, size):
+    import torch
+
+    total_rows = len(batch['action'])
+    for start in range(0, total_rows, size):
+        end = start + size
+
+        def select(value):
+            if isinstance(value, torch.Tensor) and value.ndim > 0 and len(value) == total_rows:
+                return value[start:end]
+            if isinstance(value, (list, tuple)) and len(value) == total_rows:
+                return value[start:end]
+            return value
+
+        yield {key: select(value) for key, value in batch.items()}
+
+
+def _batch_parts(batch, microbatch_size):
+    import torch
+
+    if not isinstance(batch, Microbatches):
+        return tuple(_split_batch(batch, microbatch_size))
+    if all(len(piece['action']) == microbatch_size for piece in batch.rows[:-1]):
+        return batch.rows
+    # Preserve the old sample and RNG boundaries if a short final loader batch
+    # occurs inside the group when cycle() wraps to the next epoch.
+    combined = {}
+    for key, first in batch.rows[0].items():
+        values = [piece[key] for piece in batch.rows]
+        combined[key] = torch.cat(values) if isinstance(first, torch.Tensor) else [item for value in values for item in value]
+    return tuple(_split_batch(combined, microbatch_size))
+
+
 def update_accumulated(microbatch_size, metrics, policy, batch, optimizer,
                        grad_clip_norm, accelerator, lr_scheduler=None, lock=None):
     """Accumulate microbatches within one official, checkpointed optimizer step."""
@@ -17,26 +72,26 @@ def update_accumulated(microbatch_size, metrics, policy, batch, optimizer,
 
     started = time.perf_counter()
     policy.train()
-    total_rows = len(batch['action'])
-    valid = ~batch['action_is_pad'] if 'action_is_pad' in batch else None
-    denominator = int(valid.sum()) if valid is not None else total_rows
-    total_loss = 0.0
-    for start in range(0, total_rows, microbatch_size):
-        stop = min(start + microbatch_size, total_rows)
-        def slice_batch(value):
-            if isinstance(value, torch.Tensor) and value.ndim > 0 and value.shape[0] == total_rows:
-                return value[start:stop]
-            if isinstance(value, (list, tuple)) and len(value) == total_rows:
-                return value[start:stop]
-            return value
-
-        piece = {key: slice_batch(value) for key, value in batch.items()}
-        count = int(valid[start:stop].sum()) if valid is not None else stop - start
+    parts = _batch_parts(batch, microbatch_size)
+    preprocess = batch.preprocessor if isinstance(batch, Microbatches) else None
+    # Grouped loader inputs are still on CPU. A single already-processed batch
+    # needs no count or weighting because it defines the entire optimizer step.
+    if len(parts) == 1:
+        weights = (1.,)
+    else:
+        counts = [int((~piece['action_is_pad']).sum()) if 'action_is_pad' in piece else len(piece['action'])
+                  for piece in parts]
+        denominator = max(sum(counts), 1)
+        weights = [count / denominator for count in counts]
+    total_loss = None
+    for raw, weight in zip(parts, weights):
+        piece = preprocess(raw) if preprocess is not None else raw
         with accelerator.autocast():
-            loss, _ = policy(piece)
-        weight = count / max(denominator, 1)
+            loss, _ = policy(piece, scalar_metrics=False)
         accelerator.backward(loss * weight)
-        total_loss += loss.detach().item() * weight
+        value = loss.detach().to(torch.float64) * weight
+        total_loss = value if total_loss is None else total_loss + value
+        del piece, loss
     norm = accelerator.clip_grad_norm_(policy.parameters(), grad_clip_norm if grad_clip_norm > 0 else float('inf'))
     with lock if lock is not None else nullcontext():
         optimizer.step()
@@ -44,11 +99,12 @@ def update_accumulated(microbatch_size, metrics, policy, batch, optimizer,
     if lr_scheduler is not None:
         lr_scheduler.step()
     accelerator.unwrap_model(policy, keep_fp32_wrapper=True).update()
-    metrics.loss = total_loss
-    metrics.grad_norm = norm.item()
+    loss_value, grad_norm = torch.stack((total_loss, norm.detach().to(total_loss))).cpu().tolist()
+    metrics.loss = loss_value
+    metrics.grad_norm = grad_norm
     metrics.lr = optimizer.param_groups[0]['lr']
     metrics.update_s = time.perf_counter() - started
-    return metrics, {'velocity_loss': total_loss}
+    return metrics, {'velocity_loss': loss_value}
 
 
 @parser.wrap()
@@ -74,8 +130,12 @@ def run(config: TrainPipelineConfig):
 
     def processors(policy_cfg, pretrained_path=None, **kwargs):
         if isinstance(policy_cfg, SimVLAConfig) and pretrained_path is None:
-            return make_simvla_pre_post_processors(policy_cfg, kwargs.get('dataset_stats'))
-        return original_processors(policy_cfg=policy_cfg, pretrained_path=pretrained_path, **kwargs)
+            pre, post = make_simvla_pre_post_processors(policy_cfg, kwargs.get('dataset_stats'))
+        else:
+            pre, post = original_processors(policy_cfg=policy_cfg, pretrained_path=pretrained_path, **kwargs)
+        if policy.gradient_accumulation_steps > 1:
+            pre = _DeferredPreprocessor(pre)
+        return pre, post
 
     def accumulated_batches(loader):
         batches = original_cycle(loader)
@@ -84,24 +144,25 @@ def run(config: TrainPipelineConfig):
             yield from batches
             return
         while group := tuple(islice(batches, count)):
-            combined = {}
-            for key, sample in group[0].items():
-                values = [batch[key] for batch in group]
-                combined[key] = torch.cat(values) if isinstance(sample, torch.Tensor) else [item for value in values for item in value]
-            yield combined
+            yield Microbatches(group)
+
+    class SimVLAAccelerator(Accelerator):
+        def prepare_data_loader(self, data_loader, device_placement=None, **kwargs):
+            if policy.gradient_accumulation_steps > 1:
+                device_placement = False
+            return super().prepare_data_loader(data_loader, device_placement=device_placement, **kwargs)
 
     device = torch.device(policy.device)
     if device.type not in ('cpu', 'cuda'):
         raise ValueError('SimVLA training supports CPU or CUDA')
     if device.type == 'cuda' and policy.precision == 'bf16' and not torch.cuda.is_bf16_supported():
         raise ValueError('SimVLA BF16 requires CUDA BF16 support')
-    accelerator = Accelerator(cpu=device.type == 'cpu', step_scheduler_with_optimizer=False)
+    accelerator = SimVLAAccelerator(cpu=device.type == 'cpu', step_scheduler_with_optimizer=False)
     if accelerator.num_processes != 1:
         raise ValueError('Use one trainer process for this SimVLA launcher')
     if device.type == 'cuda':
         torch.cuda.reset_peak_memory_stats()
-    update = trainer.update_policy if policy.gradient_accumulation_steps == 1 else partial(
-        update_accumulated, config.batch_size)
+    update = partial(update_accumulated, config.batch_size)
     # LeRobot 0.4.1's model/processor factories lack third-party dispatch.
     # Bind only these in-memory references for the lifetime of this CLI run.
     with patch.object(factory, 'get_policy_class', get_policy_class), \

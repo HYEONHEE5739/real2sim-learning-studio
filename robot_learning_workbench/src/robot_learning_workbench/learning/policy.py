@@ -38,11 +38,22 @@ def make_policy_config(name, *, variant=None):
 
 
 def fork_policy_bundle(bundle):
-    from copy import deepcopy
+    from copy import copy, deepcopy
 
     policy, pre, post, record, contract = bundle
     fork = getattr(policy, 'fork_for_rollout', None)
-    return (fork(), deepcopy(pre), deepcopy(post), record, contract) if fork else deepcopy(bundle)
+    if fork:
+        replica = fork()
+    elif not getattr(policy, 'training', True) and type(policy).__module__ in (
+            'lerobot.policies.act.modeling_act', 'lerobot.policies.smolvla.modeling_smolvla'):
+        # These pinned official policies keep rollout state on the wrapper.
+        replica = copy(policy)
+        if hasattr(policy, 'temporal_ensembler'):
+            replica.temporal_ensembler = copy(policy.temporal_ensembler)
+        replica.reset()
+    else:
+        return deepcopy(bundle)
+    return replica, deepcopy(pre), deepcopy(post), record, contract
 
 
 def _training_config(config,*,config_path=None,validate=True,features=False):
@@ -308,13 +319,15 @@ def predict(policy,pre,post,batch: dict,*,timing=None):
             result=action.detach().cpu().numpy()
         else:
             index = timing.benchmark.watch_cuda(getattr(getattr(policy, 'config', None), 'device', None))
-            synchronize = None if index is None else lambda: torch.cuda.synchronize(index)
-            with timing.measure('preprocessing', synchronize=synchronize):
+            with timing.measure('preprocessing'):
                 inputs = pre(batch)
             depth = action_queue_depth(policy)
             stage = 'action_selection_unknown' if depth is None else 'queued_action' if depth else 'model_forward'
-            with timing.measure(stage, synchronize=synchronize):
+            completed = torch.cuda.Event() if index is not None and stage == 'model_forward' else None
+            with timing.measure(stage, synchronize=completed.synchronize if completed is not None else None):
                 action = policy.select_action(inputs)
+                if completed is not None:
+                    completed.record(torch.cuda.current_stream(index))
             with timing.measure('postprocessing'):
                 result = post(action).detach().cpu().numpy()
     if result.ndim!=2 or result.dtype.kind not in 'fiu' or not np.isfinite(result).all():raise ValueError('Finite batched official Policy output required')
@@ -328,14 +341,18 @@ def infer(policy,pre,post,batch: dict,*,contract: dict,limits=None,timing=None):
     except ValueError as error:raise ActionRejected(str(error),action_diagnostics(result)) from error
 
 
+def inference_device(plan):
+    """An explicit inference preference, independent of the training device."""
+    execution = plan.effective_settings['execution']
+    return execution.get('inference_device', plan.input_documents.get('policy_config', {}).get('inference_device', 'cpu'))
+
+
 def policy_inputs(plan,urdf_sha256):
     """Explicit live IO binding; external official Policies need no owned manifest."""
     from ..recipe import _plain
     from ..data.recording import policy_joint_contract
 
-    policy_config=plan.input_documents.get('policy_config',{})
-    device=policy_config.get('inference_device','cpu') if policy_config.get('type')=='simvla' else 'cpu'
-    policy,pre,post,record=load_policy(plan.resolved_inputs['policy']['path'],device=device)
+    policy,pre,post,record=load_policy(plan.resolved_inputs['policy']['path'],device=inference_device(plan))
     if (hasattr(policy.config,'tokenizer_max_length') or hasattr(policy.config,'vlm_model_name') or hasattr(policy.config,'tokenizer_assets_repo')) and not plan.effective_settings['execution'].get('task_instruction'):raise DataError('POLICY_INCOMPATIBLE','task_instruction','Language-conditioned Policy needs explicit instruction')
     contract=record.get('control_contract') or _plain(plan.input_documents.get('policy_contract'))
     expected=dict(schema_version=1,scene_identity=_plain(plan.scene_identity),calibration_sha256=digest(_plain(plan.scene.calibration)),robot_model_sha256=urdf_sha256,

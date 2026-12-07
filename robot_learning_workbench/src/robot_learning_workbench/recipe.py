@@ -6,6 +6,7 @@ from types import MappingProxyType
 import hashlib
 import json
 import math
+import re
 import yaml
 
 
@@ -107,9 +108,9 @@ _EXEC={
  'teleoperation':({'mode'},{'max_frames','gripper_target_rad','max_gripper_delta_raw'}),
  'source':(set(),{'single_task','episodes','num_episodes','resume','env_num','num_envs','headless','episode_time_s','reset_time_s','device_effective_enabled'}),'annotation':({'mode'},{'env_num','num_envs','headless'}),
  'datagen':({'max_attempts','seed'},{'target_successes','num_episodes','resume','env_num','num_envs','headless','max_episode_steps','mimic_object','mimic_target'}),
- 'simulation_evaluation':({'episodes','seed'},{'timeout_s','env_num','num_envs','headless','task_instruction'}),
- 'real_evaluation':({'episodes'},{'timeout_s','enable_motion','mode','task_instruction','max_frames','max_gripper_delta_raw','device_effective_enabled','max_joint_delta_rad','max_joint_speed_rad_s','inference_timeout_s'}),'train':({'mode'},set()),
- 'offline_validation':(set(),{'batch_size','max_batches'}),'convert':(set(),{'task_instruction'}),'merge':(set(),{'task_instruction'}),
+ 'simulation_evaluation':({'episodes','seed'},{'timeout_s','env_num','num_envs','headless','task_instruction','inference_device'}),
+ 'real_evaluation':({'episodes'},{'timeout_s','enable_motion','mode','task_instruction','max_frames','max_gripper_delta_raw','device_effective_enabled','max_joint_delta_rad','max_joint_speed_rad_s','inference_timeout_s','inference_device'}),'train':({'mode'},set()),
+ 'offline_validation':(set(),{'batch_size','max_batches','inference_device'}),'convert':(set(),{'task_instruction'}),'merge':(set(),{'task_instruction'}),
  'hub_upload':({'repo_type','parent_commit','private','confirm_upload'},set()),'hub_download':({'repo_type'},set()),'capture':(set(),{'episodes','mode','max_frames'}),
  'precision_calibration':({'mode'},set()),'real_sim':({'mode'},set())}
 _ROLES={'source':{'signals','metrics'},'annotation':{'signals','acceptance','metrics'},
@@ -153,6 +154,9 @@ def _validate(data,path):
             if value not in('hardware','memory'):_fail(where,'explicit hardware or memory required',path)
         elif key=='role':
             if value not in('leader','follower'):_fail(where,'explicit Leader/Follower role required',path)
+        elif key=='inference_device':
+            if not isinstance(value,str) or not re.fullmatch(r'cpu|mps|cuda(?::(?:0|[1-9][0-9]*))?',value):
+                _fail(where,'expected cpu, mps, cuda or cuda:<index>',path)
         elif key in ('episodes','target_successes','max_attempts','env_num','num_envs','num_episodes','batch_size','max_batches','max_episode_steps','max_frames','max_gripper_delta_raw'):
             if type(value) is not int or value<1:_fail(where,'positive integer required',path)
         elif key=='repo_type':
