@@ -111,12 +111,21 @@ def mujoco_display_rgb(rgb):
 
 class Renderer:
     def __init__(self,scene,root,scratch,mode=DEFAULT_MUJOCO_RENDERER):
+        from copy import deepcopy
+
         from .exporters.mjcf import export
         scene=render_scene(scene)
         self.mode=mode
         configure(mode)
         import mujoco
-        self.mj=mujoco;self.scene=scene;self.objects_by_id={o['id']:o for o in scene['objects']};self.camera_views={c['id']:c for c in scene['cameras']};self.renderers={};self.resolutions={c['id']:c['resolution']for c in scene['cameras']}
+        self.mj = mujoco
+        self.scene = scene
+        # Geometry checks use the compiled snapshot, even as observation poses change.
+        self._compiled_assets = deepcopy(scene['assets'])
+        self.objects_by_id = {obj['id']: deepcopy(obj) for obj in scene['objects']}
+        self.camera_views = {camera['id']: camera for camera in scene['cameras']}
+        self.renderers = {}
+        self.resolutions = {camera['id']: camera['resolution'] for camera in scene['cameras']}
         scratch=Path(scratch);scratch.mkdir(parents=True,exist_ok=True)
         self.root=root;self.scratch=scratch
         from .cameras import pinhole_scene
@@ -132,7 +141,7 @@ class Renderer:
         from .calibration.geometry import parts
         from .exporters.mjcf import material_parameters
         scene=render_scene(scene,copy_static=False)
-        if scene['assets']!=self.scene['assets']:raise ValueError('Renderer geometry changed; recompile explicitly')
+        if scene['assets']!=self._compiled_assets:raise ValueError('Renderer geometry changed; recompile explicitly')
         if {o['id']for o in scene['objects']}!=set(self.objects_by_id):raise ValueError('Renderer objects changed; recompile explicitly')
         resized=False
         for obj in scene['objects']:
@@ -179,6 +188,7 @@ class Renderer:
             self.model.cam_intrinsic[cid]=mujoco_intrinsics(k, (w, h))
         self.camera_views={c['id']:c for c in scene['cameras']}
         self.mj.mj_forward(self.model,self.data)
+        self.scene = scene
 
     def _body_pose(self,name,pose):
         from .scene import transform

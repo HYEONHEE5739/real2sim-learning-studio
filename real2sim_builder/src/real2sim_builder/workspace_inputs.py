@@ -7,7 +7,7 @@ from .editing import PROTECTED, apply
 from .files import read, sha, write
 from .object_assets import instance_operation
 from .scene import local_path
-from .submission_compiler import owned_file
+from .submission_compiler import apply_device_side_intrinsics, owned_file
 
 
 def captured_robot(candidate,images,*,scene=None):

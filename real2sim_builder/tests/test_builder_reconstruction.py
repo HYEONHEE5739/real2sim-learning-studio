@@ -72,3 +72,72 @@ def test_independent_evaluate_uses_a_fresh_holdout_once(tmp_path, monkeypatch):
     assert report['passed'] and report['independent_verification'], report
     report, _ = validate_scene(project, scene, None, tmp_path/'repeat', policy='independent')
     assert not report['passed'] and report['final_independent_test'] == 'FAILED'
+
+
+def test_mujoco_validation_uses_current_camera_pose_for_each_observations_landmarks(tmp_path, monkeypatch):
+    from copy import deepcopy
+    import numpy as np
+    from real2sim_builder import validation
+    from real2sim_builder.calibration.camera import project_point
+    from real2sim_builder.files import digest, sha
+    from real2sim_builder.reconstruction import validate_scene
+    from real2sim_builder.rendering import Renderer
+    from real2sim_builder.scene import camera_calibration_signature, world_pose
+    from test_builder_export import legacy_scene
+
+    project = Project.create(tmp_path, 'multiview validation')
+    scene = legacy_scene()
+    camera = scene['cameras'][0]
+    evidence = project.read_evidence(resolve=False)
+    expected_poses = {}
+    fresh_images = {}
+    pixels = []
+    for index, offset in enumerate((0., .12)):
+        identity = f'pose_{index}'
+        posed = deepcopy(scene)
+        posed_camera = posed['cameras'][0]
+        posed_camera['pose']['value'][0][3] += offset
+        pose = posed_camera['pose']['value']
+        expected_poses[identity] = pose
+        with Renderer(posed, project.root, tmp_path / identity) as fresh:
+            fresh_images[identity] = fresh.rgb('side')
+        path = project.root / 'input' / (identity + '.png')
+        Image.fromarray(fresh_images[identity]).save(path)
+        image = {'id': identity, 'scene_state_id': 'layout', 'group_id': identity, 'camera': 'side',
+                 'camera_type': 'side', 'role': 'scene_photo', 'split': 'train', 'eligible': True,
+                 'resolution': camera['resolution'], 'path': path.relative_to(project.root).as_posix(),
+                 'sha256': sha(path)}
+        evidence['images'].append(image)
+        scene.setdefault('view_registrations', {})[identity] = {
+            'camera': 'side', 'camera_type': 'side', 'scene_state_id': 'layout',
+            'source_image_sha256': image['sha256'], 'image_record_sha256': digest(image, compact=False),
+            'camera_signature': camera_calibration_signature(scene, camera),
+            'T_world_camera': pose, 'status': 'REGISTERED_ESTIMATED', 'calibration_evidence': ['synthetic fixture'],
+        }
+        point = {'object': 'block', 'camera': 'side', 'observation': identity, 'point_m': [0., 0., .03]}
+        uv, depth = project_point(posed, posed_camera, point)
+        assert depth > 0
+        pixels.append(uv)
+        evidence['landmarks'].append({**point, 'uv': uv.tolist()})
+    project.write_evidence(evidence)
+    assert np.linalg.norm(pixels[1] - pixels[0]) > 5
+
+    actual_poses = {}
+    paired_diagnostics = validation.paired_diagnostics
+
+    def record_pose(project, image, real, sim, folder, posed_scene, engine):
+        actual_poses[image['id']] = world_pose(posed_scene, posed_scene['cameras'][0])
+        return paired_diagnostics(project, image, real, sim, folder, posed_scene, engine)
+
+    monkeypatch.setattr(validation, 'paired_diagnostics', record_pose)
+    with Renderer(scene, project.root, tmp_path / 'default') as renderer:
+        report, rendered = validate_scene(project, scene, renderer, tmp_path / 'review', policy='review')
+
+    assert [row['observation'] for row in report['images']] == list(expected_poses)
+    for row in report['images']:
+        identity = row['observation']
+        np.testing.assert_array_equal(rendered[row['image']], fresh_images[identity])
+        block = next(obj for obj in row['objects'] if obj['object'] == 'block')
+        assert block['landmark_count'] == 1
+        assert block['landmark_rmse_px'] < 1e-8, identity
+        np.testing.assert_allclose(actual_poses[identity], expected_poses[identity], rtol=0, atol=1e-12)
