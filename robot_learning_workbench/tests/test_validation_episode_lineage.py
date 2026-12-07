@@ -19,7 +19,7 @@ from robot_learning_workbench.learning import validate
 ROOT=Path(__file__).resolve().parents[2]
 
 
-def _write_native(path,execution):
+def _write_native(path,execution,*,metadata=None):
     import torch
     with native.NativeRun(path,copy.deepcopy(execution))as owner:
         for number in range(2):
@@ -30,7 +30,7 @@ def _write_native(path,execution):
                 'obs':{'policy':{'joint_pos':q},'timestamp':torch.arange(3,dtype=torch.float64).reshape(-1,1)/30},
                 'joint_targets':q+.25}
             episode.success=True;identifier='ep'+str(number)
-            segment.write_episode(episode,episode_id=identifier)
+            segment.write_episode(episode,episode_id=identifier,metadata=metadata)
             segment.record_attempt(claim,status='success',episode_id=identifier);segment.commit()
     return native.load_catalog(path)
 
@@ -81,7 +81,7 @@ def _evaluate(monkeypatch,tmp_path,training,validation,*,external=False,checkpoi
     if checkpoint is not None:
         from robot_learning_workbench.learning.policy import checkpoint_record
         record=checkpoint_record(checkpoint)
-    monkeypatch.setattr(validate,'load_policy',lambda *args:(policy,None,None,record))
+    monkeypatch.setattr(validate,'load_policy',lambda *args,**kwargs:(policy,None,None,record))
     import robot_learning_workbench.recipe as recipe
     monkeypatch.setattr(recipe,'verify_prepared_inputs',lambda plan:None)
     calls=[]
@@ -92,6 +92,25 @@ def _evaluate(monkeypatch,tmp_path,training,validation,*,external=False,checkpoi
         'policy':{'path':'inference-is-replaced'}},output_path=tmp_path/'validation',
         effective_settings={'execution':{'max_batches':1,'batch_size':1}})
     return plan,calls
+
+
+@pytest.mark.parametrize('evidence',[
+    {'source_lineage':[{'dataset_id':'source-run','episode_id':'original-demo'}]},
+    {'source_session_id':'source-session'},
+])
+def test_distinct_datagen_episodes_with_shared_ancestry_are_blocked(tmp_path,monkeypatch,lineage_data,evidence):
+    execution=copy.deepcopy(lineage_data['original_native'].execution)
+    execution['stage']='datagen'
+    left=_write_native(tmp_path/'generated-a',execution,metadata=evidence)
+    right=_write_native(tmp_path/'generated-b',execution,metadata=evidence)
+    training=lerobot.materialize(left,tmp_path/'train-derived',task='pick red cube')
+    validation=lerobot.materialize(right,tmp_path/'val-derived',task='pick red cube')
+    assert _origin(training)['episode_uid']!=_origin(validation)['episode_uid']
+    plan,calls=_evaluate(monkeypatch,tmp_path,training,validation)
+    with pytest.raises(native.DataError) as error:
+        validate.evaluate(plan,events=lambda _:None,commands=lambda:())
+    assert error.value.code=='DATA_LEAKAGE'
+    assert calls==[]
 
 
 @pytest.mark.parametrize('variant',['hardlink','copy','trim','repeat_export','official_rematerialize'])

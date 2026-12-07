@@ -3,34 +3,37 @@
 https://doc.qt.io/qt-6.11/qprocess.html
 """
 import json
-from PyQt6.QtCore import QObject,QProcess,pyqtSignal
+from PyQt6.QtCore import QCoreApplication,QObject,QProcess,QTimer,pyqtSignal,pyqtSlot
+
+
+from .operations import read_only_operation
 
 
 class BackendJob(QObject):
     finished=pyqtSignal(object)
     log=pyqtSignal(str)
     def __init__(self,python,parent=None):
-        super().__init__(parent);self.python=python;self.process=QProcess(self);self.buffer=bytearray()
-        self.process.readyReadStandardOutput.connect(lambda:self.buffer.extend(bytes(self.process.readAllStandardOutput())))
-        self.process.readyReadStandardError.connect(lambda:self.log.emit(bytes(self.process.readAllStandardError()).decode(errors='replace')))
+        super().__init__(parent);self.python=python;self.process=QProcess(self);self.buffer=bytearray();self.read_only=False
+        self.process.readyReadStandardOutput.connect(self.read_stdout)
+        self.process.readyReadStandardError.connect(self.read_stderr)
         self.process.finished.connect(self.done)
         self.process.errorOccurred.connect(self.failed)
+
+    @pyqtSlot()
+    def read_stdout(self):
+        self.buffer.extend(bytes(self.process.readAllStandardOutput()))
+
+    @pyqtSlot()
+    def read_stderr(self):
+        self.log.emit(bytes(self.process.readAllStandardError()).decode(errors='replace'))
     def failed(self,error):
         message=self.process.errorString();self.log.emit(message)
         if error==QProcess.ProcessError.FailedToStart:self.finished.emit({'ok':False,'error':{'message':message}})
     def start(self,operation,**arguments):
         if self.process.state()!=QProcess.ProcessState.NotRunning:raise RuntimeError('이 작업이 끝난 뒤 다시 실행하세요')
+        self.read_only=read_only_operation(operation,arguments)
         from PyQt6.QtCore import QProcessEnvironment
         env=QProcessEnvironment.systemEnvironment()
-        if operation=='object_library':
-            from real2sim_builder.project import Project
-            from real2sim_builder.files import workspace_runtime
-            source=workspace_runtime(Project(arguments['project'],read_only=True).root,'physics').get('source')
-            if source:
-                import os
-                from pathlib import Path
-                env.insert('PYTHONPATH',str(source)+os.pathsep+env.value('PYTHONPATH'))
-                env.insert('LD_LIBRARY_PATH',str(Path(source)/'bin')+os.pathsep+env.value('LD_LIBRARY_PATH'))
         if operation=='hub_resolve':env.insert('HF_HUB_OFFLINE','0')
         self.process.setProcessEnvironment(env)
         self.buffer.clear();self.process.start(self.python,['-B','-m','robot_learning_workbench.ui.operations'])
@@ -43,3 +46,25 @@ class BackendJob(QObject):
         self.finished.emit(result)
     def stop(self):
         if self.process.state()!=QProcess.ProcessState.NotRunning:self.process.terminate()
+
+    def retire(self, cleanup=None):
+        """Give disposable read jobs time to exit after their dialog closes."""
+        if getattr(self,'retired',False):return
+        self.retired=True
+        self.finished.disconnect()
+        if self.process.state()==QProcess.ProcessState.NotRunning:
+            if cleanup is not None:cleanup()
+            self.deleteLater()
+            return
+        self.setParent(QCoreApplication.instance())
+
+        def completed(_):
+            if cleanup is not None:cleanup()
+            self.deleteLater()
+
+        self.finished.connect(completed)
+        timer=QTimer(self)
+        timer.setSingleShot(True)
+        timer.timeout.connect(self.process.kill)
+        timer.start(1000)
+        self.stop()

@@ -3,13 +3,12 @@
 No array serializer, Dataset index, per-Episode descriptor or legacy-format reader.
 Isaac Lab 2.3 EpisodeData/handler are imported only when their data API is needed.
 """
+from contextlib import ExitStack, contextmanager, nullcontext
+from collections import Counter
 from dataclasses import dataclass
-from collections.abc import Mapping
 from pathlib import Path
-import base64
 import hashlib
 import json
-import gzip
 import os
 import re
 import shutil
@@ -17,83 +16,11 @@ import uuid
 import h5py
 import numpy as np
 
-
-class DataError(ValueError):
-    def __init__(self,code,field,reason,effect='not_started'):
-        self.code=code;self.message=f'{field}: {reason}';self.effect=effect
-        self.issues=({'field':field,'reason':reason},)
-        super().__init__(self.message)
-
-
-def plain(v):
-    if isinstance(v,Mapping):return {k:plain(x) for k,x in v.items()}
-    if isinstance(v,(tuple,list)):return [plain(x) for x in v]
-    if isinstance(v,np.ndarray):
-        if v.dtype.hasobject:return {'dtype':v.dtype.str,'shape':list(v.shape),'values':[plain(x) for x in v.flat]}
-        return {'dtype':v.dtype.str,'shape':list(v.shape),'base64':base64.b64encode(v.tobytes()).decode()}
-    if isinstance(v,np.generic):return plain(v.item())
-    if isinstance(v,bytes):return {'bytes_base64':base64.b64encode(v).decode()}
-    if isinstance(v,Path):return str(v)
-    return v
-
-
-def encoded(v):return json.dumps(plain(v),sort_keys=True,separators=(',',':'),allow_nan=False).encode()
-def digest(v):return hashlib.sha256(encoded(v)).hexdigest()
-def link_or_copy_verified(source,target,expected):
-    import errno,shutil
-    try:
-        os.link(source,target)
-    except OSError as error:
-        if error.errno not in (errno.EXDEV,errno.EOPNOTSUPP,errno.EPERM,errno.EMLINK):raise
-        with open(source,'rb') as src,open(target,'xb') as dst:
-            shutil.copyfileobj(src,dst)
-    if file_sha256(target)!=expected:
-        raise DataError('INPUT_CHANGED',str(source),'Copied input hash changed')
-
-
-def file_sha256(path):
-    h=hashlib.sha256()
-    with Path(path).open('rb') as f:
-        for block in iter(lambda:f.read(4*1024*1024),b''):h.update(block)
-    return h.hexdigest()
-
-
-def decode_json(raw):
-    def pairs(rows):
-        d={}
-        for k,v in rows:
-            if k in d:raise DataError('DATA_INVALID','JSON','duplicate key')
-            d[k]=v
-        return d
-    value=json.loads(raw,object_pairs_hook=pairs);encoded(value);return value
-
-
-def read_json(path):
-    try:
-        raw=Path(path).read_bytes()
-        if str(path).endswith('.gz'):raw=gzip.decompress(raw)
-        return decode_json(raw)
-    except (OSError,ValueError) as exc:raise DataError('DATA_INVALID',str(path),str(exc)) from exc
-
-
-def _sync(directory):
-    fd=os.open(directory,os.O_RDONLY)
-    try:os.fsync(fd)
-    finally:os.close(fd)
-
-
-def atomic_json(path,value,*,exclusive=False):
-    path=Path(path);raw=encoded(value)
-    if path.suffix=='.gz':raw=gzip.compress(raw,mtime=0)
-    if exclusive:
-        with path.open('xb') as f:f.write(raw);f.flush();os.fsync(f.fileno())
-    else:
-        tmp=path.with_name(path.name+'.'+uuid.uuid4().hex+'.tmp')
-        try:
-            with tmp.open('xb') as f:f.write(raw);f.flush();os.fsync(f.fileno())
-            os.replace(tmp,path)
-        finally:tmp.unlink(missing_ok=True)
-    _sync(path.parent)
+from .io_primitives import (
+    DataError, atomic_json, decode_json, digest, encoded, file_sha256,
+    link_or_copy_verified, plain, read_json, sync_directory as _sync,
+    write_atomic_bytes,
+)
 
 
 def _id(value):
@@ -162,6 +89,10 @@ def load_catalog(path,*,expected=None):
     if (root/'meta/info.json').is_file():
         from .lerobot import lerobot_catalog
         return lerobot_catalog(root,expected=expected)
+    return _load_native_catalog(root, expected=expected)
+
+
+def _load_native_catalog(root, *, expected=None, on_segment=None):
     record=read_json(root/'run.json')
     if record.get('kind')!='native_run' or record.get('schema_version')!=1:raise DataError('SCHEMA_UNSUPPORTED','run','Native run required')
     metadata=read_json(_path(root,record['metadata_file']))
@@ -188,6 +119,8 @@ def load_catalog(path,*,expected=None):
                     p=Path(info['path'])
                     if not p.is_file() or p.stat().st_size!=info['size_bytes']:raise DataError('DATA_MISSING',str(p),'media missing/size changed')
                 rows.append(NativeEpisode(item['episode_id'],folder/'data.hdf5',key,count,item['metadata'],media,root))
+        if on_segment is not None:
+            on_segment(folder.name, meta)
     identity=DatasetIdentity(record['dataset_id'],digest({'run':{k:v for k,v in record.items() if k!='closed'},'segments':metas,'metadata':metadata}))
     if expected is not None and identity!=expected:raise DataError('INPUT_CHANGED',str(root),'Native metadata identity changed')
     return Catalog(root,identity,tuple(rows),record['execution'],metadata=metadata)
@@ -197,11 +130,21 @@ def mimic_episodes(catalog):
     return tuple(sorted(catalog.episodes,key=lambda e:e.metadata['pool_key']))
 
 
-def read_array(episode,name,*,frames=True):
+@contextmanager
+def episode_group(episode):
+    """Keep one official file open for the lifetime of a Native episode read."""
+    if episode.format != 'isaac_hdf5':
+        yield None
+        return
+    with h5py.File(episode.file, 'r') as file:
+        yield file['data/'+episode.key]
+
+
+def read_array(episode,name,*,frames=True,group=None):
     """Bounded official HDF5 hyperslab, avoiding a full Episode tensor copy for export."""
     if episode.format!='isaac_hdf5':raise DataError('DATA_INVALID','format','HDF5 array path required')
-    with h5py.File(episode.file,'r') as f:
-        d=f['data/'+episode.key+'/'+name]
+    with episode_group(episode) if group is None else nullcontext(group) as opened:
+        d=opened[name]
         return d[episode.start:episode.stop if episode.stop is not None else episode.num_frames] if frames else d[()]
 
 
@@ -213,6 +156,23 @@ def share_file(source,target,*,independent=False):
         except OSError as exc:raise DataError('SHARING_UNAVAILABLE',str(source),'same-filesystem hardlink required; request independent copy explicitly') from exc
 
 
+def _media_header(source, camera, count):
+    import av
+
+    try:
+        with av.open(str(source)) as container:
+            if not container.streams.video:
+                raise DataError('DATA_INVALID', camera, 'finalized video stream required')
+            stream = container.streams.video[0]
+            if stream.frames != count:
+                raise DataError('DATA_INVALID', camera, 'finalized video/frame count mismatch')
+            if not stream.average_rate or stream.average_rate <= 0 or min(stream.height, stream.width) <= 0:
+                raise DataError('DATA_INVALID', camera, 'positive video FPS and dimensions required')
+            return {'frames': count, 'fps': str(stream.average_rate), 'shape': [stream.height, stream.width, 3]}
+    except (av.error.FFmpegError, OSError) as exc:
+        raise DataError('DATA_INVALID', camera, 'could not open finalized video') from exc
+
+
 @dataclass(frozen=True)
 class PublishedSegment:
     path:Path
@@ -220,24 +180,96 @@ class PublishedSegment:
     published:bool=True
 
 
+class _PublicationIndex:
+    """Writer-local state derived only from verified, durably published segments."""
+
+    def __init__(self, record, metadata):
+        self.dataset_id = record['dataset_id']
+        prefix = (b'{"metadata":' + encoded(metadata)
+                  + b',"run":' + encoded({k:v for k,v in record.items() if k!='closed'})
+                  + b',"segments":[')
+        self.pending = {}
+        self.hasher = hashlib.sha256(prefix)
+        self.last = None
+        self.episodes = {}
+        self.attempts = set()
+        self.outcomes = Counter()
+        self.categories = Counter()
+
+    def record_attempt(self, row):
+        if row['attempt'] in self.attempts:
+            raise DataError('DATA_INVALID','attempts','duplicate attempt history')
+        self.attempts.add(row['attempt'])
+        self.outcomes[row['status']] += 1
+        category = row.get('diagnostics', {}).get('category')
+        if category in ('initial_state_satisfied', 'action_safety_rejection'):
+            self.categories[category] += 1
+
+    def add(self, name, metadata):
+        self.pending[name] = encoded(metadata)
+        self.episodes.update((row['episode_id'], name) for row in metadata['episodes'].values())
+        for row in metadata['attempts']:
+            self.record_attempt(row)
+
+    def seal_before(self, earliest_open):
+        # Vector workers finish out of allocation order. Keep only the tail
+        # that could still change order as lower-ordinal segments finish.
+        for name in sorted(self.pending):
+            if earliest_open is not None and name >= earliest_open:
+                break
+            if self.last is not None:
+                self.hasher.update(b',')
+            self.hasher.update(self.pending.pop(name))
+            self.last = name
+
+    @property
+    def identity(self):
+        hasher = self.hasher.copy()
+        for i, name in enumerate(sorted(self.pending)):
+            if i or self.last is not None:
+                hasher.update(b',')
+            hasher.update(self.pending[name])
+        hasher.update(b']}')
+        return DatasetIdentity(self.dataset_id, hasher.hexdigest())
+
+
 class NativeRun:
     """Own the lifetime of immutable official files, not an Episode serialization API."""
     def __init__(self,output,execution,*,metadata=None,append=False):
         import fcntl
         self.root=Path(output).resolve();self.execution=read_execution=plain(execution)
+        self._publications = None
         if execution.get('stage') not in ('source','annotation','datagen','simulation_evaluation','real_evaluation','teleoperation'):raise DataError('DATA_INVALID','execution.stage','recording stage required')
         if append:
             self._append_existing(metadata)
             return
         try:self.root.mkdir(parents=True,exist_ok=False)
         except FileExistsError as exc:raise DataError('OUTPUT_EXISTS',str(output),'new output required') from exc
-        self._lock=(self.root/'.writer.lock').open('xb');fcntl.flock(self._lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        for name in ('segments','.staging','.claims','attempts'):(self.root/name).mkdir()
-        self.metadata=plain(metadata or {})
-        atomic_json(self.root/'provenance.json.gz',self.metadata,exclusive=True)
-        self.record={'kind':'native_run','schema_version':1,'dataset_id':uuid.uuid4().hex,'execution':read_execution,'closed':False,'metadata_file':'provenance.json.gz'}
-        atomic_json(self.root/'run.json',self.record,exclusive=True)
+        self._lock = (self.root / '.writer.lock').open('xb')
+        try:
+            fcntl.flock(self._lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            for name in ('segments', '.staging', '.claims', 'attempts'):
+                (self.root / name).mkdir()
+            self.metadata = plain(metadata or {})
+            atomic_json(self.root / 'provenance.json.gz', self.metadata, exclusive=True)
+            self.record = {'kind': 'native_run', 'schema_version': 1, 'dataset_id': uuid.uuid4().hex,
+                           'execution': read_execution, 'closed': False, 'metadata_file': 'provenance.json.gz'}
+            atomic_json(self.root / 'run.json', self.record, exclusive=True)
+        except BaseException:
+            self._lock.close()
+            raise
         self._pending=[];self._ordinal=0;self._episode_ordinal=0;self._episode_ids=set();self._closed=False
+
+    def publication_index(self):
+        if self._publications is None:
+            index = _PublicationIndex(self.record, self.metadata)
+            _load_native_catalog(self.root, on_segment=index.add)
+            for row in _interrupted_attempts(self.root):
+                index.record_attempt(row)
+            self._publications = index
+        first_open = min((Path(segment.claim['target']).name for segment in self._pending), default=None)
+        self._publications.seal_before(first_open)
+        return self._publications
 
     def _append_existing(self,metadata):
         """Explicit same-path continuation; never reopen a published HDF5 file."""
@@ -299,8 +331,9 @@ class NativeRun:
     def close(self):
         if self._closed:return
         try:
-            for segment in self._pending:
-                if not segment.published:segment.abort()
+            with ExitStack() as pending:
+                for segment in self._pending:
+                    pending.callback(segment.abort)
             self.record['closed']=True;atomic_json(self.root/'run.json',self.record)
         finally:self._lock.close();self._closed=True
 
@@ -335,10 +368,12 @@ class NativeSegment:
         if self.closed or self.failed:raise DataError('DATA_INVALID','segment','not writable')
         episode_id=_id(episode_id or uuid.uuid4().hex)
         if episode_id in self.owner._episode_ids:raise DataError('EPISODE_CONFLICT',episode_id,'duplicate run Episode identity')
+        key = f'demo_{self.handler.demo_count}'
+        media_folder = self.folder / 'media' / key
         try:
             episode.pre_export()
             if 'actions' not in episode.data or len(episode.data['actions'])<1:raise DataError('DATA_INVALID','actions','nonempty official actions required')
-            count=len(episode.data['actions']);key=f'demo_{self.handler.demo_count}'
+            count=len(episode.data['actions'])
             def lengths(data,prefix=''):
                 for name,value in data.items():
                     field=prefix+name
@@ -346,24 +381,27 @@ class NativeSegment:
                     elif field.split('/')[0] in ('actions','joint_targets','obs','states','collection','ik') and (not hasattr(value,'shape') or not value.shape or value.shape[0]!=count):
                         raise DataError('DATA_INVALID',field,'known time-series count mismatch')
             lengths(episode.data)
-            self.handler.write_episode(episode)  # Installed official gzip/Tensor implementation.
-            stored={}
-            for camera,item in (media or {}).items():
-                _id(camera);info={'path':str(item)} if isinstance(item,(str,Path)) else dict(item)
-                source=Path(info['path']);target=self.folder/'media'/key/(camera+'.mp4')
-                import av
-                with av.open(str(source)) as container:
-                    stream=container.streams.video[0]
-                    if stream.frames!=count:raise DataError('DATA_INVALID',camera,'finalized video/frame count mismatch')
-                    header={'frames':count,'fps':str(stream.average_rate),'shape':[stream.height,stream.width,3]}
-                share_file(source,target,independent=independent_media)
-                stored[camera]={**header,'path':target.relative_to(self.folder).as_posix(),'size_bytes':target.stat().st_size}
             ep_metadata={'pool_key':f'demo_{self.owner._episode_ordinal}','official_success':episode.success,**plain(metadata or {})}
+            sources = {}
+            for camera, item in (media or {}).items():
+                _id(camera)
+                source = Path(item if isinstance(item, (str, Path)) else item['path'])
+                sources[camera] = (source, _media_header(source, camera, count))
+            stored = {}
+            for camera, (source, header) in sources.items():
+                target = media_folder / (camera + '.mp4')
+                share_file(source, target, independent=independent_media)
+                stored[camera] = {**header, 'path': target.relative_to(self.folder).as_posix(),
+                                  'size_bytes': target.stat().st_size}
+            self.handler.write_episode(episode)  # Installed official gzip/Tensor implementation.
             self.owner._episode_ordinal+=1
             self.owner._episode_ids.add(episode_id)
             self.rows[key]={'episode_id':episode_id,'num_frames':count,'metadata':ep_metadata,'media':stored}
             return key  # Pending, never a completion acknowledgement.
-        except BaseException:self.failed=True;raise
+        except BaseException:
+            self.failed = True
+            shutil.rmtree(media_folder, ignore_errors=True)
+            raise
 
     def commit(self):
         if self.published:return self.result
@@ -386,7 +424,13 @@ class NativeSegment:
             refs=tuple(NativeEpisode(row['episode_id'],target/'data.hdf5',key,row['num_frames'],row['metadata'],
                        {camera:{**info,'path':str(target/info['path'])} for camera,info in row['media'].items()},self.owner.root) for key,row in self.rows.items())
             self.result=PublishedSegment(target,refs)
-        except BaseException:self.failed=True;raise
+            self.owner._pending.remove(self)
+            if self.owner._publications is not None:
+                self.owner._publications.add(target.name, metadata)
+        except BaseException:
+            self.failed = True
+            self.owner._publications = None
+            raise
         if callback := getattr(self.owner, 'attempt_published', None):
             for row in self.attempts:
                 callback(row)
@@ -394,8 +438,14 @@ class NativeSegment:
 
     def abort(self):
         if self.published:return
-        try:self.handler.close()
-        finally:self.closed=True;self.failed=True
+        try:
+            if not self.closed:
+                self.handler.close()
+        finally:
+            self.closed = True
+            self.failed = True
+            if self in self.owner._pending:
+                self.owner._pending.remove(self)
 
     def discard_source_attempt(self, claim):
         """Remove a live Source retry before any Episode or outcome is published."""
@@ -418,27 +468,36 @@ class NativeSegment:
         _sync(intent.parent)
         attempt.unlink()
         _sync(attempt.parent)
-        owner._pending.pop()
         owner._ordinal -= 1
 
 
 def _inactive(root):
     import fcntl
+    lock = (root / '.writer.lock').open('rb')
     try:
-        lock=(root/'.writer.lock').open('rb');fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-    except BlockingIOError as exc:raise DataError('RUN_ACTIVE',str(root),'source writer is still active') from exc
-    else:return lock
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BaseException as exc:
+        lock.close()
+        if isinstance(exc, BlockingIOError):
+            raise DataError('RUN_ACTIVE', str(root), 'source writer is still active') from exc
+        raise
+    return lock
 
 
 def history(root):
     root=Path(root);rows=[]
     for path in sorted((root/'segments').glob('*/segment.json.gz')):rows.extend(read_json(path)['attempts'])
-    for path in sorted((root/'attempts').glob('*.json')):
-        row=read_json(path)
-        if row.get('state')=='interrupted_unknown':rows.append({**row,'status':'interrupted_unknown'})
+    rows.extend(_interrupted_attempts(root))
     numbers=[row['attempt'] for row in rows]
     if len(set(numbers))!=len(numbers):raise DataError('DATA_INVALID','attempts','duplicate attempt history')
     return sorted(rows,key=lambda row:row['attempt'])
+
+
+def _interrupted_attempts(root):
+    for path in sorted((root/'attempts').glob('*.json')):
+        row=read_json(path)
+        if row.get('state')=='interrupted_unknown':
+            yield {**row,'status':'interrupted_unknown'}
 
 
 def recover(root,*,acknowledge_interrupted=False):
@@ -475,18 +534,20 @@ def _validate_continuation(catalog,execution,*,allow_producer_update=False):
         if ik.get('solver')!='pinocchio_dls' or ik.get('policy')!='best_effort':raise DataError('RESUME_INCOMPATIBLE','ik','only fixed Pinocchio DLS + Best Effort continuation is supported')
         fields={'solver','policy','code_sha256','model_sha256','frame','joint_order','parameters','safety','seed_reference'}
         if not fields<=ik.keys() or any(ik[k] is None for k in fields):raise DataError('RESUME_INCOMPATIBLE','ik','complete explicit solver/code/model/frame/parameters/safety/seed binding required')
-    # A same-path append may use updated workflow orchestration, recorded per
-    # immutable producer segment. Task/IK code and every data/physics contract
-    # remain strict; historical segments are never relabeled with new code.
-    def semantic_core(value):
-        result=dict(value)
-        if allow_producer_update and 'workflow_code' in result:
-            # These shared producer helpers were moved from the same exempt
-            # concrete loops. Keep their existing class, not physics/IK/Task math.
-            orchestration={'source.py','annotation.py','datagen.py','evaluation.py','run.py','recipe.py','cli.py','native.py','recording.py','publication.py','commands.py','configuration.py','operations.py','workflow.py','recipe_editor.py','session_client.py','execution.py'}
-            result['workflow_code']={k:v for k,v in result['workflow_code'].items() if Path(k).name not in orchestration and '/ui/'not in str(k)}
-        return result
-    before=semantic_core(old);after=semantic_core(execution)
+    from .workflow_migration import compatible_workflow, same_placement_after_module_move
+
+    if not compatible_workflow(old, execution, append=allow_producer_update):
+        raise DataError('RESUME_INCOMPATIBLE', 'execution',
+                        'Changed collection contract fields: workflow_code / workflow_contract_version')
+    # Compare the remaining execution contract separately. The original records
+    # still identify their immutable producer segments through semantic_identity.
+    provenance_fields = {'workflow_code', 'workflow_contract_version'}
+    before = {key: value for key, value in old.items() if key not in provenance_fields}
+    after = {key: value for key, value in execution.items() if key not in provenance_fields}
+    if ('workflow_contract_version' not in old
+            and same_placement_after_module_move(before.get('task_code'), after.get('task_code'),
+                                                 execution.get('workflow_code', {}))):
+        before['task_code'] = after['task_code']
     # Historical Source runners only executed Placement declarations. Unused
     # registry modules used to be hashed too; dropping those does not change
     # an identical declared placement whose actual module bytes still match.
@@ -510,7 +571,13 @@ def resume_to(previous,output,execution,*,independent=False):
         if recover_unlocked(previous):raise DataError('NATIVE_STATE_UNKNOWN','resume','unresolved execution intent/attempt; explicit recovery acknowledgement required')
         run=NativeRun(output,execution,metadata=catalog.metadata)
         try:
-            producer_history=read_json(previous/'run.json').get('execution_history')
+            producer_history=list(read_json(previous/'run.json').get('execution_history', []))
+            # A recognized source move changes the current producer hash.
+            # Linked segment headers still identify the original producer.
+            old_identity=semantic_identity(old)
+            if (old_identity!=semantic_identity(execution)
+                    and not any(semantic_identity(item)==old_identity for item in producer_history)):
+                producer_history.append(old)
             if producer_history:
                 run.record['execution_history']=producer_history
                 atomic_json(run.root/'run.json',run.record)

@@ -1,6 +1,8 @@
 """Existing Builder cameras responsibilities; authoring schemas unchanged."""
 from pathlib import Path
+from collections import OrderedDict
 from functools import lru_cache
+from threading import Lock
 import numpy as np
 from .scene import world_pose
 
@@ -342,14 +344,42 @@ def project_pixels(camera,points):
     return projected[:,:2]/projected[:,2:]
 
 
-@lru_cache(maxsize=8)
-def _distortion_map(width,height,k,distortion,rotation,source_k):
+def _build_distortion_map(width,height,k,distortion,rotation,source_k):
     camera={'K':{'value':np.asarray(k).reshape(3,3)},'distortion':{'value':distortion},
             'distortion_rotation':np.asarray(rotation).reshape(3,3)}
     y,x=np.indices((height,width));rays=optical_rays(camera,np.c_[x.ravel(),y.ravel()])
     pinhole=rays@np.asarray(source_k).reshape(3,3).T
     pixels=(pinhole[:,:2]/pinhole[:,2:]).reshape(height,width,2).astype(np.float32)
     return pixels[:,:,0],pixels[:,:,1]
+
+
+_DISTORTION_MAX_BYTES = 64 * 1024 * 1024
+_distortion_maps = OrderedDict()
+_distortion_lock = Lock()
+_distortion_bytes = 0
+
+
+def _distortion_map(width, height, k, distortion, rotation, source_k):
+    global _distortion_bytes
+    key = width, height, k, distortion, rotation, source_k
+    size = width * height * 8  # Two float32 maps sharing their backing array.
+    with _distortion_lock:
+        if key in _distortion_maps:
+            _distortion_maps.move_to_end(key)
+            return _distortion_maps[key]
+    built = _build_distortion_map(*key)
+    if size > _DISTORTION_MAX_BYTES:
+        return built
+    with _distortion_lock:
+        if key in _distortion_maps:
+            _distortion_maps.move_to_end(key)
+            return _distortion_maps[key]
+        while _distortion_bytes + size > _DISTORTION_MAX_BYTES or len(_distortion_maps) >= 32:
+            oldest, _ = _distortion_maps.popitem(last=False)
+            _distortion_bytes -= oldest[0] * oldest[1] * 8
+        _distortion_maps[key] = built
+        _distortion_bytes += size
+    return built
 
 
 def distort_render(camera,pixels,*,nearest=False,source_K=None):

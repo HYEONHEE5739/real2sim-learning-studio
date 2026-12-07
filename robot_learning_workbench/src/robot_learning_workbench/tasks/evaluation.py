@@ -23,17 +23,20 @@ def evaluation_result(*,placed,grasp,steps,limit):
 
 def evaluation_execution(plan,execution,record):
     from ..recipe import _plain
+    from ..learning.policy import inference_device
     steps=max(1,int(np.ceil(plan.effective_settings['execution'].get('timeout_s',10)*30)))
     execution.update(seed=plan.effective_settings['execution']['seed'],policy_identity=digest(record),policy_checkpoint_step=record['step'],policy_files=record['files'],policy_training_dataset=record.get('dataset_identity'),
-        evaluation_contract=digest({'bindings':_plain(plan.function_bindings),'max_steps':steps,'control_policy':'position_saturation_inward_v1','policy_device':'cpu','task_instruction':plan.effective_settings['execution'].get('task_instruction')}),
+        evaluation_contract=digest({'bindings':_plain(plan.function_bindings),'max_steps':steps,'control_policy':'position_saturation_inward_v1','policy_device':inference_device(plan),'task_instruction':plan.effective_settings['execution'].get('task_instruction')}),
         episodes=plan.effective_settings['execution']['episodes'],max_steps=steps,rng_policy='evaluation_seed_entropy_placement_v1')
     execution['recording'].update(timestamp_clock='episode_control_relative',engine_clock='physics_simulation_seconds',applied_command='commands/applied_joint_rad')
     return execution
 
 
 
-def trackers_for(plan,eid,*,env_index=0):
-    return {role.split('.',1)[1]:plan.tasks.functions[b.name].callable(params=b.params,episode={'episode_id':eid,'env_index':env_index,'control_dt_s':1/30}) for role,b in plan.function_bindings.items() if b.kind=='tracker'}
+def trackers_for(plan,eid,*,control_dt_s,env_index=0):
+    episode={'episode_id':eid,'env_index':env_index,'control_dt_s':control_dt_s}
+    return {role.split('.',1)[1]:plan.tasks.functions[b.name].callable(params=b.params,episode=episode.copy())
+            for role,b in plan.function_bindings.items() if b.kind=='tracker'}
 
 
 

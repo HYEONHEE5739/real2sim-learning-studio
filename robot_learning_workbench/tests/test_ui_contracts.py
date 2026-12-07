@@ -1,15 +1,16 @@
 from robot_learning_workbench.ui import operations
 
 
-def test_ui_never_offers_unimplemented_or_hardware_stages():
+def test_ui_describes_supported_stages_and_real_evaluation_guard():
     assert operations.stage_support('datagen')['runnable']
     assert operations.stage_support('train')['runnable']
     assert operations.stage_support('source')['runnable']
     assert 'Source' in operations.stage_support('source')['reason']
     assert operations.stage_support('hub_upload')['runnable']
-    for name in ('real_evaluation','capture'):
-        support=operations.stage_support(name)
-        assert support['runnable'] and '오프라인' in support['reason']
+    capture = operations.stage_support('capture')
+    assert capture['runnable'] and '오프라인' in capture['reason']
+    evaluation = operations.stage_support('real_evaluation')
+    assert evaluation['runnable'] and all(term in evaluation['reason'] for term in ('관측', '명령 매핑', '명시 시작'))
 
 
 def test_worker_end_is_not_target_completion_or_task_success():
@@ -84,8 +85,11 @@ def test_training_start_preserves_prepare_without_task_modules(tmp_path,monkeypa
 
 def test_backend_error_serializes_recipe_issues_without_losing_cause(monkeypatch,capsys):
     import io,json
+    from types import SimpleNamespace
+    from robot_learning_workbench import recipe
     from robot_learning_workbench.recipe import RecipeError
-    monkeypatch.setattr(operations.sys,'stdin',io.StringIO('{"operation":"prepare"}'))
+    monkeypatch.setattr(operations.sys,'stdin',io.StringIO('{"operation":"prepare","arguments":{"path":"fixture.yaml"}}'))
+    monkeypatch.setattr(recipe,'read_recipe',lambda path:SimpleNamespace(spec=SimpleNamespace(stage='train',engine=None)))
     def fail(_):raise RecipeError('INPUT_CONFLICT','inputs.training_config.resume','differs from saved mode')
     monkeypatch.setattr(operations,'execute',fail)
     assert operations.main()==2
@@ -135,3 +139,103 @@ def test_hardware_result_reports_capture_frames_separately_from_native_episodes(
     (tmp_path/'hardware-report.json').write_text(json.dumps({'status':'HARDWARE_READ_VERIFIED','frames':3,'command_sent':False,'physical_verified':False}))
     value=execute({'operation':'hardware_result','arguments':{'path':str(tmp_path)}})
     assert value['frames']==3 and value['command_sent'] is False and value['physical_verified'] is False
+
+
+_MANUAL_ANNOTATION_QT = '''
+import json
+import sys
+from pathlib import Path
+
+from PyQt6.QtWidgets import QApplication
+from robot_learning_workbench import run
+from robot_learning_workbench.commands import control_commands, step_completed
+from robot_learning_workbench.ui.workflow import WorkflowPage
+
+app = QApplication([])
+folder = Path(sys.argv[1]) / 'run'
+for name in ('acks', 'commands'):
+    (folder / name).mkdir(parents=True)
+(folder / 'run.json').write_text(json.dumps({'run_id': folder.name, 'request_id': 'request',
+                                           'stage': 'annotation', 'status': 'running', 'phase': 'running'}))
+page = WorkflowPage('annotation', sys.executable, 'modules')
+page.timer.stop()
+page.sync_execution({'engine': 'mujoco', 'execution': {'mode': 'manual', 'env_num': 2}})
+page.handle = {'run_id': folder.name, 'request_id': 'request', 'run_dir': str(folder),
+               'output_path': str(folder.parent / 'out')}
+page.context = {}
+state = {'seq': 0, 'context': {}, 'seen_commands': set(), 'command_seq': 0}
+control = {'steps': 0, 'paused': False, 'cancelled': False, 'marks': []}
+
+def emit(event):
+    run._stage_event(folder, state, event)
+
+def frame(env, episode, tick):
+    emit({'kind': 'status', 'payload': {'episode_id': episode, 'env_index': env,
+                                        'tick': tick, 'progress': {'frames': tick}}})
+
+def drain(tick):
+    commands = run._poll_commands(folder, state, 'annotation')
+    control_commands(commands, control, emit, tick=tick, episode_id='episode-a', env_index=0)
+    return commands
+'''
+
+
+def test_qt_annotation_pause_and_resume_preserve_latest_frame_context(tmp_path):
+    from test_pipeline_scripts import qt
+
+    qt(_MANUAL_ANNOTATION_QT + '''
+emit({'kind': 'status', 'payload': {'progress': {'summary': {'total_episodes': 3}, 'per_env': []}}})
+frame(0, 'episode-a', 7)
+page.poll()
+for kind, paused in [('pause', True), ('resume', False)]:
+    page.commands[kind].click()
+    command, = drain(7)
+    assert command['episode_id'] == 'episode-a' and command['env_index'] == 0
+    assert control['paused'] is paused
+    published = run.read_events(folder).items[-1]
+    assert published['kind'] == 'status' and 'tick' not in published['payload']
+    page.poll()
+    assert (page.context.get('episode_id'), page.context.get('env_index'), page.context.get('tick')) == ('episode-a', 0, 7), page.context
+page.close()
+''', tmp_path)
+
+
+def test_qt_annotation_marks_the_stepped_frame_without_waiting_for_telemetry(tmp_path):
+    from test_pipeline_scripts import qt
+
+    qt(_MANUAL_ANNOTATION_QT + '''
+frame(0, 'episode-a', 7)
+frame(1, 'episode-b', 3)
+page.mark_frame.setValue(8)
+page.poll()
+assert not page.commands['mark'].isEnabled()
+page.commands['step'].click()
+step, = drain(7)
+assert step['episode_id'] == 'episode-a' and step['env_index'] == 0
+
+# Exercise the UI ACK path even when the next telemetry event has not arrived.
+page.preview_env.setValue(1)
+step_completed(control, emit, 8)
+page.poll()
+assert page.pending_step_id is None
+assert not page.commands['mark'].isEnabled(), 'A step ACK belongs to the environment that requested it'
+page.preview_env.setValue(0)
+page.poll()
+assert page.commands['mark'].isEnabled(), page.log.toPlainText()
+page.commands['mark'].click()
+mark, = drain(8)
+assert mark['episode_id'] == 'episode-a' and mark['env_index'] == 0
+assert control['event_marks'] == {'grasp': 8}
+
+# Completion for the prior episode cannot make its frame markable in the new one.
+page.commands['step'].click()
+next_step, = drain(8)
+assert next_step['episode_id'] == 'episode-a'
+frame(0, 'episode-c', 1)
+step_completed(control, emit, 9)
+page.poll()
+assert page.pending_step_id is None
+assert page.context['episode_id'] == 'episode-c' and page.context['tick'] == 1
+assert not page.commands['mark'].isEnabled()
+page.close()
+''', tmp_path)

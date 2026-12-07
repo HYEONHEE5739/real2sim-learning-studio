@@ -226,6 +226,36 @@ def _runtime_sensor(camera, count=2):
     return sensor
 
 
+def test_wrist_mount_offset_reused_while_live_link_pose_updates(tmp_path, config_sdk, monkeypatch):
+    import torch
+
+    k = np.array([[600., 0., 320.], [0., 600., 240.], [0., 0., 1.]])
+    package, settings = _scene_with_cameras(k)
+    cfg = env_cfg.build_env_cfg(package, settings, runtime_directory=tmp_path / 'runtime', device='cpu')
+    camera = _runtime_sensor(cfg.scene.camera_wrist)
+    camera.cfg.prim_path = '/World/Robot/gripper/Camera_wrist'
+    camera._data.pos_w = torch.zeros(2, 3)
+    camera._data.quat_w_world = torch.zeros(2, 4)
+    transforms = torch.tensor([[0., 0., 0., 0., 0., 0., 1.], [1., 0., 0., 0., 0., 0., 1.]])
+    camera._mount_view = SimpleNamespace(get_transforms=lambda: transforms)
+    offsets = []
+
+    def compose(pos, quat, offset, offset_quat):
+        offsets.append((offset.data_ptr(), offset_quat.data_ptr()))
+        return pos + offset, quat
+
+    monkeypatch.setitem(sys.modules, 'isaaclab.utils.math', SimpleNamespace(
+        combine_frame_transforms=compose, convert_camera_frame_orientation_convention=lambda rotation, **_: rotation))
+    camera._update_poses(torch.tensor([1]))
+    first = camera._data.pos_w[1].clone()
+    transforms[1, 0] += 0.25
+    camera._update_poses(torch.tensor([1]))
+
+    assert offsets[0] == offsets[1]
+    torch.testing.assert_close(camera._data.pos_w[1], first + torch.tensor([.25, 0., 0.]))
+    torch.testing.assert_close(camera._data.pos_w[0], torch.zeros(3))
+
+
 def _native_matrix(sensor, index):
     prim=sensor._sensor_prims[index].GetPrim()
     assert prim.HasAPI('OmniLensDistortionOpenCvPinholeAPI')

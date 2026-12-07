@@ -1,7 +1,6 @@
 """Qt Recipe placement editor. MuJoCo stays in the existing backend environment."""
 import base64
 from collections import deque
-import json
 from pathlib import Path
 
 import yaml
@@ -13,54 +12,12 @@ from PyQt6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
+from ..recipe_editing import with_objects
 from .recipe_editor import RecipeSyntaxHighlighter
+from .rpc_client import JsonLineRpcClient
 
 MOUSE_GUIDE = '좌클릭 선택·이동 · 빈 곳 드래그로 시점 회전 · 우클릭으로 이동 · 휠로 확대 · Q/E 물체 회전'
 SIDE_GUIDE = '등록된 Side 카메라 · Q/E 물체 회전 · 배치 격자와 좌표축은 3D Free / Top-Down에서 표시'
-
-def with_objects(text, objects):
-    """Replace just the top-level objects mapping, keeping other YAML text intact."""
-    root=yaml.compose(text)
-    original=yaml.safe_load(text)
-    if not isinstance(root,yaml.MappingNode) or not isinstance(original,dict):
-        raise ValueError('Recipe는 YAML mapping이어야 합니다.')
-    matches=[(key,value) for key,value in root.value if key.value=='objects']
-    if len(matches)>1:
-        raise ValueError('중복된 objects 항목을 YAML에서 정리하세요.')
-    block=yaml.safe_dump({'objects':objects},sort_keys=False,allow_unicode=True)
-    if root.flow_style:
-        mapping=yaml.safe_dump(objects,default_flow_style=True,width=10**6,allow_unicode=True).strip()
-        if matches:
-            _,value=matches[0]
-            start,end=value.start_mark.index,value.end_mark.index
-            updated=text[:start]+mapping+text[end:]
-        else:
-            end=root.end_mark.index-1
-            updated=text[:end]+(', ' if root.value else '')+'objects: '+mapping+text[end:]
-    elif not matches:
-        end=root.end_mark.index
-        prefix=text[:end]
-        updated=prefix+('' if prefix.endswith('\n') else '\n')+block+text[end:]
-    else:
-        key,value=matches[0]
-        start=key.start_mark.index
-        def last_content(node):
-            if isinstance(node,yaml.MappingNode) and node.value:
-                return max(last_content(child) for pair in node.value for child in pair) if not node.flow_style else node.end_mark.index
-            if isinstance(node,yaml.SequenceNode) and node.value and not node.flow_style:
-                return max(map(last_content,node.value))
-            return node.end_mark.index
-        end=last_content(value)
-        if end and text[end-1]!='\n':
-            next_line=text.find('\n',end)
-            end=len(text) if next_line<0 else next_line+1
-        updated=text[:start]+block+text[end:]
-    result=yaml.safe_load(updated)
-    expected={**original,'objects':objects}
-    if result!=expected:
-        raise ValueError('objects 블록이 다른 YAML 항목과 별칭으로 연결돼 있습니다.')
-    return updated
-
 
 class PlacementViewport(QWidget):
     action=pyqtSignal(str,dict)
@@ -170,9 +127,8 @@ class PlacementEditor(QDialog):
         self.state={}
         self.refreshing=False
         self.closing=False
-        self.buffer=bytearray()
-        self.stderr=''
-        self.process=QProcess(self)
+        self.rpc=JsonLineRpcClient(self)
+        self.process=self.rpc.process
         self.process.readyReadStandardOutput.connect(self.receive)
         self.process.readyReadStandardError.connect(self.read_error)
         self.process.finished.connect(self.worker_finished)
@@ -333,14 +289,14 @@ class PlacementEditor(QDialog):
         if not self.closing:self.status.setText(message)
 
     def read_error(self):
-        self.stderr=(self.stderr+bytes(self.process.readAllStandardError()).decode(errors='replace'))[-1500:]
+        self.rpc.read_diagnostics(limit=1500)
 
     def worker_error(self,*_):
         if not self.closing:self.error(self.process.errorString())
 
     def worker_finished(self,*_):
         if not self.closing:
-            self.error(self.stderr.strip() or 'MuJoCo 미리보기 연결이 종료됐습니다.')
+            self.error(self.rpc.diagnostics.strip() or 'MuJoCo 미리보기 연결이 종료됐습니다.')
             self.state={}
             self.in_flight=False
             self.queue.clear()
@@ -354,7 +310,11 @@ class PlacementEditor(QDialog):
         latest={'op':op,'args':args}
         previous=self.queue[-1] if self.queue else None
         coalesced={'pointer':'phase','yaw':'degrees'}.get(op)
-        if (previous is not None and coalesced and previous['op']==op
+        if op=='zoom' and previous is not None and previous['op']=='zoom':
+            previous['args']['deltas'].append(args['delta'])
+        elif op=='zoom':
+            self.queue.append({'op':'zoom','args':{'deltas':[args['delta']]}})
+        elif (previous is not None and coalesced and previous['op']==op
                 and coalesced in args and coalesced in previous['args']
                 and (op!='pointer' or args['phase']==previous['args']['phase']=='move')):
             self.queue[-1]=latest
@@ -364,23 +324,19 @@ class PlacementEditor(QDialog):
     def dispatch(self):
         if self.in_flight or not self.queue:return
         try:
-            payload=json.dumps(self.queue.popleft(),allow_nan=False)
+            payload=self.rpc.encode(self.queue.popleft(),allow_nan=False)
         except (ValueError,TypeError) as error:
             self.error(str(error))
             self.dispatch()
             return
         self.in_flight=True
         self.apply.setEnabled(False)
-        self.process.write((payload+'\n').encode())
+        self.process.write(payload)
 
     def receive(self):
-        self.buffer.extend(bytes(self.process.readAllStandardOutput()))
-        while b'\n' in self.buffer:
-            line,_,tail=self.buffer.partition(b'\n')
-            self.buffer=bytearray(tail)
+        for reply in self.rpc.responses():
             self.in_flight=False
-            try:reply=json.loads(line)
-            except ValueError:
+            if reply is None:
                 self.error('MuJoCo 미리보기 응답을 읽지 못했습니다.')
                 self.sync_controls()
                 self.dispatch()

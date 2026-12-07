@@ -338,6 +338,7 @@ class SO101Kinematics:
             raise ValueError(f"Frame '{target_frame_name}' not found in URDF.\nAvailable frames:\n{frame_names}")
         self.frame_id = self.model.getFrameId(target_frame_name)
         self.q_indices = []
+        self.v_indices = []
         for joint_name in self.joint_names:
             joint_id = self.model.getJointId(joint_name)
             if joint_id == 0:
@@ -346,7 +347,9 @@ class SO101Kinematics:
             if joint_model.nq != 1 or joint_model.nv != 1:
                 raise ValueError(f"Joint '{joint_name}' is not 1-DoF: nq={joint_model.nq}, nv={joint_model.nv}")
             self.q_indices.append(joint_model.idx_q)
+            self.v_indices.append(joint_model.idx_v)
         self.q_indices = np.asarray(self.q_indices, dtype=int)
+        self.v_indices = np.asarray(self.v_indices, dtype=int)
 
     def _make_full_q(self, arm_joint_pos: np.ndarray) -> np.ndarray:
         import pinocchio as pin
@@ -383,6 +386,12 @@ class SO101Kinematics:
         active_rows = weights > 0.0
         if not np.any(active_rows):
             raise ValueError('At least one IK weight must be > 0.')
+        w_task = weights[active_rows]
+        lower = self.model.lowerPositionLimit
+        upper = self.model.upperPositionLimit
+        bounds = tuple((i, lower[i] if np.isfinite(lower[i]) else -np.inf,
+                        upper[i] if np.isfinite(upper[i]) else np.inf)
+                       for i in self.q_indices)
         success = False
         pos_error_norm = np.inf
         rot_error_norm = np.inf
@@ -397,33 +406,23 @@ class SO101Kinematics:
             error = np.concatenate([pos_error, rot_error])
             pos_error_norm = np.linalg.norm(pos_error)
             rot_error_norm = np.linalg.norm(rot_error)
-            weighted_error = weights[active_rows] * error[active_rows]
+            weighted_error = w_task * error[active_rows]
             weighted_error_norm = np.linalg.norm(weighted_error)
             if weighted_error_norm < tolerance:
                 success = True
                 break
             J = pin.computeFrameJacobian(self.model, self.data, q, self.frame_id, pin.ReferenceFrame.LOCAL_WORLD_ALIGNED)
-            v_indices = []
-            for joint_name in self.joint_names:
-                joint_id = self.model.getJointId(joint_name)
-                v_indices.append(self.model.joints[joint_id].idx_v)
-            J_arm = J[:, v_indices]
+            J_arm = J[:, self.v_indices]
             J_task = J_arm[active_rows, :]
             e_task = error[active_rows]
-            w_task = weights[active_rows]
             J_weighted = w_task[:, None] * J_task
             e_weighted = w_task * e_task
             A = J_weighted @ J_weighted.T + damping * np.eye(J_weighted.shape[0])
             dq_arm = J_weighted.T @ np.linalg.solve(A, e_weighted)
             dq_arm *= step_size
             q[self.q_indices] += dq_arm
-            lower = self.model.lowerPositionLimit
-            upper = self.model.upperPositionLimit
-            for q_idx in self.q_indices:
-                if np.isfinite(lower[q_idx]):
-                    q[q_idx] = max(q[q_idx], lower[q_idx])
-                if np.isfinite(upper[q_idx]):
-                    q[q_idx] = min(q[q_idx], upper[q_idx])
+            for q_idx, minimum, maximum in bounds:
+                q[q_idx] = min(max(q[q_idx], minimum), maximum)
         q_arm = self._extract_arm_q(q)
         info = {'iterations': iteration + 1, 'position_error': pos_error_norm, 'orientation_error': rot_error_norm, 'weighted_error': weighted_error_norm}
         return (q_arm, success, info)

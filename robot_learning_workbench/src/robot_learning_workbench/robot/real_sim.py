@@ -5,10 +5,11 @@ import time
 from .capture import Stability,observed_positions,snapshot_state,capture_reason
 from .calibration import JOINTS
 from .devices import close_devices,DeviceError
-from .snapshots import SnapshotStore,snapshot_writer,writer_ready,CaptureQueue
+from .session_loop import close_capture_writer, run_observation_loop
+from .snapshots import SnapshotStore,snapshot_writer,start_snapshot_writer,CaptureQueue
 from .render_transport import RenderProcess
 from .supervised import Teleoperation
-from .teleop_loop import TeleoperationLoop
+from .teleop_loop import TeleoperationLoop,control_diagnostics
 from ..data.native import atomic_json
 
 
@@ -89,7 +90,8 @@ class RealSimSession:
         self.state='CONNECTING';self.connection_times_ns['connect_started']=time.monotonic_ns()
         self.emit(connection_phase='scene_check',capture_reason='Scene 검사와 저장 Worker 준비 중')
         try:
-            self.writer.submit(writer_ready).result(timeout=30)
+            writer, self.writer = self.writer, None
+            self.writer = start_snapshot_writer(writer)
             self.connection_times_ns['writer_ready']=time.monotonic_ns();self.emit(connection_phase='devices')
             for role,device in self.devices.items():
                 self.connection_times_ns[role+'_connect_started']=time.monotonic_ns();device.connect();self.connection_times_ns[role+'_connected']=time.monotonic_ns()
@@ -109,18 +111,39 @@ class RealSimSession:
             if c['kind']=='session_heartbeat':
                 t=c['payload']['timestamp_ns']
                 if 0<=time.monotonic_ns()-t<=1000000000:
-                    self.last_heartbeat=t
-                    if self.teleoperation:self.teleoperation.last_heartbeat_ns=t
+                    self.last_heartbeat=max(self.last_heartbeat,t)
+                    if self.teleoperation:self.teleoperation.heartbeat(t)
                 continue
             if c['command_id']in self.seen:continue
             self.seen.add(c['command_id'])
             if stops and c not in stops:self.ack(c,'rejected','Stop/cancel takes precedence');continue
+            if self.terminal:self.ack(c,'rejected','Session is disconnected');continue
+            if c['kind']=='cancel':
+                self.cancelled=True
+                if self.control:self.control.request_stop()
+                # Physical stop/readback and shutdown are reported separately.
+                try:self.ack(c)
+                finally:self.close()
+                continue
             if c in stops:
-                if self.control:self.control.stop();self.collect_control()
-                if c['kind']=='teleop_stop':
-                    if self.state=='TELEOP_ACTIVE':self.state='OBSERVING'
-                    self.ack(c);self.emit();continue
-                self.cancelled|=c['kind']=='cancel';self.close();self.ack(c);continue
+                try:
+                    if c['kind']=='teleop_stop':
+                        stop=self.control.stop() if self.control else None
+                        if self.control:self.collect_control()
+                        if self.state=='TELEOP_ACTIVE':self.state='OBSERVING'
+                    else:
+                        stop=None
+                        self.close()
+                except Exception as error:
+                    self.ack(c,'rejected',str(error))
+                    raise
+                if stop and stop['state']=='unknown':
+                    self.last_error='Follower stop not confirmed: '+'; '.join(stop['errors'])
+                    self.ack(c,'rejected',self.last_error);self.emit(error=self.last_error)
+                    continue
+                self.ack(c)
+                if c['kind']=='teleop_stop':self.emit()
+                continue
             if c['kind']=='teleop_start':
                 try:
                     if self.teleoperation is None:raise ValueError('Leader and its Precision profile are required for Teleoperation')
@@ -140,8 +163,16 @@ class RealSimSession:
                 if self.closing or self.state not in('OBSERVING','TELEOP_ACTIVE'):raise ValueError('Wait for Real/Sim connection')
                 self.capture_queue.request(c)
             except Exception as error:
-                if isinstance(error,DeviceError)and self.control:self.control.stop()
-                self.ack(c,'rejected',str(error));self.emit(error=str(error))
+                if isinstance(error,DeviceError)and self.control:self.control.request_stop()
+                self.ack(c,'rejected',str(error))
+                reason = str(error)
+                if isinstance(error, DeviceError) and self.control:
+                    stop = self.control.stop()
+                    if stop and stop['state'] == 'unknown':
+                        reason += '; Follower stop not confirmed: ' + '; '.join(stop['errors'])
+                    self.state = 'OBSERVING'
+                self.last_error = reason
+                self.emit(error=reason)
     def read_observation(self):
         if self.control:samples=self.control.samples(self.history[-1]['timestamp_ns']if self.history else 0)
         else:
@@ -152,7 +183,7 @@ class RealSimSession:
             if not self.history or t>self.history[-1]['timestamp_ns']:
                 self.history.append({'timestamp_ns':t,'native':native,'raw':sample['raw'],'q_measured':sample['q_measured'],'feedback_interval':interval});self.stability.add(t,native)
         t=self.history[-1]['timestamp_ns']
-        self.packets={n:c.nearest(t,not_after=True)for n,c in self.cameras.items()};self.observed_at=time.monotonic_ns()
+        self.packets={n:c.nearest(t,not_after=True,copy_rgb=False)for n,c in self.cameras.items()};self.observed_at=time.monotonic_ns()
     def observe(self):
         self.read_observation();t=self.history[-1]['timestamp_ns'];self.collect_control()
         if 'first_real_frames'not in self.connection_times_ns and all(p is not None for p in self.packets.values()):
@@ -209,7 +240,9 @@ class RealSimSession:
         self.closing=True;self.state='DISCONNECTING';self.emit();errors=[]
         stopped=True
         if self.control:
-            try:self.control.stop()
+            try:
+                stop=self.control.stop()
+                if stop and stop['state']=='unknown':errors.append('Follower stop not confirmed: '+'; '.join(stop['errors']))
             except Exception as error:errors.append(str(error))
             stopped=not(self.control.thread and self.control.thread.is_alive())
             if stopped:
@@ -222,11 +255,10 @@ class RealSimSession:
             try:self.renderer.close()
             except Exception as error:errors.append(str(error))
         try:
-            try:self.capture_queue.close()
-            finally:self.writer.shutdown(wait=True)
+            close_capture_writer(self.capture_queue, self.writer)
         except Exception as error:errors.append(str(error))
         self.terminal=True;self.state='FAILED'if errors else'DISCONNECTED';self.emit(cleanup_errors=errors)
-        if errors:raise DeviceError('real_sim_close','; '.join(errors),effect='not_applied')
+        if errors:raise DeviceError('real_sim_close','; '.join(errors),effect='unknown')
 
 
 def run(plan,*,events,commands):
@@ -236,11 +268,9 @@ def run(plan,*,events,commands):
     verify_prepared_inputs(plan);devices,cameras,_=construct(plan);plan.output_path.mkdir();session=None;error=None
     try:
         session=RealSimSession(plan,devices,cameras,events=events);session.connect()
-        while not session.terminal:
-            begin=time.monotonic();session.dispatch(commands())
-            if session.terminal:break
-            if time.monotonic_ns()-session.last_heartbeat>3000000000:raise DeviceError('real_sim','UI heartbeat lost; closing observation',effect='not_applied')
-            session.observe();time.sleep(max(0,1/30-(time.monotonic()-begin)))
+        run_observation_loop(
+            session, commands, heartbeat_stage='real_sim', heartbeat_message='UI heartbeat lost; closing observation',
+        )
     except Exception as exc:error=str(exc);raise
     finally:
         try:
@@ -249,10 +279,10 @@ def run(plan,*,events,commands):
         finally:
             report={'state':session.state if session else'FAILED','error':error or(session.last_error if session else None),'scene_identity':dict(plan.scene_identity),'snapshots':session.snapshots if session else[],
             'pending_snapshot':next((r['pending']for r in session.capture_queue.pending_records()if r.get('pending')),None)if session else None,'pending_captures':session.capture_queue.pending_records()if session else[],'hardware_connected':plan.effective_settings['execution']['device_source']=='hardware',
-            'pending_control_rows':len(session.control.rows)if session and session.control else 0,'control_record_error':session.control.recording_error if session and session.control else None,
-            'unwritten_control_records':list(session.control.rows)if session and session.control else[],
+            **control_diagnostics(session.control if session else None),
             'recent_control_records':list(session.control_history)if session else[],
-            'teleoperation_activation':session.teleoperation.last_activation if session and session.teleoperation else None,'teleoperation_last_attempt':session.teleoperation.last_attempt if session and session.teleoperation else None,'motion_verified':False,'stop_policy':'preserve_torque_no_new_goal'}
+            'motion_verified':False,
+            'stop_policy':'hold_present_release_session_torque_on_disconnect','motion_stop':devices['follower'].supervised_stop}
             report['connection_times_ns']=session.connection_times_ns if session else{}
             if report['error']or report['snapshots']or report['pending_snapshot']or report['pending_control_rows']or report['state']=='FAILED':
                 atomic_json(plan.output_path/'session-report.json',report)

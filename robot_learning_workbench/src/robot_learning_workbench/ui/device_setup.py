@@ -3,7 +3,7 @@ from scene_contract.naming import numbered_path
 import json
 from pathlib import Path
 import yaml
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import QProcess,Qt,QTimer
 from PyQt6.QtWidgets import QDialog,QWidget,QVBoxLayout,QHBoxLayout,QFormLayout,QLineEdit,QPushButton,QLabel,QComboBox,QFileDialog,QMessageBox,QInputDialog
 from .recipe_editor import RecipeEditor
 from .jobs import BackendJob
@@ -27,7 +27,7 @@ class DeviceSetup(QDialog):
         self.status=QLabel('장치 검색은 포트를 열거나 모터를 활성화하지 않습니다.');self.status.setWordWrap(True);box.addWidget(self.status)
         advanced_panel = QWidget()
         advanced_box = QVBoxLayout(advanced_panel);advanced_box.setContentsMargins(0,0,0,0)
-        self.advanced=RecipeEditor(self);advanced_box.addWidget(self.advanced,1)
+        self.advanced=RecipeEditor(self, backend_python=python);advanced_box.addWidget(self.advanced,1)
         self.advanced.changed.connect(self.changed)
         advrow=QHBoxLayout();advanced_box.addLayout(advrow)
         for label,fn in(('구성 불러오기',self.load_file),('고급 구성 새 파일 저장',self.save_advanced),('SDK Calibration',self.calibration)):
@@ -41,16 +41,47 @@ class DeviceSetup(QDialog):
         self.apply_button=QPushButton('선택 구성 적용');self.apply_button.setObjectName('primaryAction')
         self.apply_button.clicked.connect(self.apply_selected);row.insertWidget(2,self.apply_button)
         self.job=BackendJob(python,self);self.job.finished.connect(self.result);self.job.log.connect(self.status.setText)
+        self.catalog_job=None
+        self.catalog_pending=False
         self.calibration_client=SessionClient(python,modules,self);self.calibration_client.progress.connect(self.calibration_progress);self.calibration_client.error.connect(self.status.setText);self.calibration_client.terminal.connect(lambda state:self.status.setText('Calibration Worker '+state+' · 연결 전에 파일/장치 identity를 다시 검사합니다'))
         self.refresh_configurations()
     def changed(self,*_):
         self.dirty=True
         self.apply_button.setEnabled(False)
+    def showEvent(self,event):
+        super().showEvent(event)
+        self.request_configurations()
+
     def refresh_configurations(self):
-        from real2sim_builder.files import catalog_mapping
         from ..robot.registration import catalog_configurations
+        existing = {self.configuration.itemData(i):self.configuration.itemData(i,Qt.ItemDataRole.ToolTipRole)
+                    for i in range(self.configuration.count())}
+        rows = [(path,existing.get(str(path))) for path,_ in catalog_configurations(self.workspace, check_inputs=False)]
+        self.show_configurations(rows)
+
+    def request_configurations(self):
+        if self.catalog_job is None:
+            self.catalog_job=BackendJob(self.job.python,self)
+            self.catalog_job.finished.connect(self.configurations_received)
+        if self.catalog_job.process.state()!=QProcess.ProcessState.NotRunning:
+            self.catalog_pending=True
+            return
+        self.catalog_pending=False
+        self.catalog_job.start('device_configurations',workspace=str(self.workspace))
+
+    def configurations_received(self,response):
+        if self.catalog_pending:
+            self.request_configurations()
+            return
+        if response.get('ok'):
+            self.show_configurations(response['result']['configurations'])
+
+    def show_configurations(self,rows):
+        from .builder_facade import catalog_mapping
+
         selected=str(self.saved_recipe)if self.saved_recipe else None;self.configuration.blockSignals(True);self.configuration.clear();self.configuration.addItem('저장 구성 선택',None)
-        for path,error in catalog_configurations(self.workspace):
+        for path,error in rows:
+            path=Path(path)
             self.configuration.addItem(path.parent.name+(' · 설정 오류' if error else ''),str(path))
             if error:self.configuration.setItemData(self.configuration.count()-1,error,Qt.ItemDataRole.ToolTipRole)
         if selected and catalog_mapping(selected).get('stage') in ('scene_capture','capture_session'):
@@ -93,6 +124,7 @@ class DeviceSetup(QDialog):
                 if self.operation == 'session_device_apply':
                     self.accept()
                 else:
+                    if self.isVisible():self.request_configurations()
                     self.status.setText('저장됨 · 이 구성을 사용하려면 선택 구성 적용을 누르세요.')
             except Exception as error:self.status.setText(str(error))
     def select_saved(self):
@@ -144,12 +176,41 @@ class DeviceSetup(QDialog):
         except Exception as error:self.status.setText(str(error))
     def calibration_progress(self,progress):
         prompt=progress.get('calibration_prompt')
-        if prompt:
-            response,ok=QInputDialog.getText(self,'공식 SDK · '+prompt['role'],prompt['text'])
-            self.calibration_client.send('calibration_response',{'prompt_id':prompt['id'],'response':response})if ok else self.calibration_client.cancel()
+        client=self.calibration_client
+        if not prompt or not client.running or client.cancel_requested:
+            return
+        identity=(client.handle['run_id'],prompt['id'])
+        if identity==getattr(self,'calibration_prompt_identity',None):
+            return
+        self.calibration_prompt_identity=identity
+        QTimer.singleShot(0,lambda:self.show_calibration_prompt(identity,prompt))
+
+    def show_calibration_prompt(self,identity,prompt):
+        client=self.calibration_client
+        def current():
+            return (client.running and not client.cancel_requested
+                    and client.handle['run_id']==identity[0]
+                    and self.calibration_prompt_identity==identity)
+        if not current():
+            return
+        response,ok=QInputDialog.getText(self,'공식 SDK · '+prompt['role'],prompt['text'])
+        if not current():
+            return
+        try:
+            if ok:
+                client.send('calibration_response',{'prompt_id':prompt['id'],'response':response})
+            else:
+                client.cancel()
+        except (OSError, RuntimeError, ValueError) as error:
+            self.status.setText(str(error))
     def accept(self):
         if self.calibration_client.active():self.calibration_client.cancel();self.status.setText('Calibration Worker 종료를 기다립니다');return
         super().accept()
+    def done(self,result):
+        if self.catalog_job is not None:
+            self.catalog_job.retire()
+            self.catalog_job=None
+        super().done(result)
     def reject(self):
         if self.calibration_client.active():self.calibration_client.cancel();self.status.setText('Calibration Worker 종료를 기다립니다');return
         from PyQt6.QtCore import QProcess

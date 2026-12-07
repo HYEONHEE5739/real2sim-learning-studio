@@ -119,13 +119,14 @@ class RealEvaluationRecording:
                         ep.add('obs/evaluation/' + key, torch.tensor(values or [0.] * 6, dtype=torch.float64))
                         ep.add('obs/evaluation/' + key + '_available', torch.tensor(values is not None))
                 episode_id = 'real-evaluation-1'
-                segment.write_episode(ep, episode_id=episode_id, metadata=diagnostics, media=media)
+                segment.write_episode(ep, episode_id=episode_id, metadata=diagnostics,
+                                      media=media, independent_media=True)
             segment.record_attempt(claim, status=status, episode_id=episode_id, diagnostics=diagnostics)
             segment.commit()
         return int(episode_id is not None)
 
 
-def save_real_evaluation(recording, report, filename, *, policy_record=None):
+def save_real_evaluation(recording, report, filename, *, policy_record=None, manifest_writer=None):
     """Keep the existing hardware report available even if Native publication fails."""
     output = recording.plan.output_path
     try:
@@ -140,12 +141,13 @@ def save_real_evaluation(recording, report, filename, *, policy_record=None):
         return 0
     finally:
         try:
-            from ..learning.experiment import write_experiment_manifest
+            if manifest_writer is None:
+                from ..learning.experiment import write_experiment_manifest as manifest_writer
 
             output.mkdir(parents=True, exist_ok=True)
             atomic_json(output / filename, report)
             if 'inference_benchmark' in report:
                 atomic_json(output / 'inference_benchmark.json', report['inference_benchmark'])
-            write_experiment_manifest(recording.plan, policy_record=policy_record, correction=report.get('joint_correction'))
+            manifest_writer(recording.plan, policy_record=policy_record, correction=report.get('joint_correction'))
         finally:
             recording.close()

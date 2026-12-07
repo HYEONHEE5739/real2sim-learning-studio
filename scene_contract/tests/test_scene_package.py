@@ -99,6 +99,25 @@ def test_scene_identity_uses_manifest_bytes_and_survives_move(package_dir, tmp_p
     with pytest.raises(TypeError): loaded.scene["validation"]["geometry"] = "VALIDATED"
 
 
+@pytest.mark.parametrize(('objects', 'field'), [
+    ({'box': []}, 'objects.box'),
+    ({'box': None}, 'objects.box'),
+    ({'child': {'parent_object': 'box'}, 'box': []}, 'objects.box'),
+    ({'box': {'parent_object': ['box']}}, 'objects.box.parent_object'),
+    ({'box': {'parent_object': 1}}, 'objects.box.parent_object'),
+])
+def test_malformed_object_declarations_have_scene_error_fields(package_dir, objects, field):
+    path = package_dir / 'scene.json'
+    scene = json.loads(path.read_text())
+    scene['objects'] = objects
+    write_json(path, scene)
+    manifest(package_dir)
+    with pytest.raises(SceneError) as raised:
+        load_scene(path)
+    assert raised.value.code == 'SCENE_INVALID'
+    assert raised.value.issues[0].field == field
+
+
 @pytest.mark.parametrize("field,value,code", [("revision","v9","SCENE_REVISION_MISSING"),
     ("scene_id","different","SCENE_REVISION_MISSING"), ("manifest_sha256","0"*64,"SCENE_INTEGRITY_MISMATCH")])
 def test_expected_identity_never_selects_latest(package_dir, field, value, code):
@@ -506,6 +525,40 @@ def test_metadata_validation_accepts_frozen_loaded_data(bound_package):
     from scene_contract.package import validate_scene
     loaded=load_scene(bound_package/"scene.json")
     validate_scene(loaded.scene,loaded.calibration,files=loaded.files)
+
+
+def test_load_hashes_and_parses_the_same_metadata_without_reopening(bound_package, monkeypatch):
+    from collections import Counter
+    from pathlib import Path
+
+    expected = {'scene.json', 'calibration.json', 'mapping.json', 'residual.json'}
+    original = Path.open
+    opened = Counter()
+
+    def measured(path, *args, **kwargs):
+        if path.parent == bound_package and path.name in expected:
+            opened[path.name] += 1
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'open', measured)
+    assert load_scene(bound_package/'scene.json').calibration['records']
+    assert opened == {name:1 for name in expected}
+
+
+def test_execution_can_defer_optional_evidence_without_bypassing_manifest(package_dir, tmp_path):
+    external = tmp_path/'optional-photo'
+    external.write_bytes(b'photo')
+    calibration = {'schema_version':1,'records':{},'evidence':{'photo':{
+        'sha256':hashlib.sha256(b'photo').hexdigest(),'location':str(external)}}}
+    write_json(package_dir/'calibration.json',calibration)
+    manifest(package_dir)
+    assert load_scene(package_dir/'scene.json',check_evidence=False).evidence_access[0].access == 'unchecked'
+    assert load_scene(package_dir/'scene.json').evidence_access[0].access == 'available'
+    external.unlink()
+    assert load_scene(package_dir/'scene.json',check_evidence=False).evidence_access[0].access == 'unchecked'
+    (package_dir/'calibration.json').write_text('{}')
+    with pytest.raises(SceneError, match='calibration.json'):
+        load_scene(package_dir/'scene.json',check_evidence=False)
 
 
 @pytest.mark.parametrize("field,unit",[("length","mm"),("angle","degree"),("time","ms")])

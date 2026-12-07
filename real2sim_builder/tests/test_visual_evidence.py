@@ -19,6 +19,37 @@ def test_evidence_does_not_fabricate_images_or_accept_escape_or_symlinks(tmp_pat
     assert not(candidate.root/'evidence/index.json').exists()
 
 
+def test_evidence_accepts_workspace_alias_and_rejects_internal_symlink(tmp_path):
+    from real2sim_builder.visual_evidence import record
+
+    project = Project.create(tmp_path / 'workspace' / 'scenes', 'Evidence')
+    candidate = Candidate.create(project, 'auto')
+    source = candidate.root / 'frames' / 'result.png'
+    source.parent.mkdir()
+    Image.new('RGB', (5, 5)).save(source)
+    alias = tmp_path / 'alias'
+    alias.symlink_to(project.workspace, target_is_directory=True)
+    alias_source = alias / source.relative_to(project.workspace)
+
+    stage = record(candidate, 'comparison', 'COMPLETE', images=[alias_source])
+    image, = read(stage / 'stage.json')['images']
+    assert image['source'] == source.relative_to(project.root).as_posix()
+    assert image['sha256'] == sha(source)
+
+    shared = project.workspace / 'object_assets' / 'cup' / 'v001' / 'reference.png'
+    shared.parent.mkdir(parents=True)
+    Image.new('RGB', (5, 5), 'blue').save(shared)
+    stage = record(candidate, 'comparison', 'COMPLETE', images=[alias / shared.relative_to(project.workspace)])
+    image, = read(stage / 'stage.json')['images']
+    assert image['source'] == '../../object_assets/cup/v001/reference.png'
+    assert image['sha256'] == sha(shared)
+
+    link = candidate.root / 'local_link'
+    link.symlink_to(source.parent, target_is_directory=True)
+    with pytest.raises(ValueError, match='symlink'):
+        record(candidate, 'comparison', 'COMPLETE', images=[alias / (link / source.name).relative_to(project.workspace)])
+
+
 def test_evidence_index_escapes_model_text_and_records_files_sha(tmp_path):
     from real2sim_builder.visual_evidence import record
     project=Project.create(tmp_path,'Evidence');candidate=Candidate.create(project,'auto')

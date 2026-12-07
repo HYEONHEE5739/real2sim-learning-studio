@@ -477,3 +477,31 @@ def test_delete_shared_asset_keeps_packaged_copy_and_reserves_versions(tmp_path)
     assert not (project.workspace / 'object_assets/_archive_old_objects').exists()
     assert {p: sha(p) for p in before} == before
     assert register_object_asset(project, asset, asset_id='cup')['version'] == 'v002'
+
+
+@pytest.mark.parametrize(('checkpoint', 'permanent'), [
+    ('workspace/validated_scene.json', True),
+    ('workspace/validations/review_001/alignment_checkpoint.json', False),
+    ('workspace/validations/review_001/unresolved_alignment_draft.json', True),
+    ('fitting/checkpoints/checkpoint_001/scene.yaml', False),
+])
+def test_shared_asset_removal_checks_saved_candidate_scenes(tmp_path, checkpoint, permanent):
+    from real2sim_builder.editing import apply
+    from real2sim_builder.object_assets import archive_object_asset, instance_operation, register_object_asset
+
+    project = Project.create(tmp_path / 'scenes', 'Library owner')
+    owner = Candidate.create(project, 'awaiting_review')
+    record = register_object_asset(project, asset_fixture(tmp_path / 'source'), asset_id='cup')
+    staged = apply(owner.scene, [instance_operation(project, record['manifest'], 'local_cup')], project.root)
+    saved = owner.root / checkpoint
+    write(saved, staged)
+    source = project.root / record['manifest']
+    before = sha(source)
+
+    with pytest.raises(ValueError, match='기존 Scene/Candidate'):
+        archive_object_asset(project, record['manifest'], permanent=permanent)
+    assert sha(source) == before and saved.is_file()
+
+    saved.unlink()
+    result = archive_object_asset(project, record['manifest'], permanent=permanent)
+    assert result['status'] == ('DELETED' if permanent else 'ARCHIVED')

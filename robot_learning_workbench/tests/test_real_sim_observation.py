@@ -135,14 +135,17 @@ def test_scene_observation_rejects_changed_mapping_and_manifest(tmp_path):
     with pytest.raises(ValueError,match='[Ii]dentity|[Mm]anifest|[Rr]evision'):view.verify()
 
 
-def test_follower_motion_updates_native_scene_and_pair_uses_four_images_without_writes(tmp_path):
+def test_follower_motion_updates_native_scene_and_pair_uses_four_images_without_writes(tmp_path, monkeypatch):
     import time,numpy as np
     from robot_learning_workbench.robot.real_sim import RealSimSession
     from robot_learning_workbench.robot.session_devices import construct
     from robot_learning_workbench.robot.calibration import JOINTS,raw_from_native
+    from robot_learning_workbench.data import video
     from real2sim_builder.capture import load_session
     path,project,_=observation_recipe(tmp_path);plan=prepare_recipe(read_recipe(path));devices,cameras,_=construct(plan);plan.output_path.mkdir();events=[]
     follower=devices['follower']
+    preview = {}
+    monkeypatch.setattr(video, '_preview_sink', lambda name, rgb, *_: preview.__setitem__(name, rgb))
     def forbidden(*args,**kwargs):raise AssertionError('Real/Sim must not write any motor register')
     follower.bus.sync_write=forbidden;follower.bus.write=forbidden
     s=RealSimSession(plan,devices,cameras,events=events.append)
@@ -157,12 +160,13 @@ def test_follower_motion_updates_native_scene_and_pair_uses_four_images_without_
         assert any('tick' in row and 'q_measured' in row['progress'] for row in statuses)
         assert any('tick' not in row and row['progress'].get('connection_phase') == 'ready'
                    for row in statuses)
-        before=s.renderer.last_live['files']['side']['sha256'];q=dict(zip(JOINTS,s.history[-1]['q_measured']));q['shoulder_pan']+=.15
+        before = preview['sim_side']
+        q=dict(zip(JOINTS,s.history[-1]['q_measured']));q['shoulder_pan']+=.15
         native=follower.precision_mapper.urdf_to_calibrated(q)
         measured_raw={n:round(raw_from_native(native[n],follower.motor_specs[n]))for n in JOINTS};original_read=follower.bus.sync_read
         follower.bus.sync_read=lambda name,normalize=False,**kwargs:dict(measured_raw)if name=='Present_Position'else original_read(name,normalize=normalize,**kwargs)
         until(lambda:abs(s.renderer.last_live['measured_q_rad'][0]-q['shoulder_pan'])<.01)
-        assert s.renderer.last_live['files']['side']['sha256']!=before
+        assert not np.array_equal(before, preview['sim_side'])
         s.dispatch([{'kind':'session_snapshot','command_id':'pair','payload':{}}]);until(lambda:len(s.snapshots)==1)
         saved=s.snapshots[0];assert set(saved['images'])=={'side','wrist','sim_side','sim_wrist'}
         manifest,rows,_=load_session(saved['path']);assert manifest['command_source']=='measured_observation_no_training_action'

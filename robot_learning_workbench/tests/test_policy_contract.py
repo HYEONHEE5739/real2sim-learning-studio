@@ -75,3 +75,63 @@ def test_queue_diagnostics_do_not_report_missing_queues_as_zero():
     assert action_queue_depth(NS(_action_queue=deque([1])))==1
     assert action_queue_depth(NS(_queues={'action':deque([1,2])}))==2
     assert action_queue_depth(NS()) is None
+
+
+def test_gpu_diagnostics_only_wait_for_a_model_forward_stream_event(monkeypatch):
+    from collections import deque
+    from types import SimpleNamespace
+    import torch
+    from robot_learning_workbench.learning.benchmark import InferenceBenchmark
+    from robot_learning_workbench.learning.policy import predict
+
+    operations = []
+    class Event:
+        def record(self, stream):
+            operations.append(('record', stream))
+        def synchronize(self):
+            operations.append('event_wait')
+
+    class Policy:
+        _action_queue = deque()
+        config = SimpleNamespace(device='cuda:2')
+
+        def select_action(self, batch):
+            if self._action_queue:
+                return self._action_queue.popleft()
+            self._action_queue.append(torch.ones((1, 6)))
+            return torch.zeros((1, 6))
+
+    monkeypatch.setattr(torch.cuda, 'is_initialized', lambda: True)
+    monkeypatch.setattr(torch.cuda, 'synchronize', lambda *_: operations.append('global_wait'))
+    monkeypatch.setattr(torch.cuda, 'current_stream', lambda index: f'stream-{index}')
+    monkeypatch.setattr(torch.cuda, 'Event', Event)
+    benchmark = InferenceBenchmark()
+    policy = Policy()
+    first, second = benchmark.frame(), benchmark.frame()
+    np.testing.assert_array_equal(predict(policy, lambda x:x, lambda x:x, {}, timing=first), np.zeros((1, 6)))
+    np.testing.assert_array_equal(predict(policy, lambda x:x, lambda x:x, {}, timing=second), np.ones((1, 6)))
+    assert operations == [('record', 'stream-2'), 'event_wait']
+    assert 'model_forward' in first.times and 'queued_action' in second.times
+
+
+def test_act_rollout_shares_eval_weights_and_owns_temporal_ensemble():
+    from types import SimpleNamespace
+    import torch
+    from lerobot.policies.act.modeling_act import ACTPolicy, ACTTemporalEnsembler
+    from robot_learning_workbench.learning.policy import fork_policy_bundle
+
+    policy = ACTPolicy.__new__(ACTPolicy)
+    torch.nn.Module.__init__(policy)
+    policy.config = SimpleNamespace(temporal_ensemble_coeff=.01)
+    policy.model = torch.nn.Linear(6, 6)
+    policy.temporal_ensembler = ACTTemporalEnsembler(.01, 4)
+    policy.eval()
+    identity = object()
+    bundle = policy, None, None, identity, identity
+    first, second = [fork_policy_bundle(bundle)[0] for _ in range(2)]
+    assert first.model is second.model is policy.model
+    assert first.temporal_ensembler is not second.temporal_ensembler
+    first.temporal_ensembler.update(torch.zeros(1, 4, 6))
+    reference = second.temporal_ensembler.update(torch.ones(1, 4, 6))
+    torch.testing.assert_close(reference, torch.ones(1, 6))
+    assert policy.temporal_ensembler.ensembled_actions is None

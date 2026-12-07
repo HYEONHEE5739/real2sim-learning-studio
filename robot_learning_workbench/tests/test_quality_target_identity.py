@@ -42,3 +42,29 @@ def test_legacy_single_object_keeps_its_previous_motion_hint(tmp_path):
         ep.data['obs']['datagen_info']={'object_pose':{'cube_red':torch.from_numpy(poses)}}
         segment=owner.segment('one');segment.write_episode(ep,episode_id='one');segment.commit()
     assert motion_quality(n.load_catalog(owner.root))['one']['lift_height_m']==pytest.approx(.1)
+
+
+def test_quality_closes_pose_chunks_after_final_matched_time_row(tmp_path, monkeypatch):
+    import torch
+    from robot_learning_workbench.data import quality
+
+    config = execution('source')
+    config['recording'].update(units='m_rad_s', pose_frame='robot_base', fps=30)
+    with n.NativeRun(tmp_path / 'data', config) as run:
+        sample = episode()
+        poses = np.tile(np.eye(4), (3, 1, 1))
+        sample.data['obs']['datagen_info'] = {
+            'eef_pose': {'tool0': torch.from_numpy(poses)},
+            'object_pose': {'cube_red': torch.from_numpy(poses)},
+        }
+        segment = run.segment('one')
+        segment.write_episode(sample, episode_id='one')
+        segment.commit()
+    streams = {}
+    original = quality._chunks
+    def remember(episodes, name, size, official, **kwargs):
+        streams[name] = original(episodes, name, size, official, **kwargs)
+        return streams[name]
+    monkeypatch.setattr(quality, '_chunks', remember)
+    assert quality.motion_quality(n.load_catalog(run.root))['one']['target_metric_status'] == 'AVAILABLE'
+    assert len(streams) == 4 and all(stream.gi_frame is None for stream in streams.values())

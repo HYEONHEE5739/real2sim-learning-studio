@@ -226,7 +226,9 @@ def test_worker_never_reads_a_command_before_sender_finishes(tmp_path,monkeypatc
     def poll():
         try:result.extend(w._poll_commands(handle.run_dir,{'seq':0,'context':{},'seen_commands':set(),'command_seq':0},'train'))
         except Exception as ex:errors.append(ex)
-    monkeypatch.setattr(w,'_exclusive',slow);sender=threading.Thread(target=send);sender.start();assert started.wait(2)
+    from robot_learning_workbench import ipc
+
+    monkeypatch.setattr(ipc,'_exclusive',slow);sender=threading.Thread(target=send);sender.start();assert started.wait(2)
     reader=threading.Thread(target=poll);reader.start();time.sleep(.02);assert not result and not errors
     finish.set();sender.join(2);reader.join(2)
     assert not errors and [row['command_id'] for row in result]==['one']
@@ -391,3 +393,52 @@ def test_frame_status_throttle_keeps_commands_immediate(tmp_path, monkeypatch, s
 
     assert w.execute(w.load_worker_request(handle.run_dir), _runner=runner).status == 'cancelled'
     assert w.read_status(handle.run_dir).phase == 'terminal'
+
+
+def test_vector_telemetry_shares_one_durable_window_and_keeps_each_context(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from robot_learning_workbench.attempt_progress import attach_progress
+
+    root = tmp_path / 'vector'
+    root.mkdir()
+    (root / 'run.json').write_text('{}')
+    state = {'seq': 0, 'context': {}, 'frame_progress': {}}
+    clock = SimpleNamespace(now=20.)
+    monkeypatch.setattr(w.time, 'monotonic', lambda: clock.now)
+
+    def emit(event):
+        return w._stage_event(root, state, event)
+
+    # Begin with the same aggregate projection used by Annotation/Datagen/Eval.
+    import robot_learning_workbench.data.native as native
+    monkeypatch.setattr(native, 'history', lambda _: [])
+    attach_progress(SimpleNamespace(root=root), emit, 16, total_episodes=16)
+
+    def frame(index, number, episode=None):
+        return emit({'kind': 'status', 'payload': {'env_index': index, 'tick': number,
+            'episode_id': episode or f'ep_{index}', 'progress': {'frames': number}}})
+
+    for tick in range(32):
+        clock.now = 20. + tick / 32
+        for env in range(16):
+            frame(env, tick)
+    rows = [row['payload'] for row in w.read_events(root).items if 'tick' in row['payload']]
+    assert len(rows) == 16 + 3
+    assert [row['frames'] for row in rows[-1]['progress']['per_env']] == [24] + [23] * 15
+    assert [row['tick'] for row in state['env_contexts'].values()] == [31] * 16
+    assert frame(7, 0, episode='new_episode')['payload']['episode_id'] == 'new_episode'
+    assert state['env_contexts'][7]['tick'] == 0
+
+
+def test_worker_public_protocol_imports_are_compatible_after_extraction():
+    from robot_learning_workbench import ipc, preview
+
+    assert w.RunError is ipc.RunError
+    assert w.EventPage is ipc.EventPage
+    assert w.CommandReceipt is ipc.CommandReceipt
+    assert w.RunStatus is ipc.RunStatus
+    assert w.send_command is ipc.send_command
+    assert w.read_events is ipc.read_events
+    assert w.read_status is ipc.read_status
+    assert w.preview_session is preview.preview_session
+    assert w.read_preview_frame is preview.read_preview_frame

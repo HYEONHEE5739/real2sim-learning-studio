@@ -6,28 +6,90 @@ import numpy as np
 import pytest
 
 from real2sim_builder.files import read, sha
-from robot_learning_workbench.robot.effective_profile import (
-    DeviceJointAdapter, configuration_mapping, load_device_profile,
-)
+from robot_learning_workbench.robot.effective_profile import DeviceJointAdapter
+
+
+def test_pipeline_prefers_selected_configuration_and_device_profile(tmp_path):
+    from types import SimpleNamespace
+    from robot_learning_workbench.robot.effective_profile import FILENAME, pipeline_profile
+
+    root = tmp_path / 'scenes/project/exports/revision'
+    root.mkdir(parents=True)
+    package = SimpleNamespace(root=root, files=())
+    devices = tmp_path / 'devices'
+    default = devices / 'so-101-device' / FILENAME
+    local = devices / 'custom-follower' / FILENAME
+    configured = devices / 'explicit-config' / FILENAME
+    for path in (default, local, configured):
+        path.parent.mkdir(parents=True)
+        path.write_text('{}')
+    device = local.parent / 'follower.json'
+    assert pipeline_profile(package, device, configuration=configured.parent / 'capture.yaml') == (configured, 'device', None)
+    assert pipeline_profile(package, device) == (local, 'device', None)
+    local.unlink()
+    assert pipeline_profile(package, device) == (default, 'device', None)
+    package.files = (SimpleNamespace(path=FILENAME, sha256='a'*64),)
+    assert pipeline_profile(package, device) == (root / FILENAME, 'scene', 'a'*64)
+
+
+def test_bounded_inverse_converges_with_strong_gravity_coupling():
+    from types import SimpleNamespace
+    from robot_learning_workbench.robot.calibration import EffectiveJointCalibration
+
+    adapter = object.__new__(DeviceJointAdapter)
+    adapter.profile = EffectiveJointCalibration(sag_rad_per_nm=(0., .5, .5, 0., 0.))
+    adapter.gravity = SimpleNamespace(
+        limits=np.tile([-1., 1.], (6, 1)),
+        evaluate=lambda q, _: np.array([0., 2.8*q[1] + .4*q[2], -1.6*q[2] + .2*q[1], 0., 0., 0.]))
+    adapter.base = np.eye(4)
+    q = np.array([.1, .2, .32, -.1, .2, .55])
+    target = adapter.real_to_sim(q)
+    recovered = adapter.sim_to_real(target)
+    np.testing.assert_allclose(recovered, q, atol=1e-6, rtol=0)
+    bounded = adapter.gravity.limits.copy()
+    bounded[1] = [-.2, .15]
+    saturated = adapter.sim_to_real(target, limits=bounded)
+    assert saturated[1] == .15
+    free = [0, 2, 3, 4, 5]
+    np.testing.assert_allclose(adapter.real_to_sim(saturated)[free], target[free], atol=1e-6, rtol=0)
 
 
 def test_saved_b10_inverse_round_trip_and_limits(record_property):
+    from dataclasses import asdict, replace
+    from robot_learning_workbench.robot.calibration import EffectiveJointCalibration, GravityTorques
+    from robot_learning_workbench.robot.effective_profile import SCHEMA, _gravity_identity, _mapping_identity
+
     runs = Path(__file__).resolve().parents[2] / 'workbench_runs'
-    device = runs / 'devices/so-101-device'
-    artifacts = (runs / 'scenes/scene-pickplace-colorblock/scratch/agent/auto_005'
-                 / 'evidence/b10_visual_calibration/attempt_001/artifacts')
-    config, profile = device / 'capture.yaml', device / 'effective_calibration.json'
-    result, scene = artifacts / 'b10_result.json', artifacts / 'calibrated_scene.yaml'
-    protected = (config, profile, result, scene)
-    if not all(path.is_file() for path in protected):
-        pytest.skip('Saved auto_005 and so-101-device evidence is local')
-    model = (device / read(config)['inputs']['robot_model']).resolve()
-    protected += (model,)
+    project = runs / 'scenes/scene-pickplace-colorblock'
+    bundle_candidates = [project / 'scratch/agent/auto_005/evidence/b10_visual_calibration/attempt_001/artifacts',
+                         *sorted((runs / 'diagnostics').glob('publish-auto005-b10.*'))]
+    fit_files = ('b10_result.json', 'calibrated_scene.yaml', 'effective_calibration.json')
+    artifacts = next((folder for folder in bundle_candidates if all((folder / name).is_file() for name in fit_files)), None)
+    if artifacts is None:
+        pytest.skip('Archived auto_005 B-10 replay evidence is local')
+    result, scene, profile = (artifacts / name for name in fit_files)
+    report, authored = read(result), read(scene)
+    fit = EffectiveJointCalibration.load(profile)
+    robot = authored['robot_model']
+    model_candidates = (project / robot['path'],
+                        runs / 'diagnostics/auto005-robot-kinematics/isaac-probe/rig' / Path(robot['path']).name)
+    model = next((path for path in model_candidates if path.is_file() and sha(path) == fit.urdf_sha256), None)
+    if model is None:
+        pytest.skip('Archived B-10 inference URDF is local')
+    assert (report['candidate'], report['model']) == ('auto_005', 'B-10')
+    assert {path.name: sha(path) for path in (scene, profile)} == report['files']
+    mapping = robot['mapping']
+    assert mapping['sha256'] == fit.mapping_sha256 and robot['model_sha256'] == fit.urdf_sha256
+    joint_fit = replace(fit, base_delta=(0.,)*6, side_delta=(0.,)*6,
+                        mount_translation_m=(0.,)*3, mount_rotation_rad=(0.,)*3, scene_binding_sha256='')
+    record = {'schema': SCHEMA, 'device_id': 'archived-follower', 'profile_name': 'B-10',
+              'mapping_identity': _mapping_identity(mapping), 'gravity_identity': _gravity_identity(GravityTorques(model)),
+              'profile': asdict(joint_fit)}
+    protected = (result, scene, profile, model)
     before = [sha(path) for path in protected]
-    base = read(scene)['frames']['robot_base']['transform']['value']
-    adapter = DeviceJointAdapter(load_device_profile(profile), model, base,
-                                 configuration_mapping(config))
-    rows = read(result)['replayed'][:10]
+    base = authored['frames']['robot_base']['transform']['value']
+    adapter = DeviceJointAdapter(record, model, base, mapping)
+    rows = report['replayed'][:10]
     assert len(rows) == 10
     errors, forward_ms, inverse_ms = [], [], []
     for _ in range(30):
@@ -332,6 +394,7 @@ assert evaluate.editor.data()['inputs']['scene'] == scene
 def test_offline_policy_uses_b10_without_opening_any_device(tmp_path, pipeline_scene, monkeypatch):
     from types import SimpleNamespace
 
+    from PIL import Image
     from real2sim_builder import capture
     from real2sim_builder.files import write
     from robot_learning_workbench.learning import policy
@@ -355,13 +418,19 @@ def test_offline_policy_uses_b10_without_opening_any_device(tmp_path, pipeline_s
                        inputs={'scene': str(scene_entry), 'policy': str(checkpoint),
                                'device_profile': str(follower), 'capture_session': str(session)},
                        execution={'episodes': 1, 'mode': 'offline'}, output={'directory': 'out'}))
-    plan = prepare_recipe(read_recipe(recipe))
-    assert plan.resolved_inputs['device_effective_calibration']['source'] == 'scene'
     measured = [.33, -.16, .11, .02, -.14, .3]
     target = np.array([.21, .12, -.23, .04, .05, .1])
     from robot_learning_workbench.robot.calibration import JOINTS
-    manifest = {'joint_names': list(JOINTS), 'clock': {}, 'schema': 'fixture', 'cameras': []}
-    sample = {'q_measured': measured, 'images': [], 'timestamp_ns': 1}
+    manifest = {'joint_names': list(JOINTS), 'clock': {}, 'schema': 'fixture',
+                'cameras': [{'id': name, 'resolution': [640, 480]} for name in ('side', 'wrist')]}
+    images = []
+    for camera in ('side', 'wrist'):
+        filename = f'{camera}.png'
+        Image.new('RGB', (640, 480)).save(session / filename)
+        images.append({'camera': camera, 'path': filename, 'timestamp_ns': 1})
+    sample = {'q_measured': measured, 'images': images, 'timestamp_ns': 1}
+    plan = prepare_recipe(read_recipe(recipe))
+    assert plan.resolved_inputs['device_effective_calibration']['source'] == 'scene'
     monkeypatch.setattr(capture, 'load_session', lambda _: (manifest, [sample], []))
     monkeypatch.setattr(offline, 'capture_binding', lambda *_: [])
     monkeypatch.setattr(offline, 'sdk_configuration', lambda *_: SimpleNamespace())

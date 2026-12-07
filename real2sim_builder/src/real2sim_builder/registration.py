@@ -13,7 +13,7 @@ def native_profiles(package, options, image_records):
     """
     import copy
     import math
-    from robot_learning_workbench.robot.calibration import JOINTS,mapper_from_scene
+    from scene_contract.so101 import JOINTS,mapper_from_scene
     profiles={};readiness={}
     try:
         if not package.scene['robot']:raise ValueError('Native execution requires an articulated robot/URDF')
@@ -21,7 +21,7 @@ def native_profiles(package, options, image_records):
             if r['kind']=='encoder_mapping' and r['application'].get('phase')=='device_observation']
         if len(records)!=1:raise ValueError('One manifest-bound Follower measured-q Mapping is required')
         mapper=mapper_from_scene(package,records[0],role='follower',phase='device_observation')
-        from robot_learning_workbench.robot.calibration import execution_urdf
+        from scene_contract.so101 import execution_urdf
         import xml.etree.ElementTree as ET
         for link in ET.parse(execution_urdf(package)).findall('link'):
             if link.find('visual')is not None and link.find('collision')is None:
@@ -63,10 +63,10 @@ def native_profiles(package, options, image_records):
             settings=copy.deepcopy(base)
             try:
                 if engine=='mujoco':
-                    from robot_learning_workbench.engines.mujoco.model import ModelConfig,build_model
+                    from .native_mujoco.model import ModelConfig,build_model
                     build_model(package,ModelConfig(**settings),projection_adapter=True,pose_only=True)
                 else:
-                    from robot_learning_workbench.engines.isaac.env_cfg import scene_execution_inputs
+                    from .native_isaac import scene_execution_inputs
                     from pxr import Usd,UsdPhysics
                     inputs=scene_execution_inputs(package,settings,projection_adapter=True)
                     stage=Usd.Stage.Open(str(inputs['robot_usd']))

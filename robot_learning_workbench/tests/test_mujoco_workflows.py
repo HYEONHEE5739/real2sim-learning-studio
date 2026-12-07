@@ -81,11 +81,16 @@ def test_step_ack_waits_for_actual_physics_steps():
     assert events[-1]['payload']=={'command_id':'two','status':'completed','applied_tick':8}
 
 def test_source_collection_coordinate_retains_b02_float32_fraction():
-    q=np.array([0.,.1,.2,.3,.4,np.pi/2])
-    state=source.collection_coordinates(q,measured=True)
-    assert state.dtype==np.float32 and state[5]==np.float32(.9)
-    assert np.array_equal(q,np.array([0.,.1,.2,.3,.4,np.pi/2]))
-    with pytest.raises(ValueError):source.collection_coordinates(np.array([0.,0,0,0,0,3.]),measured=True)
+    from robot_learning_workbench.data.recording import collection_coordinates
+    from robot_learning_workbench.robot.calibration import LEGACY_MAPPER
+    q=np.array([0.,.1,.2,.3,.4,LEGACY_MAPPER.gripper_zero_offset_rad
+                +90*LEGACY_MAPPER.gripper_rad_per_percent])
+    measured=q.copy()
+    state=collection_coordinates(q)
+    np.testing.assert_array_equal(state,np.array([0.,.1,.2,.3,.4,.9],dtype=np.float32))
+    np.testing.assert_array_equal(q,measured)
+    with pytest.raises(ValueError,match='finite'):
+        collection_coordinates(np.array([0.,0,0,0,0,np.nan]))
 
 
 def test_source_target_preserves_requested_and_rejects_outside_canonical_gripper():

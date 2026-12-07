@@ -2,16 +2,21 @@
 # Modified for the SO-101 plugin.
 from __future__ import annotations
 
+from functools import partial
 from typing import Dict, Optional
 
 import torch
+
+from .flow_common import (
+    noisy_action_and_velocity, restore_camera_slots, sample_euler, sample_flow_time, select_camera_views,
+)
 
 
 class FlowV2:
     def forward_vlm(
         self,
         pixel_values: torch.FloatTensor,                     # [B, V, C, H, W]
-        image_mask: torch.Tensor,                            # [B, V]
+        image_mask: torch.Tensor | None,                            # [B, V]
         input_ids: torch.LongTensor,                         # [B, L]
         text_attention_mask: Optional[torch.Tensor] = None,  # [B, L], BERT-style 1/0
     ) -> Dict[str, torch.Tensor]:
@@ -32,13 +37,7 @@ class FlowV2:
         device = pixel_values.device
         dtype = pixel_values.dtype
 
-        # Only the valid views go through the vision tower.
-        flat_images = pixel_values.flatten(0, 1)        # [B*V, C, H, W]
-        flat_mask = image_mask.view(-1).bool()
-        valid_images = flat_images[flat_mask]            # [N_valid, C, H, W]
-
-        if valid_images.shape[0] == 0:
-            raise ValueError("At least one image view must be valid.")
+        valid_images, valid_view_mask, flat_mask = select_camera_views(pixel_values, image_mask)
 
         # SigLIP2's position table is sized to the checkpoint's native resolution
         # (256 here), so any other image_size would fail on the shape of the add.
@@ -53,28 +52,30 @@ class FlowV2:
 
         text_features = self.text_embedding(input_ids)
 
+        if flat_mask is None:
+            visual = image_features.reshape(B, V * image_features.shape[1], image_features.shape[2])
+            out = {"vlm_features": torch.cat((visual, text_features), dim=1)}
+            if text_attention_mask is not None:
+                attend = torch.ones(visual.shape[:2], device=device, dtype=torch.bool)
+                text = text_attention_mask.to(device=device, dtype=torch.bool)
+                out["vlm_attention_mask"] = torch.cat((attend, text), dim=1)
+            return out
+
         # Put the image features back in their [B, V] slots, then concatenate each
         # sample's valid views with its text.
         hidden_size = image_features.shape[-1]
-        num_patches = image_features.shape[1]
-
-        full_image_features = image_features.new_zeros(B * V, num_patches, hidden_size)
-        full_image_features[flat_mask] = image_features
-        full_image_features = full_image_features.view(B, V, num_patches, hidden_size)
-
-        valid_per_sample = image_mask.sum(dim=1).int()   # [B]
+        full_image_features = restore_camera_slots(image_features, flat_mask, B, V)
 
         batch_embeds = []
         batch_lens = []
         max_seq_len = 0
 
         for b in range(B):
-            n_valid = valid_per_sample[b].item()
-            sample_img = full_image_features[b, :n_valid].reshape(-1, hidden_size)
+            sample_img = full_image_features[b, valid_view_mask[b]].reshape(-1, hidden_size)
             sample_txt = text_features[b]
             combined = torch.cat([sample_img, sample_txt], dim=0)
             batch_embeds.append(combined)
-            batch_lens.append((n_valid * num_patches, sample_txt.shape[0]))
+            batch_lens.append((sample_img.shape[0], sample_txt.shape[0]))
             max_seq_len = max(max_seq_len, combined.shape[0])
 
         out_dtype = batch_embeds[0].dtype if len(batch_embeds) > 0 else dtype
@@ -105,7 +106,7 @@ class FlowV2:
         self,
         input_ids: torch.LongTensor,        # [B, L]
         image_input: torch.FloatTensor,      # [B, V, C, H, W]
-        image_mask: torch.Tensor,            # [B, V]
+        image_mask: torch.Tensor | None,            # [B, V]
         proprio: torch.Tensor,               # [B, dim_proprio]
         action: torch.Tensor,                # [B, T, dim_action]
         action_valid: Optional[torch.Tensor] = None,   # [B] valid action rows
@@ -147,16 +148,9 @@ class FlowV2:
         B = action_norm.shape[0]
         device = action_norm.device
 
-        beta_dist = torch.distributions.Beta(
-            torch.tensor(1.5, device=device),
-            torch.tensor(1.0, device=device),
-        )
-        t = beta_dist.sample((B,)) * 0.999 + 0.001
+        t = sample_flow_time(B, device)
 
-        noise = torch.randn_like(action_norm)
-        t_expanded = t.view(-1, 1, 1)
-        x_t = t_expanded * noise + (1 - t_expanded) * action_norm
-        u_t = noise - action_norm
+        x_t, u_t = noisy_action_and_velocity(action_norm, t)
 
         v_t = self.transformer(
             vlm_features=enc["vlm_features"],
@@ -174,7 +168,7 @@ class FlowV2:
         self,
         input_ids: torch.LongTensor,
         image_input: torch.FloatTensor,
-        image_mask: torch.Tensor,
+        image_mask: torch.Tensor | None,
         proprio: torch.Tensor,
         steps: int = 10,
         attention_mask: Optional[torch.Tensor] = None,
@@ -194,21 +188,7 @@ class FlowV2:
 
     def _sample_flow_matching(self, enc, proprio_norm, B, D, device, dtype, steps):
         """Euler integration from t=1 down to t=0."""
-        steps = max(1, int(steps))
-        dt = -1.0 / steps
-
-        x_t = torch.randn(B, self.num_actions, D, device=device, dtype=dtype)
-        t = 1.0
-
-        while t > -dt / 2:
-            t_tensor = torch.full((B,), t, device=device, dtype=dtype)
-            v_t = self.transformer(
-                vlm_features=enc["vlm_features"],
-                vlm_attention_mask=enc.get("vlm_attention_mask"),
-                action_with_noise=x_t,
-                proprio=proprio_norm,
-                t=t_tensor,
-            )
-            x_t = x_t + dt * v_t
-            t = t + dt
-        return x_t
+        predict = partial(self.transformer, vlm_features=enc["vlm_features"],
+                          vlm_attention_mask=enc.get("vlm_attention_mask"), proprio=proprio_norm)
+        return sample_euler(predict, batch_size=B, chunk_size=self.num_actions, action_dim=D,
+                            device=device, dtype=dtype, steps=steps)

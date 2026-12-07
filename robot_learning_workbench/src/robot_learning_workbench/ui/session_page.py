@@ -3,13 +3,14 @@ import json,math
 from pathlib import Path
 import yaml
 from PyQt6.QtCore import Qt,QSize,QProcess
-from PyQt6.QtGui import QImage,QPixmap
+from PyQt6.QtGui import QPixmap
 from PyQt6.QtWidgets import QWidget,QVBoxLayout,QHBoxLayout,QGridLayout,QLabel,QPushButton,QComboBox,QFileDialog,QInputDialog,QPlainTextEdit,QScrollArea,QAbstractItemView,QMessageBox
 from .view import LiveCameraView,LiveSessionLayout,LiveCameraArea
 from .session_client import SessionClient
 from .snapshot_table import SnapshotTable,capture_eligibility_text
 from .device_setup import DeviceSetup
 from .scene_inputs import SceneInputs
+from .view import ppm_image
 from .jobs import BackendJob
 from .paths import save_session_recipe
 from .theme import action_icon
@@ -56,7 +57,7 @@ class CapturePage(QWidget):
         self.history_toggle=QPushButton('촬영 기록')
         self.history_toggle.setObjectName('ghostAction')
         self.history_panel=QWidget();history=QVBoxLayout(self.history_panel);history.setContentsMargins(0,0,0,0)
-        self.snapshot_table=SnapshotTable(parent=self);self.snapshot_table.error.connect(self.show_error);history.addWidget(self.snapshot_table)
+        self.snapshot_table=SnapshotTable(parent=self,python=python);self.snapshot_table.error.connect(self.show_error);history.addWidget(self.snapshot_table)
         self.snapshot_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.snapshot_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         history_actions=QHBoxLayout();history.addLayout(history_actions);history_actions.addStretch()
@@ -83,6 +84,8 @@ class CapturePage(QWidget):
         right.addStretch(1);self.session_label=QLabel('세션 없음');self.session_label.setWordWrap(True);right.addWidget(self.session_label)
         note=QLabel('종료: 로봇·카메라 연결 해제, Torque 유지');note.setWordWrap(True);note.setObjectName('mutedLabel');right.addWidget(note)
         self.diagnostics_button=QPushButton('진단 로그');self.diagnostics_button.setObjectName('ghostAction');self.log=QPlainTextEdit();self.log.setReadOnly(True)
+        self.client.log.connect(self.log.appendPlainText)
+        self.settings.calibration_client.log.connect(self.log.appendPlainText)
         self.log_dialog=self.session_layout.add_popup(self.diagnostics_button,self.log,'진단 로그',(1000,600))
         self.buttons(False)
         self.catalog_job=BackendJob(python,self);self.catalog_job.finished.connect(self.projects_loaded)
@@ -212,7 +215,7 @@ class CapturePage(QWidget):
             self.project_combo.addItem(item['name'],item['project']);self.project_combo.setItemData(self.project_combo.count()-1,item['project'],Qt.ItemDataRole.ToolTipRole)
         index=self.project_combo.findData(selected)
         if selected and index<0:
-            from real2sim_builder.files import catalog_mapping
+            from .builder_facade import catalog_mapping
             metadata=catalog_mapping(Path(selected)/'project.yaml')
             if metadata.get('schema')=='real2sim.project/1' and isinstance(metadata.get('name'),str):
                 self.project_combo.addItem(metadata['name'],selected);index=self.project_combo.count()-1
@@ -263,13 +266,13 @@ class CapturePage(QWidget):
         self.flush_materials()
 
     def flush_materials(self):
-        self.materials.memo_timer.stop()
         if self.materials_write is not None or self.job.process.state()!=QProcess.ProcessState.NotRunning:
             return False
+        if self.active() or self.finishing:
+            return not self.materials.has_unsaved_materials()
+        self.materials.memo_timer.stop()
         if not self.project or not self.materials.has_unsaved_materials():
             return True
-        if self.active() or self.finishing:
-            return False
         changes=self.materials.changes()
         self.materials_write=changes
         self.materials.set_saving(True)
@@ -352,7 +355,10 @@ class CapturePage(QWidget):
         if not response.get('ok'):
             message=response.get('error',{}).get('message','Project error')
             if removing is not None:self.show_history_status(message)
-            self.buttons(False);self.show_error(message);return
+            self.buttons(False);self.show_error(message)
+            if not self.materials.save_error and not self.materials.memo_timer.isActive():
+                self.continue_after_save()
+            return
         data=response['result']
         if 'project'not in data:return
         changed=self.project is None or self.project['project']!=data['project']
@@ -427,10 +433,17 @@ class CapturePage(QWidget):
         except Exception as error:self.show_error(str(error))
     def finish(self):
         self.request_control=False;self.finishing=True;self.state.setText('종료 중…')
-        self.client.finish();self.settings.calibration_client.cancel();self.buttons(False)
+        self.client.finish();self.settings.calibration_client.cancel()
+        if self.client.active() and not self.client.cancel_requested:
+            self.finishing=False
+            self.state.setText('종료 요청을 다시 시도하세요')
+        self.buttons(False)
     def calibration_ended(self,status):
         if self.finishing and not self.active():self.ended(status)
-        else:self.buttons(self.client.running)
+        else:
+            self.buttons(self.client.running)
+            if not self.materials.save_error and not self.materials.memo_timer.isActive():
+                self.continue_after_save()
     def update_progress(self,progress):
         if progress.get('teleop_active') or progress.get('error'):self.start_pending=False
         self.last_progress.update(progress);p=self.last_progress;state=p.get('session_state','CONNECTING');connected=state in('OBSERVING','TELEOP_ACTIVE','CAPTURING');self.buttons(connected);self.state.setText('종료 중…'if self.finishing else state)
@@ -470,7 +483,7 @@ class CapturePage(QWidget):
             self.snapshot_table.reject(payload.get('command_id'),reason);self.show_error(reason)
     def show_preview(self,camera,raw):
         if camera in self.previews:
-            image=QImage.fromData(raw,b'PPM')
+            image=ppm_image(raw)
             if not image.isNull():self.previews[camera].setPixmap(QPixmap.fromImage(image))
     def show_error(self,message):self.start_pending=False;self.request_control=False;self.log.appendPlainText(message);self.operation_message.setText(message);self.operation_message.show()
     def ended(self,status):

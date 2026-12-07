@@ -13,7 +13,7 @@ import signal
 import subprocess
 import time
 from functools import lru_cache
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from uuid import UUID
 
 COMPLETED_EXIT_GRACE_S=2.
@@ -84,19 +84,29 @@ def execute(command, work, folder, timeout_s, checkpoint, runtime, *, launcher=N
     from contextlib import nullcontext
     from .files import write
     child=None;started=time.monotonic();events=[];offset=0;buffer=b'';completed=False;usage=None
-    completed_since=None;controlled_exit=False;failed_event=False;started_id=None
+    completed_since=None;controlled_exit=False;failed_event=False;started_id=None;published=0
     def event(kind,**fields):
         from datetime import datetime,timezone
         events.append({'event':kind,'elapsed_s':round(time.monotonic()-started,6),
             'utc':datetime.now(timezone.utc).isoformat(),**fields})
+
+    def flush_events():
+        nonlocal published
+        if published == len(events):
+            return
         write(Path(folder)/'events.json',{'schema':'codex-events/1','events':events,
             'turn_completed':completed,'usage':usage,'raw_transcript_saved':False})
-    def drain(log):
+        published = len(events)
+
+    def collect(log, *, drain_all=False):
         nonlocal offset,buffer,completed,usage,failed_event,started_id
         if not trace:return
         # pread does not move the shared stdout file offset while the CLI writes.
-        for _ in range(8):
-            chunk=os.pread(log.fileno(),65536,offset)
+        # Snapshot the tail so inherited stdout writers cannot hold the result open.
+        fd=log.fileno()
+        end=os.fstat(fd).st_size if drain_all else offset+8*65536
+        while offset<end:
+            chunk=os.pread(fd,min(65536,end-offset),offset)
             if not chunk:break
             offset+=len(chunk);buffer+=chunk
             while b'\n'in buffer:
@@ -129,14 +139,23 @@ def execute(command, work, folder, timeout_s, checkpoint, runtime, *, launcher=N
                         on_thread_started(thread_id)
                 event(kind,**fields)
             if len(buffer)>1024*1024:buffer=b'';event('oversized_event_discarded')
+
+    def drain(log, *, drain_all=False):
+        try:
+            collect(log, drain_all=drain_all)
+        finally:
+            flush_events()
+
     try:
         checkpoint()
         input_stream=Path(prompt_file).open('rb') if prompt_file is not None else nullcontext(subprocess.DEVNULL)
         with tempfile.TemporaryFile(mode='w+b')as log, input_stream as prompt_input:
             child=(launcher or subprocess.Popen)(command,cwd=work,stdin=prompt_input,
                 stdout=log,stderr=subprocess.STDOUT,start_new_session=True,env=environment())
-            if trace:event('process.started',pid=child.pid,timeout_s=timeout_s)
             try:
+                if trace:
+                    event('process.started',pid=child.pid,timeout_s=timeout_s)
+                    flush_events()
                 while child.poll()is None:
                     drain(log)
                     checkpoint()
@@ -151,7 +170,7 @@ def execute(command, work, folder, timeout_s, checkpoint, runtime, *, launcher=N
                         if trace:event('parent.timeout')
                         raise TimeoutError('Codex execution timeout')
                     time.sleep(.1)
-                drain(log)
+                drain(log,drain_all=True)
                 if (child.returncode or (failed_event and not completed)) and not controlled_exit:
                     log.seek(0);code='MODELING_FAILED'
                     missing_session = (f'Error: thread/resume: thread/resume failed: no rollout found '
@@ -178,8 +197,10 @@ def execute(command, work, folder, timeout_s, checkpoint, runtime, *, launcher=N
                 raise
             finally:
                 stop_child(child)
-                drain(log)
-                if trace:event('process.exited',returncode=child.returncode)
+                drain(log,drain_all=True)
+                if trace:
+                    event('process.exited',returncode=child.returncode)
+                    flush_events()
                 write(Path(folder)/'codex.log',{'returncode':child.returncode,'runtime':runtime})
     except BaseException as error:
         error.remote_attempted=child is not None
@@ -213,7 +234,11 @@ class AppServer:
             self.__exit__(None,None,None);raise
         return self
     def send(self,value):
-        self.child.stdin.write((json.dumps(value)+'\n').encode());self.child.stdin.flush()
+        try:
+            self.child.stdin.write((json.dumps(value)+'\n').encode())
+            self.child.stdin.flush()
+        except BrokenPipeError as error:
+            raise RuntimeError('Codex App Server 연결 종료') from error
     def call(self,method,params=None):
         self.serial+=1;request=self.serial
         self.send({'id':request,'method':method,'params':params or {}})
@@ -237,7 +262,9 @@ class AppServer:
         raise TimeoutError('Codex App Server '+method+' 응답 시간 초과')
     def __exit__(self,*_):
         stop_child(self.child);self.selector.close()
-        for stream in (self.child.stdin,self.child.stdout):stream.close()
+        # Closing a buffered writer can retry a flush that already failed.
+        with suppress(BrokenPipeError):self.child.stdin.close()
+        self.child.stdout.close()
 
 
 def usage_windows(response):
@@ -271,9 +298,11 @@ def _snapshot(program=None):
     if not info.get('app_server',True):
         result.update(usage_error='Codex App Server 조회 미지원',models_error='지원 모델 ID를 직접 입력하세요.')
         return result
-    with AppServer(program,env)as server:
-        try:account=server.call('account/read',{'refreshToken':False}).get('account')
-        except (RuntimeError,TimeoutError):
+    with ExitStack()as stack:
+        try:
+            server=stack.enter_context(AppServer(program,env))
+            account=server.call('account/read',{'refreshToken':False}).get('account')
+        except (RuntimeError,OSError):
             result.update(usage_error='계정 API 조회 불가',models_error='모델 목록 조회 불가')
             return result
         result['account']={k:account.get(k)for k in ('type','email','planType')}if account else None

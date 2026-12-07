@@ -266,3 +266,107 @@ def test_workflow_identity_distinguishes_same_basename(tmp_path, scene, monkeypa
     assert updated.sha256 != original.sha256
     with pytest.raises(r.RecipeError, match='changed'):
         r.verify_prepared_inputs(original)
+
+
+@pytest.mark.parametrize('stage', ['annotation', 'datagen', 'simulation_evaluation'])
+def test_workflow_inputs_pin_attempt_progress_and_mimic_reference(tmp_path, scene, monkeypatch, stage):
+    (tmp_path/'policy').mkdir()
+    (tmp_path/'policy/config.json').write_text('{"type":"act"}')
+    dataset(tmp_path, scene)
+    doc = (
+        annotation_doc(tmp_path) if stage == 'annotation' else
+        source_doc(tmp_path, stage=stage, inputs={
+            'scene': 'scene/scene.json',
+            **({'dataset': 'data'} if stage == 'datagen' else {'policy': 'policy'}),
+        }, execution={
+            'seed': 1047, **({'max_attempts': 2, 'target_successes': 1} if stage == 'datagen' else {'episodes': 1}),
+        }, functions={
+            'acceptance' if stage == 'datagen' else 'success': {
+                'function': 'pick_place.v8_datagen' if stage == 'datagen' else 'pick_place.v8_evaluation',
+                'params': {'object': 'cube_red', 'target': 'cup'},
+            }
+        })
+    )
+    tasks = registry()
+    before = r.prepare_recipe(doc, scene=scene, tasks=tasks, inputs={})
+    base = Path(r.__file__).parent
+    sources = before.effective_settings['code_files']
+    changed = base/'attempt_progress.py'
+    assert str(changed) in sources
+    if stage == 'datagen':
+        assert all(str(path) in sources for path in (base/'generation/reference').glob('*.py'))
+        changed = base/'generation/reference/data_generator.py'
+    read_bytes = Path.read_bytes
+    monkeypatch.setattr(Path, 'read_bytes', lambda path: read_bytes(path) + (b'\n' if path == changed else b''))
+    after = r.prepare_recipe(doc, scene=scene, tasks=tasks, inputs={})
+    assert after.code_identity != before.code_identity
+    with pytest.raises(r.RecipeError, match='Task code changed') as exc:
+        r.verify_prepared_inputs(before)
+    assert exc.value.code == 'INPUT_CHANGED'
+
+
+@pytest.mark.parametrize('shared_source', [
+    'real2sim_builder/native_mujoco/model.py', 'scene_contract/so101.py',
+    'robot_learning_workbench/engines/common.py',
+    'robot_learning_workbench/ipc.py', 'robot_learning_workbench/preview.py',
+    'robot_learning_workbench/recipe_inputs.py', 'robot_learning_workbench/tasks/geometry2d.py',
+    'real2sim_builder/mujoco_renderer.py',
+])
+def test_workflow_identity_freezes_moved_implementation(tmp_path, scene, monkeypatch, shared_source):
+    doc = source_doc(tmp_path)
+    before = r.prepare_recipe(doc, scene=scene, tasks=registry(), inputs={})
+    files = before.effective_settings['code_files']
+    changed = next(Path(path) for path in files if path.endswith('/' + shared_source))
+    assert r.workflow_sources(files)[shared_source] == r._sha(changed.read_bytes())
+
+    read_bytes = Path.read_bytes
+    monkeypatch.setattr(Path, 'read_bytes', lambda path: read_bytes(path) + (b'\n' if path == changed else b''))
+    with pytest.raises(r.RecipeError, match='Task code changed'):
+        r.verify_prepared_inputs(before)
+    after = r.prepare_recipe(doc, scene=scene, tasks=registry(), inputs={})
+    assert after.code_identity != before.code_identity
+
+
+@pytest.mark.parametrize('stage', ['convert', 'merge', 'train', 'offline_validation'])
+def test_prepare_pins_publication_for_dataset_consumers(tmp_path, stage):
+    import yaml
+
+    official = tmp_path / 'official/meta'
+    official.mkdir(parents=True)
+    (official / 'info.json').write_text('{}')
+    (tmp_path / 'config.json').write_text('{"policy": {"type": "act"}}')
+    policy = tmp_path / 'policy'
+    policy.mkdir()
+    (policy / 'config.json').write_text('{"type": "act"}')
+    for root in ('source-a', 'source-b'):
+        with NativeRun(tmp_path / root, {'stage': 'source'}):
+            pass
+    inputs = {
+        'convert': {'dataset': 'source-a'},
+        'merge': {'datasets': ['source-a', 'source-b']},
+        'train': {'dataset': 'official', 'training_config': 'config.json'},
+        'offline_validation': {'dataset': 'official', 'policy': 'policy'},
+    }
+    path = tmp_path / 'consumer.yaml'
+    path.write_text(yaml.safe_dump({
+        'schema_version': 1, 'stage': stage, 'inputs': inputs[stage],
+        'execution': {'mode': 'scratch'} if stage == 'train' else {},
+        'output': {'directory': 'result'},
+    }))
+    plan = r.prepare_recipe(r.read_recipe(path))
+    sources = r.workflow_sources(plan.effective_settings['code_files'])
+    publication = Path(r.__file__).parent / 'data/publication.py'
+    assert sources['robot_learning_workbench/data/publication.py'] == hashlib.sha256(publication.read_bytes()).hexdigest()
+    assert 'real2sim_builder/native_mujoco/replay.py' not in sources
+
+
+def test_prepare_pins_native_replay_for_mujoco_annotation(tmp_path, scene):
+    from real2sim_builder.native_mujoco import replay
+
+    dataset(tmp_path, scene)
+    annotation = r.prepare_recipe(annotation_doc(tmp_path), scene=scene, tasks=registry())
+    source = r.prepare_recipe(source_doc(tmp_path), scene=scene, tasks=registry())
+    replay_key = 'real2sim_builder/native_mujoco/replay.py'
+    digest = hashlib.sha256(Path(replay.__file__).read_bytes()).hexdigest()
+    assert r.workflow_sources(annotation.effective_settings['code_files'])[replay_key] == digest
+    assert replay_key not in r.workflow_sources(source.effective_settings['code_files'])

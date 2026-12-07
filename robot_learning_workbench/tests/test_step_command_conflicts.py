@@ -101,6 +101,40 @@ def test_real_r03_claims_distinct_steps_once_and_records_conflict_as_rejected(tm
     assert len(_acks(events,'first'))==1 and len(_acks(events,'second'))==1
 
 
+def test_annotation_step_flushes_only_its_next_frame_before_the_throttle_deadline(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from robot_learning_workbench import run as worker
+    from test_worker_protocol import claim_without_spawn
+
+    handle, _ = claim_without_spawn(tmp_path, monkeypatch)
+    state = {'seq': 0, 'context': {}, 'seen_commands': set(), 'command_seq': 0, 'frame_progress': {}, 'stage': 'annotation'}
+    monkeypatch.setattr(worker, 'time', SimpleNamespace(monotonic=lambda: 8.))
+
+    def send(event):
+        worker._stage_event(handle.run_dir, state, event)
+
+    def frame(env, tick, episode='episode-a'):
+        send({'kind': 'status', 'payload': {'episode_id': episode, 'env_index': env,
+                                           'tick': tick, 'progress': {'frames': tick}}})
+
+    frame(0, 3)
+    frame(1, 9, 'episode-b')
+    controls = _state()
+    step = _step('step', 1)
+    worker.send_command(handle, step)
+    control_commands(worker._poll_commands(handle.run_dir, state, 'annotation'), controls, send,
+                     tick=4, episode_id='episode-a', env_index=0)
+    frame(0, 4)
+    step_completed(controls, send, 4)
+    assert worker.send_command(handle, step).applied_tick == 4
+    frame(1, 10, 'episode-b')
+    frame(0, 5)
+    frame(0, 5)
+    rows = worker.read_events(handle.run_dir).items
+    assert [(row['payload']['env_index'], row['payload']['tick']) for row in rows if row['kind'] == 'status'] == [
+        (0, 3), (1, 9), (0, 5)]
+
+
 def test_qt_step_pending_waits_for_matching_terminal_ack(tmp_path):
     from test_pipeline_scripts import qt
     qt('''

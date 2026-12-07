@@ -8,8 +8,16 @@ from PyQt6.QtCore import Qt,QProcess,QProcessEnvironment,QTimer,QUrl
 from PyQt6.QtGui import QPixmap,QDesktopServices
 from PyQt6.QtWidgets import (QApplication,QMainWindow,QWidget,QVBoxLayout,QHBoxLayout,QListWidget,
     QPushButton,QLabel,QFileDialog,QInputDialog,QLineEdit,QComboBox,QTabWidget,QTextEdit,QMessageBox,QSplitter,QSizePolicy,QTableWidget,QTableWidgetItem,QHeaderView)
-from .project import Project,STAGES,read
+from .project import Project,STAGES
 from .files import CATALOG_ERRORS,catalog_mapping,catalog_rows
+
+
+def file_revision(path):
+    try:
+        stat = path.stat()
+    except OSError:
+        return (path, None)
+    return (path, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
 
 
 class Window(QMainWindow):
@@ -30,7 +38,18 @@ class Window(QMainWindow):
         self.process.readyReadStandardOutput.connect(self.logs);self.process.readyReadStandardError.connect(self.logs)
         self.process.stateChanged.connect(self.worker_state)
         self.process.finished.connect(self.finished);self.process.errorOccurred.connect(lambda error:self.log.append('Worker error: '+self.process.errorString()))
-        self.timer=QTimer(self);self.timer.timeout.connect(self.poll);self.timer.start(500);self.refresh()
+        self.state_revision=None;self.evidence_revision=None;self.candidate_revision=None
+        self.compare_images={};self.report_revision=None
+        self.timer=QTimer(self);self.timer.setInterval(500);self.timer.timeout.connect(self.poll);self.refresh()
+
+    def showEvent(self,event):
+        super().showEvent(event)
+        self.poll()
+        self.timer.start()
+
+    def hideEvent(self,event):
+        self.timer.stop()
+        super().hideEvent(event)
 
     def guard(self,fn):
         try:fn()
@@ -134,7 +153,8 @@ class Window(QMainWindow):
         environment=QProcessEnvironment.systemEnvironment()
         # The GUI may borrow Qt from another venv; its NumPy and other binary
         # packages must never shadow the selected worker Python's own packages.
-        paths=[str(root),str(root.parent.parent/'scene_contract/src')]
+        repository=root.parent.parent
+        paths=[str(root),str(repository/'scene_contract/src')]
         usd_path=os.environ.get('REAL2SIM_USD_PYTHONPATH')
         if usd_path:paths.append(usd_path)
         environment.insert('PYTHONPATH',os.pathsep.join(paths))
@@ -176,31 +196,34 @@ class Window(QMainWindow):
     def poll(self,force=False):
         if not self.project:return
         try:
-            state=catalog_mapping(self.project.root/'working/state.json')
-            self.name.setText(self.project.info['name'])
-            if state:
-                self.status.setText(
-                    f"{state.get('status','READ_ERROR')} · {state.get('stage')} · Iteration {state.get('iteration','—')}\n{state.get('task','')}\nDecision: {state.get('decision','—')}\n"
-                    +json.dumps(state.get('metrics',{}),ensure_ascii=False))
-            else:
-                self.status.setText('Project state READ_ERROR')
-            self.stages.setCurrentRow(STAGES.index(state['stage']) if state.get('stage') in STAGES else -1)
-            evidence=catalog_mapping(self.project.root/'input/evidence.yaml')
-            rows=[(kind,row)for key,kind in [('capture_sessions','Capture'),('images','Image')]
-                  for row in catalog_rows(evidence,key)]
-            self.input_table.setRowCount(len(rows))
-            for i,(kind,row)in enumerate(rows):
-                try:
-                    reasons=', '.join(row.get('needs',row.get('exclusion_reasons',[])))
-                    values=[kind,row.get('path',''),row.get('sha256',''),row.get('status','ELIGIBLE'if row.get('eligible')else'UNVERIFIED'),reasons]
-                except CATALOG_ERRORS as error:
-                    values=[kind,row.get('path',''),'','READ_ERROR',str(error)]
-                for j,value in enumerate(values):self.input_table.setItem(i,j,QTableWidgetItem(str(value)))
-            self.inputs.setPlainText(json.dumps(evidence,indent=2,ensure_ascii=False,default=str));self.result.setPlainText(json.dumps(state,indent=2,ensure_ascii=False))
+            state_path = self.project.root/'working/state.json'
+            revision = file_revision(state_path)
+            if force or revision != self.state_revision:
+                state=catalog_mapping(state_path)
+                self.name.setText(self.project.info['name'])
+                if state:
+                    self.status.setText(
+                        f"{state.get('status','READ_ERROR')} · {state.get('stage')} · Iteration {state.get('iteration','—')}\n{state.get('task','')}\nDecision: {state.get('decision','—')}\n"
+                        +json.dumps(state.get('metrics',{}),ensure_ascii=False))
+                else:
+                    self.status.setText('Project state READ_ERROR')
+                self.stages.setCurrentRow(STAGES.index(state['stage']) if state.get('stage') in STAGES else -1)
+                self.result.setPlainText(json.dumps(state,indent=2,ensure_ascii=False))
+                self.state_revision = revision
+            evidence_path = self.project.root/'input/evidence.yaml'
+            revision = file_revision(evidence_path)
+            if force or revision != self.evidence_revision:
+                self.show_inputs(catalog_mapping(evidence_path))
+                self.evidence_revision = revision
             from .candidate import catalog_candidates
-            names=[folder.name for folder,_ in catalog_candidates(self.project)]
-            if names!=[self.candidates.itemText(i) for i in range(self.candidates.count())]:self.candidates.clear();self.candidates.addItems(names)
-            sources=[('Final validation','working/validation')]+[(str(p.parent.parent.name)+' / '+p.name,p.relative_to(self.project.root).as_posix()) for p in sorted((self.project.root/'scratch/agent').glob('*/renders/*')) if (p/'metrics.json').exists()]
+            agent_root = self.project.root/'scratch/agent'
+            revision = tuple(file_revision(path) for folder in sorted(agent_root.iterdir()) if folder.is_dir()
+                             for path in (folder/'candidate.json', folder/'candidate_scene.yaml')) if agent_root.is_dir() else ()
+            if force or revision != self.candidate_revision:
+                names=[folder.name for folder,_ in catalog_candidates(self.project)]
+                if names!=[self.candidates.itemText(i) for i in range(self.candidates.count())]:self.candidates.clear();self.candidates.addItems(names)
+                self.candidate_revision = revision
+            sources=[('Final validation','working/validation')]+[(str(p.parent.parent.name)+' / '+p.name,p.relative_to(self.project.root).as_posix()) for p in sorted(agent_root.glob('*/renders/*')) if (p/'metrics.json').exists()]
             selected=self.comparison_source.currentData()
             if sources!=[(self.comparison_source.itemText(i),self.comparison_source.itemData(i)) for i in range(self.comparison_source.count())]:
                 self.comparison_source.blockSignals(True);self.comparison_source.clear()
@@ -214,17 +237,38 @@ class Window(QMainWindow):
             self.status.setText(message)
             if getattr(self,'_last_read_error',None)!=message:self.log.append(message);self._last_read_error=message
 
+    def show_inputs(self,evidence):
+        rows=[(kind,row)for key,kind in [('capture_sessions','Capture'),('images','Image')]
+              for row in catalog_rows(evidence,key)]
+        self.input_table.setRowCount(len(rows))
+        for i,(kind,row)in enumerate(rows):
+            try:
+                reasons=', '.join(row.get('needs',row.get('exclusion_reasons',[])))
+                values=[kind,row.get('path',''),row.get('sha256',''),row.get('status','ELIGIBLE'if row.get('eligible')else'UNVERIFIED'),reasons]
+            except CATALOG_ERRORS as error:
+                values=[kind,row.get('path',''),'','READ_ERROR',str(error)]
+            for j,value in enumerate(values):self.input_table.setItem(i,j,QTableWidgetItem(str(value)))
+        self.inputs.setPlainText(json.dumps(evidence,indent=2,ensure_ascii=False,default=str))
+
     def show_compare(self,*args):
         if not self.project:return
         base=self.project.root/(self.comparison_source.currentData() or 'working/validation')
         root=base/'previews'/self.views.currentText()
         for name,label in self.pictures.items():
-            pix=QPixmap(str(root/(name+'.png')))
-            if not pix.isNull():label.setPixmap(pix.scaled(label.contentsRect().size(),Qt.AspectRatioMode.KeepAspectRatio,Qt.TransformationMode.SmoothTransformation))
+            path = root/(name+'.png')
+            revision, size = file_revision(path), label.contentsRect().size()
+            cached = self.compare_images.get(name)
+            if cached and cached[:2] == (revision, size):continue
+            pix = cached[2] if cached and cached[0] == revision else QPixmap(str(path))
+            if not pix.isNull():label.setPixmap(pix.scaled(size,Qt.AspectRatioMode.KeepAspectRatio,Qt.TransformationMode.SmoothTransformation))
             else:label.clear();label.setText('No render yet')
+            self.compare_images[name] = (revision, size, pix)
         report=base/('report.json' if base.name=='validation' else 'metrics.json')
-        if report.exists():self.metrics.setPlainText(json.dumps(read(report),indent=2))
-        else:self.metrics.setPlainText('No validation report for this selection')
+        revision = file_revision(report)
+        if revision != self.report_revision:
+            self.metrics.setPlainText(json.dumps(catalog_mapping(report),indent=2) if revision[1] is not None
+                                      else 'No validation report for this selection')
+            self.report_revision = revision
 
     def reload_project(self):
         self.require_idle();self.project=Project(self.project.root);self.refresh();self.poll(force=True)

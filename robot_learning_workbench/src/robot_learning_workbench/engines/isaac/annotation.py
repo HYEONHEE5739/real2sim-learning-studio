@@ -1,7 +1,7 @@
 """Native Isaac Source replay and post-step Task acceptance; no IK execution."""
 from ...attempt_progress import attach_progress, attempt_result_summary
 from pathlib import Path
-from ...recipe import workflow_sources
+from ..common import annotation_execution_contract, finish_annotation, load_recorded_episode
 import time
 import numpy as np
 from .source import record_frame,settings_for,model_identity
@@ -9,13 +9,13 @@ from .state import initial_state,restore_episode,read_sample,validate_initial,_m
 from .mdp import apply_joint_targets,validate_targets
 from robot_learning_workbench.data.recording import add_initial
 from robot_learning_workbench.commands import control_commands, step_completed
-from robot_learning_workbench.data.publication import publish_event
-from robot_learning_workbench.tasks.evaluation import accept_annotation
+from robot_learning_workbench.data.publication import publish_annotation
+from robot_learning_workbench.tasks.evaluation import trackers_for
+from ...tasks.evaluation import accept_annotation as accept_annotation
 from robot_learning_workbench.data.recording import recorded_initial, validate_recording, validate_source_ranges
-from ...data.native import native_api,open_native,load_catalog,NativeRun
+from ...data.native import native_api,load_catalog,NativeRun
 from ...data.video import AsyncVideoWriter
 from ...data.recording import record_metrics
-from ...data.lineage import source_reference
 
 
 def task_sample(env,plan,phase,tick,episode_id,signals,*,env_index=0):
@@ -26,15 +26,28 @@ def task_sample(env,plan,phase,tick,episode_id,signals,*,env_index=0):
     row=read_sample(env,env_index,phase,tick,episode_id=episode_id,object_id=contact_object(plan));row['signals']=dict(signals);row['placement_points']={}
     bindings=placement_bindings(plan)
     if not bindings:return row
+    corner_cache = getattr(env, '_workbench_placement_corners', None)
+    if corner_cache is None:
+        corner_cache = env._workbench_placement_corners = {}
+    slot = slice(env_index, env_index + 1)
+    points_by_pair = {}
     for binding in bindings:
-        params=binding.params
-        cube=env.scene[params.object];target=env.scene[params.target]
-        pos,quat=subtract_frame_transforms(target.data.root_pos_w,target.data.root_quat_w,cube.data.root_pos_w,cube.data.root_quat_w)
-        size=plan.scene.scene['objects'][params.object]['task_geometry']['dimensions_m']
-        corners=torch.tensor([[a*size[0]/2,b*size[1]/2,c*size[2]/2] for a in (-1,1) for b in (-1,1) for c in (-1,1)],device=env.device)
-        points=quat_apply(quat[:,None,:].expand(-1,8,-1).reshape(-1,4),corners[None].expand(env.num_envs,-1,-1).reshape(-1,3)).reshape(env.num_envs,8,3)+pos[:,None,:]
-        row['placement_points'][params.object]={'target_id':params.target,'points':points[env_index]}
-        row['linear_velocities'][params.object]=cube.data.root_lin_vel_w[env_index].clone()
+        params = binding.params
+        pair = params.object, params.target
+        if pair not in points_by_pair:
+            cube = env.scene[params.object].data
+            target = env.scene[params.target].data
+            pos, quat = subtract_frame_transforms(
+                target.root_pos_w[slot], target.root_quat_w[slot], cube.root_pos_w[slot], cube.root_quat_w[slot])
+            size = tuple(plan.scene.scene['objects'][params.object]['task_geometry']['dimensions_m'])
+            key = size, pos.device, torch.get_default_dtype()
+            if key not in corner_cache:
+                corner_cache[key] = torch.tensor(
+                    [[a * size[0] / 2, b * size[1] / 2, c * size[2] / 2]
+                     for a in (-1, 1) for b in (-1, 1) for c in (-1, 1)], device=pos.device)
+            points_by_pair[pair] = quat_apply(quat.expand(8, -1), corner_cache[key]) + pos
+            row['linear_velocities'][params.object] = cube.root_lin_vel_w[env_index].clone()
+        row['placement_points'][params.object] = {'target_id': params.target, 'points': points_by_pair[pair]}
     return row
 
 
@@ -70,22 +83,17 @@ def replay_episode(plan,env,source,segment,*,source_execution,events,commands):
 
 
 def replay_steps(plan,env,source,segment,*,source_execution,events,commands,env_index=0):
-    import torch
-    from ...tasks.execution import placement_signal,recorded_signals,update_signals,metrics,annotation_events,predicate
-    handler=open_native(source)
-    try:recorded=handler.load_episode(source.key,'cpu')
-    finally:handler.close()
+    from ...tasks.execution import placement_signal,recorded_signals,update_signals,metrics,predicate
+    recorded=load_recorded_episode(source)
     original=recorded_initial(recorded)
     replay_initial=_initial_for_replay(original,source_execution,plan.scene.scene,env.scene.rigid_objects)
     restore_episode(env,[env_index],replay_initial,is_relative=True)
     targets=recorded.data['joint_targets'].numpy();goals=recorded.data['obs']['datagen_info']['target_eef_pose']['tool0'].numpy()
     bounds=np.broadcast_to(env.cfg.workbench_joint_limits_rad,(len(targets),6,2));applied_targets=validate_targets(targets,bounds)
     ep=native_api()[0]();ep.seed=recorded.seed;add_initial(ep,initial_state(env,env_index,relative=True))
-    base=np.asarray(env.cfg.workbench_inputs['profile']['robot_base']['T_world']);signals={};trackers={};eid=source.episode_id
-    for role,binding in plan.function_bindings.items():
-        if binding.kind=='tracker':trackers[role.split('.',1)[1]]=plan.tasks.functions[binding.name].callable(params=binding.params,episode={'episode_id':eid,'env_index':env_index,'control_dt_s':env.step_dt})
+    base=np.asarray(env.cfg.workbench_inputs['profile']['robot_base']['T_world']);signals={};eid=source.episode_id
+    trackers=trackers_for(plan,eid,control_dt_s=env.step_dt,env_index=env_index)
     controls=dict(paused=False,steps=0,cancelled=False,marks=[],skipped=False);videos={};previous=None;first=None;trace=[];tick=0
-    acceptance=plan.function_bindings['acceptance']
     start=task_sample(env,plan,'episode_start',0,eid,signals,env_index=env_index);update_signals(plan,start,trackers,signals);record_metrics(ep,metrics(plan,start),'episode_start')
     try:
         for name in ('side','wrist'):videos[name]=AsyncVideoWriter(segment.folder/(name+'.mp4'),env_index=env_index)
@@ -107,17 +115,12 @@ def replay_steps(plan,env,source,segment,*,source_execution,events,commands,env_
             previous=goals[tick];step_completed(controls,events,tick);tick+=1
         final=task_sample(env,plan,'episode_end',tick-1,eid,signals,env_index=env_index);update_signals(plan,final,trackers,signals);record_metrics(ep,metrics(plan,final),'episode_end');passed=predicate(plan,'acceptance',final)
         if type(passed) is not bool:raise ValueError('Task acceptance must return bool')
-        accepted,mark=accept_annotation(passed,tick,plan.effective_settings['execution']['mode'],controls['marks'])
-        if plan.effective_settings['execution']['mode']=='manual'and acceptance.name!='pick_place.annotation':
-            accepted=passed and bool(controls.get('event_marks'))and all(0<v<tick-1 for v in controls['event_marks'].values());mark=None
-        report=dict(env_index=env_index,initial_frame='scene_world',engine_env_origin=env.scene.env_origins[env_index].cpu().numpy().tolist(),status='success' if accepted else 'failure',physical_replay_passed=passed,frames=tick,first_grasp_post_tick=first,trace=trace,initial_state_owner='annotation_replay_start',source_initial_state=original)
-        from robot_learning_workbench.data.recording import command_summary
-        report['saturation']=command_summary(ep)
-        if not accepted:return None,{},report
-        ep.pre_export();ep.success=True;ep.data['obs']['events']['place'][-1]=1 if acceptance.name=='pick_place.annotation'else ep.data['obs']['events']['place'][-1]
-        if mark is not None:
-            signal=torch.from_numpy((np.arange(tick)>=mark).astype(np.uint8)[:,None]);ep.data['obs']['events']['grasp']=signal;ep.data['obs']['datagen_info']['subtask_term_signals']['grasp']=signal
-        report['annotation']={**annotation_events(ep,manual_frame=mark,manual_events=controls.get('event_marks')),'method':plan.effective_settings['execution']['mode'],'acceptance_function':acceptance.name}
+        report=dict(env_index=env_index,initial_frame='scene_world',
+                    engine_env_origin=env.scene.env_origins[env_index].cpu().numpy().tolist(),
+                    frames=tick,first_grasp_post_tick=first,trace=trace,
+                    initial_state_owner='annotation_replay_start',source_initial_state=original)
+        if not finish_annotation(plan, ep, frames=tick, controls=controls, passed=passed, report=report):
+            return None,{},report
         for writer in videos.values():writer.close()
         return ep,{k:v.video_path for k,v in videos.items()},report
     finally:
@@ -130,6 +133,15 @@ def validate_source(catalog):
     if catalog.execution.get('stage')!='source':raise ValueError('Original Source Dataset required')
     validate_recording(catalog.execution.get('recording',{}))
     if not catalog.episodes:raise ValueError('Nonempty complete Source episodes required')
+
+
+def _publish_replay(owner,seg,claim,ep,media,report,catalog,source,events):
+    report={name:value for name,value in report.items() if name!='trace'}
+    if ep is not None:
+        report['restore_policy']='fixed robot base from Scene; observed root telemetry preserved; joints and object state restored'
+    else:
+        for path in seg.folder.glob('*.mp4'):path.unlink()
+    return publish_annotation(owner,seg,claim,ep,media,report,catalog,source,events)
 
 
 def run(plan,*,events,commands):
@@ -146,8 +158,10 @@ def run(plan,*,events,commands):
     from ...data.native import file_sha256
     urdf_sha=file_sha256(execution_inputs(plan.scene,settings)['robot_urdf'])
     if catalog.execution.get('urdf_sha256',urdf_sha)!=urdf_sha:raise ValueError('Source robot model coordinates differ from replay URDF')
-    execution={**catalog.execution,'engine':'isaac','model_sha256':model_identity(plan.scene,settings),'urdf_sha256':urdf_sha,'model_config':settings,'replay_source_engine':catalog.execution.get('engine'),'physics_equivalence_verified':False,'stage':'annotation','source_dataset':_plain(catalog.identity),'annotation_mode':plan.effective_settings['execution']['mode'],'task_code':_plain(plan.effective_settings['task_modules_sha256']),'workflow_code':workflow_sources(plan.effective_settings['code_files'])}
-    execution['recording']={**execution['recording'],'position_target_policy':'saturation_inward_v1','joint_targets_role':'applied'}
+    execution=annotation_execution_contract(
+        plan, catalog, engine='isaac', model_sha256=model_identity(plan.scene,settings),
+        urdf_sha256=urdf_sha, model_config=settings,
+    )
     env=None;saved=0;cancelled=False;reports=[]
     plan.output_path.parent.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='isaac-annotation-',dir=plan.output_path.parent) as temporary:
@@ -164,14 +178,8 @@ def run(plan,*,events,commands):
                         if isinstance(error,TargetRejected):
                             seg.record_attempt(claim,status='failure',diagnostics={'category':'action_safety_rejection',**error.diagnostics});seg.commit()
                         raise
-                    summary={k:v for k,v in report.items() if k not in ('trace','source_initial_state')};reports.append(summary)
-                    if ep is not None:
-                        eid='annotation-'+str(index);seg.write_episode(ep,episode_id=eid,metadata={**{k:v for k,v in report.items() if k!='trace'},'restore_policy':'fixed robot base from Scene; observed root telemetry preserved; joints and object state restored','source_lineage':source_reference(catalog,source)},media=media)
-                        for p in media.values():Path(p).unlink()
-                        seg.record_attempt(claim,status='success',episode_id=eid,diagnostics=summary);seg.commit();saved+=1;publish_event(owner.root,eid,events)
-                    else:
-                        for p in seg.folder.glob('*.mp4'):p.unlink()
-                        seg.record_attempt(claim,status='cancelled' if report['status']=='cancelled' else 'failure',diagnostics=summary);seg.commit()
+                    accepted,summary=_publish_replay(owner,seg,claim,ep,media,report,catalog,source,events)
+                    saved+=int(accepted);reports.append(summary)
                     if report['status']=='cancelled':cancelled=True;break
             return StageResult('cancelled' if cancelled else 'completed',(str(plan.output_path),),saved,attempt_result_summary(owner, {'attempts':len(reports),'reports':reports}))
         finally:
@@ -200,14 +208,9 @@ def replay_vector(plan,owner,env,catalog,*,events,commands):
                 seg,claim,source=pending.pop(i);streams.pop(i);ready.pop(i,None)
                 if isinstance(result,Exception):
                     seg.record_attempt(claim,status='failure',diagnostics={'env_index':i,'reason':str(result),'effect':getattr(result,'effect','unknown')});seg.commit();raise result
-                ep,media,report=result;report['env_index']=i;summary={k:v for k,v in report.items() if k not in ('trace','source_initial_state')};reports.append(summary)
-                if ep is not None:
-                    eid='annotation-'+str(claim['attempt']-1);seg.write_episode(ep,episode_id=eid,metadata={**{k:v for k,v in report.items() if k!='trace'},'source_lineage':source_reference(catalog,source)},media=media)
-                    for p in media.values():Path(p).unlink()
-                    seg.record_attempt(claim,status='success',episode_id=eid,diagnostics=summary);saved+=1
-                else:seg.record_attempt(claim,status='cancelled' if report['status']=='cancelled' else 'failure',diagnostics=summary)
-                seg.commit()
-                if ep is not None:publish_event(owner.root,eid,send)
+                ep,media,report=result;report['env_index']=i
+                accepted,summary=_publish_replay(owner,seg,claim,ep,media,report,catalog,source,send)
+                saved+=int(accepted);reports.append(summary)
                 cancelled|=report['status']=='cancelled'
                 if not cancelled:schedule(i)
             if cancelled:break

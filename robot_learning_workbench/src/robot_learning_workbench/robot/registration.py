@@ -69,16 +69,13 @@ def bind_configuration(project,path,workspace):
             write(project.root/'project.yaml',info)
 
 
-def bound_configuration(project,workspace):
-    from real2sim_builder.project import Project
-    project=Project(project,read_only=True);binding=project.info.get('device_configuration')
-    if not binding:return None
-    path=(project.root/binding['path']).resolve();workspace=Path(workspace).resolve()
-    if not path.is_relative_to(workspace/'devices')or not path.is_file()or file_sha256(path)!=binding['sha256']:raise ValueError('Bound device configuration missing or changed; review and bind again')
-    return path
+def bound_configuration(project, workspace):
+    from real2sim_builder.project import bound_configuration as resolve
+
+    return resolve(project, workspace)
 
 
-def catalog_configurations(workspace):
+def catalog_configurations(workspace, *, check_inputs=True):
     """Keep readable setup drafts selectable, and diagnose their missing inputs."""
     from real2sim_builder.files import CATALOG_ERRORS, catalog_mapping
 
@@ -88,6 +85,9 @@ def catalog_configurations(workspace):
             continue
         recipe=catalog_mapping(path)
         if recipe.get('stage') not in ('scene_capture','capture_session') or not isinstance(recipe.get('inputs'),dict):
+            continue
+        if not check_inputs:
+            yield path, None
             continue
         try:
             validate_device_configuration(workspace,path)

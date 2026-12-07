@@ -6,6 +6,24 @@ from real2sim_builder.project import Project,Candidate
 from real2sim_builder.files import read,write,sha
 
 
+@pytest.mark.parametrize('workspace_path', ['workspace', 'alias'])
+def test_migration_owns_workspace_relative_and_symlinked_targets(tmp_path, monkeypatch, workspace_path):
+    from robot_learning_workbench.scene_migration import own_file
+
+    monkeypatch.chdir(tmp_path)
+    workspace = tmp_path / 'workspace'
+    workspace.mkdir()
+    (tmp_path / 'alias').symlink_to(workspace, target_is_directory=True)
+    source = tmp_path / 'original.txt'
+    source.write_text('measured data')
+    records = []
+    target = own_file(source, Path(workspace_path) / 'inputs/asset.txt', workspace, records)
+    assert target.read_text() == source.read_text()
+    assert target.stat().st_ino != source.stat().st_ino
+    assert records == [{'source': str(source), 'source_sha256': sha(source),
+                        'path': 'inputs/asset.txt', 'sha256': sha(source)}]
+
+
 def test_migration_rebuilds_project_and_owns_data_without_source_links(tmp_path):
     from authoring_fixture import candidate_fixture
     from robot_learning_workbench.scene_migration import migrate_authoring

@@ -34,3 +34,36 @@ def test_stabilized_pose_requires_matching_review_and_protects_measured_values()
     s['objects'][1]['pose']['provenance']='measured';approval['source_scene_sha256']=digest(s)
     with pytest.raises(ValueError,match='Protected'):
         reviewed_stabilized_scene(s,proposals,approval)
+
+
+def test_passive_probe_fk_preserves_pose_history_and_final_contact_report(tmp_path, monkeypatch):
+    from copy import deepcopy
+    import mujoco
+
+    from real2sim_builder.initialization import project_supports
+    from real2sim_builder.project import Project
+    from real2sim_builder.validation import physics_probe
+    from test_support_constraints import supported
+
+    scene, _ = project_supports(supported())
+    scene['objects'][1]['physics']['mass_kg'] = value(0.03, 'estimated', ['synthetic'])
+    project = Project.create(tmp_path/'projects', 'passive probe')
+    forward = mujoco.mj_forward
+    calls = []
+
+    def counted(*args):
+        calls.append(1)
+        forward(*args)
+
+    monkeypatch.setattr(mujoco, 'mj_forward', counted)
+    actual = physics_probe(project, deepcopy(scene), tmp_path/'fast', steps=300)
+    assert len(calls) == 2
+    monkeypatch.setattr(mujoco, 'mj_kinematics', forward)
+    expected = physics_probe(project, deepcopy(scene), tmp_path/'reference', steps=300)
+    actual_path = actual['mujoco'].pop('pose_history')
+    expected_path = expected['mujoco'].pop('pose_history')
+    assert actual == expected
+    with np.load(actual_path) as a, np.load(expected_path) as b:
+        assert a.files == b.files
+        for key in a.files:
+            np.testing.assert_array_equal(a[key], b[key])

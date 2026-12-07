@@ -319,3 +319,53 @@ def test_native_pose_renders_fixed_accessory_without_claiming_its_inertia(tmp_pa
     assert row['pose']=='READY'
     assert row['physics']==('BLOCKED' if physical_accessory else 'READY')
     assert any('fixed_sensor' in reason and 'inertial' in reason for reason in row['needs']) is physical_accessory
+
+
+def test_builder_native_export_and_replay_without_workbench_imports(tmp_path):
+    import json
+    import os
+    import subprocess
+    import sys
+
+    _, project, _ = native_project(tmp_path)
+    script = '''
+from dataclasses import asdict
+from importlib.abc import MetaPathFinder
+from pathlib import Path
+import sys
+
+class BlockWorkbench(MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.split('.')[0] == 'robot_learning_workbench':
+            raise AssertionError(f'Builder depends on {fullname}')
+
+sys.meta_path.insert(0, BlockWorkbench())
+from real2sim_builder.cli import main
+from real2sim_builder.export import export_revision, verify_package
+from real2sim_builder.files import read, write
+from real2sim_builder.project import Project
+from scene_contract.so101 import JOINTS
+
+project = Project(sys.argv[1])
+entry = project.root / 'exports' / 'standalone'
+q = [0.] * len(JOINTS)
+export_revision(project, destination=entry, allow_unvalidated=True, native_options={'initial_joint_rad': q})
+package = verify_package(entry)
+profiles = read(entry / 'execution_profiles.json')
+assert set(profiles['mujoco']) == {'pose', 'physics'}
+trace = project.root / 'working' / 'standalone-actions.json'
+write(trace, {
+    'scene_identity': asdict(package.identity),
+    'robot_model_sha256': package.scene['robot']['source_model_sha256'],
+    'joint_order': list(JOINTS), 'initial_q_rad': q, 'provenance': 'fixture',
+    'samples': [{'time_s': step / 30, 'target_rad': [.08, *q[1:]]} for step in range(4)],
+})
+assert main(['replay-actions', str(entry), str(trace)]) == 0
+assert 'robot_learning_workbench' not in sys.modules
+'''
+    result = subprocess.run([sys.executable, '-B', '-c', script, str(project.root)], capture_output=True,
+                            text=True, timeout=45, env=dict(os.environ, PYTHONDONTWRITEBYTECODE='1'))
+    assert result.returncode == 0, result.stdout + result.stderr
+    replay = json.loads(result.stdout)
+    assert replay['engine'] == 'mujoco' and replay['physics_steps'] == 40
+    assert replay['records'][-1]['q_sim_rad'][0] > 0

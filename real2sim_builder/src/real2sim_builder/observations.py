@@ -6,14 +6,14 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageOps
 
-from .files import CATALOG_ERRORS, read, sha, write
+from .files import CATALOG_ERRORS, digest, read, sha, write
 from .scene import identifier, local_path
 
 
 def _digest(data):
-    return hashlib.sha256(json.dumps(data, sort_keys=True, allow_nan=False).encode()).hexdigest()
+    return digest(data, compact=False)
 
 
 def _scene_digest(scene):
@@ -474,7 +474,8 @@ def propose_observations(project, *, scene_state=None, options=None, candidate=N
             if {row['id'] for row in images}!=requested:
                 raise ValueError('Feature proposals require eligible training observations')
         scene = c.scene
-        payload = {'images': images, 'options': options, 'scene': _scene_digest(scene), 'scene_state_id': state}
+        payload = {'images': images, 'options': options, 'scene': _scene_digest(scene), 'scene_state_id': state,
+                   'rgb_grid': 'exif_transposed'}
         digest = _digest(payload)
         folder = c.root/'observations'/digest[:20]
         path = folder/'proposals.json'
@@ -482,7 +483,8 @@ def propose_observations(project, *, scene_state=None, options=None, candidate=N
             return read(path)
         proposals = []
         for image in images:
-            rgb = np.asarray(Image.open(local_path(project.root, image['path'])).convert('RGB'))
+            with Image.open(local_path(project.root, image['path'])) as source:
+                rgb = np.asarray(ImageOps.exif_transpose(source).convert('RGB'))
             if list(rgb.shape[1::-1]) != image['resolution']:
                 raise ValueError('Image resolution changed')
             preview = Image.fromarray(rgb)

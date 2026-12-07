@@ -42,7 +42,7 @@ def test_history_popup_confirms_permanent_deletion_and_refreshes(project_with_ca
     script = """
 import sys, time
 from pathlib import Path
-from PyQt6.QtCore import QItemSelectionModel
+from PyQt6.QtCore import QItemSelectionModel, Qt
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication, QMessageBox
 from robot_learning_workbench.ui.session_page import CapturePage
@@ -74,7 +74,7 @@ QMessageBox.question = lambda *args: QMessageBox.StandardButton.Yes
 page.remove_captures_button.click()
 until(lambda: page.history_toggle.text() == '촬영 기록 (1)')
 assert [Path(row['path']).name for row in page.rows] == ['capture_002']
-assert table.cellWidget(0, 2) is not None and table.cellWidget(0, 3) is not None
+assert all(not table.item(0, col).data(Qt.ItemDataRole.DecorationRole).isNull() for col in (2, 3))
 assert not page.remove_captures_button.isEnabled()
 assert '2건' in page.history_status.text()
 page.stop_timers()

@@ -13,6 +13,7 @@ import numpy as np
 
 from scene_contract.transforms import resolve_transform
 
+from .geometry2d import _clip_polygon, _hull, polygon_distance, region_planes
 from .registry import FunctionSpec, TaskError, _freeze
 
 
@@ -272,38 +273,6 @@ def contact_pose(parts, rotation, xy, support_pose):
     return pose,placed
 
 
-def _hull(points):
-    points=sorted(set(map(tuple,points)))
-    def half(seq):
-        out=[]
-        for v in seq:
-            while len(out)>1 and np.cross(np.subtract(out[-1],out[-2]),np.subtract(v,out[-1]))<=0:out.pop()
-            out.append(v)
-        return out
-    if len(points)<3:return np.array(points)
-    return np.array(half(points)[:-1]+half(points[::-1])[:-1])
-
-
-def polygon_distance(a,b):
-    """Euclidean distance between convex projected parts, zero for touch/overlap."""
-    a=_hull(a);b=_hull(b)
-    separated=False
-    for poly in (a,b):
-        for edge in np.roll(poly,-1,axis=0)-poly:
-            axis=np.array([-edge[1],edge[0]])
-            if np.linalg.norm(axis)==0:continue
-            av=a@axis;bv=b@axis
-            if av.max()<bv.min() or bv.max()<av.min():separated=True
-    if not separated:return 0.
-    distances=[]
-    for points,poly in ((a,b),(b,a)):
-        for start,end in zip(poly,np.roll(poly,-1,axis=0)):
-            edge=end-start;length=edge@edge
-            alpha=np.clip((points-start)@edge/length,0,1) if length else np.zeros(len(points))
-            distances.extend(np.linalg.norm(points-start-alpha[:,None]*edge,axis=1))
-    return float(min(distances))
-
-
 def _convex_mesh(scene, path):
     import hashlib
     import json
@@ -336,8 +305,9 @@ def _convex_mesh(scene, path):
         if distances.max()>GEOMETRY_TOL_M and distances.min()<-GEOMETRY_TOL_M:
             raise ValueError('Each mesh part must be convex; export actual convex parts, not an inferred hull')
         directed.extend((int(face[i]),int(face[(i+1)%3])) for i in range(3))
-    if (set(faces.flat)!=set(range(len(vertices))) or len(set(directed))!=len(directed)
-            or any((b,a) not in directed for a,b in directed)):
+    directed_set=set(directed)
+    if (set(faces.flat)!=set(range(len(vertices))) or len(directed_set)!=len(directed)
+            or any((b,a) not in directed_set for a,b in directed)):
         raise ValueError('Mesh must have closed consistently oriented two-manifold edges')
     return vertices.astype(float)
 
@@ -506,12 +476,6 @@ def _contact_inputs(request,params):
     return context,pose[:3,:3],tuple(occupied),tuple(occupied_centers)
 
 
-def region_planes(region):
-    for start,end in zip(region,np.roll(region,-1,axis=0)):
-        edge=end-start;normal=np.array([-edge[1],edge[0]])/np.linalg.norm(edge)
-        yield normal,float(start@normal)
-
-
 def _contact_rejection(pose,parts,context,occupied,occupied_centers,params):
     if occupied_centers:
         local = np.linalg.solve(context['support_pose'], pose)
@@ -563,15 +527,6 @@ def _contact_result(pose,attempts,params):
         clearance_m=0.,margin_m=params.margin_m,separation_m=params.separation_m,
         min_center_distance_m=params.min_center_distance_m,geometry_tolerance_m=GEOMETRY_TOL_M,
         support_pose_checked=True,physical_collision_checked=False,overlap_rule='projected_parts_conservative_3d')))
-
-
-def _clip_polygon(polygon,normal,bound):
-    out=[]
-    for start,end in zip(polygon,np.roll(polygon,-1,axis=0)):
-        a=float(start@normal-bound);b=float(end@normal-bound)
-        if a>=0:out.append(start)
-        if (a>=0)!=(b>=0):out.append(start+(end-start)*(a/(a-b)))
-    return np.array(out)
 
 
 def placement_region(context,rotation,params):
@@ -673,6 +628,7 @@ FUNCTIONS.update({
 
 
 WORKSPACE_RULE = 'workspace_entropy_v1'
+_WORKSPACE_IGNORED_ROLES = ('reference_robot', 'background', 'workspace')
 
 
 @dataclass(frozen=True)
@@ -758,7 +714,7 @@ def _validate_workspace_params(params,scene):
     if np.any(low>=high):raise ValueError('No positive-area workspace remaining for object footprint')
     others={};errors={}
     for name,obj in objects.items():
-        if name==params.object or name==support_id or obj['role'] in ('reference_robot','background','workspace'):continue
+        if name==params.object or name==support_id or obj['role'] in _WORKSPACE_IGNORED_ROLES:continue
         try:others[name]=_workspace_parts(scene,name)
         except (ValueError,KeyError,TypeError) as error:errors[name]=str(error)
     context=dict(parts=parts,rotation=rotation,bounds=(low,high),support_pose=support_pose,other_parts=others,other_errors=errors,
@@ -831,13 +787,18 @@ def workspace_reset_poses(plan: "PreparedRun",occupied_world: Mapping[str,np.nda
     return plan_reset_poses(plan, occupied_world, order=order)
 
 
+def _workspace_obstacles(context, occupied):
+    return ((name, pose) for name, pose in occupied.items()
+            if name != context['support_id'] and context['roles'].get(name) not in _WORKSPACE_IGNORED_ROLES)
+
+
 def _placement_occupied(scene, params, occupied_world, world_from_frame):
     inverse = np.linalg.inv(world_from_frame)
     context = getattr(params, '_context', None) or {}
     if isinstance(params, (ContactParams, PlacementParams)):
         return {n: inverse @ pose for n, pose in occupied_world.items() if n not in context['support_objects']}
     if isinstance(params, WorkspaceParams):
-        return {n: inverse @ pose for n, pose in occupied_world.items() if n != context['support_id']}
+        return {n: inverse @ pose for n, pose in _workspace_obstacles(context, occupied_world)}
     return {n: inverse @ pose for n, pose in occupied_world.items() if scene.scene['objects'][n]['role'] == 'task_object'}
 
 
@@ -917,8 +878,8 @@ def validate_workspace_payload(plan: "PreparedRun",poses_world: list[tuple[str,n
         if np.any(local[:,:2]<support_vertices[:,:2].min(axis=0)) or np.any(local[:,:2]>support_vertices[:,:2].max(axis=0)):
             _fail('INVALID_PLACEMENT',name,'Native pose payload outside actual support',stage='native_payload',applied=False)
         footprint=_hull(vertices[:,:2])
-        for other,value in actual.items():
-            if other in (name,context['support_id']):continue
+        for other,value in _workspace_obstacles(context, actual):
+            if other == name:continue
             if other not in context['other_parts']:
                 _fail('INVALID_PLACEMENT',name,'Unverified native payload obstacle',occupied_object_id=other,applied=False)
             local=inverse@value;v=np.concatenate(context['other_parts'][other])@local[:3,:3].T+local[:3,3]

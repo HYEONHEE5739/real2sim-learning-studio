@@ -103,7 +103,7 @@ class AssetViewport(QOpenGLWidget):
 
     def request_render(self):
         self.generation+=1
-        self.running=self.payload is not None and not self.closed and self.gl_error is None
+        self.running=self.image is None and self.payload is not None and not self.closed and self.gl_error is None
         self.update()
 
     def showEvent(self,event):
@@ -113,7 +113,7 @@ class AssetViewport(QOpenGLWidget):
         if not self.closed and not self.isValid():self.fail('No desktop OpenGL context; use an X11/Wayland display, not offscreen QPA')
 
     def resizeGL(self,width,height):
-        self.running=self.payload is not None and not self.closed and self.gl_error is None
+        self.running=self.image is None and self.payload is not None and not self.closed and self.gl_error is None
 
     def initializeGL(self):
         try:
@@ -285,11 +285,13 @@ class AssetViewport(QOpenGLWidget):
 
     def capture(self):
         self.capture_pending=False
-        if self.closed or self.payload is None:return
+        if self.closed or self.payload is None or self.image is not None:return
         generation=self.generation;self.capturing=True
-        try:self.image=self.grabFramebuffer()
+        try:image=self.grabFramebuffer()
         finally:self.capturing=False
-        if generation==self.generation:self.running=False;self.rendered.emit(self.image)
+        if generation==self.generation and not image.isNull():
+            self.image=image.scaled(96,96,Qt.AspectRatioMode.KeepAspectRatio)
+            self.running=False;self.rendered.emit(self.image)
 
     def cleanup(self):
         self.dirty=True

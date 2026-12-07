@@ -236,6 +236,73 @@ def _source_hashes(source):
             for path in source.rglob('*') if path.is_file()}
 
 
+@pytest.mark.parametrize('existing_format', ['dataset', 'legacy_session', 'explicit_session'])
+def test_unbound_archive_growth_keeps_exact_snapshot_identity(tmp_path, existing_format):
+    from shutil import copytree
+
+    model, mapper = _robot(tmp_path)
+    writer = Project.create(tmp_path/'writer', 'Combined archive producer')
+    store = SnapshotStore(writer, session_id='session', model=model, mapping=mapper.metadata())
+    first = _write_snapshot(tmp_path, model, mapper, paired=False, bound=False, store=store)
+    second = _write_snapshot(tmp_path, model, mapper, paired=False, bound=False, store=store, sequence=2, position=2100)
+    archive = tmp_path/'archive'
+    copytree(first, archive)
+    manifest_path = archive/'capture_manifest.yaml'
+    manifest = read(manifest_path)
+    manifest['dataset_id'] = 'growing'
+    if existing_format != 'explicit_session':
+        manifest.pop('session_id', None)
+    source_id = manifest['dataset_id']
+    layout = manifest['snapshots'][0]['scene_state_id']
+
+    def member(folder, row, name):
+        path = folder/'metadata.json'
+        metadata = read(path)
+        metadata['id'] = name
+        write(path, metadata)
+        return {**row, 'id': name, 'metadata_sha256': sha(path)}
+
+    # A longer snapshot ID comes first, so a prefix comparison would drop the shorter one.
+    manifest['snapshots'] = [member(archive, manifest['snapshots'][0], 'snap_1_a')]
+    write(manifest_path, manifest)
+    project = Project.create(tmp_path/'targets', 'Growing archive')
+    report = import_snapshots(project, archive)
+    assert report['imported'] == 2
+    evidence = project.read_evidence(resolve=False)
+    if existing_format == 'legacy_session':
+        for row in evidence['images']:
+            row['id'] = f"{row['session_id']}_snap_1_a_{row['camera']}"
+            row.pop('source_dataset_id', None)
+            row.pop('snapshot_metadata', None)
+        evidence['capture_sessions'][0].pop('snapshot_ids', None)
+        project.write_evidence(evidence)
+    else:
+        first_session, = evidence['capture_sessions']
+        assert first_session['snapshot_ids'] == ['snap_1_a']
+        assert first_session['scene_state_id'] == layout
+        assert {row['id'] for row in evidence['images']} == {f'growing_snap_1_a_{camera}' for camera in ('side', 'wrist')}
+        assert all(row['snapshot_metadata'].endswith('/metadata.json') for row in evidence['images'])
+    existing = copy.deepcopy(evidence['images'])
+
+    extra = archive/'new_member'
+    copytree(second, extra)
+    extra_row = read(extra/'capture_manifest.yaml')['snapshots'][0]
+    manifest['snapshots'].append(member(extra, {**extra_row, 'path': 'new_member'}, 'snap_1'))
+    write(manifest_path, manifest)
+    before = _source_hashes(archive)
+    report = import_snapshots(project, archive)
+    assert report['imported'] == 2
+    result = project.read_evidence(resolve=False)
+    assert result['images'][:2] == existing
+    assert {row['id'] for row in result['images'][2:]} == {f'{source_id}_snap_1_{camera}' for camera in ('side', 'wrist')}
+    assert result['capture_sessions'][-1]['snapshot_ids'] == ['snap_1']
+    with pytest.raises(ValueError, match='Cannot reassign imported snapshot split'):
+        import_snapshots(project, archive, validation=['snap_1'])
+    with pytest.raises(ValueError, match='No new snapshots'):
+        import_snapshots(project, archive)
+    assert _source_hashes(archive) == before
+
+
 @pytest.mark.parametrize('kind', ['continuous', 'snapshot', 'pair'])
 @pytest.mark.parametrize('bound', [True, False], ids=['bound', 'unbound'])
 def test_writer_import_and_agent_registration_keep_sensor_identity(tmp_path, kind, bound):

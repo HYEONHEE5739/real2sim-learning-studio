@@ -170,7 +170,7 @@ def test_isaac_close_error_still_closes_native_owner(tmp_path,monkeypatch):
     plan=prepared_evaluation(tmp_path);plan=__import__('dataclasses').replace(plan,engine='isaac')
     monkeypatch.setattr(evaluation,'settings_for',lambda plan:{'active_object_ids':list(plan.object_order)})
     monkeypatch.setattr(env_cfg,'execution_inputs',lambda *args:{'robot_urdf':Path(__file__)})
-    monkeypatch.setattr(env_cfg,'build_env_cfg',lambda *args,**kwargs:None)
+    monkeypatch.setattr(env_cfg,'build_env_cfg',lambda *args,runtime_directory,**kwargs:runtime_directory)
     monkeypatch.setattr(evaluation,'policy_inputs',lambda *args:(None,None,None,{},None))
     monkeypatch.setattr(evaluation,'evaluation_execution',lambda *args:{'episodes':1})
     monkeypatch.setattr(evaluation,'execution_contract',lambda *args:{})
@@ -183,13 +183,57 @@ def test_isaac_close_error_still_closes_native_owner(tmp_path,monkeypatch):
             self.root.mkdir()
         def close(self):closed.append('owner')
     class Env:
-        def __init__(self,**kwargs):pass
+        def __init__(self,*,cfg):
+            self.layer=cfg/'static.usda'
+            self.layer.parent.mkdir()
+            self.layer.write_text('#usda 1.0')
         def reset(self):raise RuntimeError('injected setup failure')
-        def close(self):closed.append('env');raise RuntimeError('injected close failure')
-    monkeypatch.setattr(evaluation,'NativeRun',Owner);monkeypatch.setattr(evaluation,'history',lambda *args:[])
+        def close(self):
+            assert self.layer.is_file()
+            closed.append('env');raise RuntimeError('injected close failure')
+    from robot_learning_workbench.engines import common
+    monkeypatch.setattr(evaluation,'NativeRun',Owner);monkeypatch.setattr(common,'history',lambda *args:[])
     monkeypatch.setitem(sys.modules,'isaaclab.envs',types.SimpleNamespace(ManagerBasedEnv=Env))
     with pytest.raises(RuntimeError,match='close failure'):evaluation.run(plan,events=lambda row:None,commands=lambda:())
     assert closed==['env','owner']
+    assert not list(tmp_path.glob('isaac-evaluation-*'))
+
+
+def test_isaac_vector_uses_the_urdf_bound_to_the_running_environment(tmp_path,monkeypatch):
+    from types import SimpleNamespace
+    from robot_learning_workbench.data.native import NativeRun
+    from robot_learning_workbench.engines.isaac import evaluation,env_cfg
+    from robot_learning_workbench.generation import mimic
+    from robot_learning_workbench.learning import policy
+
+    bound=tmp_path/'normalized.urdf'
+    env=SimpleNamespace(num_envs=2,cfg=SimpleNamespace(workbench_inputs={'robot_urdf':bound}))
+    plan=SimpleNamespace(scene=None,input_documents={'engine_config':{'robot_urdf':'raw'}})
+    used=[]
+    def bind(path,**_):
+        used.append(path)
+    monkeypatch.setattr(env_cfg,'execution_inputs',lambda *_:{'robot_urdf':tmp_path/'raw.urdf'})
+    monkeypatch.setattr(mimic,'bind_kinematics',bind)
+    monkeypatch.setattr(policy,'fork_policy_bundle',lambda bundle:bundle)
+    monkeypatch.setattr(evaluation,'initial_state',lambda *_:{})
+    with NativeRun(tmp_path/'vector',{'stage':'simulation_evaluation','seed':3}) as owner:
+        evaluation.rollout_vector(plan,owner,env,SimpleNamespace(model_sha256='model'),(),
+                                  {'episodes':0},events=lambda _:None,commands=lambda:())
+    assert used==[bound,bound]
+
+
+def test_mujoco_parallel_evaluation_rejects_an_exhausted_cumulative_target(tmp_path,monkeypatch):
+    from robot_learning_workbench.data.native import read_json
+    from robot_learning_workbench.engines.mujoco import evaluation
+
+    plan=prepared_evaluation(tmp_path,envs=2)
+    prior=[{'attempt':1,'status':'success'},{'attempt':2,'status':'failure'}]
+    from robot_learning_workbench.engines import common
+    monkeypatch.setattr(common,'history',lambda _:prior)
+    monkeypatch.setattr(evaluation,'rollout_parallel',lambda *args,**kwargs:None)
+    with pytest.raises(ValueError,match='Cumulative evaluation attempts'):
+        evaluation.run(plan,events=lambda _:None,commands=lambda:())
+    assert read_json(plan.output_path/'run.json')['closed']
 
 
 def test_abort_failure_still_attempts_remaining_video_cleanup():

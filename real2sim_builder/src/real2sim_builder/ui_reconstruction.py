@@ -575,7 +575,7 @@ class ReconstructionDialog(QDialog):
     def start_cli(self,args):
         env=QProcessEnvironment.systemEnvironment();root=Path(__file__).absolute().parents[1]
         repository=root.parent.parent
-        paths=[str(root),str(repository/'scene_contract/src'),str(repository/'robot_learning_workbench/src')]
+        paths=[str(root),str(repository/'scene_contract/src')]
         env.insert('PYTHONPATH',os.pathsep.join(paths));env.remove('PYTHONHOME');env.insert('PYTHONNOUSERSITE','1');env.insert('PYTHONDONTWRITEBYTECODE','1')
         env.insert('REAL2SIM_CODEX_HOME',codex_cli.environment()['CODEX_HOME'])
         env.insert('REAL2SIM_CODEX_MODEL',self.model.currentText());env.insert('REAL2SIM_CODEX_EFFORT',self.effort.currentData()or'')
@@ -748,6 +748,9 @@ class ReconstructionDialog(QDialog):
         if self.temporary:self.temporary.cleanup();self.temporary=None
         self.report_started=True;self.update_progress();self.controls();self.refresh_account()
         if self.pending_close and self.query is None:self.close()
+
+    def reject(self):
+        self.close()
 
     def closeEvent(self,event):
         if self.busy()or self.query is not None or self.auth_process.state()!=QProcess.ProcessState.NotRunning:

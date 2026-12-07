@@ -12,7 +12,7 @@ from real2sim_builder.project import Project
 from robot_learning_workbench.engines.mujoco.model import ModelConfig, build_model
 from robot_learning_workbench.robot.calibration import JOINTS, execution_urdf, joint_specs, load_profile, mujoco_dynamics_urdf
 from robot_learning_workbench.robot.configuration import execution_command_bounds, follower_command, follower_observation
-from robot_learning_workbench.robot.effective_profile import DeviceJointAdapter, device_profile_path, load_device_profile
+from robot_learning_workbench.robot.effective_profile import DeviceJointAdapter, pipeline_profile, load_device_profile
 from robot_learning_workbench.scene_preparation import registered_scene
 
 from .trajectory import COLLISION_CLEARANCE_M, require_margin
@@ -181,8 +181,11 @@ def load_rig(project, revision, device_configuration):
     profile = load_profile(precision, expected_sha256=precision_sha, role='follower')
     observer_id, observer = follower_observation(package, profile)
     command_id, command = follower_command(package, observer)
-    profile_path = device_profile_path(device_configuration)
-    p2_sha = sha(profile_path)
+    selection = pipeline_profile(package, device_configuration, configuration=device_configuration)
+    if selection is None:
+        raise ValueError('System ID requires a Scene or device P2 profile')
+    profile_path, _, expected = selection
+    p2_sha = expected or sha(profile_path)
     p2 = load_device_profile(profile_path, expected_sha256=p2_sha)
     if (p2['profile_name'] != 'P2' or p2['profile']['scale'] != [1.]*5
             or any(p2['profile']['sag_rad_per_nm'])):

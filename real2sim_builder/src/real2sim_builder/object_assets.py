@@ -5,7 +5,6 @@ existing canonical geometry and MuJoCo exporter consume the same authored asset.
 No model generation, collision decomposition or physical approval is inferred.
 """
 import copy
-import json
 import os
 from pathlib import Path
 import shutil
@@ -288,7 +287,7 @@ def register_object_asset(project,path,*,asset_id,dimensions=None,origin='author
         if dimensions.get('provenance')not in('measured','estimated','calibrated')or not dimensions.get('evidence'):raise ValueError('Object dimension provenance and evidence required')
     identity={p.relative_to(source.parent).as_posix():sha(p)for p in sorted(closure)}
     version_input={'files':identity,'dimensions':dimensions,'origin':origin,'blend':sha(blend)if blend else None,'converter_sha256':sha(__file__)}
-    source_fingerprint=__import__('hashlib').sha256(json.dumps(version_input,sort_keys=True).encode()).hexdigest()
+    source_fingerprint=digest(version_input, compact=False, allow_nan=True)
     with library_write(project)as library:
         local = project.root / 'input/object_assets' / asset_id
         base=local if project_only else library/asset_id
@@ -334,7 +333,7 @@ def register_object_asset(project,path,*,asset_id,dimensions=None,origin='author
                 'source_sha256':sha(source),'source_blend':'source.blend'if blend else None,'physical_verified':False,
                 'files':{p.relative_to(pending).as_posix():sha(p)for p in pending.rglob('*')if p.is_file()}}
             content={k:manifest[k]for k in('files','dimensions','origin','default_prim','units','up_axis')}
-            content_sha256=__import__('hashlib').sha256(json.dumps(content,sort_keys=True).encode()).hexdigest()
+            content_sha256=digest(content, compact=False, allow_nan=True)
             if record := _find_reusable_asset(project, existing, 'content_sha256', content_sha256):
                 shutil.rmtree(pending)
                 return record
@@ -363,7 +362,7 @@ def _semantic_digest(record):
     fields=('entry','default_prim','dimensions','origin','units','up_axis','visual','collision','collision_status','physical_verified','source_blend')
     content={'schema':'real2sim.object-asset-semantics/1','content_sha256':record['content_sha256'],
              **{key:record.get(key)for key in fields}}
-    return __import__('hashlib').sha256(json.dumps(content,sort_keys=True,allow_nan=False).encode()).hexdigest()
+    return digest(content, compact=False)
 
 
 def verify_object_asset(project,record):
@@ -374,16 +373,16 @@ def verify_object_asset(project,record):
     expected=base_root/identifier(record['asset_id'])/record['version']/'manifest.json'
     if path!=expected or read(path)!=record:raise ValueError('Object asset ID/version/manifest identity mismatch')
     if record.get('schema')!='real2sim.object-asset/1':raise ValueError('Unsupported object asset manifest')
-    for relative,digest in record['files'].items():
+    for relative,expected_sha in record['files'].items():
         if Path(relative).is_absolute()or any(p in('..','.')for p in Path(relative).parts):raise ValueError('Object asset dependency escapes version')
         target=base
         for part in Path(relative).parts:
             target=target/part
             if target.is_symlink():raise ValueError('Object asset dependency symlink is forbidden')
         target=target.resolve()
-        if not target.is_relative_to(base)or not target.is_file()or sha(target)!=digest:raise ValueError('Object asset dependency changed: '+relative)
+        if not target.is_relative_to(base)or not target.is_file()or sha(target)!=expected_sha:raise ValueError('Object asset dependency changed: '+relative)
     content={k:record[k]for k in('files','dimensions','origin','default_prim','units','up_axis')}
-    if __import__('hashlib').sha256(json.dumps(content,sort_keys=True).encode()).hexdigest()!=record['content_sha256']:raise ValueError('Object asset content digest mismatch')
+    if digest(content, compact=False, allow_nan=True)!=record['content_sha256']:raise ValueError('Object asset content digest mismatch')
     if record['entry']not in record['files']:raise ValueError('Object asset entry must be a verified dependency')
     stage,_=inspect_usda(base/record['entry'])
     if record.get('semantic_sha256')is not None:
@@ -505,7 +504,9 @@ def archive_object_asset(project, manifest, *, permanent=False):
             candidates = root / 'scratch/agent'
             references = [root / 'working/current_scene.yaml', root / 'input/reconstruction.yaml']
             for name in ('candidate_scene.yaml', 'alignment_source.yaml', 'reconstruction-config.yaml',
-                         'workspace/validations/*/draft.json', 'workspace/validations/*/bound_draft.json'):
+                         'workspace/validated_scene.json', 'workspace/validations/*/draft.json',
+                         'workspace/validations/*/bound_draft.json', 'workspace/validations/*/alignment_checkpoint.json',
+                         'workspace/validations/*/unresolved_alignment_draft.json', 'fitting/checkpoints/*/scene.yaml'):
                 references.extend(candidates.glob('*/' + name))
             # Exported packages own their payload. Inspect actual Scene paths,
             # not provenance that names a former library origin.

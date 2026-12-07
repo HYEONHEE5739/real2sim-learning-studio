@@ -1,16 +1,19 @@
 """Immutable Snapshot and Pair inspection, without SDK or image calculations."""
 import json
+import os
+import sys
 import yaml
 from pathlib import Path
 from PyQt6.QtWidgets import QDialog,QVBoxLayout,QHBoxLayout,QComboBox,QPlainTextEdit,QPushButton,QMessageBox
 from PyQt6.QtCore import QTemporaryDir
 from .view import CameraView
+from .jobs import BackendJob
 
 
 class ResultsDialog(QDialog):
-    def __init__(self,row,parent=None):
+    def __init__(self,row,parent=None,*,python=None):
         super().__init__(parent);self.setWindowTitle('Capture 상세 · 원본 보존');self.resize(1120,800);layout=QVBoxLayout(self);root=Path(row['path']).resolve()
-        from real2sim_builder.files import CATALOG_ERRORS,catalog_rows
+        from .builder_facade import CATALOG_ERRORS,catalog_rows
         manifest=yaml.safe_load((root/'capture_manifest.yaml').read_text()) if (root/'capture_manifest.yaml').is_file() else {}
         if not isinstance(manifest,dict):
             raise ValueError('Capture manifest를 읽을 수 없습니다.')
@@ -41,14 +44,23 @@ class ResultsDialog(QDialog):
         if details.get('comparison',{}).get('comparison_images',{}).get('status')=='DEFERRED':
             button=QPushButton('비교 이미지 생성 · 원본 보존');layout.addWidget(button)
             self.comparison_temporary=QTemporaryDir()
-            self.finished.connect(lambda _:self.comparison_temporary.remove())
+            temporary=self.comparison_temporary
+            job=BackendJob(python or os.environ.get('BACKEND_PYTHON',sys.executable),self)
+
+            def ready(response):
+                if not response.get('ok'):
+                    button.setEnabled(True)
+                    QMessageBox.warning(self,'비교 이미지',response.get('error',{}).get('message','비교 이미지 생성 실패'))
+                    return
+                folder=Path(temporary.path())
+                for path in response['result']['images']:
+                    self.selection.addItem('comparison/'+str(Path(path).relative_to(folder)),path)
+
+            job.finished.connect(ready)
+            self.finished.connect(lambda _:job.retire(temporary.remove))
+
             def comparisons():
-                try:
-                    from ..robot.pairs import render_comparisons
-                    folder=Path(self.comparison_temporary.path())
-                    for path in render_comparisons(root,folder):
-                        self.selection.addItem('comparison/'+str(Path(path).relative_to(folder)),path)
-                    button.setEnabled(False)
-                except Exception as error:QMessageBox.warning(self,'비교 이미지',str(error))
+                button.setEnabled(False)
+                job.start('capture_comparisons',root=str(root),destination=temporary.path())
             button.clicked.connect(comparisons)
         text=QPlainTextEdit(json.dumps(details,ensure_ascii=False,indent=2));text.setReadOnly(True);layout.addWidget(text,1)

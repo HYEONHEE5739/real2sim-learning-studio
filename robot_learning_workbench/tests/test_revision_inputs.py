@@ -5,6 +5,7 @@ import os,subprocess,sys
 import pytest
 from test_native_dataset import episode,execution
 from test_recipe_preparation import scene,source_doc,registry,annotation_doc
+from test_curation_lineage import ancestor
 from test_curation_revisions import dataset
 from test_workbench_window import UI
 from robot_learning_workbench import recipe
@@ -19,7 +20,9 @@ def test_prepared_pipeline_consumes_only_selected_whole_episodes(tmp_path,scene,
     settings=execution(kind);settings.update(scene_identity=asdict(scene.identity),single_task='Put red cube in cup 1.')
     with native.NativeRun(workspace/kind/'demo',settings)as owner:
         segment=owner.segment('one')
-        for i in range(3):segment.write_episode(episode(6),episode_id=f'e{i}')
+        for i in range(3):
+            segment.write_episode(episode(6),episode_id=f'e{i}',
+                                  metadata={'source_lineage':ancestor(f'original-{i}')} if kind=='annotation' else {})
         segment.commit()
     if role=='all':selected=save_revision(workspace,owner.root,'selected',exclude=['e1'])['all']
     else:selected=save_revision(workspace,owner.root,'selected',splits={'train':['e0','e1'],'val':['e2']})[role]
@@ -47,7 +50,12 @@ def test_prepared_pipeline_consumes_only_selected_whole_episodes(tmp_path,scene,
 def test_pipeline_dataset_dialog_selects_original_or_revision_and_updates_recipe(tmp_path):
     workspace=tmp_path/'space'
     for kind in('source','annotation'):
-        original=dataset(workspace/kind/'demo',kind)
+        with native.NativeRun(workspace/kind/'demo',execution(kind)) as original:
+            segment=original.segment('one')
+            for i in range(3):
+                segment.write_episode(episode(6),episode_id=f'e{i}',
+                                      metadata={'source_lineage':ancestor(f'original-{i}')} if kind=='annotation' else {})
+            segment.commit()
         save_revision(workspace,original.root,'selected',splits={'train':['e0','e1'],'val':['e2']})
     code='''
 import sys,time,yaml

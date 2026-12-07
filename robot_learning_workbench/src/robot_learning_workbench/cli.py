@@ -32,11 +32,21 @@ def main(argv=None):
         if args.command=='worker':
             from .run import load_worker_request,execute
             if args.monitor:
+                import os
                 import subprocess
-                from .run import _monitor,_worker_environment
+                from .run import _exclusive,_monitor,_worker_environment
+                run_dir = Path(args.run_dir)
+                handoff = run_dir / 'execution.launch'
                 # Stay with the execution child even after a short-lived UI start call.
-                with subprocess.Popen([sys.executable,'-B','-m','robot_learning_workbench.cli','worker',args.run_dir],env=_worker_environment(),stdin=subprocess.DEVNULL,close_fds=True) as process:
-                    code=_monitor(process,Path(args.run_dir))
+                _exclusive(handoff, {'pid': os.getpid()})
+                try:
+                    child = subprocess.Popen([sys.executable,'-B','-m','robot_learning_workbench.cli','worker',args.run_dir],
+                                             env=_worker_environment(),stdin=subprocess.DEVNULL,close_fds=True)
+                except OSError:
+                    handoff.unlink(missing_ok=True)
+                    raise
+                with child:
+                    code = _monitor(child, run_dir)
                 return code if code>=0 else 128-code
             result=execute(load_worker_request(Path(args.run_dir)))
             return 0 if result.status in ('completed','cancelled') else 1

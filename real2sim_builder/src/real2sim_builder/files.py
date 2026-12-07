@@ -99,8 +99,13 @@ def relocated_export_path(path):
     if len(matches) != 1:
         raise ValueError('Ambiguous relocated Scene Package: ' + former)
     row = matches[0]
-    current = root / row['path']
-    if (Path(row['path']).parts != ('exports', row['revision']) or current.is_symlink()
+    revision, stored_path = row.get('revision'), row.get('path')
+    if (not isinstance(revision, str) or revision in ('', '.', '..') or Path(revision).name != revision
+            or '\\' in revision or '\0' in revision or not isinstance(stored_path, str)
+            or Path(stored_path).parts != ('exports', revision)):
+        raise ValueError('Relocated Scene Package requires an export directory and revision name: ' + former)
+    current = root / stored_path
+    if (current.is_symlink()
             or current.parent.resolve() != root.resolve() / 'exports'
             or sha(current / 'manifest.json') != row['manifest_sha256']):
         raise ValueError('Relocated Scene Package identity changed: ' + former)
@@ -111,10 +116,28 @@ def relocated_export_path(path):
 
 
 
-def digest(value):
-    """SHA256 of canonical JSON for structured evidence."""
-    return hashlib.sha256(json.dumps(value, sort_keys=True, allow_nan=False,
-                                    separators=(',', ':')).encode()).hexdigest()
+def digest(value, *, compact=True, allow_nan=False):
+    """SHA-256 with the JSON encoding pinned by the owning artifact format."""
+    separators = (',', ':') if compact else None
+    encoded = json.dumps(value, sort_keys=True, allow_nan=allow_nan, separators=separators)
+    return hashlib.sha256(encoded.encode()).hexdigest()
+
+
+def resolved_within(root, path, *, message):
+    resolved = path.resolve()
+    if not resolved.is_relative_to(root.resolve()):
+        raise ValueError(message)
+    return resolved
+
+
+def path_has_symlink(root, path):
+    """Check components inside the owning boundary, even for missing targets."""
+    return any(part.is_symlink() for part in (path, *path.parents) if part.is_relative_to(root))
+
+
+def is_owned_path(root, path):
+    """Check that a lexical path is already canonical under its owning root."""
+    return path.is_relative_to(root) and path.resolve() == path
 
 
 def workspace_runtime(project_root, name):

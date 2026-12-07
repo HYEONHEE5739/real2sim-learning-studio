@@ -1,7 +1,7 @@
 import pytest
 
-from robot_learning_workbench.data.curation import save_curation, split_dataset
-from robot_learning_workbench.data.native import DataError, NativeRun, load_catalog
+from robot_learning_workbench.data.curation import load_curation, save_curation, split_dataset
+from robot_learning_workbench.data.native import DataError, NativeRun, atomic_json, load_catalog, read_json
 from test_native_dataset import episode
 
 
@@ -64,6 +64,25 @@ def test_missing_derived_lineage_cannot_be_saved_as_a_verified_split(tmp_path):
         segment.commit()
     with pytest.raises(DataError, match='Complete source lineage'):
         split_dataset(run.root, assignments={'known': 'train', 'unknown': 'val'})
+
+
+@pytest.mark.parametrize('lineage, reason', [
+    ({'source_lineage': ancestor('a')}, 'Shared source ancestry'),
+    ({'source_session_id': 'session-A'}, 'Shared source ancestry'),
+    ({}, 'Complete source lineage'),
+])
+def test_reopen_rechecks_lineage_for_saved_multi_role_selection(tmp_path, lineage, reason):
+    with NativeRun(tmp_path / 'mimic', {'stage': 'datagen', 'seed': 3}) as run:
+        segment = run.segment('fixture')
+        segment.write_episode(episode(2), episode_id='first',
+                              metadata={'source_lineage': ancestor('a'), 'source_session_id': 'session-A'})
+        segment.write_episode(episode(2), episode_id='second', metadata=lineage)
+        segment.commit()
+    path = tmp_path / 'legacy.json'
+    save_curation(path, run.root)
+    atomic_json(path, {**read_json(path), 'splits': {'train': ['first'], 'val': ['second']}})
+    with pytest.raises(DataError, match=reason):
+        load_curation(path)
 
 
 def test_group_allocation_uses_closest_ratio_without_breaking_groups():

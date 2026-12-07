@@ -52,6 +52,7 @@ def test_details_generate_comparisons_on_demand_and_release_temporary_files(tmp_
 import sys
 from pathlib import Path
 from PyQt6.QtWidgets import QApplication,QPushButton
+from PyQt6.QtTest import QTest
 from robot_learning_workbench.ui.session_results import ResultsDialog
 app=QApplication([])
 root=Path(sys.argv[1])/'capture'
@@ -61,9 +62,15 @@ button=next(b for b in dialog.findChildren(QPushButton)if b.text().startswith('ë
 initial=dialog.selection.count()
 folder=Path(dialog.comparison_temporary.path())
 assert not list(folder.rglob('*.png'))
-button.click();app.processEvents()
+button.click()
+assert not button.isEnabled()
+for _ in range(500):
+    if dialog.selection.count()==initial+6:break
+    QTest.qWait(10)
 assert dialog.selection.count()==initial+6 and not button.isEnabled()
-assert len(list(folder.rglob('*.png')))==6
+assert {str(p.relative_to(folder)) for p in folder.rglob('*.png')} == {
+    f'{camera}/{view}.png' for camera in ('side','wrist')
+    for view in ('side_by_side','overlay','difference','diff')}
 dialog.selection.setCurrentIndex(initial+1);app.processEvents()
 dialog.close();app.processEvents()
 assert not folder.exists()

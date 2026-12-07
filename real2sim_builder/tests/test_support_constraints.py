@@ -40,6 +40,28 @@ def test_nested_supports_recompute_contact_after_dimension_change():
     assert len(support_metrics(result)['relations'])==2
 
 
+def test_attached_object_uses_already_projected_reference_frame():
+    from real2sim_builder.initialization import project_supports
+
+    scene = supported()
+    head = copy.deepcopy(scene['objects'][1])
+    head['pose']['value'][2][3] = .1
+    head.update(id='attached', parent_object='block', frame='robot_base')
+    scene['objects'].append(head)
+    scene['frames']['robot_base'] = {'parent': 'world', 'transform': value(np.eye(4).tolist(), 'estimated')}
+    support = scene['geometry_constraints']['supports']['block']
+    scene['geometry_constraints']['supports'] = {
+        'robot_base': {**support, 'contact_anchor': {'point_m': [0, 0, 0], 'normal': [0, 0, 1]}},
+        'block': support,
+    }
+
+    fixed, report = project_supports(scene)
+    fixed_by_id = {obj['id']: obj for obj in fixed['objects']}
+    assert report['status'] == 'SATISFIED'
+    assert world_pose(fixed, fixed_by_id['attached'])[2, 3] == pytest.approx(.77)
+    assert head['pose']['value'][2][3] == .1
+
+
 def test_validation_rejects_floating_and_tilted_confirmed_support():
     from real2sim_builder.initialization import project_supports
     s,_=project_supports(supported());validate(s)

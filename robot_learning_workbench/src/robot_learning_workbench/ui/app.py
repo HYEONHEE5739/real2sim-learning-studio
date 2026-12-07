@@ -1,5 +1,5 @@
 """Workbench execution pages; Scene authoring belongs to the Builder package."""
-import argparse,sys
+import argparse,sys,time
 from pathlib import Path
 from PyQt6.QtCore import QTimer,Qt
 from PyQt6.QtWidgets import QApplication,QMainWindow,QWidget,QVBoxLayout,QHBoxLayout,QListWidget,QStackedWidget,QPushButton,QLabel,QTabWidget,QComboBox,QDialog
@@ -11,6 +11,8 @@ from .view import LiveSessionTabs
 
 
 class Window(QMainWindow):
+    close_timeout_s = 15
+
     def __init__(self,backend_python,modules,workspace):
         super().__init__()
         from scene_contract.naming import check_storage_available
@@ -18,6 +20,9 @@ class Window(QMainWindow):
         from .theme import apply_style
         apply_style(self);self.setWindowTitle('Real2Sim Learning Studio');self.resize(1320,900);self.workspace=Path(workspace).resolve();self.workspace.mkdir(parents=True,exist_ok=True)
         self.closing=False
+        self.close_timer=QTimer(self)
+        self.close_timer.setSingleShot(True)
+        self.close_timer.timeout.connect(self.close)
         central=QWidget();self.setCentralWidget(central);layout=QVBoxLayout(central);layout.setContentsMargins(8,4,8,4);layout.setSpacing(4)
         self.safety=QLabel();self.safety.setObjectName('safetyBanner');self.safety.setWordWrap(True);layout.addWidget(self.safety)
         self.tabs=LiveSessionTabs();self.tabs.setObjectName('studioTabs');layout.addWidget(self.tabs,1)
@@ -64,7 +69,7 @@ class Window(QMainWindow):
     def precision_saved(self,result):
         capture=self.sessions['capture']
         if not capture.active()and str(capture.settings.saved_recipe)==result['source_configuration_path']:
-            from real2sim_builder.files import CATALOG_ERRORS
+            from .builder_facade import CATALOG_ERRORS
             try:
                 capture.settings.load_recipe(result['configuration_path'])
             except (*CATALOG_ERRORS,RuntimeError) as error:
@@ -95,32 +100,69 @@ class Window(QMainWindow):
         if hasattr(page,'settings_scroll'):page.settings_scroll.setVisible(visible)
 
     def closeEvent(self,event):
-        capture=self.sessions['capture']
-        capture.after_materials_save=None
-        active=[page for page in [*self.workflows.values(),*self.sessions.values()] if page.active()]
-        if active:
-            self.closing=True
-            for page in active:
-                page.cancel_run()
-            self.statusBar().showMessage('취소와 실제 worker/Preview 정리를 기다립니다…');event.ignore();QTimer.singleShot(500,self.close);return
         from PyQt6.QtCore import QProcess
-        jobs=self.findChildren(BackendJob)
-        if any(job.process.state()!=QProcess.ProcessState.NotRunning for job in jobs):
-            self.statusBar().showMessage('현재 파일 작업 종료를 기다립니다…');event.ignore();QTimer.singleShot(500,self.close);return
+        capture=self.sessions['capture']
+        pages=[*self.workflows.values(),*self.sessions.values()]
+        if not self.closing:
+            self.closing=True
+            self.close_started=time.monotonic()
+            self.centralWidget().setEnabled(False)
+            self.sessions['real_sim'].catalog_timer.stop()
+            self.curation.close_review()
+            capture.after_materials_save=None
+            for page in pages:
+                if page.active():
+                    try:
+                        page.cancel_run()
+                    except (OSError, RuntimeError, ValueError) as error:
+                        self.statusBar().showMessage(str(error))
+            for job in self.findChildren(BackendJob):
+                if job.read_only:
+                    job.stop()
+        elapsed=time.monotonic()-self.close_started
+        jobs=[job for job in self.findChildren(BackendJob) if job.process.state()!=QProcess.ProcessState.NotRunning]
+        if elapsed>=1:
+            for job in jobs:
+                if job.read_only:
+                    job.process.kill()
+        active=any(page.active() for page in pages)
+        if active or jobs or self.curation.reader.process.state()!=QProcess.ProcessState.NotRunning:
+            if elapsed>=self.close_timeout_s:
+                self.abort_close('종료 확인 시간이 지났습니다. 실행 상태를 확인한 뒤 다시 종료하세요.')
+                event.ignore()
+                return
+            message=('취소와 실제 worker/Preview 정리를 기다립니다…' if active
+                     else '현재 파일 작업 종료를 기다립니다…')
+            self.wait_to_close(event,message)
+            return
         if (capture.materials.has_unsaved_materials() and capture.materials.save_error
                 and not capture.materials.memo_timer.isActive()):
+            self.abort_close('Scene 입력 자동 저장 실패 · 저장을 다시 시도하세요.')
             self.tabs.setCurrentWidget(capture)
-            self.statusBar().showMessage('Scene 입력 자동 저장 실패 · 저장을 다시 시도하세요.')
             event.ignore()
             return
         if not capture.flush_materials():
-            self.statusBar().showMessage('Scene 입력 저장을 기다립니다…');event.ignore();QTimer.singleShot(500,self.close);return
+            self.wait_to_close(event,'Scene 입력 저장을 기다립니다…')
+            return
+        self.close_timer.stop()
         for page in self.workflows.values():page.timer.stop()
         for page in self.sessions.values():page.stop_timers()
-        import shutil
-        for page in (self.curation,):
-            page.close_review();shutil.rmtree(page.preview_directory,ignore_errors=True)
+        self.curation.close_review()
         event.accept()
+
+    def wait_to_close(self,event,message):
+        self.statusBar().showMessage(message)
+        event.ignore()
+        self.close_timer.start(100)
+
+    def abort_close(self,message):
+        self.close_timer.stop()
+        self.closing=False
+        self.centralWidget().setEnabled(True)
+        real_sim=self.sessions['real_sim']
+        real_sim.catalog_signature=None
+        if real_sim.isVisible():real_sim.catalog_timer.start()
+        self.statusBar().showMessage(message)
 
 
 def main(argv=None):

@@ -70,7 +70,9 @@ wait "$probe"
 | `/tf` | `tf2_msgs/TFMessage` | 관절별 URDF 링크와 `robot_base → eef → wrist_camera_optical_frame`, Reliable |
 | `/tf_static`, `/robot_description` | `tf2_msgs/TFMessage`, `std_msgs/String` | `world → robot_base`, Side 고정 optical 및 URDF 고정 링크, Reliable + Transient Local |
 
-픽셀과 CameraInfo가 같은 격자를 사용합니다. Sim 영상에는 패키지의 실행용 무왜곡 `K`와 `D=0`을, Real Evaluation 원본 RGB에는 패키지의 원래 센서 `K`와 왜곡을 넣습니다. 예제의 P2 Side 원본은 `fx=fy=678.4584`, `k1=0.2003273`이며, 해당 Revision의 Sim 격자에서는 `fx=fy=720.2343`입니다. P2 원본 값과 프로필 SHA는 `bridge_index.json`에서 확인할 수 있습니다. 관절값은 기록된 관측을 그대로 내보냅니다.
+픽셀과 CameraInfo가 같은 격자를 사용합니다. Sim 영상에는 패키지의 실행용 무왜곡 `K`와 `D=0`을, Real Evaluation 원본 RGB에는 패키지의 원래 센서 `K`와 왜곡을 넣습니다. 예제의 P2 Side 원본은 `fx=fy=678.4584`, `k1=0.2003273`이며, 해당 Revision의 Sim 격자에서는 `fx=fy=720.2343`입니다.
+
+Sim은 기록된 모델 관절값을 쓰고, Real Evaluation은 저장된 정책 관측 관절값이 있으면 이를 `/joint_states`와 `/tf`에 함께 사용합니다. 해당 Real 실측값은 `q_measured_rad`에 따로 보존됩니다. 과거 Real 기록에 정책 관측과 보정 적용 증거가 모두 없으면 `joint_space: real_model_rad`로 내보냅니다. 좌표 출처와 기록된 보정 SHA는 `bridge_index.json`에서 확인할 수 있습니다.
 
 bag 기록 순서는 관절 행의 기록 시간입니다. 메시지 스탬프는 공통 에피소드 시간축으로 옮긴 관절·카메라 시각이며, 실물 시각은 호스트 수신 기반입니다. UTC나 센서 노출 시각으로 변환하지 않습니다. `ros2 bag play --clock`이 재생 중 `/clock`을 발행합니다. 동적 TF는 관절 시각에 있으므로 카메라가 앞서거나 뒤따른 경우 TF 소비자에게 인접 관절 샘플이 필요할 수 있습니다.
 

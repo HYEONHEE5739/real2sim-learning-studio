@@ -1,8 +1,9 @@
 """Canonical metric authoring Scene, evidence values and geometry validation."""
 import copy,re
+from functools import lru_cache
 from pathlib import Path
 import numpy as np
-from .files import relocated_export_path,sha
+from .files import digest, path_has_symlink, relocated_export_path, resolved_within, sha
 GEOMETRY_CONSTRAINT_SCHEMA = 'real2sim.geometry-constraints/1'
 WORKFLOW_SCHEMA = 'so101.scene-workflow/1'
 
@@ -43,7 +44,6 @@ def cameras_audited(scene):
 
 
 def camera_calibration_signature(scene, camera):
-    import hashlib, json
     data = {k: camera.get(k) for k in ('id', 'frame', 'purpose', 'resolution', 'K', 'pose', 'distortion', 'reference_orientation')}
     data['world_registration'] = scene.get('world_registration')
     data['world'] = scene['frames']['world']
@@ -52,7 +52,7 @@ def camera_calibration_signature(scene, camera):
         data['robot_base'] = scene['frames'].get('robot_base')
     elif camera['frame'] != 'world':
         data['camera_parent_world'] = frame_world(scene, camera['frame']).tolist()
-    return hashlib.sha256(json.dumps(data, sort_keys=True, allow_nan=False).encode()).hexdigest()
+    return digest(data, compact=False)
 
 
 def identifier(name):
@@ -74,38 +74,56 @@ def local_path(root, relative):
         identifier(parts[3])
         if not re.fullmatch(r'v[0-9]{3,}',parts[4])or any(p in('..','.')for p in parts[5:]):
             raise ValueError('Invalid Workspace asset version/path')
-        base=root.parent.parent/'object_assets';target=base
-        if base.is_symlink():raise ValueError('Workspace asset symlink is forbidden')
-        for part in parts[3:]:
-            target=target/part
-            if target.is_symlink():raise ValueError('Workspace asset symlink is forbidden')
-        if not target.resolve().is_relative_to(base.resolve()):raise ValueError('Workspace asset escapes Library')
+        base = root.parent.parent/'object_assets'
+        target = base.joinpath(*parts[3:])
+        if path_has_symlink(base, target):
+            raise ValueError('Workspace asset symlink is forbidden')
+        resolved_within(base, target, message='Workspace asset escapes Library')
         return target
-    p = relocated_export_path(Path(root) / relative).resolve()
-    if not p.is_relative_to(Path(root).resolve()):
-        raise ValueError('Asset path escapes package')
-    return p
+    return resolved_within(Path(root), relocated_export_path(Path(root) / relative),
+                           message='Asset path escapes package')
 
 
-def _validate_mesh(geometry, assets, root, *, collision):
+@lru_cache(maxsize=64)
+def _convex_mesh(path, checksum):
+    from .calibration.geometry import mesh_data
+
+    vertices, faces = mesh_data(path)
+    unique = np.unique(vertices, axis=0)
+    triangles = vertices[faces]
+    normals = np.cross(triangles[:,1]-triangles[:,0], triangles[:,2]-triangles[:,0])
+    lengths = np.linalg.norm(normals, axis=1)
+    usable = lengths >= 1e-12
+    origins = triangles[usable,0]
+    unit = normals[usable] / lengths[usable,None]
+    batch = max(1, min(64, 1_000_000 // max(1,len(unique))))
+    convex = True
+    for start in range(0,len(origins),batch):
+        delta = unique[None] - origins[start:start+batch,None]
+        distance = np.einsum('fvi,fi->fv', delta, unit[start:start+batch])
+        lo, hi = distance.min(axis=1), distance.max(axis=1)
+        if np.any((lo < -1e-6) & (hi > 1e-6)):
+            convex = False
+            break
+    if sha(path) != checksum:
+        raise ValueError('Source collision asset changed during validation')
+    return convex
+
+
+def _validate_mesh(geometry, assets, root, *, collision, digests=None):
     scale = np.asarray(geometry.get('scale', [1, 1, 1]))
     if scale.shape != (3,) or not np.isfinite(scale).all() or min(scale) <= 0:
         raise ValueError('Invalid mesh scale')
     if geometry['asset'] not in assets:
         raise ValueError('Unknown mesh asset')
     if collision and root:
-        from .calibration.geometry import mesh_data
-        vertices, faces = mesh_data(local_path(root, assets[geometry['asset']]['path']))
-        unique = np.unique(vertices, axis=0)
-        for face in faces:
-            triangle = vertices[face]
-            normal = np.cross(triangle[1] - triangle[0], triangle[2] - triangle[0])
-            length = np.linalg.norm(normal)
-            if length < 1e-12:
-                continue
-            distance = (unique - triangle[0]) @ (normal / length)
-            if distance.min() < -1e-06 and distance.max() > 1e-06:
-                raise ValueError('Concave collision mesh: use primitive/convex compound decomposition')
+        path = local_path(root, assets[geometry['asset']]['path'])
+        if digests is None:
+            digests = {}
+        if path not in digests:
+            digests[path] = sha(path)
+        if not _convex_mesh(path, digests[path]):
+            raise ValueError('Concave collision mesh: use primitive/convex compound decomposition')
 
 
 def validate_pose_state(scene):
@@ -134,6 +152,7 @@ def validate_pose_state(scene):
 
 
 def validate(scene, root=None, complete=False):
+    asset_digests = {}
     if scene.get('schema') != SCHEMA or scene.get('units') != 'm':
         raise ValueError('Unsupported scene schema/units')
     if scene.get('scan_initialization') or any(Path(a.get('path','')).suffix.lower() in ('.glb','.gltf') for a in scene.get('assets',{}).values()):
@@ -185,11 +204,11 @@ def validate(scene, root=None, complete=False):
                     if part.get('asset')and part['asset']not in scene['assets']:raise ValueError('Unknown compound asset')
                     if part.get('texture')and part['texture']not in scene['assets']:raise ValueError('Unknown compound texture')
                     if part['type']=='mesh':
-                        _validate_mesh(part,scene['assets'],root,collision=field=='collision')
+                        _validate_mesh(part,scene['assets'],root,collision=field=='collision',digests=asset_digests)
             if geometry.get('texture') and geometry['texture'] not in scene['assets']:
                 raise ValueError('Unknown texture asset')
             if geometry['type'] == 'mesh':
-                _validate_mesh(geometry,scene['assets'],root,collision=field=='collision')
+                _validate_mesh(geometry,scene['assets'],root,collision=field=='collision',digests=asset_digests)
             if geometry['type'] == 'container':
                 wall = checked_value(geometry['wall'])
                 if complete and (wall is None or dims is None):
@@ -261,8 +280,11 @@ def validate(scene, root=None, complete=False):
             file = local_path(root, asset['path'])
             if not file.is_file():
                 raise ValueError('Asset missing')
-            if asset.get('sha256') and sha(file) != asset['sha256']:
-                raise ValueError('Source asset hash changed')
+            if asset.get('sha256'):
+                if file not in asset_digests:
+                    asset_digests[file] = sha(file)
+                if asset_digests[file] != asset['sha256']:
+                    raise ValueError('Source asset hash changed')
     if 'geometry_constraints' in scene:
         validate_geometry_constraints(scene)
         support_report=support_metrics(scene,root=root)

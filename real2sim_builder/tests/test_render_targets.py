@@ -103,10 +103,10 @@ def test_isaac_close_releases_owned_render_products_and_stage_even_when_repeated
         def clear_instance(self):events.append('instance')
         def stop(self):events.append('stop')
     renderer=IsaacRenderer.__new__(IsaacRenderer)
-    renderer.frames={'buffer':object()};renderer.cameras={'a':{'rgb':Annotator()}};renderer.products=[Product(),Product()];renderer.camera_product_paths={'a':'/owned'};renderer.stage=Stage();renderer.sim=Sim()
+    renderer.frames={'buffer':object()};renderer.resolutions={'a':[160,120]};renderer.cameras={'a':{'rgb':Annotator()}};renderer.products=[Product(),Product()];renderer.camera_product_paths={'a':'/owned'};renderer.stage=Stage();renderer.sim=Sim()
     renderer.close();renderer.close()
     assert events==['detach','product','product','stage','callbacks','instance','stop']
-    assert renderer.products==[]and not renderer.frames and renderer.stage is None and renderer.sim is None
+    assert renderer.products==[]and not renderer.frames and not renderer.resolutions and renderer.stage is None and renderer.sim is None
 
 
 def test_sensor_context_is_reused_and_closed_before_opening_a_photo_or_after_failure(tmp_path):
@@ -140,7 +140,7 @@ def test_isaac_close_still_destroys_products_and_stops_context_when_detach_fails
         def clear_all_callbacks(self):events.append('callbacks')
         def clear_instance(self):events.append('instance')
         def stop(self):events.append('stop')
-    renderer=IsaacRenderer.__new__(IsaacRenderer);renderer.frames={};renderer.cameras={'a':{'rgb':BrokenAnnotator()}}
+    renderer=IsaacRenderer.__new__(IsaacRenderer);renderer.frames={};renderer.resolutions={};renderer.cameras={'a':{'rgb':BrokenAnnotator()}}
     renderer.products=[Product()];renderer.camera_product_paths={'a':'/owned'};renderer.stage=None;renderer.sim=Sim()
     with pytest.raises(RuntimeError,match='native graph gone'):renderer.close()
     assert events==['destroy','callbacks','instance','stop']
@@ -188,7 +188,8 @@ def test_reference_views_release_products_without_recreating_switchable_scene_co
     assert len(created)==len(closed)==1 and len(released)==9
 
 
-def test_isaac_camera_switch_uses_real_usd_schema_without_rebuilding_geometry(tmp_path,monkeypatch):
+@pytest.mark.parametrize('reuse_camera_id', [False, True])
+def test_isaac_camera_switch_uses_real_usd_schema_without_rebuilding_geometry(tmp_path,monkeypatch,reuse_camera_id):
     import sys,types
     from pxr import Usd,UsdGeom
     from real2sim_builder.isaac_render import IsaacRenderer
@@ -210,13 +211,68 @@ def test_isaac_camera_switch_uses_real_usd_schema_without_rebuilding_geometry(tm
     renderer=IsaacRenderer.__new__(IsaacRenderer);renderer.scene=copy.deepcopy(scene);renderer.stage=stage;renderer.sim=sim
     renderer.frames={};renderer.cameras={};renderer.products=[];renderer.camera_product_paths={};renderer.resolutions={};renderer.data_types=('rgb',)
     renderer.update_scene(scene);first_product=renderer.products[0].path
+    second=copy.deepcopy(scene);camera=second['cameras'][0];camera['id']='photo_a' if reuse_camera_id else 'photo_b'
+    camera['resolution']=[192,144];camera['K']['value'][0][0]=510.;camera['K']['value'][0][2]=70.
+    if reuse_camera_id:
+        with pytest.raises(ValueError,match='resolution changed'):
+            renderer.update_scene(second)
+        assert renderer.products[0].path == first_product
     renderer.release_cameras();assert not renderer.products
-    second=copy.deepcopy(scene);camera=second['cameras'][0];camera['id']='photo_b';camera['K']['value'][0][0]=510.;camera['K']['value'][0][2]=70.
     renderer.update_scene(second)
-    native=UsdGeom.Camera.Get(stage,'/World/Authored/photo_b');w=camera['resolution'][0]
-    assert native and native.GetPrim().IsActive()and not stage.GetPrimAtPath('/World/Authored/photo_a').IsActive()
+    name=camera['id'];native=UsdGeom.Camera.Get(stage,'/World/Authored/'+name);w=camera['resolution'][0]
+    assert native and native.GetPrim().IsActive()
+    assert stage.GetPrimAtPath('/World/Authored/photo_a').IsActive() == reuse_camera_id
     assert np.isclose(native.GetHorizontalApertureAttr().Get(),w/510.*10)
     assert np.isclose(native.GetHorizontalApertureOffsetAttr().Get(),(w/2-70)/510.*10)
-    assert renderer.sim is sim and set(renderer.cameras)=={'photo_b'}and len(renders)==6
+    assert renderer.resolutions=={name:[192,144]}
+    assert renderer.sim is sim and set(renderer.cameras)=={name}and len(renders)==6
     renderer.close();assert attached==detached==destroyed and first_product in destroyed
     assert scene==before
+
+
+def test_mujoco_unknown_camera_update_preserves_existing_native_positions(tmp_path):
+    from real2sim_builder.rendering import Renderer
+
+    scene = legacy_scene()
+    with Renderer(scene, tmp_path, tmp_path / 'native') as renderer:
+        positions = renderer.model.cam_pos.copy()
+        renamed = copy.deepcopy(scene)
+        renamed['cameras'][0]['id'] = 'replacement'
+        renamed['cameras'][0]['pose']['value'][0][3] += .17
+
+        with pytest.raises(ValueError, match='replacement'):
+            renderer.update_scene(renamed)
+
+        np.testing.assert_array_equal(renderer.model.cam_pos, positions)
+        assert set(renderer.camera_views) == {'side'}
+
+
+def test_blender_categorical_mask_cannot_create_an_invisible_object(tmp_path, monkeypatch):
+    import os
+    import shutil
+    from real2sim_builder.rendering import BlenderRenderer
+
+    executable = next((path for candidate in (os.environ.get('REAL2SIM_BLENDER'), 'blender',
+                                               '/home/hyeonhee/apps/blender/blender')
+                       if candidate and (path := shutil.which(candidate))), None)
+    if executable is None:
+        pytest.skip('A local Blender executable is required')
+    monkeypatch.setenv('REAL2SIM_BLENDER', executable)
+
+    scene = legacy_scene()
+    hidden, visible = scene['objects']
+    hidden['pose']['value'][0][3] = 5.
+    visible['pose'] = value([[.9, -np.sqrt(.19), 0, .037],
+                             [np.sqrt(.19), .9, 0, .056],
+                             [0, 0, 1, 0],
+                             [0, 0, 0, 1]], 'measured')
+    visible['dimensions'] = value([.44, .41, .1], 'measured')
+    scene['cameras'][0].update(pose=value([[1,0,0,0],[0,1,0,0],[0,0,1,-1],[0,0,0,1]],'calibrated'),
+                              resolution=[64,64], K=value([[60,0,32],[0,60,32],[0,0,1]],'calibrated'))
+
+    with BlenderRenderer(scene, tmp_path, tmp_path / 'render') as renderer:
+        visible_mask = renderer.mask('side', visible['id'])
+        hidden_mask = renderer.mask('side', hidden['id'])
+
+    assert visible_mask[32,32] and 300 < np.count_nonzero(visible_mask) < 1000
+    assert not hidden_mask.any(), f'{np.count_nonzero(hidden_mask)} phantom pixels from AA at the neighboring silhouette'

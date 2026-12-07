@@ -87,7 +87,7 @@ def project_supports(scene,supports=None,root=None,*,allow_incomplete=False):
             obj['pose']=value(local.tolist(),'estimated',row['evidence'])
             for child in result['objects']:
                 if child.get('parent_object')==name:
-                    child_world=expected@np.linalg.inv(pose)@world_pose(scene,child)
+                    child_world=expected@np.linalg.inv(pose)@world_pose(result,child)
                     child_local=np.linalg.inv(frame_world(result,child['frame']))@child_world
                     child['pose']=value(child_local.tolist(),'estimated',row['evidence'])
         else:

@@ -10,244 +10,9 @@ from .candidate import Candidate,exclusive,source_revision_at_current_path
 import copy
 
 
-# Ignore numerical jitter. Pixel residuals and normalized image/IoU residuals
-# use separate absolute tolerances.
-_FITTING_NOISE_PX = 1e-3
-_FITTING_NOISE_NORMALIZED = 1e-6
-FITTING_SCORE_BASIS = 'per-metric-evidence/2'
-_MIN_MEAN_GAIN_PX = 0.25
-_MAX_GROWTH_PX = 3.0
-_LOCAL_ERROR_LIMIT_PX = 6.0
-_LOCAL_WARNING_PX = 0.5
-_MAX_IOU_DROP = 0.10
-_PIXEL_ROUNDOFF = 1e-9
-
-
-def fitting_scores(metrics):
-    """Comparable residuals per view; selected validation views guard Agent refits."""
-    import math,json
-    scores={}
-    for row in metrics.get('images',[]):
-        split=row.get('split')
-        if ((split!='train' and not (split=='validation' and metrics.get('validation_guards_selection')))
-                or row.get('use_for_best_selection') is False):continue
-        key=json.dumps([row['image_id'],row.get('camera_type'),row.get('q_measured'),split],sort_keys=True)
-        objects=sorted([*row.get('objects',[]),*row.get('frame_landmarks',[])],
-                       key=lambda obj:obj.get('object_id',obj.get('object')))
-        fields=[];values=[]
-        for obj in objects:
-            iou=obj.get('iou')
-            center_error = obj.get('center_error_px')
-            if center_error is None and iou == 0 and row.get('resolution'):
-                # An off-screen object has no measured centroid. Rank the
-                # missing silhouette below any in-frame centroid comparison.
-                center_error = math.hypot(*row['resolution'])
-            residuals={'landmark_rmse_px':obj.get('landmark_rmse_px'),
-                       'silhouette_error':None if iou is None else 1-iou,
-                       'center_error_px':center_error}
-            for field,value in residuals.items():
-                if value is None:continue
-                evidence_types = ('landmark','frame_landmark') if field == 'landmark_rmse_px' else ('real_mask',)
-                fields.append([obj.get('object_id',obj.get('object')),field,
-                               [source for source in obj.get('annotation_sources', []) if source.get('type') in evidence_types]])
-                values.append(value)
-        iou=row.get('edge_iou')
-        proxy=[row.get('mae'),row.get('rmse'),None if iou is None else 1-iou]
-        if row.get('comparison_scope') != 'robot_context_only' and all(
-                isinstance(v, (int,float)) and not isinstance(v,bool) and math.isfinite(v) for v in proxy):
-            # Keep proxy coverage even when only one Scene has usable geometry.
-            if fields:
-                fields = [[None,'mae'],[None,'rmse'],[None,'edge_error']] + fields
-            values = proxy + values
-        if not values:
-            continue
-        key+=json.dumps(fields,sort_keys=True)
-        if key in scores or any(isinstance(v,bool)or not isinstance(v,(int,float))or not math.isfinite(v)for v in values):return {}
-        scores[key]=values
-    return scores
-
-
-def _pixel_summary(rows):
-    """Equal weight per object/link within a view, per pose within a camera, and per camera."""
-    from collections import defaultdict
-    from statistics import mean
-
-    groups = defaultdict(list)
-    for row in rows:
-        groups[row['camera_type'], row['image_id'], row['object_id']].append(row)
-    poses = defaultdict(list)
-    for (camera, image_id, _), group in groups.items():
-        poses[camera, image_id].append(tuple(mean(row[key] for row in group) for key in ('before', 'after')))
-    cameras = defaultdict(list)
-    for (camera, _), errors in poses.items():
-        cameras[camera].append(tuple(map(mean, zip(*errors))))
-    if not cameras:
-        return None
-    camera_means = [tuple(map(mean, zip(*errors))) for errors in cameras.values()]
-    before, after = map(mean, zip(*camera_means))
-    max_before = max(row['before'] for row in rows)
-    max_after = max(row['after'] for row in rows)
-    return {'mean_before_px': before, 'mean_px': after, 'mean_delta_px': after - before,
-            'max_group_before_px': max_before, 'max_group_px': max_after, 'max_group_delta_px': max_after - max_before,
-            'camera_mean_px': {camera: {'before': a, 'after': b, 'delta': b-a}
-                               for camera, (a, b) in zip(cameras, camera_means)}}
-
-
-def compare_fitting_scores(scores, previous, *, changed_object_geometry=()):
-    """Select on matched fit evidence and guard comparison captures separately."""
-    import json
-
-    def unpack(source):
-        metrics = {}
-        for key, values in source.items():
-            view, offset = json.JSONDecoder().raw_decode(key)
-            fields = json.loads(key[offset:])
-            for field, value in zip(fields or [[None,'mae'],[None,'rmse'],[None,'edge_error']], values, strict=True):
-                kind = 'image_proxy' if field[0] is None else 'geometry'
-                if len(view) == 3:
-                    view.append('train')
-                metrics[kind, json.dumps(view, sort_keys=True), json.dumps(field, sort_keys=True)] = (view, field, value)
-        return metrics
-
-    current, baseline = unpack(scores), unpack(previous)
-    common = current.keys() & baseline.keys()
-    changes={'geometry':{'improved':[],'regressed':[]},
-             'image_proxy':{'improved':[],'regressed':[]}}
-    pixels = []
-    iou_regressions = []
-    for key in sorted(common):
-        kind = key[0]
-        view, field, after = current[key]
-        before = baseline[key][2]
-        delta = after - before
-        pixel_metric = field[1].endswith('_px')
-        row = {'image_id':view[0],'camera_type':view[1],'split':view[3],'object_id':field[0],
-               'metric':field[1],'before':before,'after':after,'delta':delta}
-        if pixel_metric:
-            pixels.append(row)
-        elif field[1] == 'silhouette_error' and delta > _MAX_IOU_DROP + _FITTING_NOISE_NORMALIZED:
-            iou_regressions.append(row)
-        tolerance = _FITTING_NOISE_PX if pixel_metric else _FITTING_NOISE_NORMALIZED
-        if abs(delta) > tolerance:
-            changes[kind]['regressed' if delta > 0 else 'improved'].append(row)
-
-    def protected_geometry(key):
-        if key[0] != 'geometry':
-            return False
-        field = baseline[key][1]
-        sources = field[2] if len(field) > 2 else []
-        return (field[0] not in changed_object_geometry or not sources
-                or any(row.get('geometry_basis') != 'agent_visual_model' for row in sources))
-
-    missing_geometry = any(protected_geometry(key) for key in baseline.keys() - common)
-    pixel_splits = {split: [row for row in pixels if row['split'] == split] for split in ('train', 'validation')}
-    summary = _pixel_summary(pixels)
-    training = _pixel_summary(pixel_splits['train'])
-    validation = _pixel_summary(pixel_splits['validation'])
-    local_regressions = [row for row in pixels if row['delta'] > _MAX_GROWTH_PX + _PIXEL_ROUNDOFF
-                         and row['after'] > _LOCAL_ERROR_LIMIT_PX + _PIXEL_ROUNDOFF]
-    guard_failures = []
-    if local_regressions:
-        guard_failures.append('A geometric group worsened by more than 3 px and now exceeds 6 px')
-    if summary and summary['max_group_delta_px'] > _MAX_GROWTH_PX + _PIXEL_ROUNDOFF:
-        guard_failures.append('Maximum geometric group error grew by more than 3 px')
-    if validation and validation['max_group_delta_px'] > _MAX_GROWTH_PX + _PIXEL_ROUNDOFF:
-        guard_failures.append('Maximum comparison group error grew by more than 3 px')
-    if validation and validation['mean_delta_px'] > _PIXEL_ROUNDOFF:
-        guard_failures.append('Mean geometric error increased on comparison views')
-    if iou_regressions:
-        guard_failures.append('Silhouette IoU dropped by more than 0.10')
-
-    allowed = [row for row in pixels if row['delta'] >= _LOCAL_WARNING_PX - _PIXEL_ROUNDOFF
-               and row not in local_regressions]
-    warnings = []
-    if changes['image_proxy']['regressed']:
-        warnings.append('RGB image proxies worsened in one or more views; inspect the overlays')
-    if current.keys() != baseline.keys():
-        warnings.append('Some view metrics have no equivalent evidence in the other Scene')
-    for row in allowed:
-        warnings.append(f"{row['split']} / {row['camera_type']} / {row['image_id']} / {row['object_id']} / "
-                        f"{row['metric']} {row['before']:.2f} → {row['after']:.2f} px (+{row['delta']:.2f} px)")
-    geometry_evaluated = any(key[0] == 'geometry' for key in common)
-    if missing_geometry or not common:
-        status,reason='INCOMPARABLE','Existing geometric evidence was lost or no observations can be compared'
-    elif guard_failures:
-        status, reason = 'REGRESSED', ' | '.join(guard_failures)
-    elif summary and summary['mean_delta_px'] <= -_MIN_MEAN_GAIN_PX + _PIXEL_ROUNDOFF:
-        status, reason = 'IMPROVED', 'Mean geometry improved by at least 0.25 px within the regression guards'
-    elif not pixels and any(row['split'] == 'train' for row in changes['geometry']['improved']):
-        status, reason = 'IMPROVED', 'Comparable fitting silhouette IoU improved within its ratio guard'
-    elif not geometry_evaluated and any(row['split'] == 'train' for row in changes['image_proxy']['improved']):
-        status,reason='IMPROVED','RGB proxies improved in some views without a measured geometric regression'
-    else:
-        status,reason='NO_CHANGE','No comparable improvement'
-    label = status
-    if summary:
-        label += f" · 균등 평균 {summary['mean_px']:.2f} px · 최대 그룹 오차 {summary['max_group_px']:.2f} px"
-    return {'status':status,'reason':reason,'changes':changes,'warnings':warnings,'summary':label,
-            'pixels':summary,'train_pixels':training,'comparison_pixels':validation,
-            'local_tradeoffs_px':allowed,'geometry_evaluated':geometry_evaluated}
-
-
-def retain_fitting(candidate,best,report):
-    """Retain a valid non-regressing round and its mutable Candidate closure."""
-    import shutil
-    from .scene import validate
-    validate(candidate.scene,candidate.project.root)
-    candidate.check_scope(candidate.scene)
-    metrics=read(candidate.root/'metrics.json');scores=fitting_scores(metrics)
-    if not scores:return best
-    signature=candidate.project.signature(candidate.scene)
-    from .visual_evidence import run_identity
-    if best and read(best/'manifest.json').get('authoring_run')!=run_identity(candidate):best=None
-    if metrics.get('input_signature')!=signature:raise ValueError('Stale fitting checkpoint metrics')
-    if best:
-        previous=read(best/'manifest.json')
-        old=fitting_scores(read(best/'files/metrics.json'))
-        if any(signature[key]!=previous['signature'][key]for key in ('evidence_sha256','scene_memo_sha256')):return best
-        def external_files(record):
-            return {path:digest for path,digest in record['files'].items()
-                if not(candidate.project.root/path).is_relative_to(candidate.root)}
-        prior_files=external_files(previous['signature'])
-        current_files=external_files(signature)
-        if current_files != prior_files:
-            # A remodel may replace an immutable asset reference. Unchanged
-            # capture, rig and calibration bytes still bind both comparisons.
-            roots = (candidate.project.root / 'input/object_assets',
-                     candidate.project.workspace / 'object_assets')
-            changed_paths = current_files.keys() ^ prior_files.keys()
-            if any(current_files[path] != prior_files[path] for path in current_files.keys() & prior_files.keys()):
-                return best
-            if any(not any((candidate.project.root / path).resolve().is_relative_to(root) for root in roots)
-                   for path in changed_paths):
-                return best
-            for path in prior_files.keys() - current_files.keys():
-                previous_asset = candidate.project.root / path
-                if not previous_asset.is_file() or sha(previous_asset) != prior_files[path]:
-                    return best
-        report['selection']=compare_fitting_scores(scores,old)
-        if report['selection']['status']!='IMPROVED':
-            return best
-    folder=numbered_path(candidate.root/'fitting/checkpoints','checkpoint')
-    folder.mkdir(parents=True)
-    write(folder/'scene.yaml',candidate.scene);write(folder/'report.json',report)
-    paths=set()
-    for relative in signature['files']:
-        path=candidate.project.root/relative
-        if path.is_relative_to(candidate.root):paths.add(path)
-    for name in ('metrics.json', 'reconstruction-config.yaml', 'modeling/results.json'):
-        path=candidate.root/name
-        if path.is_file():paths.add(path)
-    for name in ('fitting/final/previews','physics'):
-        path=candidate.root/name
-        if path.exists():paths.update(p for p in path.rglob('*')if p.is_file())
-    files={}
-    for path in paths:
-        relative=path.relative_to(candidate.root).as_posix();target=folder/'files'/relative
-        target.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(path,target);files[relative]=sha(target)
-    write(folder/'manifest.json',{'scores':scores,'signature':signature,'files':files,'authoring_run':run_identity(candidate),
-        'scene_sha256':sha(folder/'scene.yaml'),'report_sha256':sha(folder/'report.json')})
-    return folder
+from .fitting_scores import FITTING_SCORE_BASIS, compare_fitting_scores, fitting_scores
+from .visual_evidence import retain_fitting
+from .workspace_inputs import bind_agent_captures, captured_robot, check_agent_captures
 
 
 def reconstruct(project, *, candidate, config=None, scene_state=None, recover_from_files=False):
@@ -391,7 +156,7 @@ def agent_export_inputs(project,scene):
     binding=source.get('capture_kinematics')
     if not binding:
         return native,()
-    from robot_learning_workbench.robot.calibration import PrecisionMapper,mapper_from_metadata
+    from scene_contract.so101 import PrecisionMapper,mapper_from_metadata
     folder=local_path(project.root,image['capture_manifest']).parent
     manifest,_,_=load_snapshots(folder,scene_state=image['scene_state_id'])
     original=folder/manifest['robot']['path']
@@ -407,103 +172,6 @@ def agent_export_inputs(project,scene):
     profile['urdf_sha256']=source['model_sha256']
     native['mapping']=PrecisionMapper(profile).metadata()
     return native,[{'source':str(original),'usage':'identity_evidence'}]
-
-
-def captured_robot(candidate,images,*,scene=None):
-    """Reuse archived URDF/FK/Mapping in the Candidate without editing Current."""
-    from .scene import local_path,value
-    from .calibration.geometry import reference_geometry,reference_model
-    from .evidence import asset_importer
-    from .capture import load_snapshots
-    import numpy as np
-    publish = scene is None
-    if publish:
-        scene=candidate.scene
-    if scene.get('robot_model'):return {'status':'EXISTING_MODEL'}
-    image=next((i for i in images if i.get('capture_manifest')and i.get('q_measured')is not None),None)
-    if image is None:return {'status':'UNRESOLVED','needs':['No mapped Robot Capture; relative RGB analysis remains available']}
-    root=local_path(candidate.project.root,image['capture_manifest']).parent
-    manifest,_,_=load_snapshots(root,scene_state=image['scene_state_id'])
-    model=root/manifest['robot']['path'];joints=dict(zip(image['joint_names'],image['q_measured']))
-    scene['frames']['robot_base']={'parent':'world','transform':value(np.eye(4).tolist(),'estimated',['robot-base coordinate gauge, not measured World registration'])}
-    importer=asset_importer(candidate.project,scene)
-    if model.suffix.lower()=='.urdf':objects,fk=reference_geometry(model,joints,importer)
-    else:objects,fk=reference_model(model,joints,importer,candidate.root/'robot_reference')
-    scene['objects'].extend(objects)
-    for name,pose in fk.items():scene['frames']['robot_link_'+name]={'parent':'robot_base','transform':value(pose.tolist(),'derived',['recorded measured-q FK'])}
-    scene['robot_model']={'format':'urdf'if model.suffix.lower()=='.urdf'else'mjcf','path':model.relative_to(candidate.project.root).as_posix(),
-        'model_sha256':sha(model),'source_robot_sha256':manifest.get('source_robot_sha256'),'joint_names':image['joint_names'],
-        'mapping':manifest['joint_mapping'],'mapping_verified':False,'joint_coordinate_status':'RECORDED_MODEL_RAD; physical verification unchanged'}
-    if publish:
-        candidate.save(scene)
-    return {'status':'IMPORTED_REFERENCE','model_sha256':sha(model),'physical_verified':False,'scope':'recorded model/mapping; no control or Calibration approval'}
-
-
-def bind_agent_captures(candidate, captures, rig_path=None):
-    """Verify that the Scene Robot can replay each sealed image at recorded q."""
-    from .evidence import load_robot_rig
-    scene=candidate.scene
-    rig=load_robot_rig(rig_path) if rig_path else None
-    accepted, model=check_agent_captures(candidate.project,scene,captures,rig)
-    if accepted and not scene.get('robot_model') and not rig:
-        captured_robot(candidate,[image for image in captures if image['id'] in accepted],scene=scene)
-    if scene.get('robot_model'):
-        scene['robot_model'].update(model)
-    candidate.save(scene)
-    return accepted
-
-
-def check_agent_captures(project, scene, captures, rig=None, *, target_model_path=None):
-    """Check measured-q, archive and Rig identity without importing or saving."""
-    from .scene import local_path
-    from .capture import alignment_rig_binding, load_snapshots
-    from .observations import camera_type, rechecked_blur_images, view_quality_reasons
-    model=dict(scene.get('robot_model') or {})
-    sessions={row['path']:row['sha256'] for row in project.read_evidence(resolve=False).get('capture_sessions', [])}
-    archives={}
-    accepted=[]
-    rechecked = rechecked_blur_images(project, [image for image in captures if image.get('split') == 'train'])
-    for image in captures:
-        if image.get('split')!='train' or view_quality_reasons(image, rechecked=rechecked):
-            continue
-        key=image['capture_manifest']
-        if key not in archives:
-            path=local_path(project.root,key)
-            if sha(path)!=sessions.get(key):
-                raise ValueError('Initial Capture manifest differs from registered evidence')
-            folder=path.parent
-            manifest, samples, _=load_snapshots(folder,scene_state=image['scene_state_id'])
-            if manifest.get('pair_scene_identity'):
-                raise ValueError('Choose an original Scene Prepare Capture for initial placement')
-            source_sha=manifest['files'][manifest['robot']['path']]
-            mapping=manifest['joint_mapping']
-            if not model and not rig:
-                model={'model_sha256':source_sha,'joint_names':manifest['joint_names']}
-            if model.get('mapping',mapping)!=mapping:
-                raise ValueError('Agent Capture set mixes different Robot coordinate bindings')
-            if source_sha!=model['model_sha256']:
-                if not rig:
-                    raise ValueError('Initial Capture requires the archived Robot or a verified Rig')
-                binding=alignment_rig_binding(project,scene,manifest,folder,rig,target_model_path=target_model_path)
-                if model.get('capture_kinematics',binding)!=binding:
-                    raise ValueError('Agent Capture set mixes different Robot models')
-                model['capture_kinematics']=binding
-            elif model.get('capture_kinematics') or manifest['joint_names']!=model['joint_names']:
-                raise ValueError('Agent Capture set differs from the selected Robot coordinate binding')
-            model['mapping']=mapping
-            archives[key]=(folder,source_sha,mapping['sha256'],manifest['joint_names'],manifest['joint_units'],
-                           {row['id']:row for row in manifest['cameras']},
-                           {(sample['id'],row['camera']):row for sample in samples for row in sample['images']})
-        folder, source_sha, mapping_sha, names, units, cameras, rows=archives[key]
-        row=rows.get((image['snapshot_id'],image['camera']))
-        if (not row or image['q_measured']!=row['q_measured'] or sha(folder/row['path'])!=image['sha256']
-                or image['mapping_sha256']!=mapping_sha or image['robot_model_sha256']!=source_sha
-                or image['joint_names']!=names or image['joint_units']!=units or units!=['rad']*len(names)
-                or camera_type(image)!=camera_type({**cameras[image['camera']], 'camera':image['camera']})
-                or image['resolution']!=row['resolution'] or image['timestamp_ns']!=row['timestamp_ns']):
-            raise ValueError('Agent Capture RGB or measured q differs from the sealed record')
-        accepted.append(image['id'])
-    return accepted,model
 
 
 def _bound_refit_observation(scene, image):
@@ -522,21 +190,26 @@ def _bound_refit_observation(scene, image):
     return alignment_observation(scene, image)
 
 
-def pair_source(project,images, *, source_identity=None):
+def pair_source(project,images, *, source_identity=None, verified=None):
     """Resolve one manifest-covered authored Revision; never substitute Current."""
     import copy
     from dataclasses import asdict
     from pathlib import Path
     from .scene import local_path,validate
     from .export import verify_package
+    verified = {} if verified is None else verified
     identities=[];baselines=[]
+    pairs = {}
     for image in images:
         baseline=copy.deepcopy(image['runtime_baseline'])
         if baseline.get('pair_path'):
             path=local_path(project.root,baseline['pair_path'])
-            if not path.is_file()or sha(path)!=baseline.get('pair_sha256'):
-                return None,None,'PAIR_SOURCE_MISMATCH','Recorded Pair SHA mismatch'
-            pair=read(path)
+            pair_key = path, baseline.get('pair_sha256')
+            if pair_key not in pairs:
+                if not path.is_file()or sha(path)!=pair_key[1]:
+                    return None,None,'PAIR_SOURCE_MISMATCH','Recorded Pair SHA mismatch'
+                pairs[pair_key] = read(path)
+            pair=pairs[pair_key]
             if baseline.get('scene_identity')and baseline['scene_identity']!=pair.get('scene_identity'):
                 return None,None,'PAIR_SOURCE_MISMATCH','Registered and archived Pair source identities disagree'
             baseline.update({k:pair[k]for k in('scene_identity','source_scene','joint_mapping')if k in pair})
@@ -564,13 +237,23 @@ def pair_source(project,images, *, source_identity=None):
     for path in dict.fromkeys(paths):
         try:
             if sha(path/'manifest.json')!=identity['manifest_sha256']:continue
-            package=verify_package(path)
+            source_key = path.resolve(), identity['manifest_sha256']
+            cached = verified.get(source_key)
+            if cached is None:
+                package = verify_package(path)
+                authored = next((entry for entry in package.files if entry.path == 'authored_scene.json'), None)
+                if authored is None:
+                    raise ValueError('Source Revision has no manifest-covered authored Scene')
+                from scene_contract.package import read_verified_file
+                import json
+                raw = json.loads(read_verified_file(package, authored.path))
+            else:
+                package, authored, raw = cached
             if asdict(package.identity)!=identity:raise ValueError('Scene identity differs from Pair')
-            if 'authored_scene.json'not in{f.path for f in package.files}:raise ValueError('Source Revision has no manifest-covered authored Scene')
             for baseline in baselines:
                 expected=baseline.get('source_scene',{}).get('authored_scene_sha256')
-                if expected and expected!=sha(path/'authored_scene.json'):raise ValueError('Pair authored Scene SHA mismatch')
-            scene=copy.deepcopy(read(path/'authored_scene.json'))
+                if expected and expected!=authored.sha256:raise ValueError('Pair authored Scene SHA mismatch')
+            scene=copy.deepcopy(raw)
             for asset in scene['assets'].values():asset['path']=local_path(path,asset['path']).relative_to(project.root).as_posix()
             if scene.get('robot_model'):
                 model=scene['robot_model'];model['path']=local_path(path,model['path']).relative_to(project.root).as_posix()
@@ -592,9 +275,11 @@ def pair_source(project,images, *, source_identity=None):
             # Source geometry/assets are immutable; derived fitting inputs belong to the new layout.
             for key in('reconstruction_observations','derived_observations','view_registrations','camera_predictions','reconstruction_configuration'):
                 scene.pop(key,None)
-            validate(scene,project.root,complete=True)
+            if cached is None:
+                validate(scene,project.root,complete=True)
+                verified[source_key] = package, authored, raw
             record={'identity':identity,'path':path.relative_to(project.root).as_posix(),
-                'authored_scene_sha256':sha(path/'authored_scene.json')}
+                'authored_scene_sha256':authored.sha256}
             return scene,record,None,None
         except (ValueError,OSError,KeyError)as error:failures.append(str(error))
     return None,None,'PAIR_SOURCE_UNRESOLVED','Verified source Revision unavailable: '+'; '.join(failures)
@@ -606,6 +291,7 @@ def select_refit_pairs(project, *, capture_ids=None, scene_state=None, source_id
         return _select_recorded_pairs(project, capture_ids=capture_ids, scene_state=scene_state, source_identity=source_identity)
     from .observations import input_images
     rows = project.read_evidence(resolve=False)['images']
+    verified = {}
     groups = []
     rejected = {}
     codes = []
@@ -622,7 +308,7 @@ def select_refit_pairs(project, *, capture_ids=None, scene_state=None, source_id
                 images,_,_ = input_images(project, result['scene_state_id'], image_ids={r['id'] for r in result['images']})
                 if any(row.get('capture_manifest') for row in images):
                     _verify_refit_snapshot(project, images, raw_only=False)
-                _,_,code,reason = pair_source(project, images)
+                _,_,code,reason = pair_source(project, images, verified=verified)
                 if code:
                     raise ValueError(reason)
             except (*CATALOG_ERRORS, RuntimeError, StopIteration) as error:
@@ -639,7 +325,7 @@ def select_refit_pairs(project, *, capture_ids=None, scene_state=None, source_id
                     raise ValueError('Capture belongs to a different physical layout')
                 images,_,_ = input_images(project, layout, image_ids={r['id'] for r in indexed})
                 manifest = _verify_refit_snapshot(project, images, raw_only=True)
-                source,_,code,reason = pair_source(project, [], source_identity=source_identity)
+                source,_,code,reason = pair_source(project, [], source_identity=source_identity, verified=verified)
                 if code:
                     raise ValueError(reason)
                 model = source.get('robot_model', {})
@@ -771,10 +457,15 @@ def initial_alignment_source(project, name, capture_ids, layout, *, rig_manifest
         raise ValueError('Choose unique Capture IDs')
     source = revision = None
     observations = []
+    base = _initial_alignment_base(project, name)
+    evidence = project.read_evidence(resolve=False)
+    rigs = {}
+    fk_models = {}
     for capture_id in capture_ids:
         try:
             trial, identity, views = _initial_alignment_source(
-                project, name, [capture_id], layout, rig_manifest=rig_manifest, sensor_seed=sensor_seed)
+                project, name, [capture_id], layout, rig_manifest=rig_manifest, sensor_seed=sensor_seed,
+                base=base, evidence=evidence, rigs=rigs, fk_models=fk_models)
             if source is not None and (identity != revision or trial.get('robot_model') != source.get('robot_model')
                     or trial['frames'] != source['frames'] or trial['cameras'] != source['cameras']):
                 raise ValueError('Capture changes the selected Rig or shared Camera contract')
@@ -788,15 +479,9 @@ def initial_alignment_source(project, name, capture_ids, layout, *, rig_manifest
     return source, revision, observations
 
 
-def _initial_alignment_source(project, name, capture_ids, layout, *, rig_manifest=None, sensor_seed=None):
-    """Load the exact published support-gauge Scene and sealed observations."""
-    from .scene import identifier, local_path, validate, value
-    from .observations import input_images, alignment_observation, camera_type
-    from .capture import load_snapshots, alignment_rig_binding
-    from .evidence import load_robot_rig, resolve_robot_rig_manifest
-    from .calibration.geometry import link_transforms
-    from .scene import camera_is_mounted
-    import numpy as np
+def _initial_alignment_base(project, name):
+    """Verify one published Scene or frozen Candidate for this selection."""
+    from .scene import identifier, local_path, validate
     from pathlib import Path
     owner = Candidate(project, identifier(name))
     report_path=owner.root/'reconstruction.json'
@@ -837,10 +522,38 @@ def _initial_alignment_source(project, name, capture_ids, layout, *, rig_manifes
     if not scene['objects'] or any(obj['pose']['value'] is None for obj in scene['objects']):
         raise ValueError('Alignment needs a saved Scene with placed objects')
     validate(scene, project.root)
+    revision = {'identity':identity, 'initial_candidate':name, 'execution':execution,
+                'scene_sha256':sha(path)}
+    if receipt:
+        revision['path'] = path.parent.relative_to(project.root).as_posix()
+    return owner, scene, revision
+
+
+def _initial_alignment_source(project, name, capture_ids, layout, *, rig_manifest=None, sensor_seed=None,
+                              base=None, evidence=None, rigs=None, fk_models=None):
+    """Bind each sealed observation to a verified source Scene."""
+    from .scene import local_path, validate, value, camera_is_mounted
+    from .observations import input_images, alignment_observation, camera_type
+    from .capture import load_snapshots, alignment_rig_binding
+    from .evidence import load_robot_rig, resolve_robot_rig_manifest
+    from .calibration.geometry import compile_link_transforms
+    import numpy as np
+
+    owner, template, revision = _initial_alignment_base(project, name) if base is None else base
+    scene, identity = copy.deepcopy(template), revision['identity']
+    evidence = project.read_evidence(resolve=False) if evidence is None else evidence
+    rigs = {} if rigs is None else rigs
+    fk_models = {} if fk_models is None else fk_models
+
+    def poses(model, q):
+        if model not in fk_models:
+            fk_models[model] = compile_link_transforms(model)
+        return fk_models[model](q)
+
     ids = set(capture_ids)
     if not ids or len(ids)!=len(capture_ids):
         raise ValueError('Choose unique Capture IDs')
-    views = {im['id'] for im in project.read_evidence(resolve=False)['images'] if im.get('snapshot_id') in ids}
+    views = {im['id'] for im in evidence['images'] if im.get('snapshot_id') in ids}
     images = input_images(project,layout,image_ids=views)[0]
     if {im['snapshot_id'] for im in images}!=ids:
         raise ValueError('Capture missing from selected layout')
@@ -857,7 +570,7 @@ def _initial_alignment_source(project, name, capture_ids, layout, *, rig_manifes
         relative = views[0]['capture_manifest']
         manifest_path = local_path(project.root, relative)
         if not any(record['path'] == relative and record['sha256'] == sha(manifest_path)
-                   for record in project.read_evidence(resolve=False).get('capture_sessions', [])):
+                   for record in evidence.get('capture_sessions', [])):
             raise ValueError('Capture manifest differs from registered evidence')
         folder = manifest_path.parent
         manifest,samples,_ = load_snapshots(folder,scene_state=layout,snapshot_ids={key})
@@ -886,7 +599,10 @@ def _initial_alignment_source(project, name, capture_ids, layout, *, rig_manifes
                     raise ValueError('ALIGNMENT_NEEDS_DATA: matching Rig manifest required for Capture joint replay')
                 if not expected:
                     raise ValueError('Selected Rig manifest differs from frozen Scene')
-                verified_rig = load_robot_rig(resolve_robot_rig_manifest(project, selected, expected))
+                rig_key = (str(selected), expected)
+                if rig_key not in rigs:
+                    rigs[rig_key] = load_robot_rig(resolve_robot_rig_manifest(project, selected, expected))
+                verified_rig = rigs[rig_key]
             binding=alignment_rig_binding(project,scene,manifest,folder,verified_rig)
             if model.get('capture_kinematics',binding)!=binding:
                 raise ValueError('Conflicting kinematic bindings in selected Captures')
@@ -894,6 +610,12 @@ def _initial_alignment_source(project, name, capture_ids, layout, *, rig_manifes
         elif model.get('mapping',manifest['joint_mapping'])!=manifest['joint_mapping'] or model.get('capture_kinematics'):
             raise ValueError('Capture and Scene require the same Robot Rig and mapping')
         model['mapping']=manifest['joint_mapping']
+        if verified_rig:
+            q = dict(zip(manifest['joint_names'], sample['q_measured'], strict=True))
+            source_fk = poses(folder/manifest['robot']['path'], q)
+            target_fk = poses(local_path(project.root, model['path']), q)
+            if any(link not in target_fk or not np.allclose(pose,target_fk[link],rtol=0,atol=1e-12) for link,pose in source_fk.items()):
+                raise ValueError('Capture/Scene common-link FK disagrees at recorded q')
         for im in views:
             actual=sealed[im['camera']]
             camera_record = camera_records[im['camera']]
@@ -905,12 +627,6 @@ def _initial_alignment_source(project, name, capture_ids, layout, *, rig_manifes
                     or im['resolution']!=camera_record['resolution']
                     or camera_type(im)!=camera_type({**camera_record,'camera':im['camera']})):
                 raise ValueError('Capture identity differs from sealed RGB, joints, rig, mapping or camera')
-            if verified_rig:
-                q=dict(zip(manifest['joint_names'],actual['q_measured'],strict=True))
-                source_fk=link_transforms(folder/manifest['robot']['path'],q)
-                target_fk=link_transforms(local_path(project.root,model['path']),q)
-                if any(link not in target_fk or not np.allclose(pose,target_fk[link],rtol=0,atol=1e-12) for link,pose in source_fk.items()):
-                    raise ValueError('Capture/Scene common-link FK disagrees at recorded q')
             existing=next((c for c in scene['cameras'] if c['id']==im['camera']),None)
             if existing:
                 if (existing.get('camera_type',camera_type(im))!=camera_type(im)
@@ -933,10 +649,6 @@ def _initial_alignment_source(project, name, capture_ids, layout, *, rig_manifes
     initialize_alignment_sensors(scene, images, prior=sensor_seed)
     images=[alignment_observation(scene,im) for im in images]
     validate(scene,project.root)
-    revision = {'identity':identity, 'initial_candidate':name, 'execution':execution,
-                'scene_sha256':sha(path)}
-    if receipt:
-        revision['path'] = path.parent.relative_to(project.root).as_posix()
     return scene,revision,images
 
 
@@ -946,6 +658,7 @@ def refit_pairs(project, *, candidate, scene_state, dataset=None, config=None,
     from .candidate import require_workspace_candidate
     from .capture import import_paired,load_snapshots
     from .observations import input_images
+    from pathlib import Path
     import copy
     from .scene import identifier
     identifier(candidate)
@@ -966,9 +679,10 @@ def refit_pairs(project, *, candidate, scene_state, dataset=None, config=None,
             return unavailable('ALIGNMENT_INPUT_OVERLAP',
                                ['Independent evaluation Capture must be reserved separately from fitting and comparison'])
         if dataset:
-            manifest,_,_=load_snapshots(dataset,scene_state=scene_state)
-            session=manifest['session_id']
-            if not any(r['id']==session for r in project.evidence.get('capture_sessions',[])):
+            session=read(Path(dataset)/'capture_manifest.yaml')['session_id']
+            if any(r['id']==session for r in project.evidence.get('capture_sessions',[])):
+                load_snapshots(dataset,scene_state=scene_state)
+            else:
                 import_paired(project,dataset,scene_state=scene_state,include_flagged_reason=include_flagged_reason)
         initial_name=(config or {}).get('initial_scene_candidate')
         if initial_name:

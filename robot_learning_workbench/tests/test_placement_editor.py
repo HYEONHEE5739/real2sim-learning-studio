@@ -59,6 +59,49 @@ def screen_point(view,world):
             (camera.frustum_top-delta@up*factor)/height)
 
 
+@pytest.mark.parametrize('draw_fails', [False, True])
+def test_worker_reopening_releases_first_context_before_drawing_next(monkeypatch, capsys, draw_fails):
+    from io import StringIO
+    from types import SimpleNamespace
+    from robot_learning_workbench.engines.mujoco import placement_worker as worker
+
+    lifecycle = []
+
+    class Preview:
+        def __init__(self, name, _objects):
+            self.name = name
+            self.package = SimpleNamespace(identity=SimpleNamespace(revision=name))
+            self.surfaces = self.specs = {}
+
+        def draw(self):
+            lifecycle.append(('draw', self.name))
+            if draw_fails and self.name == 'next':
+                raise RuntimeError('fixture EGL failure')
+            return np.zeros((1, 1, 3), dtype=np.uint8)
+
+        def state(self):
+            return {}
+
+        def close(self):
+            lifecycle.append(('close', self.name))
+
+    monkeypatch.setattr(worker, 'PlacementPreview', Preview)
+    monkeypatch.setattr(worker, 'load_revision', lambda path, _revision: path)
+    names = ('first', 'next', 'recovered') if draw_fails else ('first', 'next')
+    requests = [dict(op='open', args=dict(path=name, revision=name, project='fixture', objects={}))
+                for name in names]
+    monkeypatch.setattr(worker.sys, 'stdin', StringIO('\n'.join(map(json.dumps, requests))))
+    worker.main()
+
+    replies = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    expected = [(True, name) for name in names]
+    if draw_fails:
+        expected[1] = (False, None)
+        assert replies[1]['message'] == 'fixture EGL failure'
+    assert [(reply['ok'], reply.get('revision')) for reply in replies] == expected
+    assert lifecycle == [(operation, name) for name in names for operation in ('draw', 'close')]
+
+
 def test_render_pick_drag_and_contact_use_the_registered_model(package):
     view=PlacementPreview(package,{})
     try:

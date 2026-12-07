@@ -158,11 +158,11 @@ def test_resumed_training_metrics_use_frozen_checkpoint_step(tmp_path):
 
 
 def test_known_bad_control_meaning_rejected_before_official_training(tmp_path):
-    import json,shutil,os,yaml
+    import json,shutil,yaml
     from robot_learning_workbench.recipe import prepare_recipe,read_recipe
     from robot_learning_workbench.learning.train import training_command
     cfg=config(tmp_path/'out');src=Path(cfg['dataset']['root']);dst=tmp_path/'data'
-    shutil.copytree(src,dst,copy_function=os.link)
+    shutil.copytree(src,dst)
     p=dst/'workbench.json';doc=json.loads(p.read_text());doc['control_contract']['joint_order'].reverse();p.unlink();p.write_text(json.dumps(doc))
     cfg['dataset']['root']=str(dst);c=tmp_path/'train.json';c.write_text(json.dumps(cfg));r=tmp_path/'r.yaml'
     r.write_text(yaml.safe_dump(dict(schema_version=1,stage='train',inputs={'dataset':str(dst),'training_config':str(c)},execution={'mode':'scratch'},output={'directory':str(tmp_path/'out')})))

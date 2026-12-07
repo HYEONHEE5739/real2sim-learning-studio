@@ -18,6 +18,85 @@ def test_isaac_recording_preserves_native_dtype_and_phase():
     assert ep.data['obs']['datagen_info']['eef_pose']['tool0'].numpy().dtype==np.float32
 
 
+def test_native_camera_steps_store_equal_observation_keys_in_both_engines(tmp_path):
+    from robot_learning_workbench.data import native
+    from robot_learning_workbench.engines.isaac import source as isaac
+    from robot_learning_workbench.engines.mujoco import source as mujoco
+
+    policy_keys=[]
+    for name,source,dtype in [('mujoco',mujoco,np.float64),('isaac',isaac,np.float32)]:
+        with native.NativeRun(tmp_path/name,{'stage':'source','engine':name}) as owner:
+            segment=owner.segment('two-steps')
+            episode=native.native_api()[0]()
+            q=np.arange(6,dtype=dtype)
+            for tick in range(2):
+                source.record_frame(episode,dict(joint_positions=q,joint_velocities=q+tick+.5,
+                    eef_pose=np.eye(4),object_poses={}),np.eye(4),q,time_s=tick/30,base=np.eye(4))
+            segment.write_episode(episode,episode_id='demo');segment.commit()
+        saved=native.load_catalog(owner.root).episodes[0]
+        handler=native.open_native(saved)
+        try:policy=handler.load_episode(saved.key,'cpu').data['obs']['policy']
+        finally:handler.close()
+        policy_keys.append(set(policy))
+        velocities=policy['joint_vel'].numpy()
+        assert velocities.dtype==dtype
+        np.testing.assert_array_equal(velocities,np.stack([q+.5,q+1.5]))
+    assert policy_keys[0]==policy_keys[1]=={'ee_state','joint_pos','joint_vel'}
+
+
+@pytest.mark.parametrize('env_count',[1,2])
+def test_isaac_annotation_preserves_source_metadata_for_all_env_counts(tmp_path,monkeypatch,env_count):
+    import sys
+    from types import SimpleNamespace as NS
+    from robot_learning_workbench import recipe
+    from robot_learning_workbench.data import native
+    from robot_learning_workbench.engines.isaac import annotation, env_cfg
+    from robot_learning_workbench.robot.calibration import JOINTS
+    from test_native_dataset import episode
+
+    camera_record={'author':'test Source','observed_frame_index':[0,1,2]}
+    recording=dict(joint_order=list(JOINTS),units='m_rad_s',pose_frame='robot_base',
+                   observation_phase='pre_step',task_phase='post_step',fps=30,resolution=[640,480])
+    with native.NativeRun(tmp_path/'source',dict(stage='source',engine='isaac',
+                          recording=recording,model_config={'active_object_ids':[]})) as owner:
+        segment=owner.segment('demo')
+        segment.write_episode(episode(),episode_id='original',metadata=camera_record);segment.commit()
+    source=native.load_catalog(owner.root)
+    urdf=tmp_path/'robot.urdf'
+    urdf.write_text('<robot name="fixture"/>')
+    plan=NS(engine='isaac',scene=NS(),scene_identity=None,input_documents={},resolved_inputs={'dataset':{'path':source.root}},
+            output_path=tmp_path/'annotation',effective_settings={'execution':{'num_envs':env_count,'mode':'auto'},
+                                                                  'task_modules_sha256':{},'code_files':{}})
+    env=NS(num_envs=env_count,reset=lambda:None,close=lambda:None)
+    monkeypatch.setitem(sys.modules,'isaaclab.envs',NS(ManagerBasedEnv=lambda cfg:env))
+    monkeypatch.setattr(recipe,'verify_prepared_inputs',lambda plan:None)
+    monkeypatch.setattr(annotation,'settings_for',lambda *args:{})
+    monkeypatch.setattr(annotation,'model_identity',lambda *args:source.execution.get('model_sha256'))
+    monkeypatch.setattr(env_cfg,'execution_inputs',lambda *args:{'robot_urdf':urdf})
+    monkeypatch.setattr(env_cfg,'build_env_cfg',lambda *args,**kwargs:{})
+
+    def replay(*args,**kwargs):
+        return episode(),{},dict(status='success',trace=['debug'],source_initial_state={'marker':123})
+
+    def replay_steps(*args,**kwargs):
+        yield from ()
+        return replay(*args,**kwargs)
+
+    monkeypatch.setattr(annotation,'replay_episode',replay)
+    monkeypatch.setattr(annotation,'replay_steps',replay_steps)
+    observed=[]
+    result=annotation.run(plan,events=observed.append,commands=lambda:())
+    assert result.status=='completed' and result.completed_episodes==1
+    [published]=native.load_catalog(plan.output_path).episodes
+    assert published.metadata['source_metadata']==source.episodes[0].metadata
+    assert published.metadata['source_lineage']['episode_id']=='original'
+    assert published.metadata['source_initial_state']=={'marker':123}
+    assert 'trace' not in published.metadata
+    [attempt]=native.history(plan.output_path)
+    assert 'source_initial_state' not in attempt['diagnostics']
+    assert any(event['kind']=='episode_committed' for event in observed)
+
+
 def test_isaac_engine_settings_are_scene_bound():
     from robot_learning_workbench.engines.isaac.source import validate_settings
     settings=json.loads((ROOT/'docs/evidence/e01-v8-collision/runtime-inputs.json').read_text())
@@ -191,3 +270,42 @@ def test_failed_isaac_run_switches_to_normal_teardown_after_writing_result(monke
     monkeypatch.setattr(run,'_execute',execute)
     assert run.execute(None).status=='failed'
     assert steps==['saved',('/app/fastShutdown',False),'close']
+
+
+@pytest.mark.parametrize(
+    'acceptance,marks,manual_events,expected',
+    [
+        ('pick_place.annotation', [1], {}, {'grasp': 1, 'place': 3}),
+        ('custom.accept', [], {'contact': 2}, {'contact': 2}),
+        ('custom.accept', [], {'contact': 3}, None),
+    ],
+)
+def test_shared_annotation_retains_manual_boundary_schema(acceptance, marks, manual_events, expected):
+    from types import SimpleNamespace as NS
+
+    import torch
+
+    from robot_learning_workbench.engines.common import finish_annotation
+    from test_native_dataset import episode
+
+    native = episode(4)
+    native.success = False
+    native.data['obs']['events'] = {'place': torch.zeros((4, 1), dtype=torch.uint8)}
+    native.data['obs']['datagen_info'] = {'subtask_term_signals': {}}
+    plan = NS(effective_settings={'execution': {'mode': 'manual'}},
+              function_bindings={'acceptance': NS(name=acceptance)})
+    report = {}
+    accepted = finish_annotation(plan, native, frames=4,
+                                 controls={'marks': marks, 'event_marks': manual_events},
+                                 passed=True, report=report)
+    assert accepted == native.success == (expected is not None)
+    assert report['physical_replay_passed'] is True
+    assert report['status'] == ('success' if accepted else 'failure')
+    if expected is None:
+        assert 'annotation' not in report
+    else:
+        assert report['annotation'] == {**expected, 'method': 'manual', 'acceptance_function': acceptance}
+        for name in expected.keys() - {'place'}:
+            event = native.data['obs']['events'][name]
+            assert event.dtype == torch.uint8
+            assert torch.equal(event, native.data['obs']['datagen_info']['subtask_term_signals'][name])

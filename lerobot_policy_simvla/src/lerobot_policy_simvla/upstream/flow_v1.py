@@ -2,16 +2,21 @@
 # Modified for the SO-101 plugin.
 from __future__ import annotations
 
-from typing import Dict, Optional
+from functools import partial
+from typing import Dict
 
 import torch
+
+from .flow_common import (
+    noisy_action_and_velocity, restore_camera_slots, sample_euler, sample_flow_time, select_camera_views,
+)
 
 
 class FlowV1:
     def forward_vlm_efficient(
         self,
         pixel_values: torch.FloatTensor,    # [B, V, C, H, W] - Already preprocessed
-        image_mask: torch.Tensor,           # [B, V]
+        image_mask: torch.Tensor | None,           # [B, V]
         input_ids: torch.LongTensor | None = None,  # [B, L] - Pre-tokenized text
     ) -> Dict[str, torch.Tensor]:
         """
@@ -44,16 +49,7 @@ class FlowV1:
         device = pixel_values.device
         dtype = pixel_values.dtype
 
-        # ========== Step 1: Get vision features ==========
-        # Flatten images: [B, V, C, H, W] -> [B*V, C, H, W]
-        flat_images = pixel_values.flatten(0, 1)
-        flat_mask = image_mask.view(-1).bool()
-
-        # Get valid images
-        valid_images = flat_images[flat_mask]  # [num_valid, C, H, W]
-
-        if valid_images.shape[0] == 0:
-            raise ValueError("At least one image view must be valid.")
+        valid_images, valid_view_mask, flat_mask = select_camera_views(pixel_values, image_mask)
 
         # Encode images through SmolVLM's vision encoder (SigLIP)
         vision_outputs = self.vlm.model.vision_model(
@@ -80,39 +76,38 @@ class FlowV1:
         hidden_size = image_features.shape[-1]
         num_patches = image_features.shape[1]
 
-        # Reconstruct image features with batch structure
-        full_image_features = image_features.new_zeros(B * V, num_patches, hidden_size)
-        full_image_features[flat_mask] = image_features
-        full_image_features = full_image_features.view(B, V, num_patches, hidden_size)
+        if flat_mask is None:
+            padded_inputs_embeds = torch.cat((image_features.reshape(B, V * num_patches, hidden_size),
+                                              text_embeds), dim=1).to(dtype)
+            attention_mask = torch.ones(padded_inputs_embeds.shape[:2], device=device, dtype=torch.long)
+        else:
+            # Reconstruct image features with batch structure
+            full_image_features = restore_camera_slots(image_features, flat_mask, B, V)
 
-        # Count valid views per sample for proper concatenation
-        valid_per_sample = image_mask.sum(dim=1).int()  # [B]
+            batch_inputs_embeds = []
+            max_seq_len = 0
 
-        batch_inputs_embeds = []
-        max_seq_len = 0
+            for b in range(B):
+                # Get valid image features for this sample
+                sample_image_feats = full_image_features[b, valid_view_mask[b]]  # [num_valid, num_patches, D]
+                sample_image_feats = sample_image_feats.reshape(-1, hidden_size)  # [num_valid*num_patches, D]
 
-        for b in range(B):
-            # Get valid image features for this sample
-            num_valid = valid_per_sample[b].item()
-            sample_image_feats = full_image_features[b, :num_valid]  # [num_valid, num_patches, D]
-            sample_image_feats = sample_image_feats.reshape(-1, hidden_size)  # [num_valid*num_patches, D]
+                # Get text embeddings for this sample
+                sample_text_embeds = text_embeds[b]  # [L, D]
 
-            # Get text embeddings for this sample
-            sample_text_embeds = text_embeds[b]  # [L, D]
+                # Concatenate: [image_features, text_embeds]
+                combined = torch.cat([sample_image_feats, sample_text_embeds], dim=0)  # [T, D]
+                batch_inputs_embeds.append(combined)
+                max_seq_len = max(max_seq_len, combined.shape[0])
 
-            # Concatenate: [image_features, text_embeds]
-            combined = torch.cat([sample_image_feats, sample_text_embeds], dim=0)  # [T, D]
-            batch_inputs_embeds.append(combined)
-            max_seq_len = max(max_seq_len, combined.shape[0])
+            # ========== Step 4: Pad and stack ==========
+            padded_inputs_embeds = torch.zeros(B, max_seq_len, hidden_size, device=device, dtype=dtype)
+            attention_mask = torch.zeros(B, max_seq_len, device=device, dtype=torch.long)
 
-        # ========== Step 4: Pad and stack ==========
-        padded_inputs_embeds = torch.zeros(B, max_seq_len, hidden_size, device=device, dtype=dtype)
-        attention_mask = torch.zeros(B, max_seq_len, device=device, dtype=torch.long)
-
-        for b, embeds in enumerate(batch_inputs_embeds):
-            seq_len = embeds.shape[0]
-            padded_inputs_embeds[b, :seq_len] = embeds
-            attention_mask[b, :seq_len] = 1
+            for b, embeds in enumerate(batch_inputs_embeds):
+                seq_len = embeds.shape[0]
+                padded_inputs_embeds[b, :seq_len] = embeds
+                attention_mask[b, :seq_len] = 1
 
         # ========== Step 5: Forward through text model (Idefics3/SmolVLM) ==========
         # This fuses visual and linguistic information through the full transformer
@@ -134,7 +129,7 @@ class FlowV1:
         self,
         input_ids: torch.LongTensor,        # [B, L] - tokenized language instruction
         image_input: torch.FloatTensor,     # [B, V, C, H, W]
-        image_mask: torch.Tensor,           # [B, V]
+        image_mask: torch.Tensor | None,           # [B, V]
         proprio: torch.Tensor,              # [B, dim_proprio]
         action: torch.Tensor,               # [B, T=num_actions, D=dim_action]
         action_valid: torch.Tensor | None = None,
@@ -153,11 +148,7 @@ class FlowV1:
         device = input_ids.device
 
         # Beta(1.5, 1) time sampling
-        beta_dist = torch.distributions.Beta(
-            torch.tensor(1.5, device=device),
-            torch.tensor(1.0, device=device)
-        )
-        t = beta_dist.sample((B,)) * 0.999 + 0.001
+        t = sample_flow_time(B, device)
 
         # Normalize action and proprio
         if hasattr(self.action_space, 'normalize_action'):
@@ -175,10 +166,7 @@ class FlowV1:
             proprio_norm = proprio
 
         # Flow Matching
-        noise = torch.randn_like(action_norm)
-        t_expanded = t.view(-1, 1, 1)
-        x_t = t_expanded * noise + (1 - t_expanded) * action_norm
-        u_t = noise - action_norm
+        x_t, u_t = noisy_action_and_velocity(action_norm, t)
 
         # Model prediction (no aux_visual_inputs for SmolVLM)
         v_t = self.transformer(
@@ -203,7 +191,7 @@ class FlowV1:
         self,
         input_ids: torch.LongTensor,
         image_input: torch.FloatTensor,
-        image_mask: torch.Tensor,
+        image_mask: torch.Tensor | None,
         proprio: torch.Tensor,
         steps: int = 10,
     ) -> torch.Tensor:
@@ -232,24 +220,7 @@ class FlowV1:
         else:
             proprio_norm = proprio
 
-        # Euler integration
-        steps = max(1, int(steps))
-        dt = -1.0 / steps
-
-        x_t = torch.randn(B, self.num_actions, D, device=device, dtype=dtype)
-        t = 1.0
-
-        while t > -dt / 2:
-            t_tensor = torch.full((B,), t, device=device, dtype=dtype)
-
-            v_t = self.transformer(
-                vlm_features=enc["vlm_features"],
-                action_with_noise=x_t,
-                proprio=proprio_norm,
-                t=t_tensor,
-            )
-
-            x_t = x_t + dt * v_t
-            t = t + dt
-
-        return self.action_space.postprocess(x_t)
+        predict = partial(self.transformer, vlm_features=enc["vlm_features"], proprio=proprio_norm)
+        x_0 = sample_euler(predict, batch_size=B, chunk_size=self.num_actions, action_dim=D,
+                           device=device, dtype=dtype, steps=steps)
+        return self.action_space.postprocess(x_0)

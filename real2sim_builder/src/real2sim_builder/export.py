@@ -361,7 +361,7 @@ def verify_package(path):
                 raise ExportError('ASSET_UNREGISTERED',str(dependency),'MuJoCo dynamics dependency missing from manifest')
     if padded := package.scene['robot'].get('fingertip_urdf'):
         from .fingertip_pads import verify_fingertip_model
-        from robot_learning_workbench.robot.calibration import mujoco_dynamics_urdf, package_asset
+        from scene_contract.so101 import mujoco_dynamics_urdf, package_asset
         for dependency in verify_native_closure(root, padded):
             if dependency.relative_to(root).as_posix() not in registered:
                 raise ExportError('ASSET_UNREGISTERED', str(dependency), 'fingertip URDF dependency missing from manifest')
@@ -642,7 +642,7 @@ def export_revision(project,*,destination,candidate=None,calibration=None,requir
         if not any(r['kind']=='encoder_mapping'for r in calibration['records'].values()):
             mapping=native_options.get('mapping',working.get('robot_model',{}).get('mapping'))
             if mapping:
-                from robot_learning_workbench.robot.calibration import mapper_from_metadata,JOINTS
+                from scene_contract.so101 import mapper_from_metadata,JOINTS
                 mapper=mapper_from_metadata(mapping);profile=mapper.profile
                 source=profile.get('runtime_model_binding',{}).get('saved_urdf_sha256',profile['urdf_sha256'])
                 # A converted mapping's historical source must remain manifest-bound.
@@ -658,8 +658,8 @@ def export_revision(project,*,destination,candidate=None,calibration=None,requir
                         'application':{'mode':'runtime','phase':'device_observation','input_space':'follower_homed_count','output_space':'model_rad','order_index':0},
                         'validation':{'physical_verified':False},'evidence_ids':[]}
                     calibration['records']['follower_mapping'] = observed
-                    from robot_learning_workbench.robot.calibration import joint_specs
-                    from robot_learning_workbench.robot.configuration import execution_command_bounds
+                    from scene_contract.so101 import joint_specs
+                    from scene_contract.so101 import execution_command_bounds
                     bounds = {name: joint['limits'] for name, joint in joint_specs(staging / model_path).items()}
                     try:
                         execution_command_bounds(mapper, bounds)
@@ -680,7 +680,8 @@ def export_revision(project,*,destination,candidate=None,calibration=None,requir
             if app['mode']=='baked':
                 relocated=[]
                 for path in app['asset_paths']:
-                    source=Path(path);source=source.resolve() if source.is_absolute() else (project.root/path).resolve()
+                    source=Path(path)
+                    source=(source if source.is_absolute() else local_path(project.root, path)).resolve()
                     if source not in copied:copy_native_asset(source,staging,copied=copied,report=derivations)
                     relocated.append(copied[source].relative_to(staging).as_posix())
                 app['asset_paths']=relocated
@@ -688,7 +689,7 @@ def export_revision(project,*,destination,candidate=None,calibration=None,requir
         write(staging/'scene.json',spec)
         write(staging/'authored_scene.json',working)
         if joint_profile := working.get('reconstruction_state', {}).get('device_joint_calibration'):
-            from robot_learning_workbench.robot.effective_profile import FILENAME, joint_profile as verify_joint_profile
+            from scene_contract.effective_calibration import FILENAME, joint_profile as verify_joint_profile
             verify_joint_profile(joint_profile)
             write(staging/FILENAME, joint_profile)
         from .evidence import scene_memo

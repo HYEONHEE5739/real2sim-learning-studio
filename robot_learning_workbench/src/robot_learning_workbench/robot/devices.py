@@ -40,6 +40,11 @@ def stamp(): return {'monotonic_ns':time.monotonic_ns(), 'unix_ns':time.time_ns(
 def _record(value): return asdict(value) if is_dataclass(value) else dict(value)
 
 
+def _file_stamp(path):
+    info = path.stat()
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
 def close_devices(devices):
     """Attempt every owned resource once; retain all errors instead of masking them."""
     results={}; errors=[]
@@ -63,6 +68,52 @@ def serial_lease(port):
     try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
     except BaseException:lock.close();raise
     return lock
+
+
+def disconnect_read_only_bus(bus):
+    """Close even a partially opened SDK connection without writing torque."""
+    if not bus.is_connected:
+        return
+    try:
+        bus.disconnect(disable_torque=False)
+    except BaseException as error:
+        if bus.is_connected:
+            try:
+                bus.port_handler.closePort()
+            except BaseException as fallback:
+                error.add_note(f'Closing the serial port also failed: {fallback}')
+        raise
+
+
+def camera_device_path(index_or_path):
+    """Identify V4L2 index and symlink aliases without opening the camera."""
+    path = Path(f'/dev/video{index_or_path}') if isinstance(index_or_path, int) else Path(index_or_path)
+    return path.resolve()
+
+
+def stereo_camera_configs(configs, *, names_error, resolution_error, distinct_error):
+    """Validate the capture rig before constructing SDK readers."""
+
+    if set(configs) != {'side', 'wrist'}:
+        raise ValueError(names_error)
+    from lerobot.cameras.opencv.configuration_opencv import OpenCVCameraConfig
+
+    checked = {}
+    paths = set()
+    for name, settings in configs.items():
+        config = OpenCVCameraConfig(**settings)
+        if (config.width, config.height, config.fps) != (640, 480, 30):
+            raise ValueError(resolution_error)
+        paths.add(camera_device_path(config.index_or_path))
+        checked[name] = config
+    if len(paths) != len(checked):
+        raise ValueError(distinct_error)
+    return checked
+
+
+def set_serial_exclusive(bus, enabled):
+    import fcntl,termios
+    fcntl.ioctl(bus.port_handler.ser.fileno(),termios.TIOCEXCL if enabled else termios.TIOCNXCL)
 
 
 class Follower:
@@ -92,11 +143,19 @@ class Follower:
         self.profile=profile_for_model(profile,model_hash,source_model=source_model,execution_model=execution_model)
         self.precision_mapper=PrecisionMapper(self.profile)
         self._mapping_hash=self.precision_mapper.metadata()['sha256']
+        self._bound_profile = copy.deepcopy(self.profile)
+        self._calibration_stamp = None
+        self._bound_motor_specs = None
         self._closed=False; self._connected=False; self._activated=False; self._sending=False
         self.last_raw=None; self.last_encoded_goal_raw=None; self._last_goal_ns=None
         self.cleanup=None; self.metadata={'native_units':{n:'percent_0_100' if n=='gripper' else 'calibration_relative_degree' for n in JOINTS}}
-        self.read_only=bool(read_only or any(c.__module__.startswith('lerobot.') for c in type(self.bus).__mro__))
-        self._port_lock=None
+        self._sdk_bus=any(c.__module__.startswith('lerobot.') for c in type(self.bus).__mro__)
+        self.read_only=bool(read_only or self._sdk_bus)
+        self._port_lock=None;self._kernel_lock=False
+        self._supervised_hold_pending = False
+        self._torque_enabled_by_session = set()
+        self.torque_commands = 0
+        self.supervised_stop = None
 
     def _check_identity(self, *, hardware=False):
         if getattr(self,'usb_identity',None):
@@ -107,21 +166,51 @@ class Follower:
         identifier=self.calibration_path.name if self.role=='leader' else self.device.id
         if str(Path(self.bus.port).resolve()) != self.identity['port'] or identifier != self.identity['id']:
             raise ValueError('SDK port/device id mismatch')
-        if hashlib.sha256(self.calibration_path.read_bytes()).hexdigest() != self.identity['calibration_sha256']:
-            raise ValueError('Motor calibration file identity changed')
+        signature = _file_stamp(self.calibration_path)
+        if hardware or self._calibration_stamp != signature:
+            digest = hashlib.sha256(self.calibration_path.read_bytes()).hexdigest()
+            if digest != self.identity['calibration_sha256'] or _file_stamp(self.calibration_path) != signature:
+                raise ValueError('Motor calibration file identity changed')
+            self._calibration_stamp = signature
         if hardware and not self.device.is_calibrated: raise ValueError('Motor calibration registers mismatch')
-        motors={n:{'id':m.id,'model':m.model} for n,m in self.bus.motors.items()}
-        if motors != self.identity['motors']: raise ValueError('Motor identity mismatch')
-        if self.precision_mapper.metadata()['sha256'] != self._mapping_hash: raise ValueError('Precision mapping changed')
+        if (self.precision_mapper.profile != self._bound_profile or self.profile != self._bound_profile
+                or hardware and self.precision_mapper.metadata()['sha256'] != self._mapping_hash):
+            raise ValueError('Precision mapping changed')
+        self._verify_motor_specs()
+
+    def _verify_motor_specs(self):
+        bus = self.bus
+        identities = self.identity['motors']
+        if bus.motors.keys() != identities.keys():
+            raise ValueError('Motor identity mismatch')
+        if self._bound_motor_specs is not None:
+            if self.motor_specs != self._bound_motor_specs:
+                raise ValueError('Verified motor specifications changed')
+            drive_mode = bool(bus.apply_drive_mode)
+            for name in JOINTS:
+                motor, bound, spec = bus.motors[name], identities[name], self._bound_motor_specs[name]
+                if motor.id != bound['id'] or motor.model != bound['model']:
+                    raise ValueError('Motor identity mismatch')
+                if motor.norm_mode.name != spec['mode']:
+                    raise ValueError('Motor normalization mismatch')
+                if (bus.calibration[name] != self._bound_motor_calibration[name]
+                        or bus.model_resolution_table[motor.model] != spec['resolution']
+                        or drive_mode != spec['apply_drive_mode']):
+                    raise ValueError('Profile motor spec mismatch')
+            return
         motor_specs={}
         for n in JOINTS:
-            motor=self.bus.motors[n]
-            spec={'calibration_hash':self.identity['calibration_sha256'],'calibration':_record(self.bus.calibration[n]),
-                  'resolution':self.bus.model_resolution_table[motor.model], 'mode':motor.norm_mode.name,'apply_drive_mode':bool(self.bus.apply_drive_mode)}
+            motor=bus.motors[n]
+            if motor.id != identities[n]['id'] or motor.model != identities[n]['model']:
+                raise ValueError('Motor identity mismatch')
+            spec={'calibration_hash':self.identity['calibration_sha256'],'calibration':_record(bus.calibration[n]),
+                  'resolution':bus.model_resolution_table[motor.model], 'mode':motor.norm_mode.name,'apply_drive_mode':bool(bus.apply_drive_mode)}
             if spec['mode'] != ('RANGE_0_100' if n=='gripper' else 'DEGREES'): raise ValueError('Motor normalization mismatch')
             if n in self.profile['joints'] and spec != self.profile['joints'][n]['motor']: raise ValueError('Profile motor spec mismatch')
             motor_specs[n]=spec
         self.motor_specs=motor_specs
+        self._bound_motor_specs = copy.deepcopy(motor_specs)
+        self._bound_motor_calibration = {name: copy.deepcopy(bus.calibration[name]) for name in JOINTS}
 
     def connect(self):
         if self._connected or self._closed: raise DeviceError('connect','Already connected or closed',effect='not_applied')
@@ -129,6 +218,9 @@ class Follower:
             if self.read_only:
                 self._port_lock=serial_lease(self.bus.port)
             self.bus.connect()  # Official device.connect would configure/calibrate.
+            if self._sdk_bus:
+                set_serial_exclusive(self.bus,True)
+                self._kernel_lock=True
             self._check_identity(hardware=True)
             if self.role=='follower' and set(self.device.action_features) != {n+'.pos' for n in JOINTS}: raise ValueError('Unexpected action schema')
             lo=self.bus._normalize({cal.id:cal.range_min for cal in self.bus.calibration.values()})
@@ -174,10 +266,76 @@ class Follower:
             except DeviceError: pass
             raise DeviceError('activate',str(exc),effect='unknown',cleanup=self.cleanup) from exc
 
+    def _begin_supervised_motion(self):
+        if self.role != 'follower' or not self._connected:
+            raise ValueError('Supervised motion requires a connected Follower')
+        if self.supervised_stop and self.supervised_stop['state'] == 'unknown':
+            raise ValueError('Follower stop was not verified; reconnect before starting motion')
+        self.supervised_stop = None
+        self._supervised_hold_pending = True
+
+    def _enable_supervised_torque(self, joints):
+        if not self._supervised_hold_pending:
+            raise ValueError('Supervised goal authority is not active')
+        # A write can reach the motor even when its acknowledgement is lost.
+        self._torque_enabled_by_session.update(joints)
+        self.torque_commands += len(joints)
+        self.bus.sync_write('Torque_Enable', dict.fromkeys(joints, 1), normalize=False, num_retry=0)
+
+    def _release_supervised_torque(self):
+        owned = [n for n in JOINTS if n in self._torque_enabled_by_session]
+        if owned:
+            if not self.bus.is_connected:
+                raise ValueError('Follower disconnected before session-owned torque release')
+            self.bus.sync_write('Torque_Enable', dict.fromkeys(owned, 0), normalize=False, num_retry=0)
+            torque = self.bus.sync_read('Torque_Enable', normalize=False)
+            if any(torque.get(n) != 0 for n in owned):
+                raise ValueError('Session-owned Follower torque release not confirmed')
+            self._torque_enabled_by_session.difference_update(owned)
+        return owned
+
     def stop(self):
-        """No bus write: prohibit new goals, hold the last hardware target."""
+        """End goal authority and attempt a verified hold for supervised motion."""
         self._sending=False; self._last_goal_ns=None
         self._gripper_proposal=None
+        if not self._supervised_hold_pending:
+            return self.supervised_stop
+        self._supervised_hold_pending = False
+        powered = set(JOINTS)
+        held = []
+        released = []
+        errors = []
+        try:
+            if not self.bus.is_connected:
+                raise ValueError('Follower disconnected before stop hold')
+            torque = self.bus.sync_read('Torque_Enable', normalize=False)
+            if set(torque) != set(JOINTS) or any(v not in (0, 1) for v in torque.values()):
+                raise ValueError('Unknown Follower torque state at stop')
+            powered = {n for n in JOINTS if torque[n]}
+            if powered:
+                mode = self.bus.sync_read('Operating_Mode', normalize=False)
+                present = self.bus.sync_read('Present_Position', normalize=False)
+                goal = {n: present[n] for n in JOINTS if n in powered}
+                if any(mode.get(n) != 0 or type(raw) is not int or
+                       not self.bus.calibration[n].range_min <= raw <= self.bus.calibration[n].range_max
+                       for n, raw in goal.items()):
+                    raise ValueError('Invalid position mode or raw Follower feedback at stop')
+                self.bus.sync_write('Goal_Position', goal, normalize=False, num_retry=0)
+                readback = self.bus.sync_read('Goal_Position', normalize=False)
+                if any(readback.get(n) != raw for n, raw in goal.items()):
+                    raise ValueError('Stop hold Goal readback differs')
+                held = list(goal)
+            state = 'held' if held else 'unpowered'
+        except Exception as error:
+            errors.append(str(error))
+            try:
+                released = self._release_supervised_torque()
+            except Exception as release_error:
+                errors.append(str(release_error))
+            state = 'released' if powered.issubset(released) else 'unknown'
+        self.supervised_stop = {'state': state, 'held_joints': held,
+                                'released_joints': released, 'errors': errors}
+        return self.supervised_stop
 
     def encode_goal(self,target):
         from .control import encode_goal
@@ -205,22 +363,52 @@ class Follower:
             self.stop()  # No replay of a command whose physical effect is unknown.
             raise DeviceError('send',str(exc),effect='unknown') from exc
 
+    def _unlock_port(self,errors):
+        if not self._kernel_lock:
+            return
+        try:
+            set_serial_exclusive(self.bus,False)
+        except BaseException as error:
+            errors.append(str(error))
+        finally:
+            self._kernel_lock=False
+
     def close(self):
         if self._closed: return self.cleanup
         errors=[]; self._sending=False; self._activated=False
-        release=self.role!='calibration' and not self.read_only
+        supervised = self._supervised_hold_pending or self.supervised_stop is not None
+        legacy_release=self.role!='calibration' and not self.read_only and not supervised
+        release = legacy_release or bool(self._torque_enabled_by_session)
+        released = []
         try:
-            if self.bus.is_connected: self.bus.disconnect(disable_torque=release)
+            stop = self.stop()
+            if stop:
+                released.extend(stop.get('released_joints', ()))
+                if stop['state'] == 'unknown':
+                    errors.extend(stop['errors'])
+            if self.bus.is_connected:
+                try:
+                    released.extend(self._release_supervised_torque())
+                except Exception as exc:
+                    errors.append(str(exc))
+                self._unlock_port(errors)
+                self.bus.disconnect(disable_torque=legacy_release)
+            elif self._torque_enabled_by_session and not errors:
+                errors.append('Follower disconnected before session-owned torque release')
         except BaseException as exc: errors.append(str(exc))
         finally:
             # Official disconnect may fail before closePort after torque timeout.
             try:
-                if self.bus.is_connected: self.bus.port_handler.closePort()
+                if self.bus.is_connected:
+                    self._unlock_port(errors)
+                    self.bus.port_handler.closePort()
             except BaseException as exc: errors.append(str(exc))
             self._closed=True; self._connected=False
             if self._port_lock is not None:self._port_lock.close();self._port_lock=None
         closed=not self.bus.is_connected
-        self.cleanup=CleanupResult(closed,release,'unknown' if errors else ('unmeasured' if release else 'preserved'),tuple(errors))
+        torque_state = ('unknown' if errors or self._torque_enabled_by_session else
+                        'released_owned' if released else 'unmeasured' if legacy_release else 'preserved')
+        self.cleanup=CleanupResult(closed,release or bool(released),torque_state,tuple(errors))
         if errors or not closed: raise DeviceError('disconnect','; '.join(errors) or 'Port state unknown',cleanup=self.cleanup)
         return self.cleanup
 
@@ -324,9 +512,8 @@ class CalibrationDevice:
     def connect(self):
         if self._closed or self.bus.is_connected: raise DeviceError('calibration_connect','Already open or closed',effect='not_applied')
         try:
-            import fcntl,termios
             self.bus.connect()
-            if self.kernel_exclusive:fcntl.ioctl(self.bus.port_handler.ser.fileno(),termios.TIOCEXCL)
+            if self.kernel_exclusive:set_serial_exclusive(self.bus,True)
             self.exclusive=True
             if not self.unchanged(): raise ValueError('Device/calibration identity mismatch')
         except BaseException as exc:
@@ -380,8 +567,7 @@ class CalibrationDevice:
         errors=[]
         try:
             if self.exclusive and self.kernel_exclusive:
-                import fcntl,termios
-                fcntl.ioctl(self.bus.port_handler.ser.fileno(),termios.TIOCNXCL)
+                set_serial_exclusive(self.bus,False)
         except BaseException as exc:errors.append(str(exc))
         finally:
             self.exclusive=False
@@ -441,42 +627,45 @@ class CameraReader:
                 begin=stamp();rgb=self.camera.read();end=stamp()
                 if not isinstance(rgb,np.ndarray) or rgb.dtype!=np.uint8 or rgb.shape!=(self.resolution[1],self.resolution[0],3):
                     raise ValueError('Original RGB uint8 camera resolution mismatch')
-                seq+=1;packet={'rgb':rgb.copy(),'sequence':seq,'read_start':begin,'read_end':end}
+                owned = np.frombuffer(rgb.tobytes(), dtype=np.uint8).reshape(rgb.shape)
+                seq+=1;packet={'rgb':owned,'sequence':seq,'read_start':begin,'read_end':end}
                 with self.lock:self.frames.append(packet)
         except BaseException as exc:
             if not self.stop.is_set():self.error=repr(exc)
+        finally:
+            self._disconnect_camera()
+
+    def _disconnect_camera(self):
+        try:
+            if self.camera.is_connected:
+                self.camera.disconnect()
+        except BaseException as error:
+            self._close_error = DeviceError('camera_close', str(error), effect='unknown')
 
     def statistics(self):
         with self.lock:
             times=[f['read_end']['monotonic_ns']for f in self.frames]
         return {'received_frames':len(times),'received_fps':(len(times)-1)*1e9/(times[-1]-times[0])if len(times)>1 else None}
 
-    def nearest(self,target_ns=None,*,not_after=False):
+    def nearest(self,target_ns=None,*,not_after=False,copy_rgb=True):
         if self.error:raise DeviceError('camera_read',self.error,effect='not_applied')
         with self.lock:
             frames=[f for f in self.frames if not not_after or target_ns is None or f['read_end']['monotonic_ns']<=target_ns]
             if not frames:return None
             frame=frames[-1] if target_ns is None else min(frames,key=lambda f:abs(f['read_end']['monotonic_ns']-target_ns))
-            return {**copy.deepcopy({k:v for k,v in frame.items() if k!='rgb'}),'rgb':frame['rgb'].copy()}
+        rgb = frame['rgb']
+        return {**copy.deepcopy({k:v for k,v in frame.items() if k!='rgb'}), 'rgb':rgb.copy() if copy_rgb else rgb}
 
     def close(self):
-        if self._closed:
-            if self._close_error:raise self._close_error
-            return
-        self.stop.set();errors=[]
-        try:
-            if self.thread:self.thread.join(timeout=.5)
-        except BaseException as exc:errors.append(str(exc))
-        try:
-            if self.camera.is_connected:self.camera.disconnect()
-        except BaseException as exc:errors.append(str(exc))
-        finally:
-            if self.thread:
-                try:
-                    self.thread.join(timeout=1.)
-                    if self.thread.is_alive():errors.append('Camera thread is still alive')
-                except BaseException as exc:errors.append(str(exc))
-            self._closed=True
-        if errors:
-            self._close_error=DeviceError('camera_close','; '.join(errors),effect='unknown')
+        self.stop.set()
+        first_close = not self._closed
+        self._closed = True
+        if self.thread is not None and self.thread.ident is not None:
+            self.thread.join(timeout=1.5)
+            if self.thread.is_alive():
+                raise DeviceError('camera_close', 'Camera thread is still alive; release deferred until read returns', effect='unknown')
+        elif first_close:
+            # A thread that never started cannot own the connected camera.
+            self._disconnect_camera()
+        if self._close_error:
             raise self._close_error

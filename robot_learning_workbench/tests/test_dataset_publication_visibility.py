@@ -46,6 +46,27 @@ def test_failed_final_rename_cannot_be_read_even_after_writers_are_closed(tmp_pa
     with pytest.raises(n.DataError):n.load_catalog(renamed)
 
 
+def test_atomic_publish_is_readable_at_the_rename_boundary(tmp_path, monkeypatch):
+    catalog = source(tmp_path)
+    output = tmp_path / 'final'
+    original_rename = l.os.rename
+
+    def publication_boundary(old, new):
+        if Path(new) != output:
+            return original_rename(old, new)
+        assert n.read_json(Path(old) / 'workbench-publication.json')['state'] == 'complete'
+        with pytest.raises(n.DataError, match='publication is incomplete'):
+            l.lerobot_catalog(old)
+        original_rename(old, new)
+        assert len(l.lerobot_catalog(new).episodes) == 2
+        raise SystemExit('worker stopped directly after rename')
+
+    monkeypatch.setattr(l.os, 'rename', publication_boundary)
+    with pytest.raises(SystemExit, match='directly after rename'):
+        l.materialize(catalog, output, task='pick cube')
+    assert len(l.lerobot_catalog(output).episodes) == 2
+
+
 def test_published_and_external_legacy_official_datasets_remain_readable(tmp_path):
     cat=source(tmp_path);base=tmp_path/'workspace/dataset';base.mkdir(parents=True)
     good=l.materialize(cat,base/'good',task='pick cube')

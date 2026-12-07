@@ -844,15 +844,137 @@ def test_completed_submission_survives_interrupted_turn(tmp_path, monkeypatch, f
         if not continuation:
             (work/'kept.py').write_text('# geometry experiment')
             if failure == 'stop':
-                raise InterruptedError('manual stop')
+                owner.project.control('stop')
+                owner.project.checkpoint()
             raise codex_cli.CodexExecutionError('USAGE_LIMIT' if failure == 'quota' else 'NETWORK_FAILED')
         assert (work/'kept.py').read_text() == '# geometry experiment'
     monkeypatch.setattr(agent_workspace,'_execute_session',submit)
     report = automation.reconstruct(project,candidate='saved')
-    assert report['status'] == status and report['scene_saved'], report
-    assert Candidate(Project(project.root),'saved').scene['lights']['ambient']['value'] == [.34]*3
+    owner = Candidate(Project(project.root), 'saved')
+    assert report['status'] == status, report
+    if failure == 'stop':
+        assert not report.get('scene_saved') and not report.get('review_package'), report
+        assert not (owner.root/'workspace/draft.json').exists()
+        assert owner.scene['lights']['ambient']['value'] != [.34]*3
+        proposal = read(owner.root/'workspace/work/submission.json')
+        assert proposal['scene']['lights']['ambient']['value'] == [.34]*3
+    else:
+        assert report['scene_saved'] and owner.scene['lights']['ambient']['value'] == [.34]*3
     resumed = automation.reconstruct(Project(project.root),candidate='saved')
     assert resumed['status'] == 'PARTIAL_DRAFT' and resumed['scene_saved']
+    assert owner.scene['lights']['ambient']['value'] == [.34]*3
+
+
+def test_rejected_draft_leaves_previous_receipt_and_scene_intact(tmp_path, monkeypatch):
+    from real2sim_builder.agent_workspace import _publish_draft
+    from real2sim_builder.candidate import Candidate
+    from real2sim_builder.files import sha
+
+    project = Project.create(tmp_path/'scenes', 'draft transaction')
+    project.save_scene(legacy_scene())
+    owner = Candidate.create(project, 'candidate')
+    prior = owner.scene
+    prior['lights']['ambient'] = value([.22]*3, 'estimated')
+    root = owner.root/'workspace'
+    receipt, first, second = (root/name for name in ('draft.json', 'first.json', 'second.json'))
+    write(first, prior)
+    _publish_draft(owner, receipt, first, prior, project.signature(owner.scene), [])
+    original = sha(receipt)
+    scene_sha = sha(owner.root/'candidate_scene.yaml')
+    proposal = owner.scene
+    proposal['lights']['ambient'] = value([.42]*3, 'estimated')
+    write(second, proposal)
+
+    def reject(_):
+        raise ValueError('CALIBRATION_CONFLICT: Candidate save refused')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(owner, 'save', reject)
+        with pytest.raises(ValueError, match='CALIBRATION_CONFLICT'):
+            _publish_draft(owner, receipt, second, proposal, project.signature(prior), [])
+    assert sha(receipt) == original and sha(owner.root/'candidate_scene.yaml') == scene_sha
+    _publish_draft(owner, receipt, second, proposal, project.signature(prior), [])
+    assert owner.scene == proposal
+
+
+def test_rejected_validated_scene_can_resume_without_a_poisoned_receipt(tmp_path, monkeypatch):
+    from real2sim_builder import agent_workspace, automation
+    from real2sim_builder.candidate import Candidate
+    from real2sim_builder.files import read
+
+    project, _, _ = scene_prepare_fixture(tmp_path, 'validated transaction')
+    turns = []
+
+    def submit(owner, work, attempt, deadline, *, continuation):
+        turns.append(attempt.name)
+        write(work/'submission.json', {'decision': 'finish', 'scene': read(work/'inputs/scene.json')})
+
+    monkeypatch.setattr(agent_workspace, '_execute_session', submit)
+    original_save = Candidate.save
+
+    def reject_publication(owner, scene):
+        if (owner.root/'workspace/validated.json').is_file():
+            raise ValueError('CALIBRATION_CONFLICT: final Scene validation refused')
+        original_save(owner, scene)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Candidate, 'save', reject_publication)
+        first = automation.reconstruct(project, candidate='retry')
+    owner = Candidate(project, 'retry')
+    assert first['status'] == 'FAILED' and 'CALIBRATION_CONFLICT' in first['error'], first
+    assert not (owner.root/'workspace/validated.json').exists()
+    assert not first.get('review_package')
+    second = automation.reconstruct(Project(project.root), candidate='retry')
+    assert second['status'] == 'DRAFT_READY' and len(turns) == 2, second
+
+
+def test_failed_checkpoint_retention_persists_status_and_can_resume_offline(tmp_path, monkeypatch):
+    from real2sim_builder import agent_workspace, automation, visual_evidence
+    from real2sim_builder.candidate import Candidate
+    from real2sim_builder.files import read
+
+    project, _, _ = scene_prepare_fixture(tmp_path, 'retain checkpoint')
+    turns = []
+
+    def submit(owner, work, attempt, deadline, *, continuation):
+        turns.append(attempt.name)
+        assert len(turns) == 1
+        write(work/'submission.json', {'decision': 'finish', 'scene': read(work/'inputs/scene.json')})
+
+    def fail(*_):
+        raise ValueError('Checkpoint metrics no longer match')
+
+    monkeypatch.setattr(agent_workspace, '_execute_session', submit)
+    with monkeypatch.context() as patch:
+        patch.setattr(visual_evidence, 'retain_fitting', fail)
+        failure = automation.reconstruct(project, candidate='retry')
+    assert failure['status'] == 'FAILED' and 'Checkpoint metrics' in failure['error'], failure
+    owner = Candidate(project, 'retry')
+    assert read(owner.root/'reconstruction.json')['status'] == Project(project.root).state['status'] == 'FAILED'
+    assert (owner.root/'workspace/validated.json').is_file()
+    resumed = automation.reconstruct(Project(project.root), candidate='retry')
+    assert resumed['status'] == 'DRAFT_READY' and resumed.get('selected_checkpoint'), resumed
+
+
+def test_final_comparison_does_not_inherit_previous_preview_files(tmp_path, monkeypatch):
+    from real2sim_builder import agent_workspace, automation
+    from real2sim_builder.candidate import Candidate
+    from real2sim_builder.files import read
+
+    project, _, _ = scene_prepare_fixture(tmp_path, 'replace comparison')
+
+    def submit(owner, work, attempt, deadline, *, continuation):
+        stale = owner.root/'fitting/final/previews/old-camera/stale.png'
+        stale.parent.mkdir(parents=True)
+        stale.write_bytes(b'old render')
+        write(work/'submission.json', {'decision': 'finish', 'scene': read(work/'inputs/scene.json')})
+
+    monkeypatch.setattr(agent_workspace, '_execute_session', submit)
+    report = automation.reconstruct(project, candidate='current')
+    assert report['status'] == 'DRAFT_READY', report
+    owner = Candidate(project, 'current')
+    assert not (owner.root/'fitting/final/previews/old-camera').exists()
+    assert read(owner.root/'fitting/final/metrics.json')['images']
 
 
 def test_one_camera_failure_keeps_other_native_preview(tmp_path, monkeypatch):
@@ -1247,3 +1369,95 @@ def test_labelled_memo_tuple_preserves_axis_and_measurement_provenance():
     wrong['measurement_claims'][1]['value'] = '42'
     with pytest.raises(ValueError, match='contradicts'):
         memo_dimension_claims(wrong, row, memo, {})
+
+
+def test_workspace_imports_keep_the_public_symbols_after_extraction():
+    from real2sim_builder import (
+        agent_workspace, automation, fitting_scores, mujoco_renderer, rendering,
+        submission_compiler, workspace_inputs,
+    )
+
+    assert automation.fitting_scores is fitting_scores.fitting_scores
+    assert automation.compare_fitting_scores is fitting_scores.compare_fitting_scores
+    assert agent_workspace.compile_scene is submission_compiler.compile_scene
+    assert agent_workspace.freeze_inputs is workspace_inputs.freeze_inputs
+    assert rendering.Renderer is mujoco_renderer.Renderer
+    assert rendering.configure_if_compatible is mujoco_renderer.configure_if_compatible
+
+
+def _completed_validation(tmp_path, monkeypatch):
+    from real2sim_builder import agent_workspace, automation
+    from real2sim_builder.files import read
+
+    project, _, _ = scene_prepare_fixture(tmp_path, 'workspace validator')
+    calls = []
+
+    def submit(owner, work, attempt, deadline, *, continuation):
+        calls.append(attempt)
+        write(work/'submission.json', {'decision': 'finish', 'scene': read(work/'inputs/scene.json')})
+
+    monkeypatch.setattr(agent_workspace, '_execute_session', submit)
+    report = automation.reconstruct(project, candidate='draft')
+    assert report['status'] == 'DRAFT_READY', report
+    receipt_path = project.root/'scratch/agent/draft/workspace/validated.json'
+    return project, report, receipt_path, calls
+
+
+# SHA-256 written by the Builder at each release. These are receipt fixtures,
+# independent of today's validator source and its migration implementation.
+@pytest.mark.parametrize('previous_validator, accepted', [
+    pytest.param('d4cb0ac629e2a4b3ab20b495f0354e8a00754fc2fbe883a6b199e09fb2e68a6b', True, id='d91712f-pre-p2'),
+    pytest.param('c117c6b044722f91650e091cb564bb85b5f4d78a1cddacb3fc6a6ac382956375', True, id='b37869a'),
+    pytest.param('e2a685f86dab8a37b64ae80ba1c373638d10e30da50659579ca4bc2ac3334030', True, id='0c63516'),
+    pytest.param('c9f24309318cd3f4ab2841e8a89764a7fe7be3414a4700f4cc2b3fcdd0b2292a', True, id='9f15eba'),
+    pytest.param('4e026a2cf1a6d8c8817daa405b458ba78a059977549886d3ebd1f67d4ddea990', True, id='0005729'),
+    pytest.param('fa6a87a366db0174a0a452071f69f4da067cda20579731a7dca561e039e74b0f', True, id='ed7e9cb'),
+    pytest.param('0' * 64, False, id='unknown'),
+])
+def test_validated_workspace_receipt_accepts_only_audited_versions(tmp_path, monkeypatch, previous_validator, accepted):
+    from real2sim_builder import automation
+    from real2sim_builder.files import read
+
+    project, report, receipt_path, calls = _completed_validation(tmp_path, monkeypatch)
+    receipt = read(receipt_path)
+    # Completed legacy receipts also recorded the published checkpoint.
+    del receipt['validation_contract_version']
+    write(receipt_path, {**receipt, 'validator': previous_validator})
+    resumed = automation.reconstruct(Project(project.root), candidate='draft')
+    assert len(calls) == 1
+    if accepted:
+        assert resumed['status'] == 'DRAFT_READY', resumed.get('error')
+        assert resumed['review_package'] == report['review_package']
+    else:
+        assert resumed['status'] == 'FAILED'
+        assert 'Validation code changed' in resumed['error']
+
+
+@pytest.mark.parametrize('contract_change', ['unchanged', 'newer', 'malformed'])
+def test_validated_workspace_receipt_uses_semantic_contract(tmp_path, monkeypatch, contract_change):
+    from real2sim_builder import automation
+    from real2sim_builder.files import read
+    from real2sim_builder.workspace_fingerprints import validation_identity
+
+    project, report, receipt_path, calls = _completed_validation(tmp_path, monkeypatch)
+    receipt = read(receipt_path)
+    assert receipt['validator'] == validation_identity()
+    version = receipt['validation_contract_version']
+    assert isinstance(version, str) and version
+    if contract_change == 'unchanged':
+        # A release with only implementation changes recorded a different source SHA.
+        receipt['validator'] = 'e' * 64
+    elif contract_change == 'newer':
+        receipt['validation_contract_version'] = 'unsupported-version'
+    else:
+        receipt['validation_contract_version'] = None
+    write(receipt_path, receipt)
+
+    resumed = automation.reconstruct(Project(project.root), candidate='draft')
+    assert len(calls) == 1
+    if contract_change == 'unchanged':
+        assert resumed['status'] == 'DRAFT_READY', resumed.get('error')
+        assert resumed['review_package'] == report['review_package']
+    else:
+        assert resumed['status'] == 'FAILED'
+        assert 'Validation' in resumed['error']

@@ -74,3 +74,45 @@ def test_actual_tiny_official_act_saved_as_cuda_loads_on_cpu_without_cuda(tmp_pa
     assert all(p.device.type=='cpu'for p in loaded.parameters())and loaded.config.device=='cpu'
     assert any(getattr(step,'device',None)in('cpu',torch.device('cpu'))for step in pre.steps)
     assert before=={p:file_sha256(p)for p in tmp_path.iterdir()if p.is_file()}
+
+
+def test_inference_device_is_an_explicit_recipe_option(tmp_path):
+    from robot_learning_workbench.recipe import read_recipe
+    path = tmp_path / 'validation.yaml'
+    path.write_text('''
+schema_version: 1
+stage: offline_validation
+inputs: {dataset: dataset, policy: policy}
+execution: {inference_device: 'cuda:0'}
+output: {directory: out}
+''')
+    read_recipe(path)
+
+
+def test_policy_device_prefers_recipe_and_keeps_legacy_cpu_default():
+    from robot_learning_workbench.learning.policy import inference_device
+
+    plan = NS(effective_settings={'execution': {'inference_device':'cuda:0'}},
+              input_documents={'policy_config':{'type':'act','device':'cuda:1'}})
+    assert inference_device(plan) == 'cuda:0'
+    plan.effective_settings = {'execution': {}}
+    assert inference_device(plan) == 'cpu'
+    plan.input_documents['policy_config']['inference_device'] = 'cuda:1'
+    assert inference_device(plan) == 'cuda:1'
+
+
+def test_evaluation_resume_identity_pins_inference_device():
+    from robot_learning_workbench.tasks.evaluation import evaluation_execution
+
+    plan = NS(effective_settings={'execution': {'episodes': 2, 'seed': 3}},
+              input_documents={}, function_bindings={})
+    record = {'step': 10, 'files': {}}
+
+    def identity():
+        return evaluation_execution(plan, {'recording': {}}, record)['evaluation_contract']
+
+    baseline = identity()
+    plan.effective_settings['execution']['inference_device'] = 'cpu'
+    assert baseline == identity()
+    plan.effective_settings['execution']['inference_device'] = 'cuda:0'
+    assert baseline != identity()

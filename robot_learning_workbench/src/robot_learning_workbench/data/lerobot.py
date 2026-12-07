@@ -16,96 +16,22 @@ from importlib.metadata import version
 import os
 import av
 import numpy as np
-from .native import (Catalog,DatasetIdentity,NativeEpisode,DataError,load_catalog,read_array,
+from .native import (Catalog,DatasetIdentity,NativeEpisode,DataError,load_catalog,read_array,episode_group,
                      atomic_json,read_json,share_file,digest,_sync,task_object_ids)
-from .curation import select_split
+from .control_contract import control_contract
+from .curation import EVALUATION_STAGES, select_split
+from .lineage import (
+    _ambiguous_resume_families, _origin_keys, episode_lineage, episode_origin,
+    episode_overlap, require_disjoint_lineage,
+)
+from .publication import publication_pending as _publication_pending
+
+_origin = episode_origin
+from .video import frame_seconds, parse_fps, timestamp_tolerance
 
 
 def _pinned():
     if version('lerobot')!='0.4.1':raise DataError('VERSION_UNSUPPORTED','lerobot','pinned explicit converter requires 0.4.1')
-
-
-def _camera_contract(catalog: Catalog,fps: int) -> dict:
-    cameras=None
-    for ep in catalog.episodes:
-        current={name:{'shape':list(info['shape']),'fps':float(info['fps']),'color':'rgb'} for name,info in ep.media.items()}
-        if cameras is not None and cameras!=current:raise DataError('CONTROL_CONTRACT_INVALID','cameras','Mixed camera contracts')
-        if any(value['fps']!=fps or len(value['shape'])!=3 or value['shape'][2]!=3 for value in current.values()):raise DataError('CONTROL_CONTRACT_INVALID','cameras','RGB shape or camera/control FPS differs')
-        cameras=current
-    return cameras or {}
-
-
-def control_contract(source: Catalog|Path|str) -> dict|None:
-    """Recorded SO101 learning IO meaning, not evidence of Policy performance.
-
-    Original v8 convert_isaac2lerobot.py uses joint_targets; the official
-    processors normalize numbers but do not infer robotics units or semantics.
-    External datasets need no Workbench provenance to remain readable.
-    """
-    from .recording import policy_joint_contract
-
-    joint_io = policy_joint_contract()
-    catalog=source if isinstance(source,Catalog) else load_catalog(source)
-    if catalog.kind=='curated' and catalog.episodes and catalog.episodes[0].format=='lerobot':
-        return control_contract(load_catalog(catalog.episodes[0].source_root))
-    saved=(catalog.metadata or {}).get('control_contract')
-    if saved is not None:
-        if (not isinstance(saved,dict) or saved.get('schema_version')!=1
-                or any(saved.get(key) != value for key, value in joint_io.items())
-                or saved.get('policy_tensor_dtype')!='float32' or saved.get('pose_frame')!='robot_base'
-                or not isinstance(saved.get('scene_identity'),dict) or not saved['scene_identity'].get('manifest_sha256')
-                or not saved.get('robot_model_sha256') or not saved.get('calibration_sha256')):
-            raise DataError('CONTROL_CONTRACT_INVALID','control_contract','Unsupported or inconsistent stored policy meaning')
-        if catalog.kind == 'lerobot':
-            metadata = read_json(catalog.root/'meta/info.json')
-            fps = metadata['fps']
-            for key in ('observation.state', 'action'):
-                feature = metadata['features'].get(key, {})
-                if (feature.get('shape') != [6] or feature.get('dtype') not in ('float32', 'float64')
-                        or feature.get('names') != joint_io['joint_order']):
-                    raise DataError('CONTROL_CONTRACT_INVALID', key, 'Official feature must be six floating model joints in declared order')
-        else:
-            fps = catalog.execution.get('recording', {}).get('fps')
-        if type(saved.get('control_hz')) is not int or saved['control_hz']!=fps or saved.get('cameras')!=_camera_contract(catalog,fps):
-            raise DataError('CONTROL_CONTRACT_INVALID','control_contract','Saved camera/clock and actual official metadata differ')
-        if 'command_processing' in saved and saved['command_processing']!={'position_target_policy':'saturation_inward_v1','training_target':'applied'}:
-            raise DataError('CONTROL_CONTRACT_INVALID','command_processing','Unknown action processing contract')
-        return saved
-    execution=catalog.execution;recording=execution.get('recording',{})
-    if recording.get('joint_order')!=joint_io['joint_order']:
-        if recording.get('units')=='m_rad_s' and recording.get('observation_phase')=='pre_step':
-            raise DataError('CONTROL_CONTRACT_INVALID','joint_order','Recorded Workbench joints differ; explicit remapping required')
-        return None
-    if (recording.get('units')!='m_rad_s' or recording.get('observation_phase')!='pre_step'
-            or recording.get('task_phase')!='post_step' or recording.get('pose_frame')!='robot_base'):
-        raise DataError('CONTROL_CONTRACT_INVALID','recording','Explicit pre-step model-radian contract required')
-    calibration=execution.get('calibration');scene=execution.get('scene_identity')
-    if not isinstance(calibration,dict) or not scene or not scene.get('manifest_sha256'):
-        raise DataError('CONTROL_CONTRACT_INVALID','identity','Scene and Calibration identity required')
-    models=[execution.get('urdf_sha256'),execution.get('ik',{}).get('model_sha256')]
-    models += [r.get('execution_model_sha256') for r in calibration.get('records',{}).values() if r.get('kind')=='robot_residual']
-    models=[value for value in models if value]
-    if not models or len(set(models))!=1:raise DataError('CONTROL_CONTRACT_INVALID','model','Unambiguous execution kinematic model required')
-    fps=recording.get('fps')
-    if type(fps) is not int or fps<=0:raise DataError('CONTROL_CONTRACT_INVALID','fps','Explicit integer control/recording FPS required')
-    cameras=_camera_contract(catalog,fps)
-    contract=dict(schema_version=1,scene_identity=scene,calibration_sha256=digest(calibration),robot_model_sha256=models[0],
-        pose_frame='robot_base',control_hz=fps,cameras=cameras,policy_tensor_dtype='float32', **joint_io)
-    if recording.get('position_target_policy') is not None:
-        if recording.get('position_target_policy')!='saturation_inward_v1' or recording.get('joint_targets_role')!='applied':raise DataError('CONTROL_CONTRACT_INVALID','recording','Unknown or ambiguous command policy/target role')
-        contract['command_processing']={'position_target_policy':'saturation_inward_v1','training_target':'applied'}
-    return contract
-
-
-def _publication_pending(root):
-    root=Path(root)
-    if root.name.endswith('.staging'):return True
-    marker=root/'workbench-publication.json'
-    if not marker.is_file():return False  # External/legacy official Datasets.
-    state=read_json(marker)
-    if state.get('schema_version')!=1 or state.get('state')not in('staging','complete'):
-        raise DataError('DATA_INVALID','publication','Unsupported Dataset publication state')
-    return state['state']!='complete'
 
 
 def lerobot_catalog(root,*,expected=None):
@@ -170,95 +96,101 @@ def publish(dataset,output,*,checkpoint=None):
     frames=sum(pq.read_metadata(p).num_rows for p in (staging/'data').rglob('*.parquet'))
     episodes=sum(pq.read_metadata(p).num_rows for p in (staging/'meta/episodes').rglob('*.parquet'))
     if frames!=info['total_frames'] or episodes!=info['total_episodes']:raise DataError('DATA_INCOMPLETE','footer','official counts/footers disagree')
+    directories = []
     for path in staging.rglob('*'):
         if checkpoint:checkpoint()
         if path.is_file():
             with path.open('rb') as f:os.fsync(f.fileno())
-    _sync(staging)
+        elif path.is_dir():
+            directories.append(path)
+    for directory in sorted(directories, key=lambda path: len(path.parts), reverse=True):
+        if checkpoint:checkpoint()
+        _sync(directory)
     if checkpoint:checkpoint()
     if output.exists():raise DataError('OUTPUT_EXISTS',str(output),'publish target already exists')
-    os.rename(staging,output)
-    atomic_json(output/'workbench-publication.json',{'schema_version':1,'state':'complete'})
+    marker=staging/'workbench-publication.json'
+    atomic_json(marker,{'schema_version':1,'state':'complete'})
+    try:
+        os.rename(staging,output)
+    except OSError as error:
+        # A reported rename failure leaves diagnostic staging, even if copied elsewhere.
+        if staging.is_dir():
+            try:
+                atomic_json(marker,{'schema_version':1,'state':'staging'})
+            except OSError as cleanup_error:
+                error.add_note(f'Cannot restore staging marker: {cleanup_error}')
+        raise
     _sync(output.parent);return output
 
 
 def _video_window(info,start,stop,*,checkpoint=None):
     """Decode through the selected interval and sample official stats; never encode packets."""
     from lerobot.datasets.compute_stats import sample_indices,auto_downsample_height_width,get_feature_stats
-    fps=float(info['fps']);sampled=set(sample_indices(stop-start));images=[];first=None;last=None;previous=None;index=0
-    offset=float(info.get('from_timestamp',0.))
-    with av.open(str(info['path'])) as container:
-        for frame in container.decode(video=0):
-            if checkpoint:checkpoint()
-            seconds=float(frame.pts*frame.time_base)
-            if seconds<offset-1e-6:continue
-            if index>=stop:break
-            if index>=start:
-                if (frame.height,frame.width,3)!=tuple(info['shape']):raise DataError('DATA_INVALID','video','Decoded frame and declared RGB shape differ')
-                if previous is not None and abs(seconds-previous-1/fps)>1e-5:raise DataError('VIDEO_UNSUPPORTED','PTS','non-CFR selection needs an explicit timing conversion')
-                if first is None:first=seconds
-                previous=last=seconds
-                if index-start in sampled:images.append(auto_downsample_height_width(frame.to_ndarray(format='rgb24').transpose(2,0,1)))
-            index+=1
-    if index<stop or first is None:raise DataError('DATA_INCOMPLETE','video','selected frame range missing')
+    rate = parse_fps(info['fps'])
+    period = 1 / float(rate)
+    offset = float(info.get('from_timestamp', 0.))
+    if not np.isfinite(offset):
+        raise DataError('DATA_INVALID', 'video', 'Finite starting PTS required')
+    sampled = set(sample_indices(stop-start))
+
+    def decode(*, seek):
+        images = []
+        first = previous = None
+        index, start_pts = 0, offset
+        with av.open(str(info['path'])) as container:
+            stream = container.streams.video[0]
+            tolerance = timestamp_tolerance(stream)
+            margin = min(tolerance, period / 2)
+            if seek:
+                if (stream.average_rate != rate or stream.base_rate != rate or not stream.frames
+                        or stream.start_time is None or stream.duration is None
+                        or abs(float(stream.duration * stream.time_base) - stream.frames * period) > tolerance):
+                    return None
+                stream_start = float(stream.start_time * stream.time_base)
+                anchor = round((offset - stream_start) / period)
+                if anchor < 0 or abs(offset - stream_start - anchor * period) > margin:
+                    return None
+                index, start_pts = start, offset + start * period
+                try:
+                    container.seek(int((start_pts - margin) / float(stream.time_base)),
+                                   stream=stream, backward=True)
+                except av.error.FFmpegError:
+                    return None
+            for frame in container.decode(video=0):
+                if checkpoint:
+                    checkpoint()
+                seconds = frame_seconds(frame)
+                if seconds is None:
+                    if seek:
+                        return None
+                    raise DataError('DATA_INVALID', 'PTS', 'Decoded frame PTS unavailable')
+                if seconds < start_pts - margin and (not seek or first is None):
+                    continue
+                if index >= start:
+                    if seek and abs(seconds - (offset + index * period)) > margin:
+                        return None
+                    if (frame.height, frame.width, 3) != tuple(info['shape']):
+                        raise DataError('DATA_INVALID', 'video', 'Decoded frame and declared RGB shape differ')
+                    if first is None:
+                        first = seconds
+                    elif (seconds <= previous or abs(seconds - previous - period) > tolerance or
+                          abs(seconds - first - (index-start)*period) > tolerance):
+                        raise DataError('VIDEO_UNSUPPORTED', 'PTS', 'non-CFR selection needs an explicit timing conversion')
+                    previous = seconds
+                    if index-start in sampled:
+                        images.append(auto_downsample_height_width(frame.to_ndarray(format='rgb24').transpose(2,0,1)))
+                index += 1
+                if index >= stop:
+                    return first, previous, images
+        if seek:
+            return None
+        raise DataError('DATA_INCOMPLETE', 'video', 'selected frame range missing')
+
+    selected = decode(seek=True) if offset + start * period > period else None
+    first, previous, images = selected if selected is not None else decode(seek=False)
     stats=get_feature_stats(np.stack(images),axis=(0,2,3),keepdims=True)
     stats={k:v if k=='count' else np.squeeze(v/255.,axis=0) for k,v in stats.items()}
-    return first,last+1/fps,stats
-
-
-def _origin(episode: NativeEpisode,cache: dict[Path,Catalog]) -> dict:
-    """Small provenance identity survives Curation and hardlinked Native Resume."""
-    if episode.source_root not in cache:cache[episode.source_root]=load_catalog(episode.source_root)
-    base=cache[episode.source_root]
-    if episode.format=='lerobot':
-        row=episode.metadata['official_episode_metadata']
-        return {'dataset_id':row.get('workbench/source_dataset_id',base.identity.dataset_id),
-                'episode_id':row.get('workbench/source_original_episode_id',episode.episode_id),
-                'uid':row.get('workbench/source_episode_uid',digest({'dataset':base.identity.dataset_id,'episode':episode.episode_id})),
-                'native_alias':row.get('workbench/source_native_alias'),'engine':row.get('workbench/source_engine'),
-                'parent':row.get('workbench/source_parent_dataset_id'),
-                'lineage_known':all(isinstance(row.get('workbench/source_'+key),str)and row['workbench/source_'+key]
-                    for key in ('episode_uid','dataset_id','original_episode_id','engine'))and isinstance(row.get('workbench/source_parent_dataset_id'),str)}
-    metadata=read_json(episode.file.parent/'segment.json.gz')
-    # An old archive's export_source_identity may be a Curation view ID, not
-    # the underlying Episode origin. Never relabel it as an original Dataset.
-    dataset_id=base.identity.dataset_id
-    stat=episode.file.stat()
-    parent=read_json(base.root/'run.json').get('parent',{})
-    return {'dataset_id':dataset_id,'episode_id':episode.episode_id,
-            'uid':digest({'dataset':dataset_id,'episode':episode.episode_id}),
-            'engine':base.execution.get('engine'),'parent':parent.get('dataset_id',''),'lineage_known':True,
-            'native_alias':digest({'device':stat.st_dev,'inode':stat.st_ino,'key':episode.key,'metadata':metadata['episodes'][episode.key]})}
-
-
-def _origin_keys(origin):
-    return tuple(value for value in (origin['uid'],origin.get('native_alias'))if isinstance(value,str)and value)
-
-
-def _ambiguous_resume_families(origins):
-    """Existing Merge rule: copied Resume creators are not recorded per Episode."""
-    families={}
-    for origin in origins:
-        group=families.setdefault(origin['engine'],{})
-        group.setdefault(origin['dataset_id'],set()).add(origin['parent'])
-    return any(any(len(parents)!=1 for parents in group.values())or
-        len(group)>1 and any(parent for parents in group.values()for parent in parents)for group in families.values())
-
-
-def episode_overlap(training,validation):
-    """Known original Episode overlap, 0 if proven disjoint, None if unproven.
-
-    Use saved Origin/Native Alias and Merge's Resume-family boundary; neither
-    path/name equality nor equal action arrays proves a shared creator.
-    """
-    cache={};left=[_origin(ep,cache)for ep in training.episodes];right=[_origin(ep,cache)for ep in validation.episodes]
-    keys={key for origin in left for key in _origin_keys(origin)}
-    overlap=sum(bool(keys.intersection(_origin_keys(origin)))for origin in right)
-    if overlap:return overlap
-    origins=left+right
-    if not left or not right or any(not origin['lineage_known']or not origin['engine']for origin in origins):return None
-    if _ambiguous_resume_families(origins):return None
-    return 0
+    return first, previous + period, stats
 
 
 def _split_name(catalog: Catalog,ep: NativeEpisode) -> str|None:
@@ -308,7 +240,6 @@ def materialize(source: Catalog|Path|str|Sequence[Catalog|Path|str],output: Path
     catalogs=[s if isinstance(s,Catalog) else load_catalog(s) for s in catalogs]
     if checkpoint:checkpoint()
     if not catalogs:raise DataError('MERGE_INCOMPATIBLE','sources','Empty source list')
-    from .curation import EVALUATION_STAGES
     for cat in catalogs:
         load_catalog(cat.root, expected=cat.identity)
         if cat.execution.get('stage') in EVALUATION_STAGES:
@@ -319,11 +250,10 @@ def materialize(source: Catalog|Path|str|Sequence[Catalog|Path|str],output: Path
         raise DataError('MERGE_INCOMPATIBLE','control_contract','Scene/Calibration/model/state/action/camera/control meanings differ or are unproven')
     pairs=[(cat,ep) for cat in catalogs for ep in select_split(cat,split)]
     chosen=[ep for _,ep in pairs];origins={};memberships={};seen=set();aliases=set();family_origins=[]
-    from .lineage import episode_lineage, require_disjoint_lineage
     lineage_memberships = []
     for cat in catalogs:
         for ep in cat.episodes:
-            origin=_origin(ep,origins);role=_split_name(cat,ep)
+            origin=episode_origin(ep,origins);role=_split_name(cat,ep)
             if merged:
                 if not origin['lineage_known'] or not origin['engine']:raise DataError('MERGE_INCOMPATIBLE','origin','Explicit original domain and Resume lineage required')
                 family_origins.append(origin)
@@ -340,7 +270,7 @@ def materialize(source: Catalog|Path|str|Sequence[Catalog|Path|str],output: Path
     if _ambiguous_resume_families(family_origins):
         raise DataError('MERGE_INCOMPATIBLE','origin','Resume-family origins are not proven disjoint; use one canonical Dataset per engine and its saved selections')
     for ep in chosen:
-        origin=_origin(ep,origins);uid=origin['uid'];alias=origin.get('native_alias')
+        origin=episode_origin(ep,origins);uid=origin['uid'];alias=origin.get('native_alias')
         if uid in seen or (alias and alias in aliases):raise DataError('MERGE_INCOMPATIBLE','episodes','Duplicate original Episode/Resume alias; use one saved selection')
         seen.add(uid)
         if alias:aliases.add(alias)
@@ -394,8 +324,8 @@ def materialize(source: Catalog|Path|str|Sequence[Catalog|Path|str],output: Path
             features[key]['names']=contract['joint_order']
     for key,dtype in [('source.episode_id','string'),('source.dataset_id','string'),('source.episode_uid','string'),('source.frame_index','int64'),('source.timestamp','float64')]:features[key]={'dtype':dtype,'shape':(1,),'names':None}
     cameras=tuple(chosen[0].media)
-    if cameras:fps_value=float(next(iter(chosen[0].media.values()))['fps'])
-    elif chosen[0].format=='lerobot':fps_value=float(original.meta.fps)
+    if cameras:fps_value=chosen[0].media[cameras[0]]['fps']
+    elif chosen[0].format=='lerobot':fps_value=original.meta.fps
     else:
         fps_value=catalog.execution.get('recording',{}).get('fps')
         if fps_value is None:
@@ -404,25 +334,38 @@ def materialize(source: Catalog|Path|str|Sequence[Catalog|Path|str],output: Path
             rate=1./float(times[1]-times[0]);rounded=round(rate)
             if abs(rate-rounded)>1e-5:raise DataError('VIDEO_UNSUPPORTED','fps','integer official FPS requires an explicit timing conversion')
             fps_value=rounded
-    if isinstance(fps_value,bool) or not isinstance(fps_value,(int,float)) or not np.isfinite(fps_value) or fps_value<=0:raise DataError('DATA_INVALID','fps','finite positive recorded FPS required')
-    if float(fps_value)!=int(fps_value):raise DataError('VIDEO_UNSUPPORTED','fps','official integer FPS needs an explicit timing conversion')
+    try:
+        fps_value=parse_fps(fps_value)
+    except ValueError as error:
+        raise DataError('DATA_INVALID','fps','finite positive recorded FPS required') from error
+    if fps_value.denominator!=1:raise DataError('VIDEO_UNSUPPORTED','fps','official integer FPS needs an explicit timing conversion')
     fps=int(fps_value)
+    camera_ids=set(cameras)
     for camera in cameras:features[chosen[0].media[camera].get('feature_key','observation.images.'+camera)]={'dtype':'video','shape':tuple(chosen[0].media[camera]['shape']),'names':['height','width','channels']}
     ds=create_staging(output,features=features,fps=fps)
     try:
         from lerobot.datasets.compute_stats import compute_episode_stats
         from lerobot.datasets.utils import write_info
+        from .quality import initial_positions
+        from .validation import saturation_for_export
         videos={camera:{} for camera in cameras}
         for index,(source_catalog,ep) in enumerate(pairs):
             if checkpoint:checkpoint()
-            origin=_origin(ep,origins)
+            origin=episode_origin(ep,origins)
             stop=ep.num_frames if ep.stop is None else ep.stop;nframes=stop-ep.start
-            if any(info['fps']!=chosen[0].media[camera]['fps'] or list(info['shape'])!=list(chosen[0].media[camera]['shape']) for camera,info in ep.media.items() if camera in cameras):raise DataError('DATA_INVALID','video','mixed camera FPS/shape')
-            if tuple(ep.media)!=cameras:raise DataError('DATA_INVALID','cameras','mixed camera contracts')
+            if set(ep.media)!=camera_ids:raise DataError('DATA_INVALID','cameras','mixed camera contracts')
+            if any(parse_fps(info['fps'])!=fps or list(info['shape'])!=list(chosen[0].media[camera]['shape']) for camera,info in ep.media.items()):raise DataError('DATA_INVALID','video','mixed camera FPS/shape')
             if ep.format=='isaac_hdf5':
-                payload={key:read_array(ep,name) for key,name in mapping.items()};source_frames=np.arange(ep.start,stop);source_time=read_array(ep,'obs/timestamp').reshape(-1)
+                with episode_group(ep) as group:
+                    payload={key:read_array(ep,name,group=group) for key,name in mapping.items()}
+                    source_time=read_array(ep,'obs/timestamp',group=group).reshape(-1)
+                    initial_objects=initial_positions(source_catalog,ep,group=group)
+                    saturation=saturation_for_export(ep,group=group)
+                source_frames=np.arange(ep.start,stop)
                 source_ids=np.array([origin['episode_id']]*nframes);dataset_ids=np.array([origin['dataset_id']]*nframes);episode_uids=np.array([origin['uid']]*nframes)
             elif ep.format=='lerobot':
+                initial_objects=initial_positions(source_catalog,ep)
+                saturation=saturation_for_export(ep)
                 original=official[ep.source_root];offset=ep.metadata['dataset_from_index'];data=original.hf_dataset.with_format(None)[offset+ep.start:offset+stop]
                 payload={key:np.asarray(data[name],dtype=features[key]['dtype']) for key,name in mapping.items()}
                 source_frames=np.asarray(data.get('source.frame_index',np.arange(ep.start,stop)),dtype=np.int64)
@@ -460,14 +403,12 @@ def materialize(source: Catalog|Path|str|Sequence[Catalog|Path|str],output: Path
                 if index==0:ds.meta.update_video_info(key)
             output_id=origin['uid']+':'+origin['episode_id'] if merged else ep.episode_id
             ep_meta.update({'workbench/source_episode_id':output_id,'workbench/source_original_episode_id':str(source_ids[0]),'workbench/source_dataset_id':str(dataset_ids[0]),'workbench/source_episode_uid':str(episode_uids[0]),'workbench/source_engine':origin.get('engine') or '', 'workbench/source_parent_dataset_id':origin.get('parent') or '', 'workbench/source_native_alias':origin.get('native_alias'),'workbench/source_split':_split_name(source_catalog,ep) or '', 'workbench/source_start':ep.start,'workbench/source_stop':stop})
-            from .quality import initial_positions
-            from .validation import saturation_for_export
-            ep_meta['workbench/initial_objects_json']=json.dumps(initial_positions(source_catalog,ep),allow_nan=False)
+            ep_meta['workbench/initial_objects_json']=json.dumps(initial_objects,allow_nan=False)
             ep_meta['workbench/task_objects_json']=json.dumps(ep.metadata.get('task_objects',task_object_ids(source_catalog.execution)))
             ep_meta['workbench/source_lineage_json'] = json.dumps(ep.metadata.get('source_lineage'), allow_nan=False)
             ep_meta['workbench/lineage_stage'] = ep.metadata.get('lineage_stage') or source_catalog.execution.get('stage') or ''
             ep_meta['workbench/source_session_id'] = ep.metadata.get('source_session_id') or ep.metadata.get('session_id') or ''
-            ep_meta['workbench/saturation_json'] = json.dumps(saturation_for_export(ep), allow_nan=False)
+            ep_meta['workbench/saturation_json'] = json.dumps(saturation, allow_nan=False)
             ds.meta.save_episode(index,nframes,[task_text],stats,ep_meta)
             if checkpoint:checkpoint()
         write_info(ds.meta.info,ds.root)

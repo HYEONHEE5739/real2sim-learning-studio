@@ -24,9 +24,11 @@ class Params:
  threshold:float=.2
 def metric(sample,*,params):return {'threshold':params.threshold,'tick':sample['tick']}
 class Tracker:
- def __init__(self,p):self.p=p
- def update(self,sample):return SignalValue(sample['tick']>=self.p.threshold,sample['tick'],sample['phase'],{})
-def tracker(*,params,episode):return Tracker(params)
+ def __init__(self,p,dt):self.p=p;self.dt=dt
+ def update(self,sample):
+  assert self.dt==sample['dt_s']
+  return SignalValue(sample['tick']>=self.p.threshold,sample['tick'],sample['phase'],{})
+def tracker(*,params,episode):return Tracker(params,episode['control_dt_s'])
 FUNCTIONS={'contract.metric':FunctionSpec(kind='metrics',stages={'source'},engines={'independent'},params_type=Params,callable=metric),
  'contract.tracker':FunctionSpec(kind='tracker',stages={'source'},engines={'independent'},params_type=Params,callable=tracker,bindings={'source':{'phase':'pre_step'}})}
 ''')
@@ -72,19 +74,18 @@ def test_source_execution_binds_actual_function_parameters_for_every_input_kind(
 
 def test_recorded_isaac_vector_keeps_plan_and_records_actual_declared_metrics_and_signal(tmp_path,monkeypatch,plans):
     import torch
-    from robot_learning_workbench.engines.isaac import source,mdp,state,env_cfg
+    from robot_learning_workbench.engines.isaac import source,mdp,state
     from robot_learning_workbench.generation import mimic
     from robot_learning_workbench.robot.calibration import JOINTS
     from test_native_dataset import execution,episode
     plan=replace(plans(.2),engine='isaac');original=source.collection_steps
-    monkeypatch.setattr(env_cfg,'execution_inputs',lambda *a:{'robot_urdf':tmp_path/'unused.urdf'})
     monkeypatch.setattr(mimic,'bind_kinematics',lambda *a,**k:NS(forward_kinematics=lambda q:np.eye(4)))
     monkeypatch.setattr(source,'initial_state',lambda *a,**k:{'articulation':{},'rigid_object':{}})
     monkeypatch.setattr(state,'restore_episode',lambda *a,**k:None);monkeypatch.setattr(source,'reset_placements',lambda *a,**k:None)
     monkeypatch.setattr(source,'pose_delta_action',lambda *a:torch.zeros(7))
     def sample(env,index,phase,tick,**kwargs):
         return dict(episode_id=kwargs['episode_id'],env_index=index,phase=phase,tick=tick,joint_positions=np.ones(6,np.float32),
-            joint_velocities=np.zeros(6,np.float32),eef_pose=np.eye(4),object_poses={},
+            dt_s=env.step_dt,joint_velocities=np.zeros(6,np.float32),eef_pose=np.eye(4),object_poses={},
             cameras={key:{'rgb':np.zeros((8,8,3),np.uint8)}for key in('side','wrist')})
     monkeypatch.setattr(source,'read_sample',sample)
     class Video:
@@ -101,8 +102,9 @@ def test_recorded_isaac_vector_keeps_plan_and_records_actual_declared_metrics_an
             ep,media,initial,status=result.value
             return ep,{},initial,status  # Codec-only boundary: the real arrays are published.
     monkeypatch.setattr(source,'collection_steps',collect)
-    env=NS(num_envs=2,device='cpu',sim=NS(current_time=0.),cfg=NS(workbench_joint_order=JOINTS,
-        workbench_inputs={'profile':{'robot_base':{'T_world':np.eye(4)}}},workbench_joint_limits_rad=[[-2,2]]*6),
+    env=NS(num_envs=2,device='cpu',step_dt=(1/210)*7,sim=NS(current_time=0.),cfg=NS(workbench_joint_order=JOINTS,
+        workbench_inputs={'robot_urdf':tmp_path/'unused.urdf','profile':{'robot_base':{'T_world':np.eye(4)}}},
+        workbench_joint_limits_rad=[[-2,2]]*6),
         obs_buf={'policy':{key:torch.zeros(2,width)for key,width in [('ee_state',7),('joint_pos',6),('joint_vel',6)]}})
     class Scene(dict):pass
     env.scene=Scene(robot=NS(joint_names=JOINTS,data=NS(joint_pos_target=torch.ones(2,6))));env.scene.env_origins=torch.zeros(2,3)
@@ -131,7 +133,8 @@ def test_single_mujoco_source_records_the_same_task_metrics_and_signals(tmp_path
     root=Path(__file__).resolve().parents[2]
     settings=json.loads((root/'docs/evidence/e01-v8-collision/runtime-inputs.json').read_text());package=Path(settings['package_root'])
     physics=json.loads((package/settings['baseline_metadata']['compiled_physics']['asset_path']).read_text())['objects']
-    cfg=ModelConfig(tuple(settings['initial_joint_rad'][name]for name in JOINTS),('cube_red',),physics)
+    cfg=ModelConfig(tuple(settings['initial_joint_rad'][name]for name in JOINTS),('cube_red',),physics,
+                    physics_timestep_s=1/210,decimation=7)
     model,b=build_model(load_scene(package/'scene.json'),cfg);data=mujoco.MjData(model);restore_episode(model,data,b,None)
     target=data.qpos[list(b.q_indices)].copy();plan=plans(.2)
     with n.NativeRun(tmp_path/'single',{'stage':'source','seed':4})as owner:
@@ -142,3 +145,33 @@ def test_single_mujoco_source_records_the_same_task_metrics_and_signals(tmp_path
     ep=n.load_catalog(owner.root).episodes[0]
     np.testing.assert_array_equal(n.read_array(ep,'metrics/pre_step/metrics/threshold'),[.2]*3)
     np.testing.assert_array_equal(n.read_array(ep,'obs/events/seen').reshape(-1),[0,1,1])
+    assert n.read_array(ep,'obs/policy/joint_vel').shape==(3,6)
+
+
+def test_mujoco_accepts_30_hz_with_a_one_ulp_rounding_difference(plans):
+    from robot_learning_workbench.engines.mujoco.source import resolved_model_config
+
+    settings=dict(initial_joint_rad=[0.]*6,active_object_ids=['cube_red'],object_physics={},
+                  physics_timestep_s=1/210,decimation=7)
+    cfg=resolved_model_config(plans(.2),settings)
+    assert cfg.physics_timestep_s==1/210 and cfg.decimation==7
+    with pytest.raises(ValueError,match='30Hz'):
+        resolved_model_config(plans(.2),{**settings,'physics_timestep_s':1/211})
+
+
+def test_shared_source_contract_keeps_legacy_gripper_units_per_stage(tmp_path, monkeypatch, plans):
+    source = plans(.2)
+    mujoco = _contract(source, 'mujoco', tmp_path, monkeypatch)
+    isaac = _contract(source, 'isaac', tmp_path, monkeypatch)
+    assert mujoco['recording'] == isaac['recording']
+    assert mujoco['recording']['collection_units'] == ['rad'] * 5 + ['fraction']
+    assert mujoco['recording']['joint_targets_role'] == 'applied'
+    assert mujoco['recording']['collection_gripper_projection'] == 'legacy_clipped_fraction'
+
+    downstream = replace(source, stage='datagen')
+    mujoco = _contract(downstream, 'mujoco', tmp_path, monkeypatch)
+    isaac = _contract(downstream, 'isaac', tmp_path, monkeypatch)
+    assert 'collection_gripper_projection' not in mujoco['recording']
+    assert 'collection_gripper_projection' not in isaac['recording']
+    assert {key: value for key, value in mujoco['recording'].items()
+            if not key.startswith('collection_')} == isaac['recording']

@@ -11,6 +11,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 from real2sim_builder.scene import validate, world_pose, local_path
 from ..calibration.geometry import parts
+from ..files import sha
 
 
 def numbers(x):return ' '.join(format(float(v),'.12g') for v in np.asarray(x).ravel())
@@ -137,7 +138,7 @@ def _write_xml(path, root):
 def export_articulation(package):
     """Bake a relocatable base and selectable world-body modules in staging."""
     from scene_contract.objects import spawn_mode
-    from robot_learning_workbench.engines.mujoco.model import ModelConfig
+    from ..native_mujoco.model import ModelConfig
     from .mjcf_articulation import assemble_scene_xml
 
     objects = package.scene['objects']
@@ -203,7 +204,7 @@ def verify_articulation(package, binding):
     from collections.abc import Mapping
     from ..cameras import mujoco_intrinsics
     from scene_contract.objects import spawn_mode
-    from robot_learning_workbench.robot.calibration import JOINTS
+    from scene_contract.so101 import JOINTS
 
     root = package.root
     modules = binding['modules']
@@ -252,29 +253,43 @@ def verify_articulation(package, binding):
                     raise ValueError(f'{path}: {name} does not have exactly one free joint')
 
 
+_COLLISION_SCHEMAS = {
+    'finger_convex_parts': 'so101.finger-convex-parts/1',
+    'contact_pads': 'so101.usd-contact-pads/1',
+}
+
+
+def collision_payload(kind, declaration, resolve, *, schema_error, identity_error, source_error):
+    """Verify a declared collision payload using the caller's ownership resolver."""
+    data = json.loads(resolve(declaration['asset_path']).read_text())
+    if data.get('schema') != _COLLISION_SCHEMAS[kind]:
+        raise ValueError(schema_error)
+    identities = ({row['mesh']: row['source_sha256'] for row in data['meshes']}
+                  if kind == 'finger_convex_parts' else data['source_sha256'])
+    if set(identities) != set(declaration['sources']):
+        raise ValueError(identity_error)
+    for name, expected in identities.items():
+        source = declaration['sources'][name]
+        if source['sha256'] != expected or sha(resolve(source['asset_path'])) != expected:
+            raise ValueError(source_error.format(name=name))
+    return data
+
+
 def load_robot_collision(root,binding):
     """Read SO101 collision inputs strictly from the exported package declaration.
 
     Returns the original offline vertex/contact-pad payloads for the consuming
     engine builder. It never searches ROOT/assets or applies a robot command.
     """
-    import hashlib
-    root=Path(root).resolve();result={}
+    root=Path(root).resolve()
     def local(path):
         p=Path(path)
         if p.is_absolute() or (root/p).resolve().is_relative_to(root) is False:raise ValueError('Collision input escapes package')
         target=root/p
         if not target.is_file():raise ValueError('Missing collision input: '+str(path))
         return target
-    schemas={'finger_convex_parts':'so101.finger-convex-parts/1','contact_pads':'so101.usd-contact-pads/1'}
-    if set(binding)!=set(schemas):raise ValueError('Both Finger Collision and contact pad declarations are required')
-    for kind,schema in schemas.items():
-        declaration=binding[kind];data=json.loads(local(declaration['asset_path']).read_text())
-        if data.get('schema')!=schema:raise ValueError('Unknown collision input schema: '+kind)
-        required={row['mesh']:row['source_sha256'] for row in data['meshes']} if kind=='finger_convex_parts' else data['source_sha256']
-        if set(required)!=set(declaration['sources']):raise ValueError('Collision source identity list mismatch')
-        for name,digest in required.items():
-            source=declaration['sources'][name]
-            if source['sha256']!=digest or hashlib.sha256(local(source['asset_path']).read_bytes()).hexdigest()!=digest:raise ValueError('Collision source changed: '+name)
-        result[kind]=data
-    return result
+    if set(binding)!=set(_COLLISION_SCHEMAS):raise ValueError('Both Finger Collision and contact pad declarations are required')
+    return {kind: collision_payload(
+        kind, binding[kind], local, schema_error='Unknown collision input schema: ' + kind,
+        identity_error='Collision source identity list mismatch', source_error='Collision source changed: {name}',
+    ) for kind in _COLLISION_SCHEMAS}

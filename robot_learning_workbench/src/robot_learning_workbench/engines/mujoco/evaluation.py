@@ -2,10 +2,11 @@
 
 
 from ...attempt_progress import attach_progress, attempt_result_summary
+from ..common import require_evaluation_budget, run_evaluation_attempts
 from pathlib import Path
 import time,resource
 import numpy as np
-from .rendering import camera_rgb
+from .rendering import camera_rgb, episode_renderer, RendererSlot, render_workers
 from ...learning.policy import load_policy,infer,observation_batch,preflight_action,ActionRejected
 from ...data.native import NativeRun,load_catalog,history,resume_to,digest,atomic_json,native_api,DataError
 from robot_learning_workbench.data.recording import add_initial, record_frame
@@ -21,9 +22,9 @@ from ...learning.experiment import write_experiment_manifest
 from ...run import execution_failure
 from ...run import abort_videos
 
-def rollout(plan,model,data,b,kin,policy_bundle,segment,claim,*,events,commands,env_index=0,benchmark=None):
+def rollout(plan,model,data,b,kin,policy_bundle,segment,claim,*,events,commands,env_index=0,benchmark=None,renderer_slot=None):
     """Each recorded pre-step row has one real, accepted physics command."""
-    import mujoco,torch
+    import torch
     from .state import read_sample,snapshot
     from .source import initial_arrays
     from .control import command_target,step
@@ -34,7 +35,7 @@ def rollout(plan,model,data,b,kin,policy_bundle,segment,claim,*,events,commands,
     benchmark = benchmark if benchmark is not None else InferenceBenchmark()
     eid='evaluation-'+str(claim['attempt']);ep=native_api()[0]();ep.seed=claim['seed'];add_initial(ep,initial_arrays(model,data,b))
     initial=snapshot(model,data,b)
-    signals={};trackers=trackers_for(plan,eid,env_index=env_index);state={};videos={};previous=None;latencies=[];tick=0;placed=False;grasp=False
+    signals={};trackers=trackers_for(plan,eid,control_dt_s=float(model.opt.timestep)*b.decimation,env_index=env_index);state={};videos={};previous=None;latencies=[];tick=0;placed=False;grasp=False
     report=dict(env_index=env_index,success=False,category='max_steps',steps=0,first_grasp_post_tick=None,first_placement_post_tick=None,initial_snapshot=initial,policy_reset=True,physics_effect='not_started',recipe_sha256=plan.recipe_sha256)
     controls=dict(paused=False,steps=0,cancelled=False,marks=[],skipped=False)
     def sample(phase,t):
@@ -45,7 +46,7 @@ def rollout(plan,model,data,b,kin,policy_bundle,segment,claim,*,events,commands,
     initial_row={**initial_row,'phase':'episode_start'};update_signals(plan,initial_row,trackers,signals);placed=success_at(plan,initial_row);report.setdefault('declared_metrics',{}).update(metrics(plan,initial_row))
     if placed:report.update(success=True,category='task_success')
     try:
-        with mujoco.Renderer(model,height=480,width=640) as renderer:
+        with episode_renderer(model,b,renderer_slot) as renderer:
             for name in ('side','wrist'):videos[name]=AsyncVideoWriter(segment.folder/(name+'.mp4'),env_index=env_index)
             while tick<report_limit(plan)and not placed:
                 events({'kind':'status','payload':{'episode_id':eid,'env_index':env_index,'tick':tick,'progress':{'applied_steps':tick}}})
@@ -114,7 +115,6 @@ def rollout(plan,model,data,b,kin,policy_bundle,segment,claim,*,events,commands,
 def run(plan,*,events,commands):
     import mujoco
     from ...recipe import verify_prepared_inputs
-    from ...run import StageResult
     from ...generation.mimic import bind_kinematics
     from .source import resolved_model_config,execution_contract,reset_placements
     from .model import build_model
@@ -130,36 +130,33 @@ def run(plan,*,events,commands):
     owner.evaluation_provenance = evaluation_provenance(plan)
     attach_progress(owner, events, plan.effective_settings['execution'].get('num_envs', 1), total_episodes=execution['episodes'])
     benchmark = InferenceBenchmark()
-    summary={};cancelled=False
+    render_slot=RendererSlot(model,b)
     try:
         write_experiment_manifest(plan, policy_record=bundle[3])
+        require_evaluation_budget(owner, execution)
         if plan.effective_settings['execution'].get('num_envs',1)>1:return rollout_parallel(plan,owner,model,b,kin,bundle,execution,events=events,commands=commands,benchmark=benchmark)
-        attempts=history(owner.root)
-        if len(attempts)>=execution['episodes']:raise ValueError('Cumulative evaluation attempts must exceed prior attempts')
-        while len(history(owner.root))<execution['episodes']:
-            number=max((a['attempt'] for a in history(owner.root)),default=0)+1;segment=owner.segment('evaluation-'+str(number));claim=owner.claim_attempt(segment)
-            started=time.perf_counter()
-            try:
-                restore_episode(model,data,b,None);reset_placements(plan, model, data, b)
-            except Exception as error:ep,media,report=None,{},execution_failure(error,phase='reset',steps=0)
-            else:ep,media,report=rollout(plan,model,data,b,kin,bundle,segment,claim,events=events,commands=commands,benchmark=benchmark)
-            fatal=report.pop('_exception',None)
-            report.update(elapsed_s=time.perf_counter()-started,actual_fps=report['steps']/(time.perf_counter()-started))
-            summary=publish_attempt(owner,segment,claim,ep,media,report,events)
-            if fatal is not None:raise fatal
-            if report['category']=='cancelled':cancelled=True;break
-        return StageResult('cancelled' if cancelled else 'completed',(str(owner.root),),len(load_catalog(owner.root).episodes),attempt_result_summary(owner, summary))
+        def reset():
+            restore_episode(model,data,b,None)
+            reset_placements(plan,model,data,b)
+
+        return run_evaluation_attempts(
+            owner, execution, reset=reset, events=events,
+            rollout=lambda segment, claim: rollout(
+                plan,model,data,b,kin,bundle,segment,claim,events=events,commands=commands,
+                benchmark=benchmark,renderer_slot=render_slot),
+        )
     finally:
         try:
-            atomic_json(owner.root/'inference_benchmark.json', benchmark.summary())
+            render_slot.close()
         finally:
-            owner.close()
+            try:atomic_json(owner.root/'inference_benchmark.json', benchmark.summary())
+            finally:owner.close()
 
 
 def rollout_parallel(plan,owner,model,b,kin,bundle,execution,*,events,commands,benchmark=None):
     """Independent policy queues and MjData, one immutable Native publisher."""
     import mujoco
-    from concurrent.futures import ThreadPoolExecutor,wait,FIRST_COMPLETED
+    from concurrent.futures import wait,FIRST_COMPLETED
     from robot_learning_workbench.commands import command_channels
     from robot_learning_workbench.engines.mujoco.source import reset_placements
     from .state import restore_episode
@@ -170,19 +167,19 @@ def rollout_parallel(plan,owner,model,b,kin,bundle,execution,*,events,commands,b
     n=plan.effective_settings['execution']['num_envs'];states=[mujoco.MjData(model) for _ in range(n)]
     bundles=[fork_policy_bundle(bundle) for _ in range(n)];kinematics=[bind_kinematics(execution_urdf(plan.scene),model_sha256=b.urdf_sha256,joint_order=JOINTS) for _ in range(n)]
     polls,send=command_channels(commands,events,n);number=max((a['attempt'] for a in history(owner.root)),default=0);available=list(range(n));pending={};cancelled=False;fatal=None;summary={}
-    def evaluate(i,segment,claim):
+    def evaluate(i,segment,claim,*,renderer_slot):
         started=time.perf_counter()
         try:restore_episode(model,states[i],b,None);placements=reset_placements(plan, model, states[i], b)
         except Exception as error:ep,media,report=None,{},execution_failure(error,phase='reset',steps=0);placements=None
-        else:ep,media,report=rollout(plan,model,states[i],b,kinematics[i],bundles[i],segment,claim,events=send,commands=polls[i],env_index=i,benchmark=benchmark)
+        else:ep,media,report=rollout(plan,model,states[i],b,kinematics[i],bundles[i],segment,claim,events=send,commands=polls[i],env_index=i,benchmark=benchmark,renderer_slot=renderer_slot)
         duration=time.perf_counter()-started;report.update(env_index=i,placements=placements,elapsed_s=duration,actual_fps=report['steps']/duration)
         return ep,media,report
-    with ThreadPoolExecutor(max_workers=n,thread_name_prefix='mujoco-evaluation') as threads:
+    with render_workers(model,b,n,'mujoco-evaluation') as submit:
         try:
             while pending or (available and number<execution['episodes'] and not cancelled and fatal is None):
                 while available and number<execution['episodes'] and not cancelled and fatal is None:
                     i=available.pop(0);number+=1;segment=owner.segment('evaluation-'+str(number));claim=owner.claim_attempt(segment)
-                    pending[threads.submit(evaluate,i,segment,claim)]=(i,segment,claim)
+                    pending[submit(i,evaluate,i,segment,claim)]=(i,segment,claim)
                 if not pending:break
                 done,_=wait(pending,return_when=FIRST_COMPLETED)
                 for future in done:

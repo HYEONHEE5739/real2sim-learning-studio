@@ -81,7 +81,7 @@ def _errors(camera, points, pixels, params):
 
 def align_side(project, scene, context, landmarks, output, *, render=True):
     """Fit 6-DoF in the original Side grid, with frozen q correction and optics."""
-    from robot_learning_workbench.robot.effective_profile import device_side_projection
+    from ..device_calibration import device_side_projection
     from ..rendering import DEFAULT_MUJOCO_RENDERER, configure_if_compatible
 
     output = Path(output)
@@ -253,7 +253,7 @@ def _render_side(project, mode, frames, camera, ids, observed, projected, output
 def main():
     import argparse
     import json
-    from ..agent_workspace import owned_file
+    from ..submission_compiler import owned_file
     from ..project import Project
 
     parser = argparse.ArgumentParser(description=__doc__)

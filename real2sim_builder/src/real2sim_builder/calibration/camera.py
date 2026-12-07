@@ -7,6 +7,7 @@ import numpy as np
 from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 from real2sim_builder.scene import transform, world_pose, frame_world, value
+from ..cameras import CLIP, project_pixels
 from ..editing import PROTECTED
 
 
@@ -29,18 +30,21 @@ def point_world(scene,row,*,allow_partial_model=False):
     return (t@np.r_[point,1])[:3]
 
 
-def project_point(scene,camera,row,*,allow_partial_model=False):
+def project_point(scene,camera,row,*,allow_partial_model=False,minimum_depth=None):
     p=(np.linalg.inv(world_pose(scene,camera))@np.r_[point_world(scene,row,allow_partial_model=allow_partial_model),1])[:3]
-    from ..cameras import project_pixels
+    depth = p[2]
+    if minimum_depth is not None:
+        # Keep trial projections finite without turning an invalid depth into an observable point.
+        p[2] = max(depth, minimum_depth)
     uv=project_pixels(camera,p.reshape(1,3))
-    return uv.ravel(),p[2]
+    return uv.ravel(),depth
 
 
 def landmark_metrics(scene,rows):
     errors=[];behind=0
     for row in rows:
         camera=next(c for c in scene['cameras'] if c['id']==row['camera'])
-        uv,z=project_point(scene,camera,row);actual=np.asarray(row['uv'],float)
+        uv,z=project_point(scene,camera,row,minimum_depth=CLIP[0]);actual=np.asarray(row['uv'],float)
         if actual.shape!=(2,) or not np.isfinite(actual).all():raise ValueError('Invalid pixel landmark')
         errors.append(float(np.linalg.norm(uv-actual)));behind+=int(z<=0)
     return {'count':len(errors),'rmse_px':float(np.sqrt(np.mean(np.square(errors)))) if errors else None,
@@ -174,7 +178,8 @@ def fit_cameras(scene,landmarks):
     for camera in candidate['cameras']:
         if camera['pose']['provenance'] in PROTECTED:continue
         rows=[r for r in landmarks if r['camera']==camera['id'] and r.get('split','train')=='train']
-        if len(rows)<4 or camera['K']['value'] is None:continue
+        if len(rows)<4 or camera['K']['value'] is None or camera['distortion']['value'] is None:continue
+        original_pose = copy.deepcopy(camera['pose'])
         points=np.array([point_world(candidate,r) for r in rows]);uv=np.array([r['uv'] for r in rows],float)
         if np.linalg.matrix_rank(points-points.mean(0))<2:raise ValueError('Camera landmarks are collinear')
         if camera['pose']['value'] is None:
@@ -189,11 +194,15 @@ def fit_cameras(scene,landmarks):
         def residual(x):
             set_pose(x);values=[]
             for row in rows:
-                projected,z=project_point(candidate,camera,row)
-                values.extend(projected-row['uv']);values.append(max(0,.001-z)*1e4)
+                projected,z=project_point(candidate,camera,row,minimum_depth=CLIP[0])
+                values.extend(projected-row['uv']);values.append(max(0,CLIP[0]-z)*1e4)
             return values
         fit=least_squares(residual,seed,bounds=(seed-np.r_[[.25]*3,[.8]*3],seed+np.r_[[.25]*3,[.8]*3]),loss='soft_l1',max_nfev=100)
         set_pose(fit.x)
+        if landmark_metrics(candidate, rows)['behind_camera']:
+            camera['pose']=original_pose
+            report.append({'camera':camera['id'],'decision':'REJECTED','reason':'Camera fit needs positive optical depth'})
+            continue
         if np.linalg.matrix_rank(fit.jac)<6:
             camera['pose']['value']=original.tolist();report.append({'camera':camera['id'],'decision':'NEEDS_MORE_DATA','reason':'camera pose is unobservable'});continue
         camera['pose']['provenance']='optimized';camera['pose']['evidence'].append('bounded least-squares measured-landmark fit')
@@ -211,7 +220,7 @@ def fit_geometry(scene,landmarks):
         camera_ids={r['camera'] for r in rows}
         for camera_id in sorted(camera_ids):
             camera=next(c for c in candidate['cameras'] if c['id']==camera_id)
-            if camera['pose']['value'] is None or camera['K']['value'] is None:continue
+            if any(camera[field]['value'] is None for field in ('pose','K','distortion')):continue
             observed=[r for r in rows if r['camera']==camera_id]
             if len(observed)<4:continue
             points=np.array([r['point_m'] for r in observed],float);uv=np.array([r['uv'] for r in observed],float)
@@ -219,6 +228,7 @@ def fit_geometry(scene,landmarks):
             ok,rvec,tvec=cv2.solvePnP(points,uv,np.asarray(camera['K']['value'],float),np.asarray(camera['distortion']['value'],float),flags=cv2.SOLVEPNP_SQPNP)
             if not ok:continue
             camera_obj=np.eye(4);camera_obj[:3,:3]=cv2.Rodrigues(rvec)[0];camera_obj[:3,3]=tvec.ravel()
+            if np.any(points@camera_obj[2,:3]+camera_obj[2,3]<=0):continue
             parent_obj=np.linalg.inv(frame_world(candidate,obj['frame']))@world_pose(candidate,camera)@camera_obj
             obj['pose']=value(parent_obj.tolist(),'derived',['measured local corners and calibrated pixel observations'])
             report.append({'object':obj['id'],'camera':camera_id,'points':len(observed)})

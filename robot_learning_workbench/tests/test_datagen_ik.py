@@ -123,3 +123,20 @@ def test_native_ik_array_names_dtype_and_units_match_b02():
     assert np.asarray(row['ik_converged']).dtype==np.bool_
     assert np.asarray(row['candidate_joint_rad']).dtype==np.float64
     assert row['command_applied'] and not result.diagnostics['command_applied']
+
+
+def test_dls_iterations_do_not_resolve_fixed_joint_names(monkeypatch):
+    path, sha = model_input()
+    kin = mimic.bind_kinematics(path, model_sha256=sha, joint_order=JOINTS)
+    seed = np.zeros(5)
+    target = kin.forward_kinematics(np.array([0.25, -0.27, 0.18, -0.23, 0.37]))
+    expected = kin.inverse_kinematics(seed, target, orientation_weight=0.2)
+    assert expected[2]['iterations'] > 1
+
+    def unexpected(*_):
+        pytest.fail('IK iterations must not look up fixed joint names')
+
+    monkeypatch.setattr(type(kin.model), 'getJointId', unexpected)
+    actual = kin.inverse_kinematics(seed, target, orientation_weight=0.2)
+    np.testing.assert_array_equal(actual[0], expected[0])
+    assert actual[1:] == expected[1:]

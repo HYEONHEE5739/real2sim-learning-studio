@@ -6,6 +6,15 @@ import math
 from pathlib import Path
 from statistics import median
 
+if __package__:
+    from ..output_paths import new_output
+else:
+    # ROS scripts also run directly under system Python with only this folder on sys.path.
+    from runpy import run_path
+
+    new_output = run_path(str(Path(__file__).resolve().parents[1]/'output_paths.py'))['new_output']
+
+
 SCHEMA = 'workbench.ros2-episode/1'
 JOINTS = ('shoulder_pan', 'shoulder_lift', 'elbow_flex', 'wrist_flex', 'wrist_roll', 'gripper')
 CAMERAS = ('side', 'wrist')
@@ -68,16 +77,6 @@ def timing_report(rows, stream, observed, *, tolerance_ns):
                 median_signed_skew_ms=median(skew) / 1e6 if skew else None,
                 p95_abs_skew_ms=absolute_ms[math.ceil(.95 * len(skew))-1] if skew else None,
                 max_abs_skew_ms=max(absolute_ms, default=None), out_of_tolerance=outliers)
-
-
-def new_output(path, *protected):
-    """Reject existing outputs and destinations under immutable inputs."""
-    out = Path(path).resolve()
-    if out.exists() or Path(path).is_symlink():
-        raise ValueError(f'New output path required: {out}')
-    if any(out.is_relative_to(Path(root).resolve()) for root in protected):
-        raise ValueError(f'Output is inside an input: {out}')
-    return out
 
 
 def validate_header(header):

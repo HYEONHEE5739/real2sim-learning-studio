@@ -48,10 +48,13 @@ def apply_joint_targets(env,targets):
 def validate_post_state(env):
     """Reject nonfinite live state after application; never claim not_applied."""
     import torch
+    finite = []
     for asset in (*env.scene.articulations.values(),*env.scene.rigid_objects.values()):
         values=[asset.data.root_state_w]
         if hasattr(asset.data,'joint_pos'):values.extend((asset.data.joint_pos,asset.data.joint_vel))
-        if any(not torch.isfinite(value).all() for value in values):raise RuntimeError('Nonfinite Isaac physics state after command; effect unknown')
+        finite.extend(torch.isfinite(value).all() for value in values)
+    if finite and not torch.stack(finite).all():
+        raise RuntimeError('Nonfinite Isaac physics state after command; effect unknown')
 
 
 def advance_streams(env,streams,ready,*,pause_check=None,delivery_ms=None):

@@ -95,6 +95,46 @@ def test_native_mujoco_removes_optional_bodies_instead_of_only_hiding_them(tmp_p
     assert path.read_bytes()==before
 
 
+@pytest.mark.parametrize('blue_is_spawned', [False, True])
+def test_isaac_reset_collides_only_with_present_optional_objects(monkeypatch, blue_is_spawned):
+    import numpy as np
+    import torch
+    from test_reset_spawn_batch import contact_batch
+    from robot_learning_workbench.engines.isaac import source, state
+    from robot_learning_workbench.tasks.registry import TaskError
+
+    # Red targets the authored pose of optional blue, which only exists if spawned.
+    plan, _, _, _ = contact_batch((.1, 0.))
+    plan.object_order = ('red',)
+    red = plan.function_bindings['objects.red.placement']
+    red.name = 'placement.surface_fixed_xy'
+    red.request_fields = {'xy_m': (0., 0.)}
+    ids = ('red', 'blue') if blue_is_spawned else ('red',)
+    env = SimpleNamespace(
+        scene=SimpleNamespace(env_origins=torch.zeros((1, 3))),
+        cfg=SimpleNamespace(workbench_inputs={'active_object_ids': ids, 'compiled_physics': {'objects': {
+            name: {'collision': True} for name in plan.scene.scene['objects']
+        }}}),
+    )
+    poses = {'red': (-.12, 0., .022), 'blue': (0., 0., .022)}
+    initial = {'rigid_object': {
+        name: {'root_pose': np.array([[*poses[name], 1., 0., 0., 0.]]), 'root_velocity': np.zeros((1, 6))}
+        for name in ids
+    }}
+    writes = []
+    monkeypatch.setattr(source, 'initial_state', lambda *args: writes[-1] if writes else initial)
+    monkeypatch.setattr(state, 'restore_episode', lambda _env, _ids, payload, **_: writes.append(payload))
+
+    if blue_is_spawned:
+        with pytest.raises(TaskError, match='center_distance_below_minimum'):
+            source.reset_placements(plan, env)
+        assert not writes
+    else:
+        records = source.reset_placements(plan, env)
+        assert set(writes[0]['rigid_object']) == {'red'}
+        np.testing.assert_allclose(np.asarray(records['red']['observed_world_pose'])[:3, 3], [0., 0., .022])
+
+
 def test_task_distribution_survives_lerobot_conversion_without_native_file_access(tmp_path):
     import numpy as np,torch,shutil
     from robot_learning_workbench.data.lerobot import materialize

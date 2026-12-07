@@ -3,6 +3,7 @@
 https://github.com/huggingface/lerobot/blob/v0.4.1/src/lerobot/scripts/lerobot_train.py
 """
 import math,os,sys,re,time,subprocess,signal
+from decimal import Decimal
 from pathlib import Path
 from ..data.native import DataError,atomic_json,load_catalog,DatasetIdentity,read_json
 from ..data.lerobot import _pinned,control_contract
@@ -67,8 +68,8 @@ def training_command(plan) -> tuple[list[str],dict]:
         root=Path(plan.resolved_inputs['checkpoint']['path']);record=checkpoint_record(root)
         if record['dataset_identity']!=vars(load_catalog(dataset).identity):raise DataError('RESUME_INCOMPATIBLE','dataset','Dataset identity differs from checkpoint')
         if config['policy']['type']=='smolvla':
-            from .smol_compat import identity
-            if record.get('smol_compatibility')!=identity():raise DataError('RESUME_INCOMPATIBLE','smol_compatibility','Pinned loss patch identity differs or missing')
+            from .smol_compat import matches_identity
+            if not matches_identity(record.get('smol_compatibility')):raise DataError('RESUME_INCOMPATIBLE','smol_compatibility','Pinned loss patch identity differs or missing')
         if not _resume_config_matches(record['config'],config,resolved=record.get('resolved_config'),checkpoint=root):raise DataError('RESUME_INCOMPATIBLE','config','Only cumulative steps/new output/resume and official defaults may change')
         if config['steps']<=record['step']:raise DataError('RESUME_INCOMPATIBLE','steps','New cumulative step target required')
         args[-1]='--config_path='+str(root/'pretrained_model/train_config.json')
@@ -111,49 +112,76 @@ def stop_child(process) -> int:
 
 
 _STEP_SCALES = {suffix: 1000 ** power for power, suffix in enumerate('KMBTQ', 1)}
+_STEP_ENTRY = re.compile(r'\bstep:(\d[\d,]*(?:(?:\.\d+)?[KMBTQ])?)[ \t]+([^\n]*?\b(?:loss|grdn):[^\n]*)', re.I)
+_LOSS = re.compile(r'\bloss:(\S+)', re.I)
+_NONFINITE = re.compile(r'\b(?:loss|grdn):[+-]?(?:nan|inf(?:inity)?)\b', re.I)
+
+
+def _cadence_steps(entries,log_freq,initial_step):
+    if type(log_freq) is not int or log_freq<=0 or type(initial_step) is not int or initial_step<0:
+        return []
+    first=(initial_step//log_freq+1)*log_freq
+    steps=[first+index*log_freq for index in range(len(entries))]
+    for (label,_),step in zip(entries,steps):
+        scale=_STEP_SCALES.get(label[-1].upper())
+        if scale:
+            number=label[:-1].replace(',','')
+            precision=len(number.partition('.')[2])
+            matches=scale<=step<1000*scale and float(number)==round(step/scale,precision)
+        else:
+            matches=label.replace(',','')==str(step)
+        if not matches:return []
+    return steps
+
+
+def _displayed_step(label,*,conservative=False):
+    scale=_STEP_SCALES.get(label[-1].upper())
+    if scale is None:return int(label.replace(',',''))
+    number=label[:-1].replace(',','')
+    step=Decimal(number)*scale
+    if conservative:
+        precision=len(number.partition('.')[2])
+        half_label_unit=Decimal(scale).scaleb(-precision)/2
+        return max(scale,math.ceil(step-half_label_unit))
+    return int(step)
 
 
 def parse_metrics(text: str, *, log_freq: int | None = None, initial_step: int = 0) -> list[dict]:
     """Recover exact steps from a complete log when its labels agree with the saved cadence."""
-    entries = re.findall(r'\bstep:(\d[\d,]*(?:\.\d+)?[KMBTQ]?)\s+[^\n]*?\bloss:(\S+)', text)
-    steps = []
-    if type(log_freq) is int and log_freq > 0 and type(initial_step) is int and initial_step >= 0:
-        first = (initial_step // log_freq + 1) * log_freq
-        steps = [first + index * log_freq for index in range(len(entries))]
-        for (label, _), step in zip(entries, steps):
-            scale = _STEP_SCALES.get(label[-1])
-            if scale:
-                number = label[:-1]
-                precision = len(number.partition('.')[2])
-                matches = scale <= step < 1000 * scale and float(number.replace(',', '')) == round(step / scale, precision)
-            else:
-                matches = label.replace(',', '') == str(step)
-            if not matches:
-                steps = []
-                break
+    return metrics_from_entries(loss_log_entries(text), log_freq=log_freq, initial_step=initial_step)
 
+
+def loss_log_entries(text: str) -> list[tuple[str, str]]:
+    return _STEP_ENTRY.findall(text)
+
+
+def metrics_from_entries(entries, *, log_freq=None, initial_step=0) -> list[dict]:
+    steps = _cadence_steps(entries,log_freq,initial_step)
     metrics = []
-    for index, (label, value) in enumerate(entries):
+    for index, (label, fields) in enumerate(entries):
+        match=_LOSS.search(fields)
+        if not match:continue
         try:
-            loss = float(value)
+            loss = float(match[1])
             if not math.isfinite(loss):
                 continue
-            scale = _STEP_SCALES.get(label[-1])
             if steps:
                 metrics.append({'step': steps[index], 'loss': loss})
-            elif scale:
-                metrics.append({'step': int(float(label[:-1].replace(',', '')) * scale), 'loss': loss, 'approximate': True})
             else:
-                metrics.append({'step': int(label.replace(',', '')), 'loss': loss})
+                point={'step':_displayed_step(label),'loss':loss}
+                if label[-1].upper() in _STEP_SCALES:point['approximate']=True
+                metrics.append(point)
         except (ValueError, OverflowError):
             continue
     return metrics
 
 
-def read_training_metrics(output: Path, *, text: str | None = None) -> list[dict]:
-    if text is None:
-        log = output.with_name(output.name + '.official.log')
-        text = log.read_text(errors='replace')
+def read_training_metrics(output: Path, *, text: str | None = None, entries=None) -> list[dict]:
+    if entries is None:
+        if text is None:
+            log = output.with_name(output.name + '.official.log')
+            text = log.read_text(errors='replace')
+        entries = loss_log_entries(text)
     try:
         config = read_json(output.with_name(output.name + '.training-intent.json'))['config']
         log_freq = config['log_freq']
@@ -162,13 +190,16 @@ def read_training_metrics(output: Path, *, text: str | None = None) -> list[dict
             state = output.with_name(output.name + '.resume-input') / 'training_state/training_step.json'
             initial_step = read_json(state)['step']
     except (ValueError, TypeError, KeyError, AttributeError):
-        return parse_metrics(text)
-    return parse_metrics(text, log_freq=log_freq, initial_step=initial_step)
+        return metrics_from_entries(entries)
+    return metrics_from_entries(entries, log_freq=log_freq, initial_step=initial_step)
 
 
-def nonfinite_step(text: str) -> int|None:
-    steps=[int(s.replace(',','')) for s in re.findall(r'step:([\d,]+)[^\n]*(?:loss|grdn):(?:nan|[+-]?inf)\b',text,re.I)]
-    return min(steps) if steps else None
+def nonfinite_step(text: str,*,log_freq=None,initial_step=0,conservative=False) -> int|None:
+    entries=_STEP_ENTRY.findall(text)
+    steps=_cadence_steps(entries,log_freq,initial_step)
+    bad=[steps[index] if steps else _displayed_step(label,conservative=conservative)
+         for index,(label,fields) in enumerate(entries) if _NONFINITE.search(fields)]
+    return min(bad,default=None)
 
 
 def train(plan,*,events,commands):
@@ -189,11 +220,17 @@ def train(plan,*,events,commands):
     atomic_json(intent,{'argv':args,'config':config,'resolved_config':resolved,'recipe_sha256':plan.recipe_sha256,'dataset':dict(plan.resolved_inputs['dataset'])},exclusive=True)
     env=os.environ.copy();env.update(HF_HUB_OFFLINE='1',HF_DATASETS_OFFLINE='1',TRANSFORMERS_OFFLINE='1',WANDB_MODE='disabled',TOKENIZERS_PARALLELISM='false')
     if config['policy'].get('device')=='cpu':env['ACCELERATE_USE_CPU']='true'
-    cancelled=False;offset=0;metrics=[];nonfinite=False;checkpoints=[];peak_rss_kib=0;started=time.perf_counter()
-    def seal_finished(maximum=None):
-        folders=(plan.output_path/'checkpoints');last=folders/'last'
-        if not last.is_symlink():return
-        cutoff=last.resolve()
+    cancelled=False;offset=0;pending=b'';nonfinite=False;checkpoints=[];peak_rss_kib=0;started=time.perf_counter()
+    folders=plan.output_path/'checkpoints';last=folders/'last'
+    initial_step=0
+    if config.get('resume'):
+        initial_step=read_json(config_path.parents[1]/'training_state/training_step.json')['step']
+
+    def completed_checkpoint():
+        return last.resolve() if last.is_symlink() else None
+
+    def seal_finished(cutoff,maximum=None):
+        if cutoff is None:return
         for folder in sorted(folders.glob('[0-9]*')):
             if folder.name>cutoff.name or (maximum is not None and int(folder.name)>maximum) or (folder/'workbench-checkpoint.json').exists():continue
             record=seal_checkpoint(folder,dataset=plan.resolved_inputs['dataset']['path'],config=config,recipe_sha256=plan.recipe_sha256,expected_dataset=dataset_identity,resolved_config=resolved)
@@ -207,16 +244,19 @@ def train(plan,*,events,commands):
                         cancelled=True
                         events({'kind':'command_ack','payload':{'command_id':command['command_id'],'status':'completed'}})
                 if cancelled:break
-                with log.open('r',errors='replace') as reader:
-                    reader.seek(offset);chunk=reader.read();offset=reader.tell()
+                # The official Trainer logs before publishing its last checkpoint.
+                cutoff=completed_checkpoint()
+                with log.open('rb') as reader:
+                    reader.seek(offset)
+                    complete,_,pending=(pending+reader.read()).rpartition(b'\n')
+                    offset=reader.tell()
+                chunk=complete.decode(errors='replace')
                 if chunk:
-                    if re.search(r'\b(?:loss|grdn):(?:nan|[+-]?inf)\b',chunk,re.I):
+                    if _NONFINITE.search(chunk):
                         nonfinite=True
-                        bad=nonfinite_step(chunk)
-                        if bad is not None:seal_finished(maximum=bad-1)
                         break
                     events({'kind':'log','payload':{'level':'info','message':chunk[-16000:]}})
-                seal_finished()
+                if not pending:seal_finished(cutoff)
                 try:
                     match=re.search(r'VmHWM:\s+(\d+)',Path(f'/proc/{process.pid}/status').read_text())
                     if match:peak_rss_kib=max(peak_rss_kib,int(match[1]))
@@ -228,10 +268,10 @@ def train(plan,*,events,commands):
                 stop_child(process)
     text=log.read_text(errors='replace')
     metrics=read_training_metrics(plan.output_path,text=text)
-    nonfinite=nonfinite or bool(re.search(r'\b(?:loss|grdn):(?:nan|[+-]?inf)\b',text,re.I))
+    nonfinite=nonfinite or bool(_NONFINITE.search(text))
     if nonfinite:
-        bad=nonfinite_step(text)
-        if bad is not None:seal_finished(maximum=bad-1)
+        bad=nonfinite_step(text,log_freq=resolved['log_freq'],initial_step=initial_step,conservative=True)
+        if bad is not None:seal_finished(completed_checkpoint(),maximum=bad-1)
         if plan.output_path.exists():
             write_experiment_manifest(plan, dataset=dataset, training_config=resolved, checkpoints=checkpoints)
         raise DataError('TRAIN_NONFINITE','loss','Nonfinite official metric; previously sealed finite checkpoints preserved',effect='unknown')

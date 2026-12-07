@@ -4,11 +4,13 @@ from pathlib import Path
 import uuid
 import time
 from PyQt6.QtCore import Qt,QTimer,QUrl,QProcess
-from PyQt6.QtGui import QImage,QPixmap,QDesktopServices
+from PyQt6.QtGui import QPixmap,QDesktopServices
 from PyQt6.QtWidgets import QWidget,QVBoxLayout,QHBoxLayout,QLabel,QPushButton,QFileDialog,QComboBox,QSpinBox,QPlainTextEdit,QGridLayout,QSplitter,QScrollArea,QDialog,QProgressBar,QTreeWidget,QTreeWidgetItem
 from .pipeline_settings import PipelineSettings
+from .view import ppm_image
 from .jobs import BackendJob
 from .operations import run_outcome
+from ..run_view import exit_record_pending, fresh_preview_frames
 
 
 class WorkflowPage(QWidget):
@@ -19,7 +21,8 @@ class WorkflowPage(QWidget):
         from .view import LiveCameraView
         self.setStyleSheet(STYLE)
         self.stage=stage;self.workspace=Path(getattr(parent,'workspace',Path.cwd())).resolve();self.backend_python=python;self.modules=str(modules)
-        self.handle=None;self.pending_step_id=None;self.after_seq=0;self.request_id=None;self.ready=None;self.busy=False;self.stop_requested=False;self.cancel_command_id=None;self.cancel_queued=False;self.start_after_prepare=False;self.execution={};self.dataset_state='미확인';self.owned_runs=set()
+        self.handle=None;self.after_seq=0;self.request_id=None;self.ready=None;self.busy=False;self.stop_requested=False;self.cancel_command_id=None;self.cancel_queued=False;self.start_after_prepare=False;self.execution={};self.dataset_state='미확인';self.owned_runs=set()
+        self.reset_frame_context()
         titles={'annotation':'Annotation','datagen':'Mimic / Datagen','train':'모델 학습','hub_download':'Hub 다운로드','hub_upload':'Hub 업로드','simulation_evaluation':'Sim 평가','offline_validation':'Offline Validation','real_evaluation':'Real Evaluation'}
         self.heading=QLabel(titles[stage]);self.heading.setObjectName('dashboardTitle');self.heading.hide()
         outer=QVBoxLayout(self);outer.setContentsMargins(0,0,0,0);outer.setSpacing(4)
@@ -79,7 +82,8 @@ class WorkflowPage(QWidget):
         self.log=QPlainTextEdit();self.log.setObjectName('console');self.log.setReadOnly(True);self.log.setMaximumBlockCount(1000);log_box.addWidget(self.log)
         self.media_splitter.setStretchFactor(0,3);self.media_splitter.setStretchFactor(1,1);self.media_splitter.setSizes([560,126])
         self.job=BackendJob(python,self);self.job.finished.connect(self.job_finished);self.job.log.connect(self.log.appendPlainText);self.operation=None
-        self.timer=QTimer(self);self.timer.timeout.connect(self.poll);self.timer.start(34);self.generations={}
+        self.timer=QTimer(self);self.timer.setInterval(34);self.timer.timeout.connect(self.poll);self.generations={}
+        self.exit_deadline=None
         self.settings.changed.connect(self.invalidate);self.settings.error.connect(self.show_error);self.settings.apply_requested.connect(self.apply_script)
         if stage=='train':
             button=QPushButton('공식 Training JSON 편집');self.settings.layout().insertWidget(self.settings.layout().indexOf(self.settings.yaml_button),button)
@@ -91,7 +95,11 @@ class WorkflowPage(QWidget):
 
     def edit_training_json(self):
         from .training_json import TrainingJsonDialog
-        dialog=TrainingJsonDialog(self);dialog.exec()
+        dialog=TrainingJsonDialog(self)
+        try:
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
 
     def show_error(self,message):
         self.state.setText(message);self.log.appendPlainText(message)
@@ -175,7 +183,7 @@ class WorkflowPage(QWidget):
         if self.stage!='train':return
         if not hasattr(self,'loss_dialog'):
             self.loss_dialog=QDialog(self);self.loss_dialog.setWindowTitle('학습 Loss · 공식 로그');self.loss_dialog.resize(1000,600);QVBoxLayout(self.loss_dialog).addWidget(self.loss_chart)
-        self.loss_chart.refresh()
+        self.loss_chart.refresh(force=True)
         self.loss_chart.show();self.loss_dialog.show();self.loss_dialog.raise_()
 
     def hideEvent(self,event):
@@ -189,19 +197,64 @@ class WorkflowPage(QWidget):
         self.generations.clear()
         for label in self.previews.values():label.clear()
 
+    def reset_frame_context(self):
+        self.context = {}
+        self.env_contexts = {}
+        self.pending_step_id = None
+        self.pending_step_target = None
+
+    def frame_context(self, index):
+        return self.env_contexts.get(index, self.context if self.context.get('env_index') == index else {})
+
+    def update_frame_context(self, payload):
+        frame = {key: payload[key] for key in ('episode_id', 'env_index', 'tick') if key in payload}
+        if not frame:
+            return
+        if 'env_index' in frame:
+            index = frame['env_index']
+            context = self.env_contexts.setdefault(index, self.frame_context(index))
+        elif 'env_index' not in self.context:
+            context = self.context
+        else:
+            return
+        if 'episode_id' in frame and frame['episode_id'] != context.get('episode_id'):
+            context.pop('tick', None)
+        if 'tick' in frame:
+            frame['tick'] = max(frame['tick'], context.get('tick', -1))
+        context.update(frame)
+        self.context = context
+
+    def finish_step(self, payload):
+        if (payload.get('command_id') != self.pending_step_id or
+                payload.get('status') not in ('completed', 'rejected')):
+            return
+        target = self.pending_step_target
+        self.pending_step_id = self.pending_step_target = None
+        tick = payload.get('applied_tick')
+        if target is None or payload['status'] != 'completed' or type(tick) is not int:
+            return
+        index, episode = target
+        context = self.frame_context(index)
+        if context.get('episode_id') == episode:
+            context['tick'] = max(tick, context.get('tick', -1))
+
     def command(self,kind):
         if not self.handle or not self.active()or self.stop_requested:return
         if kind=='step'and self.pending_step_id:return
-        if kind=='mark' and not 0<self.mark_frame.value()<=getattr(self,'env_contexts',{}).get(self.preview_env.value(),getattr(self,'context',{})).get('tick',-1):
+        index = self.preview_env.value()
+        context = self.frame_context(index)
+        if kind=='mark' and not (context.get('episode_id') and 0<self.mark_frame.value()<=context.get('tick',-1)):
             self.log.appendPlainText('아직 재생하지 않은 frame은 표시할 수 없습니다');return
         from ..run import RunHandle,send_command
         payload={'count':1} if kind=='step' else ({'event':self.mark_event.currentText().strip(),'frame':self.mark_frame.value()} if kind=='mark' else ({'reason':'user'} if kind=='skip' else {}))
         try:
-            h=self.handle;context=getattr(self,'env_contexts',{}).get(self.preview_env.value(),getattr(self,'context',{}));command={'command_id':uuid.uuid4().hex,'kind':kind,'payload':payload}
-            if 'episode_id' in context:command.update(episode_id=context['episode_id'],env_index=self.preview_env.value())
+            h=self.handle;command={'command_id':uuid.uuid4().hex,'kind':kind,'payload':payload}
+            if 'episode_id' in context:command.update(episode_id=context['episode_id'],env_index=index)
             receipt=send_command(RunHandle(h['run_id'],h['request_id'],Path(h['run_dir'])),command)
             if kind=='step'and receipt.status not in ('completed','rejected'):
-                self.pending_step_id=command['command_id'];self.commands['step'].setEnabled(False)
+                self.pending_step_id=command['command_id']
+                self.pending_step_target=(index, context['episode_id']) if 'episode_id' in context else None
+                self.commands['step'].setEnabled(False)
             self.log.appendPlainText(kind+' 요청: '+receipt.status+' · 실제 적용 ACK는 로그로 확인')
         except Exception as error:self.log.appendPlainText(str(error))
 
@@ -221,9 +274,11 @@ class WorkflowPage(QWidget):
             if(doc.base_dir/doc.spec.output['directory']).resolve()!=req.output_path.resolve():raise ValueError('저장된 Run 출력 identity가 다릅니다.')
             status=read_status(path)
             self.observed_status=status.status
-            self.ready=None;self.pending_step_id=None;self.stop_requested=status.phase=='stopping';self.cancel_command_id=None;self.cancel_queued=self.stop_requested
+            self.ready=None;self.stop_requested=status.phase=='stopping';self.cancel_command_id=None;self.cancel_queued=self.stop_requested
             self.settings.restore_run_script(raw,doc.base_dir,snapshot);self.sync_execution(self.editor.data())
-            self.context={};self.env_contexts={};self.handle={'run_id':wire.run_id,'request_id':req.request_id,'run_dir':str(path),'output_path':str(req.output_path)};self.after_seq=0;self.generations.clear()
+            self.reset_frame_context()
+            self.handle={'run_id':wire.run_id,'request_id':req.request_id,'run_dir':str(path),'output_path':str(req.output_path)};self.after_seq=0;self.generations.clear()
+            self.exit_deadline=None;self.timer.start(34)
             self.saved_attempt_progress = {}
             if self.loss_chart:self.loss_chart.set_output(req.output_path)
             self.state.setText('기존 Run · '+status.status);self.buttons();self.poll()
@@ -231,7 +286,7 @@ class WorkflowPage(QWidget):
     def active(self):
         if self.busy or self.handle is None:return self.busy
         from ..run import read_status
-        from real2sim_builder.files import CATALOG_ERRORS
+        from .builder_facade import CATALOG_ERRORS
         try:
             self.observed_status=read_status(self.handle['run_dir']).status
         except CATALOG_ERRORS:
@@ -267,7 +322,8 @@ class WorkflowPage(QWidget):
             if not data.get('execution',{}).get('confirm_upload'):self.show_error('업로드할 Script의 confirm_upload: true를 저장 및 적용하세요.');return
             if QMessageBox.question(self,'Hub 업로드',str(data['inputs'].get('artifact',''))+' → '+str(data['inputs'].get('repo_id',''))+'\n이 Script로 업로드할까요?',QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes:return
         for name,label in self.previews.items():label.clear();label.setText(name+' · 새 Run 대기')
-        self.handle=None;self.context={};self.env_contexts={};self.after_seq=0;self.generations.clear()
+        self.reset_frame_context()
+        self.handle=None;self.after_seq=0;self.generations.clear()
         if self.loss_chart:self.loss_chart.set_output(None)
         if self.env_progress is not None:
             self.show_attempt_progress({})
@@ -281,8 +337,13 @@ class WorkflowPage(QWidget):
     def job_finished(self,response):
         self.busy=False
         if self.operation=='terminal_catalog':self.dataset_state='저장 검증 통과' if response.get('ok') else '저장 검증 실패: '+response.get('error',{}).get('message','오류')
+        if self.operation=='terminal_hardware' and not response.get('ok'):
+            self.dataset_state='실물 결과 검증 실패: '+response.get('error',{}).get('message','오류')
         if not response.get('ok'):
-            self.ready=None;self.operation=None;self.start_after_prepare=False;self.state.setText(response.get('error',{}).get('message','Backend 오류'));self.buttons();return
+            terminal_check=self.operation in ('terminal_hardware','terminal_catalog')
+            self.ready=None;self.operation=None;self.start_after_prepare=False;self.state.setText(response.get('error',{}).get('message','Backend 오류'));self.buttons()
+            if terminal_check:self.poll()
+            return
         data=response['result']
         if self.operation=='prepare':
             import hashlib
@@ -314,7 +375,9 @@ class WorkflowPage(QWidget):
                 summary = self.saved_attempt_progress['summary']
                 summary['total_episodes'] = summary['attempts']
         elif self.operation=='start':
-            self.handle=data;self.observed_status=None;self.pending_step_id=None;self.context={};self.env_contexts={};self.owned_runs.add(data['run_dir']);self.dataset_state='미확인';self.after_seq=0;self.generations.clear();self.operation=None
+            self.reset_frame_context()
+            self.handle=data;self.observed_status=None;self.owned_runs.add(data['run_dir']);self.dataset_state='미확인';self.after_seq=0;self.generations.clear();self.operation=None
+            self.exit_deadline=None;self.timer.start(34)
             if self.loss_chart:self.loss_chart.set_output(data['output_path'])
             if self.stop_requested:self.send_cancel()
             elif getattr(self, 'policy_approval_pending', False):
@@ -330,7 +393,9 @@ class WorkflowPage(QWidget):
                     self.cancel_run()
                     self.show_error('운영자 승인 전달 실패 · '+str(error))
             else:self.state.setText('worker 실행 중')
+        terminal_check=self.operation=='terminal_catalog'
         self.operation=None;self.buttons()
+        if terminal_check:self.poll()
     def cancel_run(self):
         self.stop_requested=True;self.start_after_prepare=False
         if self.busy and self.operation in('prepare','start'):
@@ -347,26 +412,46 @@ class WorkflowPage(QWidget):
             receipt=send_command(RunHandle(h['run_id'],h['request_id'],Path(h['run_dir'])),{'command_id':self.cancel_command_id,'kind':'cancel','payload':{}})
             self.cancel_queued=True;self.state.setText('취소 요청 '+receipt.status+' · 실제 종료를 기다립니다')
         except Exception as error:self.show_error('취소 전달 실패 · 다시 중단을 눌러 재시도하세요: '+str(error))
+
+    def verify_terminal_output(self):
+        if self.busy or getattr(self,'_verified_terminal',None)==self.handle['run_id']:
+            return
+        output=Path(self.handle['output_path'])
+        if self.stage=='real_evaluation' and (output/'hardware-report.json').is_file():
+            operation,command='terminal_hardware','hardware_result'
+        elif self.stage in ('annotation','datagen','simulation_evaluation') or (
+                self.stage=='real_evaluation' and (output/'run.json').is_file()):
+            operation,command='terminal_catalog','catalog'
+        else:
+            return
+        self._verified_terminal=self.handle['run_id']
+        self.operation=operation
+        self.busy=True
+        try:
+            self.job.start(command,path=str(output))
+        except (OSError, RuntimeError, ValueError) as error:
+            self.job_finished({'ok':False,'error':{'message':str(error)}})
+            self.log.appendPlainText(self.dataset_state)
+
     def poll(self):
-        if not self.handle or self.operation in('prepare','start'):return
-        from ..run import read_status,read_events,read_preview_frame
+        if not self.handle:
+            self.timer.stop();return
+        if self.operation in('prepare','start'):return
+        from ..run import read_status,read_events
         try:
             record=json.loads((Path(self.handle['run_dir'])/'run.json').read_text());status=read_status(self.handle['run_dir'])
             self.observed_status=status.status
-            if self.loss_chart and self.loss_chart.isVisible():self.loss_chart.refresh()
+            if self.loss_chart and self.loss_chart.isVisible():self.loss_chart.refresh(force=status.phase=='terminal')
             page=read_events(self.handle['run_dir'],self.after_seq,100);self.after_seq=page.next_seq
             for event in page.items:
                 payload=event['payload']
                 if event['kind']=='log':
                     self.log.appendPlainText(payload.get('message',''))
                 if event['kind']=='status':
-                    self.context=payload
-                    if 'env_index' in payload:
-                        if not hasattr(self,'env_contexts'):self.env_contexts={}
-                        self.env_contexts[payload['env_index']]=payload
+                    self.update_frame_context(payload)
                 if event['kind']=='command_ack':
                     self.log.appendPlainText('실제 명령 ACK · '+json.dumps(payload,ensure_ascii=False))
-                    if payload.get('command_id')==self.pending_step_id and payload.get('status')in ('completed','rejected'):self.pending_step_id=None
+                    self.finish_step(payload)
                 if event['kind']=='error':self.log.appendPlainText(json.dumps(payload,ensure_ascii=False))
             outcome=run_outcome({**record,'status':status.status,'exit_code':status.exit_code,'process_error':status.process_error});self.outcome=outcome
             terminal=outcome['worker_finished']or status.status=='unknown';self.progress_bar.setRange(0,1 if terminal else 0);self.progress_bar.setValue(1 if status.status=='completed'else 0);self.progress_bar.setFormat('Worker '+status.status)
@@ -378,16 +463,24 @@ class WorkflowPage(QWidget):
             observed_frames=(record.get('attempt_summary') or {}).get('frames', (record.get('progress') or {}).get('measured_frames'))
             if self.stage=='real_evaluation' and observed_frames is not None:
                 self.progress_text.setText(f'관측 {observed_frames} 프레임')
-            for kind,button in self.commands.items():button.setEnabled(not self.stop_requested and not outcome['worker_finished'] and status.status!='unknown' and (kind!='step' or self.pending_step_id is None and (self.engine.currentText()!='isaaclab' or int(self.execution.get('env_num',self.execution.get('num_envs',1)))==1)) and (kind!='mark' or (self.execution.get('mode')=='manual' and self.mark_frame.value()<=getattr(self,'env_contexts',{}).get(self.preview_env.value(),getattr(self,'context',{})).get('tick',-1))))
+            context = self.frame_context(self.preview_env.value())
+            controls_enabled = not self.stop_requested and not outcome['worker_finished'] and status.status!='unknown'
+            for kind, button in self.commands.items():
+                enabled = controls_enabled
+                if kind == 'step':
+                    vector = self.engine.currentText() == 'isaaclab' and int(self.execution.get('env_num', self.execution.get('num_envs', 1))) > 1
+                    enabled = enabled and self.pending_step_id is None and not vector
+                elif kind == 'mark':
+                    enabled = (enabled and self.execution.get('mode') == 'manual' and bool(context.get('episode_id'))
+                               and self.mark_frame.value() <= context.get('tick', -1))
+                button.setEnabled(enabled)
             if outcome['worker_finished'] or status.status=='unknown':
                 self.cancel_button.setEnabled(False)
                 if status.status=='unknown' and self.handle['run_dir'] in self.owned_runs:
                     import shutil
                     shutil.rmtree(Path(self.handle['run_dir'])/'preview',ignore_errors=True)
-                if (self.stage in ('annotation','datagen','simulation_evaluation') or self.stage=='real_evaluation' and (Path(self.handle['output_path'])/'run.json').is_file()) and getattr(self,'_verified_terminal',None)!=self.handle['run_id'] and not self.busy:
-                    self._verified_terminal=self.handle['run_id'];self.operation='terminal_catalog';self.busy=True;self.job.start('catalog',path=self.handle['output_path'])
-                if self.stage=='real_evaluation' and getattr(self,'_verified_terminal',None)!=self.handle['run_id'] and not self.busy and any((Path(self.handle['output_path'])/name).is_file()for name in ('hardware-report.json',)):
-                    self._verified_terminal=self.handle['run_id'];self.operation='terminal_hardware';self.busy=True;self.job.start('hardware_result',path=self.handle['output_path'])
+                if not getattr(self.window(),'closing',False):
+                    self.verify_terminal_output()
                 if getattr(self,'_preview_terminal_cleared',None)!=self.handle['run_id']:
                     for name,label in self.previews.items():label.clear();label.setText(name+' · Live Preview 종료')
                     self._preview_terminal_cleared=self.handle['run_id']
@@ -406,22 +499,25 @@ class WorkflowPage(QWidget):
                 if outcome['process_error']:text+=' · '+outcome['process_error']['message']
                 self.state.setText(text);self.buttons()
                 if self.stage=='train':self.show_training_result()
+                if self.after_seq >= status.last_event_seq or not page.items:
+                    if exit_record_pending(self.handle['run_dir'], status):
+                        if self.exit_deadline is None:self.exit_deadline=time.monotonic()+5
+                        if time.monotonic()<self.exit_deadline:
+                            if self.timer.interval()!=250:self.timer.start(250)
+                            return
+                    self.timer.stop()
                 return
             if getattr(self,'_preview_selected',None)!=(self.handle['run_id'],self.preview_env.value()) and (Path(self.handle['run_dir'])/'preview').is_dir():
                 self.select_preview(self.preview_env.value());self._preview_selected=(self.handle['run_id'],self.preview_env.value())
             self.state.setText('중단 요청됨 · 실제 Worker 종료를 기다립니다.'if self.stop_requested else 'Worker '+status.status+' · '+str(record.get('progress',{}))+(' · Vector pause/resume는 전체 Scene에 적용' if self.engine.currentText()=='isaaclab' and int(self.execution.get('env_num',self.execution.get('num_envs',1)))>1 else ''))
-            for camera,label in self.previews.items():
-                frame=read_preview_frame(self.handle['run_dir'],camera)
-                if frame is None:continue
-                meta,raw=frame
-                if meta.get('env_index',0)!=self.preview_env.value():continue
-                if self.generations.get(camera)==meta['generation']:continue
-                self.generations[camera]=meta['generation']
+            for camera, meta, raw in fresh_preview_frames(
+                    self.handle['run_dir'], self.previews, self.generations, env_index=self.preview_env.value()):
+                label = self.previews[camera]
                 if not hasattr(self,'preview_metrics'):self.preview_metrics={}
                 metric=self.preview_metrics.setdefault((self.handle['run_id'],self.preview_env.value(),camera),{'frames':0,'first_ns':time.monotonic_ns(),'latency_ns':[],'generation_skips':0,'previous_generation':0,'shape':meta.get('shape')})
                 metric['frames']+=1;metric['last_ns']=time.monotonic_ns();metric['latency_ns'].append(metric['last_ns']-meta.get('published_monotonic_ns',metric['last_ns']));metric['generation_skips']+=max(0,meta['generation']-metric['previous_generation']-1) if metric['previous_generation'] else 0;metric['previous_generation']=meta['generation']
                 metric['latency_ns']=metric['latency_ns'][-300:]
-                image=QImage.fromData(raw,b'PPM')
+                image=ppm_image(raw)
                 if not image.isNull():
                     label.setPixmap(QPixmap.fromImage(image))
                     label.set_camera_status(f'{label.title} · {image.width()}×{image.height()}')
@@ -442,7 +538,7 @@ class WorkflowPage(QWidget):
     def show_training_result(self):
         path=Path(self.handle['output_path'])/'training-result.json'
         if path.is_file() and getattr(self,'_shown_training',None)!=str(path):
-            from real2sim_builder.files import CATALOG_ERRORS
+            from .builder_facade import CATALOG_ERRORS
             try:
                 result=json.loads(path.read_text())
                 message=json.dumps({'loss':result['metrics'],'checkpoints':result['checkpoints']},ensure_ascii=False)

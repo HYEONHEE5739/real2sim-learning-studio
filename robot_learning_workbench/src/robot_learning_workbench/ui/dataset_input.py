@@ -55,7 +55,5 @@ class DatasetInputDialog(QDialog):
     def done(self,result):
         self.closed=True
         for job in(self.job,self.datasets.job):
-            if job.process.state()!=QProcess.ProcessState.NotRunning:
-                job.stop()
-                if not job.process.waitForFinished(1000):job.process.kill();job.process.waitForFinished(1000)
+            job.retire()
         super().done(result)

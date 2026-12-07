@@ -29,7 +29,7 @@ def test_inconsistent_declared_meaning_or_feature_is_rejected(tmp_path,monkeypat
         from robot_learning_workbench.learning import validate
         cfg=PreTrainedConfig.from_pretrained(MODEL/'pretrained_model',local_files_only=True)
         cfg.input_features['observation.state'].shape=(7,)
-        monkeypatch.setattr(validate,'load_policy',lambda *a:(SimpleNamespace(config=cfg),None,None,{'external_official':True,'control_contract':None,'step':None}))
+        monkeypatch.setattr(validate,'load_policy',lambda *a,**kw:(SimpleNamespace(config=cfg),None,None,{'external_official':True,'control_contract':None,'step':None}))
     p=validation(tmp_path,official(tmp_path),meaning)
     with pytest.raises(ValueError):evaluate(p,events=lambda _:None,commands=lambda:())
     assert not p.output_path.exists()

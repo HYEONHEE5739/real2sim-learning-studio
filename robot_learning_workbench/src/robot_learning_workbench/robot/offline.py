@@ -8,6 +8,7 @@ from types import ModuleType
 from typing import TYPE_CHECKING
 import numpy as np
 from ..data.native import DataError,atomic_json
+from ..learning.experiment import write_experiment_manifest
 from .calibration import JOINTS,load_profile,review_joint,mapper_from_scene,joint_specs
 if TYPE_CHECKING:
     from lerobot.robots.so101_follower.config_so101_follower import SO101FollowerConfig
@@ -62,7 +63,9 @@ def _encoding_follower(profile: dict, config: 'SO101FollowerConfig', calibration
     from lerobot.motors.motors_bus import MotorsBus
     from lerobot.motors.feetech.feetech import FeetechMotorsBus
     from .devices import Follower
-    raw=calibration_path.read_bytes();identity=profile['identity']
+    raw=calibration_path.read_bytes()
+    identity={**profile['identity'], 'port':str(Path(config.port).resolve())}
+    profile={**profile, 'identity':identity}
     if hashlib.sha256(raw).hexdigest()!=identity['calibration_sha256']:raise ValueError('Motor calibration file identity changed')
     motors={n:Motor(i+1,'sts3215',MotorNormMode.RANGE_0_100 if n=='gripper' else MotorNormMode.DEGREES) for i,n in enumerate(JOINTS)}
     data=json.loads(raw)
@@ -90,7 +93,8 @@ def _reject_command(plan: 'PreparedRun', report: dict, error: Exception, recordi
     else:
         from ..data.real_evaluation import save_real_evaluation
         report['error'] = str(error)
-        save_real_evaluation(recording, report, 'offline-inspection.json', policy_record=policy_record)
+        save_real_evaluation(recording, report, 'offline-inspection.json', policy_record=policy_record,
+                                     manifest_writer=write_experiment_manifest)
 
 
 def run(plan,*,events,commands):
@@ -113,8 +117,14 @@ def run(plan,*,events,commands):
                 scope='preserved-input inspection; not hardware operation',inputs=_plain(plan.resolved_inputs))
     profile=None
     if 'calibration_profile' in plan.resolved_inputs:
+        from .configuration import precision_device_id
         profile=load_profile(plan.resolved_inputs['calibration_profile']['path'],role=device['role'])
-        if any(profile['identity'].get(k)!=getattr(cfg,k) for k in ('id','port')):raise ValueError('Selected device/config and Calibration identity differ')
+        selected_id = precision_device_id(device['role'], cfg.id, device.get('calibration_path'))
+        if profile['identity'].get('id') != selected_id:
+            raise ValueError('Selected device/config and Calibration identity differ')
+        if motor := plan.resolved_inputs.get('motor_calibration'):
+            if motor['files'][Path(motor['path']).name] != profile['identity']['calibration_sha256']:
+                raise ValueError('SDK motor Calibration SHA-256 differs from Precision identity')
         report['joint_reviews']={n:{k:v for k,v in review_joint(e).items() if k in ('status','review','reason')} for n,e in profile['joints'].items()}
         report['profile_physical_verified']=profile.get('physical_verified',False)
     if plan.stage in ('capture','real_sim','real_evaluation'):
@@ -142,6 +152,9 @@ def run(plan,*,events,commands):
             from ..learning.benchmark import InferenceBenchmark
             from ..learning.policy import policy_inputs,observation_batch,infer
             from .effective_profile import pipeline_policy_adapter, log_pipeline_correction
+            from .live import policy_camera_grids, require_policy_camera_time
+            from ..data.native import digest
+            from real2sim_builder.cameras import rectify_rgb
             from PIL import Image
             robot=plan.scene.scene['robot'];urdf=robot.get('model_sha256')
             if not urdf:
@@ -155,17 +168,23 @@ def run(plan,*,events,commands):
             log_pipeline_correction(events, correction)
             policy,pre,post,record,contract=policy_inputs(plan,urdf)
             sample=samples[0];images={}
+            grids = policy_camera_grids(plan.scene)
+            report['policy_camera_projection_sha256'] = digest(grids)
             from real2sim_builder.scene import local_path
             for image in sample['images']:
                 name=image['camera'].removeprefix('real_')
-                if name not in ('side','wrist'):raise ValueError('Explicit Side/Wrist camera mapping required')
-                images[name]=np.asarray(Image.open(local_path(root,image['path'])).convert('RGB'))
+                if name not in grids or name in images:raise ValueError('Explicit Side/Wrist camera mapping required')
+                require_policy_camera_time(name, image.get('timestamp_ns'), sample['timestamp_ns'])
+                with Image.open(local_path(root,image['path'])) as pixels:
+                    images[name] = np.asarray(pixels.convert('RGB'))
+            if set(images) != set(grids):raise ValueError('Explicit Side/Wrist camera mapping required')
             measured = np.asarray(sample['q_measured'])
             benchmark = InferenceBenchmark()
             timing = benchmark.frame()
             with timing.measure('preprocessing'):
                 observation = adapter.real_to_sim(measured) if adapter else measured
-                batch=observation_batch(observation,images,joint_order=manifest['joint_names'],task=opts.get('task_instruction'))
+                policy_images = {name: rectify_rgb(rgb, grids[name], cached=True) for name, rgb in images.items()}
+                batch=observation_batch(observation,policy_images,joint_order=manifest['joint_names'],task=opts.get('task_instruction'))
             action=infer(policy,pre,post,batch,contract=contract,timing=timing)[0]
             report['identity'] = device.get('identity')
             report['mapping'] = observation_mapper.metadata()
@@ -188,7 +207,10 @@ def run(plan,*,events,commands):
             else:
                 # Even an offline encoder preflight requires the command-phase record.
                 mapper=mapper_from_scene(plan.scene,command_id,role='follower',phase='device_command')
-                if profile is None or mapper.profile!=profile:raise ValueError('Selected Calibration and Scene command binding identity/model differ')
+                from .calibration import PrecisionMapper
+                from .registration import mapping_coordinates_equal
+                if profile is None or not mapping_coordinates_equal(mapper.metadata(), PrecisionMapper(profile).metadata()):
+                    raise ValueError('Selected Calibration and Scene command binding identity/model differ')
                 if 'motor_calibration' not in plan.resolved_inputs:
                     report.update(status='PARTIAL',command_binding='device_profile.calibration_path missing; SDK encoding not verified')
                 else:
@@ -210,7 +232,8 @@ def run(plan,*,events,commands):
     if plan.stage=='precision_calibration' and 'joint_reviews' not in report:raise ValueError('Explicit preserved calibration_profile required')
     path=plan.output_path/'offline-inspection.json'
     if recording is not None:
-        saved = save_real_evaluation(recording, report, path.name, policy_record=record)
+        saved = save_real_evaluation(recording, report, path.name, policy_record=record,
+                                     manifest_writer=write_experiment_manifest)
     else:
         plan.output_path.mkdir();atomic_json(path,report)
         saved = 0

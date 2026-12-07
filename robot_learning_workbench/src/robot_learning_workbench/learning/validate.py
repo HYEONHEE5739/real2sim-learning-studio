@@ -4,14 +4,14 @@ import time,resource
 import numpy as np
 from ..data.native import load_catalog,DatasetIdentity,atomic_json,DataError,read_json
 from ..data.lerobot import control_contract,episode_overlap
-from .policy import load_policy,infer,predict
+from .policy import inference_device,load_policy,infer,predict
 
 
 def evaluate(plan,*,events,commands):
     from ..recipe import verify_prepared_inputs,_plain
     from ..run import StageResult
     verify_prepared_inputs(plan);dataset=load_catalog(plan.resolved_inputs['dataset']['path']);contract=control_contract(dataset)
-    policy,pre,post,record=load_policy(plan.resolved_inputs['policy']['path'])
+    policy,pre,post,record=load_policy(plan.resolved_inputs['policy']['path'], device=inference_device(plan))
     declared=_plain(plan.input_documents.get('policy_contract'))
     if record.get('external_official'):
         if declared is not None and declared!=contract:raise DataError('POLICY_INCOMPATIBLE','policy_contract','Declared Policy meaning differs from Dataset contract')
@@ -25,8 +25,8 @@ def evaluate(plan,*,events,commands):
         training=load_catalog(record['dataset_path'],expected=DatasetIdentity(**record['dataset_identity']))
         if dataset.identity==training.identity:raise DataError('DATA_LEAKAGE','validation','Training Dataset is not independent validation')
         overlap=episode_overlap(training,dataset)
-        if overlap:raise DataError('DATA_LEAKAGE','validation','Original train/validation Episodes or Native aliases overlap')
-        if overlap is None and contract is not None:raise DataError('DATA_LEAKAGE','validation','Original Episode/Resume lineage is unproven')
+        if overlap:raise DataError('DATA_LEAKAGE','validation','Train/validation Episodes, Native aliases or source ancestry overlap')
+        if overlap is None and contract is not None:raise DataError('DATA_LEAKAGE','validation','Original Episode/Resume/source lineage is unproven')
     from lerobot.datasets.utils import dataset_to_policy_features
     metadata=read_json(dataset.root/'meta/info.json');available=dataset_to_policy_features(metadata['features'])
     inputs=policy.config.input_features or {};outputs=policy.config.output_features or {}

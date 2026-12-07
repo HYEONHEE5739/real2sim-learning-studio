@@ -1,5 +1,5 @@
 """LeRobot policy around the upstream SimVLA encoders, heads and flow objectives."""
-from collections import deque
+from collections import OrderedDict, deque
 from copy import copy
 from pathlib import Path
 from threading import Lock
@@ -124,6 +124,7 @@ class SimVLAPolicy(PreTrainedPolicy):
             backbone.gradient_checkpointing_enable(gradient_checkpointing_kwargs={'use_reentrant': False})
         self.core.transformer.gradient_checkpointing = config.gradient_checkpointing
         self._ema = {}
+        self._token_cache = OrderedDict()
         self._rollout_lock = Lock()
         self.reset()
         if checkpoint is None:
@@ -149,6 +150,26 @@ class SimVLAPolicy(PreTrainedPolicy):
         replica.reset()
         return replica
 
+    def _task_tokens(self, instructions):
+        cache = getattr(self, '_token_cache', None)
+        if cache is None:
+            cache = self._token_cache = OrderedDict()
+        length = self.config.tokenizer_max_length
+        keys = [(instruction, length) for instruction in instructions]
+        unique = dict.fromkeys(keys)
+        missing = [key for key in unique if key not in cache]
+        if missing:
+            tokens = self.tokenizer([text for text, _ in missing], max_length=length,
+                                    padding='max_length', truncation=True, return_tensors='pt')
+            for key, ids, mask in zip(missing, tokens['input_ids'], tokens['attention_mask']):
+                cache[key] = ids.clone(), mask.clone()
+        for key in unique:
+            cache.move_to_end(key)
+        ids, masks = zip(*(cache[key] for key in keys))
+        while len(cache) > 128:
+            cache.popitem(last=False)
+        return torch.stack(ids), torch.stack(masks)
+
     def _inputs(self, batch):
         cameras = torch.stack([batch[key] for key in CAMERAS], dim=1)
         state = batch['observation.state']
@@ -162,13 +183,12 @@ class SimVLAPolicy(PreTrainedPolicy):
         if not isinstance(instructions, (list, tuple)) or len(instructions) != len(state) or any(
                 not isinstance(task, str) or not task.strip() for task in instructions):
             raise ValueError('A task instruction is required for each SimVLA observation')
-        tokens = self.tokenizer(list(instructions), max_length=self.config.tokenizer_max_length,
-                                padding='max_length', truncation=True, return_tensors='pt').to(state.device)
-        kwargs = {'attention_mask': tokens.attention_mask} if (
+        ids, mask = self._task_tokens(instructions)
+        kwargs = {'attention_mask': mask.to(state.device)} if (
             self.config.variant == 'v2' and self.config.v2_mask_text_padding) else {}
         return {
-            'input_ids': tokens.input_ids, 'image_input': pixels, 'proprio': state,
-            'image_mask': torch.ones(pixels.shape[:2], dtype=torch.bool, device=pixels.device),
+            'input_ids': ids.to(state.device), 'image_input': pixels, 'proprio': state,
+            'image_mask': None,
             **kwargs,
         }
 
@@ -177,12 +197,13 @@ class SimVLAPolicy(PreTrainedPolicy):
         return torch.autocast(device, dtype=torch.bfloat16,
                               enabled=device == 'cuda' and self.config.precision == 'bf16')
 
-    def forward(self, batch):
+    def forward(self, batch, *, scalar_metrics=True):
         valid = (~batch['action_is_pad']).sum(dim=1) if 'action_is_pad' in batch else None
         with self._autocast(batch):
             metrics = self.core(**self._inputs(batch), action=batch['action'], action_valid=valid)
         loss = metrics['velocity_loss']
-        return loss, {'velocity_loss': loss.detach().item()}
+        metric = loss.detach()
+        return loss, {'velocity_loss': metric.item() if scalar_metrics else metric}
 
     @torch.no_grad()
     def predict_action_chunk(self, batch, **kwargs):
@@ -221,14 +242,37 @@ class SimVLAPolicy(PreTrainedPolicy):
 
     @torch.no_grad()
     def update(self):
-        if self.config.ema_decay:
-            for name, param in self.named_parameters():
-                if param.requires_grad:
-                    value = param.detach().to(device='cpu', dtype=torch.float32)
-                    if name not in self._ema:
-                        self._ema[name] = value.clone()
-                    else:
-                        self._ema[name].lerp_(value, 1 - self.config.ema_decay)
+        if not self.config.ema_decay:
+            return
+        parameters = [(name, param.detach()) for name, param in self.named_parameters() if param.requires_grad]
+        if not parameters:
+            return
+        device = parameters[0][1].device
+        if getattr(self, '_ema_parameter_device', None) != device:
+            self._ema_parameter_device = device
+            self._ema_device = torch.device('cpu')
+            if device.type == 'cuda':
+                shadow_bytes = 4 * sum(param.numel() for _, param in parameters)
+                free_bytes, _ = torch.cuda.mem_get_info(device)
+                # Keep most free memory for the next batch and the decoder.
+                if shadow_bytes <= free_bytes // 4:
+                    self._ema_device = device
+        weight = 1 - self.config.ema_decay
+        shadows, values = [], []
+        for name, param in parameters:
+            shadow = self._ema.get(name)
+            if shadow is None:
+                self._ema[name] = param.to(device=self._ema_device, dtype=torch.float32, copy=True)
+                continue
+            shadow = self._ema[name] = shadow.to(self._ema_device)
+            value = param.to(device=self._ema_device, dtype=torch.float32)
+            if self._ema_device.type == 'cuda' and param.dtype == torch.float32:
+                shadows.append(shadow)
+                values.append(value)
+            else:
+                shadow.lerp_(value, weight)
+        if shadows:
+            torch._foreach_lerp_(shadows, values, weight)
 
     def _save_pretrained(self, save_directory):
         from safetensors.torch import save_file
@@ -239,7 +283,7 @@ class SimVLAPolicy(PreTrainedPolicy):
         self.tokenizer.save_pretrained(bundle / 'tokenizer')
         (bundle / 'image.json').write_text(json.dumps(self._image_stats), encoding='utf-8')
         if self._ema:
-            save_file(self._ema, str(bundle / 'ema.safetensors'))
+            save_file({name: value.cpu() for name, value in self._ema.items()}, str(bundle / 'ema.safetensors'))
 
     @classmethod
     def from_pretrained(cls, pretrained_name_or_path, *, config=None, local_files_only=True,

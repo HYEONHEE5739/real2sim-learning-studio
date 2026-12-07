@@ -7,8 +7,8 @@ from real2sim_builder.scene import validate,local_path
 
 
 def own_file(source,target,workspace,records):
-    source=Path(source).resolve();target=Path(target);workspace=Path(workspace).resolve()
-    if not target.resolve().is_relative_to(workspace):raise ValueError('Migration target must be owned by workspace')
+    source=Path(source).resolve();target=Path(target).resolve();workspace=Path(workspace).resolve()
+    if not target.is_relative_to(workspace):raise ValueError('Migration target must be owned by workspace')
     if not source.is_file():raise FileNotFoundError(source)
     digest=sha(source);pool=workspace/'.assets'/digest;pool.parent.mkdir(parents=True,exist_ok=True)
     if not pool.exists():

@@ -56,14 +56,15 @@ def test_initial_success_is_not_policy_success_and_never_creates_fake_action_row
             monkeypatch.setattr(evaluation,'camera_rgb',lambda *a:np.zeros((8,8,3),np.uint8))
             monkeypatch.setattr(control,'command_target',lambda q,b:q)
             monkeypatch.setattr(control,'step',lambda *a:None)
-            data=NS(time=0.,qvel=np.zeros(6));binding_model=NS(world_from_robot_base=np.eye(4),limits=np.tile([-2.,2.],(6,1)),v_indices=range(6))
-            ep,media,report=evaluation.rollout(plan,None,data,binding_model,NS(forward_kinematics=lambda q:np.eye(4)),bundle,segment,claim,events=lambda _:None,commands=lambda:(),benchmark=benchmark)
+            data=NS(time=0.,qvel=np.zeros(6));binding_model=NS(world_from_robot_base=np.eye(4),limits=np.tile([-2.,2.],(6,1)),v_indices=range(6),decimation=10,width=640,height=480)
+            model=NS(opt=NS(timestep=1/300))
+            ep,media,report=evaluation.rollout(plan,model,data,binding_model,NS(forward_kinematics=lambda q:np.eye(4)),bundle,segment,claim,events=lambda _:None,commands=lambda:(),benchmark=benchmark)
         else:
             from robot_learning_workbench.engines.isaac import mdp
             monkeypatch.setattr(mdp, 'apply_joint_targets', lambda *_: None)
             monkeypatch.setattr(evaluation,'initial_state',lambda *a,**k:{'articulation':{},'rigid_object':{}})
             monkeypatch.setattr(evaluation,'task_sample',lambda env,p,phase,tick,eid,signals,**k:sample(phase,tick))
-            env=NS(device='cpu',sim=NS(current_time=0.),scene=NS(env_origins=torch.zeros(1,3)),
+            env=NS(device='cpu',step_dt=1/30,sim=NS(current_time=0.),scene=NS(env_origins=torch.zeros(1,3)),
                 cfg=NS(workbench_inputs={'profile':{'robot_base':{'T_world':np.eye(4)}}},workbench_joint_limits_rad=[[-2,2]]*6),
                 obs_buf={'policy':{'joint_pos':torch.zeros(1,6),'joint_vel':torch.zeros(1,6)}})
             ep,media,report=evaluation.rollout(plan,env,NS(forward_kinematics=lambda q:np.eye(4)),bundle,segment,claim,events=lambda _:None,commands=lambda:(),benchmark=benchmark)

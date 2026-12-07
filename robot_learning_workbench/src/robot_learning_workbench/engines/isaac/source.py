@@ -3,13 +3,16 @@
 https://isaac-sim.github.io/IsaacLab/v2.3.0/source/api/lab/isaaclab.envs.html
 """
 from pathlib import Path
-from ...recipe import workflow_sources
+from ..common import (
+    load_recorded_episode, mark_placements_applied, placement_obstacles, plan_placement_reset,
+    recorded_source_targets, record_source_success, source_execution_contract, validate_reset_payload,
+)
 from scene_contract.objects import present_objects
 import time
 import numpy as np
 from .state import initial_state,read_sample
 from .mdp import apply_joint_targets,validate_targets
-from robot_learning_workbench.data.recording import record_frame as _record_frame, add_initial, command_summary
+from robot_learning_workbench.data.recording import record_frame, add_initial, command_summary
 from robot_learning_workbench.commands import control_commands, step_completed
 from robot_learning_workbench.data.publication import publish_event,source_progress
 from robot_learning_workbench.robot.configuration import create_leader
@@ -20,12 +23,6 @@ from ...data.video import AsyncVideoWriter
 def validate_settings(settings):
     physics=settings.get('isaac',{'physics_timestep_s':1/300,'decimation':10})
     if not np.isclose(physics['physics_timestep_s']*physics['decimation'],1/30):raise ValueError('Isaac collection needs explicit 30Hz control settings')
-
-
-def record_frame(episode,sample,target_pose,target,*,time_s,base,requested=None,signals=None,previous_pose=None,command_requested=None,command_limits=None):
-    import torch
-    _record_frame(episode,sample,target_pose,target,time_s=time_s,base=base,requested=requested,signals=signals,previous_pose=previous_pose,command_requested=command_requested,command_limits=command_limits)
-    episode.add('obs/policy/joint_vel',torch.from_numpy(sample['joint_velocities'].copy()))
 
 
 def pose_delta_action(previous,current,gripper):
@@ -50,7 +47,7 @@ def collection_steps(env,segment,kin,*,episode_id,frames,read_target,events,comm
     from ...tasks.evaluation import trackers_for
     from ...tasks.execution import contact_object,add_placement_points,recorded_signals,update_signals,metrics
     from ...data.recording import record_metrics
-    trackers=trackers_for(plan,episode_id,env_index=env_index)if plan else{};signals={}
+    trackers=trackers_for(plan,episode_id,control_dt_s=env.step_dt,env_index=env_index)if plan else{};signals={}
     controls=dict(paused=False,steps=0,cancelled=False,marks=[],skipped=False);videos={};previous=None;tick=0
     if plan:
         start=read_sample(env,env_index,'episode_start',0,episode_id=episode_id,object_id=contact_object(plan));add_placement_points(plan,start);update_signals(plan,start,trackers,signals);record_metrics(ep,metrics(plan,start),'episode_start')
@@ -122,23 +119,21 @@ def model_identity(package,settings):
 
 
 def execution_contract(plan,settings):
-    from ...recipe import _plain
     from .env_cfg import execution_inputs
     from ...data.native import file_sha256
-    return dict(**({'single_task':plan.effective_settings['execution']['single_task']}if plan.effective_settings['execution'].get('single_task')else{}),**({'source_functions':{k:_plain(b)for k,b in plan.function_bindings.items()if b.kind!='placement'}}if any(b.kind!='placement'for b in plan.function_bindings.values())else{}),task_objects=list(plan.effective_settings.get('task_objects',plan.object_order)),stage=plan.stage,engine='isaac',scene_identity=_plain(plan.scene_identity),calibration=_plain(plan.scene.calibration),model_sha256=model_identity(plan.scene,settings),urdf_sha256=file_sha256(execution_inputs(plan.scene,settings)['robot_urdf']),
-        model_config={k:v for k,v in settings.items() if k!='package_root'},active_objects=list(settings['active_object_ids']),static_environment=[name for name in present_objects(plan.scene.scene,settings['active_object_ids']) if name not in settings['active_object_ids']],partition='unpartitioned',
-        task_code=_plain(plan.effective_settings['task_modules_sha256']),workflow_code=workflow_sources(plan.effective_settings['code_files']),
-        rng_policy='entropy_placement_per_call_v1',recording=dict(position_target_policy='saturation_inward_v1',joint_targets_role='applied',joint_order=list(plan.scene.scene['robot']['joint_order']),units='m_rad_s',pose_frame='robot_base',observation_phase='pre_step',task_phase='post_step',
-        **({'collection_units':['rad']*5+['fraction'], 'collection_gripper_endpoints_rad':[0.,float(np.deg2rad(100))],
-            'collection_gripper_projection':'legacy_clipped_fraction'} if plan.stage=='source' else {}),
-        fps=30,resolution=[640,480],codec='libx264',crf=18))
+
+    return source_execution_contract(
+        plan, engine='isaac', model_sha256=model_identity(plan.scene, settings),
+        urdf_sha256=file_sha256(execution_inputs(plan.scene, settings)['robot_urdf']),
+        model_config={key: value for key, value in settings.items() if key != 'package_root'},
+        active_objects=settings['active_object_ids'], joint_order=plan.scene.scene['robot']['joint_order'],
+    )
 
 
-def reset_placements(plan,env,*,env_index=0):
+def reset_placements(plan,env,*,env_index=0,reset_first=True):
     from scene_contract.transforms import resolve_transform
     from scipy.spatial.transform import Rotation
-    from ...tasks.placement import (plan_reset_poses, uses_workspace_random, validate_placement_payload,
-                                    validate_workspace_payload, workspace_reset_poses)
+    from ...tasks.placement import validate_placement_payload
     from .state import _matrix,restore_episode
 
     if not plan.object_order:
@@ -151,19 +146,19 @@ def reset_placements(plan,env,*,env_index=0):
         result[:3, 3] -= origin
         return result
 
-    workspace = uses_workspace_random(plan)
-    ignored_roles = ('reference_robot', 'background', 'workspace') if workspace else ('reference_robot',)
-    occupied = {}
     scene = plan.scene.scene
-    for name, spec in env.cfg.workbench_inputs['compiled_physics']['objects'].items():
-        if name in plan.object_order or not spec.get('collision') or scene['objects'][name]['role'] in ignored_roles:
-            continue
+    inputs = env.cfg.workbench_inputs
+    present = set(present_objects(scene, inputs['active_object_ids']))
+    colliding_names = (name for name, spec in inputs['compiled_physics']['objects'].items()
+                       if spec.get('collision') and name in present)
+
+    def world_pose(name):
         if name in initial['rigid_object']:
-            occupied[name] = canonical(initial['rigid_object'][name]['root_pose'][0])
-        else:
-            occupied[name] = resolve_transform(scene['frames'], source=scene['objects'][name]['frame_id'], target='world')
-    planner = workspace_reset_poses if workspace else plan_reset_poses
-    poses, records = planner(plan, occupied)
+            return canonical(initial['rigid_object'][name]['root_pose'][0])
+        return resolve_transform(scene['frames'], source=scene['objects'][name]['frame_id'], target='world')
+
+    occupied = placement_obstacles(plan, colliding_names, world_pose)
+    poses, records, workspace = plan_placement_reset(plan, occupied)
     targets = dict(initial['rigid_object'])
     payloads = []
     for name, pose in poses:
@@ -175,14 +170,12 @@ def reset_placements(plan,env,*,env_index=0):
         payloads.append((name, actual))
         records[name]['payload_world_pose'] = actual.tolist()
     try:
-        validate_placement_payload(plan, payloads, occupied)
-        if workspace:
-            validate_workspace_payload(plan, payloads, occupied)
+        validate_reset_payload(plan, payloads, occupied, workspace=workspace)
     except Exception as error:
         error.placement_records = records
         raise
     try:
-        restore_episode(env, [env_index], {**initial, 'rigid_object': targets})
+        restore_episode(env, [env_index], {**initial, 'rigid_object': targets}, reset_first=reset_first)
         observed = initial_state(env, env_index)
         observed_poses = [(name, canonical(observed['rigid_object'][name]['root_pose'][0])) for name, _ in poses]
         validate_placement_payload(plan, observed_poses, occupied)
@@ -195,10 +188,7 @@ def reset_placements(plan,env,*,env_index=0):
                 record['applied'] = 'unknown'
         error.placement_records = records
         raise
-    for name, pose in observed_poses:
-        actual = pose.tolist()
-        records[name].update(applied=True, applied_world_pose=actual, observed_world_pose=actual,
-                             physical_collision_checked=False)
+    mark_placements_applied(records, observed_poses, physical_collision_checked=False)
     return records
 
 
@@ -251,14 +241,17 @@ def run(plan,*,events,commands,leader=None):
                 from .state import restore_episode
                 from ...robot.control import checked_target
                 import copy
-                if retry_state is None:
-                    env.reset();placements=reset_placements(plan, env);retry_state=initial_state(env)
+                fresh = retry_state is None
+                if fresh:
+                    env.reset()
+                    placements=reset_placements(plan, env, reset_first=False)
+                    retry_state=initial_state(env)
                 current=copy.deepcopy(retry_state);limits=np.asarray(env.cfg.workbench_joint_limits_rad)
                 measured=read_target()
                 command=joint_adapter.real_to_sim(measured) if joint_adapter else measured
                 current['articulation']['robot']['joint_position']=checked_target(command,limits=limits,applied_dtype=np.float32)[None]
                 current['articulation']['robot']['joint_velocity'][:]=0
-                restore_episode(env,[0],current)
+                restore_episode(env,[0],current,reset_first=not fresh)
                 from ...robot.control import TargetRejected
                 try:
                     source_progress(events, 'recording', count + 1)
@@ -271,9 +264,8 @@ def run(plan,*,events,commands,leader=None):
                     retry+=1
                     source_progress(events, 'discarded', count + 1)
                 elif ep is not None:
-                    segment.write_episode(ep,episode_id=eid,metadata={'success_source':'recording_only','saturation':command_summary(ep),'placements':placements,'initial_state_owner':'this_source_episode','joint_correction':correction},media=media)
-                    for path in media.values():Path(path).unlink()
-                    segment.record_attempt(claim,status='success',episode_id=eid);segment.commit();count+=1;retry_state=None;retry=0;publish_event(owner.root,eid,events)
+                    record_source_success(segment,claim,ep,episode_id=eid,metadata={'success_source':'recording_only','saturation':command_summary(ep),'placements':placements,'initial_state_owner':'this_source_episode','joint_correction':correction},media=media)
+                    segment.commit();count+=1;retry_state=None;retry=0;publish_event(owner,eid,events)
                 else:
                     for path in segment.folder.glob('*.mp4'):path.unlink()
                     segment.record_attempt(claim,status='cancelled' if status=='cancelled' else 'failure',diagnostics={'reason':status});segment.commit()
@@ -302,7 +294,7 @@ def run_recorded(plan,*,events,commands):
     from .env_cfg import build_env_cfg,execution_inputs
     from .state import restore_episode
     from robot_learning_workbench.data.recording import validate_recording
-    from ...data.native import NativeRun,load_catalog,open_native,history,collection_settings,file_sha256
+    from ...data.native import NativeRun,load_catalog,history,collection_settings,file_sha256
     from ...generation.mimic import bind_kinematics
     from ...recipe import _plain
     from ...run import StageResult
@@ -322,12 +314,11 @@ def run_recorded(plan,*,events,commands):
             baseline=initial_state(env)
             while count<opts['episodes']:
                 attempt=max((r['attempt'] for r in history(owner.root)),default=0)+1;source=catalog.episodes[(attempt-1)%len(catalog.episodes)]
-                reader=open_native(source)
-                try:recorded=reader.load_episode(source.key,'cpu')
-                finally:reader.close()
-                targets=recorded.data['joint_targets'].numpy()[source.start:source.stop if source.stop is not None else source.num_frames].copy();stream=iter(targets)
+                recorded=load_recorded_episode(source)
+                targets=recorded_source_targets(source,recorded);stream=iter(targets)
                 if plan.object_order:
-                    restore_episode(env,[0],baseline);reset_placements(plan, env)
+                    restore_episode(env,[0],baseline)
+                    reset_placements(plan, env, reset_first=False)
                 else:
                     from robot_learning_workbench.data.recording import recorded_initial
                     restore_episode(env,[0],recorded_initial(recorded),is_relative=True)
@@ -336,9 +327,8 @@ def run_recorded(plan,*,events,commands):
                 except Exception as error:
                     segment.record_attempt(claim,status='failure',diagnostics={'code':getattr(error,'code','COLLECTION_ERROR'),'reason':str(error),'effect':getattr(error,'effect','unknown')});segment.commit();raise
                 if ep is not None:
-                    segment.write_episode(ep,episode_id=eid,metadata={'success_source':'recording_only','input_kind':'recorded_target_stream','source_initial_state_reused':not bool(plan.object_order),'env_index':0,'source_lineage':{'dataset':_plain(catalog.identity),'episode_id':source.episode_id},'initial_state_owner':'this_source_episode','saturation':command_summary(ep)},media=media)
-                    for path in media.values():Path(path).unlink()
-                    segment.record_attempt(claim,status='success',episode_id=eid);segment.commit();count+=1;publish_event(owner.root,eid,events)
+                    record_source_success(segment,claim,ep,episode_id=eid,metadata={'success_source':'recording_only','input_kind':'recorded_target_stream','source_initial_state_reused':not bool(plan.object_order),'env_index':0,'source_lineage':{'dataset':_plain(catalog.identity),'episode_id':source.episode_id},'initial_state_owner':'this_source_episode','saturation':command_summary(ep)},media=media)
+                    segment.commit();count+=1;publish_event(owner,eid,events)
                 else:segment.record_attempt(claim,status='cancelled' if status=='cancelled' else 'failure',diagnostics={'reason':status});segment.commit()
                 if status=='cancelled':cancelled=True;break
             return StageResult('cancelled' if cancelled else 'completed',(str(owner.root),),count,{'existing_episodes':opts.get('previous_episodes',0),'added_episodes':count-opts.get('previous_episodes',0),'target_reached':count>=opts['episodes'],'attempts':len(history(owner.root))})
@@ -366,28 +356,28 @@ def collect_vector(plan,owner,env,kin,catalog,opts,*,events,commands):
     """Independent numerical Source streams, one official vector physics step."""
     from .mdp import advance_streams
     from .state import restore_episode
-    from .env_cfg import execution_inputs
     from robot_learning_workbench.commands import command_channels
     from robot_learning_workbench.data.recording import recorded_initial
     from ...generation.mimic import bind_kinematics
-    from ...data.native import load_catalog,history,open_native
+    from ...data.native import load_catalog,history
     from ...recipe import _plain
     from ...run import StageResult
     from ...robot.calibration import JOINTS
     n=env.num_envs
     if len(catalog.episodes)<n:raise ValueError('Multi-env Source needs at least env_num explicit Source streams')
-    urdf=execution_inputs(plan.scene,catalog.execution['model_config'])['robot_urdf']
+    urdf=env.cfg.workbench_inputs['robot_urdf']
     kinematics=[bind_kinematics(urdf,model_sha256=kin.model_sha256,joint_order=JOINTS) for _ in range(n)]
     baseline=[initial_state(env,i) for i in range(n)];polls,send=command_channels(commands,events,n,vector=True)
     count=len(load_catalog(owner.root).episodes);attempt=max((r['attempt'] for r in history(owner.root)),default=0);available=list(range(n));streams={};pending={};ready={};cancelled=False
     try:
         while streams or (available and count<opts['episodes'] and not cancelled):
             while available and count+len(streams)<opts['episodes'] and not cancelled:
-                i=available.pop(0);attempt+=1;source=catalog.episodes[(attempt-1)%len(catalog.episodes)];reader=open_native(source)
-                try:recorded=reader.load_episode(source.key,'cpu')
-                finally:reader.close()
-                targets=recorded.data['joint_targets'].numpy()[source.start:source.stop if source.stop is not None else source.num_frames].copy()
-                if plan.object_order:restore_episode(env,[i],baseline[i]);reset_placements(plan, env, env_index=i)
+                i=available.pop(0);attempt+=1;source=catalog.episodes[(attempt-1)%len(catalog.episodes)]
+                recorded=load_recorded_episode(source)
+                targets=recorded_source_targets(source,recorded)
+                if plan.object_order:
+                    restore_episode(env,[i],baseline[i])
+                    reset_placements(plan, env, env_index=i, reset_first=False)
                 else:restore_episode(env,[i],recorded_initial(recorded),is_relative=True)
                 segment=owner.segment('source-'+str(attempt));claim=owner.claim_attempt(segment)
                 streams[i]=collection_steps(env, segment, kinematics[i], plan=plan, episode_id='source-' + str(attempt), frames=len(targets), read_target=lambda stream=iter(targets): next(stream), events=send, commands=polls[i], env_index=i)
@@ -402,12 +392,11 @@ def collect_vector(plan,owner,env,kin,catalog,opts,*,events,commands):
                     segment.record_attempt(claim,status='failure',diagnostics={'env_index':i,'reason':str(result),'effect':getattr(result,'effect','unknown')});segment.commit();raise result
                 ep,media,initial,status=result
                 if status=='completed':
-                    segment.write_episode(ep,episode_id=eid,metadata={'success_source':'recording_only','input_kind':'recorded_target_stream','source_initial_state_reused':not bool(plan.object_order),'env_index':i,'initial_frame':'scene_world','engine_env_origin':env.scene.env_origins[i].cpu().numpy().tolist(),'source_lineage':{'dataset':_plain(catalog.identity),'episode_id':source.episode_id,'frame_range':[source.start,source.stop or source.num_frames]},'initial_state_owner':'this_source_episode','saturation':command_summary(ep)},media=media)
-                    for path in media.values():Path(path).unlink()
-                    segment.record_attempt(claim,status='success',episode_id=eid);count+=1
+                    record_source_success(segment,claim,ep,episode_id=eid,metadata={'success_source':'recording_only','input_kind':'recorded_target_stream','source_initial_state_reused':not bool(plan.object_order),'env_index':i,'initial_frame':'scene_world','engine_env_origin':env.scene.env_origins[i].cpu().numpy().tolist(),'source_lineage':{'dataset':_plain(catalog.identity),'episode_id':source.episode_id,'frame_range':[source.start,source.stop or source.num_frames]},'initial_state_owner':'this_source_episode','saturation':command_summary(ep)},media=media)
+                    count+=1
                 else:segment.record_attempt(claim,status='cancelled' if status=='cancelled' else 'failure',diagnostics={'env_index':i,'reason':status})
                 segment.commit()
-                if status=='completed':publish_event(owner.root,eid,send)
+                if status=='completed':publish_event(owner,eid,send)
                 cancelled|=status=='cancelled'
             if cancelled:break
     finally:abort_streams(streams,pending,cancelled=cancelled)

@@ -1,6 +1,8 @@
 """Explicit device configuration binding; construction does not connect/activate."""
 from pathlib import Path
 from typing import TYPE_CHECKING
+
+from scene_contract.so101 import execution_command_bounds as execution_command_bounds
 if TYPE_CHECKING:
     from ..recipe import PreparedRun
     from .devices import Follower,Leader
@@ -15,6 +17,21 @@ def observation_configuration(spec: dict):
     if path.name!=str(cfg.id)+'.json'or Path(cfg.calibration_dir or path.parent).resolve()!=path.parent.resolve():raise ValueError('SDK config must load the explicit calibration file')
     cfg.calibration_dir=path.parent
     return cfg
+
+
+def same_precision_device(left, right):
+    """Compare persisted device identity, ignoring the local tty endpoint."""
+    return ({key: value for key, value in left.items() if key != 'port'}
+            == {key: value for key, value in right.items() if key != 'port'})
+
+
+def precision_device_id(role, sdk_id, calibration_path):
+    if role != 'leader':
+        return sdk_id
+    expected = f'{sdk_id}.json'
+    if calibration_path is not None and Path(calibration_path).name != expected:
+        raise ValueError('SDK calibration filename/device identity differs')
+    return expected
 
 
 def create_observer(spec: dict, profile: dict) -> 'Follower':
@@ -32,7 +49,7 @@ def create_observer(spec: dict, profile: dict) -> 'Follower':
     cfg=observation_configuration(spec)
     if role!=profile['role'] or str(Path(cfg.port).resolve())!=profile['identity']['port']:raise ValueError('Device role/port differs from approved identity')
     if role=='follower' and cfg.id!=profile['identity']['id']:raise ValueError('Follower ID differs from approved identity')
-    expected=path.name if role=='leader' else cfg.id
+    expected=precision_device_id(role, cfg.id, path)
     if expected!=profile['identity']['id']:raise ValueError('SDK calibration filename/device identity differs')
     cls=Leader if role=='leader' else Follower
     device=cls.from_config(cfg,profile=profile,calibration_path=path,identity=profile['identity'],model_hash=profile['urdf_sha256'])
@@ -44,7 +61,10 @@ def bind_gripper_command(device: 'Follower', scene: 'ScenePackage', calibration_
     """Explicit command-phase evidence only; this grants no motion approval."""
     from .calibration import mapper_from_scene
     mapper=mapper_from_scene(scene,calibration_id,role='follower',phase='device_command')
-    if device.profile!=mapper.profile or 'gripper'not in mapper.profile['joints']:raise ValueError('Command Calibration differs from connected motor/model mapping')
+    from .registration import mapping_coordinates_equal
+    if (not mapping_coordinates_equal(device.precision_mapper.metadata(), mapper.metadata())
+            or 'gripper' not in mapper.profile['joints']):
+        raise ValueError('Command Calibration differs from connected motor/model mapping')
     device._command_binding_verified=True
     return {'calibration_id':calibration_id,'mapping_sha256':mapper.metadata()['sha256'],'motion_approved':False}
 
@@ -109,7 +129,7 @@ def follower_observation(package, profile, calibration_id=None):
             continue
         bound=capture_coordinate_profile(mapper.profile)
         reference_hash=bound.get('runtime_model_binding',{}).get('saved_urdf_sha256')
-        if (bound['identity']!=profile['identity'] or bound.get('id')!=profile.get('id')
+        if (not same_precision_device(bound['identity'], profile['identity']) or bound.get('id')!=profile.get('id')
                 or profile['urdf_sha256'] not in (bound['urdf_sha256'],reference_hash)):
             continue
         def coordinates(document):
@@ -151,14 +171,3 @@ def follower_command(package, observation, calibration_id=None):
     if len(matches) != 1:
         raise ValueError('Expected one matching six-axis Follower device_command Calibration for this observation mapping and URDF')
     return matches[0]
-
-
-def execution_command_bounds(mapper, bounds):
-    """Require reviewed references and a single reversible motor interval per axis."""
-    from .calibration import JOINTS
-
-    joints = mapper.profile['joints']
-    if set(joints) != set(JOINTS) or any(joint['status'] not in ('REVIEWED_MANUAL', 'VALIDATED_MANUAL')
-                                         for joint in joints.values()):
-        raise ValueError('Follower command calibration needs reviewed references for all six joints')
-    return mapper.command_limits(bounds)

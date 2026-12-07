@@ -5,8 +5,12 @@ Source: soarm101_lab/workflow/view.py (see docs/ui-original-restoration.md).
 """
 from pathlib import Path
 from PyQt6.QtCore import Qt,QPointF,QEvent,pyqtSignal,QTimer,QRectF
-from PyQt6.QtGui import QPainter,QPixmap,QPen,QColor,QPolygonF
+from PyQt6.QtGui import QPainter,QPixmap,QImage,QPen,QColor,QPolygonF
 from PyQt6.QtWidgets import QLabel,QSizePolicy,QSlider,QStyleOptionSlider,QStyle,QToolTip,QVBoxLayout,QHBoxLayout,QWidget,QScrollArea,QDialog,QLayout,QAbstractScrollArea,QTabWidget,QPushButton,QCheckBox,QStyleOptionButton
+
+
+def ppm_image(raw):
+    return QImage.fromData(raw, b'PPM')
 
 
 def capture_progress_text(progress):

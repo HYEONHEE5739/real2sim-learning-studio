@@ -4,7 +4,7 @@ import time
 import numpy as np
 from .calibration import JOINTS,load_profile,profile_for_model,joint_specs,raw_from_native
 from .configuration import create_observer
-from .devices import CameraReader
+from .devices import CameraReader,stereo_camera_configs
 from ..data.native import file_sha256
 
 
@@ -59,15 +59,14 @@ def construct(plan):
 def construct_cameras(plan):
     from ..recipe import _plain
     memory=plan.effective_settings['execution']['device_source']=='memory'
-    configs=_plain(plan.input_documents['camera_config'])['cameras']
-    if set(configs)!={'side','wrist'}:raise ValueError('Both Side/Wrist camera definitions required')
-    paths=[];cameras={}
-    for name,settings in configs.items():
-        from lerobot.cameras.opencv.configuration_opencv import OpenCVCameraConfig
-        cfg=OpenCVCameraConfig(**settings)
-        if(cfg.width,cfg.height,cfg.fps)!=(640,480,30):raise ValueError('Capture requires original640x480 RGB at requested30Hz')
-        paths.append(str(Path('/dev/video'+str(cfg.index_or_path)if isinstance(cfg.index_or_path,int)else cfg.index_or_path).resolve()))
-        cameras[name]=CameraReader(MemoryCamera(name),device='memory:'+name)if memory else CameraReader.from_config(cfg)
+    configs=stereo_camera_configs(
+        _plain(plan.input_documents['camera_config'])['cameras'],
+        names_error='Both Side/Wrist camera definitions required',
+        resolution_error='Capture requires original640x480 RGB at requested30Hz',
+        distinct_error='Side/Wrist cannot share a camera device',
+    )
+    cameras={}
+    for name,config in configs.items():
+        cameras[name]=CameraReader(MemoryCamera(name),device='memory:'+name)if memory else CameraReader.from_config(config)
         cameras[name].metadata['synthetic_input']=memory
-    if len(set(paths))!=2:raise ValueError('Side/Wrist cannot share a camera device')
     return cameras

@@ -1,15 +1,15 @@
 """Report-only checks of recorded clocks, frame alignment and joint telemetry."""
-from fractions import Fraction
-
 import numpy as np
 
-from .curation import _chunks, _field_semantics, select_split
-from .native import DataError, read_array
+from .curation import select_split
+from .episode_arrays import episode_chunks as _chunks, field_semantics as _field_semantics
+from .native import DataError, episode_group, read_array
+from .video import frame_seconds, parse_fps
 
 
-def _read(episode, name, official):
+def _read(episode, name, official, group):
     try:
-        return np.concatenate(list(_chunks((episode,), name, 4096, official)))
+        return np.concatenate(list(_chunks((episode,), name, 4096, official, group=group)))
     except DataError as error:
         if error.code == 'CURATION_FIELD_MISSING':
             return None
@@ -35,11 +35,11 @@ def recorded_saturation(episode, mask=None):
     return None
 
 
-def saturation_for_export(episode):
+def saturation_for_export(episode, *, group=None):
     mask = None
     if episode.format == 'isaac_hdf5':
         try:
-            mask = read_array(episode, 'commands/saturation_mask')
+            mask = read_array(episode, 'commands/saturation_mask', group=group)
         except KeyError:
             pass  # Optional in historical Native recordings.
     return recorded_saturation(episode, mask)
@@ -67,9 +67,9 @@ def _video_clock(info, start, count, timestamps):
     """Compare decoded presentation timestamps by ordinal, without decoding to RGB."""
     import av
 
-    fps = float(Fraction(info['fps']))
+    fps = float(parse_fps(info['fps']))
     offset = float(info.get('from_timestamp', 0.))
-    if not np.isfinite(fps) or fps <= 0 or not np.isfinite(offset):
+    if not np.isfinite(offset):
         raise ValueError('Video clock requires finite FPS and starting PTS')
     first, last = offset + start/fps, offset + (start + count)/fps
     seen, skew = set(), []
@@ -78,10 +78,10 @@ def _video_clock(info, start, count, timestamps):
         stream = container.streams.video[0]
         container.seek(int(first / float(stream.time_base)), stream=stream, backward=True)
         for frame in container.decode(video=0):
-            if frame.pts is None:
+            pts = frame_seconds(frame)
+            if pts is None:
                 missing_pts += 1
                 continue
-            pts = float(frame.pts * frame.time_base)
             if pts < first - .5/fps:
                 continue
             if pts >= last - .5/fps:
@@ -96,7 +96,7 @@ def _video_clock(info, start, count, timestamps):
                 off_grid_frames=off_grid, missing_pts=missing_pts, video_to_joint_clock_skew_ms=_distribution(skew))
 
 
-def _episode_report(catalog, episode, official, *, inspect_video, velocity_jump):
+def _episode_report(catalog, episode, official, *, group, inspect_video, velocity_jump):
     native = episode.format == 'isaac_hdf5'
     clock_field, state_field, command_field = (('obs/timestamp', 'obs/policy/joint_pos', 'joint_targets')
                                                if native else ('timestamp', 'observation.state', 'action'))
@@ -104,7 +104,7 @@ def _episode_report(catalog, episode, official, *, inspect_video, velocity_jump)
     measured, missing_fields, bad_shapes, nonfinite = {}, [], {}, {}
 
     def read(field, width, *, optional=False):
-        values = _read(episode, field, official)
+        values = _read(episode, field, official, group)
         if values is None:
             if not optional:
                 missing_fields.append(field)
@@ -125,10 +125,8 @@ def _episode_report(catalog, episode, official, *, inspect_video, velocity_jump)
     if not rate and episode.media:
         rate = next(iter(episode.media.values())).get('fps')
     try:
-        fps = float(Fraction(rate))
-    except (TypeError, ValueError, ZeroDivisionError):
-        fps = None
-    if fps is not None and (not np.isfinite(fps) or fps <= 0):
+        fps = float(parse_fps(rate))
+    except ValueError:
         fps = None
     index_field = None
     indices = None
@@ -157,7 +155,7 @@ def _episode_report(catalog, episode, official, *, inspect_video, velocity_jump)
         measured[field] = dict(peak_abs_velocity_rad_s=float(np.max(abs(velocity[valid]))) if valid.any() else None,
                                velocity_jump_events=int((jumps > velocity_jump).any(axis=1).sum()))
     timing = {}
-    for camera in ('side', 'wrist'):
+    for camera in dict.fromkeys(('side', 'wrist', *episode.media)):
         prefix = 'obs/camera_timing/' + camera
         captures = read(prefix + '/timestamp_s', 1, optional=True) if native else None
         available = read(prefix + '/available', 1, optional=True) if captures is not None else None
@@ -173,7 +171,7 @@ def _episode_report(catalog, episode, official, *, inspect_video, velocity_jump)
         video = None
         if inspect_video and camera in episode.media:
             try:
-                video = _video_clock(episode.media[camera], episode.start, expected, times)
+                video = _video_clock(episode.media[camera], episode.start, expected, clock)
             except (OSError, ValueError, TypeError, ZeroDivisionError, IndexError, KeyError) as error:
                 video = {'error': str(error)}
         timing[camera] = dict(measured_capture_skew_ms=shared, repeated_capture_timestamps=repeated_capture, video=video)
@@ -196,8 +194,9 @@ def validate_dataset(source, *, split=None, inspect_video=True, velocity_jump_ra
     rows, official = [], {}
     for episode in select_split(catalog, split):
         try:
-            rows.append(_episode_report(catalog, episode, official, inspect_video=inspect_video,
-                                        velocity_jump=velocity_jump_rad_s))
+            with episode_group(episode) as group:
+                rows.append(_episode_report(catalog, episode, official, group=group, inspect_video=inspect_video,
+                                            velocity_jump=velocity_jump_rad_s))
         except (OSError, ValueError, KeyError) as error:
             rows.append(dict(episode_id=episode.selection_id or episode.episode_id,
                              frames=(episode.num_frames if episode.stop is None else episode.stop)-episode.start,

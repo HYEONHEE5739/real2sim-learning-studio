@@ -1,7 +1,7 @@
 """Unbound camera/SDK observations for Scene preparation; no model or command authority."""
 from pathlib import Path
 import time,hashlib,copy,uuid
-from .devices import stamp,close_devices,serial_lease
+from .devices import CameraReader,stereo_camera_configs,close_devices,disconnect_read_only_bus,serial_lease,stamp
 from .calibration import JOINTS,values
 from ..data.native import atomic_json,file_sha256
 
@@ -22,7 +22,12 @@ class SDKObservation:
             if not self.device.is_calibrated:raise ValueError('SDK calibration/register mismatch; no automatic writes')
             if set(self.bus.motors)!=set(JOINTS):raise ValueError('SO101 joint mapping mismatch')
             self.connected=True
-        except BaseException:self.close();raise
+        except BaseException as error:
+            try:
+                self.close()
+            except BaseException as cleanup:
+                error.add_note(f'SDK observation cleanup failed: {cleanup}')
+            raise
     def read(self):
         if not self.connected:raise ValueError('Observation device disconnected')
         begin=stamp();raw=self.bus.sync_read('Present_Position',normalize=False);values(raw)
@@ -30,7 +35,7 @@ class SDKObservation:
         return values({n:native[self.bus.motors[n].id]for n in JOINTS}),{'start':begin,'end':stamp()}
     def close(self):
         try:
-            if self.device.is_connected:self.bus.disconnect(disable_torque=False)
+            disconnect_read_only_bus(self.bus)
         finally:
             self.connected=False
             if self.lease:self.lease.close();self.lease=None
@@ -38,7 +43,6 @@ class SDKObservation:
 
 def construct(plan):
     from ..recipe import _plain
-    from .devices import CameraReader
     from .offline import sdk_configuration
     devices={}
     for key in('device_profile','leader_device_profile'):
@@ -54,15 +58,12 @@ def construct(plan):
             from lerobot.teleoperators.so101_leader.so101_leader import SO101Leader
             device=SO101Leader(cfg)
         devices[spec['role']]=SDKObservation(device,spec,calibration)
-    cameras={};configs=_plain(plan.input_documents['camera_config'])['cameras']
-    if set(configs)!={'side','wrist'}:raise ValueError('Select Side/Wrist cameras')
-    paths=[]
-    for name,settings in configs.items():
-        from lerobot.cameras.opencv.configuration_opencv import OpenCVCameraConfig
-        cfg=OpenCVCameraConfig(**settings)
-        if(cfg.width,cfg.height,cfg.fps)!=(640,480,30):raise ValueError('Original640x480 requested30FPS required')
-        paths.append(str(Path(str(cfg.index_or_path)).resolve()));cameras[name]=CameraReader.from_config(cfg)
-    if len(set(paths))!=2:raise ValueError('Select distinct cameras')
+    configs=stereo_camera_configs(
+        _plain(plan.input_documents['camera_config'])['cameras'],
+        names_error='Select Side/Wrist cameras', resolution_error='Original640x480 requested30FPS required',
+        distinct_error='Select distinct cameras',
+    )
+    cameras={name:CameraReader.from_config(config) for name,config in configs.items()}
     return devices,cameras
 
 
@@ -164,13 +165,17 @@ def run(plan,*,events,commands):
     from ..data import video
     verify_prepared_inputs(plan);devices,cameras=construct(plan);project=Project(plan.resolved_inputs['project']['root']);plan.output_path.mkdir()
     from collections import deque
-    from .snapshots import snapshot_writer,writer_ready,save_snapshot
+    from .snapshots import snapshot_writer,start_snapshot_writer,save_snapshot
     session_id=plan.output_path.name.replace('-','_')
-    writer=snapshot_writer(project=project,session_id=session_id)
+    writer=None
     last_heartbeat=time.monotonic_ns();rows=[];sequences={};jobs={};failures=[];cancelled=False;error=None;finished=False;feedback_history=deque(maxlen=90)
-    def emit(**p):events({'kind':'status','payload':{'progress':{'session_state':'OBSERVING','teleop_active':False,'device_source':'hardware','teleoperation_available':False,
-        'teleoperation_reason':'관측 전용 구성 · Teleoperation에는 검증된 Model/Precision 결합과 명령 제한이 필요합니다.','capture_request_allowed':not finished and len(jobs)<2,
-        'capture_queue_size':len(jobs),'capture_queue_capacity':2,'capture_pending':bool(jobs),**p}}})
+    tick=0
+    def emit(*,tick=None,**p):
+        payload={'progress':{'session_state':'OBSERVING','teleop_active':False,'device_source':'hardware','teleoperation_available':False,
+            'teleoperation_reason':'관측 전용 구성 · Teleoperation에는 검증된 Model/Precision 결합과 명령 제한이 필요합니다.','capture_request_allowed':not finished and len(jobs)<2,
+            'capture_queue_size':len(jobs),'capture_queue_capacity':2,'capture_pending':bool(jobs),**p}}
+        if tick is not None:payload['tick']=tick
+        events({'kind':'status','payload':payload})
     def ack(c,status='completed',reason=None):events({'kind':'command_ack','payload':{'command_id':c['command_id'],'status':status,**({'reason':reason}if reason else{})}})
     def poll_saved():
         for key,job in list(jobs.items()):
@@ -183,11 +188,12 @@ def run(plan,*,events,commands):
                     phase='FAILED',error=str(exc),q_measured=[])
                 failures.append(retained);ack(job['command'],'rejected',str(exc));emit(capture_update=retained)
     try:
-        writer.submit(writer_ready).result(timeout=30)
+        writer=start_snapshot_writer(snapshot_writer(project=project,session_id=session_id))
         for d in devices.values():d.connect()
         for c in cameras.values():c.start()
         emit(capture_reason='SDK native units only; model rad unavailable'if devices else'Camera reference capture; robot/model not required')
         while not finished:
+            begin=time.monotonic()
             batch=list(commands());stops=[c for c in batch if c['kind']in('cancel','session_disconnect','session_finish')]
             for c in batch:
                 k=c['kind']
@@ -224,13 +230,15 @@ def run(plan,*,events,commands):
                 for n,p in packets.items():
                     if p is not None:video._preview_sink(n,p['rgb'],p['sequence'],0.,0)
             ready=all(p is not None and now-p['read_end']['monotonic_ns']<=200000000 and p['sequence']>sequences.get(n,-1)for n,p in packets.items())
-            emit(capture_ready=ready,sdk_feedback=feedback,camera_timing={n:None if packet is None else {**cameras[n].statistics(),'age_ms':(now-packet['read_end']['monotonic_ns'])/1e6,'joint_skew_ms':(packet['read_end']['monotonic_ns']-feedback['interval']['end']['monotonic_ns'])/1e6 if feedback else None}for n,packet in packets.items()})
+            emit(tick=tick,capture_ready=ready,sdk_feedback=feedback,camera_timing={n:None if packet is None else {**cameras[n].statistics(),'age_ms':(now-packet['read_end']['monotonic_ns'])/1e6,'joint_skew_ms':(packet['read_end']['monotonic_ns']-feedback['interval']['end']['monotonic_ns'])/1e6 if feedback else None}for n,packet in packets.items()})
+            tick+=1
             poll_saved()
-            time.sleep(1/30)
+            time.sleep(max(0,1/30-(time.monotonic()-begin)))
     except Exception as exc:error=str(exc);raise
     finally:
         try:close_devices({**devices,**cameras})
         finally:
-            writer.shutdown(wait=True);poll_saved()
+            if writer is not None:writer.shutdown(wait=True)
+            poll_saved()
             atomic_json(plan.output_path/'session-report.json',{'snapshots':rows,'failed_captures':failures,'error':error,'model_state':None,'action':None,'command_sent':False,'hardware_connected':bool(devices),'physical_verified':False})
     return StageResult('cancelled'if cancelled else'completed',(str(plan.output_path),),0,{'snapshots':len(rows),'command_sent':False})

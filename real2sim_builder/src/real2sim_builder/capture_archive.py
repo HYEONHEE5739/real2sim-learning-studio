@@ -10,14 +10,14 @@ from yaml import YAMLError
 
 from .candidate import exclusive
 from .capture import load_session
-from .files import CATALOG_ERRORS, catalog_rows, path_missing, read, write
+from .files import CATALOG_ERRORS, catalog_rows, is_owned_path, path_missing, read, write
 
 
 def _owned_path(project, value):
     path = Path(value)
     if not path.is_absolute():
         path = project.root / path
-    if not path.is_relative_to(project.root) or path.resolve() != path:
+    if not is_owned_path(project.root, path):
         raise ValueError(f'프로젝트의 원본 경로를 확인할 수 없습니다: {value}')
     return path
 
@@ -325,17 +325,16 @@ def remove_captures(project, captures=(), *, missing=False, permanent=False):
         archive.mkdir(parents=True)
         targets = {folder: archive / folder.relative_to(project.root) for folder in sorted(roots)}
         records = [{'original': source.relative_to(project.root).as_posix(),
-                    'backup': None if missing else target.relative_to(project.root).as_posix()}
+                    'backup': target.relative_to(project.root).as_posix()}
                    for source, target in targets.items()]
         pending = archive / 'pending.yaml'
         write(pending, {'captures': records, 'evidence': {key: rows for key, rows in removed.items() if rows}})
         moved = []
         try:
-            if not missing:
-                for source, target in targets.items():
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    source.rename(target)
-                    moved.append((source, target))
+            for source, target in targets.items():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                source.rename(target)
+                moved.append((source, target))
             project.write_evidence(updated)
         except Exception:
             for source, target in reversed(moved):
@@ -343,5 +342,4 @@ def remove_captures(project, captures=(), *, missing=False, permanent=False):
             raise
         pending.rename(archive / 'receipt.yaml')
         project.invalidate()
-        count = len(roots) if missing else sum(len(ids) for ids in selected.values())
-        return {'count': count, 'missing': missing, 'archive': str(archive)}
+        return {'count': sum(map(len, selected.values())), 'missing': False, 'archive': str(archive)}

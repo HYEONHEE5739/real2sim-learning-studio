@@ -6,6 +6,8 @@ from PyQt6.QtCore import Qt,pyqtSignal
 from PyQt6.QtWidgets import QWidget,QVBoxLayout,QLabel,QComboBox,QPushButton,QLineEdit,QFileDialog,QCheckBox
 from .recipe_editor import RecipeEditorDialog
 from .jobs import BackendJob
+from .builder_facade import scene_project_record
+from ..recipe_editing import declared_scene_selection, replace_recipe_scalar
 from .view import update_scene_revisions
 
 
@@ -114,7 +116,7 @@ class SourceSettings(QWidget):
         self.script_path=QLineEdit();self.script_path.setReadOnly(True);self.script_path.setPlaceholderText('아직 저장하지 않은 Source Script');box.addWidget(self.script_path)
         from .placement_editor import open_placement
         placement = lambda: open_placement(self, python, self.editor.path.parent if self.editor.path else self.directory)
-        self.yaml_dialog = RecipeEditorDialog(self, self.save_and_apply, placement=placement)
+        self.yaml_dialog = RecipeEditorDialog(self, self.save_and_apply, placement=placement, backend_python=python)
         self.editor = self.yaml_dialog.editor
         self.placement_button = QPushButton('3D 물체 배치')
         self.placement_button.clicked.connect(placement)
@@ -158,8 +160,7 @@ class SourceSettings(QWidget):
         for row in rows:self.scene.addItem(row['name'],row['project']);self.scene.setItemData(self.scene.count()-1,row['project'],Qt.ItemDataRole.ToolTipRole)
         index=self.scene.findData(selected)
         if selected and index<0 and (Path(selected)/'project.yaml').is_file():
-            from real2sim_builder.files import catalog_mapping
-            if catalog_mapping(Path(selected)/'project.yaml').get('schema')=='real2sim.project/1':
+            if scene_project_record(selected):
                 self.scene.addItem(Path(selected).name,selected);index=self.scene.count()-1
         self.scene.setCurrentIndex(max(index,0));self.scene.blockSignals(False)
         self.sync_execution_fields()
@@ -203,18 +204,8 @@ class SourceSettings(QWidget):
 
     def update_choice(self,key,value):
         try:
-            text=self.editor.text.toPlainText();data=self.editor.data();root=yaml.compose(text)
-            nodes={node.value:value for node,value in root.value}
             section = {'scene':'inputs','scene_revision':'inputs','single_task':'execution','device_effective_enabled':'execution'}.get(key)
-            if section:
-                sub = nodes.get(section)
-                nodes = {node.value:item for node,item in sub.value} if isinstance(sub,yaml.MappingNode) else {}
-            selected=nodes.get(key)
-            if selected is None:
-                if section:data.setdefault(section,{})[key]=value
-                else:data[key]=value
-                self.editor.text.setPlainText(text[:root.start_mark.index]+yaml.safe_dump(data,sort_keys=False,allow_unicode=True))
-            else:self.editor.text.setPlainText(text[:selected.start_mark.index]+json.dumps(value,ensure_ascii=False)+text[selected.end_mark.index:])
+            self.editor.text.setPlainText(replace_recipe_scalar(self.editor.text.toPlainText(), section, key, value))
         except Exception as error:self.changed.emit();self.error.emit('YAML 편집 내용을 먼저 수정하세요: '+str(error))
 
     def sync_execution_fields(self):
@@ -240,19 +231,12 @@ class SourceSettings(QWidget):
             self.engine.setCurrentIndex(self.engine.findText(engine) if isinstance(engine, str) else -1)
             inputs = data.get('inputs')
             inputs = inputs if isinstance(inputs, dict) else {}
-            value = inputs.get('scene')
             base = self.editor.path.parent if self.editor.path else self.directory
-            path = str((base / value).resolve()) if isinstance(value, str) and value else None
-            requested = inputs.get('scene_revision')
-            exact = next((row for row in self.revision_rows if path and path in (row['scene'], row.get('previous_scene'))), None)
-            if exact:
-                path, requested = exact['project'], requested or exact['revision']
+            _, path, requested = declared_scene_selection(inputs, base, self.revision_rows)
             index=self.scene.findData(path)
             if path and index<0:
-                project=Path(path);metadata=project/'project.yaml'
-                from real2sim_builder.files import catalog_mapping
-                record=catalog_mapping(metadata)
-                if record.get('schema')=='real2sim.project/1' and isinstance(record.get('name'),str):
+                record=scene_project_record(path)
+                if isinstance(record.get('name'),str):
                     self.scene.addItem(record['name'],path);index=self.scene.count()-1
             self.scene.setCurrentIndex(max(index,0))
             rows = [row for row in self.revision_rows if row['project'] == path]

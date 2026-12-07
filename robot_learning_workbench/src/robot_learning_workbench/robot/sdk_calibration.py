@@ -1,7 +1,7 @@
 """User-supervised official SDK setup, separate from read-only Capture Sessions."""
 from pathlib import Path
 import time,uuid,builtins
-from .devices import serial_lease
+from .devices import disconnect_read_only_bus, serial_lease
 
 
 def validate_spec(spec,config_root,approved):
@@ -27,8 +27,14 @@ def calibrate(device,prompt,range_enter):
         device.bus.connect()  # Do not call official connect/configure.
         import lerobot.motors.motors_bus as official_bus
         with patch.object(builtins,'input',prompt),patch.object(official_bus,'enter_pressed',range_enter):device.calibrate()
-    finally:
-        device.bus.disconnect(disable_torque=False)
+    except BaseException as error:
+        try:
+            disconnect_read_only_bus(device.bus)
+        except BaseException as cleanup:
+            error.add_note(f'SDK bus cleanup failed: {cleanup}')
+        raise
+    else:
+        disconnect_read_only_bus(device.bus)
 
 
 def run(plan,*,events,commands):

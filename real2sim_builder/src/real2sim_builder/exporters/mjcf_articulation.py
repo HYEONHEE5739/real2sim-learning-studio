@@ -10,6 +10,7 @@ from scipy.spatial.transform import Rotation
 
 from scene_contract.transforms import resolve_transform
 from ..fingertip_pads import PAD
+from .mjcf import collision_payload
 
 KP=(55.,30.,25.,12.,7.,4.)
 KD=(.7,.8,.7,.5,.5,.3)
@@ -37,7 +38,7 @@ def origin(node):
     return t
 
 def robot_xml(urdf, base_pose, finger_convex, contact_pads, *, pose_only=False):
-    from robot_learning_workbench.robot.calibration import JOINTS
+    from scene_contract.so101 import JOINTS
 
     # The selected URDF already contains the baked Geometry residual.
     offsets = dict.fromkeys(JOINTS, 0.)
@@ -171,20 +172,15 @@ def apply_visual_gamma(root, gamma):
 
 
 def _collision_inputs(package):
-    from robot_learning_workbench.robot.calibration import package_asset
+    from scene_contract.so101 import package_asset
 
-    binding=package.scene['robot'].get('collision');result={}
+    binding=package.scene['robot'].get('collision')
     if not binding:return {'finger_convex_parts':None,'contact_pads':{'schema':'so101.usd-contact-pads/1','pads':[]}}
-    for kind,schema in [('finger_convex_parts','so101.finger-convex-parts/1'),('contact_pads','so101.usd-contact-pads/1')]:
-        declaration=binding[kind];payload=json.loads(package_asset(package,declaration['asset_path']).read_text())
-        if payload.get('schema')!=schema:raise ValueError('Unknown Collision schema')
-        identities={row['mesh']:row['source_sha256'] for row in payload['meshes']} if kind=='finger_convex_parts' else payload['source_sha256']
-        if set(identities)!=set(declaration['sources']):raise ValueError('Collision source identity set mismatch')
-        for name,digest in identities.items():
-            source=declaration['sources'][name]
-            if source['sha256']!=digest or hashlib.sha256(package_asset(package,source['asset_path']).read_bytes()).hexdigest()!=digest:raise ValueError('Collision source hash mismatch')
-        result[kind]=payload
-    return result
+    return {kind: collision_payload(
+        kind, binding[kind], lambda path: package_asset(package, path),
+        schema_error='Unknown Collision schema', identity_error='Collision source identity set mismatch',
+        source_error='Collision source hash mismatch',
+    ) for kind in ('finger_convex_parts', 'contact_pads')}
 
 
 def _restore_unassigned_robot_colors(output, objects, urdf, canonical):
@@ -243,7 +239,7 @@ def _apply_revision_lighting(output, authored, width, height):
 
 def assemble_scene_xml(scene, cfg, *, projection_adapter=False, pose_only=False, legacy_state=True):
     """Author Native MJCF at export time or load a pre-modular Scene."""
-    from robot_learning_workbench.robot.calibration import execution_urdf, mujoco_dynamics_urdf, package_asset
+    from scene_contract.so101 import execution_urdf, mujoco_dynamics_urdf, package_asset
 
     canonical=json.loads(package_asset(scene,'authored_scene.json').read_text())if (scene.root/'authored_scene.json').is_file()else json.loads(package_asset(scene,'provenance.json').read_text())['original_scene']
     objects={obj['id']:obj for obj in canonical['objects']};frames=scene.scene['frames']
@@ -363,7 +359,12 @@ def assemble_scene_xml(scene, cfg, *, projection_adapter=False, pose_only=False,
             apply_visual_gamma(state_model, cfg.visual_color_gamma)
         state_xml = ET.tostring(state_model, encoding='unicode').replace(str(scene.root), 'package:')
         model_sha = hashlib.sha256((state_xml + scene.identity.manifest_sha256).encode()).hexdigest()
-    _apply_revision_lighting(output, authored, cfg.width, cfg.height)
+    width, height = cfg.width, cfg.height
+    if not legacy_state and scene.scene['cameras']:
+        resolutions = [camera['resolution'] for camera in scene.scene['cameras'].values()]
+        width = max(size[0] for size in resolutions)
+        height = max(size[1] for size in resolutions)
+    _apply_revision_lighting(output, authored, width, height)
     _restore_unassigned_robot_colors(output, objects, urdf, canonical)
     apply_visual_gamma(output, cfg.visual_color_gamma)
     return output, model_sha, limits, urdf, base

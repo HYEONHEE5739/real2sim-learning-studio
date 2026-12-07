@@ -4,16 +4,17 @@ MuJoCo 3.3.7 https://mujoco.readthedocs.io/en/3.3.7/python.html
 Isaac Lab EpisodeData is a CPU data API, never an Isaac environment here.
 """
 from dataclasses import asdict
-from pathlib import Path
-from ...recipe import workflow_sources
-from scene_contract.objects import present_objects
+from ..common import (
+    load_recorded_episode, mark_placements_applied, placement_obstacles, plan_placement_reset,
+    recorded_source_targets, record_source_success, source_execution_contract, validate_reset_payload,
+)
 import time
 import numpy as np
 from scipy.spatial.transform import Rotation
 from .model import JOINTS,ModelConfig,build_model
 from .state import read_sample,restore_episode,snapshot
 from .control import step,command_target
-from .rendering import camera_rgb
+from .rendering import camera_rgb, episode_renderer, RendererSlot, render_workers
 from ...data.native import NativeRun,native_api,load_catalog,digest,history,resume_to
 from ...data.video import AsyncVideoWriter
 
@@ -36,7 +37,7 @@ def initial_arrays(model,data,b):
     return {'articulation':{'robot':robot},'rigid_object':objects}
 
 
-def collect_episode(model,data,b,segment,*,episode_id,frames,read_target,events,commands,realtime=False,duration_s=None,env_index=0,plan=None,joint_adapter=None):
+def collect_episode(model,data,b,segment,*,episode_id,frames,read_target,events,commands,realtime=False,duration_s=None,env_index=0,plan=None,joint_adapter=None,renderer_slot=None):
     """Actual MuJoCo collection. read_target returns measured Leader model radians.
 
     Recorded input fixtures may supply the same boundary without opening a device;
@@ -48,13 +49,13 @@ def collect_episode(model,data,b,segment,*,episode_id,frames,read_target,events,
     from ...tasks.evaluation import trackers_for
     from ...tasks.execution import contact_object,add_placement_points,recorded_signals,update_signals,metrics
     from ...data.recording import record_metrics
-    trackers=trackers_for(plan,episode_id,env_index=env_index)if plan else{};signals={}
+    trackers=trackers_for(plan,episode_id,control_dt_s=float(model.opt.timestep)*b.decimation,env_index=env_index)if plan else{};signals={}
     controls=dict(paused=False,steps=0,cancelled=False,marks=[],skipped=False)
     videos={};previous=None;fk=mujoco.MjData(model);count=0
     if plan:
         start=read_sample(model,data,b,'episode_start',0,episode_id=episode_id,env_index=env_index,object_id=contact_object(plan));add_placement_points(plan,start);update_signals(plan,start,trackers,signals);record_metrics(episode,metrics(plan,start),'episode_start')
     try:
-        with mujoco.Renderer(model,height=480,width=640) as renderer:
+        with episode_renderer(model,b,renderer_slot) as renderer:
             for camera in ('side','wrist'):
                 videos[camera]=AsyncVideoWriter(segment.folder/(camera+'.mp4'),fps=30,width=640,height=480,env_index=env_index)
             deadline=None if duration_s is None else time.monotonic()+duration_s
@@ -77,7 +78,7 @@ def collect_episode(model,data,b,segment,*,episode_id,frames,read_target,events,
                 requested=requested.astype(np.float64)
                 sample=read_sample(model,data,b,'pre_step',count,episode_id=episode_id,env_index=env_index,object_id=contact_object(plan)if plan else None);sample['signals']=dict(signals)
                 if plan:add_placement_points(plan,sample);update_signals(plan,sample,trackers,signals);record_metrics(episode,metrics(plan,sample),'pre_step')
-                fk.qpos[:]=data.qpos;fk.qpos[list(b.q_indices)]=target;mujoco.mj_forward(model,fk)
+                fk.qpos[:]=data.qpos;fk.qpos[list(b.q_indices)]=target;mujoco.mj_kinematics(model,fk)
                 target_pose=np.eye(4);target_pose[:3,3]=fk.site_xpos[b.eef_id];target_pose[:3,:3]=fk.site_xmat[b.eef_id].reshape(3,3)
                 target_pose=np.linalg.inv(b.world_from_robot_base)@target_pose
                 record_frame(episode,sample,target_pose,target,time_s=float(data.time),requested=requested,base=b.world_from_robot_base,previous_pose=previous,command_requested=command,command_limits=b.limits,signals=recorded_signals(signals))
@@ -111,15 +112,11 @@ def execution_contract(plan,b,cfg):
     model_config=asdict(cfg)
     if not plan.scene.scene['robot'].get('bindings',{}).get('mujoco',{}).get('asset_path'):
         for key in('eef_site','robot_base_body','finger_bodies'):model_config.pop(key)
-    return dict(**({'single_task':plan.effective_settings['execution']['single_task']}if plan.effective_settings['execution'].get('single_task')else{}),**({'source_functions':{k:_plain(b)for k,b in plan.function_bindings.items()if b.kind!='placement'}}if any(b.kind!='placement'for b in plan.function_bindings.values())else{}),task_objects=list(plan.effective_settings.get('task_objects',plan.object_order)),stage=plan.stage,engine='mujoco',scene_identity=_plain(plan.scene_identity),calibration=_plain(plan.scene.calibration),
-        model_sha256=b.model_sha256,urdf_sha256=b.urdf_sha256,active_objects=list(b.dynamic_objects),static_environment=[name for name in present_objects(plan.scene.scene,b.dynamic_objects) if name not in b.dynamic_objects],partition='unpartitioned',
-        task_code=_plain(plan.effective_settings['task_modules_sha256']),workflow_code=workflow_sources(plan.effective_settings['code_files']),
-        recording=dict(position_target_policy='saturation_inward_v1',joint_targets_role='applied',joint_order=list(JOINTS),units='m_rad_s',pose_frame='robot_base',observation_phase='pre_step',
-                       task_phase='post_step',collection_units=['rad']*5+['fraction'],collection_gripper_endpoints_rad=[0.,float(np.deg2rad(100))],
-                       **({'collection_gripper_projection':'legacy_clipped_fraction'} if plan.stage=='source' else {}),
-                       fps=30,resolution=[640,480],codec='libx264',crf=18),
-        rng_policy='entropy_placement_per_call_v1',
-        model_config=_plain(model_config),placements={k:_plain(v) for k,v in plan.function_bindings.items() if v.kind=='placement'})
+    return source_execution_contract(
+        plan, engine='mujoco', model_sha256=b.model_sha256, urdf_sha256=b.urdf_sha256,
+        model_config=_plain(model_config), active_objects=b.dynamic_objects, joint_order=JOINTS,
+    )
+
 
 
 def resolved_model_config(plan,recorded=None):
@@ -141,21 +138,19 @@ def resolved_model_config(plan,recorded=None):
         values['active_object_ids']=list(active_objects(plan.scene.scene,plan.object_order,values['active_object_ids']))
     if isinstance(values.get('initial_joint_rad'),dict):values['initial_joint_rad']=[values['initial_joint_rad'][n]for n in JOINTS]
     cfg=ModelConfig(**values)
-    if cfg.width!=640 or cfg.height!=480 or cfg.physics_timestep_s*cfg.decimation!=1/30:raise ValueError('Side/Wrist 640x480 at 30Hz required')
+    if cfg.width!=640 or cfg.height!=480 or not np.isclose(cfg.physics_timestep_s*cfg.decimation,1/30,rtol=1e-9,atol=0):
+        raise ValueError('Side/Wrist 640x480 at 30Hz required')
     if plan.stage=='source' and not set(plan.object_order)<=set(cfg.active_object_ids):raise ValueError('Source placement objects must be active in the Model')
     return cfg
 
 
 def reset_placements(plan,model,data,b):
     from .state import reset_object_poses
-    from ...tasks.placement import (_fail, plan_reset_poses, uses_workspace_random, validate_placement_payload,
-                                    validate_workspace_payload, workspace_reset_poses)
+    from ...tasks.placement import _fail
     from scipy.spatial.transform import Rotation
 
     if not plan.object_order:
         return {}
-    workspace = uses_workspace_random(plan)
-    ignored_roles = ('reference_robot', 'background', 'workspace') if workspace else ('reference_robot',)
     collision_bodies = set(model.geom_bodyid[(model.geom_contype != 0) | (model.geom_conaffinity != 0)])
 
     def body_pose(body):
@@ -164,11 +159,9 @@ def reset_placements(plan,model,data,b):
         pose[:3, 3] = data.xpos[body]
         return pose
 
-    occupied = {name: body_pose(body) for name, body in b.object_body_ids.items()
-                if name not in plan.object_order and body in collision_bodies
-                and plan.scene.scene['objects'][name]['role'] not in ignored_roles}
-    planner = workspace_reset_poses if workspace else plan_reset_poses
-    poses, records = planner(plan, occupied)
+    colliding_names = (name for name, body in b.object_body_ids.items() if body in collision_bodies)
+    occupied = placement_obstacles(plan, colliding_names, lambda name: body_pose(b.object_body_ids[name]))
+    poses, records, workspace = plan_placement_reset(plan, occupied)
     payloads = []
     for name, pose in poses:
         # Match reset_object_poses' exact matrix -> quaternion -> matrix path.
@@ -177,9 +170,7 @@ def reset_placements(plan,model,data,b):
         payloads.append((name, payload))
         records[name]['payload_world_pose'] = payload.tolist()
     try:
-        validate_placement_payload(plan, payloads, occupied)
-        if workspace:
-            validate_workspace_payload(plan, payloads, occupied)
+        validate_reset_payload(plan, payloads, occupied, workspace=workspace)
         reset_object_poses(model, data, b, poses)
     except Exception as error:
         if isinstance(error, ValueError) and str(error) == 'Reset pose penetrates Collision geometry':
@@ -187,10 +178,8 @@ def reset_placements(plan,model,data,b):
                   placements=records, physical_collision_checked=True, effect='rolled_back')
         error.placement_records = records
         raise
-    for name, _ in poses:
-        observed = body_pose(b.object_body_ids[name]).tolist()
-        records[name].update(applied=True, applied_world_pose=observed, observed_world_pose=observed,
-                             physical_collision_checked=True)
+    observed_poses = ((name, body_pose(b.object_body_ids[name])) for name, _ in poses)
+    mark_placements_applied(records, observed_poses, physical_collision_checked=True)
     return records
 
 
@@ -217,10 +206,11 @@ def run(plan,*,events,commands,leader=None):
     if joint_adapter:
         execution['effective_joint_profile_sha256'] = correction['sha256']
     previous=plan.resolved_inputs.get('resume_dataset');owner=None;device=leader;cancelled=False
+    render_slot=RendererSlot(model,b)
     try:
         # Model/sensor construction and Resume validation precede motor activation.
-        with mujoco.Renderer(model,height=480,width=640) as renderer:
-            for camera in ('side','wrist'):renderer.update_scene(data,camera=camera);renderer.render()
+        renderer=render_slot.get()
+        for camera in ('side','wrist'):renderer.update_scene(data,camera=camera);renderer.render()
         owner=resume_to(previous['path'],plan.output_path,execution) if previous else NativeRun(plan.output_path,execution,append=opts.get('resume',False))
         count=len(load_catalog(owner.root).episodes)
         if count>=opts['episodes']:raise ValueError('Source cumulative Episode target must exceed completed count')
@@ -253,7 +243,7 @@ def run(plan,*,events,commands,leader=None):
             from ...robot.control import TargetRejected
             try:
                 source_progress(events, 'recording', count + 1)
-                ep,media,opaque,status=collect_episode(model, data, b, seg, plan=plan, episode_id=active_id, frames=frames, read_target=read_target, events=events, commands=commands, realtime=True, duration_s=opts['episode_time_s'], joint_adapter=joint_adapter)
+                ep,media,opaque,status=collect_episode(model, data, b, seg, plan=plan, episode_id=active_id, frames=frames, read_target=read_target, events=events, commands=commands, realtime=True, duration_s=opts['episode_time_s'], joint_adapter=joint_adapter, renderer_slot=render_slot)
             except TargetRejected as error:
                 seg.record_attempt(claim,status='failure',diagnostics={'category':'action_safety_rejection',**error.diagnostics})
                 seg.commit();raise
@@ -266,9 +256,8 @@ def run(plan,*,events,commands,leader=None):
                 seg.record_attempt(claim,status='cancelled',diagnostics={'reason':status});seg.commit()
                 cancelled=True;break
             else:
-                seg.write_episode(ep,episode_id=eid,metadata={'success_source':'recording_only','saturation':command_summary(ep),'initial_snapshot':opaque,'placements':placements,'initial_state_owner':'this_source_episode','joint_correction':correction},media=media)
-                for path in media.values():Path(path).unlink()
-                seg.record_attempt(claim,status='success',episode_id=eid);seg.commit();count+=1;retry_state=None;retry=0;publish_event(owner.root,eid,events)
+                record_source_success(seg,claim,ep,episode_id=eid,metadata={'success_source':'recording_only','saturation':command_summary(ep),'initial_snapshot':opaque,'placements':placements,'initial_state_owner':'this_source_episode','joint_correction':correction},media=media)
+                seg.commit();count+=1;retry_state=None;retry=0;publish_event(owner,eid,events)
             until=time.monotonic()+opts['reset_time_s'];control=dict(paused=False,steps=0,cancelled=False,marks=[],skipped=False,inactive=True)
             while count<opts['episodes'] and time.monotonic()<until:
                 control_commands(commands(),control,events,tick=frames,episode_id=active_id)
@@ -280,7 +269,10 @@ def run(plan,*,events,commands,leader=None):
         try:
             if device is not None:device.close()
         finally:
-            if owner is not None:owner.close()
+            try:
+                render_slot.close()
+            finally:
+                if owner is not None:owner.close()
 
 
 def source_target(requested,b):
@@ -290,7 +282,7 @@ def source_target(requested,b):
 def run_recorded(plan,*,events,commands):
     """Collect actual simulation from explicit recorded target streams, no device."""
     import mujoco
-    from ...data.native import collection_settings,open_native
+    from ...data.native import collection_settings
     from ...run import StageResult
     from robot_learning_workbench.data.recording import validate_recording
     from ...recipe import _plain
@@ -300,25 +292,22 @@ def run_recorded(plan,*,events,commands):
     if catalog.execution.get('model_sha256')!=b.model_sha256:raise ValueError('Source stream model binding differs')
     opts=collection_settings(plan.effective_settings['execution'],plan.output_path,stage='source')
     execution=execution_contract(plan,b,cfg);execution.update(episodes=opts['episodes'],source_stream_identity=_plain(catalog.identity),source_input_kind='recorded_target_stream')
-    with NativeRun(plan.output_path,execution,append=opts.get('resume',False)) as owner:
+    with NativeRun(plan.output_path,execution,append=opts.get('resume',False)) as owner, RendererSlot(model,b) as render_slot:
         if opts.get('num_envs',1)>1:return collect_streams(plan,owner,model,b,catalog,opts,events=events,commands=commands)
         count=len(load_catalog(owner.root).episodes);cancelled=False
         while count<opts['episodes']:
             attempt=max((r['attempt'] for r in history(owner.root)),default=0)+1;source=catalog.episodes[(attempt-1)%len(catalog.episodes)]
-            reader=open_native(source)
-            try:recorded=reader.load_episode(source.key,'cpu')
-            finally:reader.close()
-            targets=recorded.data['joint_targets'].numpy()[source.start:source.stop if source.stop is not None else source.num_frames].copy();stream=iter(targets)
+            recorded=load_recorded_episode(source)
+            targets=recorded_source_targets(source,recorded);stream=iter(targets)
             restore_episode(model,data,b,None if plan.object_order else source.metadata.get('initial_snapshot',recorded_initial(recorded)))
             if plan.object_order:reset_placements(plan, model, data, b)
             segment=owner.segment('source-'+str(attempt));claim=owner.claim_attempt(segment);eid='source-'+str(attempt)
-            try:ep,media,initial,status=collect_episode(model, data, b, segment, plan=plan, episode_id=eid, frames=len(targets), read_target=lambda : next(stream), events=events, commands=commands)
+            try:ep,media,initial,status=collect_episode(model, data, b, segment, plan=plan, episode_id=eid, frames=len(targets), read_target=lambda : next(stream), events=events, commands=commands, renderer_slot=render_slot)
             except Exception as error:
                 segment.record_attempt(claim,status='failure',diagnostics={'code':getattr(error,'code','COLLECTION_ERROR'),'reason':str(error),'effect':getattr(error,'effect','unknown')});segment.commit();raise
             if status=='completed':
-                segment.write_episode(ep,episode_id=eid,metadata={'success_source':'recording_only','input_kind':'recorded_target_stream','source_initial_state_reused':not bool(plan.object_order),'env_index':0,'source_lineage':{'dataset':_plain(catalog.identity),'episode_id':source.episode_id},'initial_snapshot':initial,'saturation':command_summary(ep)},media=media)
-                for path in media.values():Path(path).unlink()
-                segment.record_attempt(claim,status='success',episode_id=eid);segment.commit();count+=1;publish_event(owner.root,eid,events)
+                record_source_success(segment,claim,ep,episode_id=eid,metadata={'success_source':'recording_only','input_kind':'recorded_target_stream','source_initial_state_reused':not bool(plan.object_order),'env_index':0,'source_lineage':{'dataset':_plain(catalog.identity),'episode_id':source.episode_id},'initial_snapshot':initial,'saturation':command_summary(ep)},media=media)
+                segment.commit();count+=1;publish_event(owner,eid,events)
             else:
                 segment.record_attempt(claim,status='cancelled' if status=='cancelled' else 'failure',diagnostics={'reason':status});segment.commit()
             if status=='cancelled':cancelled=True;break
@@ -328,28 +317,25 @@ def run_recorded(plan,*,events,commands):
 def collect_streams(plan,owner,model,b,catalog,opts,*,events,commands):
     """Explicit Source streams on independent native MjData, no device fan-out."""
     import mujoco
-    from concurrent.futures import ThreadPoolExecutor,wait,FIRST_COMPLETED
-    from ...data.native import open_native
+    from concurrent.futures import wait,FIRST_COMPLETED
     from ...run import StageResult
     from ...recipe import _plain
     n=opts['num_envs']
     if len(catalog.episodes)<n:raise ValueError('Multi-env Source needs at least env_num explicit Source streams')
     states=[mujoco.MjData(model) for _ in range(n)];polls,send=command_channels(commands,events,n)
-    def collect(i,source,segment,claim):
-        reader=open_native(source)
-        try:recorded=reader.load_episode(source.key,'cpu')
-        finally:reader.close()
-        targets=recorded.data['joint_targets'].numpy()[source.start:source.stop if source.stop is not None else source.num_frames].copy();stream=iter(targets);data=states[i]
+    def collect(i,source,segment,claim,*,renderer_slot):
+        recorded=load_recorded_episode(source)
+        targets=recorded_source_targets(source,recorded);stream=iter(targets);data=states[i]
         restore_episode(model,data,b,None if plan.object_order else source.metadata.get('initial_snapshot',recorded_initial(recorded)))
         if plan.object_order:reset_placements(plan, model, data, b)
-        return collect_episode(model, data, b, segment, plan=plan, episode_id='source-' + str(claim['attempt']), frames=len(targets), read_target=lambda : next(stream), events=send, commands=polls[i], env_index=i)
+        return collect_episode(model, data, b, segment, plan=plan, episode_id='source-' + str(claim['attempt']), frames=len(targets), read_target=lambda : next(stream), events=send, commands=polls[i], env_index=i, renderer_slot=renderer_slot)
     count=len(load_catalog(owner.root).episodes);attempt=max((r['attempt'] for r in history(owner.root)),default=0);available=list(range(n));pending={};cancelled=False;fatal=None
-    with ThreadPoolExecutor(max_workers=n,thread_name_prefix='mujoco-source') as threads:
+    with render_workers(model,b,n,'mujoco-source') as submit:
         try:
             while pending or (available and count<opts['episodes'] and not cancelled and fatal is None):
                 while available and count+len(pending)<opts['episodes'] and not cancelled and fatal is None:
                     i=available.pop(0);attempt+=1;source=catalog.episodes[(attempt-1)%len(catalog.episodes)];segment=owner.segment('source-'+str(attempt));claim=owner.claim_attempt(segment)
-                    pending[threads.submit(collect,i,source,segment,claim)]=(i,source,segment,claim)
+                    pending[submit(i,collect,i,source,segment,claim)]=(i,source,segment,claim)
                 if not pending:break
                 done,_=wait(pending,return_when=FIRST_COMPLETED)
                 for future in done:
@@ -358,12 +344,11 @@ def collect_streams(plan,owner,model,b,catalog,opts,*,events,commands):
                     except Exception as error:
                         segment.record_attempt(claim,status='failure',diagnostics={'env_index':i,'reason':str(error),'effect':getattr(error,'effect','unknown')});segment.commit();fatal=fatal or error;send.stop();continue
                     if status=='completed':
-                        segment.write_episode(ep,episode_id=eid,metadata={'env_index':i,'success_source':'recording_only','input_kind':'recorded_target_stream','source_initial_state_reused':not bool(plan.object_order),'initial_snapshot':initial,'saturation':command_summary(ep),'source_lineage':{'dataset':_plain(catalog.identity),'episode_id':source.episode_id,'frame_range':[source.start,source.stop or source.num_frames]}},media=media)
-                        for path in media.values():Path(path).unlink()
-                        segment.record_attempt(claim,status='success',episode_id=eid);count+=1
+                        record_source_success(segment,claim,ep,episode_id=eid,metadata={'env_index':i,'success_source':'recording_only','input_kind':'recorded_target_stream','source_initial_state_reused':not bool(plan.object_order),'initial_snapshot':initial,'saturation':command_summary(ep),'source_lineage':{'dataset':_plain(catalog.identity),'episode_id':source.episode_id,'frame_range':[source.start,source.stop or source.num_frames]}},media=media)
+                        count+=1
                     else:segment.record_attempt(claim,status='cancelled' if status=='cancelled' else 'failure',diagnostics={'env_index':i,'reason':status})
                     segment.commit()
-                    if status=='completed':publish_event(owner.root,eid,send)
+                    if status=='completed':publish_event(owner,eid,send)
                     cancelled|=status=='cancelled';available.append(i)
         finally:send.stop()
     if fatal is not None:raise fatal

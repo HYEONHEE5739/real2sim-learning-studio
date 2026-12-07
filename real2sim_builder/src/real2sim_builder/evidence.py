@@ -217,7 +217,12 @@ def import_scene(project, path):
 
 
 def import_metadata(project, path, kind='measurements'):
-    project.require_writable()
+    from .candidate import exclusive
+    with exclusive(project):
+        return _import_metadata(project, path, kind)
+
+
+def _import_metadata(project, path, kind):
     payload = read(path)
     stored = copy_input(project, path, 'metadata')
     if payload.get('schema') == 'real2sim.scene/1':
@@ -340,9 +345,7 @@ def import_metadata(project, path, kind='measurements'):
                 camera[key] = row[key]
         cameras[row['id']] = camera
     scene['cameras'] = list(cameras.values())
-    validate(scene, project.root)
-    project.save_scene(scene)
-    evidence = project.evidence
+    evidence = project.read_evidence(resolve=False)
     sets = evidence.setdefault('measurement_sets', [])
     if not any((r['path'] == stored for r in sets)):
         sets.append({'path': stored, 'sha256': sha(project.root / stored), 'kind': kind})
@@ -368,7 +371,8 @@ def import_metadata(project, path, kind='measurements'):
             raise ValueError('Mask image must identify one imported frame')
         mask['image'] = matches[0]['path']
         evidence['masks'].append(mask)
-    project.write_evidence(evidence)
+    validate(scene, project.root)
+    project._save_scene_and_evidence(scene, evidence)
 
 
 def import_robot(project, urdf, joints=None, base=None, recorded_links=None):

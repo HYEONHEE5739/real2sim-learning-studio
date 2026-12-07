@@ -114,6 +114,44 @@ d.close()
 ''')
 
 
+def test_refit_archive_rechecks_legacy_blur_with_sealed_timing(tmp_path):
+    from real2sim_builder.files import sha, write
+    from test_agent_workspace import _seal_legacy_wrist_blur, scene_prepare_fixture
+
+    project, _, captures = scene_prepare_fixture(tmp_path, 'Legacy Refit captures', multiple=True)
+    ids = list(dict.fromkeys(row['snapshot_id'] for row in captures))
+    assert len(ids) == 2
+    protected = set()
+    for index, key in enumerate(ids):
+        rows = [row for row in captures if row['snapshot_id'] == key]
+        protected.update(_seal_legacy_wrist_blur(project, rows, covered=index == 0))
+    before = {path: sha(path) for path in protected}
+    write(tmp_path/'archive-case.json', {'project': str(project.root), 'accepted': ids[0], 'rejected': ids[1]})
+    qt_check(tmp_path, '''
+from types import SimpleNamespace
+from scene_contract import package
+from scene_contract.package import SceneIdentity
+from real2sim_builder.ui_refit_inputs import RefitInputs
+from robot_learning_workbench.ui.snapshot_table import SnapshotTable
+case=read(Path(sys.argv[1])/'archive-case.json')
+project=Project(case['project'])
+identity=SceneIdentity(project.info['id'],'saved','a'*64)
+package.load_scene=lambda path: SimpleNamespace(identity=identity)
+source=project.root/'exports/saved/scene.json'
+table=SnapshotTable(paired=True)
+table.insertColumn(table.columnCount())
+inputs=RefitInputs(project,source,[],table)
+inputs.change_source()
+inputs.advanced_button.click()
+assert inputs.roles[case['accepted']].findData('train') >= 0
+assert inputs.roles[case['accepted']].findData('independent') >= 0
+assert inputs.roles[case['rejected']].findData('train') == -1
+assert inputs.roles[case['rejected']].findData('independent') == -1
+inputs.close()
+''')
+    assert {path: sha(path) for path in protected} == before
+
+
 def test_single_screen_retains_config_and_no_heavy_imports(tmp_path):
     qt_check(tmp_path,'''
 config={'candidate':'existing','scene_state_id':'layout','objects':{'cup':{'prompt':'cup','asset_manifest':'input/asset.json'}},

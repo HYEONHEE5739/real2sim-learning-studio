@@ -3,11 +3,12 @@
 https://isaac-sim.github.io/IsaacLab/v2.3.0/source/api/lab/isaaclab.envs.html
 """
 from ...attempt_progress import attach_progress, attempt_result_summary
+from ..common import generation_execution, run_generation_attempts
 from pathlib import Path
 import numpy as np
 from ...generation import mimic
 from ...data.native import load_catalog,open_native,file_sha256
-from .source import model_identity
+from .source import model_identity, settings_for
 from robot_learning_workbench.data.recording import validate_recording,datagen_settings,validate_datagen_annotation
 from ...robot.calibration import JOINTS
 from ...data.recording import record_metrics
@@ -19,7 +20,7 @@ def load_inputs(plan):
     validate_datagen_annotation('isaac',catalog)
     validate_recording(catalog.execution.get('recording',{}))
     if 'partition' not in catalog.execution or catalog.execution['partition'] is None:raise ValueError('Explicit input partition identity required')
-    settings=datagen_settings(plan,catalog)
+    settings=datagen_settings(plan,catalog,resolve=settings_for)
     if catalog.execution.get('model_sha256')!=model_identity(plan.scene,settings):raise ValueError('Annotation model/physics identity differs')
     from ...tasks.execution import mimic_objects
     obj,target=mimic_objects(plan);conf=mimic.configuration(obj,target,plan.effective_settings['execution']['seed']);records=[]
@@ -44,6 +45,7 @@ def generation_steps(plan,env,pool,kin,segment,claim,*,events,commands,env_index
     from ...data.native import native_api
     from ...data.video import AsyncVideoWriter
     from ...tasks.pick_place import release_evidence
+    from ...tasks.evaluation import trackers_for
     from ...tasks.execution import placement_signal,recorded_signals,update_signals,metrics,predicate
     from .source import record_frame
     from .annotation import task_sample
@@ -52,9 +54,7 @@ def generation_steps(plan,env,pool,kin,segment,claim,*,events,commands,env_index
     from .state import initial_state
     from .mdp import apply_joint_targets,validate_targets
     eid='datagen-'+str(claim['attempt']);ep=native_api()[0]();ep.seed=claim['seed'];initial=initial_state(env,env_index,relative=True);add_initial(ep,initial)
-    context={'episode_id':eid,'env_index':env_index,'control_dt_s':env.step_dt};signals={};trackers={}
-    for role,binding in plan.function_bindings.items():
-        if binding.kind=='tracker':trackers[role.split('.',1)[1]]=plan.tasks.functions[binding.name].callable(params=binding.params,episode=context)
+    signals={};trackers=trackers_for(plan,eid,control_dt_s=env.step_dt,env_index=env_index)
     acceptance=plan.function_bindings['acceptance']
     def sample(phase,tick):return task_sample(env,plan,phase,tick,eid,signals,env_index=env_index)
     controls=dict(paused=False,steps=0,cancelled=False,marks=[],skipped=False);videos={};previous_pose=None;robot=env.scene['robot'];ids=[robot.joint_names.index(n) for n in JOINTS];previous_command=robot.data.joint_pos_target[env_index,ids].detach().cpu().numpy().copy()
@@ -106,7 +106,9 @@ def generation_steps(plan,env,pool,kin,segment,claim,*,events,commands,env_index
                 update_signals(plan,post,trackers,signals)
                 post['signals']=dict(signals);record_metrics(ep,metrics(plan,post),'post_step')
                 ep.add('states/joint_pos',torch.from_numpy(post['joint_positions'].copy()))
-                ep.add('states/contact_force_w',torch.from_numpy(post['contacts']['force_w'].copy()))
+                contacts=post['contacts']
+                ep.add('states/finger_contact',torch.tensor([contacts['left'],contacts['right']],dtype=torch.bool))
+                ep.add('states/contact_force_w',torch.from_numpy(contacts['force_w'].copy()))
                 ep.add('states/grasp_latched',torch.tensor([bool(signals.get('grasp') and signals['grasp'].value)],dtype=torch.uint8))
                 if plan.function_bindings.get('signals.grasp')and plan.function_bindings['signals.grasp'].name=='pick_place.stable_grasp':release_reference,release_grip,released,loss_steps,drop_step=release_evidence(trackers['grasp'],post['grasp_inputs']['relative'],(post.get('contacts',{}).get('left',False),post.get('contacts',{}).get('right',False)),target,tick,30,release_reference,release_grip,released,loss_steps,drop_step)
                 if signals.get('grasp') and signals['grasp'].value and first is None:first=tick
@@ -133,61 +135,31 @@ def run(plan,*,events,commands):
     import tempfile
     from isaaclab.envs import ManagerBasedEnv
     from .env_cfg import build_env_cfg
-    from .source import execution_contract,reset_placements,publish_event
-    from ...recipe import verify_prepared_inputs,_plain
-    from ...data.native import NativeRun,resume_to,history
-    from ...run import StageResult
+    from .source import execution_contract,reset_placements
+    from ...recipe import verify_prepared_inputs
+    from ...data.native import NativeRun,resume_to
     from ...data.native import collection_settings
     from ...tasks.placement import uses_workspace_random
-    from ...tasks.registry import TaskError
     random_poses=uses_workspace_random(plan)
     verify_prepared_inputs(plan);catalog,pool,settings,kin=load_inputs(plan);opts=collection_settings(plan.effective_settings['execution'],plan.output_path,stage='datagen')
-    execution=execution_contract(plan,settings)
-    execution.update(stage='datagen',seed=opts['seed'],task_bindings=_plain(plan.function_bindings),partition=_plain(catalog.execution['partition']),ik=kin.identity,annotated_input=_plain(catalog.identity),source_pool_order=list(pool.episode_ids),
-        target_successes=opts['target_successes'],max_attempts=opts['max_attempts'],max_episode_steps=opts.get('max_episode_steps',2000),
-        rng_policy='attempt_seed_mimic_entropy_placement_v1',mimic_configuration=_plain(pool.env_cfg.subtask_configs))
+    legacy_random_worker=random_poses and 'num_episodes' not in opts
+    execution=generation_execution(plan,execution_contract(plan,settings),catalog,pool,kin,opts)
     previous=plan.resolved_inputs.get('resume_dataset')
     if previous and len(load_catalog(previous['path']).episodes)>=opts['target_successes']:raise ValueError('Cumulative generation target must exceed previous successes')
-    owner=env=None;cancelled=False;plan.output_path.parent.mkdir(parents=True,exist_ok=True)
+    owner=env=None;plan.output_path.parent.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='isaac-datagen-',dir=plan.output_path.parent) as temporary:
         try:
             owner=resume_to(previous['path'],plan.output_path,execution) if previous else NativeRun(plan.output_path,execution,append=opts.get('resume',False))
             attach_progress(owner, events, opts.get('num_envs', 1), target_successes=opts['target_successes'], max_attempts=opts['max_attempts'])
-            count=len(load_catalog(owner.root).episodes);attempt=max((r['attempt'] for r in history(owner.root)),default=0)
             env=ManagerBasedEnv(cfg=build_env_cfg(plan.scene,settings,num_envs=opts.get('num_envs',1),runtime_directory=Path(temporary)/'runtime'));env.reset()
             if env.num_envs>1:return run_vector(plan,owner,env,pool,catalog,kin,opts,events=events,commands=commands)
-            while count<opts['target_successes'] and attempt<opts['max_attempts']:
-                attempt+=1;segment=owner.segment('datagen-'+str(attempt));claim=owner.claim_attempt(segment)
-                env.reset()
-                if random_poses:
-                    try:placements=reset_placements(plan, env)
-                    except TaskError as error:
-                        segment.record_attempt(claim,status='failure',diagnostics={'category':'invalid_placement','code':'INVALID_PLACEMENT',
-                            'reason':str(error),'placement':_plain(getattr(error,'diagnostics',{})),'planned_placements':_plain(getattr(error,'placement_records',{})),'steps':0})
-                        segment.commit();break
-                    except Exception as error:
-                        segment.record_attempt(claim,status='failure',diagnostics={'category':'engine_reset_error','reason':str(error),
-                            'placements':_plain(getattr(error,'placement_records',{})),'effect':'unknown','steps':0})
-                        segment.commit();raise
-                else:reset_placements(plan, env)
-                ep,media,report=generate_attempt(plan,env,pool,kin,segment,claim,events=events,commands=commands)
-                if random_poses:report['placements']=placements
-                summary={k:v for k,v in report.items() if k!='ik_diagnostics'};rows=report['ik_diagnostics']
-                summary['ik_summary']={'applied_steps':len(rows),'native_nonconverged_steps':sum(not r['converged'] for r in rows),'pose_diagnostic_failed_steps':sum(not r['common_pose_passed'] for r in rows)}
-                summary['last_applied_ik']=rows[-1] if rows else None
-                if ep is not None:
-                    eid='datagen-'+str(attempt)
-                    lineage=[{'dataset':_plain(catalog.identity),**selection,'source_lineage':catalog.episodes[selection['source_index']].metadata.get('source_lineage')} for selection in report['selected_sources']]
-                    segment.write_episode(ep,episode_id=eid,metadata={**summary,'non_tensor_arrays':{'ik/failure_reason':np.asarray([r['failure_reason'].encode() for r in rows],dtype='S64')},'ik_identity':kin.identity,'source_lineage':lineage,'success_source':plan.function_bindings['acceptance'].name},media=media)
-                    for p in media.values():Path(p).unlink()
-                    segment.record_attempt(claim,status='success',episode_id=eid,diagnostics=summary);segment.commit();count+=1;publish_event(owner.root,eid,events)
-                else:
-                    for p in segment.folder.glob('*.mp4'):p.unlink()
-                    status='cancelled' if report['status']=='cancelled' else 'ik_failure' if report['category']=='ik_failure' else 'failure'
-                    segment.record_attempt(claim,status=status,diagnostics=summary);segment.commit()
-                if report['status']=='cancelled':cancelled=True;break
-                if random_poses and 'num_episodes' not in opts:break  # Historical one-attempt contract.
-            return StageResult('cancelled' if cancelled else 'completed',(str(owner.root),),count,attempt_result_summary(owner, {'existing_episodes':opts.get('previous_episodes',0),'added_episodes':count-opts.get('previous_episodes',0),'attempts':attempt,'target_reached':count>=opts['target_successes'],'budget_exhausted':attempt>=opts['max_attempts'],'fresh_worker_required':random_poses and 'num_episodes' not in opts and count<opts['target_successes'] and attempt<opts['max_attempts'],'history':history(owner.root)}))
+            return run_generation_attempts(
+                owner, catalog, kin, opts, reset=env.reset,
+                place=lambda: reset_placements(plan,env,reset_first=False),
+                generate=lambda segment, claim: generate_attempt(
+                    plan,env,pool,kin,segment,claim,events=events,commands=commands),
+                events=events, random_poses=random_poses, legacy_random_worker=legacy_random_worker,
+            )
         finally:
             try:
                 if env is not None:env.close()
@@ -204,20 +176,18 @@ def run_vector(plan,owner,env,pool,catalog,kin,opts,*,events,commands):
     from robot_learning_workbench.data.publication import publish_generation
     from ...data.native import history
     from ...run import StageResult
-    from ...tasks.placement import uses_workspace_random
     from ...tasks.registry import TaskError
     n=env.num_envs;polls,send=command_channels(commands,events,n,vector=True)
-    from .env_cfg import execution_inputs
-    urdf=execution_inputs(plan.scene,catalog.execution['model_config'])['robot_urdf']
+    urdf=env.cfg.workbench_inputs['robot_urdf']
     kinematics=[mimic.bind_kinematics(urdf,model_sha256=kin.model_sha256,joint_order=JOINTS) for _ in range(n)]
     count=len(load_catalog(owner.root).episodes);attempt=max((r['attempt'] for r in history(owner.root)),default=0);available=list(range(n));streams={};pending={};ready={};cancelled=False
-    random=uses_workspace_random(plan)
     try:
         while streams or (available and count<opts['target_successes'] and attempt<opts['max_attempts'] and not cancelled):
             while available and count+len(streams)<opts['target_successes'] and attempt<opts['max_attempts'] and not cancelled:
                 i=available.pop(0);attempt+=1;segment=owner.segment('datagen-'+str(attempt));claim=owner.claim_attempt(segment)
                 try:
-                    env.reset(env_ids=torch.tensor([i],dtype=torch.long,device=env.device));placements=reset_placements(plan, env, env_index=i)
+                    env.reset(env_ids=torch.tensor([i],dtype=torch.long,device=env.device))
+                    placements=reset_placements(plan, env, env_index=i, reset_first=False)
                 except TaskError as error:
                     segment.record_attempt(claim,status='failure',diagnostics={'env_index':i,'category':'invalid_placement','code':error.code,'reason':str(error),'placements':getattr(error,'placement_records',{}),'steps':0});segment.commit();available.append(i);continue
                 except Exception as error:
@@ -230,9 +200,11 @@ def run_vector(plan,owner,env,pool,catalog,kin,opts,*,events,commands):
             for i,result in finished.items():
                 segment,claim,placements=pending.pop(i);streams.pop(i);ready.pop(i,None);available.append(i)
                 if isinstance(result,Exception):
-                    segment.record_attempt(claim,status='failure',diagnostics={'env_index':i,'category':'execution_error','reason':str(result),'effect':getattr(result,'effect','unknown')});segment.commit();continue
+                    segment.record_attempt(claim,status='failure',diagnostics={'env_index':i,'category':'execution_error','reason':str(result),'effect':getattr(result,'effect','unknown'),'placements':placements})
+                    segment.commit()
+                    raise result
                 ep,media,report=result
-                if random:report['placements']=placements
+                report['placements']=placements
                 count+=int(publish_generation(owner,segment,claim,ep,media,report,catalog,kinematics[i],send));cancelled|=report['status']=='cancelled'
             if cancelled:break
     finally:
