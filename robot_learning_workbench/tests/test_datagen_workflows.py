@@ -43,7 +43,8 @@ def test_parallel_datagen_routes_commands_and_records_cancelled_attempts(tmp_pat
     monkeypatch.setattr(datagen.mimic, 'bind_kinematics', lambda *a, **k: object())
 
     all_envs = Barrier(env_count)
-    def generate(plan, model, data, binding, pool, kin, segment, claim, *, events, commands, env_index):
+    def generate(plan, model, data, binding, pool, kin, segment, claim, *, events, commands, env_index, renderer_slot):
+        assert renderer_slot.model is model and renderer_slot.bindings is binding
         all_envs.wait(timeout=5)
         controls = {'paused': False, 'cancelled': False}
         control_commands(commands(), controls, events, tick=0, episode_id=f"datagen-{claim['attempt']}", env_index=env_index)

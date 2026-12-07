@@ -13,7 +13,7 @@ from scipy.spatial.transform import Rotation
 from .model import JOINTS,ModelConfig,build_model
 from .state import read_sample,restore_episode,snapshot
 from .control import step,command_target
-from .rendering import camera_rgb
+from .rendering import camera_rgb, episode_renderer, RendererSlot, render_workers
 from ...data.native import NativeRun,native_api,load_catalog,digest,history,resume_to
 from ...data.video import AsyncVideoWriter
 
@@ -36,7 +36,7 @@ def initial_arrays(model,data,b):
     return {'articulation':{'robot':robot},'rigid_object':objects}
 
 
-def collect_episode(model,data,b,segment,*,episode_id,frames,read_target,events,commands,realtime=False,duration_s=None,env_index=0,plan=None,joint_adapter=None):
+def collect_episode(model,data,b,segment,*,episode_id,frames,read_target,events,commands,realtime=False,duration_s=None,env_index=0,plan=None,joint_adapter=None,renderer_slot=None):
     """Actual MuJoCo collection. read_target returns measured Leader model radians.
 
     Recorded input fixtures may supply the same boundary without opening a device;
@@ -54,7 +54,7 @@ def collect_episode(model,data,b,segment,*,episode_id,frames,read_target,events,
     if plan:
         start=read_sample(model,data,b,'episode_start',0,episode_id=episode_id,env_index=env_index,object_id=contact_object(plan));add_placement_points(plan,start);update_signals(plan,start,trackers,signals);record_metrics(episode,metrics(plan,start),'episode_start')
     try:
-        with mujoco.Renderer(model,height=480,width=640) as renderer:
+        with episode_renderer(model,b,renderer_slot) as renderer:
             for camera in ('side','wrist'):
                 videos[camera]=AsyncVideoWriter(segment.folder/(camera+'.mp4'),fps=30,width=640,height=480,env_index=env_index)
             deadline=None if duration_s is None else time.monotonic()+duration_s
@@ -77,7 +77,7 @@ def collect_episode(model,data,b,segment,*,episode_id,frames,read_target,events,
                 requested=requested.astype(np.float64)
                 sample=read_sample(model,data,b,'pre_step',count,episode_id=episode_id,env_index=env_index,object_id=contact_object(plan)if plan else None);sample['signals']=dict(signals)
                 if plan:add_placement_points(plan,sample);update_signals(plan,sample,trackers,signals);record_metrics(episode,metrics(plan,sample),'pre_step')
-                fk.qpos[:]=data.qpos;fk.qpos[list(b.q_indices)]=target;mujoco.mj_forward(model,fk)
+                fk.qpos[:]=data.qpos;fk.qpos[list(b.q_indices)]=target;mujoco.mj_kinematics(model,fk)
                 target_pose=np.eye(4);target_pose[:3,3]=fk.site_xpos[b.eef_id];target_pose[:3,:3]=fk.site_xmat[b.eef_id].reshape(3,3)
                 target_pose=np.linalg.inv(b.world_from_robot_base)@target_pose
                 record_frame(episode,sample,target_pose,target,time_s=float(data.time),requested=requested,base=b.world_from_robot_base,previous_pose=previous,command_requested=command,command_limits=b.limits,signals=recorded_signals(signals))
@@ -217,10 +217,11 @@ def run(plan,*,events,commands,leader=None):
     if joint_adapter:
         execution['effective_joint_profile_sha256'] = correction['sha256']
     previous=plan.resolved_inputs.get('resume_dataset');owner=None;device=leader;cancelled=False
+    render_slot=RendererSlot(model,b)
     try:
         # Model/sensor construction and Resume validation precede motor activation.
-        with mujoco.Renderer(model,height=480,width=640) as renderer:
-            for camera in ('side','wrist'):renderer.update_scene(data,camera=camera);renderer.render()
+        renderer=render_slot.get()
+        for camera in ('side','wrist'):renderer.update_scene(data,camera=camera);renderer.render()
         owner=resume_to(previous['path'],plan.output_path,execution) if previous else NativeRun(plan.output_path,execution,append=opts.get('resume',False))
         count=len(load_catalog(owner.root).episodes)
         if count>=opts['episodes']:raise ValueError('Source cumulative Episode target must exceed completed count')
@@ -253,7 +254,7 @@ def run(plan,*,events,commands,leader=None):
             from ...robot.control import TargetRejected
             try:
                 source_progress(events, 'recording', count + 1)
-                ep,media,opaque,status=collect_episode(model, data, b, seg, plan=plan, episode_id=active_id, frames=frames, read_target=read_target, events=events, commands=commands, realtime=True, duration_s=opts['episode_time_s'], joint_adapter=joint_adapter)
+                ep,media,opaque,status=collect_episode(model, data, b, seg, plan=plan, episode_id=active_id, frames=frames, read_target=read_target, events=events, commands=commands, realtime=True, duration_s=opts['episode_time_s'], joint_adapter=joint_adapter, renderer_slot=render_slot)
             except TargetRejected as error:
                 seg.record_attempt(claim,status='failure',diagnostics={'category':'action_safety_rejection',**error.diagnostics})
                 seg.commit();raise
@@ -280,7 +281,10 @@ def run(plan,*,events,commands,leader=None):
         try:
             if device is not None:device.close()
         finally:
-            if owner is not None:owner.close()
+            try:
+                render_slot.close()
+            finally:
+                if owner is not None:owner.close()
 
 
 def source_target(requested,b):
@@ -300,7 +304,7 @@ def run_recorded(plan,*,events,commands):
     if catalog.execution.get('model_sha256')!=b.model_sha256:raise ValueError('Source stream model binding differs')
     opts=collection_settings(plan.effective_settings['execution'],plan.output_path,stage='source')
     execution=execution_contract(plan,b,cfg);execution.update(episodes=opts['episodes'],source_stream_identity=_plain(catalog.identity),source_input_kind='recorded_target_stream')
-    with NativeRun(plan.output_path,execution,append=opts.get('resume',False)) as owner:
+    with NativeRun(plan.output_path,execution,append=opts.get('resume',False)) as owner, RendererSlot(model,b) as render_slot:
         if opts.get('num_envs',1)>1:return collect_streams(plan,owner,model,b,catalog,opts,events=events,commands=commands)
         count=len(load_catalog(owner.root).episodes);cancelled=False
         while count<opts['episodes']:
@@ -312,7 +316,7 @@ def run_recorded(plan,*,events,commands):
             restore_episode(model,data,b,None if plan.object_order else source.metadata.get('initial_snapshot',recorded_initial(recorded)))
             if plan.object_order:reset_placements(plan, model, data, b)
             segment=owner.segment('source-'+str(attempt));claim=owner.claim_attempt(segment);eid='source-'+str(attempt)
-            try:ep,media,initial,status=collect_episode(model, data, b, segment, plan=plan, episode_id=eid, frames=len(targets), read_target=lambda : next(stream), events=events, commands=commands)
+            try:ep,media,initial,status=collect_episode(model, data, b, segment, plan=plan, episode_id=eid, frames=len(targets), read_target=lambda : next(stream), events=events, commands=commands, renderer_slot=render_slot)
             except Exception as error:
                 segment.record_attempt(claim,status='failure',diagnostics={'code':getattr(error,'code','COLLECTION_ERROR'),'reason':str(error),'effect':getattr(error,'effect','unknown')});segment.commit();raise
             if status=='completed':
@@ -328,28 +332,28 @@ def run_recorded(plan,*,events,commands):
 def collect_streams(plan,owner,model,b,catalog,opts,*,events,commands):
     """Explicit Source streams on independent native MjData, no device fan-out."""
     import mujoco
-    from concurrent.futures import ThreadPoolExecutor,wait,FIRST_COMPLETED
+    from concurrent.futures import wait,FIRST_COMPLETED
     from ...data.native import open_native
     from ...run import StageResult
     from ...recipe import _plain
     n=opts['num_envs']
     if len(catalog.episodes)<n:raise ValueError('Multi-env Source needs at least env_num explicit Source streams')
     states=[mujoco.MjData(model) for _ in range(n)];polls,send=command_channels(commands,events,n)
-    def collect(i,source,segment,claim):
+    def collect(i,source,segment,claim,*,renderer_slot):
         reader=open_native(source)
         try:recorded=reader.load_episode(source.key,'cpu')
         finally:reader.close()
         targets=recorded.data['joint_targets'].numpy()[source.start:source.stop if source.stop is not None else source.num_frames].copy();stream=iter(targets);data=states[i]
         restore_episode(model,data,b,None if plan.object_order else source.metadata.get('initial_snapshot',recorded_initial(recorded)))
         if plan.object_order:reset_placements(plan, model, data, b)
-        return collect_episode(model, data, b, segment, plan=plan, episode_id='source-' + str(claim['attempt']), frames=len(targets), read_target=lambda : next(stream), events=send, commands=polls[i], env_index=i)
+        return collect_episode(model, data, b, segment, plan=plan, episode_id='source-' + str(claim['attempt']), frames=len(targets), read_target=lambda : next(stream), events=send, commands=polls[i], env_index=i, renderer_slot=renderer_slot)
     count=len(load_catalog(owner.root).episodes);attempt=max((r['attempt'] for r in history(owner.root)),default=0);available=list(range(n));pending={};cancelled=False;fatal=None
-    with ThreadPoolExecutor(max_workers=n,thread_name_prefix='mujoco-source') as threads:
+    with render_workers(model,b,n,'mujoco-source') as submit:
         try:
             while pending or (available and count<opts['episodes'] and not cancelled and fatal is None):
                 while available and count+len(pending)<opts['episodes'] and not cancelled and fatal is None:
                     i=available.pop(0);attempt+=1;source=catalog.episodes[(attempt-1)%len(catalog.episodes)];segment=owner.segment('source-'+str(attempt));claim=owner.claim_attempt(segment)
-                    pending[threads.submit(collect,i,source,segment,claim)]=(i,source,segment,claim)
+                    pending[submit(i,collect,i,source,segment,claim)]=(i,source,segment,claim)
                 if not pending:break
                 done,_=wait(pending,return_when=FIRST_COMPLETED)
                 for future in done:

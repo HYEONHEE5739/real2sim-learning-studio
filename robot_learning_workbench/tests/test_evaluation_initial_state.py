@@ -56,7 +56,7 @@ def test_initial_success_is_not_policy_success_and_never_creates_fake_action_row
             monkeypatch.setattr(evaluation,'camera_rgb',lambda *a:np.zeros((8,8,3),np.uint8))
             monkeypatch.setattr(control,'command_target',lambda q,b:q)
             monkeypatch.setattr(control,'step',lambda *a:None)
-            data=NS(time=0.,qvel=np.zeros(6));binding_model=NS(world_from_robot_base=np.eye(4),limits=np.tile([-2.,2.],(6,1)),v_indices=range(6),decimation=10)
+            data=NS(time=0.,qvel=np.zeros(6));binding_model=NS(world_from_robot_base=np.eye(4),limits=np.tile([-2.,2.],(6,1)),v_indices=range(6),decimation=10,width=640,height=480)
             model=NS(opt=NS(timestep=1/300))
             ep,media,report=evaluation.rollout(plan,model,data,binding_model,NS(forward_kinematics=lambda q:np.eye(4)),bundle,segment,claim,events=lambda _:None,commands=lambda:(),benchmark=benchmark)
         else:

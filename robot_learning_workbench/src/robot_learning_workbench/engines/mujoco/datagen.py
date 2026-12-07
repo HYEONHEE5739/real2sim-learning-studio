@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 from ...generation import mimic
 from ...data.native import load_catalog,open_native,file_sha256
-from .rendering import camera_rgb
+from .rendering import camera_rgb, episode_renderer, RendererSlot, render_workers
 from robot_learning_workbench.data.recording import validate_recording,datagen_settings,validate_datagen_annotation
 from ...robot.calibration import JOINTS,execution_urdf
 from ...data.recording import record_metrics
@@ -37,9 +37,9 @@ def load_inputs(plan):
     return catalog,pool,cfg,kin
 
 
-def generate_attempt(plan,model,data,b,pool,kin,segment,claim,*,events,commands,env_index=0):
+def generate_attempt(plan,model,data,b,pool,kin,segment,claim,*,events,commands,env_index=0,renderer_slot=None):
     """One real attempt. A rejected candidate never changes the applied reference."""
-    import mujoco,torch
+    import torch
     from ...data.native import native_api
     from ...data.video import AsyncVideoWriter
     from ...tasks.pick_place import release_evidence
@@ -62,7 +62,7 @@ def generate_attempt(plan,model,data,b,pool,kin,segment,claim,*,events,commands,
     report={'env_index':env_index,'initial_applied_joint_rad':previous_command.tolist(),'status':'failure','category':'grasp_failure','steps':0,'seed':claim['seed'],'initial_snapshot':initial,'selected_sources':plans,'ik_diagnostics':diagnostics,'boundaries':{k:v.tolist() for k,v in boundaries.items()}}
     start=sample('episode_start',0);update_signals(plan,start,trackers,signals);record_metrics(ep,metrics(plan,start),'episode_start')
     try:
-        with mujoco.Renderer(model,height=480,width=640) as renderer:
+        with episode_renderer(model,b,renderer_slot) as renderer:
             for camera in ('side','wrist'):videos[camera]=AsyncVideoWriter(segment.folder/(camera+'.mp4'),env_index=env_index)
             for index in range(len(pool.env_cfg.subtask_configs['tool0'])):
                 before=sample('pre_step',tick)
@@ -150,6 +150,7 @@ def run(plan,*,events,commands):
     owner=resume_to(previous['path'],plan.output_path,execution) if previous else NativeRun(plan.output_path,execution,append=opts.get('resume',False))
     attach_progress(owner, events, opts.get('num_envs', 1), target_successes=opts['target_successes'], max_attempts=opts['max_attempts'])
     cancelled=False
+    render_slot=RendererSlot(model,b)
     try:
         if opts.get('num_envs',1)>1:return run_parallel(plan,owner,model,b,pool,catalog,kin,opts,events=events,commands=commands)
         count=len(load_catalog(owner.root).episodes);attempt=max((r['attempt'] for r in history(owner.root)),default=0)
@@ -170,18 +171,20 @@ def run(plan,*,events,commands):
                     segment.commit();raise
             else:
                 placements=reset_placements(plan, model, data, b)
-            ep,media,report=generate_attempt(plan,model,data,b,pool,kin,segment,claim,events=events,commands=commands)
+            ep,media,report=generate_attempt(plan,model,data,b,pool,kin,segment,claim,events=events,commands=commands,renderer_slot=render_slot)
             report['placements']=placements
             count+=int(publish_generation(owner,segment,claim,ep,media,report,catalog,kin,events))
             if report['status']=='cancelled':cancelled=True;break
         return StageResult('cancelled' if cancelled else 'completed',(str(owner.root),),count,attempt_result_summary(owner, {'existing_episodes':opts.get('previous_episodes',0),'added_episodes':count-opts.get('previous_episodes',0),'attempts':attempt,'target_reached':count>=opts['target_successes'],'budget_exhausted':attempt>=opts['max_attempts'],'history':history(owner.root)}))
-    finally:owner.close()
+    finally:
+        try:render_slot.close()
+        finally:owner.close()
 
 
 def run_parallel(plan,owner,model,b,pool,catalog,kin,opts,*,events,commands):
     """Concurrent native MjData/IK/render loops; only this thread publishes files."""
     import mujoco,time,threading
-    from concurrent.futures import ThreadPoolExecutor,wait,FIRST_COMPLETED
+    from concurrent.futures import wait,FIRST_COMPLETED
     from robot_learning_workbench.commands import command_channels
     from robot_learning_workbench.engines.mujoco.source import reset_placements
     from .state import restore_episode
@@ -191,12 +194,12 @@ def run_parallel(plan,owner,model,b,pool,catalog,kin,opts,*,events,commands):
     n=opts['num_envs'];states=[mujoco.MjData(model) for _ in range(n)]
     kinematics=[mimic.bind_kinematics(execution_urdf(plan.scene),model_sha256=b.urdf_sha256,joint_order=JOINTS) for _ in range(n)]
     polls,send=command_channels(commands,events,n)
-    def generate(i,segment,claim):
+    def generate(i,segment,claim,*,renderer_slot):
         started=time.perf_counter();data=states[i];placements=None
         try:
             restore_episode(model,data,b,None)
             placements=reset_placements(plan, model, data, b)
-            ep,media,report=generate_attempt(plan,model,data,b,pool,kinematics[i],segment,claim,events=send,commands=polls[i],env_index=i)
+            ep,media,report=generate_attempt(plan,model,data,b,pool,kinematics[i],segment,claim,events=send,commands=polls[i],env_index=i,renderer_slot=renderer_slot)
         except TaskError as error:
             ep,media,report=None,{},dict(status='failure',category='invalid_placement',steps=0,reason=str(error),ik_diagnostics=[],planned_placements=getattr(error,'placement_records',{}))
         except Exception as error:
@@ -205,13 +208,13 @@ def run_parallel(plan,owner,model,b,pool,catalog,kin,opts,*,events,commands):
         report['placements']=placements
         return ep,media,report
     count=len(load_catalog(owner.root).episodes);attempt=max((r['attempt'] for r in history(owner.root)),default=0);available=list(range(n));pending={};cancelled=False;fatal=None
-    with ThreadPoolExecutor(max_workers=n,thread_name_prefix='mujoco-env') as threads:
+    with render_workers(model,b,n,'mujoco-env') as submit:
         try:
             while pending or (available and count<opts['target_successes'] and attempt<opts['max_attempts'] and not cancelled and fatal is None):
                 # Every in-flight attempt reserves at most one remaining success slot.
                 while available and count+len(pending)<opts['target_successes'] and attempt<opts['max_attempts'] and not cancelled and fatal is None:
                     i=available.pop(0);attempt+=1;segment=owner.segment('datagen-'+str(attempt));claim=owner.claim_attempt(segment)
-                    pending[threads.submit(generate,i,segment,claim)]=(i,segment,claim)
+                    pending[submit(i,generate,i,segment,claim)]=(i,segment,claim)
                 if not pending:break
                 done,_=wait(pending,return_when=FIRST_COMPLETED)
                 for future in done:

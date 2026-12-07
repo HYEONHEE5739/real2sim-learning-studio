@@ -336,8 +336,9 @@ def _convex_mesh(scene, path):
         if distances.max()>GEOMETRY_TOL_M and distances.min()<-GEOMETRY_TOL_M:
             raise ValueError('Each mesh part must be convex; export actual convex parts, not an inferred hull')
         directed.extend((int(face[i]),int(face[(i+1)%3])) for i in range(3))
-    if (set(faces.flat)!=set(range(len(vertices))) or len(set(directed))!=len(directed)
-            or any((b,a) not in directed for a,b in directed)):
+    directed_set=set(directed)
+    if (set(faces.flat)!=set(range(len(vertices))) or len(directed_set)!=len(directed)
+            or any((b,a) not in directed_set for a,b in directed)):
         raise ValueError('Mesh must have closed consistently oriented two-manifold edges')
     return vertices.astype(float)
 

@@ -8,7 +8,7 @@ import numpy as np
 from .model import build_model
 from .state import restore_episode,read_sample,snapshot
 from .control import step,command_target
-from .rendering import camera_rgb
+from .rendering import camera_rgb, episode_renderer, RendererSlot, render_workers
 from robot_learning_workbench.engines.mujoco.source import resolved_model_config, initial_arrays
 from robot_learning_workbench.data.recording import add_initial, record_frame
 from robot_learning_workbench.commands import control_commands, step_completed
@@ -112,8 +112,7 @@ def replay_action_trace(package, settings, trace, *, checkpoint=None, control_ca
             'physical_verified':False,'task_status':'NOT_TESTED'}
 
 
-def replay_episode(plan,model,data,b,source,segment,*,events,commands,env_index=0):
-    import mujoco
+def replay_episode(plan,model,data,b,source,segment,*,events,commands,env_index=0,renderer_slot=None):
     from ...tasks.execution import contact_object,add_placement_points,placement_signal,recorded_signals,update_signals,metrics,annotation_events,predicate
     handler=open_native(source)
     try:recorded=handler.load_episode(source.key,'cpu')
@@ -139,7 +138,7 @@ def replay_episode(plan,model,data,b,source,segment,*,events,commands,env_index=
         return add_placement_points(plan,row)
     start=sample('episode_start',0);update_signals(plan,start,trackers,signals);record_metrics(episode,metrics(plan,start),'episode_start')
     try:
-        with mujoco.Renderer(model,height=480,width=640) as renderer:
+        with episode_renderer(model,b,renderer_slot) as renderer:
             for camera in ('side','wrist'):videos[camera]=AsyncVideoWriter(segment.folder/(camera+'.mp4'),env_index=env_index)
             tick=0
             while tick<len(targets):
@@ -206,13 +205,13 @@ def run(plan,*,events,commands):
                'workflow_code':workflow_sources(plan.effective_settings['code_files'])}
     execution['recording']={**execution['recording'],'position_target_policy':'saturation_inward_v1','joint_targets_role':'applied'}
     saved=0;cancelled=False;reports=[]
-    with NativeRun(plan.output_path,execution) as owner:
+    with NativeRun(plan.output_path,execution) as owner, RendererSlot(model,b) as render_slot:
         attach_progress(owner, events, plan.effective_settings['execution'].get('num_envs', 1), total_episodes=len(catalog.episodes))
         if plan.effective_settings['execution'].get('num_envs',1)>1:return replay_parallel(plan,owner,model,b,catalog,events=events,commands=commands)
         for ordinal,original in enumerate(catalog.episodes):
             seg=owner.segment('annotation-'+str(ordinal),request={'source':original.episode_id,'dataset':_plain(catalog.identity)})
             claim=owner.claim_attempt(seg)
-            ep,media,report=replay_episode(plan,model,data,b,original,seg,events=events,commands=commands)
+            ep,media,report=replay_episode(plan,model,data,b,original,seg,events=events,commands=commands,renderer_slot=render_slot)
             accepted,summary=publish_annotation(owner,seg,claim,ep,media,report,catalog,original,events);saved+=int(accepted);reports.append(summary)
             if report['status']=='cancelled':cancelled=True;break
     return StageResult('cancelled' if cancelled else 'completed',(str(plan.output_path),),saved,attempt_result_summary(owner, {'attempts':len(reports),'reports':reports}))
@@ -221,20 +220,20 @@ def run(plan,*,events,commands):
 def replay_parallel(plan,owner,model,b,catalog,*,events,commands):
     """Distinct Source initial/action streams; each native state owns its tracker."""
     import mujoco
-    from concurrent.futures import ThreadPoolExecutor,wait,FIRST_COMPLETED
+    from concurrent.futures import wait,FIRST_COMPLETED
     from robot_learning_workbench.commands import command_channels
     from ...recipe import _plain
     from ...run import StageResult
     n=plan.effective_settings['execution']['num_envs'];states=[mujoco.MjData(model) for _ in range(n)]
     polls,send=command_channels(commands,events,n);sources=iter(enumerate(catalog.episodes));pending={};saved=0;reports=[];cancelled=False;fatal=None
-    def schedule(threads,i):
+    def schedule(submit,i):
         item=next(sources,None)
         if item is None:return
         ordinal,source=item;seg=owner.segment('annotation-'+str(ordinal),request={'source':source.episode_id,'dataset':_plain(catalog.identity)});claim=owner.claim_attempt(seg)
-        pending[threads.submit(replay_episode,plan,model,states[i],b,source,seg,events=send,commands=polls[i],env_index=i)]=(i,source,seg,claim)
-    with ThreadPoolExecutor(max_workers=n,thread_name_prefix='mujoco-annotation') as threads:
+        pending[submit(i,replay_episode,plan,model,states[i],b,source,seg,events=send,commands=polls[i],env_index=i)]=(i,source,seg,claim)
+    with render_workers(model,b,n,'mujoco-annotation') as submit:
         try:
-            for i in range(n):schedule(threads,i)
+            for i in range(n):schedule(submit,i)
             while pending:
                 done,_=wait(pending,return_when=FIRST_COMPLETED)
                 for future in done:
@@ -244,7 +243,7 @@ def replay_parallel(plan,owner,model,b,catalog,*,events,commands):
                         seg.record_attempt(claim,status='failure',diagnostics={'env_index':i,'reason':str(error),'effect':getattr(error,'effect','unknown')});seg.commit();fatal=fatal or error;send.stop();continue
                     report['env_index']=i;accepted,summary=publish_annotation(owner,seg,claim,ep,media,report,catalog,source,send);saved+=int(accepted);reports.append(summary)
                     cancelled|=report['status']=='cancelled'
-                    if not cancelled and fatal is None:schedule(threads,i)
+                    if not cancelled and fatal is None:schedule(submit,i)
         finally:send.stop()
     if fatal is not None:raise fatal
     return StageResult('cancelled' if cancelled else 'completed',(str(owner.root),),saved,attempt_result_summary(owner, {'env_num':n,'attempts':len(reports),'reports':reports}))

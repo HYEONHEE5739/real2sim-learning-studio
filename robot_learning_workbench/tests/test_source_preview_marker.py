@@ -26,7 +26,7 @@ def marker_model():
     binding=SimpleNamespace(model_sha256='0'*64,scene_identity=SceneIdentity('fixture','marker','0'*64),
         q_indices=tuple(range(6)),v_indices=tuple(range(6)),actuator_ids=tuple(range(6)),
         limits=np.tile([-2.,2.],(6,1)),world_from_robot_base=np.eye(4),object_body_ids={},
-        eef_id=model.site('tool0').id,decimation=1)
+        eef_id=model.site('tool0').id,decimation=1,width=640,height=480)
     return model,data,binding
 
 

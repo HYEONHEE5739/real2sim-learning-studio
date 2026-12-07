@@ -191,7 +191,7 @@
 ## P1 — 확인된 성능 병목 · 리소스 누수 (`PERF-*`)
 
 ### P1-01. MuJoCo `mujoco.Renderer`/EGL 슬롯 재사용 + 순수 FK `mj_kinematics` 전환 + IK/메시 핫루프 최적화
-- [ ] **관련 Issue:** `PERF-001`, `PERF-014`
+- [x] **관련 Issue:** `PERF-001`, `PERF-014`
 - **수정 대상 파일:**
   - `robot_learning_workbench/src/robot_learning_workbench/engines/mujoco/{source,annotation,datagen,evaluation}.py`
   - `robot_learning_workbench/src/robot_learning_workbench/generation/mimic.py`
@@ -199,7 +199,10 @@
   - `real2sim_builder/src/real2sim_builder/validation.py`
 - **선행 조건:** `P0-09` 완료 권장
 - **완료 검증 테스트:**
-  - `python3 .agents/skills/verify-real2sim/scripts/check.py --quick native-simulation --test robot_learning_workbench/tests/test_simulation_evaluation.py --test robot_learning_workbench/tests/test_placement.py`
+  - `python3 .agents/skills/verify-real2sim/scripts/check.py --level quick native-simulation`
+  - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_simulation_evaluation.py --test robot_learning_workbench/tests/test_placement.py`
+  - 지정 검사 51건과 신규 회귀 4건을 포함한 집중 테스트 182건 및 `git diff --check` 통과. 별도의 과거 B01 재현 2건은 원본 입력 HDF5 누락으로 최종 집계에서 제외했다.
+  - RTX 4060에서 동일한 Side/Wrist 8쌍의 렌더 구간을 1,842.5 ms에서 267.5 ms로 줄였다. RGB와 합성 물리 검증의 수치 출력이 일치했다. [P1-01 학습 노트](STUDY_NOTES.md#p1-01--mujoco-렌더러-재사용과-기구학충돌-검증-비용)
 
 ### P1-02. Isaac 스텝 루프 GPU→CPU 동기화 스톰 제거, 비관측 RGB 복사 스킵, 리셋 중복 제거
 - [ ] **관련 Issue:** `PERF-002`, `PERF-014`

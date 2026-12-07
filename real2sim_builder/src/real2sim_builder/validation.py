@@ -558,8 +558,11 @@ def physics_probe(project,scene,folder,*,steps=500,engine='mujoco'):
             mujoco.mj_contactForce(model, data, contact_id, wrench)
             entry['last_step'] = completed
             entry['peak_normal_force_n'] = max(entry['peak_normal_force_n'], float(wrench[0]))
-        mujoco.mj_forward(model,data)
+        mujoco.mj_kinematics(model,data)
         for name,body in body_ids.items():histories[name].append(snapshot(body))
+    if finite:
+        # The final contact report needs the integrated pose's collision and constraints.
+        mujoco.mj_forward(model,data)
     final=contacts();speed=float(np.max(abs(data.qvel)))if model.nv else 0.
     penetrations=[r for r in initial if r['distance_m']<-.001]
     final_penetrations=[r for r in final if r['distance_m']<-.001]
