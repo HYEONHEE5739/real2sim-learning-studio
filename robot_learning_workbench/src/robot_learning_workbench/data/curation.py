@@ -1,10 +1,15 @@
 """Permanent selections of Native data. No payload copy and no implicit unexclude."""
-from contextlib import closing, nullcontext
+from contextlib import closing
 from dataclasses import asdict,replace
 from pathlib import Path
 import os
 import uuid
-from .native import Catalog,DatasetIdentity,DataError,atomic_json,read_json,digest,load_catalog,episode_group
+from .episode_arrays import episode_chunks as _chunks, field_semantics as _field_semantics
+from .io_primitives import DataError, atomic_json, digest, read_json
+from .lineage import episode_lineage, episode_origin, require_disjoint_lineage
+from .native import Catalog, DatasetIdentity, load_catalog, episode_group
+from .publication import publication_pending
+from .video_io import video_frames as _video_frames
 
 EVALUATION_STAGES = {'simulation_evaluation': 'Sim Eval', 'real_evaluation': 'Real Eval'}
 
@@ -16,7 +21,6 @@ def discover_datasets(workspace):
     linked external directories. External/custom locations can still be opened.
     """
     rows=[]
-    from .lerobot import _publication_pending
     for category,directory in (('source','source'),('annotation','annotation'),('datagen','datagen'),('lerobot','dataset'),('evaluation','evaluation')):
         base=Path(workspace).resolve()/directory
         if not base.is_dir():continue
@@ -30,7 +34,7 @@ def discover_datasets(workspace):
             row=dict(path=str(root),name=root.name,category=category,episodes=0,frames=0,readable=False,error='',modified_ns=0)
             try:
                 row['modified_ns']=(info if info.is_file()else record).stat().st_mtime_ns
-                if info.is_file()and _publication_pending(root):continue
+                if info.is_file()and publication_pending(root):continue
                 catalog=load_catalog(root);stage=catalog.execution.get('stage')
                 row.update(kind=catalog.kind,category='lerobot'if catalog.kind=='lerobot'else stage or category,
                            episodes=len(catalog.episodes),frames=sum((e.num_frames if e.stop is None else e.stop)-e.start for e in catalog.episodes),readable=True)
@@ -262,50 +266,6 @@ def filter_episodes(source,*,recorded_success=None,category=None,split=None):
                  (category is None or category in (row['category'], row['failure_reason'])))
 
 
-def _field_semantics(catalog,name):
-    recording=catalog.execution.get('recording',{});unit=None;phase=None;frame=None
-    contract=(catalog.metadata or {}).get('control_contract')
-    if catalog.episodes and catalog.episodes[0].format=='lerobot':
-        from .lerobot import control_contract
-        contract=control_contract(catalog)
-    if name in ('joint_targets','obs/policy/joint_pos','commands/applied_joint_rad','commands/requested_joint_rad','commands/saturation_delta_rad','states/joint_pos','observation.state','action'):
-        unit='rad' if recording.get('units') in ('m_rad_s','model_rad') or contract else 'unknown'
-        phase='post_step' if name.startswith('states/') else 'pre_step' if name in ('obs/policy/joint_pos','observation.state') else 'command_for_step_t'
-        if name == 'joint_targets' and recording.get('joint_targets_role') == 'policy_preview':
-            phase = 'policy_output_not_applied'
-    elif name in ('obs/policy/joint_vel','states/joint_vel'):unit='rad/s' if recording.get('units') in ('m_rad_s','model_rad') else 'unknown';phase='pre_step' if name.startswith('obs/') else 'post_step'
-    elif name.startswith(('obs/events/','states/grasp','states/placement','states/finger_contact')):unit='bool';phase='pre_step' if name.startswith('obs/') else 'post_step'
-    elif name=='states/contact_force_w':unit='N';phase='post_step';frame='world'
-    elif name in ('obs/timestamp','action_timestamp','timestamp','source.timestamp'):unit='s';phase='recorded_clock'
-    else:raise DataError('CURATION_FIELD_UNSUPPORTED',name,'Explicit supported observation/action/event field required; no inferred unit/frame')
-    joints=(recording.get('joint_order') or (contract or {}).get('joint_order')) if name in ('joint_targets','obs/policy/joint_pos','commands/applied_joint_rad','commands/requested_joint_rad','commands/saturation_delta_rad','states/joint_pos','observation.state','action','obs/policy/joint_vel','states/joint_vel') else None
-    return dict(unit=unit,phase=phase,frame=frame,joint_order=joints)
-
-
-def _chunks(episodes,name,size,official,*,group=None):
-    """Bounded HDF5 hyperslabs or official HF row slices, preserving raw dtype.
-
-    https://docs.h5py.org/en/stable/high/dataset.html#reading-writing-data
-    """
-    import numpy as np
-    for ep in episodes:
-        stop=ep.num_frames if ep.stop is None else ep.stop
-        if ep.format=='isaac_hdf5':
-            with episode_group(ep) if group is None else nullcontext(group) as opened:
-                if name not in opened:raise DataError('CURATION_FIELD_MISSING',name,'Field not recorded in '+ep.episode_id)
-                data=opened[name]
-                if not data.shape or data.shape[0]!=ep.num_frames:raise DataError('CURATION_INVALID',name,'Not an aligned time-series field')
-                for start in range(ep.start,stop,size):yield data[start:min(start+size,stop)]
-        else:
-            if ep.source_root not in official:
-                from lerobot.datasets.lerobot_dataset import LeRobotDataset
-                official[ep.source_root]=LeRobotDataset('workbench/native',root=ep.source_root,video_backend='pyav')
-            ds=official[ep.source_root]
-            if name not in ds.features or ds.features[name]['dtype'] in ('video','image','string'):raise DataError('CURATION_FIELD_MISSING',name,'Numeric official feature required')
-            offset=ep.metadata['dataset_from_index'];data=ds.hf_dataset.with_format(None)
-            for start in range(ep.start,stop,size):yield np.asarray(data[offset+start:offset+min(start+size,stop)][name],dtype=ds.features[name]['dtype'])
-
-
 def _numeric(values,name):
     import numpy as np
     array=np.asarray(values)
@@ -315,12 +275,11 @@ def _numeric(values,name):
 
 def _split_origins(episodes,splits):
     """Reject known duplicate original Episode across roles; no guessed global dedup."""
-    from .lerobot import _origin
     cache={};owners={}
     for ep in episodes:
         role=next((name for name,ids in splits.items() if (ep.selection_id or ep.episode_id) in ids),None)
         if role is None:continue
-        origin=_origin(ep,cache)
+        origin=episode_origin(ep,cache)
         for key in (origin['uid'],origin.get('native_alias')):
             if key is None:continue
             if key in owners and owners[key]!=role:raise DataError('CURATION_INVALID','splits','Known original Episode overlaps train/val/test roles')
@@ -328,18 +287,15 @@ def _split_origins(episodes,splits):
 
 
 def _source_ancestry(catalog, episodes):
-    from .lerobot import _origin
-    from .lineage import episode_lineage
 
     cache = {}
-    return {ep.selection_id or ep.episode_id: episode_lineage(ep, catalog.execution.get('stage'), _origin(ep, cache))
+    return {ep.selection_id or ep.episode_id: episode_lineage(ep, catalog.execution.get('stage'), episode_origin(ep, cache))
             for ep in episodes}
 
 
 def _check_lineage_assignments(catalog, splits):
     if sum(bool(values) for values in splits.values()) < 2:
         return
-    from .lineage import require_disjoint_lineage
 
     assignments = {id_: role for role, values in splits.items() for id_ in values}
     episodes = [ep for ep in catalog.episodes if (ep.selection_id or ep.episode_id) in assignments]
@@ -350,7 +306,7 @@ def _check_lineage_assignments(catalog, splits):
 def split_dataset(source,*,train_fraction=.8,seed=0,assignments=None):
     """Allocate connected source lineages as indivisible groups."""
     import numpy as np
-    from .lineage import closest_train_groups, lineage_groups, require_disjoint_lineage
+    from .lineage import closest_train_groups, lineage_groups
 
     catalog=_catalog(source);ids=[ep.selection_id or ep.episode_id for ep in catalog.episodes]
     if type(train_fraction) not in (float,int) or not np.isfinite(train_fraction) or not 0<train_fraction<1 or type(seed) is not int or seed<0 or len(ids)<2:raise DataError('CURATION_INVALID','split','At least two Episodes and finite ratio/seed required')
@@ -381,44 +337,6 @@ def _episode(catalog,selection_id):
     matches=[ep for ep in catalog.episodes if (ep.selection_id or ep.episode_id)==selection_id]
     if len(matches)!=1:raise DataError('CURATION_INVALID','selection_id','Exactly one current selection required')
     return matches[0]
-
-
-def _video_frames(ep,camera,start,stop):
-    """Seek to a keyframe, then require each exact CFR PTS. No previous-frame fallback.
-
-    https://pyav.org/docs/stable/api/container.html#av.container.InputContainer.seek
-    """
-    import av,numpy as np
-    from .video import frame_seconds, parse_fps, timestamp_tolerance
-
-    if camera not in ep.media:raise DataError('CURATION_VIDEO_MISSING',camera,'Camera not recorded')
-    info=ep.media[camera]
-    try:
-        fps = float(parse_fps(info.get('fps')))
-        offset = float(info.get('from_timestamp', 0.0))
-    except (TypeError, ValueError) as error:
-        raise DataError('CURATION_INVALID', camera, 'Finite video clock required') from error
-    if not np.isfinite(offset):
-        raise DataError('CURATION_INVALID', camera, 'Finite video clock required')
-    with av.open(str(info['path'])) as container:
-        stream=container.streams.video[0];first=offset+start/fps
-        # A coarse tick may absorb rounding, but cannot match two frame ordinals.
-        tolerance = min(timestamp_tolerance(stream), 0.49 / fps)
-        container.seek(int(first/float(stream.time_base)),stream=stream,backward=True)
-        index=start
-        for frame in container.decode(video=0):
-            timestamp = frame_seconds(frame)
-            if timestamp is None:raise DataError('CURATION_VIDEO_MISSING',camera,'Decoded frame PTS unavailable')
-            expected=offset+index/fps
-            if index == start and timestamp < expected - tolerance:
-                continue
-            if abs(timestamp-expected)>tolerance:raise DataError('CURATION_VIDEO_MISSING',camera,'Selected frame missing or non-CFR timing; no nearest fallback')
-            rgb=frame.to_ndarray(format='rgb24')
-            if list(rgb.shape)!=list(info['shape']) or rgb.dtype!=np.uint8:raise DataError('CURATION_INVALID',camera,'Decoded RGB shape/dtype differs')
-            yield index,timestamp,rgb
-            index+=1
-            if index>=stop:return
-    raise DataError('CURATION_VIDEO_MISSING',camera,'Selected video interval incomplete')
 
 
 def review_frame(source,selection_id,frame,*,cameras=None,fields=None):

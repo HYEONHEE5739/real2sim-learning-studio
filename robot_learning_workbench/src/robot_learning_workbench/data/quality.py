@@ -9,7 +9,8 @@ These hints never change recorded success, include/exclude, or split assignments
 """
 from contextlib import ExitStack, closing, nullcontext
 import numpy as np
-from .curation import _chunks,_field_semantics,_parent
+from .curation import _parent
+from .episode_arrays import episode_chunks as _chunks, field_semantics as _field_semantics
 from .native import episode_group, task_object_ids
 
 

@@ -24,6 +24,18 @@ def contract(monkeypatch):
     return contract
 
 
+def test_package_export_uses_its_own_contract(monkeypatch):
+    from importlib import import_module
+
+    monkeypatch.syspath_prepend(str(BRIDGE.parents[1]))
+    monkeypatch.setitem(sys.modules, 'contract', SimpleNamespace())
+    package = import_module('adapters.ros2')
+    assert package.__name__ == 'adapters.ros2'
+    exported = import_module('adapters.ros2.export_episode')
+    bundled = import_module('adapters.ros2.contract')
+    assert exported.recorded_times is bundled.recorded_times
+
+
 def test_source_clock_preserves_measured_skew_and_marks_unavailable(contract):
     rows = contract.recorded_times(
         [100.0, 100.033, 100.073],

@@ -1,8 +1,10 @@
 """Group selected episodes by documented source ancestry before assigning roles."""
 from collections.abc import Mapping
 from dataclasses import asdict
+from pathlib import Path
 
-from .native import DataError, read_json
+from .io_primitives import DataError, digest, read_json
+from .native import Catalog, NativeEpisode, load_catalog
 
 
 def source_reference(catalog, episode):
@@ -110,3 +112,70 @@ def closest_train_groups(groups, target, total):
         selected.update(group)
         remaining -= len(group)
     return selected
+
+
+def episode_origin(episode: NativeEpisode,cache: dict[Path,Catalog]) -> dict:
+    """Small provenance identity survives Curation and hardlinked Native Resume."""
+    if episode.source_root not in cache:cache[episode.source_root]=load_catalog(episode.source_root)
+    base=cache[episode.source_root]
+    if episode.format=='lerobot':
+        row=episode.metadata['official_episode_metadata']
+        return {'dataset_id':row.get('workbench/source_dataset_id',base.identity.dataset_id),
+                'episode_id':row.get('workbench/source_original_episode_id',episode.episode_id),
+                'uid':row.get('workbench/source_episode_uid',digest({'dataset':base.identity.dataset_id,'episode':episode.episode_id})),
+                'native_alias':row.get('workbench/source_native_alias'),'engine':row.get('workbench/source_engine'),
+                'parent':row.get('workbench/source_parent_dataset_id'),
+                'lineage_known':all(isinstance(row.get('workbench/source_'+key),str)and row['workbench/source_'+key]
+                    for key in ('episode_uid','dataset_id','original_episode_id','engine'))and isinstance(row.get('workbench/source_parent_dataset_id'),str)}
+    metadata=read_json(episode.file.parent/'segment.json.gz')
+    # An old archive's export_source_identity may be a Curation view ID, not
+    # the underlying Episode origin. Never relabel it as an original Dataset.
+    dataset_id=base.identity.dataset_id
+    stat=episode.file.stat()
+    parent=read_json(base.root/'run.json').get('parent',{})
+    return {'dataset_id':dataset_id,'episode_id':episode.episode_id,
+            'uid':digest({'dataset':dataset_id,'episode':episode.episode_id}),
+            'engine':base.execution.get('engine'),'parent':parent.get('dataset_id',''),'lineage_known':True,
+            'native_alias':digest({'device':stat.st_dev,'inode':stat.st_ino,'key':episode.key,'metadata':metadata['episodes'][episode.key]})}
+
+
+def _origin_keys(origin):
+    return tuple(value for value in (origin['uid'],origin.get('native_alias'))if isinstance(value,str)and value)
+
+
+def _ambiguous_resume_families(origins):
+    """Existing Merge rule: copied Resume creators are not recorded per Episode."""
+    families={}
+    for origin in origins:
+        group=families.setdefault(origin['engine'],{})
+        group.setdefault(origin['dataset_id'],set()).add(origin['parent'])
+    return any(any(len(parents)!=1 for parents in group.values())or
+        len(group)>1 and any(parent for parents in group.values()for parent in parents)for group in families.values())
+
+
+def episode_overlap(training,validation):
+    """Known original Episode overlap, 0 if proven disjoint, None if unproven.
+
+    Include recorded source ancestry and sessions in addition to Native aliases
+    and Resume families. Equal action arrays do not imply shared ancestry.
+    """
+    cache={}
+    origins=[]
+    sides=[]
+    for catalog in (training,validation):
+        rows=[]
+        for episode in catalog.episodes:
+            origin=episode_origin(episode,cache)
+            origins.append(origin)
+            keys,known=episode_lineage(episode,catalog.execution.get('stage'),origin)
+            keys.add(('uid',origin['uid']))
+            rows.append((keys,known))
+        sides.append(rows)
+    left,right=sides
+    train_keys=set().union(*(keys for keys,_ in left))
+    overlap=sum(bool(train_keys.intersection(keys))for keys,_ in right)
+    if overlap:return overlap
+    if not left or not right or not all(known for _,known in left+right):return None
+    if any(not origin['lineage_known']or not origin['engine']for origin in origins):return None
+    if _ambiguous_resume_families(origins):return None
+    return 0

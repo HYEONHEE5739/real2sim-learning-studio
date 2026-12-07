@@ -10,7 +10,10 @@ import xml.etree.ElementTree as ET
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from contract import CAMERAS, JOINTS, SCHEMA, new_output, recorded_times, transform_digest
+if __package__:
+    from .contract import CAMERAS, JOINTS, SCHEMA, new_output, recorded_times, transform_digest
+else:
+    from contract import CAMERAS, JOINTS, SCHEMA, new_output, recorded_times, transform_digest
 from real2sim_builder.calibration.geometry import compile_link_transforms
 from real2sim_builder.cameras import package_rectification
 from robot_learning_workbench.data.native import file_sha256

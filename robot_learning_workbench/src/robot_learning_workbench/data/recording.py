@@ -147,7 +147,7 @@ def validate_datagen_annotation(engine, catalog):
               code='INPUT_CONFLICT')
 
 
-def datagen_settings(plan,catalog):
+def datagen_settings(plan,catalog,*,resolve=None):
     """Use Annotation settings and reject a conflicting explicit declaration.
 
     Both the UI's input preparation and the engine runner call this through
@@ -158,11 +158,11 @@ def datagen_settings(plan,catalog):
     recorded=catalog.execution.get('model_config')
     if not isinstance(recorded,Mapping)or not recorded:
         _fail('inputs.dataset.model_config','Annotation에 기록된 엔진 설정이 없습니다. 새 설정으로 대신 실행할 수 없습니다.',code='INPUT_CONFLICT')
-    if plan.engine=='mujoco':
-        from ..engines.mujoco.source import resolved_model_config as resolve
-    elif plan.engine=='isaac':
-        from ..engines.isaac.source import settings_for as resolve
-    else:raise ValueError('Unsupported DataGen engine')
+    if resolve is None:
+        # Preserve the two-argument API for callers outside the engine runners.
+        from ..engines import datagen_config_resolver
+
+        resolve=datagen_config_resolver(plan.engine)
     active=tuple(catalog.execution.get('active_objects',()))
     if (tuple(recorded.get('active_object_ids',()))!=active or len(set(active))!=len(active)
             or not set(plan.object_order)<=set(active) or not set(active)<=plan.scene.scene['objects'].keys()):

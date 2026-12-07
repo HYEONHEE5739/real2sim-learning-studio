@@ -10,22 +10,7 @@ import stat
 from types import MappingProxyType
 from typing import Any
 
-
-@dataclass(frozen=True)
-class Issue:
-    field: str
-    reason: str
-    source: str | None = None
-
-
-class SceneError(ValueError):
-    """Public local contract error; ordinary task failure is not this exception."""
-    def __init__(self, code: str, field: str, reason: str, source: Path | None = None):
-        self.code = code
-        self.message = f"{field}: {reason}"
-        self.issues = (Issue(field, reason, str(source) if source is not None else None),)
-        self.effect = "not_started"
-        super().__init__(self.message)
+from .validation import Issue, SceneError, _id, _keys
 
 
 @dataclass(frozen=True)
@@ -162,24 +147,9 @@ class ScenePackage:
     evidence_access: tuple[EvidenceAccess, ...]
 
 
-def _keys(value: Any, required: set[str], optional: set[str], field: str) -> None:
-    if not isinstance(value, Mapping):
-        raise SceneError("SCENE_INVALID", field, "expected a JSON object")
-    missing = required - value.keys()
-    extra = value.keys() - required - optional
-    if missing or extra:
-        raise SceneError("SCENE_INVALID", field, f"missing fields {sorted(missing)}; unknown fields {sorted(extra)}")
-
-
 def _version(value: Mapping[str, Any], field: str) -> None:
     if type(value.get("schema_version")) is not int or value["schema_version"] != 1:
         raise SceneError("SCHEMA_UNSUPPORTED", field + ".schema_version", "expected schema_version 1")
-
-
-def _id(value: Any, field: str) -> None:
-    if (not isinstance(value, str) or not value or value in (".", "..")
-            or any(c.isspace() or ord(c) < 32 or c in "/\\" for c in value)):
-        raise SceneError("SCENE_INVALID", field, "expected a nonempty ID, independent of filesystem paths")
 
 
 def _read_json(path: Path, raw=None) -> tuple[dict, bytes]:

@@ -64,9 +64,25 @@ def enable():
     if not any(isinstance(f,_OneModule) for f in sys.meta_path):sys.meta_path.insert(0,_OneModule())
 
 
+# Bump PATCH_ID whenever patched_source changes the emitted policy behavior.
+# Only the original reviewed upstream/patch pair accepts the old file hash.
+_LEGACY_PATCH_SHA256 = {
+    ('smolvla-0.4.1-valid-action-loss-v1', 'f3195d94eac083b3360e0b8596f8fb6816f375d576f4d579698153b6e6846ec3'):
+        '924ba710f6500f83957d94c5693f4d793355d03e1adfa600ffe24c219dc98c8c',
+}
+
+
 def identity():
-    from pathlib import Path
-    return {'patch_id':PATCH_ID,'upstream_sha256':UPSTREAM_SHA256,'patch_sha256':hashlib.sha256(Path(__file__).read_bytes()).hexdigest()}
+    patch_sha256 = hashlib.sha256(f'{PATCH_ID}:{UPSTREAM_SHA256}'.encode()).hexdigest()
+    return {'patch_id': PATCH_ID, 'upstream_sha256': UPSTREAM_SHA256, 'patch_sha256': patch_sha256}
+
+
+def matches_identity(record):
+    expected = identity()
+    if record == expected:
+        return True
+    legacy_hash = _LEGACY_PATCH_SHA256.get((PATCH_ID, UPSTREAM_SHA256))
+    return legacy_hash is not None and record == {**expected, 'patch_sha256': legacy_hash}
 
 
 if __name__=='__main__':

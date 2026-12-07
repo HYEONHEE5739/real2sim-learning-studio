@@ -68,8 +68,8 @@ def training_command(plan) -> tuple[list[str],dict]:
         root=Path(plan.resolved_inputs['checkpoint']['path']);record=checkpoint_record(root)
         if record['dataset_identity']!=vars(load_catalog(dataset).identity):raise DataError('RESUME_INCOMPATIBLE','dataset','Dataset identity differs from checkpoint')
         if config['policy']['type']=='smolvla':
-            from .smol_compat import identity
-            if record.get('smol_compatibility')!=identity():raise DataError('RESUME_INCOMPATIBLE','smol_compatibility','Pinned loss patch identity differs or missing')
+            from .smol_compat import matches_identity
+            if not matches_identity(record.get('smol_compatibility')):raise DataError('RESUME_INCOMPATIBLE','smol_compatibility','Pinned loss patch identity differs or missing')
         if not _resume_config_matches(record['config'],config,resolved=record.get('resolved_config'),checkpoint=root):raise DataError('RESUME_INCOMPATIBLE','config','Only cumulative steps/new output/resume and official defaults may change')
         if config['steps']<=record['step']:raise DataError('RESUME_INCOMPATIBLE','steps','New cumulative step target required')
         args[-1]='--config_path='+str(root/'pretrained_model/train_config.json')

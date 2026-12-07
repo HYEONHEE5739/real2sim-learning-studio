@@ -8,6 +8,7 @@ from types import ModuleType
 from typing import TYPE_CHECKING
 import numpy as np
 from ..data.native import DataError,atomic_json
+from ..learning.experiment import write_experiment_manifest
 from .calibration import JOINTS,load_profile,review_joint,mapper_from_scene,joint_specs
 if TYPE_CHECKING:
     from lerobot.robots.so101_follower.config_so101_follower import SO101FollowerConfig
@@ -92,7 +93,8 @@ def _reject_command(plan: 'PreparedRun', report: dict, error: Exception, recordi
     else:
         from ..data.real_evaluation import save_real_evaluation
         report['error'] = str(error)
-        save_real_evaluation(recording, report, 'offline-inspection.json', policy_record=policy_record)
+        save_real_evaluation(recording, report, 'offline-inspection.json', policy_record=policy_record,
+                                     manifest_writer=write_experiment_manifest)
 
 
 def run(plan,*,events,commands):
@@ -230,7 +232,8 @@ def run(plan,*,events,commands):
     if plan.stage=='precision_calibration' and 'joint_reviews' not in report:raise ValueError('Explicit preserved calibration_profile required')
     path=plan.output_path/'offline-inspection.json'
     if recording is not None:
-        saved = save_real_evaluation(recording, report, path.name, policy_record=record)
+        saved = save_real_evaluation(recording, report, path.name, policy_record=record,
+                                     manifest_writer=write_experiment_manifest)
     else:
         plan.output_path.mkdir();atomic_json(path,report)
         saved = 0

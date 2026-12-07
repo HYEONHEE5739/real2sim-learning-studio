@@ -2,9 +2,14 @@
 # Modified for the SO-101 plugin.
 from __future__ import annotations
 
+from functools import partial
 from typing import Dict, Optional
 
 import torch
+
+from .flow_common import (
+    noisy_action_and_velocity, restore_camera_slots, sample_euler, sample_flow_time, select_camera_views,
+)
 
 
 class FlowV2:
@@ -32,19 +37,7 @@ class FlowV2:
         device = pixel_values.device
         dtype = pixel_values.dtype
 
-        # Only the valid views go through the vision tower.
-        flat_images = pixel_values.flatten(0, 1)        # [B*V, C, H, W]
-        # The policy already validated both registered cameras. None encodes
-        # that fixed layout without a device-to-host boolean-mask shape query.
-        flat_mask = None
-        valid_images = flat_images
-        if image_mask is not None:
-            valid_view_mask = image_mask.bool()
-            flat_mask = valid_view_mask.flatten()
-            valid_images = flat_images[flat_mask]
-
-        if valid_images.shape[0] == 0:
-            raise ValueError("At least one image view must be valid.")
+        valid_images, valid_view_mask, flat_mask = select_camera_views(pixel_values, image_mask)
 
         # SigLIP2's position table is sized to the checkpoint's native resolution
         # (256 here), so any other image_size would fail on the shape of the add.
@@ -71,11 +64,7 @@ class FlowV2:
         # Put the image features back in their [B, V] slots, then concatenate each
         # sample's valid views with its text.
         hidden_size = image_features.shape[-1]
-        num_patches = image_features.shape[1]
-
-        full_image_features = image_features.new_zeros(B * V, num_patches, hidden_size)
-        full_image_features[flat_mask] = image_features
-        full_image_features = full_image_features.view(B, V, num_patches, hidden_size)
+        full_image_features = restore_camera_slots(image_features, flat_mask, B, V)
 
         batch_embeds = []
         batch_lens = []
@@ -159,17 +148,9 @@ class FlowV2:
         B = action_norm.shape[0]
         device = action_norm.device
 
-        beta_dist = torch.distributions.Beta(
-            torch.tensor(1.5, device=device),
-            torch.tensor(1.0, device=device),
-            validate_args=False,
-        )
-        t = beta_dist.sample((B,)) * 0.999 + 0.001
+        t = sample_flow_time(B, device)
 
-        noise = torch.randn_like(action_norm)
-        t_expanded = t.view(-1, 1, 1)
-        x_t = t_expanded * noise + (1 - t_expanded) * action_norm
-        u_t = noise - action_norm
+        x_t, u_t = noisy_action_and_velocity(action_norm, t)
 
         v_t = self.transformer(
             vlm_features=enc["vlm_features"],
@@ -207,21 +188,7 @@ class FlowV2:
 
     def _sample_flow_matching(self, enc, proprio_norm, B, D, device, dtype, steps):
         """Euler integration from t=1 down to t=0."""
-        steps = max(1, int(steps))
-        dt = -1.0 / steps
-
-        x_t = torch.randn(B, self.num_actions, D, device=device, dtype=dtype)
-        t = 1.0
-
-        while t > -dt / 2:
-            t_tensor = torch.full((B,), t, device=device, dtype=dtype)
-            v_t = self.transformer(
-                vlm_features=enc["vlm_features"],
-                vlm_attention_mask=enc.get("vlm_attention_mask"),
-                action_with_noise=x_t,
-                proprio=proprio_norm,
-                t=t_tensor,
-            )
-            x_t = x_t + dt * v_t
-            t = t + dt
-        return x_t
+        predict = partial(self.transformer, vlm_features=enc["vlm_features"],
+                          vlm_attention_mask=enc.get("vlm_attention_mask"), proprio=proprio_norm)
+        return sample_euler(predict, batch_size=B, chunk_size=self.num_actions, action_dim=D,
+                            device=device, dtype=dtype, steps=steps)

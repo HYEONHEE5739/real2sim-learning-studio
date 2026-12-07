@@ -4,6 +4,32 @@ Keys are recorded workflow_code paths. Engine, task, model and calibration
 identities remain independently checked.
 """
 
+from pathlib import PurePosixPath
+
+
+_PRODUCER_ORCHESTRATION = frozenset({
+    'run.py', 'recipe.py', 'cli.py', 'commands.py', 'robot/configuration.py',
+    'data/native.py', 'data/recording.py', 'data/publication.py', 'tasks/execution.py',
+    *(f'engines/{engine}/{stage}.py'
+      for engine in ('mujoco', 'isaac') for stage in ('source', 'annotation', 'datagen', 'evaluation')),
+})
+_LEGACY_PRODUCER_NAMES = frozenset({
+    *(PurePosixPath(path).name for path in _PRODUCER_ORCHESTRATION),
+    'operations.py', 'workflow.py', 'recipe_editor.py', 'session_client.py',
+})
+
+
+def is_producer_orchestration(recorded_path):
+    """Scope same-path append exemptions to producer modules and legacy flat keys."""
+    path = PurePosixPath(recorded_path)
+    if len(path.parts) == 1:
+        return path.name in _LEGACY_PRODUCER_NAMES
+    if path.parts[0] != 'robot_learning_workbench':
+        return False
+    relative = path.relative_to('robot_learning_workbench')
+    return relative.as_posix() in _PRODUCER_ORCHESTRATION or relative.is_relative_to('ui')
+
+
 _PACKAGE_SPLIT = {
     'robot_learning_workbench/data/native.py': (
         'f46c3ee56645a3925bcede2dae712eea16d062876cc0c1f1f0887577085a3c64',
@@ -253,6 +279,91 @@ _UTILITY_SHARED = {
 }
 
 
+# Exact producer and metadata changes audited in P2-05.
+_DATA_LAYER_REFACTOR = {
+    'robot_learning_workbench/data/control_contract.py': (
+        None,
+        '185f5f3f24c0f5d6e22bb9ab6415d1b0867d51ba547a28fdebe9c9706ebac68f',
+    ),
+    'robot_learning_workbench/data/curation.py': (
+        '7dc501f19dde7e5c0346430c6cfd54378afda960d3f1949a3df1521c20154b8a',
+        'f925555bd6e84ca83ec6b2dfc247f2620a8ba11a2f29111c0b90a4ea77d4af1e',
+    ),
+    'robot_learning_workbench/data/episode_arrays.py': (
+        None,
+        '4858d4c0792ec502d2324dca72f40652b322fb6ee12bb2da2d84e8c327e0166e',
+    ),
+    'robot_learning_workbench/data/io_primitives.py': (
+        None,
+        '8ae5bc613a6f3950646c610382a4552ba24e9e0c55196e6f962ab12c97178dcb',
+    ),
+    'robot_learning_workbench/data/lerobot.py': (
+        'e3f563fac18c435add16fb1908128b9060700e0038bcb3f7aacbb4504bf4388f',
+        '1c9383202a02ad68247b9843629318654bf768f185152a37f55c989207b98716',
+    ),
+    'robot_learning_workbench/data/lineage.py': (
+        '0a5e26566819fc102b29e2757a96199e9f5227537a33f3f8f44a7f4ad1f787a2',
+        '21455db352ece5f2152474df5adaecd4cab788dce5ffae93682a100b0a192317',
+    ),
+    'robot_learning_workbench/data/native.py': (
+        '3b089c3ab9d872f7d1d6ce6442684f786c15bc2014214497932dc6e281a93626',
+        'b82a85c1030bfe37283b4e3d9f6d3062ab3c1b2c6902ebcf0de9b1587c174323',
+    ),
+    'robot_learning_workbench/data/publication.py': (
+        '4b6e7b230dc5c4a9a1686d4453c8b099230d1825535c47c00a0327dc26580fe4',
+        'b5b302cc57e1f5a808cc304759d933b9abfd0fa620c030f2aa602ebf137637b1',
+    ),
+    'robot_learning_workbench/data/real_evaluation.py': (
+        '32e4285c6591417007404dceadebb640da48343b834f0e58738a604ea63b5c9a',
+        'efe24b72ebcf16155db286e6c200dc2556800aae8eefc91ac857e8378d3a7e6d',
+    ),
+    'robot_learning_workbench/data/recording.py': (
+        'ec554691f788eab8afa52a04662993d2e980554b23f98a110eec3f4ed9c63738',
+        '89a0e9c6b3cf8f82eba9efa5b7777aa02c42bdf53fd5bcf9ccec1fb017133f0c',
+    ),
+    'robot_learning_workbench/data/video.py': (
+        'ecba7e6a5426504f5f46d82b6c8511fb08a2c74bbeeeddfb61b36ca65a6bd2e9',
+        'e3c876e72ca17410633647c798298eda08c81b977c7c1e19d956775eca0f2f41',
+    ),
+    'robot_learning_workbench/data/video_io.py': (
+        None,
+        '9f4a95c36fa79dd354a23b719f4a8ed3cf1c777a0185385e8aa1c2d417969567',
+    ),
+    'robot_learning_workbench/engines/isaac/datagen.py': (
+        '1fd47aba489e4cea039fd45b1370180722d7ae7695b9a35fa633d995bbd9bddf',
+        'ad4606cf38d7ef1f89430a59dd9da41943fe2105abb2687613de94c0c1db7dec',
+    ),
+    'robot_learning_workbench/engines/mujoco/datagen.py': (
+        'c12538863a426bbdf7b856545fe915d5e609f249da3bc1aea787a1b84a7ee37e',
+        '39f8118cd6f3fbce7781886938746d31496acd5aef381f076b340f0d7950cd20',
+    ),
+    'robot_learning_workbench/learning/policy.py': (
+        'e8e7ec1ba6e7ede149fa1253b9e282e0a970f485c027b42671e4aad2861336a6',
+        'dd61036712ffd4ce7af31de010deeffb8bef22229cc8e131063ba143f1021565',
+    ),
+    'robot_learning_workbench/learning/smol_compat.py': (
+        '924ba710f6500f83957d94c5693f4d793355d03e1adfa600ffe24c219dc98c8c',
+        '76d982afe9020afb7cd5527511c4a8b2b48f30b4cde03fe04883541159b587a5',
+    ),
+    'robot_learning_workbench/learning/train.py': (
+        'd3a85362c17de8c0f61314722f96c12bd5c9b2053c6fa4c647d1deb9a83db5a0',
+        '64de1f1f5afb087fab9518dcbd984c49b4b76caece29932758f10aebcbe71c03',
+    ),
+    'robot_learning_workbench/recipe.py': (
+        'b742a0a93a2ac38116b57fec2f881b4d36b1853ba5da64fc6179eacaa9ee8249',
+        '853ebe75b528d3450c668c92e7fbe94a5bd6d4cf0113c064314505f0e49915b2',
+    ),
+    'robot_learning_workbench/robot/live.py': (
+        '697e4569654db6f83adb9a80bbcd9c1afde04ce1041fe4d4aab917f3a60e80b1',
+        '6005068bd38d4f09463d665c5ed15fac9d6876127d058b19bf383cc14d795378',
+    ),
+    'robot_learning_workbench/robot/offline.py': (
+        '0331f4910dade47a216a2e1259cc87f42a054ba81e62a4656b910c4db39d9d42',
+        '0df5f3bb4e5fc1b10865c21368a20b3ea5d294af3322efa0c61d24ee2b31336d',
+    ),
+}
+
+
 def same_workflow_after_package_split(before, after):
     """Recognize only forward transitions between recorded migration fingerprints."""
     from collections.abc import Mapping
@@ -263,7 +374,7 @@ def same_workflow_after_package_split(before, after):
         old, new = before.get(path), after.get(path)
         if old == new:
             continue
-        for table in (_PACKAGE_SPLIT, _ENGINE_COMMON, _MODULE_EXTRACTION, _UTILITY_SHARED):
+        for table in (_PACKAGE_SPLIT, _ENGINE_COMMON, _MODULE_EXTRACTION, _UTILITY_SHARED, _DATA_LAYER_REFACTOR):
             transition = table.get(path)
             if transition and old == transition[0]:
                 old = transition[1]

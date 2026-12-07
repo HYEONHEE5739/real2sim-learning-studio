@@ -18,7 +18,10 @@ from sensor_msgs.msg import CameraInfo, Image, JointState
 from std_msgs.msg import Header, String
 from tf2_msgs.msg import TFMessage
 
-from contract import CAMERAS, JOINTS, NANOSECONDS, new_output, timing_report, transform_digest, validate_header
+if __package__:
+    from .contract import CAMERAS, JOINTS, NANOSECONDS, new_output, timing_report, transform_digest, validate_header
+else:
+    from contract import CAMERAS, JOINTS, NANOSECONDS, new_output, timing_report, transform_digest, validate_header
 
 IMAGE_TOPICS = {f'/{name}/image': name for name in CAMERAS}
 INFO_TOPICS = {f'/{name}/camera_info': name for name in CAMERAS}

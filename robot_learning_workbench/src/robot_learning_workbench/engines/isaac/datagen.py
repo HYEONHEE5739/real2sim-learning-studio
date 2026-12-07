@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 from ...generation import mimic
 from ...data.native import load_catalog,open_native,file_sha256
-from .source import model_identity
+from .source import model_identity, settings_for
 from robot_learning_workbench.data.recording import validate_recording,datagen_settings,validate_datagen_annotation
 from ...robot.calibration import JOINTS
 from ...data.recording import record_metrics
@@ -20,7 +20,7 @@ def load_inputs(plan):
     validate_datagen_annotation('isaac',catalog)
     validate_recording(catalog.execution.get('recording',{}))
     if 'partition' not in catalog.execution or catalog.execution['partition'] is None:raise ValueError('Explicit input partition identity required')
-    settings=datagen_settings(plan,catalog)
+    settings=datagen_settings(plan,catalog,resolve=settings_for)
     if catalog.execution.get('model_sha256')!=model_identity(plan.scene,settings):raise ValueError('Annotation model/physics identity differs')
     from ...tasks.execution import mimic_objects
     obj,target=mimic_objects(plan);conf=mimic.configuration(obj,target,plan.effective_settings['execution']['seed']);records=[]

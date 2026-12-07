@@ -327,7 +327,7 @@
   - Studio·어댑터 89건, UI QUICK 3건, Builder 93건, 세션·재개 99건 통과. 두 출력 경계의 SHA와 기존 Workspace·Source 재개를 확인했다. [P2-04 학습 노트](STUDY_NOTES.md#p2-04--studio-ui-경계와-공용-검증통신-유틸리티)
 
 ### P2-05. `data/` 레이어 경계 정리, SimVLA v1/v2 중복 통합, `adapters/ros2` 패키지화 및 데드 코드 정리
-- [ ] **관련 Issue:** `ARCH-005`, `ARCH-007`, `ARCH-008`, `ARCH-009`
+- [x] **관련 Issue:** `ARCH-005`, `ARCH-007`, `ARCH-008`, `ARCH-009`
 - **수정 대상 파일:**
   - `robot_learning_workbench/src/robot_learning_workbench/data/{native,lerobot,curation,lineage,recording,real_evaluation}.py` (+ `io_primitives.py`, `video_io.py`)
   - `robot_learning_workbench/src/robot_learning_workbench/learning/smol_compat.py`
@@ -337,3 +337,5 @@
 - **선행 조건:** `P0-08`, `P1-03`, `P1-05` 완료
 - **완료 검증 테스트:**
   - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_simvla_policy.py --test robot_learning_workbench/tests/test_smol_compat.py --test robot_learning_workbench/tests/test_validation_episode_lineage.py --test robot_learning_workbench/tests/test_ros2_bridge.py`
+  - 지정·신규 집중 테스트 59건과 변경 전 SimVLA 코드 직접 대조 3건 통과. Native 재개 시 기존 세그먼트 SHA와 프로듀서 검증을 확인했다. ROS 2 직접·모듈 실행의 도움말을 대조했다.
+  - 추가 검사에서 302건 통과, 25건 실패. 같은 격리 환경의 변경 전 코드에서도 동일한 25건이 실패했다. 오래된 외부 데이터 경로, 격리 파일시스템의 hardlink 가정, 기존 테스트 픽스처·스키마 문제를 확인했다. [P2-05 학습 노트](STUDY_NOTES.md#p2-05--native-데이터-경계-simvla-공통-연산-ros-2-모듈-진입점)

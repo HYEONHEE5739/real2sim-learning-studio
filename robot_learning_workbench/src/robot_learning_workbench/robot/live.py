@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 import time
 import numpy as np
 from ..data.native import DataError,atomic_json
+from ..learning.experiment import write_experiment_manifest
 from .calibration import JOINTS,load_profile,mapper_from_scene
 from .devices import CameraReader,stereo_camera_configs,close_devices,DeviceError
 from .configuration import create_observer, execution_command_bounds, follower_observation, same_precision_device
@@ -202,7 +203,8 @@ def run(plan: 'PreparedRun', *, events: Callable[[dict],None], commands: Callabl
         if timing_span is not None:
             timing_span.finish()
         report['inference_benchmark'] = benchmark.summary()
-        return save_real_evaluation(recording, report, 'hardware-report.json', policy_record=record)
+        return save_real_evaluation(recording, report, 'hardware-report.json', policy_record=record,
+                                     manifest_writer=write_experiment_manifest)
 
     try:
         policy_calibration = None
@@ -556,7 +558,8 @@ def gripper_trial(plan: 'PreparedRun', *, events: Callable[[dict],None], command
             if not approved and not cancelled:time.sleep(.05)
         report['status']='SINGLE_COMMAND_VERIFIED'if approved else 'CANCELLED'if cancelled else'APPROVAL_TIMEOUT'
         if recording is not None:
-            saved = save_real_evaluation(recording, report, 'gripper-report.json', policy_record=record)
+            saved = save_real_evaluation(recording, report, 'gripper-report.json', policy_record=record,
+                                     manifest_writer=write_experiment_manifest)
         else:
             plan.output_path.mkdir();atomic_json(plan.output_path/'gripper-report.json',report)
             saved = 0
@@ -565,7 +568,8 @@ def gripper_trial(plan: 'PreparedRun', *, events: Callable[[dict],None], command
         effect = getattr(error, 'effect', 'not_applied')
         report.update(status='FAILED',effect=effect,command_sent='unknown'if effect=='unknown'else report['command_sent'],error=str(error))
         if recording is not None:
-            save_real_evaluation(recording, report, 'gripper-report.json', policy_record=record)
+            save_real_evaluation(recording, report, 'gripper-report.json', policy_record=record,
+                                     manifest_writer=write_experiment_manifest)
         else:
             plan.output_path.mkdir(exist_ok=True);atomic_json(plan.output_path/'gripper-report.json',report)
         raise

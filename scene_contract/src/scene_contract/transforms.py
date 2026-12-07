@@ -3,7 +3,7 @@ from collections.abc import Mapping
 
 import numpy as np
 
-from .package import SceneError, _id, _keys
+from .validation import SceneError, _id, _keys
 
 
 def validate_transform(value, *, field: str = "transform") -> np.ndarray:

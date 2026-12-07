@@ -276,8 +276,8 @@ def load_policy(path: Path|str,*,expected: str|None=None,device: str='cpu'):
     config=read_json(folder/'config.json')
     register_policy_type(config.get('type'))
     if config.get('type')=='smolvla' and not record.get('external_official'):
-        from .smol_compat import identity
-        if record.get('smol_compatibility')!=identity():raise DataError('POLICY_INCOMPATIBLE','smol_compatibility','Pinned loss patch identity differs or missing')
+        from .smol_compat import matches_identity
+        if not matches_identity(record.get('smol_compatibility')):raise DataError('POLICY_INCOMPATIBLE','smol_compatibility','Pinned loss patch identity differs or missing')
     from lerobot.configs.policies import PreTrainedConfig
     from lerobot.policies.factory import make_pre_post_processors,get_policy_class
     cfg=PreTrainedConfig.from_pretrained(folder,local_files_only=True)

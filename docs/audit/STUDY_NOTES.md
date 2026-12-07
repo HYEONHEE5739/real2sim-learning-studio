@@ -1230,3 +1230,56 @@ Studio·어댑터 89건, UI QUICK 3건, Builder 93건, 세션·재개 99건이 �
 **Q. 두 UI Worker의 JSON 전송을 통합하면 화면 동작도 같아지나요?**
 
 “개행 이전까지 버퍼를 보관하고 완성된 JSON을 읽는 부분만 공유했습니다. Review는 최근 탐색 위치를 우선하고 Placement는 회전·드래그 순서를 살려야 합니다. 두 정책을 각 도구에 유지하면서 부분 응답 뒤에 다음 요청이 정상 처리되는지 검증했습니다.”
+
+## P2-05 — Native 데이터 경계, SimVLA 공통 연산, ROS 2 모듈 진입점
+
+### 1. 구현 상세
+
+- **Native 메타데이터.** `data/io_primitives.py`가 JSON·gzip 바이트, 파일 SHA-256, 원자 저장과 FPS 파싱을 소유한다. 정렬된 키, 공백 없는 구분자, 유한한 JSON 값, gzip `mtime=0`을 유지했다. 인덱스 발행은 기존 `scene_contract.atomic`에서 파일을 동기화하고 이름을 원자적으로 교체한다. `data/native.py`는 HDF5 에피소드·세그먼트 발행과 이전 공개 import 경로를 유지한다.
+- **숫자, 영상, 계보.** `episode_arrays.py`는 h5py hyperslab이나 LeRobot의 Hugging Face Dataset 행을 원래 dtype으로 읽는다. `video_io.py`는 PyAV로 이전 키프레임에 seek한 뒤 반열림 프레임 범위의 PTS와 RGB shape·dtype을 검증한다. Curation은 선택과 편집을 담당한다. `lineage.py`는 원본 데이터셋·에피소드·세션과 Native hardlink alias를 조합해 Curation, LeRobot 발행, Offline Validation에서 같은 원본이 역할을 가로지르는지 판정한다.
+- **6축 제어 계약.** `control_contract.py`가 데이터에 기록한 관절과 카메라의 의미를 검사한다. SO-101 순서는 Shoulder Pan → Shoulder Lift → Elbow Flex → Wrist Flex → Wrist Roll → Gripper다. 정책 입력 `observation.state`는 스텝 전 모델 라디안 측정값이며 `action`은 해당 스텝에 적용하는 절대 모델 라디안 목표다. MuJoCo·Isaac DataGen은 각자의 설정 해석기를 `datagen_settings`에 전달하고 Real Evaluation의 실행기는 실험 매니페스트 작성기를 전달한다.
+- **SimVLA.** `transformer_common.py`는 PyTorch `nn.Module` 기반 concat action head, 위치 임베딩, pre-LN 블록을 공유한다. `flow_common.py`는 Beta 시간 표본, 노이즈 보간, Euler 액션 청크 적분을 공유한다. v1 SmolVLM 경로, v2 시각·언어 인코딩과 텍스트 마스크, 버전별 유효 액션 행 손실 계산은 기존 방식을 사용한다. `blocks.*`, `vlm_proj`, `pos_emb`, `action_encoder`, `action_decoder`를 기존 이름과 순서로 등록한다.
+- **ROS 2와 Scene 스키마.** `adapters.ros2`는 시스템 Python으로 직접 실행하거나 `python -m`으로 실행할 수 있다. 모듈 실행은 상대 import를 사용하며 패키지 자체를 import하는 데 ROS가 필요하지 않다. CameraInfo/Image, JointState, TF, rosbag2 및 나노초 시각 스키마는 기존 계약을 따른다. `scene_contract/validation.py`는 Scene 로더와 좌표 변환 스키마가 공유하는 필드·ID 검사를 소유한다.
+
+### 2. 문제와 독립 판정
+
+| Issue | 판정 | 확인 결과 |
+| --- | --- | --- |
+| ARCH-005 | PARTIAL | Curation·LeRobot의 겹친 계보 소유와 private 행·영상 reader 의존을 확인했다. 엔진 import는 `datagen_settings` 내부에서 발생했다. 정상 호출부에서 해석기를 전달하고, 두 인자 공개 API를 위한 지연 폴백을 유지했다. Native 카탈로그의 포맷별 디스패치도 유지한다. |
+| ARCH-007 | PARTIAL | Concat head와 Flow Matching 수치 연산은 중복이었다. v2 마스크와 v1 Attention의 SDPA 폴백에는 동작 차이가 있었다. 플러그인 기본 v1은 concat을 쓰지만 공개 `use_adaln=True`에는 고유 체크포인트 키와 실행 동작이 있어 보존했다. |
+| ARCH-008 | PARTIAL | ROS 2 스크립트의 `from contract`는 `python -m`에서 자체 계약을 해석하지 못하거나 동명 모듈을 선택할 수 있었다. ROS 패키지 진입점과 Scene·Transform 간 공용 검사를 정리했다. Snapshot 자료 저장·복구와 Scene Observation 사이의 지연 호출은 활성 R03 기능에 쓰인다. |
+| ARCH-009 | PARTIAL | `capture_archive.remove_captures`에서 `permanent or missing` 반환 뒤의 `missing` 분기는 도달할 수 없었다. `reconstruction.reports`는 CLI가 호출한다. Candidate의 중첩 비교와 Isaac의 구형 설정 접근은 이미 정리되어 있었으며 기존 공개·레거시 심볼은 보존했다. |
+
+### 3. 설계 의도와 트레이드오프
+
+- 원본을 증명할 수 없는 데이터는 독립 분할에서 기존대로 실패한다. 영상은 PTS가 어긋났을 때 다른 프레임으로 대체하지 않는다. 두 가드를 공유하면 Curation과 학습 평가에서 원본을 판정하는 기준이 맞는다.
+- 같은 위치에서 이어 쓰는 Native 세그먼트의 프로듀서 예외를 구체적인 경로로 제한했다. 엔진의 `evaluation.py`가 바뀌어도 프로듀서 이력을 별도로 기록할 수 있고, 같은 파일명의 `tasks/evaluation.py` 변경은 여전히 차단된다. 이전에 저장된 짧은 키는 지원하며 별도 경로 재개에서는 검증한 이전→현재 SHA 전이만 허용한다.
+- 재개 승인과 저장된 세그먼트 재열기는 서로 다른 검사다. 승인된 코드 이관으로 실행 신원이 달라지면 새 Run의 `execution_history`에 이전 프로듀서를 기록한다. 따라서 링크한 HDF5 및 세그먼트 헤더 바이트를 유지하면서 새 Run에서 기존 Episode를 열 수 있다.
+- SmolVLA 0.4.1 공식 모듈의 SHA를 먼저 검증한 뒤 패치를 적용한다. 체크포인트의 패치 신원은 시맨틱 버전과 공식 모듈 SHA에 묶었다. 주석을 다듬어도 로드할 수 있고, 검증한 예전 파일 SHA를 가진 체크포인트도 로드된다. 패치 동작이 바뀌면 버전 ID를 올린다.
+- SimVLA 초기화 순서, 난수 소비, 마스크는 학습 계산에 영향을 준다. 동일한 부분을 공유하고 버전별 입력과 마스크 의미를 각 구현에 보존했다.
+
+### 4. 변경 전과 후의 흐름
+
+| 경로 | 변경 전 | 변경 후 |
+| --- | --- | --- |
+| Curation·검증 | Curation → LeRobot private 계보·정책 정보 → Curation helper | Curation·LeRobot·Offline Validation → 공용 계보·숫자·영상 계약 |
+| DataGen·Real Eval | 데이터 코드 → 엔진 설정 또는 학습 리포트 import | 엔진·실행기 → 해석기 또는 작성기 전달 → 데이터 저장·검증 |
+| SimVLA | v1·v2에서 별도의 concat 블록과 Euler 적분 | 각 인코더 → 공용 concat 연산과 Euler 적분 → 각 버전의 입출력 처리 |
+| ROS 2 | 스크립트 폴더에서 `contract` 검색 | 직접 스크립트 → 기존 로컬 계약, 모듈 실행 → 상대 import → 동일한 ROS 메시지·rosbag2 |
+
+### 5. 핵심 개념
+
+- **계보 누수** — 같은 시연을 복제하거나 잘라 학습과 검증에 각각 넣으면 모델이 새로운 상황을 잘 다룬다는 증거가 약해진다. 원본 식별자와 세션을 비교해 걸러낸다.
+- **CFR와 PTS** — 일정 FPS의 영상에도 프레임별 표시 시각이 있다. 앞 키프레임에서 디코딩을 시작하더라도 요청한 로봇 상태 행에 대응하는 이미지만 사용한다.
+- **`state_dict` 키** — PyTorch가 각 텐서를 저장하는 모듈 경로다. 하위 모듈을 다른 객체 아래에 등록하면 텐서 shape가 같아도 체크포인트를 엄격 로드할 수 없다.
+- **Euler 액션 적분** — 노이즈에서 시작해 모델이 예측한 속도로 여러 번 조금씩 이동하며 관절 목표 청크를 만든다. 시작 난수와 연산 순서를 고정하면 리팩토링 전후 값을 직접 비교할 수 있다.
+
+### 6. 면접 예상 질문과 30초 답변
+
+**Q. 학습 데이터와 검증 데이터가 서로 다른 폴더에 있으면 독립이라고 볼 수 있나요?**
+
+“폴더만 다르면 같은 소스 시연을 복사한 경우를 놓칩니다. 원본 데이터셋과 에피소드 ID, 세션, hardlink 정보를 읽어 계보를 만들고 갈라진 경로가 같은 원본에 닿는지 확인합니다. Curation 저장과 학습 후 검증이 같은 계보 함수를 사용하며 원본을 증명할 수 없으면 독립으로 승인하지 않습니다.”
+
+**Q. SimVLA 모델이 이전 체크포인트와 호환된다는 점을 어떻게 확인했나요?**
+
+“PyTorch 하위 모듈 이름과 등록 순서를 유지하면서 concat head와 Flow Matching 계산을 공유했습니다. 변경 전 코드와 같은 작은 모델에 동일한 난수와 입력을 주고, 초기 파라미터와 체크포인트 엄격 로드, 손실, 그래디언트, Euler 액션 청크를 직접 비교했습니다. v1·v2의 인코더와 마스크 의미도 유지했습니다.”

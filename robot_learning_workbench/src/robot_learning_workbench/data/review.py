@@ -4,7 +4,9 @@ from dataclasses import replace
 import math
 import numpy as np
 from .native import load_catalog,DataError,episode_group
-from .curation import _episode,_chunks,_video_frames
+from .curation import _episode
+from .episode_arrays import episode_chunks as _chunks
+from .video_io import video_frames as _video_frames
 from .video import parse_fps
 
 
@@ -118,7 +120,7 @@ def _episode_plot(catalog, ep, official, group):
     indices=np.unique(np.r_[np.arange(0,total,max(1,int(np.ceil(total/511)))),total-1]).astype(int)
     def samples(name):
         selected=[];offset=0
-        with closing(curation._chunks((ep,), name, 2048, official, group=group)) as chunks:
+        with closing(_chunks((ep,), name, 2048, official, group=group)) as chunks:
             for block in chunks:
                 take=indices[(indices>=offset)&(indices<offset+len(block))]-offset
                 if len(take):selected.append(block[take])
@@ -142,7 +144,7 @@ def _episode_plot(catalog, ep, official, group):
                 name=prefix+'/'+event
                 if event in events:continue
                 offset=0
-                with closing(curation._chunks((ep,), name, 2048, official, group=group)) as chunks:
+                with closing(_chunks((ep,), name, 2048, official, group=group)) as chunks:
                     for block in chunks:
                         array=curation._numeric(block,name);first=np.flatnonzero(array.reshape(len(array),-1).any(1))
                         if len(first):

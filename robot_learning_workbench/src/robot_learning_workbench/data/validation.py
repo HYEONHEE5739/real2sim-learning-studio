@@ -1,7 +1,8 @@
 """Report-only checks of recorded clocks, frame alignment and joint telemetry."""
 import numpy as np
 
-from .curation import _chunks, _field_semantics, select_split
+from .curation import select_split
+from .episode_arrays import episode_chunks as _chunks, field_semantics as _field_semantics
 from .native import DataError, episode_group, read_array
 from .video import frame_seconds, parse_fps
 

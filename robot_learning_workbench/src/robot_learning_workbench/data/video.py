@@ -8,19 +8,10 @@ from pathlib import Path
 import av
 import numpy as np
 
+from .io_primitives import parse_fps
+
 
 _preview_sink=None  # Owned only by the current worker preview_session.
-
-
-def parse_fps(value):
-    """Read a finite positive FPS, including a PyAV ratio such as '30000/1001'."""
-    try:
-        rate = Fraction(str(value))
-        if 0 < float(rate) < math.inf:
-            return rate
-    except (ValueError, ZeroDivisionError, OverflowError):
-        pass
-    raise ValueError('Finite positive video FPS required')
 
 
 def frame_seconds(frame):

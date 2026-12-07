@@ -2,9 +2,14 @@
 # Modified for the SO-101 plugin.
 from __future__ import annotations
 
-from typing import Dict, Optional
+from functools import partial
+from typing import Dict
 
 import torch
+
+from .flow_common import (
+    noisy_action_and_velocity, restore_camera_slots, sample_euler, sample_flow_time, select_camera_views,
+)
 
 
 class FlowV1:
@@ -44,20 +49,7 @@ class FlowV1:
         device = pixel_values.device
         dtype = pixel_values.dtype
 
-        # ========== Step 1: Get vision features ==========
-        # Flatten images: [B, V, C, H, W] -> [B*V, C, H, W]
-        flat_images = pixel_values.flatten(0, 1)
-        # The policy already validated both registered cameras. None encodes
-        # that fixed layout without a device-to-host boolean-mask shape query.
-        flat_mask = None
-        valid_images = flat_images
-        if image_mask is not None:
-            valid_view_mask = image_mask.bool()
-            flat_mask = valid_view_mask.flatten()
-            valid_images = flat_images[flat_mask]
-
-        if valid_images.shape[0] == 0:
-            raise ValueError("At least one image view must be valid.")
+        valid_images, valid_view_mask, flat_mask = select_camera_views(pixel_values, image_mask)
 
         # Encode images through SmolVLM's vision encoder (SigLIP)
         vision_outputs = self.vlm.model.vision_model(
@@ -90,9 +82,7 @@ class FlowV1:
             attention_mask = torch.ones(padded_inputs_embeds.shape[:2], device=device, dtype=torch.long)
         else:
             # Reconstruct image features with batch structure
-            full_image_features = image_features.new_zeros(B * V, num_patches, hidden_size)
-            full_image_features[flat_mask] = image_features
-            full_image_features = full_image_features.view(B, V, num_patches, hidden_size)
+            full_image_features = restore_camera_slots(image_features, flat_mask, B, V)
 
             batch_inputs_embeds = []
             max_seq_len = 0
@@ -158,12 +148,7 @@ class FlowV1:
         device = input_ids.device
 
         # Beta(1.5, 1) time sampling
-        beta_dist = torch.distributions.Beta(
-            torch.tensor(1.5, device=device),
-            torch.tensor(1.0, device=device),
-            validate_args=False,
-        )
-        t = beta_dist.sample((B,)) * 0.999 + 0.001
+        t = sample_flow_time(B, device)
 
         # Normalize action and proprio
         if hasattr(self.action_space, 'normalize_action'):
@@ -181,10 +166,7 @@ class FlowV1:
             proprio_norm = proprio
 
         # Flow Matching
-        noise = torch.randn_like(action_norm)
-        t_expanded = t.view(-1, 1, 1)
-        x_t = t_expanded * noise + (1 - t_expanded) * action_norm
-        u_t = noise - action_norm
+        x_t, u_t = noisy_action_and_velocity(action_norm, t)
 
         # Model prediction (no aux_visual_inputs for SmolVLM)
         v_t = self.transformer(
@@ -238,24 +220,7 @@ class FlowV1:
         else:
             proprio_norm = proprio
 
-        # Euler integration
-        steps = max(1, int(steps))
-        dt = -1.0 / steps
-
-        x_t = torch.randn(B, self.num_actions, D, device=device, dtype=dtype)
-        t = 1.0
-
-        while t > -dt / 2:
-            t_tensor = torch.full((B,), t, device=device, dtype=dtype)
-
-            v_t = self.transformer(
-                vlm_features=enc["vlm_features"],
-                action_with_noise=x_t,
-                proprio=proprio_norm,
-                t=t_tensor,
-            )
-
-            x_t = x_t + dt * v_t
-            t = t + dt
-
-        return self.action_space.postprocess(x_t)
+        predict = partial(self.transformer, vlm_features=enc["vlm_features"], proprio=proprio_norm)
+        x_0 = sample_euler(predict, batch_size=B, chunk_size=self.num_actions, action_dim=D,
+                           device=device, dtype=dtype, steps=steps)
+        return self.action_space.postprocess(x_0)

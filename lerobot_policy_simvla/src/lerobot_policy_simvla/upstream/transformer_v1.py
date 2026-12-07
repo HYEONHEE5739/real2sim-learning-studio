@@ -11,7 +11,6 @@ Key difference from the original transformer:
 
 from __future__ import annotations
 
-import math
 from functools import partial
 from typing import Final, Iterable, Tuple
 
@@ -20,6 +19,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
+
+from .transformer_common import ConcatActionTransformer, ConcatBlock, basic_init, timestep_embedding
 
 # ------------------------------- Small utils ----------------------------------
 
@@ -134,51 +135,9 @@ class Attention(nn.Module):
         return x
 
 
-# ------------------------------- Utilities -----------------------------------
-
-def basic_init(module: nn.Module) -> None:
-    """Apply basic initialization to Linear layers."""
-    if isinstance(module, nn.Linear):
-        nn.init.xavier_uniform_(module.weight)
-        if module.bias is not None:
-            nn.init.constant_(module.bias, 0.0)
-
-
-def timestep_embedding(t: torch.Tensor, dim: int, max_period: int = 100) -> torch.Tensor:
-    """Create sinusoidal timestep embeddings."""
-    half = dim // 2
-    freqs = torch.exp(
-        -math.log(max_period)
-        * torch.arange(start=0, end=half, dtype=t.dtype, device=t.device)
-        / half
-    )
-    args = t[:, None] * freqs[None]
-    embedding = torch.cat([torch.cos(args), torch.sin(args)], dim=-1)
-    if dim % 2 == 1:
-        embedding = torch.cat([embedding, torch.zeros_like(embedding[:, :1])], dim=-1)
-    return embedding
-
-
-# ------------------------------- Core Layers ----------------------------------
-
-class TransformerBlock(nn.Module):
-    """Standard Transformer block (pre-LN)."""
-
-    def __init__(self, hidden_size: int, num_heads: int, mlp_ratio: float = 4.0) -> None:
-        super().__init__()
-        self.norm1 = nn.LayerNorm(hidden_size)
-        self.norm2 = nn.LayerNorm(hidden_size)
-        self.attn = Attention(hidden_size, num_heads=num_heads, qkv_bias=True, attn_drop=0.1)
-        self.mlp = Mlp(
-            in_features=hidden_size,
-            hidden_features=int(hidden_size * mlp_ratio),
-            drop=0.1,
-        )
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = x + self.attn(self.norm1(x))
-        x = x + self.mlp(self.norm2(x))
-        return x
+class TransformerBlock(ConcatBlock):
+    attention_type = Attention
+    mlp_type = Mlp
 
 
 # ------------------------------- DiT Layers (AdaLN) ----------------------------------
@@ -253,7 +212,7 @@ class FinalLayer(nn.Module):
 
 # --------------------------- Main Model (SmolVLM Version) ---------------------------------------
 
-class SmolVLMActionTransformer(nn.Module):
+class SmolVLMActionTransformer(ConcatActionTransformer):
     """
     Flow Matching Transformer for action prediction - SmolVLM Version.
 
@@ -266,6 +225,8 @@ class SmolVLMActionTransformer(nn.Module):
     - Concat mode (use_adaln=False): Original architecture
     - AdaLN mode (use_adaln=True): DiT style conditioning
     """
+
+    block_type = TransformerBlock
 
     def __init__(
         self,
@@ -314,23 +275,8 @@ class SmolVLMActionTransformer(nn.Module):
             # Final layer
             self.final_layer = FinalLayer(hidden_size, dim_action)
         else:
-            # ========== Concat Mode: Original architecture ==========
-            self.blocks = nn.ModuleList(
-                [TransformerBlock(hidden_size, num_heads, mlp_ratio=mlp_ratio) for _ in range(depth)]
-            )
-
-            # VLM projection only (no aux_visual_proj needed for SmolVLM)
-            self.vlm_proj = nn.Linear(vlm_hidden_size, hidden_size)
-
-            self.pos_emb = nn.Parameter(torch.zeros(1, max_len_seq, hidden_size), requires_grad=True)
-            nn.init.normal_(self.pos_emb, std=0.02)
-
-            self.norm = nn.LayerNorm(hidden_size)
-
-            # Action encoder/decoder
-            action_input_dim = dim_action + dim_time + dim_propio
-            self.action_encoder = nn.Linear(action_input_dim, hidden_size)
-            self.action_decoder = nn.Linear(hidden_size, dim_action)
+            self._init_concat(hidden_size, vlm_hidden_size, depth, num_heads, mlp_ratio,
+                              dim_action, dim_propio, dim_time, max_len_seq)
 
         self.apply(basic_init)
 
@@ -359,50 +305,6 @@ class SmolVLMActionTransformer(nn.Module):
             return self._forward_adaln(vlm_features, action_with_noise, proprio, t)
         else:
             return self._forward_concat(vlm_features, action_with_noise, proprio, t)
-
-    def _forward_concat(
-        self,
-        vlm_features: torch.Tensor,
-        action_with_noise: torch.Tensor,
-        proprio: torch.Tensor,
-        t: torch.Tensor,
-    ) -> torch.Tensor:
-        """
-        Concat mode forward pass.
-
-        Simplified: x = torch.cat([x, self.vlm_proj(vlm_features)], dim=1)
-        No aux_visual_inputs needed.
-        """
-        B, num_actions = action_with_noise.shape[:2]
-
-        # Encode (action + proprio + time) → tokens
-        time_emb = timestep_embedding(t, self.dim_time)
-        time_tokens = time_emb.unsqueeze(1).expand(B, num_actions, self.dim_time)
-        proprio_tokens = proprio.unsqueeze(1).expand(B, num_actions, proprio.shape[-1])
-
-        action_tokens = torch.cat([action_with_noise, proprio_tokens, time_tokens], dim=-1)
-        x = self.action_encoder(action_tokens)  # [B, T_action, H]
-
-        # Project VLM features and concatenate (no aux_visual needed)
-        x = torch.cat([x, self.vlm_proj(vlm_features)], dim=1)
-
-        # Add positional embeddings
-        seq_len = x.shape[1]
-        if seq_len > self.pos_emb.shape[1]:
-            raise ValueError(
-                f"Sequence length {seq_len} exceeds max_len_seq={self.pos_emb.shape[1]}."
-            )
-        x = x + self.pos_emb[:, :seq_len, :]
-
-        # Transformer backbone
-        for block in self.blocks:
-            if self.training and getattr(self, "gradient_checkpointing", False):
-                x = checkpoint(block, x, use_reentrant=False)
-            else:
-                x = block(x)
-
-        # Decode only the action segment
-        return self.action_decoder(self.norm(x[:, :num_actions]))
 
     def _forward_adaln(
         self,

@@ -103,6 +103,43 @@ def test_append_does_not_ignore_changed_control_kinematics_or_state_code(tmp_pat
         with pytest.raises(DataError):NativeRun(path,{**cfg,'workflow_code':changed},append=True)
 
 
+def test_append_only_exempts_known_producer_paths(tmp_path):
+    producer = 'robot_learning_workbench/engines/mujoco/evaluation.py'
+    task = 'robot_learning_workbench/tasks/evaluation.py'
+    cfg = {**execution(), 'workflow_code': {producer: 'old', task: 'same'}}
+    root = tmp_path / 'data'
+    with NativeRun(root, cfg) as owner:
+        add(owner)
+    with NativeRun(root, {**cfg, 'workflow_code': {producer: 'new', task: 'same'}}, append=True):
+        pass
+    with pytest.raises(DataError, match='workflow_code'):
+        NativeRun(root, {**cfg, 'workflow_code': {producer: 'new', task: 'changed'}}, append=True)
+
+
+def test_data_module_move_keeps_old_source_resume_and_pins_new_helper(tmp_path):
+    from robot_learning_workbench.data import io_primitives
+    from robot_learning_workbench.data.native import file_sha256, resume_to
+
+    recipe = 'robot_learning_workbench/recipe.py'
+    helper = 'robot_learning_workbench/data/io_primitives.py'
+    prior = {recipe: 'b742a0a93a2ac38116b57fec2f881b4d36b1853ba5da64fc6179eacaa9ee8249'}
+    current_path = Path(io_primitives.__file__).parents[1] / 'recipe.py'
+    updated = {recipe: file_sha256(current_path), helper: file_sha256(io_primitives.__file__)}
+    source = tmp_path / 'old'
+    initial = {**execution(), 'workflow_code': prior}
+    with NativeRun(source, initial) as owner:
+        add(owner)
+    episode = load_catalog(source).episodes[0]
+    original = file_sha256(episode.file)
+    revised = {**initial, 'workflow_code': updated}
+    with resume_to(source, tmp_path / 'resumed', revised) as owner:
+        assert file_sha256(load_catalog(owner.root).episodes[0].file) == original
+    with pytest.raises(DataError, match='workflow_code'):
+        resume_to(source, tmp_path / 'rejected', {
+            **revised, 'workflow_code': {**updated, helper: '0' * 64},
+        })
+
+
 def test_new_output_resume_preserves_validated_mixed_producer_history(tmp_path):
     from robot_learning_workbench.data.native import resume_to
     cfg={**execution(),'workflow_code':{'source.py':'one'}};path=tmp_path/'data'

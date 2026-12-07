@@ -525,6 +525,14 @@ def prepare_recipe(doc,*,scene=None,tasks=None,inputs=None):
     if spec.stage == 'datagen':
         code_names.extend(path.relative_to(code_root).as_posix()
                           for path in sorted((code_root / 'generation/reference').glob('*.py')))
+    if any(name in code_names for name in ('data/native.py', 'data/video.py', 'data/lerobot.py')):
+        code_names.append('data/io_primitives.py')
+    if 'data/lerobot.py' in code_names:
+        code_names.extend(('data/control_contract.py', 'data/lineage.py'))
+    if spec.stage in ('convert', 'merge'):
+        code_names.extend(('data/episode_arrays.py', 'data/video_io.py'))
+    if spec.stage == 'datagen':
+        code_names.append('data/lineage.py')
     code_files={str(p):_sha(p.read_bytes()) for name in code_names if (p:=code_root/name).is_file()}
     # Pin the implementations behind the compatibility imports as well.
     from scene_contract import atomic

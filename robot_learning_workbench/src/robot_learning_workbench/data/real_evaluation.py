@@ -126,7 +126,7 @@ class RealEvaluationRecording:
         return int(episode_id is not None)
 
 
-def save_real_evaluation(recording, report, filename, *, policy_record=None):
+def save_real_evaluation(recording, report, filename, *, policy_record=None, manifest_writer=None):
     """Keep the existing hardware report available even if Native publication fails."""
     output = recording.plan.output_path
     try:
@@ -141,12 +141,13 @@ def save_real_evaluation(recording, report, filename, *, policy_record=None):
         return 0
     finally:
         try:
-            from ..learning.experiment import write_experiment_manifest
+            if manifest_writer is None:
+                from ..learning.experiment import write_experiment_manifest as manifest_writer
 
             output.mkdir(parents=True, exist_ok=True)
             atomic_json(output / filename, report)
             if 'inference_benchmark' in report:
                 atomic_json(output / 'inference_benchmark.json', report['inference_benchmark'])
-            write_experiment_manifest(recording.plan, policy_record=policy_record, correction=report.get('joint_correction'))
+            manifest_writer(recording.plan, policy_record=policy_record, correction=report.get('joint_correction'))
         finally:
             recording.close()

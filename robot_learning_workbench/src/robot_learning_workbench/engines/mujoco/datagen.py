@@ -22,7 +22,9 @@ def load_inputs(plan):
     validate_datagen_annotation('mujoco',catalog)
     validate_recording(catalog.execution.get('recording',{}))
     if 'partition' not in catalog.execution or catalog.execution['partition'] is None:raise ValueError('Explicit Annotation partition identity required')
-    cfg=datagen_settings(plan,catalog)
+    from .source import resolved_model_config
+
+    cfg=datagen_settings(plan,catalog,resolve=resolved_model_config)
     acceptance=plan.function_bindings['acceptance']
     from ...tasks.execution import mimic_objects
     obj,target=mimic_objects(plan);conf=mimic.configuration(obj,target,plan.effective_settings['execution']['seed'])

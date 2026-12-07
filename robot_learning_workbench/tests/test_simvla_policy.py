@@ -30,6 +30,30 @@ def features():
 
 
 @pytest.mark.parametrize('variant', list(ARCHITECTURES))
+def test_action_transformer_preserves_checkpoint_parameter_paths(variant):
+    from lerobot_policy_simvla.upstream.transformer_v1 import SmolVLMActionTransformer
+    from lerobot_policy_simvla.upstream.transformer_v2 import ActionTransformer
+
+    cls = ActionTransformer if variant == 'v2' else SmolVLMActionTransformer
+    settings = dict(hidden_size=16, vlm_hidden_size=12, depth=2, num_heads=4,
+                    dim_action=6, dim_propio=6, dim_time=8, max_len_seq=12)
+    original, restored = cls(**settings).eval(), cls(**settings).eval()
+    head_keys = ['pos_emb', 'vlm_proj', 'norm', 'action_encoder', 'action_decoder']
+    block_keys = ['norm1', 'norm2', 'attn.qkv', 'attn.proj', 'mlp.fc1', 'mlp.fc2']
+    expected = {'pos_emb'}
+    expected.update(f'{key}.{suffix}' for key in head_keys[1:] for suffix in ('weight', 'bias'))
+    expected.update(f'blocks.{index}.{key}.{suffix}' for index in range(2)
+                    for key in block_keys for suffix in ('weight', 'bias'))
+    assert set(original.state_dict()) == expected
+    restored.load_state_dict(original.state_dict(), strict=True)
+    inputs = dict(vlm_features=torch.ones(1, 3, 12), action_with_noise=torch.zeros(1, 4, 6),
+                  proprio=torch.zeros(1, 6), t=torch.ones(1))
+    if variant == 'v2':
+        inputs['vlm_attention_mask'] = torch.tensor([[True, False, True]])
+    torch.testing.assert_close(restored(**inputs), original(**inputs), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize('variant', list(ARCHITECTURES))
 def test_simvla_config_and_single_normalization(tmp_path, variant):
     config = SimVLAConfig(variant=variant, device='cpu', **features())
     config.save_pretrained(tmp_path)

@@ -3,15 +3,12 @@
 No array serializer, Dataset index, per-Episode descriptor or legacy-format reader.
 Isaac Lab 2.3 EpisodeData/handler are imported only when their data API is needed.
 """
-from collections.abc import Mapping
 from contextlib import ExitStack, contextmanager, nullcontext
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
-import base64
 import hashlib
 import json
-import gzip
 import os
 import re
 import shutil
@@ -19,71 +16,11 @@ import uuid
 import h5py
 import numpy as np
 
-from scene_contract.atomic import sync_directory as _sync, write_atomic_bytes
-
-
-class DataError(ValueError):
-    def __init__(self,code,field,reason,effect='not_started'):
-        self.code=code;self.message=f'{field}: {reason}';self.effect=effect
-        self.issues=({'field':field,'reason':reason},)
-        super().__init__(self.message)
-
-
-def plain(v):
-    if isinstance(v,Mapping):return {k:plain(x) for k,x in v.items()}
-    if isinstance(v,(tuple,list)):return [plain(x) for x in v]
-    if isinstance(v,np.ndarray):
-        if v.dtype.hasobject:return {'dtype':v.dtype.str,'shape':list(v.shape),'values':[plain(x) for x in v.flat]}
-        return {'dtype':v.dtype.str,'shape':list(v.shape),'base64':base64.b64encode(v.tobytes()).decode()}
-    if isinstance(v,np.generic):return plain(v.item())
-    if isinstance(v,bytes):return {'bytes_base64':base64.b64encode(v).decode()}
-    if isinstance(v,Path):return str(v)
-    return v
-
-
-def encoded(v):return json.dumps(plain(v),sort_keys=True,separators=(',',':'),allow_nan=False).encode()
-def digest(v):return hashlib.sha256(encoded(v)).hexdigest()
-def link_or_copy_verified(source,target,expected):
-    import errno,shutil
-    try:
-        os.link(source,target)
-    except OSError as error:
-        if error.errno not in (errno.EXDEV,errno.EOPNOTSUPP,errno.EPERM,errno.EMLINK):raise
-        with open(source,'rb') as src,open(target,'xb') as dst:
-            shutil.copyfileobj(src,dst)
-    if file_sha256(target)!=expected:
-        raise DataError('INPUT_CHANGED',str(source),'Copied input hash changed')
-
-
-def file_sha256(path):
-    h=hashlib.sha256()
-    with Path(path).open('rb') as f:
-        for block in iter(lambda:f.read(4*1024*1024),b''):h.update(block)
-    return h.hexdigest()
-
-
-def decode_json(raw):
-    def pairs(rows):
-        d={}
-        for k,v in rows:
-            if k in d:raise DataError('DATA_INVALID','JSON','duplicate key')
-            d[k]=v
-        return d
-    value=json.loads(raw,object_pairs_hook=pairs);encoded(value);return value
-
-
-def read_json(path):
-    try:
-        raw=Path(path).read_bytes()
-        if str(path).endswith('.gz'):raw=gzip.decompress(raw)
-        return decode_json(raw)
-    except (OSError,ValueError) as exc:raise DataError('DATA_INVALID',str(path),str(exc)) from exc
-
-
-def atomic_json(path,value,*,exclusive=False):
-    path=Path(path);raw=encoded(value)
-    if path.suffix=='.gz':raw=gzip.compress(raw,mtime=0)
-    write_atomic_bytes(path,raw,exclusive=exclusive)
+from .io_primitives import (
+    DataError, atomic_json, decode_json, digest, encoded, file_sha256,
+    link_or_copy_verified, plain, read_json, sync_directory as _sync,
+    write_atomic_bytes,
+)
 
 
 def _id(value):
@@ -603,10 +540,9 @@ def _validate_continuation(catalog,execution,*,allow_producer_update=False):
     def semantic_core(value):
         result=dict(value)
         if allow_producer_update and 'workflow_code' in result:
-            # These shared producer helpers were moved from the same exempt
-            # concrete loops. Keep their existing class, not physics/IK/Task math.
-            orchestration={'source.py','annotation.py','datagen.py','evaluation.py','run.py','recipe.py','cli.py','native.py','recording.py','publication.py','commands.py','configuration.py','operations.py','workflow.py','recipe_editor.py','session_client.py','execution.py'}
-            result['workflow_code']={k:v for k,v in result['workflow_code'].items() if Path(k).name not in orchestration and '/ui/'not in str(k)}
+            from .workflow_migration import is_producer_orchestration
+
+            result['workflow_code']={k:v for k,v in result['workflow_code'].items() if not is_producer_orchestration(k)}
         return result
     before=semantic_core(old);after=semantic_core(execution)
     if 'workflow_code' in before and 'workflow_code' in after:
@@ -640,7 +576,13 @@ def resume_to(previous,output,execution,*,independent=False):
         if recover_unlocked(previous):raise DataError('NATIVE_STATE_UNKNOWN','resume','unresolved execution intent/attempt; explicit recovery acknowledgement required')
         run=NativeRun(output,execution,metadata=catalog.metadata)
         try:
-            producer_history=read_json(previous/'run.json').get('execution_history')
+            producer_history=list(read_json(previous/'run.json').get('execution_history', []))
+            # A recognized source move changes the current producer hash.
+            # Linked segment headers still identify the original producer.
+            old_identity=semantic_identity(old)
+            if (old_identity!=semantic_identity(execution)
+                    and not any(semantic_identity(item)==old_identity for item in producer_history)):
+                producer_history.append(old)
             if producer_history:
                 run.record['execution_history']=producer_history
                 atomic_json(run.root/'run.json',run.record)
