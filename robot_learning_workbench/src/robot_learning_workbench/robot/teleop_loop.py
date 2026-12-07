@@ -10,14 +10,32 @@ class TeleoperationLoop:
         self.rows=deque();self.feedback_history=deque(maxlen=180);self.error=None;self.recording_error=None;self.latest=None;control.cancelled=self.stopped.is_set
         self.last_attempt=None;self.stop_result=None;self.stop_error=None
     def start(self,command_id):
-        if self.recording_error:raise ValueError('Control recording failed; close this session before reconnecting')
-        if self.thread and self.thread.is_alive():raise ValueError('Teleoperation already active')
         with self.lock:
-            self.stopped.clear();self.stop_result=None;self.stop_error=None
-            try:self.error=None;self.control.start(command_id=command_id)
-            except Exception:self.stopped.set();raise
-            self.latest=copy.deepcopy(self.control.last_feedback);self.feedback_history.append(self.latest)
-        self.thread=threading.Thread(target=self._run,name='leader-follower-control',daemon=True);self.thread.start()
+            if self.recording_error:
+                raise ValueError('Control recording failed; close this session before reconnecting')
+            if self.thread and self.thread.is_alive():
+                raise ValueError('Teleoperation already active')
+            self.thread = None
+            self.stop_result = None
+            self.stop_error = None
+            self.error = None
+            self.stopped.clear()
+            try:
+                self.control.start(command_id=command_id)
+            except BaseException:
+                self.stopped.set()
+                raise
+            try:
+                self.latest = copy.deepcopy(self.control.last_feedback)
+                self.feedback_history.append(self.latest)
+                thread = threading.Thread(target=self._run, name='leader-follower-control', daemon=True)
+                thread.start()
+                self.thread = thread
+            except BaseException:
+                self.stopped.set()
+                self.stop_result = self.control.stop()
+                raise
+
     def _run(self):
         try:
             while not self.stopped.is_set():
@@ -94,7 +112,8 @@ class TeleoperationLoop:
 
     def stop(self):
         self.request_stop()
-        thread=self.thread
+        with self.lock:
+            thread = self.thread
         if thread is None:
             return self.control.stop()
         thread.join(timeout=1)
@@ -102,7 +121,9 @@ class TeleoperationLoop:
             raise DeviceError('teleop_stop','SDK cycle did not stop; command effect unknown',effect='unknown')
         with self.lock:
             if self.stop_error is not None:raise self.stop_error
-            return self.stop_result
+            if self.stop_result is not None:
+                return self.stop_result
+        return self.control.stop()
 
 
 def control_diagnostics(loop):

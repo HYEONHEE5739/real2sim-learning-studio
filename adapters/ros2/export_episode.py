@@ -128,10 +128,11 @@ def _export(review, package, folder, limit):
     measured_field = review.fields[0]
     policy_field = 'obs/evaluation/policy_observation_rad'
     correction = review.episode.metadata.get('joint_correction') or {}
-    joint_field = policy_field if real and policy_field in review.group else measured_field
-    if real and correction.get('enabled') is True and joint_field == measured_field:
+    corrected = real and correction.get('enabled') is True
+    joint_field = policy_field if corrected else measured_field
+    if corrected and policy_field not in review.group:
         raise ValueError('Real episode declares joint correction but lacks corrected policy observations')
-    joint_space = 'real_model_rad' if real and joint_field == measured_field else 'sim_model_rad'
+    joint_space = 'real_model_rad' if real and not corrected else 'sim_model_rad'
     start_q = dict(zip(JOINTS, review.group[joint_field][review.episode.start], strict=True))
     link_poses = compile_link_transforms(urdf)
     first_poses = link_poses(start_q)
@@ -145,7 +146,7 @@ def _export(review, package, folder, limit):
         for index, timing in enumerate(stamps):
             row = review.frame(index)
             q = row['values'][joint_field]
-            if real and joint_field != measured_field:
+            if corrected:
                 timing['q_measured_rad'] = row['values'][measured_field]
             poses = link_poses(dict(zip(JOINTS, q, strict=True)))
             transforms = [tf(parent, child, np.linalg.solve(poses[parent], poses[child]))
@@ -177,7 +178,7 @@ def _export(review, package, folder, limit):
     if profile is not None and not real:
         record = json.loads(package_asset(package, profile.path).read_text())
         profile_meta = {'name': record.get('profile_name'), 'sha256': profile.sha256}
-    if real and correction.get('enabled') is True:
+    if corrected:
         profile_meta = {'name': correction.get('profile_name'), 'sha256': correction.get('sha256')}
     header = dict(schema=SCHEMA, joint_units='rad', joint_order=JOINTS, joint_space=joint_space,
                   joint_source=joint_field, cameras=cameras, static_tf=static,

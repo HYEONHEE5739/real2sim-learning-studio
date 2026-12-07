@@ -165,8 +165,14 @@ class RealSimSession:
             except Exception as error:
                 if isinstance(error,DeviceError)and self.control:self.control.request_stop()
                 self.ack(c,'rejected',str(error))
-                if isinstance(error,DeviceError)and self.control:self.control.stop()
-                self.emit(error=str(error))
+                reason = str(error)
+                if isinstance(error, DeviceError) and self.control:
+                    stop = self.control.stop()
+                    if stop and stop['state'] == 'unknown':
+                        reason += '; Follower stop not confirmed: ' + '; '.join(stop['errors'])
+                    self.state = 'OBSERVING'
+                self.last_error = reason
+                self.emit(error=reason)
     def read_observation(self):
         if self.control:samples=self.control.samples(self.history[-1]['timestamp_ns']if self.history else 0)
         else:

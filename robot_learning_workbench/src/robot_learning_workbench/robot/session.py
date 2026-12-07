@@ -143,8 +143,12 @@ class HardwareSession:
                 self.ack(command,'rejected',str(error));raise
             if isinstance(error,DeviceError)and self.control:self.control.request_stop()
             self.ack(command,'rejected',str(error))
-            if isinstance(error,DeviceError)and self.control:self.control.stop()
-            self.state='TELEOP_ACTIVE'if self.teleop_active else'OBSERVING';self.emit(error=str(error),pending_captures=self.capture_queue.pending_records())
+            reason = str(error)
+            if isinstance(error, DeviceError) and self.control:
+                stop = self.control.stop()
+                if stop and stop['state'] == 'unknown':
+                    reason += '; Follower stop not confirmed: ' + '; '.join(stop['errors'])
+            self.state='TELEOP_ACTIVE'if self.teleop_active else'OBSERVING';self.emit(error=reason,pending_captures=self.capture_queue.pending_records())
 
     def poll_capture(self):
         self.capture_queue.poll()

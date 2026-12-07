@@ -111,7 +111,8 @@ def test_ros_export_rejects_lerobot_before_reading_scene(contract, monkeypatch, 
     assert not loaded and not output.exists()
 
 
-def test_real_ros_export_uses_recorded_policy_pose_for_joints_and_tf(contract, monkeypatch, tmp_path):
+@pytest.mark.parametrize(('enabled', 'has_policy'), [(True, True), (False, True), (None, True), (True, False)])
+def test_real_ros_export_uses_declared_joint_space_for_joints_and_tf(contract, monkeypatch, tmp_path, enabled, has_policy):
     import h5py
     import export_episode
     from real2sim_builder.calibration.geometry import link_transforms
@@ -129,7 +130,8 @@ def test_real_ros_export_uses_recorded_policy_pose_for_joints_and_tf(contract, m
     with h5py.File(native, 'w') as file:
         group = file.create_group('data/demo_0')
         group[state_key] = measured
-        group['obs/evaluation/policy_observation_rad'] = corrected
+        if has_policy:
+            group['obs/evaluation/policy_observation_rad'] = corrected
         group['joint_targets'] = corrected
         group['obs/timestamp'] = times
 
@@ -161,7 +163,10 @@ def test_real_ros_export_uses_recorded_policy_pose_for_joints_and_tf(contract, m
                SimpleNamespace(path=effective.name, sha256=profile_hash)],
         scene={'robot': {'joint_order': contract.JOINTS, 'asset_path': urdf.name}, 'frames': frames, 'cameras': cameras})
     media = {name: {'fps': 25} for name in contract.CAMERAS}
-    metadata = {'joint_correction': {'enabled': True, 'source': 'scene', 'sha256': profile_hash, 'profile_name': 'P2'}}
+    metadata = {}
+    if enabled is not None:
+        metadata['joint_correction'] = {
+            'enabled': enabled, 'source': 'scene', 'sha256': profile_hash, 'profile_name': 'P2'}
     ep = NativeEpisode('episode-0', native, 'demo_0', 2, metadata, media, dataset)
     catalog = SimpleNamespace(
         episodes=[ep], identity=DatasetIdentity('real', '1' * 64),
@@ -175,16 +180,27 @@ def test_real_ros_export_uses_recorded_policy_pose_for_joints_and_tf(contract, m
     monkeypatch.setattr(export_episode, 'package_rectification', lambda _: {})
 
     output = tmp_path / 'ros2'
+    if enabled and not has_policy:
+        with pytest.raises(ValueError, match='lacks corrected policy observations'):
+            export_episode.export_episode(dataset, ep.episode_id, root / 'scene.json', output)
+        assert not output.exists()
+        return
     export_episode.export_episode(dataset, ep.episode_id, root / 'scene.json', output)
     header = json.loads((output / 'episode.json').read_text())
     frames = list(map(json.loads, (output / 'frames.jsonl').read_text().splitlines()))
-    assert header['joint_space'] == 'sim_model_rad'
-    for frame, row, raw, q in zip(frames, header['rows'], measured, corrected, strict=True):
+    assert header['joint_space'] == ('sim_model_rad' if enabled else 'real_model_rad')
+    assert header['joint_source'] == ('obs/evaluation/policy_observation_rad' if enabled else state_key)
+    assert header['source']['calibration_profile'] == ({'name': 'P2', 'sha256': profile_hash} if enabled else None)
+    for frame, row, raw, q in zip(frames, header['rows'], measured, corrected if enabled else measured, strict=True):
         assert row['q_rad'] == pytest.approx(q)
-        assert row['q_measured_rad'] == pytest.approx(raw)
+        if enabled:
+            assert row['q_measured_rad'] == pytest.approx(raw)
+        else:
+            assert 'q_measured_rad' not in row
         expected = link_transforms(urdf, dict(zip(contract.JOINTS, q, strict=True)))
         raw_poses = link_transforms(urdf, dict(zip(contract.JOINTS, raw, strict=True)))
-        assert np.linalg.norm(expected['tool0'][:3, 3] - raw_poses['tool0'][:3, 3]) > .01
+        if enabled:
+            assert np.linalg.norm(expected['tool0'][:3, 3] - raw_poses['tool0'][:3, 3]) > .01
         eef = next(edge for edge in frame['tf'] if edge['child'] == 'eef')
         wrist = next(edge for edge in frame['tf'] if edge['child'] == 'wrist_camera_optical_frame')
         assert eef['xyz_m'] == pytest.approx(expected['tool0'][:3, 3])

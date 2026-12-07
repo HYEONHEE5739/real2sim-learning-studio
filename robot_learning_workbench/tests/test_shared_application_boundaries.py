@@ -1,4 +1,9 @@
+from hashlib import sha256
+import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -54,6 +59,55 @@ def test_object_library_environment_is_resolved_only_in_backend(monkeypatch, tmp
     assert environment['PYTHONPATH'].split(':') == [str(source), '/existing']
     assert environment['LD_LIBRARY_PATH'].split(':')[0] == str(source/'bin')
     assert operations.object_library_environment('scene', environment) is None
+
+
+@pytest.mark.parametrize('current', [{}, {'PYTHONPATH': '', 'LD_LIBRARY_PATH': ''}])
+def test_object_library_runtime_adds_no_empty_search_directory(monkeypatch, tmp_path, current):
+    from robot_learning_workbench.ui import builder_facade, operations
+
+    monkeypatch.setattr(builder_facade, 'library_runtime_source', lambda _: tmp_path)
+    env = operations.object_library_environment('scene', current)
+    assert env['PYTHONPATH'].split(os.pathsep) == [str(tmp_path)]
+    assert env['LD_LIBRARY_PATH'].split(os.pathsep) == [str(tmp_path / 'bin')]
+
+
+@pytest.mark.parametrize('operation', ['object_library', 'pipeline_task'])
+def test_backend_runtime_switch_keeps_worker_pid_and_stdin(operation, tmp_path):
+    # Use a tiny receiver in the alternate runtime to observe the PID owned by Qt.
+    package = tmp_path / 'robot_learning_workbench'
+    ui = package / 'ui'
+    ui.mkdir(parents=True)
+    (package / '__init__.py').touch()
+    (ui / '__init__.py').touch()
+    (ui / 'operations.py').write_text(
+        'import hashlib, json, os, sys\n'
+        'print(json.dumps([os.getpid(), hashlib.sha256(sys.stdin.buffer.read()).hexdigest()]))\n')
+    bootstrap = '''
+import importlib.util, os, sys
+from robot_learning_workbench.ui import operations
+from real2sim_builder import cameras
+env = dict(os.environ, PYTHONPATH=sys.argv[1])
+operations.object_library_environment = lambda *_args: env
+cameras.isaac_usd_environment = lambda: env
+find_spec = importlib.util.find_spec
+importlib.util.find_spec = lambda name, *args: None if name == "pxr" else find_spec(name, *args)
+raise SystemExit(operations.main())
+'''
+    request = {'operation': operation, 'arguments': {'project': 'scene', 'engine': 'isaaclab'},
+               'memo': '큰 요청' * 20000}
+    raw = json.dumps(request, ensure_ascii=False).encode('utf-8')
+    with subprocess.Popen([sys.executable, '-B', '-c', bootstrap, str(tmp_path)], stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as worker:
+        try:
+            stdout, stderr = worker.communicate(raw, timeout=15)
+        except subprocess.TimeoutExpired:
+            worker.kill()
+            worker.communicate()
+            raise
+        assert worker.returncode == 0, stderr.decode()
+        receiver_pid, received_digest = json.loads(stdout)
+        assert received_digest == sha256(raw).hexdigest()
+        assert receiver_pid == worker.pid
 
 
 def test_recipe_text_edits_preserve_comments_and_other_sections():

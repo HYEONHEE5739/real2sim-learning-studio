@@ -28,7 +28,7 @@ def object_library_environment(project_path, environment):
     prefixes = {'PYTHONPATH': str(source), 'LD_LIBRARY_PATH': str(Path(source)/'bin')}
     if all(environment.get(key, '').split(os.pathsep)[0] == prefix for key, prefix in prefixes.items()):
         return None
-    return {**environment, **{key: prefix + os.pathsep + environment.get(key, '')
+    return {**environment, **{key: os.pathsep.join(filter(None, (prefix, environment.get(key))))
                               for key, prefix in prefixes.items()}}
 
 
@@ -330,11 +330,22 @@ def execute(request: dict) -> dict:
     raise ValueError('지원하지 않는 UI operation: '+op)
 
 
+def _exec_runtime(raw, environment):
+    """Keep Qt's process handle and replay the consumed request on the new stdin."""
+    import os
+    from tempfile import TemporaryFile
+
+    with TemporaryFile() as request:
+        request.write(raw.encode('utf-8'))
+        request.seek(0)
+        os.dup2(request.fileno(), 0, inheritable=True)
+        os.execve(sys.executable, [sys.executable, '-B', '-m', 'robot_learning_workbench.ui.operations'], environment)
+
+
 def main():
     import contextlib
     import importlib.util
     import os
-    import subprocess
     from ..data.native import plain
     try:
         raw = sys.stdin.read()
@@ -342,8 +353,7 @@ def main():
         if request.get('operation') == 'object_library':
             environment = object_library_environment(request['arguments']['project'], os.environ)
             if environment is not None:
-                return subprocess.run([sys.executable, '-B', '-m', 'robot_learning_workbench.ui.operations'],
-                                      input=raw, text=True, env=environment).returncode
+                _exec_runtime(raw, environment)
         if request.get('operation') in ('prepare', 'start', 'pipeline_task') and importlib.util.find_spec('pxr') is None:
             op = request['operation']
             arguments = request['arguments']
@@ -359,8 +369,7 @@ def main():
                 env = isaac_usd_environment()
                 if env.get('PYTHONPATH') == os.environ.get('PYTHONPATH'):
                     raise RuntimeError('NEEDS_RUNTIME: Isaac OpenUSD could not be loaded')
-                return subprocess.run([sys.executable, '-B', '-m', 'robot_learning_workbench.ui.operations'],
-                                      input=raw, text=True, env=env).returncode
+                _exec_runtime(raw, env)
         with contextlib.redirect_stdout(sys.stderr):result=execute(request)
         print(json.dumps({'ok':True,'result':plain(result)},ensure_ascii=False));return 0
     except Exception as error:

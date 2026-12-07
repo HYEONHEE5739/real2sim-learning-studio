@@ -170,7 +170,8 @@ def test_real_observation_reports_actual_count_on_timeout(tmp_path,monkeypatch):
 @pytest.mark.parametrize('outcome', ['execute', 'nonfinite', 'cancel', 'timeout', 'active_cancel', 'stale',
                                     'no_approval', 'rejected_approval', 'missing_p2', 'unsafe_feedback',
                                     'cancel_after_send', 'activation_ack_lost', 'hold_readback_lost',
-                                    'cadence', 'expired_after_send'])
+                                    'cadence', 'expired_after_send', 'feedback_after_pacing',
+                                    'queued_frame_after_pacing', 'hung_inference', 'failure_unknown_stop'])
 def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path, monkeypatch, outcome):
     from threading import Event, current_thread
     import time
@@ -184,12 +185,30 @@ def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path,
     packets = []
     goal_times = []
     inference_workers = []
+    pacing = outcome in ('feedback_after_pacing', 'queued_frame_after_pacing')
+    if pacing:
+        # Delay only the first delivery. Cached subsequent actions are immediate.
+        now = [10.]
+        def sleep(seconds):
+            now[0] += seconds
+            time.sleep(.001)  # Let the actual inference thread publish its result.
+        clock = NS(monotonic=lambda: now[0], monotonic_ns=lambda: round(now[0] * 1e9), sleep=sleep)
+        monkeypatch.setattr(live, 'time', clock)
+        read_feedback = device.read
+        def stamped_read():
+            sample, interval = read_feedback()
+            interval['end']['monotonic_ns'] = clock.monotonic_ns()
+            return sample, interval
+        monkeypatch.setattr(device, 'read', stamped_read)
+        from robot_learning_workbench.learning import benchmark
+        monkeypatch.setattr(benchmark, 'time', NS(perf_counter_ns=clock.monotonic_ns))
+
     clock_offset_ns = 0
     read, write = bus.sync_read, bus.sync_write
     def read_register(name, **opts):
         if name == 'Torque_Enable':
             return dict.fromkeys(JOINTS, bus.torque)
-        if name == 'Goal_Position' and outcome == 'hold_readback_lost' and len(packets) == 3:
+        if name == 'Goal_Position' and outcome in ('hold_readback_lost', 'failure_unknown_stop') and len(packets) == 3:
             raise TimeoutError('Stop hold readback lost')
         return read(name, **opts)
     bus.sync_read = read_register
@@ -198,7 +217,7 @@ def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path,
         assert opts == {'normalize': False, 'num_retry': 0}
         if name == 'Goal_Position':
             packets.append(dict(payload))
-            goal_times.append(time.monotonic())
+            goal_times.append(live.time.monotonic())
             write(name, payload, **opts)
             if outcome == 'expired_after_send' and len(packets) == 2:
                 clock_offset_ns = 201_000_000
@@ -209,7 +228,7 @@ def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path,
                 bus.present['shoulder_pan'] += 5
                 raise TimeoutError('Torque enable acknowledgement lost')
     bus.sync_write = write_register
-    bus.torque = int(outcome == 'hold_readback_lost')
+    bus.torque = int(outcome in ('hold_readback_lost', 'failure_unknown_stop'))
     initial_raw = dict(bus.present)
     measured = device.precision_mapper.calibrated_to_observation(
         {name: bus._normalize({motor.id: initial_raw[name]})[motor.id] for name, motor in bus.motors.items()},
@@ -226,7 +245,7 @@ def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path,
         def start(self): pass
         def close(self): pass
         def nearest(self, *_):
-            now = time.monotonic_ns()
+            now = live.time.monotonic_ns() if pacing else time.monotonic_ns()
             return {'rgb': np.zeros((480,640,3),np.uint8), 'sequence': 1,
                     'read_start': {'monotonic_ns': now-1}, 'read_end': {'monotonic_ns': now}}
 
@@ -236,7 +255,8 @@ def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path,
     monkeypatch.setattr(recipe, 'verify_prepared_inputs', lambda _: None)
     monkeypatch.setattr(live, 'open_inputs', lambda _: (device, {'side': Camera(), 'wrist': Camera()}))
     monkeypatch.setattr(live, 'policy_bundle', lambda _: (
-        NS(reset=lambda: policy_resets.append(inference_done.is_set())), None, None, {}, {}))
+        NS(reset=lambda: policy_resets.append(inference_done.is_set()),
+           _action_queue=[1] if outcome == 'queued_frame_after_pacing' else []), None, None, {}, {}))
     monkeypatch.setattr(live, 'policy_camera_grids', lambda _: dict.fromkeys(('side', 'wrist'), {}))
     monkeypatch.setattr('real2sim_builder.cameras.rectify_rgb', lambda image, grid, **kw: image)
     monkeypatch.setattr(policy, 'observation_batch', lambda *args, **kwargs: {})
@@ -246,6 +266,8 @@ def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path,
     lower = np.array(list(measured.values())) + .005 if outcome == 'unsafe_feedback' else np.full(6, -3.)
     monkeypatch.setattr(live, 'execution_command_bounds', lambda *_: dict(zip(JOINTS, zip(lower, limit))))
     def inverse(action):
+        if pacing and not inverted:
+            now[0] += .057
         inverted.append(action.copy())
         return action - .25
     monkeypatch.setattr(effective_profile, 'pipeline_policy_adapter',
@@ -253,6 +275,12 @@ def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path,
                                     {'enabled': True, 'profile_name': 'P2', 'source': 'scene'}))
     def infer(*_a, **_kw):
         inference_workers.append(current_thread())
+        if outcome == 'hung_inference':
+            inference_started.set()
+            release.wait(timeout=3.)  # Finite safety valve on the unfixed baseline.
+            inference_done.set()
+        if outcome == 'failure_unknown_stop' and len(packets) == 2:
+            raise ValueError('second policy input invalid')
         if outcome == 'cadence':
             time.sleep(.015)
         if outcome in ('cancel', 'timeout') or outcome == 'active_cancel' and len(packets) == 3:
@@ -278,13 +306,15 @@ def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path,
             sent_approval = True
             return [{'kind': 'policy_approve', 'command_id': 'approve',
                      'payload': {'workspace_clear': outcome != 'rejected_approval', 'emergency_stop_ready': True}}]
-        if (outcome in ('cancel', 'active_cancel') and inference_started.is_set()
+        if (outcome in ('cancel', 'active_cancel', 'hung_inference') and inference_started.is_set()
                 or outcome in ('cancel_after_send', 'hold_readback_lost') and len(packets) == 2):
             return [{'kind': 'cancel', 'command_id': 'stop'}]
         return []
     plan = NS(stage='real_evaluation', scene=NS(), output_path=tmp_path/'out',
               effective_settings={'execution': {'mode': 'execute', 'enable_motion': True,
-                                  'max_frames': {'active_cancel': 3, 'execute': 2, 'cadence': 8}.get(outcome, 1),
+                                  'max_frames': {'active_cancel': 3, 'execute': 2, 'cadence': 8,
+                                                 'feedback_after_pacing': 2, 'queued_frame_after_pacing': 2,
+                                                 'failure_unknown_stop': 2}.get(outcome, 1),
                                   'max_joint_delta_rad': .05, 'max_joint_speed_rad_s': .5,
                                   'inference_timeout_s': .1 if outcome == 'cadence' else .05}},
               resolved_inputs={'device_command_calibration': {'value': 'cmd'},
@@ -306,16 +336,25 @@ def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path,
             expected = TimeoutError if outcome in ('timeout', 'stale', 'activation_ack_lost') else ValueError
             with pytest.raises(expected):
                 live.run(plan, events=stop_acks.append, commands=commands)
+        elif outcome == 'failure_unknown_stop':
+            with pytest.raises((ValueError, live.DeviceError)):
+                live.run(plan, events=stop_acks.append, commands=commands)
         elif outcome == 'hold_readback_lost':
             with pytest.raises(live.DeviceError, match='Stop hold readback lost'):
                 live.run(plan, events=stop_acks.append, commands=commands)
         else:
             result = live.run(plan, events=lambda row: stop_acks.append(row) if row['kind']=='command_ack' else None,
                               commands=commands)
-            assert result.status == ('cancelled' if outcome in ('cancel', 'active_cancel', 'cancel_after_send')
+            assert result.status == ('cancelled' if outcome in ('cancel', 'active_cancel', 'cancel_after_send', 'hung_inference')
                                      else 'completed')
+            if outcome == 'hung_inference':
+                assert ('disconnect', False) in trace
+                assert not inference_done.is_set(), 'Shutdown waited for the hung policy'
+                assert policy_resets == [False] and inference_workers[0].daemon
     finally:
         release.set()
+        if outcome == 'hung_inference' and inference_workers:
+            inference_workers[0].join(timeout=1.)
     report = json.loads((plan.output_path/'hardware-report.json').read_text())
     if outcome in ('cancel', 'timeout', 'active_cancel'):
         assert inference_done.is_set() and not inference_workers[-1].is_alive()
@@ -347,6 +386,18 @@ def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path,
         assert np.min(intervals) >= .031 and np.median(intervals) < .044, intervals
         assert len(set(inference_workers)) == 1
         assert not inference_workers[0].is_alive()
+    elif pacing:
+        second = report['observations'][1]
+        earliest_read = goal_times[1] + 1 / 30 - 1e-8
+        command_read = second['command_feedback_interval']['end']['monotonic_ns'] / 1e9
+        if outcome == 'queued_frame_after_pacing':
+            assert second['timestamp_ns'] / 1e9 >= earliest_read
+        assert command_read >= earliest_read
+        assert report['inference_benchmark']['latency_ms']['command_delivery']['max'] < 1.
+    elif outcome == 'failure_unknown_stop':
+        assert report['motion_stop']['state'] == 'unknown'
+        assert report.get('command_effect') == 'unknown'
+        assert report['status'] == 'FAILED' and report['arm_commands'] == 1
     elif outcome == 'expired_after_send':
         assert report['status'] == 'EXECUTION_COMPLETED' and report['arm_commands'] == 1
         assert report['observations'][0]['command_sent'] is True

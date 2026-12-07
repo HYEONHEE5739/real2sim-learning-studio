@@ -45,6 +45,38 @@ def test_only_running_session_is_polled(app, monkeypatch, tmp_path):
     assert page.handle == handle
 
 
+@pytest.mark.parametrize('prepared', [False, True], ids=['connect', 'start-prepared'])
+def test_session_restart_drops_previous_exit_poll(app, tmp_path, monkeypatch, prepared):
+    from robot_learning_workbench.ui.session_client import SessionClient
+
+    client = SessionClient(sys.executable, tmp_path / 'modules.yaml')
+    client.exit_pending = str(tmp_path / 'previous-run')
+    client.timer.start(250)
+    recipe = tmp_path / 'session.yaml'
+    recipe.write_text('stage: real_sim\n')
+    monkeypatch.setattr(client.job, 'start', lambda *_args, **_kw: None)
+    if prepared:
+        client.start_prepared(recipe, {'recipe_sha256': 'r', 'prepared_sha256': 'p'})
+    else:
+        client.connect_session(recipe)
+    assert client.busy
+    assert client.exit_pending is None
+    assert not client.timer.isActive()
+
+
+def test_busy_session_ignores_queued_exit_poll(app, tmp_path, monkeypatch):
+    from robot_learning_workbench import run
+    from robot_learning_workbench.ui.session_client import SessionClient
+
+    client = SessionClient(sys.executable, tmp_path / 'modules.yaml')
+    client.busy = True
+    client.exit_pending = str(tmp_path / 'previous-run')
+    reads = []
+    monkeypatch.setattr(run, 'read_status', reads.append)
+    client.poll()
+    assert reads == []
+
+
 def test_snapshot_uses_small_decoration_without_cell_widgets(app, tmp_path):
     from robot_learning_workbench.ui.snapshot_table import SnapshotTable
 

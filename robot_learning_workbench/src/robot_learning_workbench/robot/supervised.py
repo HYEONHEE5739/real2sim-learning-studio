@@ -17,6 +17,7 @@ from .devices import DeviceError
 class Teleoperation:
     max_initial_displacement_rad = .35
     max_joint_delta_rad = .05
+    max_tracking_error_rad = .15
 
     def __init__(self,leader,follower,*,model_bounds,session_id):
         self.leader=leader;self.follower=follower;self.bounds=model_bounds;self.session_id=session_id
@@ -94,7 +95,11 @@ class Teleoperation:
 
     def _check_activation_goal(self, current, measured, goal):
         low, high = np.asarray(current['bounds_rad']).T
-        if np.any((goal < low) | (goal > high)) or np.any(np.abs(goal - measured) > self.max_joint_delta_rad):
+        # Powered joints retain their load-bearing goal; newly powered joints
+        # must still be within one small step of the freshly measured pose.
+        limits = [self.max_tracking_error_rad if current['torque'][name] else self.max_joint_delta_rad
+                  for name in JOINTS]
+        if np.any((goal < low) | (goal > high)) or np.any(np.abs(goal - measured) > limits):
             raise ValueError('Activation Goal is outside a safe step from Follower feedback')
 
     def start(self,*,command_id):
@@ -189,8 +194,11 @@ class Teleoperation:
             # Intersect measured and previous-goal windows before integer SDK
             # encoding so rounding cannot step outside either safety bound.
             step = self.max_joint_delta_rad
-            step_bounds = np.column_stack((np.maximum(q, self.last_goal_rad) - step,
-                                           np.minimum(q, self.last_goal_rad) + step))
+            tracking = self.max_tracking_error_rad
+            if np.any(np.abs(self.last_goal_rad - q) > tracking):
+                raise ValueError(f'Follower tracking error exceeds {tracking:.2f} rad')
+            step_bounds = np.column_stack((np.maximum(q - tracking, self.last_goal_rad - step),
+                                           np.minimum(q + tracking, self.last_goal_rad + step)))
             # Follower.encode_goal verifies the Follower before encoding, after the
             # current feedback read. Keep the check closest to the goal boundary.
             target,command,details,leader_interval=self._target(step_bounds=step_bounds)

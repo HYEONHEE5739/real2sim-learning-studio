@@ -382,11 +382,13 @@ class Follower:
         released = []
         try:
             stop = self.stop()
-            if stop and stop['state'] == 'unknown':
-                errors.extend(stop['errors'])
+            if stop:
+                released.extend(stop.get('released_joints', ()))
+                if stop['state'] == 'unknown':
+                    errors.extend(stop['errors'])
             if self.bus.is_connected:
                 try:
-                    released = self._release_supervised_torque()
+                    released.extend(self._release_supervised_torque())
                 except Exception as exc:
                     errors.append(str(exc))
                 self._unlock_port(errors)
@@ -406,7 +408,7 @@ class Follower:
         closed=not self.bus.is_connected
         torque_state = ('unknown' if errors or self._torque_enabled_by_session else
                         'released_owned' if released else 'unmeasured' if legacy_release else 'preserved')
-        self.cleanup=CleanupResult(closed,release,torque_state,tuple(errors))
+        self.cleanup=CleanupResult(closed,release or bool(released),torque_state,tuple(errors))
         if errors or not closed: raise DeviceError('disconnect','; '.join(errors) or 'Port state unknown',cleanup=self.cleanup)
         return self.cleanup
 

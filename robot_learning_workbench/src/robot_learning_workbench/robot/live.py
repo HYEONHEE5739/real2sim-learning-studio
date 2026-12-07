@@ -2,7 +2,10 @@
 from pathlib import Path
 from typing import TYPE_CHECKING
 from collections.abc import Callable,Iterable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future
+from functools import partial
+from queue import Empty, Queue
+from threading import Thread
 import time
 import numpy as np
 from ..data.native import DataError,atomic_json
@@ -79,6 +82,40 @@ _CAMERA_JOINT_SKEW_NS = 100_000_000
 _LIVE_FRAME_AGE_NS = 200_000_000
 _POLICY_APPROVAL_TIMEOUT_S = 15
 _POLICY_APPROVAL_FIELDS = ('workspace_clear', 'emergency_stop_ready')
+
+
+class _InferenceWorker:
+    """Run policy calls on one daemon. Only the control loop may send goals."""
+
+    def __init__(self):
+        self.jobs = Queue(maxsize=1)
+        self.thread = Thread(target=self._run, name='real-policy-inference', daemon=True)
+        self.thread.start()
+
+    def submit(self, fn, *args, **kwargs):
+        result = Future()
+        self.jobs.put_nowait((partial(fn, *args, **kwargs), result))
+        return result
+
+    def _run(self):
+        while (job := self.jobs.get()) is not None:
+            call, result = job
+            try:
+                result.set_result(call())
+            except BaseException as error:
+                result.set_exception(error)
+
+    def close(self):
+        # The caller owns submissions. Discard a job still waiting to be taken.
+        try:
+            _, pending = self.jobs.get_nowait()
+        except Empty:
+            pass
+        else:
+            pending.cancel()
+        self.jobs.put_nowait(None)
+        self.thread.join(timeout=1.)
+        return not self.thread.is_alive()
 
 
 class _PolicyCancelled(Exception):
@@ -168,6 +205,8 @@ def run(plan: 'PreparedRun', *, events: Callable[[dict],None], commands: Callabl
         report['torque_commands'] = device.torque_commands
         if result is not None:
             report['motion_stop'] = result
+            if result['state'] == 'unknown':
+                report['command_effect'] = 'unknown'
         return result
 
     def poll_stop():
@@ -234,7 +273,7 @@ def run(plan: 'PreparedRun', *, events: Callable[[dict],None], commands: Callabl
             inference_limit = opts.get('inference_timeout_s', .1)
             step_limit = min(delta, speed * _CONTROL_PERIOD_S)
             actuation = PolicyActuation(device, bounds, step_limit)
-            inference_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix='real-policy-inference')
+            inference_worker = _InferenceWorker()
             if set(cameras) != {'side', 'wrist'}:
                 raise ValueError('Policy execution requires both live cameras')
             report['motion_limits'] = {'command_calibration_id': command_id, 'joint_rad': bounds,
@@ -319,6 +358,9 @@ def run(plan: 'PreparedRun', *, events: Callable[[dict],None], commands: Callabl
                         raise ValueError('Nonfinite or invalid inverse-calibrated Follower target')
                     check_deadline()
                     phase = 'command'
+                    if last_goal_dispatch is not None:
+                        wait_until(last_goal_dispatch + _CONTROL_PERIOD_S)
+                    check_deadline()
                     latest, command_feedback = device.read()
                     decoded = observed_positions(device.precision_mapper, latest, raw=device.last_raw,
                                                  motor_specs=device.motor_specs)
@@ -330,8 +372,6 @@ def run(plan: 'PreparedRun', *, events: Callable[[dict],None], commands: Callabl
 
                     def guard():
                         nonlocal dispatch_started
-                        if last_goal_dispatch is not None:
-                            wait_until(last_goal_dispatch + _CONTROL_PERIOD_S)
                         check_deadline()
                         now = time.monotonic_ns()
                         if not 0 <= now-command_end <= 100_000_000 or not 0 <= now-t <= 200_000_000 or any(
@@ -367,6 +407,8 @@ def run(plan: 'PreparedRun', *, events: Callable[[dict],None], commands: Callabl
                 raise TimeoutError('Observation exceeded requested timeout')
             if index+1<frames:
                 if execute:
+                    if rows[-1]['policy_queue_depth'] and last_goal_dispatch is not None:
+                        begin = max(begin, last_goal_dispatch)
                     wait_until(begin + _CONTROL_PERIOD_S)
                 else:
                     time.sleep(max(0,_CONTROL_PERIOD_S-(time.monotonic()-begin)))
@@ -442,9 +484,8 @@ def run(plan: 'PreparedRun', *, events: Callable[[dict],None], commands: Callabl
             finally:
                 # Retire devices and recording before waiting for abandoned inference.
                 # The worker never owns the motor channel and only its caller uses results.
-                if inference_worker is not None:
-                    inference_worker.shutdown(wait=True, cancel_futures=True)
-                if policy is not None:
+                inference_finished = inference_worker is None or inference_worker.close()
+                if inference_finished and policy is not None:
                     policy.reset()
 
 

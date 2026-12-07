@@ -24,6 +24,8 @@ class SessionClient(QObject):
     def active(self):return self.busy or self.running
     def connect_session(self,path):
         if self.active():raise ValueError('기존 연결 종료를 기다리세요')
+        self.exit_pending = None
+        self.timer.stop()
         import yaml
         self.stage=yaml.safe_load(Path(path).read_text())['stage']
         self.startup_times_ns={'prepare_started':time.monotonic_ns()};self.progress.emit({'connection_phase':'scene_check','session_state':'CONNECTING'})
@@ -60,6 +62,8 @@ class SessionClient(QObject):
                 self.request_stop(kind)
     def start_prepared(self,path,prepared):
         if self.active():raise ValueError('기존 실행 종료를 기다리세요')
+        self.exit_pending = None
+        self.timer.stop()
         import yaml
         self.path=str(path);self.stage=yaml.safe_load(Path(path).read_text())['stage']
         if not hasattr(self,'startup_times_ns'):self.startup_times_ns={}
@@ -85,6 +89,8 @@ class SessionClient(QObject):
                 command_id=key,phase='REQUESTED',requested_ns=payload.get('requested_ns'),path=None,q_measured=[])})
         return key
     def poll(self):
+        if self.busy:
+            return
         if not self.running and self.exit_pending is None:return
         from ..run import read_status
         try:
