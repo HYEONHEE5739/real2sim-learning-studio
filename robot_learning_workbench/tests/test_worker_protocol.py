@@ -391,3 +391,38 @@ def test_frame_status_throttle_keeps_commands_immediate(tmp_path, monkeypatch, s
 
     assert w.execute(w.load_worker_request(handle.run_dir), _runner=runner).status == 'cancelled'
     assert w.read_status(handle.run_dir).phase == 'terminal'
+
+
+def test_vector_telemetry_shares_one_durable_window_and_keeps_each_context(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from robot_learning_workbench.attempt_progress import attach_progress
+
+    root = tmp_path / 'vector'
+    root.mkdir()
+    (root / 'run.json').write_text('{}')
+    state = {'seq': 0, 'context': {}, 'frame_progress': {}}
+    clock = SimpleNamespace(now=20.)
+    monkeypatch.setattr(w.time, 'monotonic', lambda: clock.now)
+
+    def emit(event):
+        return w._stage_event(root, state, event)
+
+    # Begin with the same aggregate projection used by Annotation/Datagen/Eval.
+    import robot_learning_workbench.data.native as native
+    monkeypatch.setattr(native, 'history', lambda _: [])
+    attach_progress(SimpleNamespace(root=root), emit, 16, total_episodes=16)
+
+    def frame(index, number, episode=None):
+        return emit({'kind': 'status', 'payload': {'env_index': index, 'tick': number,
+            'episode_id': episode or f'ep_{index}', 'progress': {'frames': number}}})
+
+    for tick in range(32):
+        clock.now = 20. + tick / 32
+        for env in range(16):
+            frame(env, tick)
+    rows = [row['payload'] for row in w.read_events(root).items if 'tick' in row['payload']]
+    assert len(rows) == 16 + 3
+    assert [row['frames'] for row in rows[-1]['progress']['per_env']] == [24] + [23] * 15
+    assert [row['tick'] for row in state['env_contexts'].values()] == [31] * 16
+    assert frame(7, 0, episode='new_episode')['payload']['episode_id'] == 'new_episode'
+    assert state['env_contexts'][7]['tick'] == 0

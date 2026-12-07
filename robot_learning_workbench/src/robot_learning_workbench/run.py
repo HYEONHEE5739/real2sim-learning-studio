@@ -525,14 +525,17 @@ def _stage_event(root,state,event):
         env=payload.get('env_index')
         episode=payload.get('episode_id')
         now=time.monotonic()
-        last=progress.get(env)
-        if last is not None and episode==last[0] and now-last[1]<_FRAME_PROGRESS_INTERVAL_S:
+        if (env in progress and episode==progress[env]
+                and now-state['last_frame_progress']<_FRAME_PROGRESS_INTERVAL_S):
             # Command validation still sees the current frame.
             from .attempt_progress import observe_frame
             _update_event_context(state,payload)
             observe_frame(state, payload)
             return
-        progress[env]=(episode,now)
+        # The status snapshot includes all observed environments. Lifecycle
+        # edges (including each new episode or a manual step) stay immediate.
+        progress[env]=episode
+        state['last_frame_progress']=now
     if kind=='episode_committed':
         from .data.native import load_catalog,DatasetIdentity
         dataset=load_catalog(payload['dataset_path'],expected=DatasetIdentity(**payload['dataset_identity']))
@@ -764,6 +767,7 @@ from contextlib import contextmanager
 def preview_session(run_dir,events,*,interval_s=1/30):
     """Two owned PPM slots per camera, process-local sink, no recording dependency."""
     import shutil,mmap
+    import numpy as np
     from .data import video
     root=Path(run_dir);folder=root/'preview'
     try:folder.mkdir(exist_ok=False)
@@ -782,16 +786,17 @@ def preview_session(run_dir,events,*,interval_s=1/30):
         if now-last.get(camera,-float('inf'))<interval_s:return
         last[camera]=now;number=generation.get(camera,0)+1;generation[camera]=number;slot=number%2
         try:
-            rgb=image;height,width=rgb.shape[:2]
+            rgb=np.ascontiguousarray(image);height,width=rgb.shape[:2]
             stamp=f'{root.name} {camera} {number:020d}'
-            ppm=f'P6\n# {stamp}\n{width} {height}\n255\n'.encode()+rgb.tobytes()
+            header=f'P6\n# {stamp}\n{width} {height}\n255\n'.encode()
             path=folder/f'{camera}-{slot}.ppm'
             if path not in slots:
-                file=path.open('w+b');file.truncate(len(ppm));slots[path]=(file,mmap.mmap(file.fileno(),len(ppm)))
+                size=len(header)+rgb.nbytes
+                file=path.open('w+b');file.truncate(size);slots[path]=(file,mmap.mmap(file.fileno(),size))
             mapping=slots[path][1]
             mapping[0:1]=b'X'  # Invalidate before touching payload; commit the header last.
-            header_size=len(ppm)-rgb.nbytes
-            mapping[header_size:]=ppm[header_size:];mapping[1:header_size]=ppm[1:header_size];mapping[0:1]=b'P'
+            mapping[len(header):]=memoryview(rgb).cast('B')
+            mapping[1:len(header)]=header[1:];mapping[0:1]=b'P'
             metadata=dict(run_id=root.name,camera=camera,slot=slot,generation=number,frame_index=frame_index,time_s=time_s,env_index=env_index,shape=list(rgb.shape),published_monotonic_ns=time.monotonic_ns())
             # Existing IPC preview envelope stays metadata-only.
             target=folder/(camera+'.json');temporary=folder/(camera+'.json.tmp')

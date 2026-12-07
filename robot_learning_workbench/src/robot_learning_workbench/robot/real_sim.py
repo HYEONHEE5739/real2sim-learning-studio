@@ -176,7 +176,7 @@ class RealSimSession:
             if not self.history or t>self.history[-1]['timestamp_ns']:
                 self.history.append({'timestamp_ns':t,'native':native,'raw':sample['raw'],'q_measured':sample['q_measured'],'feedback_interval':interval});self.stability.add(t,native)
         t=self.history[-1]['timestamp_ns']
-        self.packets={n:c.nearest(t,not_after=True)for n,c in self.cameras.items()};self.observed_at=time.monotonic_ns()
+        self.packets={n:c.nearest(t,not_after=True,copy_rgb=False)for n,c in self.cameras.items()};self.observed_at=time.monotonic_ns()
     def observe(self):
         self.read_observation();t=self.history[-1]['timestamp_ns'];self.collect_control()
         if 'first_real_frames'not in self.connection_times_ns and all(p is not None for p in self.packets.values()):

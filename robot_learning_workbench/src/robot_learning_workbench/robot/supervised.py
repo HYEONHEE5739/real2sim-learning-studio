@@ -183,7 +183,7 @@ class Teleoperation:
                          timing_ms={'heartbeat_age':heartbeat_age/1e6,'control_gap':(now-self.last_tick_ns)/1e6})
             self.last_attempt=attempt
             if heartbeat_age>1_500_000_000 or now-self.last_tick_ns>200_000_000:raise ValueError('Stale session heartbeat/control cycle')
-            self.leader._check_identity();self.follower._check_identity()
+            self.leader._check_identity()
             checked=time.monotonic_ns()
             _,feedback,q=self.feedback()
             # Intersect measured and previous-goal windows before integer SDK
@@ -191,6 +191,8 @@ class Teleoperation:
             step = self.max_joint_delta_rad
             step_bounds = np.column_stack((np.maximum(q, self.last_goal_rad) - step,
                                            np.minimum(q, self.last_goal_rad) + step))
+            # Follower.encode_goal verifies the Follower before encoding, after the
+            # current feedback read. Keep the check closest to the goal boundary.
             target,command,details,leader_interval=self._target(step_bounds=step_bounds)
             begin=time.monotonic_ns()
             raw=dict(self.follower.last_encoded_goal_raw);duplicate=raw==self.last_raw_goal

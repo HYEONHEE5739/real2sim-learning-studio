@@ -139,3 +139,56 @@ def test_heartbeat_preserves_latest_accepted_timestamp(tmp_path):
         control.heartbeat(latest);control.heartbeat(latest-1)
         assert control.last_heartbeat_ns==latest
     finally:leader.close();follower.close()
+
+
+def test_active_tick_keeps_one_fresh_identity_check_per_device(tmp_path, monkeypatch):
+    from pathlib import Path
+    from test_supervised_session import controller
+
+    control, leader, follower, _, _, _ = controller(tmp_path)
+    try:
+        control.start(command_id='verified')
+        calls = []
+        for name, device in (('leader', leader), ('follower', follower)):
+            original = device._check_identity
+            def check(*, hardware=False, name=name, original=original):
+                calls.append((name, hardware))
+                return original(hardware=hardware)
+            monkeypatch.setattr(device, '_check_identity', check)
+        read_bytes = Path.read_bytes
+        protected = {leader.calibration_path, follower.calibration_path}
+
+        def read(path):
+            assert path not in protected, 'Unchanged motor calibration was rehashed inside a tick'
+            return read_bytes(path)
+
+        monkeypatch.setattr(Path, 'read_bytes', read)
+        row = control.tick()
+        assert row['sequence'] == 1
+        assert calls == [('leader', False), ('follower', False)]
+    finally:
+        control.stop()
+        leader.close()
+        follower.close()
+
+
+def test_goal_guard_detects_same_size_calibration_edit_with_preserved_mtime(tmp_path):
+    import os
+    from test_supervised_session import controller
+    from robot_learning_workbench.robot.devices import DeviceError
+
+    control, leader, follower, _, trace, _ = controller(tmp_path)
+    try:
+        control.start(command_id='verified')
+        path = follower.calibration_path
+        start = path.stat()
+        data = path.read_bytes()
+        path.write_bytes((b' ' if data[0] != ord(' ') else b'!') + data[1:])
+        os.utime(path, ns=(start.st_atime_ns, start.st_mtime_ns))
+        with pytest.raises(DeviceError, match='Motor calibration file identity changed'):
+            control.tick()
+        assert not control.active and 'send' not in trace
+    finally:
+        control.stop()
+        leader.close()
+        follower.close()

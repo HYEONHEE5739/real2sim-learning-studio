@@ -57,7 +57,7 @@ class HardwareSession:
             if not self.history or t>self.history[-1]['timestamp_ns']:
                 self.history.append(dict(timestamp_ns=t,native=native,raw=sample['raw'],q_measured=sample['q_measured'],feedback_interval=interval));self.stability.add(t,native)
         t=self.history[-1]['timestamp_ns']
-        self.packets={n:c.nearest(t,not_after=True)for n,c in self.cameras.items()};self.observed_at_ns=time.monotonic_ns()
+        self.packets={n:c.nearest(t,not_after=True,copy_rgb=False)for n,c in self.cameras.items()};self.observed_at_ns=time.monotonic_ns()
     def observe(self):
         self.read_observation();device=self.devices['follower'];t=self.history[-1]['timestamp_ns']
         self.record_control()

@@ -13,6 +13,27 @@ def write_preview(path,value):
     finally:temporary.unlink(missing_ok=True)
 
 
+def _live_rgb_header(camera, generation, width, height):
+    return f'P6\n# render {camera} {generation:020d}\n{width} {height}\n255\n'.encode()
+
+
+def write_live_rgb(path, camera, generation, image):
+    """Publish a complete disposable RGB slot before its result envelope."""
+    rgb = np.ascontiguousarray(image)
+    if rgb.dtype != np.uint8 or rgb.ndim != 3 or rgb.shape[2] != 3 or not rgb.size:
+        raise ValueError('Live preview requires RGB uint8')
+    height, width = rgb.shape[:2]
+    temporary = path.with_suffix('.pending')
+    try:
+        with temporary.open('wb') as stream:
+            stream.write(_live_rgb_header(camera, generation, width, height))
+            stream.write(memoryview(rgb).cast('B'))
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return {'path': str(path), 'transport': 'rgb_ppm_v1', 'resolution': [width, height]}
+
+
 class RenderProcess:
     """Owned simulation child; real serial control remains in Session."""
     def __init__(self,plan,mapping):
@@ -88,9 +109,25 @@ class RenderProcess:
             image=Path(row['path'])
             if not image.resolve().is_relative_to(self.root.resolve()):raise ValueError('Render result escaped owned storage')
             try:
-                begin=time.monotonic_ns();actual_sha=file_sha256(image);sha_duration+=time.monotonic_ns()-begin
-                if actual_sha!=row['sha256']:return None
-                if decode:images[camera]=np.asarray(Image.open(image).convert('RGB'))
+                if name == 'live-result.json' and row.get('transport') == 'rgb_ppm_v1':
+                    resolution = row.get('resolution')
+                    generation = result.get('generation')
+                    if (type(generation) is not int or generation < 1 or not isinstance(resolution, list)
+                            or len(resolution) != 2 or any(type(size) is not int or size < 1 for size in resolution)):
+                        return None
+                    width, height = resolution
+                    header = _live_rgb_header(camera, generation, width, height)
+                    raw = image.read_bytes()
+                    if not raw.startswith(header) or len(raw) != len(header) + width * height * 3:
+                        return None
+                    if decode:
+                        images[camera] = np.frombuffer(raw, dtype=np.uint8, offset=len(header)).reshape(height, width, 3)
+                else:
+                    begin=time.monotonic_ns();actual_sha=file_sha256(image);sha_duration+=time.monotonic_ns()-begin
+                    if actual_sha!=row['sha256']:return None
+                    if decode:
+                        with Image.open(image) as png:
+                            images[camera]=np.asarray(png.convert('RGB'))
             except(FileNotFoundError,OSError):return None
         if path.read_bytes()!=before:return None
         # Missing historical worker timestamps stay missing; never invent them.

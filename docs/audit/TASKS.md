@@ -228,13 +228,15 @@
   - RTX 4060에서 합성 누적 배치의 추가 VRAM 225.0 → 56.3 MiB. 실제 ACT 4환경 가중치 공유와 동시 배치 후보를 계측했다. 축소 SimVLA v2의 CUDA 학습·체크포인트 재개와 변경 전후 출력 일치를 확인했다. [P1-03 학습 노트](STUDY_NOTES.md#p1-03--simvla-마이크로배치와-정책-추론-메모리)
 
 ### P1-04. 실시간 Teleoperation 핫루프 해싱/SysFS 제거, 카메라/프리뷰 중복 복사 제거, `run.py` 멀티-env `fsync` 병합
-- [ ] **관련 Issue:** `PERF-005`, `PERF-013`, `PERF-015` (카메라/프리뷰 구간)
+- [x] **관련 Issue:** `PERF-005` (PARTIAL), `PERF-013` (ACCEPTED), `PERF-015` (ACCEPTED · 카메라/프리뷰 구간)
 - **수정 대상 파일:**
   - `robot_learning_workbench/src/robot_learning_workbench/robot/{supervised,devices,calibration,render_transport}.py`
   - `robot_learning_workbench/src/robot_learning_workbench/run.py`
 - **선행 조건:** `P0-01`, `P0-05` 완료
 - **완료 검증 테스트:**
   - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_teleop_cadence.py --test robot_learning_workbench/tests/test_worker_protocol.py --test robot_learning_workbench/tests/test_session_runtime.py`
+  - 지정 테스트와 신규 회귀 4건을 포함한 집중 테스트 165건 및 `git diff --check` 통과. SDK 모의 장치에서 기존 목표값과 중복 전송 억제 결과가 일치한다.
+  - 매 틱 USB 식별을 유지하면서 중복 검사와 파일 해싱을 줄였다. 16환경의 안정 구간에서 진행률 `fsync`는 초당 256회에서 16회로 감소했고, Sim 프리뷰는 동일 RGB를 전달했다. [P1-04 학습 노트](STUDY_NOTES.md#p1-04--teleop-신원-검사-프리뷰-진행-기록-쓰기)
 
 ### P1-05. 데이터 I/O 최적화 ($O(N^2)$ 카탈로그 재스캔 제거, LeRobot 비디오 seek, HDF5 재오픈 제거, `quality.py` 벡터화)
 - [ ] **관련 Issue:** `PERF-006`, `PERF-007`, `PERF-015` (데이터 구간)

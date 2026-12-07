@@ -18,6 +18,11 @@ def test_worker_capture_timing_survives_transport_and_pair(tmp_path, monkeypatch
     identity = {'manifest_sha256': 'a' * 64}
     view = SimpleNamespace(identity=identity, render_type='native',simulation_mode='pose')
     monkeypatch.setattr(scene_render, 'SceneView', lambda *args: view)
+    hashed = []
+    def hash_file(path):
+        hashed.append(Path(path))
+        return file_sha256(path)
+    monkeypatch.setattr(render_worker, 'file_sha256', hash_file)
     atomic_json(tmp_path / 'config.json', dict(engine='mujoco', scene='unused',
         settings='unused', mapping={}, identity=identity))
     atomic_json(tmp_path / 'latest.json', dict(id='live_1', q=[0.] * 6,
@@ -59,11 +64,27 @@ def test_worker_capture_timing_survives_transport_and_pair(tmp_path, monkeypatch
 
     owner = RenderProcess.__new__(RenderProcess)
     owner.root = tmp_path
+    assert [path.name for path in hashed] == ['side.png', 'wrist.png']
+    live = owner._read('live-result.json')
+    assert live['render_transport_times_ns']['parent_sha_duration'] == 0
+    assert all(np.array_equal(image, np.full((48,64,3),90,np.uint8)) for image in live['images'].values())
+    live_meta = json.loads((tmp_path / 'live-result.json').read_text())
+    atomic_json(tmp_path / 'live-result.json', {**live_meta, 'generation': live_meta['generation'] + 2})
+    assert owner._read('live-result.json') is None
+    atomic_json(tmp_path / 'live-result.json', live_meta)
+    rgb = Path(live_meta['files']['side']['path'])
+    rgb.write_bytes(rgb.read_bytes()[:-1])
+    assert owner._read('live-result.json') is None
     result = owner._read('capture-result.json', decode=False)
     times = result['render_transport_times_ns']
     assert times['result_ready'] <= times['parent_read_started'] <= times['parent_verified']
     assert times['parent_sha_duration'] >= 0
     assert result['images'] == {}
+    bad_png = Path(raw['files']['side']['path'])
+    original = bad_png.read_bytes()
+    bad_png.write_bytes(original + b'x')
+    assert owner._read('capture-result.json', decode=False) is None
+    bad_png.write_bytes(original)
 
     shot = tmp_path / 'pair'
     shot.mkdir()

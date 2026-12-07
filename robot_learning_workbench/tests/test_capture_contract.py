@@ -65,9 +65,9 @@ def test_camera_nearest_copies_and_does_not_claim_freshness():
 def test_camera_close_reports_live_thread_even_if_disconnect_returns():
     trace=[];camera=NS(is_connected=True,disconnect=lambda:trace.append('disconnect'))
     reader=CameraReader(camera,device='fake',resolution=(3,2))
-    reader.thread=NS(join=lambda timeout:trace.append(timeout),is_alive=lambda:True)
+    reader.thread=NS(ident=1,join=lambda timeout:trace.append(timeout),is_alive=lambda:True)
     with pytest.raises(DeviceError) as e:reader.close()
-    assert trace==[.5,'disconnect',1.] and e.value.effect=='unknown'
+    assert trace==[1.5] and e.value.effect=='unknown'
 
 @pytest.fixture
 def snapshot():
@@ -153,3 +153,27 @@ def test_stability_owns_tip_samples_and_rejects_nonfinite():
     s=c.Stability();tip=np.ones(3);s.add(0,dict.fromkeys(JOINTS,0.),tip);tip[:]=0
     assert s.history[-1][2].all()
     with pytest.raises(ValueError):s.add(1,dict.fromkeys(JOINTS,np.nan))
+
+
+def test_camera_preview_shares_owned_readonly_rgb_even_if_sdk_reuses_buffer():
+    from threading import Event
+    import numpy as np
+
+    rgb = np.full((2, 3, 3), 72, np.uint8)
+    done = Event()
+
+    def read():
+        done.set()
+        return rgb
+
+    reader = CameraReader(NS(read=read, is_connected=False), device='reusing-sdk', resolution=(3, 2))
+    reader.stop = done
+    reader._run()
+    rgb.fill(0)
+    first, second = reader.nearest(copy_rgb=False), reader.nearest(copy_rgb=False)
+    assert first['rgb'] is second['rgb']
+    assert np.all(first['rgb'] == 72)
+    with pytest.raises(ValueError):
+        first['rgb'].setflags(write=True)
+    first['read_end']['monotonic_ns'] = -1
+    assert second['read_end']['monotonic_ns'] >= 0

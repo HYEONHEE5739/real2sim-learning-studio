@@ -40,6 +40,11 @@ def stamp(): return {'monotonic_ns':time.monotonic_ns(), 'unix_ns':time.time_ns(
 def _record(value): return asdict(value) if is_dataclass(value) else dict(value)
 
 
+def _file_stamp(path):
+    info = path.stat()
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
 def close_devices(devices):
     """Attempt every owned resource once; retain all errors instead of masking them."""
     results={}; errors=[]
@@ -118,6 +123,9 @@ class Follower:
         self.profile=profile_for_model(profile,model_hash,source_model=source_model,execution_model=execution_model)
         self.precision_mapper=PrecisionMapper(self.profile)
         self._mapping_hash=self.precision_mapper.metadata()['sha256']
+        self._bound_profile = copy.deepcopy(self.profile)
+        self._calibration_stamp = None
+        self._bound_motor_specs = None
         self._closed=False; self._connected=False; self._activated=False; self._sending=False
         self.last_raw=None; self.last_encoded_goal_raw=None; self._last_goal_ns=None
         self.cleanup=None; self.metadata={'native_units':{n:'percent_0_100' if n=='gripper' else 'calibration_relative_degree' for n in JOINTS}}
@@ -138,21 +146,51 @@ class Follower:
         identifier=self.calibration_path.name if self.role=='leader' else self.device.id
         if str(Path(self.bus.port).resolve()) != self.identity['port'] or identifier != self.identity['id']:
             raise ValueError('SDK port/device id mismatch')
-        if hashlib.sha256(self.calibration_path.read_bytes()).hexdigest() != self.identity['calibration_sha256']:
-            raise ValueError('Motor calibration file identity changed')
+        signature = _file_stamp(self.calibration_path)
+        if hardware or self._calibration_stamp != signature:
+            digest = hashlib.sha256(self.calibration_path.read_bytes()).hexdigest()
+            if digest != self.identity['calibration_sha256'] or _file_stamp(self.calibration_path) != signature:
+                raise ValueError('Motor calibration file identity changed')
+            self._calibration_stamp = signature
         if hardware and not self.device.is_calibrated: raise ValueError('Motor calibration registers mismatch')
-        motors={n:{'id':m.id,'model':m.model} for n,m in self.bus.motors.items()}
-        if motors != self.identity['motors']: raise ValueError('Motor identity mismatch')
-        if self.precision_mapper.metadata()['sha256'] != self._mapping_hash: raise ValueError('Precision mapping changed')
+        if (self.precision_mapper.profile != self._bound_profile or self.profile != self._bound_profile
+                or hardware and self.precision_mapper.metadata()['sha256'] != self._mapping_hash):
+            raise ValueError('Precision mapping changed')
+        self._verify_motor_specs()
+
+    def _verify_motor_specs(self):
+        bus = self.bus
+        identities = self.identity['motors']
+        if bus.motors.keys() != identities.keys():
+            raise ValueError('Motor identity mismatch')
+        if self._bound_motor_specs is not None:
+            if self.motor_specs != self._bound_motor_specs:
+                raise ValueError('Verified motor specifications changed')
+            drive_mode = bool(bus.apply_drive_mode)
+            for name in JOINTS:
+                motor, bound, spec = bus.motors[name], identities[name], self._bound_motor_specs[name]
+                if motor.id != bound['id'] or motor.model != bound['model']:
+                    raise ValueError('Motor identity mismatch')
+                if motor.norm_mode.name != spec['mode']:
+                    raise ValueError('Motor normalization mismatch')
+                if (bus.calibration[name] != self._bound_motor_calibration[name]
+                        or bus.model_resolution_table[motor.model] != spec['resolution']
+                        or drive_mode != spec['apply_drive_mode']):
+                    raise ValueError('Profile motor spec mismatch')
+            return
         motor_specs={}
         for n in JOINTS:
-            motor=self.bus.motors[n]
-            spec={'calibration_hash':self.identity['calibration_sha256'],'calibration':_record(self.bus.calibration[n]),
-                  'resolution':self.bus.model_resolution_table[motor.model], 'mode':motor.norm_mode.name,'apply_drive_mode':bool(self.bus.apply_drive_mode)}
+            motor=bus.motors[n]
+            if motor.id != identities[n]['id'] or motor.model != identities[n]['model']:
+                raise ValueError('Motor identity mismatch')
+            spec={'calibration_hash':self.identity['calibration_sha256'],'calibration':_record(bus.calibration[n]),
+                  'resolution':bus.model_resolution_table[motor.model], 'mode':motor.norm_mode.name,'apply_drive_mode':bool(bus.apply_drive_mode)}
             if spec['mode'] != ('RANGE_0_100' if n=='gripper' else 'DEGREES'): raise ValueError('Motor normalization mismatch')
             if n in self.profile['joints'] and spec != self.profile['joints'][n]['motor']: raise ValueError('Profile motor spec mismatch')
             motor_specs[n]=spec
         self.motor_specs=motor_specs
+        self._bound_motor_specs = copy.deepcopy(motor_specs)
+        self._bound_motor_calibration = {name: copy.deepcopy(bus.calibration[name]) for name in JOINTS}
 
     def connect(self):
         if self._connected or self._closed: raise DeviceError('connect','Already connected or closed',effect='not_applied')
@@ -567,7 +605,8 @@ class CameraReader:
                 begin=stamp();rgb=self.camera.read();end=stamp()
                 if not isinstance(rgb,np.ndarray) or rgb.dtype!=np.uint8 or rgb.shape!=(self.resolution[1],self.resolution[0],3):
                     raise ValueError('Original RGB uint8 camera resolution mismatch')
-                seq+=1;packet={'rgb':rgb.copy(),'sequence':seq,'read_start':begin,'read_end':end}
+                owned = np.frombuffer(rgb.tobytes(), dtype=np.uint8).reshape(rgb.shape)
+                seq+=1;packet={'rgb':owned,'sequence':seq,'read_start':begin,'read_end':end}
                 with self.lock:self.frames.append(packet)
         except BaseException as exc:
             if not self.stop.is_set():self.error=repr(exc)
@@ -586,13 +625,14 @@ class CameraReader:
             times=[f['read_end']['monotonic_ns']for f in self.frames]
         return {'received_frames':len(times),'received_fps':(len(times)-1)*1e9/(times[-1]-times[0])if len(times)>1 else None}
 
-    def nearest(self,target_ns=None,*,not_after=False):
+    def nearest(self,target_ns=None,*,not_after=False,copy_rgb=True):
         if self.error:raise DeviceError('camera_read',self.error,effect='not_applied')
         with self.lock:
             frames=[f for f in self.frames if not not_after or target_ns is None or f['read_end']['monotonic_ns']<=target_ns]
             if not frames:return None
             frame=frames[-1] if target_ns is None else min(frames,key=lambda f:abs(f['read_end']['monotonic_ns']-target_ns))
-            return {**copy.deepcopy({k:v for k,v in frame.items() if k!='rgb'}),'rgb':frame['rgb'].copy()}
+        rgb = frame['rgb']
+        return {**copy.deepcopy({k:v for k,v in frame.items() if k!='rgb'}), 'rgb':rgb.copy() if copy_rgb else rgb}
 
     def close(self):
         self.stop.set()
