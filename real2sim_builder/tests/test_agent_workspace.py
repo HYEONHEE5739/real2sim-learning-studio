@@ -1385,11 +1385,13 @@ def test_workspace_imports_keep_the_public_symbols_after_extraction():
     assert rendering.configure_if_compatible is mujoco_renderer.configure_if_compatible
 
 
-@pytest.mark.parametrize('previous_validator', ['p2_02', 'p2_03', 'before_review_b', 'unknown'])
+@pytest.mark.parametrize('previous_validator', ['p2_02', 'p2_03', 'before_review_b', 'before_extraction', 'unknown'])
 def test_validated_workspace_receipt_accepts_only_audited_versions(tmp_path, monkeypatch, previous_validator):
     from real2sim_builder import agent_workspace, automation
     from real2sim_builder.files import read
-    from real2sim_builder.workspace_fingerprints import _MODULE_MOVE, _UTILITY_MOVE, _REVIEW_FIX_B, validation_identity
+    from real2sim_builder.workspace_fingerprints import (
+        _MODULE_MOVE, _UTILITY_MOVE, _REVIEW_FIX_B, _WORKSPACE_RUN_EXTRACTION, validation_identity,
+    )
 
     project, _, _ = scene_prepare_fixture(tmp_path, 'workspace validator')
     calls = []
@@ -1403,9 +1405,10 @@ def test_validated_workspace_receipt_accepts_only_audited_versions(tmp_path, mon
     assert report['status'] == 'DRAFT_READY', report
     receipt_path = project.root/'scratch/agent/draft/workspace/validated.json'
     receipt = read(receipt_path)
-    assert receipt['validator'] == validation_identity() == _REVIEW_FIX_B[1]
+    assert receipt['validator'] == validation_identity() == _WORKSPACE_RUN_EXTRACTION[1]
     historical = {'p2_02': _MODULE_MOVE[0], 'p2_03': _UTILITY_MOVE[0],
-                  'before_review_b': _REVIEW_FIX_B[0], 'unknown': '0' * 64}
+                  'before_review_b': _REVIEW_FIX_B[0], 'before_extraction': _WORKSPACE_RUN_EXTRACTION[0],
+                  'unknown': '0' * 64}
     write(receipt_path, {**receipt, 'validator': historical[previous_validator]})
     resumed = automation.reconstruct(Project(project.root), candidate='draft')
     assert len(calls) == 1

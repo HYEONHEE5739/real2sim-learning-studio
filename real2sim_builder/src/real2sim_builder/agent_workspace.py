@@ -363,121 +363,146 @@ def _replace_final_comparison(project, source, final):
 
 
 def run_workspace(project, *, candidate, config, scene_state, refit_only):
-    from scene_contract.naming import numbered_path
-
-    from .candidate import Candidate, WORKSPACE_PIPELINE, require_workspace_candidate, source_revision_at_current_path
-    from .object_assets import list_object_assets
-    from .validation import alignment_metrics
-    from .visual_evidence import rebuild_index, record, retain_fitting
-
-    root = project.root / 'scratch/agent' / candidate
-    report_path = root / 'reconstruction.json'
-    require_workspace_candidate(root)
-    owner = (Candidate(project, candidate) if (root / 'candidate.json').exists()
-             else Candidate.create(project, candidate, pending_capture_selection=True))
-    owner.require_open()
-    project.control('resume')
-    session = root / 'workspace'
-    work = session / 'work'
-    state_path = session / 'run.json'
-    report = {'candidate': candidate, 'pipeline': WORKSPACE_PIPELINE, 'stages': {}, 'needs': [],
-              'physical_verified': False, 'export_status': 'NOT_RUN'}
-    if refit_only:
-        report['fitting_iterations'] = sum(1 for _ in (session/'validations').glob('review_*/visual_review.json'))
-
-    def refresh_evidence(*, finished=False):
-        try:
-            rebuild_index(root, report=report if finished else {**report, 'status': 'RUNNING'})
-        except (OSError, ValueError, KeyError, TypeError) as error:
-            # Evidence presentation can be rebuilt without rerunning the Agent.
-            report['visual_evidence_error'] = str(error)
-        else:
-            report.pop('visual_evidence_error', None)
-
-    previous = read(state_path) if state_path.is_file() else {}
-    config = dict(config)
-    recover_from_files = config.pop('_recover_codex_from_files', False)
-    validator = validation_identity()
-    commit = session / 'validated.json'
-    draft_receipt = session / 'draft.json'
-    baseline_results = None
-    baseline_comparison = None
-    recovering_submission = False
+    workspace = _WorkspaceRun(project, candidate, config, refit_only)
     try:
+        if workspace._prepare_inputs(scene_state):
+            resumed = workspace._resume_checkpoint()
+            if resumed is not None:
+                workspace._review_submissions(*resumed)
+    except InterruptedError:
+        workspace.report.update(status='STOPPED')
+    except (ValueError, RuntimeError, OSError, KeyError, TypeError, ImportError, subprocess.SubprocessError) as error:
+        workspace._record_failure(error)
+    finally:
+        workspace._finalize_report()
+    return workspace.report
+
+
+class _WorkspaceRun:
+    """Own one Builder run and its durable state across preparation, review and publication."""
+
+    def __init__(self, project, candidate, config, refit_only):
+        from .candidate import Candidate, WORKSPACE_PIPELINE, require_workspace_candidate
+
+        self.project = project
+        self.candidate = candidate
+        self.refit_only = refit_only
+        self.root = project.root / 'scratch/agent' / candidate
+        self.report_path = self.root / 'reconstruction.json'
+        require_workspace_candidate(self.root)
+        self.owner = (Candidate(project, candidate) if (self.root / 'candidate.json').exists()
+                      else Candidate.create(project, candidate, pending_capture_selection=True))
+        self.owner.require_open()
+        project.control('resume')
+        self.session = self.root / 'workspace'
+        self.work = self.session / 'work'
+        self.state_path = self.session / 'run.json'
+        self.report = {'candidate': candidate, 'pipeline': WORKSPACE_PIPELINE, 'stages': {}, 'needs': [],
+                       'physical_verified': False, 'export_status': 'NOT_RUN'}
+        if refit_only:
+            self.report['fitting_iterations'] = sum(
+                1 for _ in (self.session / 'validations').glob('review_*/visual_review.json'))
+        self.previous = read(self.state_path) if self.state_path.is_file() else {}
+        self.config = dict(config)
+        self.recover_from_files = self.config.pop('_recover_codex_from_files', False)
+        self.validator = validation_identity()
+        self.validated_receipt = self.session / 'validated.json'
+        self.draft_receipt = self.session / 'draft.json'
+        self.recovering_submission = False
+
+    def _prepare_inputs(self, scene_state):
+        from .object_assets import list_object_assets
+
+        project, owner, config, report = self.project, self.owner, self.config, self.report
+        root, work = self.root, self.work
+        candidate, refit_only, report_path = self.candidate, self.refit_only, self.report_path
         fitting = config.get('fitting', {})
         if fitting.get('engine', 'mujoco') == 'mujoco':
             from .rendering import DEFAULT_MUJOCO_RENDERER, configure_if_compatible
             # Device calibration can load MuJoCo before any RGB rendering.
             configure_if_compatible(fitting.get('renderer', DEFAULT_MUJOCO_RENDERER))
-        if not previous:
-            write(root / 'reconstruction-config.yaml', {**config, 'agent_real2sim': True})
-            write(report_path, {**report, 'status': 'RUNNING',
-                                'resume': {'candidate': candidate, 'available': True}})
-            project.update(status='RUNNING', stage='AGENT_INPUTS', candidate=candidate,
-                           codex_calls=0, review_calls=0, task='Freeze Scene experiment inputs')
-            context, needs = _setup(owner, config, scene_state, refit_only)
-            if context is None:
-                report.update(status='NEEDS_MORE_DATA', needs=needs)
-                return report
-            seed = owner.scene
-            seed.setdefault('reconstruction_state', {})['input_image_ids'] = context['input_image_ids']
-            if context.get('fresh_render_image_ids'):
-                seed['reconstruction_state']['fresh_render_image_ids'] = context['fresh_render_image_ids']
-            training_ids = set(context['training_ids'])
-            if 'derived_observations' in seed:
-                layer = seed['derived_observations']
-                for key in ('landmarks', 'masks', 'sources'):
-                    if key in layer:
-                        layer[key] = [row for row in layer[key]
-                                      if (row.get('observation') or row.get('image_id')) in training_ids]
-            if 'view_registrations' in seed:
-                seed['view_registrations'] = {name: row for name, row in seed['view_registrations'].items()
-                                              if name in training_ids}
-            if context.get('appearance_ids'):
-                seed['reconstruction_state']['appearance_ids'] = context['appearance_ids']
-            reconstruction = seed['reconstruction_state']
-            relock = config.get('relock_cameras', False)
-            if type(relock) is not bool:
-                raise ValueError('relock_cameras must be true or false')
-            inherited = _inherited_alignment_locks(seed) if refit_only and not relock else None
-            if inherited:
-                reconstruction['alignment_locks'] = inherited
-                context['inherited_alignment_locks'] = True
-            else:
-                reconstruction.pop('alignment_locks', None)
-                if issue := bind_device_joint_calibration(project, seed):
-                    context['device_joint_calibration_issue'] = issue
-            profiled = bool(reconstruction.get('device_joint_calibration', {}).get('side_camera')
-                            and seed.get('robot_model'))
-            if refit_only and relock and not profiled:
-                raise ValueError('Relocking Side and Wrist requires an approved Side lens and robot profile')
-            context['device_alignment_workflow'] = bool(inherited or profiled)
-            owner.save(seed)
-            seed_signature = project.signature(seed)
-            catalogue = {row['manifest']: sha(local_path(project.root, row['manifest']))
-                         for row in list_object_assets(project) if 'error' not in row}
-            work.mkdir(parents=True, exist_ok=True)
-            # Preparation never edits the authoritative Scene or existing assets.
-            # An interrupted copy is rebuilt from the verified inputs.
-            if (work / 'inputs').exists():
-                shutil.rmtree(work / 'inputs')
-            freeze_inputs(project, seed, context, work, catalogue)
-            from .observations import _record_observation_usage
-            exposed = project.scene_evidence(seed)['images']
-            _record_observation_usage(project, exposed, seed, 'agent_workspace_inputs')
-            source_guide = Path(__file__).resolve().parents[2] / 'agent/WORKSPACE.md'
-            if not source_guide.is_file():
-                from sysconfig import get_path
-                source_guide = Path(get_path('data')) / 'share/real2sim_builder/agent/WORKSPACE.md'
-            shutil.copyfile(source_guide, work / 'inputs/AGENTS.md')
-            previous = {'context': context, 'catalogue': catalogue, 'seed_signature': seed_signature,
-                        'source_revision': owner.info['source_revision'],
-                        'inputs': _workspace_files(work / 'inputs'), 'attempts': 0,
-                        'config': digest(config)}
-            write(state_path, previous)
+        if self.previous:
+            return True
+        write(root / 'reconstruction-config.yaml', {**config, 'agent_real2sim': True})
+        write(report_path, {**report, 'status': 'RUNNING',
+                            'resume': {'candidate': candidate, 'available': True}})
+        project.update(status='RUNNING', stage='AGENT_INPUTS', candidate=candidate,
+                       codex_calls=0, review_calls=0, task='Freeze Scene experiment inputs')
+        context, needs = _setup(owner, config, scene_state, refit_only)
+        if context is None:
+            report.update(status='NEEDS_MORE_DATA', needs=needs)
+            return False
+        seed = owner.scene
+        seed.setdefault('reconstruction_state', {})['input_image_ids'] = context['input_image_ids']
+        if context.get('fresh_render_image_ids'):
+            seed['reconstruction_state']['fresh_render_image_ids'] = context['fresh_render_image_ids']
+        training_ids = set(context['training_ids'])
+        if 'derived_observations' in seed:
+            layer = seed['derived_observations']
+            for key in ('landmarks', 'masks', 'sources'):
+                if key in layer:
+                    layer[key] = [row for row in layer[key]
+                                  if (row.get('observation') or row.get('image_id')) in training_ids]
+        if 'view_registrations' in seed:
+            seed['view_registrations'] = {name: row for name, row in seed['view_registrations'].items()
+                                          if name in training_ids}
+        if context.get('appearance_ids'):
+            seed['reconstruction_state']['appearance_ids'] = context['appearance_ids']
+        reconstruction = seed['reconstruction_state']
+        relock = config.get('relock_cameras', False)
+        if type(relock) is not bool:
+            raise ValueError('relock_cameras must be true or false')
+        inherited = _inherited_alignment_locks(seed) if refit_only and not relock else None
+        if inherited:
+            reconstruction['alignment_locks'] = inherited
+            context['inherited_alignment_locks'] = True
+        else:
+            reconstruction.pop('alignment_locks', None)
+            if issue := bind_device_joint_calibration(project, seed):
+                context['device_joint_calibration_issue'] = issue
+        profiled = bool(reconstruction.get('device_joint_calibration', {}).get('side_camera')
+                        and seed.get('robot_model'))
+        if refit_only and relock and not profiled:
+            raise ValueError('Relocking Side and Wrist requires an approved Side lens and robot profile')
+        context['device_alignment_workflow'] = bool(inherited or profiled)
+        owner.save(seed)
+        seed_signature = project.signature(seed)
+        catalogue = {row['manifest']: sha(local_path(project.root, row['manifest']))
+                     for row in list_object_assets(project) if 'error' not in row}
+        work.mkdir(parents=True, exist_ok=True)
+        # Preparation never edits the authoritative Scene or existing assets.
+        # An interrupted copy is rebuilt from the verified inputs.
+        if (work / 'inputs').exists():
+            shutil.rmtree(work / 'inputs')
+        freeze_inputs(project, seed, context, work, catalogue)
+        from .observations import _record_observation_usage
+        exposed = project.scene_evidence(seed)['images']
+        _record_observation_usage(project, exposed, seed, 'agent_workspace_inputs')
+        source_guide = Path(__file__).resolve().parents[2] / 'agent/WORKSPACE.md'
+        if not source_guide.is_file():
+            from sysconfig import get_path
+            source_guide = Path(get_path('data')) / 'share/real2sim_builder/agent/WORKSPACE.md'
+        shutil.copyfile(source_guide, work / 'inputs/AGENTS.md')
+        self.previous = {
+            'context': context, 'catalogue': catalogue, 'seed_signature': seed_signature,
+            'source_revision': owner.info['source_revision'],
+            'inputs': _workspace_files(work / 'inputs'), 'attempts': 0, 'config': digest(config),
+        }
+        write(self.state_path, self.previous)
+        return True
+
+    def _resume_checkpoint(self):
+        """Check the frozen inputs and replay a durable receipt or an interrupted turn."""
+        from .candidate import source_revision_at_current_path
+
+        project, owner, previous, report = self.project, self.owner, self.previous, self.report
+        session, work = self.session, self.work
+        draft_receipt, validated_receipt = self.draft_receipt, self.validated_receipt
+        report_path, state_path = self.report_path, self.state_path
+        refit_only = self.refit_only
         if (source_revision_at_current_path(project, previous['source_revision'])
                 != source_revision_at_current_path(project, owner.info['source_revision'])
-                or previous['config'] != digest(config)):
+                or previous['config'] != digest(self.config)):
             raise ValueError('Frozen Candidate inputs/configuration changed; use a new Candidate')
         if _workspace_files(work / 'inputs') != previous['inputs']:
             raise ValueError('Immutable experiment inputs changed')
@@ -489,20 +514,20 @@ def run_workspace(project, *, candidate, config, scene_state, refit_only):
         if checkpoint:
             report['saved_draft'] = checkpoint['scene']
             report['needs'] = list(dict.fromkeys([*checkpoint['needs'], *read(report_path).get('needs', [])]))
-            if not commit.exists() and current == checkpoint['parent'] and current != checkpoint['signature']:
+            if not validated_receipt.exists() and current == checkpoint['parent'] and current != checkpoint['signature']:
                 # The receipt was published just before the atomic Candidate replacement.
                 staged = local_path(project.root, checkpoint['scene'])
                 if sha(staged) != checkpoint['scene_sha256'] or project.signature(read(staged)) != checkpoint['signature']:
                     raise ValueError('Draft checkpoint changed')
                 owner.save(read(staged))
                 current = checkpoint['signature']
-        if commit.is_file():
-            saved = read(commit)
-            if not matches_validation(saved.get('validator'), validator):
+        if validated_receipt.is_file():
+            saved = read(validated_receipt)
+            if not matches_validation(saved.get('validator'), self.validator):
                 raise ValueError('Validation code changed; the saved Scene remains available for review in a new Candidate')
             if project.signature(owner.scene) == saved['signature']:
                 report.update(saved['report'])
-                return report
+                return None
             if current not in (previous['seed_signature'], (checkpoint or {}).get('signature')):
                 raise ValueError('Candidate changed after workspace validation')
             # Validation is durable. An interrupted publication can replay it.
@@ -511,7 +536,7 @@ def run_workspace(project, *, candidate, config, scene_state, refit_only):
                 raise ValueError('Validated Scene receipt changed')
             owner.save(read(sealed))
             report.update(saved['report'])
-            return report
+            return None
         if current != (checkpoint['signature'] if checkpoint else previous['seed_signature']):
             raise ValueError('Candidate changed during its autonomous session')
         saved_locks = owner.scene.get('reconstruction_state', {}).get('alignment_locks')
@@ -533,7 +558,6 @@ def run_workspace(project, *, candidate, config, scene_state, refit_only):
                     sha(archived) == sha(owned_file(work, 'submission.json'))):
                 previous.update(submission=sha(archived), submitted_by=previous['last_attempt'])
                 write(state_path, previous)
-        reviewed = set()
         # A terminated Studio may leave an atomically written submission before it
         # could collect the turn. Offer these untrusted bytes to normal validation.
         live_file = work / 'submission.json'
@@ -548,54 +572,30 @@ def run_workspace(project, *, candidate, config, scene_state, refit_only):
                     previous.update(submission=actual, submitted_by=previous['last_attempt'], turn_pending=False)
                     shutil.copyfile(live_file, session / 'attempts' / identifier(previous['last_attempt']) / 'submission.json')
                     write(state_path, previous)
+        return seed, checkpoint, current
+
+    def _review_submissions(self, seed, checkpoint, current):
+        """Validate successive proposals against the current candidate and its evidence."""
+        from scene_contract.naming import numbered_path
+
+        from .validation import alignment_metrics
+        from .visual_evidence import record
+
+        project, owner, previous, report = self.project, self.owner, self.previous, self.report
+        root, session, work = self.root, self.session, self.work
+        report_path, state_path = self.report_path, self.state_path
+        candidate, refit_only, draft_receipt = self.candidate, self.refit_only, self.draft_receipt
+        live_file = work / 'submission.json'
+        reviewed = set()
+        baseline_results = None
+        baseline_comparison = None
         session_error = None
         comparison_cache = {}
         while True:
             if not previous.get('submission'):
-                attempt = numbered_path(session / 'attempts', 'attempt')
-                attempt.mkdir(parents=True)
-                previous['attempts'] += 1
-                previous['last_attempt'] = attempt.name
-                previous['turn_pending'] = True
-                previous['turn_input_sha'] = sha(owned_file(work, 'submission.json')) if live_file.is_file() else None
-                write(state_path, previous)
-                project.update(status='RUNNING', stage='AGENT_WORKSPACE', candidate=candidate,
-                               codex_calls=previous['attempts'], review_calls=previous.get('reviews', 0),
-                               task='Codex coding and rendering in the experiment workspace')
-                if previous['attempts'] > 1:
-                    write(work / 'continuation.json', {
-                        'previous_status': read(report_path).get('status'),
-                        'previous_error_code': read(report_path).get('error_code'),
-                        'files': list(_workspace_files(work, exclude_dirs=('inputs', 'preview'))),
-                        'latest_feedback': 'feedback.json', 'agent_notes': 'WORKLOG.md',
-                    })
-                recovery = {'recover_from_files': True} if recover_from_files else {}
-                try:
-                    _execute_session(owner, work, attempt, None, continuation=previous['attempts'] > 1, **recovery)
-                except InterruptedError:
-                    raise
-                except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
-                    if (not live_file.is_file()
-                            or sha(owned_file(work, 'submission.json')) == previous.get('turn_input_sha')):
-                        raise
-                    try:
-                        interrupted_bundle = read(live_file)
-                    except (ValueError, OSError):
-                        raise error
-                    if not isinstance(interrupted_bundle, dict) or not interrupted_bundle.get('scene'):
-                        raise
-                    session_error = error
-                    recovering_submission = True
-                recover_from_files = False
-                project.checkpoint()
-                if not (work / 'submission.json').is_file():
-                    raise ValueError('Codex finished without a Scene submission; see the recorded Agent response')
-                submission = owned_file(work, 'submission.json')
-                previous['submission'] = sha(submission)
-                previous['turn_pending'] = False
-                previous['submitted_by'] = attempt.name
-                shutil.copyfile(submission, attempt / 'submission.json')
-                write(state_path, previous)
+                interrupted = self._request_submission(live_file)
+                if interrupted is not None:
+                    session_error = interrupted
             project.checkpoint()
             submission = owned_file(work, 'submission.json')
             if sha(submission) != previous['submission']:
@@ -628,7 +628,7 @@ def run_workspace(project, *, candidate, config, scene_state, refit_only):
                 previous.pop('submission', None)
                 previous.pop('submitted_by', None)
                 write(state_path, previous)
-                return report
+                return
             reviewed.add(proposal_key)
             context = previous['context']
             project.update(status='RUNNING', stage='WORKSPACE_VALIDATION', candidate=candidate,
@@ -636,7 +636,7 @@ def run_workspace(project, *, candidate, config, scene_state, refit_only):
             validation_folder = numbered_path(session / 'validations', 'review')
             validation_folder.mkdir(parents=True)
             write(validation_folder / 'submission.json', bundle)
-            metrics = None
+            metrics = comparison = None
             report.pop('selection', None)
             report.pop('trial_comparison', None)
             selection_feedback = None
@@ -666,7 +666,7 @@ def run_workspace(project, *, candidate, config, scene_state, refit_only):
                         previous.pop('submission', None)
                         previous.pop('submitted_by', None)
                         write(state_path, previous)
-                        return report
+                        return
                     report['alignment_locks'] = draft['reconstruction_state']['alignment_locks']
                     if new_lock is not None:
                         stage = 'side_tf' if next_stage == 'wrist' else 'wrist_alignment'
@@ -677,7 +677,7 @@ def run_workspace(project, *, candidate, config, scene_state, refit_only):
                         checkpoint = _publish_draft(owner, draft_receipt, staged, draft, current, needs)
                         current = checkpoint['signature']
                         report['saved_draft'] = checkpoint['scene']
-                        refresh_evidence()
+                        self._refresh_evidence()
                         if decision in ('finish', 'needs_data') and next_stage == 'wrist':
                             report.update(status='PARTIAL_DRAFT', workspace=str(work),
                                           needs=[*needs, 'Complete Wrist optical alignment before placing objects'])
@@ -691,7 +691,7 @@ def run_workspace(project, *, candidate, config, scene_state, refit_only):
                         if session_error:
                             raise session_error
                         if report.get('status') == 'PARTIAL_DRAFT':
-                            return report
+                            return
                         continue
                 if not any(remodelable(draft, obj) and obj['visual']['type'] != 'unknown' for obj in draft['objects']):
                     raise ValueError('Submit usable visual geometry for at least one environment object')
@@ -740,7 +740,7 @@ def run_workspace(project, *, candidate, config, scene_state, refit_only):
                     previous.pop('submission', None)
                     previous.pop('submitted_by', None)
                     write(state_path, previous)
-                    return report
+                    return
                 incomplete = False
                 try:
                     validate(draft, project.root, complete=True)
@@ -813,7 +813,7 @@ def run_workspace(project, *, candidate, config, scene_state, refit_only):
                 if refit_only:
                     report['fitting_iterations'] += 1
                     write(report_path, {**report, 'status': 'RUNNING'})
-                refresh_evidence()
+                self._refresh_evidence()
                 if not scores:
                     report['needs'].append('No comparable Native observation; saved as a visual draft')
                 partial = incomplete or bool(required - rendered) or not scores
@@ -871,38 +871,8 @@ def run_workspace(project, *, candidate, config, scene_state, refit_only):
             except (ValueError, KeyError, TypeError, RuntimeError, OSError, ImportError, subprocess.SubprocessError) as error:
                 if session_error:
                     raise session_error
-                if str(error) not in report['needs']:
-                    report['needs'].append(str(error))
-                feedback = {'needs': report['needs'], 'error': str(error), 'status': 'REVISE_AND_RETRY',
-                            'review': validation_folder.name}
-                if metrics is not None:
-                    training = set(context['training_ids'])
-                    feedback['views'] = [row for row in metrics['images'] if row['image_id'] in training]
-                    if 'selection' in report:
-                        feedback['changes'] = {
-                            kind: {name: [delta for delta in rows if delta['image_id'] in training]
-                                   for name, rows in outcomes.items()}
-                            for kind, outcomes in report['selection'].get('changes', {}).items()}
-                        feedback['comparison_status'] = report['selection']['status']
-                        if selection_feedback:
-                            feedback['selection'] = selection_feedback
-                    previews = {}
-                    for row in feedback['views']:
-                        name = identifier(row['image_id'])
-                        source = comparison / 'previews' / name / 'side_by_side.png'
-                        if source.is_file():
-                            target = numbered_path(work / 'review_images', 'image', suffix='.png')
-                            target.parent.mkdir(parents=True, exist_ok=True)
-                            shutil.copyfile(source, target)
-                            previews[name] = target.relative_to(work).as_posix()
-                    feedback['comparison_images'] = previews
-                    if previews:
-                        record(owner, '04_observation_comparison', 'NOT_VERIFIED',
-                               images=[work / name for name in previews.values()],
-                               summary=f'{validation_folder.name}: Native views available for revision',
-                               details={'issues': feedback['needs'], 'image_ids': list(previews)})
-                write(validation_folder / 'feedback.json', feedback)
-                write(work / 'feedback.json', feedback)
+                self._save_review_feedback(
+                    error, validation_folder, context, metrics, comparison, selection_feedback)
                 finish_partial = decision == 'finish' and (
                     (not refit_only and checkpoint and previous.get('reviews', 0) > 0
                      and (validation_folder / 'draft.json').is_file())
@@ -913,9 +883,112 @@ def run_workspace(project, *, candidate, config, scene_state, refit_only):
                 write(state_path, previous)
                 if finish_partial:
                     report['status'] = 'PARTIAL_DRAFT'
-                    return report
+                    return
                 continue
             break
+        self._publish_review(draft, metrics, comparison=comparison, rendered=rendered,
+                             partial=partial, outputs=outputs, receipts=receipts)
+
+    def _request_submission(self, live_file):
+        """Collect an Agent turn, keeping newly written output available on execution failure."""
+        from scene_contract.naming import numbered_path
+
+        project, owner, previous = self.project, self.owner, self.previous
+        session, work, state_path = self.session, self.work, self.state_path
+        candidate, report_path = self.candidate, self.report_path
+        session_error = None
+        attempt = numbered_path(session / 'attempts', 'attempt')
+        attempt.mkdir(parents=True)
+        previous['attempts'] += 1
+        previous['last_attempt'] = attempt.name
+        previous['turn_pending'] = True
+        previous['turn_input_sha'] = sha(owned_file(work, 'submission.json')) if live_file.is_file() else None
+        write(state_path, previous)
+        project.update(status='RUNNING', stage='AGENT_WORKSPACE', candidate=candidate,
+                       codex_calls=previous['attempts'], review_calls=previous.get('reviews', 0),
+                       task='Codex coding and rendering in the experiment workspace')
+        if previous['attempts'] > 1:
+            write(work / 'continuation.json', {
+                'previous_status': read(report_path).get('status'),
+                'previous_error_code': read(report_path).get('error_code'),
+                'files': list(_workspace_files(work, exclude_dirs=('inputs', 'preview'))),
+                'latest_feedback': 'feedback.json', 'agent_notes': 'WORKLOG.md',
+            })
+        recovery = {'recover_from_files': True} if self.recover_from_files else {}
+        try:
+            _execute_session(owner, work, attempt, None, continuation=previous['attempts'] > 1, **recovery)
+        except InterruptedError:
+            raise
+        except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
+            if (not live_file.is_file()
+                    or sha(owned_file(work, 'submission.json')) == previous.get('turn_input_sha')):
+                raise
+            try:
+                interrupted_bundle = read(live_file)
+            except (ValueError, OSError):
+                raise error
+            if not isinstance(interrupted_bundle, dict) or not interrupted_bundle.get('scene'):
+                raise
+            session_error = error
+            self.recovering_submission = True
+        self.recover_from_files = False
+        project.checkpoint()
+        if not (work / 'submission.json').is_file():
+            raise ValueError('Codex finished without a Scene submission; see the recorded Agent response')
+        submission = owned_file(work, 'submission.json')
+        previous['submission'] = sha(submission)
+        previous['turn_pending'] = False
+        previous['submitted_by'] = attempt.name
+        shutil.copyfile(submission, attempt / 'submission.json')
+        write(state_path, previous)
+        return session_error
+
+    def _save_review_feedback(self, error, validation_folder, context, metrics, comparison, selection_feedback):
+        """Publish retry feedback containing only Agent-visible training views."""
+        from scene_contract.naming import numbered_path
+
+        from .visual_evidence import record
+
+        owner, work, report = self.owner, self.work, self.report
+        if str(error) not in report['needs']:
+            report['needs'].append(str(error))
+        feedback = {'needs': report['needs'], 'error': str(error), 'status': 'REVISE_AND_RETRY',
+                    'review': validation_folder.name}
+        if metrics is not None:
+            training = set(context['training_ids'])
+            feedback['views'] = [row for row in metrics['images'] if row['image_id'] in training]
+            if 'selection' in report:
+                feedback['changes'] = {
+                    kind: {name: [delta for delta in rows if delta['image_id'] in training]
+                           for name, rows in outcomes.items()}
+                    for kind, outcomes in report['selection'].get('changes', {}).items()}
+                feedback['comparison_status'] = report['selection']['status']
+                if selection_feedback:
+                    feedback['selection'] = selection_feedback
+            previews = {}
+            for row in feedback['views']:
+                name = identifier(row['image_id'])
+                source = comparison / 'previews' / name / 'side_by_side.png'
+                if source.is_file():
+                    target = numbered_path(work / 'review_images', 'image', suffix='.png')
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(source, target)
+                    previews[name] = target.relative_to(work).as_posix()
+            feedback['comparison_images'] = previews
+            if previews:
+                record(owner, '04_observation_comparison', 'NOT_VERIFIED',
+                       images=[work / name for name in previews.values()],
+                       summary=f'{validation_folder.name}: Native views available for revision',
+                       details={'issues': feedback['needs'], 'image_ids': list(previews)})
+        write(validation_folder / 'feedback.json', feedback)
+        write(work / 'feedback.json', feedback)
+
+    def _publish_review(self, draft, metrics, *, comparison, rendered, partial, outputs, receipts):
+        from .visual_evidence import record
+
+        project, owner, previous, report = self.project, self.owner, self.previous, self.report
+        root, session, work = self.root, self.session, self.work
+        state_path, validated_receipt = self.state_path, self.validated_receipt
         final = root / 'fitting/final'
         _replace_final_comparison(project, comparison, final)
         comparison = final
@@ -924,7 +997,7 @@ def run_workspace(project, *, candidate, config, scene_state, refit_only):
         # execute submitted scripts on the host during publication.
         previous['outputs'] = outputs
         write(state_path, previous)
-        write(receipts_path, receipts)
+        write(root / 'modeling/results.json', receipts)
         write(root / 'metrics.json', metrics)
         if partial:
             report.update(status='PARTIAL_DRAFT', workspace=str(work))
@@ -935,7 +1008,7 @@ def run_workspace(project, *, candidate, config, scene_state, refit_only):
             previous.pop('submission', None)
             previous.pop('submitted_by', None)
             write(state_path, previous)
-            return report
+            return
         staged = session / 'validated_scene.json'
         write(staged, draft)
         report.update(status='DRAFT_READY', modeling_calls=previous['attempts'], review_calls=previous.get('reviews', 0),
@@ -946,27 +1019,42 @@ def run_workspace(project, *, candidate, config, scene_state, refit_only):
         report['stages']['first_scene'] = {'status': 'RENDERED', 'views': len(rendered)}
         # The validated receipt precedes Candidate publication. A completed
         # submission and validation never require another online call.
-        _publish_scene_receipt(owner, commit, {'scene': staged.relative_to(project.root).as_posix(),
+        _publish_scene_receipt(owner, validated_receipt, {'scene': staged.relative_to(project.root).as_posix(),
                                'scene_sha256': sha(staged), 'signature': project.signature(draft), 'report': report,
-                               'validator': validator}, draft)
+                               'validator': self.validator}, draft)
         images = [comparison / 'previews' / name / 'side_by_side.png' for name in sorted(rendered)]
         record(owner, '03_first_scene', 'COMPLETE', images=images, files=[root / 'metrics.json'],
                summary='Native comparisons of the validated Agent Scene')
-        return report
-    except InterruptedError:
-        report.update(status='STOPPED')
-        return report
-    except (ValueError, RuntimeError, OSError, KeyError, TypeError, ImportError, subprocess.SubprocessError) as error:
+
+    def _record_failure(self, error):
+        report, previous, work, state_path = self.report, self.previous, self.work, self.state_path
         code = 'TIMEOUT' if isinstance(error, TimeoutError) else getattr(error, 'code', None)
         report.update(status='PAUSED' if code == 'USAGE_LIMIT' else 'FAILED', error=str(error),
                       error_code=code, workspace=str(work))
-        if previous.get('submission') and not recovering_submission and not (session / 'validated.json').is_file():
+        if previous.get('submission') and not self.recovering_submission and not self.validated_receipt.is_file():
             previous.pop('submission')
             previous.pop('submitted_by', None)
             write(state_path, previous)
             write(work / 'feedback.json', {'error': str(error)})
-        return report
-    finally:
+
+    def _refresh_evidence(self, *, finished=False):
+        from .visual_evidence import rebuild_index
+
+        report = self.report
+        try:
+            rebuild_index(self.root, report=report if finished else {**report, 'status': 'RUNNING'})
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            # Evidence presentation can be rebuilt without rerunning the Agent.
+            report['visual_evidence_error'] = str(error)
+        else:
+            report.pop('visual_evidence_error', None)
+
+    def _finalize_report(self):
+        from .visual_evidence import retain_fitting
+
+        project, owner, previous, report = self.project, self.owner, self.previous, self.report
+        session, validated_receipt, report_path = self.session, self.validated_receipt, self.report_path
+        candidate = self.candidate
         report.setdefault('modeling_calls', previous.get('attempts', 0))
         report.setdefault('review_calls', previous.get('reviews', 0))
         report['resume'] = {'candidate': candidate, 'available': True}
@@ -986,7 +1074,7 @@ def run_workspace(project, *, candidate, config, scene_state, refit_only):
         if report.get('status') == 'DRAFT_READY':
             try:
                 project.checkpoint()
-                receipt = read(commit)
+                receipt = read(validated_receipt)
                 selected = receipt.get('checkpoint')
                 if selected:
                     best = local_path(project.root, selected)
@@ -998,7 +1086,7 @@ def run_workspace(project, *, candidate, config, scene_state, refit_only):
                     best = retain_fitting(owner, None, report)
                     if best:
                         receipt['checkpoint'] = best.relative_to(project.root).as_posix()
-                        write(commit, receipt)
+                        write(validated_receipt, receipt)
                 if best:
                     report['selected_checkpoint'] = str(best)
             except InterruptedError:
@@ -1006,7 +1094,7 @@ def run_workspace(project, *, candidate, config, scene_state, refit_only):
             except (OSError, ValueError, KeyError, TypeError, RuntimeError) as error:
                 report.update(status='FAILED', error='Could not retain the validated checkpoint: ' + str(error),
                               error_code='CHECKPOINT_FAILED')
-        refresh_evidence(finished=True)
+        self._refresh_evidence(finished=True)
         status = report.get('status', 'FAILED')
         try:
             write(report_path, report)

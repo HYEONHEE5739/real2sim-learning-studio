@@ -17,6 +17,7 @@ _UTILITY_MOVE = ('e2a685f86dab8a37b64ae80ba1c373638d10e30da50659579ca4bc2ac33340
 # Workspace receipts already used the explicit posed Scene in alignment_metrics.
 # Restoring the calibration import only changes runs that previously failed before freezing inputs.
 _REVIEW_FIX_B = ('c9f24309318cd3f4ab2841e8a89764a7fe7be3414a4700f4cc2b3fcdd0b2292a', '4e026a2cf1a6d8c8817daa405b458ba78a059977549886d3ebd1f67d4ddea990')
+_WORKSPACE_RUN_EXTRACTION = (_REVIEW_FIX_B[1], 'fa6a87a366db0174a0a452071f69f4da067cda20579731a7dca561e039e74b0f')
 
 
 def validation_identity():
@@ -29,7 +30,7 @@ def matches_validation(recorded, current):
         return False
     if recorded == current:
         return True
-    for previous, following in (_MODULE_MOVE, _UTILITY_MOVE, _REVIEW_FIX_B):
+    for previous, following in (_MODULE_MOVE, _UTILITY_MOVE, _REVIEW_FIX_B, _WORKSPACE_RUN_EXTRACTION):
         if recorded == previous:
             recorded = following
             if recorded == current:
