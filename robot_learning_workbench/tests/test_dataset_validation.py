@@ -48,7 +48,7 @@ def test_lerobot_original_frame_indices_are_used_for_drops_and_duplicates(tmp_pa
                       {'recording': {'fps': 30, 'units': 'model_rad'}}, kind='lerobot')
     monkeypatch.setattr(curation, '_catalog', lambda source: dataset)
 
-    def chunks(episode, name, size, official):
+    def chunks(episode, name, size, official, **kwargs):
         if name not in values:
             raise validation.DataError('CURATION_FIELD_MISSING', name, 'test fixture field is not recorded')
         yield values[name]
@@ -71,7 +71,7 @@ def test_video_skew_uses_original_joint_clock_and_reports_additional_camera(tmp_
                          num_frames=3, metadata={}, media={'overhead': info})
     dataset = Catalog(tmp_path, DatasetIdentity('fixture', '0'*64), (ep,), {'recording': {'fps': 30}}, kind='lerobot')
     monkeypatch.setattr(curation, '_catalog', lambda source: dataset)
-    monkeypatch.setattr(validation, '_read', lambda episode, name, official: values.get(name))
+    monkeypatch.setattr(validation, '_read', lambda episode, name, official, group: values.get(name))
 
     row = validation.validate_dataset(dataset)['episodes'][0]['timing_coverage']
     assert row['missing_views'] == ['side', 'wrist']

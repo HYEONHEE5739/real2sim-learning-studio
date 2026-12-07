@@ -84,7 +84,7 @@ def test_ros_export_rejects_lerobot_before_reading_scene(contract, monkeypatch, 
     catalog = SimpleNamespace(episodes=[ep], execution={'scene_identity': {
         'scene_id': 'fixture', 'revision': 'v1', 'manifest_sha256': '0' * 64}})
     monkeypatch.setattr(review, 'load_catalog', lambda _: catalog)
-    monkeypatch.setattr(review, '_chunks', lambda *_: (values for values in (np.array([0., .04]),)))
+    monkeypatch.setattr(review, '_chunks', lambda *_, **__: (values for values in (np.array([0., .04]),)))
     scene = tmp_path / 'scene' / 'scene.json'
     loaded = []
 
@@ -156,7 +156,7 @@ def test_real_ros_export_uses_recorded_policy_pose_for_joints_and_tf(contract, m
         execution={'engine': 'real', 'stage': 'real_evaluation', 'scene_identity': asdict(identity),
                    'urdf_sha256': urdf_hash, 'recording': {'joint_order': contract.JOINTS, 'units': 'model_rad'}})
     monkeypatch.setattr(review, 'load_catalog', lambda _: catalog)
-    monkeypatch.setattr(review, '_chunks', lambda *_: (values for values in (times,)))
+    monkeypatch.setattr(review, '_chunks', lambda *_, **__: (values for values in (times,)))
     monkeypatch.setattr(review, '_video_frames', lambda ep, camera, start, stop: (
         (index, times[index], np.zeros((1, 1, 3), dtype=np.uint8)) for index in range(start, stop)))
     monkeypatch.setattr(export_episode, 'load_scene', lambda *_a, **_kw: package)

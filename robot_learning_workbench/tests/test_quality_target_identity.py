@@ -62,8 +62,8 @@ def test_quality_closes_pose_chunks_after_final_matched_time_row(tmp_path, monke
         segment.commit()
     streams = {}
     original = quality._chunks
-    def remember(episodes, name, size, official):
-        streams[name] = original(episodes, name, size, official)
+    def remember(episodes, name, size, official, **kwargs):
+        streams[name] = original(episodes, name, size, official, **kwargs)
         return streams[name]
     monkeypatch.setattr(quality, '_chunks', remember)
     assert quality.motion_quality(n.load_catalog(run.root))['one']['target_metric_status'] == 'AVAILABLE'

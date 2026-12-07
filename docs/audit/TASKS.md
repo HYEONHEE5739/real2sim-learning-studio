@@ -239,12 +239,14 @@
   - 매 틱 USB 식별을 유지하면서 중복 검사와 파일 해싱을 줄였다. 16환경의 안정 구간에서 진행률 `fsync`는 초당 256회에서 16회로 감소했고, Sim 프리뷰는 동일 RGB를 전달했다. [P1-04 학습 노트](STUDY_NOTES.md#p1-04--teleop-신원-검사-프리뷰-진행-기록-쓰기)
 
 ### P1-05. 데이터 I/O 최적화 ($O(N^2)$ 카탈로그 재스캔 제거, LeRobot 비디오 seek, HDF5 재오픈 제거, `quality.py` 벡터화)
-- [ ] **관련 Issue:** `PERF-006`, `PERF-007`, `PERF-015` (데이터 구간)
+- [x] **관련 Issue:** `PERF-006` (PARTIAL), `PERF-007` (ACCEPTED), `PERF-015` (ACCEPTED · 데이터 구간)
 - **수정 대상 파일:**
   - `robot_learning_workbench/src/robot_learning_workbench/data/{publication,native,lerobot,curation,review,quality,validation}.py`
 - **선행 조건:** `P0-08` 완료
 - **완료 검증 테스트:**
   - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_quality_target_identity.py --test robot_learning_workbench/tests/test_split_revision_datasets.py --test robot_learning_workbench/tests/test_validation_episode_lineage.py`
+  - 지정 테스트, 신규 회귀 9건, MuJoCo Source·워커·ROS 2 읽기 계약을 포함한 집중 테스트 96건 및 `git diff --check` 통과.
+  - 합성 발행 60건의 기존 HDF5 재열기 5,490회 → 1회. 실제 LeRobot 영상 후반 구간의 디코드 368 → 118프레임 및 PTS·통계 일치. [P1-05 학습 노트](STUDY_NOTES.md#p1-05--native-발행-lerobot-영상-탐색-품질-검사-io)
 
 ### P1-06. Real2Sim Builder 성능 최적화 (`_workspace_files` 가지치기, `codex_cli` 배치 flush, 렌더/FK/검증 캐싱, ROS 2/Scene Package 중복 읽기 제거)
 - [ ] **관련 Issue:** `PERF-008`, `PERF-009`, `PERF-010`, `PERF-016`, `PERF-018`

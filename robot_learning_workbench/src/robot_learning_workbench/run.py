@@ -537,9 +537,11 @@ def _stage_event(root,state,event):
         progress[env]=episode
         state['last_frame_progress']=now
     if kind=='episode_committed':
-        from .data.native import load_catalog,DatasetIdentity
-        dataset=load_catalog(payload['dataset_path'],expected=DatasetIdentity(**payload['dataset_identity']))
-        if not any(e.episode_id==payload['episode_id'] for e in dataset.episodes):_fail('PROTOCOL_INVALID','episode_id','not in a published Native segment')
+        from .data.publication import EpisodeCommitEvent
+        if type(event) is not EpisodeCommitEvent or not event.verified():
+            from .data.native import load_catalog,DatasetIdentity
+            dataset=load_catalog(payload['dataset_path'],expected=DatasetIdentity(**payload['dataset_identity']))
+            if not any(e.episode_id==payload['episode_id'] for e in dataset.episodes):_fail('PROTOCOL_INVALID','episode_id','not in a published Native segment')
     if kind=='status':
         from .attempt_progress import update_progress
         payload=update_progress(state,payload)

@@ -269,7 +269,7 @@ def run(plan,*,events,commands,leader=None):
             else:
                 seg.write_episode(ep,episode_id=eid,metadata={'success_source':'recording_only','saturation':command_summary(ep),'initial_snapshot':opaque,'placements':placements,'initial_state_owner':'this_source_episode','joint_correction':correction},media=media)
                 for path in media.values():Path(path).unlink()
-                seg.record_attempt(claim,status='success',episode_id=eid);seg.commit();count+=1;retry_state=None;retry=0;publish_event(owner.root,eid,events)
+                seg.record_attempt(claim,status='success',episode_id=eid);seg.commit();count+=1;retry_state=None;retry=0;publish_event(owner,eid,events)
             until=time.monotonic()+opts['reset_time_s'];control=dict(paused=False,steps=0,cancelled=False,marks=[],skipped=False,inactive=True)
             while count<opts['episodes'] and time.monotonic()<until:
                 control_commands(commands(),control,events,tick=frames,episode_id=active_id)
@@ -322,7 +322,7 @@ def run_recorded(plan,*,events,commands):
             if status=='completed':
                 segment.write_episode(ep,episode_id=eid,metadata={'success_source':'recording_only','input_kind':'recorded_target_stream','source_initial_state_reused':not bool(plan.object_order),'env_index':0,'source_lineage':{'dataset':_plain(catalog.identity),'episode_id':source.episode_id},'initial_snapshot':initial,'saturation':command_summary(ep)},media=media)
                 for path in media.values():Path(path).unlink()
-                segment.record_attempt(claim,status='success',episode_id=eid);segment.commit();count+=1;publish_event(owner.root,eid,events)
+                segment.record_attempt(claim,status='success',episode_id=eid);segment.commit();count+=1;publish_event(owner,eid,events)
             else:
                 segment.record_attempt(claim,status='cancelled' if status=='cancelled' else 'failure',diagnostics={'reason':status});segment.commit()
             if status=='cancelled':cancelled=True;break
@@ -367,7 +367,7 @@ def collect_streams(plan,owner,model,b,catalog,opts,*,events,commands):
                         segment.record_attempt(claim,status='success',episode_id=eid);count+=1
                     else:segment.record_attempt(claim,status='cancelled' if status=='cancelled' else 'failure',diagnostics={'env_index':i,'reason':status})
                     segment.commit()
-                    if status=='completed':publish_event(owner.root,eid,send)
+                    if status=='completed':publish_event(owner,eid,send)
                     cancelled|=status=='cancelled';available.append(i)
         finally:send.stop()
     if fatal is not None:raise fatal

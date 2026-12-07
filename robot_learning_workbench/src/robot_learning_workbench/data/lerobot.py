@@ -16,7 +16,7 @@ from importlib.metadata import version
 import os
 import av
 import numpy as np
-from .native import (Catalog,DatasetIdentity,NativeEpisode,DataError,load_catalog,read_array,
+from .native import (Catalog,DatasetIdentity,NativeEpisode,DataError,load_catalog,read_array,episode_group,
                      atomic_json,read_json,share_file,digest,_sync,task_object_ids)
 from .curation import select_split
 from .video import frame_seconds, parse_fps, timestamp_tolerance
@@ -204,40 +204,68 @@ def publish(dataset,output,*,checkpoint=None):
 def _video_window(info,start,stop,*,checkpoint=None):
     """Decode through the selected interval and sample official stats; never encode packets."""
     from lerobot.datasets.compute_stats import sample_indices,auto_downsample_height_width,get_feature_stats
-    period = 1 / float(parse_fps(info['fps']))
+    rate = parse_fps(info['fps'])
+    period = 1 / float(rate)
     offset = float(info.get('from_timestamp', 0.))
     if not np.isfinite(offset):
         raise DataError('DATA_INVALID', 'video', 'Finite starting PTS required')
     sampled = set(sample_indices(stop-start))
-    images = []
-    first = previous = None
-    index = 0
-    with av.open(str(info['path'])) as container:
-        tolerance = timestamp_tolerance(container.streams.video[0])
-        for frame in container.decode(video=0):
-            if checkpoint:
-                checkpoint()
-            seconds = frame_seconds(frame)
-            if seconds is None:
-                raise DataError('DATA_INVALID', 'PTS', 'Decoded frame PTS unavailable')
-            if seconds < offset - min(tolerance, period/2):
-                continue
-            if index >= start:
-                if (frame.height, frame.width, 3) != tuple(info['shape']):
-                    raise DataError('DATA_INVALID', 'video', 'Decoded frame and declared RGB shape differ')
-                if first is None:
-                    first = seconds
-                elif (seconds <= previous or abs(seconds - previous - period) > tolerance or
-                      abs(seconds - first - (index-start)*period) > tolerance):
-                    raise DataError('VIDEO_UNSUPPORTED', 'PTS', 'non-CFR selection needs an explicit timing conversion')
-                previous = seconds
-                if index-start in sampled:
-                    images.append(auto_downsample_height_width(frame.to_ndarray(format='rgb24').transpose(2,0,1)))
-            index += 1
-            if index >= stop:
-                break
-    if index < stop or first is None:
+
+    def decode(*, seek):
+        images = []
+        first = previous = None
+        index, start_pts = 0, offset
+        with av.open(str(info['path'])) as container:
+            stream = container.streams.video[0]
+            tolerance = timestamp_tolerance(stream)
+            margin = min(tolerance, period / 2)
+            if seek:
+                if (stream.average_rate != rate or stream.base_rate != rate or not stream.frames
+                        or stream.start_time is None or stream.duration is None
+                        or abs(float(stream.duration * stream.time_base) - stream.frames * period) > tolerance):
+                    return None
+                stream_start = float(stream.start_time * stream.time_base)
+                anchor = round((offset - stream_start) / period)
+                if anchor < 0 or abs(offset - stream_start - anchor * period) > margin:
+                    return None
+                index, start_pts = start, offset + start * period
+                try:
+                    container.seek(int((start_pts - margin) / float(stream.time_base)),
+                                   stream=stream, backward=True)
+                except av.error.FFmpegError:
+                    return None
+            for frame in container.decode(video=0):
+                if checkpoint:
+                    checkpoint()
+                seconds = frame_seconds(frame)
+                if seconds is None:
+                    if seek:
+                        return None
+                    raise DataError('DATA_INVALID', 'PTS', 'Decoded frame PTS unavailable')
+                if seconds < start_pts - margin and (not seek or first is None):
+                    continue
+                if index >= start:
+                    if seek and abs(seconds - (offset + index * period)) > margin:
+                        return None
+                    if (frame.height, frame.width, 3) != tuple(info['shape']):
+                        raise DataError('DATA_INVALID', 'video', 'Decoded frame and declared RGB shape differ')
+                    if first is None:
+                        first = seconds
+                    elif (seconds <= previous or abs(seconds - previous - period) > tolerance or
+                          abs(seconds - first - (index-start)*period) > tolerance):
+                        raise DataError('VIDEO_UNSUPPORTED', 'PTS', 'non-CFR selection needs an explicit timing conversion')
+                    previous = seconds
+                    if index-start in sampled:
+                        images.append(auto_downsample_height_width(frame.to_ndarray(format='rgb24').transpose(2,0,1)))
+                index += 1
+                if index >= stop:
+                    return first, previous, images
+        if seek:
+            return None
         raise DataError('DATA_INCOMPLETE', 'video', 'selected frame range missing')
+
+    selected = decode(seek=True) if offset + start * period > period else None
+    first, previous, images = selected if selected is not None else decode(seek=False)
     stats=get_feature_stats(np.stack(images),axis=(0,2,3),keepdims=True)
     stats={k:v if k=='count' else np.squeeze(v/255.,axis=0) for k,v in stats.items()}
     return first, previous + period, stats
@@ -467,6 +495,8 @@ def materialize(source: Catalog|Path|str|Sequence[Catalog|Path|str],output: Path
     try:
         from lerobot.datasets.compute_stats import compute_episode_stats
         from lerobot.datasets.utils import write_info
+        from .quality import initial_positions
+        from .validation import saturation_for_export
         videos={camera:{} for camera in cameras}
         for index,(source_catalog,ep) in enumerate(pairs):
             if checkpoint:checkpoint()
@@ -475,9 +505,16 @@ def materialize(source: Catalog|Path|str|Sequence[Catalog|Path|str],output: Path
             if set(ep.media)!=camera_ids:raise DataError('DATA_INVALID','cameras','mixed camera contracts')
             if any(parse_fps(info['fps'])!=fps or list(info['shape'])!=list(chosen[0].media[camera]['shape']) for camera,info in ep.media.items()):raise DataError('DATA_INVALID','video','mixed camera FPS/shape')
             if ep.format=='isaac_hdf5':
-                payload={key:read_array(ep,name) for key,name in mapping.items()};source_frames=np.arange(ep.start,stop);source_time=read_array(ep,'obs/timestamp').reshape(-1)
+                with episode_group(ep) as group:
+                    payload={key:read_array(ep,name,group=group) for key,name in mapping.items()}
+                    source_time=read_array(ep,'obs/timestamp',group=group).reshape(-1)
+                    initial_objects=initial_positions(source_catalog,ep,group=group)
+                    saturation=saturation_for_export(ep,group=group)
+                source_frames=np.arange(ep.start,stop)
                 source_ids=np.array([origin['episode_id']]*nframes);dataset_ids=np.array([origin['dataset_id']]*nframes);episode_uids=np.array([origin['uid']]*nframes)
             elif ep.format=='lerobot':
+                initial_objects=initial_positions(source_catalog,ep)
+                saturation=saturation_for_export(ep)
                 original=official[ep.source_root];offset=ep.metadata['dataset_from_index'];data=original.hf_dataset.with_format(None)[offset+ep.start:offset+stop]
                 payload={key:np.asarray(data[name],dtype=features[key]['dtype']) for key,name in mapping.items()}
                 source_frames=np.asarray(data.get('source.frame_index',np.arange(ep.start,stop)),dtype=np.int64)
@@ -515,14 +552,12 @@ def materialize(source: Catalog|Path|str|Sequence[Catalog|Path|str],output: Path
                 if index==0:ds.meta.update_video_info(key)
             output_id=origin['uid']+':'+origin['episode_id'] if merged else ep.episode_id
             ep_meta.update({'workbench/source_episode_id':output_id,'workbench/source_original_episode_id':str(source_ids[0]),'workbench/source_dataset_id':str(dataset_ids[0]),'workbench/source_episode_uid':str(episode_uids[0]),'workbench/source_engine':origin.get('engine') or '', 'workbench/source_parent_dataset_id':origin.get('parent') or '', 'workbench/source_native_alias':origin.get('native_alias'),'workbench/source_split':_split_name(source_catalog,ep) or '', 'workbench/source_start':ep.start,'workbench/source_stop':stop})
-            from .quality import initial_positions
-            from .validation import saturation_for_export
-            ep_meta['workbench/initial_objects_json']=json.dumps(initial_positions(source_catalog,ep),allow_nan=False)
+            ep_meta['workbench/initial_objects_json']=json.dumps(initial_objects,allow_nan=False)
             ep_meta['workbench/task_objects_json']=json.dumps(ep.metadata.get('task_objects',task_object_ids(source_catalog.execution)))
             ep_meta['workbench/source_lineage_json'] = json.dumps(ep.metadata.get('source_lineage'), allow_nan=False)
             ep_meta['workbench/lineage_stage'] = ep.metadata.get('lineage_stage') or source_catalog.execution.get('stage') or ''
             ep_meta['workbench/source_session_id'] = ep.metadata.get('source_session_id') or ep.metadata.get('session_id') or ''
-            ep_meta['workbench/saturation_json'] = json.dumps(saturation_for_export(ep), allow_nan=False)
+            ep_meta['workbench/saturation_json'] = json.dumps(saturation, allow_nan=False)
             ds.meta.save_episode(index,nframes,[task_text],stats,ep_meta)
             if checkpoint:checkpoint()
         write_info(ds.meta.info,ds.root)

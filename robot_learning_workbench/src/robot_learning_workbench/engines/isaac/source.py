@@ -273,7 +273,7 @@ def run(plan,*,events,commands,leader=None):
                 elif ep is not None:
                     segment.write_episode(ep,episode_id=eid,metadata={'success_source':'recording_only','saturation':command_summary(ep),'placements':placements,'initial_state_owner':'this_source_episode','joint_correction':correction},media=media)
                     for path in media.values():Path(path).unlink()
-                    segment.record_attempt(claim,status='success',episode_id=eid);segment.commit();count+=1;retry_state=None;retry=0;publish_event(owner.root,eid,events)
+                    segment.record_attempt(claim,status='success',episode_id=eid);segment.commit();count+=1;retry_state=None;retry=0;publish_event(owner,eid,events)
                 else:
                     for path in segment.folder.glob('*.mp4'):path.unlink()
                     segment.record_attempt(claim,status='cancelled' if status=='cancelled' else 'failure',diagnostics={'reason':status});segment.commit()
@@ -339,7 +339,7 @@ def run_recorded(plan,*,events,commands):
                 if ep is not None:
                     segment.write_episode(ep,episode_id=eid,metadata={'success_source':'recording_only','input_kind':'recorded_target_stream','source_initial_state_reused':not bool(plan.object_order),'env_index':0,'source_lineage':{'dataset':_plain(catalog.identity),'episode_id':source.episode_id},'initial_state_owner':'this_source_episode','saturation':command_summary(ep)},media=media)
                     for path in media.values():Path(path).unlink()
-                    segment.record_attempt(claim,status='success',episode_id=eid);segment.commit();count+=1;publish_event(owner.root,eid,events)
+                    segment.record_attempt(claim,status='success',episode_id=eid);segment.commit();count+=1;publish_event(owner,eid,events)
                 else:segment.record_attempt(claim,status='cancelled' if status=='cancelled' else 'failure',diagnostics={'reason':status});segment.commit()
                 if status=='cancelled':cancelled=True;break
             return StageResult('cancelled' if cancelled else 'completed',(str(owner.root),),count,{'existing_episodes':opts.get('previous_episodes',0),'added_episodes':count-opts.get('previous_episodes',0),'target_reached':count>=opts['episodes'],'attempts':len(history(owner.root))})
@@ -409,7 +409,7 @@ def collect_vector(plan,owner,env,kin,catalog,opts,*,events,commands):
                     segment.record_attempt(claim,status='success',episode_id=eid);count+=1
                 else:segment.record_attempt(claim,status='cancelled' if status=='cancelled' else 'failure',diagnostics={'env_index':i,'reason':status})
                 segment.commit()
-                if status=='completed':publish_event(owner.root,eid,send)
+                if status=='completed':publish_event(owner,eid,send)
                 cancelled|=status=='cancelled'
             if cancelled:break
     finally:abort_streams(streams,pending,cancelled=cancelled)

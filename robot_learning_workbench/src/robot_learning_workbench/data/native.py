@@ -4,7 +4,8 @@ No array serializer, Dataset index, per-Episode descriptor or legacy-format read
 Isaac Lab 2.3 EpisodeData/handler are imported only when their data API is needed.
 """
 from collections.abc import Mapping
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager, nullcontext
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 import base64
@@ -163,6 +164,10 @@ def load_catalog(path,*,expected=None):
     if (root/'meta/info.json').is_file():
         from .lerobot import lerobot_catalog
         return lerobot_catalog(root,expected=expected)
+    return _load_native_catalog(root, expected=expected)
+
+
+def _load_native_catalog(root, *, expected=None, on_segment=None):
     record=read_json(root/'run.json')
     if record.get('kind')!='native_run' or record.get('schema_version')!=1:raise DataError('SCHEMA_UNSUPPORTED','run','Native run required')
     metadata=read_json(_path(root,record['metadata_file']))
@@ -189,6 +194,8 @@ def load_catalog(path,*,expected=None):
                     p=Path(info['path'])
                     if not p.is_file() or p.stat().st_size!=info['size_bytes']:raise DataError('DATA_MISSING',str(p),'media missing/size changed')
                 rows.append(NativeEpisode(item['episode_id'],folder/'data.hdf5',key,count,item['metadata'],media,root))
+        if on_segment is not None:
+            on_segment(folder.name, meta)
     identity=DatasetIdentity(record['dataset_id'],digest({'run':{k:v for k,v in record.items() if k!='closed'},'segments':metas,'metadata':metadata}))
     if expected is not None and identity!=expected:raise DataError('INPUT_CHANGED',str(root),'Native metadata identity changed')
     return Catalog(root,identity,tuple(rows),record['execution'],metadata=metadata)
@@ -198,11 +205,21 @@ def mimic_episodes(catalog):
     return tuple(sorted(catalog.episodes,key=lambda e:e.metadata['pool_key']))
 
 
-def read_array(episode,name,*,frames=True):
+@contextmanager
+def episode_group(episode):
+    """Keep one official file open for the lifetime of a Native episode read."""
+    if episode.format != 'isaac_hdf5':
+        yield None
+        return
+    with h5py.File(episode.file, 'r') as file:
+        yield file['data/'+episode.key]
+
+
+def read_array(episode,name,*,frames=True,group=None):
     """Bounded official HDF5 hyperslab, avoiding a full Episode tensor copy for export."""
     if episode.format!='isaac_hdf5':raise DataError('DATA_INVALID','format','HDF5 array path required')
-    with h5py.File(episode.file,'r') as f:
-        d=f['data/'+episode.key+'/'+name]
+    with episode_group(episode) if group is None else nullcontext(group) as opened:
+        d=opened[name]
         return d[episode.start:episode.stop if episode.stop is not None else episode.num_frames] if frames else d[()]
 
 
@@ -238,11 +255,65 @@ class PublishedSegment:
     published:bool=True
 
 
+class _PublicationIndex:
+    """Writer-local state derived only from verified, durably published segments."""
+
+    def __init__(self, record, metadata):
+        self.dataset_id = record['dataset_id']
+        prefix = (b'{"metadata":' + encoded(metadata)
+                  + b',"run":' + encoded({k:v for k,v in record.items() if k!='closed'})
+                  + b',"segments":[')
+        self.pending = {}
+        self.hasher = hashlib.sha256(prefix)
+        self.last = None
+        self.episodes = {}
+        self.attempts = set()
+        self.outcomes = Counter()
+        self.categories = Counter()
+
+    def record_attempt(self, row):
+        if row['attempt'] in self.attempts:
+            raise DataError('DATA_INVALID','attempts','duplicate attempt history')
+        self.attempts.add(row['attempt'])
+        self.outcomes[row['status']] += 1
+        category = row.get('diagnostics', {}).get('category')
+        if category in ('initial_state_satisfied', 'action_safety_rejection'):
+            self.categories[category] += 1
+
+    def add(self, name, metadata):
+        self.pending[name] = encoded(metadata)
+        self.episodes.update((row['episode_id'], name) for row in metadata['episodes'].values())
+        for row in metadata['attempts']:
+            self.record_attempt(row)
+
+    def seal_before(self, earliest_open):
+        # Vector workers finish out of allocation order. Keep only the tail
+        # that could still change order as lower-ordinal segments finish.
+        for name in sorted(self.pending):
+            if earliest_open is not None and name >= earliest_open:
+                break
+            if self.last is not None:
+                self.hasher.update(b',')
+            self.hasher.update(self.pending.pop(name))
+            self.last = name
+
+    @property
+    def identity(self):
+        hasher = self.hasher.copy()
+        for i, name in enumerate(sorted(self.pending)):
+            if i or self.last is not None:
+                hasher.update(b',')
+            hasher.update(self.pending[name])
+        hasher.update(b']}')
+        return DatasetIdentity(self.dataset_id, hasher.hexdigest())
+
+
 class NativeRun:
     """Own the lifetime of immutable official files, not an Episode serialization API."""
     def __init__(self,output,execution,*,metadata=None,append=False):
         import fcntl
         self.root=Path(output).resolve();self.execution=read_execution=plain(execution)
+        self._publications = None
         if execution.get('stage') not in ('source','annotation','datagen','simulation_evaluation','real_evaluation','teleoperation'):raise DataError('DATA_INVALID','execution.stage','recording stage required')
         if append:
             self._append_existing(metadata)
@@ -263,6 +334,17 @@ class NativeRun:
             self._lock.close()
             raise
         self._pending=[];self._ordinal=0;self._episode_ordinal=0;self._episode_ids=set();self._closed=False
+
+    def publication_index(self):
+        if self._publications is None:
+            index = _PublicationIndex(self.record, self.metadata)
+            _load_native_catalog(self.root, on_segment=index.add)
+            for row in _interrupted_attempts(self.root):
+                index.record_attempt(row)
+            self._publications = index
+        first_open = min((Path(segment.claim['target']).name for segment in self._pending), default=None)
+        self._publications.seal_before(first_open)
+        return self._publications
 
     def _append_existing(self,metadata):
         """Explicit same-path continuation; never reopen a published HDF5 file."""
@@ -418,7 +500,12 @@ class NativeSegment:
                        {camera:{**info,'path':str(target/info['path'])} for camera,info in row['media'].items()},self.owner.root) for key,row in self.rows.items())
             self.result=PublishedSegment(target,refs)
             self.owner._pending.remove(self)
-        except BaseException:self.failed=True;raise
+            if self.owner._publications is not None:
+                self.owner._publications.add(target.name, metadata)
+        except BaseException:
+            self.failed = True
+            self.owner._publications = None
+            raise
         if callback := getattr(self.owner, 'attempt_published', None):
             for row in self.attempts:
                 callback(row)
@@ -475,12 +562,17 @@ def _inactive(root):
 def history(root):
     root=Path(root);rows=[]
     for path in sorted((root/'segments').glob('*/segment.json.gz')):rows.extend(read_json(path)['attempts'])
-    for path in sorted((root/'attempts').glob('*.json')):
-        row=read_json(path)
-        if row.get('state')=='interrupted_unknown':rows.append({**row,'status':'interrupted_unknown'})
+    rows.extend(_interrupted_attempts(root))
     numbers=[row['attempt'] for row in rows]
     if len(set(numbers))!=len(numbers):raise DataError('DATA_INVALID','attempts','duplicate attempt history')
     return sorted(rows,key=lambda row:row['attempt'])
+
+
+def _interrupted_attempts(root):
+    for path in sorted((root/'attempts').glob('*.json')):
+        row=read_json(path)
+        if row.get('state')=='interrupted_unknown':
+            yield {**row,'status':'interrupted_unknown'}
 
 
 def recover(root,*,acknowledge_interrupted=False):

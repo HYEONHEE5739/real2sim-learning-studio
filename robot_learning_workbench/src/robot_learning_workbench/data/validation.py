@@ -2,13 +2,13 @@
 import numpy as np
 
 from .curation import _chunks, _field_semantics, select_split
-from .native import DataError, read_array
+from .native import DataError, episode_group, read_array
 from .video import frame_seconds, parse_fps
 
 
-def _read(episode, name, official):
+def _read(episode, name, official, group):
     try:
-        return np.concatenate(list(_chunks((episode,), name, 4096, official)))
+        return np.concatenate(list(_chunks((episode,), name, 4096, official, group=group)))
     except DataError as error:
         if error.code == 'CURATION_FIELD_MISSING':
             return None
@@ -34,11 +34,11 @@ def recorded_saturation(episode, mask=None):
     return None
 
 
-def saturation_for_export(episode):
+def saturation_for_export(episode, *, group=None):
     mask = None
     if episode.format == 'isaac_hdf5':
         try:
-            mask = read_array(episode, 'commands/saturation_mask')
+            mask = read_array(episode, 'commands/saturation_mask', group=group)
         except KeyError:
             pass  # Optional in historical Native recordings.
     return recorded_saturation(episode, mask)
@@ -95,7 +95,7 @@ def _video_clock(info, start, count, timestamps):
                 off_grid_frames=off_grid, missing_pts=missing_pts, video_to_joint_clock_skew_ms=_distribution(skew))
 
 
-def _episode_report(catalog, episode, official, *, inspect_video, velocity_jump):
+def _episode_report(catalog, episode, official, *, group, inspect_video, velocity_jump):
     native = episode.format == 'isaac_hdf5'
     clock_field, state_field, command_field = (('obs/timestamp', 'obs/policy/joint_pos', 'joint_targets')
                                                if native else ('timestamp', 'observation.state', 'action'))
@@ -103,7 +103,7 @@ def _episode_report(catalog, episode, official, *, inspect_video, velocity_jump)
     measured, missing_fields, bad_shapes, nonfinite = {}, [], {}, {}
 
     def read(field, width, *, optional=False):
-        values = _read(episode, field, official)
+        values = _read(episode, field, official, group)
         if values is None:
             if not optional:
                 missing_fields.append(field)
@@ -193,8 +193,9 @@ def validate_dataset(source, *, split=None, inspect_video=True, velocity_jump_ra
     rows, official = [], {}
     for episode in select_split(catalog, split):
         try:
-            rows.append(_episode_report(catalog, episode, official, inspect_video=inspect_video,
-                                        velocity_jump=velocity_jump_rad_s))
+            with episode_group(episode) as group:
+                rows.append(_episode_report(catalog, episode, official, group=group, inspect_video=inspect_video,
+                                            velocity_jump=velocity_jump_rad_s))
         except (OSError, ValueError, KeyError) as error:
             rows.append(dict(episode_id=episode.selection_id or episode.episode_id,
                              frames=(episode.num_frames if episode.stop is None else episode.stop)-episode.start,

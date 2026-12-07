@@ -1,10 +1,10 @@
 """Permanent selections of Native data. No payload copy and no implicit unexclude."""
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import asdict,replace
 from pathlib import Path
 import os
 import uuid
-from .native import Catalog,DatasetIdentity,DataError,atomic_json,read_json,digest,load_catalog
+from .native import Catalog,DatasetIdentity,DataError,atomic_json,read_json,digest,load_catalog,episode_group
 
 EVALUATION_STAGES = {'simulation_evaluation': 'Sim Eval', 'real_evaluation': 'Real Eval'}
 
@@ -172,7 +172,9 @@ def export_native(source,output,*,split=None,segment_episodes=10):
 
 
 def _catalog(source):
-    catalog=source if isinstance(source,Catalog) else load_catalog(source)
+    if not isinstance(source, Catalog):
+        return load_catalog(source)
+    catalog=source
     if catalog.kind=='curated':return load_curation(catalog.root,expected=catalog.identity,relocations=(catalog.metadata or {}).get('resolved_relocations'))
     return load_catalog(catalog.root,expected=catalog.identity)
 
@@ -280,19 +282,18 @@ def _field_semantics(catalog,name):
     return dict(unit=unit,phase=phase,frame=frame,joint_order=joints)
 
 
-def _chunks(episodes,name,size,official):
+def _chunks(episodes,name,size,official,*,group=None):
     """Bounded HDF5 hyperslabs or official HF row slices, preserving raw dtype.
 
     https://docs.h5py.org/en/stable/high/dataset.html#reading-writing-data
     """
-    import h5py,numpy as np
+    import numpy as np
     for ep in episodes:
         stop=ep.num_frames if ep.stop is None else ep.stop
         if ep.format=='isaac_hdf5':
-            with h5py.File(ep.file,'r') as file:
-                key='data/'+ep.key+'/'+name
-                if key not in file:raise DataError('CURATION_FIELD_MISSING',name,'Field not recorded in '+ep.episode_id)
-                data=file[key]
+            with episode_group(ep) if group is None else nullcontext(group) as opened:
+                if name not in opened:raise DataError('CURATION_FIELD_MISSING',name,'Field not recorded in '+ep.episode_id)
+                data=opened[name]
                 if not data.shape or data.shape[0]!=ep.num_frames:raise DataError('CURATION_INVALID',name,'Not an aligned time-series field')
                 for start in range(ep.start,stop,size):yield data[start:min(start+size,stop)]
         else:
@@ -427,10 +428,11 @@ def review_frame(source,selection_id,frame,*,cameras=None,fields=None):
     if type(frame) is not int or not 0<=frame<stop-ep.start:raise DataError('CURATION_INVALID','frame','Selection-relative frame outside half-open range')
     index=ep.start+frame;single=replace(ep,start=index,stop=index+1)
     fields=fields if fields is not None else ('observation.state','action') if ep.format=='lerobot' else ('obs/policy/joint_pos','joint_targets')
-    values = {}
-    for name in fields:
-        with closing(_chunks((single,), name, 1, {})) as chunks:
-            values[name] = next(chunks)[0].copy()
+    values, official = {}, {}
+    with episode_group(single) as group:
+        for name in fields:
+            with closing(_chunks((single,), name, 1, official, group=group)) as chunks:
+                values[name] = next(chunks)[0].copy()
     cameras=tuple(ep.media) if cameras is None else tuple(cameras);rgb={};pts={}
     for name in cameras:
         with closing(_video_frames(ep, name, index, index+1)) as frames:
