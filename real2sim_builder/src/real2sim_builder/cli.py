@@ -76,7 +76,7 @@ def main(argv=None):
     if args.command=='replay-actions':
         from .export import verify_package
         from .files import sha
-        from robot_learning_workbench.engines.mujoco.annotation import replay_action_trace
+        from .native_mujoco.replay import replay_action_trace
         package=verify_package(args.package)
         settings=read(package.root/'execution_profiles.json').get('mujoco',{}).get('physics')
         if settings is None:

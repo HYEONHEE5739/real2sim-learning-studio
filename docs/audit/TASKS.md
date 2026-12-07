@@ -277,7 +277,7 @@
 ## P2 — 점진적 모듈화 · 중복 제거 (`ARCH-*`)
 
 ### P2-01. `real2sim_builder` ↔ `robot_learning_workbench` 양방향 순환 의존성 해소
-- [ ] **관련 Issue:** `ARCH-001`
+- [x] **관련 Issue:** `ARCH-001`
 - **수정 대상 파일:**
   - `scene_contract/src/scene_contract/` (신규 소형 계약 모듈: SO-101 `JOINTS`, URDF 해석, P2 `EffectiveJointCalibration`/`GravityTorques`/`PrecisionMapper` 순수 수학 이관)
   - `robot_learning_workbench/src/robot_learning_workbench/robot/{calibration,effective_profile}.py` (하위 호환 re-export 유지)
@@ -285,7 +285,10 @@
 - **선행 조건:** `P0-04`, `P0-06`, `P0-07` 완료
 - **완료 검증 테스트:**
   - AST 정적 검사로 `real2sim_builder -> robot_learning_workbench` import 0건 확인
-  - `python3 .agents/skills/verify-real2sim/scripts/check.py --quick agent-reconstruction --quick native-export --test scene_contract/tests/test_scene_package.py --test robot_learning_workbench/tests/test_pipeline_effective_calibration.py`
+  - `python3 .agents/skills/verify-real2sim/scripts/check.py agent-reconstruction`
+  - `python3 .agents/skills/verify-real2sim/scripts/check.py native-export`
+  - `python3 .agents/skills/verify-real2sim/scripts/check.py --test scene_contract/tests/test_scene_package.py --test robot_learning_workbench/tests/test_pipeline_effective_calibration.py`
+  - 역방향 import 25 → 0건. 신규 회귀 7건 포함 집중 테스트 298건 통과와 로컬 B-10 샘플 부재 1건 스킵. Agent QUICK 24건, Native Export QUICK 2건 및 Native 파서 2건 통과. [P2-01 학습 노트](STUDY_NOTES.md#p2-01--builder와-workbench의-패키지-의존성-분리)
 
 ### P2-02. MuJoCo ↔ Isaac 공통 단계 헬퍼 추출로 엔진 패리티 구조화
 - [ ] **관련 Issue:** `ARCH-002`

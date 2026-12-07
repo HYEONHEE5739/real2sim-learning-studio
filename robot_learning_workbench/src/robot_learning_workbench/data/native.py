@@ -19,6 +19,8 @@ import uuid
 import h5py
 import numpy as np
 
+from scene_contract.atomic import sync_directory as _sync, write_atomic_bytes
+
 
 class DataError(ValueError):
     def __init__(self,code,field,reason,effect='not_started'):
@@ -78,24 +80,10 @@ def read_json(path):
     except (OSError,ValueError) as exc:raise DataError('DATA_INVALID',str(path),str(exc)) from exc
 
 
-def _sync(directory):
-    fd=os.open(directory,os.O_RDONLY)
-    try:os.fsync(fd)
-    finally:os.close(fd)
-
-
 def atomic_json(path,value,*,exclusive=False):
     path=Path(path);raw=encoded(value)
     if path.suffix=='.gz':raw=gzip.compress(raw,mtime=0)
-    if exclusive:
-        with path.open('xb') as f:f.write(raw);f.flush();os.fsync(f.fileno())
-    else:
-        tmp=path.with_name(path.name+'.'+uuid.uuid4().hex+'.tmp')
-        try:
-            with tmp.open('xb') as f:f.write(raw);f.flush();os.fsync(f.fileno())
-            os.replace(tmp,path)
-        finally:tmp.unlink(missing_ok=True)
-    _sync(path.parent)
+    write_atomic_bytes(path,raw,exclusive=exclusive)
 
 
 def _id(value):
@@ -621,6 +609,12 @@ def _validate_continuation(catalog,execution,*,allow_producer_update=False):
             result['workflow_code']={k:v for k,v in result['workflow_code'].items() if Path(k).name not in orchestration and '/ui/'not in str(k)}
         return result
     before=semantic_core(old);after=semantic_core(execution)
+    if 'workflow_code' in before and 'workflow_code' in after:
+        from .workflow_migration import same_workflow_after_package_split
+
+        if same_workflow_after_package_split(before['workflow_code'], after['workflow_code']):
+            # Only compare through the known move. Persist both actual producer identities.
+            before['workflow_code'] = after['workflow_code']
     # Historical Source runners only executed Placement declarations. Unused
     # registry modules used to be hashed too; dropping those does not change
     # an identical declared placement whose actual module bytes still match.

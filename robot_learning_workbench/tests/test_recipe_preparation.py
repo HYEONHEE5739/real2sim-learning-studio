@@ -303,3 +303,19 @@ def test_workflow_inputs_pin_attempt_progress_and_mimic_reference(tmp_path, scen
     with pytest.raises(r.RecipeError, match='Task code changed') as exc:
         r.verify_prepared_inputs(before)
     assert exc.value.code == 'INPUT_CHANGED'
+
+
+@pytest.mark.parametrize('shared_source', ['real2sim_builder/native_mujoco/model.py', 'scene_contract/so101.py'])
+def test_workflow_identity_freezes_moved_implementation(tmp_path, scene, monkeypatch, shared_source):
+    doc = source_doc(tmp_path)
+    before = r.prepare_recipe(doc, scene=scene, tasks=registry(), inputs={})
+    files = before.effective_settings['code_files']
+    changed = next(Path(path) for path in files if path.endswith('/' + shared_source))
+    assert r.workflow_sources(files)[shared_source] == r._sha(changed.read_bytes())
+
+    read_bytes = Path.read_bytes
+    monkeypatch.setattr(Path, 'read_bytes', lambda path: read_bytes(path) + (b'\n' if path == changed else b''))
+    with pytest.raises(r.RecipeError, match='Task code changed'):
+        r.verify_prepared_inputs(before)
+    after = r.prepare_recipe(doc, scene=scene, tasks=registry(), inputs={})
+    assert after.code_identity != before.code_identity

@@ -37,7 +37,7 @@ def origin(node):
     return t
 
 def robot_xml(urdf, base_pose, finger_convex, contact_pads, *, pose_only=False):
-    from robot_learning_workbench.robot.calibration import JOINTS
+    from scene_contract.so101 import JOINTS
 
     # The selected URDF already contains the baked Geometry residual.
     offsets = dict.fromkeys(JOINTS, 0.)
@@ -171,7 +171,7 @@ def apply_visual_gamma(root, gamma):
 
 
 def _collision_inputs(package):
-    from robot_learning_workbench.robot.calibration import package_asset
+    from scene_contract.so101 import package_asset
 
     binding=package.scene['robot'].get('collision');result={}
     if not binding:return {'finger_convex_parts':None,'contact_pads':{'schema':'so101.usd-contact-pads/1','pads':[]}}
@@ -243,7 +243,7 @@ def _apply_revision_lighting(output, authored, width, height):
 
 def assemble_scene_xml(scene, cfg, *, projection_adapter=False, pose_only=False, legacy_state=True):
     """Author Native MJCF at export time or load a pre-modular Scene."""
-    from robot_learning_workbench.robot.calibration import execution_urdf, mujoco_dynamics_urdf, package_asset
+    from scene_contract.so101 import execution_urdf, mujoco_dynamics_urdf, package_asset
 
     canonical=json.loads(package_asset(scene,'authored_scene.json').read_text())if (scene.root/'authored_scene.json').is_file()else json.loads(package_asset(scene,'provenance.json').read_text())['original_scene']
     objects={obj['id']:obj for obj in canonical['objects']};frames=scene.scene['frames']

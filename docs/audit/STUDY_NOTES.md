@@ -1030,3 +1030,56 @@ Capture 여러 건이 같은 출발 Revision을 쓰면 검증한 Package와 Rig�
 **Q. 3D 배치에서 휠 응답을 부드럽게 만들면서 동작을 유지한 방법은 무엇인가요?**
 
 “워커가 이미 렌더링 중이면 이어서 들어온 휠 입력을 같은 요청에 담았습니다. 워커는 각 입력을 원래 순서대로 적용하고 마지막 화면을 한 번 반환합니다. 줌 제한에 걸린 상태에서 스크롤 방향이 바뀌어도 같은 결과가 나오고, 뷰 전환 뒤의 휠 입력까지 앞선 요청에 섞이지 않습니다.”
+
+## P2-01 — Builder와 Workbench의 패키지 의존성 분리
+
+### 1. 구현 상세
+
+- `scene_contract/so101.py`가 SO-101 관절 순서, URDF 해석, Encoder Precision 매핑, 보정 모델 검증을 제공한다. 순서는 `shoulder_pan → shoulder_lift → elbow_flex → wrist_flex → wrist_roll → gripper`다. 모터의 homed count와 관절 위치 `model rad` 변환은 같은 `PrecisionMapper`에서 수행한다.
+- `scene_contract/effective_calibration.py`는 장치 보정 프로필의 검증과 Sim 관절 보정을 수행한다. NumPy로 5축 스케일·오프셋과 필요 시 중력 처짐을 계산하고, 그리퍼 축은 측정값을 전달한다. `GravityTorques`가 필요할 때 MuJoCo를 로드하고 전용 `MjData`에서 속도 0인 기준 중력 토크를 계산한다. 역변환은 기존 관절 한계와 수렴 기준을 적용한다.
+- Builder의 `device_calibration.py`는 장치에 등록된 파일과 Side 렌즈 정보를 해석한다. `native_mujoco/`는 출판된 MJCF 컴파일과 초기 상태 복원·Offline Action Trace 재생을 맡는다. `native_isaac.py`는 OpenUSD에서 실행 입력을 확인한다. 장치 연결과 Isaac Lab 실행 루프는 Workbench에서 처리한다.
+- 기존 `robot_learning_workbench.robot.calibration`, `robot_learning_workbench.robot.effective_profile` 및 엔진 모듈의 import 경로는 같은 클래스·함수를 다시 제공한다. Refit 위젯은 비동기 목록 조회에 필요한 Qt 백엔드 작업을 호스트에서 전달받는다.
+- 관절 프로필 JSON과 Native 레코드의 파일 쓰기는 동일한 바이트 표현을 사용한다. `scene_contract/atomic.py`가 파일 `fsync`, `os.replace`, 상위 디렉터리 `fsync`의 순서를 처리한다.
+
+### 2. 현상과 독립 판정
+
+**ARCH-001 · ACCEPTED.** 이전 커밋에서 Builder가 Workbench를 읽는 import가 AST 기준 25건이었다. Builder를 독립 설치하면 Markerless 보정, Agent의 Python 런타임 구성, Native Export 검사에서 상위 앱의 설치가 필요했다. Workbench도 Scene 작성·패키지 규칙을 Builder에서 사용하므로 역방향 의존성이 두 패키지를 연결하고 있었다.
+
+수정 후 Builder와 Scene Contract에서 상위 패키지 import가 0건이다. Workbench import를 강제로 차단한 프로세스에서 실제 MuJoCo Pose/Physics 프로필을 발행하고 `replay-actions`가 40개 물리 스텝을 완료했다. USD와 MJCF는 설치된 Native 파서로 검증했다. 실물 제어를 사용하는 검증은 오프라인 대역을 사용했다.
+
+추가 Builder UI 점검에서 `test_ui_does_not_hide_corrupt_reload_or_overwrite_existing_export`의 상태 로그 기대값이 기존 `d91712f`에서도 같은 곳에서 실패했다. 이 태스크는 패키지 이동과 실행 계약을 다룬다.
+
+기준 재현에서 임시 Fixture로 생긴 하드링크 14개를 각각 독립 복사본으로 분리했다. 공유 inode 14개의 변경 시각 흔적이 252개 경로에 남았다. 원본 경로·크기·수정 시각·링크 수를 복구·비교했고, 분리 전후 대응 원본 SHA-256이 일치했다. 이후 집중 검증에서는 사용자 워크스페이스를 읽기 전용으로 마운트했다.
+
+### 3. 설계 의도와 트레이드오프
+
+- 여러 앱에서 똑같이 읽어야 하는 모델 라디안·검증 규칙은 Scene Contract가 소유한다. OpenCV 무왜곡 설정과 Native 형상 컴파일은 Builder에 두어 계약 패키지의 import가 Qt와 엔진을 초기화하지 않게 했다.
+- 일부 함수가 옮겨진 뒤에도 이전 import를 호출하면 같은 구현이 사용된다. 사용자 설정, JSON 필드, URDF, Calibration ID의 전달 방식이 그대로 이어진다.
+- Prepare는 기존 경로와 함께 새 구현 파일의 SHA-256을 고정한다. 실행 전에 Calibration과 모델 파일뿐 아니라 코드를 검증하는 목적을 보존하기 위해서다.
+- 기존 데이터의 이어 수집은 이 이관 전후의 정확한 코드 지문쌍만 동등하게 처리한다. 저장된 Producer 기록에는 각 실행의 실제 지문을 남기고, 다른 코드 변경이나 모델·보정 차이는 기존 검증을 거친다.
+
+### 4. 변경 전과 후의 흐름
+
+| 경로 | 변경 전 | 변경 후 |
+| --- | --- | --- |
+| 관절 보정 | Builder → Workbench Precision → Builder 모델·렌즈 | Builder / Workbench → Scene Contract 매핑·보정 |
+| Native Export·검증 | Builder → Workbench 엔진 → Builder MJCF 구성 | Builder → Native 컴파일·선언 검사 → Package 및 실행 프로필 |
+| 기존 데이터와 코드 지문 | 저장된 경로·SHA 비교 → 변경 시 이어 수집 차단 | 이전과 새 지문 확인 → 이관이 증명된 경우에 한해 계속 → 실제 Producer 지문 보존 |
+| Refit UI | Builder 위젯 → Workbench 작업 모듈 import | Workbench가 조회 작업 전달 → Builder 위젯에 결과 반영 |
+
+### 5. 핵심 개념
+
+- **순환 의존성** — 두 패키지가 서로의 정의를 먼저 필요로 하는 구조다. 이 프로젝트에서는 공통 관절 계약의 소유 위치를 바꿔 Builder를 독립 실행할 수 있게 했다.
+- **공용 계약** — 장치, 시뮬레이터, 데이터가 동일하게 해석해야 하는 순서와 단위다. 여기서는 6축 이름·`model rad`와 장치 Precision의 연결을 말한다.
+- **재노출** — 이전 모듈 경로에서도 옮긴 동일 함수나 클래스에 접근하게 하는 방법이다. 기존 호출과 저장된 모델의 로딩 경로에 쓰인다.
+- **코드 지문** — 파일 바이트의 SHA-256 값이다. Prepare 이후 런타임 구현이 바뀌었는지 검사하고, 어떤 코드가 데모를 만들었는지 따로 기록한다.
+
+### 6. 면접 예상 질문과 30초 답변
+
+**Q. 패키지를 분리하면서 관절 보정 결과가 달라지지 않게 어떻게 했나요?**
+
+“관절 순서와 Precision 매핑, 중력 보정 계산을 하나의 공용 패키지로 옮겼습니다. 기존 Workbench import도 같은 객체를 가리킵니다. Builder에서 Workbench 없이 Native 모델을 발행하고 기록된 명령을 재생했으며, 별도의 보정 테스트로 기존 매핑과 적용값을 대조했습니다.”
+
+**Q. 코드 파일이 이동했는데 기존 데모에 이어 쓸 수 있나요?**
+
+“데모에는 실행 코드의 SHA가 들어 있습니다. 기존 비교를 그대로 두면 파일 경로를 옮긴 것만으로 연결이 끊기기 때문에, 검증한 이관 전후 지문만 좁게 허용했습니다. 새 데이터에는 새로운 지문을 쓰고 기존 데모에는 원래 지문을 남깁니다. 모델이나 보정이 달라지면 이어 쓰기가 차단됩니다.”

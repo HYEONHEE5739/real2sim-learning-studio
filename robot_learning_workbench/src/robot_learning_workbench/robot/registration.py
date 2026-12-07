@@ -69,13 +69,10 @@ def bind_configuration(project,path,workspace):
             write(project.root/'project.yaml',info)
 
 
-def bound_configuration(project,workspace):
-    from real2sim_builder.project import Project
-    project=Project(project,read_only=True);binding=project.info.get('device_configuration')
-    if not binding:return None
-    path=(project.root/binding['path']).resolve();workspace=Path(workspace).resolve()
-    if not path.is_relative_to(workspace/'devices')or not path.is_file()or file_sha256(path)!=binding['sha256']:raise ValueError('Bound device configuration missing or changed; review and bind again')
-    return path
+def bound_configuration(project, workspace):
+    from real2sim_builder.project import bound_configuration as resolve
+
+    return resolve(project, workspace)
 
 
 def catalog_configurations(workspace, *, check_inputs=True):

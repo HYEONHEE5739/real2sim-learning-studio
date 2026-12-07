@@ -1,6 +1,8 @@
 """Explicit device configuration binding; construction does not connect/activate."""
 from pathlib import Path
 from typing import TYPE_CHECKING
+
+from scene_contract.so101 import execution_command_bounds as execution_command_bounds
 if TYPE_CHECKING:
     from ..recipe import PreparedRun
     from .devices import Follower,Leader
@@ -169,14 +171,3 @@ def follower_command(package, observation, calibration_id=None):
     if len(matches) != 1:
         raise ValueError('Expected one matching six-axis Follower device_command Calibration for this observation mapping and URDF')
     return matches[0]
-
-
-def execution_command_bounds(mapper, bounds):
-    """Require reviewed references and a single reversible motor interval per axis."""
-    from .calibration import JOINTS
-
-    joints = mapper.profile['joints']
-    if set(joints) != set(JOINTS) or any(joint['status'] not in ('REVIEWED_MANUAL', 'VALIDATED_MANUAL')
-                                         for joint in joints.values()):
-        raise ValueError('Command calibration needs reviewed references for all six joints')
-    return mapper.command_limits(bounds)

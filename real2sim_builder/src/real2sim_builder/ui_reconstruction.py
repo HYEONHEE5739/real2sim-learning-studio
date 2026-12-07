@@ -575,7 +575,7 @@ class ReconstructionDialog(QDialog):
     def start_cli(self,args):
         env=QProcessEnvironment.systemEnvironment();root=Path(__file__).absolute().parents[1]
         repository=root.parent.parent
-        paths=[str(root),str(repository/'scene_contract/src'),str(repository/'robot_learning_workbench/src')]
+        paths=[str(root),str(repository/'scene_contract/src')]
         env.insert('PYTHONPATH',os.pathsep.join(paths));env.remove('PYTHONHOME');env.insert('PYTHONNOUSERSITE','1');env.insert('PYTHONDONTWRITEBYTECODE','1')
         env.insert('REAL2SIM_CODEX_HOME',codex_cli.environment()['CODEX_HOME'])
         env.insert('REAL2SIM_CODEX_MODEL',self.model.currentText());env.insert('REAL2SIM_CODEX_EFFORT',self.effort.currentData()or'')

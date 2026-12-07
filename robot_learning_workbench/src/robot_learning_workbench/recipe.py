@@ -705,6 +705,38 @@ def prepare_recipe(doc,*,scene=None,tasks=None,inputs=None):
         code_names.extend(path.relative_to(code_root).as_posix()
                           for path in sorted((code_root / 'generation/reference').glob('*.py')))
     code_files={str(p):_sha(p.read_bytes()) for name in code_names if (p:=code_root/name).is_file()}
+    # Pin the implementations behind the compatibility imports as well.
+    from scene_contract import atomic
+    contract_root = Path(atomic.__file__).parent
+    shared_names = ['atomic.py']
+    if 'robot/calibration.py' in code_names:
+        shared_names.append('so101.py')
+    if 'robot/control.py' in code_names:
+        shared_names.append('joint_targets.py')
+    if 'robot/effective_profile.py' in code_names or spec.stage == 'paired_session':
+        shared_names.extend(('so101.py', 'effective_calibration.py'))
+    for name in dict.fromkeys(shared_names):
+        p = contract_root / name
+        code_files[str(p)] = _sha(p.read_bytes())
+    builder_names = []
+    if 'engines/mujoco/model.py' in code_names:
+        builder_names.extend(('native_mujoco/model.py', 'native_mujoco/state.py',
+                              'native_mujoco/control.py', 'exporters/mjcf_articulation.py'))
+    if 'engines/isaac/env_cfg.py' in code_names:
+        builder_names.append('native_isaac.py')
+    if 'robot/registration.py' in code_names:
+        builder_names.append('project.py')
+    if 'robot/effective_profile.py' in code_names or spec.stage == 'paired_session':
+        builder_names.append('device_calibration.py')
+    if builder_names:
+        from importlib.util import find_spec
+
+        builder_spec = find_spec('real2sim_builder')
+        if builder_spec is not None:
+            builder_root = Path(builder_spec.origin).parent
+            for name in builder_names:
+                p = builder_root / name
+                code_files[str(p)] = _sha(p.read_bytes())
     if spec.stage in _SIM or spec.stage=='paired_session':
         from scene_contract import objects as object_membership
         p=Path(object_membership.__file__);code_files[str(p)]=_sha(p.read_bytes())

@@ -359,6 +359,7 @@ from real2sim_builder.files import read
 from real2sim_builder.project import Project
 from real2sim_builder.ui_refit_inputs import RefitInputs
 from robot_learning_workbench.ui.pipeline_settings import PipelineSettings
+from robot_learning_workbench.ui.jobs import BackendJob
 from robot_learning_workbench.ui.snapshot_table import SnapshotTable
 
 def until(condition):
@@ -370,7 +371,8 @@ def until(condition):
 fixture = read(root/'ui-fixture.json')
 table = SnapshotTable(paired=True)
 table.insertColumn(table.columnCount())
-refit = RefitInputs(Project(fixture['project'], read_only=True), fixture['source'], [], table, python=backend)
+refit = RefitInputs(Project(fixture['project'], read_only=True), fixture['source'], [], table,
+                    catalog_job=BackendJob(backend))
 refit.change_source()
 assert refit.identity is None and refit.loading
 until(lambda:not refit.loading)

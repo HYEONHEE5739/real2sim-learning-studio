@@ -7,25 +7,27 @@ from PyQt6.QtWidgets import (QCheckBox, QComboBox, QHeaderView, QLabel, QPlainTe
                              QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
 from .refit_catalog import capture_catalog
+from .ui_images import thumbnail
 
 
 class RefitInputs(QWidget):
+    """Edit Refit selections, with an optional Qt job supplied by the host UI."""
+
     catalog_ready = pyqtSignal(str)
 
-    def __init__(self, project, source, options, table, parent=None, *, python=None):
+    def __init__(self, project, source, options, table, parent=None, *, catalog_job=None):
         super().__init__(parent)
         self.project = project
         self.current = table
         self.identity = None
         self.catalog_source = None
-        self.job = None
+        self.job = catalog_job
         self.loading = False
         self.pending_catalog = None
         self.active_catalog = None
         self._archive_rows = []
-        if python is not None:
-            from robot_learning_workbench.ui.jobs import BackendJob
-            self.job = BackendJob(python, self)
+        if self.job is not None:
+            self.job.setParent(self)
             self.job.finished.connect(self.catalog_received)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -152,8 +154,6 @@ class RefitInputs(QWidget):
 
     @staticmethod
     def _cells(table, row, start, text, paths, cameras):
-        from robot_learning_workbench.ui.snapshot_table import thumbnail
-
         for offset, label in enumerate(text):
             table.setItem(row, start + offset, QTableWidgetItem(str(label)))
         for offset, camera in enumerate(cameras):

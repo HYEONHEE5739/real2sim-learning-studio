@@ -491,8 +491,8 @@ class ObservationKinematics:
 
             self._model, self._forward, self._adapter = path, evaluate, None
         if record:
-            from robot_learning_workbench.robot.calibration import JOINTS
-            from robot_learning_workbench.robot.effective_profile import DeviceJointAdapter
+            from scene_contract.so101 import JOINTS
+            from scene_contract.effective_calibration import DeviceJointAdapter
             if self._adapter is None or self._record != record or self._mapping != mapping:
                 self._adapter = DeviceJointAdapter(record, path, base, mapping)
                 self._record, self._mapping = copy.deepcopy(record), copy.deepcopy(mapping)

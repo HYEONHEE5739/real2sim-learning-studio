@@ -391,7 +391,7 @@ def agent_export_inputs(project,scene):
     binding=source.get('capture_kinematics')
     if not binding:
         return native,()
-    from robot_learning_workbench.robot.calibration import PrecisionMapper,mapper_from_metadata
+    from scene_contract.so101 import PrecisionMapper,mapper_from_metadata
     folder=local_path(project.root,image['capture_manifest']).parent
     manifest,_,_=load_snapshots(folder,scene_state=image['scene_state_id'])
     original=folder/manifest['robot']['path']

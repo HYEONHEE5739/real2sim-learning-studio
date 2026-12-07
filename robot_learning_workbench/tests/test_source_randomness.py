@@ -55,3 +55,34 @@ def test_seedless_source_converts_without_inventing_episode_seed(tmp_path):
     assert inspect_dataset(run.root)['episodes'][0]['seed']is None
     root=materialize(run.root,tmp_path/'official');dataset=LeRobotDataset('workbench/native',root=root,video_backend='pyav')
     assert dataset.num_episodes==1 and len(dataset)==4 and dataset[0]['task']=='Pick the red cube.'
+
+
+def test_pre_split_source_can_append_with_exact_code_move_only(tmp_path):
+    from robot_learning_workbench.data.workflow_migration import _PACKAGE_SPLIT
+
+    workspace = tmp_path / 'source'
+    cfg = copy.deepcopy(execution('source'))
+    cfg.update(partition='unpartitioned', task_code={'placement.py': 'b' * 64})
+    before, after = {}, {}
+    for name, (previous, current) in _PACKAGE_SPLIT.items():
+        if previous is not None:
+            before[name] = previous
+        after[name] = current
+    cfg['workflow_code'] = before
+    with native.NativeRun(workspace, cfg) as run:
+        segment = run.segment('one')
+        claim = run.claim_attempt(segment)
+        segment.write_episode(episode(), episode_id='one')
+        segment.record_attempt(claim, status='success', episode_id='one')
+        segment.commit()
+    moved = {**cfg, 'workflow_code': after}
+    with pytest.raises(native.DataError, match='Changed collection contract fields'):
+        with native.NativeRun(workspace, {**moved, 'workflow_code': {
+                **after, 'scene_contract/so101.py': 'f' * 64}}, append=True):
+            pass
+    with native.NativeRun(workspace, moved, append=True):
+        pass
+    manifest = native.read_json(workspace / 'run.json')
+    assert manifest['execution']['workflow_code'] == after
+    assert manifest['execution_history'][-1]['workflow_code'] == before
+    assert [row.episode_id for row in native.load_catalog(workspace).episodes] == ['one']

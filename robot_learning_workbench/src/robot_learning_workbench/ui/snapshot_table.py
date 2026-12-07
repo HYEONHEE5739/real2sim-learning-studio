@@ -2,19 +2,9 @@
 import time
 from pathlib import Path
 from PyQt6.QtCore import QSignalBlocker,QSize,Qt,pyqtSignal
-from PyQt6.QtGui import QImageReader,QPixmap
+from real2sim_builder.ui_images import thumbnail as thumbnail
 from PyQt6.QtWidgets import QTableWidget,QTableWidgetItem,QHeaderView
 from .session_results import ResultsDialog
-
-
-def thumbnail(path, width, height):
-    reader = QImageReader(str(path))
-    size = reader.size()
-    if not size.isValid():
-        return QPixmap()
-    size.scale(QSize(width, height), Qt.AspectRatioMode.KeepAspectRatio)
-    reader.setScaledSize(size)
-    return QPixmap.fromImage(reader.read())
 
 
 def capture_eligibility_text(row):

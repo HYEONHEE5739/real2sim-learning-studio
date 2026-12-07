@@ -56,7 +56,7 @@ window.close();print('actual worker import success; no device connection')
     assert result.returncode==0,result.stdout+result.stderr
 
 
-def test_builder_worker_finds_workbench_source_from_selected_python(tmp_path):
+def test_builder_worker_finds_scene_contract_without_workbench_source(tmp_path):
     code = '''
 from pathlib import Path
 import os
@@ -69,11 +69,11 @@ window = Window(Path(sys.argv[1]))
 window.timer.stop()
 window.python.setText(sys.argv[2])
 window.start_worker(['-B','-c',
-    'from robot_learning_workbench.robot.calibration import JOINTS; assert len(JOINTS) == 6'], 'probe')
+    'from scene_contract.so101 import JOINTS; assert len(JOINTS) == 6'], 'probe')
 assert window.process.waitForFinished(10000)
 assert window.process.exitCode() == 0, window.log.toPlainText()
 paths = window.process.processEnvironment().value('PYTHONPATH').split(os.pathsep)
-assert sys.argv[3] in paths
+assert sys.argv[3] not in paths
 window.close()
 '''
     import sys

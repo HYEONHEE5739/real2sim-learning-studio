@@ -154,7 +154,7 @@ class Window(QMainWindow):
         # The GUI may borrow Qt from another venv; its NumPy and other binary
         # packages must never shadow the selected worker Python's own packages.
         repository=root.parent.parent
-        paths=[str(root),str(repository/'scene_contract/src'),str(repository/'robot_learning_workbench/src')]
+        paths=[str(root),str(repository/'scene_contract/src')]
         usd_path=os.environ.get('REAL2SIM_USD_PYTHONPATH')
         if usd_path:paths.append(usd_path)
         environment.insert('PYTHONPATH',os.pathsep.join(paths))

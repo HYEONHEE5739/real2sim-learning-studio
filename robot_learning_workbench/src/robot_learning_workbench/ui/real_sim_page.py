@@ -110,7 +110,8 @@ class RealSimPage(QWidget):
                     self.refit_inputs.deleteLater()
                     self.refit_inputs = None
                 self.refit_inputs = RefitInputs(Project(selected['project'], read_only=True),
-                                               selected['scene'], options, self.snapshot_table, python=self.job.python)
+                                               selected['scene'], options, self.snapshot_table,
+                                               catalog_job=BackendJob(self.job.python, self))
                 self.refit_source_key = key
                 layout = self.history_panel.layout()
                 layout.insertWidget(layout.indexOf(self.refit_message), self.refit_inputs)

@@ -137,7 +137,7 @@ def _write_xml(path, root):
 def export_articulation(package):
     """Bake a relocatable base and selectable world-body modules in staging."""
     from scene_contract.objects import spawn_mode
-    from robot_learning_workbench.engines.mujoco.model import ModelConfig
+    from ..native_mujoco.model import ModelConfig
     from .mjcf_articulation import assemble_scene_xml
 
     objects = package.scene['objects']
@@ -203,7 +203,7 @@ def verify_articulation(package, binding):
     from collections.abc import Mapping
     from ..cameras import mujoco_intrinsics
     from scene_contract.objects import spawn_mode
-    from robot_learning_workbench.robot.calibration import JOINTS
+    from scene_contract.so101 import JOINTS
 
     root = package.root
     modules = binding['modules']

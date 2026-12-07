@@ -751,12 +751,10 @@ def _runtime():
 
     from .rendering import capability
     import scene_contract
-    import robot_learning_workbench
 
     module_roots = [
         Path(__file__).resolve().parents[1],
         Path(scene_contract.__file__).resolve().parents[1],
-        Path(robot_learning_workbench.__file__).resolve().parents[1],
     ]
     try:
         from pxr import Usd
@@ -1485,10 +1483,12 @@ def _alignment_gate(project, seed, prior, draft, bundle, context, folder):
 
 def bind_device_joint_calibration(project, seed):
     """Pin the selected device's correction and optional Side lens when creating a Scene."""
-    from robot_learning_workbench.robot.effective_profile import (
-        DeviceJointAdapter, configuration_mapping, device_profile_path, device_side_projection,
-        load_device_profile)
-    from robot_learning_workbench.robot.registration import bound_configuration
+    from scene_contract.effective_calibration import DeviceJointAdapter
+
+    from .device_calibration import (
+        configuration_mapping, device_profile_path, device_side_projection, load_device_profile,
+    )
+    from .project import bound_configuration
     import numpy as np
 
     state = seed.setdefault('reconstruction_state', {})

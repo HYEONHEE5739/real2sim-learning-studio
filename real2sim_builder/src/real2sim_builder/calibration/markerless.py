@@ -9,7 +9,7 @@ import numpy as np
 from scipy.optimize import least_squares
 from scipy.spatial import cKDTree
 
-from robot_learning_workbench.robot.calibration import (
+from scene_contract.so101 import (
     EffectiveJointCalibration, GravityTorques, JOINTS, effective_scene_binding,
 )
 from ..cameras import rectification_parameters, rectify_points, rectify_rgb

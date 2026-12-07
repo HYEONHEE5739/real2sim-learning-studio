@@ -41,12 +41,15 @@ def test_agent_export_opens_real_sim_source_and_real_eval(tmp_path, monkeypatch,
     if not rig_path.is_file():
         pytest.skip('This runtime integration uses the installed SO-101 Wrist Cam')
     workspace, project = export_project(tmp_path)
+    rig_root = workspace / 'robot_rigs' / 'test-rig'
+    # The test authors its own Isaac companion and checks the nominal wrist inertia path.
+    shutil.copytree(rig_path.parent, rig_root, ignore=shutil.ignore_patterns('isaac', 'fingertip_pads'))
+    rig_path = rig_root / 'rig.yaml'
+    project.info['robot_rig'] = {'path': '../../robot_rigs/test-rig/rig.yaml', 'sha256': sha(rig_path)}
+    write(project.root / 'project.yaml', project.info)
     if with_isaac:
         from real2sim_builder.export import verify_native_closure, write_wrist_camera_inertia
         from real2sim_builder.exporters.isaac_robot import author_articulation
-        rig_root = workspace / 'robot_rigs' / 'test-rig'
-        shutil.copytree(rig_path.parent, rig_root, ignore=shutil.ignore_patterns('isaac'))
-        rig_path = rig_root / 'rig.yaml'
         companion = rig_root / 'isaac'
         companion.mkdir()
         nominal = rig_root / read(rig_path)['model']['path']
@@ -58,8 +61,6 @@ def test_agent_export_opens_real_sim_source_and_real_eval(tmp_path, monkeypatch,
         write(companion / 'binding.json', {'schema': 'real2sim.isaac-rig-binding/1', 'rig_sha256': sha(rig_path),
             'asset_path': asset.name, 'files': {str(p.relative_to(rig_root)): sha(p)
                                              for p in verify_native_closure(rig_root, asset)}})
-        project.info['robot_rig'] = {'path': '../../robot_rigs/test-rig/rig.yaml', 'sha256': sha(rig_path)}
-        write(project.root / 'project.yaml', project.info)
     rig = load_robot_rig(rig_path)
     nominal = rig_path.parent/rig['model']['path']
     source = rig_path.parent/rig['source_robot']
