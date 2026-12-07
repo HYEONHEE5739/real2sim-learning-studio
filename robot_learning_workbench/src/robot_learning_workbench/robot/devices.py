@@ -91,6 +91,26 @@ def camera_device_path(index_or_path):
     return path.resolve()
 
 
+def stereo_camera_configs(configs, *, names_error, resolution_error, distinct_error):
+    """Validate the capture rig before constructing SDK readers."""
+
+    if set(configs) != {'side', 'wrist'}:
+        raise ValueError(names_error)
+    from lerobot.cameras.opencv.configuration_opencv import OpenCVCameraConfig
+
+    checked = {}
+    paths = set()
+    for name, settings in configs.items():
+        config = OpenCVCameraConfig(**settings)
+        if (config.width, config.height, config.fps) != (640, 480, 30):
+            raise ValueError(resolution_error)
+        paths.add(camera_device_path(config.index_or_path))
+        checked[name] = config
+    if len(paths) != len(checked):
+        raise ValueError(distinct_error)
+    return checked
+
+
 def set_serial_exclusive(bus, enabled):
     import fcntl,termios
     fcntl.ioctl(bus.port_handler.ser.fileno(),termios.TIOCEXCL if enabled else termios.TIOCNXCL)

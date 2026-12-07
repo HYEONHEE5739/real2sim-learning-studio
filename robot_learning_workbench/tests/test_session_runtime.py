@@ -9,7 +9,7 @@ from robot_learning_workbench.robot.devices import close_devices
 def test_capture_session_persists_observations_at_most_every_250_ms(tmp_path, monkeypatch):
     from types import SimpleNamespace
     import yaml
-    from robot_learning_workbench import run as worker
+    from robot_learning_workbench import ipc, run as worker
     from robot_learning_workbench.robot.session import HardwareSession
     from robot_learning_workbench.robot.session_devices import construct
     from test_precision_calibration import OLD
@@ -24,7 +24,7 @@ def test_capture_session_persists_observations_at_most_every_250_ms(tmp_path, mo
     (root / 'run.json').write_text('{}')
     state = {'seq': 0, 'context': {}, 'frame_progress': {}}
     clock = SimpleNamespace(now=10.)
-    monkeypatch.setattr(worker, 'time', SimpleNamespace(monotonic=lambda: clock.now))
+    monkeypatch.setattr(ipc, 'time', SimpleNamespace(monotonic=lambda: clock.now))
     observed = []
 
     def publish(event):

@@ -3,7 +3,7 @@ import copy
 from pathlib import Path
 
 from .editing import PROTECTED, apply, preserve, primitive_trial, remodelable
-from .files import digest, read, sha
+from .files import digest, is_owned_path, read, sha
 from .object_assets import instance_operation, register_object_asset
 from .scene import identifier, local_path, validate, value
 
@@ -13,7 +13,7 @@ def owned_file(root, name):
         raise ValueError('Experiment file needs a relative name')
     path = root / name
     if (Path(name).is_absolute()
-            or '..' in Path(name).parts or path.resolve() != path
+            or '..' in Path(name).parts or not is_owned_path(root, path)
             or not path.is_file() or path.stat().st_nlink != 1):
         raise ValueError('Expected a regular owned experiment file: ' + str(name))
     return path

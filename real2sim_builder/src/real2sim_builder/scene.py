@@ -3,7 +3,7 @@ import copy,re
 from functools import lru_cache
 from pathlib import Path
 import numpy as np
-from .files import relocated_export_path,sha
+from .files import digest, path_has_symlink, relocated_export_path, resolved_within, sha
 GEOMETRY_CONSTRAINT_SCHEMA = 'real2sim.geometry-constraints/1'
 WORKFLOW_SCHEMA = 'so101.scene-workflow/1'
 
@@ -44,7 +44,6 @@ def cameras_audited(scene):
 
 
 def camera_calibration_signature(scene, camera):
-    import hashlib, json
     data = {k: camera.get(k) for k in ('id', 'frame', 'purpose', 'resolution', 'K', 'pose', 'distortion', 'reference_orientation')}
     data['world_registration'] = scene.get('world_registration')
     data['world'] = scene['frames']['world']
@@ -53,7 +52,7 @@ def camera_calibration_signature(scene, camera):
         data['robot_base'] = scene['frames'].get('robot_base')
     elif camera['frame'] != 'world':
         data['camera_parent_world'] = frame_world(scene, camera['frame']).tolist()
-    return hashlib.sha256(json.dumps(data, sort_keys=True, allow_nan=False).encode()).hexdigest()
+    return digest(data, compact=False)
 
 
 def identifier(name):
@@ -75,17 +74,14 @@ def local_path(root, relative):
         identifier(parts[3])
         if not re.fullmatch(r'v[0-9]{3,}',parts[4])or any(p in('..','.')for p in parts[5:]):
             raise ValueError('Invalid Workspace asset version/path')
-        base=root.parent.parent/'object_assets';target=base
-        if base.is_symlink():raise ValueError('Workspace asset symlink is forbidden')
-        for part in parts[3:]:
-            target=target/part
-            if target.is_symlink():raise ValueError('Workspace asset symlink is forbidden')
-        if not target.resolve().is_relative_to(base.resolve()):raise ValueError('Workspace asset escapes Library')
+        base = root.parent.parent/'object_assets'
+        target = base.joinpath(*parts[3:])
+        if path_has_symlink(base, target):
+            raise ValueError('Workspace asset symlink is forbidden')
+        resolved_within(base, target, message='Workspace asset escapes Library')
         return target
-    p = relocated_export_path(Path(root) / relative).resolve()
-    if not p.is_relative_to(Path(root).resolve()):
-        raise ValueError('Asset path escapes package')
-    return p
+    return resolved_within(Path(root), relocated_export_path(Path(root) / relative),
+                           message='Asset path escapes package')
 
 
 @lru_cache(maxsize=64)

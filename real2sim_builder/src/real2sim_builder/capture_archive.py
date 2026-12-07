@@ -10,14 +10,14 @@ from yaml import YAMLError
 
 from .candidate import exclusive
 from .capture import load_session
-from .files import CATALOG_ERRORS, catalog_rows, path_missing, read, write
+from .files import CATALOG_ERRORS, catalog_rows, is_owned_path, path_missing, read, write
 
 
 def _owned_path(project, value):
     path = Path(value)
     if not path.is_absolute():
         path = project.root / path
-    if not path.is_relative_to(project.root) or path.resolve() != path:
+    if not is_owned_path(project.root, path):
         raise ValueError(f'프로젝트의 원본 경로를 확인할 수 없습니다: {value}')
     return path
 

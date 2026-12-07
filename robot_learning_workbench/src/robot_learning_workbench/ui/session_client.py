@@ -1,17 +1,9 @@
 """Qt presentation of the existing R03 lifecycle and explicit session commands."""
-import json,time,uuid
+import time,uuid
 from pathlib import Path
 from PyQt6.QtCore import QObject,QTimer,pyqtSignal
+from ..run_view import exit_record_pending, fresh_preview_frames
 from .jobs import BackendJob
-
-
-def exit_record_pending(run_dir, status):
-    if status.status == 'unknown' or status.exit_code is not None or status.process_error:
-        return False
-    try:
-        return json.loads((Path(run_dir) / 'spawn.json').read_text()).get('exit_monitored') is True
-    except (OSError, ValueError, AttributeError):
-        return False
 
 
 class SessionClient(QObject):
@@ -94,7 +86,7 @@ class SessionClient(QObject):
         return key
     def poll(self):
         if not self.running and self.exit_pending is None:return
-        from ..run import read_status,read_events,read_preview_frame
+        from ..run import read_status
         try:
             observed=read_status(self.handle['run_dir']if self.running else self.exit_pending)
             if not self.running:
@@ -129,12 +121,9 @@ class SessionClient(QObject):
                 from ..run import RunHandle,touch_session
                 h=self.handle;touch_session(RunHandle(h['run_id'],h['request_id'],Path(h['run_dir'])),now);self.heartbeat=now
             self.read_events()
-            for camera in('side','wrist','sim_side','sim_wrist'):
-                frame=read_preview_frame(self.handle['run_dir'],camera)
-                if frame is not None:
-                    meta,raw=frame
-                    if self.generations.get(camera)!=meta['generation']:
-                        self.generations[camera]=meta['generation'];self.preview.emit(camera,raw)
+            cameras = ('side', 'wrist', 'sim_side', 'sim_wrist')
+            for camera, _, raw in fresh_preview_frames(self.handle['run_dir'], cameras, self.generations):
+                self.preview.emit(camera,raw)
         except Exception as error:
             if not self.running:
                 self.exit_pending=None

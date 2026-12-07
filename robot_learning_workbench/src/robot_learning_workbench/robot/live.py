@@ -7,7 +7,7 @@ import time
 import numpy as np
 from ..data.native import DataError,atomic_json
 from .calibration import JOINTS,load_profile,mapper_from_scene
-from .devices import CameraReader,camera_device_path,close_devices,DeviceError
+from .devices import CameraReader,stereo_camera_configs,close_devices,DeviceError
 from .configuration import create_observer, execution_command_bounds, follower_observation, same_precision_device
 from .capture import observed_positions,Stability
 if TYPE_CHECKING:
@@ -32,7 +32,6 @@ def policy_bundle(plan: 'PreparedRun') -> tuple:
 def open_inputs(plan: 'PreparedRun') -> tuple['Follower',dict[str,CameraReader]]:
     """Construct explicit pinned devices; SDK constructors do not connect."""
     from ..recipe import _plain
-    from lerobot.cameras.opencv.configuration_opencv import OpenCVCameraConfig
     spec=_plain(plan.input_documents['device_profile'])
     selected=plan.resolved_inputs['calibration_profile']
     path=Path(selected['path'])
@@ -51,14 +50,12 @@ def open_inputs(plan: 'PreparedRun') -> tuple['Follower',dict[str,CameraReader]]
         profile = {**mapper.profile, 'identity': {**mapper.profile['identity'], 'port': profile['identity']['port']}}
     device=create_observer(spec,profile);cameras={}
     if 'camera_config' in plan.input_documents:
-        config=_plain(plan.input_documents['camera_config'])['cameras']
-        if set(config)!={'side','wrist'}:raise ValueError('Explicit Side/Wrist cameras required')
-        paths=[]
-        for name,settings in config.items():
-            cfg=OpenCVCameraConfig(**settings)
-            if (cfg.width,cfg.height)!=(640,480) or cfg.fps!=30:raise ValueError('Original RGB640x480/30FPS required')
-            paths.append(camera_device_path(cfg.index_or_path));cameras[name]=CameraReader.from_config(cfg)
-        if len(set(paths))!=2:raise ValueError('Side/Wrist cannot be the same camera')
+        configs=stereo_camera_configs(
+            _plain(plan.input_documents['camera_config'])['cameras'],
+            names_error='Explicit Side/Wrist cameras required', resolution_error='Original RGB640x480/30FPS required',
+            distinct_error='Side/Wrist cannot be the same camera',
+        )
+        cameras={name:CameraReader.from_config(config) for name,config in configs.items()}
     return device,cameras
 
 

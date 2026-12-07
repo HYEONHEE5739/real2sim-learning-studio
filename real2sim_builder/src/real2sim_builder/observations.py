@@ -8,12 +8,12 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageOps
 
-from .files import CATALOG_ERRORS, read, sha, write
+from .files import CATALOG_ERRORS, digest, read, sha, write
 from .scene import identifier, local_path
 
 
 def _digest(data):
-    return hashlib.sha256(json.dumps(data, sort_keys=True, allow_nan=False).encode()).hexdigest()
+    return digest(data, compact=False)
 
 
 def _scene_digest(scene):

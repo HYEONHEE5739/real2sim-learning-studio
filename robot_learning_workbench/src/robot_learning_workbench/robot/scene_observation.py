@@ -1,7 +1,7 @@
 """Unbound camera/SDK observations for Scene preparation; no model or command authority."""
 from pathlib import Path
 import time,hashlib,copy,uuid
-from .devices import camera_device_path,close_devices,disconnect_read_only_bus,serial_lease,stamp
+from .devices import CameraReader,stereo_camera_configs,close_devices,disconnect_read_only_bus,serial_lease,stamp
 from .calibration import JOINTS,values
 from ..data.native import atomic_json,file_sha256
 
@@ -43,7 +43,6 @@ class SDKObservation:
 
 def construct(plan):
     from ..recipe import _plain
-    from .devices import CameraReader
     from .offline import sdk_configuration
     devices={}
     for key in('device_profile','leader_device_profile'):
@@ -59,15 +58,12 @@ def construct(plan):
             from lerobot.teleoperators.so101_leader.so101_leader import SO101Leader
             device=SO101Leader(cfg)
         devices[spec['role']]=SDKObservation(device,spec,calibration)
-    cameras={};configs=_plain(plan.input_documents['camera_config'])['cameras']
-    if set(configs)!={'side','wrist'}:raise ValueError('Select Side/Wrist cameras')
-    paths=[]
-    for name,settings in configs.items():
-        from lerobot.cameras.opencv.configuration_opencv import OpenCVCameraConfig
-        cfg=OpenCVCameraConfig(**settings)
-        if(cfg.width,cfg.height,cfg.fps)!=(640,480,30):raise ValueError('Original640x480 requested30FPS required')
-        paths.append(camera_device_path(cfg.index_or_path));cameras[name]=CameraReader.from_config(cfg)
-    if len(set(paths))!=2:raise ValueError('Select distinct cameras')
+    configs=stereo_camera_configs(
+        _plain(plan.input_documents['camera_config'])['cameras'],
+        names_error='Select Side/Wrist cameras', resolution_error='Original640x480 requested30FPS required',
+        distinct_error='Select distinct cameras',
+    )
+    cameras={name:CameraReader.from_config(config) for name,config in configs.items()}
     return devices,cameras
 
 

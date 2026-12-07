@@ -192,6 +192,67 @@ _MODULE_EXTRACTION = {
 }
 
 
+# P2-04 removes duplication while retaining the recorded bytes and protocol.
+_UTILITY_SHARED = {
+    'real2sim_builder/capture.py': (
+        '21d95f10041e6a3b7f17577890ce254c627aab2a5c5c777a7e5a96b37b3d42b9',
+        '7a4a2568d6bba92916727ae67ff9705cad3c804f725115bb8c01e3c85d903c78',
+    ),
+    'real2sim_builder/files.py': (
+        '2158108384c523dbb466c2f21675d28f7ad6ab23e1bd0aae4707975ffd2606fc',
+        'd2ca6987edf7bd982a2cc112f775a5ca3cfc9f9ac94b7fe69df31c3f46508cc8',
+    ),
+    'real2sim_builder/project.py': (
+        '70ee1abe2ea221f4c134bd9202f2fd79544205c70f1c7c7fb086f3863a57eda6',
+        'acf84b8865f64b5f67bcaaf3f0b24c695eb43d2813e14e801baea6efbb64b699',
+    ),
+    'real2sim_builder/scene.py': (
+        'ca789744331e512e0bc8595dd5a85290a474646d0f8a8f675a956be62cb6493f',
+        '75c43b111f7d2f97cfe824a74f330f5f0a2e898172ea98b5fd52916ce93d3a2b',
+    ),
+    'real2sim_builder/exporters/mjcf.py': (
+        '804b3f28c6407437481819e664089a1caef284c02b397defa3c52c3630482108',
+        'f09702c108a4d2e15c7787fb1041e9d57878880b5500d33cdf540145a100c967',
+    ),
+    'real2sim_builder/exporters/mjcf_articulation.py': (
+        '14528267a0f733375de08e0a7ce0bf83eb08cb0f5d9d1fb90d85a7ded81e5f70',
+        '1dc9f72ec2d8db9343f4ce1e2a30645d6c80a0ef32b90bc0d3ffe5473fecc67e',
+    ),
+    'robot_learning_workbench/recipe.py': (
+        '4d396d4d1eadf990361ad7e8944c9851b6f2a8c785d549c8f96ff96bbdbbcdb8',
+        'b742a0a93a2ac38116b57fec2f881b4d36b1853ba5da64fc6179eacaa9ee8249',
+    ),
+    'robot_learning_workbench/robot/devices.py': (
+        '57b34b6ed19780ba01c5d89759e2c1eec5fc831a9a6c76017357c36ab89d2a74',
+        'c48e3ed6fa60f90cf8c89bbd23887226153e8fada81b2def4a86a79d1c88e17d',
+    ),
+    'robot_learning_workbench/robot/live.py': (
+        'f5bb50e93f6a07dc25f83d1bf07cb430a2ed1c0e85d516ac0f795cbe22f928f6',
+        '697e4569654db6f83adb9a80bbcd9c1afde04ce1041fe4d4aab917f3a60e80b1',
+    ),
+    'robot_learning_workbench/robot/real_sim.py': (
+        'e92509bd9c3ad66d3e4e41cdd44dc0333d358a4e919483a01e782ddf28b4450a',
+        'c7627267bc213b7a66b6db26403f726ce44456c9ed5aa8de977f0618300fa47d',
+    ),
+    'robot_learning_workbench/robot/scene_observation.py': (
+        '90a48426da9fcc16126cd650483a34e6ce86d8e8bf6ec4e4b2eaa50aa5bd9ce1',
+        '5e9b56065d278d0019ae017b7956f952fca5e753e43610ed380f5b6aa20e42b4',
+    ),
+    'robot_learning_workbench/robot/session.py': (
+        '1e584e38dcb2d1fc66c21f39ef922a381973ed5ab5a503e1edb3b8a1da037bc3',
+        '5b7cb1a65f43dd9958efbf62da277885c078296d472a3ed443d582e0371be045',
+    ),
+    'robot_learning_workbench/robot/session_devices.py': (
+        'eca3b2623dd513b8950c6f01af99543825212a905ac9b9a58d458d5be04c614a',
+        '349a5129dbde9d99a0aeb2745db76d5f3194bb313c623161ed337f1b39c1551a',
+    ),
+    'robot_learning_workbench/robot/session_loop.py': (
+        None,
+        '505895c9e1e364b6d420d7e34b8e446b81a08bc33bf92672c91e07ba3cb6bfad',
+    ),
+}
+
+
 def same_workflow_after_package_split(before, after):
     """Recognize only forward transitions between recorded migration fingerprints."""
     from collections.abc import Mapping
@@ -202,7 +263,7 @@ def same_workflow_after_package_split(before, after):
         old, new = before.get(path), after.get(path)
         if old == new:
             continue
-        for table in (_PACKAGE_SPLIT, _ENGINE_COMMON, _MODULE_EXTRACTION):
+        for table in (_PACKAGE_SPLIT, _ENGINE_COMMON, _MODULE_EXTRACTION, _UTILITY_SHARED):
             transition = table.get(path)
             if transition and old == transition[0]:
                 old = transition[1]

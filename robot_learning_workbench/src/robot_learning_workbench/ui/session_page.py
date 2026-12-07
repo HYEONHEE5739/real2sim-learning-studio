@@ -3,13 +3,14 @@ import json,math
 from pathlib import Path
 import yaml
 from PyQt6.QtCore import Qt,QSize,QProcess
-from PyQt6.QtGui import QImage,QPixmap
+from PyQt6.QtGui import QPixmap
 from PyQt6.QtWidgets import QWidget,QVBoxLayout,QHBoxLayout,QGridLayout,QLabel,QPushButton,QComboBox,QFileDialog,QInputDialog,QPlainTextEdit,QScrollArea,QAbstractItemView,QMessageBox
 from .view import LiveCameraView,LiveSessionLayout,LiveCameraArea
 from .session_client import SessionClient
 from .snapshot_table import SnapshotTable,capture_eligibility_text
 from .device_setup import DeviceSetup
 from .scene_inputs import SceneInputs
+from .view import ppm_image
 from .jobs import BackendJob
 from .paths import save_session_recipe
 from .theme import action_icon
@@ -214,7 +215,7 @@ class CapturePage(QWidget):
             self.project_combo.addItem(item['name'],item['project']);self.project_combo.setItemData(self.project_combo.count()-1,item['project'],Qt.ItemDataRole.ToolTipRole)
         index=self.project_combo.findData(selected)
         if selected and index<0:
-            from real2sim_builder.files import catalog_mapping
+            from .builder_facade import catalog_mapping
             metadata=catalog_mapping(Path(selected)/'project.yaml')
             if metadata.get('schema')=='real2sim.project/1' and isinstance(metadata.get('name'),str):
                 self.project_combo.addItem(metadata['name'],selected);index=self.project_combo.count()-1
@@ -482,7 +483,7 @@ class CapturePage(QWidget):
             self.snapshot_table.reject(payload.get('command_id'),reason);self.show_error(reason)
     def show_preview(self,camera,raw):
         if camera in self.previews:
-            image=QImage.fromData(raw,b'PPM')
+            image=ppm_image(raw)
             if not image.isNull():self.previews[camera].setPixmap(QPixmap.fromImage(image))
     def show_error(self,message):self.start_pending=False;self.request_control=False;self.log.appendPlainText(message);self.operation_message.setText(message);self.operation_message.show()
     def ended(self,status):

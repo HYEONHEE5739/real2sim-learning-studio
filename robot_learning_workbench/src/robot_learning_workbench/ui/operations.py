@@ -4,6 +4,34 @@ import json
 import sys
 
 
+_READ_ONLY = {
+    'capture_comparisons', 'catalog', 'curation_datasets', 'curation_editor', 'curation_revisions',
+    'episode_plot', 'frame', 'hardware_result', 'pipeline_dataset', 'pipeline_scenes',
+    'policy_catalog', 'positions', 'precision_profile', 'quality_report', 'refit_captures',
+    'device_configurations', 'session_devices', 'session_execution_scenes', 'session_project', 'session_real_setup',
+    'source_scenes',
+}
+
+def read_only_operation(operation, arguments):
+    return operation in _READ_ONLY or (
+        operation == 'object_library' and arguments.get('action') in ('preview', 'list'))
+
+
+def object_library_environment(project_path, environment):
+    """Compose the Builder runtime only in the backend interpreter."""
+    import os
+    from .builder_facade import library_runtime_source
+
+    source = library_runtime_source(project_path)
+    if not source:
+        return None
+    prefixes = {'PYTHONPATH': str(source), 'LD_LIBRARY_PATH': str(Path(source)/'bin')}
+    if all(environment.get(key, '').split(os.pathsep)[0] == prefix for key, prefix in prefixes.items()):
+        return None
+    return {**environment, **{key: prefix + os.pathsep + environment.get(key, '')
+                              for key, prefix in prefixes.items()}}
+
+
 def stage_support(stage: str) -> dict:
     if stage=='precision_session':return {'runnable':True,'reason':'수동 기준 자세 Raw 측정·Fit·Review·새 Profile 저장/명시 적용. 모터 Goal/Torque 없음.'}
     if stage in ('scene_capture','sdk_calibration','capture_session','paired_session','teleoperation','annotation','datagen','simulation_evaluation','train','offline_validation','hub_download','hub_upload'):
@@ -157,10 +185,9 @@ def execute(request: dict) -> dict:
     """Explicit existing function calls, not an extensible operation registry."""
     op=request['operation'];args=request.get('arguments',{})
     if op=='object_library':
-        from real2sim_builder.project import Project
-        from real2sim_builder.asset_view import library_action
-        arguments=dict(args);project=Project(arguments.pop('project'));action=arguments.pop('action')
-        return library_action(project,action,**arguments)
+        from .builder_facade import library_operation
+        arguments=dict(args);project_path=arguments.pop('project');action=arguments.pop('action')
+        return library_operation(project_path,action,**arguments)
     if op=='precision_profile':
         from ..robot.calibration import load_profile,JOINTS
         from ..data.native import file_sha256
@@ -306,11 +333,17 @@ def execute(request: dict) -> dict:
 def main():
     import contextlib
     import importlib.util
+    import os
     import subprocess
     from ..data.native import plain
     try:
         raw = sys.stdin.read()
         request = json.loads(raw)
+        if request.get('operation') == 'object_library':
+            environment = object_library_environment(request['arguments']['project'], os.environ)
+            if environment is not None:
+                return subprocess.run([sys.executable, '-B', '-m', 'robot_learning_workbench.ui.operations'],
+                                      input=raw, text=True, env=environment).returncode
         if request.get('operation') in ('prepare', 'start', 'pipeline_task') and importlib.util.find_spec('pxr') is None:
             op = request['operation']
             arguments = request['arguments']
@@ -324,7 +357,6 @@ def main():
                 from real2sim_builder.cameras import isaac_usd_environment
                 # USD shared-library paths are read when the interpreter starts.
                 env = isaac_usd_environment()
-                import os
                 if env.get('PYTHONPATH') == os.environ.get('PYTHONPATH'):
                     raise RuntimeError('NEEDS_RUNTIME: Isaac OpenUSD could not be loaded')
                 return subprocess.run([sys.executable, '-B', '-m', 'robot_learning_workbench.ui.operations'],

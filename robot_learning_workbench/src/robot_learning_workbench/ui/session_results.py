@@ -13,7 +13,7 @@ from .jobs import BackendJob
 class ResultsDialog(QDialog):
     def __init__(self,row,parent=None,*,python=None):
         super().__init__(parent);self.setWindowTitle('Capture 상세 · 원본 보존');self.resize(1120,800);layout=QVBoxLayout(self);root=Path(row['path']).resolve()
-        from real2sim_builder.files import CATALOG_ERRORS,catalog_rows
+        from .builder_facade import CATALOG_ERRORS,catalog_rows
         manifest=yaml.safe_load((root/'capture_manifest.yaml').read_text()) if (root/'capture_manifest.yaml').is_file() else {}
         if not isinstance(manifest,dict):
             raise ValueError('Capture manifest를 읽을 수 없습니다.')

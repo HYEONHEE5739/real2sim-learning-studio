@@ -6,13 +6,7 @@ import json
 from PyQt6.QtCore import QCoreApplication,QObject,QProcess,QTimer,pyqtSignal,pyqtSlot
 
 
-_READ_ONLY = {
-    'capture_comparisons', 'catalog', 'curation_datasets', 'curation_editor', 'curation_revisions',
-    'episode_plot', 'frame', 'hardware_result', 'pipeline_dataset', 'pipeline_scenes',
-    'policy_catalog', 'positions', 'precision_profile', 'quality_report', 'refit_captures',
-    'device_configurations', 'session_devices', 'session_execution_scenes', 'session_project', 'session_real_setup',
-    'source_scenes',
-}
+from .operations import read_only_operation
 
 
 class BackendJob(QObject):
@@ -37,19 +31,9 @@ class BackendJob(QObject):
         if error==QProcess.ProcessError.FailedToStart:self.finished.emit({'ok':False,'error':{'message':message}})
     def start(self,operation,**arguments):
         if self.process.state()!=QProcess.ProcessState.NotRunning:raise RuntimeError('이 작업이 끝난 뒤 다시 실행하세요')
-        self.read_only = operation in _READ_ONLY or (
-            operation == 'object_library' and arguments.get('action') in ('preview', 'list'))
+        self.read_only=read_only_operation(operation,arguments)
         from PyQt6.QtCore import QProcessEnvironment
         env=QProcessEnvironment.systemEnvironment()
-        if operation=='object_library':
-            from real2sim_builder.project import Project
-            from real2sim_builder.files import workspace_runtime
-            source=workspace_runtime(Project(arguments['project'],read_only=True).root,'physics').get('source')
-            if source:
-                import os
-                from pathlib import Path
-                env.insert('PYTHONPATH',str(source)+os.pathsep+env.value('PYTHONPATH'))
-                env.insert('LD_LIBRARY_PATH',str(Path(source)/'bin')+os.pathsep+env.value('LD_LIBRARY_PATH'))
         if operation=='hub_resolve':env.insert('HF_HUB_OFFLINE','0')
         self.process.setProcessEnvironment(env)
         self.buffer.clear();self.process.start(self.python,['-B','-m','robot_learning_workbench.ui.operations'])

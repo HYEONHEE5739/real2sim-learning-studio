@@ -145,8 +145,8 @@ class SceneInputs(QWidget):
 
     def open_reconstruction(self):
         if not self.project_path or not self.backend_python:return
-        from real2sim_builder.ui_reconstruction import ReconstructionDialog
-        dialog=ReconstructionDialog(self.project_path,self.backend_python,self)
+        from .builder_facade import reconstruction_dialog
+        dialog=reconstruction_dialog(self.project_path,self.backend_python,self)
         try:
             dialog.exec()
         finally:

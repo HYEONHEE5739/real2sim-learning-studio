@@ -5,6 +5,7 @@ import time
 from .capture import Stability,observed_positions,snapshot_state,capture_reason
 from .calibration import JOINTS
 from .devices import close_devices,DeviceError
+from .session_loop import close_capture_writer, run_observation_loop
 from .snapshots import SnapshotStore,snapshot_writer,start_snapshot_writer,CaptureQueue
 from .render_transport import RenderProcess
 from .supervised import Teleoperation
@@ -248,9 +249,7 @@ class RealSimSession:
             try:self.renderer.close()
             except Exception as error:errors.append(str(error))
         try:
-            try:self.capture_queue.close()
-            finally:
-                if self.writer is not None:self.writer.shutdown(wait=True)
+            close_capture_writer(self.capture_queue, self.writer)
         except Exception as error:errors.append(str(error))
         self.terminal=True;self.state='FAILED'if errors else'DISCONNECTED';self.emit(cleanup_errors=errors)
         if errors:raise DeviceError('real_sim_close','; '.join(errors),effect='unknown')
@@ -263,11 +262,9 @@ def run(plan,*,events,commands):
     verify_prepared_inputs(plan);devices,cameras,_=construct(plan);plan.output_path.mkdir();session=None;error=None
     try:
         session=RealSimSession(plan,devices,cameras,events=events);session.connect()
-        while not session.terminal:
-            begin=time.monotonic();session.dispatch(commands())
-            if session.terminal:break
-            if time.monotonic_ns()-session.last_heartbeat>3000000000:raise DeviceError('real_sim','UI heartbeat lost; closing observation',effect='not_applied')
-            session.observe();time.sleep(max(0,1/30-(time.monotonic()-begin)))
+        run_observation_loop(
+            session, commands, heartbeat_stage='real_sim', heartbeat_message='UI heartbeat lost; closing observation',
+        )
     except Exception as exc:error=str(exc);raise
     finally:
         try:

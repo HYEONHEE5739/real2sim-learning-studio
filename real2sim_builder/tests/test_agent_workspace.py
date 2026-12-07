@@ -1385,11 +1385,11 @@ def test_workspace_imports_keep_the_public_symbols_after_extraction():
     assert rendering.configure_if_compatible is mujoco_renderer.configure_if_compatible
 
 
-@pytest.mark.parametrize('changed_validator', [False, True])
-def test_validated_workspace_receipt_accepts_only_the_exact_module_move(tmp_path, monkeypatch, changed_validator):
+@pytest.mark.parametrize('previous_validator', ['p2_02', 'p2_03', 'unknown'])
+def test_validated_workspace_receipt_accepts_only_the_exact_module_move(tmp_path, monkeypatch, previous_validator):
     from real2sim_builder import agent_workspace, automation
     from real2sim_builder.files import read
-    from real2sim_builder.workspace_fingerprints import _MODULE_MOVE, validation_identity
+    from real2sim_builder.workspace_fingerprints import _MODULE_MOVE, _UTILITY_MOVE, validation_identity
 
     project, _, _ = scene_prepare_fixture(tmp_path, 'workspace validator')
     calls = []
@@ -1403,11 +1403,12 @@ def test_validated_workspace_receipt_accepts_only_the_exact_module_move(tmp_path
     assert report['status'] == 'DRAFT_READY', report
     receipt_path = project.root/'scratch/agent/draft/workspace/validated.json'
     receipt = read(receipt_path)
-    assert receipt['validator'] == validation_identity() == _MODULE_MOVE[1]
-    write(receipt_path, {**receipt, 'validator': '0' * 64 if changed_validator else _MODULE_MOVE[0]})
+    assert receipt['validator'] == validation_identity() == _UTILITY_MOVE[1]
+    historical = {'p2_02': _MODULE_MOVE[0], 'p2_03': _UTILITY_MOVE[0], 'unknown': '0' * 64}
+    write(receipt_path, {**receipt, 'validator': historical[previous_validator]})
     resumed = automation.reconstruct(Project(project.root), candidate='draft')
     assert len(calls) == 1
-    if changed_validator:
+    if previous_validator == 'unknown':
         assert resumed['status'] == 'FAILED'
         assert 'Validation code changed' in resumed['error']
     else:

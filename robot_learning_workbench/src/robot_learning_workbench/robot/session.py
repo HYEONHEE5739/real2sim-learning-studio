@@ -3,6 +3,7 @@ import time
 from collections import deque
 from .capture import Stability,observed_positions,snapshot_state
 from .devices import close_devices,DeviceError
+from .session_loop import close_capture_writer, run_observation_loop
 from .supervised import Teleoperation
 from .teleop_loop import TeleoperationLoop,control_diagnostics
 from .snapshots import SnapshotStore,snapshot_writer,start_snapshot_writer,CaptureQueue
@@ -167,9 +168,7 @@ class HardwareSession:
             except Exception as error:errors.append(str(error))
         # Close devices first, then join the bounded, already-owned save work.
         try:
-            try:self.capture_queue.close()
-            finally:
-                if self.writer is not None:self.writer.shutdown(wait=True)
+            close_capture_writer(self.capture_queue, self.writer)
         except Exception as error:errors.append(str(error))
         self.terminal=True;self.state='FAILED'if errors else'DISCONNECTED';self.emit(cleanup_errors=errors)
         if errors:raise DeviceError('session_close','; '.join(errors),effect='unknown')
@@ -185,13 +184,10 @@ def run(plan,*,events,commands):
     error=None
     try:
         session.connect()
-        while not session.terminal:
-            begin=time.monotonic();session.dispatch(commands())
-            if session.terminal:break
-            if time.monotonic_ns()-session.last_heartbeat>3_000_000_000:raise DeviceError('session','UI heartbeat lost; no further goals',effect='not_applied')
-            session.observe()
-            session.poll_capture()
-            time.sleep(max(0,1/30-(time.monotonic()-begin)))
+        run_observation_loop(
+            session, commands, heartbeat_stage='session', heartbeat_message='UI heartbeat lost; no further goals',
+            after_observe=session.poll_capture,
+        )
     except Exception as exc:error=str(exc);raise
     finally:
         try:session.close()

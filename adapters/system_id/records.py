@@ -6,6 +6,7 @@ import numpy as np
 from robot_learning_workbench.data.native import file_sha256, read_json
 from robot_learning_workbench.robot.calibration import JOINTS
 
+from ..output_paths import new_output as validated_output
 from .trajectory import MAX_AMPLITUDE, MAX_SPEED
 
 PLAN_SCHEMA = 'so101.system-id.trajectory/1'
@@ -15,13 +16,8 @@ NANOSECONDS = 1_000_000_000
 
 
 def new_output(path, *inputs):
-    out = Path(path).resolve()
     protected = Path(__file__).resolve().parents[2]/'workbench_runs'
-    if out.exists() or Path(path).is_symlink():
-        raise ValueError(f'New output path required: {out}')
-    if out.is_relative_to(protected) or any(out.is_relative_to(Path(p).resolve()) for p in inputs):
-        raise ValueError(f'Output overlaps protected experiment inputs: {out}')
-    return out
+    return validated_output(path, protected, *inputs, overlap_error='Output overlaps protected experiment inputs')
 
 
 def _stream(rows):

@@ -10,6 +10,7 @@ from scipy.spatial.transform import Rotation
 
 from scene_contract.transforms import resolve_transform
 from ..fingertip_pads import PAD
+from .mjcf import collision_payload
 
 KP=(55.,30.,25.,12.,7.,4.)
 KD=(.7,.8,.7,.5,.5,.3)
@@ -173,18 +174,13 @@ def apply_visual_gamma(root, gamma):
 def _collision_inputs(package):
     from scene_contract.so101 import package_asset
 
-    binding=package.scene['robot'].get('collision');result={}
+    binding=package.scene['robot'].get('collision')
     if not binding:return {'finger_convex_parts':None,'contact_pads':{'schema':'so101.usd-contact-pads/1','pads':[]}}
-    for kind,schema in [('finger_convex_parts','so101.finger-convex-parts/1'),('contact_pads','so101.usd-contact-pads/1')]:
-        declaration=binding[kind];payload=json.loads(package_asset(package,declaration['asset_path']).read_text())
-        if payload.get('schema')!=schema:raise ValueError('Unknown Collision schema')
-        identities={row['mesh']:row['source_sha256'] for row in payload['meshes']} if kind=='finger_convex_parts' else payload['source_sha256']
-        if set(identities)!=set(declaration['sources']):raise ValueError('Collision source identity set mismatch')
-        for name,digest in identities.items():
-            source=declaration['sources'][name]
-            if source['sha256']!=digest or hashlib.sha256(package_asset(package,source['asset_path']).read_bytes()).hexdigest()!=digest:raise ValueError('Collision source hash mismatch')
-        result[kind]=payload
-    return result
+    return {kind: collision_payload(
+        kind, binding[kind], lambda path: package_asset(package, path),
+        schema_error='Unknown Collision schema', identity_error='Collision source identity set mismatch',
+        source_error='Collision source hash mismatch',
+    ) for kind in ('finger_convex_parts', 'contact_pads')}
 
 
 def _restore_unassigned_robot_colors(output, objects, urdf, canonical):

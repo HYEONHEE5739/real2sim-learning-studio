@@ -27,7 +27,7 @@ class DeviceSetup(QDialog):
         self.status=QLabel('장치 검색은 포트를 열거나 모터를 활성화하지 않습니다.');self.status.setWordWrap(True);box.addWidget(self.status)
         advanced_panel = QWidget()
         advanced_box = QVBoxLayout(advanced_panel);advanced_box.setContentsMargins(0,0,0,0)
-        self.advanced=RecipeEditor(self);advanced_box.addWidget(self.advanced,1)
+        self.advanced=RecipeEditor(self, backend_python=python);advanced_box.addWidget(self.advanced,1)
         self.advanced.changed.connect(self.changed)
         advrow=QHBoxLayout();advanced_box.addLayout(advrow)
         for label,fn in(('구성 불러오기',self.load_file),('고급 구성 새 파일 저장',self.save_advanced),('SDK Calibration',self.calibration)):
@@ -77,7 +77,7 @@ class DeviceSetup(QDialog):
             self.show_configurations(response['result']['configurations'])
 
     def show_configurations(self,rows):
-        from real2sim_builder.files import catalog_mapping
+        from .builder_facade import catalog_mapping
 
         selected=str(self.saved_recipe)if self.saved_recipe else None;self.configuration.blockSignals(True);self.configuration.clear();self.configuration.addItem('저장 구성 선택',None)
         for path,error in rows:

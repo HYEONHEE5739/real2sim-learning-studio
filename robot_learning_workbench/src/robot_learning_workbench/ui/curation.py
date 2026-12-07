@@ -3,8 +3,9 @@ from scene_contract.naming import numbered_path
 from pathlib import Path
 import uuid
 from PyQt6.QtCore import Qt,QTimer,QElapsedTimer
-from PyQt6.QtGui import QPixmap,QImage,QColor
+from PyQt6.QtGui import QPixmap,QColor
 from PyQt6.QtWidgets import QWidget,QVBoxLayout,QHBoxLayout,QPushButton,QLabel,QFileDialog,QTableWidget,QTableWidgetItem,QAbstractItemView,QSpinBox,QComboBox,QScrollArea,QSplitter,QGridLayout,QListWidget,QListWidgetItem,QTabWidget,QDoubleSpinBox,QInputDialog,QHeaderView,QDialog,QPlainTextEdit
+from .view import ppm_image
 from .jobs import BackendJob
 from .dataset_picker import DatasetPicker, EVAL_LABELS
 from .revision_picker import RevisionPicker
@@ -299,7 +300,7 @@ class CurationPage(QWidget):
         if self.playing and value>=self.timeline.maximum():self.stop_playback()
         for camera,label in self.images.items():
             raw=result['images'].get(camera)
-            if raw is not None:label.setPixmap(QPixmap.fromImage(QImage.fromData(raw,b'PPM')))
+            if raw is not None:label.setPixmap(QPixmap.fromImage(ppm_image(raw)))
             else:label.clear();label.setText(camera+' · 기록된 영상 없음')
 
     def perform(self,operation,**arguments):

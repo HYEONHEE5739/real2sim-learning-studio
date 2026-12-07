@@ -69,7 +69,7 @@ class Window(QMainWindow):
     def precision_saved(self,result):
         capture=self.sessions['capture']
         if not capture.active()and str(capture.settings.saved_recipe)==result['source_configuration_path']:
-            from real2sim_builder.files import CATALOG_ERRORS
+            from .builder_facade import CATALOG_ERRORS
             try:
                 capture.settings.load_recipe(result['configuration_path'])
             except (*CATALOG_ERRORS,RuntimeError) as error:

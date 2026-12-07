@@ -6,7 +6,7 @@ import shutil
 import os
 from tempfile import NamedTemporaryFile
 from urllib.parse import quote
-from .files import catalog_mapping,digest,read,write,sha
+from .files import catalog_mapping,digest,path_has_symlink,read,write,sha
 from .candidate import exclusive
 from .fitting_scores import compare_fitting_scores, fitting_scores
 from .scene import identifier, local_path
@@ -104,7 +104,7 @@ def record(candidate,stage,status,*,images=(),files=(),summary='',details=None):
                         break
                 else:
                     raise ValueError('Evidence is outside Project')
-            if any(p.is_symlink() for p in (path, *path.parents) if any(p.is_relative_to(root) for root in roots)):
+            if any(path_has_symlink(root, path) for root in roots):
                 raise ValueError('Evidence symlink is forbidden')
             try:
                 checked = local_path(project_root, os.path.relpath(path, project_root))
@@ -176,7 +176,7 @@ _REVIEW_STATES = {'DRAFT_READY', 'PARTIAL_DRAFT'}
 def _owned_path(candidate, relative):
     path = candidate / relative
     if (not path.is_relative_to(candidate) or '..' in path.relative_to(candidate).parts
-            or any(p.is_symlink() for p in (path, *path.parents) if p.is_relative_to(candidate))):
+            or path_has_symlink(candidate, path)):
         raise ValueError('Evidence path must be inside the Candidate')
     return path
 

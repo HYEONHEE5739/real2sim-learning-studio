@@ -4,7 +4,7 @@ from pathlib import Path
 import copy
 from .scene import empty, identifier, local_path, validate, value
 import numpy as np
-from .files import CATALOG_ERRORS, catalog_rows, read, sha, write
+from .files import CATALOG_ERRORS, catalog_rows, digest, read, sha, write
 import shutil
 
 
@@ -206,12 +206,12 @@ def alignment_rig_binding(project, scene, manifest, folder, rig, *, target_model
 
 def mapping_coordinates_equal(a,b):
     """Portable coordinate identity; a local connection port is not calibration."""
-    import copy,hashlib,json
+    import copy
     normalized=[]
     for mapping in (a,b):
         if not isinstance(mapping,dict):return False
-        data=copy.deepcopy(mapping);digest=data.pop('sha256',None)
-        if hashlib.sha256(json.dumps(data,sort_keys=True,separators=(',',':'),allow_nan=False).encode()).hexdigest()!=digest:return False
+        data=copy.deepcopy(mapping);expected=data.pop('sha256',None)
+        if digest(data)!=expected:return False
         data.get('profile',{}).get('identity',{}).pop('port',None)
         normalized.append(data)
     return normalized[0]==normalized[1]
@@ -219,15 +219,13 @@ def mapping_coordinates_equal(a,b):
 
 def mapping_contract(manifest):
     """Validate portable mapping evidence without importing SO-101 or motor SDKs."""
-    import hashlib, json
     mapping = manifest.get('joint_mapping', {})
     precision = mapping.get('schema') == 'so101.precision-joint-mapping/1'
     legacy = mapping.get('version') == 'so101.sim-joint-mapping/1'
     if not precision and (not legacy):
         return
     payload = {k: v for k, v in mapping.items() if k != 'sha256'}
-    digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()).hexdigest()
-    if digest != mapping.get('sha256'):
+    if digest(payload) != mapping.get('sha256'):
         raise ValueError('Precision mapping hash mismatch' if precision else 'Legacy mapping hash mismatch')
     if mapping.get('joint_order') != manifest['joint_names'] or mapping.get('output') != 'urdf_joint_radian' or any((u != 'rad' for u in manifest['joint_units'])):
         raise ValueError('Precision observations must already be named URDF radians')

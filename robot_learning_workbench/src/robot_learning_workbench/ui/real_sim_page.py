@@ -1,9 +1,10 @@
 """Scene/engine selection, supervised Leader control and measured Follower→Sim views."""
 from pathlib import Path
-from PyQt6.QtGui import QImage,QPixmap
+from PyQt6.QtGui import QPixmap
 from PyQt6.QtCore import QTimer,QSize
 from PyQt6.QtWidgets import (QAbstractItemView,QComboBox,QGridLayout,QHBoxLayout,QLabel,
                              QPlainTextEdit,QPushButton,QTableWidgetItem,QVBoxLayout,QWidget)
+from .view import ppm_image
 from .jobs import BackendJob
 from .paths import save_session_recipe
 from .session_client import SessionClient
@@ -84,7 +85,7 @@ class RealSimPage(QWidget):
         for i,name in enumerate(names):
             self.preview_grid.addWidget(self.previews[name],i//2,i%2);self.previews[name].show()
     def refresh_refit_inputs(self):
-        from real2sim_builder.files import CATALOG_ERRORS
+        from .builder_facade import CATALOG_ERRORS
 
         selected = self.scene_combo.currentData()
         if not selected:
@@ -102,14 +103,13 @@ class RealSimPage(QWidget):
                        and native_engine in row.get('engines', [])]
             key = (selected['project'], selected['scene'], tuple(row['scene'] for row in options))
             if self.refit_inputs is None or key != self.refit_source_key:
-                from real2sim_builder.project import Project
-                from real2sim_builder.ui_refit_inputs import RefitInputs
+                from .builder_facade import make_refit_inputs
                 if self.refit_inputs:
                     self.refit_inputs.hide()
                     self.refit_inputs.job.retire()
                     self.refit_inputs.deleteLater()
                     self.refit_inputs = None
-                self.refit_inputs = RefitInputs(Project(selected['project'], read_only=True),
+                self.refit_inputs = make_refit_inputs(selected['project'],
                                                selected['scene'], options, self.snapshot_table,
                                                catalog_job=BackendJob(self.job.python, self))
                 self.refit_source_key = key
@@ -149,9 +149,9 @@ class RealSimPage(QWidget):
         if self.active() or not self.refit_inputs or not self.refit_inputs.identity or self.refit_inputs.loading:
             return
         try:
-            from real2sim_builder.ui_reconstruction import ReconstructionDialog
+            from .builder_facade import reconstruction_dialog
             request = self.refit_inputs.request()
-            dialog = ReconstructionDialog(self.refit_inputs.project.root, self.job.python,
+            dialog = reconstruction_dialog(self.refit_inputs.project.root, self.job.python,
                 self.session_layout.history_dialog, refit=True, source_scene=self.refit_inputs.source.currentData(),
                 refit_request=request, engine=self.engine.currentData())
             try:
@@ -352,7 +352,7 @@ class RealSimPage(QWidget):
             self.snapshot_table.reject(payload.get('command_id'),reason);self.show_error(reason)
     def show_preview(self,name,raw):
         if name in self.previews:
-            image=QImage.fromData(raw,b'PPM')
+            image=ppm_image(raw)
             if not image.isNull():self.previews[name].setPixmap(QPixmap.fromImage(image))
     def show_error(self,message):self.start_pending=False;self.request_control=False;self.log.appendPlainText(message);self.operation_message.setText(message);self.operation_message.show()
     def ended(self,status):

@@ -137,3 +137,28 @@ def test_source_append_preserves_only_the_exact_placement_extraction(tmp_path, c
         assert manifest['execution_history'][-1]['task_code'] == cfg['task_code']
         assert manifest['execution'] == moved
         assert [row.episode_id for row in native.load_catalog(root).episodes] == ['one']
+
+
+@pytest.mark.parametrize('tampered', [False, True])
+def test_verified_utility_move_keeps_source_reopen_compatible(tmp_path, tampered):
+    from robot_learning_workbench.data.workflow_migration import _UTILITY_SHARED
+
+    before = {name: old for name, (old, _) in _UTILITY_SHARED.items() if old is not None}
+    after = {name: new for name, (_, new) in _UTILITY_SHARED.items()}
+    cfg = {**copy.deepcopy(execution('source')), 'task_code': {'placement.py': 'b' * 64}, 'workflow_code': before}
+    root = tmp_path/'data'
+    with native.NativeRun(root, cfg) as owner:
+        segment = owner.segment('one')
+        claim = owner.claim_attempt(segment)
+        segment.write_episode(episode(), episode_id='one')
+        segment.record_attempt(claim, status='success', episode_id='one')
+        segment.commit()
+    if tampered:
+        after['real2sim_builder/exporters/mjcf_articulation.py'] = 'f' * 64
+        with pytest.raises(native.DataError, match='Changed collection contract fields'):
+            native.NativeRun(root, {**cfg, 'workflow_code': after}, append=True)
+    else:
+        with native.NativeRun(root, {**cfg, 'workflow_code': after}, append=True):
+            pass
+        assert native.read_json(root/'run.json')['execution_history'][-1]['workflow_code'] == before
+        assert [row.episode_id for row in native.load_catalog(root).episodes] == ['one']

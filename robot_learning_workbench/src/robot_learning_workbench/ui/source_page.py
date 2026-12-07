@@ -2,8 +2,9 @@
 from pathlib import Path
 import hashlib
 from PyQt6.QtCore import QLocale,Qt,QUrl
-from PyQt6.QtGui import QImage,QPixmap,QShortcut,QKeySequence,QDesktopServices
+from PyQt6.QtGui import QPixmap,QShortcut,QKeySequence,QDesktopServices
 from PyQt6.QtWidgets import QWidget,QVBoxLayout,QHBoxLayout,QLabel,QPushButton,QComboBox,QScrollArea,QSplitter,QGridLayout,QPlainTextEdit,QCheckBox
+from .view import ppm_image
 from .jobs import BackendJob
 from .session_client import SessionClient
 from .source_settings import SourceSettings
@@ -200,7 +201,7 @@ class SourcePage(QWidget):
 
     def show_preview(self,name,raw):
         if name in self.previews:
-            image=QImage.fromData(raw,b'PPM')
+            image=ppm_image(raw)
             if not image.isNull():
                 view=self.previews[name]
                 view.setPixmap(QPixmap.fromImage(image))

@@ -7,6 +7,7 @@ from .recipe_editor import RecipeEditorDialog
 from .pipeline_scripts import default_script,rebase_paths,with_recipe_guide
 from .jobs import BackendJob
 from .view import update_scene_revisions
+from ..recipe_editing import declared_scene_selection
 
 
 SCENE_STAGES = ('annotation', 'datagen', 'simulation_evaluation', 'real_evaluation')
@@ -82,7 +83,7 @@ class PipelineSettings(QWidget):
             button = QPushButton('3D 물체 배치')
             button.clicked.connect(placement)
             box.addWidget(button)
-        self.yaml_dialog = RecipeEditorDialog(self, self.save_and_apply, placement=placement)
+        self.yaml_dialog = RecipeEditorDialog(self, self.save_and_apply, placement=placement, backend_python=python)
         self.editor = self.yaml_dialog.editor
         self.editor.text.setPlainText(default_script(stage,self.workspace,engine.currentText()))
         self.yaml_button = QPushButton('YAML 코드 보기')
@@ -155,9 +156,7 @@ class PipelineSettings(QWidget):
             blocked=self.engine.blockSignals(True)
             try:self.engine.setCurrentIndex(self.engine.findText(engine)if isinstance(engine,str)else-1)
             finally:self.engine.blockSignals(blocked)
-        value=inputs.get('scene');path=str((self.base()/value).resolve())if isinstance(value,str)and value else None
-        exact = next((row for row in self.scene_rows if path and path in (row['scene'], row.get('previous_scene'))), None)
-        project = exact['project'] if exact else path
+        path, project, requested = declared_scene_selection(inputs, self.base(), self.scene_rows)
         index = self.scene.findData(project) if project else 0
         blocked=self.scene.blockSignals(True)
         try:
@@ -166,7 +165,6 @@ class PipelineSettings(QWidget):
             self.scene.setItemData(0,path if index <= 0 else None,Qt.ItemDataRole.ToolTipRole)
             self.scene.setCurrentIndex(max(0, index))
         finally:self.scene.blockSignals(blocked)
-        requested = inputs.get('scene_revision') or (exact['revision'] if exact else None)
         update_scene_revisions(self.revision, self.revision_note,
             [row for row in self.scene_rows if row['project'] == project],
             requested if isinstance(requested, str) else None, engine)

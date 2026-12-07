@@ -314,7 +314,7 @@
   - 지정 검증 106건 포함, 중복 제외 집중 테스트 253건 통과. 실제 Blender 신규·레거시 진입점 및 격리 USDA 출력, Native MuJoCo 렌더, 기존 Workspace·Source 재개를 확인했다. [P2-03 학습 노트](STUDY_NOTES.md#p2-03--scene-제작native-렌더worker-실행-모듈의-책임-분리)
 
 ### P2-04. UI-도메인 결합 완화 및 중복 유틸·세션·RPC 클라이언트 통합
-- [ ] **관련 Issue:** `ARCH-004`, `ARCH-006`
+- [x] **관련 Issue:** `ARCH-004` ACCEPTED, `ARCH-006` PARTIAL
 - **수정 대상 파일:**
   - `robot_learning_workbench/src/robot_learning_workbench/ui/{recipe_editor,jobs,operations,pipeline_settings,source_settings,session_page,real_sim_page,review_client,placement_editor}.py`
   - `robot_learning_workbench/src/robot_learning_workbench/robot/{session,real_sim,session_devices,scene_observation,live}.py`
@@ -322,7 +322,9 @@
   - `adapters/{ros2/contract.py,system_id/records.py}`
 - **선행 조건:** `P0-11`, `P1-07` 완료
 - **완료 검증 테스트:**
-  - `python3 .agents/skills/verify-real2sim/scripts/check.py --quick ui-integration --test robot_learning_workbench/tests/test_workbench_window.py --test robot_learning_workbench/tests/test_pipeline_selection_sync.py --test robot_learning_workbench/tests/test_ros2_bridge.py --test robot_learning_workbench/tests/test_system_id.py`
+  - `python3 .agents/skills/verify-real2sim/scripts/check.py ui-integration`
+  - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_workbench_window.py --test robot_learning_workbench/tests/test_pipeline_selection_sync.py --test robot_learning_workbench/tests/test_ros2_bridge.py --test robot_learning_workbench/tests/test_system_id.py`
+  - Studio·어댑터 89건, UI QUICK 3건, Builder 93건, 세션·재개 99건 통과. 두 출력 경계의 SHA와 기존 Workspace·Source 재개를 확인했다. [P2-04 학습 노트](STUDY_NOTES.md#p2-04--studio-ui-경계와-공용-검증통신-유틸리티)
 
 ### P2-05. `data/` 레이어 경계 정리, SimVLA v1/v2 중복 통합, `adapters/ros2` 패키지화 및 데드 코드 정리
 - [ ] **관련 Issue:** `ARCH-005`, `ARCH-007`, `ARCH-008`, `ARCH-009`

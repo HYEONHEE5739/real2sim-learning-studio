@@ -1,20 +1,21 @@
 """One Curation decoder process; one in-flight request and one latest target."""
-import json,shutil
+import shutil
 from pathlib import Path
-from PyQt6.QtCore import QObject,QProcess,QTimer,pyqtSignal
+from PyQt6.QtCore import QProcess,QTimer,pyqtSignal
+from .rpc_client import JsonLineRpcClient
 
 
-class ReviewClient(QObject):
+class ReviewClient(JsonLineRpcClient):
     opened=pyqtSignal(object)
     frame=pyqtSignal(object)
     error=pyqtSignal(str)
 
     def __init__(self,python,workspace,directory,parent=None):
-        super().__init__(parent);self.python=python;self.workspace=str(workspace);self.directory=Path(directory);self.process=QProcess(self);self.closing=False;self.diagnostics=''
+        super().__init__(parent);self.python=python;self.workspace=str(workspace);self.directory=Path(directory);self.closing=False
         self.process.readyReadStandardOutput.connect(self.read);self.process.started.connect(self.send)
         self.process.errorOccurred.connect(self.failed);self.process.finished.connect(self.ended)
         self.process.readyReadStandardError.connect(self.read_error)
-        self.buffer=bytearray();self.latest=None;self.inflight=None;self.number=0;self.epoch=0;self.seek=0;self.context=None
+        self.latest=None;self.inflight=None;self.number=0;self.epoch=0;self.seek=0;self.context=None
         self.stop_timer=QTimer(self);self.stop_timer.setSingleShot(True);self.stop_timer.timeout.connect(self.stop_process)
 
     def failed(self,error):
@@ -22,7 +23,7 @@ class ReviewClient(QObject):
             if self.closing:self.ended(-1)
             else:self.error.emit(self.process.errorString())
 
-    def read_error(self):self.diagnostics=(self.diagnostics+bytes(self.process.readAllStandardError()).decode(errors='replace'))[-2000:]
+    def read_error(self):self.read_diagnostics(limit=2000)
 
     def ended(self,code,*_):
         self.stop_timer.stop()
@@ -54,17 +55,11 @@ class ReviewClient(QObject):
 
     def send(self):
         if self.closing or self.inflight is not None or self.latest is None or self.process.state()!=QProcess.ProcessState.Running:return
-        self.inflight=self.latest;self.latest=None;self.process.write(json.dumps(self.inflight).encode()+b'\n')
+        self.inflight=self.latest;self.latest=None;self.write(self.inflight)
 
     def read(self):
-        self.buffer.extend(bytes(self.process.readAllStandardOutput()))
-        while b'\n'in self.buffer:
-            line,_,tail=self.buffer.partition(b'\n');self.buffer=bytearray(tail)
-            try:
-                response=json.loads(line)
-                if not isinstance(response,dict) or type(response.get('id')) is not int:
-                    raise ValueError('응답 ID 누락')
-            except ValueError:
+        for response in self.responses():
+            if response is None or type(response.get('id')) is not int:
                 self.inflight=None
                 if not self.closing:self.error.emit('Review worker 응답 오류')
                 self.send()

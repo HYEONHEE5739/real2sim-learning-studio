@@ -4,12 +4,13 @@ from pathlib import Path
 import uuid
 import time
 from PyQt6.QtCore import Qt,QTimer,QUrl,QProcess
-from PyQt6.QtGui import QImage,QPixmap,QDesktopServices
+from PyQt6.QtGui import QPixmap,QDesktopServices
 from PyQt6.QtWidgets import QWidget,QVBoxLayout,QHBoxLayout,QLabel,QPushButton,QFileDialog,QComboBox,QSpinBox,QPlainTextEdit,QGridLayout,QSplitter,QScrollArea,QDialog,QProgressBar,QTreeWidget,QTreeWidgetItem
 from .pipeline_settings import PipelineSettings
+from .view import ppm_image
 from .jobs import BackendJob
 from .operations import run_outcome
-from .session_client import exit_record_pending
+from ..run_view import exit_record_pending, fresh_preview_frames
 
 
 class WorkflowPage(QWidget):
@@ -285,7 +286,7 @@ class WorkflowPage(QWidget):
     def active(self):
         if self.busy or self.handle is None:return self.busy
         from ..run import read_status
-        from real2sim_builder.files import CATALOG_ERRORS
+        from .builder_facade import CATALOG_ERRORS
         try:
             self.observed_status=read_status(self.handle['run_dir']).status
         except CATALOG_ERRORS:
@@ -436,7 +437,7 @@ class WorkflowPage(QWidget):
         if not self.handle:
             self.timer.stop();return
         if self.operation in('prepare','start'):return
-        from ..run import read_status,read_events,read_preview_frame
+        from ..run import read_status,read_events
         try:
             record=json.loads((Path(self.handle['run_dir'])/'run.json').read_text());status=read_status(self.handle['run_dir'])
             self.observed_status=status.status
@@ -509,18 +510,14 @@ class WorkflowPage(QWidget):
             if getattr(self,'_preview_selected',None)!=(self.handle['run_id'],self.preview_env.value()) and (Path(self.handle['run_dir'])/'preview').is_dir():
                 self.select_preview(self.preview_env.value());self._preview_selected=(self.handle['run_id'],self.preview_env.value())
             self.state.setText('중단 요청됨 · 실제 Worker 종료를 기다립니다.'if self.stop_requested else 'Worker '+status.status+' · '+str(record.get('progress',{}))+(' · Vector pause/resume는 전체 Scene에 적용' if self.engine.currentText()=='isaaclab' and int(self.execution.get('env_num',self.execution.get('num_envs',1)))>1 else ''))
-            for camera,label in self.previews.items():
-                frame=read_preview_frame(self.handle['run_dir'],camera)
-                if frame is None:continue
-                meta,raw=frame
-                if meta.get('env_index',0)!=self.preview_env.value():continue
-                if self.generations.get(camera)==meta['generation']:continue
-                self.generations[camera]=meta['generation']
+            for camera, meta, raw in fresh_preview_frames(
+                    self.handle['run_dir'], self.previews, self.generations, env_index=self.preview_env.value()):
+                label = self.previews[camera]
                 if not hasattr(self,'preview_metrics'):self.preview_metrics={}
                 metric=self.preview_metrics.setdefault((self.handle['run_id'],self.preview_env.value(),camera),{'frames':0,'first_ns':time.monotonic_ns(),'latency_ns':[],'generation_skips':0,'previous_generation':0,'shape':meta.get('shape')})
                 metric['frames']+=1;metric['last_ns']=time.monotonic_ns();metric['latency_ns'].append(metric['last_ns']-meta.get('published_monotonic_ns',metric['last_ns']));metric['generation_skips']+=max(0,meta['generation']-metric['previous_generation']-1) if metric['previous_generation'] else 0;metric['previous_generation']=meta['generation']
                 metric['latency_ns']=metric['latency_ns'][-300:]
-                image=QImage.fromData(raw,b'PPM')
+                image=ppm_image(raw)
                 if not image.isNull():
                     label.setPixmap(QPixmap.fromImage(image))
                     label.set_camera_status(f'{label.title} · {image.width()}×{image.height()}')
@@ -541,7 +538,7 @@ class WorkflowPage(QWidget):
     def show_training_result(self):
         path=Path(self.handle['output_path'])/'training-result.json'
         if path.is_file() and getattr(self,'_shown_training',None)!=str(path):
-            from real2sim_builder.files import CATALOG_ERRORS
+            from .builder_facade import CATALOG_ERRORS
             try:
                 result=json.loads(path.read_text())
                 message=json.dumps({'loss':result['metrics'],'checkpoints':result['checkpoints']},ensure_ascii=False)

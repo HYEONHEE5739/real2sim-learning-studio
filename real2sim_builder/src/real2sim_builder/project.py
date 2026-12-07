@@ -1,6 +1,5 @@
 """Builder Project lifecycle and public authoring API; role modules own algorithms."""
 from pathlib import Path
-import hashlib
 import fcntl
 import json
 import os
@@ -32,7 +31,7 @@ from .scene import (
     SOURCES,
     ROLES,
 )
-from .files import read, write, sha, path_missing
+from .files import digest, read, write, sha, path_missing
 from .evidence import (
     copy_input,
     add_image,
@@ -256,9 +255,7 @@ class Project:
         collect(scene.get('reconstruction_observations', {}))
         collect(scene.get('reconstruction_configuration',{}))
 
-        def digest(data):
-            return hashlib.sha256(json.dumps(data, sort_keys=True, allow_nan=False).encode()).hexdigest()
-        return {'scene_sha256': digest(scene), 'evidence_sha256': digest(evidence), 'scene_memo_sha256':memo['sha256'], 'files': files}
+        return {'scene_sha256': digest(scene, compact=False), 'evidence_sha256': digest(evidence, compact=False), 'scene_memo_sha256':memo['sha256'], 'files': files}
 
     def checkpoint(self):
         self.require_writable()
