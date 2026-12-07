@@ -354,7 +354,11 @@ class PlacementEditor(QDialog):
         latest={'op':op,'args':args}
         previous=self.queue[-1] if self.queue else None
         coalesced={'pointer':'phase','yaw':'degrees'}.get(op)
-        if (previous is not None and coalesced and previous['op']==op
+        if op=='zoom' and previous is not None and previous['op']=='zoom':
+            previous['args']['deltas'].append(args['delta'])
+        elif op=='zoom':
+            self.queue.append({'op':'zoom','args':{'deltas':[args['delta']]}})
+        elif (previous is not None and coalesced and previous['op']==op
                 and coalesced in args and coalesced in previous['args']
                 and (op!='pointer' or args['phase']==previous['args']['phase']=='move')):
             self.queue[-1]=latest

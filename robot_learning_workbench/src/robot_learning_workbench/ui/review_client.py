@@ -1,7 +1,7 @@
 """One Curation decoder process; one in-flight request and one latest target."""
 import json,shutil
 from pathlib import Path
-from PyQt6.QtCore import QObject,QProcess,pyqtSignal
+from PyQt6.QtCore import QObject,QProcess,QTimer,pyqtSignal
 
 
 class ReviewClient(QObject):
@@ -15,18 +15,26 @@ class ReviewClient(QObject):
         self.process.errorOccurred.connect(self.failed);self.process.finished.connect(self.ended)
         self.process.readyReadStandardError.connect(self.read_error)
         self.buffer=bytearray();self.latest=None;self.inflight=None;self.number=0;self.epoch=0;self.seek=0;self.context=None
+        self.stop_timer=QTimer(self);self.stop_timer.setSingleShot(True);self.stop_timer.timeout.connect(self.stop_process)
 
     def failed(self,error):
-        if not self.closing and error==QProcess.ProcessError.FailedToStart:self.error.emit(self.process.errorString())
+        if error==QProcess.ProcessError.FailedToStart:
+            if self.closing:self.ended(-1)
+            else:self.error.emit(self.process.errorString())
 
     def read_error(self):self.diagnostics=(self.diagnostics+bytes(self.process.readAllStandardError()).decode(errors='replace'))[-2000:]
 
     def ended(self,code,*_):
+        self.stop_timer.stop()
         waiting=self.inflight is not None or self.latest is not None
         self.inflight=None
-        self.latest=None
         self.buffer.clear()
-        if (code or waiting) and not self.closing:self.error.emit('Review worker 종료: '+self.diagnostics)
+        if self.closing:
+            shutil.rmtree(self.directory,ignore_errors=True)
+            if self.latest is not None:self.start_worker()
+        else:
+            self.latest=None
+            if code or waiting:self.error.emit('Review worker 종료: '+self.diagnostics)
 
     def select(self,source,selection_id):
         self.epoch+=1;self.context=(source,selection_id)
@@ -36,12 +44,16 @@ class ReviewClient(QObject):
         if manual:self.seek+=1
         self.number+=1;self.latest=dict(id=self.number,epoch=self.epoch,seek=self.seek,
             source=self.context[0],selection_id=self.context[1],frame=frame)
-        if self.process.state()==QProcess.ProcessState.NotRunning:
-            self.closing=False;self.diagnostics='';self.process.start(self.python,['-B','-m','robot_learning_workbench.ui.review_worker','--output',str(self.directory),'--workspace',self.workspace])
+        if self.closing and self.process.state()!=QProcess.ProcessState.NotRunning:return
+        if self.process.state()==QProcess.ProcessState.NotRunning:self.start_worker()
         else:self.send()
 
+    def start_worker(self):
+        self.closing=False;self.diagnostics=''
+        self.process.start(self.python,['-B','-m','robot_learning_workbench.ui.review_worker','--output',str(self.directory),'--workspace',self.workspace])
+
     def send(self):
-        if self.inflight is not None or self.latest is None or self.process.state()!=QProcess.ProcessState.Running:return
+        if self.closing or self.inflight is not None or self.latest is None or self.process.state()!=QProcess.ProcessState.Running:return
         self.inflight=self.latest;self.latest=None;self.process.write(json.dumps(self.inflight).encode()+b'\n')
 
     def read(self):
@@ -81,10 +93,19 @@ class ReviewClient(QObject):
                 self.send()
 
     def close(self):
-        self.latest=None;self.epoch+=1;self.closing=True
-        if self.process.state()!=QProcess.ProcessState.NotRunning:
+        self.latest=None;self.epoch+=1
+        was_closing=self.closing
+        self.closing=True
+        if self.process.state()==QProcess.ProcessState.NotRunning:
+            self.ended(0)
+        elif not was_closing:
             self.process.write(b'{"operation":"close"}\n');self.process.closeWriteChannel()
-            if not self.process.waitForFinished(1000):
-                self.process.terminate()
-                if not self.process.waitForFinished(1000):self.process.kill();self.process.waitForFinished(1000)
-        self.inflight=None;self.buffer.clear();shutil.rmtree(self.directory,ignore_errors=True)
+            self.stop_timer.start(1000)
+
+    def stop_process(self):
+        if self.process.state()==QProcess.ProcessState.NotRunning:return
+        if self.stop_timer.interval()==1000:
+            self.process.terminate()
+            self.stop_timer.start(500)
+        else:
+            self.process.kill()

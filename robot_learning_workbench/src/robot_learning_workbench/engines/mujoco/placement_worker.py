@@ -25,7 +25,9 @@ def handle(preview, command):
         case 'pointer':
             preview.pointer(**args)
         case 'zoom':
-            preview.zoom(args['delta'])
+            # Preserve wheel order across camera distance clamps.
+            for delta in args['deltas'] if 'deltas' in args else (args['delta'],):
+                preview.zoom(delta)
         case 'settle':
             preview.check_settling()
         case _:

@@ -6,7 +6,7 @@ with recorded poses and draws trajectory/quality/distribution presentation.
 import json
 import numpy as np
 from PyQt6.QtCore import Qt,QPointF,QRectF,pyqtSignal
-from PyQt6.QtGui import QPainter,QColor,QPen,QPolygonF
+from PyQt6.QtGui import QPainter,QColor,QPen,QPixmap,QPolygonF
 from PyQt6.QtWidgets import QWidget,QToolTip
 SPLIT_COLORS={'train':'#55d6b0','val':'#69b9ff'}
 
@@ -17,7 +17,7 @@ class ReviewPlot(QWidget):
         super().__init__();self.mode=mode;self.rows=[];self.row=None
         self.yaw=.7;self.pitch=.55;self.drag=None;self.screen=[];self.zoom=1.0
         self.frame=0;self.payload={};self.sample_frame=0;self.bounds_row=None;self.cached_bounds=None
-        self.action_lines=[];self.action_row=None;self.scene={};self.parts=[];self.mesh=None;self.selected=-1;self.setMouseTracking(mode in('actions','scatter'))
+        self.action_lines=[];self.action_row=None;self.action_layer=None;self.scene={};self.parts=[];self.mesh=None;self.selected=-1;self.setMouseTracking(mode in('actions','scatter'))
         self.setMinimumSize(240,200)
     def set_view(self, name):
         self.zoom=1.0
@@ -42,11 +42,11 @@ class ReviewPlot(QWidget):
         if self.mode=='trajectory':
             lo,hi=self.bounds();p=p-(lo+hi)/2
             a,b=self.yaw,self.pitch
-            p=p@np.array([[np.cos(a),-np.sin(a),0],[np.sin(a),np.cos(a),0],[0,0,1]])
-            p=p@np.array([[1,0,0],[0,np.cos(b),-np.sin(b)],[0,np.sin(b),np.cos(b)]])
+            yaw = np.array([[np.cos(a),-np.sin(a),0],[np.sin(a),np.cos(a),0],[0,0,1]])
+            pitch = np.array([[1,0,0],[0,np.cos(b),-np.sin(b)],[0,np.sin(b),np.cos(b)]])
+            p = p @ yaw @ pitch
             # Equal metric scale; fit the projected box rather than its 3D diagonal.
-            a,b=self.yaw,self.pitch
-            rot=np.array([[np.cos(a),-np.sin(a),0],[np.sin(a),np.cos(a),0],[0,0,1]])@np.array([[1,0,0],[0,np.cos(b),-np.sin(b)],[0,np.sin(b),np.cos(b)]])
+            rot = yaw @ pitch
             span=(hi-lo)@np.abs(rot)
             scale=min(max(1,self.width()-90)/max(span[0],1e-6),max(1,self.height()-80)/max(span[1],1e-6))
             p=p[:,:2]*scale*self.zoom
@@ -127,7 +127,6 @@ class ReviewPlot(QWidget):
             self.cached_bounds=None
         self.update()
     def paintEvent(self,event):
-        self.action_lines=[];self.action_row=None
         painter=QPainter(self);painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.fillRect(self.rect(),QColor('#191a1d'));painter.setPen(QColor('#b5c5d3'))
         title={'scatter':'물체 시작 위치 분포 · XY [m]','trajectory':'기록된 로봇·물체 동작 · '+str((self.row or {}).get('display_frame',''))+' [m]','actions':'기록된 Target ['+str((self.row or {}).get('target_unit','unknown'))+'] · 선택 Frame'}[self.mode]
@@ -151,31 +150,59 @@ class ReviewPlot(QWidget):
             for point,label,color in ([(points[0],'시작','#55d6b0'),(points[-1],'끝','#efb467')]if points else[]):
                 painter.setPen(QColor(color));painter.drawEllipse(point,5,5);painter.drawText(point+QPointF(8,18),label)
         elif self.row and self.mode=='actions':
-            q=np.asarray(self.row['actions']);states=np.asarray(self.row['states'])if self.row.get('states')is not None else None
-            comparable=self.row.get('state_action_comparable',False)and states is not None and states.shape==q.shape
-            low=min(q.min(),states.min())if comparable else q.min();high=max(q.max(),states.max())if comparable else q.max();span=max(high-low,1e-6)
-            indices=self.row.get('sample_indices',np.arange(len(q)));total=max(self.row.get('frames',len(q))-1,1)
-            times=self.row.get('timestamps')
-            def phase(i):return i/total
-            colors=['#55d6b0','#69b9ff','#efb467','#d196fa','#fb9292','#e5e7eb']
-            if comparable:
-                for j,color in enumerate(colors[:q.shape[1]]):
-                    painter.setPen(QPen(QColor(color),1,Qt.PenStyle.DashLine))
-                    points=[QPointF(35+phase(indices[i])*(self.width()-55),self.height()-35-(v-low)/span*(self.height()-75))for i,v in enumerate(states[:,j])]
-                    for a,b in zip(points,points[1:]):painter.drawLine(a,b)
-            for j,color in enumerate(colors[:q.shape[1]]):
-                painter.setPen(QPen(QColor(color),1))
-                points=[QPointF(35+phase(indices[i])*(self.width()-55),self.height()-35-(v-low)/span*(self.height()-75)) for i,v in enumerate(q[:,j])]
-                self.action_lines.append(np.array([[p.x(),p.y()] for p in points]))
-                for a,b in zip(points,points[1:]):painter.drawLine(a,b)
-                painter.drawText(15+j*65,40,str(j+1))
-            painter.setPen(QPen(QColor('#ffffff'),1))
-            x=35+phase(self.frame)*(self.width()-55);painter.drawLine(QPointF(x,45),QPointF(x,self.height()-35))
-            for label,index in self.row.get('events',{}).items():
-                x=35+phase(index)*(self.width()-55);painter.setPen(QPen(QColor('#efb467'),1,Qt.PenStyle.DashLine));painter.drawLine(QPointF(x,45),QPointF(x,self.height()-35));painter.drawText(QPointF(x,55),label)
-            painter.drawText(12,self.height()-10,f"0 … {self.row['duration']:.2f}s / {low:.2f} … {q.max():.2f} {self.row.get('target_unit','unknown')}")
-            self.action_row=self.row
+            if (self.action_row is not self.row or self.action_layer is None or
+                    self.action_layer.deviceIndependentSize().toSize() != self.size() or
+                    self.action_layer.devicePixelRatio() != self.devicePixelRatioF()):
+                self.render_action_layer()
+            painter.drawPixmap(0, 0, self.action_layer)
+            painter.setPen(QPen(QColor('#ffffff'), 1))
+            x = self.action_x(self.frame)
+            painter.drawLine(QPointF(x, 45), QPointF(x, self.height()-35))
         painter.end()
+    def action_x(self, index):
+        return 35 + index / self.action_total * (self.width()-55)
+
+    def render_action_layer(self):
+        ratio = self.devicePixelRatioF()
+        layer = QPixmap(self.size() * ratio)
+        layer.setDevicePixelRatio(ratio)
+        layer.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(layer)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        q = np.asarray(self.row['actions'])
+        states = np.asarray(self.row['states']) if self.row.get('states') is not None else None
+        comparable = self.row.get('state_action_comparable', False) and states is not None and states.shape == q.shape
+        self.action_total = max(self.row.get('frames', len(q))-1, 1)
+        self.action_lines = []
+        if len(q):
+            low = min(q.min(), states.min()) if comparable else q.min()
+            high = max(q.max(), states.max()) if comparable else q.max()
+            span = max(high-low, 1e-6)
+            x = self.action_x(np.asarray(self.row.get('sample_indices', np.arange(len(q)))))
+            colors = ('#55d6b0', '#69b9ff', '#efb467', '#d196fa', '#fb9292', '#e5e7eb')
+            for values, style in ((states, Qt.PenStyle.DashLine), (q, Qt.PenStyle.SolidLine)):
+                if values is states and not comparable:
+                    continue
+                for j, color in enumerate(colors[:q.shape[1]]):
+                    y = self.height()-35 - (values[:, j]-low)/span * (self.height()-75)
+                    points = QPolygonF([QPointF(a, b) for a, b in zip(x, y)])
+                    painter.setPen(QPen(QColor(color), 1, style))
+                    painter.drawPolyline(points)
+                    if values is q:
+                        self.action_lines.append(np.column_stack((x, y)))
+                        painter.drawText(15+j*65, 40, str(j+1))
+            painter.drawText(12, self.height()-10,
+                             f"0 … {self.row['duration']:.2f}s / {low:.2f} … {q.max():.2f} {self.row.get('target_unit','unknown')}")
+        for label, index in self.row.get('events', {}).items():
+            x = self.action_x(index)
+            painter.setPen(QPen(QColor('#efb467'), 1, Qt.PenStyle.DashLine))
+            painter.drawLine(QPointF(x, 45), QPointF(x, self.height()-35))
+            painter.drawText(QPointF(x, 55), label)
+        painter.end()
+        self.action_layer = layer
+        self.action_row = self.row
+
     def action_tooltip(self,position):
         if self.row is None or self.action_row is not self.row:return ''
         names=self.row.get('joint_order')or[str(i+1)for i in range(len(self.row['actions'][0]))]

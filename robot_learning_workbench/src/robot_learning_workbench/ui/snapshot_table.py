@@ -1,10 +1,20 @@
 """One recorded-observation list, shared by Capture and read-only Real/Sim."""
 import time
 from pathlib import Path
-from PyQt6.QtCore import QSignalBlocker,pyqtSignal
+from PyQt6.QtCore import QSignalBlocker,QSize,Qt,pyqtSignal
+from PyQt6.QtGui import QImageReader,QPixmap
 from PyQt6.QtWidgets import QTableWidget,QTableWidgetItem,QHeaderView
-from .view import CameraView
 from .session_results import ResultsDialog
+
+
+def thumbnail(path, width, height):
+    reader = QImageReader(str(path))
+    size = reader.size()
+    if not size.isValid():
+        return QPixmap()
+    size.scale(QSize(width, height), Qt.AspectRatioMode.KeepAspectRatio)
+    reader.setScaledSize(size)
+    return QPixmap.fromImage(reader.read())
 
 
 def capture_eligibility_text(row):
@@ -33,9 +43,10 @@ def capture_eligibility_text(row):
 
 class SnapshotTable(QTableWidget):
     error=pyqtSignal(str)
-    def __init__(self,*,paired=False,parent=None):
+    def __init__(self,*,paired=False,parent=None,python=None):
         headers=['#','시간','Real Side','Sim Side','Real Wrist','Sim Wrist','관절 상태 (rad)','상태']if paired else['#','시간','Side','Wrist','관절 상태 (rad)','상태']
         super().__init__(0,len(headers),parent);self.rows=[];self.q_column=6 if paired else 4
+        self.python=python
         self.cameras={2:'side',3:'sim_side',4:'wrist',5:'sim_wrist'}if paired else{2:'side',3:'wrist'}
         self.setHorizontalHeaderLabels(headers);self.setMinimumHeight(110);self.setMaximumHeight(180);self.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
         for c in range(len(headers)):self.setColumnWidth(c,75 if c in self.cameras else 90)
@@ -46,6 +57,7 @@ class SnapshotTable(QTableWidget):
         rows.setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
         rows.setDefaultSectionSize(60)
         rows.hide()  # The first column already displays the row number.
+        self.setIconSize(QSize(72, 56))
         self.setWordWrap(False)
     def reset(self):self.rows=[];self.setRowCount(0)
     def reject(self,command_id,reason):
@@ -82,15 +94,23 @@ class SnapshotTable(QTableWidget):
         for c,value in{0:i+1,1:stamp,self.q_column:', '.join(f'{q:.4f}'for q in row.get('q_measured',[])),self.q_column+1:status}.items():self.setItem(i,c,QTableWidgetItem(str(value)))
         self.item(i,self.q_column+1).setToolTip(row.get('error')or status)
         for c,name in self.cameras.items():
-            if row.get('images',{}).get(name)and(previous.get('images',{}).get(name)!=row['images'][name]or self.cellWidget(i,c)is None):
-                view=CameraView(minimum=(45,32));view.show_image(row['images'][name]);self.setCellWidget(i,c,view)
+            path = row.get('images', {}).get(name)
+            if path and (path != previous.get('images', {}).get(name) or self.item(i, c) is None):
+                pixmap = thumbnail(path, 72, 56)
+                item = QTableWidgetItem()
+                item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                if not pixmap.isNull():
+                    item.setData(Qt.ItemDataRole.DecorationRole, pixmap)
+                self.setItem(i, c, item)
+            elif not path and self.item(i, c) is not None:
+                self.takeItem(i, c)
     def details(self,row,column=0):
         if 0<=row<len(self.rows):
             record=self.rows[row]
             raw_saved=record.get('phase')=='FAILED'and record.get('path')and(Path(record['path'])/'COMPLETE').is_file()
             if record.get('phase')not in(None,'REGISTERED')and record.get('status')!='SAVED'and not raw_saved:return
             try:
-                dialog=ResultsDialog(record,self)
+                dialog=ResultsDialog(record,self,python=self.python)
                 try:
                     dialog.exec()
                 finally:

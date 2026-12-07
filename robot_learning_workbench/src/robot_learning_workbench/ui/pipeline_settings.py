@@ -93,6 +93,8 @@ class PipelineSettings(QWidget):
         self.save_button=QPushButton('저장 및 적용');self.save_button.setObjectName('primaryAction');box.addWidget(self.save_button);self.save_button.clicked.connect(self.save_and_apply)
         self.editor.changed.connect(self.edited);self.engine.currentTextChanged.connect(self.engine_changed)
         self.query=BackendJob(python,self);self.query.finished.connect(self.received)
+        self.project_query=BackendJob(python,self);self.project_query.finished.connect(self.project_revisions_received)
+        self.pending_project_query=None;self.active_project_query=None
         self.task_query=BackendJob(python,self);self.task_query.finished.connect(self.task_received)
         self.task_version=None;self.task_pending=False;self.task_modules=getattr(parent,'modules',None)
         self.refresh_labels()
@@ -230,11 +232,8 @@ class PipelineSettings(QWidget):
         if not folder:return
         root=Path(folder);matches=[r for r in self.scene_rows if Path(r['project'])==root or Path(r['scene']).parent==root]
         if (root/'project.yaml').is_file():
-            try:
-                self.refresh_project_revisions(root)
-            except (OSError, ValueError, KeyError, TypeError) as error:
-                self.error.emit(str(error));return
-            matches = [row for row in self.scene_rows if Path(row['project']) == root.resolve()]
+            self.refresh_project_revisions(root, select=True)
+            return
         if matches:
             self.use_revision(matches[-1]);return
         if (root/'scene.json').is_file():
@@ -262,11 +261,33 @@ class PipelineSettings(QWidget):
             self.scene.blockSignals(blocked)
         self.refresh_labels()
 
-    def refresh_project_revisions(self, project):
-        from .pipeline_inputs import scenes
-        rows = scenes(self.workspace, project_path=str(project))['scenes']
-        self.scene_rows = [row for row in self.scene_rows if Path(row['project']) != project.resolve()] + rows
+    def refresh_project_revisions(self, project, *, select=False):
+        self.pending_project_query = (str(project.resolve()), select, self.version)
+        self.start_project_query()
+
+    def start_project_query(self):
+        if self.pending_project_query is None or self.project_query.process.state()!=QProcess.ProcessState.NotRunning:
+            return
+        self.active_project_query = self.pending_project_query
+        self.pending_project_query = None
+        self.project_query.start('pipeline_scenes',workspace=str(self.workspace),project_path=self.active_project_query[0])
+
+    def project_revisions_received(self, response):
+        if self.pending_project_query is not None:
+            self.start_project_query()
+            return
+        project, select, version = self.active_project_query
+        if not response.get('ok'):
+            self.error.emit(response.get('error',{}).get('message','Scene 버전 조회 실패'))
+            return
+        rows = response['result']['scenes']
+        self.scene_rows = [row for row in self.scene_rows if row['project'] != project] + rows
         self.load_scene_options()
+        if select and version == self.version and self.isEnabled():
+            if rows:
+                self.use_revision(rows[-1])
+            else:
+                self.error.emit('등록된 실행 Scene을 찾지 못했습니다.')
 
     def choose_input(self,key):
         from .paths import input_directory
@@ -367,12 +388,12 @@ class PipelineSettings(QWidget):
         except Exception:
             self.invalid_selection=True;self.changed.emit();raise
         self.invalid_selection=False
+        self.editor.load(path, text=with_recipe_guide(self.stage, text))
         value = data.get('inputs', {}).get('scene')
         if self.scene is not None and isinstance(value, str) and value:
             project = (Path(path).resolve().parent / value).resolve()
             if (project/'project.yaml').is_file():
                 self.refresh_project_revisions(project)
-        self.editor.load(path, text=with_recipe_guide(self.stage, text))
         self.script_path.setText(self.editor.path.name);self.script_path.setToolTip(str(self.editor.path));self.refresh_labels();self.apply_requested.emit(self.editor.path)
 
     def validate_stage(self,data):

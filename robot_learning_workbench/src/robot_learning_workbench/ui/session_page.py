@@ -56,7 +56,7 @@ class CapturePage(QWidget):
         self.history_toggle=QPushButton('촬영 기록')
         self.history_toggle.setObjectName('ghostAction')
         self.history_panel=QWidget();history=QVBoxLayout(self.history_panel);history.setContentsMargins(0,0,0,0)
-        self.snapshot_table=SnapshotTable(parent=self);self.snapshot_table.error.connect(self.show_error);history.addWidget(self.snapshot_table)
+        self.snapshot_table=SnapshotTable(parent=self,python=python);self.snapshot_table.error.connect(self.show_error);history.addWidget(self.snapshot_table)
         self.snapshot_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.snapshot_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         history_actions=QHBoxLayout();history.addLayout(history_actions);history_actions.addStretch()

@@ -201,10 +201,16 @@ def test_device_and_precision_selectors_isolate_removed_or_broken_inputs(tmp_pat
 import sys
 from pathlib import Path
 from PyQt6.QtWidgets import QApplication
+from PyQt6.QtTest import QTest
 from robot_learning_workbench.ui.device_setup import DeviceSetup
 from robot_learning_workbench.ui.precision_page import PrecisionPage
 app=QApplication([]); root=Path(sys.argv[1])
 setup=DeviceSetup(root,sys.executable,'modules')
+setup.show()
+for _ in range(500):
+    labels=[setup.configuration.itemText(i) for i in range(setup.configuration.count())]
+    if 'repairable · 설정 오류' in labels:break
+    QTest.qWait(10)
 precision=PrecisionPage(sys.executable,'modules',root)
 precision.refresh()
 for widget in (setup,precision):

@@ -345,3 +345,43 @@ until(lambda: page.scene_combo.count()==0)
 assert page.template is None and not page.connect_button.isEnabled()
 page.stop_timers();page.close()
 ''',workspace)
+
+
+def test_refit_and_project_revision_catalogs_load_in_backend(exported_scene):
+    from test_studio_ui_recovery import qt
+
+    workspace, project, destination, identity = exported_scene
+    write(workspace / 'ui-fixture.json', {'project':str(project.root),
+          'source':str(destination/'scene.json'), 'revision':identity.revision})
+    qt('''
+from PyQt6.QtWidgets import QComboBox
+from real2sim_builder.files import read
+from real2sim_builder.project import Project
+from real2sim_builder.ui_refit_inputs import RefitInputs
+from robot_learning_workbench.ui.pipeline_settings import PipelineSettings
+from robot_learning_workbench.ui.snapshot_table import SnapshotTable
+
+def until(condition):
+    for _ in range(500):
+        if condition():break
+        QTest.qWait(10)
+    assert condition()
+
+fixture = read(root/'ui-fixture.json')
+table = SnapshotTable(paired=True)
+table.insertColumn(table.columnCount())
+refit = RefitInputs(Project(fixture['project'], read_only=True), fixture['source'], [], table, python=backend)
+refit.change_source()
+assert refit.identity is None and refit.loading
+until(lambda:not refit.loading)
+assert refit.identity['revision']==fixture['revision']
+assert refit.request()['refit_capture_ids']==[]
+
+engine=QComboBox();engine.addItem('mujoco')
+settings=PipelineSettings('annotation',backend,root,engine)
+settings.refresh_project_revisions(Path(fixture['project']),select=True)
+assert settings.revision.count()<=1
+until(lambda:settings.editor.data()['inputs'].get('scene_revision')==fixture['revision'])
+settings.close()
+refit.close()
+''', workspace)

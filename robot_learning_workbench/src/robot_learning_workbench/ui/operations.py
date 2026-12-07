@@ -220,6 +220,15 @@ def execute(request: dict) -> dict:
     if op=='pipeline_task':
         from .pipeline_inputs import scene_task
         return scene_task(**args)
+    if op=='capture_comparisons':
+        from ..robot.pairs import render_comparisons
+        return {'images':render_comparisons(**args)}
+    if op=='refit_captures':
+        from real2sim_builder.refit_catalog import capture_catalog
+        return capture_catalog(**args)
+    if op=='device_configurations':
+        from ..robot.registration import catalog_configurations
+        return {'configurations':list(catalog_configurations(**args))}
     if op in ('pipeline_scenes','pipeline_dataset'):
         from .pipeline_inputs import scenes,dataset_inputs
         return scenes(**args)if op=='pipeline_scenes'else dataset_inputs(**args)

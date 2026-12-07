@@ -108,7 +108,7 @@ class Window(QMainWindow):
             self.close_started=time.monotonic()
             self.centralWidget().setEnabled(False)
             self.sessions['real_sim'].catalog_timer.stop()
-            self.curation.stop_playback()
+            self.curation.close_review()
             capture.after_materials_save=None
             for page in pages:
                 if page.active():
@@ -126,7 +126,7 @@ class Window(QMainWindow):
                 if job.read_only:
                     job.process.kill()
         active=any(page.active() for page in pages)
-        if active or jobs:
+        if active or jobs or self.curation.reader.process.state()!=QProcess.ProcessState.NotRunning:
             if elapsed>=self.close_timeout_s:
                 self.abort_close('종료 확인 시간이 지났습니다. 실행 상태를 확인한 뒤 다시 종료하세요.')
                 event.ignore()
@@ -161,7 +161,7 @@ class Window(QMainWindow):
         self.centralWidget().setEnabled(True)
         real_sim=self.sessions['real_sim']
         real_sim.catalog_signature=None
-        real_sim.catalog_timer.start()
+        if real_sim.isVisible():real_sim.catalog_timer.start()
         self.statusBar().showMessage(message)
 
 

@@ -97,7 +97,7 @@ with patch.object(BackendJob, 'start'):
     QTest.qWait(800)
     assert calls == ['cancel']
     assert not window.closing and window.isVisible()
-    assert page.catalog_timer.isActive()
+    assert not page.catalog_timer.isActive()
     page.active = lambda: False
     assert window.close()
 """, tmp_path)

@@ -3,14 +3,14 @@
 https://doc.qt.io/qt-6.11/qprocess.html
 """
 import json
-from PyQt6.QtCore import QObject,QProcess,pyqtSignal
+from PyQt6.QtCore import QCoreApplication,QObject,QProcess,QTimer,pyqtSignal,pyqtSlot
 
 
 _READ_ONLY = {
-    'catalog', 'curation_datasets', 'curation_editor', 'curation_revisions',
+    'capture_comparisons', 'catalog', 'curation_datasets', 'curation_editor', 'curation_revisions',
     'episode_plot', 'frame', 'hardware_result', 'pipeline_dataset', 'pipeline_scenes',
-    'policy_catalog', 'positions', 'precision_profile', 'quality_report',
-    'session_devices', 'session_execution_scenes', 'session_project', 'session_real_setup',
+    'policy_catalog', 'positions', 'precision_profile', 'quality_report', 'refit_captures',
+    'device_configurations', 'session_devices', 'session_execution_scenes', 'session_project', 'session_real_setup',
     'source_scenes',
 }
 
@@ -20,10 +20,18 @@ class BackendJob(QObject):
     log=pyqtSignal(str)
     def __init__(self,python,parent=None):
         super().__init__(parent);self.python=python;self.process=QProcess(self);self.buffer=bytearray();self.read_only=False
-        self.process.readyReadStandardOutput.connect(lambda:self.buffer.extend(bytes(self.process.readAllStandardOutput())))
-        self.process.readyReadStandardError.connect(lambda:self.log.emit(bytes(self.process.readAllStandardError()).decode(errors='replace')))
+        self.process.readyReadStandardOutput.connect(self.read_stdout)
+        self.process.readyReadStandardError.connect(self.read_stderr)
         self.process.finished.connect(self.done)
         self.process.errorOccurred.connect(self.failed)
+
+    @pyqtSlot()
+    def read_stdout(self):
+        self.buffer.extend(bytes(self.process.readAllStandardOutput()))
+
+    @pyqtSlot()
+    def read_stderr(self):
+        self.log.emit(bytes(self.process.readAllStandardError()).decode(errors='replace'))
     def failed(self,error):
         message=self.process.errorString();self.log.emit(message)
         if error==QProcess.ProcessError.FailedToStart:self.finished.emit({'ok':False,'error':{'message':message}})
@@ -54,3 +62,25 @@ class BackendJob(QObject):
         self.finished.emit(result)
     def stop(self):
         if self.process.state()!=QProcess.ProcessState.NotRunning:self.process.terminate()
+
+    def retire(self, cleanup=None):
+        """Give disposable read jobs time to exit after their dialog closes."""
+        if getattr(self,'retired',False):return
+        self.retired=True
+        self.finished.disconnect()
+        if self.process.state()==QProcess.ProcessState.NotRunning:
+            if cleanup is not None:cleanup()
+            self.deleteLater()
+            return
+        self.setParent(QCoreApplication.instance())
+
+        def completed(_):
+            if cleanup is not None:cleanup()
+            self.deleteLater()
+
+        self.finished.connect(completed)
+        timer=QTimer(self)
+        timer.setSingleShot(True)
+        timer.timeout.connect(self.process.kill)
+        timer.start(1000)
+        self.stop()

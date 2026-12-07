@@ -54,7 +54,7 @@ class RealSimPage(QWidget):
         self.history_panel=QWidget();details=QVBoxLayout(self.history_panel);details.setContentsMargins(0,0,0,0)
         details.addWidget(QLabel('이번 실행의 Paired Capture · Real Side / Sim Side / Real Wrist / Sim Wrist'))
         self.run_folder=QLabel();self.run_folder.setWordWrap(True);self.run_folder.hide();details.addWidget(self.run_folder)
-        self.snapshot_table=SnapshotTable(paired=True,parent=self);self.snapshot_table.error.connect(self.show_error);details.addWidget(self.snapshot_table,1)
+        self.snapshot_table=SnapshotTable(paired=True,parent=self,python=python);self.snapshot_table.error.connect(self.show_error);details.addWidget(self.snapshot_table,1)
         self.snapshot_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.snapshot_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.snapshot_table.insertColumn(self.snapshot_table.columnCount())
@@ -68,15 +68,15 @@ class RealSimPage(QWidget):
         self.refit_message.hide()
         details.addWidget(self.refit_message)
         self.refit_button = QPushButton('정밀 정합하기')
+        self.refit_button.setEnabled(False)
         self.refit_button.setObjectName('primaryAction')
         self.refit_button.clicked.connect(self.open_reconstruction)
         self.session_layout.history_dialog.layout().addWidget(self.refit_button)
         self.history_toggle.clicked.connect(self.refresh_refit_inputs)
         self.log=QPlainTextEdit();self.log.hide();box.addWidget(self.log);self.buttons()
-        self.catalog_signature=None;self.setup_stamp=None;self.pending_setup_stamp=None;self.catalog_timer=QTimer(self);self.catalog_timer.setInterval(1500);self.catalog_timer.timeout.connect(self.refresh_scenes);self.catalog_timer.start()
+        self.catalog_signature=None;self.setup_stamp=None;self.pending_setup_stamp=None;self.catalog_timer=QTimer(self);self.catalog_timer.setInterval(1500);self.catalog_timer.timeout.connect(self.refresh_scenes)
         self.client.log.connect(self.log.appendPlainText)
         self.job.log.connect(self.log.appendPlainText)
-        self.refresh_scenes()
     def layout_previews(self,index):
         names=('side','sim_side')if index==0 else('wrist','sim_wrist')if index==1 else tuple(self.previews)
         for panel in self.previews.values():
@@ -88,6 +88,7 @@ class RealSimPage(QWidget):
 
         selected = self.scene_combo.currentData()
         if not selected:
+            self.refit_button.setEnabled(False)
             if self.refit_inputs:
                 self.refit_inputs.hide()
             self.refit_message.setText('Real/Sim에서 기준 Scene을 선택하세요.')
@@ -105,19 +106,22 @@ class RealSimPage(QWidget):
                 from real2sim_builder.ui_refit_inputs import RefitInputs
                 if self.refit_inputs:
                     self.refit_inputs.hide()
+                    self.refit_inputs.job.retire()
                     self.refit_inputs.deleteLater()
                     self.refit_inputs = None
-                self.refit_inputs = RefitInputs(Project(selected['project']), selected['scene'], options, self.snapshot_table)
+                self.refit_inputs = RefitInputs(Project(selected['project'], read_only=True),
+                                               selected['scene'], options, self.snapshot_table, python=self.job.python)
                 self.refit_source_key = key
                 layout = self.history_panel.layout()
                 layout.insertWidget(layout.indexOf(self.refit_message), self.refit_inputs)
                 self.refit_inputs.source.currentIndexChanged.connect(self.refresh_refit_source)
+                self.refit_inputs.catalog_ready.connect(self.refit_catalog_ready)
                 self.refresh_refit_source()
             else:
                 self.refit_inputs.show()
                 if self.refit_inputs.identity:
+                    self.refit_button.setEnabled(False)
                     self.refit_inputs.load_captures()
-                    self.refit_message.hide()
                 else:
                     self.refresh_refit_source()
         except (*CATALOG_ERRORS, RuntimeError) as error:
@@ -126,18 +130,25 @@ class RealSimPage(QWidget):
 
     def refresh_refit_source(self):
         try:
+            self.refit_button.setEnabled(False)
             self.refit_inputs.change_source()
-            self.refit_message.hide()
+            self.refit_message.setText('정합에 사용할 촬영 목록을 읽는 중…')
+            self.refit_message.show()
         except (OSError, ValueError, KeyError, TypeError, RuntimeError) as error:
             self.refit_message.setText(str(error))
             self.refit_message.show()
 
+    def refit_catalog_ready(self, error):
+        if self.scene_combo.currentData():
+            self.refit_message.setText(error)
+            self.refit_message.setVisible(bool(error))
+            self.refit_button.setEnabled(not error and bool(self.refit_inputs.identity))
+
     def open_reconstruction(self):
-        if self.active() or not self.refit_inputs or not self.refit_inputs.identity:
+        if self.active() or not self.refit_inputs or not self.refit_inputs.identity or self.refit_inputs.loading:
             return
         try:
             from real2sim_builder.ui_reconstruction import ReconstructionDialog
-            self.refit_inputs.load_captures()
             request = self.refit_inputs.request()
             dialog = ReconstructionDialog(self.refit_inputs.project.root, self.job.python,
                 self.session_layout.history_dialog, refit=True, source_scene=self.refit_inputs.source.currentData(),
@@ -193,7 +204,8 @@ class RealSimPage(QWidget):
         return tuple(rows)
     def showEvent(self,event):
         super().showEvent(event)
-        if hasattr(self,'catalog_timer'):self.refresh_scenes()
+        if hasattr(self,'catalog_timer') and not getattr(self.window(),'closing',False):
+            self.catalog_timer.start();self.refresh_scenes()
     def buttons(self):
         from PyQt6.QtCore import QProcess
         idle=not self.active()and self.job.process.state()==QProcess.ProcessState.NotRunning
@@ -355,6 +367,7 @@ class RealSimPage(QWidget):
         self.simulated.setText('Sim 관절값 (rad) · —')
         for name,view in self.previews.items():view.clear();view.setText('연결 종료');view.set_camera_status(('SIM 'if name.startswith('sim_')else'REAL ')+name.removeprefix('sim_').upper()+' · 연결 종료')
     def hideEvent(self,event):
+        self.catalog_timer.stop()
         self.start_pending=False;self.request_control=False
         if self.client.running:self.send('teleop_stop')
         super().hideEvent(event)

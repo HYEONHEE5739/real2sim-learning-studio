@@ -5,6 +5,15 @@ from PyQt6.QtCore import QObject,QTimer,pyqtSignal
 from .jobs import BackendJob
 
 
+def exit_record_pending(run_dir, status):
+    if status.status == 'unknown' or status.exit_code is not None or status.process_error:
+        return False
+    try:
+        return json.loads((Path(run_dir) / 'spawn.json').read_text()).get('exit_monitored') is True
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
 class SessionClient(QObject):
     progress=pyqtSignal(object)
     received=pyqtSignal(object)
@@ -15,10 +24,11 @@ class SessionClient(QObject):
     def __init__(self,python,modules,parent=None):
         super().__init__(parent);self.modules=str(modules);self.handle=None;self.busy=False;self.running=False;self.phase=None;self.cursor=0;self.generations={};self.heartbeat=0;self.cancel_requested=False
         self.exit_pending=None
+        self.exit_deadline=0
         self.stop_kind=None
         self.startup_times_ns={}
         self.job=BackendJob(python,self);self.job.finished.connect(self.done);self.job.log.connect(self.log)
-        self.timer=QTimer(self);self.timer.setInterval(80);self.timer.timeout.connect(self.poll);self.timer.start()
+        self.timer=QTimer(self);self.timer.setInterval(80);self.timer.timeout.connect(self.poll)
     def active(self):return self.busy or self.running
     def connect_session(self,path):
         if self.active():raise ValueError('기존 연결 종료를 기다리세요')
@@ -51,6 +61,7 @@ class SessionClient(QObject):
             self.startup_times_ns['worker_spawn_received']=time.monotonic_ns()
             self.progress.emit({'client_startup_times_ns':dict(self.startup_times_ns)})
             self.handle=result;self.running=True;self.cursor=0;self.generations.clear();self.heartbeat=0;self.exit_pending=None
+            self.timer.start(80)
             if self.cancel_requested:
                 kind=self.stop_kind or 'cancel'
                 self.cancel_requested=False
@@ -87,8 +98,10 @@ class SessionClient(QObject):
         try:
             observed=read_status(self.handle['run_dir']if self.running else self.exit_pending)
             if not self.running:
-                if observed.exit_code is not None or observed.process_error:
+                while self.read_events():pass
+                if observed.exit_code is not None or observed.process_error or time.monotonic() >= self.exit_deadline:
                     self.exit_pending=None
+                    self.timer.stop()
                     if observed.process_error:self.error.emit('작업 '+observed.status+' · '+observed.process_error['message'])
                 return
             status=observed.status
@@ -102,11 +115,14 @@ class SessionClient(QObject):
                 if status=='unknown':
                     import shutil
                     shutil.rmtree(Path(self.handle['run_dir'])/'preview',ignore_errors=True)
+                if exit_record_pending(self.handle['run_dir'], observed):
+                    self.exit_pending=self.handle['run_dir']
+                    self.exit_deadline=time.monotonic()+5
+                    self.timer.start(250)
+                else:
+                    self.timer.stop()
                 self.terminal.emit(status)
                 if observed.process_error:self.error.emit('작업 '+status+' · '+observed.process_error['message'])
-                elif observed.exit_code is None and status!='unknown':
-                    spawn=Path(self.handle['run_dir'])/'spawn.json'
-                    if spawn.is_file() and json.loads(spawn.read_text()).get('exit_monitored'):self.exit_pending=self.handle['run_dir']
                 return
             now=time.monotonic_ns()
             if self.stage in('scene_capture','capture_session','paired_session','precision_session')and now-self.heartbeat>400_000_000:
@@ -120,7 +136,9 @@ class SessionClient(QObject):
                     if self.generations.get(camera)!=meta['generation']:
                         self.generations[camera]=meta['generation'];self.preview.emit(camera,raw)
         except Exception as error:
-            if not self.running:self.exit_pending=None
+            if not self.running:
+                self.exit_pending=None
+                self.timer.stop()
             self.error.emit(str(error))
     def read_events(self):
         from ..run import read_events

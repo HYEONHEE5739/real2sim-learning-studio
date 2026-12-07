@@ -148,7 +148,14 @@ def _displayed_step(label,*,conservative=False):
 
 def parse_metrics(text: str, *, log_freq: int | None = None, initial_step: int = 0) -> list[dict]:
     """Recover exact steps from a complete log when its labels agree with the saved cadence."""
-    entries = _STEP_ENTRY.findall(text)
+    return metrics_from_entries(loss_log_entries(text), log_freq=log_freq, initial_step=initial_step)
+
+
+def loss_log_entries(text: str) -> list[tuple[str, str]]:
+    return _STEP_ENTRY.findall(text)
+
+
+def metrics_from_entries(entries, *, log_freq=None, initial_step=0) -> list[dict]:
     steps = _cadence_steps(entries,log_freq,initial_step)
     metrics = []
     for index, (label, fields) in enumerate(entries):
@@ -169,10 +176,12 @@ def parse_metrics(text: str, *, log_freq: int | None = None, initial_step: int =
     return metrics
 
 
-def read_training_metrics(output: Path, *, text: str | None = None) -> list[dict]:
-    if text is None:
-        log = output.with_name(output.name + '.official.log')
-        text = log.read_text(errors='replace')
+def read_training_metrics(output: Path, *, text: str | None = None, entries=None) -> list[dict]:
+    if entries is None:
+        if text is None:
+            log = output.with_name(output.name + '.official.log')
+            text = log.read_text(errors='replace')
+        entries = loss_log_entries(text)
     try:
         config = read_json(output.with_name(output.name + '.training-intent.json'))['config']
         log_freq = config['log_freq']
@@ -181,8 +190,8 @@ def read_training_metrics(output: Path, *, text: str | None = None) -> list[dict
             state = output.with_name(output.name + '.resume-input') / 'training_state/training_step.json'
             initial_step = read_json(state)['step']
     except (ValueError, TypeError, KeyError, AttributeError):
-        return parse_metrics(text)
-    return parse_metrics(text, log_freq=log_freq, initial_step=initial_step)
+        return metrics_from_entries(entries)
+    return metrics_from_entries(entries, log_freq=log_freq, initial_step=initial_step)
 
 
 def nonfinite_step(text: str,*,log_freq=None,initial_step=0,conservative=False) -> int|None:

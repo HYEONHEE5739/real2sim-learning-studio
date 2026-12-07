@@ -78,7 +78,7 @@ def bound_configuration(project,workspace):
     return path
 
 
-def catalog_configurations(workspace):
+def catalog_configurations(workspace, *, check_inputs=True):
     """Keep readable setup drafts selectable, and diagnose their missing inputs."""
     from real2sim_builder.files import CATALOG_ERRORS, catalog_mapping
 
@@ -88,6 +88,9 @@ def catalog_configurations(workspace):
             continue
         recipe=catalog_mapping(path)
         if recipe.get('stage') not in ('scene_capture','capture_session') or not isinstance(recipe.get('inputs'),dict):
+            continue
+        if not check_inputs:
+            yield path, None
             continue
         try:
             validate_device_configuration(workspace,path)

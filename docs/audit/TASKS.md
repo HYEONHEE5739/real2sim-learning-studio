@@ -263,13 +263,14 @@
   - 신규 회귀 10건을 포함한 집중 테스트 334건, Agent QUICK 24건, Native Export QUICK 2건 및 `git diff --check` 통과. RGB·실루엣·FK 일치, 동일 Revision의 Capture별 검증 재사용과 SHA 실패 경계를 확인했다. [P1-06 학습 노트](STUDY_NOTES.md#p1-06--builder-작업공간-정합-렌더-패키지-검증-io)
 
 ### P1-07. Qt Studio & Builder UI 메인 스레드 블로킹 및 유휴 타이머 최적화
-- [ ] **관련 Issue:** `PERF-011`, `PERF-012`, `PERF-017` (`ReviewPlot`/`PlacementEditor`)
+- [x] **관련 Issue:** `PERF-011`, `PERF-012`, `PERF-017` (`ReviewPlot`/`PlacementEditor`)
 - **수정 대상 파일:**
   - `robot_learning_workbench/src/robot_learning_workbench/ui/{workflow,session_client,real_sim_page,snapshot_table,asset_viewport,collision_wireframe,session_results,learning,pipeline_settings,device_setup,review_client,dataset_input,plots,placement_editor}.py`
   - `real2sim_builder/src/real2sim_builder/{ui,ui_refit_inputs}.py`
 - **선행 조건:** `P0-11` 완료
 - **완료 검증 테스트:**
   - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_scene_selection_performance.py --test robot_learning_workbench/tests/test_workbench_window.py --test robot_learning_workbench/tests/test_placement_editor.py`
+  - 신규 회귀 12건 포함 집중 테스트 122건 및 `git diff --check` 통과. 명령 ACK와 늦게 도착하는 종료 코드, 썸네일과 로그 갱신, 실제 Scene의 읽기 전용 3D 배치 왕복을 확인했다. [P1-07 학습 노트](STUDY_NOTES.md#p1-07--qt-유휴-타이머와-studio-화면-갱신-비용)
 
 ---
 

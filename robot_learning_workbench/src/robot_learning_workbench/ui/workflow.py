@@ -9,6 +9,7 @@ from PyQt6.QtWidgets import QWidget,QVBoxLayout,QHBoxLayout,QLabel,QPushButton,Q
 from .pipeline_settings import PipelineSettings
 from .jobs import BackendJob
 from .operations import run_outcome
+from .session_client import exit_record_pending
 
 
 class WorkflowPage(QWidget):
@@ -80,7 +81,8 @@ class WorkflowPage(QWidget):
         self.log=QPlainTextEdit();self.log.setObjectName('console');self.log.setReadOnly(True);self.log.setMaximumBlockCount(1000);log_box.addWidget(self.log)
         self.media_splitter.setStretchFactor(0,3);self.media_splitter.setStretchFactor(1,1);self.media_splitter.setSizes([560,126])
         self.job=BackendJob(python,self);self.job.finished.connect(self.job_finished);self.job.log.connect(self.log.appendPlainText);self.operation=None
-        self.timer=QTimer(self);self.timer.timeout.connect(self.poll);self.timer.start(34);self.generations={}
+        self.timer=QTimer(self);self.timer.setInterval(34);self.timer.timeout.connect(self.poll);self.generations={}
+        self.exit_deadline=None
         self.settings.changed.connect(self.invalidate);self.settings.error.connect(self.show_error);self.settings.apply_requested.connect(self.apply_script)
         if stage=='train':
             button=QPushButton('공식 Training JSON 편집');self.settings.layout().insertWidget(self.settings.layout().indexOf(self.settings.yaml_button),button)
@@ -180,7 +182,7 @@ class WorkflowPage(QWidget):
         if self.stage!='train':return
         if not hasattr(self,'loss_dialog'):
             self.loss_dialog=QDialog(self);self.loss_dialog.setWindowTitle('학습 Loss · 공식 로그');self.loss_dialog.resize(1000,600);QVBoxLayout(self.loss_dialog).addWidget(self.loss_chart)
-        self.loss_chart.refresh()
+        self.loss_chart.refresh(force=True)
         self.loss_chart.show();self.loss_dialog.show();self.loss_dialog.raise_()
 
     def hideEvent(self,event):
@@ -275,6 +277,7 @@ class WorkflowPage(QWidget):
             self.settings.restore_run_script(raw,doc.base_dir,snapshot);self.sync_execution(self.editor.data())
             self.reset_frame_context()
             self.handle={'run_id':wire.run_id,'request_id':req.request_id,'run_dir':str(path),'output_path':str(req.output_path)};self.after_seq=0;self.generations.clear()
+            self.exit_deadline=None;self.timer.start(34)
             self.saved_attempt_progress = {}
             if self.loss_chart:self.loss_chart.set_output(req.output_path)
             self.state.setText('기존 Run · '+status.status);self.buttons();self.poll()
@@ -336,7 +339,10 @@ class WorkflowPage(QWidget):
         if self.operation=='terminal_hardware' and not response.get('ok'):
             self.dataset_state='실물 결과 검증 실패: '+response.get('error',{}).get('message','오류')
         if not response.get('ok'):
-            self.ready=None;self.operation=None;self.start_after_prepare=False;self.state.setText(response.get('error',{}).get('message','Backend 오류'));self.buttons();return
+            terminal_check=self.operation in ('terminal_hardware','terminal_catalog')
+            self.ready=None;self.operation=None;self.start_after_prepare=False;self.state.setText(response.get('error',{}).get('message','Backend 오류'));self.buttons()
+            if terminal_check:self.poll()
+            return
         data=response['result']
         if self.operation=='prepare':
             import hashlib
@@ -370,6 +376,7 @@ class WorkflowPage(QWidget):
         elif self.operation=='start':
             self.reset_frame_context()
             self.handle=data;self.observed_status=None;self.owned_runs.add(data['run_dir']);self.dataset_state='미확인';self.after_seq=0;self.generations.clear();self.operation=None
+            self.exit_deadline=None;self.timer.start(34)
             if self.loss_chart:self.loss_chart.set_output(data['output_path'])
             if self.stop_requested:self.send_cancel()
             elif getattr(self, 'policy_approval_pending', False):
@@ -385,7 +392,9 @@ class WorkflowPage(QWidget):
                     self.cancel_run()
                     self.show_error('운영자 승인 전달 실패 · '+str(error))
             else:self.state.setText('worker 실행 중')
+        terminal_check=self.operation=='terminal_catalog'
         self.operation=None;self.buttons()
+        if terminal_check:self.poll()
     def cancel_run(self):
         self.stop_requested=True;self.start_after_prepare=False
         if self.busy and self.operation in('prepare','start'):
@@ -424,12 +433,14 @@ class WorkflowPage(QWidget):
             self.log.appendPlainText(self.dataset_state)
 
     def poll(self):
-        if not self.handle or self.operation in('prepare','start'):return
+        if not self.handle:
+            self.timer.stop();return
+        if self.operation in('prepare','start'):return
         from ..run import read_status,read_events,read_preview_frame
         try:
             record=json.loads((Path(self.handle['run_dir'])/'run.json').read_text());status=read_status(self.handle['run_dir'])
             self.observed_status=status.status
-            if self.loss_chart and self.loss_chart.isVisible():self.loss_chart.refresh()
+            if self.loss_chart and self.loss_chart.isVisible():self.loss_chart.refresh(force=status.phase=='terminal')
             page=read_events(self.handle['run_dir'],self.after_seq,100);self.after_seq=page.next_seq
             for event in page.items:
                 payload=event['payload']
@@ -487,6 +498,13 @@ class WorkflowPage(QWidget):
                 if outcome['process_error']:text+=' · '+outcome['process_error']['message']
                 self.state.setText(text);self.buttons()
                 if self.stage=='train':self.show_training_result()
+                if self.after_seq >= status.last_event_seq or not page.items:
+                    if exit_record_pending(self.handle['run_dir'], status):
+                        if self.exit_deadline is None:self.exit_deadline=time.monotonic()+5
+                        if time.monotonic()<self.exit_deadline:
+                            if self.timer.interval()!=250:self.timer.start(250)
+                            return
+                    self.timer.stop()
                 return
             if getattr(self,'_preview_selected',None)!=(self.handle['run_id'],self.preview_env.value()) and (Path(self.handle['run_dir'])/'preview').is_dir():
                 self.select_preview(self.preview_env.value());self._preview_selected=(self.handle['run_id'],self.preview_env.value())
