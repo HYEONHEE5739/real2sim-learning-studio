@@ -96,3 +96,44 @@ def test_source_can_append_with_exact_code_moves_only(tmp_path, prior_release):
     assert manifest['execution']['workflow_code'] == after
     assert manifest['execution_history'][-1]['workflow_code'] == before
     assert [row.episode_id for row in native.load_catalog(workspace).episodes] == ['one']
+
+
+@pytest.mark.parametrize('changed', ['none', 'geometry', 'task', 'calibration'])
+def test_source_append_preserves_only_the_exact_placement_extraction(tmp_path, changed):
+    from robot_learning_workbench.data.workflow_migration import _MODULE_EXTRACTION
+
+    placement_source = 'robot_learning_workbench/tasks/placement.py'
+    placement_path = '/installed/' + placement_source
+    geometry = 'robot_learning_workbench/tasks/geometry2d.py'
+    prior, current = _MODULE_EXTRACTION[placement_source]
+    previous_workflow = {name: old for name, (old, _) in _MODULE_EXTRACTION.items() if old is not None}
+    current_workflow = {name: new for name, (_, new) in _MODULE_EXTRACTION.items()}
+    other_task = {'/installed/tasks/custom.py': 'b' * 64}
+    cfg = copy.deepcopy(execution('source'))
+    cfg.update(workflow_code=previous_workflow, task_code={**other_task, placement_path: prior})
+    root = tmp_path/'data'
+    with native.NativeRun(root, cfg) as owner:
+        segment = owner.segment('initial')
+        claim = owner.claim_attempt(segment)
+        segment.write_episode(episode(), episode_id='one')
+        segment.record_attempt(claim, status='success', episode_id='one')
+        segment.commit()
+
+    moved = {**cfg, 'workflow_code': current_workflow, 'task_code': {**other_task, placement_path: current}}
+    if changed == 'geometry':
+        current_workflow[geometry] = 'f' * 64
+    elif changed == 'task':
+        moved['task_code']['/installed/tasks/custom.py'] = 'f' * 64
+    elif changed == 'calibration':
+        moved['calibration'] = 'different'
+    if changed != 'none':
+        with pytest.raises(native.DataError, match='Changed collection contract fields'):
+            native.NativeRun(root, moved, append=True)
+        assert native.read_json(root/'run.json')['execution'] == cfg
+    else:
+        with native.NativeRun(root, moved, append=True):
+            pass
+        manifest = native.read_json(root/'run.json')
+        assert manifest['execution_history'][-1]['task_code'] == cfg['task_code']
+        assert manifest['execution'] == moved
+        assert [row.episode_id for row in native.load_catalog(root).episodes] == ['one']

@@ -8,6 +8,7 @@ from tempfile import NamedTemporaryFile
 from urllib.parse import quote
 from .files import catalog_mapping,digest,read,write,sha
 from .candidate import exclusive
+from .fitting_scores import compare_fitting_scores, fitting_scores
 from .scene import identifier, local_path
 from scene_contract.naming import numbered_path
 
@@ -20,6 +21,66 @@ def run_identity(candidate):
                    candidate.info.get('source_revision'),
                    sha(memo) if memo.is_file() else None,
                    sha(guide) if guide.is_file() else None])
+
+
+def retain_fitting(candidate,best,report):
+    """Retain a valid non-regressing round and its mutable Candidate closure."""
+    import shutil
+    from .scene import validate
+    validate(candidate.scene,candidate.project.root)
+    candidate.check_scope(candidate.scene)
+    metrics=read(candidate.root/'metrics.json');scores=fitting_scores(metrics)
+    if not scores:return best
+    signature=candidate.project.signature(candidate.scene)
+    if best and read(best/'manifest.json').get('authoring_run')!=run_identity(candidate):best=None
+    if metrics.get('input_signature')!=signature:raise ValueError('Stale fitting checkpoint metrics')
+    if best:
+        previous=read(best/'manifest.json')
+        old=fitting_scores(read(best/'files/metrics.json'))
+        if any(signature[key]!=previous['signature'][key]for key in ('evidence_sha256','scene_memo_sha256')):return best
+        def external_files(record):
+            return {path:digest for path,digest in record['files'].items()
+                if not(candidate.project.root/path).is_relative_to(candidate.root)}
+        prior_files=external_files(previous['signature'])
+        current_files=external_files(signature)
+        if current_files != prior_files:
+            # A remodel may replace an immutable asset reference. Unchanged
+            # capture, rig and calibration bytes still bind both comparisons.
+            roots = (candidate.project.root / 'input/object_assets',
+                     candidate.project.workspace / 'object_assets')
+            changed_paths = current_files.keys() ^ prior_files.keys()
+            if any(current_files[path] != prior_files[path] for path in current_files.keys() & prior_files.keys()):
+                return best
+            if any(not any((candidate.project.root / path).resolve().is_relative_to(root) for root in roots)
+                   for path in changed_paths):
+                return best
+            for path in prior_files.keys() - current_files.keys():
+                previous_asset = candidate.project.root / path
+                if not previous_asset.is_file() or sha(previous_asset) != prior_files[path]:
+                    return best
+        report['selection']=compare_fitting_scores(scores,old)
+        if report['selection']['status']!='IMPROVED':
+            return best
+    folder=numbered_path(candidate.root/'fitting/checkpoints','checkpoint')
+    folder.mkdir(parents=True)
+    write(folder/'scene.yaml',candidate.scene);write(folder/'report.json',report)
+    paths=set()
+    for relative in signature['files']:
+        path=candidate.project.root/relative
+        if path.is_relative_to(candidate.root):paths.add(path)
+    for name in ('metrics.json', 'reconstruction-config.yaml', 'modeling/results.json'):
+        path=candidate.root/name
+        if path.is_file():paths.add(path)
+    for name in ('fitting/final/previews','physics'):
+        path=candidate.root/name
+        if path.exists():paths.update(p for p in path.rglob('*')if p.is_file())
+    files={}
+    for path in paths:
+        relative=path.relative_to(candidate.root).as_posix();target=folder/'files'/relative
+        target.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(path,target);files[relative]=sha(target)
+    write(folder/'manifest.json',{'scores':scores,'signature':signature,'files':files,'authoring_run':run_identity(candidate),
+        'scene_sha256':sha(folder/'scene.yaml'),'report_sha256':sha(folder/'report.json')})
+    return folder
 
 
 def record(candidate,stage,status,*,images=(),files=(),summary='',details=None):
@@ -121,8 +182,6 @@ def _owned_path(candidate, relative):
 
 
 def _pixels(metrics, baseline=None):
-    from .automation import compare_fitting_scores, fitting_scores
-
     scores = fitting_scores(metrics)
     return compare_fitting_scores(scores, fitting_scores(baseline) if baseline else scores).get('pixels')
 

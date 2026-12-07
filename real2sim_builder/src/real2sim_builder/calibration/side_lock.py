@@ -253,7 +253,7 @@ def _render_side(project, mode, frames, camera, ids, observed, projected, output
 def main():
     import argparse
     import json
-    from ..agent_workspace import owned_file
+    from ..submission_compiler import owned_file
     from ..project import Project
 
     parser = argparse.ArgumentParser(description=__doc__)

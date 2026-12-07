@@ -143,6 +143,55 @@ _ENGINE_COMMON = {
     ),
 }
 
+# From P2-02 (4ab43ff) to the extracted orchestration modules.
+_MODULE_EXTRACTION = {
+    'robot_learning_workbench/data/native.py': (
+        '97edc0c368109dc3643d51d57366bb43636a632bda7b3f21a5bebd7be736d1a5',
+        '3b089c3ab9d872f7d1d6ce6442684f786c15bc2014214497932dc6e281a93626',
+    ),
+    'robot_learning_workbench/ipc.py': (
+        None,
+        '9bc45c9bc6bc04dd400a233df5e82cae811c95270f65e05575fa54e6e5de1a3d',
+    ),
+    'robot_learning_workbench/preview.py': (
+        None,
+        '217549d9c3435052cd3e918610f3ef8e7e26ee7e032c0d41fcd45b110dd8dd04',
+    ),
+    'robot_learning_workbench/recipe.py': (
+        'd2e920076f97d29ad35b87678b4e76bd5145718f9975279135c813760323e811',
+        '4d396d4d1eadf990361ad7e8944c9851b6f2a8c785d549c8f96ff96bbdbbcdb8',
+    ),
+    'robot_learning_workbench/recipe_inputs.py': (
+        None,
+        '2b767d53079049f0deb5f3abdd0dcb9fe03cc29aefe1d3f83203a3c1b6444bd1',
+    ),
+    'robot_learning_workbench/run.py': (
+        'e532cda7a50096e12ba517e4acdd2991b89dc9ab41d1ec96b6649cfdb316b3bb',
+        '533f71de11d4c03029542656c929b9575b65307200769bad2a56e04c743a87f1',
+    ),
+    'robot_learning_workbench/tasks/geometry2d.py': (
+        None,
+        '872a2d9308e88d408cb4abf960cbaa6790d4b8b8d28c24edd86e23cbec5a8785',
+    ),
+    'robot_learning_workbench/tasks/placement.py': (
+        '573f42ec1a440f325ddce608a1c6aee112e6e4743b7429a4808bec9c5732a437',
+        '727d569e5d24ec1fb7a9633710adff93c50d8e476ce7248c5475ff570637d6cd',
+    ),
+    'real2sim_builder/blender_worker.py': (
+        None,
+        '054571c4988b6e75e5ab96576dcb4ca88234de04e1a86ea382a55cae67ecbfdf',
+    ),
+    'real2sim_builder/mujoco_renderer.py': (
+        None,
+        '68851fd77fe8e13dd27dc920248fa2a295084c1a8e51a67ee94720a1b42224df',
+    ),
+    'real2sim_builder/rendering.py': (
+        'c70e33ed12a8797a0040763c4b2337dbdd7eb8d2b76461a688fb0948807f9438',
+        '6064d178e3aafabf83f01dc1a495484220087764ed8d0461bb2b3016b6d319a4',
+    ),
+}
+
+
 def same_workflow_after_package_split(before, after):
     """Recognize only forward transitions between recorded migration fingerprints."""
     from collections.abc import Mapping
@@ -151,11 +200,31 @@ def same_workflow_after_package_split(before, after):
         return False
     for path in before.keys() | after.keys():
         old, new = before.get(path), after.get(path)
-        split = _PACKAGE_SPLIT.get(path)
-        extraction = _ENGINE_COMMON.get(path)
-        if old == new or (old, new) in (split, extraction):
+        if old == new:
             continue
-        if split and extraction and split[1] == extraction[0] and (old, new) == (split[0], extraction[1]):
-            continue
-        return False
+        for table in (_PACKAGE_SPLIT, _ENGINE_COMMON, _MODULE_EXTRACTION):
+            transition = table.get(path)
+            if transition and old == transition[0]:
+                old = transition[1]
+                if old == new:
+                    break
+        else:
+            return False
     return True
+
+
+def same_placement_after_module_move(before, after, workflow):
+    """Recognize the exact placement source move only with the pinned 2D helper."""
+    from collections.abc import Mapping
+    from pathlib import Path
+
+    if not isinstance(before, Mapping) or not isinstance(after, Mapping) or before.keys() != after.keys():
+        return False
+    placement = 'robot_learning_workbench/tasks/placement.py'
+    geometry = 'robot_learning_workbench/tasks/geometry2d.py'
+    if (workflow.get(placement) != _MODULE_EXTRACTION[placement][1]
+            or workflow.get(geometry) != _MODULE_EXTRACTION[geometry][1]):
+        return False
+    changed = [path for path in before if before[path] != after[path]]
+    return (len(changed) == 1 and Path(changed[0]).as_posix().endswith('/' + placement)
+            and (before[changed[0]], after[changed[0]]) == _MODULE_EXTRACTION[placement])

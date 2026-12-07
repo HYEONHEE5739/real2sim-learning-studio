@@ -13,6 +13,7 @@ import numpy as np
 
 from scene_contract.transforms import resolve_transform
 
+from .geometry2d import _clip_polygon, _hull, polygon_distance, region_planes
 from .registry import FunctionSpec, TaskError, _freeze
 
 
@@ -272,38 +273,6 @@ def contact_pose(parts, rotation, xy, support_pose):
     return pose,placed
 
 
-def _hull(points):
-    points=sorted(set(map(tuple,points)))
-    def half(seq):
-        out=[]
-        for v in seq:
-            while len(out)>1 and np.cross(np.subtract(out[-1],out[-2]),np.subtract(v,out[-1]))<=0:out.pop()
-            out.append(v)
-        return out
-    if len(points)<3:return np.array(points)
-    return np.array(half(points)[:-1]+half(points[::-1])[:-1])
-
-
-def polygon_distance(a,b):
-    """Euclidean distance between convex projected parts, zero for touch/overlap."""
-    a=_hull(a);b=_hull(b)
-    separated=False
-    for poly in (a,b):
-        for edge in np.roll(poly,-1,axis=0)-poly:
-            axis=np.array([-edge[1],edge[0]])
-            if np.linalg.norm(axis)==0:continue
-            av=a@axis;bv=b@axis
-            if av.max()<bv.min() or bv.max()<av.min():separated=True
-    if not separated:return 0.
-    distances=[]
-    for points,poly in ((a,b),(b,a)):
-        for start,end in zip(poly,np.roll(poly,-1,axis=0)):
-            edge=end-start;length=edge@edge
-            alpha=np.clip((points-start)@edge/length,0,1) if length else np.zeros(len(points))
-            distances.extend(np.linalg.norm(points-start-alpha[:,None]*edge,axis=1))
-    return float(min(distances))
-
-
 def _convex_mesh(scene, path):
     import hashlib
     import json
@@ -507,12 +476,6 @@ def _contact_inputs(request,params):
     return context,pose[:3,:3],tuple(occupied),tuple(occupied_centers)
 
 
-def region_planes(region):
-    for start,end in zip(region,np.roll(region,-1,axis=0)):
-        edge=end-start;normal=np.array([-edge[1],edge[0]])/np.linalg.norm(edge)
-        yield normal,float(start@normal)
-
-
 def _contact_rejection(pose,parts,context,occupied,occupied_centers,params):
     if occupied_centers:
         local = np.linalg.solve(context['support_pose'], pose)
@@ -564,15 +527,6 @@ def _contact_result(pose,attempts,params):
         clearance_m=0.,margin_m=params.margin_m,separation_m=params.separation_m,
         min_center_distance_m=params.min_center_distance_m,geometry_tolerance_m=GEOMETRY_TOL_M,
         support_pose_checked=True,physical_collision_checked=False,overlap_rule='projected_parts_conservative_3d')))
-
-
-def _clip_polygon(polygon,normal,bound):
-    out=[]
-    for start,end in zip(polygon,np.roll(polygon,-1,axis=0)):
-        a=float(start@normal-bound);b=float(end@normal-bound)
-        if a>=0:out.append(start)
-        if (a>=0)!=(b>=0):out.append(start+(end-start)*(a/(a-b)))
-    return np.array(out)
 
 
 def placement_region(context,rotation,params):

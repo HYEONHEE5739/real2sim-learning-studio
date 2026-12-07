@@ -303,13 +303,15 @@
   - 지정 테스트 65건을 포함한 오프라인 집중 테스트 143건 통과. 공용 코드 SHA 고정, 기존 이어 수집, Annotation 수동 이벤트와 그리퍼 기록 계약을 확인했다. [P2-02 학습 노트](STUDY_NOTES.md#p2-02--mujoco와-isaac-실행-단계의-공통-규칙)
 
 ### P2-03. 거대 God-Module 점진 분리 (`agent_workspace`, `rendering`, `run`, `recipe`, `tasks/placement`)
-- [ ] **관련 Issue:** `ARCH-003`
+- [x] **관련 Issue:** `ARCH-003` ACCEPTED
 - **수정 대상 파일:**
   - `real2sim_builder/src/real2sim_builder/{agent_workspace,automation,visual_evidence,rendering}.py` (+ 추출 모듈 `fitting_scores.py`, `workspace_inputs.py`, `submission_compiler.py`)
   - `robot_learning_workbench/src/robot_learning_workbench/{run,recipe,tasks/placement}.py` (+ 추출 모듈 `ipc.py`, `preview.py`, `tasks/geometry2d.py`)
 - **선행 조건:** `P0-06`, `P0-09`, `P1-06` 완료 (기존 public 심볼 re-export 유지)
 - **완료 검증 테스트:**
-  - `python3 .agents/skills/verify-real2sim/scripts/check.py --quick agent-reconstruction --test robot_learning_workbench/tests/test_worker_protocol.py --test robot_learning_workbench/tests/test_recipe.py --test robot_learning_workbench/tests/test_placement.py`
+  - `python3 .agents/skills/verify-real2sim/scripts/check.py agent-reconstruction`
+  - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_worker_protocol.py --test robot_learning_workbench/tests/test_recipe.py --test robot_learning_workbench/tests/test_placement.py`
+  - 지정 검증 106건 포함, 중복 제외 집중 테스트 253건 통과. 실제 Blender 신규·레거시 진입점 및 격리 USDA 출력, Native MuJoCo 렌더, 기존 Workspace·Source 재개를 확인했다. [P2-03 학습 노트](STUDY_NOTES.md#p2-03--scene-제작native-렌더worker-실행-모듈의-책임-분리)
 
 ### P2-04. UI-도메인 결합 완화 및 중복 유틸·세션·RPC 클라이언트 통합
 - [ ] **관련 Issue:** `ARCH-004`, `ARCH-006`

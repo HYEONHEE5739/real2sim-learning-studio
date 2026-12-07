@@ -610,10 +610,12 @@ def _validate_continuation(catalog,execution,*,allow_producer_update=False):
         return result
     before=semantic_core(old);after=semantic_core(execution)
     if 'workflow_code' in before and 'workflow_code' in after:
-        from .workflow_migration import same_workflow_after_package_split
+        from .workflow_migration import same_workflow_after_package_split, same_placement_after_module_move
 
         if same_workflow_after_package_split(before['workflow_code'], after['workflow_code']):
             # Only compare through the known move. Persist both actual producer identities.
+            if same_placement_after_module_move(before.get('task_code'), after.get('task_code'), after['workflow_code']):
+                before['task_code'] = after['task_code']
             before['workflow_code'] = after['workflow_code']
     # Historical Source runners only executed Placement declarations. Unused
     # registry modules used to be hashed too; dropping those does not change

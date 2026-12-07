@@ -226,7 +226,9 @@ def test_worker_never_reads_a_command_before_sender_finishes(tmp_path,monkeypatc
     def poll():
         try:result.extend(w._poll_commands(handle.run_dir,{'seq':0,'context':{},'seen_commands':set(),'command_seq':0},'train'))
         except Exception as ex:errors.append(ex)
-    monkeypatch.setattr(w,'_exclusive',slow);sender=threading.Thread(target=send);sender.start();assert started.wait(2)
+    from robot_learning_workbench import ipc
+
+    monkeypatch.setattr(ipc,'_exclusive',slow);sender=threading.Thread(target=send);sender.start();assert started.wait(2)
     reader=threading.Thread(target=poll);reader.start();time.sleep(.02);assert not result and not errors
     finish.set();sender.join(2);reader.join(2)
     assert not errors and [row['command_id'] for row in result]==['one']
@@ -426,3 +428,17 @@ def test_vector_telemetry_shares_one_durable_window_and_keeps_each_context(tmp_p
     assert [row['tick'] for row in state['env_contexts'].values()] == [31] * 16
     assert frame(7, 0, episode='new_episode')['payload']['episode_id'] == 'new_episode'
     assert state['env_contexts'][7]['tick'] == 0
+
+
+def test_worker_public_protocol_imports_are_compatible_after_extraction():
+    from robot_learning_workbench import ipc, preview
+
+    assert w.RunError is ipc.RunError
+    assert w.EventPage is ipc.EventPage
+    assert w.CommandReceipt is ipc.CommandReceipt
+    assert w.RunStatus is ipc.RunStatus
+    assert w.send_command is ipc.send_command
+    assert w.read_events is ipc.read_events
+    assert w.read_status is ipc.read_status
+    assert w.preview_session is preview.preview_session
+    assert w.read_preview_frame is preview.read_preview_frame

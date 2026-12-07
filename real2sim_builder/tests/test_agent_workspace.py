@@ -929,7 +929,7 @@ def test_rejected_validated_scene_can_resume_without_a_poisoned_receipt(tmp_path
 
 
 def test_failed_checkpoint_retention_persists_status_and_can_resume_offline(tmp_path, monkeypatch):
-    from real2sim_builder import agent_workspace, automation
+    from real2sim_builder import agent_workspace, automation, visual_evidence
     from real2sim_builder.candidate import Candidate
     from real2sim_builder.files import read
 
@@ -946,7 +946,7 @@ def test_failed_checkpoint_retention_persists_status_and_can_resume_offline(tmp_
 
     monkeypatch.setattr(agent_workspace, '_execute_session', submit)
     with monkeypatch.context() as patch:
-        patch.setattr(automation, 'retain_fitting', fail)
+        patch.setattr(visual_evidence, 'retain_fitting', fail)
         failure = automation.reconstruct(project, candidate='retry')
     assert failure['status'] == 'FAILED' and 'Checkpoint metrics' in failure['error'], failure
     owner = Candidate(project, 'retry')
@@ -1369,3 +1369,46 @@ def test_labelled_memo_tuple_preserves_axis_and_measurement_provenance():
     wrong['measurement_claims'][1]['value'] = '42'
     with pytest.raises(ValueError, match='contradicts'):
         memo_dimension_claims(wrong, row, memo, {})
+
+
+def test_workspace_imports_keep_the_public_symbols_after_extraction():
+    from real2sim_builder import (
+        agent_workspace, automation, fitting_scores, mujoco_renderer, rendering,
+        submission_compiler, workspace_inputs,
+    )
+
+    assert automation.fitting_scores is fitting_scores.fitting_scores
+    assert automation.compare_fitting_scores is fitting_scores.compare_fitting_scores
+    assert agent_workspace.compile_scene is submission_compiler.compile_scene
+    assert agent_workspace.freeze_inputs is workspace_inputs.freeze_inputs
+    assert rendering.Renderer is mujoco_renderer.Renderer
+    assert rendering.configure_if_compatible is mujoco_renderer.configure_if_compatible
+
+
+@pytest.mark.parametrize('changed_validator', [False, True])
+def test_validated_workspace_receipt_accepts_only_the_exact_module_move(tmp_path, monkeypatch, changed_validator):
+    from real2sim_builder import agent_workspace, automation
+    from real2sim_builder.files import read
+    from real2sim_builder.workspace_fingerprints import _MODULE_MOVE, validation_identity
+
+    project, _, _ = scene_prepare_fixture(tmp_path, 'workspace validator')
+    calls = []
+
+    def submit(owner, work, attempt, deadline, *, continuation):
+        calls.append(attempt)
+        write(work/'submission.json', {'decision': 'finish', 'scene': read(work/'inputs/scene.json')})
+
+    monkeypatch.setattr(agent_workspace, '_execute_session', submit)
+    report = automation.reconstruct(project, candidate='draft')
+    assert report['status'] == 'DRAFT_READY', report
+    receipt_path = project.root/'scratch/agent/draft/workspace/validated.json'
+    receipt = read(receipt_path)
+    assert receipt['validator'] == validation_identity() == _MODULE_MOVE[1]
+    write(receipt_path, {**receipt, 'validator': '0' * 64 if changed_validator else _MODULE_MOVE[0]})
+    resumed = automation.reconstruct(Project(project.root), candidate='draft')
+    assert len(calls) == 1
+    if changed_validator:
+        assert resumed['status'] == 'FAILED'
+        assert 'Validation code changed' in resumed['error']
+    else:
+        assert resumed['review_package'] == report['review_package']

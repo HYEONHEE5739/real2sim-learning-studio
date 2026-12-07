@@ -25,7 +25,7 @@ Scene, 원본 RGB·Memo·Capture, 실측값, URDF·Mapping·측정 q, 실제 Cal
 
 - 각 사진에서 같은 물체는 같은 Instance ID를 사용한다. 좌표와 관측 역할을 기록할 때는 실제 `image_id`, 이미지 해상도와 동일 배치 여부를 확인한다.
 - 최종 제출 파일은 작업 폴더의 `submission.json`이다. `scene`에 전체 Scene 제안을 넣고, `assets`에는 변경할 Instance의 상대 USDA 경로와 선택적 Blend 경로 또는 동결 카탈로그의 정확한 `library` Manifest를 넣는다. 검토 사항과 제출 목적은 `needs`, `decision`으로 전달한다.
-- 실측 치수를 제출할 때는 자산 항목의 `measurement`에 로컬 축 치수와 단위가 있는 Memo 원문을 연결한다. Builder는 원문·축·수치의 근거를 확인한다. 위치 관계처럼 판단이 남는 사항은 실험 기록과 `needs`에 남긴다. [제출 검증](src/real2sim_builder/agent_workspace.py#L116)
+- 실측 치수를 제출할 때는 자산 항목의 `measurement`에 로컬 축 치수와 단위가 있는 Memo 원문을 연결한다. Builder는 원문·축·수치의 근거를 확인한다. 위치 관계처럼 판단이 남는 사항은 실험 기록과 `needs`에 남긴다. [제출 검증](src/real2sim_builder/submission_compiler.py#L107)
 - `assets` 없이 `box`, `sphere`, `cylinder` 기본 형상을 먼저 비교할 수 있다. 이전 작업에서 추가한 임시 물체를 뺄 때는 해당 ID와 이유를 `remove_objects`에 기록한다. 원본 Scene의 물체, 사용자가 고정한 자산, Task 참조와 보호된 실측은 유지한다.
 - `landmarks`는 `image_id`, `source_image_sha256`, 원본 픽셀 `uv_px`, 대응하는 로컬 미터 좌표 `point_m`, `object_id` 또는 `frame`, `description`을 담는다. `sigma_px`로 불확실성을 제공할 수 있다. Builder는 허용된 정합 관측에 연결한 뒤 이전 기준선도 동일한 대응점으로 평가한다. Agent 대응점은 독립 검증이나 실측 인증에 쓰지 않는다.
 
@@ -42,7 +42,7 @@ Scene, 원본 RGB·Memo·Capture, 실측값, URDF·Mapping·측정 q, 실제 Cal
 
 ### 선택과 재사용 정책, 현재 코드의 적용 범위
 
-- **사용자가 선택한 버전이 우선이다.** Candidate에서 명시된 Manifest의 자산과 치수를 유지한다. 미선택 Instance에는 동결 카탈로그의 버전을 제안할 수 있다. Builder는 제출된 Manifest의 SHA와 필수 파일 및 실측 조건을 확인한다. 제작 과정과 재사용 근거를 `WORKLOG.md`에 기록한다. [자산 검증과 등록](src/real2sim_builder/agent_workspace.py#L64)
+- **사용자가 선택한 버전이 우선이다.** Candidate에서 명시된 Manifest의 자산과 치수를 유지한다. 미선택 Instance에는 동결 카탈로그의 버전을 제안할 수 있다. Builder는 제출된 Manifest의 SHA와 필수 파일 및 실측 조건을 확인한다. 제작 과정과 재사용 근거를 `WORKLOG.md`에 기록한다. [자산 검증과 등록](src/real2sim_builder/submission_compiler.py#L53)
 - **같은 물체의 개선은 같은 Asset ID의 다음 버전으로 제출한다.** 모서리 라운딩, 형상·충돌 보완, 인쇄 텍스처 수정에는 기존 `asset_id`를 사용한다. Builder가 변경된 내용을 `v002`, `v003` 등으로 등록한다. `cup_near`처럼 배치를 설명하는 이름은 Scene의 Instance에 쓴다. `desk_fitted`, `roller_fitted` 같은 특정 촬영의 추정은 Instance 배치나 기본 형상, 실험 파일에서 검토한다. 새 공용 ID는 재사용할 별개의 물체에 부여한다.
 
 ### 등록·공용 게시·다른 Scene에서 사용
@@ -93,7 +93,7 @@ Builder는 구조적으로 유효한 초안을 먼저 보존한다. 이후 불�
 - Agent는 작업 폴더에서 비교 렌더와 확대 크롭을 만들어 수정할 Pose, Camera, 형상을 결정한다. 새 형상은 자산 제출에 연결하고 사용한 영상 좌표와 Object-local 대응점은 실험 기록에 남긴다. Builder는 봉인된 Capture에서 관측 기록을 다시 구성하고 최종 Scene을 독립적으로 렌더한다.
 - 정합 Candidate에서 누락 물체를 추가하고 고정되지 않은 자산 버전과 조명을 수정할 수 있다. 미완성 형상이 있어도 렌더 가능한 부분을 비교한다. RGB 프록시의 악화와 근접면·가림은 검토 사항에 기록한다.
 - 같은 관측에서 물체·링크별 랜드마크 RMSE와 중심 오차를 뷰 안에서 요약하고, 포즈별 평균과 카메라별 평균을 차례로 계산한다. Side와 Wrist는 두 카메라의 지표가 있으면 50:50이다. 균등 평균이 0.25 px 이상 내려가면 다음 가드를 확인한다. 개별 그룹 지표가 3 px 초과 악화되면서 6 px를 초과하거나, 비교 전체 또는 비교용 Capture의 최대 그룹 지표가 3 px 초과 증가하면 채택을 막는다. 실루엣 IoU에는 0.10 초과 하락을 별도로 검사한다. 최대 그룹 지표는 객체·링크의 랜드마크 RMSE 또는 중심 오차의 최대값이다.
-- 비교용 Capture의 균등 평균 오차도 악화 없이 유지해야 한다. 독립 Capture는 최종 평가에 사용한다. 허용 범위의 0.5 px 이상 악화는 후보 판정과 Agent 피드백에 남긴다. 평균 개선이 부족하면 이전 Scene을 유지하고 이번 리뷰의 지표와 오버레이를 보존한다. [비교와 채택](src/real2sim_builder/automation.py)
+- 비교용 Capture의 균등 평균 오차도 악화 없이 유지해야 한다. 독립 Capture는 최종 평가에 사용한다. 허용 범위의 0.5 px 이상 악화는 후보 판정과 Agent 피드백에 남긴다. 평균 개선이 부족하면 이전 Scene을 유지하고 이번 리뷰의 지표와 오버레이를 보존한다. [비교와 채택](src/real2sim_builder/fitting_scores.py)
 
 ## 5. Task·물리·Native Export
 
