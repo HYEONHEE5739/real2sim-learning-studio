@@ -243,7 +243,8 @@ class Project:
             if isinstance(node, dict):
                 for key, item in node.items():
                     if key in ('path', 'mask') and isinstance(item, str):
-                        files[item] = sha(local_path(self.root, item))
+                        if item not in files:
+                            files[item] = sha(local_path(self.root, item))
                     else:
                         collect(item)
             elif isinstance(node, list):

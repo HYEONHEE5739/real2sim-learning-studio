@@ -302,12 +302,13 @@ class Candidate:
             blend = self.root / 'candidate.blend'
             if engine == 'blender' and blend.exists():
                 build_signature = read(self.root / 'blender/canonical_signature.json')
-                if build_signature != self.project.signature(scene):
+                signature = self.project.signature(scene)
+                if build_signature != signature:
                     raise ValueError('Blender workspace is stale; rebuild or sync explicitly')
                 authored = read(self.root / 'blender/authored.json') if (self.root / 'blender/authored.json').exists() else {}
                 sync = read(self.root / 'blender/sync.json') if (self.root / 'blender/sync.json').exists() else {}
                 if authored.get('action') != 'build' or authored.get('blend_sha256') != sha(blend):
-                    if sync.get('blend_sha256') != sha(blend) or sync.get('input_signature') != self.project.signature(scene):
+                    if sync.get('blend_sha256') != sha(blend) or sync.get('input_signature') != signature:
                         raise ValueError('Explicit Blender synchronization required before evaluation; canonical is metric authority')
                 model.blend = blend
             with model:
@@ -403,11 +404,12 @@ class Candidate:
             if p.signature(current, pending_capture_selection=info.get('pending_capture_selection', False)) != info['base_signature']:
                 raise ValueError('Candidate base is stale; create a new candidate')
             report = read(self.root / 'metrics.json')
-            if report.get('input_signature') != p.signature(scene):
+            signature = p.signature(scene)
+            if report.get('input_signature') != signature:
                 raise ValueError('Candidate evaluation is stale')
             if (self.root / 'candidate.blend').exists():
                 sync = read(self.root / 'blender/sync.json') if (self.root / 'blender/sync.json').exists() else {}
-                if sync.get('blend_sha256') != sha(self.root / 'candidate.blend') or sync.get('input_signature') != p.signature(scene):
+                if sync.get('blend_sha256') != sha(self.root / 'candidate.blend') or sync.get('input_signature') != signature:
                     raise ValueError('Explicit Blender synchronization required before promotion')
             if report.get('scope') == 'train render only' or not report.get('images'):
                 raise ValueError('Evaluate the candidate before promotion')
@@ -438,11 +440,12 @@ class Candidate:
             previous_blend.unlink(missing_ok=True)
             if current_blend.exists():
                 shutil.copy2(current_blend, previous_blend)
-            write(rollback, {'scene': current, 'existed': info['base_exists'], 'state': p.state, 'promoted_signature': p.signature(promoted), 'had_blend': current_blend.exists(), 'report': read(p.root / 'working/validation/report.json') if (p.root / 'working/validation/report.json').exists() else None})
+            promoted_signature = p.signature(promoted)
+            write(rollback, {'scene': current, 'existed': info['base_exists'], 'state': p.state, 'promoted_signature': promoted_signature, 'had_blend': current_blend.exists(), 'report': read(p.root / 'working/validation/report.json') if (p.root / 'working/validation/report.json').exists() else None})
             previous = p.state
             try:
                 p.save_scene(promoted)
-                write(p.root / 'working/validation/report.json', {**report, 'passed': False, 'independent_verification': False, 'final_independent_test': 'NOT_RECORDED', 'input_signature': p.signature(promoted), 'needs': ['Final cross-engine validation required after promotion'], 'validation_scope': 'VISUAL_ONLY'})
+                write(p.root / 'working/validation/report.json', {**report, 'passed': False, 'independent_verification': False, 'final_independent_test': 'NOT_RECORDED', 'input_signature': promoted_signature, 'needs': ['Final cross-engine validation required after promotion'], 'validation_scope': 'VISUAL_ONLY'})
                 p.update(status='DRAFT', stage=None, decision='CONTINUE', export=None, task='Candidate promoted; final cross-engine validation required', candidate=self.name)
                 info['status'] = 'PROMOTED'
                 write(self.root / 'candidate.json', info)

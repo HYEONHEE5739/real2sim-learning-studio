@@ -222,31 +222,32 @@ def validate_scene(project, scene, renderer, folder, thresholds=None, *, policy=
     rows = []
     rendered = {}
     excluded = []
-    for index, image in enumerate(images):
-        if image.get('eligible') is False:
-            excluded.append({'id': image.get('id'), 'reasons': image.get('exclusion_reasons')})
-            continue
-        project.checkpoint()
-        camera = next((c for c in scene['cameras'] if c['id'] == image['camera']))
-        if camera['resolution'] != image['resolution']:
-            raise ValueError('Camera calibration resolution differs from evidence; rescale K explicitly')
-        real = np.asarray(ImageOps.exif_transpose(Image.open(local_path(project.root, image['path']))).convert('RGB'))
-        from real2sim_builder.rendering import for_observation
-        with for_observation(project, evidence_scene, image, renderer, folder / 'posed' / str(index)) as posed_renderer:
-            sim = posed_renderer.rgb(image['camera'])
-            objects, _ = view_object_metrics(project, posed_renderer.scene, image, posed_renderer, evidence)
-            posed_scene = posed_renderer.scene
-        rendered[image['path']] = sim
-        metrics = compare(real, sim, folder / 'previews' / f"{index:03d}_{image['camera']}")
-        if getattr(renderer, 'engine', None) == 'blender':
-            Image.fromarray(sim).save(folder / 'previews' / f"{index:03d}_{image['camera']}" / 'blender.png')
-        from real2sim_builder.validation import paired_diagnostics
-        paired = paired_diagnostics(project, image, real, sim, folder / 'previews' / f"{index:03d}_{image['camera']}" / 'paired', posed_scene, getattr(renderer, 'engine', 'mujoco'))
-        if paired:
-            metrics['paired_diagnostics'] = paired
-        metrics['silhouettes'] = [{k: obj[k] for k in ('object', 'iou', 'center_error_px')}
-                                  for obj in objects if obj['iou'] is not None]
-        rows.append({'image': image['path'], 'observation': image.get('id'), 'camera': image['camera'], 'split': image['split'], 'objects': objects, **metrics})
+    from .rendering import observation_renderers
+    with observation_renderers(project, evidence_scene, renderer, folder / 'posed', images) as render_observation:
+        for index, image in enumerate(images):
+            if image.get('eligible') is False:
+                excluded.append({'id': image.get('id'), 'reasons': image.get('exclusion_reasons')})
+                continue
+            project.checkpoint()
+            camera = next((c for c in scene['cameras'] if c['id'] == image['camera']))
+            if camera['resolution'] != image['resolution']:
+                raise ValueError('Camera calibration resolution differs from evidence; rescale K explicitly')
+            real = np.asarray(ImageOps.exif_transpose(Image.open(local_path(project.root, image['path']))).convert('RGB'))
+            with render_observation(image, index) as posed_renderer:
+                sim = posed_renderer.rgb(image['camera'])
+                objects, _ = view_object_metrics(project, posed_renderer.scene, image, posed_renderer, evidence)
+                posed_scene = posed_renderer.scene
+            rendered[image['path']] = sim
+            metrics = compare(real, sim, folder / 'previews' / f"{index:03d}_{image['camera']}")
+            if getattr(renderer, 'engine', None) == 'blender':
+                Image.fromarray(sim).save(folder / 'previews' / f"{index:03d}_{image['camera']}" / 'blender.png')
+            from real2sim_builder.validation import paired_diagnostics
+            paired = paired_diagnostics(project, image, real, sim, folder / 'previews' / f"{index:03d}_{image['camera']}" / 'paired', posed_scene, getattr(renderer, 'engine', 'mujoco'))
+            if paired:
+                metrics['paired_diagnostics'] = paired
+            metrics['silhouettes'] = [{k: obj[k] for k in ('object', 'iou', 'center_error_px')}
+                                      for obj in objects if obj['iou'] is not None]
+            rows.append({'image': image['path'], 'observation': image.get('id'), 'camera': image['camera'], 'split': image['split'], 'objects': objects, **metrics})
     train = [r for r in evidence['landmarks'] if r.get('split', 'train') == 'train' and (not r.get('observation'))]
     held = [] if policy == 'review' else [r for r in evidence['landmarks'] if r.get('split', 'train') == 'validation' and (not r.get('observation'))]
     calibration = {'train': landmark_metrics(scene, train), 'validation': landmark_metrics(scene, held)}

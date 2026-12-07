@@ -634,23 +634,25 @@ class Renderer:
 
     def depth(self,camera):
         """Native optical-Z depth in Scene metres, with no physics step."""
-        if camera not in self.renderers:self.rgb(camera)
-        renderer=self.renderers[camera];renderer.enable_depth_rendering()
+        renderer=self._camera_renderer(camera);renderer.enable_depth_rendering()
         try:
             renderer.update_scene(self.data,camera=camera)
             from .cameras import distort_render
             return distort_render(self.camera_views[camera],renderer.render().copy(),nearest=True)
         finally:renderer.disable_depth_rendering()
 
-    def rgb(self,camera):
+    def _camera_renderer(self,camera):
         w,h=self.resolutions[camera]
         if camera not in self.renderers:self.renderers[camera]=self.mj.Renderer(self.model,height=h,width=w)
-        renderer=self.renderers[camera];renderer.update_scene(self.data,camera=camera)
+        return self.renderers[camera]
+
+    def rgb(self,camera):
+        renderer=self._camera_renderer(camera);renderer.update_scene(self.data,camera=camera)
         from .cameras import distort_render
         return distort_render(self.camera_views[camera],mujoco_display_rgb(renderer.render()))
 
     def mask(self,camera,obj,*,unoccluded=False):
-        if camera not in self.renderers:self.rgb(camera)
+        renderer=self._camera_renderer(camera)
         body=self.mj.mj_name2id(self.model,self.mj.mjtObj.mjOBJ_BODY,obj)
         if body<0:raise ValueError('Unknown silhouette object')
         geoms=np.flatnonzero(self.model.geom_bodyid==body)
@@ -663,7 +665,7 @@ class Renderer:
             names=[self.mj.mj_id2name(self.model,self.mj.mjtObj.mjOBJ_GEOM,int(gid)) for gid in geoms]
             visual=geoms[[bool(name and name.startswith(obj+'_visual_')) for name in names]]
             self.model.geom_group[visual]=5
-        renderer=self.renderers[camera];renderer.enable_segmentation_rendering()
+        renderer.enable_segmentation_rendering()
         try:
             renderer.update_scene(self.data,camera=camera,scene_option=option);seg=renderer.render()
             result=np.zeros(seg.shape[:2],bool)
@@ -677,23 +679,26 @@ class Renderer:
     def visible_silhouettes(self, camera):
         """Render one depth-tested ID image and label actual visual geoms."""
         from .cameras import distort_render
-        if camera not in self.renderers:
-            self.rgb(camera)
-        renderer = self.renderers[camera]
+        renderer = self._camera_renderer(camera)
         renderer.enable_segmentation_rendering()
         try:
             renderer.update_scene(self.data, camera=camera)
             seg = renderer.render().copy()
         finally:
             renderer.disable_segmentation_rendering()
+        # Label zero represents both unknown geometry and remap border pixels.
+        objects = self.scene['objects']
+        body_labels = np.zeros(self.model.nbody, dtype=np.int32)
+        for label, obj in enumerate(objects, 1):
+            body_labels[self.model.body(obj['id']).id] = label
+        geom_labels = np.r_[0, np.where(self.model.geom_group == 1, body_labels[self.model.geom_bodyid], 0)].astype(np.int32)
+        geoms = (seg[:, :, 1] == int(self.mj.mjtObj.mjOBJ_GEOM)) & (seg[:, :, 0] >= 0)
+        ids = geom_labels[np.where(geoms, seg[:, :, 0]+1, 0)]
+        warped = distort_render(self.camera_views[camera], ids, nearest=True)
         labels = {}
-        for obj in self.scene['objects']:
-            label = obj['id']
-            body = self.model.body(obj['id']).id
-            visual = np.flatnonzero((self.model.geom_bodyid == body) & (self.model.geom_group == 1))
-            mask = np.isin(seg[:, :, 0], visual) & (seg[:, :, 1] == int(self.mj.mjtObj.mjOBJ_GEOM))
-            mask = distort_render(self.camera_views[camera], mask, nearest=True)
-            labels[label] = mask
+        for label, obj in enumerate(objects, 1):
+            mask = warped == label
+            labels[obj['id']] = mask
             if obj['role']=='reference_robot' and obj.get('link') in ('gripper','jaw'):
                 labels['robot_gripper']=labels.get('robot_gripper',False) | mask
         return labels
@@ -720,6 +725,25 @@ def for_observation(project,scene,image,default,folder):
             model.blend=getattr(default,'blend',None)
             model.repose=bool(model.blend)
         yield model
+
+
+@contextmanager
+def observation_renderers(project, scene, default, folder, images):
+    """Reuse one posed reader per compatible camera set during a validation."""
+    from contextlib import nullcontext
+    from .capture import ObservationKinematics, observation_scene
+
+    if not isinstance(default, Renderer):
+        yield lambda image, index: for_observation(project, scene, image, default, folder/str(index))
+        return
+    kinematics = ObservationKinematics()
+    with render_views(Renderer, project.root, folder, images, default.mode) as view:
+        def render_observation(image, index):
+            if not image.get('session_id') and image.get('id') not in scene.get('view_registrations', {}):
+                return nullcontext(default)
+            posed = observation_scene(scene, image, project.root, kinematics=kinematics)
+            return view(posed, image['camera'])
+        yield render_observation
 
 
 """JSON bridge to an existing Blender executable, never installs or imports bpy here."""

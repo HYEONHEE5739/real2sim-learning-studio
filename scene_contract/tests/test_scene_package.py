@@ -527,6 +527,40 @@ def test_metadata_validation_accepts_frozen_loaded_data(bound_package):
     validate_scene(loaded.scene,loaded.calibration,files=loaded.files)
 
 
+def test_load_hashes_and_parses_the_same_metadata_without_reopening(bound_package, monkeypatch):
+    from collections import Counter
+    from pathlib import Path
+
+    expected = {'scene.json', 'calibration.json', 'mapping.json', 'residual.json'}
+    original = Path.open
+    opened = Counter()
+
+    def measured(path, *args, **kwargs):
+        if path.parent == bound_package and path.name in expected:
+            opened[path.name] += 1
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'open', measured)
+    assert load_scene(bound_package/'scene.json').calibration['records']
+    assert opened == {name:1 for name in expected}
+
+
+def test_execution_can_defer_optional_evidence_without_bypassing_manifest(package_dir, tmp_path):
+    external = tmp_path/'optional-photo'
+    external.write_bytes(b'photo')
+    calibration = {'schema_version':1,'records':{},'evidence':{'photo':{
+        'sha256':hashlib.sha256(b'photo').hexdigest(),'location':str(external)}}}
+    write_json(package_dir/'calibration.json',calibration)
+    manifest(package_dir)
+    assert load_scene(package_dir/'scene.json',check_evidence=False).evidence_access[0].access == 'unchecked'
+    assert load_scene(package_dir/'scene.json').evidence_access[0].access == 'available'
+    external.unlink()
+    assert load_scene(package_dir/'scene.json',check_evidence=False).evidence_access[0].access == 'unchecked'
+    (package_dir/'calibration.json').write_text('{}')
+    with pytest.raises(SceneError, match='calibration.json'):
+        load_scene(package_dir/'scene.json',check_evidence=False)
+
+
 @pytest.mark.parametrize("field,unit",[("length","mm"),("angle","degree"),("time","ms")])
 def test_units_are_not_silently_converted(field,unit):
     from scene_contract.package import validate_scene

@@ -143,6 +143,26 @@ class IsaacRenderer:
         from .cameras import distort_render
         return distort_render(self.camera_views[camera],np.isin(data['semantic_segmentation'][...,0],ids),
                               nearest=True, source_K=self.raster_intrinsics[camera])
+    def visible_silhouettes(self, camera):
+        """Warp the semantic ID image once, retaining multi-class membership."""
+        from .cameras import distort_render
+
+        data, info = self._frame(camera)
+        classes = (info or {}).get('idToLabels', {})
+        # An offset keeps the OpenCV border sentinel separate from an ID of zero.
+        ids = data['semantic_segmentation'][...,0].astype(np.float64) + 1
+        warped = distort_render(self.camera_views[camera], ids, nearest=True, source_K=self.raster_intrinsics[camera])
+        by_class = {}
+        for key, row in classes.items():
+            for name in str(row.get('class','')).split(','):
+                by_class.setdefault(name, []).append(int(key)+1)
+        masks = {}
+        for obj in self.scene['objects']:
+            mask = np.isin(warped, by_class.get(obj['id'], ()))
+            masks[obj['id']] = mask
+            if obj['role']=='reference_robot' and obj.get('link') in ('gripper','jaw'):
+                masks['robot_gripper'] = masks.get('robot_gripper', False) | mask
+        return masks
     def render(self,scene):
         self.update_scene(scene);return {name:self.rgb(name)for name in self.cameras}
     def release_cameras(self):

@@ -74,9 +74,11 @@ def _sha(value: str, field: str) -> None:
         raise SceneError("SCENE_INVALID", field, "expected lowercase SHA-256 hex")
 
 
-def verify_files(root: Path, entries: tuple[FileEntry, ...]) -> None:
+def verify_files(root: Path, entries: tuple[FileEntry, ...], *, _loaded=None, _retain=()):
     """Check every declared regular file. This does not parse USD/MJCF closure."""
     root = Path(root)
+    loaded = {} if _loaded is None else _loaded
+    retained = {}
     seen = set()
     for index, item in enumerate(entries):
         field = f"files[{index}]"
@@ -91,10 +93,26 @@ def verify_files(root: Path, entries: tuple[FileEntry, ...]) -> None:
             info = path.stat()
             if not stat.S_ISREG(info.st_mode):
                 raise SceneError("SCENE_INTEGRITY_MISMATCH", field + ".path", "expected a regular file", path)
-            if info.st_size != item.size_bytes or _digest(path) != (item.size_bytes, item.sha256):
+            if item.path in loaded:
+                raw, stamp = loaded[item.path]
+                if _file_stamp(info) != stamp:
+                    raise SceneError("SCENE_INTEGRITY_MISMATCH", field, "loaded file changed during verification", path)
+                actual = len(raw), hashlib.sha256(raw).hexdigest()
+            elif item.path in _retain and info.st_size == item.size_bytes and item.size_bytes <= 4 * 1024 * 1024:
+                raw = path.read_bytes()
+                actual = len(raw), hashlib.sha256(raw).hexdigest()
+                retained[item.path] = raw
+            else:
+                actual = _digest(path) if info.st_size == item.size_bytes else None
+            if info.st_size != item.size_bytes or actual != (item.size_bytes, item.sha256):
                 raise SceneError("SCENE_INTEGRITY_MISMATCH", field, "file size or SHA-256 mismatch", path)
         except OSError as exc:
             raise SceneError("SCENE_INTEGRITY_MISMATCH", field + ".path", "required file missing or unreadable", path) from exc
+    return retained if _retain else None
+
+
+def _file_stamp(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
 def read_verified_file(package, name: str) -> bytes:
@@ -104,6 +122,10 @@ def read_verified_file(package, name: str) -> bytes:
     entry = next((item for item in package.files if item.path == name), None)
     if entry is None:
         raise SceneError("SCENE_INTEGRITY_MISMATCH", field, "file is absent from the Manifest", path)
+    return _read_manifest_file(path, entry, field)
+
+
+def _read_manifest_file(path, entry, field):
     try:
         if not stat.S_ISREG(path.stat().st_mode):
             raise SceneError("SCENE_INTEGRITY_MISMATCH", field, "expected a regular file", path)
@@ -160,7 +182,7 @@ def _id(value: Any, field: str) -> None:
         raise SceneError("SCENE_INVALID", field, "expected a nonempty ID, independent of filesystem paths")
 
 
-def _read_json(path: Path) -> tuple[dict, bytes]:
+def _read_json(path: Path, raw=None) -> tuple[dict, bytes]:
     def pairs(items):
         result = {}
         for key, value in items:
@@ -178,8 +200,9 @@ def _read_json(path: Path) -> tuple[dict, bytes]:
             for item in value:
                 finite(item)
     try:
-        if not stat.S_ISREG(path.stat().st_mode): raise ValueError("expected a regular JSON file")
-        raw = path.read_bytes()
+        if raw is None:
+            if not stat.S_ISREG(path.stat().st_mode): raise ValueError("expected a regular JSON file")
+            raw = path.read_bytes()
         data = json.loads(raw.decode("utf-8"), object_pairs_hook=pairs)
         finite(data)
         if not isinstance(data, dict): raise ValueError("expected a JSON object")
@@ -392,7 +415,7 @@ def _calibration_relations(scene, calibration, files):
         seen.append((signature, record))
 
 
-def _evidence_access(root: Path, evidence: Mapping) -> tuple[EvidenceAccess, ...]:
+def _evidence_access(root: Path, evidence: Mapping, *, check=True) -> tuple[EvidenceAccess, ...]:
     results = []
     for name, record in evidence.items():
         field = "calibration.evidence." + name
@@ -401,7 +424,7 @@ def _evidence_access(root: Path, evidence: Mapping) -> tuple[EvidenceAccess, ...
         if not isinstance(location, str) or not location:
             raise SceneError("SCENE_INVALID", field + ".location", "expected a preservation location")
         access = "unchecked"
-        if not re.match(r"[A-Za-z][A-Za-z0-9+.-]*://", location):
+        if check and not re.match(r"[A-Za-z][A-Za-z0-9+.-]*://", location):
             path = Path(location)
             if not path.is_absolute(): path = root / path
             try:
@@ -432,18 +455,26 @@ def _asset_declarations(scene: Mapping) -> None:
     geometry(scene, "scene")
 
 
-def _bound_residuals(calibration, *, root=None, files=None):
+def _bound_residuals(calibration, *, root=None, files=None, retained=None):
     """Preserve v8's exact mapping binding; no fit, model rebinding or motor conversion."""
     hashes = {entry.path:entry.sha256 for entry in files} if files is not None else {}
+    parsed = {}
     def parameters(record):
         if "parameters" in record:
             return record["parameters"]
         if root is None:
             return None  # Metadata-only validation cannot assert file-content validation.
-        path = _path(root, record["parameters_file"], "calibration.parameters_file")
+        name = record["parameters_file"]
+        if name in parsed:
+            return parsed[name]
+        path = _path(root, name, "calibration.parameters_file")
+        if retained is not None and name in retained:
+            parsed[name] = _read_json(path, retained[name])[0]
+            return parsed[name]
         data, raw = _read_json(path)
-        if hashlib.sha256(raw).hexdigest() != hashes.get(record["parameters_file"]):
+        if hashlib.sha256(raw).hexdigest() != hashes.get(name):
             raise SceneError("SCENE_INTEGRITY_MISMATCH", "calibration.parameters_file", "loaded parameter bytes differ from manifest")
+        parsed[name] = data
         return data
     for name, record in calibration["records"].items():
         if record["kind"] != "robot_residual" or record["algorithm_id"] != "precision_bound_residual":
@@ -542,7 +573,7 @@ def validate_scene(scene: Mapping[str, Any], calibration: Mapping[str, Any], *, 
     _bound_residuals(calibration)
 
 
-def load_scene(entry: Path, *, expected: SceneIdentity | None = None) -> ScenePackage:
+def load_scene(entry: Path, *, expected: SceneIdentity | None = None, check_evidence=True) -> ScenePackage:
     """Read an exact revision without registry lookup, fallback, engine imports or writes."""
     entry = Path(entry)
     root = entry.absolute().parent.resolve()
@@ -550,6 +581,7 @@ def load_scene(entry: Path, *, expected: SceneIdentity | None = None) -> ScenePa
         raise SceneError("SCENE_INVALID", "entry", "expected scene.json")
     entry = _path(root, entry.name, "entry")
     if not entry.exists(): raise SceneError("SCENE_REVISION_MISSING", "entry", "Scene revision is missing", entry)
+    entry_stamp = _file_stamp(entry.stat())
     scene, scene_bytes = _read_json(entry)
     manifest_name = _relative(scene.get("manifest"), "scene.manifest")
     manifest, manifest_bytes = _read_json(_path(root, manifest_name, "scene.manifest"))
@@ -567,15 +599,23 @@ def load_scene(entry: Path, *, expected: SceneIdentity | None = None) -> ScenePa
     if manifest_name in by_path: raise SceneError("SCENE_INVALID", "manifest.files", "manifest must exclude itself")
     for required in (entry.name, calibration_name):
         if required not in by_path: raise SceneError("SCENE_INVALID", "manifest.files", "unregistered required file: " + required)
-    verify_files(root, files)
-    calibration, calibration_bytes = _read_json(_path(root, calibration_name, "scene.calibration"))
-    for name, raw in ((entry.name, scene_bytes), (calibration_name, calibration_bytes)):
-        if hashlib.sha256(raw).hexdigest() != by_path[name].sha256:
-            raise SceneError("SCENE_INTEGRITY_MISMATCH", name, "loaded Metadata bytes differ from manifest")
+    calibration_path = _path(root, calibration_name, "scene.calibration")
+    try:
+        calibration_stamp = _file_stamp(calibration_path.stat())
+    except OSError as exc:
+        raise SceneError("SCENE_INTEGRITY_MISMATCH", calibration_name, "required file missing or unreadable", calibration_path) from exc
+    raw = _read_manifest_file(calibration_path, by_path[calibration_name], calibration_name)
+    calibration = _read_json(calibration_path, raw)[0]
+    records = calibration.get("records")
+    parameter_files = {row["parameters_file"] for row in records.values()
+                       if isinstance(row, dict) and row.get("kind") in ("robot_residual", "encoder_mapping")
+                       and isinstance(row.get("parameters_file"), str)} if isinstance(records, dict) else set()
+    retained = verify_files(root, files, _loaded={entry.name: (scene_bytes, entry_stamp),
+                            calibration_name: (raw, calibration_stamp)}, _retain=parameter_files)
     validate_scene(scene, calibration, files=files)
     _required_references(scene, calibration, files)
     _asset_declarations(scene)
-    _bound_residuals(calibration, root=root, files=files)
+    _bound_residuals(calibration, root=root, files=files, retained=retained)
     identity = SceneIdentity(scene["scene_id"], scene["revision"], hashlib.sha256(manifest_bytes).hexdigest())
     if expected is not None:
         _id(expected.scene_id, "expected.scene_id")
@@ -586,4 +626,4 @@ def load_scene(entry: Path, *, expected: SceneIdentity | None = None) -> ScenePa
         if identity.manifest_sha256 != expected.manifest_sha256:
             raise SceneError("SCENE_INTEGRITY_MISMATCH", "expected.manifest_sha256", "manifest bytes changed")
     return ScenePackage(root, identity, _freeze(scene), _freeze(calibration), files,
-                        _evidence_access(root, calibration["evidence"]))
+                        _evidence_access(root, calibration["evidence"], check=check_evidence))

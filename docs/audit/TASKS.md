@@ -249,7 +249,7 @@
   - 합성 발행 60건의 기존 HDF5 재열기 5,490회 → 1회. 실제 LeRobot 영상 후반 구간의 디코드 368 → 118프레임 및 PTS·통계 일치. [P1-05 학습 노트](STUDY_NOTES.md#p1-05--native-발행-lerobot-영상-탐색-품질-검사-io)
 
 ### P1-06. Real2Sim Builder 성능 최적화 (`_workspace_files` 가지치기, `codex_cli` 배치 flush, 렌더/FK/검증 캐싱, ROS 2/Scene Package 중복 읽기 제거)
-- [ ] **관련 Issue:** `PERF-008`, `PERF-009`, `PERF-010`, `PERF-016`, `PERF-018`
+- [x] **관련 Issue:** `PERF-008` (ACCEPTED), `PERF-009` (ACCEPTED), `PERF-010` (PARTIAL), `PERF-016` (ACCEPTED), `PERF-018` (PARTIAL · Builder 범위)
 - **수정 대상 파일:**
   - `real2sim_builder/src/real2sim_builder/{agent_workspace,codex_cli,rendering,isaac_render,reconstruction,automation,capture,project,scene,export,cameras}.py`
   - `real2sim_builder/src/real2sim_builder/calibration/{geometry,markerless}.py`
@@ -257,7 +257,10 @@
   - `scene_contract/src/scene_contract/package.py`
 - **선행 조건:** `P0-06`, `P0-07` 완료
 - **완료 검증 테스트:**
-  - `python3 .agents/skills/verify-real2sim/scripts/check.py --quick agent-reconstruction --quick native-export --test scene_contract/tests/test_scene_package.py --test robot_learning_workbench/tests/test_ros2_bridge.py`
+  - `python3 .agents/skills/verify-real2sim/scripts/check.py agent-reconstruction`
+  - `python3 .agents/skills/verify-real2sim/scripts/check.py native-export`
+  - `python3 .agents/skills/verify-real2sim/scripts/check.py --test scene_contract/tests/test_scene_package.py --test robot_learning_workbench/tests/test_ros2_bridge.py`
+  - 신규 회귀 10건을 포함한 집중 테스트 334건, Agent QUICK 24건, Native Export QUICK 2건 및 `git diff --check` 통과. RGB·실루엣·FK 일치, 동일 Revision의 Capture별 검증 재사용과 SHA 실패 경계를 확인했다. [P1-06 학습 노트](STUDY_NOTES.md#p1-06--builder-작업공간-정합-렌더-패키지-검증-io)
 
 ### P1-07. Qt Studio & Builder UI 메인 스레드 블로킹 및 유휴 타이머 최적화
 - [ ] **관련 Issue:** `PERF-011`, `PERF-012`, `PERF-017` (`ReviewPlot`/`PlacementEditor`)

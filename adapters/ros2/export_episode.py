@@ -11,7 +11,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from contract import CAMERAS, JOINTS, SCHEMA, new_output, recorded_times, transform_digest
-from real2sim_builder.calibration.geometry import link_transforms
+from real2sim_builder.calibration.geometry import compile_link_transforms
 from real2sim_builder.cameras import package_rectification
 from robot_learning_workbench.data.native import file_sha256
 from robot_learning_workbench.data.review import EpisodeReview
@@ -130,7 +130,8 @@ def _export(review, package, folder, limit):
         raise ValueError('Real episode declares joint correction but lacks corrected policy observations')
     joint_space = 'real_model_rad' if real and joint_field == measured_field else 'sim_model_rad'
     start_q = dict(zip(JOINTS, review.group[joint_field][review.episode.start], strict=True))
-    first_poses = link_transforms(urdf, start_q)
+    link_poses = compile_link_transforms(urdf)
+    first_poses = link_poses(start_q)
     for parent, child, kind in edges:
         if kind == 'fixed':
             static.append(tf(parent, child, np.linalg.solve(first_poses[parent], first_poses[child])))
@@ -143,7 +144,7 @@ def _export(review, package, folder, limit):
             q = row['values'][joint_field]
             if real and joint_field != measured_field:
                 timing['q_measured_rad'] = row['values'][measured_field]
-            poses = link_transforms(urdf, dict(zip(JOINTS, q, strict=True)))
+            poses = link_poses(dict(zip(JOINTS, q, strict=True)))
             transforms = [tf(parent, child, np.linalg.solve(poses[parent], poses[child]))
                           for parent, child, kind in edges if kind != 'fixed']
             eef_pose = poses['tool0']

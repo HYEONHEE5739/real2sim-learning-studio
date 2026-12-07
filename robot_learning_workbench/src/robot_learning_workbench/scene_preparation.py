@@ -236,7 +236,7 @@ def registered_scene(project, revision=None, *, engine=None):
     if not scene.is_relative_to(project.root):
         raise ValueError('Scene 실행 자산은 선택 Project 내부에 있어야 합니다.')
     identity = SceneIdentity(record['scene_id'], record['revision'], record['manifest_sha256'])
-    package = load_scene(scene, expected=identity)
+    package = load_scene(scene, expected=identity, check_evidence=False)
     if engine is None:
         return package, {'scene': str(scene)}
     engine_key = 'isaac' if engine == 'isaaclab' else engine

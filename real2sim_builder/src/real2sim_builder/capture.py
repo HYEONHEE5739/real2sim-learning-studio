@@ -468,8 +468,46 @@ def _import_session(project, root, max_skew_ns=100000000, loaded=None, *, eviden
     return report
 
 
-def observation_scene(scene, image, root, complete=True, *, validate_static=True, optimize_camera=False):
-    from .scene import validate_pose_state, world_pose
+class ObservationKinematics:
+    """Operation-local FK and calibration models for immutable capture inputs."""
+
+    def __init__(self):
+        self._model = None
+        self._forward = None
+        self._adapter = None
+        self._record = None
+        self._mapping = None
+
+    def corrected_poses(self, path, joints, record, base, mapping):
+        from functools import lru_cache
+        from .calibration.geometry import compile_link_transforms
+
+        if path != self._model:
+            forward = compile_link_transforms(path)
+
+            @lru_cache(maxsize=128)
+            def evaluate(values):
+                return forward(dict(values))
+
+            self._model, self._forward, self._adapter = path, evaluate, None
+        if record:
+            from robot_learning_workbench.robot.calibration import JOINTS
+            from robot_learning_workbench.robot.effective_profile import DeviceJointAdapter
+            if self._adapter is None or self._record != record or self._mapping != mapping:
+                self._adapter = DeviceJointAdapter(record, path, base, mapping)
+                self._record, self._mapping = copy.deepcopy(record), copy.deepcopy(mapping)
+            # Gravity depends on the current base rotation when the solver
+            # changes it. This adapter and MjData belong to this operation.
+            self._adapter.base = np.asarray(base, dtype=float)
+            corrected = self._adapter.apply([joints[name] for name in JOINTS])
+            limits = self._adapter.gravity.limits
+            joints = dict(zip(JOINTS, np.clip(corrected, limits[:,0], limits[:,1]), strict=True))
+        return self._forward(tuple(joints.items()))
+
+
+def observation_scene(scene, image, root, complete=True, *, validate_static=True, optimize_camera=False,
+                      kinematics=None):
+    from .scene import frame_world, validate_pose_state, world_pose
     registration=scene.get('view_registrations',{}).get(image.get('id'))
     if not image.get('session_id')and not registration:
         return scene
@@ -508,21 +546,17 @@ def observation_scene(scene, image, root, complete=True, *, validate_static=True
     model = result['robot_model']
     if image['joint_names'] != model['joint_names']:
         raise ValueError('Observation joint order differs')
-    from real2sim_builder.calibration.geometry import link_transforms
     if 'simulation_joint_offsets_rad'in model:raise ValueError('historical runtime joint offsets are unsupported; measured q is never adjusted')
     model_path = local_path(root, model['path'])
     joints = dict(zip(image['joint_names'], image['q_measured'], strict=True))
     provenance = 'measured joint FK'
-    if record := scene.get('reconstruction_state', {}).get('device_joint_calibration'):
-        from .scene import frame_world
-        from robot_learning_workbench.robot.calibration import JOINTS
-        from robot_learning_workbench.robot.effective_profile import DeviceJointAdapter
-        adapter = DeviceJointAdapter(record, model_path, frame_world(result, 'robot_base'), model['mapping'])
-        corrected = adapter.apply([joints[name] for name in JOINTS])
-        limits = adapter.gravity.limits
-        joints = dict(zip(JOINTS, np.clip(corrected, limits[:,0], limits[:,1]), strict=True))
+    record = scene.get('reconstruction_state', {}).get('device_joint_calibration')
+    base = mapping = None
+    if record:
+        base, mapping = frame_world(result, 'robot_base'), model['mapping']
         provenance = 'measured joint FK with device Sim correction ' + record['profile_name']
-    fk = link_transforms(model_path, joints)
+    kinematics = ObservationKinematics() if kinematics is None else kinematics
+    fk = kinematics.corrected_poses(model_path, joints, record, base, mapping)
     for link, pose in fk.items():
         result['frames']['robot_link_' + link] = {'parent': 'robot_base', 'transform': value(pose.tolist(), 'derived', [provenance])}
     for obj in result['objects']:
@@ -878,6 +912,8 @@ def _import_snapshots_transaction(project, root, validation=(), scene_state=None
             fcntl.flock(stream, fcntl.LOCK_SH)
         m, samples, events = load_snapshots(root, validation, scene_state)
         if paired:
+            if not all(i.get('runtime_baseline') for sample in samples for i in sample['images']):
+                raise ValueError('Selected observations must all contain paired runtime baselines')
             m['paired_evidence'] = True
         if include_flagged_reason:
             if not paired:
@@ -940,8 +976,5 @@ def import_paired(project, root, validation=(), scene_state=None, reconciliation
     'Reuse Snapshot ingestion; runtime RGB is diagnostic evidence, never truth.'
     if not project.scene.get('robot_model'):
         raise ValueError('Import paired evidence into the existing reconstructed project')
-    _, samples, _ = load_snapshots(root, validation, scene_state)
-    if not all((i.get('runtime_baseline') for s in samples for i in s['images'])):
-        raise ValueError('Selected observations must all contain paired runtime baselines')
     return import_snapshots(project, root, validation, scene_state, paired=True, reconciliation=reconciliation, include_flagged_reason=include_flagged_reason)
 

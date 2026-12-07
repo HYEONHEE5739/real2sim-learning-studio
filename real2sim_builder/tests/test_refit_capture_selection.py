@@ -444,6 +444,25 @@ def test_refit_uses_sealed_raw_without_pair_and_isolates_a_corrupt_pair(tmp_path
     assert _immutable(project) == before
 
 
+def test_same_revision_for_two_captures_verifies_one_package(tmp_path, monkeypatch):
+    from real2sim_builder import export
+
+    project, package, identity, _ = _fixture(tmp_path, same_layout=True)
+    original = export.verify_package
+    calls = []
+
+    def measured(path):
+        calls.append(path.resolve())
+        return original(path)
+
+    monkeypatch.setattr(export, 'verify_package', measured)
+    selected = automation.select_refit_pairs(
+        project, capture_ids=['capture_a', 'capture_b'], scene_state='layout_a', source_identity=identity)
+    assert selected['capture_ids'] == ['capture_a', 'capture_b']
+    assert len(selected['images']) == 4
+    assert calls == [package.resolve()]
+
+
 @pytest.mark.parametrize('warnings,eligible', [
     (['blur_or_textureless_image'], True),
     (['blur_or_textureless_image', 'capture_quality_not_static'], False),

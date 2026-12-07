@@ -84,14 +84,21 @@ def execute(command, work, folder, timeout_s, checkpoint, runtime, *, launcher=N
     from contextlib import nullcontext
     from .files import write
     child=None;started=time.monotonic();events=[];offset=0;buffer=b'';completed=False;usage=None
-    completed_since=None;controlled_exit=False;failed_event=False;started_id=None
+    completed_since=None;controlled_exit=False;failed_event=False;started_id=None;published=0
     def event(kind,**fields):
         from datetime import datetime,timezone
         events.append({'event':kind,'elapsed_s':round(time.monotonic()-started,6),
             'utc':datetime.now(timezone.utc).isoformat(),**fields})
+
+    def flush_events():
+        nonlocal published
+        if published == len(events):
+            return
         write(Path(folder)/'events.json',{'schema':'codex-events/1','events':events,
             'turn_completed':completed,'usage':usage,'raw_transcript_saved':False})
-    def drain(log, *, drain_all=False):
+        published = len(events)
+
+    def collect(log, *, drain_all=False):
         nonlocal offset,buffer,completed,usage,failed_event,started_id
         if not trace:return
         # pread does not move the shared stdout file offset while the CLI writes.
@@ -132,14 +139,23 @@ def execute(command, work, folder, timeout_s, checkpoint, runtime, *, launcher=N
                         on_thread_started(thread_id)
                 event(kind,**fields)
             if len(buffer)>1024*1024:buffer=b'';event('oversized_event_discarded')
+
+    def drain(log, *, drain_all=False):
+        try:
+            collect(log, drain_all=drain_all)
+        finally:
+            flush_events()
+
     try:
         checkpoint()
         input_stream=Path(prompt_file).open('rb') if prompt_file is not None else nullcontext(subprocess.DEVNULL)
         with tempfile.TemporaryFile(mode='w+b')as log, input_stream as prompt_input:
             child=(launcher or subprocess.Popen)(command,cwd=work,stdin=prompt_input,
                 stdout=log,stderr=subprocess.STDOUT,start_new_session=True,env=environment())
-            if trace:event('process.started',pid=child.pid,timeout_s=timeout_s)
             try:
+                if trace:
+                    event('process.started',pid=child.pid,timeout_s=timeout_s)
+                    flush_events()
                 while child.poll()is None:
                     drain(log)
                     checkpoint()
@@ -182,7 +198,9 @@ def execute(command, work, folder, timeout_s, checkpoint, runtime, *, launcher=N
             finally:
                 stop_child(child)
                 drain(log,drain_all=True)
-                if trace:event('process.exited',returncode=child.returncode)
+                if trace:
+                    event('process.exited',returncode=child.returncode)
+                    flush_events()
                 write(Path(folder)/'codex.log',{'returncode':child.returncode,'runtime':runtime})
     except BaseException as error:
         error.remote_attempted=child is not None

@@ -395,17 +395,17 @@ class MarkerlessFit:
             union = np.logical_or.reduce(list(masks.values())) if masks else np.zeros_like(union)
         return union,masks,self.renderer.depth('side') if depth and union.any() else None
 
-    def correspondences(self, side, robot, masks, indices, *, selection=None, bidirectional=False):
+    def correspondences(self, side, robot, masks, indices, *, selection=None, bidirectional=False,
+                        observed_edges=None):
         """Freeze render correspondences for one differentiable ICP iteration."""
         result = []
         K = self.K['side']
         for i in indices:
-            observed = edge_points(masks[i])
+            observed, seen = _edges_with_tree(masks[i]) if observed_edges is None else observed_edges[i]
             visible,labels,depth = self.render_side(side,robot[i],depth=True,selection=selection)
             contour = edge_points(visible)
             if not len(observed) or not len(contour):
                 continue
-            seen = cKDTree(observed)
             samples = []
             for key, label in labels.items():
                 # Canny is sometimes on the background side of a boundary.
@@ -768,13 +768,23 @@ def fit_markerless(scene, root, folder, rows, *, anchors=(), outer_iterations=4,
 
 
 
-def silhouette_metrics(predicted, observed):
+def _edges_with_tree(mask):
+    points = edge_points(mask)
+    return points, cKDTree(points) if len(points) else None
+
+
+def silhouette_metrics(predicted, observed, *, observed_edges=None):
     """Report raw edge errors separately from the clipped fitting objective."""
+    from itertools import repeat
+
     distances, overlaps = [], []
-    for actual,target in zip(predicted,observed,strict=True):
-        a,b = edge_points(actual),edge_points(target)
+    views = zip(predicted, observed, strict=True)
+    prepared = zip(views, observed_edges, strict=True) if observed_edges is not None else zip(views, repeat(None))
+    for (actual,target), cached in prepared:
+        b,tree = _edges_with_tree(target) if cached is None else cached
+        a=edge_points(actual)
         if len(a) and len(b):
-            distances.extend((cKDTree(b).query(a)[0],cKDTree(a).query(b)[0]))
+            distances.extend((tree.query(a)[0],cKDTree(a).query(b)[0]))
         elif actual.any() or target.any():
             distances.append(np.full(max(1,len(a)+len(b)),np.hypot(*actual.shape)))
         union = np.count_nonzero(actual|target)
@@ -864,7 +874,8 @@ def fit_base_first(scene, root, folder, rows, *, anchors=(), optimize_camera=Fal
         for i in good:
             seed = fitter.render_side(side,nominal[i],selection=body_parts)[0]
             masks[i] = purple_body_mask(fitter.rgb['side'][i],seed)
-        indices = [i for i in good if len(edge_points(masks[i]))>20]
+        observed_edges = {i: _edges_with_tree(mask) for i, mask in masks.items()}
+        indices = [i for i in good if len(observed_edges[i][0])>20]
         train,held = split_poses([rows[i] for i in indices])
         train,held = [[indices[j] for j in split] for split in (train,held)]
 
@@ -873,7 +884,8 @@ def fit_base_first(scene, root, folder, rows, *, anchors=(), optimize_camera=Fal
             return [fitter.render_side(camera,robot[i],selection=body_parts)[0] for i in split]
 
         def measure(pose, split):
-            return silhouette_metrics(render_masks(pose,split),[masks[i] for i in split])
+            return silhouette_metrics(render_masks(pose,split),[masks[i] for i in split],
+                                      observed_edges=[observed_edges[i] for i in split])
 
         steps = []
         baseline_limit = max(fitter.poses(initial,train)[3],default=0.)
@@ -902,7 +914,8 @@ def fit_base_first(scene, root, folder, rows, *, anchors=(), optimize_camera=Fal
                         consider(y)
             for iteration in range(outer_iterations):
                 camera,robot,*_ = fitter.poses(profile_for(x),train)
-                matches = fitter.correspondences(camera,robot,masks,train,selection=body_parts,bidirectional=True)
+                matches = fitter.correspondences(camera,robot,masks,train,selection=body_parts,bidirectional=True,
+                                                 observed_edges=observed_edges)
                 if not matches:
                     break
 

@@ -522,21 +522,26 @@ def _bound_refit_observation(scene, image):
     return alignment_observation(scene, image)
 
 
-def pair_source(project,images, *, source_identity=None):
+def pair_source(project,images, *, source_identity=None, verified=None):
     """Resolve one manifest-covered authored Revision; never substitute Current."""
     import copy
     from dataclasses import asdict
     from pathlib import Path
     from .scene import local_path,validate
     from .export import verify_package
+    verified = {} if verified is None else verified
     identities=[];baselines=[]
+    pairs = {}
     for image in images:
         baseline=copy.deepcopy(image['runtime_baseline'])
         if baseline.get('pair_path'):
             path=local_path(project.root,baseline['pair_path'])
-            if not path.is_file()or sha(path)!=baseline.get('pair_sha256'):
-                return None,None,'PAIR_SOURCE_MISMATCH','Recorded Pair SHA mismatch'
-            pair=read(path)
+            pair_key = path, baseline.get('pair_sha256')
+            if pair_key not in pairs:
+                if not path.is_file()or sha(path)!=pair_key[1]:
+                    return None,None,'PAIR_SOURCE_MISMATCH','Recorded Pair SHA mismatch'
+                pairs[pair_key] = read(path)
+            pair=pairs[pair_key]
             if baseline.get('scene_identity')and baseline['scene_identity']!=pair.get('scene_identity'):
                 return None,None,'PAIR_SOURCE_MISMATCH','Registered and archived Pair source identities disagree'
             baseline.update({k:pair[k]for k in('scene_identity','source_scene','joint_mapping')if k in pair})
@@ -564,13 +569,23 @@ def pair_source(project,images, *, source_identity=None):
     for path in dict.fromkeys(paths):
         try:
             if sha(path/'manifest.json')!=identity['manifest_sha256']:continue
-            package=verify_package(path)
+            source_key = path.resolve(), identity['manifest_sha256']
+            cached = verified.get(source_key)
+            if cached is None:
+                package = verify_package(path)
+                authored = next((entry for entry in package.files if entry.path == 'authored_scene.json'), None)
+                if authored is None:
+                    raise ValueError('Source Revision has no manifest-covered authored Scene')
+                from scene_contract.package import read_verified_file
+                import json
+                raw = json.loads(read_verified_file(package, authored.path))
+            else:
+                package, authored, raw = cached
             if asdict(package.identity)!=identity:raise ValueError('Scene identity differs from Pair')
-            if 'authored_scene.json'not in{f.path for f in package.files}:raise ValueError('Source Revision has no manifest-covered authored Scene')
             for baseline in baselines:
                 expected=baseline.get('source_scene',{}).get('authored_scene_sha256')
-                if expected and expected!=sha(path/'authored_scene.json'):raise ValueError('Pair authored Scene SHA mismatch')
-            scene=copy.deepcopy(read(path/'authored_scene.json'))
+                if expected and expected!=authored.sha256:raise ValueError('Pair authored Scene SHA mismatch')
+            scene=copy.deepcopy(raw)
             for asset in scene['assets'].values():asset['path']=local_path(path,asset['path']).relative_to(project.root).as_posix()
             if scene.get('robot_model'):
                 model=scene['robot_model'];model['path']=local_path(path,model['path']).relative_to(project.root).as_posix()
@@ -592,9 +607,11 @@ def pair_source(project,images, *, source_identity=None):
             # Source geometry/assets are immutable; derived fitting inputs belong to the new layout.
             for key in('reconstruction_observations','derived_observations','view_registrations','camera_predictions','reconstruction_configuration'):
                 scene.pop(key,None)
-            validate(scene,project.root,complete=True)
+            if cached is None:
+                validate(scene,project.root,complete=True)
+                verified[source_key] = package, authored, raw
             record={'identity':identity,'path':path.relative_to(project.root).as_posix(),
-                'authored_scene_sha256':sha(path/'authored_scene.json')}
+                'authored_scene_sha256':authored.sha256}
             return scene,record,None,None
         except (ValueError,OSError,KeyError)as error:failures.append(str(error))
     return None,None,'PAIR_SOURCE_UNRESOLVED','Verified source Revision unavailable: '+'; '.join(failures)
@@ -606,6 +623,7 @@ def select_refit_pairs(project, *, capture_ids=None, scene_state=None, source_id
         return _select_recorded_pairs(project, capture_ids=capture_ids, scene_state=scene_state, source_identity=source_identity)
     from .observations import input_images
     rows = project.read_evidence(resolve=False)['images']
+    verified = {}
     groups = []
     rejected = {}
     codes = []
@@ -622,7 +640,7 @@ def select_refit_pairs(project, *, capture_ids=None, scene_state=None, source_id
                 images,_,_ = input_images(project, result['scene_state_id'], image_ids={r['id'] for r in result['images']})
                 if any(row.get('capture_manifest') for row in images):
                     _verify_refit_snapshot(project, images, raw_only=False)
-                _,_,code,reason = pair_source(project, images)
+                _,_,code,reason = pair_source(project, images, verified=verified)
                 if code:
                     raise ValueError(reason)
             except (*CATALOG_ERRORS, RuntimeError, StopIteration) as error:
@@ -639,7 +657,7 @@ def select_refit_pairs(project, *, capture_ids=None, scene_state=None, source_id
                     raise ValueError('Capture belongs to a different physical layout')
                 images,_,_ = input_images(project, layout, image_ids={r['id'] for r in indexed})
                 manifest = _verify_refit_snapshot(project, images, raw_only=True)
-                source,_,code,reason = pair_source(project, [], source_identity=source_identity)
+                source,_,code,reason = pair_source(project, [], source_identity=source_identity, verified=verified)
                 if code:
                     raise ValueError(reason)
                 model = source.get('robot_model', {})
@@ -771,10 +789,15 @@ def initial_alignment_source(project, name, capture_ids, layout, *, rig_manifest
         raise ValueError('Choose unique Capture IDs')
     source = revision = None
     observations = []
+    base = _initial_alignment_base(project, name)
+    evidence = project.read_evidence(resolve=False)
+    rigs = {}
+    fk_models = {}
     for capture_id in capture_ids:
         try:
             trial, identity, views = _initial_alignment_source(
-                project, name, [capture_id], layout, rig_manifest=rig_manifest, sensor_seed=sensor_seed)
+                project, name, [capture_id], layout, rig_manifest=rig_manifest, sensor_seed=sensor_seed,
+                base=base, evidence=evidence, rigs=rigs, fk_models=fk_models)
             if source is not None and (identity != revision or trial.get('robot_model') != source.get('robot_model')
                     or trial['frames'] != source['frames'] or trial['cameras'] != source['cameras']):
                 raise ValueError('Capture changes the selected Rig or shared Camera contract')
@@ -788,15 +811,9 @@ def initial_alignment_source(project, name, capture_ids, layout, *, rig_manifest
     return source, revision, observations
 
 
-def _initial_alignment_source(project, name, capture_ids, layout, *, rig_manifest=None, sensor_seed=None):
-    """Load the exact published support-gauge Scene and sealed observations."""
-    from .scene import identifier, local_path, validate, value
-    from .observations import input_images, alignment_observation, camera_type
-    from .capture import load_snapshots, alignment_rig_binding
-    from .evidence import load_robot_rig, resolve_robot_rig_manifest
-    from .calibration.geometry import link_transforms
-    from .scene import camera_is_mounted
-    import numpy as np
+def _initial_alignment_base(project, name):
+    """Verify one published Scene or frozen Candidate for this selection."""
+    from .scene import identifier, local_path, validate
     from pathlib import Path
     owner = Candidate(project, identifier(name))
     report_path=owner.root/'reconstruction.json'
@@ -837,10 +854,38 @@ def _initial_alignment_source(project, name, capture_ids, layout, *, rig_manifes
     if not scene['objects'] or any(obj['pose']['value'] is None for obj in scene['objects']):
         raise ValueError('Alignment needs a saved Scene with placed objects')
     validate(scene, project.root)
+    revision = {'identity':identity, 'initial_candidate':name, 'execution':execution,
+                'scene_sha256':sha(path)}
+    if receipt:
+        revision['path'] = path.parent.relative_to(project.root).as_posix()
+    return owner, scene, revision
+
+
+def _initial_alignment_source(project, name, capture_ids, layout, *, rig_manifest=None, sensor_seed=None,
+                              base=None, evidence=None, rigs=None, fk_models=None):
+    """Bind each sealed observation to a verified source Scene."""
+    from .scene import local_path, validate, value, camera_is_mounted
+    from .observations import input_images, alignment_observation, camera_type
+    from .capture import load_snapshots, alignment_rig_binding
+    from .evidence import load_robot_rig, resolve_robot_rig_manifest
+    from .calibration.geometry import compile_link_transforms
+    import numpy as np
+
+    owner, template, revision = _initial_alignment_base(project, name) if base is None else base
+    scene, identity = copy.deepcopy(template), revision['identity']
+    evidence = project.read_evidence(resolve=False) if evidence is None else evidence
+    rigs = {} if rigs is None else rigs
+    fk_models = {} if fk_models is None else fk_models
+
+    def poses(model, q):
+        if model not in fk_models:
+            fk_models[model] = compile_link_transforms(model)
+        return fk_models[model](q)
+
     ids = set(capture_ids)
     if not ids or len(ids)!=len(capture_ids):
         raise ValueError('Choose unique Capture IDs')
-    views = {im['id'] for im in project.read_evidence(resolve=False)['images'] if im.get('snapshot_id') in ids}
+    views = {im['id'] for im in evidence['images'] if im.get('snapshot_id') in ids}
     images = input_images(project,layout,image_ids=views)[0]
     if {im['snapshot_id'] for im in images}!=ids:
         raise ValueError('Capture missing from selected layout')
@@ -857,7 +902,7 @@ def _initial_alignment_source(project, name, capture_ids, layout, *, rig_manifes
         relative = views[0]['capture_manifest']
         manifest_path = local_path(project.root, relative)
         if not any(record['path'] == relative and record['sha256'] == sha(manifest_path)
-                   for record in project.read_evidence(resolve=False).get('capture_sessions', [])):
+                   for record in evidence.get('capture_sessions', [])):
             raise ValueError('Capture manifest differs from registered evidence')
         folder = manifest_path.parent
         manifest,samples,_ = load_snapshots(folder,scene_state=layout,snapshot_ids={key})
@@ -886,7 +931,10 @@ def _initial_alignment_source(project, name, capture_ids, layout, *, rig_manifes
                     raise ValueError('ALIGNMENT_NEEDS_DATA: matching Rig manifest required for Capture joint replay')
                 if not expected:
                     raise ValueError('Selected Rig manifest differs from frozen Scene')
-                verified_rig = load_robot_rig(resolve_robot_rig_manifest(project, selected, expected))
+                rig_key = (str(selected), expected)
+                if rig_key not in rigs:
+                    rigs[rig_key] = load_robot_rig(resolve_robot_rig_manifest(project, selected, expected))
+                verified_rig = rigs[rig_key]
             binding=alignment_rig_binding(project,scene,manifest,folder,verified_rig)
             if model.get('capture_kinematics',binding)!=binding:
                 raise ValueError('Conflicting kinematic bindings in selected Captures')
@@ -894,6 +942,12 @@ def _initial_alignment_source(project, name, capture_ids, layout, *, rig_manifes
         elif model.get('mapping',manifest['joint_mapping'])!=manifest['joint_mapping'] or model.get('capture_kinematics'):
             raise ValueError('Capture and Scene require the same Robot Rig and mapping')
         model['mapping']=manifest['joint_mapping']
+        if verified_rig:
+            q = dict(zip(manifest['joint_names'], sample['q_measured'], strict=True))
+            source_fk = poses(folder/manifest['robot']['path'], q)
+            target_fk = poses(local_path(project.root, model['path']), q)
+            if any(link not in target_fk or not np.allclose(pose,target_fk[link],rtol=0,atol=1e-12) for link,pose in source_fk.items()):
+                raise ValueError('Capture/Scene common-link FK disagrees at recorded q')
         for im in views:
             actual=sealed[im['camera']]
             camera_record = camera_records[im['camera']]
@@ -905,12 +959,6 @@ def _initial_alignment_source(project, name, capture_ids, layout, *, rig_manifes
                     or im['resolution']!=camera_record['resolution']
                     or camera_type(im)!=camera_type({**camera_record,'camera':im['camera']})):
                 raise ValueError('Capture identity differs from sealed RGB, joints, rig, mapping or camera')
-            if verified_rig:
-                q=dict(zip(manifest['joint_names'],actual['q_measured'],strict=True))
-                source_fk=link_transforms(folder/manifest['robot']['path'],q)
-                target_fk=link_transforms(local_path(project.root,model['path']),q)
-                if any(link not in target_fk or not np.allclose(pose,target_fk[link],rtol=0,atol=1e-12) for link,pose in source_fk.items()):
-                    raise ValueError('Capture/Scene common-link FK disagrees at recorded q')
             existing=next((c for c in scene['cameras'] if c['id']==im['camera']),None)
             if existing:
                 if (existing.get('camera_type',camera_type(im))!=camera_type(im)
@@ -933,10 +981,6 @@ def _initial_alignment_source(project, name, capture_ids, layout, *, rig_manifes
     initialize_alignment_sensors(scene, images, prior=sensor_seed)
     images=[alignment_observation(scene,im) for im in images]
     validate(scene,project.root)
-    revision = {'identity':identity, 'initial_candidate':name, 'execution':execution,
-                'scene_sha256':sha(path)}
-    if receipt:
-        revision['path'] = path.parent.relative_to(project.root).as_posix()
     return scene,revision,images
 
 
@@ -946,6 +990,7 @@ def refit_pairs(project, *, candidate, scene_state, dataset=None, config=None,
     from .candidate import require_workspace_candidate
     from .capture import import_paired,load_snapshots
     from .observations import input_images
+    from pathlib import Path
     import copy
     from .scene import identifier
     identifier(candidate)
@@ -966,9 +1011,10 @@ def refit_pairs(project, *, candidate, scene_state, dataset=None, config=None,
             return unavailable('ALIGNMENT_INPUT_OVERLAP',
                                ['Independent evaluation Capture must be reserved separately from fitting and comparison'])
         if dataset:
-            manifest,_,_=load_snapshots(dataset,scene_state=scene_state)
-            session=manifest['session_id']
-            if not any(r['id']==session for r in project.evidence.get('capture_sessions',[])):
+            session=read(Path(dataset)/'capture_manifest.yaml')['session_id']
+            if any(r['id']==session for r in project.evidence.get('capture_sessions',[])):
+                load_snapshots(dataset,scene_state=scene_state)
+            else:
                 import_paired(project,dataset,scene_state=scene_state,include_flagged_reason=include_flagged_reason)
         initial_name=(config or {}).get('initial_scene_candidate')
         if initial_name:

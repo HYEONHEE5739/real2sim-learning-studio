@@ -497,7 +497,7 @@ def prepare_recipe(doc,*,scene=None,tasks=None,inputs=None):
                 folder=policy_model_path(path)
                 if folder.name=='pretrained_model' and (folder.parent/'workbench-checkpoint.json').is_file():path=folder.parent
             if key=='scene':
-                actual=load_scene(path,expected=scene.identity if scene is not None else None);scene=actual
+                actual=load_scene(path,expected=scene.identity if scene is not None else None,check_evidence=False);scene=actual
                 identity=_plain(actual.identity);entry={'kind':'scene','path':str(path),'identity':identity}
             elif key in ('dataset','datasets','resume_dataset','source_dataset') and ((path/'run.json').is_file() or (path.is_file() and path.suffix=='.json' and _json_input(path)[0].get('kind')=='curated_native')):
                 data=load_catalog(path)
@@ -578,7 +578,7 @@ def prepare_recipe(doc,*,scene=None,tasks=None,inputs=None):
         if config is not None and(config.get('render_type','native')!='native'or config.get('simulation_mode',None if required_mode=='pose'else'physics')!=required_mode):
             _fail('inputs.engine_config','Native '+required_mode+' configuration required',doc.path)
     if scene is not None and 'scene' not in resolved:
-        scene=load_scene(scene.root/'scene.json',expected=scene.identity)
+        scene=load_scene(scene.root/'scene.json',expected=scene.identity,check_evidence=False)
         resolved['scene']=_freeze({'kind':'scene','path':str(scene.root/'scene.json'),'identity':_plain(scene.identity)})
     if (spec.stage=='real_evaluation' and spec.execution.get('mode') in ('observe_only', 'execute')
             and scene is not None and 'calibration_profile' in resolved):
@@ -750,7 +750,7 @@ def verify_prepared_inputs(prepared):
         for entry in (value if isinstance(value,tuple) else (value,)):
             if entry['kind']=='identifier':continue
             try:
-                if entry['kind']=='scene':load_scene(Path(entry['path']),expected=SceneIdentity(**entry['identity']))
+                if entry['kind']=='scene':load_scene(Path(entry['path']),expected=SceneIdentity(**entry['identity']),check_evidence=False)
                 elif entry['kind']=='native_dataset':
                     load_catalog(entry['path'],expected=DatasetIdentity(**entry['identity']))
                 elif entry['kind']=='lerobot_dataset':

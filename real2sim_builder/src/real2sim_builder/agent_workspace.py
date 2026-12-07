@@ -976,13 +976,21 @@ def _execute_session(candidate, work, attempt, deadline, *, continuation=False, 
             raise ValueError('Codex did not complete a fresh submission in this turn; see its recorded response')
 
 
-def _workspace_files(folder):
+def _workspace_files(folder, *, exclude_dirs=()):
     result = {}
-    for path in folder.rglob('*'):
-        if path.is_dir() and not path.is_symlink():
-            continue
-        key = path.relative_to(folder).as_posix()
-        result[key] = sha(owned_file(folder, key))
+    for root, dirs, files in os.walk(folder, followlinks=False):
+        root = Path(root)
+        # A directory symlink was rejected by the original ownership check,
+        # including when its name happens to match an excluded root directory.
+        for name in dirs:
+            path = root / name
+            if path.is_symlink():
+                owned_file(folder, path.relative_to(folder).as_posix())
+        if root == folder and exclude_dirs:
+            dirs[:] = [name for name in dirs if name not in exclude_dirs]
+        for name in files:
+            key = (root/name).relative_to(folder).as_posix()
+            result[key] = sha(owned_file(folder, key))
     return result
 
 
@@ -1714,8 +1722,7 @@ def run_workspace(project, *, candidate, config, scene_state, refit_only):
                     write(work / 'continuation.json', {
                         'previous_status': read(report_path).get('status'),
                         'previous_error_code': read(report_path).get('error_code'),
-                        'files': [path for path in _workspace_files(work)
-                                  if not path.startswith(('inputs/', 'preview/'))],
+                        'files': list(_workspace_files(work, exclude_dirs=('inputs', 'preview'))),
                         'latest_feedback': 'feedback.json', 'agent_notes': 'WORKLOG.md',
                     })
                 recovery = {'recover_from_files': True} if recover_from_files else {}
@@ -1749,8 +1756,7 @@ def run_workspace(project, *, candidate, config, scene_state, refit_only):
             submission = owned_file(work, 'submission.json')
             if sha(submission) != previous['submission']:
                 raise ValueError('Completed Scene submission was changed')
-            outputs = {key: val for key, val in _workspace_files(work).items()
-                       if not key.startswith(('inputs/', 'preview/'))}
+            outputs = _workspace_files(work, exclude_dirs=('inputs', 'preview'))
             bundle = read(submission)
             decision = bundle.get('decision')
             if decision not in (None, 'checkpoint', 'finish', 'needs_data'):

@@ -132,51 +132,76 @@ def origin(node):
     return t
 
 
-def link_transforms(urdf, joints):
+def compile_link_transforms(urdf):
+    """Bind one unchanged kinematic model for a replay or solver operation."""
     if Path(urdf).suffix.lower() in ('.xml','.mjcf'):
         import mujoco
-        model=mujoco.MjModel.from_xml_path(str(urdf));data=mujoco.MjData(model)
-        names=[]
+        model=mujoco.MjModel.from_xml_path(str(urdf))
+        joints_by_address=[]
         for index in range(model.njnt):
-            name=mujoco.mj_id2name(model,mujoco.mjtObj.mjOBJ_JOINT,index);names.append(name)
+            name=mujoco.mj_id2name(model,mujoco.mjtObj.mjOBJ_JOINT,index)
             if model.jnt_type[index] not in (mujoco.mjtJoint.mjJNT_HINGE,mujoco.mjtJoint.mjJNT_SLIDE):raise ValueError('Capture FK requires scalar named MJCF joints')
-            if name not in joints or not np.isfinite(joints[name]):raise ValueError('Missing/nonfinite MJCF measured joint: '+str(name))
-            data.qpos[model.jnt_qposadr[index]]=joints[name]
-        if set(joints)!=set(names):raise ValueError('Measured joint names differ from model')
-        mujoco.mj_forward(model,data);poses={}
-        for index in range(model.nbody):
-            name=mujoco.mj_id2name(model,mujoco.mjtObj.mjOBJ_BODY,index) or 'body_'+str(index)
-            t=np.eye(4);t[:3,:3]=data.xmat[index].reshape(3,3);t[:3,3]=data.xpos[index];poses[name]=t
-        return poses
+            joints_by_address.append((name, model.jnt_qposadr[index]))
+        expected = {name for name, _ in joints_by_address}
+        bodies = [mujoco.mj_id2name(model,mujoco.mjtObj.mjOBJ_BODY,i) or f'body_{i}' for i in range(model.nbody)]
+
+        def mjcf_poses(joints):
+            data=mujoco.MjData(model)
+            for name,address in joints_by_address:
+                if name not in joints or not np.isfinite(joints[name]):raise ValueError('Missing/nonfinite MJCF measured joint: '+str(name))
+                data.qpos[address]=joints[name]
+            if set(joints)!=expected:raise ValueError('Measured joint names differ from model')
+            mujoco.mj_forward(model,data)
+            result={}
+            for index,name in enumerate(bodies):
+                t=np.eye(4);t[:3,:3]=data.xmat[index].reshape(3,3);t[:3,3]=data.xpos[index];result[name]=t
+            return result
+        return mjcf_poses
     root = ET.parse(urdf).getroot()
     expected={j.get('name') for j in root.findall('joint') if j.get('type')!='fixed'}
-    if set(joints)!=expected:raise ValueError('Measured joint names differ from model')
     edges = root.findall('joint'); children = {j.find('child').get('link') for j in edges}
     roots = {l.get('name') for l in root.findall('link')} - children
     if len(roots) != 1: raise ValueError('URDF must be a single tree')
-    poses = {next(iter(roots)):np.eye(4)}
+    root_link = next(iter(roots))
+    visited = {root_link}
+    ordered = []
     pending = list(edges)
     while pending:
         before = len(pending)
         for joint in pending[:]:
             parent = joint.find('parent').get('link'); child = joint.find('child').get('link')
-            if parent not in poses: continue
-            kind = joint.get('type'); motion = np.eye(4)
+            if parent not in visited: continue
+            kind = joint.get('type')
+            axis = None
             if kind != 'fixed':
-                if joint.get('name') not in joints: raise ValueError('Reference joint state missing: '+joint.get('name'))
-                q = float(joints[joint.get('name')])
-                if not np.isfinite(q): raise ValueError('Nonfinite joint state')
                 axis_node = joint.find('axis')
                 axis = np.fromstring(axis_node.get('xyz','1 0 0') if axis_node is not None else '1 0 0', sep=' ')
                 if np.linalg.norm(axis) == 0: raise ValueError('Zero joint axis')
                 axis /= np.linalg.norm(axis)
-                if kind in ('revolute','continuous'): motion[:3,:3] = Rotation.from_rotvec(axis*q).as_matrix()
-                elif kind == 'prismatic': motion[:3,3] = axis*q
-                else: raise ValueError('Unsupported reference joint: '+kind)
-            poses[child] = poses[parent] @ origin(joint.find('origin')) @ motion
+                if kind not in ('revolute','continuous','prismatic'):
+                    raise ValueError('Unsupported reference joint: '+kind)
+            ordered.append((parent,child,joint.get('name'),kind,axis,origin(joint.find('origin'))))
+            visited.add(child)
             pending.remove(joint)
         if before == len(pending): raise ValueError('Cyclic/disconnected URDF')
-    return poses
+
+    def urdf_poses(joints):
+        if set(joints)!=expected:raise ValueError('Measured joint names differ from model')
+        poses={root_link:np.eye(4)}
+        for parent,child,name,kind,axis,offset in ordered:
+            motion=np.eye(4)
+            if kind != 'fixed':
+                q = float(joints[name])
+                if not np.isfinite(q): raise ValueError('Nonfinite joint state')
+                if kind in ('revolute','continuous'): motion[:3,:3] = Rotation.from_rotvec(axis*q).as_matrix()
+                else: motion[:3,3] = axis*q
+            poses[child]=poses[parent] @ offset @ motion
+        return poses
+    return urdf_poses
+
+
+def link_transforms(urdf, joints):
+    return compile_link_transforms(urdf)(joints)
 
 
 def reference_geometry(urdf, joints, import_asset, frame='robot_base', recorded_links=None, *, nominal_sha=None):
@@ -299,7 +324,7 @@ def reference_model(path,joints,import_asset,scratch):
 
 import copy
 from scipy.optimize import least_squares
-from real2sim_builder.capture import observation_scene
+from real2sim_builder.capture import ObservationKinematics, observation_scene
 from real2sim_builder.scene import value, cameras_audited, camera_calibration_signature
 from .camera import project_point
 from real2sim_builder.observations import annotation_evidence
@@ -312,11 +337,16 @@ def metrics(project,scene,rows):
     _record_holdout_usage(project,[observations[r['observation']]for r in rows
         if r.get('visible',True)and r.get('weight',1)>0 and observations[r['observation']].get('eligible',False)],scene,'pose_metrics')
     grouped={};errors=[];behind=0
+    views = {}
+    kinematics = ObservationKinematics()
     for row in rows:
         if row.get('visible',True) is False or row.get('weight',1)<=0:continue
         image=observations[row['observation']]
         if not image.get('eligible',False):continue
-        posed=observation_scene(scene,image,project.root,complete=False);camera=next(c for c in posed['cameras'] if c['id']==image['camera'])
+        if image['id'] not in views:
+            posed=observation_scene(scene,image,project.root,complete=False,kinematics=kinematics)
+            views[image['id']] = posed, next(c for c in posed['cameras'] if c['id']==image['camera'])
+        posed, camera = views[image['id']]
         uv,z=project_point(posed,camera,row,minimum_depth=CLIP[0]);err=float(np.linalg.norm(uv-np.asarray(row['uv'])))
         errors.append(err);behind+=int(z<=0);grouped.setdefault(image['id'],[]).append(err)
     return {'count':len(errors),'rmse_px':float(np.sqrt(np.mean(np.square(errors)))) if errors else None,'behind_camera':behind,
@@ -422,6 +452,8 @@ def fit_groups(project, scene, targets, observation_ids, options=None):
         if len(poses)<options.get('min_train_poses', 2):
             return scene,{'status':'NEEDS_MORE_DATA','reason':'Shared Rig parameters require landmarks at distinct measured q'}
 
+    kinematics = ObservationKinematics()
+
     def residual(x, *, pixel_only=False):
         for parameter,field,section,initial,seed,indices in assignments:
             v=seed.copy(); v[indices]=x[section]
@@ -440,7 +472,8 @@ def fit_groups(project, scene, targets, observation_ids, options=None):
         for name,rows in grouped.items():
             project.checkpoint()
             image=images[name]
-            posed=observation_scene(candidate,image,project.root,complete=False,validate_static=False,optimize_camera=True)
+            posed=observation_scene(candidate,image,project.root,complete=False,validate_static=False,optimize_camera=True,
+                                    kinematics=kinematics)
             camera=next(c for c in posed['cameras'] if c['id']==image['camera'])
             from .camera import point_world
             world=np.array([point_world(posed,row,allow_partial_model=permit_partial) for row in rows])
@@ -565,11 +598,18 @@ def fit(project,scene,target,options=None):
         values = initial.copy()
         values[indices] = x
         assign_all(values)
+    kinematics = ObservationKinematics()
+
     def residual(x):
         assign(x);result=[]
+        views = {}
         for row in train:
-            image=observations[row['observation']];posed=observation_scene(candidate,image,project.root,complete=False)
-            camera=next(c for c in posed['cameras'] if c['id']==image['camera'])
+            name = row['observation']
+            if name not in views:
+                image=observations[name]
+                posed=observation_scene(candidate,image,project.root,complete=False,kinematics=kinematics)
+                views[name] = posed, next(c for c in posed['cameras'] if c['id']==image['camera'])
+            posed, camera = views[name]
             uv,z=project_point(posed,camera,row,minimum_depth=CLIP[0]);weight=np.sqrt(row.get('weight',1.))
             result.extend((uv-np.asarray(row['uv']))*weight);result.append(max(0,CLIP[0]-z)*10000)
         return result
@@ -633,8 +673,11 @@ def bootstrap(project,scene,name,options):
                 return need('Measured object pose/dimensions required for camera anchors; isolate object refinement')
     # Pose camera-frame points once per measured q. q is never adjusted.
     point_sets={};points=[]
+    kinematics = ObservationKinematics()
+    posed_views = {key: observation_scene(candidate,images[key],project.root,complete=False,kinematics=kinematics)
+                   for key in dict.fromkeys(row['observation'] for row in train)}
     for row in train:
-        posed=observation_scene(candidate,images[row['observation']],project.root,complete=False)
+        posed=posed_views[row['observation']]
         point=point_world(posed,row);points.append(point)
         parent=frame_world(posed,node['frame'])
         local=(np.linalg.inv(parent)@np.r_[point,1])[:3]
@@ -643,7 +686,7 @@ def bootstrap(project,scene,name,options):
     if 'focal' in parameters['variables'] and any(v in parameters['variables'] for v in _POSE_PARAMETERS) and (len(sv)<3 or sv[-1]<max(sv[0]*1e-3,1e-6)):
         return need('Noncoplanar metric anchors at multiple depths; planar K/depth/translation ambiguity is unresolved',point_singular_values=sv.tolist())
     if wrist:
-        parents=[frame_world(observation_scene(candidate,images[i],project.root,complete=False),node['frame']) for i in observations]
+        parents=[frame_world(posed_views[i],node['frame']) for i in observations]
         angles=[Rotation.from_matrix(a[:3,:3].T@b[:3,:3]).magnitude() for a in parents for b in parents]
         if any(v in parameters['variables'] for v in _POSE_PARAMETERS) and max(angles)<np.deg2rad(options.get('min_wrist_rotation_deg', 10)):
             return need('Wrist mount initialization needs diverse robot orientations')
@@ -786,13 +829,18 @@ def assess_camera(project,scene,name,options):
     if any(node[field]['value'] is None for field in ('K','pose','distortion')):return missing('Initialize camera and lens first')
     k=np.asarray(node['K']['value']);t=np.asarray(node['pose']['value'])
     x=np.r_[k[0,0],k[1,1],k[0,2],k[1,2],t[:3,3],Rotation.from_matrix(t[:3,:3]).as_rotvec()]
+    kinematics = ObservationKinematics()
+
     def residual(params):
         proposal=copy.deepcopy(scene);camera=next(c for c in proposal['cameras'] if c['id']==name)
         camera['K']['value']=[[params[0],0,params[2]],[0,params[1],params[3]],[0,0,1]]
         pose=np.eye(4);pose[:3,3]=params[4:7];pose[:3,:3]=Rotation.from_rotvec(params[7:]).as_matrix();camera['pose']['value']=pose.tolist()
-        result=[]
+        result=[];views={}
         for r in train:
-            posed=observation_scene(proposal,images[r['observation']],project.root,complete=False)
+            key = r['observation']
+            if key not in views:
+                views[key]=observation_scene(proposal,images[key],project.root,complete=False,kinematics=kinematics)
+            posed=views[key]
             uv,z=project_point(posed,camera,r,minimum_depth=CLIP[0]);result.extend(uv-r['uv'])
         return np.asarray(result)
     scale=np.r_[x[:2]*.2,[30,30],[.1]*3,[.4]*3];step=np.maximum(abs(x)*1e-6,1e-6)
