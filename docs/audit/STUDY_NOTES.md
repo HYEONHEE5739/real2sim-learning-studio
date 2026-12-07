@@ -1381,3 +1381,50 @@ Studio·어댑터 89건, UI QUICK 3건, Builder 93건, 세션·재개 99건이 �
 **Q. 렌더 결과는 맞는데 정합 오차가 큰 경우 어디를 확인했나요?**
 
 “같은 포즈를 독립 렌더한 RGB와 재사용 렌더러의 RGB를 먼저 픽셀 단위로 비교했습니다. 영상은 같았지만 두 번째 관측의 랜드마크가 첫 번째 카메라 자세로 투영되고 있었습니다. 컴파일된 구조와 현재 관측을 분리하고, MuJoCo 갱신이 끝났을 때 활성 Scene을 바꿔 두 경로를 일치시켰습니다.”
+
+## Review Fix C — 코드가 바뀐 뒤에도 같은 런과 검증 영수증 이어 쓰기
+
+### 1. 실행 계약과 저장 위치
+
+Workbench의 `prepare_recipe()`는 선택한 단계의 구현 파일을 SHA-256으로 고정한다. Convert·Merge·Train·Offline Validation에서는 `data/publication.py`를, MuJoCo Annotation에서는 `native_mujoco/replay.py`를 추가로 기록한다. Prepare 후 실행 전 파일이 바뀌면 기존 입력 검증이 이를 감지한다. MuJoCo와 Isaac이 공용으로 쓰는 실행 계약 생성기는 Native 기록에 다음 두 필드를 함께 넣는다. [Recipe 준비](../../robot_learning_workbench/src/robot_learning_workbench/recipe.py) · [엔진 공용 실행 계약](../../robot_learning_workbench/src/robot_learning_workbench/engines/common.py)
+
+| 기록 | 값 | 사용하는 곳 |
+|---|---|---|
+| Native의 `workflow_code` | 패키지 상대 모듈 경로별 SHA-256 | 어떤 코드가 세그먼트를 생성했는지 추적 |
+| Native의 `workflow_contract_version` | `native-collection/1` | 새 경로 재개와 같은 경로 이어쓰기의 워크플로 호환성 판정 |
+| Builder `validated.json`의 `validator` | 검증에 참여한 모듈들의 SHA-256을 모아 계산한 지문 | Candidate를 검증한 구현 추적 |
+| 같은 영수증의 `validation_contract_version` | `workspace-validation/1` | 재개 시 저장된 검증 결과를 사용할 수 있는지 판정 |
+
+Native는 `run.json`과 세그먼트 영수증, HDF5 에피소드를 관리한다. 기존 `semantic_identity()`는 세그먼트를 작성한 당시 실행 기록에 연결하는 해시이므로 계산식을 유지한다. Builder는 동결 입력과 Scene 서명을 확인하고, 중단됐던 발행을 복구할 때 스테이징 Scene의 SHA도 확인한다. 두 버전은 각각 다른 질문에 답하므로 독립적으로 관리한다. [Native 이어쓰기](../../robot_learning_workbench/src/robot_learning_workbench/data/native.py) · [Builder 재개](../../real2sim_builder/src/real2sim_builder/agent_workspace.py)
+
+### 2. 결함과 재현 결과
+
+- 같은 Datagen 레시피를 과거 여섯 커밋의 `prepare_recipe()`로 준비해 실제 모듈 지문을 채집했다. 초기 `d91712f`에서 34개였던 항목이 `9f15eba`에서는 47개였다. 수정 전에는 이 여섯 버전 모두 `resume_to()`와 `NativeRun(..., append=True)`에서 호환성 오류가 났다. 신규 테스트는 실제 세그먼트를 발행하고 재개한 뒤, 원래 에피소드 ID와 압축 세그먼트 영수증 바이트, 이전 실행 기록을 대조한다. [이전 버전 지문과 재개 회귀 테스트](../../robot_learning_workbench/tests/test_workflow_contract_migration.py)
+- P2 직전 Candidate는 검증을 마쳤어도 `d91712f` 검증 지문이 기존 전이 목록에 없어 재개 시 `Validation code changed`가 발생했다. 수정 후에는 이 지문을 포함한 여섯 가지 과거 검증 지문 모두 추가 Agent 호출 없이 원래 검토 체크포인트를 반환한다. 검증 모듈 목록의 `observations.py`도 한 번만 열거한다. [영수증 판정](../../real2sim_builder/src/real2sim_builder/workspace_fingerprints.py) · [재개 테스트](../../real2sim_builder/tests/test_agent_workspace.py)
+
+### 3. 호환 범위와 변경 기준
+
+- 버전 필드가 없는 실행은 디스크에서 고쳐 쓰지 않는다. Python 판독기는 단계·엔진과 과거 Prepare의 실제 모듈 목록을 대조한다. 새 경로 재개에서는 수집 구현과 실행 조정 코드의 조합까지 확인한다. 같은 경로 이어쓰기에서는 기존 정책에 따라 실행 조정 코드 변경을 허용한다. 이 범위에는 `recipe_inputs.py`, `ipc.py`, `preview.py`, `engines/common.py`가 포함된다. 생성기 자체의 알 수 없는 변경은 양쪽 모두 거부한다. 옛 지문 표는 별도 모듈에 동결했다. [판독 정책](../../robot_learning_workbench/src/robot_learning_workbench/data/workflow_migration.py) · [옛 구현 지문](../../robot_learning_workbench/src/robot_learning_workbench/data/_legacy_workflow_pins.py)
+- 일부 버전에서 `lineage.py`, `publication.py`, `native_mujoco/replay.py`의 지문이 누락되거나 `null`이었다. 이 세 키의 기록 차이는 감사한 이전 구현과 대조한다. 명시한 계약 버전이 잘못됐거나 알 수 없으면 옛 기록으로 재해석하지 않는다. Candidate 영수증도 같은 원칙을 따른다.
+- 새 버전끼리는 유효한 출처 지문과 지원하는 계약 버전을 확인한다. 이어쓰기에서는 Scene, 모델, 보정, Task 함수, IK, 입력 데이터, 시드와 에피소드 이력까지 별도로 확인한다. 성공한 재개는 예전 실행 기록을 `execution_history`에 남긴다.
+- 유지보수자는 파일 이동이나 함수 분할 때 계약 버전을 유지한다. 관측·액션의 의미나 단위, 재생 결정성, Candidate 검증의 승인 기준이 바뀌면 해당 버전을 올리고 과거 데이터를 다시 쓸 수 있는 조건을 테스트로 추가해야 한다. 새 산출물을 이전 프로그램으로 열어 계속 쓰는 역방향 호환은 이 이관의 검증 범위 밖이다.
+
+### 4. 변경 전후 흐름
+
+| 상황 | 변경 전 | 변경 후 |
+|---|---|---|
+| 과거 Datagen 재개 | 파일별 SHA 전이 비교 → 일부 핀 누락으로 차단 | 이전 실행 조합 확인 → 데이터·IK 계약 확인 → 이전 세그먼트를 유지하며 재개 |
+| 같은 계약의 새 런 | 구현 파일 변경 → 재개용 SHA 전이 추가 필요 | 시맨틱 버전 확인 → 실행 조건 확인 → 새 생산자 SHA 기록 |
+| 검증 완료 Candidate 재개 | 저장한 SHA에서 현재 SHA로 이어지는 전이 탐색 | 버전이 있으면 지원 여부 확인, 없으면 과거 지문 확인 → Scene·체크포인트 복구 |
+
+### 5. 핵심 개념과 검증 범위
+
+**출처 지문**은 파일 바이트가 같은지 알려준다. **시맨틱 계약 버전**은 생산자와 소비자가 데이터의 의미에 합의한 버전이다. **읽기 시 이관**은 기존 파일을 그대로 두고 현재 판독기가 이전 표현을 이해하는 방식이다.
+
+오프라인 집중 검사 137건과 Agent Reconstruction QUICK 24건, 장치 보정 6건이 통과했다. 장치 보정 중 B-10 실측 재생 1건은 진단 폴더에 보존된 산출물과 SHA가 일치하는 URDF를 격리된 마운트에서 옛 경로로 노출해 확인했다. MuJoCo와 Isaac의 과거 지문은 로컬 코드에서 복원했고, 여섯 릴리스의 에피소드 재개 실험은 MuJoCo Datagen 픽스처로 수행했다.
+
+### 6. 면접 예상 질문과 30초 답변
+
+**Q. 파일 해시가 달라졌는데 같은 데이터셋에 이어 써도 되나요?**
+
+“어떤 파일이 실행됐는지와 그 결과를 이어 쓸 수 있는지를 각각 기록합니다. 새 구간에는 실제 코드 SHA를 남기고, 이어쓰기에서는 워크플로 계약 버전과 Scene·로봇 보정·태스크·IK 조건을 확인합니다. 과거 런은 당시 Prepare가 발행한 지문으로 식별합니다. 회귀 테스트에서 여섯 버전을 두 경로로 재개하고 기존 세그먼트 영수증 바이트가 그대로인지 확인했습니다.”

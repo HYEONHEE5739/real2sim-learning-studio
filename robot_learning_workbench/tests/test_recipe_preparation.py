@@ -325,3 +325,48 @@ def test_workflow_identity_freezes_moved_implementation(tmp_path, scene, monkeyp
         r.verify_prepared_inputs(before)
     after = r.prepare_recipe(doc, scene=scene, tasks=registry(), inputs={})
     assert after.code_identity != before.code_identity
+
+
+@pytest.mark.parametrize('stage', ['convert', 'merge', 'train', 'offline_validation'])
+def test_prepare_pins_publication_for_dataset_consumers(tmp_path, stage):
+    import yaml
+
+    official = tmp_path / 'official/meta'
+    official.mkdir(parents=True)
+    (official / 'info.json').write_text('{}')
+    (tmp_path / 'config.json').write_text('{"policy": {"type": "act"}}')
+    policy = tmp_path / 'policy'
+    policy.mkdir()
+    (policy / 'config.json').write_text('{"type": "act"}')
+    for root in ('source-a', 'source-b'):
+        with NativeRun(tmp_path / root, {'stage': 'source'}):
+            pass
+    inputs = {
+        'convert': {'dataset': 'source-a'},
+        'merge': {'datasets': ['source-a', 'source-b']},
+        'train': {'dataset': 'official', 'training_config': 'config.json'},
+        'offline_validation': {'dataset': 'official', 'policy': 'policy'},
+    }
+    path = tmp_path / 'consumer.yaml'
+    path.write_text(yaml.safe_dump({
+        'schema_version': 1, 'stage': stage, 'inputs': inputs[stage],
+        'execution': {'mode': 'scratch'} if stage == 'train' else {},
+        'output': {'directory': 'result'},
+    }))
+    plan = r.prepare_recipe(r.read_recipe(path))
+    sources = r.workflow_sources(plan.effective_settings['code_files'])
+    publication = Path(r.__file__).parent / 'data/publication.py'
+    assert sources['robot_learning_workbench/data/publication.py'] == hashlib.sha256(publication.read_bytes()).hexdigest()
+    assert 'real2sim_builder/native_mujoco/replay.py' not in sources
+
+
+def test_prepare_pins_native_replay_for_mujoco_annotation(tmp_path, scene):
+    from real2sim_builder.native_mujoco import replay
+
+    dataset(tmp_path, scene)
+    annotation = r.prepare_recipe(annotation_doc(tmp_path), scene=scene, tasks=registry())
+    source = r.prepare_recipe(source_doc(tmp_path), scene=scene, tasks=registry())
+    replay_key = 'real2sim_builder/native_mujoco/replay.py'
+    digest = hashlib.sha256(Path(replay.__file__).read_bytes()).hexdigest()
+    assert r.workflow_sources(annotation.effective_settings['code_files'])[replay_key] == digest
+    assert replay_key not in r.workflow_sources(source.effective_settings['code_files'])

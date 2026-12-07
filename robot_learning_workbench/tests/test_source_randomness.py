@@ -85,7 +85,7 @@ def test_source_can_append_with_exact_code_moves_only(tmp_path, prior_release):
         segment.commit()
     moved = {**cfg, 'workflow_code': after}
     altered_path = ('scene_contract/so101.py' if prior_release == 'current_package_split'
-                    else 'robot_learning_workbench/engines/common.py')
+                    else 'scene_contract/joint_targets.py')
     with pytest.raises(native.DataError, match='Changed collection contract fields'):
         with native.NativeRun(workspace, {**moved, 'workflow_code': {
                 **after, altered_path: 'f' * 64}}, append=True):

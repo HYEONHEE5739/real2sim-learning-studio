@@ -123,8 +123,9 @@ def test_data_module_move_keeps_old_source_resume_and_pins_new_helper(tmp_path):
     recipe = 'robot_learning_workbench/recipe.py'
     helper = 'robot_learning_workbench/data/io_primitives.py'
     prior = {recipe: 'b742a0a93a2ac38116b57fec2f881b4d36b1853ba5da64fc6179eacaa9ee8249'}
-    current_path = Path(io_primitives.__file__).parents[1] / 'recipe.py'
-    updated = {recipe: file_sha256(current_path), helper: file_sha256(io_primitives.__file__)}
+    # Both producers in this legacy-to-legacy migration predate semantic versions.
+    updated = {recipe: '853ebe75b528d3450c668c92e7fbe94a5bd6d4cf0113c064314505f0e49915b2',
+               helper: file_sha256(io_primitives.__file__)}
     source = tmp_path / 'old'
     initial = {**execution(), 'workflow_code': prior}
     with NativeRun(source, initial) as owner:

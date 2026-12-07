@@ -534,25 +534,20 @@ def _validate_continuation(catalog,execution,*,allow_producer_update=False):
         if ik.get('solver')!='pinocchio_dls' or ik.get('policy')!='best_effort':raise DataError('RESUME_INCOMPATIBLE','ik','only fixed Pinocchio DLS + Best Effort continuation is supported')
         fields={'solver','policy','code_sha256','model_sha256','frame','joint_order','parameters','safety','seed_reference'}
         if not fields<=ik.keys() or any(ik[k] is None for k in fields):raise DataError('RESUME_INCOMPATIBLE','ik','complete explicit solver/code/model/frame/parameters/safety/seed binding required')
-    # A same-path append may use updated workflow orchestration, recorded per
-    # immutable producer segment. Task/IK code and every data/physics contract
-    # remain strict; historical segments are never relabeled with new code.
-    def semantic_core(value):
-        result=dict(value)
-        if allow_producer_update and 'workflow_code' in result:
-            from .workflow_migration import is_producer_orchestration
+    from .workflow_migration import compatible_workflow, same_placement_after_module_move
 
-            result['workflow_code']={k:v for k,v in result['workflow_code'].items() if not is_producer_orchestration(k)}
-        return result
-    before=semantic_core(old);after=semantic_core(execution)
-    if 'workflow_code' in before and 'workflow_code' in after:
-        from .workflow_migration import same_workflow_after_package_split, same_placement_after_module_move
-
-        if same_workflow_after_package_split(before['workflow_code'], after['workflow_code']):
-            # Only compare through the known move. Persist both actual producer identities.
-            if same_placement_after_module_move(before.get('task_code'), after.get('task_code'), after['workflow_code']):
-                before['task_code'] = after['task_code']
-            before['workflow_code'] = after['workflow_code']
+    if not compatible_workflow(old, execution, append=allow_producer_update):
+        raise DataError('RESUME_INCOMPATIBLE', 'execution',
+                        'Changed collection contract fields: workflow_code / workflow_contract_version')
+    # Compare the remaining execution contract separately. The original records
+    # still identify their immutable producer segments through semantic_identity.
+    provenance_fields = {'workflow_code', 'workflow_contract_version'}
+    before = {key: value for key, value in old.items() if key not in provenance_fields}
+    after = {key: value for key, value in execution.items() if key not in provenance_fields}
+    if ('workflow_contract_version' not in old
+            and same_placement_after_module_move(before.get('task_code'), after.get('task_code'),
+                                                 execution.get('workflow_code', {}))):
+        before['task_code'] = after['task_code']
     # Historical Source runners only executed Placement declarations. Unused
     # registry modules used to be hashed too; dropping those does not change
     # an identical declared placement whose actual module bytes still match.

@@ -1385,13 +1385,9 @@ def test_workspace_imports_keep_the_public_symbols_after_extraction():
     assert rendering.configure_if_compatible is mujoco_renderer.configure_if_compatible
 
 
-@pytest.mark.parametrize('previous_validator', ['p2_02', 'p2_03', 'before_review_b', 'before_extraction', 'unknown'])
-def test_validated_workspace_receipt_accepts_only_audited_versions(tmp_path, monkeypatch, previous_validator):
+def _completed_validation(tmp_path, monkeypatch):
     from real2sim_builder import agent_workspace, automation
     from real2sim_builder.files import read
-    from real2sim_builder.workspace_fingerprints import (
-        _MODULE_MOVE, _UTILITY_MOVE, _REVIEW_FIX_B, _WORKSPACE_RUN_EXTRACTION, validation_identity,
-    )
 
     project, _, _ = scene_prepare_fixture(tmp_path, 'workspace validator')
     calls = []
@@ -1404,16 +1400,64 @@ def test_validated_workspace_receipt_accepts_only_audited_versions(tmp_path, mon
     report = automation.reconstruct(project, candidate='draft')
     assert report['status'] == 'DRAFT_READY', report
     receipt_path = project.root/'scratch/agent/draft/workspace/validated.json'
+    return project, report, receipt_path, calls
+
+
+# SHA-256 written by the Builder at each release. These are receipt fixtures,
+# independent of today's validator source and its migration implementation.
+@pytest.mark.parametrize('previous_validator, accepted', [
+    pytest.param('d4cb0ac629e2a4b3ab20b495f0354e8a00754fc2fbe883a6b199e09fb2e68a6b', True, id='d91712f-pre-p2'),
+    pytest.param('c117c6b044722f91650e091cb564bb85b5f4d78a1cddacb3fc6a6ac382956375', True, id='b37869a'),
+    pytest.param('e2a685f86dab8a37b64ae80ba1c373638d10e30da50659579ca4bc2ac3334030', True, id='0c63516'),
+    pytest.param('c9f24309318cd3f4ab2841e8a89764a7fe7be3414a4700f4cc2b3fcdd0b2292a', True, id='9f15eba'),
+    pytest.param('4e026a2cf1a6d8c8817daa405b458ba78a059977549886d3ebd1f67d4ddea990', True, id='0005729'),
+    pytest.param('fa6a87a366db0174a0a452071f69f4da067cda20579731a7dca561e039e74b0f', True, id='ed7e9cb'),
+    pytest.param('0' * 64, False, id='unknown'),
+])
+def test_validated_workspace_receipt_accepts_only_audited_versions(tmp_path, monkeypatch, previous_validator, accepted):
+    from real2sim_builder import automation
+    from real2sim_builder.files import read
+
+    project, report, receipt_path, calls = _completed_validation(tmp_path, monkeypatch)
     receipt = read(receipt_path)
-    assert receipt['validator'] == validation_identity() == _WORKSPACE_RUN_EXTRACTION[1]
-    historical = {'p2_02': _MODULE_MOVE[0], 'p2_03': _UTILITY_MOVE[0],
-                  'before_review_b': _REVIEW_FIX_B[0], 'before_extraction': _WORKSPACE_RUN_EXTRACTION[0],
-                  'unknown': '0' * 64}
-    write(receipt_path, {**receipt, 'validator': historical[previous_validator]})
+    # Completed legacy receipts also recorded the published checkpoint.
+    del receipt['validation_contract_version']
+    write(receipt_path, {**receipt, 'validator': previous_validator})
     resumed = automation.reconstruct(Project(project.root), candidate='draft')
     assert len(calls) == 1
-    if previous_validator == 'unknown':
+    if accepted:
+        assert resumed['status'] == 'DRAFT_READY', resumed.get('error')
+        assert resumed['review_package'] == report['review_package']
+    else:
         assert resumed['status'] == 'FAILED'
         assert 'Validation code changed' in resumed['error']
+
+
+@pytest.mark.parametrize('contract_change', ['unchanged', 'newer', 'malformed'])
+def test_validated_workspace_receipt_uses_semantic_contract(tmp_path, monkeypatch, contract_change):
+    from real2sim_builder import automation
+    from real2sim_builder.files import read
+    from real2sim_builder.workspace_fingerprints import validation_identity
+
+    project, report, receipt_path, calls = _completed_validation(tmp_path, monkeypatch)
+    receipt = read(receipt_path)
+    assert receipt['validator'] == validation_identity()
+    version = receipt['validation_contract_version']
+    assert isinstance(version, str) and version
+    if contract_change == 'unchanged':
+        # A release with only implementation changes recorded a different source SHA.
+        receipt['validator'] = 'e' * 64
+    elif contract_change == 'newer':
+        receipt['validation_contract_version'] = 'unsupported-version'
     else:
+        receipt['validation_contract_version'] = None
+    write(receipt_path, receipt)
+
+    resumed = automation.reconstruct(Project(project.root), candidate='draft')
+    assert len(calls) == 1
+    if contract_change == 'unchanged':
+        assert resumed['status'] == 'DRAFT_READY', resumed.get('error')
         assert resumed['review_package'] == report['review_package']
+    else:
+        assert resumed['status'] == 'FAILED'
+        assert 'Validation' in resumed['error']

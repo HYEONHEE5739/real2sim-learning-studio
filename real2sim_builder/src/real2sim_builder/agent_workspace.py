@@ -25,7 +25,7 @@ from .workspace_inputs import (
     _initial_photo_state, _setup, _usable_initial_images, _workspace_files,
     bind_device_joint_calibration, freeze_inputs, initial_capture_availability,
 )
-from .workspace_fingerprints import validation_identity, matches_validation
+from .workspace_fingerprints import VALIDATION_CONTRACT_VERSION, accepts_validation_receipt, validation_identity
 
 
 def trial_result(workspace, submission, label, *, physics_steps=0, phone_views=()):
@@ -523,7 +523,7 @@ class _WorkspaceRun:
                 current = checkpoint['signature']
         if validated_receipt.is_file():
             saved = read(validated_receipt)
-            if not matches_validation(saved.get('validator'), self.validator):
+            if not accepts_validation_receipt(saved):
                 raise ValueError('Validation code changed; the saved Scene remains available for review in a new Candidate')
             if project.signature(owner.scene) == saved['signature']:
                 report.update(saved['report'])
@@ -1019,9 +1019,11 @@ class _WorkspaceRun:
         report['stages']['first_scene'] = {'status': 'RENDERED', 'views': len(rendered)}
         # The validated receipt precedes Candidate publication. A completed
         # submission and validation never require another online call.
-        _publish_scene_receipt(owner, validated_receipt, {'scene': staged.relative_to(project.root).as_posix(),
-                               'scene_sha256': sha(staged), 'signature': project.signature(draft), 'report': report,
-                               'validator': self.validator}, draft)
+        _publish_scene_receipt(owner, validated_receipt, {
+            'scene': staged.relative_to(project.root).as_posix(), 'scene_sha256': sha(staged),
+            'signature': project.signature(draft), 'report': report,
+            'validator': self.validator, 'validation_contract_version': VALIDATION_CONTRACT_VERSION,
+        }, draft)
         images = [comparison / 'previews' / name / 'side_by_side.png' for name in sorted(rendered)]
         record(owner, '03_first_scene', 'COMPLETE', images=images, files=[root / 'metrics.json'],
                summary='Native comparisons of the validated Agent Scene')
