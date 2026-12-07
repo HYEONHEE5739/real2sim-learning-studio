@@ -37,6 +37,7 @@
 #      release for clean episode termination and camera visibility.
 
 from dataclasses import dataclass, field
+from functools import lru_cache
 from math import isclose
 from numbers import Real
 from types import MappingProxyType
@@ -155,6 +156,13 @@ def numpy_corners(object_pose, target_pose, dimensions_m):
     return corners @ relative[:3,:3].T + relative[:3,3]
 
 
+@lru_cache(maxsize=64)
+def _tensor_radial_profile(sections, dtype, device):
+    import torch
+    profile = torch.as_tensor(sections, dtype=dtype, device=device)
+    return profile[:,0].contiguous(), profile[:,1]
+
+
 def placement_details(points, linear_velocity, geometry, *, relation='contained_and_settled',
                       max_speed_m_s=.03, bounds_m=None):
     """Eight target-local corners and world linear velocity, retaining array dtype.
@@ -166,41 +174,45 @@ def placement_details(points, linear_velocity, geometry, *, relation='contained_
     if tensor:
         import torch
         norm = lambda x: torch.linalg.vector_norm(x,dim=-1)
-        all_true = lambda x: bool(x.all())
+        all_values = lambda x: x.all()
     else:
         points = np.asarray(points)
         linear_velocity = np.asarray(linear_velocity)
         norm = lambda x: np.linalg.norm(x,axis=-1)
-        all_true = lambda x: bool(np.all(x))
+        all_values = np.all
     if relation not in ('contained_and_settled','inside_region_and_settled'):
         _invalid('relation','unknown placement relation')
     if tensor:
         valid=(isinstance(linear_velocity,torch.Tensor) and tuple(points.shape)==(8,3)
             and tuple(linear_velocity.shape)==(3,) and points.dtype==linear_velocity.dtype
-            and points.device==linear_velocity.device and points.is_floating_point()
-            and bool(torch.isfinite(points).all()) and bool(torch.isfinite(linear_velocity).all()))
+            and points.device==linear_velocity.device and points.is_floating_point())
     else:
         valid=(points.shape==(8,3) and linear_velocity.shape==(3,) and points.dtype.kind in 'fiu'
             and linear_velocity.dtype.kind in 'fiu' and np.isfinite(points).all() and np.isfinite(linear_velocity).all())
     if not valid:_invalid('placement_points/linear_velocities','expected finite 8x3 corners and 3-vector velocity, retaining native dtype')
     speed_raw=norm(linear_velocity)
-    speed = float(speed_raw)
-    speed_ok = bool(speed_raw < max_speed_m_s) if tensor else speed < max_speed_m_s
+    speed_ok = speed_raw < max_speed_m_s if tensor else float(speed_raw) < max_speed_m_s
+    if tensor:
+        finite = torch.isfinite(points).all() & torch.isfinite(linear_velocity).all()
     if relation == 'inside_region_and_settled':
         if tensor:
             bounds = torch.tensor(bounds_m,device=points.device)
         else:
             bounds = np.asarray(bounds_m)
-        inside = all_true((points >= bounds[0]) & (points <= bounds[1]))
-        return dict(height_ok=inside,wall_ok=inside,speed_ok=speed_ok,success=inside and speed_ok,speed_m_s=speed)
+        inside = all_values((points >= bounds[0]) & (points <= bounds[1]))
+        if tensor:
+            valid, inside, speed_ok, speed_raw = torch.stack((finite,inside,speed_ok,speed_raw)).detach().cpu().tolist()
+            if not valid:_invalid('placement_points/linear_velocities','expected finite 8x3 corners and 3-vector velocity, retaining native dtype')
+        inside,speed_ok=bool(inside),bool(speed_ok)
+        return dict(height_ok=inside,wall_ok=inside,speed_ok=speed_ok,success=inside and speed_ok,speed_m_s=float(speed_raw))
     z = points[:, 2]
     h = geometry.target_dimensions_m[2]
     floor = geometry.floor_z_m if geometry.floor_z_m is not None else -h / 2 + geometry.wall_m
     rim = geometry.rim_z_m if geometry.rim_z_m is not None else h / 2
     if geometry.radial_sections_m:
         if tensor:
-            profile = torch.as_tensor(geometry.radial_sections_m, dtype=points.dtype, device=points.device)
-            heights, radii = profile[:, 0].contiguous(), profile[:, 1]
+            sections=tuple(tuple(row) for row in geometry.radial_sections_m)
+            heights, radii = _tensor_radial_profile(sections,points.dtype,points.device)
             upper = torch.searchsorted(heights, z.contiguous()).clamp(1, len(heights) - 1)
             lower = upper - 1
             fraction = ((z - heights[lower]) / (heights[upper] - heights[lower])).clamp(0., 1.)
@@ -213,11 +225,17 @@ def placement_details(points, linear_velocity, geometry, *, relation='contained_
         bottom = top if geometry.bottom_diameter_m is None else geometry.bottom_diameter_m / 2
         radius = bottom + (top - bottom) * (z + h / 2) / h - geometry.wall_m
     excess=norm(points[:,:2])-radius
-    height_ok=bool(z.min() > floor - .002 and z.max() < rim)
-    wall_ok=all_true(excess <= .001)
+    height_ok=(z.min() > floor - .002) & (z.max() < rim)
+    wall_ok=all_values(excess <= .001)
+    radial_excess=excess.max()
+    if tensor:
+        valid,height_ok,wall_ok,speed_ok,speed_raw,radial_excess=torch.stack(
+            (finite,height_ok,wall_ok,speed_ok,speed_raw,radial_excess)).detach().cpu().tolist()
+        if not valid:_invalid('placement_points/linear_velocities','expected finite 8x3 corners and 3-vector velocity, retaining native dtype')
+    height_ok,wall_ok,speed_ok=bool(height_ok),bool(wall_ok),bool(speed_ok)
     return dict(height_ok=height_ok,wall_ok=wall_ok,speed_ok=speed_ok,
-                success=height_ok and wall_ok and speed_ok,speed_m_s=speed,
-                radial_excess_m=float(excess.max()))
+                success=height_ok and wall_ok and speed_ok,speed_m_s=float(speed_raw),
+                radial_excess_m=float(radial_excess))
 
 
 

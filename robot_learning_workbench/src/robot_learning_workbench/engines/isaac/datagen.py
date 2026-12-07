@@ -163,7 +163,7 @@ def run(plan,*,events,commands):
                 attempt+=1;segment=owner.segment('datagen-'+str(attempt));claim=owner.claim_attempt(segment)
                 env.reset()
                 if random_poses:
-                    try:placements=reset_placements(plan, env)
+                    try:placements=reset_placements(plan, env, reset_first=False)
                     except TaskError as error:
                         segment.record_attempt(claim,status='failure',diagnostics={'category':'invalid_placement','code':'INVALID_PLACEMENT',
                             'reason':str(error),'placement':_plain(getattr(error,'diagnostics',{})),'planned_placements':_plain(getattr(error,'placement_records',{})),'steps':0})
@@ -174,7 +174,7 @@ def run(plan,*,events,commands):
                         segment.record_attempt(claim,status='failure',diagnostics={'category':'engine_reset_error','reason':str(error),
                             'placements':_plain(getattr(error,'placement_records',{})),'effect':'unknown','steps':0})
                         segment.commit();raise
-                else:placements=reset_placements(plan, env)
+                else:placements=reset_placements(plan, env, reset_first=False)
                 ep,media,report=generate_attempt(plan,env,pool,kin,segment,claim,events=events,commands=commands)
                 report['placements']=placements
                 count+=int(publish_generation(owner,segment,claim,ep,media,report,catalog,kin,events))
@@ -207,7 +207,8 @@ def run_vector(plan,owner,env,pool,catalog,kin,opts,*,events,commands):
             while available and count+len(streams)<opts['target_successes'] and attempt<opts['max_attempts'] and not cancelled:
                 i=available.pop(0);attempt+=1;segment=owner.segment('datagen-'+str(attempt));claim=owner.claim_attempt(segment)
                 try:
-                    env.reset(env_ids=torch.tensor([i],dtype=torch.long,device=env.device));placements=reset_placements(plan, env, env_index=i)
+                    env.reset(env_ids=torch.tensor([i],dtype=torch.long,device=env.device))
+                    placements=reset_placements(plan, env, env_index=i, reset_first=False)
                 except TaskError as error:
                     segment.record_attempt(claim,status='failure',diagnostics={'env_index':i,'category':'invalid_placement','code':error.code,'reason':str(error),'placements':getattr(error,'placement_records',{}),'steps':0});segment.commit();available.append(i);continue
                 except Exception as error:

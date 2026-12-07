@@ -304,13 +304,17 @@ def build_env_cfg(package,settings,*,runtime_directory,device='cuda:0',num_envs=
             return raster_k
         def _update_poses(self,env_ids):
             if '/Robot/'not in self.cfg.prim_path:return super()._update_poses(env_ids)
-            import torch
             from isaaclab.utils.math import combine_frame_transforms,convert_camera_frame_orientation_convention
             if not hasattr(self,'_mount_view'):
                 parent=self.cfg.prim_path.rsplit('/',1)[0].replace('.*','*');self._mount_view=sim.SimulationContext.instance().physics_sim_view.create_rigid_body_view(parent)
             state=self._mount_view.get_transforms()[env_ids]
-            local_p=torch.tensor(self.cfg.offset.pos,device=self.device,dtype=state.dtype).expand(len(state),-1)
-            local_q=torch.tensor(self.cfg.offset.rot,device=self.device,dtype=state.dtype).expand(len(state),-1)
+            offset=self.cfg.offset
+            key=state.device,state.dtype,tuple(offset.pos),tuple(offset.rot)
+            cached=getattr(self,'_workbench_mount_offset',None)
+            if cached is None or cached[0]!=key:
+                cached=self._workbench_mount_offset=key,state.new_tensor(offset.pos),state.new_tensor(offset.rot)
+            local_p=cached[1].expand(len(state),-1)
+            local_q=cached[2].expand(len(state),-1)
             position,rotation=combine_frame_transforms(state[:,:3],state[:,[6,3,4,5]],local_p,local_q)
             self._data.pos_w[env_ids]=position;self._data.quat_w_world[env_ids]=convert_camera_frame_orientation_convention(rotation,origin=self.cfg.offset.convention,target='world')
     scene=InteractiveSceneCfg(num_envs=num_envs,env_spacing=2.)

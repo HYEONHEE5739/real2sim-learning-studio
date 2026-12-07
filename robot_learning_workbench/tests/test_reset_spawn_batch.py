@@ -140,7 +140,7 @@ def test_mixed_placement_checks_colliders_for_fixed_siblings(monkeypatch, engine
         }}
         writes = []
         monkeypatch.setattr(source, 'initial_state', lambda *args: writes[-1] if writes else initial)
-        monkeypatch.setattr(state, 'restore_episode', lambda _env, _ids, payload: writes.append(payload))
+        monkeypatch.setattr(state, 'restore_episode', lambda _env, _ids, payload, **_: writes.append(payload))
         with pytest.raises(TaskError, match='objects.blue.placement: projected_overlap_or_separation'):
             source.reset_placements(plan, env)
         assert not writes
@@ -177,8 +177,11 @@ def test_isaac_plan_writes_one_environment_and_restores_snapshot_on_error(monkey
     }}
     writes = []
 
-    def restore(engine, ids, payload):
+    resets = []
+
+    def restore(engine, ids, payload, *, reset_first=True):
         assert engine is env and ids == [1]
+        resets.append(reset_first)
         writes.append(payload)
         if fail_write and len(writes) == 1:
             raise RuntimeError('fixture partial write')
@@ -189,14 +192,15 @@ def test_isaac_plan_writes_one_environment_and_restores_snapshot_on_error(monkey
     monkeypatch.setattr(np.random, 'default_rng', lambda: SimpleNamespace(uniform=lambda *args: next(draws)))
     if fail_write:
         with pytest.raises(RuntimeError, match='partial write') as error:
-            source.reset_placements(plan, env, env_index=1)
+            source.reset_placements(plan, env, env_index=1, reset_first=False)
         assert writes[-1] is initial
         assert all(row['applied'] is False for row in error.value.placement_records.values())
     else:
-        records = source.reset_placements(plan, env, env_index=1)
+        records = source.reset_placements(plan, env, env_index=1, reset_first=False)
         assert records['red']['validation']['attempts'] == 2
         assert all(row['applied'] and not row['physical_collision_checked'] for row in records.values())
     assert len(writes) == expect_writes
+    assert resets == ([False, True] if fail_write else [False])
     assert writes[0]['rigid_object']['cup'] is initial['rigid_object']['cup']
     np.testing.assert_allclose(writes[0]['rigid_object']['red']['root_pose'][0, :3], origin + [0., 0., .022])
     np.testing.assert_array_equal(initial['rigid_object']['red']['root_velocity'], np.ones((1, 6)))

@@ -25,15 +25,28 @@ def task_sample(env,plan,phase,tick,episode_id,signals,*,env_index=0):
     row=read_sample(env,env_index,phase,tick,episode_id=episode_id,object_id=contact_object(plan));row['signals']=dict(signals);row['placement_points']={}
     bindings=placement_bindings(plan)
     if not bindings:return row
+    corner_cache = getattr(env, '_workbench_placement_corners', None)
+    if corner_cache is None:
+        corner_cache = env._workbench_placement_corners = {}
+    slot = slice(env_index, env_index + 1)
+    points_by_pair = {}
     for binding in bindings:
-        params=binding.params
-        cube=env.scene[params.object];target=env.scene[params.target]
-        pos,quat=subtract_frame_transforms(target.data.root_pos_w,target.data.root_quat_w,cube.data.root_pos_w,cube.data.root_quat_w)
-        size=plan.scene.scene['objects'][params.object]['task_geometry']['dimensions_m']
-        corners=torch.tensor([[a*size[0]/2,b*size[1]/2,c*size[2]/2] for a in (-1,1) for b in (-1,1) for c in (-1,1)],device=env.device)
-        points=quat_apply(quat[:,None,:].expand(-1,8,-1).reshape(-1,4),corners[None].expand(env.num_envs,-1,-1).reshape(-1,3)).reshape(env.num_envs,8,3)+pos[:,None,:]
-        row['placement_points'][params.object]={'target_id':params.target,'points':points[env_index]}
-        row['linear_velocities'][params.object]=cube.data.root_lin_vel_w[env_index].clone()
+        params = binding.params
+        pair = params.object, params.target
+        if pair not in points_by_pair:
+            cube = env.scene[params.object].data
+            target = env.scene[params.target].data
+            pos, quat = subtract_frame_transforms(
+                target.root_pos_w[slot], target.root_quat_w[slot], cube.root_pos_w[slot], cube.root_quat_w[slot])
+            size = tuple(plan.scene.scene['objects'][params.object]['task_geometry']['dimensions_m'])
+            key = size, pos.device, torch.get_default_dtype()
+            if key not in corner_cache:
+                corner_cache[key] = torch.tensor(
+                    [[a * size[0] / 2, b * size[1] / 2, c * size[2] / 2]
+                     for a in (-1, 1) for b in (-1, 1) for c in (-1, 1)], device=pos.device)
+            points_by_pair[pair] = quat_apply(quat.expand(8, -1), corner_cache[key]) + pos
+            row['linear_velocities'][params.object] = cube.root_lin_vel_w[env_index].clone()
+        row['placement_points'][params.object] = {'target_id': params.target, 'points': points_by_pair[pair]}
     return row
 
 

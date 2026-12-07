@@ -15,7 +15,8 @@ def test_vector_records_placements_and_stops_peers_on_fatal_error(tmp_path,monke
     attempts = []
     closed = []
     bound = tmp_path/'bound.urdf'
-    env = SimpleNamespace(num_envs=2, device='cpu', reset=lambda **_:None,
+    reset_slots = []
+    env = SimpleNamespace(num_envs=2, device='cpu', reset=lambda *, env_ids:reset_slots.extend(env_ids.tolist()),
                           cfg=SimpleNamespace(workbench_inputs={'robot_urdf':bound}))
     plan = SimpleNamespace(scene=None, function_bindings={})
     catalog = SimpleNamespace(execution={'model_config':{}})
@@ -35,7 +36,10 @@ def test_vector_records_placements_and_stops_peers_on_fatal_error(tmp_path,monke
     monkeypatch.setattr(env_cfg,'execution_inputs',lambda *_:{'robot_urdf':tmp_path/'raw.urdf'})
     monkeypatch.setattr(datagen.mimic,'bind_kinematics',lambda path,**_:references.append(path))
     placement = {'cube':{'applied':True}}
-    monkeypatch.setattr(source,'reset_placements',lambda *_,**__:placement)
+    def place(_, engine, *, env_index, reset_first):
+        assert engine is env and not reset_first and reset_slots[-1] == env_index
+        return placement
+    monkeypatch.setattr(source,'reset_placements',place)
     monkeypatch.setattr(datagen,'generation_steps',generate)
     with NativeRun(tmp_path/'dataset',{'stage':'datagen','seed':7}) as owner:
         args = plan,owner,env,None,catalog,SimpleNamespace(model_sha256='bound')
@@ -49,6 +53,7 @@ def test_vector_records_placements_and_stops_peers_on_fatal_error(tmp_path,monke
             assert result.attempt_summary['budget_exhausted']
         rows = history(owner.root)
     assert attempts == [1,2] and closed == ([1] if fatal else [0,1])
+    assert reset_slots == [0,1]
     assert references == [bound,bound]
     assert [row['status'] for row in rows] == ['failure','failure']
     assert [row['diagnostics']['category'] for row in rows] == (
@@ -77,12 +82,14 @@ def test_single_env_placement_history_separates_candidate_failure_from_worker_sc
                            function_bindings={binding.role:binding})
     catalog = SimpleNamespace(identity={'dataset_id':'source'},execution={'partition':'train'},episodes=[])
     pool = SimpleNamespace(episode_ids=[],env_cfg=SimpleNamespace(subtask_configs={}))
-    env = SimpleNamespace(num_envs=1,reset=lambda:None,close=lambda:None)
+    resets = []
+    env = SimpleNamespace(num_envs=1,reset=lambda:resets.append(True),close=lambda:None)
 
     placements = {'cube':{'applied':True}}
     calls = []
 
-    def reset_placements(*_):
+    def reset_placements(*_, reset_first):
+        assert not reset_first and len(resets) == len(calls) + 2
         calls.append('reset')
         if kind != 'fixed' and len(calls)==1:
             raise TaskError('INVALID_PLACEMENT','cube','infeasible sample')
@@ -100,6 +107,7 @@ def test_single_env_placement_history_separates_candidate_failure_from_worker_sc
     result = datagen.run(plan,events=lambda _:None,commands=lambda:())
     rows = history(plan.output_path)
     assert len(rows) == expected_attempts
+    assert len(resets) == expected_attempts + 1  # Initial engine warmup and one reset per attempt.
     assert result.attempt_summary['fresh_worker_required'] is fresh_worker
     assert read_json(plan.output_path/'run.json')['closed']
     if kind != 'fixed':

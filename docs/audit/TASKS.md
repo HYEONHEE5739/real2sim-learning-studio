@@ -205,13 +205,15 @@
   - RTX 4060에서 동일한 Side/Wrist 8쌍의 렌더 구간을 1,842.5 ms에서 267.5 ms로 줄였다. RGB와 합성 물리 검증의 수치 출력이 일치했다. [P1-01 학습 노트](STUDY_NOTES.md#p1-01--mujoco-렌더러-재사용과-기구학충돌-검증-비용)
 
 ### P1-02. Isaac 스텝 루프 GPU→CPU 동기화 스톰 제거, 비관측 RGB 복사 스킵, 리셋 중복 제거
-- [ ] **관련 Issue:** `PERF-002`, `PERF-014`
+- [x] **관련 Issue:** `PERF-002`, `PERF-014`
 - **수정 대상 파일:**
   - `robot_learning_workbench/src/robot_learning_workbench/engines/isaac/{state,annotation,mdp,env_cfg,source,datagen,evaluation}.py`
   - `robot_learning_workbench/src/robot_learning_workbench/tasks/pick_place.py`
 - **선행 조건:** `P0-09` 완료 권장
 - **완료 검증 테스트:**
   - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_pick_place.py --test robot_learning_workbench/tests/test_simulation_evaluation.py`
+  - 지정 91건과 신규 회귀 8건을 포함한 오프라인 집중 테스트 210건 및 `git diff --check` 통과.
+  - RTX 4060의 합성 16환경에서 스텝 후 샘플이 14.16 → 2.99 ms로 줄었다. 실제 Isaac 2환경에서 초기 배치 리셋 4 → 2회와 관절·물체 상태 일치를 확인했다. [P1-02 학습 노트](STUDY_NOTES.md#p1-02--isaac-관측-전송과-에피소드-리셋)
 
 ### P1-03. SimVLA 학습/추론 CUDA 동기화·CPU EMA 병목·VRAM 메가배치 해소 및 정책 추론 디바이스/동기화 개선
 - [ ] **관련 Issue:** `PERF-003`, `PERF-004`, `PERF-017` (실측 후 배치 추론 여부 결정), `PERF-018`

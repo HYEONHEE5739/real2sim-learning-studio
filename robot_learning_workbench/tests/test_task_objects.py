@@ -123,7 +123,7 @@ def test_isaac_reset_collides_only_with_present_optional_objects(monkeypatch, bl
     }}
     writes = []
     monkeypatch.setattr(source, 'initial_state', lambda *args: writes[-1] if writes else initial)
-    monkeypatch.setattr(state, 'restore_episode', lambda _env, _ids, payload: writes.append(payload))
+    monkeypatch.setattr(state, 'restore_episode', lambda _env, _ids, payload, **_: writes.append(payload))
 
     if blue_is_spawned:
         with pytest.raises(TaskError, match='center_distance_below_minimum'):

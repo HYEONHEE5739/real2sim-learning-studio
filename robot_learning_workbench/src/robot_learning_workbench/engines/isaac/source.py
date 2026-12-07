@@ -129,7 +129,7 @@ def execution_contract(plan,settings):
         fps=30,resolution=[640,480],codec='libx264',crf=18))
 
 
-def reset_placements(plan,env,*,env_index=0):
+def reset_placements(plan,env,*,env_index=0,reset_first=True):
     from scene_contract.transforms import resolve_transform
     from scipy.spatial.transform import Rotation
     from ...tasks.placement import (plan_reset_poses, uses_workspace_random, validate_placement_payload,
@@ -179,7 +179,7 @@ def reset_placements(plan,env,*,env_index=0):
         error.placement_records = records
         raise
     try:
-        restore_episode(env, [env_index], {**initial, 'rigid_object': targets})
+        restore_episode(env, [env_index], {**initial, 'rigid_object': targets}, reset_first=reset_first)
         observed = initial_state(env, env_index)
         observed_poses = [(name, canonical(observed['rigid_object'][name]['root_pose'][0])) for name, _ in poses]
         validate_placement_payload(plan, observed_poses, occupied)
@@ -248,14 +248,17 @@ def run(plan,*,events,commands,leader=None):
                 from .state import restore_episode
                 from ...robot.control import checked_target
                 import copy
-                if retry_state is None:
-                    env.reset();placements=reset_placements(plan, env);retry_state=initial_state(env)
+                fresh = retry_state is None
+                if fresh:
+                    env.reset()
+                    placements=reset_placements(plan, env, reset_first=False)
+                    retry_state=initial_state(env)
                 current=copy.deepcopy(retry_state);limits=np.asarray(env.cfg.workbench_joint_limits_rad)
                 measured=read_target()
                 command=joint_adapter.real_to_sim(measured) if joint_adapter else measured
                 current['articulation']['robot']['joint_position']=checked_target(command,limits=limits,applied_dtype=np.float32)[None]
                 current['articulation']['robot']['joint_velocity'][:]=0
-                restore_episode(env,[0],current)
+                restore_episode(env,[0],current,reset_first=not fresh)
                 from ...robot.control import TargetRejected
                 try:
                     source_progress(events, 'recording', count + 1)
@@ -324,7 +327,8 @@ def run_recorded(plan,*,events,commands):
                 finally:reader.close()
                 targets=recorded.data['joint_targets'].numpy()[source.start:source.stop if source.stop is not None else source.num_frames].copy();stream=iter(targets)
                 if plan.object_order:
-                    restore_episode(env,[0],baseline);reset_placements(plan, env)
+                    restore_episode(env,[0],baseline)
+                    reset_placements(plan, env, reset_first=False)
                 else:
                     from robot_learning_workbench.data.recording import recorded_initial
                     restore_episode(env,[0],recorded_initial(recorded),is_relative=True)
@@ -383,7 +387,9 @@ def collect_vector(plan,owner,env,kin,catalog,opts,*,events,commands):
                 try:recorded=reader.load_episode(source.key,'cpu')
                 finally:reader.close()
                 targets=recorded.data['joint_targets'].numpy()[source.start:source.stop if source.stop is not None else source.num_frames].copy()
-                if plan.object_order:restore_episode(env,[i],baseline[i]);reset_placements(plan, env, env_index=i)
+                if plan.object_order:
+                    restore_episode(env,[i],baseline[i])
+                    reset_placements(plan, env, env_index=i, reset_first=False)
                 else:restore_episode(env,[i],recorded_initial(recorded),is_relative=True)
                 segment=owner.segment('source-'+str(attempt));claim=owner.claim_attempt(segment)
                 streams[i]=collection_steps(env, segment, kinematics[i], plan=plan, episode_id='source-' + str(attempt), frames=len(targets), read_target=lambda stream=iter(targets): next(stream), events=send, commands=polls[i], env_index=i)
