@@ -1,9 +1,7 @@
-"""Allow existing producers to continue across the P2-01 package split.
+"""Recognize exact code identities across audited workflow implementation moves.
 
-Keys are the recorded workflow_code paths. Only exact source identities from
-the pre-split release (d91712f) and this migration qualify. A later edit must
-pass the ordinary comparison. Engine, task, model and calibration identities
-remain independently checked.
+Keys are recorded workflow_code paths. Engine, task, model and calibration
+identities remain independently checked.
 """
 
 _PACKAGE_SPLIT = {
@@ -101,15 +99,107 @@ _PACKAGE_SPLIT = {
     ),
 }
 
+# From the P2-01 revision (b37869a) to the shared engine workflow.
+_ENGINE_COMMON = {
+    'robot_learning_workbench/engines/common.py': (
+        None,
+        'ec53d6e0dbf7a394ba9fbe79be04cc354cc059f3a86eb14828b3e92b856bacbd',
+    ),
+    'robot_learning_workbench/engines/isaac/annotation.py': (
+        'b4119c23be56200cc5b3020c67e76eb33b0a26fb4bb9b5df381d84610f4c92af',
+        'c544327140eef34bb2375ff91c69ae7e7d4b6d09d6884b253873e113e0ce16f7',
+    ),
+    'robot_learning_workbench/engines/isaac/datagen.py': (
+        '2ede9d1b1edf4420a8e8361efabf3ffb506a77d086d08dbe7a5f26f5d8fde89a',
+        '1fd47aba489e4cea039fd45b1370180722d7ae7695b9a35fa633d995bbd9bddf',
+    ),
+    'robot_learning_workbench/engines/isaac/evaluation.py': (
+        'd7479620cbd3abeda5862cfc54fe308f0918cd76f97cf31d547fdff4d4ef218d',
+        'b79096179fa9a97a4558a0e608e9f87621b813456cb4a15e7eb9b2f4f5a5b202',
+    ),
+    'robot_learning_workbench/engines/isaac/source.py': (
+        '114c26fb6a455f01d605aaebc5f0352ffa91ae7b6b9384004f14f13d733f1cb3',
+        'fdc35a662b5fa7250560541eb052cce13d82b1765cca5edb6311288ef478f207',
+    ),
+    'robot_learning_workbench/engines/mujoco/annotation.py': (
+        '3e08dc7e884af233fa8c84b7a33e7ea1dcddfd11eac849d9c218f60761c14e35',
+        '018827e69857d7f68eb037f7a680f70ca711f0fda8eaa4fcd7349293a07f16a6',
+    ),
+    'robot_learning_workbench/engines/mujoco/datagen.py': (
+        '2d92cfe0615a53c3b0028d099aa3a36745242ae498cc7a88901f5dd7bbf4588e',
+        'c12538863a426bbdf7b856545fe915d5e609f249da3bc1aea787a1b84a7ee37e',
+    ),
+    'robot_learning_workbench/engines/mujoco/evaluation.py': (
+        '113d563733c5c9ab4fb10c866b68bb26d096d57f53d56848adbc121c71bd22d0',
+        '831c79218cbe097178565b2019d89a222192f8950240fef770eb732712ed7d2e',
+    ),
+    'robot_learning_workbench/engines/mujoco/source.py': (
+        '691b0f151c570dc0d82597c891753fd808fefbc7dd714505278be8f3cd5b5e93',
+        'a072399e7f594ba12781cf2f7b11b50a80b90a9ed905dc4dc848344c9c482e5a',
+    ),
+    'robot_learning_workbench/recipe.py': (
+        'e8b44362b2b2aae5eee9e2d937347cd88ba876d7ed3d3a814ba26beac0286c09',
+        'd2e920076f97d29ad35b87678b4e76bd5145718f9975279135c813760323e811',
+    ),
+}
+
+# From the P2-01 revision (b37869a) to the shared engine workflow.
+_ENGINE_COMMON = {
+    'robot_learning_workbench/engines/common.py': (
+        None,
+        'ec53d6e0dbf7a394ba9fbe79be04cc354cc059f3a86eb14828b3e92b856bacbd',
+    ),
+    'robot_learning_workbench/engines/isaac/annotation.py': (
+        'b4119c23be56200cc5b3020c67e76eb33b0a26fb4bb9b5df381d84610f4c92af',
+        '6cc8cc2dc6ff0ec3b6dd96aa86aa860eba4d7b7646b4425daccf0f8ad006fabc',
+    ),
+    'robot_learning_workbench/engines/isaac/datagen.py': (
+        '2ede9d1b1edf4420a8e8361efabf3ffb506a77d086d08dbe7a5f26f5d8fde89a',
+        '1fd47aba489e4cea039fd45b1370180722d7ae7695b9a35fa633d995bbd9bddf',
+    ),
+    'robot_learning_workbench/engines/isaac/evaluation.py': (
+        'd7479620cbd3abeda5862cfc54fe308f0918cd76f97cf31d547fdff4d4ef218d',
+        'b79096179fa9a97a4558a0e608e9f87621b813456cb4a15e7eb9b2f4f5a5b202',
+    ),
+    'robot_learning_workbench/engines/isaac/source.py': (
+        '114c26fb6a455f01d605aaebc5f0352ffa91ae7b6b9384004f14f13d733f1cb3',
+        'fdc35a662b5fa7250560541eb052cce13d82b1765cca5edb6311288ef478f207',
+    ),
+    'robot_learning_workbench/engines/mujoco/annotation.py': (
+        '3e08dc7e884af233fa8c84b7a33e7ea1dcddfd11eac849d9c218f60761c14e35',
+        'a5d7436ad72cb6050c5f4f5365e99ea463161492252c975e8b9023310a7deab3',
+    ),
+    'robot_learning_workbench/engines/mujoco/datagen.py': (
+        '2d92cfe0615a53c3b0028d099aa3a36745242ae498cc7a88901f5dd7bbf4588e',
+        'c12538863a426bbdf7b856545fe915d5e609f249da3bc1aea787a1b84a7ee37e',
+    ),
+    'robot_learning_workbench/engines/mujoco/evaluation.py': (
+        '113d563733c5c9ab4fb10c866b68bb26d096d57f53d56848adbc121c71bd22d0',
+        '831c79218cbe097178565b2019d89a222192f8950240fef770eb732712ed7d2e',
+    ),
+    'robot_learning_workbench/engines/mujoco/source.py': (
+        '691b0f151c570dc0d82597c891753fd808fefbc7dd714505278be8f3cd5b5e93',
+        'a072399e7f594ba12781cf2f7b11b50a80b90a9ed905dc4dc848344c9c482e5a',
+    ),
+    'robot_learning_workbench/recipe.py': (
+        'e8b44362b2b2aae5eee9e2d937347cd88ba876d7ed3d3a814ba26beac0286c09',
+        'd2e920076f97d29ad35b87678b4e76bd5145718f9975279135c813760323e811',
+    ),
+}
 
 def same_workflow_after_package_split(before, after):
-    """Recognize only the known forward transition between code fingerprints."""
+    """Recognize only forward transitions between recorded migration fingerprints."""
     from collections.abc import Mapping
 
     if not isinstance(before, Mapping) or not isinstance(after, Mapping):
         return False
-    return all(
-        before.get(path) == after.get(path)
-        or _PACKAGE_SPLIT.get(path) == (before.get(path), after.get(path))
-        for path in before.keys() | after.keys()
-    )
+    for path in before.keys() | after.keys():
+        old, new = before.get(path), after.get(path)
+        split = _PACKAGE_SPLIT.get(path)
+        extraction = _ENGINE_COMMON.get(path)
+        if old == new or (old, new) in (split, extraction):
+            continue
+        if split and extraction and split[1] == extraction[0] and (old, new) == (split[0], extraction[1]):
+            continue
+        return False
+    return True

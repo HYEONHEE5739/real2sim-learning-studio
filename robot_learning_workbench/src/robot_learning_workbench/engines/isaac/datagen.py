@@ -3,6 +3,7 @@
 https://isaac-sim.github.io/IsaacLab/v2.3.0/source/api/lab/isaaclab.envs.html
 """
 from ...attempt_progress import attach_progress, attempt_result_summary
+from ..common import generation_execution, run_generation_attempts
 from pathlib import Path
 import numpy as np
 from ...generation import mimic
@@ -135,52 +136,30 @@ def run(plan,*,events,commands):
     from isaaclab.envs import ManagerBasedEnv
     from .env_cfg import build_env_cfg
     from .source import execution_contract,reset_placements
-    from ...data.publication import publish_generation
-    from ...recipe import verify_prepared_inputs,_plain
-    from ...data.native import NativeRun,resume_to,history
-    from ...run import StageResult
+    from ...recipe import verify_prepared_inputs
+    from ...data.native import NativeRun,resume_to
     from ...data.native import collection_settings
     from ...tasks.placement import uses_workspace_random
-    from ...tasks.registry import TaskError
     random_poses=uses_workspace_random(plan)
     verify_prepared_inputs(plan);catalog,pool,settings,kin=load_inputs(plan);opts=collection_settings(plan.effective_settings['execution'],plan.output_path,stage='datagen')
     legacy_random_worker=random_poses and 'num_episodes' not in opts
-    execution=execution_contract(plan,settings)
-    execution.update(stage='datagen',seed=opts['seed'],task_bindings=_plain(plan.function_bindings),partition=_plain(catalog.execution['partition']),ik=kin.identity,annotated_input=_plain(catalog.identity),source_pool_order=list(pool.episode_ids),
-        target_successes=opts['target_successes'],max_attempts=opts['max_attempts'],max_episode_steps=opts.get('max_episode_steps',2000),
-        rng_policy='attempt_seed_mimic_entropy_placement_v1',mimic_configuration=_plain(pool.env_cfg.subtask_configs))
+    execution=generation_execution(plan,execution_contract(plan,settings),catalog,pool,kin,opts)
     previous=plan.resolved_inputs.get('resume_dataset')
     if previous and len(load_catalog(previous['path']).episodes)>=opts['target_successes']:raise ValueError('Cumulative generation target must exceed previous successes')
-    owner=env=None;cancelled=False;plan.output_path.parent.mkdir(parents=True,exist_ok=True)
+    owner=env=None;plan.output_path.parent.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='isaac-datagen-',dir=plan.output_path.parent) as temporary:
         try:
             owner=resume_to(previous['path'],plan.output_path,execution) if previous else NativeRun(plan.output_path,execution,append=opts.get('resume',False))
             attach_progress(owner, events, opts.get('num_envs', 1), target_successes=opts['target_successes'], max_attempts=opts['max_attempts'])
-            count=len(load_catalog(owner.root).episodes);attempt=max((r['attempt'] for r in history(owner.root)),default=0)
             env=ManagerBasedEnv(cfg=build_env_cfg(plan.scene,settings,num_envs=opts.get('num_envs',1),runtime_directory=Path(temporary)/'runtime'));env.reset()
             if env.num_envs>1:return run_vector(plan,owner,env,pool,catalog,kin,opts,events=events,commands=commands)
-            while count<opts['target_successes'] and attempt<opts['max_attempts']:
-                attempt+=1;segment=owner.segment('datagen-'+str(attempt));claim=owner.claim_attempt(segment)
-                env.reset()
-                if random_poses:
-                    try:placements=reset_placements(plan, env, reset_first=False)
-                    except TaskError as error:
-                        segment.record_attempt(claim,status='failure',diagnostics={'category':'invalid_placement','code':'INVALID_PLACEMENT',
-                            'reason':str(error),'placement':_plain(getattr(error,'diagnostics',{})),'planned_placements':_plain(getattr(error,'placement_records',{})),'steps':0})
-                        segment.commit()
-                        if legacy_random_worker:break
-                        continue
-                    except Exception as error:
-                        segment.record_attempt(claim,status='failure',diagnostics={'category':'engine_reset_error','reason':str(error),
-                            'placements':_plain(getattr(error,'placement_records',{})),'effect':'unknown','steps':0})
-                        segment.commit();raise
-                else:placements=reset_placements(plan, env, reset_first=False)
-                ep,media,report=generate_attempt(plan,env,pool,kin,segment,claim,events=events,commands=commands)
-                report['placements']=placements
-                count+=int(publish_generation(owner,segment,claim,ep,media,report,catalog,kin,events))
-                if report['status']=='cancelled':cancelled=True;break
-                if legacy_random_worker:break
-            return StageResult('cancelled' if cancelled else 'completed',(str(owner.root),),count,attempt_result_summary(owner, {'existing_episodes':opts.get('previous_episodes',0),'added_episodes':count-opts.get('previous_episodes',0),'attempts':attempt,'target_reached':count>=opts['target_successes'],'budget_exhausted':attempt>=opts['max_attempts'],'fresh_worker_required':not cancelled and legacy_random_worker and count<opts['target_successes'] and attempt<opts['max_attempts'],'history':history(owner.root)}))
+            return run_generation_attempts(
+                owner, catalog, kin, opts, reset=env.reset,
+                place=lambda: reset_placements(plan,env,reset_first=False),
+                generate=lambda segment, claim: generate_attempt(
+                    plan,env,pool,kin,segment,claim,events=events,commands=commands),
+                events=events, random_poses=random_poses, legacy_random_worker=legacy_random_worker,
+            )
         finally:
             try:
                 if env is not None:env.close()

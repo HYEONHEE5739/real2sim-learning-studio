@@ -674,6 +674,7 @@ def prepare_recipe(doc,*,scene=None,tasks=None,inputs=None):
     code_names=['recipe.py','run.py','cli.py']
     if spec.stage=='precision_session':code_names+=['robot/precision.py','robot/precision_storage.py','robot/calibration.py','robot/devices.py','robot/registration.py','robot/configuration.py','robot/teleoperation.py','robot/offline.py']
     if engine in ('mujoco','isaac') and spec.stage in ('source','annotation','datagen','simulation_evaluation'):
+        code_names.append('engines/common.py')
         code_names += ['engines/'+engine+'/'+name+'.py' for name in ('source','model','state','control',{'simulation_evaluation':'evaluation'}.get(spec.stage,spec.stage))]
         if spec.stage=='simulation_evaluation':code_names += ['engines/'+engine+'/evaluation.py']
         if engine=='isaac':code_names += ['engines/isaac/env_cfg.py','engines/isaac/mdp.py']

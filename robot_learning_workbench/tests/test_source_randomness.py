@@ -57,8 +57,9 @@ def test_seedless_source_converts_without_inventing_episode_seed(tmp_path):
     assert dataset.num_episodes==1 and len(dataset)==4 and dataset[0]['task']=='Pick the red cube.'
 
 
-def test_pre_split_source_can_append_with_exact_code_move_only(tmp_path):
-    from robot_learning_workbench.data.workflow_migration import _PACKAGE_SPLIT
+@pytest.mark.parametrize('prior_release', ['before_package_split', 'before_extraction', 'current_package_split'])
+def test_source_can_append_with_exact_code_moves_only(tmp_path, prior_release):
+    from robot_learning_workbench.data.workflow_migration import _ENGINE_COMMON, _PACKAGE_SPLIT
 
     workspace = tmp_path / 'source'
     cfg = copy.deepcopy(execution('source'))
@@ -68,6 +69,13 @@ def test_pre_split_source_can_append_with_exact_code_move_only(tmp_path):
         if previous is not None:
             before[name] = previous
         after[name] = current
+    if prior_release != 'current_package_split':
+        if prior_release == 'before_extraction':
+            before = dict(after)
+        for name, (previous, current) in _ENGINE_COMMON.items():
+            if previous is not None:
+                before.setdefault(name, previous)
+            after[name] = current
     cfg['workflow_code'] = before
     with native.NativeRun(workspace, cfg) as run:
         segment = run.segment('one')
@@ -76,9 +84,11 @@ def test_pre_split_source_can_append_with_exact_code_move_only(tmp_path):
         segment.record_attempt(claim, status='success', episode_id='one')
         segment.commit()
     moved = {**cfg, 'workflow_code': after}
+    altered_path = ('scene_contract/so101.py' if prior_release == 'current_package_split'
+                    else 'robot_learning_workbench/engines/common.py')
     with pytest.raises(native.DataError, match='Changed collection contract fields'):
         with native.NativeRun(workspace, {**moved, 'workflow_code': {
-                **after, 'scene_contract/so101.py': 'f' * 64}}, append=True):
+                **after, altered_path: 'f' * 64}}, append=True):
             pass
     with native.NativeRun(workspace, moved, append=True):
         pass

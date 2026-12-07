@@ -2,6 +2,7 @@
 
 
 from ...attempt_progress import attach_progress, attempt_result_summary
+from ..common import require_evaluation_budget, run_evaluation_attempts
 from pathlib import Path
 import time,resource
 import numpy as np
@@ -114,7 +115,6 @@ def rollout(plan,model,data,b,kin,policy_bundle,segment,claim,*,events,commands,
 def run(plan,*,events,commands):
     import mujoco
     from ...recipe import verify_prepared_inputs
-    from ...run import StageResult
     from ...generation.mimic import bind_kinematics
     from .source import resolved_model_config,execution_contract,reset_placements
     from .model import build_model
@@ -130,26 +130,21 @@ def run(plan,*,events,commands):
     owner.evaluation_provenance = evaluation_provenance(plan)
     attach_progress(owner, events, plan.effective_settings['execution'].get('num_envs', 1), total_episodes=execution['episodes'])
     benchmark = InferenceBenchmark()
-    summary={};cancelled=False
     render_slot=RendererSlot(model,b)
     try:
         write_experiment_manifest(plan, policy_record=bundle[3])
-        attempts=history(owner.root)
-        if len(attempts)>=execution['episodes']:raise ValueError('Cumulative evaluation attempts must exceed prior attempts')
+        require_evaluation_budget(owner, execution)
         if plan.effective_settings['execution'].get('num_envs',1)>1:return rollout_parallel(plan,owner,model,b,kin,bundle,execution,events=events,commands=commands,benchmark=benchmark)
-        while len(history(owner.root))<execution['episodes']:
-            number=max((a['attempt'] for a in history(owner.root)),default=0)+1;segment=owner.segment('evaluation-'+str(number));claim=owner.claim_attempt(segment)
-            started=time.perf_counter()
-            try:
-                restore_episode(model,data,b,None);reset_placements(plan, model, data, b)
-            except Exception as error:ep,media,report=None,{},execution_failure(error,phase='reset',steps=0)
-            else:ep,media,report=rollout(plan,model,data,b,kin,bundle,segment,claim,events=events,commands=commands,benchmark=benchmark,renderer_slot=render_slot)
-            fatal=report.pop('_exception',None)
-            report.update(elapsed_s=time.perf_counter()-started,actual_fps=report['steps']/(time.perf_counter()-started))
-            summary=publish_attempt(owner,segment,claim,ep,media,report,events)
-            if fatal is not None:raise fatal
-            if report['category']=='cancelled':cancelled=True;break
-        return StageResult('cancelled' if cancelled else 'completed',(str(owner.root),),len(load_catalog(owner.root).episodes),attempt_result_summary(owner, summary))
+        def reset():
+            restore_episode(model,data,b,None)
+            reset_placements(plan,model,data,b)
+
+        return run_evaluation_attempts(
+            owner, execution, reset=reset, events=events,
+            rollout=lambda segment, claim: rollout(
+                plan,model,data,b,kin,bundle,segment,claim,events=events,commands=commands,
+                benchmark=benchmark,renderer_slot=render_slot),
+        )
     finally:
         try:
             render_slot.close()

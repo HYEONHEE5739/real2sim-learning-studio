@@ -191,7 +191,8 @@ def test_isaac_close_error_still_closes_native_owner(tmp_path,monkeypatch):
         def close(self):
             assert self.layer.is_file()
             closed.append('env');raise RuntimeError('injected close failure')
-    monkeypatch.setattr(evaluation,'NativeRun',Owner);monkeypatch.setattr(evaluation,'history',lambda *args:[])
+    from robot_learning_workbench.engines import common
+    monkeypatch.setattr(evaluation,'NativeRun',Owner);monkeypatch.setattr(common,'history',lambda *args:[])
     monkeypatch.setitem(sys.modules,'isaaclab.envs',types.SimpleNamespace(ManagerBasedEnv=Env))
     with pytest.raises(RuntimeError,match='close failure'):evaluation.run(plan,events=lambda row:None,commands=lambda:())
     assert closed==['env','owner']
@@ -227,7 +228,8 @@ def test_mujoco_parallel_evaluation_rejects_an_exhausted_cumulative_target(tmp_p
 
     plan=prepared_evaluation(tmp_path,envs=2)
     prior=[{'attempt':1,'status':'success'},{'attempt':2,'status':'failure'}]
-    monkeypatch.setattr(evaluation,'history',lambda _:prior)
+    from robot_learning_workbench.engines import common
+    monkeypatch.setattr(common,'history',lambda _:prior)
     monkeypatch.setattr(evaluation,'rollout_parallel',lambda *args,**kwargs:None)
     with pytest.raises(ValueError,match='Cumulative evaluation attempts'):
         evaluation.run(plan,events=lambda _:None,commands=lambda:())

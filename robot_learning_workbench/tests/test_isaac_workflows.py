@@ -270,3 +270,42 @@ def test_failed_isaac_run_switches_to_normal_teardown_after_writing_result(monke
     monkeypatch.setattr(run,'_execute',execute)
     assert run.execute(None).status=='failed'
     assert steps==['saved',('/app/fastShutdown',False),'close']
+
+
+@pytest.mark.parametrize(
+    'acceptance,marks,manual_events,expected',
+    [
+        ('pick_place.annotation', [1], {}, {'grasp': 1, 'place': 3}),
+        ('custom.accept', [], {'contact': 2}, {'contact': 2}),
+        ('custom.accept', [], {'contact': 3}, None),
+    ],
+)
+def test_shared_annotation_retains_manual_boundary_schema(acceptance, marks, manual_events, expected):
+    from types import SimpleNamespace as NS
+
+    import torch
+
+    from robot_learning_workbench.engines.common import finish_annotation
+    from test_native_dataset import episode
+
+    native = episode(4)
+    native.success = False
+    native.data['obs']['events'] = {'place': torch.zeros((4, 1), dtype=torch.uint8)}
+    native.data['obs']['datagen_info'] = {'subtask_term_signals': {}}
+    plan = NS(effective_settings={'execution': {'mode': 'manual'}},
+              function_bindings={'acceptance': NS(name=acceptance)})
+    report = {}
+    accepted = finish_annotation(plan, native, frames=4,
+                                 controls={'marks': marks, 'event_marks': manual_events},
+                                 passed=True, report=report)
+    assert accepted == native.success == (expected is not None)
+    assert report['physical_replay_passed'] is True
+    assert report['status'] == ('success' if accepted else 'failure')
+    if expected is None:
+        assert 'annotation' not in report
+    else:
+        assert report['annotation'] == {**expected, 'method': 'manual', 'acceptance_function': acceptance}
+        for name in expected.keys() - {'place'}:
+            event = native.data['obs']['events'][name]
+            assert event.dtype == torch.uint8
+            assert torch.equal(event, native.data['obs']['datagen_info']['subtask_term_signals'][name])

@@ -1,7 +1,6 @@
 """Recorded-source MuJoCo replay, post-step Tasks and Native Annotation publish."""
 from ...attempt_progress import attach_progress, attempt_result_summary
-from pathlib import Path
-from ...recipe import workflow_sources
+from ..common import annotation_execution_contract, finish_annotation, load_recorded_episode
 from dataclasses import asdict
 import time
 import numpy as np
@@ -13,22 +12,19 @@ from .rendering import camera_rgb, episode_renderer, RendererSlot, render_worker
 from robot_learning_workbench.engines.mujoco.source import resolved_model_config, initial_arrays
 from robot_learning_workbench.data.recording import add_initial, record_frame
 from robot_learning_workbench.commands import control_commands, step_completed
-from robot_learning_workbench.data.publication import publish_event
-from ...data.native import NativeRun,native_api,load_catalog,open_native
+from ...data.native import NativeRun,native_api,load_catalog
 from ...data.video import AsyncVideoWriter
 from ...data.recording import record_metrics
 
 
 from ...data.recording import validate_recording, validate_source_ranges
 from ...data.publication import publish_annotation
-from ...tasks.evaluation import accept_annotation
+from ...tasks.evaluation import accept_annotation as accept_annotation
 
 
 def replay_episode(plan,model,data,b,source,segment,*,events,commands,env_index=0,renderer_slot=None):
-    from ...tasks.execution import contact_object,add_placement_points,placement_signal,recorded_signals,update_signals,metrics,annotation_events,predicate
-    handler=open_native(source)
-    try:recorded=handler.load_episode(source.key,'cpu')
-    finally:handler.close()
+    from ...tasks.execution import contact_object,add_placement_points,placement_signal,recorded_signals,update_signals,metrics,predicate
+    recorded=load_recorded_episode(source)
     if recorded is None:raise ValueError('Missing official Source Episode')
     values=recorded.data
     def array_tree(value):return {k:array_tree(v) if isinstance(v,dict) else v.numpy().copy() for k,v in value.items()}
@@ -44,7 +40,6 @@ def replay_episode(plan,model,data,b,source,segment,*,events,commands,env_index=
     trackers=trackers_for(plan,eid,control_dt_s=float(model.opt.timestep)*b.decimation,env_index=env_index)
     signals={};videos={};previous=None;first_grasp=None;trace=[]
     episode=native_api()[0]();episode.seed=recorded.seed;add_initial(episode,initial_arrays(model,data,b))
-    acceptance=plan.function_bindings['acceptance']
     def sample(phase,tick):
         row=read_sample(model,data,b,phase,tick,episode_id=eid,env_index=env_index,object_id=contact_object(plan));row['signals']=dict(signals)
         return add_placement_points(plan,row)
@@ -77,20 +72,11 @@ def replay_episode(plan,model,data,b,source,segment,*,events,commands,env_index=
         final=sample('episode_end',len(targets)-1);update_signals(plan,final,trackers,signals)
         record_metrics(episode,metrics(plan,final),'episode_end');passed=predicate(plan,'acceptance',final)
         if type(passed) is not bool:raise ValueError('Acceptance must return bool')
-        accepted,mark=accept_annotation(passed,len(targets),plan.effective_settings['execution']['mode'],controls['marks'])
-        if plan.effective_settings['execution']['mode']=='manual'and acceptance.name!='pick_place.annotation':
-            accepted=passed and bool(controls.get('event_marks'))and all(0<v<len(targets)-1 for v in controls['event_marks'].values());mark=None
-        report=dict(status='success' if accepted else 'failure',physical_replay_passed=passed,first_grasp_post_tick=first_grasp,frames=len(targets),trace=trace)
-        from robot_learning_workbench.data.recording import command_summary
-        report['saturation']=command_summary(episode)
-        if not accepted:return None,{},report
-        episode.pre_export();episode.success=True
-        episode.data['obs']['events']['place'][-1]=1 if acceptance.name=='pick_place.annotation'else episode.data['obs']['events']['place'][-1]
-        if mark is not None:
-            import torch
-            signal=torch.from_numpy((np.arange(len(targets))>=mark).astype(np.uint8)[:,None])
-            episode.data['obs']['events']['grasp']=signal;episode.data['obs']['datagen_info']['subtask_term_signals']['grasp']=signal
-        report.update(annotation={**annotation_events(episode,manual_frame=mark,manual_events=controls.get('event_marks')),'method':plan.effective_settings['execution']['mode'],'acceptance_function':acceptance.name},source_initial_snapshot=original_snapshot,replay_initial_snapshot=replay_initial,initial_state_owner='annotation_replay_start')
+        report=dict(first_grasp_post_tick=first_grasp,frames=len(targets),trace=trace)
+        if not finish_annotation(plan, episode, frames=len(targets), controls=controls, passed=passed, report=report):
+            return None,{},report
+        report.update(source_initial_snapshot=original_snapshot,replay_initial_snapshot=replay_initial,
+                      initial_state_owner='annotation_replay_start')
         for writer in videos.values():writer.close()
         return episode,{name:w.video_path for name,w in videos.items()},report
     finally:
@@ -112,10 +98,10 @@ def run(plan,*,events,commands):
     model,b=build_model(plan.scene,cfg);data=mujoco.MjData(model)
     if catalog.execution.get('engine')=='mujoco'and catalog.execution.get('model_sha256')!=b.model_sha256:raise ValueError('Source MuJoCo physical model differs from selected configuration')
     if catalog.execution.get('urdf_sha256',b.urdf_sha256)!=b.urdf_sha256:raise ValueError('Source robot model coordinates differ from replay URDF')
-    execution={**catalog.execution,'engine':'mujoco','model_sha256':b.model_sha256,'urdf_sha256':b.urdf_sha256,'model_config':_plain(asdict(cfg)),'replay_source_engine':catalog.execution.get('engine'),'physics_equivalence_verified':False,'stage':'annotation','source_dataset':_plain(catalog.identity),
-               'task_code':_plain(plan.effective_settings['task_modules_sha256']),'annotation_mode':plan.effective_settings['execution']['mode'],
-               'workflow_code':workflow_sources(plan.effective_settings['code_files'])}
-    execution['recording']={**execution['recording'],'position_target_policy':'saturation_inward_v1','joint_targets_role':'applied'}
+    execution=annotation_execution_contract(
+        plan, catalog, engine='mujoco', model_sha256=b.model_sha256, urdf_sha256=b.urdf_sha256,
+        model_config=_plain(asdict(cfg)),
+    )
     saved=0;cancelled=False;reports=[]
     with NativeRun(plan.output_path,execution) as owner, RendererSlot(model,b) as render_slot:
         attach_progress(owner, events, plan.effective_settings['execution'].get('num_envs', 1), total_episodes=len(catalog.episodes))

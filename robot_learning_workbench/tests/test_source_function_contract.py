@@ -157,3 +157,21 @@ def test_mujoco_accepts_30_hz_with_a_one_ulp_rounding_difference(plans):
     assert cfg.physics_timestep_s==1/210 and cfg.decimation==7
     with pytest.raises(ValueError,match='30Hz'):
         resolved_model_config(plans(.2),{**settings,'physics_timestep_s':1/211})
+
+
+def test_shared_source_contract_keeps_legacy_gripper_units_per_stage(tmp_path, monkeypatch, plans):
+    source = plans(.2)
+    mujoco = _contract(source, 'mujoco', tmp_path, monkeypatch)
+    isaac = _contract(source, 'isaac', tmp_path, monkeypatch)
+    assert mujoco['recording'] == isaac['recording']
+    assert mujoco['recording']['collection_units'] == ['rad'] * 5 + ['fraction']
+    assert mujoco['recording']['joint_targets_role'] == 'applied'
+    assert mujoco['recording']['collection_gripper_projection'] == 'legacy_clipped_fraction'
+
+    downstream = replace(source, stage='datagen')
+    mujoco = _contract(downstream, 'mujoco', tmp_path, monkeypatch)
+    isaac = _contract(downstream, 'isaac', tmp_path, monkeypatch)
+    assert 'collection_gripper_projection' not in mujoco['recording']
+    assert 'collection_gripper_projection' not in isaac['recording']
+    assert {key: value for key, value in mujoco['recording'].items()
+            if not key.startswith('collection_')} == isaac['recording']

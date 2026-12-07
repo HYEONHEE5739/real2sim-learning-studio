@@ -7,6 +7,7 @@ from pathlib import Path
 import time,resource,tempfile
 import numpy as np
 from ...attempt_progress import attach_progress, attempt_result_summary
+from ..common import require_evaluation_budget, run_evaluation_attempts
 from .annotation import task_sample
 from .state import initial_state,restore_episode
 from .mdp import apply_joint_targets,validate_targets
@@ -113,7 +114,6 @@ def run(plan,*,events,commands):
     from isaaclab.envs import ManagerBasedEnv
     from .env_cfg import execution_inputs,build_env_cfg
     from ...recipe import verify_prepared_inputs
-    from ...run import StageResult
     from ...generation.mimic import bind_kinematics
     from ...robot.calibration import JOINTS
     verify_prepared_inputs(plan);settings=settings_for(plan)
@@ -124,14 +124,13 @@ def run(plan,*,events,commands):
     owner=resume_to(previous['path'],plan.output_path,execution) if previous else NativeRun(plan.output_path,execution)
     from ...tasks.evaluation import evaluation_provenance
     benchmark = InferenceBenchmark()
-    summary={};cancelled=False
     with ExitStack() as resources:
         resources.callback(owner.close)
         owner.evaluation_provenance = evaluation_provenance(plan)
         attach_progress(owner, events, plan.effective_settings['execution'].get('num_envs', 1), total_episodes=execution['episodes'])
         try:
             write_experiment_manifest(plan, policy_record=bundle[3])
-            if len(history(owner.root))>=execution['episodes']:raise ValueError('Cumulative evaluation attempts must exceed prior attempts')
+            require_evaluation_budget(owner, execution)
             temporary=resources.enter_context(tempfile.TemporaryDirectory(prefix='isaac-evaluation-',dir=plan.output_path.parent))
             env=ManagerBasedEnv(cfg=build_env_cfg(plan.scene,settings,num_envs=plan.effective_settings['execution'].get('num_envs',1),runtime_directory=Path(temporary)/'runtime'))
             resources.callback(env.close)
@@ -139,20 +138,15 @@ def run(plan,*,events,commands):
             benchmark.watch_cuda(env.device)
             if env.num_envs>1:return rollout_vector(plan,owner,env,kin,bundle,execution,events=events,commands=commands,benchmark=benchmark)
             reference=initial_state(env)
-            while len(history(owner.root))<execution['episodes']:
-                number=max((a['attempt'] for a in history(owner.root)),default=0)+1;segment=owner.segment('evaluation-'+str(number));claim=owner.claim_attempt(segment)
-                started=time.perf_counter()
-                try:
-                    restore_episode(env,[0],reference)
-                    reset_placements(plan, env, reset_first=False)
-                except Exception as error:ep,media,report=None,{},execution_failure(error,phase='reset',steps=0)
-                else:ep,media,report=rollout(plan,env,kin,bundle,segment,claim,events=events,commands=commands,benchmark=benchmark)
-                fatal=report.pop('_exception',None)
-                report.update(elapsed_s=time.perf_counter()-started,actual_fps=report['steps']/(time.perf_counter()-started))
-                summary=publish_attempt(owner,segment,claim,ep,media,report,events)
-                if fatal is not None:raise fatal
-                if report['category']=='cancelled':cancelled=True;break
-            return StageResult('cancelled' if cancelled else 'completed',(str(owner.root),),len(load_catalog(owner.root).episodes),attempt_result_summary(owner, summary))
+            def reset():
+                restore_episode(env,[0],reference)
+                reset_placements(plan,env,reset_first=False)
+
+            return run_evaluation_attempts(
+                owner, execution, reset=reset, events=events,
+                rollout=lambda segment, claim: rollout(
+                    plan,env,kin,bundle,segment,claim,events=events,commands=commands,benchmark=benchmark),
+            )
         finally:
             summary = benchmark.summary()
             summary['command_delivery_scope'] = 'native batched target application and physics step'

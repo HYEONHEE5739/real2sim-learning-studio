@@ -291,7 +291,7 @@
   - 역방향 import 25 → 0건. 신규 회귀 7건 포함 집중 테스트 298건 통과와 로컬 B-10 샘플 부재 1건 스킵. Agent QUICK 24건, Native Export QUICK 2건 및 Native 파서 2건 통과. [P2-01 학습 노트](STUDY_NOTES.md#p2-01--builder와-workbench의-패키지-의존성-분리)
 
 ### P2-02. MuJoCo ↔ Isaac 공통 단계 헬퍼 추출로 엔진 패리티 구조화
-- [ ] **관련 Issue:** `ARCH-002`
+- [x] **관련 Issue:** `ARCH-002`
 - **수정 대상 파일:**
   - `robot_learning_workbench/src/robot_learning_workbench/engines/common.py` (신규)
   - `robot_learning_workbench/src/robot_learning_workbench/engines/mujoco/{source,annotation,datagen,evaluation}.py`
@@ -300,6 +300,7 @@
 - **선행 조건:** `P0-09`, `P1-01`, `P1-02` 완료
 - **완료 검증 테스트:**
   - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_simulation_evaluation.py --test robot_learning_workbench/tests/test_recipe_preparation.py --test robot_learning_workbench/tests/test_random_workspace.py`
+  - 지정 테스트 65건을 포함한 오프라인 집중 테스트 143건 통과. 공용 코드 SHA 고정, 기존 이어 수집, Annotation 수동 이벤트와 그리퍼 기록 계약을 확인했다. [P2-02 학습 노트](STUDY_NOTES.md#p2-02--mujoco와-isaac-실행-단계의-공통-규칙)
 
 ### P2-03. 거대 God-Module 점진 분리 (`agent_workspace`, `rendering`, `run`, `recipe`, `tasks/placement`)
 - [ ] **관련 Issue:** `ARCH-003`

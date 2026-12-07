@@ -305,7 +305,10 @@ def test_workflow_inputs_pin_attempt_progress_and_mimic_reference(tmp_path, scen
     assert exc.value.code == 'INPUT_CHANGED'
 
 
-@pytest.mark.parametrize('shared_source', ['real2sim_builder/native_mujoco/model.py', 'scene_contract/so101.py'])
+@pytest.mark.parametrize('shared_source', [
+    'real2sim_builder/native_mujoco/model.py', 'scene_contract/so101.py',
+    'robot_learning_workbench/engines/common.py',
+])
 def test_workflow_identity_freezes_moved_implementation(tmp_path, scene, monkeypatch, shared_source):
     doc = source_doc(tmp_path)
     before = r.prepare_recipe(doc, scene=scene, tasks=registry(), inputs={})
