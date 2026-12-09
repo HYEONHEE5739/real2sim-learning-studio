@@ -1,18 +1,44 @@
-from scene_contract.naming import numbered_path
 """Defaults and file semantics for the existing pipeline Recipe contract."""
 from pathlib import Path
 import uuid
 import yaml
-from .paths import output_path
+from ..recipe import STAGE_SPECS
+from .paths import output_path as output_path
+from .paths import recipe_output_path
 
 
-INPUTS={
-    'annotation':('dataset','scene'), 'datagen':('dataset','scene'),
-    'train':('dataset','training_config'), 'simulation_evaluation':('scene','engine_config','policy'),
-    'offline_validation':('dataset','policy'), 'hub_download':('repo_id','revision'),
-    'hub_upload':('artifact','repo_id','revision'),
-    'real_evaluation':('policy','scene','device_profile','calibration_profile','camera_config'),
+INPUTS = {
+    'annotation': ('dataset', 'scene'),
+    'datagen': ('dataset', 'scene'),
+    'train': ('dataset', 'training_config'),
+    'simulation_evaluation': ('scene', 'engine_config', 'policy'),
+    'offline_validation': ('dataset', 'policy'),
+    'hub_download': ('repo_id', 'revision'),
+    'hub_upload': ('artifact', 'repo_id', 'revision'),
+    'real_evaluation': ('policy', 'scene', 'device_profile', 'calibration_profile', 'camera_config'),
 }
+
+_DRAFT_EXECUTION = {
+    'source': dict(single_task='', env_num=1, num_episodes=10, episode_time_s=60.0,
+                   reset_time_s=0.0, resume=False, device_effective_enabled=True),
+    'annotation': dict(mode='auto', env_num=1, headless=True),
+    'datagen': dict(seed=1047, env_num=1, num_episodes=100, max_attempts=200, resume=False, headless=True),
+    'train': dict(mode='scratch'),
+    'simulation_evaluation': dict(seed=1047, env_num=1, episodes=10, timeout_s=20.0,
+                                  headless=True, task_instruction=''),
+    'offline_validation': dict(batch_size=1, max_batches=10),
+    'hub_download': dict(repo_type='dataset'),
+    'hub_upload': dict(repo_type='dataset', parent_commit='', private=True, confirm_upload=False),
+    'real_evaluation': dict(mode='observe_only', episodes=1, max_frames=300,
+                            enable_motion=False, task_instruction=''),
+}
+
+DEFAULT_DECISION_FUNCTIONS = {
+    'annotation': 'pick_place.annotation',
+    'datagen': 'pick_place.v8_datagen',
+    'simulation_evaluation': 'pick_place.v8_evaluation',
+}
+
 
 RECIPE_GUIDES = {
     'annotation': """# Annotation 사용 안내
@@ -152,7 +178,7 @@ def with_recipe_guide(stage, text):
     guide = RECIPE_GUIDES[stage]
     if guide.splitlines()[0] in text.splitlines():
         return text
-    if stage in ('datagen', 'simulation_evaluation'):
+    if STAGE_SPECS[stage].allows_objects:
         guide += PLACEMENT_GUIDE
     return guide + """#
 # 한 단계마다 공백 두 칸을 들여쓰고, 경로나 문장은 필요하면 따옴표로 감쌉니다.
@@ -162,26 +188,31 @@ def with_recipe_guide(stage, text):
 """ + text
 
 
-def default_script(stage,workspace,engine):
-    execution={
-        'annotation':dict(mode='auto',env_num=1,headless=True),
-        'datagen':dict(seed=1047,env_num=1,num_episodes=100,max_attempts=200,resume=False,headless=True),
-        'train':dict(mode='scratch'),
-        'simulation_evaluation':dict(seed=1047,env_num=1,episodes=10,timeout_s=20.0,headless=True,task_instruction=''),
-        'offline_validation':dict(batch_size=1,max_batches=10),
-        'hub_download':dict(repo_type='dataset'),
-        'hub_upload':dict(repo_type='dataset',parent_commit='',private=True,confirm_upload=False),
-        'real_evaluation':dict(mode='observe_only',episodes=1,max_frames=300,enable_motion=False,task_instruction=''),
-    }[stage]
-    data=dict(schema_version=1,stage=stage)
-    if stage in ('annotation','datagen','simulation_evaluation'):data['engine']=engine
-    output=Path(workspace)/'dataset'/numbered_path(Path(workspace)/'dataset',stage).name if stage in('hub_download','hub_upload')else output_path(workspace,stage)
-    data.update(inputs={key:''for key in INPUTS[stage]},execution=execution,output={'directory':str(output)})
-    if stage in ('annotation','datagen'):
-        data['functions']={'acceptance':{'function':'pick_place.annotation'if stage=='annotation'else'pick_place.v8_datagen','params':{'object':'','target':''}}}
-    if stage in ('datagen','simulation_evaluation'):data['objects']={}
-    if stage=='simulation_evaluation':
-        data['functions']={'success':{'function':'pick_place.v8_evaluation','params':{'object':'','target':''}}}
+def recipe_draft(stage, workspace, engine):
+    spec = STAGE_SPECS[stage]
+    inputs = ('scene',) if stage == 'source' else INPUTS[stage]
+    data = dict(schema_version=1, stage=stage)
+    if spec.requires_engine:
+        data['engine'] = engine
+    data.update(inputs=dict.fromkeys(inputs, ''), execution=dict(_DRAFT_EXECUTION[stage]),
+                output={'directory': str(recipe_output_path(workspace, stage))})
+    functions = {}
+    if spec.decision_role:
+        functions[spec.decision_role] = {
+            'function': DEFAULT_DECISION_FUNCTIONS[stage], 'params': {'object': '', 'target': ''},
+        }
+    # Keep the section order of existing YAML templates.
+    if 'acceptance' in functions:
+        data['functions'] = functions
+    if spec.allows_objects:
+        data['objects'] = {}
+    if spec.function_roles:
+        data.setdefault('functions', functions)
+    return data
+
+
+def default_script(stage, workspace, engine):
+    data = recipe_draft(stage, workspace, engine)
     return with_recipe_guide(stage, yaml.safe_dump(data, sort_keys=False, allow_unicode=True))
 
 

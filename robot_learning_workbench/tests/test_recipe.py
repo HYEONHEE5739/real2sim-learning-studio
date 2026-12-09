@@ -20,6 +20,35 @@ def save(tmp_path,text):
     p=tmp_path/'recipe.yaml';p.write_text(text);return p
 
 
+@pytest.mark.parametrize('stage,engine,inputs,execution,expected', [
+    ('paired_session', None, {}, {}, ('engine', 'isaaclab or mujoco required')),
+    ('real_evaluation', 'mujoco', {}, {}, ('engine', 'not used by this stage')),
+    ('train', None, {'dataset': 'data', 'training_config': 'train.json', 'scene_revision': ''},
+     {'mode': 'scratch'}, ('inputs.scene_revision', 'unknown field')),
+    ('annotation', 'mujoco', {'dataset': 'source'}, {'mode': 'offline'},
+     ('execution.mode', 'unsupported stage mode')),
+    ('annotation', 'isaaclab', {'dataset': 'source', 'scene_revision': None}, {'mode': 'auto'},
+     ('functions.acceptance', 'explicit stage decision required')),
+    ('simulation_evaluation', 'mujoco', {'scene': 'scene.json', 'policy': 'policy'},
+     {'episodes': 1, 'seed': 0}, ('functions.success', 'explicit stage decision required')),
+    ('source', 'mujoco', {'scene': 'scene.json'}, {'num_episodes': 1, 'episodes': 1},
+     ('execution', 'Specify exactly one of num_episodes (additional) or episodes (legacy cumulative)')),
+])
+def test_stage_error_contract(tmp_path, stage, engine, inputs, execution, expected):
+    import yaml
+
+    data = dict(schema_version=1, stage=stage, inputs=inputs, execution=execution,
+                output={'directory': 'output'})
+    if engine:
+        data['engine'] = engine
+    path = save(tmp_path, yaml.safe_dump(data))
+    with pytest.raises(r.RecipeError) as failure:
+        r.read_recipe(path)
+    issue, = failure.value.issues
+    assert failure.value.code == 'RECIPE_INVALID'
+    assert (issue.field, issue.reason) == expected
+
+
 def test_recipe_exact_bytes_order_and_no_task_import(tmp_path):
     text=source_yaml().replace('  red:', '  blue:\n    placement: {function: placement.random_xy, params: {frame: workspace, support: top}}\n  red:')
     doc=r.read_recipe(save(tmp_path,text),expected_stage='source')

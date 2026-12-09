@@ -11,12 +11,19 @@ from .view import ppm_image
 from .jobs import BackendJob
 from .operations import run_outcome
 from ..run_view import exit_record_pending, fresh_preview_frames
+from ..recipe import STAGE_SPECS
+
+
+_DEDICATED_PAGES = frozenset({'source', 'capture', 'real_sim'})
+_PREVIEW_KINDS = {'annotation': 'sim', 'datagen': 'sim', 'simulation_evaluation': 'sim', 'real_evaluation': 'real'}
 
 
 class WorkflowPage(QWidget):
     def __init__(self,stage,python,modules,parent=None):
         super().__init__(parent)
-        if stage in ('source','capture','real_sim'):raise ValueError('Use the dedicated SourcePage or Session page')
+        self.stage_spec = STAGE_SPECS[stage]
+        if stage in _DEDICATED_PAGES:raise ValueError('Use the dedicated SourcePage or Session page')
+        preview_kind = _PREVIEW_KINDS.get(stage)
         from .theme import STYLE
         from .view import LiveCameraView
         self.setStyleSheet(STYLE)
@@ -47,12 +54,12 @@ class WorkflowPage(QWidget):
             for i,(kind,text) in enumerate([('pause','일시정지'),('resume','재생'),('step','한 스텝'),('mark','Event 표시'),('skip','Episode 건너뛰기')]):
                 button=QPushButton(text);button.setEnabled(False);button.clicked.connect(lambda _,k=kind:self.command(k));controls.addWidget(button,0,i);self.commands[kind]=button
         self.preview_env=QSpinBox();self.preview_env.setMaximumWidth(80);self.preview_env.setRange(0,0);self.preview_env.valueChanged.connect(self.select_preview)
-        if stage in ('annotation','datagen','simulation_evaluation'):
+        if preview_kind == 'sim':
             env_row=QHBoxLayout();box.addLayout(env_row);env_row.addWidget(QLabel('Preview Env'));env_row.addWidget(self.preview_env);env_row.addStretch()
         self.progress_bar=QProgressBar();self.progress_bar.setRange(0,1);self.progress_bar.setValue(0);self.progress_bar.setFormat('Worker 대기');self.progress_text=QLabel('');self.progress_text.setWordWrap(True)
-        if stage in ('annotation','datagen','train','simulation_evaluation','real_evaluation'):box.addWidget(self.progress_bar);box.addWidget(self.progress_text)
+        if preview_kind or stage == 'train':box.addWidget(self.progress_bar);box.addWidget(self.progress_text)
         self.env_progress = None
-        if stage in ('annotation', 'datagen', 'simulation_evaluation'):
+        if preview_kind == 'sim':
             self.env_progress = QTreeWidget()
             self.env_progress.setHeaderLabels(['환경', '시도', '성공', '실패', '상태', 'Episode', '프레임'])
             self.env_progress.setRootIsDecorated(False)
@@ -65,12 +72,12 @@ class WorkflowPage(QWidget):
         grid.setContentsMargins(0,0,0,0);grid.setSpacing(4);self.media_splitter.addWidget(self.preview_card)
         self.previews={};self.sim_previews={}
         for col,name in enumerate(('side','wrist')):
-            title=('REAL ' if stage=='real_evaluation' else 'SIM ')+name.upper()
+            title=(preview_kind or 'sim').upper() + ' ' + name.upper()
             self.previews[name]=LiveCameraView('영상 없음',title=title)
             self.previews[name].setMinimumSize(120,90)
             grid.addWidget(self.previews[name],0,col)
             grid.setColumnStretch(col,1)
-        self.preview_card.setVisible(stage in ('annotation','datagen','simulation_evaluation','real_evaluation'))
+        self.preview_card.setVisible(preview_kind is not None)
         self.log_card=QWidget();self.log_card.setObjectName('logCard');log_box=QVBoxLayout(self.log_card);self.media_splitter.addWidget(self.log_card)
         tools=QGridLayout();log_box.addLayout(tools);tools.addWidget(QLabel('진행 / 오류 로그'),0,0)
         self.result_button=QPushButton('결과 상세');self.result_button.clicked.connect(self.open_result);tools.addWidget(self.result_button,0,1)
@@ -88,7 +95,7 @@ class WorkflowPage(QWidget):
         if stage=='train':
             button=QPushButton('공식 Training JSON 편집');self.settings.layout().insertWidget(self.settings.layout().indexOf(self.settings.yaml_button),button)
             button.clicked.connect(self.edit_training_json)
-        if stage in ('hub_download','hub_upload'):
+        if self.stage_spec.hub_transfer:
             from .hub import HubActions
             self.hub_actions=HubActions(self);self.settings.layout().insertWidget(self.settings.layout().indexOf(self.settings.yaml_button),self.hub_actions)
         self.buttons()
@@ -419,7 +426,7 @@ class WorkflowPage(QWidget):
         output=Path(self.handle['output_path'])
         if self.stage=='real_evaluation' and (output/'hardware-report.json').is_file():
             operation,command='terminal_hardware','hardware_result'
-        elif self.stage in ('annotation','datagen','simulation_evaluation') or (
+        elif self.stage_spec.native_mode == 'physics' or (
                 self.stage=='real_evaluation' and (output/'run.json').is_file()):
             operation,command='terminal_catalog','catalog'
         else:

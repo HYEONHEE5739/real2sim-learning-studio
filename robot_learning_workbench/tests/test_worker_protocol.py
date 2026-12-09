@@ -1,9 +1,67 @@
+import ast
 from dataclasses import replace
 import json,sys,threading,time,os
 from pathlib import Path
 import pytest
 from robot_learning_workbench import run as w
+from robot_learning_workbench.recipe import STAGE_SPECS
 from test_run_claims import request
+
+
+@pytest.mark.parametrize('stage,engine,mode,target', [
+    ('source', 'mujoco', None, 'engines.mujoco.source.run'),
+    ('annotation', 'mujoco', 'manual', 'engines.mujoco.annotation.run'),
+    ('datagen', 'mujoco', None, 'engines.mujoco.datagen.run'),
+    ('simulation_evaluation', 'mujoco', None, 'engines.mujoco.evaluation.run'),
+    ('paired_session', 'isaac', None, 'robot.real_sim.run'),
+    ('scene_capture', None, None, 'robot.scene_observation.run'),
+    ('sdk_calibration', None, None, 'robot.sdk_calibration.run'),
+    ('capture_session', None, None, 'robot.session.run'),
+    ('precision_session', None, None, 'robot.precision.run'),
+    ('capture', None, 'live_capture', 'robot.live.run'),
+    ('precision_calibration', None, 'offline', 'robot.offline.run'),
+    ('real_evaluation', None, 'fake_all', 'robot.teleoperation.run'),
+    ('real_evaluation', None, 'observe_only', 'robot.live.run'),
+    ('real_sim', 'mujoco', 'offline', 'robot.offline.run'),
+    ('teleoperation', None, 'observe_only', 'robot.teleoperation.run'),
+    ('hub_download', None, None, 'learning.hub.run'),
+    ('hub_upload', None, None, 'learning.hub.run'),
+    ('convert', None, None, 'data.lerobot.run'),
+    ('merge', None, None, 'data.lerobot.run'),
+    ('train', None, 'resume', 'learning.train.train'),
+    ('offline_validation', None, None, 'learning.validate.evaluate'),
+])
+def test_stage_dispatch_loads_expected_runner(monkeypatch, stage, engine, mode, target):
+    from types import SimpleNamespace
+
+    calls = []
+    plan = SimpleNamespace(stage=stage, engine=engine, effective_settings={'execution': {'mode': mode}})
+    expected_module, expected_function = target.rsplit('.', 1)
+
+    def fake_import(name, package):
+        assert (name, package) == ('.' + expected_module, 'robot_learning_workbench')
+        return SimpleNamespace(**{expected_function: lambda plan, **_: calls.append(plan)})
+
+    monkeypatch.setattr(w.importlib, 'import_module', fake_import)
+    w._run_stage(plan, events=None, commands=None)
+    assert calls == [plan]
+
+
+@pytest.mark.parametrize('stage', tuple(STAGE_SPECS))
+def test_stage_runner_targets_exist_without_importing_engines(stage):
+    spec = STAGE_SPECS[stage]
+    targets = (spec.runner, *(target for _, target in spec.mode_runners))
+    engines = ('mujoco', 'isaac') if spec.native_mode == 'physics' else (None,)
+    package = Path(w.__file__).parent
+
+    for target in targets:
+        for engine in engines:
+            module, function = target.format(engine=engine).rsplit('.', 1)
+            path = package.joinpath(*module.split('.')).with_suffix('.py')
+            label = f'{stage} → {module}:{function}'
+            assert path.is_file(), label
+            tree = ast.parse(path.read_text(encoding='utf-8'), filename=str(path))
+            assert any(isinstance(node, ast.FunctionDef) and node.name == function for node in tree.body), label
 
 
 def claim_without_spawn(tmp_path,monkeypatch):

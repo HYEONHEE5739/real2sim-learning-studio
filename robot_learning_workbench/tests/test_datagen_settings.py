@@ -144,14 +144,13 @@ def test_registered_datagen_uses_annotation_physics_without_a_placement_override
     _, catalog = inputs(tmp_path, scene, 'mujoco', None)
     project = tmp_path / 'selected-project'
     project.mkdir()
-    (project / 'project.yaml').write_text('schema: real2sim.project/1\nid: selected\n')
+    (project / 'project.yaml').write_text('schema: real2sim.project/1\nid: selected\nname: Selected\n')
     profile = tmp_path / 'registered-physics.json'
     profile.write_text(json.dumps(catalog.execution['model_config']))
     monkeypatch.setattr(scene_preparation, 'registered_scene',
                         lambda *_args, **_kwargs: (scene, {
                             'scene': str(scene.root / 'scene.json'), 'engine_config': str(profile),
                         }))
-    monkeypatch.setattr(recipe, '_scene_project_binding', lambda *_args, **_kwargs: {})
     doc = source_doc(tmp_path, stage='datagen', engine='mujoco',
                      inputs={'scene': str(project), 'dataset': str(catalog.root)},
                      functions={'acceptance': {'function': 'pick_place.v8_datagen',

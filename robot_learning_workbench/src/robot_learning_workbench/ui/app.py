@@ -8,6 +8,7 @@ from .workflow import WorkflowPage
 from .source_page import SourcePage
 from .curation import CurationPage
 from .view import LiveSessionTabs
+from ..recipe import STAGE_SPECS
 
 
 class Window(QMainWindow):
@@ -93,7 +94,9 @@ class Window(QMainWindow):
         self._last_pipeline_row=row;self.stack.setCurrentIndex(row);self.tabs.setCurrentIndex(2);self.update_banner(2);name,page=self.pages[row];self.dashboard_title.setText(name)
         workflow=page
         self.settings_toggle.blockSignals(True);self.settings_toggle.setVisible(hasattr(workflow,'settings_scroll'));self.settings_toggle.setChecked(not workflow.settings_scroll.isHidden()if hasattr(workflow,'settings_scroll')else False);self.settings_toggle.blockSignals(False)
-        self.engine_stack.setCurrentIndex(row);self.engine_stack.setVisible(isinstance(workflow,(WorkflowPage,SourcePage))and workflow.stage in ('source','annotation','datagen','simulation_evaluation'))
+        self.engine_stack.setCurrentIndex(row)
+        self.engine_stack.setVisible(isinstance(workflow, (WorkflowPage, SourcePage))
+                                     and STAGE_SPECS[workflow.stage].native_mode == 'physics')
 
     def toggle_settings(self,visible):
         page=self.pages[self._last_pipeline_row][1]

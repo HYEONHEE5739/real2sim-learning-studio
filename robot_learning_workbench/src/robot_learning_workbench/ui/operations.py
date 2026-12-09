@@ -360,9 +360,9 @@ def main():
             if op == 'pipeline_task':
                 isaac = arguments['engine'] == 'isaaclab'
             else:
-                from ..recipe import read_recipe
+                from ..recipe import STAGE_SPECS, read_recipe
                 spec = read_recipe(arguments['path']).spec
-                isaac = spec.engine == 'isaaclab' and spec.stage in ('source','annotation','datagen','simulation_evaluation')
+                isaac = spec.engine == 'isaaclab' and STAGE_SPECS[spec.stage].native_mode == 'physics'
             if isaac:
                 from real2sim_builder.cameras import isaac_usd_environment
                 # USD shared-library paths are read when the interpreter starts.

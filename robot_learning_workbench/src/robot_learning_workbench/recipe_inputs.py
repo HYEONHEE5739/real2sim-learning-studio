@@ -4,7 +4,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from .recipe import (
-    _PROJECT_SCENE_STAGES, _artifact, _fail, _freeze, _json_input, _plain,
+    STAGE_SPECS, _artifact, _fail, _freeze, _json_input, _plain,
     _resolve, _scene_project_binding, _official_dataset, policy_model_path,
 )
 
@@ -24,11 +24,7 @@ def _registered_binding(project, revision, engine, resolved):
     return inputs
 
 
-_PROJECT_BINDERS = dict.fromkeys(_PROJECT_SCENE_STAGES, _registered_binding)
-_PROJECT_BINDERS['source'] = _source_binding
-
-
-def _expand_registered_scene(doc, spec, resolved):
+def _expand_registered_scene(doc, spec, resolved, binding):
     revision = spec.inputs.get('scene_revision')
     expanded = {key: value for key, value in spec.inputs.items() if key != 'scene_revision'}
     selected = _resolve(doc, expanded['scene']) if 'scene' in expanded else None
@@ -41,22 +37,22 @@ def _expand_registered_scene(doc, spec, resolved):
         from real2sim_builder.project import Project
         project = Project(root, read_only=True)
         try:
-            resolver = _PROJECT_BINDERS[spec.stage]
+            resolver = _source_binding if binding == 'source' else _registered_binding
             bound = resolver(project, revision, spec.engine, resolved)
         except (OSError, ValueError, KeyError, TypeError) as error:
             _fail('inputs.scene_revision' if revision else 'inputs.scene',str(error),doc.path)
         if selected != root and str(selected) != bound['scene']:
             _fail('inputs.scene_revision','Revision and explicit scene.json path differ',doc.path)
         for key,value in bound.items():
-            if spec.stage == 'datagen' and key == 'engine_config' and key not in expanded:
+            if binding == 'recorded' and key == 'engine_config' and key not in expanded:
                 # The registered profile establishes readiness. DataGen uses
                 # the engine configuration recorded with the Annotation.
                 continue
             if key != 'scene' and key in expanded and _resolve(doc,expanded[key])!=Path(value):
                 _fail('inputs.'+key,'differs from the selected Scene binding',doc.path)
             expanded[key]=value
-        resolved['source_project_binding' if spec.stage=='source' else 'scene_project_binding']=_freeze(
-            _scene_project_binding(project, revision, source=spec.stage=='source'))
+        resolved['source_project_binding' if binding == 'source' else 'scene_project_binding']=_freeze(
+            _scene_project_binding(project, revision, source=binding == 'source'))
     spec=replace(spec,inputs=_freeze(expanded))
     return spec
 
@@ -66,16 +62,17 @@ def resolve_recipe_inputs(doc, scene, catalog):
     from .data.native import load_catalog
 
     spec = doc.spec
+    stage_spec = STAGE_SPECS[spec.stage]
     resolved = {}
     documents = {}
     dataset = None
-    if spec.engine in ('isaac', 'isaaclab') and spec.stage in ('source', 'annotation', 'datagen', 'simulation_evaluation'):
+    if spec.engine in ('isaac', 'isaaclab') and stage_spec.native_mode == 'physics':
         from .engines.isaac.env_cfg import prepare_camera_schema
 
         prepare_camera_schema()  # Before any Package parser opens the first USD Stage.
-    if spec.stage in _PROJECT_BINDERS:
-        spec = _expand_registered_scene(doc, spec, resolved)
-    if spec.stage=='source':
+    if stage_spec.scene_binding:
+        spec = _expand_registered_scene(doc, spec, resolved, stage_spec.scene_binding)
+    if stage_spec.scene_binding == 'source':
         if ('device_profile'in spec.inputs)==('source_dataset'in spec.inputs):
             _fail('inputs.scene','Scene Project에서 Leader 연결을 찾을 수 없습니다. 등록된 Scene 최상위 폴더를 선택하세요.',doc.path)
     for key,value in spec.inputs.items():
@@ -104,16 +101,16 @@ def resolve_recipe_inputs(doc, scene, catalog):
                 identity=_plain(actual.identity);entry={'kind':'scene','path':str(path),'identity':identity}
             elif key in ('dataset','datasets','resume_dataset','source_dataset') and ((path/'run.json').is_file() or (path.is_file() and path.suffix=='.json' and _json_input(path)[0].get('kind')=='curated_native')):
                 data=load_catalog(path)
-                if spec.stage in ('convert', 'merge') and data.execution.get('stage') in ('simulation_evaluation', 'real_evaluation'):
+                if stage_spec.dataset_format == 'publication' and data.execution.get('stage') in ('simulation_evaluation', 'real_evaluation'):
                     _fail('inputs.'+key,'Evaluation recordings are review-only',doc.path,code='EVALUATION_DATASET')
-                if spec.stage in ('train','offline_validation'):_fail('inputs.'+key,'explicit exact Native LeRobot materialization required; no episodes= selection fallback',doc.path,code='MATERIALIZATION_REQUIRED')
+                if stage_spec.dataset_format == 'official':_fail('inputs.'+key,'explicit exact Native LeRobot materialization required; no episodes= selection fallback',doc.path,code='MATERIALIZATION_REQUIRED')
                 if key=='dataset':dataset=data
                 entry={'kind':'native_dataset','path':str(data.root),'identity':_plain(data.identity)}
             else:
                 if key in ('dataset','datasets'):
-                    if spec.stage in ('annotation','datagen') or not path.is_dir() or not (path/'meta/info.json').is_file():
+                    if stage_spec.dataset_format == 'replay' or not path.is_dir() or not (path/'meta/info.json').is_file():
                         _fail('inputs.'+key,'Native recording required for replay; policy inputs require official LeRobot Metadata, with explicit conversion and no retired-format fallback',doc.path,code='INPUT_FORMAT_UNSUPPORTED')
-                entry=_official_dataset(path) if (key=='dataset' and spec.stage in ('train','offline_validation') or key=='artifact' and spec.stage=='hub_upload' and spec.execution['repo_type']=='dataset') and (path/'meta/tasks.parquet').is_file() else _artifact(path)
+                entry=_official_dataset(path) if (key=='dataset' and stage_spec.dataset_format == 'official' or key=='artifact' and stage_spec.hub_transfer and spec.execution['repo_type']=='dataset') and (path/'meta/tasks.parquet').is_file() else _artifact(path)
                 if path.is_file() and path.suffix=='.json':
                     data,digest=_json_input(path)
                     if entry['files'][path.name]!=digest:_fail('inputs.'+key,'changed during read',doc.path,code='INPUT_CHANGED')
@@ -126,7 +123,7 @@ def resolve_recipe_inputs(doc, scene, catalog):
                             and not spec.execution.get('task_instruction')):
                         _fail('execution.task_instruction','SimVLA requires a task instruction',doc.path)
                     documents['policy_config']=_freeze(config)
-                if key=='dataset' and spec.stage in ('train','offline_validation') and (not path.is_dir() or not (path/'meta/info.json').is_file()):
+                if key=='dataset' and stage_spec.dataset_format == 'official' and (not path.is_dir() or not (path/'meta/info.json').is_file()):
                     _fail('inputs.dataset','official Dataset metadata required; legacy inputs need explicit conversion',doc.path)
             if pinned is not None:entry.update(source_uri=item,revision=pinned['revision'],resolution='caller_pinned_snapshot')
             provided=catalog.get(key)
@@ -135,11 +132,11 @@ def resolve_recipe_inputs(doc, scene, catalog):
                 if identity!=entry['identity']:_fail('inputs.'+key,'catalog identity differs from saved input',doc.path,code='INPUT_CHANGED')
             items.append(_freeze(entry))
         resolved[key]=tuple(items) if key=='datasets' else items[0]
-    if spec.stage in ('capture','precision_calibration','real_evaluation','real_sim','source','teleoperation') and (calibration:=documents.get('device_profile',{}).get('calibration_path')):
+    if stage_spec.sdk_calibration == 'motor' and (calibration:=documents.get('device_profile',{}).get('calibration_path')):
         path=Path(calibration)
         if not path.is_absolute():_fail('inputs.device_profile.calibration_path','explicit absolute SDK calibration path required',doc.path)
         resolved['motor_calibration']=_freeze(_artifact(path.resolve()))
-    if spec.stage in('scene_capture','capture_session','paired_session','precision_session'):
+    if stage_spec.sdk_calibration == 'session':
         for name in('device_profile','leader_device_profile'):
             if name not in documents:continue
             path=Path(documents[name]['calibration_path'])
@@ -172,9 +169,8 @@ def resolve_recipe_inputs(doc, scene, catalog):
                     raise ValueError('Device Side calibration resolution differs from the Scene camera')
             except (OSError, ValueError, KeyError, TypeError) as error:
                 _fail('inputs.device_effective_calibration',str(error),doc.path)
-    if spec.stage in('source','annotation','datagen','simulation_evaluation','paired_session'):
+    if required_mode := stage_spec.native_mode:
         config=documents.get('engine_config')
-        required_mode='pose'if spec.stage=='paired_session'else'physics'
         # Annotation/DataGen may consume the Dataset's already pinned Native
         # physics model_config. Their engine loader validates that recorded
         # contract; do not require an unrelated second settings file.

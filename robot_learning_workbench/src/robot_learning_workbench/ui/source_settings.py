@@ -1,10 +1,10 @@
-from scene_contract.naming import numbered_path
 """Scene-name selection and one saved YAML buffer for Live Source collection."""
 from pathlib import Path
 import json,yaml
 from PyQt6.QtCore import Qt,pyqtSignal
 from PyQt6.QtWidgets import QWidget,QVBoxLayout,QLabel,QComboBox,QPushButton,QLineEdit,QFileDialog,QCheckBox
 from .recipe_editor import RecipeEditorDialog
+from .pipeline_scripts import recipe_draft
 from .jobs import BackendJob
 from .builder_facade import scene_project_record
 from ..recipe_editing import declared_scene_selection, replace_recipe_scalar
@@ -142,9 +142,8 @@ class SourceSettings(QWidget):
         if hasattr(self,'catalog')and self.editor.isEnabled()and self.catalog.process.state()==QProcess.ProcessState.NotRunning:self.catalog.start('source_scenes',workspace=str(self.workspace),include_revisions=True)
 
     def default_script(self):
-        text=yaml.safe_dump({'schema_version':1,'stage':'source','engine':self.engine.currentText(),'inputs':{'scene':''},
-            'execution':{'single_task':'','env_num':1,'num_episodes':10,'episode_time_s':60.0,'reset_time_s':0.0,'resume':False,'device_effective_enabled':True},
-            'output':{'directory':str(self.workspace/'source'/numbered_path(self.workspace/'source','demo').name)},'objects':{},'functions':{}},sort_keys=False,allow_unicode=True)
+        data = recipe_draft('source', self.workspace, self.engine.currentText())
+        text = yaml.safe_dump(data, sort_keys=False, allow_unicode=True)
         return SOURCE_RECIPE_GUIDE + text
 
     def set_busy(self,busy):

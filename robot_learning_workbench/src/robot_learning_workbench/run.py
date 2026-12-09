@@ -10,7 +10,7 @@ import sys
 import threading
 import time
 import uuid
-from .recipe import RecipeError,Issue,read_recipe,verify_prepared_inputs,_plain,_bytes,_sha,_resolve
+from .recipe import RecipeError,Issue,STAGE_SPECS,read_recipe,verify_prepared_inputs,_plain,_bytes,_sha,_resolve
 from .ipc import (
     CommandReceipt, EventPage, RunError, RunStatus, _ack, _append_event, _atomic, _command,
     _decode, _exclusive, _fail, _identifier, _poll_commands, _read, _stage_event,
@@ -169,7 +169,7 @@ def start(request,*,run_root=None):
         if doc.sha256!=req.expected_recipe_sha256:_fail('INPUT_CHANGED','recipe','saved YAML changed')
         output=(doc.base_dir/doc.spec.output['directory']).resolve()
         if output!=req.output_path.resolve():_fail('REQUEST_CONFLICT','output','must match saved Recipe')
-        appending=doc.spec.stage in ('source','datagen') and doc.spec.execution.get('resume',False)
+        appending=STAGE_SPECS[doc.spec.stage].append_counter is not None and doc.spec.execution.get('resume',False)
         if output.exists() and not appending:_fail('OUTPUT_EXISTS','output','new output required')
         if appending:
             from .data.native import load_catalog
@@ -214,31 +214,22 @@ def load_worker_request(run_dir):
     return WorkerRequest(StartRequest(**req),data['run_id'],Path(data['run_dir']),data['python_executable'],data['worker_token'])
 
 
-_NATIVE_SIMULATION_STAGES = ('source', 'annotation', 'datagen', 'simulation_evaluation')
-
-
 def _run_stage(plan,*,events,commands,runtime=None):
     package=Path(__file__).parent
-    if plan.stage in _NATIVE_SIMULATION_STAGES:
-        filename='evaluation' if plan.stage=='simulation_evaluation' else plan.stage
-        module=f'engines.{plan.engine}.{filename}';function='run'
-    elif plan.stage=='paired_session':module='robot.real_sim';function='run'
-    elif plan.stage=='scene_capture':module='robot.scene_observation';function='run'
-    elif plan.stage=='sdk_calibration':module='robot.sdk_calibration';function='run'
-    elif plan.stage=='capture_session':module='robot.session';function='run'
-    elif plan.stage=='precision_session':module='robot.precision';function='run'
-    elif plan.stage in ('capture','precision_calibration','real_evaluation','real_sim'):
-        module='robot.offline' if plan.effective_settings['execution'].get('mode')=='offline' else 'robot.teleoperation' if plan.effective_settings['execution'].get('mode')=='fake_all' else 'robot.live';function='run'
-    elif plan.stage=='teleoperation':module='robot.teleoperation';function='run'
-    elif plan.stage in ('hub_download','hub_upload'):module='learning.hub';function='run'
-    elif plan.stage in ('convert','merge'):module='data.lerobot';function='run'
-    elif plan.stage=='train':module='learning.train';function='train'
-    elif plan.stage=='offline_validation':module='learning.validate';function='evaluate'
-    else:_fail('STAGE_UNAVAILABLE','stage','this stage runner has not been implemented')
+    stage_spec = STAGE_SPECS.get(plan.stage)
+    if stage_spec is None:
+        _fail('STAGE_UNAVAILABLE','stage','this stage runner has not been implemented')
+    target = stage_spec.runner
+    if stage_spec.mode_runners:
+        mode = plan.effective_settings['execution'].get('mode')
+        target = dict(stage_spec.mode_runners).get(mode, target)
+    if stage_spec.native_mode == 'physics':
+        target = target.format(engine=plan.engine)
+    module, function = target.rsplit('.', 1)
     if not (package/Path(*module.split('.'))).with_suffix('.py').is_file():_fail('STAGE_UNAVAILABLE','stage',module+' is not implemented')
     launcher=None
     try:
-        if plan.engine=='isaac' and plan.stage in _NATIVE_SIMULATION_STAGES:
+        if plan.engine=='isaac' and stage_spec.native_mode == 'physics':
             from isaaclab.app import AppLauncher
             # Kit may exit inside close(). Supervised workers persist their
             # outcome after the stage closes its datasets, videos and devices.
@@ -295,7 +286,7 @@ def _execute(request,*,_runner,runtime):
             if _sha(module_path.read_bytes())!=_sha(raw_modules):_fail('INPUT_CHANGED','task_modules','module list changed during import')
             with (root/'task_modules.yaml').open('xb') as f:f.write(raw_modules);f.flush();os.fsync(f.fileno())
         plan=prepare_recipe(doc,scene=None,tasks=tasks,inputs={})
-        state['vector_pause'] = (plan.engine == 'isaac' and doc.spec.stage in ('annotation','datagen','simulation_evaluation')
+        state['vector_pause'] = (plan.engine == 'isaac' and STAGE_SPECS[doc.spec.stage].vector_pause
                                  and doc.spec.execution.get('env_num', doc.spec.execution.get('num_envs', 1)) > 1)
         if request.request.expected_prepared_sha256 is not None and request.request.expected_prepared_sha256!=plan.sha256:_fail('INPUT_CHANGED','prepared','validated plan/input identities changed')
         with (root/'recipe.yaml').open('xb') as f:f.write(doc.raw);f.flush();os.fsync(f.fileno())
@@ -343,8 +334,10 @@ def _execute(request,*,_runner,runtime):
 
 
 def _parallel_mujoco(recipe):
-    return (sys.platform=='linux' and recipe is not None and recipe.engine=='mujoco'
-            and recipe.stage in ('source','annotation','datagen','simulation_evaluation')
+    if sys.platform != 'linux' or recipe is None or recipe.engine != 'mujoco':
+        return False
+    stage_spec = STAGE_SPECS.get(recipe.stage)
+    return (stage_spec is not None and stage_spec.native_mode == 'physics'
             and recipe.execution.get('env_num',recipe.execution.get('num_envs',1))>1)
 
 

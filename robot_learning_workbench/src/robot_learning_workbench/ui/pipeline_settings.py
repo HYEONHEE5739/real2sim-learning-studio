@@ -4,22 +4,24 @@ import yaml
 from PyQt6.QtCore import Qt,pyqtSignal,QProcess
 from PyQt6.QtWidgets import QWidget,QVBoxLayout,QGridLayout,QLabel,QPushButton,QLineEdit,QFileDialog,QComboBox,QDialog
 from .recipe_editor import RecipeEditorDialog
-from .pipeline_scripts import default_script,rebase_paths,with_recipe_guide
+from .pipeline_scripts import DEFAULT_DECISION_FUNCTIONS, default_script, rebase_paths, with_recipe_guide
 from .jobs import BackendJob
 from .view import update_scene_revisions
 from ..recipe_editing import declared_scene_selection
+from ..recipe import STAGE_SPECS
 
 
-SCENE_STAGES = ('annotation', 'datagen', 'simulation_evaluation', 'real_evaluation')
-
-
-SELECTORS={
-    'annotation':('dataset',),'datagen':('dataset',),
-    'train':('dataset','training_config','policy','checkpoint'),
-    'simulation_evaluation':('policy',),'offline_validation':('dataset','policy'),
-    'hub_download':(),'hub_upload':('artifact',),
-    'real_evaluation':('policy','scene','device_profile','calibration_profile','camera_config'),
+SELECTORS = {
+    'annotation': ('dataset',),
+    'datagen': ('dataset',),
+    'train': ('dataset', 'training_config', 'policy', 'checkpoint'),
+    'simulation_evaluation': ('policy',),
+    'offline_validation': ('dataset', 'policy'),
+    'hub_download': (),
+    'hub_upload': ('artifact',),
+    'real_evaluation': ('policy', 'scene', 'device_profile', 'calibration_profile', 'camera_config'),
 }
+SCENE_STAGES = tuple(stage for stage in SELECTORS if STAGE_SPECS[stage].scene_binding)
 LABELS={'dataset':'입력 Dataset','training_config':'공식 Training JSON','policy':'Policy / Checkpoint','scene':'Scene Package (scene.json)',
         'checkpoint':'Resume Checkpoint · 선택','artifact':'업로드할 Dataset / Policy',
         'device_profile':'Follower 장치 Profile','calibration_profile':'Precision Profile','camera_config':'Camera 설정'}
@@ -32,10 +34,11 @@ class PipelineSettings(QWidget):
 
     def __init__(self,stage,python,workspace,engine,parent=None):
         super().__init__(parent);self.stage=stage;self.python=python;self.workspace=Path(workspace).resolve();self.engine=engine
+        self.stage_spec = STAGE_SPECS[stage]
         self.directory=self.workspace/'scripts'/stage;self.version=0;self.syncing=False;self.invalid_selection=False;self.query_version=None;self.query_operation=None
         box=QVBoxLayout(self);box.setContentsMargins(12,12,12,12);box.addWidget(QLabel('실행 설정'))
         self.scene=None;self.scene_rows=[]
-        if stage in SCENE_STAGES:
+        if self.stage_spec.scene_binding:
             self.scene=QComboBox();self.scene.addItem('Scene 선택',None);box.addWidget(self.scene)
             self.scene.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
             browse=QPushButton('폴더 선택');box.addWidget(browse);browse.clicked.connect(self.choose_scene);self.scene.currentIndexChanged.connect(self.select_scene)
@@ -54,9 +57,9 @@ class PipelineSettings(QWidget):
         for index,key in enumerate(SELECTORS[stage]):
             button=QPushButton(LABELS[key]);button.clicked.connect(lambda _,k=key:self.choose_input(k));inputs.addWidget(button,index,0);self.selectors[key]=button
         fields = ()
-        if stage in ('hub_download','hub_upload'):
+        if self.stage_spec.hub_transfer:
             fields = (('inputs','repo_id','Repo ID'),('inputs','revision','Revision'))
-        elif stage in ('simulation_evaluation','real_evaluation'):
+        elif stage in ('simulation_evaluation', 'real_evaluation'):
             fields = (('execution','task_instruction','작업 문장'),)
         self.form_fields = {}
         for section,key,title in fields:
@@ -77,7 +80,7 @@ class PipelineSettings(QWidget):
         self.load_button=QPushButton('Recipe 불러오기');box.addWidget(self.load_button);self.load_button.clicked.connect(self.choose_script)
         self.script_path=QLineEdit();self.script_path.setReadOnly(True);self.script_path.setPlaceholderText('아직 저장하지 않은 Script');box.addWidget(self.script_path)
         placement = None
-        if stage in ('datagen','simulation_evaluation'):
+        if self.stage_spec.allows_objects:
             from .placement_editor import open_placement
             placement = lambda: open_placement(self, python, self.base())
             button = QPushButton('3D 물체 배치')
@@ -179,7 +182,7 @@ class PipelineSettings(QWidget):
             self.query_operation='scenes';self.query_version=self.version;self.query.start('pipeline_scenes',workspace=str(self.workspace))
 
     def engine_changed(self,*_):
-        if self.syncing or self.stage not in ('annotation','datagen','simulation_evaluation'):return
+        if self.syncing or not self.stage_spec.requires_engine:return
         try:
             engine = self.engine.currentText()
             row = self.selected_revision()
@@ -208,13 +211,13 @@ class PipelineSettings(QWidget):
     def set_engine_config(self, inputs, row, engine):
         key = 'isaac' if engine == 'isaaclab' else engine
         config = row['engine_config'].get(key)
-        if config and self.stage not in ('datagen', 'real_evaluation'):
+        if config and self.stage_spec.scene_binding == 'registered' and self.stage_spec.requires_engine:
             inputs['engine_config'] = config
         else:
             inputs.pop('engine_config', None)
 
     def use_revision(self, row):
-        if self.stage != 'real_evaluation' and self.engine.currentText() not in ('mujoco', 'isaaclab'):
+        if self.stage_spec.requires_engine and self.engine.currentText() not in ('mujoco', 'isaaclab'):
             self.refresh_labels()
             self.error.emit('YAML의 engine을 mujoco 또는 isaaclab으로 지정하세요.')
             return
@@ -290,7 +293,7 @@ class PipelineSettings(QWidget):
     def choose_input(self,key):
         from .paths import input_directory
         if self.query.process.state()!=QProcess.ProcessState.NotRunning:self.error.emit('입력 목록을 읽은 뒤 다시 선택하세요.');return
-        if key=='dataset'and self.stage in ('annotation','datagen'):
+        if key == 'dataset' and self.stage_spec.dataset_format == 'replay':
             from .dataset_input import DatasetInputDialog
             dialog=DatasetInputDialog(self.python,self.workspace,self.stage,self)
             try:
@@ -302,7 +305,7 @@ class PipelineSettings(QWidget):
         else:value,_=QFileDialog.getOpenFileName(self,LABELS[key],str(self.workspace),'JSON / YAML (*.json *.yaml *.yml)')
         if not value:return
         try:
-            if key=='dataset'and self.stage in ('annotation','datagen'):
+            if key == 'dataset' and self.stage_spec.dataset_format == 'replay':
                 def edit(data):
                     data.setdefault('inputs',{}).update(dataset=value,scene='');data['inputs'].pop('engine_config',None)
                     data['inputs'].pop('scene_revision',None)
@@ -315,7 +318,7 @@ class PipelineSettings(QWidget):
                     self.change_scene_path(value)
             else:self.set_inputs({key:value})
         except Exception as error:self.error.emit('YAML을 먼저 수정하세요: '+str(error));return
-        if key=='dataset'and self.stage in ('annotation','datagen'):
+        if key == 'dataset' and self.stage_spec.dataset_format == 'replay':
             self.query_version=self.version;self.query_operation='dataset';self.query.start('pipeline_dataset',workspace=str(self.workspace),path=value,stage=self.stage)
 
     def received(self,response):
@@ -332,7 +335,7 @@ class PipelineSettings(QWidget):
         self.request_task()
 
     def request_task(self):
-        if self.stage not in ('annotation','datagen','simulation_evaluation'):return
+        if not self.stage_spec.decision_role:return
         if not self.task_modules:return
         if self.task_query.process.state()!=QProcess.ProcessState.NotRunning:
             self.task_pending=True;return
@@ -357,10 +360,10 @@ class PipelineSettings(QWidget):
         if result['status']=='NO_TASK':return
         if result['status']!='CONFIGURED':
             self.error.emit('Scene 작업에 추가 구현이 필요합니다: '+'; '.join(result['needs']));return
-        data=self.editor.data();role='success' if self.stage=='simulation_evaluation' else 'acceptance'
+        data = self.editor.data()
+        role = self.stage_spec.decision_role
+        default_name = DEFAULT_DECISION_FUNCTIONS[self.stage]
         current=data.get('functions',{});params=current.get(role,{}).get('params',{})
-        default_name={'annotation':'pick_place.annotation','datagen':'pick_place.v8_datagen',
-                      'simulation_evaluation':'pick_place.v8_evaluation'}[self.stage]
         blank=not current or (set(current)=={role} and current[role].get('function')==default_name
                               and params=={'object':'','target':''})
         if not blank:return

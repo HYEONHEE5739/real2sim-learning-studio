@@ -114,16 +114,26 @@ p.cancel_run();p.job_finished({'ok':False,'error':{'message':'controlled start f
 def test_window_close_remembers_stop_before_a_handle_exists(tmp_path):
     qt('''
 from types import SimpleNamespace
-from unittest.mock import patch
-from PyQt6.QtWidgets import QApplication
+from unittest.mock import Mock
+from PyQt6.QtWidgets import QApplication, QMainWindow, QWidget
 from robot_learning_workbench.ui.workflow import WorkflowPage
 from robot_learning_workbench.ui.app import Window
 app=QApplication([]);p=WorkflowPage('offline_validation','/no/worker','modules');p.timer.stop()
 p.operation='start';p.busy=True
 capture=SimpleNamespace(active=lambda:False,after_materials_save=None)
-owner=SimpleNamespace(workflows={'validation':p},sessions={'capture':capture},closing=False,close=lambda:None,statusBar=lambda:SimpleNamespace(showMessage=lambda text:None))
-event=SimpleNamespace(ignore=lambda:None)
-with patch('robot_learning_workbench.ui.app.QTimer.singleShot'):Window.closeEvent(owner,event)
+owner = QMainWindow()
+owner.setCentralWidget(QWidget())
+owner.workflows = {'validation': p}
+owner.sessions = {'capture': capture, 'real_sim': SimpleNamespace(active=lambda: False, catalog_timer=Mock())}
+owner.curation = SimpleNamespace(close_review=Mock())
+owner.closing = False
+owner.close_timeout_s = Window.close_timeout_s
+owner.close_timer = Mock()
+owner.wait_to_close = Window.wait_to_close.__get__(owner)
+event = Mock()
+Window.closeEvent(owner, event)
+event.ignore.assert_called_once()
+owner.close_timer.start.assert_called_once_with(100)
 assert p.stop_requested and p.handle is None
 p.job_finished({'ok':False,'error':{'message':'controlled failure'}});p.close()
 ''',tmp_path)

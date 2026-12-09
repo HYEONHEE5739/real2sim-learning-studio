@@ -10,14 +10,25 @@ def qt(code,tmp_path):
     assert result.returncode==0,result.stdout+result.stderr
 
 
-@pytest.mark.parametrize('stage',['annotation','datagen','train','simulation_evaluation','offline_validation','hub_download','hub_upload','real_evaluation'])
-def test_default_scripts_follow_existing_recipe_schema(tmp_path,stage):
+@pytest.mark.parametrize('stage,group,inputs', [
+    ('annotation', 'annotation', ('dataset', 'scene')),
+    ('datagen', 'datagen', ('dataset', 'scene')),
+    ('train', 'policy', ('dataset', 'training_config')),
+    ('simulation_evaluation', 'evaluation', ('scene', 'engine_config', 'policy')),
+    ('offline_validation', 'evaluation', ('dataset', 'policy')),
+    ('hub_download', 'dataset', ('repo_id', 'revision')),
+    ('hub_upload', 'dataset', ('artifact', 'repo_id', 'revision')),
+    ('real_evaluation', 'evaluation', ('policy', 'scene', 'device_profile', 'calibration_profile', 'camera_config')),
+])
+def test_default_scripts_follow_existing_recipe_schema(tmp_path,stage,group,inputs):
     from robot_learning_workbench.ui.pipeline_scripts import default_script
     from robot_learning_workbench.recipe import read_recipe
     text=default_script(stage,tmp_path,'mujoco');data=yaml.safe_load(text)
     assert text.splitlines()[0].startswith('# ')
     assert text.splitlines()[0].endswith('사용 안내')
     assert text.index('output.directory') < text.index('schema_version: 1')
+    assert tuple(data['inputs']) == inputs
+    assert Path(data['output']['directory']) == tmp_path/group/(stage+'_001')
     for key,value in data['inputs'].items():
         if not value:data['inputs'][key]='owner/repo'if key=='repo_id'else'/explicit/'+key
     if stage=='hub_upload':data['execution']['parent_commit']='0'*40

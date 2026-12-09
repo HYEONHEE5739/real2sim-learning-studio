@@ -5,10 +5,17 @@ import os
 import sys
 import time
 
-GROUPS={'teleoperation':'source','scene':'scenes','source':'source','annotation':'annotation','datagen':'datagen',
-        'curation':'curation','convert':'dataset','merge':'dataset','train':'policy',
-        'simulation_evaluation':'evaluation','offline_validation':'evaluation','real_evaluation':'evaluation',
-        'capture':'evaluation','precision_calibration':'evaluation','real_sim':'evaluation'}
+# Default locations offered by Studio. Saved Recipes supply their own output path.
+GROUPS = {
+    'teleoperation': 'source', 'scene': 'scenes', 'source': 'source', 'annotation': 'annotation',
+    'datagen': 'datagen', 'curation': 'curation', 'convert': 'dataset', 'merge': 'dataset', 'train': 'policy',
+    'simulation_evaluation': 'evaluation', 'offline_validation': 'evaluation', 'real_evaluation': 'evaluation',
+    'capture': 'evaluation', 'precision_calibration': 'evaluation', 'real_sim': 'evaluation',
+}
+
+_INPUT_GROUPS = {'policy': 'policy', 'checkpoint': 'policy', 'scene': 'scenes',
+                 'dataset': 'dataset', 'artifact': 'dataset'}
+_DATASET_PICKER_GROUPS = {'annotation': 'source', 'datagen': 'annotation'}
 
 
 def output_path(workspace,stage,name=None):
@@ -16,6 +23,16 @@ def output_path(workspace,stage,name=None):
     group=GROUPS[stage];name=name or numbered_path(Path(workspace)/group,stage).name
     if not isinstance(name,str) or not name.strip() or name in ('.','..') or Path(name).name!=name or '/' in name or '\\' in name:raise ValueError('One explicit Run name required')
     return Path(workspace).resolve()/group/name
+
+
+def recipe_output_path(workspace, stage):
+    from scene_contract.naming import numbered_path
+
+    if stage == 'source':
+        return numbered_path(Path(workspace) / GROUPS[stage], 'demo')
+    if stage in ('hub_download', 'hub_upload'):
+        return numbered_path(Path(workspace) / 'dataset', stage)
+    return output_path(workspace, stage)
 
 
 def save_session_recipe(directory, prefix, recipe):
@@ -46,7 +63,9 @@ def save_session_recipe(directory, prefix, recipe):
 
 
 def input_directory(workspace,stage,key):
-    group='policy' if key in ('policy','checkpoint') else 'scenes' if key=='scene' else 'source' if key=='dataset' and stage=='annotation' else 'annotation' if key=='dataset' and stage=='datagen' else 'dataset' if key in ('dataset','artifact') else None
+    group = _INPUT_GROUPS.get(key)
+    if key == 'dataset':
+        group = _DATASET_PICKER_GROUPS.get(stage, group)
     return Path(workspace).resolve()/group if group else Path(workspace).resolve()
 
 
