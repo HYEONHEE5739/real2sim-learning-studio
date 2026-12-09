@@ -12,7 +12,7 @@ def scene_task(path,modules,stage,engine):
 
 
 def scenes(workspace, project_path=None):
-    from .session_operations import execution_scenes
+    from ..scene_preparation import execution_scenes
 
     return {'scenes':[row for row in execution_scenes(workspace,mode='physics',project_path=project_path)['scenes']
                       if row['valid']]}

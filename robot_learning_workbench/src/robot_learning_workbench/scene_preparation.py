@@ -216,6 +216,131 @@ def exclude_input(project, item):
         project.invalidate()
 
 
+def _registered_scene_path(project, record):
+    path = record.get('path')
+    if not isinstance(path, str) or not path:
+        return None
+    try:
+        return (project.root / path / 'scene.json').resolve()
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def _read_registered_scene_metadata(scene, record):
+    """Check the index, manifest and scene metadata without reading mesh/media files."""
+    manifest = scene.parent / 'manifest.json'
+    if sha(manifest) != record['manifest_sha256']:
+        raise ValueError('Registered Manifest hash changed')
+    scene_files = [row for row in read(manifest)['files'] if row['path'] == 'scene.json']
+    if len(scene_files) != 1 or sha(scene) != scene_files[0]['sha256']:
+        raise ValueError('Registered scene.json hash changed or is missing from Manifest')
+    metadata = read(scene)
+    if any(metadata[key] != record[key] for key in ('scene_id', 'revision')):
+        raise ValueError('Registered Scene identity changed')
+    return metadata
+
+
+def _catalog_engine_profiles(project, record, engines, mode):
+    profiles = {}
+    reason = None
+    for engine in engines:
+        try:
+            relative = record.get('engine_profiles', {}).get(engine, {}).get(mode)
+            if relative is None:
+                continue
+            path = (project.root / relative).resolve()
+            if not path.is_relative_to(project.root):
+                raise ValueError('Native settings outside Project')
+            settings = read(path)
+            if settings['render_type'] != 'native' or settings['simulation_mode'] != mode or any(
+                settings['scene_identity'][key] != record[key]
+                for key in ('scene_id', 'revision', 'manifest_sha256')
+            ):
+                raise ValueError('Native settings identity changed')
+            profiles[engine] = relative if mode == 'pose' else str(path)
+        except FileNotFoundError:
+            reason = f'{engine}: Native 실행 설정 누락'
+        except (*CATALOG_ERRORS, RuntimeError) as error:
+            reason = f'{engine}: {error}'
+    if not profiles and reason is None:
+        readiness = record.get('execution_readiness') or {}
+        needs = [
+            note for status in readiness.values() for note in status.get('needs', [])
+            if isinstance(note, str)
+        ]
+        reason = '; '.join(needs) or f'Native {mode.title()} profile required; this Package is not executable'
+    return profiles, reason
+
+
+def execution_scenes(workspace, *, mode='pose', project_path=None):
+    """List registered Native revisions for the requested mode without a full asset scan."""
+    import time
+
+    begin = time.monotonic_ns()
+    projects = (
+        catalog_projects(workspace) if project_path is None
+        else (Project(project_path, read_only=True),)
+    )
+    rows = []
+    for project in projects:
+        for record in catalog_rows(project.info, 'execution_packages'):
+            try:
+                scene = _registered_scene_path(project, record)
+                if scene is None or not scene.parent.is_dir():
+                    continue
+                if mode == 'physics' and not scene.is_relative_to(project.root):
+                    continue
+                if not all(isinstance(record.get(key), str) and record[key]
+                           for key in ('scene_id', 'revision', 'manifest_sha256')):
+                    continue
+            except (*CATALOG_ERRORS, RuntimeError):
+                continue
+
+            valid = True
+            try:
+                metadata = _read_registered_scene_metadata(scene, record)
+                profiles, reason = _catalog_engine_profiles(project, record, metadata['engines'], mode)
+            except FileNotFoundError:
+                continue
+            except (*CATALOG_ERRORS, RuntimeError) as error:
+                valid, reason, profiles = False, str(error), {}
+            row = {
+                'name': project.info['name'], 'revision': record['revision'],
+                'project': str(project.root), 'project_id': project.info['id'],
+                'scene_id': record['scene_id'], 'scene': str(scene),
+                'engines': sorted(profiles), 'engine_config': profiles,
+                'manifest_sha256': record['manifest_sha256'], 'valid': valid, 'reason': reason,
+                'readiness': record.get('execution_readiness', {}),
+                'asset_integrity': 'CHECKED_AT_PREPARE',
+            }
+            if former := record.get('previous_path'):
+                row['previous_scene'] = str(project.root / former / 'scene.json')
+            rows.append(row)
+    return {'scenes': rows, 'catalog_ms': (time.monotonic_ns() - begin) / 1e6}
+
+
+def resolve_registered_pose(project, scene, engine):
+    """Bind a chosen package to its registered Pose profile before device setup."""
+    from real2sim_builder.files import relocated_export_path
+
+    scene = relocated_export_path(Path(scene).resolve()).resolve()
+    matches = [
+        record for record in catalog_rows(project.info, 'execution_packages')
+        if _registered_scene_path(project, record) == scene
+    ]
+    if len(matches) != 1:
+        raise ValueError('Choose a registered executable Scene Package')
+    record = matches[0]
+    _read_registered_scene_metadata(scene, record)
+    engine_key = 'isaac' if engine == 'isaaclab' else engine
+    settings_path = record.get('engine_profiles', {}).get(engine_key, {}).get('pose')
+    if engine_key not in ('isaac', 'mujoco') or not settings_path:
+        needs = record.get('execution_readiness', {}).get(engine_key, {}).get('needs', [])
+        raise ValueError(f'Native Pose is unavailable for {engine_key}: ' +
+                         '; '.join(needs or ['No registered Native Pose profile']))
+    return scene, settings_path
+
+
 def scene_registration(project, revision=None):
     records=project.info.get('execution_packages',[])
     if not records:raise ValueError('선택한 Scene에 이 엔진의 실행 Package가 등록되지 않았습니다.')

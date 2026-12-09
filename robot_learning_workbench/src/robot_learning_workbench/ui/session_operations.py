@@ -1,6 +1,7 @@
 """Short Builder calls used by the two session screens; no device connections."""
 from pathlib import Path
 from real2sim_builder.files import CATALOG_ERRORS, catalog_mapping, catalog_rows
+from ..scene_preparation import execution_scenes as execution_scenes, resolve_registered_pose
 
 
 def saved_snapshots(project):
@@ -114,89 +115,6 @@ def save_materials(arguments):
     return result
 
 
-def _execution_metadata(project,record):
-    """Catalog integrity is limited to metadata; Prepare verifies all assets."""
-    from real2sim_builder.files import read, sha
-    scene=(project.root/record['path']/'scene.json').resolve()
-    manifest=scene.parent/'manifest.json'
-    if sha(manifest)!=record['manifest_sha256']:raise ValueError('Registered Manifest hash changed')
-    scene_files=[row for row in read(manifest)['files'] if row['path']=='scene.json']
-    if len(scene_files)!=1 or sha(scene)!=scene_files[0]['sha256']:
-        raise ValueError('Registered scene.json hash changed or is missing from Manifest')
-    metadata=read(scene)
-    if (metadata['scene_id'],metadata['revision'])!=(record['scene_id'],record['revision']):raise ValueError('Registered Scene identity changed')
-    return scene,metadata
-
-
-def _registered_scene_path(project, record):
-    path=record.get('path')
-    if not isinstance(path,str) or not path:
-        return None
-    try:
-        return (project.root/path/'scene.json').resolve()
-    except (OSError,ValueError,RuntimeError):
-        return None
-
-
-def execution_scenes(workspace, *, mode='pose', project_path=None):
-    import time
-    begin=time.monotonic_ns()
-    from ..scene_preparation import catalog_projects
-    from real2sim_builder.files import read
-
-    if project_path is None:
-        projects = catalog_projects(workspace)
-    else:
-        from real2sim_builder.project import Project
-        projects = (Project(project_path, read_only=True),)
-    rows=[]
-    for project in projects:
-        for record in catalog_rows(project.info,'execution_packages'):
-            try:
-                scene=_registered_scene_path(project,record)
-                if scene is None or not scene.parent.is_dir() or (mode=='physics' and not scene.is_relative_to(project.root)):
-                    continue
-                if not all(isinstance(record.get(k),str) and record[k] for k in ('scene_id','revision','manifest_sha256')):
-                    continue
-            except (*CATALOG_ERRORS,RuntimeError):
-                continue
-            configs={};reason=None;valid=True
-            try:
-                scene,metadata=_execution_metadata(project,record)
-                for engine in metadata['engines']:
-                    try:
-                        relative=record.get('engine_profiles',{}).get(engine,{}).get(mode)
-                        if relative is None:continue
-                        config=(project.root/relative).resolve()
-                        if not config.is_relative_to(project.root):
-                            raise ValueError('Native settings outside Project')
-                        settings=read(config)
-                        if settings['render_type']!='native' or settings['simulation_mode']!=mode or any(
-                                settings['scene_identity'][key]!=record[key] for key in ('scene_id','revision','manifest_sha256')):
-                            raise ValueError('Native settings identity changed')
-                        configs[engine]=relative if mode=='pose' else str(config)
-                    except FileNotFoundError:
-                        reason=f'{engine}: Native 실행 설정 누락'
-                    except (*CATALOG_ERRORS,RuntimeError) as error:
-                        reason=f'{engine}: {error}'
-                if not configs and reason is None:
-                    readiness=record.get('execution_readiness') or {}
-                    needs=[n for status in readiness.values() for n in status.get('needs',[]) if isinstance(n,str)]
-                    reason='; '.join(needs) or f'Native {mode.title()} profile required; this Package is not executable'
-            except FileNotFoundError:
-                continue
-            except (*CATALOG_ERRORS,RuntimeError) as error:
-                valid=False;reason=str(error);configs={}
-            rows.append({'name':project.info['name'],'revision':record['revision'],'project':str(project.root),
-                         'project_id':project.info['id'],'scene_id':record['scene_id'],'scene':str(scene),
-                         'engines':sorted(configs),'engine_config':configs,'manifest_sha256':record['manifest_sha256'],
-                         'valid':valid,'reason':reason,'readiness':record.get('execution_readiness', {}),
-                         'asset_integrity':'CHECKED_AT_PREPARE'})
-            if previous := record.get('previous_path'):
-                rows[-1]['previous_scene'] = str(project.root / previous / 'scene.json')
-    return {'scenes':rows,'catalog_ms':(time.monotonic_ns()-begin)/1e6}
-
-
 def _resolve_device_model(project, configured):
     """Recover a missing content-addressed export from the pinned rig's verified source."""
     from real2sim_builder.evidence import load_robot_rig, resolve_robot_rig_manifest
@@ -218,16 +136,10 @@ def real_sim_setup(workspace,project,scene,engine):
     import time
     begin=time.monotonic_ns()
     from real2sim_builder.project import Project
-    from real2sim_builder.files import read, relocated_export_path
+    from real2sim_builder.files import read
     from ..robot.registration import bound_configuration
-    project=Project(project,read_only=True);scene=relocated_export_path(Path(scene).resolve()).resolve();engine_key='isaac'if engine=='isaaclab'else engine
-    matches=[r for r in catalog_rows(project.info,'execution_packages') if _registered_scene_path(project,r)==scene]
-    if len(matches)!=1:raise ValueError('Choose a registered executable Scene Package')
-    registered=matches[0];_execution_metadata(project,registered)
-    settings_path=registered.get('engine_profiles',{}).get(engine_key,{}).get('pose')
-    if engine_key not in('isaac','mujoco')or not settings_path:
-        needs=registered.get('execution_readiness',{}).get(engine_key,{}).get('needs',[])
-        raise ValueError('Native Pose is unavailable for '+engine_key+': '+'; '.join(needs or ['No registered Native Pose profile']))
+    project = Project(project, read_only=True)
+    scene, settings_path = resolve_registered_pose(project, scene, engine)
     config=bound_configuration(project.root,workspace)
     if config is None:raise ValueError('장치 구성이 없습니다. Scene Prepare의 장치 설정을 먼저 저장하세요.')
     data=read(config);keys=('device_profile','calibration_profile','leader_device_profile','leader_calibration_profile','camera_config','robot_model','source_robot_model');inputs={k:str((config.parent/v).resolve())for k,v in data['inputs'].items()if k in keys}
