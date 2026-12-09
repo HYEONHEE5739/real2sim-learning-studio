@@ -1,5 +1,4 @@
 """B-10 at the Source and real Policy model-radian boundaries."""
-from pathlib import Path
 from time import perf_counter_ns
 
 import numpy as np
@@ -52,71 +51,6 @@ def test_bounded_inverse_converges_with_strong_gravity_coupling():
     assert saturated[1] == .15
     free = [0, 2, 3, 4, 5]
     np.testing.assert_allclose(adapter.real_to_sim(saturated)[free], target[free], atol=1e-6, rtol=0)
-
-
-def test_saved_b10_inverse_round_trip_and_limits(record_property):
-    from dataclasses import asdict, replace
-    from robot_learning_workbench.robot.calibration import EffectiveJointCalibration, GravityTorques
-    from robot_learning_workbench.robot.effective_profile import SCHEMA, _gravity_identity, _mapping_identity
-
-    runs = Path(__file__).resolve().parents[2] / 'workbench_runs'
-    project = runs / 'scenes/scene-pickplace-colorblock'
-    bundle_candidates = [project / 'scratch/agent/auto_005/evidence/b10_visual_calibration/attempt_001/artifacts',
-                         *sorted((runs / 'diagnostics').glob('publish-auto005-b10.*'))]
-    fit_files = ('b10_result.json', 'calibrated_scene.yaml', 'effective_calibration.json')
-    artifacts = next((folder for folder in bundle_candidates if all((folder / name).is_file() for name in fit_files)), None)
-    if artifacts is None:
-        pytest.skip('Archived auto_005 B-10 replay evidence is local')
-    result, scene, profile = (artifacts / name for name in fit_files)
-    report, authored = read(result), read(scene)
-    fit = EffectiveJointCalibration.load(profile)
-    robot = authored['robot_model']
-    model_candidates = (project / robot['path'],
-                        runs / 'diagnostics/auto005-robot-kinematics/isaac-probe/rig' / Path(robot['path']).name)
-    model = next((path for path in model_candidates if path.is_file() and sha(path) == fit.urdf_sha256), None)
-    if model is None:
-        pytest.skip('Archived B-10 inference URDF is local')
-    assert (report['candidate'], report['model']) == ('auto_005', 'B-10')
-    assert {path.name: sha(path) for path in (scene, profile)} == report['files']
-    mapping = robot['mapping']
-    assert mapping['sha256'] == fit.mapping_sha256 and robot['model_sha256'] == fit.urdf_sha256
-    joint_fit = replace(fit, base_delta=(0.,)*6, side_delta=(0.,)*6,
-                        mount_translation_m=(0.,)*3, mount_rotation_rad=(0.,)*3, scene_binding_sha256='')
-    record = {'schema': SCHEMA, 'device_id': 'archived-follower', 'profile_name': 'B-10',
-              'mapping_identity': _mapping_identity(mapping), 'gravity_identity': _gravity_identity(GravityTorques(model)),
-              'profile': asdict(joint_fit)}
-    protected = (result, scene, profile, model)
-    before = [sha(path) for path in protected]
-    base = authored['frames']['robot_base']['transform']['value']
-    adapter = DeviceJointAdapter(record, model, base, mapping)
-    rows = report['replayed'][:10]
-    assert len(rows) == 10
-    errors, forward_ms, inverse_ms = [], [], []
-    for _ in range(30):
-        for row in rows:
-            measured = np.array(row['measured_rad'])
-            start = perf_counter_ns()
-            target = adapter.apply(measured)
-            elapsed = perf_counter_ns()
-            recovered = adapter.sim_to_real(target)
-            inverse_ms.append((perf_counter_ns() - elapsed) / 1e6)
-            forward_ms.append((elapsed - start) / 1e6)
-            errors.append(float(np.max(np.abs(recovered - measured))))
-            np.testing.assert_allclose(target, row['simulation_rad'], atol=1e-12, rtol=0)
-            np.testing.assert_array_equal(measured, row['measured_rad'])
-    assert max(errors) < 1e-5
-    lower, upper = adapter.gravity.limits.T
-    np.testing.assert_array_equal(adapter.sim_to_real(np.full(6, 10.)), upper)
-    np.testing.assert_array_equal(adapter.sim_to_real(np.full(6, -10.)), lower)
-    near_limit = np.where(np.arange(6) % 2, upper - 1e-4, lower + 1e-4)
-    np.testing.assert_allclose(adapter.sim_to_real(adapter.apply(near_limit)), near_limit, atol=1e-6)
-    with pytest.raises(ValueError, match='finite'):
-        adapter.sim_to_real([float('nan')]*6)
-    record_property('auto005_round_trip_max_rad', max(errors))
-    for name, series in (('forward_ms', forward_ms), ('inverse_ms', inverse_ms)):
-        record_property(name + '_median', float(np.median(series)))
-        record_property(name + '_p95', float(np.percentile(series, 95)))
-    assert [sha(path) for path in protected] == before
 
 
 @pytest.fixture

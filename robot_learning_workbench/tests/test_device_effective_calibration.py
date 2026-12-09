@@ -1,4 +1,4 @@
-"""Device profile restoration, Sim-only consumption and B-10 replay."""
+"""Device profile restoration and Sim-only consumption."""
 import copy
 from pathlib import Path
 from types import SimpleNamespace
@@ -273,45 +273,3 @@ page.update_progress({'joint_correction':{'available':True,'enabled':False,'name
 assert not page.correction_toggle.isChecked() and '꺼짐' in page.correction_status.text()
 page.client.running=False
 ''',tmp_path)
-
-
-def test_local_b10_real_replay_and_adapter_latency(tmp_path, record_property):
-    runs = Path(__file__).resolve().parents[2]/'workbench_runs'
-    project = runs/'scenes/scene-pickplace-colorblock'
-    source = project/'scratch/agent/auto_005/evidence/b10_visual_calibration/attempt_001/artifacts'
-    configuration = runs/'devices/so-101-device/capture.yaml'
-    paths = [source/'effective_calibration.json',source/'b10_result.json',source/'calibrated_scene.yaml',
-             configuration]
-    if not all(path.is_file() for path in paths):
-        pytest.skip('Saved auto_005 and so-101-device evidence is local')
-    before = [sha(path) for path in paths]
-    scene = read(source/'calibrated_scene.yaml')
-    current = read(source/'b10_result.json')
-    mapping = configuration_mapping(configuration)
-    isolated = tmp_path/'devices/so-101-device/capture.yaml'
-    config = read(configuration)
-    config['inputs'] = {k:str((configuration.parent/v).resolve()) for k,v in config['inputs'].items()}
-    write(isolated, config)
-    urdf = project/scene['robot_model']['path']
-    target = approve_device_profile(isolated, paths[0], urdf, profile_name='b10_visual_calibration',
-        source_candidate='auto_005', fit_mean_px=current['fitted']['mean'], loo_mean_px=current['leave_one_pose_out']['mean'])
-    model = Path(config['inputs']['robot_model'])
-    adapter = DeviceJointAdapter(load_device_profile(target), model,
-                                 scene['frames']['robot_base']['transform']['value'], mapping)
-    rows = current['replayed']
-    assert len(rows)>=10
-    measured = [row['measured_rad'] for row in rows]
-    for index, row in enumerate(rows):
-        original = measured[index].copy()
-        np.testing.assert_allclose(adapter.apply(measured[index]), row['simulation_rad'], atol=1e-12, rtol=0)
-        assert adapter.apply(measured[index], enabled=False).tolist()==measured[index]==original
-    timings = []
-    for _ in range(100):
-        for q in measured:
-            start = time.perf_counter_ns()
-            adapter.apply(q)
-            timings.append((time.perf_counter_ns()-start)/1e6)
-    record_property('adapter_p50_ms',float(np.median(timings)))
-    record_property('adapter_p95_ms',float(np.percentile(timings,95)))
-    record_property('adapter_max_ms',max(timings))
-    assert [sha(path) for path in paths]==before

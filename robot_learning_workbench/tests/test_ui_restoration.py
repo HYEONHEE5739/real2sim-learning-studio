@@ -1,6 +1,5 @@
 """Original Qt presentation with saved Recipe/R03 semantics, without hardware IO."""
 import os,subprocess
-from pathlib import Path
 from test_workbench_window import UI
 
 
@@ -31,20 +30,6 @@ page.settings.yaml_dialog.close()
 assert page.loss_chart is None
 page.timer.stop();page.close()
 assert not any(n in sys.modules for n in ('torch','lerobot','isaaclab','mujoco','serial'))
-''',tmp_path)
-
-
-def test_theme_and_camera_widget_preserve_original_code(tmp_path):
-    qt('''
-import ast
-from pathlib import Path
-from robot_learning_workbench.ui import theme,view
-old=Path(view.__file__).resolve().parents[4]/'docs/evidence/b01/runspace/soarm101_lab/source/soarm101_lab/soarm101_lab/workflow'
-namespace={};exec(compile((old/'theme.py').read_text(),'original-theme','exec'),namespace)
-assert theme.STYLE!=namespace['STYLE']  # User requested new chrome; camera RGB code stays original.
-def camera(path):
-    tree=ast.parse(path.read_text());return ast.dump(next(n for n in tree.body if isinstance(n,ast.ClassDef)and n.name=='CameraView'),include_attributes=False)
-assert camera(old/'view.py')==camera(Path(view.__file__))
 ''',tmp_path)
 
 

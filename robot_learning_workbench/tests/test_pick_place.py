@@ -1,27 +1,38 @@
-"""Offline T02 contracts, using immutable B01 inputs; no engine/device execution."""
+"""Offline grasp and placement contracts without engine or device execution."""
 import json
 from pathlib import Path
 import numpy as np
 import pytest
 from robot_learning_workbench.tasks.pick_place import StableGrasp
 
-ROOT=Path(__file__).resolve().parents[2]
-B01=ROOT/'docs/evidence/b01'
-BOUNDARY=json.loads((B01/'boundary-fixtures.json').read_text())
+ROOT = Path(__file__).resolve().parents[2]
 
-@pytest.mark.parametrize('case',BOUNDARY['grasp'])
-def test_b01_all_stable_grasp_rows_and_latch(case):
-    expected=BOUNDARY['grasp'][case]
-    dt={'hold_below':.05-1e-8,'hold_above':.05+1e-8}.get(case,.05)  # B01 boundary harness inputs
-    tracker=StableGrasp(dt,[.024]*3)
-    for row in expected['rows']:
-        assert tracker.observe(*row['input'])==row['result']
-        assert tracker.details==row['details']
-        assert len(tracker.samples)==row['window_samples']
-    details=tracker.details.copy()
-    assert tracker.observe(4,[1,0,0],[1,0,0,0],[0,0,0],[0,0,0],False,False)==expected['duplicate_tick_result']
-    assert tracker.details==details
-    assert tracker.observe(5,[0,0,0],[1,0,0,0],[0,0,0],[0,0,0],False,False)==expected['after_contact_loss_latched']
+@pytest.mark.parametrize(('gate', 'value', 'completed'), [
+    ('contact', False, False), ('motion', 0., False),
+    ('motion', .005 - 1e-10, False), ('motion', .005, True), ('motion', .005 + 1e-10, True),
+    ('drift', .006 - 1e-10, True), ('drift', .006, True), ('drift', .006 + 1e-10, False),
+    ('angle', 10. - 1e-7, True), ('angle', 10., True), ('angle', 10. + 1e-7, False),
+    ('period', .05 - 1e-8, False), ('period', .05, True), ('period', .05 + 1e-8, True),
+])
+def test_stable_grasp_boundaries_and_latch(gate, value, completed):
+    tracker = StableGrasp(value if gate == 'period' else .05, [.024] * 3)
+    right = value if gate == 'contact' else True
+    for tick in range(5):
+        motion = (value if gate == 'motion' else .008) * tick / 4
+        drift = value if gate == 'drift' and tick == 4 else 0.
+        half_angle = np.deg2rad(value / 2) if gate == 'angle' and tick == 4 else 0.
+        result = tracker.observe(
+            tick, [drift, 0, .02], [np.cos(half_angle), 0, 0, np.sin(half_angle)],
+            [motion, 0, 0], [motion, 0, .02], True, right,
+        )
+        assert result is (completed and tick == 4)
+    assert tracker.details['stable'] is completed
+    details = tracker.details.copy()
+    lost_contact = ([1, 0, 0], [1, 0, 0, 0], [0, 0, 0], [0, 0, 0], False, False)
+    assert tracker.observe(4, *lost_contact) is completed
+    assert tracker.details == details
+    assert tracker.observe(5, *lost_contact) is completed
+    assert not tracker.samples
 
 
 def feed(t,i):
@@ -52,21 +63,33 @@ def test_window_owns_copies_and_size_does_not_change_detection():
 
 from robot_learning_workbench.tasks.pick_place import PlacementGeometry, numpy_corners, placement_details
 
-PROFILE=json.loads((B01/'runspace/soarm101_lab/outputs/real2sim/environments/scene2_builder/v8/profile.json').read_text())
-CUP=PROFILE['objects']['cup_a_visual']
-GEOMETRY=PlacementGeometry(tuple(PROFILE['objects']['cube_red']['dimensions_m']),tuple(CUP['dimensions_m']),CUP['wall_m'],CUP['bottom_diameter_m'])
+GEOMETRY = PlacementGeometry((.024,) * 3, (.10, .10, .10), .002, .08)
 
-@pytest.mark.parametrize('row',BOUNDARY['placement'],ids=lambda row:row['case'])
-def test_b01_placement_snapshots(row):
-    # Use the captured fixed target, not the cube after its quaternion round-trip.
-    trace=(json.loads(line) for line in (B01/'runs/annotation_mujoco_A/trace.jsonl').open())
-    target=np.array(next(row for row in trace if row['event']=='reset')['result']['object_poses']['cup_a']['values'])
-    points=numpy_corners(np.array(row['actual_object_pose']),target,GEOMETRY.object_dimensions_m)
-    actual=placement_details(points,np.array([row['requested_speed'],0.,0.]),GEOMETRY)
-    for key in ('height_ok','wall_ok','speed_ok','success'):
-        assert actual[key]==row['result'][key]
-    assert actual['speed_m_s']==row['result']['speed_m_s']
-    assert actual['radial_excess_m']==row['result']['radial_excess_m']
+@pytest.mark.parametrize('delta', [-1e-9, 0., 1e-9])
+def test_tapered_cup_placement_checks_floor_rim_wall_and_speed(delta):
+    points = numpy_corners(np.eye(4), np.eye(4), GEOMETRY.object_dimensions_m)
+    for gate, axis, corner, boundary, accepts in (
+        ('height_ok', 2, 0, -.05 + .002 - .002, delta > 0),
+        ('height_ok', 2, 1, .05, delta < 0),
+        ('wall_ok', 0, 1, .043 + .001, delta <= 0),
+    ):
+        candidate = points.copy()
+        # At mid-height this taper has a 43 mm inner radius (+1 mm wall tolerance).
+        candidate[corner] = 0.
+        candidate[corner, axis] = boundary + delta
+        actual = placement_details(candidate, np.zeros(3), GEOMETRY)
+        if gate == 'wall_ok':
+            assert actual['radial_excess_m'] == pytest.approx(.001 + delta)
+            if delta == 0:
+                # A rounded nominal boundary may land one ULP outside.
+                candidate[corner, axis] = np.nextafter(boundary, 0.)
+                actual = placement_details(candidate, np.zeros(3), GEOMETRY)
+        assert actual[gate] is accepts
+        assert actual['success'] is accepts
+    speed = .03 + delta
+    actual = placement_details(points, np.array([speed, 0., 0.]), GEOMETRY)
+    assert actual['speed_m_s'] == speed
+    assert actual['success'] is (delta < 0)
 
 
 def test_region_inclusive_and_speed_strict_and_rotated_corners():

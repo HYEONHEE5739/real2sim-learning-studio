@@ -1,6 +1,5 @@
 """E05 pure planning preserves official Mimic math and v8 RNG/phase semantics."""
-import asyncio,copy,json
-from pathlib import Path
+import copy
 import numpy as np
 import pytest
 import torch
@@ -141,23 +140,37 @@ def test_nonnumeric_source_arrays_fail_at_input_boundary(bad):
     with pytest.raises(ValueError):source_pool([('a',data)],configuration('block','cup'))
 
 
-@pytest.mark.parametrize('case',['datagen_mujoco_A_valid','datagen_mujoco_B'])
-def test_actual_B01_preIK_waypoints_match_without_running_IK(case):
-    import h5py
+@pytest.mark.parametrize('grasp_tick', [12, 17])
+def test_pre_ik_waypoints_retarget_pose_and_preserve_gripper(grasp_tick):
     from robot_learning_workbench.generation import mimic as m
-    root=Path(__file__).resolve().parents[2]/'docs/evidence/b01/runs'/case
-    recipe=json.loads((root/'input-recipe.json').read_text())
-    def arrays(group):return {key:arrays(value) if isinstance(value,h5py.Group) else value[()] for key,value in group.items()}
-    with h5py.File(recipe['input'],'r') as source:
-        # B01 explicitly selected this Episode before loading the Mimic source pool.
-        source_record=source['data'][recipe['options']['episode']]
-        record={'actions':source_record['actions'][()],'obs':{'datagen_info':arrays(source_record['obs/datagen_info'])}}
-    pool=m.source_pool([(recipe['options']['episode'],record)],m.configuration('cube_red','cup_a'));stream=m.RandomStream(m.attempt_seed(recipe['options']['generation_seed'],1));boundaries=m.randomize_boundaries(pool,stream=stream)
-    with h5py.File(root/'data/dataset.hdf5','r') as saved:
-        group=saved['data/demo_0'];previous=None;eef=group['obs/datagen_info/eef_pose/tool0'][0];objects={key:value[0] for key,value in group['obs/datagen_info/object_pose'].items()}
-        for index in (0,1):
-            result=m.plan_subtask(pool,index,boundaries,eef_pose=eef,object_poses=objects,stream=stream,previous=previous)
-            np.testing.assert_array_equal(torch.stack([w.pose for w in result.waypoints]).numpy(),group['mimic_plan'][str(index)]['target_eef_pose'][()])
-            np.testing.assert_array_equal(torch.stack([w.gripper_action for w in result.waypoints]).numpy(),group['mimic_plan'][str(index)]['gripper_action'][()])
-            np.testing.assert_array_equal(np.array([w.noise for w in result.waypoints]),group['mimic_plan'][str(index)]['action_noise'][()])
-            assert result.source_index==0 and result.boundary==((0,225) if index==0 else (225,388));previous=result
+
+    record = episode(grasp=grasp_tick, offset=.125)
+    info = record['obs']['datagen_info']
+    targets = info['target_eef_pose']['tool0']
+    targets[:, 2, 3] = .125
+    gripper = record['actions'][:, -1:] = torch.arange(45, dtype=torch.float64)[:, None] / 100
+    tasks = (m.Subtask('block', 'grasp', num_interpolation_steps=0),
+             m.Subtask('cup', None, num_interpolation_steps=0))
+    pool = m.source_pool([('demo', record)], m.subtask_configuration(tasks))
+    stream = m.RandomStream(19)
+    boundaries = m.randomize_boundaries(pool, stream=stream)
+    objects = {'block': torch.eye(4), 'cup': torch.eye(4)}
+    objects['block'][1, 3] = .375
+    objects['cup'][0, 3] = .1
+
+    previous = None
+    for index, (start, end) in enumerate(((0, grasp_tick + 1), (grasp_tick + 1, 45))):
+        result = m.plan_subtask(pool, index, boundaries, eef_pose=torch.eye(4),
+                                object_poses=objects, stream=stream, previous=previous)
+        poses, commands = targets[start:end].clone(), gripper[start:end].float()
+        if index == 0:
+            poses = torch.cat([torch.eye(4)[None], poses])
+            poses[:, 1, 3] = .25
+            commands = torch.cat([commands[:1], commands])
+        else:
+            poses[:, 0, 3] -= .1
+        assert (result.source_index, result.source_episode, result.boundary) == (0, 'demo', (start, end))
+        torch.testing.assert_close(torch.stack([w.pose for w in result.waypoints]), poses, atol=1e-8, rtol=0)
+        torch.testing.assert_close(torch.stack([w.gripper_action for w in result.waypoints]), commands, atol=0, rtol=0)
+        assert all(w.noise == 0 for w in result.waypoints)
+        previous = result

@@ -10,23 +10,26 @@ ROOT=Path(__file__).resolve().parents[2]
 B01=ROOT/'docs/evidence/b01'
 W=B01/'runspace/soarm101_lab/outputs/real2sim/environments/scene2_builder/v8'
 PROFILE=json.loads((W/'profile.json').read_text());TASK=json.loads((W/'task.json').read_text())
-FIXTURE=json.loads((B01/'boundary-fixtures.json').read_text())['reset']
 SUPPORT=PROFILE['objects']['marker'];POSE=np.array(SUPPORT['T_workspace']);DIMS=SUPPORT['dimensions_m']
 SIZE=PROFILE['objects']['cube_red']['dimensions_m']
 
 
-def test_b01_uniform_three_batches_positions_and_rng_exact():
-    rng=np.random.default_rng(1047)
-    assert rng.bit_generator.state==FIXTURE['uniform']['before_rng']
-    for batch in FIXTURE['uniform']['samples']:
-        placed={};sizes={}
-        for name in TASK['dynamic']:
-            size=PROFILE['objects'][name]['dimensions_m']
-            xyz,attempts=sample_uniform_xy(POSE,DIMS,size,rng,placed,sizes,margin_m=.01,separation_m=.005,clearance_m=.003,object_id=name)
-            assert xyz.tolist()==batch['cube_positions'][name]
-            assert 1<=attempts<=1000
-            placed[name]=xyz;sizes[name]=np.array(size)
-    assert rng.bit_generator.state==FIXTURE['uniform']['after_rng']
+def test_uniform_xy_replays_seed_and_consumes_rejected_draw():
+    rng = np.random.default_rng(7)
+    reference = np.random.default_rng(7)
+    size = np.array([.04, .04, .04])
+    limit = np.array([.28, .23]) - .02 - .01
+    occupied_xy = reference.uniform(-limit, limit)
+    expected_xy = reference.uniform(-limit, limit)
+    xyz, attempts = sample_uniform_xy(
+        np.eye(4), [.56, .46, .02], size, rng,
+        {'occupied': (*occupied_xy, .033)}, {'occupied': size},
+        margin_m=.01, separation_m=.005, clearance_m=.003, object_id='block',
+    )
+    assert attempts == 2
+    np.testing.assert_array_equal(xyz[:2], expected_xy)
+    assert xyz[2] == pytest.approx(.033)
+    assert rng.bit_generator.state == reference.bit_generator.state
 
 
 def test_one_thousand_draw_exhaustion_is_structured_and_does_not_mutate_occupied():
@@ -92,19 +95,28 @@ def test_fixed_exact_xy_old_height_default_orientation_and_no_rng(scene):
     with pytest.raises(ValueError):r.pose[0,3]=99
 
 
-def test_registered_random_order_and_rng_match_b01(monkeypatch,scene):
+def test_registered_random_preserves_sampling_order_and_rng(monkeypatch, scene):
     registry=load_registry(read_module_names(ROOT/'robot_learning_workbench/task_modules.yaml'))
     fn=resolve(registry,'placement.random_xy',kind='placement',stage='source',engine='isaac').callable
-    rng=np.random.default_rng(1047)
-    monkeypatch.setattr(placement.np.random,'default_rng',lambda:rng)
-    for batch in FIXTURE['uniform']['samples']:
-        occupied={}
+    rng = np.random.default_rng(19)
+    reference = np.random.default_rng(19)
+    monkeypatch.setattr(placement.np.random, 'default_rng', lambda: rng)
+    for _ in range(3):
+        occupied, expected, sizes = {}, {}, {}
         for name in TASK['dynamic']:
             p=checked_params(registry,'placement.random_xy',{'object':name,'frame':'workspace','support':'marker_top'},kind='placement',stage='source',engine='isaac',scene=scene)
-            result=fn(request(name, occupied_poses=occupied),params=p)
-            assert result.pose[:3,3].tolist()==batch['cube_positions'][name]
-            occupied[name]=result.pose
-    assert rng.bit_generator.state==FIXTURE['uniform']['after_rng']
+            result = fn(request(name, occupied_poses=occupied), params=p)
+            size = np.array(PROFILE['objects'][name]['dimensions_m'])
+            xyz, attempts = sample_uniform_xy(
+                POSE, DIMS, size, reference, expected, sizes,
+                margin_m=.01, separation_m=.005, clearance_m=.003, object_id=name,
+            )
+            np.testing.assert_array_equal(result.pose[:3, 3], xyz)
+            assert result.attempts == attempts
+            occupied[name] = result.pose
+            expected[name] = xyz
+            sizes[name] = size
+    assert rng.bit_generator.state == reference.bit_generator.state
 
 
 @pytest.mark.parametrize('xy',[(100.,0.),(float('nan'),0.),(0.,),('x',0.)])
