@@ -17,7 +17,7 @@ from contextlib import ExitStack, contextmanager
 import numpy as np
 
 from .candidate import exclusive
-from .files import CATALOG_ERRORS, digest, read, write, sha
+from .files import checkpoint_roots, CATALOG_ERRORS, digest, read, write, sha
 from .scene import identifier, local_path, transform, value
 
 
@@ -506,8 +506,13 @@ def archive_object_asset(project, manifest, *, permanent=False):
             for name in ('candidate_scene.yaml', 'alignment_source.yaml', 'reconstruction-config.yaml',
                          'workspace/validated_scene.json', 'workspace/validations/*/draft.json',
                          'workspace/validations/*/bound_draft.json', 'workspace/validations/*/alignment_checkpoint.json',
-                         'workspace/validations/*/unresolved_alignment_draft.json', 'fitting/checkpoints/*/scene.yaml'):
+                         'workspace/validations/*/unresolved_alignment_draft.json'):
                 references.extend(candidates.glob('*/' + name))
+            for candidate in candidates.glob('*'):
+                if candidate.is_symlink() or not candidate.is_dir():
+                    continue
+                for directory in checkpoint_roots(candidate):
+                    references.extend(directory.glob('*/scene.yaml'))
             # Exported packages own their payload. Inspect actual Scene paths,
             # not provenance that names a former library origin.
             references.extend((root / 'exports').glob('*/authored_scene.json'))

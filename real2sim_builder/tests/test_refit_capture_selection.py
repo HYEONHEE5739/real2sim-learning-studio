@@ -310,6 +310,12 @@ def gui_probe(tmp_path, mode):
             from PyQt6.QtCore import Qt
             page.buttons()
             page.history_toggle.click()
+            from PyQt6.QtTest import QTest
+            for _ in range(500):
+                if not page.refit_inputs.loading:
+                    break
+                QTest.qWait(10)
+            assert page.refit_inputs.defaults, page.refit_message.text()
             for key, checkbox in page.refit_inputs.defaults.items():
                 checkbox.setCheckState(Qt.CheckState.Checked if key == rows[chosen]['id'] else Qt.CheckState.Unchecked)
             page.refit_button.click()
@@ -486,3 +492,24 @@ def test_archived_pair_blur_is_read_only_advisory(tmp_path, warnings, eligible):
     assert sample['quality']['eligible_for_calibration'] is eligible
     assert bool(sample['quality'].get('legacy_blur_rechecked')) is eligible
     assert _immutable(project) == before
+
+
+def test_refit_empty_memo_does_not_inherit_an_older_memo(tmp_path, monkeypatch):
+    from hashlib import sha256
+
+    project, _, identity, _ = _fixture(tmp_path, same_layout=True)
+    prior = 'Earlier note'
+    memo = project.root/'working/reconstruction_memo.json'
+    write(memo, {'text': prior, 'sha256': sha256(prior.encode()).hexdigest(), 'source_identity': identity})
+
+    def check_inputs(project, **options):
+        owner = Candidate(project, options['candidate'])
+        assert not (owner.root/'reconstruction_memo.json').exists()
+        assert 'reconstruction_memo' not in options['config']
+        return _agent(project, **options)
+
+    monkeypatch.setattr(automation, 'run_scene_agent', check_inputs)
+    result = automation.refit_pairs(project, candidate='no_memo', scene_state='layout_a', config={
+        'refit_capture_ids': ['capture_a'], 'refit_source_identity': identity, 'refit_memo': ''})
+    assert result['status'] == 'DRAFT_READY'
+    assert read(memo)['text'] == prior

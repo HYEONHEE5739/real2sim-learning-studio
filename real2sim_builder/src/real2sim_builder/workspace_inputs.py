@@ -4,7 +4,7 @@ from pathlib import Path
 import shutil
 
 from .editing import PROTECTED, apply
-from .files import read, sha, write
+from .files import frozen_project_path, read, sha, write
 from .object_assets import instance_operation
 from .scene import local_path
 from .submission_compiler import apply_device_side_intrinsics, owned_file
@@ -168,7 +168,7 @@ def freeze_inputs(project, seed, context, workspace, catalogue):
     from .object_assets import list_object_assets
 
     inputs = workspace / 'inputs'
-    trial = inputs / 'scenes' / 'experiment'
+    trial = frozen_project_path(inputs, new=True)
     copied = {}
     from .evidence import sdk_reference_image
     registered = project.read_evidence(resolve=False)
@@ -327,6 +327,7 @@ def freeze_inputs(project, seed, context, workspace, catalogue):
     write(inputs / 'scene.json', seed)
     exposed = {key:item for key,item in context.items() if key != 'reserved_reference_ids'}
     write(inputs / 'context.json', {**exposed, 'comparison_ids': [], 'reference_issues':optional_issues,
+          'project_path': trial.relative_to(workspace).as_posix(),
           'input_image_ids': [row['id'] for row in images], 'catalogue': catalogue,
           'references': {kind:subset.get(kind, []) for kind in ('documents','robot_inputs','videos')}})
     write(inputs / 'library.json', [

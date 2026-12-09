@@ -108,3 +108,67 @@ def test_rebuild_dashboard_from_saved_views_with_legacy_rgb_fallback(tmp_path):
     assert not (source/'previews/pose_0/overlay.png').exists()
     rebuild_index(candidate, backup_legacy=True)
     assert (root/'index.legacy.html').read_text() == 'legacy'
+
+
+def test_manifest_publication_deduplicates_valid_pngs_and_survives_interruption(tmp_path, monkeypatch):
+    import os
+
+    from real2sim_builder.files import comparison_manifest, evidence_member
+    from real2sim_builder.visual_evidence import (comparison_image, publish_comparison, publish_final_comparison,
+                                                selected_comparison)
+
+    project = Project.create(tmp_path/'scenes', 'atomic evidence')
+    owner = Candidate.create(project, 'draft')
+    first, second = (owner.root/f'workspace/validations/review_00{index}/comparison' for index in (1, 2))
+    for source in (first, second):
+        path = source/'previews/pair_x_side/diff.png'
+        path.parent.mkdir(parents=True)
+        Image.new('RGB', (8, 5), 'blue').save(path)
+    Image.new('RGB', (8, 5), 'red').save(second/'previews/pair_x_side/outline.png')
+
+    real_replace = os.replace
+    def interrupt(temp, destination):
+        if destination.parent.name == 'assets':
+            assert sha(temp) == destination.stem
+            assert not destination.exists()
+            raise InterruptedError('before publish')
+        real_replace(temp, destination)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, 'replace', interrupt)
+        with pytest.raises(InterruptedError, match='before publish'):
+            publish_comparison(owner, first)
+    assert not list((owner.root/'evidence/assets').iterdir())
+    assert not (first/'manifest.json').exists()
+    assert (first/'previews/pair_x_side/diff.png').is_file()
+
+    for source in (first, second):
+        publish_comparison(owner, source)
+        assert not (source/'previews').exists()
+
+    first_path = comparison_image(owner.root, first, 'pair_x_side', 'diff')
+    assert first_path == comparison_image(owner.root, second, 'pair_x_side', 'diff')
+    assert len(list((owner.root/'evidence/assets').glob('*.png'))) == 2
+    publish_final_comparison(owner, second)
+    assert selected_comparison(owner.root, owner.root/'fitting/final') == second
+    assert {path.name for path in (owner.root/'fitting/final').iterdir()} == {'manifest.json'}
+
+    first_path.write_bytes(b'corrupt')
+    checksum = comparison_manifest(owner.root, first)['images']['previews/pair_x_side/diff.png']
+    with pytest.raises(ValueError, match='Evidence SHA mismatch'):
+        evidence_member(owner.root, checksum)
+
+
+def test_builder_source_has_no_workbench_imports():
+    import ast
+    from pathlib import Path
+    import real2sim_builder
+
+    imports = set()
+    for path in Path(real2sim_builder.__file__).parent.rglob('*.py'):
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.ImportFrom) and node.module and not node.level:
+                imports.add(node.module)
+            elif isinstance(node, ast.Import):
+                imports.update(alias.name for alias in node.names)
+    assert not {name for name in imports if name.split('.')[0] == 'robot_learning_workbench'}

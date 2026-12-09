@@ -70,7 +70,7 @@ for _ in range(500):
 assert dialog.selection.count()==initial+6 and not button.isEnabled()
 assert {str(p.relative_to(folder)) for p in folder.rglob('*.png')} == {
     f'{camera}/{view}.png' for camera in ('side','wrist')
-    for view in ('side_by_side','overlay','difference','diff')}
+    for view in ('side_by_side','overlay','diff')}
 dialog.selection.setCurrentIndex(initial+1);app.processEvents()
 dialog.close();app.processEvents()
 assert not folder.exists()

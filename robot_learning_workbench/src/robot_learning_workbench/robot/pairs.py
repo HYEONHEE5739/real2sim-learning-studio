@@ -94,7 +94,7 @@ def render_comparisons(root,destination):
             metrics=compare(np.asarray(a.convert('RGB')),np.asarray(b.convert('RGB')),destination/camera,save_inputs=False,png_compress_level=1)
         if any(not np.isclose(metrics[k],pair['comparison'][camera][k],rtol=0,atol=1e-12)for k in metrics):
             raise ValueError('Saved comparison metrics differ from immutable source')
-        outputs.extend(str(destination/camera/(kind+'.png'))for kind in('side_by_side','overlay','difference'))
+        outputs.extend(str(destination/camera/(kind+'.png'))for kind in('side_by_side','overlay','diff'))
     atomic_json(destination/'source.json',{'pair_sha256':metadata['files']['pair.json'],'images':sources,
         'scene_identity':pair.get('scene_identity'),'measured_q_rad':pair.get('measured_q_rad'),'sim_cameras':pair.get('sim_cameras')})
     return outputs

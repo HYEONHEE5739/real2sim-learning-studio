@@ -4,9 +4,11 @@ import copy
 import html
 import shutil
 import os
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from urllib.parse import quote
-from .files import catalog_mapping,digest,path_has_symlink,read,write,sha
+from .files import (CHECKPOINT_SCHEMA, COMPARISON_SCHEMA, catalog_mapping, checkpoint_member,
+                    comparison_manifest, digest, evidence_member, evidence_path, path_has_symlink,
+                    read, write, sha)
 from .candidate import exclusive
 from .fitting_scores import compare_fitting_scores, fitting_scores
 from .scene import identifier, local_path
@@ -23,6 +25,121 @@ def run_identity(candidate):
                    sha(guide) if guide.is_file() else None])
 
 
+def _reference(candidate, path):
+    return {'path': path.relative_to(candidate).as_posix(), 'sha256': sha(path)}
+
+
+def _publish_bytes(source, target, checksum):
+    """Copy into the target filesystem and publish only verified complete bytes."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=target.parent, prefix='.evidence-', delete=False) as stream:
+        temporary = Path(stream.name)
+    try:
+        shutil.copyfile(source, temporary)
+        if sha(temporary) != checksum:
+            raise ValueError('Evidence changed during copy')
+        os.replace(temporary, target)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _image_asset(candidate, source, checksum):
+    reference = {'path': f'evidence/assets/{checksum}.png', 'sha256': checksum}
+    target = evidence_path(candidate, reference['path'])
+    if target.exists():
+        evidence_member(candidate, reference)
+    else:
+        _publish_bytes(source, target, checksum)
+    return reference
+
+
+def publish_comparison(owner, source):
+    """Give each completed Builder comparison an immutable image inventory."""
+    if not owner.info.get('evidence_layout'):
+        return
+    root = owner.root
+    source = evidence_path(root, source)
+    if comparison_manifest(root, source) is not None:
+        return
+    paths = [*source.glob('*.png'), *source.glob('previews/*/*.png')]
+    images = {}
+    for path in sorted(paths):
+        evidence_path(root, path)
+        images[path.relative_to(source).as_posix()] = _image_asset(root, path, sha(path))
+    write(source / 'manifest.json', {'schema': COMPARISON_SCHEMA, 'images': images})
+    for path in paths:
+        path.unlink()
+    for view in (source / 'previews').glob('*'):
+        if view.is_dir() and not any(view.iterdir()):
+            view.rmdir()
+    previews = source / 'previews'
+    if previews.is_dir() and not any(previews.iterdir()):
+        previews.rmdir()
+
+
+def comparison_image(candidate, source, view, kind):
+    from .files import comparison_png
+
+    manifest = comparison_manifest(candidate, source)
+    if manifest is None:
+        return comparison_png(evidence_path(candidate, source / 'previews' / view), kind)
+    reference = manifest['images'].get(f'previews/{view}/{kind}.png')
+    return evidence_member(candidate, reference) if reference else None
+
+
+def record_visual_review(owner, review, comparison, status):
+    row = {'comparison': comparison.relative_to(owner.root).as_posix(), 'status': status}
+    if comparison_manifest(owner.root, comparison) is not None:
+        row['manifest'] = _reference(owner.root, comparison / 'manifest.json')
+    write(review / 'visual_review.json', row)
+
+
+def feedback_image(work, source):
+    # The Agent receives only training previews. A separate copy prevents an
+    # Agent write from changing the host's archived evidence via a hardlink.
+    checksum = sha(source)
+    target = evidence_path(work, f'review_images/{checksum}.png')
+    if not target.exists() or sha(target) != checksum:
+        _publish_bytes(source, target, checksum)
+    return target.relative_to(work).as_posix()
+
+
+def selected_comparison(candidate, final):
+    path = evidence_path(candidate, final / 'manifest.json')
+    if not path.is_file():
+        return final
+    selection = read(path)
+    if selection['schema'] != COMPARISON_SCHEMA:
+        raise ValueError('Unknown final comparison schema')
+    return evidence_member(candidate, selection['comparison']).parent
+
+
+def publish_final_comparison(owner, source):
+    final = evidence_path(owner.root, 'fitting/final')
+    if owner.info.get('evidence_layout'):
+        publish_comparison(owner, source)
+        reference = _reference(owner.root, source / 'manifest.json')
+        owner.project.checkpoint()
+        write(final / 'manifest.json', {'schema': COMPARISON_SCHEMA, 'comparison': reference})
+        return
+    final.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=final.parent, prefix='.comparison-') as directory:
+        staged = Path(directory) / 'new'
+        backup = Path(directory + '-previous')
+        shutil.copytree(source, staged)
+        owner.project.checkpoint()
+        if final.exists():
+            final.rename(backup)
+        try:
+            staged.rename(final)
+        except OSError:
+            if backup.exists():
+                backup.rename(final)
+            raise
+        if backup.exists():
+            shutil.rmtree(backup)
+
+
 def retain_fitting(candidate,best,report):
     """Retain a valid non-regressing round and its mutable Candidate closure."""
     import shutil
@@ -36,7 +153,7 @@ def retain_fitting(candidate,best,report):
     if metrics.get('input_signature')!=signature:raise ValueError('Stale fitting checkpoint metrics')
     if best:
         previous=read(best/'manifest.json')
-        old=fitting_scores(read(best/'files/metrics.json'))
+        old = fitting_scores(read(checkpoint_member(candidate.root, best, previous, 'metrics.json')))
         if any(signature[key]!=previous['signature'][key]for key in ('evidence_sha256','scene_memo_sha256')):return best
         def external_files(record):
             return {path:digest for path,digest in record['files'].items()
@@ -61,25 +178,51 @@ def retain_fitting(candidate,best,report):
         report['selection']=compare_fitting_scores(scores,old)
         if report['selection']['status']!='IMPROVED':
             return best
-    folder=numbered_path(candidate.root/'fitting/checkpoints','checkpoint')
-    folder.mkdir(parents=True)
-    write(folder/'scene.yaml',candidate.scene);write(folder/'report.json',report)
-    paths=set()
-    for relative in signature['files']:
-        path=candidate.project.root/relative
-        if path.is_relative_to(candidate.root):paths.add(path)
+    root = candidate.root
+    paths = {candidate.project.root / relative for relative in signature['files']
+             if (candidate.project.root / relative).is_relative_to(root)}
     for name in ('metrics.json', 'reconstruction-config.yaml', 'modeling/results.json'):
-        path=candidate.root/name
-        if path.is_file():paths.add(path)
-    for name in ('fitting/final/previews','physics'):
-        path=candidate.root/name
-        if path.exists():paths.update(p for p in path.rglob('*')if p.is_file())
-    files={}
-    for path in paths:
-        relative=path.relative_to(candidate.root).as_posix();target=folder/'files'/relative
-        target.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(path,target);files[relative]=sha(target)
-    write(folder/'manifest.json',{'scores':scores,'signature':signature,'files':files,'authoring_run':run_identity(candidate),
-        'scene_sha256':sha(folder/'scene.yaml'),'report_sha256':sha(folder/'report.json')})
+        if (root / name).is_file():
+            paths.add(root / name)
+    paths.update(path for path in (root / 'physics').rglob('*') if path.is_file())
+    new_layout = bool(candidate.info.get('evidence_layout'))
+    parent = evidence_path(root, 'checkpoints' if new_layout else 'fitting/checkpoints')
+    parent.mkdir(parents=True, exist_ok=True)
+    folder = numbered_path(parent, 'checkpoint')
+    final = evidence_path(root, 'fitting/final')
+    source = selected_comparison(root, final)
+    images = comparison_manifest(root, source)
+    manifest = {'scores': scores, 'signature': signature, 'files': {}, 'authoring_run': run_identity(candidate)}
+    if new_layout:
+        manifest.update(schema=CHECKPOINT_SCHEMA, report=report)
+        if images is not None:
+            manifest['comparison'] = _reference(root, source / 'manifest.json')
+            for name, reference in images['images'].items():
+                evidence_member(root, reference)
+                manifest['files'][name] = reference
+        else:
+            for path in final.glob('previews/*/*.png'):
+                evidence_path(root, path)
+                manifest['files'][path.relative_to(final).as_posix()] = _image_asset(root, path, sha(path))
+    else:
+        paths.update(path for path in (final / 'previews').rglob('*') if path.is_file())
+
+    with TemporaryDirectory(dir=parent, prefix='.checkpoint-') as directory:
+        staged = Path(directory)
+        write(staged / 'scene.yaml', candidate.scene)
+        manifest['scene_sha256'] = sha(staged / 'scene.yaml')
+        if not new_layout:
+            write(staged / 'report.json', report)
+            manifest['report_sha256'] = sha(staged / 'report.json')
+        for index, path in enumerate(sorted(paths), 1):
+            name = evidence_path(root, path).relative_to(root).as_posix()
+            location = Path('payload', f'{index:04d}-{path.name}') if new_layout else Path('files', name)
+            checksum = sha(path)
+            _publish_bytes(path, staged / location, checksum)
+            manifest['files'][name] = ({'path': (folder / location).relative_to(root).as_posix(), 'sha256': checksum}
+                                       if new_layout else checksum)
+        write(staged / 'manifest.json', manifest)
+        staged.rename(folder)
     return folder
 
 
@@ -130,14 +273,19 @@ def record(candidate,stage,status,*,images=(),files=(),summary='',details=None):
         row['runtime'] = read(runtimes[-1]) if runtimes else None
         row['input_signature']=candidate.project.signature(candidate.scene)
         occupied=set()
-        for kind,path,digest in prepared:
-            name=path.name
-            if name in occupied:name=str(len(occupied)+1)+'_'+name
-            occupied.add(name);target=folder/'artifacts'/name;target.parent.mkdir(exist_ok=True)
-            shutil.copyfile(path,target)
-            if sha(target)!=digest:raise ValueError('Evidence changed during copy')
-            row[kind].append({'path':target.relative_to(root).as_posix(),'sha256':digest,
-                'source':os.path.relpath(path,candidate.project.root)})
+        for kind, path, digest in prepared:
+            if kind == 'images' and path.suffix.lower() == '.png' and candidate.info.get('evidence_layout'):
+                asset = _image_asset(candidate.root, path, digest)
+                target = candidate.root / asset['path']
+            else:
+                name = path.name
+                if name in occupied:
+                    name = str(len(occupied) + 1) + '_' + name
+                occupied.add(name)
+                target = folder / 'artifacts' / name
+                _publish_bytes(path, target, digest)
+            row[kind].append({'path': target.relative_to(root).as_posix(), 'sha256': digest,
+                              'source': os.path.relpath(path, candidate.project.root)})
         write(folder/'stage.json',row)
         (folder/'report.md').write_text('# '+stage+' — '+status+'\n\n'+str(summary)+'\n',encoding='utf8')
         index['stages'].append(row);write(root/'index.json',index)
@@ -173,14 +321,6 @@ _IMAGE_LABELS = {'side_by_side': 'Real | Sim', 'overlay': '50:50 겹침', 'diff'
 _REVIEW_STATES = {'DRAFT_READY', 'PARTIAL_DRAFT'}
 
 
-def _owned_path(candidate, relative):
-    path = candidate / relative
-    if (not path.is_relative_to(candidate) or '..' in path.relative_to(candidate).parts
-            or path_has_symlink(candidate, path)):
-        raise ValueError('Evidence path must be inside the Candidate')
-    return path
-
-
 def _pixels(metrics, baseline=None):
     scores = fitting_scores(metrics)
     return compare_fitting_scores(scores, fitting_scores(baseline) if baseline else scores).get('pixels')
@@ -212,10 +352,16 @@ def _gallery(candidate, source, rows, label, *, kinds=tuple(_IMAGE_LABELS), dire
     from .validation import comparison_sheets, view_pixel_label
 
     root = candidate/'evidence'
-    previews = _owned_path(candidate, source if direct else source/'previews')
+    previews = evidence_path(candidate, source if direct else source/'previews')
+    manifest = comparison_manifest(candidate, source)
+    def lookup(relative):
+        reference = manifest['images'].get(relative)
+        return evidence_member(candidate, reference) if reference else None
+
     views, sheets = comparison_sheets(rows, previews,
-                                      _owned_path(candidate, f'evidence/dashboard/{label}'),
-                                      recover=True, reuse_sheets=source)
+                                      evidence_path(candidate, f'evidence/dashboard/{label}'),
+                                      recover=True, reuse_sheets=source,
+                                      lookup=lookup if manifest is not None else None)
 
     def figure(path, caption):
         url = quote(Path(os.path.relpath(path, root)).as_posix(), safe='/')
@@ -240,26 +386,26 @@ def _gallery(candidate, source, rows, label, *, kinds=tuple(_IMAGE_LABELS), dire
 def rebuild_index(candidate_dir, *, report=None, backup_legacy=False):
     """Rebuild the official Builder timeline and final dashboard from saved evidence."""
     candidate = Path(candidate_dir).resolve()
-    if not _owned_path(candidate, 'candidate.json').is_file():
+    if not evidence_path(candidate, 'candidate.json').is_file():
         raise ValueError('Expected a Candidate directory containing candidate.json')
-    root = _owned_path(candidate, 'evidence')
+    root = evidence_path(candidate, 'evidence')
     root.mkdir(exist_ok=True)
-    target = _owned_path(candidate, 'evidence/index.html')
-    legacy = _owned_path(candidate, 'evidence/index.legacy.html')
+    target = evidence_path(candidate, 'evidence/index.html')
+    legacy = evidence_path(candidate, 'evidence/index.legacy.html')
     if backup_legacy and target.is_file() and not legacy.exists():
         shutil.copyfile(target, legacy)
-    report = catalog_mapping(_owned_path(candidate, 'reconstruction.json')) if report is None else report
+    report = catalog_mapping(evidence_path(candidate, 'reconstruction.json')) if report is None else report
     timeline = []
     comparisons = []
     stages = report.get('stages', {})
-    validations = _owned_path(candidate, 'workspace/validations')
+    validations = evidence_path(candidate, 'workspace/validations')
     for review in sorted(validations.glob('review_*'), key=lambda path: int(path.name[7:]) if path.name[7:].isdigit() else 0):
         if not review.is_dir() or review.is_symlink() or not review.name[7:].isdigit():
             continue
         name = review.name
 
         def saved(*parts):
-            return catalog_mapping(_owned_path(candidate, review.relative_to(candidate).joinpath(*parts)))
+            return catalog_mapping(evidence_path(candidate, review.relative_to(candidate).joinpath(*parts)))
 
         side = saved('side_lock', 'report.json')
         checkpoint = saved('alignment_checkpoint.json').get('reconstruction_state', {}).get('alignment_locks', {})
@@ -270,8 +416,8 @@ def rebuild_index(candidate_dir, *, report=None, backup_legacy=False):
             stats += f" · LOO 평균 {loo[0]:.2f} px · 최대 {loo[1]:.2f} px" if None not in loo else ' · LOO 미기록'
             source = review/'side_lock'
             if not any((source/i/'overlay.png').is_file() for i in side['poses'] if identifier(i)):
-                replay = _owned_path(candidate, f'evidence/side-replay/{name}')
-                proof = catalog_mapping(_owned_path(candidate, replay/'provenance.json'))
+                replay = evidence_path(candidate, f'evidence/side-replay/{name}')
+                proof = catalog_mapping(evidence_path(candidate, replay/'provenance.json'))
                 if proof.get('stored_report_sha256') == sha(source/'report.json'):
                     source = replay
                     stats += ' · 저장된 잠금 자세 재렌더'
@@ -285,9 +431,11 @@ def rebuild_index(candidate_dir, *, report=None, backup_legacy=False):
                              _gallery(candidate, review/'wrist_lock', wrist['images'], '02_wrist_lock', kinds=('overlay', 'outline'))))
             continue
         receipt = saved('visual_review.json')
-        source = _owned_path(candidate, receipt.get('comparison', (review/'comparison').relative_to(candidate)))
+        source = evidence_path(candidate, receipt.get('comparison', (review/'comparison').relative_to(candidate)))
         if not source.is_relative_to(validations):
             raise ValueError('Comparison must point to a Builder review')
+        if 'manifest' in receipt and evidence_member(candidate, receipt['manifest']) != source / 'manifest.json':
+            raise ValueError('Visual review manifest points to another comparison')
         metrics = catalog_mapping(source/'metrics.json')
         if not metrics and not receipt:
             continue
@@ -310,13 +458,13 @@ def rebuild_index(candidate_dir, *, report=None, backup_legacy=False):
     status = report.get('status', 'RUNNING')
     final = ''
     if status in _REVIEW_STATES:
-        source = _owned_path(candidate, 'fitting/final')
-        metrics = catalog_mapping(_owned_path(candidate, 'metrics.json')) or catalog_mapping(source/'metrics.json')
+        source = selected_comparison(candidate, evidence_path(candidate, 'fitting/final'))
+        metrics = catalog_mapping(evidence_path(candidate, 'metrics.json')) or catalog_mapping(source/'metrics.json')
         signature = report.get('input_signature')
         if status == 'PARTIAL_DRAFT':
-            signature = catalog_mapping(_owned_path(candidate, 'workspace/draft.json')).get('signature', signature)
+            signature = catalog_mapping(evidence_path(candidate, 'workspace/draft.json')).get('signature', signature)
         signature = signature or metrics.get('input_signature')
-        if signature and (metrics.get('input_signature') != signature or not (source/'previews').is_dir()):
+        if signature and (metrics.get('input_signature') != signature or (comparison_manifest(candidate, source) is None and not (source/'previews').is_dir())):
             source, metrics = next(((path, row) for path, row in reversed(comparisons)
                                     if row.get('input_signature') == signature), (source, {}))
         final = (

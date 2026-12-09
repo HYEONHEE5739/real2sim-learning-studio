@@ -88,14 +88,21 @@ def test_checkpoint_keeps_scene_config_metrics_and_preview(tmp_path):
     p=Project.create(tmp_path,'best');c=Candidate.create(p,'draft')
     cfg=c.root/'reconstruction-config.yaml';write(cfg,{'round':1})
     scene=c.scene;scene['reconstruction_configuration']={'path':cfg.relative_to(p.root).as_posix()};c.save(scene)
-    preview=c.root/'fitting/final/previews/w/real.png';preview.parent.mkdir(parents=True);preview.write_bytes(b'first')
+    from PIL import Image
+    from real2sim_builder.files import checkpoint_member
+    preview=c.root/'fitting/final/previews/w/real.png';preview.parent.mkdir(parents=True)
+    Image.new('RGB',(8,8),'red').save(preview)
+    first=preview.read_bytes()
     write(c.root/'metrics.json',metrics(p,c,.1))
     best=retain_fitting(c,None,{'status':'NOT_VERIFIED'})
-    write(cfg,{'round':2});preview.write_bytes(b'second');write(c.root/'metrics.json',metrics(p,c,.3))
+    write(cfg,{'round':2});Image.new('RGB',(8,8),'blue').save(preview);write(c.root/'metrics.json',metrics(p,c,.3))
     assert retain_fitting(c,best,{'status':'NOT_VERIFIED'})==best
-    assert read(best/'files/reconstruction-config.yaml') == {'round': 1}
-    assert (best/'files/fitting/final/previews/w/real.png').read_bytes() == b'first'
-    assert read(best/'files/metrics.json')['input_signature'] == read(best/'manifest.json')['signature']
+    manifest=read(best/'manifest.json')
+    assert best.parent==c.root/'checkpoints'
+    assert not (best/'files').exists()
+    assert read(checkpoint_member(c.root,best,manifest,'reconstruction-config.yaml')) == {'round': 1}
+    assert checkpoint_member(c.root,best,manifest,'previews/w/real.png').read_bytes() == first
+    assert read(checkpoint_member(c.root,best,manifest,'metrics.json'))['input_signature'] == manifest['signature']
 
 
 def test_proxy_regression_does_not_veto_an_improved_view(tmp_path):
@@ -131,7 +138,8 @@ def test_agent_checkpoint_rejects_regression_in_a_comparison_capture(tmp_path):
     assert retain_fitting(c,best,report)==best
     assert report['selection']['status']=='REGRESSED'
     assert {row['image_id'] for row in report['selection']['changes']['geometry']['regressed']}=={'prior'}
-    assert read(best/'files/metrics.json')['images'][1]['mae']==.2
+    from real2sim_builder.files import checkpoint_member
+    assert read(checkpoint_member(c.root,best,read(best/'manifest.json'),'metrics.json'))['images'][1]['mae']==.2
 
 
 def test_better_remodel_can_replace_library_closure_but_other_inputs_stay_bound(tmp_path):

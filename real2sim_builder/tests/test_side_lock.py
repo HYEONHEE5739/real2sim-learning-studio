@@ -144,10 +144,14 @@ def test_side_fit_with_approved_optics_and_ordered_camera_locks(tmp_path, monkey
     sections = (['FINAL_SUMMARY', '03_iteration_001'] if mode == 'inherit'
                 else ['FINAL_SUMMARY', '01_side_lock', '02_wrist_lock', '03_iteration_001'])
     assert [page.index(section) for section in sections] == sorted(page.index(section) for section in sections)
+    from real2sim_builder.files import comparison_manifest, evidence_member
+    from real2sim_builder.visual_evidence import selected_comparison
+    source = selected_comparison(candidate_root, candidate_root/'fitting/final')
+    images = comparison_manifest(candidate_root, source)['images']
     for camera in ('side', 'wrist'):
-        for mode in ('side_by_side', 'overlay', 'diff', 'outline'):
-            assert (candidate_root/f'fitting/final/{camera}_{mode}_sheet.png').is_file()
-    assert list((candidate_root/'fitting/final/previews').glob('*/outline.png'))
+        for mode in ('overlay', 'diff', 'outline'):
+            assert evidence_member(candidate_root, images[f'{camera}_{mode}_sheet.png']).is_file()
+    assert any(name.endswith('/outline.png') for name in images)
     assert sha(project.root/'working/current_scene.yaml')==master
     if refit:
         assert sha(owner.root/'alignment_source.yaml')==original_source_sha

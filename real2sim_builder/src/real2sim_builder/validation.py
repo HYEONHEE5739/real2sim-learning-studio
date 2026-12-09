@@ -1,7 +1,6 @@
 # Reused from the original Builder metrics/parity; source SHA recorded in evidence.
 """Diagnostics do not confuse global image similarity with geometric correctness."""
 from pathlib import Path
-import shutil
 from math import ceil, isfinite
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageOps
@@ -59,9 +58,8 @@ def compare(real,sim,folder,*,save_inputs=True,png_compress_level=6,save_images=
         'edge_iou':float(np.count_nonzero(edge_a&edge_b)/union) if union else 1.}
     if not save_images:return metrics
     for name,array in {'real':real,'sim':sim,'side_by_side':np.concatenate([real,sim],axis=1),
-        'overlay':np.rint((real.astype(float)+sim)/2).astype(np.uint8),'difference':np.uint8(np.clip(error*255,0,255))}.items():
+        'overlay':np.rint((real.astype(float)+sim)/2).astype(np.uint8),'diff':np.uint8(np.clip(error*255,0,255))}.items():
         if save_inputs or name not in ('real','sim'):Image.fromarray(array).save(folder/(name+'.png'),compress_level=png_compress_level)
-    shutil.copyfile(folder/'difference.png', folder/'diff.png')
     return metrics
 
 
@@ -95,7 +93,6 @@ def silhouette_overlay(real, silhouettes, path):
 
 
 COMPARISON_IMAGES = ('side_by_side', 'overlay', 'diff', 'outline')
-_LEGACY_COMPARISONS = {'diff': 'difference', 'outline': 'silhouette_overlay'}
 
 
 def view_pixel_label(row):
@@ -108,14 +105,8 @@ def view_pixel_label(row):
     return f'Max group {max(errors):.2f} px' if errors else 'Geometry px unavailable'
 
 
-def _png(folder, name):
-    path = folder / (name + '.png')
-    return path if path.is_file() and not path.is_symlink() else None
-
-
-def _recover_view_images(source, output, files):
-    """Read old RGB pairs and derive only the missing presentation images."""
-    real, sim = (_png(source, name) for name in ('real', 'sim'))
+def _recover_view_images(real, sim, output, files):
+    """Read saved RGB pairs and derive only the missing presentation images."""
     if real and sim:
         with Image.open(real) as a, Image.open(sim) as b:
             pair = a.convert('RGB'), b.convert('RGB')
@@ -177,24 +168,26 @@ def _contact_sheet(tiles, output, *, height=252, columns=3):
     sheet.save(output)
 
 
-def comparison_sheets(rows, previews, output, *, recover=False, reuse_sheets=None):
+def comparison_sheets(rows, previews, output, *, recover=False, reuse_sheets=None, lookup=None):
     """Build presentation sheets from verified or previously saved comparison PNGs."""
+    from .files import comparison_png
     from .scene import identifier
 
     views = []
     for row in rows:
-        source = previews / identifier(row['image_id'])
-        if source.is_symlink() or not source.is_dir():
+        view = identifier(row['image_id'])
+        source = previews / view
+        if lookup is None and (source.is_symlink() or not source.is_dir()):
             continue
-        files = {}
-        for name in COMPARISON_IMAGES:
-            path = _png(source, name)
-            if not path and name in _LEGACY_COMPARISONS:
-                path = _png(source, _LEGACY_COMPARISONS[name])
-            if path:
-                files[name] = path
+
+        def image(name):
+            if lookup is not None:
+                return lookup(f'previews/{view}/{name}.png')
+            return comparison_png(source, name)
+
+        files = {name: path for name in COMPARISON_IMAGES if (path := image(name))}
         if recover and len(files) < len(COMPARISON_IMAGES):
-            _recover_view_images(source, output/'previews'/row['image_id'], files)
+            _recover_view_images(image('real'), image('sim'), output/'previews'/view, files)
         if files:
             views.append((row, files))
 
@@ -208,7 +201,8 @@ def comparison_sheets(rows, previews, output, *, recover=False, reuse_sheets=Non
             if not tiles:
                 continue
             filename = f'{camera}_{name}_sheet.png'
-            path = _png(reuse_sheets, Path(filename).stem) if reuse_sheets is not None else None
+            path = lookup(filename) if lookup is not None else (
+                comparison_png(reuse_sheets, Path(filename).stem) if reuse_sheets is not None else None)
             if path is None:
                 output.mkdir(parents=True, exist_ok=True)
                 path = output/filename
@@ -846,8 +840,6 @@ def alignment_metrics(project,scene,folder,options=None):
                     if masks:
                         metrics['sim_silhouettes'] = silhouette_overlay(real, masks,
                                                                       destination / 'outline.png')
-                        if options.get('silhouette_diagnostics'):
-                            shutil.copyfile(destination/'outline.png', destination/'silhouette_overlay.png')
                     scope=scene.get('view_registrations',{}).get(image['id'],{}).get('comparison_scope','full_scene')
                     binding=scene.get('view_registrations',{}).get(image['id'],{})
                     cam=next(c for c in posed['cameras']if c['id']==image['camera'])

@@ -98,7 +98,7 @@ def test_permanent_capture_removal_preserves_published_export(tmp_path):
     scene['view_registrations'] = {name: {'camera': 'side'} for name in image_ids}
     scene.setdefault('reconstruction_state', {})['input_image_ids'] = image_ids
     write(owner.root / 'candidate_scene.yaml', scene)
-    frozen = owner.root / 'workspace/work/inputs/scenes/experiment' / capture.relative_to(project.root)
+    frozen = owner.root / 'workspace/work/inputs/project/root' / capture.relative_to(project.root)
     shutil.copytree(capture, frozen)
     _bind_synthetic_configuration(workspace, project)
     row, = catalog(project.root)['snapshots']

@@ -751,9 +751,14 @@ def refit_pairs(project, *, candidate, scene_state, dataset=None, config=None,
         if memo is not None:
             if hashlib.sha256(memo['text'].encode('utf-8')).hexdigest()!=memo['sha256']:raise ValueError('Reconstruction Memo SHA mismatch')
             if memo['source_identity']!=revision['identity']:return unavailable('PAIR_MEMO_SOURCE_MISMATCH',['Reconstruction Memo belongs to a different source Revision'])
-            if not workspace_exists:
-                write(selected.root/'reconstruction_memo.json',memo)
-            config['reconstruction_memo']=memo
+            if memo['text'].strip() or not selected.info.get('evidence_layout'):
+                if not workspace_exists:
+                    write(selected.root/'reconstruction_memo.json',memo)
+                config['reconstruction_memo']=memo
+            else:
+                config.pop('reconstruction_memo', None)
+                if not workspace_exists:
+                    (selected.root/'reconstruction_memo.json').unlink(missing_ok=True)
         config['image_ids']=[i['id']for i in paired]
         if initial_name:
             fresh = {row['id'] for row in paired if not row.get('runtime_baseline')}

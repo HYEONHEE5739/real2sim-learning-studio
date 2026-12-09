@@ -24,7 +24,12 @@ def save_reconstruction_memo(project,text,source_scene):
     from dataclasses import asdict
     record={'text':text,'sha256':hashlib.sha256(text.encode('utf-8')).hexdigest(),
         'source_identity':asdict(package.identity),'source_package':path.relative_to(project.root).as_posix()}
-    with exclusive(project):write(project.root/'working/reconstruction_memo.json',record)
+    with exclusive(project):
+        memo = project.root / 'working/reconstruction_memo.json'
+        if text.strip():
+            write(memo, record)
+        else:
+            memo.unlink(missing_ok=True)
     return record
 
 

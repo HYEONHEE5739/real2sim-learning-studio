@@ -331,8 +331,9 @@ def test_writer_import_and_agent_registration_keep_sensor_identity(tmp_path, kin
         assert image.get('joint_units') == ['rad'] * 6
         assert image.get('camera_type') == image['camera']
         assert image['joint_names'] == list(JOINTS)
-        sample_id = next(sample['id'] for sample in samples
-                         if image['id'].endswith('_' + sample['id'] + '_' + image['camera']))
+        sample_id = image.get('snapshot_id') or next(
+            sample['id'] for sample in samples
+            if image['id'].endswith('_' + sample['id'] + '_' + image['camera']))
         assert image['q_measured'] == expected_q[(sample_id, image['camera'])]
         assert image['role'] == 'capture'
         if kind == 'pair':
@@ -465,3 +466,23 @@ def test_legacy_pair_only_recovers_documented_blur_on_stable_raw_capture(warning
     quality = {'eligible':False,'warnings':warnings}
     assert pair_quality_eligible(quality, raw_eligible=raw) is eligible
     assert quality == {'eligible':False,'warnings':warnings}
+
+
+@pytest.mark.parametrize('legacy_index', [False, True])
+def test_snapshot_matching_dataset_id_does_not_duplicate_on_reimport(tmp_path, legacy_index):
+    model, mapper = _robot(tmp_path)
+    source = _write_snapshot(tmp_path, model, mapper, paired=True, bound=False)
+    project = Project.create(tmp_path/'targets', 'Reimport')
+    assert import_snapshots(project, source, paired=True)['imported'] == 2
+    evidence = project.read_evidence(resolve=False)
+    assert {row['id'] for row in evidence['images']} == {'snapshot_one_side', 'snapshot_one_wrist'}
+    if legacy_index:
+        for row in evidence['images']:
+            row['id'] = 'snapshot_one_' + row['id']
+            row.pop('source_dataset_id', None)
+        evidence['capture_sessions'][0].pop('dataset_id', None)
+        project.write_evidence(evidence)
+    before = _source_hashes(project.root/'input')
+    with pytest.raises(ValueError, match='No new snapshots'):
+        import_snapshots(project, source, paired=True)
+    assert _source_hashes(project.root/'input') == before

@@ -262,7 +262,9 @@ def main():
     args = parser.parse_args()
     work = Path.cwd().resolve()
     inputs = work / 'inputs'
-    project = Project(inputs/'scenes/experiment', read_only=True)
+    from ..files import frozen_project_path
+
+    project = Project(frozen_project_path(inputs), read_only=True)
     output = work / 'experiments' / identifier(args.label)
     if not output.resolve().is_relative_to(work):
         raise ValueError('Stage 1 output must stay inside the workspace')

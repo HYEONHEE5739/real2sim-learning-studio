@@ -178,3 +178,29 @@ def compare_fitting_scores(scores, previous, *, changed_object_geometry=()):
     return {'status':status,'reason':reason,'changes':changes,'warnings':warnings,'summary':label,
             'pixels':summary,'train_pixels':training,'comparison_pixels':validation,
             'local_tradeoffs_px':allowed,'geometry_evaluated':geometry_evaluated}
+
+
+def review_transition(selection, *, incomplete, missing_views, scores, refit, decision):
+    """Choose the disposition of a validated submission without writing it."""
+    verdict = selection.get('status')
+    retain_previous = verdict == 'NO_CHANGE'
+    rejection = selection['reason'] if verdict in ('REGRESSED', 'INCOMPARABLE') else None
+    partial = incomplete or bool(missing_views) or not scores
+    publish_draft = not rejection and not retain_previous and (
+        not refit or partial or decision in ('checkpoint', 'needs_data'))
+    return partial, retain_previous, rejection, publish_draft
+
+
+def receipt_transition(current, draft, validated, seed):
+    """A receipt can replay only from its own accepted predecessor."""
+    if validated is not None:
+        if current == validated['signature']:
+            return 'current'
+        if current in (seed, (draft or {}).get('signature')):
+            return 'replay'
+        raise ValueError('Candidate changed after workspace validation')
+    if draft and current == draft['parent'] and current != draft['signature']:
+        return 'replay'
+    if current != (draft['signature'] if draft else seed):
+        raise ValueError('Candidate changed during its autonomous session')
+    return 'current'

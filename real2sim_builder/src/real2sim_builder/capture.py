@@ -132,6 +132,11 @@ def _snapshot_archive_index(project, destination, manifest, samples):
                              'sha256': sha(destination / path)} for path in sorted(paths)]}
 
 
+def _capture_view_id(dataset, snapshot, camera):
+    prefix = snapshot if dataset == snapshot else f'{dataset}_{snapshot}'
+    return f'{prefix}_{camera}'
+
+
 def register_unbound(project, destination, manifest, samples, *, evidence=None):
     """Archive measured input before a base/camera calibration exists.
 
@@ -144,7 +149,7 @@ def register_unbound(project, destination, manifest, samples, *, evidence=None):
             relative=(destination/image['path']).relative_to(project.root).as_posix()
             quality=image_quality_reasons(sample,image)
             dataset = manifest.get('source_dataset_id', manifest['session_id'])
-            row=dict(role='capture',id=f"{dataset}_{sample['id']}_{image['camera']}",path=relative,camera=image['camera'],
+            row=dict(role='capture',id=_capture_view_id(dataset, sample['id'], image['camera']),path=relative,camera=image['camera'],
                      split=sample.get('split',manifest['split']),group_id=sample.get('group_id',manifest['group_id']),session_id=manifest['session_id'],
                      sha256=sha(project.root/relative),timestamp_ns=image['timestamp_ns'],resolution=image['resolution'],
                      scene_state_id=manifest.get('scene_state_id'),snapshot_id=sample['id'],
@@ -439,7 +444,7 @@ def _import_session(project, root, max_skew_ns=100000000, loaded=None, *, eviden
                 reasons.append(str(exc))
                 q = None
             relative = (destination / image['path']).relative_to(project.root).as_posix()
-            observation = {'role':'capture','id': m.get('source_dataset_id', m['session_id']) + '_' + sample['id'] + '_' + image['camera'], 'path': relative, 'camera': image['camera'], 'split': sample.get('split', m['split']), 'snapshot_id': sample['id'] if m['purpose'] == 'snapshot' else None, 'scene_state_id': m.get('scene_state_id'), 'resolution': image['resolution'], 'sha256': sha(project.root / relative), 'timestamp_ns': t, 'group_id': sample.get('group_id', m['group_id']), 'session_id': m['session_id'], 'q_measured': q, 'joint_names': m['joint_names'], 'eligible': not reasons or bool(m.get('quality_override')), 'exclusion_reasons': [] if m.get('quality_override') else reasons, 'capture_quality_reasons': reasons, 'quality_override': m.get('quality_override'), 'capture_manifest': (destination / 'capture_manifest.yaml').relative_to(project.root).as_posix()}
+            observation = {'role':'capture','id': _capture_view_id(m.get('source_dataset_id', m['session_id']), sample['id'], image['camera']), 'path': relative, 'camera': image['camera'], 'split': sample.get('split', m['split']), 'snapshot_id': sample['id'] if m['purpose'] == 'snapshot' else None, 'scene_state_id': m.get('scene_state_id'), 'resolution': image['resolution'], 'sha256': sha(project.root / relative), 'timestamp_ns': t, 'group_id': sample.get('group_id', m['group_id']), 'session_id': m['session_id'], 'q_measured': q, 'joint_names': m['joint_names'], 'eligible': not reasons or bool(m.get('quality_override')), 'exclusion_reasons': [] if m.get('quality_override') else reasons, 'capture_quality_reasons': reasons, 'quality_override': m.get('quality_override'), 'capture_manifest': (destination / 'capture_manifest.yaml').relative_to(project.root).as_posix()}
             observation.update(sensors[image['camera']])
             if image.get('runtime_baseline'):
                 observation['runtime_baseline'] = copy.deepcopy(image['runtime_baseline'])
@@ -930,7 +935,8 @@ def _import_snapshots_transaction(project, root, validation=(), scene_state=None
             if not snapshot or not camera:
                 continue
             source = archive_datasets.get(row.get('capture_manifest')) or row.get('source_dataset_id')
-            if source == dataset or (source is None and row.get('id') == f'{dataset}_{snapshot}_{camera}'):
+            known_ids = {_capture_view_id(dataset, snapshot, camera), f'{dataset}_{snapshot}_{camera}'}
+            if source == dataset or (source is None and row.get('id') in known_ids):
                 by_snapshot.setdefault(snapshot, []).append(row)
         new = []
         for sample in samples:
@@ -943,7 +949,7 @@ def _import_snapshots_transaction(project, root, validation=(), scene_state=None
                 if any(row['sha256'] != incoming.get(row['camera']) for row in previous):
                     raise ValueError('Imported snapshot RGB identity changed')
                 continue
-            ids = {f"{dataset}_{snapshot}_{image['camera']}" for image in sample['images']}
+            ids = {_capture_view_id(dataset, snapshot, image['camera']) for image in sample['images']}
             if ids & used_ids:
                 raise ValueError('Capture view ID collides with a different snapshot identity')
             used_ids.update(ids)

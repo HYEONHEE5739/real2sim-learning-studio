@@ -11,9 +11,10 @@ import shutil
 import subprocess
 
 from .editing import preserve, remodelable
-from .files import digest, read, sha, write
+from .files import checkpoint_member, digest, evidence_member, frozen_project_path, read, sha, write
 from .scene import identifier, local_path, validate
-from .fitting_scores import FITTING_SCORE_BASIS, compare_fitting_scores, fitting_scores
+from .fitting_scores import (FITTING_SCORE_BASIS, compare_fitting_scores, fitting_scores,
+                             receipt_transition, review_transition)
 from .submission_compiler import (
     _alignment_gate, _asset_operation, _inherited_alignment_locks, _measurement,
     _protect_provenance, _seed_with_alignment_locks,
@@ -41,7 +42,7 @@ def trial_result(workspace, submission, label, *, physics_steps=0, phone_views=(
     trial = work / 'preview'
     if not trial.exists():
         shutil.copytree(inputs, trial)
-    project = Project(trial / 'scenes/experiment', read_only=False)
+    project = Project(frozen_project_path(trial), read_only=False)
     submission = owned_file(work, submission)
     seed = read(inputs / 'scene.json')
     checkpoint = work / 'alignment_checkpoint.json'
@@ -153,6 +154,7 @@ def _execute_session(candidate, work, attempt, deadline, *, continuation=False, 
         runtime.update(model=model, reasoning_effort=effort, cli_version=account['version'])
         inputs = work / 'inputs'
         guide = inputs / 'AGENTS.md'
+        frozen = frozen_project_path(inputs)
         prompt = attempt / 'prompt.txt'
         context = read(inputs / 'context.json')
         if context['refit']:
@@ -198,7 +200,7 @@ def _execute_session(candidate, work, attempt, deadline, *, continuation=False, 
             'Create, run, and revise your own stage-independent scripts here. '
             'Read inputs/context.json, inputs/scene.json and inputs/library.json. '
             'Use the registered documents, robot/model references and videos in context.references when relevant. '
-            'Their paths are relative to inputs/scenes/experiment. Video frames are appearance evidence. '
+            f'Their paths are relative to {frozen.relative_to(work)}. Video frames are appearance evidence. '
             + ('Read continuation.json, WORKLOG.md and feedback.json when present. Resume from the existing scripts, '
                'geometry, renders and hypotheses. Reuse checked work and continue the open experiments. ' if continuation else '')
             + 'Open available experiment images and use the evidence to revise the proposal. '
@@ -233,7 +235,7 @@ def _execute_session(candidate, work, attempt, deadline, *, continuation=False, 
             images.extend(('--image', str(inputs / 'phone_views.png')))
         representative_count = 2 if context.get('initial_capture_ids') or context.get('initial_capture_id') else 1
         for path in attachments[:representative_count]:
-            images.extend(('--image', str(inputs / 'scenes/experiment' / path)))
+            images.extend(('--image', str(frozen / path)))
         submission = work / 'submission.json'
         before = owned_file(work, submission.name).stat().st_mtime_ns if submission.exists() else None
 
@@ -337,29 +339,6 @@ def _publish_draft(owner, receipt_path, staged, scene, parent, needs, scores=Non
         receipt['score_basis'] = FITTING_SCORE_BASIS
     _publish_scene_receipt(owner, receipt_path, receipt, scene)
     return receipt
-
-
-def _replace_final_comparison(project, source, final):
-    from tempfile import TemporaryDirectory
-
-    if final.parent.is_symlink() or final.is_symlink() or (final.exists() and not final.is_dir()):
-        raise ValueError('Final comparison must be a local directory')
-    final.parent.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=final.parent, prefix='.comparison-') as directory:
-        staged = Path(directory) / 'new'
-        backup = Path(directory + '-previous')
-        shutil.copytree(source, staged)
-        project.checkpoint()
-        if final.exists():
-            final.rename(backup)
-        try:
-            staged.rename(final)
-        except OSError:
-            if backup.exists():
-                backup.rename(final)
-            raise
-        if backup.exists():
-            shutil.rmtree(backup)
 
 
 def run_workspace(project, *, candidate, config, scene_state, refit_only):
@@ -514,31 +493,23 @@ class _WorkspaceRun:
         if checkpoint:
             report['saved_draft'] = checkpoint['scene']
             report['needs'] = list(dict.fromkeys([*checkpoint['needs'], *read(report_path).get('needs', [])]))
-            if not validated_receipt.exists() and current == checkpoint['parent'] and current != checkpoint['signature']:
-                # The receipt was published just before the atomic Candidate replacement.
-                staged = local_path(project.root, checkpoint['scene'])
-                if sha(staged) != checkpoint['scene_sha256'] or project.signature(read(staged)) != checkpoint['signature']:
-                    raise ValueError('Draft checkpoint changed')
-                owner.save(read(staged))
-                current = checkpoint['signature']
         if validated_receipt.is_file():
             saved = read(validated_receipt)
             if not accepts_validation_receipt(saved):
                 raise ValueError('Validation code changed; the saved Scene remains available for review in a new Candidate')
-            if project.signature(owner.scene) == saved['signature']:
-                report.update(saved['report'])
-                return None
-            if current not in (previous['seed_signature'], (checkpoint or {}).get('signature')):
-                raise ValueError('Candidate changed after workspace validation')
-            # Validation is durable. An interrupted publication can replay it.
-            sealed = local_path(project.root, saved['scene'])
-            if sha(sealed) != saved['scene_sha256']:
-                raise ValueError('Validated Scene receipt changed')
-            owner.save(read(sealed))
+            if receipt_transition(current, checkpoint, saved, previous['seed_signature']) == 'replay':
+                sealed = local_path(project.root, saved['scene'])
+                if sha(sealed) != saved['scene_sha256']:
+                    raise ValueError('Validated Scene receipt changed')
+                owner.save(read(sealed))
             report.update(saved['report'])
             return None
-        if current != (checkpoint['signature'] if checkpoint else previous['seed_signature']):
-            raise ValueError('Candidate changed during its autonomous session')
+        if receipt_transition(current, checkpoint, None, previous['seed_signature']) == 'replay':
+            staged = local_path(project.root, checkpoint['scene'])
+            if sha(staged) != checkpoint['scene_sha256'] or project.signature(read(staged)) != checkpoint['signature']:
+                raise ValueError('Draft checkpoint changed')
+            owner.save(read(staged))
+            current = checkpoint['signature']
         saved_locks = owner.scene.get('reconstruction_state', {}).get('alignment_locks')
         if previous['context'].get('device_alignment_workflow') and saved_locks:
             inherited = previous['context'].get('inherited_alignment_locks')
@@ -579,7 +550,7 @@ class _WorkspaceRun:
         from scene_contract.naming import numbered_path
 
         from .validation import alignment_metrics
-        from .visual_evidence import record
+        from .visual_evidence import publish_comparison, record, record_visual_review
 
         project, owner, previous, report = self.project, self.owner, self.previous, self.report
         root, session, work = self.root, self.session, self.work
@@ -760,6 +731,7 @@ class _WorkspaceRun:
                     render_reused = True
                 else:
                     metrics = alignment_metrics(project, draft, comparison, options)
+                    publish_comparison(owner, comparison)
                     comparison_cache[render_key] = (comparison, copy.deepcopy(metrics))
                     render_reused = False
                 metrics['validation_guards_selection'] = bool(context['comparison_ids'])
@@ -787,41 +759,41 @@ class _WorkspaceRun:
                     if baseline_results is None or baseline_results.get('input_signature') != signature:
                         baseline_comparison = validation_folder / 'baseline'
                         baseline_results = alignment_metrics(project, baseline, baseline_comparison, options)
+                        publish_comparison(owner, baseline_comparison)
                     baseline_results['validation_guards_selection'] = metrics['validation_guards_selection']
                     prior_scores = fitting_scores(baseline_results)
-                retain_previous = False
+                selection = {}
                 if prior_scores:
                     from .observations import landmark_geometry_digest
                     current_geometry = {obj['id']:landmark_geometry_digest(obj) for obj in draft['objects']}
                     changed_geometry = {obj['id'] for obj in before_scene['objects']
                                         if current_geometry.get(obj['id']) != landmark_geometry_digest(obj)}
-                    report['selection'] = compare_fitting_scores(scores, prior_scores, changed_object_geometry=changed_geometry)
-                    report['needs'].extend(report['selection']['warnings'])
-                    if report['selection']['status'] in ('REGRESSED', 'INCOMPARABLE'):
-                        issues.append(report['selection']['reason'])
-                    retain_previous = report['selection']['status'] == 'NO_CHANGE'
+                    selection = compare_fitting_scores(scores, prior_scores, changed_object_geometry=changed_geometry)
+                    report['selection'] = selection
+                    report['needs'].extend(selection['warnings'])
                     selection_feedback = {key: report['selection'][key] for key in (
                         'status', 'reason', 'summary', 'warnings', 'local_tradeoffs_px', 'train_pixels', 'comparison_pixels')}
                     feedback = {'status': report['selection']['status'], 'review': validation_folder.name,
                                 'selection': selection_feedback}
                     write(validation_folder / 'selection.json', report['selection'])
                     write(work / 'feedback.json', feedback)
-                write(validation_folder/'visual_review.json', {
-                    'comparison': comparison.relative_to(root).as_posix(),
-                    'status': report.get('selection', {}).get('status', 'BASELINE' if scores else 'NOT_VERIFIED'),
-                })
+                record_visual_review(owner, validation_folder, comparison,
+                                     report.get('selection', {}).get('status', 'BASELINE' if scores else 'NOT_VERIFIED'))
                 if refit_only:
                     report['fitting_iterations'] += 1
                     write(report_path, {**report, 'status': 'RUNNING'})
                 self._refresh_evidence()
                 if not scores:
                     report['needs'].append('No comparable Native observation; saved as a visual draft')
-                partial = incomplete or bool(required - rendered) or not scores
+                partial, retain_previous, rejection, publish_draft = review_transition(
+                    selection, incomplete=incomplete, missing_views=required - rendered,
+                    scores=scores, refit=refit_only, decision=decision)
+                if rejection:
+                    issues.append(rejection)
                 if (issues and partial) or retain_previous:
                     write(validation_folder / 'bound_draft.json', draft)
                     report['trial_draft'] = (validation_folder / 'bound_draft.json').relative_to(project.root).as_posix()
-                if (not issues and not retain_previous
-                        and (not refit_only or partial or decision in ('checkpoint', 'needs_data'))):
+                if publish_draft:
                     staged = validation_folder / 'bound_draft.json'
                     write(staged, draft)
                     write(receipts_path, receipts)
@@ -851,6 +823,7 @@ class _WorkspaceRun:
                         reused = False
                         comparison = validation_folder / 'retained'
                         metrics = alignment_metrics(project, draft, comparison, options)
+                        publish_comparison(owner, comparison)
                     metrics['validation_guards_selection'] = bool(context['comparison_ids'])
                     rendered = {row['image_id'] for row in metrics['images']}
                     report['stages']['native_comparison'].update(
@@ -945,15 +918,14 @@ class _WorkspaceRun:
 
     def _save_review_feedback(self, error, validation_folder, context, metrics, comparison, selection_feedback):
         """Publish retry feedback containing only Agent-visible training views."""
-        from scene_contract.naming import numbered_path
-
-        from .visual_evidence import record
+        from .visual_evidence import comparison_image, feedback_image, record
 
         owner, work, report = self.owner, self.work, self.report
         if str(error) not in report['needs']:
             report['needs'].append(str(error))
         feedback = {'needs': report['needs'], 'error': str(error), 'status': 'REVISE_AND_RETRY',
                     'review': validation_folder.name}
+        archived_images = {}
         if metrics is not None:
             training = set(context['training_ids'])
             feedback['views'] = [row for row in metrics['images'] if row['image_id'] in training]
@@ -968,30 +940,31 @@ class _WorkspaceRun:
             previews = {}
             for row in feedback['views']:
                 name = identifier(row['image_id'])
-                source = comparison / 'previews' / name / 'side_by_side.png'
-                if source.is_file():
-                    target = numbered_path(work / 'review_images', 'image', suffix='.png')
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copyfile(source, target)
-                    previews[name] = target.relative_to(work).as_posix()
+                source = comparison_image(owner.root, comparison, name, 'side_by_side')
+                if source:
+                    previews[name] = feedback_image(work, source)
+                    archived_images[name] = os.path.relpath(source, validation_folder)
             feedback['comparison_images'] = previews
             if previews:
                 record(owner, '04_observation_comparison', 'NOT_VERIFIED',
                        images=[work / name for name in previews.values()],
                        summary=f'{validation_folder.name}: Native views available for revision',
                        details={'issues': feedback['needs'], 'image_ids': list(previews)})
-        write(validation_folder / 'feedback.json', feedback)
+        archived = {**feedback, 'comparison_images': archived_images} if metrics is not None else feedback
+        write(validation_folder / 'feedback.json', archived)
         write(work / 'feedback.json', feedback)
 
     def _publish_review(self, draft, metrics, *, comparison, rendered, partial, outputs, receipts):
-        from .visual_evidence import record
+        from .visual_evidence import comparison_image, publish_final_comparison, record
 
         project, owner, previous, report = self.project, self.owner, self.previous, self.report
         root, session, work = self.root, self.session, self.work
         state_path, validated_receipt = self.state_path, self.validated_receipt
-        final = root / 'fitting/final'
-        _replace_final_comparison(project, comparison, final)
-        comparison = final
+        images = [path for name in sorted(rendered)
+                  if (path := comparison_image(root, comparison, name, 'side_by_side'))]
+        if not partial and len(images) != len(rendered):
+            raise ValueError('Missing evidence file in validated Native comparison')
+        publish_final_comparison(owner, comparison)
         project.checkpoint()
         # The Agent workspace is untrusted. Record output hashes but never
         # execute submitted scripts on the host during publication.
@@ -1002,8 +975,7 @@ class _WorkspaceRun:
         if partial:
             report.update(status='PARTIAL_DRAFT', workspace=str(work))
             record(owner, '04_observation_comparison', 'NOT_VERIFIED', files=[root/'metrics.json'],
-                   images=[comparison/'previews'/name/'side_by_side.png' for name in sorted(rendered)
-                           if (comparison/'previews'/name/'side_by_side.png').is_file()],
+                   images=images,
                    summary='Partial Native comparison saved', details={'issues':report['needs']})
             previous.pop('submission', None)
             previous.pop('submitted_by', None)
@@ -1024,7 +996,6 @@ class _WorkspaceRun:
             'signature': project.signature(draft), 'report': report,
             'validator': self.validator, 'validation_contract_version': VALIDATION_CONTRACT_VERSION,
         }, draft)
-        images = [comparison / 'previews' / name / 'side_by_side.png' for name in sorted(rendered)]
         record(owner, '03_first_scene', 'COMPLETE', images=images, files=[root / 'metrics.json'],
                summary='Native comparisons of the validated Agent Scene')
 
@@ -1084,6 +1055,11 @@ class _WorkspaceRun:
                     if (manifest['signature'] != receipt['signature']
                             or sha(best / 'scene.yaml') != manifest['scene_sha256']):
                         raise ValueError('Retained checkpoint diverged from the validated Scene')
+                    if manifest.get('schema'):
+                        if manifest.get('comparison'):
+                            evidence_member(owner.root, manifest['comparison'])
+                        for name in manifest['files']:
+                            checkpoint_member(owner.root, best, manifest, name)
                 else:
                     best = retain_fitting(owner, None, report)
                     if best:

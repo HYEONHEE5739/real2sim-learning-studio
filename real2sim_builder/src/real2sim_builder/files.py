@@ -140,6 +140,67 @@ def is_owned_path(root, path):
     return path.is_relative_to(root) and path.resolve() == path
 
 
+def evidence_path(candidate, relative):
+    path = candidate / relative
+    if (not path.is_relative_to(candidate) or '..' in path.relative_to(candidate).parts
+            or path_has_symlink(candidate, path)):
+        raise ValueError('Evidence path must be inside the Candidate')
+    return path
+
+
+def evidence_member(candidate, reference):
+    path = evidence_path(candidate, reference['path'])
+    if sha(path) != reference['sha256']:
+        raise ValueError('Evidence SHA mismatch: ' + str(path))
+    return path
+
+
+def frozen_project_path(inputs, *, new=False):
+    """Resolve the portable Project while preserving its workspace depth."""
+    current = inputs / 'project/root'
+    if new or current.exists() or current.parent.is_symlink():
+        return evidence_path(inputs, current)
+    return evidence_path(inputs, 'scenes/experiment')
+
+
+def comparison_png(folder, name):
+    """Read a canonical comparison image or a historical filename."""
+    aliases = {'diff': 'difference', 'outline': 'silhouette_overlay'}
+    for stem in (name, aliases.get(name)):
+        if stem:
+            path = folder / (stem + '.png')
+            if path.is_file() and not path.is_symlink():
+                return path
+    return None
+
+
+COMPARISON_SCHEMA = 'real2sim.comparison-assets/1'
+CHECKPOINT_SCHEMA = 'real2sim.fitting-checkpoint/2'
+
+
+def comparison_manifest(candidate, source):
+    path = evidence_path(candidate, source / 'manifest.json')
+    if not path.exists():
+        return None
+    manifest = read(path)
+    if manifest['schema'] != COMPARISON_SCHEMA:
+        raise ValueError('Unknown comparison manifest schema')
+    return manifest
+
+
+def checkpoint_roots(candidate):
+    return (candidate / 'checkpoints', candidate / 'fitting/checkpoints')
+
+
+def checkpoint_member(candidate, checkpoint, manifest, name):
+    if 'schema' not in manifest:
+        return evidence_member(candidate, {
+            'path': checkpoint / 'files' / name, 'sha256': manifest['files'][name]})
+    if manifest['schema'] != CHECKPOINT_SCHEMA:
+        raise ValueError('Unknown fitting checkpoint schema')
+    return evidence_member(candidate, manifest['files'][name])
+
+
 def workspace_runtime(project_root, name):
     """Read one installed-runtime setting from the workspace."""
     path = project_root.parent.parent / 'runtime/reconstruction.yaml'

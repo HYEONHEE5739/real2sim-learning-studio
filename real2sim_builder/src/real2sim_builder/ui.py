@@ -88,7 +88,7 @@ class Window(QMainWindow):
         self.comparison_source=QComboBox();self.comparison_source.addItem('Final validation', 'working/validation');self.comparison_source.currentIndexChanged.connect(self.show_compare);box.addWidget(self.comparison_source)
         self.views=QComboBox();self.views.currentTextChanged.connect(self.show_compare);box.addWidget(self.views)
         self.compare_tabs=QTabWidget();box.addWidget(self.compare_tabs,1);self.pictures={}
-        for name in ('side_by_side','overlay','difference'):
+        for name in ('side_by_side','overlay','diff'):
             label=QLabel('No render yet');label.setAlignment(Qt.AlignmentFlag.AlignCenter);self.pictures[name]=label;self.compare_tabs.addTab(label,name.replace('_',' ').title())
             # Pixmap size must not become a layout minimum: that feeds each
             # refresh back into the next image size and makes the window grow.
@@ -207,6 +207,8 @@ class Window(QMainWindow):
                         +json.dumps(state.get('metrics',{}),ensure_ascii=False))
                 else:
                     self.status.setText('Project state READ_ERROR')
+                    if state_path.is_file():
+                        self.log.append('Project state READ_ERROR: ' + str(state_path))
                 self.stages.setCurrentRow(STAGES.index(state['stage']) if state.get('stage') in STAGES else -1)
                 self.result.setPlainText(json.dumps(state,indent=2,ensure_ascii=False))
                 self.state_revision = revision
@@ -254,8 +256,9 @@ class Window(QMainWindow):
         if not self.project:return
         base=self.project.root/(self.comparison_source.currentData() or 'working/validation')
         root=base/'previews'/self.views.currentText()
+        from .files import comparison_png
         for name,label in self.pictures.items():
-            path = root/(name+'.png')
+            path = comparison_png(root, name) or root/(name+'.png')
             revision, size = file_revision(path), label.contentsRect().size()
             cached = self.compare_images.get(name)
             if cached and cached[:2] == (revision, size):continue

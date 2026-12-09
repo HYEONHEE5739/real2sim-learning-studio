@@ -10,7 +10,7 @@ from yaml import YAMLError
 
 from .candidate import exclusive
 from .capture import load_session
-from .files import CATALOG_ERRORS, catalog_rows, is_owned_path, path_missing, read, write
+from .files import frozen_project_path, CATALOG_ERRORS, catalog_rows, is_owned_path, path_missing, read, write
 
 
 def _owned_path(project, value):
@@ -131,9 +131,9 @@ def _reference_files(project):
         if candidate.is_symlink() or not (candidate / 'candidate.json').is_file():
             continue
         for name in ('candidate.json', 'candidate_scene.yaml', 'alignment_source.yaml', 'reconstruction.json',
-                     'workspace/run.json', 'workspace/work/inputs/context.json', 'workspace/work/inputs/scene.json',
-                     'workspace/work/inputs/scenes/experiment/input/evidence.yaml'):
+                     'workspace/run.json', 'workspace/work/inputs/context.json', 'workspace/work/inputs/scene.json'):
             yield candidate / name
+        yield frozen_project_path(candidate / 'workspace/work/inputs') / 'input/evidence.yaml'
         yield from _package_reference_files(candidate / 'exports')
     yield from _package_reference_files(project.root / 'exports')
     for record in catalog_rows(read(project.root/'project.yaml'),'execution_packages'):
@@ -206,9 +206,9 @@ def _purge_captures(project, roots, identities, updated):
     # remove their input copies. The resume guard requires a new input snapshot.
     for info in (project.root / 'scratch/agent').glob('*/candidate.json'):
         candidate = info.parent
-        trial = candidate / 'workspace/work/inputs/scenes/experiment'
         if candidate.is_symlink() or info.is_symlink():
             continue
+        trial = frozen_project_path(candidate / 'workspace/work/inputs')
         for folder in roots:
             copy = trial / folder.relative_to(project.root)
             if copy.exists() or copy.is_symlink():

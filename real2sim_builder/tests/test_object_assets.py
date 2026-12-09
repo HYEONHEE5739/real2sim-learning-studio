@@ -484,6 +484,7 @@ def test_delete_shared_asset_keeps_packaged_copy_and_reserves_versions(tmp_path)
     ('workspace/validations/review_001/alignment_checkpoint.json', False),
     ('workspace/validations/review_001/unresolved_alignment_draft.json', True),
     ('fitting/checkpoints/checkpoint_001/scene.yaml', False),
+    ('checkpoints/checkpoint_001/scene.yaml', False),
 ])
 def test_shared_asset_removal_checks_saved_candidate_scenes(tmp_path, checkpoint, permanent):
     from real2sim_builder.editing import apply

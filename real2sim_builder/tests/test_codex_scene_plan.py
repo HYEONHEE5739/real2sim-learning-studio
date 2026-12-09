@@ -75,7 +75,9 @@ def test_agent_reconstruction_renders_and_reopens_native_package(tmp_path, monke
     assert sha(project.root/'working/current_scene.yaml')==original
     assert {row['image_id'] for row in read(selected.root/'metrics.json')['images']}=={
         row['id'] for row in captures}
-    assert all((selected.root/'fitting/final/previews'/row['id']/'sim.png').is_file() for row in captures)
+    from real2sim_builder.visual_evidence import comparison_image, selected_comparison
+    source = selected_comparison(selected.root, selected.root/'fitting/final')
+    assert all(comparison_image(selected.root, source, row['id'], 'sim') for row in captures)
     assert Project(project.root).info['execution_packages'][0]['manifest_sha256']==package.identity.manifest_sha256
     assert report['physical_verified'] is False
 
@@ -117,7 +119,7 @@ def test_agent_precision_reuses_source_and_rerenders_a_review_correction(tmp_pat
     turns = []
 
     def review(candidate, work, attempt, deadline, *, continuation):
-        evidence = read(work/'inputs/scenes/experiment/input/evidence.yaml')
+        evidence = read(work/'inputs/project/root/input/evidence.yaml')
         assert {view['id'] for view in evidence['images']} == set(training)
         assert deadline is None
         draft = read(work/'inputs/scene.json')
@@ -127,6 +129,10 @@ def test_agent_precision_reuses_source_and_rerenders_a_review_correction(tmp_pat
             assert feedback['status'] == 'REVISE_AND_RETRY'
             assert set(feedback['comparison_images']) == set(training)
             assert all(row['image_id'] in training for row in feedback['views'])
+            for path in feedback['comparison_images'].values():
+                from PIL import Image
+                with Image.open(work/path) as image:
+                    image.verify()
             assert Candidate(project, owner.name).scene['objects'] == source['objects']
         else:
             draft['objects'][1]['pose']['value'][0][3] += .65
@@ -142,6 +148,39 @@ def test_agent_precision_reuses_source_and_rerenders_a_review_correction(tmp_pat
     assert turns == [False, True] and report['review_calls'] == 1
     assert report['selection']['status']=='IMPROVED' and report.get('review_package'),report
     from pathlib import Path
+    from html.parser import HTMLParser
+    from urllib.parse import unquote
+    from real2sim_builder.files import comparison_manifest, evidence_member
+    from real2sim_builder.visual_evidence import selected_comparison
+
+    final = selected_comparison(owner.root, owner.root/'fitting/final')
+    manifest = comparison_manifest(owner.root, final)
+    assert any(key.endswith('_overlay_sheet.png') for key in manifest['images'])
+    for receipt in sorted((owner.root/'workspace/validations').glob('*/visual_review.json')):
+        row = read(receipt)
+        assert evidence_member(owner.root, row['manifest']).parent == owner.root/row['comparison']
+    archived, = (owner.root/'workspace/validations').glob('*/feedback.json')
+    assert all((archived.parent/path).resolve().is_file()
+               for path in read(archived)['comparison_images'].values())
+
+    class Images(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.paths = []
+
+        def handle_starttag(self, tag, attrs):
+            if tag == 'img':
+                self.paths.append(dict(attrs)['src'])
+
+    dashboard = owner.root/'evidence/index.html'
+    images = Images()
+    images.feed(dashboard.read_text())
+    assert images.paths and all((dashboard.parent/unquote(path)).is_file() for path in images.paths)
+    assert any(path.startswith('assets/') for path in images.paths)
+    assert not (owner.root/'fitting/checkpoints').exists()
+    assert not (owner.root/'workspace/work/inputs/scenes').exists()
+    assert not list(owner.root.rglob('difference.png'))
+    assert not list(owner.root.rglob('silhouette_overlay.png'))
     assert Path(report['review_package']['path']).parent == project.root/'exports'
     assert owner.scene['objects'][1]['pose']['value']==truth['objects'][1]['pose']['value']
     assert owner.scene['objects'][1]['collision']==source['objects'][1]['collision']

@@ -101,7 +101,7 @@ def test_workspace_freezes_registered_reference_files_and_video_frames(tmp_path)
                'phone_reference_ids':[photos[0]['id']], 'reserved_reference_ids':[records['images'][-1]['id']]}
     work = tmp_path / 'work'
     freeze_inputs(project, empty('references'), context, work, {})
-    trial = work / 'inputs/scenes/experiment'
+    trial = work / 'inputs/project/root'
     frozen = read(trial / 'input/evidence.yaml')
     for section, count in [('documents',3), ('robot_inputs',1), ('videos',1)]:
         assert len(frozen[section]) == count
@@ -324,7 +324,7 @@ def test_workspace_freezes_legacy_capture_proof_without_holdout(tmp_path, monkey
                'input_image_ids': [*training, *(row['id'] for row in holdout)]}
     workspace = tmp_path/'work'
     freeze_inputs(project, project.scene, context, workspace, {})
-    frozen = Project(workspace/'inputs/scenes/experiment', read_only=True)
+    frozen = Project(workspace/'inputs/project/root', read_only=True)
     record, = frozen.evidence['capture_sessions']
     assert record['path'] == captures[0]['capture_manifest']
     assert record['sha256'] == sha(frozen.root/record['path'])
@@ -429,7 +429,8 @@ assert (folder/'metrics.json').is_file()
 
 
 @pytest.mark.parametrize('refit', [False, True])
-def test_workspace_prompt_and_image_arguments_reach_codex_exec(tmp_path, monkeypatch, refit):
+@pytest.mark.parametrize('legacy_inputs', [False, True])
+def test_workspace_prompt_and_image_arguments_reach_codex_exec(tmp_path, monkeypatch, refit, legacy_inputs):
     from types import SimpleNamespace
     from real2sim_builder import agent_workspace, codex_cli
 
@@ -438,10 +439,11 @@ def test_workspace_prompt_and_image_arguments_reach_codex_exec(tmp_path, monkeyp
     inputs.mkdir(parents=True)
     (inputs / 'AGENTS.md').write_text('Agent guide')
     context = {'refit': refit, 'attachments': ['side.png', 'wrist.png']}
-    attached = [inputs / 'scenes/experiment/side.png']
+    portable = inputs / ('scenes/experiment' if legacy_inputs else 'project/root')
+    attached = [portable / 'side.png']
     if not refit:
         context.update(phone_reference_ids=['phone_a', 'phone_b'], initial_capture_id='capture')
-        attached = [inputs / 'phone_views.png', *attached, inputs / 'scenes/experiment/wrist.png']
+        attached = [inputs / 'phone_views.png', *attached, portable / 'wrist.png']
     for path in attached:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.touch()
@@ -713,7 +715,9 @@ def test_workspace_executes_experiment_then_publishes_and_resumes(tmp_path, monk
     assert side[0]['render_context']['T_world_camera'] == side[1]['render_context']['T_world_camera']
     assert wrist[0]['render_context']['T_world_camera'] != wrist[1]['render_context']['T_world_camera']
     assert wrist[0]['render_context']['T_parent_camera'] == wrist[1]['render_context']['T_parent_camera']
-    assert all((owner.root / 'fitting/final/previews' / row['id'] / 'sim.png').is_file() for row in captures)
+    from real2sim_builder.visual_evidence import comparison_image, selected_comparison
+    source = selected_comparison(owner.root, owner.root/'fitting/final')
+    assert all(comparison_image(owner.root, source, row['id'], 'sim') for row in captures)
     assert read(owner.root / 'workspace/run.json')['outputs']['inspect_fixture.py']
 
 
@@ -762,7 +766,7 @@ def test_unbound_capture_can_be_the_only_visual_reference(tmp_path):
     project.signature(seed)
     work = tmp_path / 'work'
     freeze_inputs(project, candidate.scene, context, work, {})
-    image, = read(work / 'inputs/scenes/experiment/input/evidence.yaml')['images']
+    image, = read(work / 'inputs/project/root/input/evidence.yaml')['images']
     assert image['role'] == 'appearance_reference' and 'q_measured' not in image
 
 
@@ -964,7 +968,7 @@ def test_final_comparison_does_not_inherit_previous_preview_files(tmp_path, monk
     project, _, _ = scene_prepare_fixture(tmp_path, 'replace comparison')
 
     def submit(owner, work, attempt, deadline, *, continuation):
-        stale = owner.root/'fitting/final/previews/old-camera/stale.png'
+        stale = owner.root/'workspace/validations/review_000/comparison/previews/old-camera/stale.png'
         stale.parent.mkdir(parents=True)
         stale.write_bytes(b'old render')
         write(work/'submission.json', {'decision': 'finish', 'scene': read(work/'inputs/scene.json')})
@@ -973,8 +977,11 @@ def test_final_comparison_does_not_inherit_previous_preview_files(tmp_path, monk
     report = automation.reconstruct(project, candidate='current')
     assert report['status'] == 'DRAFT_READY', report
     owner = Candidate(project, 'current')
-    assert not (owner.root/'fitting/final/previews/old-camera').exists()
-    assert read(owner.root/'fitting/final/metrics.json')['images']
+    from real2sim_builder.visual_evidence import comparison_image, selected_comparison
+    source = selected_comparison(owner.root, owner.root/'fitting/final')
+    assert source.parent.name == 'review_001'
+    assert not comparison_image(owner.root, source, 'old-camera', 'stale')
+    assert read(source/'metrics.json')['images']
 
 
 def test_one_camera_failure_keeps_other_native_preview(tmp_path, monkeypatch):
