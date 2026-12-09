@@ -362,6 +362,7 @@ class SnapshotStore:
         if identifier in self.completed:return self.completed[identifier]
         staging=Path(pending['staging'])if pending.get('staging')else None
         with exclusive(self.project):
+            evidence = None
             newly_saved=staging is not None and staging.exists()
             if newly_saved:
                 manifest=read(staging/'capture_manifest.yaml')
@@ -376,7 +377,7 @@ class SnapshotStore:
                 final=numbered_path(self.directory,'capture')
                 # A manually deleted directory can be allocated the same name.
                 # Forget the old index entry while the path is still absent.
-                self.project.prune_missing_inputs()
+                evidence = self.project.prune_missing_inputs()
                 os.rename(staging,final);pending['path']=str(final)
             else:final=Path(pending['path'])
             from real2sim_builder.capture import snapshot_metadata
@@ -396,7 +397,7 @@ class SnapshotStore:
                 self.project.invalidate()
                 report={'imported':0,'status':'ALREADY_REGISTERED'}
             else:
-                report=import_snapshots(self.project,final,paired=paired)
+                report=import_snapshots(self.project,final,paired=paired,evidence=evidence)
             processing['registration_completed_ns']=time.monotonic_ns()
         shot=final/manifest['snapshots'][0]['path'];images={i['camera']:str(shot/i['path'])for i in metadata['images']}
         if paired:

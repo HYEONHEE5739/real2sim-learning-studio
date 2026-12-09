@@ -172,7 +172,7 @@ class Project:
             and path_missing(self.root / row['path']))]
 
     def prune_missing_inputs(self):
-        """Refresh the editable Project indexes at a write boundary."""
+        """Refresh the editable Project indexes and return the pruned evidence."""
         from .capture_archive import without_missing_inputs
         with exclusive(self):
             original = self.read_evidence(resolve=False)
@@ -180,6 +180,7 @@ class Project:
             if kept != original:
                 self.write_evidence(kept)
             self.prune_missing_packages()
+            return kept
 
     def prune_missing_packages(self):
         with exclusive(self):

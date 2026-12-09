@@ -898,13 +898,17 @@ def _load_snapshot(root, manifest, row, scene_state, validation, policy, errors,
             'historical_pair_present': (folder/'pair.json').exists() or (folder/'pair-manifest.json').exists()}
 
 
-def import_snapshots(project, root, validation=(), scene_state=None, paired=False, reconciliation=None, include_flagged_reason=None):
+def import_snapshots(project, root, validation=(), scene_state=None, paired=False, reconciliation=None, include_flagged_reason=None, *, evidence=None):
+    """Import snapshots. Supplied evidence must be pruned under the caller's current Project lock."""
     from .candidate import exclusive
     with exclusive(project):
-        return _import_snapshots_transaction(project,root,validation,scene_state,paired,reconciliation,include_flagged_reason)
+        return _import_snapshots_transaction(
+            project, root, validation, scene_state, paired, reconciliation, include_flagged_reason,
+            evidence=evidence,
+        )
 
 
-def _import_snapshots_transaction(project, root, validation=(), scene_state=None, paired=False, reconciliation=None, include_flagged_reason=None):
+def _import_snapshots_transaction(project, root, validation=(), scene_state=None, paired=False, reconciliation=None, include_flagged_reason=None, *, evidence=None):
     project.require_writable()
     import fcntl
     root = Path(root).resolve()
@@ -924,7 +928,9 @@ def _import_snapshots_transaction(project, root, validation=(), scene_state=None
             m['quality_override'] = str(include_flagged_reason)
         if reconciliation:
             m['calibration_reconciliation'] = str(reconciliation)
-        evidence=project.read_evidence(resolve=False, live_only=True);existing = evidence['images']
+        if evidence is None:
+            evidence = project.read_evidence(resolve=False, live_only=True)
+        existing = evidence['images']
         dataset = m['source_dataset_id']
         sessions = evidence.get('capture_sessions', [])
         archive_datasets = {row['path']: row.get('dataset_id') for row in sessions}
