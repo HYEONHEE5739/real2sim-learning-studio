@@ -27,7 +27,7 @@
 - **원인 및 발생 조건:** 관절이 URDF 한계를 넘어가면 `PrecisionMapper.calibrated_to_observation()`이 `'Position outside URDF limits'` 예외를 잡아 `x = unwrap(position, entry['anchor_raw'], entry['motor']['resolution'])`로 폴백한다(`calibration.py:398`). 여기서 `anchor_raw`는 URDF 중간값이 아니라 첫 번째 학습 레퍼런스(`train[0]['raw']`)이다. SO-101 URDF 가동 범위는 180°를 초과한다(`wrist_roll`: `[-2.79253, +2.79253]` rad = 320°, `wrist_flex`/`elbow_flex`: 200°). 예컨대 `wrist_roll`의 `anchor_raw`가 `-30°`에서 기록된 상태에서 Leader가 `+160°`를 `1°` 초과(`+161°`)하면 `position - anchor_raw = +191° > 180°`가 되어 `unwrap()`이 반대편 `-169°` (`q = -3.47 rad`)로 접는다. 이 값이 `command_target()` → `checked_target()`(`control.py:58,80`)로 전달되면서 하한 `-2.79253 rad` (`-160°`)으로 포화(clamp)된다.
 - **영향 범위:** Teleoperation 중 Leader가 한계를 불과 1°만 넘어도 실물 Follower가 반대 방향 극한으로 **320° 최대 속도 급선회**할 수 있어 손목 카메라 케이블 파손 및 하드웨어 충돌 위험이 발생한다.
 - **최소 수정 방향:** `calibration.py:398`에서 `entry['anchor_raw']` 대신 URDF 원시 중간값 `mid = sum(joint_raw_limits(entry)) / 2`를 기준으로 `unwrap()`하고(SO-101의 모든 축에서 양 끝단까지 ≤160°), 반대 반바퀴 경계(`|position - mid| > period/2 - margin`) 근접 시 명시적 오류로 차단한다.
-- **검증 방법:** `robot_learning_workbench/tests/test_precision_calibration.py` 및 `test_teleoperation.py`에 `anchor_raw = -30°`, Leader 입력 `+161°`인 `wrist_roll` 회귀 테스트를 추가해 상한(`+160°`)으로 유지되며 하한(`-160°`)으로 반전되지 않음을 검증.
+- **검증 방법:** `robot_learning_workbench/tests/test_calibration_contract.py` 및 `test_supervised_teleop.py`에 `anchor_raw = -30°`, Leader 입력 `+161°`인 `wrist_roll` 회귀 테스트를 추가해 상한(`+160°`)으로 유지되며 하한(`-160°`)으로 반전되지 않음을 검증.
 
 ### BUG-002: Teleoperation 시작 시 무램프(un-ramped) Leader 포즈 점프 및 `tick()` 단계 속도/변위 클램프 부재
 - **심각도:** Critical
@@ -39,7 +39,7 @@
   3. `Teleoperation.tick()`은 `self.follower.device.send_action(...)`을 틱당 최대 변위/속도 제한 없이 직접 호출하며(`supervised.py:133`), `devices.py:81`은 SDK `max_relative_target` 사용도 금지한다.
 - **영향 범위:** Leader와 Follower 자세가 다른 상태에서 `teleop_start`를 누르거나 운용 중 Leader 급조작/엔코더 스파이크가 발생하면 Follower가 서보 최대 속도·최대 토크로 즉시 점프하여 충돌·파손 위험이 크다.
 - **최소 수정 방향:** `Teleoperation.start()`에서 `max(|target - q|) > max_initial_displacement_rad`이면 시작을 거부하거나, `PolicyActuation`(`supervised.py:206-211`)과 동일하게 `Goal_Position = Present_Position`으로 먼저 토크를 인가한 뒤 `tick()`에서 틱당 `max_joint_delta_rad` 슬루 레이트(slew-rate) 리미터로 추종시킨다.
-- **검증 방법:** `robot_learning_workbench/tests/test_teleoperation.py`에 초기 자세 편차 큰 상태에서 `start()` 거부 또는 램프 제한, `tick()` 내 급격한 Leader 점프 시 틱당 변위 제한 검증 테스트 추가.
+- **검증 방법:** `robot_learning_workbench/tests/test_supervised_teleop.py`에 초기 자세 편차 큰 상태에서 `start()` 거부 또는 램프 제한, `tick()` 내 급격한 Leader 점프 시 틱당 변위 제한 검증 테스트 추가.
 
 ### BUG-003: E-Stop/취소/예외/연결 종료 시 원격 `Goal_Position` 구동 지속 및 `Follower.close()` 토크 해제 계약 불일치
 - **심각도:** Critical
@@ -51,7 +51,7 @@
   3. `Teleoperation.start()`가 line 96 이후(예: line 99 타임아웃) 실패하거나 `PolicyActuation.send()`가 line 211 이후(line 215 `guard()` 또는 line 217 `sync_write`) 실패하면 토크가 인가된 채 제어기가 종료되며 `live.py`의 `report['torque_commands']`도 `0`으로 남는다(`live.py:158`).
 - **영향 범위:** 이동 중 또는 장애물 접촉 상태에서 E-Stop/취소/예외 발생 시 서보가 원격 `Goal_Position`을 향해 계속 최대 스톨 전류로 밀어붙인다. (단, 중력 낙하 방지를 위해 단순 토크 오프 대신 안전한 정지 전략이 필요함.)
 - **최소 수정 방향:** `Follower`에 세션 토크 소유 상태(`_torque_enabled_by_session`)를 명시 추적하고, 활성 중지(`stop()`) 시 오버슈트/스톨 방지를 위해 `Goal_Position = Present_Position`(능동 정지 유지)을 기록하며, 비상/연결해제 시 정책에 따라 안전하게 토크 해제 경로를 제공한다. 또한 `PolicyActuation` 토크 인가 시 `report['torque_commands']`를 갱신한다.
-- **검증 방법:** `robot_learning_workbench/tests/test_robot_lifecycle.py` 및 `test_supervised_session.py`에 토크 인가 직후 `guard()`/타임아웃 실패 시 안전 정지 및 `torque_commands` 카운트 검증 추가.
+- **검증 방법:** `robot_learning_workbench/tests/test_device_lifecycle.py` 및 `test_supervised_teleop.py`에 토크 인가 직후 `guard()`/타임아웃 실패 시 안전 정지 및 `torque_commands` 카운트 검증 추가.
 
 ### BUG-004: `agent_workspace.py`의 `except OSError`가 `InterruptedError`(사용자 Stop)를 삼켜 취소 후에도 Scene 발행 강행
 - **심각도:** Critical
@@ -94,7 +94,7 @@
 - **원인 및 발생 조건:** 실물 정책 실행(`live.py:218`)은 `execution_command_bounds()`(`configuration.py:156-164`)로 6축 전부가 `REVIEWED_MANUAL`/`VALIDATED_MANUAL`인지 검증한다. 반면 Teleoperation 경로(`session_devices.py`, `real_sim.py`, `supervised.py`)는 이 검사를 호출하지 않으며, `profile['joints']`에서 빠진 축은 `PrecisionMapper.urdf_to_calibrated()`(`calibration.py:432`)에서 자동으로 `LEGACY_MAPPER`(미검증 부호/오프셋)로 폴백한다.
 - **영향 범위:** 일부 축만 캘리브레이션된 프로필로 Teleoperation을 시작하면 미검증 매핑으로 실물 서보에 토크가 인가되고 잘못된 방향·각도로 구동될 수 있다.
 - **최소 수정 방향:** `Teleoperation.start()` 진입 전 Leader와 Follower 매퍼 모두에 `execution_command_bounds()` 검증을 강제한다.
-- **검증 방법:** `robot_learning_workbench/tests/test_teleoperation.py`에 5축만 포함된 프로필로 `Teleoperation.start()` 호출 시 거부됨을 검증.
+- **검증 방법:** `robot_learning_workbench/tests/test_supervised_teleop.py`에 5축만 포함된 프로필로 `Teleoperation.start()` 호출 시 거부됨을 검증.
 
 ### BUG-008: `PolicyActuation.send()`의 스텝 교집합이 정상 서보 추종 지연/중력 처짐에서 공집합이 되어 정책 실행 중단
 - **심각도:** High
@@ -103,7 +103,7 @@
 - **원인 및 발생 조건:** `send()`는 `[measured - step, measured + step]`과 `[previous - step, previous + step]`의 교집합을 강제한다(`supervised.py:180-181`). 0.25s 스타트업 램프 첫 틱(33ms, 기본 `0.5 rad/s`)에서 `step = 0.0022 rad`, 정상 상태에서도 `step = 0.0167 rad`이다. STS3215 서보에서 흔한 중력 처짐/추종 지연 `|previous - measured| > 2 * step`(초기 0.25°, 정상 1.9°)이 생기면 `lower > upper`가 되어 `ValueError('Measured Follower and previous goal have no common safe step')`가 발생한다. 교집합 폭이 1 엔코더 카운트(`~0.00153 rad`) 미만이어도 line 192에서 중단된다.
 - **영향 범위:** 정상 동작 중인 실물 정책 롤아웃이 중력 처짐이나 보수적 속도 제한 하에서 불규칙하게 강제 종료된다.
 - **최소 수정 방향:** 속도 제한은 `previous ± step` 기준으로 적용하고, 추종 오차 감시는 별도 상한(`|target - measured| <= max_tracking_error_rad`, 예: `0.15 rad`)으로 분리하며 양자화 반올림이 안전 구간 내부의 최근접 정수를 택하도록 보정한다.
-- **검증 방법:** `robot_learning_workbench/tests/test_supervised_session.py`에 0.04 rad 중력 처짐 시나리오에서 램프 시작 및 연속 스텝이 중단 없이 수렴함을 검증.
+- **검증 방법:** `robot_learning_workbench/tests/test_supervised_teleop.py`에 0.04 rad 중력 처짐 시나리오에서 램프 시작 및 연속 스텝이 중단 없이 수렴함을 검증.
 
 ### BUG-009: 실물 정책 실행 루프가 틱 완료 후 `_CONTROL_PERIOD_S`를 추가 대기해 주기가 10–20Hz로 저하 및 전송 후 오중단
 - **심각도:** High
@@ -121,7 +121,7 @@
 - **원인 및 발생 조건:** `close()`가 `self.thread.join(timeout=0.5)` 이후 `self.thread.is_alive()`를 확인하지 않고 무조건 `self.camera.disconnect()`(`cv2.VideoCapture.release()`)를 호출한다(`devices.py:471`). USB 카메라가 종료 시점에 500ms 이상 블로킹되면 백그라운드 스레드가 C++ `cv2.VideoCapture.read()` 안에 있는 동안 `release()`가 동시에 실행된다.
 - **영향 범위:** 스레드 안전하지 않은 OpenCV `VideoCapture`의 C++ use-after-free / `SIGSEGV`로 워커가 즉시 비정상 종료되어 리포트 저장 및 다른 장치 해제가 누락될 수 있다.
 - **최소 수정 방향:** `if not self.thread.is_alive():`일 때만 `disconnect()`를 호출하고, 스레드가 살아 있으면 추가 대기 후 `disconnect()`를 생략하고 close 에러로 기록한다.
-- **검증 방법:** `robot_learning_workbench/tests/test_robot_lifecycle.py`에 `camera.read()`가 1초 블로킹되는 더블로 `close()` 호출 시 스레드 생존 중 `disconnect()`가 호출되지 않음을 검증.
+- **검증 방법:** `robot_learning_workbench/tests/test_device_lifecycle.py`에 `camera.read()`가 1초 블로킹되는 더블로 `close()` 호출 시 스레드 생존 중 `disconnect()`가 호출되지 않음을 검증.
 
 ### BUG-011: `effective_profile.pipeline_profile()`이 `devices/so-101-device/effective_calibration.json` 경로를 하드코딩
 - **심각도:** High
@@ -130,7 +130,7 @@
 - **원인 및 발생 조건:** `approve_device_profile()`은 선택된 `capture.yaml` 옆(`Path(configuration).parent / 'effective_calibration.json'`)에 P2 프로필을 저장하지만(`effective_profile.py:16-17,239`), `pipeline_profile()`은 `configuration` 부모 디렉터리를 조회하지 않고 무조건 `devices / 'so-101-device' / 'effective_calibration.json'`만 확인한다(`effective_profile.py:33`).
 - **영향 범위:** `so-101-device` 외 이름의 장치 구성을 사용할 때 타 로봇의 P2 프로필이 오적용되거나 P2 보정이 조용히 누락된다.
 - **최소 수정 방향:** `device_profile_path(configuration)` 및 `Path(device_path).parent / FILENAME`을 우선 탐색하고, 없을 때만 레거시 기본 경로로 폴백한다.
-- **검증 방법:** `robot_learning_workbench/tests/test_pipeline_effective_calibration.py`에 `devices/custom-follower/effective_calibration.json` 해석 테스트 추가.
+- **검증 방법:** `robot_learning_workbench/tests/test_mujoco_model.py`에 `devices/custom-follower/effective_calibration.json` 해석 테스트 추가.
 
 ### BUG-012: System ID `load_rig()`가 Scene 패키지 매니페스트 고정 P2 스냅샷 대신 가변 workspace 장치 파일을 로드
 - **심각도:** High
@@ -139,7 +139,7 @@
 - **원인 및 발생 조건:** `load_rig()`가 `pipeline_profile()` 대신 `device_profile_path(device_configuration)`을 직접 로드하여 Scene 패키지에 고정된 `effective_calibration.json` 스냅샷을 무시한다. 실제 현재 워크스페이스에서도 `workbench_runs/devices/so-101-device/effective_calibration.json` (`2ec184d5...`)과 `exports/refit_001-cup-ids/effective_calibration.json` (`58c948e6...`)의 SHA-256이 이미 다르다.
 - **영향 범위:** System ID 플랜/리포트의 `device_profile_sha256`과 P2 `real_to_sim` 매핑이 Workbench/ROS 2 브리지와 불일치하며, 장치 프로필 갱신 시 과거 불변 Scene 리비전에 대한 재현성이 깨진다.
 - **최소 수정 방향:** `pipeline_profile(package, device_configuration, configuration=device_configuration)`로 경로와 `expected_sha256`을 얻어 `load_device_profile()`에 전달한다.
-- **검증 방법:** `robot_learning_workbench/tests/test_system_id.py`에 패키지 스냅샷과 워크스페이스 장치 파일이 다를 때 패키지 스냅샷이 선택됨을 검증하는 테스트 추가.
+- **검증 방법:** `robot_learning_workbench/tests/test_calibration_contract.py`에 패키지 스냅샷과 워크스페이스 장치 파일이 다를 때 패키지 스냅샷이 선택됨을 검증하는 테스트 추가.
 
 ### BUG-013: `live.py:gripper_trial()` 및 `offline.py`가 왜곡 보정(`rectify_rgb`)과 200ms 프레임 신선도 검사를 생략
 - **심각도:** High
@@ -148,7 +148,7 @@
 - **원인 및 발생 조건:** `live.run()`(`live.py:257-275`)은 `camera.nearest(t)`, `0 <= now - stamp <= 200ms` 검사, `rectify_rgb(image, grids[name], cached=True)`를 적용하지만, `gripper_trial()`은 `c.nearest()`(타깃 시각 미지정)로 원본 왜곡 이미지를 그대로 `observation_batch()`에 입력하고(`live.py:468`), 200ms 신선도 검사도 없으며 `except DeviceError:`만 잡아(`live.py:528`) `ValueError`/`TimeoutError` 시 `gripper-report.json` 저장을 건너뛴다. `offline.py:162-168`도 원본 캡처 로드 시 왜곡 보정을 생략한다.
 - **영향 범위:** 보정(rectified) 영상으로 학습된 정책에 미보정 왜곡 영상 또는 오래된 프레임이 입력되어 그리퍼 추론 품질이 저하된다.
 - **최소 수정 방향:** `gripper_trial()`과 `offline.py`에서 `policy_camera_grids()` + `rectify_rgb()`, `camera.nearest(t)`, 200ms 신선도 검사를 공통 적용하고 `gripper_trial()` 예외 처리 범위를 확장한다.
-- **검증 방법:** `robot_learning_workbench/tests/test_hardware_read_gripper.py` 및 `test_robot_offline_stages.py`에 비영(non-zero) 왜곡 파라미터 입력 시 `rectify_rgb` 적용 및 오래된 프레임 거부 테스트 추가.
+- **검증 방법:** `robot_learning_workbench/tests/test_hardware_read_gripper.py` 및 `test_real_policy.py`에 비영(non-zero) 왜곡 파라미터 입력 시 `rectify_rgb` 적용 및 오래된 프레임 거부 테스트 추가.
 
 ### BUG-014: `live.py:run()` 추론 타임아웃/취소 시 GPU 추론 스레드 고아화 및 `BaseException` 시 `RealEvaluationRecording` 미정리
 - **심각도:** High
@@ -168,7 +168,7 @@
 - **원인 및 발생 조건:** `run.py:481-495`는 `status` 이벤트 페이로드에 `'progress'`와 `'tick'`이 **모두** 있을 때만 250ms(`_FRAME_PROGRESS_INTERVAL_S`) 스로틀링을 적용한다. 스로틀링되지 않은 이벤트는 `_append_event()`(`run.py:284-293`)를 실행해 이벤트당 **4회의 동기 `os.fsync()`**(`events.jsonl`, `events.idx`, `run.json.tmp`, 부모 디렉터리)를 수행한다. `session.py`(30Hz), `scene_observation.py`(30Hz), `precision.py`(10Hz)는 주기적 관측 이벤트에서 `'tick'`을 생략한다.
 - **영향 범위:** 메인 세션 루프에서 초당 최대 120회 `fsync()`가 발생해 제어 루프 지터, `events.jsonl` 급증, `teleop_stop`/`cancel` 명령 처리 지연이 유발된다.
 - **최소 수정 방향:** 주기적 텔레메트리 `emit()`에 단조 증가 `tick` 카운터를 포함하고(생명주기 전환 이벤트는 `tick` 없이 내구성 유지), `scene_observation.py:229`의 `time.sleep(1/30)`도 루프 소요 시간을 차감하도록 보정한다.
-- **검증 방법:** `robot_learning_workbench/tests/test_worker_protocol.py` 및 `test_session_runtime.py`에 주기적 세션 이벤트가 250ms 간격으로 병합됨을 검증하는 테스트 추가.
+- **검증 방법:** `robot_learning_workbench/tests/test_engine_boundaries.py` 및 `test_capture_sessions.py`에 주기적 세션 이벤트가 250ms 간격으로 병합됨을 검증하는 테스트 추가.
 
 ### BUG-016: 250ms 스로틀링 하에서 수동 어노테이션 `step`/`mark` tick 불일치 및 `pause`/`resume` 시 `self.context` 덮어쓰기
 - **심각도:** High
@@ -179,7 +179,7 @@
   2. 사용자가 직전 `status` 발행 후 250ms 이내에 `step` 명령을 보내면 워커의 새 `tick` `status` 이벤트가 `run.py:489`에서 스로틀링으로 드롭된다. `command_ack`에는 `applied_tick`이 실려 오지만 `workflow.py:367-369`는 이를 반영하지 않는다.
 - **영향 범위:** 프리뷰에는 이미 새 프레임이 표시되어 있는데도 `workflow.py:381`이 `mark` 버튼을 비활성화하고 `workflow.py:195`가 `"아직 재생하지 않은 frame은 표시할 수 없습니다"`로 거부하며, `pause`/`resume` 직후 표시가 `Env — / tick —`으로 초기화된다.
 - **최소 수정 방향:** `workflow.py:363`에서 `self.context.update(payload)`로 병합하고 `command_ack['applied_tick']`으로 `env_contexts[env]['tick']`을 갱신한다. `run.py:481`에서는 `pause` 상태의 `step` 진행 시 스로틀링을 우회한다.
-- **검증 방법:** `robot_learning_workbench/tests/test_ui_contracts.py` 및 `test_step_command_conflicts.py`에 250ms 이내 `pause → step → mark` 시퀀스 테스트 추가.
+- **검증 방법:** `robot_learning_workbench/tests/test_script_contracts.py` 및 `test_runner_protocol.py`에 250ms 이내 `pause → step → mark` 시퀀스 테스트 추가.
 
 ### BUG-017: `/tmp` → 워크스페이스 교차 파일시스템 하드링크(`EXDEV`)로 실물 평가 영상 저장 실패
 - **심각도:** High
@@ -197,7 +197,7 @@
 - **원인 및 발생 조건:** `curation.py:340-367`과 `lerobot.py:322-336`은 `lineage.require_disjoint_lineage`로 동일 Source 데모/세션에서 파생된 DataGen 에피소드의 교차 분할을 차단한다. 그러나 오프라인 정책 검증(`validate.py:27`)이 호출하는 `episode_overlap()`은 `origin['uid']`, `native_alias`, `_ambiguous_resume_families`만 비교하고 `ep.metadata`에 로드된 `source_lineage`/`source_session_id`를 전혀 보지 않는다.
 - **영향 범위:** 동일 Source 시연에서 생성된 DataGen 서브셋 A로 학습하고 서브셋 B(또는 원본 Source/Annotation)로 검증해도 `train_val_episode_overlap: 0`으로 통과하여 검증 MAE/RMSE가 과대평가된다.
 - **최소 수정 방향:** `episode_overlap()`(또는 `validate.py:27`)에서 `lineage.episode_lineage` + `lineage.require_disjoint_lineage`를 호출해 조상 계보 중복을 차단한다. (`curation.py:127` `load_curation`에도 동일 검사 보강.)
-- **검증 방법:** `robot_learning_workbench/tests/test_validation_episode_lineage.py`에 동일 `source_lineage`를 공유하는 서로 다른 DataGen 에피소드 간 `validate.evaluate()`가 `DATA_LEAKAGE`를 발생시키는지 검증.
+- **검증 방법:** `robot_learning_workbench/tests/test_dataset_publication.py`에 동일 `source_lineage`를 공유하는 서로 다른 DataGen 에피소드 간 `validate.evaluate()`가 `DATA_LEAKAGE`를 발생시키는지 검증.
 
 ### BUG-019: `nonfinite_step()`이 LeRobot `K/M` 단위 step을 오파싱하고 청크 분할된 `loss:nan`을 실시간 탐지 실패
 - **심각도:** High
@@ -206,7 +206,7 @@
 - **원인 및 발생 조건:** `nonfinite_step()`의 정규식 `r'step:([\d,]+)[^\n]*(?:loss|grdn):(?:nan|[+-]?inf)\b'`는 `parse_metrics`(line 118)와 달리 `K/M/B` 접미사를 처리하지 못한다. `step:2K ... loss:nan` 또는 `step:1.5K ... loss:nan`에서 `bad`가 `2` 또는 `1`로 오파싱되어 `seal_finished(maximum=bad-1)`가 step 2..1999 사이의 정상 유한 체크포인트 봉인을 모두 건너뛴다. 또한 lines 210–211은 새로 읽은 `chunk`만 검사하므로 줄이 두 번의 stdout flush에 걸쳐 분할되면 `loss:nan`을 놓친다.
 - **영향 범위:** 1,000 스텝 이후 발산(NaN) 발생 시 직전 정상 체크포인트가 봉인되지 않아 소실되며, 분할 flush된 NaN 학습이 조기 중단되지 않고 GPU 시간을 낭비한다.
 - **최소 수정 방향:** `nonfinite_step()`에서 `parse_metrics`와 동일한 단위 배수/로그 주기 파싱을 사용하고, 폴링 루프에 미완성 말미 라인 버퍼를 유지한다.
-- **검증 방법:** `robot_learning_workbench/tests/test_training_resume.py`(또는 학습 단위 테스트)에 `step:2K ... loss:nan` 및 분할 청크 입력 시 `bad == 2000` 반환과 사전 체크포인트 봉인 검증 추가.
+- **검증 방법:** `robot_learning_workbench/tests/test_learning_training.py`(또는 학습 단위 테스트)에 `step:2K ... loss:nan` 및 분할 청크 입력 시 `bad == 2000` 반환과 사전 체크포인트 봉인 검증 추가.
 
 ### BUG-020: `data/lerobot.py:publish()`가 `state='complete'` 기록 전에 `os.rename()`을 수행해 비원자적 발행
 - **심각도:** High
@@ -215,7 +215,7 @@
 - **원인 및 발생 조건:** `publish()`는 `workbench-publication.json`이 여전히 `state='staging'`인 채로 `os.rename(staging, output)`을 먼저 실행하고(line 180) 그다음 line 181에서 `state='complete'`를 기록한다.
 - **영향 범위:** lines 180–181 사이 프로세스 크래시/SIGKILL 시 불변 목적지 `output`에 `state='staging'` 파일이 남아 읽기(`DATA_INCOMPLETE`)도 재시도(`OUTPUT_EXISTS`)도 모두 불가능해지며, 동시 조회자도 일시 실패한다.
 - **최소 수정 방향:** `atomic_json(staging/'workbench-publication.json', {'schema_version':1, 'state':'complete'})`와 `fsync`를 `os.rename(staging, output)` **이전**에 수행한다(`_publication_pending`은 `*.staging` 접미사를 이미 차단함).
-- **검증 방법:** `robot_learning_workbench/tests/test_lerobot_dataset.py`에서 rename 직전 `staging/workbench-publication.json` 상태가 이미 `'complete'`인지 검증.
+- **검증 방법:** `robot_learning_workbench/tests/test_dataset_publication.py`에서 rename 직전 `staging/workbench-publication.json` 상태가 이미 `'complete'`인지 검증.
 
 ### BUG-021: Isaac `run_vector`가 치명적 실행 예외를 삼키고 `continue`하여 손상 상태로 `completed` 반환
 - **심각도:** High
@@ -233,7 +233,7 @@
 - **원인 및 발생 조건:** `with tempfile.TemporaryDirectory(...) as temporary:`(line 132)가 `try:` 내부에 중첩되어 있고 `env.close()`는 바깥 `finally:`(line 157)에 있다. 정상 `return`(lines 135, 149)이나 예외 시 `TemporaryDirectory`가 먼저 삭제되어 활성 Omniverse USD Stage가 참조하는 `runtime/scene/static.usda` 등이 사라진 뒤 `env.close()`가 호출된다.
 - **영향 범위:** PhysX/Kit/USD Stage 종료 중 파일 부재 경고 또는 크래시를 유발할 수 있다.
 - **최소 수정 방향:** `with tempfile.TemporaryDirectory(...)`를 `try:` 바깥으로 끌어올려 `env.close()`가 디렉터리 삭제 전에 실행되게 한다.
-- **검증 방법:** `robot_learning_workbench/tests/test_simulation_evaluation.py`에 모의 `env.close()` 호출 시점에 `runtime_directory`가 아직 존재함을 단언하는 테스트 추가.
+- **검증 방법:** `robot_learning_workbench/tests/test_learning_policy.py`에 모의 `env.close()` 호출 시점에 `runtime_directory`가 아직 존재함을 단언하는 테스트 추가.
 
 ### BUG-023: Isaac `reset_placements`가 비활성 `task_object`를 유령 충돌 장애물로 취급(MuJoCo 패리티 불일치)
 - **심각도:** High
@@ -242,7 +242,7 @@
 - **원인 및 발생 조건:** `env_cfg.py:414-418`은 `active_object_ids`에서 제외되어 PhysX에 스폰되지 않은 `task_object`까지 모두 `compiled_physics['objects']`에 담는다. `engines/isaac/source.py:161-164`는 `name not in initial['rigid_object']`인 경우 `else:` 분기로 빠져 해당 비활성 객체의 원시 포즈를 `occupied`에 추가한다. MuJoCo는 실제 컴파일된 바디(`b.object_body_ids`)만 순회한다.
 - **영향 범위:** 다중 객체 Scene에서 일부 `task_object`만 활성화한 Recipe가 MuJoCo에서는 통과하고 Isaac에서는 존재하지 않는 유령 객체와의 충돌로 유효 배치를 거부한다.
 - **최소 수정 방향:** `engines/isaac/source.py:158`에서 `present_objects(scene, env.cfg.workbench_active_objects)`에 속한 객체만 `occupied`에 포함시킨다.
-- **검증 방법:** `robot_learning_workbench/tests/test_task_objects.py`에 비활성 `task_object` 위치로 활성 객체를 배치할 때 Isaac `reset_placements`가 통과함을 검증.
+- **검증 방법:** `robot_learning_workbench/tests/test_mujoco_workflows.py`에 비활성 `task_object` 위치로 활성 객체를 배치할 때 Isaac `reset_placements`가 통과함을 검증.
 
 ### BUG-024: `engines/isaac/evaluation.py:171`이 존재하지 않는 `env.cfg.workbench_settings`를 참조
 - **심각도:** High
@@ -251,7 +251,7 @@
 - **원인 및 발생 조건:** `build_env_cfg()`는 `cfg.workbench_inputs`를 설정할 뿐 `workbench_settings` 속성은 코드베이스 어디에도 존재하지 않는다. `rollout_vector`에서 `hasattr(env.cfg, 'workbench_settings')`는 항상 `False`가 되어 정규화되지 않은 원본 `plan.input_documents['engine_config']`로 `execution_inputs()`를 재실행한다.
 - **영향 범위:** `settings_for(plan)` 정규화(예: `active_object_ids` 주입, `package_root` 제거) 결과와 어긋나 `num_envs > 1` Isaac 평가가 실패하거나 설정이 괴리된다.
 - **최소 수정 방향:** `urdf = env.cfg.workbench_inputs['robot_urdf']`로 직접 읽는다(`engines/isaac/source.py:379`, `engines/isaac/datagen.py:211`도 동일 정리).
-- **검증 방법:** `robot_learning_workbench/tests/test_simulation_evaluation.py`에 정규화 전 원본 `engine_config`와 `workbench_inputs`가 다를 때 `rollout_vector`가 `workbench_inputs['robot_urdf']`를 사용함을 검증.
+- **검증 방법:** `robot_learning_workbench/tests/test_learning_policy.py`에 정규화 전 원본 `engine_config`와 `workbench_inputs`가 다를 때 `rollout_vector`가 `workbench_inputs['robot_urdf']`를 사용함을 검증.
 
 ### BUG-025: `run.py:211-215`가 Scene Project 디렉터리 입력 시 정상 출력 경로를 오거부하고 `merge` `datasets` 튜플 검사를 누락
 - **심각도:** High
@@ -260,7 +260,7 @@
 - **원인 및 발생 조건:** `inputs.scene`이 `scene.json` 파일이 아니라 Scene Project 디렉터리일 때 `run.py:214`가 `boundary = source.parent`를 계산하여 프로젝트 한 단계 상위 폴더(`workspace/scenes/` 또는 `workspace/`) 전체를 금지 경계로 잡는다. 또한 `isinstance(value, tuple)`을 `continue`하여 `merge` 단계의 `inputs.datasets` 튜플을 경계 검사에서 완전히 제외한다.
 - **영향 범위:** Scene Project 폴더와 같은 상위 디렉터리 아래 출력을 지정하면 `OUTPUT_EXISTS: immutable input boundary`로 오거부되며, `merge` 입력 내부로의 출력 시도가 사전 차단되지 않는다.
 - **최소 수정 방향:** 튜플 값을 평탄화해 순회하고, `boundary = source.parent if (key == 'scene' and source.is_file()) else (source if source.is_dir() else None)`로 수정한다.
-- **검증 방법:** `robot_learning_workbench/tests/test_run_claims.py` 또는 `test_recipe.py`에 Project 폴더 입력 + 형제 출력 허용 및 `merge` 입력 내부 출력 거부 테스트 추가.
+- **검증 방법:** `robot_learning_workbench/tests/test_runner_protocol.py` 또는 `test_recipe_preparation.py`에 Project 폴더 입력 + 형제 출력 허용 및 `merge` 입력 내부 출력 거부 테스트 추가.
 
 ### BUG-026: `codex_cli.py:drain(log)`이 자식 종료 후에도 512 KiB로 제한되어 대량 출력 시 `turn.completed` 누락
 - **심각도:** High
@@ -341,7 +341,7 @@
   2. `robot_learning_workbench/pyproject.toml`의 `ui` 및 `simulation` extra에 `real2sim-builder`가 선언되어 있지 않으나 `engines/mujoco/model.py:13`과 `ui/session_operations.py:3` 등이 최상위에서 무조건 import한다.
 - **영향 범위:** 비-editable 환경에서 Builder 단독 GUI Export/Import 및 `pip install robot-learning-workbench[ui]`/`[simulation]` 설치가 `ModuleNotFoundError`로 실패한다.
 - **최소 수정 방향:** `ui.py:137`에 `robot_learning_workbench/src`를 추가하고(단기), `pyproject.toml` `ui`/`simulation` extra에 `"real2sim-builder>=0.1,<0.2"`를 명시한다(중장기는 `ARCH-001`로 순환 해소).
-- **검증 방법:** `robot_learning_workbench/tests/test_offline_dependencies.py` 확장 및 `ui.py` 워커 env 단위 테스트 추가.
+- **검증 방법:** `robot_learning_workbench/tests/test_engine_boundaries.py` 확장 및 `ui.py` 워커 env 단위 테스트 추가.
 
 ### BUG-034: ROS 2 브리지의 LeRobot 데이터셋 `AttributeError` 크래시 및 Real 에피소드 `/tf` P2 오프셋 미적용
 - **심각도:** High
@@ -372,7 +372,7 @@
   2. `Window.closeEvent()`(`app.py:100-109`)는 500ms마다 `page.cancel_run()`을 반복 호출하지만 `SessionClient.cancel()`/`finish()`는 중복 방지 가드나 예외 처리가 없어 매 500ms 새 UUID 명령+`fsync`를 스팸하고 워커 종료 타이밍에 미포착 예외(`SIGABRT`)를 낼 수 있다. 또한 `catalog_timer`/`WorkflowPage.timer`를 멈추기 전에 모든 `BackendJob` 종료를 타임아웃 없이 영구 대기한다.
 - **영향 범위:** 연결 시 자동 Teleop 오취소, 앱 종료 시 `SIGABRT` 크래시 또는 영구 종료 불가(hang).
 - **최소 수정 방향:** `SessionClient.log` 시그널을 분리해 `job.log`를 로그 창에만 기록하고, `cancel()`/`finish()`를 멱등·예외 안전하게 만들며, `closeEvent()`에서 스폰 타이머 즉시 중지 + 조회성 `BackendJob` 중단 + 유한 타임아웃 후 `kill()`을 적용한다.
-- **검증 방법:** `robot_learning_workbench/tests/test_workbench_window.py` 및 `test_real_sim_page.py`에 stderr 경고 출력 시 `request_control` 유지 테스트 및 종료 시 중복 `cancel` 미발행/타임아웃 종료 테스트 추가.
+- **검증 방법:** `robot_learning_workbench/tests/test_qt_shell.py` 및 `test_qt_real_sim.py`에 stderr 경고 출력 시 `request_control` 유지 테스트 및 종료 시 중복 `cancel` 미발행/타임아웃 종료 테스트 추가.
 
 ### BUG-037: `ObjectLibraryDialog` Escape 종료 시 OpenGL/서브프로세스 누수(+7개 모달 `QDialog` 누수) 및 `ReviewClient` 영구 교착
 - **심각도:** High
@@ -383,7 +383,7 @@
   2. `review_worker.py`는 `sys.stdout`을 `stderr`로 우회하지 않아 라이브러리 출력이 JSON-line IPC 스트림을 오염시킬 수 있고, `review_client.py:48-50`은 `ValueError` 시 `self.inflight = None`을 초기화하지 않고 `continue`해 이후 모든 요청을 영구 차단한다.
 - **영향 범위:** 장기 세션 시 GPU/RAM/프로세스 누수; Curation 리뷰 스크러빙/재생 영구 먹통.
 - **최소 수정 방향:** `ObjectLibraryDialog.done()` 오버라이드 + 7개 모달에 `deleteLater()` 적용; `review_worker.py`에서 실제 stdout 분리 후 `sys.stdout`→`sys.stderr` 우회 및 `review_client.py:49`에서 `self.inflight = None` 복구.
-- **검증 방법:** `robot_learning_workbench/tests/test_ui_contracts.py`에 Escape 종료 시 리소스 정리 및 잘못된 JSON 라인 수신 후 `ReviewClient` 복구 테스트 추가.
+- **검증 방법:** `robot_learning_workbench/tests/test_script_contracts.py`에 Escape 종료 시 리소스 정리 및 잘못된 JSON 라인 수신 후 `ReviewClient` 복구 테스트 추가.
 
 ### BUG-038: `SourceSettings.update_choice()`의 빈 YAML 스칼라 문법 파괴 및 `DeviceSetup` 모달 `QInputDialog` 재진입 크래시
 - **심각도:** High
@@ -394,7 +394,7 @@
   2. `DeviceSetup.calibration_progress()`는 80ms `SessionClient.poll()` 타이머 콜백 안에서 모달 `QInputDialog.getText()`를 열어 중첩 이벤트 루프를 돌린다. 대화상자가 열린 사이 워커가 종료/타임아웃되면 `self.calibration_client.running == False`가 되고, 확인 클릭 시 line 149의 `send()`가 `try/except` 없이 `ValueError`를 발생시킨다.
 - **영향 범위:** Source 설정 변경 시 YAML 에디터 파괴 및 폼 잠김; SDK 캘리브레이션 타임아웃 시 Qt 슬롯 미포착 예외 크래시.
 - **최소 수정 방향:** `source_settings.py:217`에서 직전 문자가 `:`이면 공백 삽입 + `yaml.safe_load` 사전 검증(또는 `RecipeEditor.update()` 재사용), `recipe_editor.py:62` 원자적 저장; `device_setup.py:142-149`는 `QTimer.singleShot(0, ...)` 지연 표시 + `running` 확인 및 `try/except` 가드.
-- **검증 방법:** `robot_learning_workbench/tests/test_source_safety_ui.py` 및 `test_precision_ui.py`에 빈 스칼라 `update_choice` YAML 파싱 검증 및 워커 종료 후 `QInputDialog` 확인 테스트 추가.
+- **검증 방법:** `robot_learning_workbench/tests/test_mujoco_workflows.py` 및 `test_qt_device.py`에 빈 스칼라 `update_choice` YAML 파싱 검증 및 워커 종료 후 `QInputDialog` 확인 테스트 추가.
 
 ---
 
@@ -407,7 +407,7 @@
 - **원인 및 발생 조건:** `EffectiveJointCalibration`은 `|sag_rad_per_nm| <= 0.5`를 허용하지만 `sim_to_real()`은 10회 비감쇠 피카드 반복(`estimate + residual / scale`)만 수행한다. 손목 카메라 하중 등으로 `|sag * d(tau)/dq / scale|`가 큰 자세에서는 10회 내 미수렴/진동해 `ValueError`를 발생시킨다.
 - **영향 범위:** 유효한 sag 보정 프로필에서 고토크 자세 진입 시 실물 정책 실행(`live.py:299`)이 중단된다.
 - **최소 수정 방향:** 감쇠 계수(under-relaxation) 또는 유한차분 1D/Newton-Raphson 보정과 직전 틱 warm-start를 적용한다.
-- **검증 방법:** `robot_learning_workbench/tests/test_pipeline_effective_calibration.py`에 `sag_rad_per_nm = 0.5` 고토크 자세 역변환 수렴 테스트 추가.
+- **검증 방법:** `robot_learning_workbench/tests/test_mujoco_model.py`에 `sag_rad_per_nm = 0.5` 고토크 자세 역변환 수렴 테스트 추가.
 
 ### BUG-040: 휘발성 USB `port` 포함 identity 비교 및 `offline.py`의 Leader `id`(`.json`) 무조건 불일치
 - **심각도:** Medium
@@ -416,7 +416,7 @@
 - **원인 및 발생 조건:** `registration.py:42`와 `precision.py:21`은 `identity['port']`를 휘발성 로컬 메타로 취급하지만 `configuration.py:112`와 `live.py:48`은 `port`까지 포함해 동치 비교한다. 또한 `offline.py:117`은 `profile['identity']['id'] != cfg.id`를 비교하는데, Leader의 `identity['id']`는 항상 `'<id>.json'`(`devices.py:107`)이므로 모든 Leader 프로필에서 무조건 실패한다.
 - **영향 범위:** `/dev/ttyACM*` 재열거 시 Scene 관측 바인딩 실패; Leader 프로필 오프라인 검사 100% 실패.
 - **최소 수정 방향:** `port` 제외 비교 헬퍼로 통일하고, `offline.py:117`에서 `role == 'leader'`일 때 `Path(device['calibration_path']).name`과 비교한다.
-- **검증 방법:** `robot_learning_workbench/tests/test_robot_offline_stages.py`에 `role='leader'` 및 변경된 `/dev/ttyACM1` 포트 테스트 추가.
+- **검증 방법:** `robot_learning_workbench/tests/test_real_policy.py`에 `role='leader'` 및 변경된 `/dev/ttyACM1` 포트 테스트 추가.
 
 ### BUG-041: `RenderProcess.close()` 프로세스 그룹 종료 레이스, `writer.shutdown(wait=True)` 행, 세션 종료 ACK/lock 레이스
 - **심각도:** Medium
@@ -428,7 +428,7 @@
   3. `RealSimSession.dispatch()`가 `control.stop()`을 `try/except` 밖에서 호출해 실패 시 `cancel` ACK가 누락되고, `RealSimSession.close()`가 `effect='unknown'`을 `'not_applied'`로 덮어쓰며, `HardwareSession.command()`는 `close()` 실패 시 `cancel`을 `'rejected'`로 ACK한다. `last_heartbeat_ns`/`rows`/`last_attempt`도 락 없이 스레드 간 공유된다. `render_worker.py:34`는 `physics` 모드에서 `configure_device_sync` 미존재 시 `AttributeError`를 낸다.
 - **영향 범위:** 종료 시 고아 GPU 자식 프로세스 또는 워커 행(hang), 잘못된 `cancel` ACK/물리 effect 마스킹.
 - **최소 수정 방향:** `killpg` 예외 가드 + 타임아웃 시 executor 자식 종료 후 `shutdown(wait=False, cancel_futures=True)`; stop/close 예외 시 `cancel` ACK 및 `effect='unknown'` 보존; `control.lock`으로 공유 상태 보호; `render_worker.py:34` `comparison` 가드.
-- **검증 방법:** `robot_learning_workbench/tests/test_session_runtime.py` 및 `test_real_sim_observation.py`에 종료 실패/타임아웃/하트비트 동시성 테스트 추가.
+- **검증 방법:** `robot_learning_workbench/tests/test_capture_sessions.py` 및 `test_capture_sessions.py`에 종료 실패/타임아웃/하트비트 동시성 테스트 추가.
 
 ### BUG-042: 시리얼/카메라 핸들 정리 및 중복 검증 누락, `Follower.connect()` 커널 `TIOCEXCL` 누락
 - **심각도:** Medium
@@ -437,7 +437,7 @@
 - **원인 및 발생 조건:** `sdk_calibration.py:31`은 `bus.is_connected` 확인 없이 `disconnect()`를 호출해 연결 실패 원인을 마스킹하고 `closePort()` 폴백이 없다. `scene_observation.py:64`는 정수 카메라 인덱스(`0`)에 `/dev/video` 접두사를 붙이지 않아 `0`과 `'/dev/video0'` 중복 오픈을 허용한다. `Follower.connect()`는 `/tmp` `flock`만 쓰고 `CalibrationDevice`(`devices.py:329`)가 쓰는 커널 `TIOCEXCL`을 생략해 외부 프로세스의 시리얼 간섭을 막지 못한다.
 - **영향 범위:** 연결 실패 원인 은폐, 시리얼 FD 누수, 동일 카메라 중복 오픈, 외부 툴의 실시간 모터 버스 간섭 가능성.
 - **최소 수정 방향:** `is_connected` 확인 + `closePort()` 폴백 적용, 카메라 경로 정규화 공통화, `Follower.connect()`에 `TIOCEXCL` 추가.
-- **검증 방법:** `robot_learning_workbench/tests/test_sdk_setup.py` 및 `test_scene_observation.py`에 연결 실패/중복 카메라(`0` vs `/dev/video0`) 테스트 추가.
+- **검증 방법:** `robot_learning_workbench/tests/test_device_lifecycle.py` 및 `test_capture_storage.py`에 연결 실패/중복 카메라(`0` vs `/dev/video0`) 테스트 추가.
 
 ### BUG-043: `recipe.py:693`이 `code_files` 생성 이후 `code_names`에 `attempt_progress.py`를 추가해 코드 해시에서 누락
 - **심각도:** Medium
@@ -459,7 +459,7 @@
   4. `engines/mujoco/evaluation.py:136-138`은 누적 시도 상한 검사 전에 `rollout_parallel`로 분기해 이미 완료된 평가의 multi-env 재개 시 `ValueError` 대신 0건 `completed`를 반환한다.
 - **영향 범위:** 동일 Recipe의 MuJoCo/Isaac 실행 결과·메타데이터 불일치 및 혼합 배치 시 배경 충돌체 관통.
 - **최소 수정 방향:** `datagen.py:167`을 `continue`로 변경, `placements` 무조건 기록, `background`/`workspace` 제외는 `tasks/placement.py`에서 `WorkspaceParams` 객체에 한해 적용, `mujoco/evaluation.py` 누적 가드를 line 136 위로 이동.
-- **검증 방법:** `robot_learning_workbench/tests/test_random_workspace.py`, `test_placement.py`, `test_simulation_evaluation.py`에 각 패리티 테스트 추가.
+- **검증 방법:** `robot_learning_workbench/tests/test_placement_geometry.py`, `test_placement_geometry.py`, `test_learning_policy.py`에 각 패리티 테스트 추가.
 
 ### BUG-045: `StableGrasp.update()`의 `dt_s` 정확 동치 비교 및 `trackers_for`의 `1/30` 하드코딩으로 유효 30Hz 설정 거부
 - **심각도:** Medium
@@ -490,7 +490,7 @@
   4. `scene_migration.py:23`은 `resolve()` 없는 `target.relative_to(workspace)` 호출로 상대/심볼릭 경로에서 `ValueError`를 낸다.
 - **영향 범위:** 프리뷰 GPU 컨텍스트 누수, 초기 크래시 원인 은폐, `resume` 오실패, stale 태스크 모듈 검증 통과.
 - **최소 수정 방향:** `placement_worker` 재오픈 시 기존 `preview.close()`; `run.py:160` `child_pid is not None and child_pid != process.pid` 조건 보강 및 line 224 `RunError` 처리; `registry.py` 모듈 디스크 해시 변경 시 reload/거부; `scene_migration.py:10` `target = Path(target).resolve()`.
-- **검증 방법:** `test_worker_exit_status.py`, `test_task_registry.py`, `test_placement_editor.py`, `test_scene_migration.py`에 각 회귀 테스트 추가.
+- **검증 방법:** `test_runner_protocol.py`, `test_task_registry.py`, `test_mujoco_placement.py`, `test_scene_catalog.py`에 각 회귀 테스트 추가.
 
 ### BUG-048: `NativeRun` 락/세그먼트 누수 및 미디어 선검증 부재 + 제너레이터 조기 종료 시 HDF5/PyAV 핸들 누수
 - **심각도:** Medium
@@ -501,7 +501,7 @@
   2. `_chunks`/`_video_frames` 제너레이터가 `with h5py.File`/`with av.open`을 감싸고 있으나 호출부가 `next(...)` 또는 조기 `break` 후 제너레이터를 닫지 않는다. `EpisodeReview`도 컨텍스트 매니저와 초기화 롤백이 없다.
 - **영향 범위:** 장기 실행/리뷰 UI에서 네이티브 FFmpeg 디코더 버퍼(~10–30 MB/개) 및 HDF5/락 FD 누수, 다중 에피소드 세그먼트 부분 오염.
 - **최소 수정 방향:** `NativeRun.__init__`/`close()` 정리 보강, `commit()` 시 `_pending` 제거, `write_episode` 미디어 선검증; `contextlib.closing()` 적용 및 `EpisodeReview.__enter__/__exit__` 추가.
-- **검증 방법:** `robot_learning_workbench/tests/test_native_dataset.py` 및 `test_curation.py`에 초기화 실패 후 재오픈, 미디어 실패 시 HDF5 미오염, `EpisodeReview` 컨텍스트 종료 후 FD 반환 검증.
+- **검증 방법:** `robot_learning_workbench/tests/test_native_dataset.py` 및 `test_curation_lineage.py`에 초기화 실패 후 재오픈, 미디어 실패 시 HDF5 미오염, `EpisodeReview` 컨텍스트 종료 후 FD 반환 검증.
 
 ### BUG-049: 분수 FPS(`30000/1001`) 파싱 크래시, 10µs 과잉 CFR 오차, 카메라 키 순서 민감 비교, `validate_dataset` 시계 오류 및 `revisions.py` 깨진 provenance
 - **심각도:** Medium
@@ -515,7 +515,7 @@
   5. `revisions.py:114-120`은 직후 삭제되는 `staging/selection.json`의 `identity`를 `split_provenance`에 저장하고 `val.json`에도 `actual_train_fraction`을 기록하며 `mkdtemp`(`0o700`) 권한 그대로 발행하고 `'test'` 분할을 거부한다.
 - **영향 범위:** 외부 MP4/NTSC 데이터셋 및 다중 데이터셋 병합 실패, LeRobot 영상 클록 스큐 은폐, 깨진 분할 리비전 계보.
 - **최소 수정 방향:** 공용 `parse_fps()` (`float(Fraction(...))`), PTS 허용 오차 `max(1e-5, float(stream.time_base))`, `set(ep.media) != set(cameras)`, `validation.py:176`에 `clock` 및 전체 카메라 전달, `revisions.py` 부모 영구 identity 바인딩 및 권한/분할 정합화.
-- **검증 방법:** `test_lerobot_dataset.py`, `test_curation.py`, `test_split_revision_datasets.py`에 분수 FPS, 1ms 타임베이스 MP4, 키 순서 상이 병합, `revisions` provenance 검증 테스트 추가.
+- **검증 방법:** `test_dataset_publication.py`, `test_curation_lineage.py`, `test_curation_lineage.py`에 분수 FPS, 1ms 타임베이스 MP4, 키 순서 상이 병합, `revisions` provenance 검증 테스트 추가.
 
 ### BUG-050: Builder 파일/상태 무결성 결함 (`finally` 예외 `RUNNING` 고착, `fitting/final` 잔여 오염, `clone_project` TOCTOU, 상위 심볼릭링크 오탐 등)
 - **심각도:** Medium
@@ -563,7 +563,7 @@
   - `flow_v1.py:84-98` & `flow_v2.py:61-74`: 비말단(non-trailing) 뷰 마스킹 시(`[False, True]`) `full_image_features[b, :num_valid]`가 슬롯 `0`(0 벡터)을 택하고 유효 슬롯 `1`을 버림(현재는 all-ones 마스크로 가려진 잠재 버그).
 - **영향 범위:** 파일 명명 행(hang), 회전된 볼록 STL 충돌체 오거부, 계약 예외 위반, ROS 2 스탬프 불일치/종료 누수, 향후 멀티뷰 마스킹 도입 시 오추론.
 - **최소 수정 방향:** `stem` 기반 경로 검사, `float64` 변환 + float32 정밀도 고려 볼록성 허용치, `package.py` 타입 가드, `is not None` 체크 및 `msg.transforms` 가드, `full_image_features[b][image_mask[b].bool()]` 인덱싱.
-- **검증 방법:** `scene_contract/tests/test_storage_names.py`, `test_container_geometry.py`, `test_scene_package.py`, `robot_learning_workbench/tests/test_ros2_bridge.py`, `test_simvla_policy.py`에 각 경계 테스트 추가.
+- **검증 방법:** `scene_contract/tests/test_storage_names.py`, `test_container_geometry.py`, `test_scene_package.py`, `robot_learning_workbench/tests/test_ros2_bridge.py`, `test_learning_policy.py`에 각 경계 테스트 추가.
 
 ### BUG-053: Qt UI 상태·슬롯 결함 (Autosave 영구 대기, `WorkflowPage.busy` 고착, `joint_skew_ms=None` `TypeError`, `CurationPage` `plot_busy` 고착, `ReviewPlot` `id()` 캐시 오염)
 - **심각도:** Medium
@@ -579,4 +579,4 @@
   - `source_page.py:113`: 명령 거부 시 `self.contexts` 미복구; `session_client.py:80`: 종료 상태 드레인 중 `self.running`이 `True`라 죽은 워커에 `teleop_start` 전송 가능.
 - **영향 범위:** UI 버튼 영구 비활성화/잠김, 실시간 상태 갱신 크래시, 플롯 클리핑 및 썸네일 오표시.
 - **최소 수정 방향:** 각 위젯의 상태 플래그 복구(`try/except`), `None` 가드, 단조 세대 카운터 캐시 키, 아이템 ID 매칭, `self.running = False` 선설정 적용.
-- **검증 방법:** `robot_learning_workbench/tests/test_scene_prepare_autosave.py`, `test_real_sim_page.py`, `test_curation_ui.py`, `test_ui_contracts.py`에 회귀 테스트 추가.
+- **검증 방법:** `robot_learning_workbench/tests/test_qt_capture.py`, `test_qt_real_sim.py`, `test_curation_ui.py`, `test_script_contracts.py`에 회귀 테스트 추가.

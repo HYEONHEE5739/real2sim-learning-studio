@@ -21,26 +21,26 @@
 | ID | 현재 수정과 실제 Caller/Consumer | 정상·거부·보존 및 교차 근거 | 최종 상태 |
 |---|---|---|---|
 | BUG-001 | `reconstruction.run` trial→preserve/validate→게시, `camera.fit_cameras` 보호 Pose 제외 | `test_current_calibration_protection`: estimated fit, calibrated/measured 거부, Stop/실패/Export rollback·손상 YAML·Current bytes | PASS — 현재 소스·회귀 확인 |
-| BUG-002 | Precision 생산 `CALIBRATED_MANUAL`→Mapper→Capture Reader. 물리 검증 false | `test_precision_capture_contract`: 실제 계산/저장/관측, Legacy 수동 상태, model/hash/계수/단위 손상 거부 | PASS — 현재 소스·회귀 확인 |
+| BUG-002 | Precision 생산 `CALIBRATED_MANUAL`→Mapper→Capture Reader. 물리 검증 false | `test_calibration_contract`: 실제 계산/저장/관측, Legacy 수동 상태, model/hash/계수/단위 손상 거부 | PASS — 현재 소스·회귀 확인 |
 | BUG-003 | Capture/Snapshot/Pair Writer→Reader→Import→센서 등록의 model/mapping/units/role | `test_capture_sensor_contract`, Workflow B: Bound/Unbound·비표준 Camera ID/역할 충돌, 원 Archive/q 불변 | PASS — 현재 소스·회귀 확인 |
 | BUG-004 | Joint residual이 View별 `observation_scene`의 Pose/K/EXIF/crop/FK 사용 | `test_joint_camera_adaptation`: 공유 Photo 두 Pose·전역 Pose 없음·한 View 변경·Validation 제외·Side/Wrist 공유 Mount 보존 | PASS — 현재 소스·회귀 확인 |
-| BUG-005 | `build_env_cfg`→RuntimeCamera native Lens Schema/readback→state/NativeRenderer | `test_isaac_camera_intrinsics`: 비대칭/off-center K, 부분 env setter·잘못된 K 거부·400×300 Consumer; 실제 Kit는 미실행 | PASS — 현재 소스·회귀 확인 |
-| BUG-006 | UI full JSON→공식 Config 정규화→freeze→Trainer→Seal→Resume | `test_checkpoint_config_resolution`, Workflow C: null/default·정상 Resume, optimizer/architecture/Step/Dataset 변조 거부·원 Checkpoint 보존 | PASS — 현재 소스·회귀 확인 |
-| BUG-007 | `_origin/episode_overlap`→Merge/Curation/Offline Validation | `test_validation_episode_lineage`: UID/Alias/복사 Resume/Trim/불명확 family 차단, 진짜 독립 Episode 허용·첫 추론 전 거부 | PASS — 현재 소스·회귀 확인 |
+| BUG-005 | `build_env_cfg`→RuntimeCamera native Lens Schema/readback→state/NativeRenderer | `test_isaac_model`: 비대칭/off-center K, 부분 env setter·잘못된 K 거부·400×300 Consumer; 실제 Kit는 미실행 | PASS — 현재 소스·회귀 확인 |
+| BUG-006 | UI full JSON→공식 Config 정규화→freeze→Trainer→Seal→Resume | `test_learning_training`, Workflow C: null/default·정상 Resume, optimizer/architecture/Step/Dataset 변조 거부·원 Checkpoint 보존 | PASS — 현재 소스·회귀 확인 |
+| BUG-007 | `_origin/episode_overlap`→Merge/Curation/Offline Validation | `test_dataset_publication`: UID/Alias/복사 Resume/Trim/불명확 family 차단, 진짜 독립 Episode 허용·첫 추론 전 거부 | PASS — 현재 소스·회귀 확인 |
 | BUG-008 | Project checkpoint의 control 파일 atomic claim; Pause도 같은 소유권 | `test_reconstruction_control_race`: 새 Stop interleaving·Pause·Lock/읽기 전용; 새 명령을 옛 consumer가 삭제하지 않음 | PASS — 현재 소스·회귀 확인 |
-| BUG-009 | 공식 Writer staging/complete→Catalog/Discovery | `test_dataset_publication_visibility`: 진행 중/실패·rename/intent 오류 비노출, Legacy 정상 읽기·기존 Dataset SHA | PASS — 현재 소스·회귀 확인 |
+| BUG-009 | 공식 Writer staging/complete→Catalog/Discovery | `test_dataset_publication`: 진행 중/실패·rename/intent 오류 비노출, Legacy 정상 읽기·기존 Dataset SHA | PASS — 현재 소스·회귀 확인 |
 | BUG-010 | USDA Converter의 planar concave ear clipping, 원 corner/UV/subset 유지 | `test_asset_semantic_geometry`: L면 면적/coverage·winding/시작점, unsupported 교차·비평면 거부, 구형 convex quad/zero-area cap 보존 | PASS — 현재 소스·회귀 확인 |
 | BUG-011 | 새 semantic SHA→Asset Reader/Instance/portable Export; Legacy metadata 재도출 | 같은 시험: Pose/type/color/entry 변조 거부·원 자산 bytes 및 기존 content SHA/Version 의미 유지 | PASS — 현재 소스·회귀 확인 |
 | BUG-012 | Direct Candidate Joint 채택→scope/preserve→공통 재투영→save | `test_direct_fit_observation_refresh` + 신규 `test_actual_joint_fit_keeps_stage_world_points_consumable_without_inventing_raw_depth`: 실제 Full Rank solve·Camera/Mount/Base·반복/미채택 | PASS — 현재 소스·회귀 확인 |
 | BUG-013 | Stage10의 typed cloud→등록→Hybrid Consumer; 이번 fixed World 의존성 보완 | `test_stage_cloud_contract` + 위 교차 시험: 원 cloud/Mask/grid/SHA 보존, Camera 변경 뒤 소비 가능·unknown Legacy stale 거부 | PASS — 현재 소스·회귀 확인 |
 | BUG-014 | Stage6 최종 enhanced→infilled→observed 선택→validity→Stage7 References | `test_prepared_image_handoff`: 2×2×2 조합·infill-only·빈 Alpha/격자 거부·원 RGB/Z/Mask SHA | PASS — 현재 소스·회귀 확인 |
-| BUG-015 | 요청 Device를 공식 from_pretrained 이전 cfg와 입력 Processor에 적용 | `test_policy_requested_device`: saved CUDA→CPU, 반대 요청/지원 없는 CUDA 거부·파일 불변. 이번 실제 ACT/Eval도 CPU | PASS — 현재 소스·회귀 확인 |
-| BUG-016 | 중복 Step rejected ACK, 원 Step 유지; Qt matching terminal ACK까지 Pending | `test_step_command_conflicts`: 실제 R03/Qt·같은 ID replay·다른 ID·Cancel·vector 거부 | PASS — 현재 소스·회귀 확인 |
-| BUG-017 | 평가 steps0는 initial_state_satisfied/success=false/policy_executed=false | `test_evaluation_initial_state`: 양 엔진 초기/pre/post Step·Native failure Attempt/Resume·빈 Episode 금지. Workflow C는 실제3 Step 실패 게시 | PASS — 현재 소스·회귀 확인 |
-| BUG-018 | R03 gripper 승인은 prepared one-shot mode/command calibration/budget/full-motion OFF만 전달 | `test_gripper_r03_approval`: 정확한 Proposal1회 memory write·다른 모드/ID/Cancel/Timeout0회. 하드웨어 미연결 | PASS — 현재 소스·회귀 확인 |
-| BUG-019 | Convert/Merge Episode·decoded frame·게시 직전 Cancel checkpoint, Writer finally 종료 | `test_conversion_cancel`: 실제 변환/병합/Video 취소·staging 보존·기존 자료 불변·일반 IO 오류와 Cancel 분리 | PASS — 현재 소스·회귀 확인 |
-| BUG-020 | 두 Source 엔진의 함수/Parameters가 공통 execution contract/Resume fingerprint에 포함 | `test_source_function_contract`: MuJoCo scalar·명시 Fake Isaac vector·동일 Append 허용/변경 거부·함수 없는 Legacy 유지 | PASS — 현재 소스·회귀 확인 |
-| BUG-021 | Curation Quality는 실제 Task 대상 ID만 사용 | `test_quality_target_identity`: Distractor/순서 교체·복수/미기록 null·원 success/selection 불변 | PASS — 현재 소스·회귀 확인 |
+| BUG-015 | 요청 Device를 공식 from_pretrained 이전 cfg와 입력 Processor에 적용 | `test_learning_policy`: saved CUDA→CPU, 반대 요청/지원 없는 CUDA 거부·파일 불변. 이번 실제 ACT/Eval도 CPU | PASS — 현재 소스·회귀 확인 |
+| BUG-016 | 중복 Step rejected ACK, 원 Step 유지; Qt matching terminal ACK까지 Pending | `test_runner_protocol`, `test_qt_workflow`: 실제 R03/Qt·같은 ID replay·다른 ID·Cancel·vector 거부 | PASS — 현재 소스·회귀 확인 |
+| BUG-017 | 평가 steps0는 initial_state_satisfied/success=false/policy_executed=false | `test_mujoco_evaluation`, `test_isaac_evaluation`: 양 엔진 초기/pre/post Step·Native failure Attempt/Resume·빈 Episode 금지. Workflow C는 실제3 Step 실패 게시 | PASS — 현재 소스·회귀 확인 |
+| BUG-018 | R03 gripper 승인은 prepared one-shot mode/command calibration/budget/full-motion OFF만 전달 | `test_real_policy`: 정확한 Proposal1회 memory write·다른 모드/ID/Cancel/Timeout0회. 하드웨어 미연결 | PASS — 현재 소스·회귀 확인 |
+| BUG-019 | Convert/Merge Episode·decoded frame·게시 직전 Cancel checkpoint, Writer finally 종료 | `test_dataset_publication`: 실제 변환/병합/Video 취소·staging 보존·기존 자료 불변·일반 IO 오류와 Cancel 분리 | PASS — 현재 소스·회귀 확인 |
+| BUG-020 | 두 Source 엔진의 함수/Parameters가 공통 execution contract/Resume fingerprint에 포함 | `test_mujoco_workflows`, `test_isaac_workflows`, `test_engine_recording_parity`: MuJoCo scalar·명시 Fake Isaac vector·동일 Append 허용/변경 거부·함수 없는 Legacy 유지 | PASS — 현재 소스·회귀 확인 |
+| BUG-021 | Curation Quality는 실제 Task 대상 ID만 사용 | `test_curation_lineage`: Distractor/순서 교체·복수/미기록 null·원 success/selection 불변 | PASS — 현재 소스·회귀 확인 |
 | FIX-A | Stage10/Numeric 자동 채택 Full Rank gate; Direct/Hybrid 미검증 draft와 분리 | `test_joint_acceptance_policy`: rank2/6+RMSE 개선도 자동 적용 거부, rank6/6 허용·Stop/재개·보호 Scene/Best | PASS — 현재 소스·회귀 확인 |
 | FIX-B | Qt 선택 Capture→같은 Source/Layout resolver→Dialog/CLI→Backend 재검사 | `test_refit_capture_selection`: A/B·혼합/누락/Source/Pair 변조 거부·기존 Candidate/Evidence 보존·명시 Layout CLI 호환 | PASS — 현재 소스·회귀 확인 |
 
@@ -222,7 +222,7 @@ Phase2B 시작 대비 변경 목록:
 
 - 실행/제품: `run_workbench_ui.sh`; Builder의 `calibration/{geometry,hybrid,joint}.py`, `observations.py`, `reconstruction.py`, `reconstruction_stages.py`; Workbench의 `ui/{paths,pipeline_settings,recipe_editor,training_json}.py`.
 - 기존 문서: `README.md`, `real2sim_builder/SCENE_RULES.md`.
-- 신규: `real2sim_builder/tests/test_final_audit_contracts.py`, `robot_learning_workbench/tests/test_runtime_portability.py`, 이 보고서.
+- 신규: `real2sim_builder/tests/test_final_audit_contracts.py`, `robot_learning_workbench/tests/test_engine_boundaries.py`, 이 보고서.
 
 Phase2B 시작 대비 **16개 = 기존13개 수정 + 신규3개**, 삭제0이다. 제품/Launcher11개, 기존 문서2개, 신규 시험2개·이 보고서1개다. 이전 Phase의 미커밋 변경과 구분한다. 기존 테스트 삭제/변경/rename·기대값 완화0이며, 전후 SHA·공개 Signature는 `change-inventory.json`, `final-verification.json`에 보존했다. Workflow A/B/C 뒤 추가 제품 수정은 Qt 경로 보호뿐이며 해당 통합의 수치/런타임/Writer/Trainer/엔진 소스는 같았다(`runtime-core-code-preservation.json`). AI·학습을 반복하지 않았다.
 

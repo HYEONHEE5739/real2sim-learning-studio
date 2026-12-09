@@ -72,7 +72,7 @@ B01 원 trace와 신규 모두 마지막 양측 접촉302,303부터 양측false�
 
 ## 4. 수정과 단일 조건 실험
 
-제품 변경은 [env_cfg.py](../robot_learning_workbench/src/robot_learning_workbench/engines/isaac/env_cfg.py) 및 [test_isaac_engine.py](../robot_learning_workbench/tests/test_isaac_engine.py)뿐이다. [실제 diff](evidence/e01-diagnosis/product.diff).
+제품 변경은 [env_cfg.py](../robot_learning_workbench/src/robot_learning_workbench/engines/isaac/env_cfg.py) 및 [test_isaac_model.py](../robot_learning_workbench/tests/test_isaac_model.py)뿐이다. [실제 diff](evidence/e01-diagnosis/product.diff).
 
 1. `_disable_imported_finger_colliders`: 기본 PrimRange가 instance 자손을 건너뛰는 재현 시험을 RED로 확인했다. 공식 USD 지침대로 실행 layer에서 instance를 해제한 뒤 기존 finger collider를 끈다. 원본 USD·다른 wrist collider·참조 바이트는 보존한다. 작은 nested-instance 독립 리뷰도 통과했다. 원본 asset 변경/새 Manager 없음.
 2. target cup에는 기존에 없던 `.002/0` override를 하지 않는다. dynamic Cube 설정은 유지한다. 실제 PhysX getter로 cup의 원래 auto offset 복원을 확인했고, 잘못된 값의 RED 및 수정 후 GREEN 근거를 보존했다.

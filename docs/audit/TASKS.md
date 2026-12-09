@@ -8,6 +8,8 @@
 
 ---
 
+검증 명령은 현재 테스트 모듈을 가리킨다. 아래 통과 건수는 각 작업 당시 기록이다.
+
 ## P0 — 실물 안전 · 데이터 손상 · 명백한 버그 (`BUG-*`)
 
 ### P0-01. 실물 로봇 Teleoperation 안전 게이트 보강 (URDF unwrap 반전, 무램프 점프, 부분 캘리브레이션 차단)
@@ -19,7 +21,7 @@
   - `robot_learning_workbench/src/robot_learning_workbench/robot/real_sim.py`
 - **선행 조건:** 없음
 - **완료 검증 테스트:**
-  - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_precision_calibration.py --test robot_learning_workbench/tests/test_teleoperation.py --test robot_learning_workbench/tests/test_teleop_contract.py`
+  - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_calibration_contract.py --test robot_learning_workbench/tests/test_supervised_teleop.py --test robot_learning_workbench/tests/test_qt_device.py --test robot_learning_workbench/tests/test_recipe_preparation.py`
   - 신규 회귀 테스트 포함: `wrist_roll` `anchor_raw=-30°`에서 `+161°` 입력 시 반대 극한 반전 방지, 초기 편차 초과/급변위 슬루 제한, 5축 부분 프로필 시작 거부.
   - 지정 3개 파일과 관련 모의 장치·세션 테스트를 합쳐 75건 통과, 3건 실패. 추가·갱신한 회귀 14건은 모두 통과했다.
   - 실패 3건은 변경 전 `47d9a52`에서도 재현했다. Fake Native 기록 2건은 격리된 `/dev`에서 저장된 포트를 같은 경로로 해석하지 못했고, 추가 Real/Sim 통합 테스트 1건은 Native Pose에서 물리 스텝이 0인 상태에서 `physics_steps > 0`을 기대했다.
@@ -33,7 +35,7 @@
   - `robot_learning_workbench/src/robot_learning_workbench/robot/live.py`
 - **선행 조건:** `P0-01`과 동일 파일(`supervised.py`) 수정 → 순차 진행 권장
 - **완료 검증 테스트:**
-  - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_robot_lifecycle.py --test robot_learning_workbench/tests/test_supervised_session.py --test robot_learning_workbench/tests/test_position_saturation.py`
+  - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_device_lifecycle.py --test robot_learning_workbench/tests/test_supervised_teleop.py --test robot_learning_workbench/tests/test_calibration_contract.py --test robot_learning_workbench/tests/test_mujoco_workflows.py --test robot_learning_workbench/tests/test_mujoco_evaluation.py`
   - 신규 회귀 테스트 포함: 토크 인가 직후 실패 시 능동 정지(`Goal_Position=Present_Position`)/안전 해제 및 `torque_commands` 집계, 중력 처짐(0.04 rad) 하 `PolicyActuation.send()` 정상 수렴.
   - 지정 3개 파일 70건 통과. Real Eval과 Teleop 활성화·스레드 경계까지 포함해 총 98건 통과, 신규 회귀 8건 통과. 실물 포트 미사용.
   - 공유 정지 결과가 Scene Prepare·Real/Sim의 ACK와 보고서에도 반영된다. 상세 근거는 [P0-02 학습 노트](STUDY_NOTES.md#p0-02--실물-제어-정지와-정책-추종)에 기록했다.
@@ -46,7 +48,7 @@
   - `robot_learning_workbench/src/robot_learning_workbench/robot/devices.py`
 - **선행 조건:** `P0-02` 이후 진행 권장 (`live.py`, `devices.py` 충돌 방지)
 - **완료 검증 테스트:**
-  - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_robot_lifecycle.py --test robot_learning_workbench/tests/test_robot_offline_stages.py`
+  - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_device_lifecycle.py --test robot_learning_workbench/tests/test_real_policy.py`
   - 신규 회귀 테스트 포함: `CameraReader.close()` 스레드 생존 중 `disconnect()` 미호출, `execute=True` ~30Hz 주기 유지, `gripper_trial()` `rectify_rgb` 및 200ms 신선도 검사, `BaseException` 시 `recording.close()` 호출.
   - 지정 파일 35건, 관련 경로와 신규 회귀를 포함한 집중 테스트 118건을 통과했다. 15 ms 모의 추론에서 명령 간격 중앙값은 52.13 ms에서 33.39 ms로 줄었다. 실물 포트 미사용.
   - [P0-03 학습 노트](STUDY_NOTES.md#p0-03--real-eval-제어-주기-카메라-입력과-작업자-정리)
@@ -63,7 +65,7 @@
   - `adapters/ros2/export_episode.py`
 - **선행 조건:** 없음 (`P0-03`과 `live.py`/`offline.py` 병합 주의)
 - **완료 검증 테스트:**
-  - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_pipeline_effective_calibration.py --test robot_learning_workbench/tests/test_system_id.py --test robot_learning_workbench/tests/test_ros2_bridge.py --test robot_learning_workbench/tests/test_robot_offline_stages.py`
+  - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_mujoco_model.py --test robot_learning_workbench/tests/test_mujoco_workflows.py --test robot_learning_workbench/tests/test_real_policy.py --test robot_learning_workbench/tests/test_qt_workflow.py --test robot_learning_workbench/tests/test_calibration_contract.py --test robot_learning_workbench/tests/test_ros2_bridge.py`
   - 지정 38건 통과, 신규 회귀 8건 포함. 관련 라이브·그리퍼·장치 프로필 53건 추가 통과. 과거 Scene과 당시 장치 구성이 필요한 기존 테스트 1건은 건너뛰었다. 보관된 `auto_005` 원본 적합값으로 10포즈를 별도로 재생해 최대 역변환 왕복 오차 `7.31e-7 rad`를 확인했다.
   - [P0-04 학습 노트](STUDY_NOTES.md#p0-04--관절-보정-출처-장치-식별과-ros-2-재생)
 
@@ -77,7 +79,7 @@
   - `robot_learning_workbench/src/robot_learning_workbench/ui/workflow.py`
 - **선행 조건:** 없음
 - **완료 검증 테스트:**
-  - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_worker_protocol.py --test robot_learning_workbench/tests/test_session_runtime.py --test robot_learning_workbench/tests/test_step_command_conflicts.py --test robot_learning_workbench/tests/test_ui_contracts.py`
+  - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_engine_boundaries.py --test robot_learning_workbench/tests/test_runner_protocol.py --test robot_learning_workbench/tests/test_isaac_workflows.py --test robot_learning_workbench/tests/test_capture_sessions.py --test robot_learning_workbench/tests/test_qt_workflow.py --test robot_learning_workbench/tests/test_script_contracts.py`
   - 지정 61건과 관련 집중 테스트 20건 통과. 모의 Capture 관측 9건 중 2건을 250 ms 경계에 따라 저장했고, Qt에서 `pause` → `step` → `mark` 및 이전 에피소드의 지연 ACK 격리를 검증했다.
   - [P0-05 학습 노트](STUDY_NOTES.md#p0-05--세션-진행-기록과-수동-어노테이션-동기화)
 
@@ -140,7 +142,7 @@
   - `robot_learning_workbench/src/robot_learning_workbench/learning/train.py`
 - **선행 조건:** 없음
 - **완료 검증 테스트:**
-  - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_validation_episode_lineage.py --test robot_learning_workbench/tests/test_training_resume.py --test robot_learning_workbench/tests/test_split_revision_datasets.py --test robot_learning_workbench/tests/test_quality_target_identity.py`
+  - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_dataset_publication.py --test robot_learning_workbench/tests/test_learning_training.py --test robot_learning_workbench/tests/test_curation_lineage.py`
   - 지정 4개 파일 36건과 신규 회귀 27건을 포함한 집중 테스트 157건 통과. 공식 학습 집중 검증과 `git diff --check` 통과.
   - `BUG-049`의 관리형 `test` 분할 추가 제안은 현재 `train/val` 계약을 근거로 `REJECTED`로 판정했다. [P0-08 학습 노트](STUDY_NOTES.md#p0-08--데이터-발행-검증-세트-독립성-학습-체크포인트)
 
@@ -156,7 +158,7 @@
   - `robot_learning_workbench/src/robot_learning_workbench/scene_migration.py`
 - **선행 조건:** `P0-05`와 `run.py` 병합 주의
 - **완료 검증 테스트:**
-  - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_simulation_evaluation.py --test robot_learning_workbench/tests/test_task_objects.py --test robot_learning_workbench/tests/test_pick_place.py --test robot_learning_workbench/tests/test_recipe_preparation.py --test robot_learning_workbench/tests/test_run_claims.py --test robot_learning_workbench/tests/test_worker_exit_status.py --test robot_learning_workbench/tests/test_scene_migration.py`
+  - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_learning_policy.py --test robot_learning_workbench/tests/test_mujoco_evaluation.py --test robot_learning_workbench/tests/test_native_dataset.py --test robot_learning_workbench/tests/test_isaac_evaluation.py --test robot_learning_workbench/tests/test_mujoco_workflows.py --test robot_learning_workbench/tests/test_task_registry.py --test robot_learning_workbench/tests/test_engine_recording_parity.py --test robot_learning_workbench/tests/test_mujoco_placement.py --test robot_learning_workbench/tests/test_isaac_workflows.py --test robot_learning_workbench/tests/test_dataset_publication.py --test robot_learning_workbench/tests/test_pick_place.py --test robot_learning_workbench/tests/test_recipe_preparation.py --test robot_learning_workbench/tests/test_runner_protocol.py --test robot_learning_workbench/tests/test_scene_catalog.py`
   - 지정 파일 175건 및 신규 회귀 37건을 포함한 집중 테스트 394건과 `git diff --check` 통과.
   - 구형 Isaac Random의 fresh worker당 1회 동작과 종료 관측 근거가 없는 경우의 `unknown` 판정을 유지했다. [P0-09 학습 노트](STUDY_NOTES.md#p0-09--시뮬레이션-실행-경계-배치와-native-기록)
 
@@ -171,7 +173,7 @@
   - `robot_learning_workbench/src/robot_learning_workbench/robot/{render_transport,render_worker,session,real_sim,teleop_loop,sdk_calibration,scene_observation,devices}.py`
 - **선행 조건:** `P0-05` 이후 `session.py`/`scene_observation.py` 순차 진행 권장
 - **완료 검증 테스트:**
-  - `python3 .agents/skills/verify-real2sim/scripts/check.py --test scene_contract/tests/test_storage_names.py --test scene_contract/tests/test_container_geometry.py --test scene_contract/tests/test_scene_package.py --test robot_learning_workbench/tests/test_ros2_bridge.py --test robot_learning_workbench/tests/test_simvla_policy.py --test robot_learning_workbench/tests/test_sdk_setup.py --test robot_learning_workbench/tests/test_session_runtime.py`
+  - `python3 .agents/skills/verify-real2sim/scripts/check.py --test scene_contract/tests/test_storage_names.py --test scene_contract/tests/test_container_geometry.py --test scene_contract/tests/test_scene_package.py --test robot_learning_workbench/tests/test_ros2_bridge.py --test robot_learning_workbench/tests/test_learning_policy.py --test robot_learning_workbench/tests/test_device_lifecycle.py --test robot_learning_workbench/tests/test_capture_sessions.py`
   - 지정 7개 파일 171건과 신규 회귀 41건을 포함한 집중 테스트 총 323건과 `git diff --check` 통과.
   - 로컬 프로세스 그룹 종료, Linux 가상 시리얼 포트의 배타 열기, ROS 2 메시지 직렬화, MuJoCo 워커 경계를 검증했다. [P0-10 학습 노트](STUDY_NOTES.md#p0-10--패키지-경계-관측제어-자원-ros-2-및-simvla)
 
@@ -182,7 +184,7 @@
 - **선행 조건:** `P0-05`와 `ui/workflow.py` 순차 진행 권장
 - **완료 검증 테스트:**
   - `python3 .agents/skills/verify-real2sim/scripts/check.py --level quick ui-integration`
-  - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_workbench_window.py --test robot_learning_workbench/tests/test_ui_contracts.py --test robot_learning_workbench/tests/test_source_safety_ui.py --test robot_learning_workbench/tests/test_scene_prepare_autosave.py --test robot_learning_workbench/tests/test_real_sim_page.py --test robot_learning_workbench/tests/test_precision_ui.py`
+  - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_qt_shell.py --test robot_learning_workbench/tests/test_script_contracts.py --test robot_learning_workbench/tests/test_qt_workflow.py --test robot_learning_workbench/tests/test_mujoco_workflows.py --test robot_learning_workbench/tests/test_calibration_contract.py --test robot_learning_workbench/tests/test_isaac_workflows.py --test robot_learning_workbench/tests/test_qt_capture.py --test robot_learning_workbench/tests/test_qt_real_sim.py --test robot_learning_workbench/tests/test_qt_device.py`
   - 지정 두 범위 44건과 신규 회귀 22건을 포함한 집중 테스트 총 92건 및 `git diff --check` 통과.
   - 폐기된 `ui-integration` 테스트 이름을 현재 Refit 선택·재개 테스트로 교체했다. [P0-11 학습 노트](STUDY_NOTES.md#p0-11--studio-ui의-명령종료편집-복구)
 
@@ -200,7 +202,7 @@
 - **선행 조건:** `P0-09` 완료 권장
 - **완료 검증 테스트:**
   - `python3 .agents/skills/verify-real2sim/scripts/check.py --level quick native-simulation`
-  - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_simulation_evaluation.py --test robot_learning_workbench/tests/test_placement.py`
+  - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_learning_policy.py --test robot_learning_workbench/tests/test_mujoco_evaluation.py --test robot_learning_workbench/tests/test_native_dataset.py --test robot_learning_workbench/tests/test_isaac_evaluation.py --test robot_learning_workbench/tests/test_placement_geometry.py`
   - 지정 검사 51건과 신규 회귀 4건을 포함한 집중 테스트 182건 및 `git diff --check` 통과. 별도의 과거 B01 재현 2건은 원본 입력 HDF5 누락으로 최종 집계에서 제외했다.
   - RTX 4060에서 동일한 Side/Wrist 8쌍의 렌더 구간을 1,842.5 ms에서 267.5 ms로 줄였다. RGB와 합성 물리 검증의 수치 출력이 일치했다. [P1-01 학습 노트](STUDY_NOTES.md#p1-01--mujoco-렌더러-재사용과-기구학충돌-검증-비용)
 
@@ -211,7 +213,7 @@
   - `robot_learning_workbench/src/robot_learning_workbench/tasks/pick_place.py`
 - **선행 조건:** `P0-09` 완료 권장
 - **완료 검증 테스트:**
-  - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_pick_place.py --test robot_learning_workbench/tests/test_simulation_evaluation.py`
+  - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_pick_place.py --test robot_learning_workbench/tests/test_learning_policy.py --test robot_learning_workbench/tests/test_mujoco_evaluation.py --test robot_learning_workbench/tests/test_native_dataset.py --test robot_learning_workbench/tests/test_isaac_evaluation.py`
   - 지정 91건과 신규 회귀 8건을 포함한 오프라인 집중 테스트 210건 및 `git diff --check` 통과.
   - RTX 4060의 합성 16환경에서 스텝 후 샘플이 14.16 → 2.99 ms로 줄었다. 실제 Isaac 2환경에서 초기 배치 리셋 4 → 2회와 관절·물체 상태 일치를 확인했다. [P1-02 학습 노트](STUDY_NOTES.md#p1-02--isaac-관측-전송과-에피소드-리셋)
 
@@ -223,7 +225,7 @@
   - `robot_learning_workbench/src/robot_learning_workbench/learning/{policy,validate}.py`
 - **선행 조건:** `P0-10` (`flow_v1`/`flow_v2` `image_mask` 수정) 완료
 - **완료 검증 테스트:**
-  - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_simvla_policy.py --test robot_learning_workbench/tests/test_policy_requested_device.py --test robot_learning_workbench/tests/test_policy_contract.py`
+  - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_learning_policy.py`
   - 지정 30건과 신규 회귀 9건을 포함한 집중 테스트 87건 및 `git diff --check` 통과.
   - RTX 4060에서 합성 누적 배치의 추가 VRAM 225.0 → 56.3 MiB. 실제 ACT 4환경 가중치 공유와 동시 배치 후보를 계측했다. 축소 SimVLA v2의 CUDA 학습·체크포인트 재개와 변경 전후 출력 일치를 확인했다. [P1-03 학습 노트](STUDY_NOTES.md#p1-03--simvla-마이크로배치와-정책-추론-메모리)
 
@@ -234,7 +236,7 @@
   - `robot_learning_workbench/src/robot_learning_workbench/run.py`
 - **선행 조건:** `P0-01`, `P0-05` 완료
 - **완료 검증 테스트:**
-  - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_teleop_cadence.py --test robot_learning_workbench/tests/test_worker_protocol.py --test robot_learning_workbench/tests/test_session_runtime.py`
+  - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_supervised_teleop.py --test robot_learning_workbench/tests/test_engine_boundaries.py --test robot_learning_workbench/tests/test_runner_protocol.py --test robot_learning_workbench/tests/test_isaac_workflows.py --test robot_learning_workbench/tests/test_capture_sessions.py`
   - 지정 테스트와 신규 회귀 4건을 포함한 집중 테스트 165건 및 `git diff --check` 통과. SDK 모의 장치에서 기존 목표값과 중복 전송 억제 결과가 일치한다.
   - 매 틱 USB 식별을 유지하면서 중복 검사와 파일 해싱을 줄였다. 16환경의 안정 구간에서 진행률 `fsync`는 초당 256회에서 16회로 감소했고, Sim 프리뷰는 동일 RGB를 전달했다. [P1-04 학습 노트](STUDY_NOTES.md#p1-04--teleop-신원-검사-프리뷰-진행-기록-쓰기)
 
@@ -244,7 +246,7 @@
   - `robot_learning_workbench/src/robot_learning_workbench/data/{publication,native,lerobot,curation,review,quality,validation}.py`
 - **선행 조건:** `P0-08` 완료
 - **완료 검증 테스트:**
-  - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_quality_target_identity.py --test robot_learning_workbench/tests/test_split_revision_datasets.py --test robot_learning_workbench/tests/test_validation_episode_lineage.py`
+  - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_curation_lineage.py --test robot_learning_workbench/tests/test_dataset_publication.py`
   - 지정 테스트, 신규 회귀 9건, MuJoCo Source·워커·ROS 2 읽기 계약을 포함한 집중 테스트 96건 및 `git diff --check` 통과.
   - 합성 발행 60건의 기존 HDF5 재열기 5,490회 → 1회. 실제 LeRobot 영상 후반 구간의 디코드 368 → 118프레임 및 PTS·통계 일치. [P1-05 학습 노트](STUDY_NOTES.md#p1-05--native-발행-lerobot-영상-탐색-품질-검사-io)
 
@@ -269,7 +271,7 @@
   - `real2sim_builder/src/real2sim_builder/{ui,ui_refit_inputs}.py`
 - **선행 조건:** `P0-11` 완료
 - **완료 검증 테스트:**
-  - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_scene_selection_performance.py --test robot_learning_workbench/tests/test_workbench_window.py --test robot_learning_workbench/tests/test_placement_editor.py`
+  - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_mujoco_model.py --test robot_learning_workbench/tests/test_qt_native_integration.py --test robot_learning_workbench/tests/test_qt_shell.py --test robot_learning_workbench/tests/test_mujoco_placement.py --test robot_learning_workbench/tests/test_script_contracts.py`
   - 신규 회귀 12건 포함 집중 테스트 122건 및 `git diff --check` 통과. 명령 ACK와 늦게 도착하는 종료 코드, 썸네일과 로그 갱신, 실제 Scene의 읽기 전용 3D 배치 왕복을 확인했다. [P1-07 학습 노트](STUDY_NOTES.md#p1-07--qt-유휴-타이머와-studio-화면-갱신-비용)
 
 ---
@@ -287,7 +289,7 @@
   - AST 정적 검사로 `real2sim_builder -> robot_learning_workbench` import 0건 확인
   - `python3 .agents/skills/verify-real2sim/scripts/check.py agent-reconstruction`
   - `python3 .agents/skills/verify-real2sim/scripts/check.py native-export`
-  - `python3 .agents/skills/verify-real2sim/scripts/check.py --test scene_contract/tests/test_scene_package.py --test robot_learning_workbench/tests/test_pipeline_effective_calibration.py`
+  - `python3 .agents/skills/verify-real2sim/scripts/check.py --test scene_contract/tests/test_scene_package.py --test robot_learning_workbench/tests/test_mujoco_model.py --test robot_learning_workbench/tests/test_mujoco_workflows.py --test robot_learning_workbench/tests/test_real_policy.py --test robot_learning_workbench/tests/test_qt_workflow.py`
   - 역방향 import 25 → 0건. 신규 회귀 7건 포함 집중 테스트 298건 통과와 로컬 B-10 샘플 부재 1건 스킵. Agent QUICK 24건, Native Export QUICK 2건 및 Native 파서 2건 통과. [P2-01 학습 노트](STUDY_NOTES.md#p2-01--builder와-workbench의-패키지-의존성-분리)
 
 ### P2-02. MuJoCo ↔ Isaac 공통 단계 헬퍼 추출로 엔진 패리티 구조화
@@ -299,7 +301,7 @@
   - `robot_learning_workbench/src/robot_learning_workbench/recipe.py` (`code_names` 반영)
 - **선행 조건:** `P0-09`, `P1-01`, `P1-02` 완료
 - **완료 검증 테스트:**
-  - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_simulation_evaluation.py --test robot_learning_workbench/tests/test_recipe_preparation.py --test robot_learning_workbench/tests/test_random_workspace.py`
+  - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_learning_policy.py --test robot_learning_workbench/tests/test_mujoco_evaluation.py --test robot_learning_workbench/tests/test_native_dataset.py --test robot_learning_workbench/tests/test_isaac_evaluation.py --test robot_learning_workbench/tests/test_recipe_preparation.py --test robot_learning_workbench/tests/test_placement_geometry.py --test robot_learning_workbench/tests/test_mujoco_placement.py --test robot_learning_workbench/tests/test_mujoco_datagen.py --test robot_learning_workbench/tests/test_isaac_workflows.py`
   - 지정 테스트 65건을 포함한 오프라인 집중 테스트 143건 통과. 공용 코드 SHA 고정, 기존 이어 수집, Annotation 수동 이벤트와 그리퍼 기록 계약을 확인했다. [P2-02 학습 노트](STUDY_NOTES.md#p2-02--mujoco와-isaac-실행-단계의-공통-규칙)
 
 ### P2-03. 거대 God-Module 점진 분리 (`agent_workspace`, `rendering`, `run`, `recipe`, `tasks/placement`)
@@ -310,7 +312,7 @@
 - **선행 조건:** `P0-06`, `P0-09`, `P1-06` 완료 (기존 public 심볼 re-export 유지)
 - **완료 검증 테스트:**
   - `python3 .agents/skills/verify-real2sim/scripts/check.py agent-reconstruction`
-  - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_worker_protocol.py --test robot_learning_workbench/tests/test_recipe.py --test robot_learning_workbench/tests/test_placement.py`
+  - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_engine_boundaries.py --test robot_learning_workbench/tests/test_runner_protocol.py --test robot_learning_workbench/tests/test_isaac_workflows.py --test robot_learning_workbench/tests/test_recipe_preparation.py --test robot_learning_workbench/tests/test_placement_geometry.py`
   - 지정 검증 106건 포함, 중복 제외 집중 테스트 253건 통과. 실제 Blender 신규·레거시 진입점 및 격리 USDA 출력, Native MuJoCo 렌더, 기존 Workspace·Source 재개를 확인했다. [P2-03 학습 노트](STUDY_NOTES.md#p2-03--scene-제작native-렌더worker-실행-모듈의-책임-분리)
 
 ### P2-04. UI-도메인 결합 완화 및 중복 유틸·세션·RPC 클라이언트 통합
@@ -323,7 +325,7 @@
 - **선행 조건:** `P0-11`, `P1-07` 완료
 - **완료 검증 테스트:**
   - `python3 .agents/skills/verify-real2sim/scripts/check.py ui-integration`
-  - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_workbench_window.py --test robot_learning_workbench/tests/test_pipeline_selection_sync.py --test robot_learning_workbench/tests/test_ros2_bridge.py --test robot_learning_workbench/tests/test_system_id.py`
+  - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_qt_shell.py --test robot_learning_workbench/tests/test_qt_workflow.py --test robot_learning_workbench/tests/test_ros2_bridge.py --test robot_learning_workbench/tests/test_calibration_contract.py --test robot_learning_workbench/tests/test_mujoco_model.py`
   - Studio·어댑터 89건, UI QUICK 3건, Builder 93건, 세션·재개 99건 통과. 두 출력 경계의 SHA와 기존 Workspace·Source 재개를 확인했다. [P2-04 학습 노트](STUDY_NOTES.md#p2-04--studio-ui-경계와-공용-검증통신-유틸리티)
 
 ### P2-05. `data/` 레이어 경계 정리, SimVLA v1/v2 중복 통합, `adapters/ros2` 패키지화 및 데드 코드 정리
@@ -336,6 +338,6 @@
   - `ARCH-009` 확정 데드 코드 대상 파일 (`candidate.py`, `capture_archive.py` 등)
 - **선행 조건:** `P0-08`, `P1-03`, `P1-05` 완료
 - **완료 검증 테스트:**
-  - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_simvla_policy.py --test robot_learning_workbench/tests/test_smol_compat.py --test robot_learning_workbench/tests/test_validation_episode_lineage.py --test robot_learning_workbench/tests/test_ros2_bridge.py`
+  - `python3 .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_learning_policy.py --test robot_learning_workbench/tests/test_dataset_publication.py --test robot_learning_workbench/tests/test_ros2_bridge.py`
   - 지정·신규 집중 테스트 59건과 변경 전 SimVLA 코드 직접 대조 3건 통과. Native 재개 시 기존 세그먼트 SHA와 프로듀서 검증을 확인했다. ROS 2 직접·모듈 실행의 도움말을 대조했다.
   - 추가 검사에서 302건 통과, 25건 실패. 같은 격리 환경의 변경 전 코드에서도 동일한 25건이 실패했다. 오래된 외부 데이터 경로, 격리 파일시스템의 hardlink 가정, 기존 테스트 픽스처·스키마 문제를 확인했다. [P2-05 학습 노트](STUDY_NOTES.md#p2-05--native-데이터-경계-simvla-공통-연산-ros-2-모듈-진입점)

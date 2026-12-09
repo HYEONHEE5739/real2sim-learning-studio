@@ -29,7 +29,7 @@ Track 1은 `b961866`의 디렉터리 규칙 위에 `94d844d`로 구현했다. �
 | 실행기 선택 | `_run_stage()`가 엔진·모드를 적용해 선택한 `module:func`만 지연 import한다. `_parallel_mujoco()`도 스펙의 모드·실행 계약을 조회한다. [디스패치](../../robot_learning_workbench/src/robot_learning_workbench/run.py#L217) · [병렬 실행](../../robot_learning_workbench/src/robot_learning_workbench/run.py#L336) |
 | 화면 표현 | UI가 초안 템플릿, 선택기 순서, 기본 저장 경로, 전용 페이지 및 카메라 표시를 소유한다. `recipe.py`에는 Qt나 UI 구현에 대한 import가 없다. [초안](../../robot_learning_workbench/src/robot_learning_workbench/ui/pipeline_scripts.py#L191) · [설정 패널](../../robot_learning_workbench/src/robot_learning_workbench/ui/pipeline_settings.py#L30) · [기본 경로](../../robot_learning_workbench/src/robot_learning_workbench/ui/paths.py#L21) · [페이지 선택](../../robot_learning_workbench/src/robot_learning_workbench/ui/workflow.py#L17) |
 
-`StageSpec`에는 실행기와 모드별 실행기, 필수·선택 입력과 실행 키, 함수·승인 역할, 오브젝트·출력 저장소 허용 여부, Scene·Native·레거시 엔진 연결, 벡터 일시정지, 데이터셋 형식, append 카운터, SDK Calibration 계약이 들어 있다. AST 회귀 테스트는 20개 단계에서 엔진 또는 모드에 따른 32개 선언 타깃의 모듈 파일과 함수 정의를 확인한다. 이 검사는 엔진을 시작하지 않는다. [StageSpec 정의](../../robot_learning_workbench/src/robot_learning_workbench/recipe.py#L88) · [AST 테스트](../../robot_learning_workbench/tests/test_worker_protocol.py#L51)
+`StageSpec`에는 실행기와 모드별 실행기, 필수·선택 입력과 실행 키, 함수·승인 역할, 오브젝트·출력 저장소 허용 여부, Scene·Native·레거시 엔진 연결, 벡터 일시정지, 데이터셋 형식, append 카운터, SDK Calibration 계약이 들어 있다. AST 회귀 테스트는 20개 단계에서 엔진 또는 모드에 따른 32개 선언 타깃의 모듈 파일과 함수 정의를 확인한다. 이 검사는 엔진을 시작하지 않는다. [StageSpec 정의](../../robot_learning_workbench/src/robot_learning_workbench/recipe.py#L88) · [AST 테스트](../../robot_learning_workbench/tests/test_engine_boundaries.py#L345)
 
 ## 3. Track 2 — 검토 판정과 증거 게시
 
@@ -92,7 +92,7 @@ Track 2는 저장된 응답과 합성 데이터로 진행했다. 네이티브 �
 |---|---|
 | QUICK `agent-reconstruction` / `native-export` / `precision-alignment` | 26 / 2 / 3건 통과 |
 | Builder 집중 1 — `test_fitting_checkpoint`, `test_agent_workspace`, `test_codex_scene_plan`, `test_side_lock` | 87건 통과. 기준선 유지, 중단 후 복구, 신규 매니페스트와 회차·최종·시트 링크, 네이티브 Refit |
-| Builder·Workbench 집중 2 — `test_visual_evidence`, `test_builder_validation`, `test_builder_ui`, `test_capture_sensor_contract`, `test_refit_capture_selection`, `test_object_assets`, `test_deferred_pair_diagnostics`, `test_scene_selection_performance` | 116건 통과. PNG 게시 직전 중단·재시도, SHA 불일치, 구형·신형 재수입, 빈 메모, 캡처와 자산 참조 보호, 오프스크린 Qt |
+| Builder·Workbench 집중 2 — `test_visual_evidence`, `test_builder_validation`, `test_builder_ui`, `test_capture_sensor_contract`, `test_refit_capture_selection`, `test_object_assets`, `test_capture_storage`, `test_qt_capture`, `test_mujoco_model`, `test_qt_native_integration` | 116건 통과. PNG 게시 직전 중단·재시도, SHA 불일치, 구형·신형 재수입, 빈 메모, 캡처와 자산 참조 보호, 오프스크린 Qt |
 | Track 1 AST 정적 검증 재실행 | 20건 통과. Track 1 당시 포함한 집중 검증은 285건 통과 |
 | 역방향 import / `git diff --check` | Builder 소스 AST 기준 `robot_learning_workbench` import 0건 / 통과 |
 

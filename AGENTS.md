@@ -39,6 +39,7 @@
 ### 1. Source Code Layout
 
 - **No unnecessary file proliferation:** Do NOT create new `.py` files for small helpers or wrappers. Keep code cohesive in existing domain modules unless a strict dependency boundary (Qt, MuJoCo, Isaac, Hardware I/O) or independent lifecycle requires separation.
+- **No per-bug test file proliferation:** Add new tests to the existing test module for that domain and runtime boundary; create a new test file only when an independent execution boundary is required.
 - **Max package depth:** Stay within `src/<package>/<domain>/<module>.py` (max 2 levels below package root).
 - **Single Source of Truth:** When adding or modifying a stage, schema, or contract, extend the existing registry/spec instead of duplicating branching logic across files.
 - **Pre-edit declaration:** Before coding, list every file to be created or modified and justify any newly created file in 1 line.

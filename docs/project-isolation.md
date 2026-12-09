@@ -58,8 +58,8 @@ REAL2SIM_BLENDER=/home/hyeonhee/apps/blender/blender \
 bwrap --die-with-parent --bind / / --dev-bind /dev /dev \
   --tmpfs /home/hyeonhee/soarm_isaaclab \
   /bin/bash docs/evidence/builder/run_tests.sh \
-  robot_learning_workbench/tests/test_runtime_portability.py \
-  robot_learning_workbench/tests/test_precision_calibration.py \
+  robot_learning_workbench/tests/test_engine_boundaries.py \
+  robot_learning_workbench/tests/test_calibration_contract.py \
   real2sim_builder/tests/test_robot_rig.py -q --tb=short
 ```
 

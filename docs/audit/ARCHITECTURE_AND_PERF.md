@@ -97,7 +97,7 @@ flowchart LR
   2. `modeling_simvla.py:223-231`의 EMA `update()`가 매 옵티마이저 스텝마다 전 파라미터(~300M+ → >1.2 GB FP32)를 PCIe로 동기 복사해 단일 스레드 CPU `lerp_`를 수행한다.
   3. `train.py:80-91`의 `accumulated_batches`가 `gradient_accumulation_steps`개 배치를 CPU에서 하나로 concat해 `preprocessor`가 전체 메가배치 이미지(예: 64×2×3×480×640 FP32 ≈ 472 MiB)를 한꺼번에 GPU VRAM에 올린다.
 - **개선 방향:** `image_mask.all()` fast-path로 순수 GPU 텐서 뷰 연산 전환, 가중치 누적은 GPU 텐서 유지 및 `.item()` 로깅 지연; EMA는 GPU `torch._foreach_lerp_` 또는 비동기/주기 갱신; 마이크로배치별 `preprocessor` 적용으로 입력 VRAM 절감.
-- **변경 위험도:** Medium — 학습 수치/체크포인트 포맷 불변 유지 확인 필요(`test_simvla_policy.py`).
+- **변경 위험도:** Medium — 학습 수치/체크포인트 포맷 불변 유지 확인 필요(`test_learning_policy.py`).
 
 ### PERF-004: 비-SimVLA 정책 CPU 추론 강제, 병렬 롤아웃 전체 모델 `deepcopy`, 큐 액션 팝 시 디바이스 전체 `cuda.synchronize`
 - **신뢰도:** CONFIRMED (심각도: High)
@@ -107,7 +107,7 @@ flowchart LR
   2. `policy.py:45`가 병렬 롤아웃 env마다 전체 정책 번들을 `deepcopy(bundle)`해 가중치 RAM/VRAM이 `N_envs`배로 증폭된다.
   3. `policy.py:311-317`이 단순 큐 팝(`queued_action`) 및 전처리에도 디바이스 전체 `torch.cuda.synchronize(index)`를 호출해 Isaac Sim 렌더 스트림 등 타 CUDA 작업까지 블로킹한다.
 - **개선 방향:** 설정된 추론 디바이스(`inference_device`/정책 config) 존중, eval 가중치 공유 + 액션 큐/상태만 복제, 동기화는 `model_forward` 시 스트림 로컬 `torch.cuda.Event`로 한정.
-- **변경 위험도:** Medium — `test_policy_requested_device.py` 계약 확인 후 명시적 디바이스 설정 경로와 정합화 필요.
+- **변경 위험도:** Medium — `test_learning_policy.py` 계약 확인 후 명시적 디바이스 설정 경로와 정합화 필요.
 
 ### PERF-005: 30Hz 실시간 Teleoperation 제어 스레드에서 초당 90회 `SysFS` 탐색 + 전체 프로필 JSON/SHA-256 해싱
 - **신뢰도:** CONFIRMED (심각도: High)

@@ -6,7 +6,7 @@
 
 ## 구현·계약 결정
 
-변경 제품은 [data/lerobot.py](../robot_learning_workbench/src/robot_learning_workbench/data/lerobot.py) 한 파일, 새 시험은 [test_lerobot_dataset.py](../robot_learning_workbench/tests/test_lerobot_dataset.py)다. 기존 `data/native.py`, `curation.py`, 엔진·장치·Task·Builder·Recipe 계산은 변경하지 않았다. 원본의 값/정밀도/phase/identity는 보존용 Native에 그대로 남는다.
+변경 제품은 [data/lerobot.py](../robot_learning_workbench/src/robot_learning_workbench/data/lerobot.py) 한 파일, 새 시험은 [test_dataset_publication.py](../robot_learning_workbench/tests/test_dataset_publication.py)다. 기존 `data/native.py`, `curation.py`, 엔진·장치·Task·Builder·Recipe 계산은 변경하지 않았다. 원본의 값/정밀도/phase/identity는 보존용 Native에 그대로 남는다.
 
 - 기존 `materialize`와 pinned LeRobot0.4.1 `_save_episode_data`·Metadata/save_episode·공식 statistics·finalize/publish를 재사용했다. 설치 SDK monkeypatch, Dataset subclass, Trainer hook은 없다.
 - `control_contract(source)`는 관절 순서·model/Scene/Calibration·좌표·30Hz·카메라·학습 IO 의미를 명시한다. 알려진 Workbench 계약이 잘못되면 generic 외부 Dataset으로 낮춰 받아들이지 않는다. 외부 Dataset 열람에 Workbench Metadata를 강제하지 않으며, 의미를 입증하지 못한 입력은 자동 Merge하지 않는다.

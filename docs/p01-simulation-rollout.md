@@ -13,7 +13,7 @@
 | [data/native.py](../robot_learning_workbench/src/robot_learning_workbench/data/native.py) | Evaluation의 완료 실패 Episode도 새 출력 Resume에서 보존·계수. 명시 Policy/평가 계약 identity 필수 |
 | [Isaac annotation.py](../robot_learning_workbench/src/robot_learning_workbench/engines/isaac/annotation.py) | 기존 float32 target-local corner 계산에 optional params만 추가. 기존 Annotation 호출/판정은 그대로 |
 
-새 시험은 [test_simulation_evaluation.py](../robot_learning_workbench/tests/test_simulation_evaluation.py) 14개다. 기존 R03의 `simulation_evaluation → engines.<engine>.evaluation.run` 연결을 사용하므로 run.py는 바꾸지 않았다. Native C·Builder·Scene·Task 수식·엔진 물리 구성·학습 파일·SDK는 변경하지 않았다. 새 공통 Env·Policy Framework·Manager·Dataset 포맷은 없다. 공유되는 것은 기존 inference/기록 함수와 작은 평가·오류 함수뿐이며 엔진 loop/수명은 각 엔진 파일이 소유한다.
+새 시험은 [test_learning_policy.py](../robot_learning_workbench/tests/test_learning_policy.py) 14개다. 기존 R03의 `simulation_evaluation → engines.<engine>.evaluation.run` 연결을 사용하므로 run.py는 바꾸지 않았다. Native C·Builder·Scene·Task 수식·엔진 물리 구성·학습 파일·SDK는 변경하지 않았다. 새 공통 Env·Policy Framework·Manager·Dataset 포맷은 없다. 공유되는 것은 기존 inference/기록 함수와 작은 평가·오류 함수뿐이며 엔진 loop/수명은 각 엔진 파일이 소유한다.
 
 ## 실제 실행 결과
 

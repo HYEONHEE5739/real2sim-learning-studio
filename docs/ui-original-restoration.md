@@ -134,7 +134,7 @@ Workbench/Builder wheel의 source/config bytes·compile·격리 import/CLI를 �
 
 ## 파일과 실행 방법
 
-제품 변경은 `robot_learning_workbench/ui/`의 app/curation/workflow/learning/hub/operations와 theme/view/plots, 시험은 `test_ui_restoration.py`, 문서는 이 보고서와 README 링크다. 새 공통 Manager/Adapter/Worker/설정 포맷·패키지 의존성은 없다. Builder/Scene Contract/엔진/robot/data/learning Backend 제품 파일은 기준 Commit과 byte-exact다.
+제품 변경은 `robot_learning_workbench/ui/`의 app/curation/workflow/learning/hub/operations와 theme/view/plots, 시험은 `test_qt_shell.py`, 문서는 이 보고서와 README 링크다. 새 공통 Manager/Adapter/Worker/설정 포맷·패키지 의존성은 없다. Builder/Scene Contract/엔진/robot/data/learning Backend 제품 파일은 기준 Commit과 byte-exact다.
 
 기존 환경에서 프로젝트 루트의 `./run_workbench_ui.sh`를 실행한다. 별도 Workspace는 `./run_workbench_ui.sh --workspace /새/작업폴더`로 선택한다. 실제 장치 연결을 하지 않고 검토할 때는 저장 Scene/Recipe/Run/Capture만 선택한다. 비교 이미지는 위 HTML로 확인한다. 외부 Scene v8·SDK·과거 입력 의존성은 기존 README와 같다.
 

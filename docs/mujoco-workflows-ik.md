@@ -10,7 +10,7 @@
 | E04-MuJoCo | [annotation.py](../robot_learning_workbench/src/robot_learning_workbench/engines/mujoco/annotation.py) | 원래 Source initial 복원·명령 재생, T02 post-step tracker/최종 acceptance, 자동/수동 boundary, 완료 Episode만 publish, Source lineage·초기 상태 소유권, 취소/skip/물리 실패 |
 | E06-a | [mimic.py](../robot_learning_workbench/src/robot_learning_workbench/generation/mimic.py) | 기존 Pinocchio DLS/FK 수식, `bind_kinematics`, `solve_dls`, `best_effort_candidate`, `IKResult`·`IKFailure`. 고정 Best Effort, 측정 seed와 직전 실제 적용 target의 역할 분리 |
 | 기존 실행 연결 | [recipe.py](../robot_learning_workbench/src/robot_learning_workbench/recipe.py), [run.py](../robot_learning_workbench/src/robot_learning_workbench/run.py) | 구체 엔진 입력·Source 시간 설정·새 출력 Resume, 관련 실행 소스 identity 고정, Source save/discard와 stage 거부 ACK. 기존 worker 배타 claim·명령 중복 방지 재사용 |
-| 시험/패키징 | [workflow 시험](../robot_learning_workbench/tests/test_mujoco_workflows.py), [IK 시험](../robot_learning_workbench/tests/test_datagen_ik.py), [pyproject](../robot_learning_workbench/pyproject.toml) | 신규 경계/실제 엔진 회귀. simulation optional에 설치된 `pin==2.7.0` 명시. 기존 환경에는 설치하지 않음 |
+| 시험/패키징 | [workflow 시험](../robot_learning_workbench/tests/test_mujoco_workflows.py), [IK 시험](../robot_learning_workbench/tests/test_mimic_numerics.py), [pyproject](../robot_learning_workbench/pyproject.toml) | 신규 경계/실제 엔진 회귀. simulation optional에 설치된 `pin==2.7.0` 명시. 기존 환경에는 설치하지 않음 |
 
 새 Manager·Adapter·통합 engine framework·Dataset 형식은 없다. 공식 `MjModel/MjData/mj_step/mj_forward/Renderer`, 공식 CPU `EpisodeData/HDF5DatasetFileHandler`, 완료된 Native C의 segment/attempt/Resume·AsyncVideoWriter를 직접 사용한다. Builder/Scene2의 좌표·물성·보정·Finger Convex 파일과 Scene Revision은 수정하지 않았다.
 

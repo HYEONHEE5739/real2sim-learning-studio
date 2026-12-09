@@ -87,7 +87,7 @@ SDK 검사는 구체 Feetech serial 생성자를 호출하지 않는다. 공식 
 
 원본 **56,100개 파일 stat·선택 57개 SHA 변화 0**, v8 전체 Manifest 검증 통과다. 이번 실제 소비에 사용한 Dataset/Checkpoint **53개 파일 SHA 전후 변화 0**도 확인했다. 전체 SDK binary/대용량 corpus를 전수 byte hash했다는 뜻은 아니다. 원본 파일을 이동·재생성·재보정하거나 SDK 소스를 수정하지 않았다.
 
-최종 비교는 `git diff e105957...HEAD`다. 폐기 구현의 복원 Commit 다음 새 코드 Commit과 반례 수정만 현재 제품 차이를 구성한다. 제품 변경은 위 9개 파일이며 Builder/Scene Contract 제품 코드는 변경하지 않았다. 최종 변경은 제품/패키지 설정 9개·시험 5개·문서 3개, 총 17개 파일이다. 새 시험은 `test_policy_paths.py`, `test_external_validation.py`, `test_offline_dependencies.py`, `test_offline_commands.py`이며 기존 `test_offline_validation.py`의 PreparedRun fixture만 실제 입력 필드에 맞췄다. 기존 main은 그대로이며 요청 없이 GitHub로 Push하지 않는다.
+최종 비교는 `git diff e105957...HEAD`다. 폐기 구현의 복원 Commit 다음 새 코드 Commit과 반례 수정만 현재 제품 차이를 구성한다. 제품 변경은 위 9개 파일이며 Builder/Scene Contract 제품 코드는 변경하지 않았다. 최종 변경은 제품/패키지 설정 9개·시험 5개·문서 3개, 총 17개 파일이다. 새 시험은 `test_learning_policy.py`, `test_learning_training.py`, `test_engine_boundaries.py`, `test_real_policy.py`이며 기존 `test_learning_training.py`의 PreparedRun fixture만 실제 입력 필드에 맞췄다. 기존 main은 그대로이며 요청 없이 GitHub로 Push하지 않는다.
 
 상세 로컬 근거는 `docs/evidence/review-followup/`의 `restart.json`, `verification.json`, `final-tests-release.xml`, `actual-model-results.json`, `nested-worker-results.json`, `read-only-inputs-after.json`, `preservation-after.json`, 두 wheel 결과 및 RED/GREEN 로그다. 증거 폴더는 기존 공개 제외 정책을 유지한다.
 

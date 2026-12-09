@@ -128,21 +128,21 @@ CLI에는 `--initial-joint-rad Q1 Q2 Q3 Q4 Q5 Q6`, 선택 `--mapping FILE`을 �
 - `robot_learning_workbench/src/robot_learning_workbench/ui/pipeline_inputs.py`
 - `robot_learning_workbench/src/robot_learning_workbench/ui/real_sim_page.py`
 - `robot_learning_workbench/src/robot_learning_workbench/ui/session_operations.py`
-- `robot_learning_workbench/tests/test_capture_render_timing.py`
-- `robot_learning_workbench/tests/test_capture_stage_queues.py`
-- `robot_learning_workbench/tests/test_capture_workload_isolation.py`
-- `robot_learning_workbench/tests/test_export_registration.py`
-- `robot_learning_workbench/tests/test_isaac_schema_bootstrap.py`
-- `robot_learning_workbench/tests/test_native_reconstruction_execution.py`
-- `robot_learning_workbench/tests/test_real_sim_observation.py`
-- `robot_learning_workbench/tests/test_real_sim_page.py`
-- `robot_learning_workbench/tests/test_scene_migration.py`
-- `robot_learning_workbench/tests/test_scene_selection_performance.py`
+- `robot_learning_workbench/tests/test_capture_storage.py`
+- `robot_learning_workbench/tests/test_capture_storage.py`
+- `robot_learning_workbench/tests/test_capture_sessions.py`
+- `robot_learning_workbench/tests/test_mujoco_model.py`
+- `robot_learning_workbench/tests/test_isaac_model.py`
+- `robot_learning_workbench/tests/test_mujoco_model.py`
+- `robot_learning_workbench/tests/test_capture_sessions.py`
+- `robot_learning_workbench/tests/test_qt_real_sim.py`
+- `robot_learning_workbench/tests/test_scene_catalog.py`
+- `robot_learning_workbench/tests/test_mujoco_model.py`
 
 ### 신규
 
 - `docs/reviews/native-only-simulation.md`
-- `robot_learning_workbench/tests/test_native_only_execution.py`
+- `robot_learning_workbench/tests/test_mujoco_model.py`
 
 ### 삭제
 

@@ -26,7 +26,7 @@
 
 ## 파일과 스타일
 
-저장: `data/revisions.py`; 공통 Writer: `data/curation.py`. UI: `ui/curation.py`, 작은 전용 병합 대화상자. 작업 IPC: `ui/operations.py`. 시험은 기존 `tests/test_curation_revisions.py`, `test_revision_ui.py` 및 병합 시험에 둔다.
+저장: `data/revisions.py`; 공통 Writer: `data/curation.py`. UI: `ui/curation.py`, 작은 전용 병합 대화상자. 작업 IPC: `ui/operations.py`. 시험은 기존 `tests/test_curation_lineage.py`, `test_qt_curation.py` 및 병합 시험에 둔다.
 
 ```python
 saved = save_revision(workspace, source, name, splits={'train': train_ids, 'val': val_ids})
@@ -37,7 +37,7 @@ saved = save_revision(workspace, source, name, splits={'train': train_ids, 'val'
 
 - RED→GREEN: 각각의 선택/구간·공식 Reader·하위 실행 입력, 부분 지정 거부, 실패 롤백, 동시 저장, 기존 Revision 재열기.
 - 실제 offscreen Qt 버튼/다중 선택/저장 결과/Export와 실제 공식 Dataset merge/Reader를 검증한다. 새로운 학습·시뮬레이터·하드웨어는 실행하지 않는다.
-- 집중 시험: `bash docs/evidence/builder/run_tests.sh robot_learning_workbench/tests/test_curation_revisions.py robot_learning_workbench/tests/test_revision_ui.py robot_learning_workbench/tests/test_split_revision_datasets.py robot_learning_workbench/tests/test_dataset_merge.py -q --tb=short`
+- 집중 시험: `bash docs/evidence/builder/run_tests.sh robot_learning_workbench/tests/test_curation_lineage.py robot_learning_workbench/tests/test_qt_curation.py robot_learning_workbench/tests/test_curation_lineage.py robot_learning_workbench/tests/test_dataset_publication.py -q --tb=short`
 - 전체 회귀: `bash docs/evidence/builder/run_tests.sh scene_contract/tests real2sim_builder/tests robot_learning_workbench/tests -q --tb=short`
 - 검증 산출물은 `/tmp`에 둔다. 설치·새 의존성·원본 데이터 변경·Push/Merge는 하지 않는다. 기존 실패 98개와 새 실패를 구분한다.
 

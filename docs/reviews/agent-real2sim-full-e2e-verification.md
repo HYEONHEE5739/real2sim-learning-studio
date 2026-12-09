@@ -106,7 +106,7 @@ Builder의 채택 검사에서 관측 가능한 잔차가 개선돼 `checkpoint_
 | [scene.py](../../real2sim_builder/src/real2sim_builder/scene.py#L504) | 재개 시 저장된 지지 앵커와 앵커를 생략한 동일 지지 선언의 전체 사전이 달라 충돌했다. 지지 관계·옵션이 같으면 기존 접촉점과 근거를 보존한다. | 명시적으로 다른 확정 지지 선언·앵커, 순환, 실측 Pose 충돌은 거부한다. |
 | [authoring.py](../../real2sim_builder/src/real2sim_builder/authoring.py#L2086) | Pose만 적합했지만 전체 Camera Schema를 다시 적용하면서 값이 같던 K·왜곡의 근거가 Pose 근거로 바뀌었다. 값이 같은 항목의 레코드를 유지한다. | 새 값과 Frame 변경은 기존 규칙으로 검증한다. 보정 Camera의 보호 규칙을 유지했다. |
 | [MuJoCo model.py](../../robot_learning_workbench/src/robot_learning_workbench/engines/mujoco/model.py#L294) | Pose Profile의 빈 활성 대상 목록을 Physics의 Recipe 필터로 해석해 등록된 블록 세 개를 제거했다. Builder MJCF 변환과 직접 선언된 MJCF의 Pose 모드가 저장 장면의 전체 물체를 로드하도록 했다. | Pose는 물리 Step 0, Physics에는 Recipe 선택과 동적 물체 검증이 그대로 적용된다. 기존 Package를 다시 쓸 필요 없이 읽는 모델에서 수정된다. |
-| [Builder 지지 시험](../../real2sim_builder/tests/test_support_constraints.py#L138) · [Camera 시험](../../real2sim_builder/tests/test_agent_joint_fit.py#L146) · [Workbench Pose 시험](../../robot_learning_workbench/tests/test_native_only_execution.py#L188) · [직접 MJCF 시험](../../robot_learning_workbench/tests/test_task_objects.py#L61) | 실제 실패 조건에 대한 회귀 검사를 추가했다. | 사용자 Scene 바깥의 임시 Fixture를 사용했다. |
+| [Builder 지지 시험](../../real2sim_builder/tests/test_support_constraints.py#L138) · [Camera 시험](../../real2sim_builder/tests/test_agent_joint_fit.py#L146) · [Workbench Pose 시험](../../robot_learning_workbench/tests/test_mujoco_model.py#L1184) · [직접 MJCF 시험](../../robot_learning_workbench/tests/test_engine_recording_parity.py#L457) | 실제 실패 조건에 대한 회귀 검사를 추가했다. | 사용자 Scene 바깥의 임시 Fixture를 사용했다. |
 
 Camera 근거 수정 전 게시한 정밀 Package는 비교 증거로 그대로 유지했다. 수정된 코드로 동일한 실제 특징점과 저장된 Agent 결정을 격리 Candidate에 재생했다. 같은 추정 Pose·오차 결과를 얻었고, 초기 Seed의 K·왜곡 전체 레코드가 유지됨을 확인했다. 새 온라인 요청이나 재게시 없이 검증했다. [정합 재생 근거](../../workbench_runs/diagnostics/agent-full-e2e-9rDrsu/provenance-replay.json)
 
@@ -132,8 +132,8 @@ Camera 근거 수정 전 게시한 정밀 Package는 비교 증거로 그대로 
 python -B -m pytest -q real2sim_builder/tests/test_support_constraints.py \
   real2sim_builder/tests/test_agent_joint_fit.py real2sim_builder/tests/test_initial_alignment.py \
   real2sim_builder/tests/test_alignment_rig.py
-python -B -m pytest -q robot_learning_workbench/tests/test_native_only_execution.py \
-  robot_learning_workbench/tests/test_task_objects.py::test_native_mujoco_removes_optional_bodies_instead_of_only_hiding_them
+python -B -m pytest -q robot_learning_workbench/tests/test_mujoco_model.py \
+  robot_learning_workbench/tests/test_mujoco_placement.py::test_native_mujoco_removes_optional_bodies_instead_of_only_hiding_them
 python -B .agents/skills/verify-real2sim/scripts/check.py --level full agent-workflow \
   --project workbench_runs/diagnostics/agent-full-e2e-9rDrsu/scenes/scene-pickplace-focused \
   --initial full_online --precision precision_online

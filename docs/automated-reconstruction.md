@@ -139,10 +139,10 @@ Qt UI에 모델·MuJoCo·USD·SDK를 import하지 않는 시험과 실제 Qt→C
 ```bash
 bash docs/evidence/builder/run_tests.sh \
   real2sim_builder/tests scene_contract/tests \
-  robot_learning_workbench/tests/test_scene_note_template.py \
-  robot_learning_workbench/tests/test_device_setup_ui.py \
-  robot_learning_workbench/tests/test_scene_observation.py \
-  robot_learning_workbench/tests/test_real_sim_page.py \
+  robot_learning_workbench/tests/test_qt_capture.py \
+  robot_learning_workbench/tests/test_qt_device.py \
+  robot_learning_workbench/tests/test_capture_storage.py \
+  robot_learning_workbench/tests/test_qt_real_sim.py \
   -q --tb=short --junitxml=/tmp/reconstruction-final-release.xml
 ```
 
@@ -195,13 +195,12 @@ Geometry가 준비되면 `DRAFT_READY`와 검토용 Candidate를 반환할 수 �
 ```bash
 REAL2SIM_BLENDER=/path/to/existing/blender bash docs/evidence/builder/run_tests.sh \
   real2sim_builder/tests scene_contract/tests \
-  robot_learning_workbench/tests/test_scene_note_template.py \
-  robot_learning_workbench/tests/test_scene_observation.py \
-  robot_learning_workbench/tests/test_device_setup_ui.py \
-  robot_learning_workbench/tests/test_capture_connection_ready.py \
-  robot_learning_workbench/tests/test_session_snapshots.py \
-  robot_learning_workbench/tests/test_reconstruction_pair_integration.py \
-  robot_learning_workbench/tests/test_real_sim_page.py -q --tb=short
+  robot_learning_workbench/tests/test_qt_capture.py \
+  robot_learning_workbench/tests/test_capture_storage.py \
+  robot_learning_workbench/tests/test_qt_device.py \
+  robot_learning_workbench/tests/test_qt_capture.py \
+  robot_learning_workbench/tests/test_capture_sessions.py \
+  robot_learning_workbench/tests/test_qt_real_sim.py -q --tb=short
 ```
 
 **310 passed / 1 failed / skipped 0**. 실패는 앞 기록에도 있던 Real/Sim 버튼의 `Real/Sim 연결` 대 `Real/Sim 연결 · Teleop` 기대 차이다. 사용 중인 동작/검사를 바꿔 숨기지 않았다. 최초 HEAD의 Builder+Scene Contract baseline은 **274 passed**였다.
