@@ -266,7 +266,7 @@ CURRENT=REFERENCE/'outputs/real2sim/environments/scene2_builder/v8/assets/SO101/
 for _role,_record in INV['roles'].items():
     _record['profile_path']=str(REFERENCE/'outputs/real2sim/joint_calibration'/_role/'profiles'/Path(_record['profile_path']).name)
 
-def device_profile_fixture(directory,role):
+def device_profile_fixture(directory,role,*,port=None):
     """Frozen device metadata with checkout-owned calibration; never hardware IO."""
     record=json.loads((ROOT/'docs/evidence/hardware-read-gripper'/(role+'-device.json')).read_text())
     profile=json.loads(Path(INV['roles'][role]['profile_path']).read_text())
@@ -280,7 +280,19 @@ def device_profile_fixture(directory,role):
     calibration=folder/Path(record['calibration_path']).name;calibration.write_bytes(data)
     record['calibration_path']=str(calibration)
     record['sdk']['calibration_dir']=str(calibration.parent)
+    if port is not None:
+        record['sdk']['port'] = str(port)
     path=directory/(role+'-device.json');path.write_text(json.dumps(record));return str(path)
+
+def fake_device_inputs(directory, role):
+    """Return a device and Precision profile bound to the same test-local port."""
+    port = (directory / f'{role}-mock-port').resolve()
+    device_path = device_profile_fixture(directory, role, port=port)
+    profile = json.loads(Path(INV['roles'][role]['profile_path']).read_text())
+    profile['identity']['port'] = str(port)
+    profile_path = directory / f'{role}-precision.json'
+    profile_path.write_text(json.dumps(profile))
+    return device_path, str(profile_path)
 
 def bound(role):
     saved=json.loads(Path(INV['roles'][role]['profile_path']).read_text())

@@ -24,7 +24,7 @@ from robot_learning_workbench.robot.session import HardwareSession
 from robot_learning_workbench.robot.session_devices import construct
 from robot_learning_workbench.robot.teleop_loop import TeleoperationLoop
 from robot_learning_workbench.ui.session_operations import real_sim_setup
-from test_calibration_contract import device_profile_fixture, OLD
+from test_calibration_contract import fake_device_inputs, OLD
 from test_device_lifecycle import robot_lifecycle_make as make
 from authoring_fixture import observation_recipe, saved_device_recipe
 from test_runner_protocol import session_recipe
@@ -115,14 +115,14 @@ def test_paired_recipe_prepares_leader_without_connecting_devices(tmp_path):
     assert plan.effective_settings['execution']=={'device_source':'memory'}
 
 def test_paired_worker_accepts_current_session_teleoperation_commands(tmp_path,monkeypatch):
-    import robot_learning_workbench.run as run
+    from robot_learning_workbench import ipc, run
     root=tmp_path/'paired-worker';(root/'commands').mkdir(parents=True)
     commands=[{'command_id':'start','kind':'teleop_start','payload':{}},
               {'command_id':'stop','kind':'teleop_stop','payload':{}}]
     for index,command in enumerate(commands,1):
         (root/'commands'/(command['command_id']+'.json')).write_text(json.dumps({'protocol_version':1,'run_id':root.name,'seq':index,'payload':command}))
     acknowledgements=[]
-    monkeypatch.setattr(run,'_ack',lambda root,state,cid,status,**kwargs:acknowledgements.append((cid,status)))
+    monkeypatch.setattr(ipc,'_ack',lambda root,state,cid,status,**kwargs:acknowledgements.append((cid,status)))
     actual=run._poll_commands(root,{'seen_commands':set(),'command_seq':0,'context':{}},'paired_session')
     assert list(actual)==commands,'The paired Worker discarded Leader teleoperation commands before execution'
     assert acknowledgements==[(command['command_id'],'accepted')for command in commands]
@@ -947,34 +947,39 @@ def test_real_full_axis_loop_is_blocked_before_connection(tmp_path):
     with pytest.raises(DeviceError,match='ARM_MOTION_NOT_APPROVED'):teleoperation.collect(leader,follower,model_bounds={},frames=1,commands=lambda:())
     assert lt==[]and ft==[]
 
+def fake_teleoperation_plan(tmp_path):
+    follower, follower_precision = fake_device_inputs(tmp_path, 'follower')
+    leader, leader_precision = fake_device_inputs(tmp_path, 'leader')
+    path = tmp_path / 'teleop.yaml'
+    path.write_text(yaml.safe_dump({
+        'schema_version': 1,
+        'stage': 'teleoperation',
+        'inputs': {
+            'device_profile': follower, 'calibration_profile': follower_precision,
+            'leader_device_profile': leader, 'leader_calibration_profile': leader_precision,
+        },
+        'execution': {'mode': 'fake_all', 'max_frames': 3},
+        'output': {'directory': str(tmp_path / 'native')},
+    }))
+    return prepare_recipe(read_recipe(path))
+
+
 def test_native_fake_teleoperation_roundtrip_never_constructs_serial_port(tmp_path,monkeypatch):
-    import json,yaml
-    from pathlib import Path
-    from test_calibration_contract import INV
-    from robot_learning_workbench.recipe import prepare_recipe,read_recipe
     from robot_learning_workbench.data.native import load_catalog,read_array
     from lerobot.motors.feetech.feetech import FeetechMotorsBus
     monkeypatch.setattr(FeetechMotorsBus,'__init__',lambda *a,**kw:pytest.fail('Fake must not construct a serial bus'))
-    root=Path(__file__).resolve().parents[2];e=root/'docs/evidence/hardware-read-gripper'
-    p=tmp_path/'teleop.yaml';p.write_text(yaml.safe_dump(dict(schema_version=1,stage='teleoperation',inputs={'device_profile':device_profile_fixture(tmp_path,'follower'),'calibration_profile':INV['roles']['follower']['profile_path'],'leader_device_profile':device_profile_fixture(tmp_path,'leader'),'leader_calibration_profile':INV['roles']['leader']['profile_path']},execution={'mode':'fake_all','max_frames':3},output={'directory':str(tmp_path/'native')})))
-    result=teleoperation.run(prepare_recipe(read_recipe(p)),events=lambda _:None,commands=lambda:())
+    result=teleoperation.run(fake_teleoperation_plan(tmp_path),events=lambda _:None,commands=lambda:())
     assert result.status=='completed'
     catalog=load_catalog(tmp_path/'native');assert len(catalog.episodes)==1 and catalog.execution['engine']=='fake'
     q=read_array(catalog.episodes[0],'joint_targets');assert q.shape==(3,6)
 
-def test_cancelled_fake_recording_never_publishes_partial_episode(tmp_path,monkeypatch):
-    import json,yaml
-    from pathlib import Path
-    from test_calibration_contract import INV
-    from robot_learning_workbench.recipe import prepare_recipe,read_recipe
+def test_cancelled_fake_recording_never_publishes_partial_episode(tmp_path):
     from robot_learning_workbench.data.native import load_catalog,history
-    root=Path(__file__).resolve().parents[2];e=root/'docs/evidence/hardware-read-gripper'
-    p=tmp_path/'cancel.yaml';p.write_text(yaml.safe_dump(dict(schema_version=1,stage='teleoperation',inputs={'device_profile':device_profile_fixture(tmp_path,'follower'),'calibration_profile':INV['roles']['follower']['profile_path'],'leader_device_profile':device_profile_fixture(tmp_path,'leader'),'leader_calibration_profile':INV['roles']['leader']['profile_path']},execution={'mode':'fake_all','max_frames':3},output={'directory':str(tmp_path/'native')})))
     calls=[]
     def commands():
         calls.append(1)
         return ({'kind':'cancel','command_id':'cancel'},)if len(calls)==2 else ()
-    result=teleoperation.run(prepare_recipe(read_recipe(p)),events=lambda _:None,commands=commands)
+    result=teleoperation.run(fake_teleoperation_plan(tmp_path),events=lambda _:None,commands=commands)
     catalog=load_catalog(tmp_path/'native')
     assert result.status=='cancelled' and len(catalog.episodes)==0
     assert history(tmp_path/'native')[0]['status']=='cancelled'

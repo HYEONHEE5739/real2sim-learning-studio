@@ -708,52 +708,105 @@ def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path,
 
 # Offline commands
 
-def setup(tmp_path,monkeypatch,action):
+def offline_policy_plan(tmp_path, monkeypatch, action):
     from lerobot.motors.feetech.feetech import FeetechMotorsBus
-    def forbidden(*a,**kw):raise AssertionError('Hardware constructor or IO called')
-    for method in ('__init__','connect','disconnect','sync_read','sync_write'):
-        monkeypatch.setattr(FeetechMotorsBus,method,forbidden)
-    _,mapper=bound('follower');profile=copy.deepcopy(mapper.profile)
-    cal=tmp_path/'motors.json';cal.write_text(json.dumps({n:e['motor']['calibration']for n,e in profile['joints'].items()}))
-    sha=hashlib.sha256(cal.read_bytes()).hexdigest();profile['identity']['calibration_sha256']=sha
-    for e in profile['joints'].values():
-        e['motor']['calibration_hash']=sha
-        for ref in e['references']:ref['calibration_hash']=sha
-    mapper=PrecisionMapper(profile);p=tmp_path/'precision.json';p.write_text(json.dumps(profile))
-    model=tmp_path/'model.urdf';model.write_bytes(CURRENT.read_bytes())
-    device={'role':'follower','sdk':{'port':profile['identity']['port'],'id':profile['identity']['id'],'use_degrees':True},'calibration_id':'observation','command_calibration_id':'command','calibration_path':str(cal)}
-    plan=NS(stage='real_evaluation',effective_settings={'execution':{'mode':'offline'}},scene=NS(root=tmp_path,scene={'robot':{'joint_order':list(JOINTS),'model_sha256':profile['urdf_sha256']}},files=[NS(path='model.urdf',sha256=profile['urdf_sha256'])]),scene_identity={},input_documents={'device_profile':device},resolved_inputs={'calibration_profile':{'path':str(p)},'capture_session':{'path':str(tmp_path)},'motor_calibration':{'path':str(cal)}},output_path=tmp_path/'output')
-    from robot_learning_workbench import recipe
+    from robot_learning_workbench.data.native import digest
     from robot_learning_workbench.learning import policy
-    from real2sim_builder import capture
-    monkeypatch.setattr(recipe,'verify_prepared_inputs',lambda _:None)
-    monkeypatch.setattr(capture,'load_session',lambda _:({'joint_names':list(JOINTS),'clock':{},'schema':'fixture'},[{'q_measured':[0.]*6,'images':[]}],[]))
-    monkeypatch.setattr(offline,'capture_binding',lambda *a:[])
-    monkeypatch.setattr(offline,'mapper_from_scene',lambda *a,**kw:mapper)
-    monkeypatch.setattr(policy,'policy_inputs',lambda *a:(None,None,None,{'step':4},{}))
-    monkeypatch.setattr(policy,'observation_batch',lambda *a,**kw:{})
-    monkeypatch.setattr(policy,'infer',lambda *a,**kw:np.array([action]))
-    return plan,mapper
+    from robot_learning_workbench.recipe import _artifact
+    from robot_learning_workbench.robot.capture import save_session
+
+    def forbidden(*args, **kwargs):
+        pytest.fail('Hardware constructor or IO called')
+
+    for method in ('__init__','connect','disconnect','sync_read','sync_write'):
+        monkeypatch.setattr(FeetechMotorsBus, method, forbidden)
+    _, mapper = bound('follower')
+    profile = copy.deepcopy(mapper.profile)
+    motor_path = tmp_path / 'motors.json'
+    motor_path.write_text(json.dumps({name: joint['motor']['calibration']
+                                     for name, joint in profile['joints'].items()}))
+    motor_entry = _artifact(motor_path)
+    calibration_sha256 = motor_entry['files'][motor_path.name]
+    profile['identity'].update(calibration_sha256=calibration_sha256, port=str(tmp_path / 'mock-port'))
+    for joint in profile['joints'].values():
+        joint['motor']['calibration_hash'] = calibration_sha256
+        for reference in joint['references']:
+            reference['calibration_hash'] = calibration_sha256
+    mapper = PrecisionMapper(profile)
+    precision_path = tmp_path / 'precision.json'
+    precision_path.write_text(json.dumps(profile))
+
+    cameras = {
+        name: {'K': [[500., 0., 319.5], [0., 500., 239.5], [0., 0., 1.]],
+               'distortion': [0.] * 5, 'resolution': [640, 480]}
+        for name in ('side', 'wrist')
+    }
+    calibration = {'records': {}}
+    scene = NS(
+        root=CURRENT.parent, identity={'scene_id': 'offline-policy-fixture'}, calibration=calibration,
+        scene={'robot': {'joint_order': list(JOINTS), 'model_sha256': profile['urdf_sha256']}, 'cameras': cameras},
+        files=[NS(path=CURRENT.name, sha256=profile['urdf_sha256'])],
+    )
+    capture_path = save_session(
+        tmp_path / 'capture', model=CURRENT, mapping=mapper.metadata(),
+        samples=[{'id': 'sample1', 'timestamp_ns': 100, 'q_measured': [0.] * 6, 'command_applied': False}],
+        images=[{'side': np.full((480, 640, 3), 32, dtype=np.uint8),
+                 'wrist': np.full((480, 640, 3), 64, dtype=np.uint8)}],
+        metadata={'scene_identity': scene.identity, 'calibration_sha256': digest(calibration)},
+    )
+    device = {
+        'role': 'follower', 'sdk': {'port': profile['identity']['port'], 'id': profile['identity']['id'], 'use_degrees': True},
+        'calibration_id': 'observation', 'command_calibration_id': 'command', 'calibration_path': str(motor_path),
+    }
+    monkeypatch.setattr(offline, 'mapper_from_scene', lambda *args, **kwargs: mapper)
+    monkeypatch.setattr(policy, 'policy_inputs', lambda *args: (None, None, None, {'step': 4}, {}))
+    monkeypatch.setattr(policy, 'infer', lambda *args, **kwargs: np.array([action]))
+    return NS(
+        stage='real_evaluation',
+        effective_settings={'execution': {'mode': 'offline'}, 'task_modules_sha256': {}, 'code_files': {}},
+        scene=scene, scene_identity=scene.identity, input_documents={'device_profile': device},
+        resolved_inputs={'calibration_profile': _artifact(precision_path),
+                         'capture_session': _artifact(capture_path), 'motor_calibration': motor_entry},
+        output_path=tmp_path / 'output',
+    )
 
 @pytest.mark.parametrize('value',[100.,-100.])
 def test_offline_policy_saturates_and_checks_official_integer_encoding(tmp_path,monkeypatch,value):
-    p,_=setup(tmp_path,monkeypatch,[value]*6)
+    p = offline_policy_plan(tmp_path, monkeypatch, [value] * 6)
     assert offline.run(p,events=lambda _:None,commands=lambda:()).status=='completed'
     report=json.loads((p.output_path/'offline-inspection.json').read_text());command=report['policy']['command_preflight']
     assert command['encoding_possible'] is True and all(command['saturation']['saturation_mask'])
     assert report['policy']['action_model_rad']==[value]*6 and report['policy']['command_sent'] is False
     assert all(command['bounds_rad'][i][0]<=command['encoded_model_rad'][n]<=command['bounds_rad'][i][1]for i,n in enumerate(JOINTS))
+    raw_goals = report['policy']['sdk_goal_raw']
+    motor_calibration = json.loads(Path(p.resolved_inputs['motor_calibration']['path']).read_text())
+    assert set(raw_goals) == {str(motor['id']) for motor in motor_calibration.values()}
+    for motor in motor_calibration.values():
+        goal = raw_goals[str(motor['id'])]
+        assert type(goal) is int and motor['range_min'] <= goal <= motor['range_max']
     assert report['hardware_connected'] is False and report['physical_verified'] is False
 
 def test_missing_sdk_calibration_is_partial_not_approved(tmp_path,monkeypatch):
-    p,_=setup(tmp_path,monkeypatch,[0.]*6);del p.resolved_inputs['motor_calibration']
+    p = offline_policy_plan(tmp_path, monkeypatch, [0.] * 6)
+    del p.resolved_inputs['motor_calibration']
+    del p.input_documents['device_profile']['calibration_path']
     offline.run(p,events=lambda _:None,commands=lambda:())
     report=json.loads((p.output_path/'offline-inspection.json').read_text())
     assert report['status']=='PARTIAL' and report['policy']['command_sent'] is False
     assert 'encoding' in report['command_binding'].lower()
 
 def test_changed_calibration_is_rejected_and_explained(tmp_path,monkeypatch):
-    p,_=setup(tmp_path,monkeypatch,[0.]*6);Path(p.resolved_inputs['motor_calibration']['path']).write_text('{}')
+    from robot_learning_workbench import recipe
+
+    p = offline_policy_plan(tmp_path, monkeypatch, [0.] * 6)
+    verify = recipe.verify_prepared_inputs
+
+    def change_after_verification(plan):
+        verify(plan)
+        # Exercise the encoder's own identity check after the initial Prepare integrity check.
+        Path(plan.resolved_inputs['motor_calibration']['path']).write_text('{}')
+
+    monkeypatch.setattr(recipe, 'verify_prepared_inputs', change_after_verification)
     with pytest.raises(ValueError,match='calibration file identity'):offline.run(p,events=lambda _:None,commands=lambda:())
     report=json.loads((p.output_path/'offline-inspection.json').read_text())
     assert report['status']=='REJECTED' and report['policy']['command_sent'] is False

@@ -595,12 +595,17 @@ def test_capture_cpu_work_cannot_expire_fresh_control_feedback(tmp_path,kind):
         # there is never concurrent SDK access. Starting this new controller is
         # explicit test authorization, never production automatic reactivation.
         session.control.stop()
-        session.writer.submit(os.getpid).result(timeout=10)
+        marker = tmp_path / 'capture-cpu-started'
+        # Warm the callable as well as the process so unpickling does not
+        # import the test module inside the timed feedback cycle.
+        writer_pid = session.writer.submit(cpu_workload, str(marker)).result(timeout=10)
+        assert writer_pid != os.getpid()
+        marker.unlink()
         leader=session.devices['leader'];follower=session.devices['follower']
         control=Teleoperation(leader,follower,model_bounds={n:e['limits']for n,e in follower.profile['joints'].items()},session_id='isolation_probe')
         control.start(command_id='explicit_isolation_probe')
-        target=control._target;future=None;marker=tmp_path/'capture-cpu-started'
-        def target_during_capture():
+        target=control._target;future=None
+        def target_during_capture(*, step_bounds=None):
             nonlocal future
             # Teleoperation.tick already read fresh Follower feedback here.
             future=session.writer.submit(cpu_workload,str(marker))
@@ -609,12 +614,13 @@ def test_capture_cpu_work_cannot_expire_fresh_control_feedback(tmp_path,kind):
                 if future.done():future.result()
                 assert time.monotonic()<deadline,'Capture workload did not start'
                 time.sleep(.001)
-            return target()
+            return target(step_bounds=step_bounds)
         control._target=target_during_capture
         try:
             row=control.tick()
             assert control.active and row['sequence']==1
             assert control.last_attempt['send_begin_ns']-row['feedback_interval']['end']['monotonic_ns']<=100_000_000
+            assert not future.done(), 'Control waited for the capture workload'
         finally:
             control.stop()
             if future is not None:future.result(timeout=10)
@@ -706,7 +712,9 @@ def test_genuine_feedback_deadline_still_stops_and_records_the_failing_cycle(tmp
         session.control.stop();leader=session.devices['leader'];follower=session.devices['follower']
         control=Teleoperation(leader,follower,model_bounds={n:e['limits']for n,e in follower.profile['joints'].items()},session_id='deadline_probe')
         control.start(command_id='explicit_deadline_probe');target=control._target
-        def slow_target():time.sleep(.12);return target()
+        def slow_target(*, step_bounds=None):
+            time.sleep(.12)
+            return target(step_bounds=step_bounds)
         control._target=slow_target
         with pytest.raises(DeviceError,match='Stale feedback/Leader command'):control.tick()
         assert not control.active
@@ -912,7 +920,8 @@ def session(clock,monkeypatch):
     s=HardwareSession.__new__(HardwareSession);s.events=[];s.events=s.events.append
     from robot_learning_workbench.robot.supervised import Teleoperation
     s.state='OBSERVING';s.teleoperation=Teleoperation.__new__(Teleoperation);s.teleoperation.active=False;s.snapshots=[];s.terminal=False;s.closing=False
-    s.pending=s.saving=s.acquiring=None;s.capture_error='';s.history=deque([{'timestamp_ns':clock-30000000},{'timestamp_ns':clock}])
+    s.capture_queue = snapshots.CaptureQueue(s)
+    s.capture_error='';s.history=deque([{'timestamp_ns':clock-30000000},{'timestamp_ns':clock}])
     s.stability=SimpleNamespace(assess=lambda:{'stable':True,'window_start_ns':clock-600000000})
     s.packets={n:{'sequence':1,'read_end':{'monotonic_ns':clock-119000000}}for n in('side','wrist')};s.store=SimpleNamespace(last_sequences={})
     monkeypatch.setattr(module.time,'monotonic_ns',lambda:clock)
@@ -925,10 +934,15 @@ def test_slow_frame_still_rejected_but_request_can_wait_for_next_frame(monkeypat
     emitted=[];s.events=emitted.append;s.emit(capture_ready=False,capture_reason=s.capture_error)
     p=emitted[-1]['payload']['progress'];assert p['capture_request_allowed']and not p['capture_pending']
     assert p['teleoperation_available']and not p['teleoperation_reason']
-    s.acquiring=object();s.state='CAPTURING';s.emit()
+    for index in range(s.capture_queue.capacity):
+        s.capture_queue.jobs[index] = {'phase': 'QUEUED', 'request': {'requested_ns': 1_000_000_000}}
+    s.emit()
     assert not emitted[-1]['payload']['progress']['capture_request_allowed']
-    s.acquiring=None;s.state='OBSERVING';s.packets['wrist']['read_end']['monotonic_ns']=990000000
+    s.capture_queue.jobs.clear()
+    s.packets['wrist']['read_end']['monotonic_ns']=990000000
     assert s.capture_ready()
+    s.emit()
+    assert emitted[-1]['payload']['progress']['capture_request_allowed']
 
 def test_stale_and_unstable_data_remain_ineligible(monkeypatch):
     s=session(1000000000,monkeypatch);s.packets['side']['read_end']['monotonic_ns']=790000000
