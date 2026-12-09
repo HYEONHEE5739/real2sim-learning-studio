@@ -1,9 +1,83 @@
-"""Isaac DataGen binding, without importing or simulating an Isaac app."""
-from pathlib import Path
+"""Isaac datagen contracts and regressions."""
+
 import json
 import pytest
-ROOT=Path(__file__).resolve().parents[2]
+import sys
 
+from copy import deepcopy
+from dataclasses import asdict, replace
+from importlib import import_module
+from pathlib import Path
+from robot_learning_workbench import recipe
+from robot_learning_workbench.data.native import (
+    file_sha256,
+    history,
+    load_catalog,
+    NativeRun,
+    read_json,
+)
+from robot_learning_workbench.engines.isaac import datagen, env_cfg, source
+from robot_learning_workbench.robot.calibration import JOINTS
+from robot_learning_workbench.tasks.registry import TaskError
+from test_recipe_preparation import recipe_preparation_registry as registry, scene, source_doc
+from types import SimpleNamespace
+
+
+# Datagen settings
+
+def inputs(tmp_path,scene,engine,declared):
+    settings={'initial_joint_rad':[0.]*6,'active_object_ids':['cube_red'],
+              'object_physics':{'cube_red':{'mass_kg':.05,'material':{'static_friction':1.,'dynamic_friction':1.,'restitution':0.}}}}
+    if engine=='isaac':settings['isaac']={'physics_timestep_s':1/300,'decimation':10}
+    execution={'stage':'annotation','engine':engine,'scene_identity':asdict(scene.identity),
+               'model_config':settings,'active_objects':['cube_red'],'partition':'unpartitioned',
+               'recording':dict(joint_order=list(JOINTS),units='m_rad_s',pose_frame='robot_base',observation_phase='pre_step',task_phase='post_step',fps=30,resolution=[640,480])}
+    with NativeRun(tmp_path/'annotation',execution)as owner:pass
+    values={'scene':'scene/scene.json','dataset':str(owner.root)}
+    if declared is not None:
+        override=deepcopy(settings);declared(override)
+        path=tmp_path/'engine.json';path.write_text(json.dumps(override));values['engine_config']=str(path)
+    doc=source_doc(tmp_path,stage='datagen',engine='isaaclab'if engine=='isaac'else engine,inputs=values,
+        functions={'acceptance':{'function':'pick_place.v8_datagen','params':{'object':'cube_red','target':'cup'}}},
+        execution={'seed':1047,'num_episodes':1,'max_attempts':2})
+    plan=recipe.prepare_recipe(doc,scene=scene,tasks=registry())
+    return plan,load_catalog(owner.root)
+
+@pytest.mark.parametrize(('selected', 'recorded', 'recipe_value', 'recorded_value'), [('isaac', 'mujoco', 'isaaclab', 'mujoco')])
+def test_datagen_engine_mismatch_identifies_recipe_fix(tmp_path, scene, selected, recorded,
+                                                   recipe_value, recorded_value):
+    plan, _ = inputs(tmp_path, scene, recorded, None)
+    module = import_module('robot_learning_workbench.engines.' + selected + '.datagen')
+    with pytest.raises(recipe.RecipeError) as error:
+        module.load_inputs(replace(plan, engine=selected))
+    assert error.value.code == 'INPUT_CONFLICT'
+    assert '02 Annotation' in str(error.value)
+    assert f'engine: {recipe_value}' in str(error.value)
+    assert f'engine: {recorded_value}' in str(error.value)
+    assert not plan.output_path.exists()
+
+@pytest.mark.parametrize('engine',['isaac'])
+@pytest.mark.parametrize('field',['mass_kg','dynamic_friction'])
+def test_both_datagen_loaders_reject_conflicting_explicit_physics_before_source_selection(tmp_path,scene,engine,field,monkeypatch):
+    def change(cfg):
+        target=cfg['object_physics']['cube_red']
+        if field=='dynamic_friction':target=target['material']
+        target[field]=.2
+    plan,catalog=inputs(tmp_path,scene,engine,change)
+    module=import_module('robot_learning_workbench.engines.'+engine+'.datagen')
+    from robot_learning_workbench.tasks import execution
+    def source_selection(*args):raise AssertionError('Explicit engine_config was ignored before source selection')
+    monkeypatch.setattr(execution,'mimic_objects',source_selection)
+    if engine=='isaac':monkeypatch.setattr(module,'model_identity',lambda *args:catalog.execution.get('model_sha256'))
+    with pytest.raises(recipe.RecipeError)as error:module.load_inputs(plan)
+    assert error.value.code=='INPUT_CONFLICT'and error.value.effect=='not_started'
+    assert field in str(error.value)and 'inputs.engine_config'in str(error.value)
+    assert not plan.output_path.exists()
+
+
+# Isaac datagen
+
+ROOT=Path(__file__).resolve().parents[2]
 
 def test_isaac_annotation_model_and_pool_are_ready_for_fixed_ik(tmp_path):
     import yaml
@@ -16,7 +90,6 @@ def test_isaac_annotation_model_and_pool_are_ready_for_fixed_ik(tmp_path):
     catalog,pool,settings,kin=load_inputs(plan)
     assert len(catalog.episodes)==1 and pool.subtask_boundaries['tool0']==[[(0,223),(223,388)]]
     assert kin.identity['policy']=='best_effort'
-
 
 def test_isaac_datagen_publishes_measured_finger_contacts_alongside_force(tmp_path,monkeypatch):
     from types import SimpleNamespace as NS
@@ -72,3 +145,144 @@ def test_isaac_datagen_publishes_measured_finger_contacts_alongside_force(tmp_pa
     assert contacts.dtype==np.bool_
     np.testing.assert_array_equal(contacts,[[True,False]])
     np.testing.assert_array_equal(native.read_array(stored,'states/contact_force_w'),force[None])
+
+
+# Isaac datagen execution
+
+@pytest.mark.parametrize('fatal',[True,False])
+def test_vector_records_placements_and_stops_peers_on_fatal_error(tmp_path,monkeypatch,fatal):
+    error = RuntimeError('injected encoder failure')
+    attempts = []
+    closed = []
+    bound = tmp_path/'bound.urdf'
+    reset_slots = []
+    env = SimpleNamespace(num_envs=2, device='cpu', reset=lambda *, env_ids:reset_slots.extend(env_ids.tolist()),
+                          cfg=SimpleNamespace(workbench_inputs={'robot_urdf':bound}))
+    plan = SimpleNamespace(scene=None, function_bindings={})
+    catalog = SimpleNamespace(execution={'model_config':{}})
+    references = []
+
+    def generate(*args, env_index, **kwargs):
+        claim = args[-1]
+        attempts.append(claim['attempt'])
+        if fatal and claim['attempt'] == 1:
+            raise error
+        try:
+            yield None
+            return None, {}, {'status':'failure', 'category':'place_failure', 'ik_diagnostics':[]}
+        finally:
+            closed.append(env_index)
+
+    monkeypatch.setattr(env_cfg,'execution_inputs',lambda *_:{'robot_urdf':tmp_path/'raw.urdf'})
+    monkeypatch.setattr(datagen.mimic,'bind_kinematics',lambda path,**_:references.append(path))
+    placement = {'cube':{'applied':True}}
+    def place(_, engine, *, env_index, reset_first):
+        assert engine is env and not reset_first and reset_slots[-1] == env_index
+        return placement
+    monkeypatch.setattr(source,'reset_placements',place)
+    monkeypatch.setattr(datagen,'generation_steps',generate)
+    with NativeRun(tmp_path/'dataset',{'stage':'datagen','seed':7}) as owner:
+        args = plan,owner,env,None,catalog,SimpleNamespace(model_sha256='bound')
+        opts = {'target_successes':2,'max_attempts':3 if fatal else 2}
+        if fatal:
+            with pytest.raises(RuntimeError) as caught:
+                datagen.run_vector(*args,opts,events=lambda _:None,commands=lambda:())
+            assert caught.value is error
+        else:
+            result = datagen.run_vector(*args,opts,events=lambda _:None,commands=lambda:())
+            assert result.attempt_summary['budget_exhausted']
+        rows = history(owner.root)
+    assert attempts == [1,2] and closed == ([1] if fatal else [0,1])
+    assert reset_slots == [0,1]
+    assert references == [bound,bound]
+    assert [row['status'] for row in rows] == ['failure','failure']
+    assert [row['diagnostics']['category'] for row in rows] == (
+        ['execution_error','vector_execution_error'] if fatal else ['place_failure','place_failure'])
+    assert rows[0]['diagnostics']['placements']==placement
+    if not fatal:
+        assert rows[1]['diagnostics']['placements']==placement
+
+@pytest.mark.parametrize(('kind','expected_attempts','fresh_worker'),[
+    ('random_current',2,False),
+    ('random_legacy',1,True),
+    ('fixed',2,False),
+])
+def test_single_env_placement_history_separates_candidate_failure_from_worker_scope(
+    tmp_path,monkeypatch,kind,expected_attempts,fresh_worker,
+):
+    from robot_learning_workbench import recipe
+
+    options = {'seed':7,'max_attempts':2,
+               **({'target_successes':2} if kind == 'random_legacy' else {'num_episodes':2})}
+    function = 'placement.fixed_xy' if kind == 'fixed' else 'placement.random_workspace'
+    binding = recipe.FunctionBinding('objects.cube.placement',function,'placement',{},None,{},())
+    plan = SimpleNamespace(output_path=tmp_path/'dataset',scene=None,resolved_inputs={},
+                           effective_settings={'execution':options},
+                           function_bindings={binding.role:binding})
+    catalog = SimpleNamespace(identity={'dataset_id':'source'},execution={'partition':'train'},episodes=[])
+    pool = SimpleNamespace(episode_ids=[],env_cfg=SimpleNamespace(subtask_configs={}))
+    resets = []
+    env = SimpleNamespace(num_envs=1,reset=lambda:resets.append(True),close=lambda:None)
+
+    placements = {'cube':{'applied':True}}
+    calls = []
+
+    def reset_placements(*_, reset_first):
+        assert not reset_first and len(resets) == len(calls) + 2
+        calls.append('reset')
+        if kind != 'fixed' and len(calls)==1:
+            raise TaskError('INVALID_PLACEMENT','cube','infeasible sample')
+        return placements
+
+    monkeypatch.setattr(recipe,'verify_prepared_inputs',lambda _:None)
+    monkeypatch.setitem(sys.modules,'isaaclab.envs',SimpleNamespace(ManagerBasedEnv=lambda **_:env))
+    monkeypatch.setattr(env_cfg,'build_env_cfg',lambda *_,**__:None)
+    monkeypatch.setattr(datagen,'load_inputs',lambda _:(catalog,pool,{},SimpleNamespace(identity={})))
+    monkeypatch.setattr(source,'execution_contract',lambda *_:{'engine':'isaac'})
+    monkeypatch.setattr(source,'reset_placements',reset_placements)
+    monkeypatch.setattr(datagen,'generate_attempt',lambda *_,**__:(None,{},{
+        'status':'failure','category':'place_failure','ik_diagnostics':[],
+    }))
+    result = datagen.run(plan,events=lambda _:None,commands=lambda:())
+    rows = history(plan.output_path)
+    assert len(rows) == expected_attempts
+    assert len(resets) == expected_attempts + 1  # Initial engine warmup and one reset per attempt.
+    assert result.attempt_summary['fresh_worker_required'] is fresh_worker
+    assert read_json(plan.output_path/'run.json')['closed']
+    if kind != 'fixed':
+        assert rows[0]['diagnostics']['category']=='invalid_placement'
+    if expected_attempts > 1:
+        assert rows[-1]['diagnostics']['placements']==placements
+
+def test_isaac_source_execution_pins_placement_bindings(tmp_path,monkeypatch):
+    from robot_learning_workbench.recipe import FunctionBinding
+
+    urdf = tmp_path/'robot.urdf'
+    urdf.write_text('<robot name="fixture"/>')
+    placement = FunctionBinding('objects.cube.placement','placement.fixed_xy','placement',
+                                {'xy_m':[.1,.2]},None,{},())
+    robot = {'joint_order':['pan','lift','elbow','pitch','roll','gripper']}
+    plan = SimpleNamespace(stage='source', scene=SimpleNamespace(scene={'robot':robot,'objects':{}},calibration={}),
+                           scene_identity={}, function_bindings={'objects.cube.placement':placement},
+                           effective_settings={'execution':{},'task_modules_sha256':{},'code_files':{}},
+                           object_order=('cube',))
+    monkeypatch.setattr(source,'model_identity',lambda *_:'test-model')
+    monkeypatch.setattr(env_cfg,'execution_inputs',lambda *_:{'robot_urdf':urdf})
+    config = source.execution_contract(plan,{'active_object_ids':[]})
+    assert config['urdf_sha256']==file_sha256(urdf)
+    assert config['placements']['objects.cube.placement']['params']['xy_m']==[.1,.2]
+
+def test_isaac_recorded_source_binds_its_running_environment_urdf(tmp_path,monkeypatch):
+    from robot_learning_workbench.generation import mimic
+
+    bound = tmp_path/'bound.urdf'
+    env = SimpleNamespace(num_envs=2,cfg=SimpleNamespace(workbench_inputs={'robot_urdf':bound}))
+    inputs = SimpleNamespace(execution={'model_config':{}},episodes=[None,None])
+    references = []
+    monkeypatch.setattr(env_cfg,'execution_inputs',lambda *_:{'robot_urdf':tmp_path/'raw.urdf'})
+    monkeypatch.setattr(mimic,'bind_kinematics',lambda path,**_:references.append(path))
+    monkeypatch.setattr(source,'initial_state',lambda *_:{})
+    with NativeRun(tmp_path/'source',{'stage':'source'}) as owner:
+        source.collect_vector(SimpleNamespace(scene=None),owner,env,SimpleNamespace(model_sha256='bound'),
+                              inputs,{'episodes':0},events=lambda _:None,commands=lambda:())
+    assert references==[bound,bound]

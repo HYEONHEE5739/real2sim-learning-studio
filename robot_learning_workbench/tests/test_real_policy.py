@@ -1,0 +1,1226 @@
+"""Real policy contracts and regressions."""
+
+import copy
+import hashlib
+import inspect
+import json
+import numpy as np
+import pytest
+import time
+import yaml
+
+from pathlib import Path
+from real2sim_builder.files import read, sha
+from robot_learning_workbench import run as worker
+from robot_learning_workbench.recipe import prepare_recipe, read_recipe
+from robot_learning_workbench.robot import control, devices, live, offline
+from robot_learning_workbench.robot.calibration import (
+    joint_specs,
+    JOINTS,
+    native_from_raw,
+    PrecisionMapper,
+)
+from test_calibration_contract import bound, CURRENT
+from test_device_lifecycle import robot_lifecycle_make as make
+from time import perf_counter_ns
+from types import SimpleNamespace, SimpleNamespace as NS
+
+
+# Gripper only
+
+def follower(tmp_path):
+    f,sdk,trace=make(tmp_path);f.read_only=True;f.connect()
+    e=f.profile['joints']['gripper'];raw=round(e['anchor_raw'])
+    sdk.bus.present['gripper']=raw;sdk.bus.goal['gripper']=raw
+    def read(register,joint,normalize=False):
+        assert joint=='gripper'
+        return {'Torque_Enable':1,'Operating_Mode':0,'Present_Position':sdk.bus.present[joint],'Goal_Position':sdk.bus.goal[joint]}[register]
+    def write(register,joint,value,normalize=False):
+        assert joint=='gripper' and register=='Goal_Position' and not normalize
+        trace.append(('write_one',register,joint,value));sdk.bus.goal[joint]=value;sdk.bus.present[joint]=value
+    sdk.bus.read=read;sdk.bus.write=write
+    return f,sdk,trace,raw
+
+def test_only_single_approved_gripper_register_is_written(tmp_path):
+    f,sdk,t,raw=follower(tmp_path)
+    limits={n:e['limits']for n,e in f.profile['joints'].items()};e=f.profile['joints']['gripper']
+    target=f.precision_mapper.calibrated_to_urdf({n:native_from_raw(raw+1 if n=='gripper' else sdk.bus.present[n],spec['motor'])for n,spec in f.profile['joints'].items()})['gripper']
+    p=devices.gripper_proposal(f,target,model_bounds=limits,max_delta_raw=1)
+    assert p['motor_id']==6 and p['raw_delta']==1
+    with pytest.raises(devices.DeviceError):devices.send_gripper_once(f,p,approved=False)
+    out=devices.send_gripper_once(f,p,approved=True)
+    assert out['sent_joint']=='gripper' and out['command_count']==1
+    with pytest.raises(devices.DeviceError):devices.send_gripper_once(f,p,approved=True)
+    f.close()
+    assert [x for x in t if isinstance(x,tuple) and x[0]=='write_one']==[('write_one','Goal_Position','gripper',raw+1)]
+    assert 'disable'not in t and 'configure'not in t and 'send'not in t
+
+def test_unapproved_large_or_stale_motion_is_blocked(tmp_path):
+    f,_,t,_=follower(tmp_path);limits={n:e['limits']for n,e in f.profile['joints'].items()}
+    with pytest.raises(devices.DeviceError):devices.gripper_proposal(f,100.,model_bounds=limits,max_delta_raw=1)
+    assert not any(isinstance(x,tuple)and x[0]=='write_one'for x in t)
+    f.close()
+
+def test_actual_sdk_needs_explicit_command_phase_binding(tmp_path):
+    f,sdk,t,raw=follower(tmp_path)
+    class OfficialBus(type(sdk.bus)):
+        __module__='lerobot.motors.feetech.feetech'
+    sdk.bus.__class__=OfficialBus
+    with pytest.raises(devices.DeviceError,match='command Calibration'):
+        devices.gripper_proposal(f,0.,model_bounds={n:e['limits']for n,e in f.profile['joints'].items()},max_delta_raw=1)
+    f.close()
+
+@pytest.mark.parametrize('cancel_position',[None,'first','last','duplicate','send_timeout'])
+def test_worker_waits_for_exact_proposal_and_supervised_one_shot_approval(tmp_path,monkeypatch,cancel_position):
+    from types import SimpleNamespace as NS
+    from robot_learning_workbench.robot import live,configuration
+    from robot_learning_workbench import recipe
+    f,sdk,trace,raw=follower(tmp_path)
+    entry=f.profile['joints']['gripper'];target=(raw+1-entry['anchor_raw'])*entry['rad_per_count']+entry['reference_angle_rad']
+    proposal=[]
+    monkeypatch.setattr(live,'open_inputs',lambda _: (f,{}))
+    monkeypatch.setattr(configuration,'bind_gripper_command',lambda *a: {'motion_approved':False})
+    monkeypatch.setattr(recipe,'verify_prepared_inputs',lambda _:None)
+    model=tmp_path/'model.urdf'
+    # Joint limits used from exact model bytes in this fixture.
+    model.write_text('<robot>'+''.join('<joint name="'+n+'" type="revolute"><origin xyz="0 0 0"/><parent link="p"/><child link="c"/><axis xyz="0 0 1"/><limit lower="'+str(e['limits'][0])+'" upper="'+str(e['limits'][1])+'"/></joint>'for n,e in f.profile['joints'].items())+'</robot>')
+    p=NS(stage='teleoperation',scene=NS(files=[NS(path=model.name,sha256=f.profile['urdf_sha256'])],root=tmp_path),
+        input_documents={'device_profile':{'command_calibration_id':'explicit_command'}},output_path=tmp_path/'result',effective_settings={'execution':{'mode':'gripper_once','gripper_target_rad':target,'max_gripper_delta_raw':1}})
+    def events(event):
+        if 'gripper_proposal'in event.get('payload',{}).get('progress',{}):proposal.append(event['payload']['progress']['gripper_proposal'])
+    def commands():
+        if not proposal:return ()
+        from robot_learning_workbench.robot.calibration import fingerprint
+        approve={'kind':'gripper_approve','command_id':'approved','payload':{'proposal_sha256':fingerprint(proposal[0]),'target_raw':proposal[0]['target_raw'],'supervised':True,'clear':True,'stop_ready':True}}
+        cancel={'kind':'cancel','command_id':'cancel'}
+        return (cancel,approve)if cancel_position=='first'else(approve,cancel)if cancel_position=='last'else(approve,{**approve,'command_id':'second'})if cancel_position=='duplicate'else(approve,)
+    if cancel_position=='send_timeout':
+        def timeout(*a,**kw):raise TimeoutError('Goal delivery unknown')
+        sdk.bus.write=timeout
+        with pytest.raises(devices.DeviceError):live.run(p,events=events,commands=commands)
+        import json
+        report=json.loads((p.output_path/'gripper-report.json').read_text())
+        assert report['command_sent']=='unknown' and report['effect']=='unknown' and report['status']=='FAILED'
+        return
+    result=live.run(p,events=events,commands=commands)
+    assert result.status==('cancelled'if cancel_position in ('first','last')else'completed') and len(proposal)==1
+    assert len([r for r in trace if isinstance(r,tuple)and r[0]=='write_one'])==(0 if cancel_position in ('first','last')else 1)
+
+@pytest.mark.parametrize('hazard',['goal_changed','stopped','expired','packet_changed','stopped_during_read'])
+def test_approval_is_invalidated_before_any_goal_write(tmp_path,hazard):
+    f,sdk,trace,raw=follower(tmp_path);e=f.profile['joints']['gripper']
+    target=(raw+1-e['anchor_raw'])*e['rad_per_count']+e['reference_angle_rad']
+    p=devices.gripper_proposal(f,target,model_bounds={n:e['limits']for n,e in f.profile['joints'].items()},max_delta_raw=1)
+    if hazard=='goal_changed':sdk.bus.goal['gripper']=raw+10
+    if hazard=='stopped':f.stop()
+    if hazard=='expired':p['created_ns']-=60_000_000_000
+    if hazard=='packet_changed':p['target_raw']+=2
+    if hazard=='stopped_during_read':
+        read=sdk.bus.read
+        def stop_on_read(*a,**kw):
+            f.stop();return read(*a,**kw)
+        sdk.bus.read=stop_on_read
+    with pytest.raises(devices.DeviceError):devices.send_gripper_once(f,p,approved=True)
+    f.close()
+    assert not any(isinstance(x,tuple)and x[0]=='write_one'for x in trace)
+
+@pytest.mark.parametrize(('corrected', 'stale'), [(False, False), (True, False), (False, True)],
+                         ids=['without-profile', 'with-b10', 'stale-synchronized-pair'])
+def test_policy_gripper_path_uses_only_the_official_gripper_output(tmp_path,monkeypatch,corrected,stale):
+    from types import SimpleNamespace as NS
+    from robot_learning_workbench.robot import live,configuration
+    from robot_learning_workbench import recipe
+    from robot_learning_workbench.learning import policy
+    from real2sim_builder.cameras import rectification_parameters, rectify_rgb
+    import numpy as np
+    f,sdk,trace,raw=follower(tmp_path);entry=f.profile['joints']['gripper']
+    target=(raw+1-entry['anchor_raw'])*entry['rad_per_count']+entry['reference_angle_rad']
+    raw_image = np.tile(np.arange(640, dtype=np.uint16) % 251, (480, 1)).astype(np.uint8)
+    raw_image = np.repeat(raw_image[:, :, None], 3, axis=2)
+    grid = rectification_parameters([[400, 0, 319.5], [0, 400, 239.5], [0, 0, 1]], [.25, 0, 0, 0, 0], (640, 480))
+    rectified = rectify_rgb(raw_image, grid, cached=True)
+    assert not np.array_equal(raw_image, rectified)
+    camera_requests = []
+    if stale:
+        read = f.read
+        def delayed_read():
+            native, interval = read()
+            interval['end']['monotonic_ns'] -= 205_000_000
+            return native, interval
+        monkeypatch.setattr(f, 'read', delayed_read)
+    class Camera:
+        def start(self):pass
+        def nearest(self, target_ns=None):
+            camera_requests.append(target_ns)
+            stamp = time.monotonic_ns() if target_ns is None else target_ns
+            if stale and target_ns is None:
+                stamp -= 205_000_000
+            return {'rgb': raw_image.copy(), 'read_end': {'monotonic_ns': stamp}}
+        def close(self):pass
+    monkeypatch.setattr(live,'open_inputs',lambda _: (f,{'side':Camera(),'wrist':Camera()}))
+    monkeypatch.setattr(configuration,'bind_gripper_command',lambda *a: {})
+    monkeypatch.setattr(recipe,'verify_prepared_inputs',lambda _:None)
+    monkeypatch.setattr(live,'policy_camera_grids',lambda _: dict.fromkeys(('side', 'wrist'), grid))
+    monkeypatch.setattr(policy,'policy_inputs',lambda *a:(NS(reset=lambda:None),None,None,{'step':4},{'joint_order':list(JOINTS)}))
+    seen=[]
+    used_pixels = []
+    def observation(joints, pixels, **kwargs):
+        seen.append(joints)
+        used_pixels.append(pixels)
+        return {}
+    monkeypatch.setattr(policy,'observation_batch',observation)
+    monkeypatch.setattr(policy,'infer',lambda *a,**kw:np.array([[100.,100.,100.,100.,100.,target]]))
+    from test_calibration_contract import CURRENT
+    p=NS(stage='real_evaluation',engine='mujoco',scene=NS(scene={'robot':{'model_sha256':f.profile['urdf_sha256']}},files=[NS(path=CURRENT.name,sha256=f.profile['urdf_sha256'])],root=CURRENT.parent),input_documents={'device_profile':{'command_calibration_id':'explicit'}},resolved_inputs={},output_path=tmp_path/'policy',effective_settings={'execution':{'mode':'gripper_once','max_gripper_delta_raw':1}})
+    if corrected:
+        from real2sim_builder.files import sha, write
+        from robot_learning_workbench.robot.calibration import EffectiveJointCalibration
+        from robot_learning_workbench.robot.effective_profile import approve_device_profile
+
+        mapping = f.precision_mapper.metadata()
+        write(tmp_path/'precision.json', f.profile, json_format=True)
+        config = tmp_path/'capture.yaml'
+        write(config, {'inputs': {'calibration_profile':'precision.json','robot_model':str(CURRENT)}})
+        source = tmp_path/'fit.json'
+        EffectiveJointCalibration(offset_rad=(.05,0.,0.,0.,0.), urdf_sha256=sha(CURRENT),
+                                  mapping_sha256=mapping['sha256']).save(source)
+        approved = approve_device_profile(config, source, CURRENT, profile_name='B-10 fixture')
+        p.resolved_inputs['device_effective_calibration'] = {
+            'path': str(approved), 'files': {approved.name: sha(approved)}, 'source': 'device'}
+        p.scene.scene['robot']['asset_path'] = CURRENT.name
+        p.scene.scene['engines'] = {'mujoco': {}}
+        p.scene.scene['frames'] = {
+            name: {'parent': parent, 'T_parent_from_frame': np.eye(4).tolist(), 'state': 'reference'}
+            for name, parent in (('world', None), ('robot_base', 'world'))}
+        p.scene.calibration = {'records': {}}
+    from robot_learning_workbench.robot.calibration import fingerprint
+    proposals=[]
+    def events(e):
+        if 'gripper_proposal'in e.get('payload',{}).get('progress',{}):proposals.append(e['payload']['progress']['gripper_proposal'])
+    def commands():return ({'kind':'gripper_approve','command_id':'one','payload':{'proposal_sha256':fingerprint(proposals[0]),'target_raw':proposals[0]['target_raw'],'supervised':True,'clear':True,'stop_ready':True}},)if proposals else ()
+    if stale:
+        import json
+        with pytest.raises(TimeoutError, match='stale'):
+            live.run(p, events=events, commands=commands)
+        report = json.loads((p.output_path / 'gripper-report.json').read_text())
+        assert report['status'] == 'FAILED' and not report['command_sent']
+        assert not used_pixels and not proposals and all(request is not None for request in camera_requests[-2:])
+        return
+    result=live.run(p,events=events,commands=commands)
+    assert len(used_pixels) == 1 and all(request is not None for request in camera_requests[-2:])
+    for pixels in used_pixels[0].values():
+        np.testing.assert_array_equal(pixels, rectified)
+    assert result.status=='completed' and len([x for x in trace if isinstance(x,tuple)and x[0]=='write_one'])==1
+    assert result.attempt_summary['joint_correction']['enabled'] is corrected
+    delta = np.asarray(seen[0]) - result.attempt_summary['q_measured']
+    np.testing.assert_allclose(delta, (.05 if corrected else 0.,0.,0.,0.,0.,0.), atol=1e-12)
+    assert proposals[0]['requested_model_rad'] == target
+    from robot_learning_workbench.data.curation import inspect_dataset
+    review = inspect_dataset(p.output_path)
+    assert result.completed_episodes == 1 and review['evaluation']['unscored'] == 1
+    assert set(review['episodes'][0]['cameras']) == {'side', 'wrist'}
+
+
+# Gripper r03 approval
+
+def _ipc(tmp_path,stage):
+    root=tmp_path/'ipc';root.mkdir();(root/'commands').mkdir();(root/'acks').mkdir()
+    worker._status(root,'running','running',run_id='ipc',request_id='request',stage=stage,worker_identity=worker._worker_identity())
+    return worker.RunHandle('ipc','request',root),{'seq':0,'context':{},'seen_commands':set(),'command_seq':0}
+
+def _poll(handle,state,stage,plan):
+    # The baseline has no prepared-plan input; reproduce its actual allowlist
+    # rejection rather than failing only on a newly proposed keyword.
+    kwargs={'plan':plan}if 'plan'in inspect.signature(worker._poll_commands).parameters else{}
+    return worker._poll_commands(handle.run_dir,state,stage,**kwargs)
+
+@pytest.mark.parametrize('case',['approve','wrong_proposal','cancel_first','cancel_last','timeout'])
+def test_one_shot_memory_gripper_consumes_r03_approval_without_expanding_arm_authority(tmp_path,monkeypatch,case):
+    from robot_learning_workbench.robot import live,configuration
+    from robot_learning_workbench import recipe
+    from robot_learning_workbench.robot.calibration import fingerprint
+    device,sdk,trace,raw=follower(tmp_path);entry=device.profile['joints']['gripper']
+    target=(raw+1-entry['anchor_raw'])*entry['rad_per_count']+entry['reference_angle_rad']
+    model=tmp_path/'model.urdf';model.write_text('<robot>'+''.join('<joint name="'+n+'" type="revolute"><origin xyz="0 0 0"/><parent link="p"/><child link="c"/><axis xyz="0 0 1"/><limit lower="'+str(v['limits'][0])+'" upper="'+str(v['limits'][1])+'"/></joint>'for n,v in device.profile['joints'].items())+'</robot>')
+    plan=NS(stage='teleoperation',scene=NS(files=[NS(path=model.name,sha256=device.profile['urdf_sha256'])],root=tmp_path),
+        input_documents={'device_profile':{'command_calibration_id':'explicit'}},output_path=tmp_path/'output',
+        effective_settings={'execution':{'mode':'gripper_once','gripper_target_rad':target,'max_gripper_delta_raw':1}})
+    monkeypatch.setattr(live,'open_inputs',lambda _:(device,{}))
+    monkeypatch.setattr(configuration,'bind_gripper_command',lambda *a:{'scope':'explicit fake command binding'})
+    monkeypatch.setattr(recipe,'verify_prepared_inputs',lambda _:None)
+    handle,state=_ipc(tmp_path,'teleoperation');queued=False;polled=0
+    if case=='timeout':
+        ticks=iter(range(0,1000,31))
+        monkeypatch.setattr(live.time,'monotonic',lambda:next(ticks))
+    def events(event):
+        nonlocal queued
+        worker._stage_event(handle.run_dir,state,event)
+        proposal=event.get('payload',{}).get('progress',{}).get('gripper_proposal')
+        if proposal is not None and not queued and case!='timeout':
+            queued=True
+            approval={'command_id':'approve','kind':'gripper_approve','payload':{'proposal_sha256':'0'*64 if case=='wrong_proposal'else fingerprint(proposal),
+                'target_raw':proposal['target_raw'],'supervised':True,'clear':True,'stop_ready':True}}
+            cancel={'command_id':'cancel','kind':'cancel','payload':{}}
+            commands=[cancel,approval]if case=='cancel_first'else[approval,cancel]if case=='cancel_last'else[approval]
+            for command in commands:worker.send_command(handle,command)
+    def commands():
+        nonlocal polled
+        polled+=1
+        if polled==2:worker.send_command(handle,{'command_id':'cancel','kind':'cancel','payload':{}})
+        assert polled<4,'Fake approval test did not terminate'
+        return _poll(handle,state,'teleoperation',plan)
+    result=live.run(plan,events=events,commands=commands)
+    writes=[row for row in trace if isinstance(row,tuple)and row[0]=='write_one']
+    assert len(writes)==int(case=='approve')
+    assert result.status==('completed'if case=='approve'else'cancelled')
+    if case=='timeout':
+        assert result.attempt_summary['status']=='APPROVAL_TIMEOUT'and not queued and not polled
+        return
+    ack=worker.send_command(handle,{'command_id':'approve','kind':'gripper_approve','payload':worker._read(handle.run_dir/'commands/approve.json')['payload']['payload']})
+    assert ack.status==('completed'if case=='approve'else'rejected')
+    assert result.attempt_summary['arm_commands']==0
+
+@pytest.mark.parametrize('mode,enabled,capability',[('observe_only',False,True),('fake_all',False,True),('gripper_once',True,True),('gripper_once',False,False)])
+def test_other_prepared_modes_and_missing_command_capability_keep_approval_blocked(tmp_path,mode,enabled,capability):
+    handle,state=_ipc(tmp_path,'real_evaluation')
+    plan=NS(stage='real_evaluation',scene=NS(),input_documents={'device_profile':{'command_calibration_id':'explicit'}if capability else{}},
+        effective_settings={'execution':{'mode':mode,'enable_motion':enabled,'max_gripper_delta_raw':1}})
+    command={'command_id':'approve','kind':'gripper_approve','payload':{'proposal_sha256':'0'*64,'target_raw':1,'supervised':True,'clear':True,'stop_ready':True}}
+    worker.send_command(handle,command)
+    assert not _poll(handle,state,'real_evaluation',plan)
+    assert worker.send_command(handle,command).status=='rejected'
+
+
+# Live robot stage
+
+def test_observe_runner_uses_measured_state_and_never_activates_or_sends(tmp_path,monkeypatch):
+    device,_,trace=make(tmp_path);device.read_only=True
+    class Camera:
+        metadata={'device':'fake','requested_size':[640,480]}
+        def start(self):pass
+        def nearest(self,target_ns=None):
+            import time
+            t=time.monotonic_ns()
+            return {'rgb':np.zeros((480,640,3),np.uint8),'sequence':1,'read_start':{'monotonic_ns':t-1},'read_end':{'monotonic_ns':t}}
+        def close(self):pass
+    from robot_learning_workbench import recipe
+    monkeypatch.setattr(recipe,'verify_prepared_inputs',lambda _:None)
+    monkeypatch.setattr(live,'open_inputs',lambda p:(device,{'side':Camera(),'wrist':Camera()}))
+    p=NS(stage='capture',effective_settings={'execution':{'mode':'observe_only','max_frames':3}},input_documents={},resolved_inputs={},scene=None,output_path=tmp_path/'out')
+    events=[]
+    out=live.run(p,events=events.append,commands=lambda:())
+    record=json.loads((p.output_path/'hardware-report.json').read_text())
+    assert out.status=='completed' and record['frames']==3 and record['arm_commands']==0
+    assert [row['payload']['tick'] for row in events if row['kind']=='status']==[0,1,2]
+    assert all(r['command_sent'] is False for r in record['observations'])
+    assert not any(x in ('disable','configure','send','enable')for x in trace)
+    assert ('disconnect',False)in trace
+
+def test_full_real_motion_is_rejected_before_any_connection(tmp_path,monkeypatch):
+    monkeypatch.setattr(live,'open_inputs',lambda _:pytest.fail('must reject before connection'))
+    p=NS(effective_settings={'execution':{'mode':'full_robot','enable_motion':True}})
+    with pytest.raises(ValueError,match='ARM_MOTION_NOT_APPROVED'):live.run(p,events=lambda _:None,commands=lambda:())
+
+def test_policy_command_bounds_intersect_urdf_and_motor_ranges(tmp_path):
+    device, _, trace = make(tmp_path)
+    mapper = device.precision_mapper
+    urdf_bounds = {name: tuple(mapper.profile['joints'][name]['limits']) for name in JOINTS}
+    motor_bounds = live.execution_command_bounds(mapper, urdf_bounds)
+    assert all(lo >= urdf_bounds[name][0] and hi <= urdf_bounds[name][1]
+               for name, (lo, hi) in motor_bounds.items())
+    mid = float(np.mean(motor_bounds['elbow_flex']))
+    limited = live.execution_command_bounds(mapper, {**urdf_bounds, 'elbow_flex': (mid, motor_bounds['elbow_flex'][1])})
+    assert limited['elbow_flex'][0] >= mid
+    high = motor_bounds['elbow_flex'][1]
+    with pytest.raises(ValueError, match='no common model/motor command range'):
+        live.execution_command_bounds(mapper, {**urdf_bounds, 'elbow_flex': (high+1, high+2)})
+    assert trace == []
+
+@pytest.mark.parametrize('fail_second',[False,True,'interrupt'])
+def test_real_observe_policy_performs_official_path_but_never_sends(tmp_path,monkeypatch,fail_second):
+    # Fake optical/device boundary; actual loop must call policy_inputs/infer/reset.
+    from test_device_lifecycle import robot_lifecycle_make as make
+    from robot_learning_workbench.learning import policy
+    device,_,trace=make(tmp_path);device.read_only=True;calls=[]
+    from robot_learning_workbench import recipe
+    monkeypatch.setattr(recipe,'verify_prepared_inputs',lambda _:None)
+    class Camera:
+        metadata = {'device': 'memory'}
+        def start(self): pass
+        def close(self): pass
+        def nearest(self, target_ns=None):
+            import time
+            stamp = time.monotonic_ns()
+            return {'rgb': np.full((48, 64, 3), 60, np.uint8), 'sequence': 1,
+                    'read_start': {'monotonic_ns': stamp-1}, 'read_end': {'monotonic_ns': stamp}}
+    monkeypatch.setattr(live,'open_inputs',lambda p:(device,{name: Camera() for name in ('side', 'wrist')}))
+    monkeypatch.setattr(live,'policy_camera_grids',lambda _: dict.fromkeys(('side', 'wrist'), {}))
+    monkeypatch.setattr('real2sim_builder.cameras.rectify_rgb',lambda image,*a,**kw:image)
+    from robot_learning_workbench.robot import effective_profile
+    monkeypatch.setattr(effective_profile,'pipeline_policy_adapter',lambda *_:(None,{'enabled':False,'reason':'profile_missing'}))
+    monkeypatch.setattr(policy,'policy_inputs',lambda *a:(NS(reset=lambda:calls.append('reset')),None,None,{'step':4},{'joint_order':list(JOINTS)}))
+    monkeypatch.setattr(policy,'observation_batch',lambda *a,**kw:{})
+    recordings = []
+    if fail_second == 'interrupt':
+        from robot_learning_workbench.data.real_evaluation import RealEvaluationRecording
+        close = RealEvaluationRecording.close
+
+        def track_close(recording):
+            recordings.append((recording.temp.name, len(recording.rows)))
+            close(recording)
+
+        monkeypatch.setattr(RealEvaluationRecording, 'close', track_close)
+
+    def infer(*a,**kw):
+        calls.append('infer')
+        if fail_second == 'interrupt' and calls.count('infer') == 2:
+            raise KeyboardInterrupt
+        if fail_second and calls.count('infer')==2:raise ValueError('Controlled second inference error')
+        return np.ones((1,6))*.2
+    monkeypatch.setattr(policy,'infer',infer)
+    scene=NS(scene={'robot':{'model_sha256':'a'*64}})
+    p=NS(stage='real_evaluation',effective_settings={'execution':{'mode':'observe_only','max_frames':2}},input_documents={},resolved_inputs={},scene=scene,output_path=tmp_path/'out')
+    if fail_second == 'interrupt':
+        with pytest.raises(KeyboardInterrupt):
+            live.run(p, events=lambda _: None, commands=lambda: ())
+        assert ('disconnect', False) in trace
+        assert len(recordings) == 1
+        directory, rows = recordings[0]
+        assert rows == 1 and not Path(directory).exists()
+        return
+    if fail_second:
+        with pytest.raises(ValueError,match='second inference'):live.run(p,events=lambda _:None,commands=lambda:())
+    else:live.run(p,events=lambda _:None,commands=lambda:())
+    record=json.loads((p.output_path/'hardware-report.json').read_text())
+    assert calls==['reset','infer','infer','reset']
+    assert record['observations'][0]['policy_action_model_rad']==[.2]*6
+    assert record['command_sent'] is False
+    assert record['status']==('FAILED'if fail_second else'HARDWARE_READ_VERIFIED')
+    if fail_second:assert 'second inference'in record['error']
+    from robot_learning_workbench.data.curation import inspect_dataset
+    from robot_learning_workbench.data.review import EpisodeReview
+    from robot_learning_workbench.data.lerobot import materialize
+    inspected=inspect_dataset(p.output_path)
+    assert inspected['evaluation']['failures']==int(fail_second)
+    entry=inspected['episodes'][0]
+    assert entry['recorded_success'] is (False if fail_second else None)
+    assert set(entry['cameras'])=={'side','wrist'}
+    review=EpisodeReview(p.output_path,entry['selection_id'])
+    try:
+        frame=review.frame(0)
+        assert set(frame['rgb'])=={'side','wrist'}
+        assert frame['values']['joint_targets']==[.2]*6
+    finally:
+        review.close()
+    from robot_learning_workbench.data.validation import validate_dataset
+    timing = validate_dataset(p.output_path)['episodes'][0]['timing_coverage']['cameras']
+    assert all(timing[name]['measured_capture_skew_ms'] is not None for name in ('side', 'wrist'))
+    assert all(timing[name]['video']['missing_frames'] == 0 for name in ('side', 'wrist'))
+    with pytest.raises(ValueError,match='Evaluation recordings'):
+        materialize(p.output_path,tmp_path/'training')
+
+def test_observe_only_rejects_multiple_episodes_before_loading_policy(tmp_path,monkeypatch):
+    from robot_learning_workbench import recipe
+    monkeypatch.setattr(recipe,'verify_prepared_inputs',lambda _:None)
+    monkeypatch.setattr(live,'policy_bundle',lambda _:pytest.fail('unsupported episodes reached policy preparation'))
+    plan=NS(stage='real_evaluation',effective_settings={'execution':{'mode':'observe_only','episodes':2}})
+    with pytest.raises(ValueError,match='episodes'):live.run(plan,events=lambda _:None,commands=lambda:())
+
+def test_real_observation_reports_actual_count_on_timeout(tmp_path,monkeypatch):
+    from robot_learning_workbench import recipe
+    from robot_learning_workbench.learning import policy
+    device,_,trace=make(tmp_path);device.read_only=True
+    monkeypatch.setattr(recipe,'verify_prepared_inputs',lambda _:None)
+    monkeypatch.setattr(live,'open_inputs',lambda p:(device,{}))
+    monkeypatch.setattr(live,'policy_camera_grids',lambda _: {})
+    from robot_learning_workbench.robot import effective_profile
+    monkeypatch.setattr(effective_profile,'pipeline_policy_adapter',lambda *_:(None,{'enabled':False,'reason':'profile_missing'}))
+    monkeypatch.setattr(live,'policy_bundle',lambda p:(NS(reset=lambda:None),None,None,{},{}))
+    monkeypatch.setattr(policy,'observation_batch',lambda *a,**k:{})
+    monkeypatch.setattr(policy,'infer',lambda *a,**k:np.zeros((1,6)))
+    options={'mode':'observe_only','episodes':1,'max_frames':100,'timeout_s':0.05}
+    plan=NS(stage='real_evaluation',scene=None,effective_settings={'execution':options},output_path=tmp_path/'out',
+            input_documents={},resolved_inputs={})
+    with pytest.raises(TimeoutError):live.run(plan,events=lambda _:None,commands=lambda:())
+    report=json.loads((plan.output_path/'hardware-report.json').read_text())
+    assert report['status']=='FAILED' and 0<report['frames']<100
+    assert 'send' not in trace
+
+@pytest.mark.parametrize('outcome', ['execute', 'nonfinite', 'cancel', 'timeout', 'active_cancel', 'stale',
+                                    'no_approval', 'rejected_approval', 'missing_p2', 'unsafe_feedback',
+                                    'cancel_after_send', 'activation_ack_lost', 'hold_readback_lost',
+                                    'cadence', 'expired_after_send', 'feedback_after_pacing',
+                                    'queued_frame_after_pacing', 'hung_inference', 'failure_unknown_stop'])
+def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path, monkeypatch, outcome):
+    from threading import Event, current_thread
+    import time
+    from robot_learning_workbench import recipe
+    from robot_learning_workbench.learning import policy
+    from robot_learning_workbench.robot import calibration, configuration, effective_profile
+
+    device, sdk, trace = make(tmp_path)
+    device.read_only = True  # Same public read-only boundary as the production SDK.
+    bus = sdk.bus
+    packets = []
+    goal_times = []
+    inference_workers = []
+    pacing = outcome in ('feedback_after_pacing', 'queued_frame_after_pacing')
+    if pacing:
+        # Delay only the first delivery. Cached subsequent actions are immediate.
+        now = [10.]
+        def sleep(seconds):
+            now[0] += seconds
+            time.sleep(.001)  # Let the actual inference thread publish its result.
+        clock = NS(monotonic=lambda: now[0], monotonic_ns=lambda: round(now[0] * 1e9), sleep=sleep)
+        monkeypatch.setattr(live, 'time', clock)
+        read_feedback = device.read
+        def stamped_read():
+            sample, interval = read_feedback()
+            interval['end']['monotonic_ns'] = clock.monotonic_ns()
+            return sample, interval
+        monkeypatch.setattr(device, 'read', stamped_read)
+        from robot_learning_workbench.learning import benchmark
+        monkeypatch.setattr(benchmark, 'time', NS(perf_counter_ns=clock.monotonic_ns))
+
+    clock_offset_ns = 0
+    read, write = bus.sync_read, bus.sync_write
+    def read_register(name, **opts):
+        if name == 'Torque_Enable':
+            return dict.fromkeys(JOINTS, bus.torque)
+        if name == 'Goal_Position' and outcome in ('hold_readback_lost', 'failure_unknown_stop') and len(packets) == 3:
+            raise TimeoutError('Stop hold readback lost')
+        return read(name, **opts)
+    bus.sync_read = read_register
+    def write_register(name, payload, **opts):
+        nonlocal clock_offset_ns
+        assert opts == {'normalize': False, 'num_retry': 0}
+        if name == 'Goal_Position':
+            packets.append(dict(payload))
+            goal_times.append(live.time.monotonic())
+            write(name, payload, **opts)
+            if outcome == 'expired_after_send' and len(packets) == 2:
+                clock_offset_ns = 201_000_000
+        else:
+            assert name == 'Torque_Enable' and len(set(payload.values())) == 1
+            bus.torque = next(iter(payload.values()))
+            if bus.torque == 1 and outcome == 'activation_ack_lost':
+                bus.present['shoulder_pan'] += 5
+                raise TimeoutError('Torque enable acknowledgement lost')
+    bus.sync_write = write_register
+    bus.torque = int(outcome in ('hold_readback_lost', 'failure_unknown_stop'))
+    initial_raw = dict(bus.present)
+    measured = device.precision_mapper.calibrated_to_observation(
+        {name: bus._normalize({motor.id: initial_raw[name]})[motor.id] for name, motor in bus.motors.items()},
+        raw=initial_raw)
+    limit = np.array(list(measured.values())) + .01
+    inverted = []
+    release = Event()
+    inference_started = Event()
+    inference_done = Event()
+    policy_resets = []
+    stop_acks = []
+    class Camera:
+        metadata = {}
+        def start(self): pass
+        def close(self): pass
+        def nearest(self, *_):
+            now = live.time.monotonic_ns() if pacing else time.monotonic_ns()
+            return {'rgb': np.zeros((480,640,3),np.uint8), 'sequence': 1,
+                    'read_start': {'monotonic_ns': now-1}, 'read_end': {'monotonic_ns': now}}
+
+    if outcome == 'expired_after_send':
+        monkeypatch.setattr(live, 'time', NS(monotonic=time.monotonic, sleep=time.sleep,
+                                           monotonic_ns=lambda: time.monotonic_ns() + clock_offset_ns))
+    monkeypatch.setattr(recipe, 'verify_prepared_inputs', lambda _: None)
+    monkeypatch.setattr(live, 'open_inputs', lambda _: (device, {'side': Camera(), 'wrist': Camera()}))
+    monkeypatch.setattr(live, 'policy_bundle', lambda _: (
+        NS(reset=lambda: policy_resets.append(inference_done.is_set()),
+           _action_queue=[1] if outcome == 'queued_frame_after_pacing' else []), None, None, {}, {}))
+    monkeypatch.setattr(live, 'policy_camera_grids', lambda _: dict.fromkeys(('side', 'wrist'), {}))
+    monkeypatch.setattr('real2sim_builder.cameras.rectify_rgb', lambda image, grid, **kw: image)
+    monkeypatch.setattr(policy, 'observation_batch', lambda *args, **kwargs: {})
+    monkeypatch.setattr(configuration, 'follower_command', lambda *a, **k: ('cmd', device.precision_mapper))
+    monkeypatch.setattr(calibration, 'execution_urdf', lambda _: None)
+    monkeypatch.setattr(calibration, 'joint_specs', lambda _: {})
+    lower = np.array(list(measured.values())) + .005 if outcome == 'unsafe_feedback' else np.full(6, -3.)
+    monkeypatch.setattr(live, 'execution_command_bounds', lambda *_: dict(zip(JOINTS, zip(lower, limit))))
+    def inverse(action):
+        if pacing and not inverted:
+            now[0] += .057
+        inverted.append(action.copy())
+        return action - .25
+    monkeypatch.setattr(effective_profile, 'pipeline_policy_adapter',
+                        lambda *_: (None if outcome == 'missing_p2' else NS(real_to_sim=lambda q: np.asarray(q)+.25, sim_to_real=inverse),
+                                    {'enabled': True, 'profile_name': 'P2', 'source': 'scene'}))
+    def infer(*_a, **_kw):
+        inference_workers.append(current_thread())
+        if outcome == 'hung_inference':
+            inference_started.set()
+            release.wait(timeout=3.)  # Finite safety valve on the unfixed baseline.
+            inference_done.set()
+        if outcome == 'failure_unknown_stop' and len(packets) == 2:
+            raise ValueError('second policy input invalid')
+        if outcome == 'cadence':
+            time.sleep(.015)
+        if outcome in ('cancel', 'timeout') or outcome == 'active_cancel' and len(packets) == 3:
+            inference_started.set()
+            release.wait(timeout=2.)
+            time.sleep(.025)
+            inference_done.set()
+        return np.full((1,6), np.nan if outcome=='nonfinite' else 10.)
+    monkeypatch.setattr(policy, 'infer', infer)
+    if outcome in ('cancel', 'timeout', 'active_cancel'):
+        close_device = device.close
+
+        def end_inference_after_robot_cleanup():
+            close_device()
+            release.set()
+
+        monkeypatch.setattr(device, 'close', end_inference_after_robot_cleanup)
+    monkeypatch.setattr(live, '_POLICY_APPROVAL_TIMEOUT_S', .02, raising=False)
+    sent_approval = False
+    def commands():
+        nonlocal sent_approval
+        if outcome != 'no_approval' and not sent_approval:
+            sent_approval = True
+            return [{'kind': 'policy_approve', 'command_id': 'approve',
+                     'payload': {'workspace_clear': outcome != 'rejected_approval', 'emergency_stop_ready': True}}]
+        if (outcome in ('cancel', 'active_cancel', 'hung_inference') and inference_started.is_set()
+                or outcome in ('cancel_after_send', 'hold_readback_lost') and len(packets) == 2):
+            return [{'kind': 'cancel', 'command_id': 'stop'}]
+        return []
+    plan = NS(stage='real_evaluation', scene=NS(), output_path=tmp_path/'out',
+              effective_settings={'execution': {'mode': 'execute', 'enable_motion': True,
+                                  'max_frames': {'active_cancel': 3, 'execute': 2, 'cadence': 8,
+                                                 'feedback_after_pacing': 2, 'queued_frame_after_pacing': 2,
+                                                 'failure_unknown_stop': 2}.get(outcome, 1),
+                                  'max_joint_delta_rad': .05, 'max_joint_speed_rad_s': .5,
+                                  'inference_timeout_s': .1 if outcome == 'cadence' else .05}},
+              resolved_inputs={'device_command_calibration': {'value': 'cmd'},
+                               'device_observation_calibration': {'value': 'obs'}}, input_documents={})
+    try:
+        if outcome == 'stale':
+            original = Camera.nearest
+            def stale(camera, *args):
+                packet = original(camera, *args)
+                packet['read_end']['monotonic_ns'] -= 300_000_000
+                return packet
+            monkeypatch.setattr(Camera, 'nearest', stale)
+        if outcome in ('no_approval', 'rejected_approval'):
+            with pytest.raises(Exception, match='operator approval'):
+                live.run(plan, events=stop_acks.append, commands=commands)
+            assert packets == [] and 'connect' not in trace and not plan.output_path.exists()
+            return
+        if outcome in ('nonfinite', 'timeout', 'stale', 'missing_p2', 'unsafe_feedback', 'activation_ack_lost'):
+            expected = TimeoutError if outcome in ('timeout', 'stale', 'activation_ack_lost') else ValueError
+            with pytest.raises(expected):
+                live.run(plan, events=stop_acks.append, commands=commands)
+        elif outcome == 'failure_unknown_stop':
+            with pytest.raises((ValueError, live.DeviceError)):
+                live.run(plan, events=stop_acks.append, commands=commands)
+        elif outcome == 'hold_readback_lost':
+            with pytest.raises(live.DeviceError, match='Stop hold readback lost'):
+                live.run(plan, events=stop_acks.append, commands=commands)
+        else:
+            result = live.run(plan, events=lambda row: stop_acks.append(row) if row['kind']=='command_ack' else None,
+                              commands=commands)
+            assert result.status == ('cancelled' if outcome in ('cancel', 'active_cancel', 'cancel_after_send', 'hung_inference')
+                                     else 'completed')
+            if outcome == 'hung_inference':
+                assert ('disconnect', False) in trace
+                assert not inference_done.is_set(), 'Shutdown waited for the hung policy'
+                assert policy_resets == [False] and inference_workers[0].daemon
+    finally:
+        release.set()
+        if outcome == 'hung_inference' and inference_workers:
+            inference_workers[0].join(timeout=1.)
+    report = json.loads((plan.output_path/'hardware-report.json').read_text())
+    if outcome in ('cancel', 'timeout', 'active_cancel'):
+        assert inference_done.is_set() and not inference_workers[-1].is_alive()
+        assert policy_resets == [False, True]
+    if outcome in ('execute', 'active_cancel'):
+        assert report['arm_commands'] == 2
+        assert packets[0] == initial_raw and packets[1] == initial_raw
+        np.testing.assert_array_equal(inverted[0], [10.]*6)
+        sent = np.array(report['observations'][0]['encoded_follower_target_rad'])
+        actual = np.array(list(measured.values()))
+        np.testing.assert_allclose(sent, actual, atol=1e-10)
+        second = np.array(report['observations'][1]['encoded_follower_target_rad'])
+        assert np.all(second <= limit) and np.max(abs(second-actual)) <= .5/30
+        assert np.any(second > actual)
+        if outcome == 'active_cancel':
+            assert len(packets) == 4
+            assert any(row['payload']['command_id'] == 'stop' for row in stop_acks)
+        assert report['operator_approval']['command_id'] == 'approve'
+        assert report['inference_benchmark']['latency_ms']['command_delivery']['samples'] == report['arm_commands']
+        from robot_learning_workbench.data.native import load_catalog
+        catalog = load_catalog(plan.output_path)
+        assert catalog.execution['review_only'] and catalog.episodes[0].num_frames == report['arm_commands']
+        evidence = json.loads((plan.output_path/'experiment_manifest.json').read_text())
+        assert evidence['calibration_profile']['profile_name'] == 'P2'
+    elif outcome == 'cadence':
+        assert report['arm_commands'] == 8
+        # The first write is the activation hold, the last is the stop hold.
+        intervals = np.diff(goal_times[1:-1])
+        assert np.min(intervals) >= .031 and np.median(intervals) < .044, intervals
+        assert len(set(inference_workers)) == 1
+        assert not inference_workers[0].is_alive()
+    elif pacing:
+        second = report['observations'][1]
+        earliest_read = goal_times[1] + 1 / 30 - 1e-8
+        command_read = second['command_feedback_interval']['end']['monotonic_ns'] / 1e9
+        if outcome == 'queued_frame_after_pacing':
+            assert second['timestamp_ns'] / 1e9 >= earliest_read
+        assert command_read >= earliest_read
+        assert report['inference_benchmark']['latency_ms']['command_delivery']['max'] < 1.
+    elif outcome == 'failure_unknown_stop':
+        assert report['motion_stop']['state'] == 'unknown'
+        assert report.get('command_effect') == 'unknown'
+        assert report['status'] == 'FAILED' and report['arm_commands'] == 1
+    elif outcome == 'expired_after_send':
+        assert report['status'] == 'EXECUTION_COMPLETED' and report['arm_commands'] == 1
+        assert report['observations'][0]['command_sent'] is True
+    else:
+        if outcome == 'cancel_after_send':
+            from robot_learning_workbench.data.native import load_catalog, read_array
+            catalog = load_catalog(plan.output_path)
+            assert report['arm_commands'] == 1 and len(packets) == 3
+            assert read_array(catalog.episodes[0], 'obs/events/command_sent').tolist() == [True]
+        elif outcome == 'activation_ack_lost':
+            assert report['arm_commands'] == 0
+            assert packets == [initial_raw, bus.present]
+        elif outcome == 'hold_readback_lost':
+            assert report['command_effect'] == 'unknown' and report['motion_stop']['state'] == 'unknown'
+            assert report['torque_commands'] == 0 and bus.torque == 1
+            assert any(row['payload'].get('command_id') == 'stop' and row['payload']['status'] == 'rejected'
+                       for row in stop_acks)
+        else:
+            assert report['arm_commands'] == 0 and packets == [] and bus.torque == 0
+    if outcome == 'missing_p2':
+        assert trace == []
+    else:
+        assert ('disconnect', False) in trace
+    if outcome in ('execute', 'active_cancel', 'cancel_after_send', 'activation_ack_lost'):
+        assert report['torque_commands'] == 6
+        assert packets[-1] == bus.present
+        assert bus.torque == 0
+
+
+# Offline commands
+
+def setup(tmp_path,monkeypatch,action):
+    from lerobot.motors.feetech.feetech import FeetechMotorsBus
+    def forbidden(*a,**kw):raise AssertionError('Hardware constructor or IO called')
+    for method in ('__init__','connect','disconnect','sync_read','sync_write'):
+        monkeypatch.setattr(FeetechMotorsBus,method,forbidden)
+    _,mapper=bound('follower');profile=copy.deepcopy(mapper.profile)
+    cal=tmp_path/'motors.json';cal.write_text(json.dumps({n:e['motor']['calibration']for n,e in profile['joints'].items()}))
+    sha=hashlib.sha256(cal.read_bytes()).hexdigest();profile['identity']['calibration_sha256']=sha
+    for e in profile['joints'].values():
+        e['motor']['calibration_hash']=sha
+        for ref in e['references']:ref['calibration_hash']=sha
+    mapper=PrecisionMapper(profile);p=tmp_path/'precision.json';p.write_text(json.dumps(profile))
+    model=tmp_path/'model.urdf';model.write_bytes(CURRENT.read_bytes())
+    device={'role':'follower','sdk':{'port':profile['identity']['port'],'id':profile['identity']['id'],'use_degrees':True},'calibration_id':'observation','command_calibration_id':'command','calibration_path':str(cal)}
+    plan=NS(stage='real_evaluation',effective_settings={'execution':{'mode':'offline'}},scene=NS(root=tmp_path,scene={'robot':{'joint_order':list(JOINTS),'model_sha256':profile['urdf_sha256']}},files=[NS(path='model.urdf',sha256=profile['urdf_sha256'])]),scene_identity={},input_documents={'device_profile':device},resolved_inputs={'calibration_profile':{'path':str(p)},'capture_session':{'path':str(tmp_path)},'motor_calibration':{'path':str(cal)}},output_path=tmp_path/'output')
+    from robot_learning_workbench import recipe
+    from robot_learning_workbench.learning import policy
+    from real2sim_builder import capture
+    monkeypatch.setattr(recipe,'verify_prepared_inputs',lambda _:None)
+    monkeypatch.setattr(capture,'load_session',lambda _:({'joint_names':list(JOINTS),'clock':{},'schema':'fixture'},[{'q_measured':[0.]*6,'images':[]}],[]))
+    monkeypatch.setattr(offline,'capture_binding',lambda *a:[])
+    monkeypatch.setattr(offline,'mapper_from_scene',lambda *a,**kw:mapper)
+    monkeypatch.setattr(policy,'policy_inputs',lambda *a:(None,None,None,{'step':4},{}))
+    monkeypatch.setattr(policy,'observation_batch',lambda *a,**kw:{})
+    monkeypatch.setattr(policy,'infer',lambda *a,**kw:np.array([action]))
+    return plan,mapper
+
+@pytest.mark.parametrize('value',[100.,-100.])
+def test_offline_policy_saturates_and_checks_official_integer_encoding(tmp_path,monkeypatch,value):
+    p,_=setup(tmp_path,monkeypatch,[value]*6)
+    assert offline.run(p,events=lambda _:None,commands=lambda:()).status=='completed'
+    report=json.loads((p.output_path/'offline-inspection.json').read_text());command=report['policy']['command_preflight']
+    assert command['encoding_possible'] is True and all(command['saturation']['saturation_mask'])
+    assert report['policy']['action_model_rad']==[value]*6 and report['policy']['command_sent'] is False
+    assert all(command['bounds_rad'][i][0]<=command['encoded_model_rad'][n]<=command['bounds_rad'][i][1]for i,n in enumerate(JOINTS))
+    assert report['hardware_connected'] is False and report['physical_verified'] is False
+
+def test_missing_sdk_calibration_is_partial_not_approved(tmp_path,monkeypatch):
+    p,_=setup(tmp_path,monkeypatch,[0.]*6);del p.resolved_inputs['motor_calibration']
+    offline.run(p,events=lambda _:None,commands=lambda:())
+    report=json.loads((p.output_path/'offline-inspection.json').read_text())
+    assert report['status']=='PARTIAL' and report['policy']['command_sent'] is False
+    assert 'encoding' in report['command_binding'].lower()
+
+def test_changed_calibration_is_rejected_and_explained(tmp_path,monkeypatch):
+    p,_=setup(tmp_path,monkeypatch,[0.]*6);Path(p.resolved_inputs['motor_calibration']['path']).write_text('{}')
+    with pytest.raises(ValueError,match='calibration file identity'):offline.run(p,events=lambda _:None,commands=lambda:())
+    report=json.loads((p.output_path/'offline-inspection.json').read_text())
+    assert report['status']=='REJECTED' and report['policy']['command_sent'] is False
+    assert report['policy']['command_preflight']['encoding_possible'] is False
+    assert 'identity' in report['policy']['command_preflight']['reason']
+
+@pytest.mark.parametrize('case',['safe','motor','quantization','nan','inf','shape','unit','order','no_intersection','branch','sdk'])
+def test_shared_command_guards_without_connect_or_send(tmp_path,monkeypatch,case):
+    from test_device_lifecycle import robot_lifecycle_make as make
+    from robot_learning_workbench.robot.devices import DeviceError
+    follower,_,trace=make(tmp_path);follower._check_identity()
+    bus=follower.device.bus
+    low=bus._normalize({c.id:c.range_min for c in bus.calibration.values()});high=bus._normalize({c.id:c.range_max for c in bus.calibration.values()})
+    follower.limits={n:sorted((low[m.id],high[m.id])) for n,m in bus.motors.items()}
+    bounds={n:s['limits']for n,s in joint_specs(CURRENT).items()};common=follower.precision_mapper.command_limits(bounds)
+    q=np.array([sum(common[n])/2 for n in JOINTS]);kwargs={}
+    if case=='motor':
+        n=next(n for n in JOINTS if common[n][1]<bounds[n][1]-1e-6);q[JOINTS.index(n)]=bounds[n][1]
+    if case=='quantization':q=np.array([common[n][1]for n in JOINTS])
+    if case=='nan':q[0]=np.nan
+    if case=='inf':q[0]=np.inf
+    if case=='shape':q=q[:5]
+    if case=='unit':kwargs['units']='degree'
+    if case=='order':kwargs['joint_order']=JOINTS[::-1]
+    if case=='no_intersection':bounds[JOINTS[0]]=[100.,101.]
+    if case=='branch':
+        c=follower.precision_mapper.profile['joints'][JOINTS[0]]['motor']['calibration'];c['range_max']=c['range_min']+4096
+    if case=='sdk':
+        original=bus._unnormalize;monkeypatch.setattr(bus,'_unnormalize',lambda target:{i:r+2 for i,r in original(target).items()})
+    if case in ('safe','motor','quantization'):
+        actual,_,report=control.encode_model_target(q,follower=follower,model_bounds=bounds,**kwargs)
+        assert report['encoding_possible'] and all(common[n][0]<=actual[i]<=common[n][1]for i,n in enumerate(JOINTS))
+        assert any(report['saturation']['saturation_mask'])==(case=='motor')
+    else:
+        with pytest.raises(DeviceError if case=='sdk' else ValueError)as error:control.encode_model_target(q,follower=follower,model_bounds=bounds,**kwargs)
+        if case=='sdk':assert error.value.command_preflight['encoding_possible'] is False
+    assert trace==[]
+
+
+# Pipeline effective calibration
+
+@pytest.fixture
+def pipeline_scene(tmp_path):
+    from real2sim_builder.export import export_revision
+    from real2sim_builder.files import write
+    from robot_learning_workbench.robot.calibration import EffectiveJointCalibration
+    from robot_learning_workbench.robot.effective_profile import approve_device_profile
+    from robot_learning_workbench.robot.registration import bind_configuration
+    from test_mujoco_model import native_reconstruction_execution_native_project as native_project
+
+    workspace, project, mapping = native_project(tmp_path)
+    scene = project.scene
+    robot = project.root / scene['robot_model']['path']
+    selected_device = workspace / 'devices/fixture'
+    selected_device.mkdir(parents=True)
+    write(selected_device / 'leader.json', {'role': 'leader'}, json_format=True)
+    write(selected_device / 'capture.yaml', {'inputs': {'leader_device_profile': 'leader.json'}})
+    bind_configuration(project.root, selected_device / 'capture.yaml', workspace)
+    default_device = workspace / 'devices/so-101-device'
+    default_device.mkdir()
+    write(default_device / 'capture.yaml',
+          {'inputs': {'robot_model': str(robot), 'calibration_profile': 'precision.json'}})
+    write(default_device / 'precision.json', mapping['profile'], json_format=True)
+
+    def approve(offset, name):
+        fit = tmp_path / 'fit.json'
+        EffectiveJointCalibration(offset_rad=(offset, 0., 0., 0., 0.),
+                                  urdf_sha256=sha(robot), mapping_sha256=mapping['sha256']).save(fit)
+        return approve_device_profile(default_device / 'capture.yaml', fit, robot, profile_name=name)
+
+    def export(name, *, profile=None):
+        if profile:
+            scene.setdefault('reconstruction_state', {})['device_joint_calibration'] = read(profile)
+        project.save_scene(scene)
+        write(project.root / 'working/validation/report.json',
+              {'passed': False, 'input_signature': project.signature()})
+        destination = project.root / 'exports' / name
+        export_revision(project, destination=destination, revision=name, allow_unvalidated=True,
+                        native_options={'initial_joint_rad': [0.]*6})
+        return destination / 'scene.json'
+
+    return project, mapping, approve, export
+
+def test_real_evaluation_converts_policy_io_and_never_sends(tmp_path, pipeline_scene, monkeypatch,
+                                                         record_property):
+    from types import SimpleNamespace
+
+    from real2sim_builder.files import write
+    from robot_learning_workbench.learning import policy
+    from robot_learning_workbench.recipe import prepare_recipe, read_recipe
+    from robot_learning_workbench.robot import live
+    from robot_learning_workbench.robot.calibration import JOINTS, mapper_from_metadata, native_from_raw
+    from robot_learning_workbench.robot.effective_profile import RealPolicyCalibrationAdapter, pipeline_joint_adapter
+
+    _, mapping, approve, export = pipeline_scene
+    profile = approve(.05, 'Fixture B-10')
+    scene_entry = export('real-evaluation', profile=profile)
+    default_device = profile.parent
+    follower_path = default_device / 'follower.json'
+    write(follower_path, {'role': 'follower', 'calibration_id': 'follower_mapping'}, json_format=True)
+    checkpoint = tmp_path / 'policy'
+    checkpoint.mkdir()
+    write(checkpoint / 'config.json', {}, json_format=True)
+    recipe = tmp_path / 'evaluation.yaml'
+    write(recipe, dict(schema_version=1, stage='real_evaluation',
+                       inputs={'policy': str(checkpoint), 'scene': str(scene_entry),
+                               'device_profile': str(follower_path),
+                               'calibration_profile': str(default_device / 'precision.json')},
+                       execution={'episodes': 1, 'mode': 'observe_only'}, output={'directory': 'eval'}))
+    plan = prepare_recipe(read_recipe(recipe))
+    assert plan.resolved_inputs['device_effective_calibration']['source'] == 'scene'
+    mapper = mapper_from_metadata(mapping)
+
+    class MemoryFollower:
+        precision_mapper = mapper
+        identity = mapper.profile['identity']
+        motor_specs = {name: entry['motor'] for name, entry in mapper.profile['joints'].items()}
+        last_raw = {name: round(entry['anchor_raw']) for name, entry in mapper.profile['joints'].items()}
+
+        def connect(self): pass
+
+        def close(self): pass
+
+        def read(self):
+            from time import monotonic_ns
+
+            native = {name: native_from_raw(self.last_raw[name], self.motor_specs[name]) for name in JOINTS}
+            return native, {'end': {'monotonic_ns': monotonic_ns()}}
+
+        def send(self, *_): pytest.fail('Observation-only Real Evaluation sent a command')
+
+    device = MemoryFollower()
+    monkeypatch.setattr(live, 'open_inputs', lambda _: (device, {}))
+    monkeypatch.setattr(policy, 'policy_inputs', lambda *args: (
+        SimpleNamespace(reset=lambda: None), None, None, {'step': 1}, {'joint_order': list(JOINTS)}))
+    monkeypatch.setattr(policy, 'observation_batch', lambda joints, *args, **kwargs: joints)
+    seen = []
+    target = np.array([3., .13, -.15, .2, -.2, .3])
+
+    def infer(_, pre, post, batch, **kwargs):
+        seen.append(batch)
+        return target[None]
+
+    monkeypatch.setattr(policy, 'infer', infer)
+    result = live.run(plan, events=lambda _: None, commands=lambda: ())
+    report = read(plan.output_path / 'hardware-report.json')
+    row, = report['observations']
+    assert result.status == 'completed' and report['arm_commands'] == 0 and not report['command_sent']
+    assert not row['command_sent'] and not row['command_applied']
+    packaged_profile = scene_entry.parent / profile.name
+    assert read(packaged_profile) == read(profile)
+    assert report['joint_correction']['sha256'] == sha(packaged_profile)
+    assert row['raw'] == device.last_raw
+    native, _ = device.read()
+    decoded = mapper.calibrated_to_observation(native, raw=device.last_raw)
+    np.testing.assert_array_equal(row['q_measured'], [decoded[name] for name in JOINTS])
+    expected_observation = np.array(row['q_measured'])
+    expected_observation[0] += .05
+    np.testing.assert_allclose(seen[0], expected_observation, atol=1e-12, rtol=0)
+    np.testing.assert_array_equal(row['policy_observation_model_rad'], seen[0])
+    np.testing.assert_array_equal(row['policy_action_model_rad'], target)
+    joint_adapter, _ = pipeline_joint_adapter(plan, precision_mapper=mapper)
+    adapter = RealPolicyCalibrationAdapter(joint_adapter, mapper)
+    cmd = np.array(row['real_command_preview_rad'])
+    assert cmd[0] == adapter.limits[0, 1]
+    assert np.all(cmd >= adapter.limits[:, 0]) and np.all(cmd <= adapter.limits[:, 1])
+    np.testing.assert_allclose(adapter.real_to_sim(cmd)[1:], target[1:], atol=1e-6, rtol=0)
+    elapsed = []
+    for _ in range(100):
+        start = perf_counter_ns()
+        adapter.real_to_sim(row['q_measured'])
+        adapter.sim_to_real(target)
+        elapsed.append((perf_counter_ns() - start) / 1e6)
+    record_property('policy_adapter_io_pair_median_ms', float(np.median(elapsed)))
+
+def test_offline_policy_uses_b10_without_opening_any_device(tmp_path, pipeline_scene, monkeypatch):
+    from types import SimpleNamespace
+
+    from PIL import Image
+    from real2sim_builder import capture
+    from real2sim_builder.files import write
+    from robot_learning_workbench.learning import policy
+    from robot_learning_workbench.recipe import prepare_recipe, read_recipe
+    from robot_learning_workbench.robot import offline
+    from robot_learning_workbench.robot.effective_profile import pipeline_policy_adapter
+    from robot_learning_workbench.robot.calibration import mapper_from_metadata
+
+    _, mapping, approve, export = pipeline_scene
+    profile = approve(.05, 'Fixture B-10')
+    scene_entry = export('offline-eval', profile=profile)
+    follower = profile.parent / 'follower.json'
+    write(follower, {'role': 'follower', 'calibration_id': 'follower_mapping'}, json_format=True)
+    checkpoint = tmp_path / 'policy'
+    checkpoint.mkdir()
+    write(checkpoint / 'config.json', {}, json_format=True)
+    session = tmp_path / 'capture'
+    session.mkdir()
+    recipe = tmp_path / 'offline.yaml'
+    write(recipe, dict(schema_version=1, stage='real_evaluation',
+                       inputs={'scene': str(scene_entry), 'policy': str(checkpoint),
+                               'device_profile': str(follower), 'capture_session': str(session)},
+                       execution={'episodes': 1, 'mode': 'offline'}, output={'directory': 'out'}))
+    measured = [.33, -.16, .11, .02, -.14, .3]
+    target = np.array([.21, .12, -.23, .04, .05, .1])
+    from robot_learning_workbench.robot.calibration import JOINTS
+    manifest = {'joint_names': list(JOINTS), 'clock': {}, 'schema': 'fixture',
+                'cameras': [{'id': name, 'resolution': [640, 480]} for name in ('side', 'wrist')]}
+    images = []
+    for camera in ('side', 'wrist'):
+        filename = f'{camera}.png'
+        Image.new('RGB', (640, 480)).save(session / filename)
+        images.append({'camera': camera, 'path': filename, 'timestamp_ns': 1})
+    sample = {'q_measured': measured, 'images': images, 'timestamp_ns': 1}
+    plan = prepare_recipe(read_recipe(recipe))
+    assert plan.resolved_inputs['device_effective_calibration']['source'] == 'scene'
+    monkeypatch.setattr(capture, 'load_session', lambda _: (manifest, [sample], []))
+    monkeypatch.setattr(offline, 'capture_binding', lambda *_: [])
+    monkeypatch.setattr(offline, 'sdk_configuration', lambda *_: SimpleNamespace())
+    monkeypatch.setattr(policy, 'policy_inputs', lambda *_: (None, None, None, {'step': 1}, {}))
+    monkeypatch.setattr(policy, 'observation_batch', lambda joints, *args, **kwargs: joints)
+    seen = []
+    def infer(_, pre, post, batch, **kwargs):
+        seen.append(batch)
+        return target[None]
+    monkeypatch.setattr(policy, 'infer', infer)
+    offline.run(plan, events=lambda _: None, commands=lambda: ())
+    report = read(plan.output_path / 'offline-inspection.json')
+    assert not report['hardware_connected'] and not report['policy']['command_sent']
+    assert report['policy']['q_measured'] == measured
+    adapter, _ = pipeline_policy_adapter(plan, mapper_from_metadata(mapping))
+    np.testing.assert_allclose(seen[0], adapter.real_to_sim(measured), atol=1e-12)
+    np.testing.assert_allclose(report['policy']['real_command_preview_rad'], adapter.sim_to_real(target))
+
+
+# Robot offline stages
+
+def plan(tmp_path,stage,*,mode='offline'):
+    profile,_=bound('follower');p=tmp_path/'precision.json';p.write_text(json.dumps(profile))
+    device=tmp_path/'device.json';device.write_text(json.dumps({'role':'follower','sdk':{'port':profile['identity']['port'],'id':profile['identity']['id'],'use_degrees':True}}))
+    recipe=tmp_path/'recipe.yaml';recipe.write_text(yaml.safe_dump(dict(schema_version=1,stage=stage,inputs={'device_profile':str(device),'calibration_profile':str(p)},execution={'mode':mode},output={'directory':str(tmp_path/'out')})))
+    return prepare_recipe(read_recipe(recipe))
+
+def test_precision_offline_runner_rechecks_existing_evidence_not_devices(tmp_path):
+    from robot_learning_workbench.robot.offline import run
+    p=plan(tmp_path,'precision_calibration');result=run(p,events=lambda _:None,commands=lambda:())
+    record=json.loads((p.output_path/'offline-inspection.json').read_text())
+    assert result.status=='completed' and record['hardware_connected'] is False
+    assert record['physical_verified'] is False and record['joint_reviews']
+    assert record['sdk_config_class'].endswith('SO101FollowerConfig')
+
+def test_offline_runner_does_not_activate_live_motion_or_publish_on_cancel(tmp_path):
+    from robot_learning_workbench.robot.offline import run
+    p=plan(tmp_path,'precision_calibration');events=[]
+    result=run(p,events=events.append,commands=lambda:({'kind':'cancel','command_id':'cancel'},))
+    assert result.status=='cancelled' and not p.output_path.exists()
+    p=SimpleNamespace(effective_settings={'execution':{'mode':'live'}})
+    with pytest.raises(ValueError,match='offline inspection'):run(p,events=lambda _:None,commands=lambda:())
+
+def test_actual_policy_to_fake_follower_encoding_uses_safe_mapping(tmp_path):
+    import numpy as np
+    from test_device_lifecycle import robot_lifecycle_make as make
+    from robot_learning_workbench.learning.policy import load_policy,predict
+    from robot_learning_workbench.robot.control import checked_target
+    from robot_learning_workbench.robot.calibration import JOINTS
+    import torch
+    root=Path(__file__).resolve().parents[2]
+    from checkpoint_fixture import official_checkpoint
+    model=official_checkpoint(root/'docs/evidence/workbench-expansion/integrated-learning/act-resume/checkpoints/000004')/'pretrained_model'
+    policy,pre,post,record=load_policy(model)
+    follower,sdk,trace=make(tmp_path);follower.connect()
+    try:
+        native,_=follower.read();mapper=follower.precision_mapper
+        q=mapper.calibrated_to_urdf(native)
+        batch={'observation.state':torch.tensor([[q[n]for n in JOINTS]],dtype=torch.float32),**{'observation.images.'+n:torch.zeros(1,3,480,640)for n in ('side','wrist')}}
+        requested=predict(policy,pre,post,batch)[0]
+        limits=mapper.command_limits({n:e['limits']for n,e in mapper.profile['joints'].items()})
+        applied=checked_target(requested,limits=[limits[n]for n in JOINTS],applied_dtype=np.float64)
+        encoded,quantized=follower.encode_goal(mapper.urdf_to_calibrated(dict(zip(JOINTS,applied))))
+        assert set(encoded)==set(JOINTS)
+        follower.activate();follower.send(encoded)
+        policy.reset()
+    finally:follower.close()
+    assert trace.count('send')==1 and not sdk.bus.is_connected
+
+def test_capture_coordinates_require_explicit_model_mapping_and_radians():
+    from robot_learning_workbench.robot.offline import capture_binding
+    from robot_learning_workbench.robot.calibration import JOINTS
+    assert capture_binding({'joint_names':list(JOINTS),'joint_units':['m']*6},None,None)
+    assert capture_binding({'joint_names':list(JOINTS),'joint_units':['rad']*6},None,None)
+
+def test_device_profile_identity_mismatch_is_not_approved(tmp_path):
+    from robot_learning_workbench.robot.offline import run
+    p=plan(tmp_path,'precision_calibration');device=tmp_path/'device.json';data=json.loads(device.read_text());data['sdk']['id']='different';device.write_text(json.dumps(data))
+    # Re-prepare actual altered input, rather than merely testing input SHA race.
+    p=prepare_recipe(read_recipe(tmp_path/'recipe.yaml'))
+    with pytest.raises(ValueError,match='identity'):run(p,events=lambda _:None,commands=lambda:())
+    assert not p.output_path.exists()
+
+def test_precision_offline_leader_uses_saved_calibration_filename_identity(tmp_path):
+    from robot_learning_workbench.robot.offline import run
+    from test_calibration_contract import device_profile_fixture
+
+    profile, _ = bound('leader')
+    precision = tmp_path / 'precision.json'
+    precision.write_text(json.dumps(profile))
+    device_path = Path(device_profile_fixture(tmp_path, 'leader'))
+    spec = json.loads(device_path.read_text())
+    assert profile['identity']['id'] == spec['sdk']['id'] + '.json'
+    assert Path(spec['calibration_path']).name == profile['identity']['id']
+    path = tmp_path / 'recipe.yaml'
+    output = tmp_path / 'out'
+    path.write_text(yaml.safe_dump({
+        'schema_version': 1, 'stage': 'precision_calibration',
+        'inputs': {'device_profile': str(device_path), 'calibration_profile': str(precision)},
+        'execution': {'mode': 'offline'}, 'output': {'directory': str(output)},
+    }))
+
+    result = run(prepare_recipe(read_recipe(path)), events=lambda _: None, commands=lambda: ())
+    report = json.loads((output / 'offline-inspection.json').read_text())
+    assert result.status == 'completed' and report['hardware_connected'] is False
+    assert report['sdk_config_class'].endswith('SO101LeaderConfig')
+    assert set(report['joint_reviews']) == set(profile['joints'])
+
+def test_follower_scene_observation_survives_port_change_without_relaxing_identity(tmp_path, monkeypatch):
+    from copy import deepcopy
+    from hashlib import sha256
+
+    from real2sim_builder.export import export_revision
+    from robot_learning_workbench.robot import configuration, live
+    from scene_contract.package import load_scene
+    from test_mujoco_model import native_reconstruction_execution_native_project as native_project
+
+    _, project, mapping = native_project(tmp_path)
+    destination = project.root / 'exports' / 'observation'
+    export_revision(project, destination=destination, allow_unvalidated=True,
+                    native_options={'initial_joint_rad': [0.] * 6})
+    package = load_scene(destination / 'scene.json')
+    original = mapping['profile']
+    local_port = '/dev/ttyACM90'
+    assert original['identity']['port'] != local_port
+    local = deepcopy(original)
+    local['identity']['port'] = local_port
+
+    calibration_id, mapper = configuration.follower_observation(package, local)
+    assert mapper.profile['identity'] == original['identity']
+    assert mapper.profile['joints'] == local['joints']
+    for identity_change in ('id', 'calibration_sha256', 'motors'):
+        incompatible = deepcopy(local)
+        if identity_change == 'motors':
+            incompatible['identity']['motors']['gripper']['id'] = 8
+        else:
+            incompatible['identity'][identity_change] = 'a' * 64
+        with pytest.raises(ValueError, match='matching Follower'):
+            configuration.follower_observation(package, incompatible, calibration_id)
+
+    path = tmp_path / 'precision.json'
+    path.write_text(json.dumps(local))
+    spec = {'role': 'follower', 'sdk': {'port': local_port}}
+    camera_config = {'cameras': {
+        name: {'index_or_path': index, 'width': 640, 'height': 480, 'fps': 30}
+        for index, name in enumerate(('side', 'wrist'))
+    }}
+    live_plan = SimpleNamespace(
+        scene=package,
+        input_documents={'device_profile': spec, 'camera_config': camera_config},
+        resolved_inputs={
+            'calibration_profile': {'path': str(path), 'files': {path.name: sha256(path.read_bytes()).hexdigest()}},
+            'device_observation_calibration': {'value': calibration_id},
+        },
+    )
+    monkeypatch.setattr(live.CameraReader, 'from_config', lambda cfg: cfg)
+    monkeypatch.setattr(live, 'create_observer', lambda device, profile: (device, profile))
+    (selected, applied), cameras = live.open_inputs(live_plan)
+    assert selected['sdk']['port'] == applied['identity']['port'] == local_port
+    assert applied['joints'] == mapper.profile['joints']
+    assert set(cameras) == {'side', 'wrist'}
+    assert mapper.profile['identity'] == original['identity']
+
+def test_offline_command_encoding_does_not_require_historical_serial_endpoint(tmp_path, monkeypatch):
+    from lerobot.motors.feetech.feetech import FeetechMotorsBus
+    from robot_learning_workbench.robot.offline import _encoding_follower, sdk_configuration
+    from test_calibration_contract import device_profile_fixture
+
+    profile, _ = bound('follower')
+    spec = json.loads(Path(device_profile_fixture(tmp_path, 'follower')).read_text())
+    spec['sdk']['port'] = '/dev/ttyACM90'
+    original_identity = profile['identity'].copy()
+    assert spec['sdk']['port'] != original_identity['port']
+
+    def unexpected_connection(*_args, **_kwargs):
+        pytest.fail('Offline encoding must not connect to a serial endpoint')
+
+    monkeypatch.setattr(FeetechMotorsBus, 'connect', unexpected_connection)
+
+    encoder = _encoding_follower(profile, sdk_configuration(spec), Path(spec['calibration_path']))
+    assert encoder.identity == {**original_identity, 'port': spec['sdk']['port']}
+    assert profile['identity'] == original_identity
+    assert set(encoder.limits) == set(profile['joints'])
+
+@pytest.mark.parametrize('camera_offset_ns', [0, 201_000_000], ids=['recorded-pair', 'stale-pair'])
+def test_offline_real_policy_creates_review_only_native_catalog(tmp_path, monkeypatch, camera_offset_ns):
+    from types import SimpleNamespace as NS
+    import numpy as np
+    import pytest
+    from PIL import Image
+    from robot_learning_workbench import recipe
+    from robot_learning_workbench.data.curation import discover_datasets, inspect_dataset
+    from robot_learning_workbench.data.lerobot import materialize
+    from robot_learning_workbench.data.review import EpisodeReview
+    from robot_learning_workbench.learning import policy
+    from robot_learning_workbench.robot import effective_profile, live, offline
+    from real2sim_builder.cameras import rectification_parameters, rectify_rgb
+    from robot_learning_workbench.robot.calibration import JOINTS
+
+    captured = tmp_path / 'capture'
+    captured.mkdir()
+    images = []
+    raw_image = np.tile(np.arange(64, dtype=np.uint8) * 4, (48, 1))
+    raw_image = np.repeat(raw_image[:, :, None], 3, axis=2)
+    grid = rectification_parameters([[38, 0, 31.5], [0, 38, 23.5], [0, 0, 1]], [.25, 0, 0, 0, 0], (64, 48))
+    rectified = rectify_rgb(raw_image, grid, cached=True)
+    assert not np.array_equal(raw_image, rectified)
+    for camera in ('side', 'wrist'):
+        Image.fromarray(raw_image).save(captured / f'{camera}.png')
+        images.append({'camera': 'real_' + camera, 'path': f'{camera}.png',
+                       'timestamp_ns': 100 + (camera_offset_ns if camera == 'wrist' else 0)})
+    manifest = {'clock': 'monotonic', 'joint_names': list(JOINTS), 'schema': 'capture',
+                'cameras': [{'id': name, 'resolution': [64, 48]} for name in ('side', 'wrist')]}
+    sample = {'timestamp_ns': 100, 'q_measured': [0.1] * 6, 'images': images}
+    monkeypatch.setattr(recipe, 'verify_prepared_inputs', lambda _: None)
+    monkeypatch.setattr(offline, 'capture_reader', lambda: NS(load_session=lambda _: (manifest, [sample], None)))
+    monkeypatch.setattr(offline, 'sdk_configuration', lambda _: NS())
+    monkeypatch.setattr(offline, 'capture_binding', lambda *args: [])
+    monkeypatch.setattr(offline, 'mapper_from_scene', lambda *a, **kw: NS(metadata=lambda: {}))
+    monkeypatch.setattr(effective_profile, 'pipeline_policy_adapter', lambda *a: (None, {'enabled': False, 'reason': 'profile_missing'}))
+    monkeypatch.setattr(policy, 'policy_inputs', lambda *a: (None, None, None, {'step': 42}, {}))
+    monkeypatch.setattr(live, 'policy_camera_grids', lambda _: dict.fromkeys(('side', 'wrist'), grid))
+    used_pixels = []
+    monkeypatch.setattr(policy, 'observation_batch', lambda q, pixels, **kw: used_pixels.append(pixels) or {})
+    monkeypatch.setattr(policy, 'infer', lambda *a, **kw: np.full((1, 6), 0.2))
+    output = tmp_path / 'evaluation' / 'offline'
+    plan = NS(stage='real_evaluation', output_path=output, scene_identity=None,
+              scene=NS(scene={'robot': {'model_sha256': '0'*64, 'joint_order': list(JOINTS)}}),
+              effective_settings={'execution': {'mode': 'offline'}},
+              input_documents={'device_profile': {'calibration_id': 'mapping'}, 'policy_config': {'type': 'act'}},
+              resolved_inputs={'capture_session': {'path': str(captured)}, 'policy': {'path': '/models/act'}})
+    if camera_offset_ns:
+        with pytest.raises((ValueError, TimeoutError), match='[Ss]kew'):
+            offline.run(plan, events=lambda _: None, commands=lambda: ())
+        assert not used_pixels
+        return
+    result = offline.run(plan, events=lambda _: None, commands=lambda: ())
+    for pixels in used_pixels[0].values():
+        np.testing.assert_array_equal(pixels, rectified)
+    np.testing.assert_array_equal(np.asarray(Image.open(captured / 'side.png')), raw_image)
+    assert result.completed_episodes == 1
+    assert [row['category'] for row in discover_datasets(tmp_path)] == ['real_evaluation']
+    inspection = inspect_dataset(output)
+    assert inspection['evaluation']['unscored'] == 1
+    assert inspection['evaluation']['policy_checkpoint'] == '/models/act'
+    review = EpisodeReview(output, inspection['episodes'][0]['selection_id'])
+    try:
+        frame = review.frame(0)
+        assert frame['values']['joint_targets'] == [0.2] * 6
+        assert frame['signals']['obs/events/command_sent'] is False
+        assert set(frame['rgb']) == {'side', 'wrist'}
+    finally:
+        review.close()
+    with pytest.raises(ValueError, match='Evaluation recordings'):
+        materialize(output, tmp_path/'train')

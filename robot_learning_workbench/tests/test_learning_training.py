@@ -1,0 +1,726 @@
+"""Learning training contracts and regressions."""
+
+import copy
+import json
+import pytest
+import sys
+import torch
+import yaml
+
+from pathlib import Path
+from robot_learning_workbench.data import native
+from robot_learning_workbench.data.lerobot import control_contract
+from robot_learning_workbench.data.native import load_catalog
+from robot_learning_workbench.learning.policy import checkpoint_record, seal_checkpoint
+from robot_learning_workbench.learning.train import freeze_inputs, training_command
+from robot_learning_workbench.learning.validate import evaluate
+from robot_learning_workbench.recipe import prepare_recipe, read_recipe
+from robot_learning_workbench.ui.operations import execute
+from test_learning_policy import MODEL, official, VAL, validation
+from types import SimpleNamespace
+
+
+# Checkpoint config resolution
+
+@pytest.fixture
+def training_data(tmp_path):
+    from test_dataset_publication import lerobot_dataset_source as source
+    from robot_learning_workbench.data.lerobot import materialize
+    return materialize(source(tmp_path),tmp_path/'dataset',task='pick red cube')
+
+def _ui_config(dataset,output):
+    cfg=execute({'operation':'training_config','arguments':{
+        'policy_type':'act','dataset':str(dataset),'output':str(output)}})['config']
+    # Preserve the complete UI JSON including null/default fields. Restrict
+    # runtime to CPU and tiny steps; neither optimization nor model init runs.
+    cfg['policy']['device']='cpu'
+    cfg.update(steps=2,batch_size=1,num_workers=0,save_freq=1,log_freq=1)
+    return cfg
+
+def _official_validate(config,path,monkeypatch,*,overrides=()):
+    from lerobot.configs.train import TrainPipelineConfig
+    path.parent.mkdir(parents=True,exist_ok=True)
+    path.write_text(json.dumps(config))
+    args=['--config_path='+str(path),*overrides]
+    with monkeypatch.context()as context:
+        context.setattr(sys,'argv',['lerobot-train',*args])
+        resolved=TrainPipelineConfig.from_pretrained(path,local_files_only=True,cli_args=list(overrides))
+        resolved.validate()
+    return resolved
+
+def _tiny_checkpoint(root,resolved,step=1):
+    import torch
+    from safetensors.torch import save_file
+    from lerobot.utils.train_utils import save_training_state
+    policy=root/'pretrained_model';policy.mkdir(parents=True)
+    resolved.save_pretrained(policy)
+    resolved.policy.save_pretrained(policy)
+    save_file({'fixture_only':torch.ones(1)},str(policy/'model.safetensors'))
+    for name in ('policy_preprocessor.json','policy_postprocessor.json'):
+        (policy/name).write_text(json.dumps({'fixture_only':True}))
+    optimizer=resolved.optimizer.build([torch.nn.Parameter(torch.ones(1))])
+    scheduler=resolved.scheduler.build(optimizer,resolved.steps)if resolved.scheduler else None
+    save_training_state(root,step,optimizer,scheduler)
+    return root
+
+def _plan(path,config,*,mode='scratch',checkpoint=None,policy=None):
+    cfg_path=path/'request.json';cfg_path.write_text(json.dumps(config))
+    inputs={'dataset':config['dataset']['root'],'training_config':str(cfg_path)}
+    if checkpoint is not None:inputs['checkpoint']=str(checkpoint)
+    if policy is not None:inputs['policy']=str(policy)
+    recipe=path/'recipe.yaml'
+    recipe.write_text(yaml.safe_dump({'schema_version':1,'stage':'train','inputs':inputs,
+        'execution':{'mode':mode},'output':{'directory':config['output_dir']}}))
+    return prepare_recipe(read_recipe(recipe))
+
+def test_full_ui_act_defaults_seal_after_official_normalization(tmp_path,training_data,monkeypatch):
+    requested=_ui_config(training_data,tmp_path/'run')
+    assert requested['job_name']is None and requested['optimizer']is None
+    before=copy.deepcopy(requested)
+    resolved=_official_validate(requested,tmp_path/'parsed/train_config.json',monkeypatch)
+    actual=resolved.to_dict()
+    assert actual['job_name']=='act'and actual['optimizer']['type']=='adamw'
+    checkpoint=_tiny_checkpoint(tmp_path/'closed/000001',resolved)
+    record=seal_checkpoint(checkpoint,dataset=training_data,config=requested,recipe_sha256='1'*64)
+    assert record['complete']is True and record['step']==1
+    assert checkpoint_record(checkpoint)['dataset_identity']==vars(native.load_catalog(training_data).identity)
+    assert requested==before
+
+def test_full_ui_request_reaches_training_command_and_owned_frozen_resume_seals(tmp_path,training_data,monkeypatch):
+    requested=_ui_config(training_data,tmp_path/'scratch')
+    scratch_plan=_plan(tmp_path,requested)
+    argv,config=training_command(scratch_plan)
+    assert config==requested
+    scratch=_official_validate(requested,tmp_path/'scratch-input/train_config.json',monkeypatch)
+    checkpoint=_tiny_checkpoint(tmp_path/'closed/000001',scratch)
+    # Seed an already-normalized valid checkpoint so this test independently
+    # reaches the Resume path even before the separate null/default bug is fixed.
+    seal_checkpoint(checkpoint,dataset=training_data,config=scratch.to_dict(),recipe_sha256='2'*64)
+    new=copy.deepcopy(scratch.to_dict());new.update(resume=True,steps=4,output_dir=str(tmp_path/'resumed'))
+    resume_dir=tmp_path/'resume-request';resume_dir.mkdir()
+    plan=_plan(resume_dir,new,mode='resume',checkpoint=checkpoint)
+    args,raw=training_command(plan)
+    frozen=freeze_inputs(plan,args,raw)
+    config_path=Path(next(arg.split('=',1)[1]for arg in frozen if arg.startswith('--config_path=')))
+    assert config_path.is_relative_to(tmp_path)and config_path!=checkpoint/'pretrained_model/train_config.json'
+    overrides=[arg for arg in frozen if arg.startswith(('--resume=','--output_dir=','--steps='))]
+    source=json.loads(config_path.read_text())
+    resolved=_official_validate(source,config_path,monkeypatch,overrides=overrides)
+    assert resolved.policy.pretrained_path==config_path.parent
+    assert resolved.output_dir==plan.output_path and resolved.steps==4 and resolved.resume
+    out=_tiny_checkpoint(tmp_path/'resumed/checkpoints/000004',resolved,step=4)
+    result=seal_checkpoint(out,dataset=training_data,config=raw,recipe_sha256='3'*64)
+    assert result['step']==4 and result['complete']is True
+    assert checkpoint_record(checkpoint)['step']==1
+
+@pytest.mark.parametrize('change',['architecture','optimizer','dataset','steps'])
+def test_normalization_does_not_accept_actual_saved_training_changes(tmp_path,training_data,monkeypatch,change):
+    requested=_ui_config(training_data,tmp_path/'run')
+    # Use the complete resolved request for negative tests so the existing
+    # null bug cannot be the reason a malicious saved config is rejected.
+    resolved=_official_validate(requested,tmp_path/'parsed/train_config.json',monkeypatch)
+    wanted=resolved.to_dict()
+    checkpoint=_tiny_checkpoint(tmp_path/'closed/000001',resolved)
+    path=checkpoint/'pretrained_model/train_config.json';saved=json.loads(path.read_text())
+    if change=='architecture':saved['policy']['dim_model']+=8
+    elif change=='optimizer':saved['optimizer']['lr']*=2
+    elif change=='dataset':saved['dataset']['repo_id']='other/dataset'
+    else:saved['steps']+=1
+    path.write_text(json.dumps(saved))
+    with pytest.raises(native.DataError):seal_checkpoint(checkpoint,dataset=training_data,config=wanted,recipe_sha256='4'*64)
+    assert not(checkpoint/'workbench-checkpoint.json').exists()
+
+@pytest.mark.parametrize('damage',['sha','incomplete'])
+def test_finite_checkpoint_integrity_guards_survive_config_resolution(tmp_path,training_data,monkeypatch,damage):
+    requested=_ui_config(training_data,tmp_path/'run')
+    resolved=_official_validate(requested,tmp_path/'parsed/train_config.json',monkeypatch)
+    checkpoint=_tiny_checkpoint(tmp_path/'closed/000001',resolved)
+    wanted=resolved.to_dict()
+    if damage=='incomplete':
+        (checkpoint/'training_state/rng_state.safetensors').unlink()
+        with pytest.raises(native.DataError):seal_checkpoint(checkpoint,dataset=training_data,config=wanted,recipe_sha256='5'*64)
+        assert not(checkpoint/'workbench-checkpoint.json').exists()
+    else:
+        seal_checkpoint(checkpoint,dataset=training_data,config=wanted,recipe_sha256='6'*64)
+        path=checkpoint/'pretrained_model/model.safetensors';path.write_bytes(path.read_bytes()+b'tamper')
+        with pytest.raises(native.DataError,match='changed/missing'):checkpoint_record(checkpoint)
+
+@pytest.mark.parametrize('change',['architecture','optimizer','seed','batch','dataset','path'])
+def test_resume_rejects_real_semantic_changes_before_freezing(tmp_path,training_data,monkeypatch,change):
+    requested=_ui_config(training_data,tmp_path/'scratch')
+    resolved=_official_validate(requested,tmp_path/'input/train_config.json',monkeypatch)
+    checkpoint=_tiny_checkpoint(tmp_path/'closed/000001',resolved)
+    seal_checkpoint(checkpoint,dataset=training_data,config=requested,recipe_sha256='7'*64)
+    new=copy.deepcopy(requested);new.update(resume=True,steps=4,output_dir=str(tmp_path/'resumed'))
+    if change=='architecture':new['policy']['dim_model']+=8
+    elif change=='optimizer':new['optimizer']=resolved.to_dict()['optimizer'];new['optimizer']['lr']*=2
+    elif change=='seed':new['seed']+=1
+    elif change=='batch':new['batch_size']+=1
+    elif change=='dataset':new['dataset']['repo_id']='other/dataset'
+    else:new['policy']['pretrained_path']=str(checkpoint/'pretrained_model')+'-unowned'
+    plan=_plan(tmp_path,new,mode='resume',checkpoint=checkpoint)
+    with pytest.raises(native.DataError):training_command(plan)
+    assert not Path(new['output_dir']).exists()
+    assert not Path(new['output_dir']+'.resume-input').exists()
+
+def test_finetune_official_defaults_and_legacy_checkpoint_read_compatibility(tmp_path,training_data,monkeypatch):
+    requested=_ui_config(training_data,tmp_path/'scratch')
+    scratch=_official_validate(requested,tmp_path/'input/train_config.json',monkeypatch)
+    checkpoint=_tiny_checkpoint(tmp_path/'closed/000001',scratch)
+    old=seal_checkpoint(checkpoint,dataset=training_data,config=requested,recipe_sha256='8'*64)
+    # A real version1 record with no new optional fields remains readable.
+    old.pop('resolved_config',None)
+    (checkpoint/'workbench-checkpoint.json').write_text(json.dumps(old))
+    assert checkpoint_record(checkpoint)==old
+    new=copy.deepcopy(requested);new['output_dir']=str(tmp_path/'finetune')
+    new['policy']['pretrained_path']=str(checkpoint/'pretrained_model')
+    plan=_plan(tmp_path,new,mode='finetune',policy=checkpoint/'pretrained_model')
+    argv,raw=training_command(plan)
+    assert raw==new and '--resume=true'not in argv
+    resolved=_official_validate(raw,tmp_path/'finetune-input/train_config.json',monkeypatch)
+    sealed=_tiny_checkpoint(tmp_path/'finetune/checkpoints/000001',resolved)
+    assert seal_checkpoint(sealed,dataset=training_data,config=raw,recipe_sha256='9'*64)['complete']
+    # The same legacy parent can still Resume into an independent output.
+    new=copy.deepcopy(requested);new.update(resume=True,steps=4,output_dir=str(tmp_path/'resume-legacy'))
+    argv,_=training_command(_plan(tmp_path,new,mode='resume',checkpoint=checkpoint))
+    assert '--resume=true'in argv
+
+@pytest.mark.parametrize('step',[0,-1,True,3])
+def test_invalid_or_beyond_target_checkpoint_step_is_not_sealed(tmp_path,training_data,monkeypatch,step):
+    requested=_ui_config(training_data,tmp_path/'run')
+    resolved=_official_validate(requested,tmp_path/'input/train_config.json',monkeypatch)
+    checkpoint=_tiny_checkpoint(tmp_path/'closed/000001',resolved)
+    (checkpoint/'training_state/training_step.json').write_text(json.dumps({'step':step}))
+    with pytest.raises(native.DataError):seal_checkpoint(checkpoint,dataset=training_data,config=requested,recipe_sha256='a'*64)
+    assert not(checkpoint/'workbench-checkpoint.json').exists()
+
+def test_checkpoint_record_step_and_requested_dataset_are_bound(tmp_path,training_data,monkeypatch):
+    from robot_learning_workbench.data.lerobot import materialize
+    from test_dataset_publication import lerobot_dataset_source as source
+    requested=_ui_config(training_data,tmp_path/'run')
+    resolved=_official_validate(requested,tmp_path/'input/train_config.json',monkeypatch)
+    checkpoint=_tiny_checkpoint(tmp_path/'closed/000001',resolved)
+    other=materialize(source(tmp_path,'other-source'),tmp_path/'other-dataset',task='pick red cube')
+    with pytest.raises(native.DataError):seal_checkpoint(checkpoint,dataset=other,config=requested,recipe_sha256='b'*64)
+    record=seal_checkpoint(checkpoint,dataset=training_data,config=requested,recipe_sha256='b'*64)
+    record['step']=2
+    (checkpoint/'workbench-checkpoint.json').write_text(json.dumps(record))
+    with pytest.raises(native.DataError):checkpoint_record(checkpoint)
+
+def test_raw_null_optimizer_is_not_a_saved_official_preset(tmp_path,training_data,monkeypatch):
+    requested=_ui_config(training_data,tmp_path/'run')
+    resolved=_official_validate(requested,tmp_path/'input/train_config.json',monkeypatch)
+    checkpoint=_tiny_checkpoint(tmp_path/'closed/000001',resolved)
+    (checkpoint/'pretrained_model/train_config.json').write_text(json.dumps(requested))
+    with pytest.raises(native.DataError):seal_checkpoint(checkpoint,dataset=training_data,config=requested,recipe_sha256='c'*64)
+    assert not(checkpoint/'workbench-checkpoint.json').exists()
+
+@pytest.mark.parametrize('change',['architecture','dataset','steps','optimizer'])
+def test_resolved_snapshot_cannot_hide_a_different_request(tmp_path,training_data,monkeypatch,change):
+    requested=_ui_config(training_data,tmp_path/'run')
+    resolved=_official_validate(requested,tmp_path/'input/train_config.json',monkeypatch)
+    checkpoint=_tiny_checkpoint(tmp_path/'closed/000001',resolved)
+    wrong=copy.deepcopy(requested)
+    if change=='architecture':wrong['policy']['dim_model']+=8
+    elif change=='dataset':wrong['dataset']['repo_id']='different/dataset'
+    elif change=='steps':wrong['steps']+=1
+    else:wrong['optimizer']=resolved.to_dict()['optimizer'];wrong['optimizer']['lr']*=2
+    with pytest.raises(native.DataError):
+        seal_checkpoint(checkpoint,dataset=training_data,config=wrong,resolved_config=resolved.to_dict(),recipe_sha256='e'*64)
+    assert not(checkpoint/'workbench-checkpoint.json').exists()
+
+def test_resume_rechecks_request_against_frozen_official_config_before_child(tmp_path,training_data,monkeypatch):
+    from robot_learning_workbench.learning import train as module
+    requested=_ui_config(training_data,tmp_path/'scratch')
+    resolved=_official_validate(requested,tmp_path/'input/train_config.json',monkeypatch)
+    checkpoint=_tiny_checkpoint(tmp_path/'closed/000001',resolved)
+    record=seal_checkpoint(checkpoint,dataset=training_data,config=requested,recipe_sha256='f'*64)
+    record['config']['policy']['dim_model']+=8
+    (checkpoint/'workbench-checkpoint.json').write_text(json.dumps(record))
+    new=copy.deepcopy(record['config']);new.update(resume=True,steps=4,output_dir=str(tmp_path/'resume'))
+    plan=_plan(tmp_path,new,mode='resume',checkpoint=checkpoint)
+    def forbidden(*args,**kwargs):raise AssertionError('Invalid request reached optimization process')
+    monkeypatch.setattr(module.subprocess,'Popen',forbidden)
+    with pytest.raises(native.DataError,match='Frozen checkpoint'):
+        module.train(plan,events=lambda _:None,commands=lambda:())
+    assert not plan.output_path.exists()
+
+
+# Experiment evidence
+
+def test_inference_breakdown_separates_action_queue_and_counts_deadline_misses(monkeypatch):
+    from robot_learning_workbench.learning import benchmark, policy
+
+    ticks = iter([0, 1, 3, 3, 8, 8, 10, 10, 14, 36,
+                  40, 41, 43, 43, 44, 44, 46, 46, 49, 60])
+    monkeypatch.setattr(benchmark.time, 'perf_counter_ns', lambda: next(ticks) * 1_000_000)
+    stats = benchmark.InferenceBenchmark()
+    queue = []
+    def select_action(batch):
+        if queue:
+            return queue.pop()
+        queue.append(batch)
+        return batch
+    model = SimpleNamespace(select_action=select_action, _action_queue=queue)
+    batch = torch.arange(6, dtype=torch.float32)[None]
+    for _ in range(2):
+        frame = stats.frame()
+        result = policy.infer(model, lambda x: x, lambda x: x, batch,
+                              contract={'joint_order': policy.JOINTS}, timing=frame)
+        assert result.tolist() == [list(range(6))]
+        with frame.measure('command_delivery'):
+            pass
+        frame.finish()
+    report = stats.summary()
+    assert report['latency_ms']['preprocessing']['p50'] == 2
+    assert report['latency_ms']['model_forward']['samples'] == 1
+    assert report['latency_ms']['model_forward']['max'] == 5
+    assert report['latency_ms']['queued_action']['p95'] == 1
+    assert report['latency_ms']['postprocessing']['p50'] == 2
+    assert report['latency_ms']['command_delivery']['p95'] == pytest.approx(3.95)
+    assert report['control_deadline_misses'] == 1
+    assert report['peak_vram_mb'] is None
+
+def test_experiment_manifest_tracks_checkpoint_lineage_and_actual_calibration(tmp_path):
+    from robot_learning_workbench.learning.experiment import write_experiment_manifest
+
+    dataset_path = tmp_path / 'dataset'
+    (dataset_path / 'meta').mkdir(parents=True)
+    (dataset_path / 'meta/info.json').write_text('{"codebase_version": "v3.0"}')
+    dataset = SimpleNamespace(root=dataset_path, kind='lerobot',
+                              identity=SimpleNamespace(dataset_id='dataset', metadata_sha256='a'*64),
+                              execution={'scene_identity': {'revision': 'source-revision'},
+                                         'effective_joint_profile_sha256': 'b'*64})
+    train_dir = tmp_path / 'train'
+    checkpoints = []
+    for step in (10, 20):
+        path = train_dir / 'checkpoints' / str(step)
+        path.mkdir(parents=True)
+        checkpoints.append({'step': step, 'path': str(path)})
+    train_plan = SimpleNamespace(stage='train', engine=None, output_path=train_dir, scene_identity=None,
+                                 resolved_inputs={}, input_documents={}, effective_settings={'execution': {}})
+    write_experiment_manifest(train_plan, dataset=dataset, training_config={'seed': 37, 'policy': {'type': 'act'}},
+                              checkpoints=checkpoints)
+    training = json.loads((train_dir / 'experiment_manifest.json').read_text())
+    assert training['dataset_version'] == 'v3.0'
+    assert training['dataset_sha256'] == 'a'*64
+    assert training['scene_revision'] == 'source-revision'
+    assert training['calibration_profile']['sha256'] == 'b'*64
+    assert training['seed'] == 37
+    assert training['previous_checkpoint'] == checkpoints[0]['path']
+    assert len(training['git_commit']) == 40 and len(training['config_hash']) == 64
+
+    eval_dir = tmp_path / 'eval'
+    eval_dir.mkdir()
+    evaluation = SimpleNamespace(stage='real_evaluation', engine=None, output_path=eval_dir,
+                                 scene_identity={'revision': 'evaluation-revision'},
+                                 resolved_inputs={'policy': {'path': checkpoints[1]['path']}},
+                                 input_documents={'policy_config': {'type': 'act'}},
+                                 effective_settings={'execution': {'mode': 'observe_only'}})
+    record = {'dataset_identity': vars(dataset.identity), 'step': 20}
+    write_experiment_manifest(evaluation, policy_record=record,
+                              correction={'profile_name': 'P2', 'sha256': 'c'*64, 'enabled': True, 'source': 'scene'})
+    result = json.loads((eval_dir / 'experiment_manifest.json').read_text())
+    assert result['scene_revision'] == 'evaluation-revision'
+    assert result['calibration_profile']['profile_name'] == 'P2'
+    assert result['dataset_version'] == 'v3.0'
+    assert result['previous_checkpoint'] == checkpoints[0]['path']
+    assert result['checkpoint_path'] == checkpoints[1]['path']
+    assert result['seed'] is None
+
+def test_dataset_scene_calibration_requires_matching_manifest(tmp_path, monkeypatch):
+    from collections import namedtuple
+    from hashlib import sha256
+    from robot_learning_workbench import scene_preparation
+    from robot_learning_workbench.learning.experiment import write_experiment_manifest
+
+    root = tmp_path/'workbench_runs'
+    published = root/'scene'
+    published.mkdir(parents=True)
+    raw = b'{"profile_name": "P2"}'
+    (published/'effective_calibration.json').write_bytes(raw)
+    Identity = namedtuple('Identity', 'scene_id revision manifest_sha256')
+    identity = Identity('studio-project', 'rev-one', 'a'*64)
+    package = SimpleNamespace(root=published, identity=identity,
+                              files=[SimpleNamespace(path='effective_calibration.json', sha256=sha256(raw).hexdigest())])
+    project = SimpleNamespace(info={'id': identity.scene_id})
+    monkeypatch.setattr(scene_preparation, 'catalog_projects', lambda path: [project] if path == root else [])
+    monkeypatch.setattr(scene_preparation, 'scene_registration', lambda *_: {'manifest_sha256': identity.manifest_sha256})
+    monkeypatch.setattr(scene_preparation, 'registered_scene', lambda *_: (package, {}))
+    dataset = SimpleNamespace(root=root/'data', kind='lerobot',
+                              identity=SimpleNamespace(dataset_id='d', metadata_sha256='b'*64), execution={})
+    (dataset.root/'meta').mkdir(parents=True)
+    (dataset.root/'meta/info.json').write_text('{"codebase_version": "v3.0"}')
+    plan = SimpleNamespace(stage='train', output_path=tmp_path, resolved_inputs={}, input_documents={},
+                           effective_settings={'execution': {}})
+    config = {'policy': {'type': 'act'}}
+    dataset.execution['scene_identity'] = identity._asdict()
+    assert write_experiment_manifest(plan, dataset=dataset, training_config=config)['calibration_profile']['profile_name'] == 'P2'
+    dataset.execution['scene_identity']['manifest_sha256'] = 'c'*64
+    assert write_experiment_manifest(plan, dataset=dataset, training_config=config)['calibration_profile'] is None
+
+
+# External validation
+
+@pytest.mark.parametrize('declared',[False,True])
+def test_external_validation_separates_numerical_metrics_from_control_approval(tmp_path,declared):
+    meaning=control_contract(load_catalog(VAL)) if declared else None
+    p=validation(tmp_path,official(tmp_path),meaning)
+    assert evaluate(p,events=lambda _:None,commands=lambda:()).status=='completed'
+    report=json.loads((p.output_path/'validation.json').read_text())
+    assert report['robot_control_approved'] is False and report['lineage_status']=='unverified_external_provenance'
+    assert ('mae_rad' in report)==declared
+    assert report['units']==('rad' if declared else 'unspecified_dataset_units')
+
+@pytest.mark.parametrize('bad',['unit','order','feature'])
+def test_inconsistent_declared_meaning_or_feature_is_rejected(tmp_path,monkeypatch,bad):
+    meaning=control_contract(load_catalog(VAL))
+    if bad=='unit':meaning['action']['units']=['degree']*6
+    if bad=='order':meaning['joint_order'].reverse()
+    if bad=='feature':
+        from lerobot.configs.policies import PreTrainedConfig
+        from lerobot.policies import factory
+        from types import SimpleNamespace
+        from robot_learning_workbench.learning import validate
+        cfg=PreTrainedConfig.from_pretrained(MODEL/'pretrained_model',local_files_only=True)
+        cfg.input_features['observation.state'].shape=(7,)
+        monkeypatch.setattr(validate,'load_policy',lambda *a,**kw:(SimpleNamespace(config=cfg),None,None,{'external_official':True,'control_contract':None,'step':None}))
+    p=validation(tmp_path,official(tmp_path),meaning)
+    with pytest.raises(ValueError):evaluate(p,events=lambda _:None,commands=lambda:())
+    assert not p.output_path.exists()
+
+@pytest.mark.parametrize('case',['verified','absent','degree','order','delta'])
+def test_simulation_binding_stays_stricter_than_offline_comparison(tmp_path,monkeypatch,case):
+    from types import SimpleNamespace as NS
+    from scene_contract.package import load_scene
+    from lerobot.configs.policies import PreTrainedConfig
+    from lerobot.policies import factory
+    from robot_learning_workbench.learning import policy
+    from test_learning_policy import ROOT
+    cfg=PreTrainedConfig.from_pretrained(MODEL/'pretrained_model',local_files_only=True)
+    if case=='delta':cfg.use_delta_joint_actions_aloha=True
+    monkeypatch.setattr(policy,'load_policy',lambda *a,**kw:(NS(config=cfg),None,None,{'external_official':True,'control_contract':None}))
+    meaning=control_contract(load_catalog(VAL));model=meaning['robot_model_sha256']
+    scene=load_scene(ROOT/'docs/evidence/e01-v8-collision/runspace/relocated/scene-v8-native/scene.json')
+    if case=='degree':meaning['action']['units']=['degree']*6
+    if case=='order':meaning['joint_order'].reverse()
+    p=NS(stage='simulation_evaluation',resolved_inputs={'policy':{'path':'controlled official fixture'}},input_documents={} if case=='absent' else {'policy_contract':meaning},scene=scene,scene_identity=meaning['scene_identity'],effective_settings={'execution':{}})
+    if case=='verified':assert policy.policy_inputs(p,model)[-1]==meaning
+    else:
+        with pytest.raises(ValueError):policy.policy_inputs(p,model)
+
+
+# Official training
+
+ROOT=Path(__file__).resolve().parents[2]
+
+def config(output):
+    return dict(dataset={'repo_id':'workbench/native','root':str(ROOT/'docs/evidence/l03-lerobot/outputs-final/train'),'video_backend':'pyav','use_imagenet_stats':False},output_dir=str(output),policy={'type':'act','device':'cuda','push_to_hub':False,'pretrained_backbone_weights':None},steps=2,batch_size=1,num_workers=0,eval_freq=0,log_freq=1,save_freq=1,wandb={'enable':False})
+
+def test_training_plan_is_official_and_refuses_side_effecting_options(tmp_path):
+    from robot_learning_workbench.learning.train import validate_config
+    cfg=config(tmp_path/'out');validate_config(cfg,dataset=Path(cfg['dataset']['root']),output=tmp_path/'out',mode='scratch')
+    for key,value in [('push_to_hub',True),('pretrained_backbone_weights','ResNet18_Weights.IMAGENET1K_V1'),('type','smolvla')]:
+        bad=copy.deepcopy(cfg);bad['policy'][key]=value
+        with pytest.raises(ValueError):validate_config(bad,dataset=Path(cfg['dataset']['root']),output=tmp_path/'out',mode='scratch')
+    bad=copy.deepcopy(cfg);bad['dataset']['episodes']=[0]
+    with pytest.raises(ValueError):validate_config(bad,dataset=Path(cfg['dataset']['root']),output=tmp_path/'out',mode='scratch')
+    bad=copy.deepcopy(cfg);bad['log_freq']=100
+    validate_config(bad,dataset=Path(cfg['dataset']['root']),output=tmp_path/'out',mode='scratch')  # Sparse logging is a supported official setting.
+
+def test_prepare_training_checks_official_metadata_without_rehashing_shared_video(tmp_path,monkeypatch):
+    import json,yaml
+    from robot_learning_workbench.data import native
+    from robot_learning_workbench.recipe import prepare_recipe,read_recipe,verify_prepared_inputs
+    cfg=config(tmp_path/'out');c=tmp_path/'train.json';c.write_text(json.dumps(cfg));p=tmp_path/'r.yaml';p.write_text(yaml.safe_dump(dict(schema_version=1,stage='train',inputs={'dataset':cfg['dataset']['root'],'training_config':str(c)},execution={'mode':'scratch'},output={'directory':str(tmp_path/'out')})))
+    original=native.file_sha256;seen=[]
+    def capture(path):seen.append(str(path));return original(path)
+    monkeypatch.setattr(native,'file_sha256',capture)
+    plan=prepare_recipe(read_recipe(p));verify_prepared_inputs(plan)
+    assert not any(name.endswith('.mp4') for name in seen)
+    assert plan.resolved_inputs['dataset']['kind']=='lerobot_dataset'
+
+def test_cancel_ignoring_child_gets_bounded_kill(monkeypatch):
+    import subprocess
+    from robot_learning_workbench.learning.train import stop_child
+    import robot_learning_workbench.learning.train as module
+    calls=[]
+    class Child:
+        pid=123
+        def poll(self):return None
+        def wait(self,timeout=None):
+            calls.append(timeout)
+            if len(calls)==1:raise subprocess.TimeoutExpired('owned child',timeout)
+            return -9
+    monkeypatch.setattr(module.os,'killpg',lambda *args:calls.append(('signal',args[1])))
+    # Track wait calls separately from signal tracing.
+    class Child2(Child):
+        count=0
+        def wait(self,timeout=None):
+            self.count+=1
+            if self.count==1:raise subprocess.TimeoutExpired('owned child',timeout)
+            return -9
+    assert stop_child(Child2())==-9
+    assert calls[0][1]==module.signal.SIGTERM and calls[-1][1]==module.signal.SIGKILL
+
+def test_scratch_official_config_is_frozen_before_subprocess(tmp_path):
+    from robot_learning_workbench.learning.train import freeze_inputs
+    from types import SimpleNamespace
+    from robot_learning_workbench.data.native import read_json
+    import json
+    cfg=config(tmp_path/'out');path=tmp_path/'mutable.json';path.write_text(json.dumps(cfg))
+    plan=SimpleNamespace(output_path=tmp_path/'out',effective_settings={'execution':{'mode':'scratch'}},resolved_inputs={})
+    argv=freeze_inputs(plan,['python','--config_path='+str(path)],cfg)
+    snapshot=Path(argv[-1].split('=',1)[1]);path.write_text('{}')
+    assert snapshot!=path and read_json(snapshot)==cfg
+
+@pytest.mark.parametrize('nonfinite',[True,False])
+def test_final_log_preserves_closed_checkpoint_and_frozen_config(tmp_path,monkeypatch,nonfinite):
+    """Child can exit between polls; its final log must not hide earlier output."""
+    import json,os,yaml
+    from robot_learning_workbench.learning import train as module
+    from robot_learning_workbench.recipe import prepare_recipe,read_recipe
+    from checkpoint_fixture import official_checkpoint
+    source=official_checkpoint(ROOT/'docs/evidence/learning-bundle/runs/act-second/checkpoints/000001')
+    cfg=json.loads((source/'workbench-checkpoint.json').read_text())['config'];cfg['output_dir']=str(tmp_path/'out');cfg['steps']=2 if nonfinite else 1
+    config_file=tmp_path/'train.json';config_file.write_text(json.dumps(cfg))
+    recipe=tmp_path/'r.yaml';recipe.write_text(yaml.safe_dump(dict(schema_version=1,stage='train',inputs={'dataset':cfg['dataset']['root'],'training_config':str(config_file)},execution={'mode':'scratch'},output={'directory':cfg['output_dir']})))
+    plan=prepare_recipe(read_recipe(recipe))
+    class ExitedChild:
+        pid=123
+        def __init__(self,*args,stdout,**kwargs):
+            import sys
+            from lerobot.configs.policies import PreTrainedConfig
+            argv=args[0];snapshot=Path(next(a.split('=',1)[1]for a in argv if a.startswith('--config_path=')))
+            parsed=TrainPipelineConfig.from_pretrained(snapshot,local_files_only=True)
+            with monkeypatch.context()as context:
+                context.setattr(sys,'argv',['lerobot_train',*argv])
+                parsed.validate()  # Official Trainer validates before mkdir.
+            target=plan.output_path/'checkpoints/000001'
+            for p in source.rglob('*'):
+                if not p.is_file() or p.name=='workbench-checkpoint.json':continue
+                dest=target/p.relative_to(source);dest.parent.mkdir(parents=True,exist_ok=True)
+                if p.name=='train_config.json':
+                    # Match official validate/save semantics, including filled
+                    # defaults/features; this fake child does no optimization.
+                    saved_policy=PreTrainedConfig.from_pretrained(source/'pretrained_model',local_files_only=True)
+                    parsed.policy.input_features=saved_policy.input_features;parsed.policy.output_features=saved_policy.output_features
+                    parsed.save_pretrained(dest.parent)
+                else:os.link(p,dest)
+            (target.parent/'last').symlink_to('000001')
+            stdout.write(b'step:1 loss:1.0\n'+(b'step:2 loss:nan\n' if nonfinite else b''))
+            config_file.write_text('{}')  # Next run's editable config, not this run's frozen bytes.
+        def poll(self):return int(nonfinite)
+        def wait(self):return int(nonfinite)
+    from lerobot.policies.act.configuration_act import ACTConfig
+    from lerobot.configs.train import TrainPipelineConfig
+    monkeypatch.setattr(module.subprocess,'Popen',ExitedChild)
+    monkeypatch.setattr('robot_learning_workbench.learning.experiment._git_commit', lambda: 'a'*40)
+    if nonfinite:
+        with pytest.raises(ValueError,match='Nonfinite'):module.train(plan,events=lambda row:None,commands=lambda:())
+    else:
+        assert module.train(plan,events=lambda row:None,commands=lambda:()).status=='completed'
+    evidence = json.loads((plan.output_path/'experiment_manifest.json').read_text())
+    assert evidence['policy_type'] == 'act' and evidence['dataset_version'] == 'v3.0'
+    assert evidence['checkpoint_path'] == str(plan.output_path/'checkpoints/000001')
+    assert evidence['dataset_sha256'] == plan.resolved_inputs['dataset']['identity']
+    assert (plan.output_path/'checkpoints/000001/workbench-checkpoint.json').is_file()
+
+def test_log_parsing_and_nonfinite_step_are_separate():
+    from robot_learning_workbench.learning.train import parse_metrics,nonfinite_step
+    assert parse_metrics('step:1 loss:1e\nstep:2 loss:2.0')==[{'step':2,'loss':2.0}]
+    assert nonfinite_step('step:1,003 loss:nan\nstep:1,002 loss:inf')==1002
+
+def test_training_metrics_keep_all_rounded_log_steps(tmp_path):
+    import json
+    from robot_learning_workbench.learning.train import read_training_metrics
+
+    output = tmp_path / 'run'
+    output.with_suffix('.training-intent.json').write_text(json.dumps({'config': {'log_freq': 200}}))
+    output.with_suffix('.official.log').write_text('\n'.join(
+        f'step:{label} loss:{loss}\n'
+        for label, loss in [('200', 6.29), ('400', 2.88), ('600', 2.45), ('800', 2.14),
+                            ('1K', 1.83), ('1K', 1.64), ('1K', 1.48), ('2K', 1.32)]
+    ))
+    rows = read_training_metrics(output)
+    assert [row['step'] for row in rows] == list(range(200, 1601, 200))
+    assert [row['loss'] for row in rows[-3:]] == [1.64, 1.48, 1.32]
+
+def test_resumed_training_metrics_use_frozen_checkpoint_step(tmp_path):
+    import json
+    from robot_learning_workbench.learning.train import read_training_metrics
+
+    output = tmp_path / 'run'
+    output.with_suffix('.training-intent.json').write_text(json.dumps({'config': {'log_freq': 200, 'resume': True}}))
+    state = output.with_suffix('.resume-input') / 'training_state'
+    state.mkdir(parents=True)
+    (state / 'training_step.json').write_text('{"step": 10010}')
+    output.with_suffix('.official.log').write_text('step:10K loss:0.41\nstep:10K loss:0.40\nstep:11K loss:0.37\n')
+    assert [row['step'] for row in read_training_metrics(output)] == [10200, 10400, 10600]
+
+def test_known_bad_control_meaning_rejected_before_official_training(tmp_path):
+    import json,shutil,yaml
+    from robot_learning_workbench.recipe import prepare_recipe,read_recipe
+    from robot_learning_workbench.learning.train import training_command
+    cfg=config(tmp_path/'out');src=Path(cfg['dataset']['root']);dst=tmp_path/'data'
+    shutil.copytree(src,dst)
+    p=dst/'workbench.json';doc=json.loads(p.read_text());doc['control_contract']['joint_order'].reverse();p.unlink();p.write_text(json.dumps(doc))
+    cfg['dataset']['root']=str(dst);c=tmp_path/'train.json';c.write_text(json.dumps(cfg));r=tmp_path/'r.yaml'
+    r.write_text(yaml.safe_dump(dict(schema_version=1,stage='train',inputs={'dataset':str(dst),'training_config':str(c)},execution={'mode':'scratch'},output={'directory':str(tmp_path/'out')})))
+    with pytest.raises(ValueError,match='meaning'):training_command(prepare_recipe(read_recipe(r)))
+    assert not (tmp_path/'out').exists()
+
+
+# Offline validation
+
+OFFLINE_VALIDATION_ROOT=Path(__file__).resolve().parents[2]
+
+def test_validation_rejects_training_dataset_overlap_before_output(tmp_path):
+    from robot_learning_workbench.recipe import read_recipe,prepare_recipe
+    from robot_learning_workbench.learning.validate import evaluate
+    source=OFFLINE_VALIDATION_ROOT/'docs/evidence/learning-bundle';p=tmp_path/'v.yaml'
+    p.write_text(yaml.safe_dump(dict(schema_version=1,stage='offline_validation',inputs={'dataset':str(OFFLINE_VALIDATION_ROOT/'docs/evidence/l03-lerobot/outputs-final/train'),'policy':str(source/'runs/act-second/checkpoints/000002/pretrained_model')},execution={'batch_size':1,'max_batches':1},output={'directory':str(tmp_path/'out')})))
+    with pytest.raises(ValueError):evaluate(prepare_recipe(read_recipe(p)),events=lambda row:None,commands=lambda:())
+    assert not (tmp_path/'out').exists()
+
+def test_changed_training_metadata_is_rejected_before_leakage_claim(tmp_path,monkeypatch):
+    from types import SimpleNamespace
+    from test_dataset_publication import lerobot_dataset_source as source
+    from robot_learning_workbench.data import lerobot,native
+    from robot_learning_workbench.learning import validate
+    import json
+    src=source(tmp_path);train=lerobot.materialize(src,tmp_path/'train',task='pick red cube');val=lerobot.materialize(src,tmp_path/'val',task='pick red cube')
+    original=native.load_catalog(train);record={'dataset_path':str(train),'dataset_identity':vars(original.identity),'control_contract':lerobot.control_contract(native.load_catalog(val))}
+    p=train/'workbench.json';doc=json.loads(p.read_text());doc['note']='changed after checkpoint';p.write_text(json.dumps(doc))
+    def load_policy(path, *, device):
+        assert path == 'unused' and device == 'cuda:0'
+        return None,None,None,record
+    monkeypatch.setattr(validate,'load_policy',load_policy);monkeypatch.setattr(__import__('robot_learning_workbench.recipe',fromlist=['verify_prepared_inputs']),'verify_prepared_inputs',lambda plan:None)
+    plan=SimpleNamespace(input_documents={},resolved_inputs={'dataset':{'path':str(val)},'policy':{'path':'unused'}},
+                         output_path=tmp_path/'out',effective_settings={'execution':{'inference_device':'cuda:0'}})
+    with pytest.raises(ValueError):validate.evaluate(plan,events=lambda row:None,commands=lambda:())
+    assert not plan.output_path.exists()
+
+
+# Training resume
+
+TRAINING_RESUME_ROOT=Path(__file__).resolve().parents[2]
+
+def test_closed_official_resume_prepares_new_output_with_explicit_checkpoint(tmp_path):
+    from checkpoint_fixture import official_checkpoint
+    checkpoint=official_checkpoint(TRAINING_RESUME_ROOT/'docs/evidence/learning-bundle/runs/act-second/checkpoints/000002')
+    cfg=json.loads((checkpoint/'workbench-checkpoint.json').read_text())['config'];cfg.update(resume=True,steps=4,output_dir=str(tmp_path/'new'))
+    c=tmp_path/'config.json';c.write_text(json.dumps(cfg));path=tmp_path/'r.yaml';path.write_text(yaml.safe_dump(dict(schema_version=1,stage='train',inputs={'dataset':cfg['dataset']['root'],'training_config':str(c),'checkpoint':str(checkpoint)},execution={'mode':'resume'},output={'directory':str(tmp_path/'new')})))
+    plan=prepare_recipe(read_recipe(path))
+    from robot_learning_workbench.learning.train import training_command
+    argv,config=training_command(plan)
+    assert '--resume=true' in argv and '--steps=4' in argv
+    assert argv[argv.index('--resume=true')-1].endswith(str(checkpoint/'pretrained_model/train_config.json'))
+    assert not (tmp_path/'new').exists()
+
+def test_cross_device_checkpoint_retry(tmp_path,monkeypatch):
+    import os,tempfile
+    from types import SimpleNamespace
+    from robot_learning_workbench.learning import train
+    from robot_learning_workbench.data.native import file_sha256
+    with tempfile.TemporaryDirectory(dir='/dev/shm') as source:
+        root=Path(source)
+        assert root.stat().st_dev!=tmp_path.stat().st_dev
+        cfg=root/'pretrained_model/train_config.json';cfg.parent.mkdir();cfg.write_text('{}')
+        weights=root/'weights';weights.write_bytes(b'measured fixture')
+        files={p.relative_to(root).as_posix():file_sha256(p) for p in (cfg,weights)}
+        monkeypatch.setattr(train,'checkpoint_record',lambda _:dict(files=files))
+        plan=SimpleNamespace(output_path=tmp_path/'train',effective_settings={'execution':{'mode':'resume'}},resolved_inputs={'checkpoint':{'path':root}})
+        files['weights']='invalid'
+        with pytest.raises(ValueError):train.freeze_inputs(plan,['--config_path=initial'],{})
+        assert not (tmp_path/'train.resume-input').exists()
+        files['weights']=file_sha256(weights)
+        args=train.freeze_inputs(plan,['--config_path=initial'],{})
+        assert Path(args[0].split('=',1)[1]).read_text()=='{}'
+        assert file_sha256(tmp_path/'train.resume-input/weights')==files['weights']
+
+def test_nonfinite_step_uses_official_abbreviations_and_cadence():
+    from robot_learning_workbench.learning.train import nonfinite_step
+
+    assert nonfinite_step('step:2K loss:nan') == 2000
+    assert nonfinite_step('step:1.001K loss:nan') == 1001
+    assert nonfinite_step('step:1.5K grdn:-Inf') == 1500
+    assert nonfinite_step('step:1.25M loss:+inf') == 1_250_000
+    assert nonfinite_step('step:1K loss:0.4\nstep:1K loss:nan',log_freq=100,initial_step=900) == 1100
+
+def test_trainer_stops_when_nonfinite_metric_spans_reads(tmp_path,monkeypatch):
+    from types import SimpleNamespace
+    from robot_learning_workbench import recipe
+    from robot_learning_workbench.data.native import DataError
+    from robot_learning_workbench.learning import train
+
+    output=tmp_path/'train'
+    config={'policy':{'device':'cpu'},'steps':2000,'log_freq':1000}
+    saved_config=tmp_path/'config.json'
+    saved_config.write_text(json.dumps(config))
+    argv=['--config_path='+str(saved_config)]
+    dataset=SimpleNamespace(identity=SimpleNamespace(dataset_id='example'))
+    monkeypatch.setattr(recipe,'verify_prepared_inputs',lambda _:None)
+    monkeypatch.setattr(train,'load_catalog',lambda _:dataset)
+    monkeypatch.setattr(train,'training_command',lambda _:(argv,config))
+    monkeypatch.setattr(train,'freeze_inputs',lambda *args:argv)
+    monkeypatch.setattr(train,'_training_config',lambda *args,**kwargs:config)
+    monkeypatch.setattr(train,'_resolved_request',lambda *args,**kwargs:config)
+    monkeypatch.setattr(train,'write_experiment_manifest',lambda *args,**kwargs:None)
+    sealed=[]
+
+    def seal(folder,**kwargs):
+        sealed.append(int(folder.name))
+        (folder/'workbench-checkpoint.json').touch()
+        return {'step':int(folder.name)}
+
+    monkeypatch.setattr(train,'seal_checkpoint',seal)
+
+    class Trainer:
+        pid=0
+        code=None
+        poll_count=0
+
+        def __init__(self,*args,stdout,**kwargs):
+            self.stdout=stdout
+            stdout.write(b'step:1K loss:0.65\nstep:2K lo')
+            self.checkpoints=output/'checkpoints'
+            self.checkpoints.mkdir(parents=True)
+            for folder in ('001000','002000'):
+                (self.checkpoints/folder).mkdir()
+            (self.checkpoints/'last').symlink_to('002000')
+
+        def poll(self):
+            self.poll_count+=1
+            assert self.poll_count<=4, 'nonfinite metric did not stop the trainer'
+            return self.code
+
+        def wait(self):
+            return self.code
+
+    stopped=[]
+
+    def stop_child(child):
+        stopped.append(True)
+        child.code=-15
+        return child.code
+
+    def next_chunk(_):
+        process.stdout.write(b'ss:nan grdn:0.9\n')
+
+    def launch(*args,**kwargs):
+        nonlocal process
+        process=Trainer(*args,**kwargs)
+        return process
+
+    process=None
+    monkeypatch.setattr(train.subprocess,'Popen',launch)
+    monkeypatch.setattr(train.time,'sleep',next_chunk)
+    monkeypatch.setattr(train,'stop_child',stop_child)
+    plan=SimpleNamespace(output_path=output,resolved_inputs={'dataset':{'path':tmp_path}},
+        recipe_sha256='d'*64)
+    with pytest.raises(DataError) as error:
+        train.train(plan,events=lambda _:None,commands=lambda:())
+    assert error.value.code=='TRAIN_NONFINITE'
+    assert stopped==[True]
+    assert sealed==[1000]

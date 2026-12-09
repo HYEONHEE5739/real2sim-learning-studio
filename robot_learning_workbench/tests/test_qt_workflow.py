@@ -1,0 +1,1036 @@
+"""Qt workflow contracts and regressions."""
+
+import json
+import os
+import pytest
+import subprocess
+import sys
+
+from checkpoint_fixture import official_checkpoint
+from pathlib import Path
+from robot_learning_workbench import run
+from test_qt_shell import UI
+from test_runner_protocol import claim_without_spawn
+
+
+# Attempt progress
+
+def test_workbench_attempt_progress_switches_between_single_and_multi_env(tmp_path):
+
+    qt('''
+from PyQt6.QtWidgets import QApplication
+from robot_learning_workbench.ui.workflow import WorkflowPage
+
+app = QApplication([])
+page = WorkflowPage('simulation_evaluation', '/no/worker', 'modules')
+page.timer.stop()
+rows = [dict(env_index=i, attempts=1, successes=int(i==0), failures=int(i==1),
+             skipped=0, cancelled=0, state='running', episode_id=f'evaluation-{i+1}', frames=15)
+        for i in range(2)]
+summary = dict(attempts=2, total_episodes=10, successes=1, failures=1, skipped=0, cancelled=0)
+assert page.show_attempt_progress({'summary': summary, 'per_env': rows})
+assert '완료 2 / 전체 10 · 성공 1 · 실패 1' in page.progress_text.text()
+assert not page.env_progress.isHidden()
+assert page.env_progress.topLevelItem(1).text(3) == '1'
+assert page.env_progress.topLevelItem(1).text(6) == '15'
+assert page.show_attempt_progress({'summary': summary, 'per_env': rows[:1]})
+assert page.env_progress.isHidden()
+assert not page.show_attempt_progress({})
+assert page.env_progress.topLevelItemCount() == 0
+for stage, rate in [('annotation', '채택률'), ('datagen', '성공률')]:
+    stage_page = WorkflowPage(stage, '/no/worker', 'modules')
+    stage_page.timer.stop()
+    assert stage_page.show_attempt_progress({'summary': summary, 'per_env': rows})
+    assert f'{rate} 50.0%' in stage_page.progress_text.text()
+    assert stage_page.env_progress.topLevelItemCount() == 2
+''', tmp_path)
+
+
+# Pipeline effective calibration
+
+def test_workspace_controls_save_source_opt_out_and_offer_real_eval_scene(tmp_path):
+
+    qt('''
+from pathlib import Path
+import sys
+from PyQt6.QtWidgets import QApplication, QComboBox, QFileDialog
+from robot_learning_workbench.ui.jobs import BackendJob
+from robot_learning_workbench.ui.pipeline_settings import PipelineSettings
+from robot_learning_workbench.ui.source_settings import SourceSettings
+
+app = QApplication([])
+workspace = Path(sys.argv[1])
+BackendJob.start = lambda *args, **kwargs: None
+engine = QComboBox()
+engine.addItem('mujoco')
+source = SourceSettings(sys.executable, workspace, engine)
+assert source.joint_correction.isChecked()
+source.joint_correction.click()
+assert source.editor.data()['execution']['device_effective_enabled'] is False
+source.editor.text.setPlainText(source.default_script())
+assert source.joint_correction.isChecked()
+source.set_busy(True)
+assert not source.joint_correction.isEnabled()
+evaluate = PipelineSettings('real_evaluation', sys.executable, workspace, engine)
+scene = str(workspace / 'exports/scene.json')
+QFileDialog.getOpenFileName = lambda *args, **kwargs: (scene, '')
+evaluate.selectors['scene'].click()
+assert evaluate.editor.data()['inputs']['scene'] == scene
+''', tmp_path)
+
+
+# Pipeline scripts
+
+def qt(code,tmp_path):
+    result=subprocess.run([UI,'-B','-c',code,str(tmp_path)],env=dict(os.environ,QT_QPA_PLATFORM='offscreen'),capture_output=True,text=True,timeout=40)
+    assert result.returncode==0,result.stdout+result.stderr
+
+def test_every_page_opens_yaml_popup_and_keeps_drafts_when_switching(tmp_path):
+    qt('''
+import sys,yaml
+from pathlib import Path
+from PyQt6.QtWidgets import QApplication,QPushButton
+from robot_learning_workbench.ui.workflow import WorkflowPage
+app=QApplication([])
+for stage in ('annotation','datagen','train','simulation_evaluation','offline_validation','hub_download','hub_upload','real_evaluation'):
+ p=WorkflowPage(stage,'/no/worker','modules');p.resize(1320,900);p.show();app.processEvents()
+ assert not p.editor.isVisible()
+ p.settings.yaml_button.click();app.processEvents()
+ dialog=p.settings.yaml_dialog
+ assert dialog.isWindow()and dialog.isVisible()and dialog.width()>=700
+ assert p.settings.layout().indexOf(p.editor)==-1 and p.editor.window() is dialog
+ assert p.editor.isVisible()and yaml.safe_load(p.editor.text.toPlainText())['stage']==stage
+ assert not any(hasattr(p,name)for name in ('counts','placement','object_table','dataset_resume','training_settings','hub_settings','mode','output'))
+ assert p.settings.load_button.text()=='Recipe 불러오기'and p.settings.save_button.text()=='저장 및 적용'
+ p.editor.text.appendPlainText('# keep my draft');text=p.editor.text.toPlainText()
+ dialog.close();assert not dialog.isVisible()
+ p.hide();p.show();assert p.editor.text.toPlainText()==text
+ p.settings.yaml_button.click();app.processEvents()
+ assert dialog.isVisible()and p.editor.text.toPlainText()==text
+ dialog.close()
+ assert not p.start_button.isEnabled()
+ p.timer.stop();p.close()
+assert not any(name in sys.modules for name in ('torch','mujoco','isaaclab','lerobot','serial'))
+''',tmp_path)
+
+def test_real_eval_mode_selection_requires_start_confirmation(tmp_path):
+    qt('''
+import json,sys
+from pathlib import Path
+from PyQt6.QtWidgets import QApplication, QMessageBox
+from robot_learning_workbench.ui.workflow import WorkflowPage
+app=QApplication([])
+p=WorkflowPage('real_evaluation','/no/worker','modules')
+mode=p.settings.real_mode
+assert mode.currentData()=='observe_only'
+mode.setCurrentIndex(mode.findData('execute'))
+data=p.editor.data();p.settings.validate_stage(data);p.sync_execution(data)
+assert data['execution']['enable_motion'] is True
+path=Path(sys.argv[1])/'eval.yaml'
+path.write_text(p.editor.text.toPlainText());p.editor.load(path)
+p.ready={'recipe_sha256':'a','prepared_sha256':'b'}
+messages=[];requests=[]
+p.job.start=lambda *args,**kw:requests.append((args,kw))
+QMessageBox.question=lambda *args: (messages.append(args[2]) or QMessageBox.StandardButton.No)
+p.start_run()
+assert not requests and '0.5 rad/s' in messages[0] and '비상 정지' in messages[0]
+QMessageBox.question=lambda *args: QMessageBox.StandardButton.Yes
+p.start_run()
+assert requests[0][0]==('start',)
+run=Path(sys.argv[1])/'run1';run.mkdir();(run/'commands').mkdir()
+(run/'run.json').write_text(json.dumps(dict(run_id='run1',request_id='request1',status='running',phase='running')))
+p.job_finished({'ok':True,'result':dict(run_id='run1',request_id='request1',run_dir=str(run),output_path=str(run/'out'))})
+command=json.loads(next((run/'commands').glob('*.json')).read_text())['payload']
+assert command['kind']=='policy_approve'
+assert command['payload']==dict(workspace_clear=True,emergency_stop_ready=True)
+p.timer.stop();p.close()
+''',tmp_path)
+
+def test_load_apply_and_prepare_identity_do_not_start_or_overwrite_input(tmp_path):
+    qt('''
+import sys,hashlib,yaml
+from pathlib import Path
+from PyQt6.QtWidgets import QApplication,QFileDialog
+from robot_learning_workbench.ui.workflow import WorkflowPage
+app=QApplication([]);root=Path(sys.argv[1]);r=root/'r.yaml'
+r.write_text('# keep my task note\\nschema_version: 1\\nstage: annotation\\nengine: mujoco\\ninputs: {dataset: ./source, scene: ./scene/scene.json}\\nexecution: {mode: auto}\\noutput: {directory: ./annotation}\\nfunctions: {acceptance: {function: pick_place.annotation, params: {object: red, target: cup}}}\\n')
+original=r.read_bytes();p=WorkflowPage('annotation','/no/worker','modules');p.show();app.processEvents();requests=[]
+p.job.start=lambda operation,**kw:requests.append((operation,kw))
+p.settings.load_script(r)
+assert r.read_bytes()==original and p.busy and requests[-1][0]=='prepare'
+assert p.editor.text.toPlainText().startswith('# Annotation 사용 안내')
+assert '# keep my task note' in p.editor.text.toPlainText()
+sha=hashlib.sha256(original).hexdigest()
+p.job_finished({'ok':True,'result':{'runnable':True,'state':'runtime_ready','reason':'ready','recipe_sha256':sha,'prepared_sha256':'plan'}})
+assert p.start_button.isEnabled()and all(op=='prepare'for op,_ in requests)
+p.settings.yaml_button.click();app.processEvents()
+p.settings.set_inputs({'dataset':'./source'})
+assert '# Annotation 사용 안내' in p.editor.text.toPlainText()
+assert '# keep my task note' in p.editor.text.toPlainText()
+p.editor.text.appendPlainText('# edit');assert p.ready is None and not p.start_button.isEnabled()
+target=root/'scripts'/'annotation'/'new.yaml';QFileDialog.getSaveFileName=lambda *a,**k:(str(target),'')
+p.settings.yaml_dialog.save_button.click();saved=yaml.safe_load(target.read_text())
+assert not p.settings.yaml_dialog.isVisible()
+assert target.read_text().count('# Annotation 사용 안내')==1
+assert '# keep my task note' in target.read_text()
+assert Path(saved['inputs']['dataset'])==root/'source'and Path(saved['output']['directory'])==root/'annotation'
+assert r.read_bytes()==original and not p.editor.dirty and p.busy
+p.cancel_run();p.job_finished({'ok':True,'result':{'runnable':True,'state':'runtime_ready','reason':'late','recipe_sha256':hashlib.sha256(target.read_bytes()).hexdigest(),'prepared_sha256':'late'}})
+assert p.ready is None and not p.busy and all(op=='prepare'for op,_ in requests)
+p.settings.restore_run_script(target.read_bytes(),target.parent,target)
+assert p.editor.text.toPlainText().count('# Annotation 사용 안내')==1
+assert '# keep my task note' in p.editor.text.toPlainText()
+p.timer.stop();p.close()
+''',tmp_path)
+
+def test_hub_actions_discard_stale_resolve_and_upload_requires_click_confirmation(tmp_path):
+    qt('''
+import sys,hashlib,yaml
+from pathlib import Path
+from PyQt6.QtWidgets import QApplication,QMessageBox
+from robot_learning_workbench.ui.workflow import WorkflowPage
+app=QApplication([]);root=Path(sys.argv[1]);p=WorkflowPage('hub_upload','/no/worker','modules')
+requests=[];p.job.start=lambda op,**kw:requests.append((op,kw))
+data=p.editor.data();data['inputs'].update(artifact=str(root/'dataset'),repo_id='owner/repo');data['execution'].update(parent_commit='a'*40,confirm_upload=True)
+r=root/'upload.yaml';r.write_text(yaml.safe_dump(data));p.settings.load_script(r)
+sha=hashlib.sha256(r.read_bytes()).hexdigest()
+p.job_finished({'ok':True,'result':{'runnable':True,'state':'runtime_ready','reason':'ready','recipe_sha256':sha,'prepared_sha256':'plan'}})
+p.hub_actions.operation='resolve';p.hub_actions.version=p.settings.version
+p.editor.text.appendPlainText('# edit');before=p.editor.text.toPlainText()
+p.hub_actions.received({'ok':True,'result':{'commit':'b'*40,'private':False}})
+assert p.editor.text.toPlainText()==before
+p.settings.load_script(r);p.job_finished({'ok':True,'result':{'runnable':True,'state':'runtime_ready','reason':'ready','recipe_sha256':sha,'prepared_sha256':'plan'}})
+QMessageBox.question=lambda *a,**kw:QMessageBox.StandardButton.No
+p.start_run();assert all(op=='prepare'for op,_ in requests)
+QMessageBox.question=lambda *a,**kw:QMessageBox.StandardButton.Yes
+p.start_run();assert requests[-1][0]=='start'and requests[-1][1]['expected_prepared_sha256']=='plan'
+p.busy=False;p.timer.stop();p.close()
+''',tmp_path)
+
+def test_training_json_save_preserves_official_fields_and_source_config(tmp_path):
+    qt('''
+import sys,json
+from pathlib import Path
+from PyQt6.QtWidgets import QApplication,QFileDialog
+from robot_learning_workbench.ui.workflow import WorkflowPage
+from robot_learning_workbench.ui.training_json import TrainingJsonDialog
+from robot_learning_workbench.ui.jobs import BackendJob
+app=QApplication([]);root=Path(sys.argv[1]);p=WorkflowPage('train','/no/worker','modules')
+BackendJob.start=lambda *args,**kwargs:None
+p.settings.set_inputs({'dataset':str(root/'dataset')})
+old=root/'original.json';cfg={'policy':{'type':'act','device':'cpu','chunk_size':20},'steps':123,'custom_official_field':{'preserve':True}}
+old.write_text(json.dumps(cfg));dialog=TrainingJsonDialog(p);dialog.load(old)
+new=root/'saved.json';QFileDialog.getSaveFileName=lambda *args,**kw:(str(new),'')
+dialog.save();saved=json.loads(new.read_text())
+assert all(saved[k]==v for k,v in cfg.items())and json.loads(old.read_text())==cfg
+assert saved['dataset']['root']==str(root/'dataset')and saved['output_dir']==p.editor.data()['output']['directory']and saved['resume']is False
+assert p.editor.data()['inputs']['training_config']==str(new)and p.editor.dirty
+dialog.reject();p.timer.stop();p.close()
+''',tmp_path)
+
+def test_bad_script_selection_cannot_run_the_previous_script(tmp_path):
+    qt('''
+import sys,yaml
+from pathlib import Path
+from PyQt6.QtWidgets import QApplication
+from robot_learning_workbench.ui.workflow import WorkflowPage
+app=QApplication([]);root=Path(sys.argv[1]);p=WorkflowPage('offline_validation','/no/worker','modules')
+p.job.start=lambda *args,**kw:None
+r=root/'good.yaml';r.write_text(yaml.safe_dump(p.editor.data()));p.settings.load_script(r)
+p.job_finished({'ok':False,'error':{'message':'missing dataset'}})
+wrong=root/'wrong.yaml';wrong.write_text('stage: train\\n')
+try:p.settings.load_script(wrong)
+except ValueError:pass
+else:raise AssertionError('wrong stage accepted')
+assert p.ready is None and not p.start_button.isEnabled()
+p.editor.text.setPlainText('inputs: [broken');assert p.editor.dirty and not p.start_button.isEnabled()
+p.timer.stop();p.close()
+''',tmp_path)
+
+def test_scene_task_populates_blank_script_but_preserves_user_functions_and_stale_replies(tmp_path):
+    qt('''
+import sys
+from pathlib import Path
+from PyQt6.QtWidgets import QApplication
+from robot_learning_workbench.ui.workflow import WorkflowPage
+app=QApplication([]);p=WorkflowPage('simulation_evaluation','/no/worker','modules');s=p.settings
+s.set_inputs({'scene':'/chosen/scene.json'})
+result={'status':'CONFIGURED','instruction':'Put red in cup.','functions':{'success':{'function':'pick_place.v8_evaluation','params':{'object':'red','target':'cup'}}}}
+s.task_version=s.version;s.task_received({'ok':True,'result':result})
+assert s.editor.data()['functions']==result['functions']
+assert s.editor.data()['execution']['task_instruction']==result['instruction']
+s.update(lambda doc:doc['functions']['success']['params'].update(target='my_cup'))
+before=s.editor.text.toPlainText();s.task_version=s.version
+s.task_received({'ok':True,'result':result});assert s.editor.text.toPlainText()==before
+s.task_version=s.version-1
+s.task_received({'ok':True,'result':result});assert s.editor.text.toPlainText()==before
+assert not any(n in sys.modules for n in ('mujoco','isaaclab','torch','serial','real2sim_builder.authoring'))
+p.timer.stop();p.close()
+''',tmp_path)
+
+
+# Pipeline selection sync
+
+def test_source_and_followup_use_project_revision_selector_and_save_explicit_pin(tmp_path):
+    pipeline_selection_sync_qt('''
+from pathlib import Path
+import sys,yaml
+from PyQt6.QtWidgets import QApplication,QComboBox,QFileDialog
+from robot_learning_workbench.ui.jobs import BackendJob
+from robot_learning_workbench.ui.source_settings import SourceSettings
+from robot_learning_workbench.ui.pipeline_settings import PipelineSettings
+app=QApplication([]);workspace=Path(sys.argv[1]);root=workspace/'scenes/project';project=str(root)
+BackendJob.start=lambda *a,**kw:None
+rows=[dict(project=project,name='Work Bench',revision=rev,scene=str(root/path/'scene.json'),
+           engines=engines,engine_config={key:str(root/(rev+'-'+key+'.json')) for key in engines})
+      for rev,path,engines in [('old','scratch/agent/a/exports/old',['mujoco']),
+                               ('new','exports/new',['mujoco','isaac'])]]
+for stage in ('source','datagen','real_evaluation'):
+ engine=QComboBox();engine.addItems(['isaaclab','mujoco'])
+ if stage=='source':
+    settings=SourceSettings('/no/worker',workspace,engine)
+    settings.scenes_loaded({'ok':True,'result':{'scenes':[{'name':'Work Bench','project':project}],'revisions':rows}})
+ else:
+    settings=PipelineSettings(stage,'/no/worker',workspace,engine)
+    settings.query_operation='scenes';settings.received({'ok':True,'result':{'scenes':rows}})
+ settings.scene.setCurrentIndex(1)
+ assert settings.revision.currentData()=='new'
+ assert settings.revision.currentText()=='new · MuJoCo / Isaac'
+ settings.revision.setCurrentIndex(1)
+ assert settings.revision.currentData()=='old'
+ if stage!='real_evaluation':
+    assert 'Isaac 실행 준비 안 됨' in settings.revision_note.text()
+    engine.setCurrentText('mujoco')
+    assert settings.revision_note.text()=='MuJoCo'
+ target=workspace/'saved'/f'{stage}.yaml';calls=[];settings.apply_requested.connect(calls.append)
+ QFileDialog.getSaveFileName=lambda *a,**kw:(str(target),'')
+ settings.save_and_apply()
+ data=yaml.safe_load(target.read_text())
+ assert calls==[target] and data['inputs']['scene']==project and data['inputs']['scene_revision']=='old'
+ settings.close()
+''',tmp_path)
+
+@pytest.mark.parametrize('stage',['annotation','datagen','simulation_evaluation'])
+def test_yaml_engine_edit_then_scene_selection_uses_the_edited_engine(tmp_path,stage):
+    pipeline_selection_sync_qt('''
+import sys
+from pathlib import Path
+from PyQt6.QtWidgets import QApplication
+from robot_learning_workbench.ui.workflow import WorkflowPage
+app=QApplication([]);root=Path(sys.argv[1])
+p=WorkflowPage(STAGE,'/no/worker','modules');s=p.settings
+row={'name':'Scene','revision':'r1','project':str(root/'project'),'scene':str(root/'project/export/scene.json'),
+     'engines':['isaac','mujoco'],'engine_config':{'isaac':str(root/'isaac.json'),'mujoco':str(root/'mujoco.json')}}
+s.query_operation='scenes';s.received({'ok':True,'result':{'scenes':[row]}})
+for engine,key in (('isaaclab','isaac'),('mujoco','mujoco')):
+ text=p.editor.text.toPlainText().replace('engine: '+p.engine.currentText(),'engine: '+engine)
+ text+='\\n# Preserve typed comments and formatting\\n'
+ version=s.version;p.ready={'old':'plan'};p.editor.text.setPlainText(text)
+ assert p.engine.currentText()==engine,(engine,p.engine.currentText())
+ assert p.editor.text.toPlainText()==text and s.version==version+1
+ assert p.ready is None and p.editor.dirty and not p.start_button.isEnabled()
+ s.scene.setCurrentIndex(0);s.scene.setCurrentIndex(1)
+ inputs=p.editor.data()['inputs']
+ if p.stage=='datagen':
+  assert 'engine_config' not in inputs  # Annotation supplies the actual physics.
+ else:
+  assert inputs['engine_config']==row['engine_config'][key]
+ assert p.editor.data()['engine']==engine
+assert not any(n in sys.modules for n in ('mujoco','isaaclab','torch','serial'))
+p.timer.stop();p.close()
+'''.replace('STAGE',repr(stage)),tmp_path)
+
+def test_yaml_scene_changes_show_exact_revision_or_external_path_without_rewriting(tmp_path):
+    pipeline_selection_sync_qt('''
+import sys,yaml
+from pathlib import Path
+from PyQt6.QtCore import Qt
+from PyQt6.QtWidgets import QApplication
+from robot_learning_workbench.ui.workflow import WorkflowPage
+app=QApplication([]);root=Path(sys.argv[1]);p=WorkflowPage('datagen','/no/worker','modules');s=p.settings
+script=root/'script.yaml';script.write_text(yaml.safe_dump(p.editor.data()));p.editor.load(script)
+rows=[{'name':'Scene','revision':rev,'project':str(root/'project'),'scene':str(root/rev/'scene.json'),'engines':['mujoco'],'engine_config':{}}for rev in ('old','new')]
+s.query_operation='scenes';s.received({'ok':True,'result':{'scenes':rows}})
+for value,index,revision in (('./old/scene.json',1,'old'),('./new/scene.json',1,'new'),('./outside/scene.json',0,None),('',0,None)):
+ data=p.editor.data();data['inputs']['scene']=value
+ text=yaml.safe_dump(data,sort_keys=False)+'# retain this comment\\n';p.editor.text.setPlainText(text)
+ assert s.scene.currentIndex()==index
+ assert s.revision.currentData()==revision
+ if value and index==0:
+  assert str(root/'outside/scene.json')==s.scene.itemData(0,Qt.ItemDataRole.ToolTipRole)
+  assert 'outside' in s.scene.currentText()
+ if not value:assert s.scene.currentText()=='Scene 선택'
+ assert p.editor.text.toPlainText()==text
+assert script.read_text()!=p.editor.text.toPlainText()
+p.timer.stop();p.close()
+''',tmp_path)
+
+def test_invalid_yaml_clears_stale_choices_and_recovers_without_overwriting(tmp_path):
+    pipeline_selection_sync_qt('''
+import sys,yaml
+from pathlib import Path
+from PyQt6.QtWidgets import QApplication
+from robot_learning_workbench.ui.workflow import WorkflowPage
+app=QApplication([]);root=Path(sys.argv[1]);p=WorkflowPage('annotation','/no/worker','modules');s=p.settings
+row={'name':'Scene','revision':'r','project':str(root),'scene':str(root/'scene.json'),'engines':['mujoco'],'engine_config':{}}
+s.query_operation='scenes';s.received({'ok':True,'result':{'scenes':[row]}})
+good=p.editor.data();good['inputs']['scene']=row['scene'];original=yaml.safe_dump(good)
+for broken in ('inputs: [','engine: {bad: value}\\n','engine: unsupported\\n','inputs: {}\\n'):
+ p.editor.text.setPlainText(original);assert s.scene.currentIndex()==1
+ p.editor.text.setPlainText(broken)
+ assert p.engine.currentIndex()==-1 and s.scene.currentIndex()==0
+ assert p.editor.text.toPlainText()==broken and not p.start_button.isEnabled()
+ if 'unsupported' in broken:
+  s.scene.setCurrentIndex(1)
+  assert p.editor.text.toPlainText()==broken,'Scene selection assumed MuJoCo for invalid YAML engine'
+ p.editor.text.setPlainText(original)
+ assert p.engine.currentText()=='mujoco' and s.scene.currentIndex()==1
+ assert p.editor.text.toPlainText()==original
+p.timer.stop();p.close()
+''',tmp_path)
+
+@pytest.mark.parametrize('stage',['datagen','simulation_evaluation'])
+def test_engine_dropdown_still_updates_yaml_and_registered_scene_config(tmp_path,stage):
+    pipeline_selection_sync_qt('''
+import sys
+from pathlib import Path
+from PyQt6.QtWidgets import QApplication
+from robot_learning_workbench.ui.workflow import WorkflowPage
+app=QApplication([]);root=Path(sys.argv[1]);p=WorkflowPage(STAGE,'/no/worker','modules');s=p.settings
+row={'name':'Scene','revision':'r','project':str(root),'scene':str(root/'scene.json'),'engines':['mujoco','isaac'],
+     'engine_config':{'mujoco':str(root/'mj.json'),'isaac':str(root/'is.json')}}
+s.query_operation='scenes';s.received({'ok':True,'result':{'scenes':[row]}});s.scene.setCurrentIndex(1)
+for engine,key in (('isaaclab','isaac'),('mujoco','mujoco')):
+ p.engine.setCurrentText(engine)
+ assert p.editor.data()['engine']==engine
+ inputs=p.editor.data()['inputs']
+ if p.stage=='datagen':
+  assert 'engine_config' not in inputs
+ else:
+  assert inputs['engine_config']==row['engine_config'][key]
+ assert s.scene.currentIndex()==1
+p.timer.stop();p.close()
+'''.replace('STAGE',repr(stage)),tmp_path)
+
+
+# Policy paths
+
+ROOT=Path(__file__).resolve().parents[2]
+
+MODEL=official_checkpoint(ROOT/'docs/evidence/architecture-completion/final-workspace/policy/act-resume/checkpoints/000004')
+
+def test_qt_script_selector_keeps_root_and_leaf_without_backend_imports(tmp_path):
+    from test_qt_shell import UI
+    code='''
+import sys
+from pathlib import Path
+from PyQt6.QtWidgets import QApplication,QFileDialog
+from robot_learning_workbench.ui.workflow import WorkflowPage
+app=QApplication([]);p=WorkflowPage('offline_validation',sys.executable,'modules');p.editor.path=Path(sys.argv[1])/'r.yaml'
+for path in (Path(sys.argv[2]),Path(sys.argv[2])/'pretrained_model'):
+ QFileDialog.getExistingDirectory=lambda *a,**kw:str(path)
+ p.settings.choose_input('policy')
+ assert p.editor.data()['inputs']['policy']==str(path)
+ assert p.settings.selectors['policy'].toolTip()==str(path)
+assert not any(n in sys.modules for n in ('torch','lerobot','mujoco','isaaclab'))
+p.timer.stop();p.close()
+'''
+    result=subprocess.run([UI,'-B','-c',code,str(tmp_path),str(MODEL)],env=dict(os.environ,QT_QPA_PLATFORM='offscreen'),capture_output=True,text=True)
+    assert result.returncode==0,result.stderr
+
+
+# Step command conflicts
+
+def test_qt_step_pending_waits_for_matching_terminal_ack(tmp_path):
+    qt('''
+import sys,json
+from pathlib import Path
+from types import SimpleNamespace as NS
+from unittest.mock import patch
+from PyQt6.QtWidgets import QApplication
+from robot_learning_workbench.ui.workflow import WorkflowPage
+from robot_learning_workbench import run
+app=QApplication([]);root=Path(sys.argv[1]);folder=root/'run';folder.mkdir();(folder/'commands').mkdir()
+(folder/'run.json').write_text(json.dumps(dict(run_id='run',request_id='request',status='running',phase='running',stage='annotation')))
+p=WorkflowPage('annotation','/no/worker','modules');p.timer.stop()
+p.handle=dict(run_id='run',request_id='request',run_dir=str(folder),output_path=str(root/'out'))
+p.context={'episode_id':'one','env_index':0,'tick':1};sent=[]
+def send(h,c):sent.append(c);return NS(status='accepted')
+with patch.object(run,'send_command',side_effect=send):
+ p.poll();p.command('step');p.command('step')
+ assert len(sent)==1 and not p.commands['step'].isEnabled()
+ cid=sent[0]['command_id']
+ def ack(id_,status):
+  with patch.object(run,'read_events',return_value=NS(items=[{'kind':'command_ack','payload':dict(command_id=id_,status=status)}],next_seq=1)):p.poll()
+ ack('unrelated','completed');assert not p.commands['step'].isEnabled()
+ ack(cid,'accepted');assert not p.commands['step'].isEnabled()
+ ack(cid,'rejected');assert p.commands['step'].isEnabled()
+ p.command('step');assert len(sent)==2
+ ack(sent[-1]['command_id'],'completed');assert p.commands['step'].isEnabled()
+ p.cancel_run();assert not p.commands['step'].isEnabled()or p.stop_requested
+p.close()
+''',tmp_path)
+
+
+# Ui contracts
+
+def test_live_source_and_observe_only_controls_are_distinct(tmp_path):
+    import subprocess,os
+    from test_qt_shell import UI
+    code='''
+from pathlib import Path
+import sys
+from PyQt6.QtWidgets import QApplication
+from robot_learning_workbench.ui.workflow import WorkflowPage
+from robot_learning_workbench.ui.source_page import SourcePage
+app=QApplication([])
+p=SourcePage(sys.executable,'modules',Path(sys.argv[1]))
+assert p.editor.data()['stage']=='source'
+assert {'save','discard'}<=set(p.commands)
+q=WorkflowPage('real_evaluation',sys.executable,'modules')
+for page in (p,q):page.timer.stop();page.close()
+'''
+    result=subprocess.run([UI,'-B','-c',code,str(tmp_path)],env=dict(os.environ,QT_QPA_PLATFORM='offscreen'),capture_output=True,text=True)
+    assert result.returncode==0,result.stderr
+
+_MANUAL_ANNOTATION_QT = '''
+import json
+import sys
+from pathlib import Path
+
+from PyQt6.QtWidgets import QApplication
+from robot_learning_workbench import run
+from robot_learning_workbench.commands import control_commands, step_completed
+from robot_learning_workbench.ui.workflow import WorkflowPage
+
+app = QApplication([])
+folder = Path(sys.argv[1]) / 'run'
+for name in ('acks', 'commands'):
+    (folder / name).mkdir(parents=True)
+(folder / 'run.json').write_text(json.dumps({'run_id': folder.name, 'request_id': 'request',
+                                           'stage': 'annotation', 'status': 'running', 'phase': 'running'}))
+page = WorkflowPage('annotation', sys.executable, 'modules')
+page.timer.stop()
+page.sync_execution({'engine': 'mujoco', 'execution': {'mode': 'manual', 'env_num': 2}})
+page.handle = {'run_id': folder.name, 'request_id': 'request', 'run_dir': str(folder),
+               'output_path': str(folder.parent / 'out')}
+page.context = {}
+state = {'seq': 0, 'context': {}, 'seen_commands': set(), 'command_seq': 0}
+control = {'steps': 0, 'paused': False, 'cancelled': False, 'marks': []}
+
+def emit(event):
+    run._stage_event(folder, state, event)
+
+def frame(env, episode, tick):
+    emit({'kind': 'status', 'payload': {'episode_id': episode, 'env_index': env,
+                                        'tick': tick, 'progress': {'frames': tick}}})
+
+def drain(tick):
+    commands = run._poll_commands(folder, state, 'annotation')
+    control_commands(commands, control, emit, tick=tick, episode_id='episode-a', env_index=0)
+    return commands
+'''
+
+def test_qt_annotation_pause_and_resume_preserve_latest_frame_context(tmp_path):
+
+    qt(_MANUAL_ANNOTATION_QT + '''
+emit({'kind': 'status', 'payload': {'progress': {'summary': {'total_episodes': 3}, 'per_env': []}}})
+frame(0, 'episode-a', 7)
+page.poll()
+for kind, paused in [('pause', True), ('resume', False)]:
+    page.commands[kind].click()
+    command, = drain(7)
+    assert command['episode_id'] == 'episode-a' and command['env_index'] == 0
+    assert control['paused'] is paused
+    published = run.read_events(folder).items[-1]
+    assert published['kind'] == 'status' and 'tick' not in published['payload']
+    page.poll()
+    assert (page.context.get('episode_id'), page.context.get('env_index'), page.context.get('tick')) == ('episode-a', 0, 7), page.context
+page.close()
+''', tmp_path)
+
+def test_qt_annotation_marks_the_stepped_frame_without_waiting_for_telemetry(tmp_path):
+
+    qt(_MANUAL_ANNOTATION_QT + '''
+frame(0, 'episode-a', 7)
+frame(1, 'episode-b', 3)
+page.mark_frame.setValue(8)
+page.poll()
+assert not page.commands['mark'].isEnabled()
+page.commands['step'].click()
+step, = drain(7)
+assert step['episode_id'] == 'episode-a' and step['env_index'] == 0
+
+# Exercise the UI ACK path even when the next telemetry event has not arrived.
+page.preview_env.setValue(1)
+step_completed(control, emit, 8)
+page.poll()
+assert page.pending_step_id is None
+assert not page.commands['mark'].isEnabled(), 'A step ACK belongs to the environment that requested it'
+page.preview_env.setValue(0)
+page.poll()
+assert page.commands['mark'].isEnabled(), page.log.toPlainText()
+page.commands['mark'].click()
+mark, = drain(8)
+assert mark['episode_id'] == 'episode-a' and mark['env_index'] == 0
+assert control['event_marks'] == {'grasp': 8}
+
+# Completion for the prior episode cannot make its frame markable in the new one.
+page.commands['step'].click()
+next_step, = drain(8)
+assert next_step['episode_id'] == 'episode-a'
+frame(0, 'episode-c', 1)
+step_completed(control, emit, 9)
+page.poll()
+assert page.pending_step_id is None
+assert page.context['episode_id'] == 'episode-c' and page.context['tick'] == 1
+assert not page.commands['mark'].isEnabled()
+page.close()
+''', tmp_path)
+
+
+# Ui restoration
+
+def ui_restoration_qt(script,tmp_path):
+    result=subprocess.run([UI,'-B','-c',script,str(tmp_path)],env=dict(os.environ,QT_QPA_PLATFORM='offscreen'),capture_output=True,text=True)
+    assert result.returncode==0,result.stdout+result.stderr
+
+def test_source_shortcuts_target_existing_r03_commands_and_keep_script_dirty(tmp_path):
+    ui_restoration_qt('''
+from pathlib import Path
+import sys
+from PyQt6.QtWidgets import QApplication,QFileDialog
+from PyQt6.QtTest import QTest
+from PyQt6.QtCore import Qt
+from robot_learning_workbench.ui.source_page import SourcePage
+app=QApplication([]);root=Path(sys.argv[1]);p=SourcePage('/no/worker','modules',root);p.show();app.processEvents()
+seen=[];p.command=lambda kind:seen.append(kind)
+p.commands['save'].setEnabled(True);p.commands['discard'].setEnabled(True)
+p.viewer.setFocus();QTest.keyClick(p.viewer,Qt.Key.Key_Right);QTest.keyClick(p.viewer,Qt.Key.Key_Left)
+assert seen==['save','discard']
+p.settings.yaml_button.click();app.processEvents();dialog=p.settings.yaml_dialog
+assert dialog.isVisible()and p.editor.window() is dialog and p.settings.layout().indexOf(p.editor)==-1
+document=p.editor.text.document();header,body=p.editor.text.toPlainText().split('schema_version:',1)
+assert header.startswith('# Source Demo 사용 안내') and 'resume' in header
+assert 'scene.json' in header and 'red_block' in header
+assert 'placement.fixed_xy' in header and 'placement.random_workspace' in header
+assert '#' not in body
+comment=document.firstBlock().layout().formats()[0].format.foreground().color()
+key=document.findBlockByLineNumber(header.count('\\n')).layout().formats()[0].format.foreground().color()
+assert comment!=key
+p.editor.text.setPlainText(p.editor.text.toPlainText().replace('num_episodes: 10','num_episodes: 3'))
+dialog.close();p.settings.yaml_button.click();app.processEvents()
+assert dialog.isVisible()and p.editor.data()['execution']['num_episodes']==3
+dialog.close()
+assert p.editor.dirty and not p.start_button.isEnabled()
+p.settings.update_choice('single_task','Pick up the red block.')
+p.settings.update_choice('scene',str(root/'my-scene'))
+p.settings.joint_correction.setChecked(False)
+assert p.editor.text.toPlainText().startswith(header)
+target=root/'scripts'/'source'/'custom.yaml';requests=[];parents=[]
+p.job.start=lambda operation,**kw:requests.append((operation,kw))
+QFileDialog.getSaveFileName=lambda parent,*args: (parents.append(parent) or str(target),'')
+p.settings.yaml_button.click();dialog.save_button.click()
+assert parents==[dialog] and not dialog.isVisible()
+assert requests==[('prepare',{'path':str(target),'modules':'modules'})]
+assert not p.editor.dirty and 'num_episodes: 3' in target.read_text()
+p.timer.stop();p.close()
+''',tmp_path)
+    from robot_learning_workbench.recipe import read_recipe
+    doc = read_recipe(tmp_path/'scripts'/'source'/'custom.yaml')
+    assert doc.spec.execution['num_episodes'] == 3
+    assert doc.spec.execution['device_effective_enabled'] is False
+
+def test_source_recipe_guide_refreshes_saved_comments_without_editing_file(tmp_path):
+    ui_restoration_qt('''
+from pathlib import Path
+import sys
+import yaml
+from PyQt6.QtWidgets import QApplication
+from robot_learning_workbench.ui.jobs import BackendJob
+from robot_learning_workbench.ui.source_page import SourcePage
+from robot_learning_workbench.ui.source_settings import SOURCE_RECIPE_GUIDE
+BackendJob.start=lambda *args,**kwargs:None
+app=QApplication([]);root=Path(sys.argv[1]);page=SourcePage('/no/worker','modules',root)
+current=page.settings.default_script()
+_,body=current.split('schema_version:',1)
+old_guide=SOURCE_RECIPE_GUIDE.split('# schema_version과 stage는',1)[0]
+old_guide+='# schema_version, stage, objects, functions는 기본값으로 둡니다.\\n\\n'
+body='# 나의 배치 메모\\nschema_version:'+body
+for name,header in (('legacy',old_guide),('plain',''),('current',SOURCE_RECIPE_GUIDE)):
+    path=root/(name+'.yaml')
+    original=header+body
+    path.write_text(original)
+    page.settings.load_script(path)
+    displayed=page.editor.text.toPlainText()
+    assert displayed==SOURCE_RECIPE_GUIDE+body,name
+    assert displayed.count('# Source Demo 사용 안내')==1
+    assert page.editor.data()==yaml.safe_load(original)
+    assert not page.editor.dirty and path.read_text()==original
+page.timer.stop();page.close()
+''',tmp_path)
+
+def test_source_voice_follows_worker_reset_retry_and_durable_save(tmp_path):
+    ui_restoration_qt('''
+from pathlib import Path
+import sys
+from PyQt6.QtWidgets import QApplication
+from robot_learning_workbench.ui.jobs import BackendJob
+from robot_learning_workbench.ui.source_page import SourcePage
+BackendJob.start=lambda *args,**kwargs:None
+app=QApplication([]);page=SourcePage('/no/worker','modules',Path(sys.argv[1]))
+heard=[]
+page.speak_source=heard.append
+page.editor.path=Path('source.yaml')
+page.client.running=True
+def event(kind,**payload):page.received({'kind':kind,'payload':payload})
+def phase(name,number):
+    event('status',progress={'source_phase':name,'source_episode_number':number})
+phase('resetting',4)
+assert '초기화 중' in page.progress_text.text()
+phase('recording',4)
+for tick in range(1,5):event('status',episode_id='source-8',env_index=0,tick=tick)
+page.client.send=lambda *args,**kwargs:'discard-id'
+page.command('discard')
+event('command_ack',command_id='discard-id',status='completed',applied_tick=4)
+assert heard==['Resetting.','Episode 4.']
+phase('discarded',4);phase('resetting',4);phase('recording',4)
+event('status',episode_id='source-9',env_index=0,tick=1)
+page.client.send=lambda *args,**kwargs:'save-id'
+page.command('save')
+event('command_ack',command_id='save-id',status='completed',applied_tick=1)
+assert heard[-1]=='Episode 4.'
+event('episode_committed',episode_id='source-9')
+event('episode_committed',episode_id='source-9')
+phase('resetting',5);phase('recording',5)
+assert heard==['Resetting.','Episode 4.','Discarded.',
+               'Resetting.','Episode 4.','Saved.',
+               'Resetting.','Episode 5.']
+page.pending_commands.add('rejected-id')
+event('command_ack',command_id='rejected-id',status='rejected',reason='test')
+assert heard[-1]=='Rejected.'
+page.client.cancel_requested=True
+phase('resetting',6)
+assert heard[-1]=='Rejected.'
+page.timer.stop();page.close()
+''',tmp_path)
+
+def test_prepare_response_cannot_override_edits_made_during_check(tmp_path):
+    ui_restoration_qt('''
+from pathlib import Path
+import sys,hashlib
+from PyQt6.QtWidgets import QApplication
+from robot_learning_workbench.ui.workflow import WorkflowPage
+app=QApplication([]);root=Path(sys.argv[1]);r=root/'r.yaml';r.write_text('schema_version: 1\\nstage: datagen\\nengine: mujoco\\ninputs: {}\\nexecution: {num_episodes: 1}\\noutput: {directory: data}\\n')
+p=WorkflowPage('datagen','/no/worker','modules');p.job.start=lambda *a,**k:None;p.settings.load_script(r);p.operation='prepare';p.busy=True
+sha=hashlib.sha256(r.read_bytes()).hexdigest();p.editor.text.appendPlainText('# edit while preparing')
+p.job_finished({'ok':True,'result':{'runnable':True,'state':'runtime_ready','reason':'ready','recipe_sha256':sha,'prepared_sha256':'old-check'}})
+assert p.ready is None and not p.start_button.isEnabled() and p.editor.dirty
+p.settings.load_script(r);r.unlink();p.operation='prepare'
+p.job_finished({'ok':True,'result':{'runnable':True,'state':'runtime_ready','reason':'ready','recipe_sha256':sha,'prepared_sha256':'old-check'}})
+assert p.ready is None and not p.start_button.isEnabled() and ('Recipe'in p.state.text()or 'r.yaml'in p.state.text())
+p.timer.stop();p.close()
+''',tmp_path)
+
+def test_source_preview_and_training_primary_settings_match_original_priorities(tmp_path):
+    ui_restoration_qt('''
+from pathlib import Path
+import sys
+from PyQt6.QtWidgets import QApplication
+from robot_learning_workbench.ui.app import Window
+app=QApplication([]);root=Path(sys.argv[1]);w=Window('/no/worker',root/'modules',root/'space');w.resize(1320,900);w.show();w.tabs.setCurrentIndex(2);w.navigation.setCurrentRow(w.page_rows['Source Demo']);app.processEvents()
+p=w.workflows['source'];assert p.previews['side'].height()>=250
+w.navigation.setCurrentRow(w.page_rows['모델 학습']);app.processEvents();t=w.workflows['train']
+assert not t.editor.isVisible()and t.settings.selectors['training_config'].isVisible()
+assert not hasattr(t,'training_settings')
+w.close();app.processEvents()
+''',tmp_path)
+
+
+# Worker exit integration
+
+@pytest.mark.parametrize('code', [0, 7])
+def test_actual_producer_exit_backend_and_qt_display_agree(tmp_path, monkeypatch, code):
+    handle, _ = claim_without_spawn(tmp_path, monkeypatch)
+    (tmp_path / 'handle.json').write_text(json.dumps(run._plain(handle)))
+    producer = tmp_path / 'producer.py'
+    producer.write_text('''import sys
+from pathlib import Path
+from robot_learning_workbench import run
+from robot_learning_workbench.data import native
+sys.path.insert(0,TESTS)
+from test_native_dataset import episode
+from test_native_dataset import execution
+request=run.load_worker_request(Path(sys.argv[1]))
+def publish(plan,*,events,commands):
+    with native.NativeRun(plan.output_path,execution()) as writer:
+        segment=writer.segment('published')
+        segment.write_episode(episode(),episode_id='kept')
+        segment.commit()
+    return run.StageResult('completed',(str(plan.output_path),),completed_episodes=1,
+                           attempt_summary={'latest':{'success':False},'successes':0,'failures':1})
+result=run.execute(request,_runner=publish)
+assert result.status=='completed',result
+(request.run_dir/'producer-ready').touch()
+sys.stdin.read()
+raise SystemExit(EXIT)
+'''.replace('TESTS', repr(str(Path(__file__).parent))).replace('EXIT', str(code)))
+    pipeline_selection_sync_qt('''
+import hashlib,json,subprocess,sys,threading,time
+from dataclasses import asdict
+from pathlib import Path
+from PyQt6.QtWidgets import QApplication
+from robot_learning_workbench import run
+from robot_learning_workbench.ui.workflow import WorkflowPage
+from robot_learning_workbench.ui.session_client import SessionClient
+from robot_learning_workbench.ui.operations import run_outcome
+app=QApplication([]);root=Path(sys.argv[1]);handle=json.loads((root/'handle.json').read_text());folder=Path(handle['run_dir'])
+child=subprocess.Popen([BACKEND,'-B',str(root/'producer.py'),str(folder)],stdin=subprocess.PIPE)
+monitor=threading.Thread(target=run._monitor,args=(child,folder));monitor.start()
+p=WorkflowPage('offline_validation','/no/worker','modules');p.timer.stop()
+client=SessionClient('/no/worker','modules');client.timer.stop();errors=[];terminal=[]
+client.error.connect(errors.append);client.terminal.connect(terminal.append)
+try:
+ deadline=time.monotonic()+15
+ while not (folder/'producer-ready').exists():
+  assert time.monotonic()<deadline and child.poll() is None
+  time.sleep(.02)
+ original={str(f.relative_to(root/'output')):hashlib.sha256(f.read_bytes()).hexdigest()for f in(root/'output').rglob('*')if f.is_file()}
+ before=run.read_status(folder);assert before.status=='completed'and before.exit_code is None
+ p.handle={**handle,'output_path':str(root/'output')};p.poll();before_text=p.state.text()
+ assert '종료 미확인'in before_text
+ client.handle=handle;client.running=True;client.stage='train';client.poll()
+ assert terminal==['completed']and not client.active()and not errors
+ child.stdin.close();monitor.join(timeout=10);assert not monitor.is_alive()
+ state=run.read_status(folder);assert child.returncode==CODE and state.exit_code==CODE
+ backend=subprocess.run([BACKEND,'-B','-m','robot_learning_workbench.cli','status',str(folder)],capture_output=True,text=True,timeout=10)
+ assert backend.returncode==0,backend.stderr
+ backend_state=json.loads(backend.stdout);assert backend_state['exit_code']==CODE and backend_state['status']=='completed'
+ outcome=run_outcome({**json.loads((folder/'run.json').read_text()),**asdict(state)})
+ assert outcome['worker_finished']and outcome['process_finished']and outcome['exit_code']==CODE
+ assert outcome['task_success']is False and outcome['successes']==0
+ p.poll();after_text=p.state.text()
+ client.poll();client.poll()
+ assert len(errors)==int(bool(CODE))and (not CODE or str(CODE)in errors[0])
+ assert terminal==['completed']  # Exit diagnostics do not re-publish the task result.
+ assert 'exit '+str(CODE)in after_text and ('비정상 종료'in after_text)==bool(CODE)
+ assert 'Task 성공 0 / 실패 1'in after_text
+ assert {str(f.relative_to(root/'output')):hashlib.sha256(f.read_bytes()).hexdigest()for f in(root/'output').rglob('*')if f.is_file()}==original
+ assert json.loads((folder/'process_exit.json').read_text())['pid']==json.loads((folder/'run.json').read_text())['worker_identity']['pid']
+ (root/'ui-backend.json').write_text(json.dumps({'before':before_text,'after':after_text,'backend':backend_state,'actual_returncode':child.returncode},ensure_ascii=False))
+finally:
+ if child.poll() is None:
+  if not child.stdin.closed:child.stdin.close()
+  child.wait(timeout=10)
+ monitor.join(timeout=10);p.close()
+'''.replace('BACKEND', repr(sys.executable)).replace('CODE', str(code)), tmp_path)
+    from robot_learning_workbench.data import native
+    catalog = native.load_catalog(tmp_path / 'output')
+    assert len(catalog.episodes) == 1 and catalog.episodes[0].episode_id == 'kept'
+    assert native.read_array(catalog.episodes[0], 'actions').shape == (3, 7)
+
+
+# Workflow lifecycle
+
+def test_training_loss_uses_only_the_current_runs_official_log(tmp_path):
+    pipeline_selection_sync_qt('''
+import json,sys
+from pathlib import Path
+from PyQt6.QtWidgets import QApplication
+from robot_learning_workbench.ui.workflow import WorkflowPage
+
+app=QApplication([]);root=Path(sys.argv[1]);page=WorkflowPage('train','/no/worker','modules');page.timer.stop()
+for name,text in [('old','step:200 loss:0.05\\nstep:400 loss:0.02\\n'),('new','step:200 loss:6.29\\n')]:
+    output=root/name
+    output.with_suffix('.official.log').write_text(text)
+    output.with_suffix('.training-intent.json').write_text(json.dumps({'config': {'log_freq': 200}}))
+    page.operation='start'
+    page.job_finished({'ok': True, 'result': {'run_dir': str(root/(name+'-run')), 'output_path': str(output)}})
+    page.show_loss()
+    expected=([0.05,0.02] if name=='old' else [6.29])
+    assert [point['loss'] for point in page.loss_chart.points]==expected
+assert not page.loss_chart.grab().isNull()
+''',tmp_path)
+
+@pytest.mark.parametrize('previous',[False,True])
+def test_stop_during_start_targets_only_the_late_new_run(tmp_path,previous):
+    pipeline_selection_sync_qt('''
+import json,sys
+from pathlib import Path
+from PyQt6.QtWidgets import QApplication
+from robot_learning_workbench.ui.workflow import WorkflowPage
+app=QApplication([]);root=Path(sys.argv[1]);p=WorkflowPage('offline_validation','/no/worker','modules');p.timer.stop()
+def run(name,status):
+ folder=root/name;folder.mkdir();(folder/'commands').mkdir()
+ handle={'run_id':name,'request_id':name+'-request','run_dir':str(folder),'output_path':str(root/(name+'-output'))}
+ (folder/'run.json').write_text(json.dumps(dict(stage='offline_validation',status=status,phase='running',request_id=handle['request_id'],run_id=name,completed_episodes=0)))
+ return handle
+old=run('previous','completed');new=run('new','running')
+if PREVIOUS:p.handle=old
+p.operation='start';p.busy=True;p.buttons()
+p.cancel_button.click();p.poll()
+assert not list((root/'previous/commands').glob('*.json'))
+assert '취소'in p.state.text()or '중단'in p.state.text()
+p.job_finished({'ok':True,'result':new})
+commands=list((root/'new/commands').glob('*.json'))
+assert len(commands)==1 and json.loads(commands[0].read_text())['payload']['kind']=='cancel'
+assert not list((root/'previous/commands').glob('*.json'))
+assert '취소'in p.state.text()or '중단'in p.state.text()
+p.cancel_run();assert len(list((root/'new/commands').glob('*.json')))==1
+p.poll();assert '중단'in p.state.text()and not p.cancel_button.isEnabled()
+data=json.loads((root/'new/run.json').read_text());data.update(status='cancelled',phase='terminal');(root/'new/run.json').write_text(json.dumps(data))
+p.poll();assert not p.active()and not p.cancel_button.isEnabled()
+p.close()
+'''.replace('PREVIOUS',repr(previous)),tmp_path)
+
+def test_failed_start_releases_pending_stop_without_a_phantom_run(tmp_path):
+    pipeline_selection_sync_qt('''
+import sys
+from pathlib import Path
+from PyQt6.QtWidgets import QApplication
+from robot_learning_workbench.ui.workflow import WorkflowPage
+app=QApplication([]);p=WorkflowPage('offline_validation','/no/worker','modules');p.timer.stop()
+p.operation='start';p.busy=True;p.cancel_run()
+p.job_finished({'ok':False,'error':{'message':'start failed'}})
+assert p.handle is None and not p.active()and not p.cancel_button.isEnabled()
+assert p.operation is None and 'start failed'in p.state.text()
+p.close()
+''',tmp_path)
+
+def test_cancel_delivery_retry_reuses_the_same_command_id(tmp_path):
+    pipeline_selection_sync_qt('''
+import sys,json
+from pathlib import Path
+from unittest.mock import patch
+from PyQt6.QtWidgets import QApplication
+from robot_learning_workbench.ui.workflow import WorkflowPage
+from robot_learning_workbench import run
+app=QApplication([]);root=Path(sys.argv[1]);folder=root/'run';folder.mkdir();(folder/'commands').mkdir()
+(folder/'run.json').write_text(json.dumps(dict(run_id='run',request_id='request',status='running',phase='running')))
+p=WorkflowPage('offline_validation','/no/worker','modules');p.timer.stop();p.handle={'run_id':'run','request_id':'request','run_dir':str(folder),'output_path':str(root/'output')}
+send=run.send_command;ids=[]
+def controlled(handle,command):
+ ids.append(command['command_id'])
+ if len(ids)==1:raise OSError('controlled write error')
+ return send(handle,command)
+with patch.object(run,'send_command',side_effect=controlled):
+ p.cancel_run();assert p.cancel_button.isEnabled()and '전달 실패'in p.state.text()
+ p.cancel_run();assert not p.cancel_button.isEnabled()
+assert len(ids)==2 and ids[0]==ids[1]and len(list((folder/'commands').glob('*.json')))==1
+p.close()
+''',tmp_path)
+
+def test_new_start_discards_previous_terminal_handle_before_waiting(tmp_path):
+    pipeline_selection_sync_qt('''
+import sys,json,yaml
+from pathlib import Path
+from PyQt6.QtWidgets import QApplication
+from robot_learning_workbench.ui.workflow import WorkflowPage
+app=QApplication([]);root=Path(sys.argv[1]);p=WorkflowPage('offline_validation','/no/worker','modules');p.timer.stop()
+folder=root/'old';folder.mkdir();(folder/'run.json').write_text(json.dumps(dict(status='completed',phase='terminal',request_id='old-request')))
+p.handle={'run_id':'old','request_id':'old-request','run_dir':str(folder),'output_path':str(root/'old-output')}
+script=root/'r.yaml';script.write_text(yaml.safe_dump(p.editor.data()));p.editor.load(script);p.ready={'recipe_sha256':'sha','prepared_sha256':'plan'}
+requests=[];p.job.start=lambda op,**kw:requests.append((op,kw));p.start_run()
+assert p.handle is None and p.operation=='start'and p.active()and requests[-1][0]=='start'
+p.cancel_run();p.job_finished({'ok':False,'error':{'message':'controlled start failure'}});p.close()
+''',tmp_path)
+
+def test_window_close_remembers_stop_before_a_handle_exists(tmp_path):
+    pipeline_selection_sync_qt('''
+from types import SimpleNamespace
+from unittest.mock import Mock
+from PyQt6.QtWidgets import QApplication, QMainWindow, QWidget
+from robot_learning_workbench.ui.workflow import WorkflowPage
+from robot_learning_workbench.ui.app import Window
+app=QApplication([]);p=WorkflowPage('offline_validation','/no/worker','modules');p.timer.stop()
+p.operation='start';p.busy=True
+capture=SimpleNamespace(active=lambda:False,after_materials_save=None)
+owner = QMainWindow()
+owner.setCentralWidget(QWidget())
+owner.workflows = {'validation': p}
+owner.sessions = {'capture': capture, 'real_sim': SimpleNamespace(active=lambda: False, catalog_timer=Mock())}
+owner.curation = SimpleNamespace(close_review=Mock())
+owner.closing = False
+owner.close_timeout_s = Window.close_timeout_s
+owner.close_timer = Mock()
+owner.wait_to_close = Window.wait_to_close.__get__(owner)
+event = Mock()
+Window.closeEvent(owner, event)
+event.ignore.assert_called_once()
+owner.close_timer.start.assert_called_once_with(100)
+assert p.stop_requested and p.handle is None
+p.job_finished({'ok':False,'error':{'message':'controlled failure'}});p.close()
+''',tmp_path)
+
+@pytest.mark.parametrize('snapshot',[True,False])
+def test_reopen_restores_saved_manual_vector_settings_without_start_or_source_write(tmp_path,snapshot):
+    pipeline_selection_sync_qt('''
+import sys,json,yaml,hashlib
+from pathlib import Path
+from PyQt6.QtWidgets import QApplication,QFileDialog
+from robot_learning_workbench.ui.workflow import WorkflowPage
+from robot_learning_workbench.run import StartRequest,WorkerRequest,_plain
+app=QApplication([]);root=Path(sys.argv[1]);p=WorkflowPage('annotation','/no/worker','modules');p.timer.stop()
+data=dict(schema_version=1,stage='annotation',engine='isaaclab',inputs={'dataset':'./source','scene':'./scene.json'},execution={'mode':'manual','env_num':4},functions={'acceptance':{'function':'pick_place.annotation','params':{'object':'red','target':'cup'}},'signals':{'grasp':{'function':'pick_place.stable_grasp','params':{'object':'red'}}}},output={'directory':'./output'})
+original=root/'original.yaml';original.write_text(yaml.safe_dump(data));raw=original.read_bytes()
+folder=root/'saved-run';folder.mkdir();(folder/'commands').mkdir()
+req=StartRequest('request',original,hashlib.sha256(raw).hexdigest(),'annotation',root/'output')
+(folder/'worker_request.json').write_text(json.dumps(_plain(WorkerRequest(req,folder.name,folder,sys.executable,'fixture'))))
+(folder/'run.json').write_text(json.dumps(dict(run_id=folder.name,request_id='request',stage='annotation',status='running',phase='running',completed_episodes=0)))
+if SNAPSHOT:
+ (folder/'recipe.yaml').write_bytes(raw);original.write_text('stage: source\\n')
+before={str(f):f.read_bytes()for f in(folder/'worker_request.json',folder/'run.json',original)}
+requests=[];p.job.start=lambda *a,**k:requests.append((a,k));QFileDialog.getExistingDirectory=lambda *a,**k:str(folder)
+p.reopen_run()
+assert p.handle is not None and p.handle['run_id']==folder.name
+assert p.execution['mode']=='manual'and p.engine.currentText()=='isaaclab'and p.preview_env.maximum()==3
+assert not p.manual_controls.isHidden()and p.mark_event.currentText()=='grasp'
+assert p.editor.path is None and p.editor.dirty
+assert p.editor.data()['inputs']['dataset']==str(root/'source')
+assert all(Path(f).read_bytes()==value for f,value in before.items())and not requests
+assert p.ready is None and not p.start_button.isEnabled()
+status=json.loads((folder/'run.json').read_text());status.update(status='cancelled',phase='terminal');(folder/'run.json').write_text(json.dumps(status))
+p.close()
+'''.replace('SNAPSHOT',repr(snapshot)),tmp_path)
+
+def test_reopen_rejects_changed_snapshot_before_attaching(tmp_path):
+    pipeline_selection_sync_qt('''
+import sys,json,hashlib
+from pathlib import Path
+from PyQt6.QtWidgets import QApplication,QFileDialog
+from robot_learning_workbench.ui.workflow import WorkflowPage
+from robot_learning_workbench.run import StartRequest,WorkerRequest,_plain
+app=QApplication([]);root=Path(sys.argv[1]);p=WorkflowPage('annotation','/no/worker','modules');p.timer.stop()
+original=root/'original.yaml';original.write_text('schema_version: 1\\nstage: annotation\\nengine: mujoco\\ninputs: {dataset: source}\\nexecution: {mode: auto}\\nfunctions: {acceptance: {function: pick_place.annotation, params: {object: red, target: cup}}}\\noutput: {directory: output}\\n')
+folder=root/'saved-run';folder.mkdir();req=StartRequest('request',original,hashlib.sha256(original.read_bytes()).hexdigest(),'annotation',root/'output')
+(folder/'worker_request.json').write_text(json.dumps(_plain(WorkerRequest(req,folder.name,folder,sys.executable,'fixture'))))
+(folder/'run.json').write_text(json.dumps(dict(run_id=folder.name,request_id='request',stage='annotation',status='completed',phase='terminal')))
+(folder/'recipe.yaml').write_bytes(original.read_bytes()+b'# changed\\n')
+QFileDialog.getExistingDirectory=lambda *a,**k:str(folder);p.reopen_run()
+assert p.handle is None and not p.active()and not p.start_button.isEnabled()
+assert '변경'in p.state.text()or 'identity'in p.state.text()
+p.close()
+''',tmp_path)
+
+def test_real_observation_frame_count_in_running_and_terminal_ui(tmp_path):
+    pipeline_selection_sync_qt('''
+import json,sys
+from pathlib import Path
+from PyQt6.QtWidgets import QApplication
+from robot_learning_workbench.ui.workflow import WorkflowPage
+app=QApplication([]);root=Path(sys.argv[1]);page=WorkflowPage('real_evaluation','/no/worker','modules');page.timer.stop();page.context={}
+page.handle={'run_id':'run','request_id':'request','run_dir':str(root),'output_path':str(root/'output')}
+record=dict(status='running',phase='running',request_id='request',run_id='run',completed_episodes=0,progress={'measured_frames':2})
+(root/'run.json').write_text(json.dumps(record))
+page.poll()
+assert page.progress_text.text()=='관측 2 프레임',(page.progress_text.text(),page.state.text())
+record.update(status='completed',phase='terminal',attempt_summary={'frames':3})
+(root/'run.json').write_text(json.dumps(record))
+page.poll()
+assert '관측 3 프레임' in page.state.text(),page.state.text()
+assert 'Episode' not in page.state.text()
+page.close()
+''',tmp_path)
+
+# Names used by fixtures imported from the original sections.
+pipeline_selection_sync_qt = qt

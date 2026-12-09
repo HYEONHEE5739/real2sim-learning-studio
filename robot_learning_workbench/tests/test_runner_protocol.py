@@ -1,0 +1,1126 @@
+"""Worker ownership, file-backed IPC and producer lifecycle."""
+
+import hashlib
+import json
+import os
+import pytest
+import signal
+import subprocess
+import sys
+import threading
+import time
+import yaml
+
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, replace
+from pathlib import Path
+from real2sim_builder.project import Project
+from robot_learning_workbench import run, run as w
+from robot_learning_workbench.commands import command_channels, control_commands, step_completed
+from robot_learning_workbench.recipe import read_recipe
+from robot_learning_workbench.run import _command
+from test_recipe_preparation import annotation_doc, dataset, scene
+
+
+# Attempt progress
+
+@pytest.mark.parametrize('count', [1, 2])
+@pytest.mark.parametrize('stage,limits', [
+    ('annotation', {'total_episodes': 5}),
+    ('datagen', {'target_successes': 3, 'max_attempts': 5}),
+    ('simulation_evaluation', {'total_episodes': 5}),
+])
+def test_attempt_counters_survive_frame_throttle_and_terminal(tmp_path, monkeypatch, count, stage, limits):
+    from test_native_dataset import episode
+    from robot_learning_workbench.attempt_progress import attach_progress, finish_progress
+    from robot_learning_workbench import run
+    from robot_learning_workbench.data.native import NativeRun
+
+    root = tmp_path / 'ipc'
+    root.mkdir()
+    run._atomic(root / 'run.json', {'stage': stage})
+    monkeypatch.setattr(run.time, 'monotonic', lambda: 1.0)
+    state = {'seq': 0, 'context': {}, 'frame_progress': {}}
+    events = lambda event: run._stage_event(root, state, event)
+    with NativeRun(tmp_path / 'data', {'stage': stage, 'seed': 1}) as owner:
+        attach_progress(owner, events, count, **limits)
+        for index, status in enumerate(('success', 'failure', 'ik_failure', 'failure', 'cancelled')):
+            env = index % count
+            episode_id = f'episode-{index}'
+            payload = {'env_index': env, 'episode_id': episode_id, 'tick': 0, 'progress': {'frames': 0}}
+            events({'kind': 'status', 'payload': payload})
+            seq = state['seq']
+            events({'kind': 'status', 'payload': {**payload, 'tick': 1}})
+            assert state['seq'] == seq
+            assert state['env_contexts'][env]['tick'] == 1
+            segment = owner.segment(episode_id)
+            claim = owner.claim_attempt(segment)
+            saved = episode_id if status == 'success' else None
+            if saved:
+                segment.write_episode(episode(2), episode_id=saved)
+            segment.record_attempt(claim, status=status, episode_id=saved,
+                                   diagnostics={'env_index': env, 'status': 'skipped' if index == 3 else status})
+            segment.commit()
+            assert state['seq'] == seq + 1
+            event = run.read_events(root, seq).items[0]
+            assert 'tick' not in event['payload']
+            assert event['payload']['progress']['summary']['attempts'] == index + 1
+            assert event['payload']['progress']['frames'] == 0
+            assert event['payload']['progress']['per_env'][env]['frames'] == 1
+
+    final = finish_progress(state, root)
+    assert final['summary'] == {**limits, 'attempts': 5, 'successes': 1, 'failures': 2, 'skipped': 1, 'cancelled': 1}
+    assert all(env['state'] == 'done' for env in final['per_env'])
+    for key in ('attempts', 'successes', 'failures', 'skipped', 'cancelled'):
+        assert sum(row[key] for row in final['per_env']) == final['summary'][key]
+    assert run._read(root / 'run.json')['progress']['summary'] == final['summary']
+
+def test_large_env_vector_keeps_complete_snapshot_outside_bounded_ipc_event(tmp_path):
+    from types import SimpleNamespace
+    from robot_learning_workbench.attempt_progress import attach_progress
+    from robot_learning_workbench import run
+
+    run._atomic(tmp_path / 'run.json', {'stage': 'simulation_evaluation'})
+    state = {'seq': 0, 'context': {}, 'frame_progress': {}}
+    owner = SimpleNamespace(root=tmp_path / 'dataset')
+    attach_progress(owner, lambda event: run._stage_event(tmp_path, state, event), 650, total_episodes=900)
+    event = run.read_events(tmp_path).items[0]
+    assert len(run._bytes(event)) <= 65536
+    assert event['payload']['progress']['per_env_in_run_record'] is True
+    assert len(run._read(tmp_path / 'run.json')['progress']['per_env']) == 650
+
+
+# Capture session protocol
+
+def session_recipe(tmp_path):
+    root=Path(__file__).resolve().parents[2];e=root/'docs/evidence/hardware-read-gripper'
+    project=Project.create(tmp_path/'projects','Session project')
+    from test_calibration_contract import INV
+    from test_calibration_contract import CURRENT
+    from test_calibration_contract import device_profile_fixture
+    data=dict(schema_version=1,stage='capture_session',inputs={'project':str(project.root),'device_profile':device_profile_fixture(tmp_path,'follower'),'calibration_profile':INV['roles']['follower']['profile_path'],
+        'leader_device_profile':device_profile_fixture(tmp_path,'leader'),'leader_calibration_profile':INV['roles']['leader']['profile_path'],'camera_config':str(e/'cameras.json'),'robot_model':str(CURRENT)},
+        execution={'device_source':'memory'},output={'directory':str(tmp_path/'session-output')})
+    path=tmp_path/'session.yaml';path.write_text(yaml.safe_dump(data));return path,project,data
+
+def test_session_control_uses_explicit_existing_r03_envelope(tmp_path):
+    for kind,payload in [('session_snapshot',{}),('session_disconnect',{}),('session_finish',{}),('teleop_start',{}),('teleop_stop',{})]:
+        assert _command({'command_id':'one','kind':kind,'payload':payload})['kind']==kind
+    with pytest.raises(Exception):_command({'command_id':'one','kind':'teleop_start','payload':{'approved':True}})
+
+def test_session_heartbeat_is_bounded_latest_liveness_not_durable_user_commands(tmp_path):
+    import time
+    from robot_learning_workbench.run import touch_session,RunHandle,_poll_commands
+    root=tmp_path/'runone';root.mkdir();(root/'commands').mkdir();(root/'run.json').write_text(json.dumps({'request_id':'req','stage':'capture_session'}))
+    handle=RunHandle('runone','req',root)
+    for _ in range(5):touch_session(handle,time.monotonic_ns())
+    assert not list((root/'commands').iterdir())
+    state={'seen_commands':set(),'command_seq':0}
+    rows=_poll_commands(root,state,'capture_session');assert rows[-1]['kind']=='session_heartbeat'
+    assert len(list(root.glob('session-heartbeat.json')))==1 and not state['seen_commands']
+
+
+# Run claims
+
+def request(tmp_path,request_id='intent'):
+    (tmp_path/'data/meta').mkdir(parents=True,exist_ok=True);(tmp_path/'data/meta/info.json').write_text('{}');(tmp_path/'train.json').write_text('{"policy":{"type":"act"}}')
+    path=tmp_path/'train.yaml';path.write_text('''schema_version: 1
+stage: train
+inputs: {dataset: data, training_config: train.json}
+execution: {mode: scratch}
+output: {directory: output}
+''')
+    return w.StartRequest(request_id,path,read_recipe(path).sha256,'train',tmp_path/'output')
+
+def test_concurrent_same_request_starts_only_one_process(tmp_path,monkeypatch):
+    calls=[]
+    class Process:
+        pid=123456
+    monkeypatch.setattr(w.subprocess,'Popen',lambda *a,**kw:(calls.append(a),Process())[1])
+    req=request(tmp_path)
+    def start(_):
+        try:return w.start(req)
+        except w.RunError as ex:
+            assert ex.code=='RUN_STATE_UNKNOWN';return None  # in-progress durable claim, never launch again
+    with ThreadPoolExecutor(max_workers=8) as pool:handles=list(pool.map(start,range(8)))
+    handle=next(h for h in handles if h)
+    assert len(calls)==1 and w.start(req).run_id==handle.run_id
+    assert all(h is None or h.run_id==handle.run_id for h in handles)
+    with pytest.raises(w.RunError) as ex:w.start(replace(req,expected_recipe_sha256='f'*64))
+    assert ex.value.code=='REQUEST_CONFLICT'
+
+def test_partial_claim_is_unknown_and_not_removed(tmp_path,monkeypatch):
+    req=request(tmp_path);root=tmp_path/'runs';(root/'requests').mkdir(parents=True)
+    path=root/'requests'/(w._sha(req.request_id.encode())+'.json');path.write_bytes(b'')
+    with pytest.raises(w.RunError) as ex:w.start(req,run_root=root)
+    assert ex.value.code=='RUN_STATE_UNKNOWN' and path.read_bytes()==b''
+
+def test_different_requests_cannot_reserve_same_output(tmp_path,monkeypatch):
+    class Process:pid=123456
+    calls=[];monkeypatch.setattr(w.subprocess,'Popen',lambda *a,**kw:(calls.append(a),Process())[1])
+    req=request(tmp_path);w.start(req)
+    with pytest.raises(w.RunError):w.start(replace(req,request_id='second'))
+    assert len(calls)==1
+
+def test_project_scene_input_allows_sibling_output(tmp_path, monkeypatch):
+    project = tmp_path / 'project'
+    project.mkdir()
+    (project / 'project.yaml').write_text('{}')
+    path = tmp_path / 'source.yaml'
+    path.write_text('''schema_version: 1
+stage: source
+engine: mujoco
+inputs: {scene: project}
+execution: {episodes: 1}
+output: {directory: demo}
+''')
+    req = w.StartRequest('scene-sibling', path, read_recipe(path).sha256, 'source', tmp_path / 'demo')
+    calls = []
+    monkeypatch.setattr(w.subprocess, 'Popen', lambda *args, **kwargs: calls.append(args))
+    handle = w.start(req)
+    assert len(calls) == 1 and w.read_status(handle.run_dir).status == 'prepared'
+
+@pytest.mark.parametrize('explicit_run_root', [False, True])
+def test_merge_refuses_output_inside_any_input_dataset(tmp_path, monkeypatch, explicit_run_root):
+    for name in ('source_a', 'source_b'):
+        (tmp_path / name).mkdir()
+    path = tmp_path / 'merge.yaml'
+    path.write_text('''schema_version: 1
+stage: merge
+inputs: {datasets: [source_a, source_b]}
+execution: {}
+output: {directory: source_b/outputs/merged}
+''')
+    output = tmp_path / 'source_b/outputs/merged'
+    req = w.StartRequest('merge-inside-input', path, read_recipe(path).sha256, 'merge', output)
+    monkeypatch.setattr(w.subprocess, 'Popen', lambda *args, **kwargs: pytest.fail('immutable input would be written'))
+    with pytest.raises(w.RunError, match='immutable input boundary') as exc:
+        w.start(req, run_root=tmp_path/'runs' if explicit_run_root else None)
+    assert exc.value.code == 'OUTPUT_EXISTS'
+    assert not output.parent.exists()
+
+@pytest.mark.parametrize('active_writer', [False, True])
+def test_resume_with_deleted_run_directory_checks_native_writer(tmp_path, monkeypatch, active_writer):
+    from robot_learning_workbench.data.native import NativeRun
+
+    project = tmp_path / 'inputs/project'
+    project.mkdir(parents=True)
+    path = tmp_path / 'source.yaml'
+    path.write_text('''schema_version: 1
+stage: source
+engine: mujoco
+inputs: {scene: inputs/project}
+execution: {resume: true, num_episodes: 1}
+output: {directory: datasets/demo}
+''')
+    output = tmp_path / 'datasets/demo'
+    req = w.StartRequest('resume-deleted-run', path, read_recipe(path).sha256, 'source', output)
+    calls = []
+    monkeypatch.setattr(w.subprocess, 'Popen', lambda *args, **kwargs: calls.append(args))
+    with NativeRun(output, {'stage': 'source', 'engine': 'mujoco'}):
+        reservation = w.output_reservation_path(output)
+        previous = {'run_dir': str(tmp_path / 'deleted-run')}
+        w._exclusive(reservation, previous)
+        if active_writer:
+            with pytest.raises(w.RunError, match='writer is still active'):
+                w.start(req)
+            assert not calls and w._read(reservation) == previous
+            return
+    handle = w.start(req)
+    assert len(calls) == 1 and w._read(reservation)['run_id'] == handle.run_id
+
+def test_resume_does_not_replace_reservation_for_corrupt_existing_run(tmp_path, monkeypatch):
+    from robot_learning_workbench.data.native import NativeRun
+
+    (tmp_path / 'project').mkdir()
+    path = tmp_path / 'source.yaml'
+    path.write_text('''schema_version: 1
+stage: source
+engine: mujoco
+inputs: {scene: project}
+execution: {resume: true, num_episodes: 1}
+output: {directory: datasets/demo}
+''')
+    output = tmp_path / 'datasets/demo'
+    with NativeRun(output, {'stage': 'source', 'engine': 'mujoco'}):
+        pass
+    existing = tmp_path / 'opaque-run'
+    existing.mkdir()
+    (existing / 'run.json').write_text('{')
+    reservation = w.output_reservation_path(output)
+    previous = {'run_dir': str(existing)}
+    w._exclusive(reservation, previous)
+    monkeypatch.setattr(w.subprocess, 'Popen', lambda *args, **kwargs: pytest.fail('unverified claimant would be launched'))
+    req = w.StartRequest('resume-corrupt-run', path, read_recipe(path).sha256, 'source', output)
+    with pytest.raises(w.RunError) as exc:
+        w.start(req)
+    assert exc.value.code == 'RUN_STATE_UNKNOWN'
+    assert w._read(reservation) == previous
+
+@pytest.mark.skipif(sys.platform!='linux',reason='Linux MuJoCo GL backends')
+@pytest.mark.parametrize(('env_num','configured','nvidia_ready','expected'),[
+    (2,None,True,'egl'),
+    (4,'glfw',True,'egl'),
+    (2,'egl',True,'egl'),
+    (4,None,False,'egl'),
+    (2,None,None,'egl'),
+    (2,'egl',False,'egl'),
+    (2,'osmesa',True,'osmesa'),
+    (1,'glfw',True,'glfw'),
+])
+def test_annotation_worker_launch_uses_a_thread_safe_renderer(tmp_path,monkeypatch,env_num,configured,nvidia_ready,expected):
+    if configured is None:
+        monkeypatch.delenv('MUJOCO_GL',raising=False)
+    else:
+        monkeypatch.setenv('MUJOCO_GL',configured)
+    for name in ('PYOPENGL_PLATFORM','LIBGL_ALWAYS_SOFTWARE','__EGL_VENDOR_LIBRARY_FILENAMES',
+                 '__EGL_VENDOR_LIBRARY_DIRS','MUJOCO_EGL_DEVICE_ID'):
+        monkeypatch.delenv(name,raising=False)
+    icd=tmp_path/'10_nvidia.json'
+    if nvidia_ready is not None:
+        icd.touch()
+    monkeypatch.setattr(w,'_EGL_VENDOR_DIRS',(tmp_path,))
+    probes=[]
+
+    def probe(environment):
+        probes.append(environment)
+        return nvidia_ready
+
+    monkeypatch.setattr(w,'_probe_nvidia_egl',probe)
+    recipe=tmp_path/'annotation.yaml'
+    recipe.write_text(f"""schema_version: 1
+stage: annotation
+engine: mujoco
+inputs: {{dataset: source, scene: scene/scene.json}}
+execution: {{mode: auto, env_num: {env_num}, headless: true}}
+output: {{directory: output}}
+functions:
+  acceptance: {{function: pick_place.annotation, params: {{object: red_block, target: cup_1}}}}
+""")
+    modules=tmp_path/'task_modules.yaml'
+    modules.write_text('modules: []\n')
+    launches=[]
+
+    class Process:
+        pid=123456
+
+    def launch(*args,**kwargs):
+        launches.append(kwargs['env'])
+        return Process()
+
+    monkeypatch.setattr(w.subprocess,'Popen',launch)
+    w.start(w.StartRequest('annotation',recipe,read_recipe(recipe).sha256,'annotation',tmp_path/'output',
+                           modules,w._sha(modules.read_bytes())))
+    assert launches[0].get('MUJOCO_GL')==expected
+    if env_num>1:
+        assert launches[0]['PYOPENGL_PLATFORM']==expected
+    if env_num>1 and expected=='egl':
+        assert len(probes)==int(nvidia_ready is not None)
+        if probes:
+            assert probes[0]['__EGL_VENDOR_LIBRARY_FILENAMES']==str(icd)
+            assert 'LIBGL_ALWAYS_SOFTWARE' not in probes[0]
+        if nvidia_ready:
+            assert launches[0]['__EGL_VENDOR_LIBRARY_FILENAMES']==str(icd)
+            assert 'LIBGL_ALWAYS_SOFTWARE' not in launches[0]
+        else:
+            assert launches[0]['LIBGL_ALWAYS_SOFTWARE']=='1'
+    else:
+        assert probes==[]
+    assert os.environ.get('MUJOCO_GL')==configured
+    assert 'PYOPENGL_PLATFORM' not in os.environ
+
+@pytest.mark.skipif(sys.platform!='linux',reason='Linux MuJoCo GL backends')
+@pytest.mark.parametrize(('setting','value'),[
+    ('LIBGL_ALWAYS_SOFTWARE','1'),
+    ('__EGL_VENDOR_LIBRARY_FILENAMES','/custom/egl.json'),
+    ('__EGL_VENDOR_LIBRARY_DIRS','/custom'),
+    ('MUJOCO_EGL_DEVICE_ID','0'),
+])
+def test_parallel_egl_respects_explicit_renderer_selection(tmp_path,monkeypatch,setting,value):
+    from types import SimpleNamespace
+    monkeypatch.setenv('MUJOCO_GL','egl')
+    for name in ('LIBGL_ALWAYS_SOFTWARE','__EGL_VENDOR_LIBRARY_FILENAMES',
+                 '__EGL_VENDOR_LIBRARY_DIRS','MUJOCO_EGL_DEVICE_ID'):
+        monkeypatch.delenv(name,raising=False)
+    monkeypatch.setenv(setting,value)
+    (tmp_path/'10_nvidia.json').touch()
+    monkeypatch.setattr(w,'_EGL_VENDOR_DIRS',(tmp_path,))
+    monkeypatch.setattr(w,'_probe_nvidia_egl',lambda _:pytest.fail('Explicit EGL selector was ignored'))
+    spec=SimpleNamespace(engine='mujoco',stage='datagen',execution={'env_num':4})
+    output=w._worker_environment(spec)
+    assert output[setting]==value
+    assert output['MUJOCO_GL']==output['PYOPENGL_PLATFORM']=='egl'
+
+def test_nvidia_probe_timeout_is_unavailable(monkeypatch):
+    def timeout(command,**kwargs):
+        raise w.subprocess.TimeoutExpired(command,kwargs['timeout'])
+
+    monkeypatch.setattr(w.subprocess,'run',timeout)
+    assert not w._probe_nvidia_egl({})
+
+def test_frame_progress_coalesces_per_env_and_keeps_command_context_current(tmp_path,monkeypatch):
+    root=tmp_path/'run';root.mkdir()
+    (root/'commands').mkdir();(root/'acks').mkdir()
+    w._status(root,'running','running')
+    state=dict(seq=0,context={},seen_commands=set(),command_seq=0,preview=None,frame_progress={})
+    now=0.
+    monkeypatch.setattr(w.time,'monotonic',lambda:now)
+
+    def progress(env,episode,tick):
+        w._stage_event(root,state,{'kind':'status','payload':{
+            'episode_id':episode,'env_index':env,'tick':tick,'progress':{'frames':tick}}})
+
+    progress(0,'a',0)
+    progress(1,'b',0)
+    now=.01
+    progress(0,'a',1)
+    assert state['env_contexts'][0]['tick']==1
+    assert [event['payload']['tick'] for event in w.read_events(root).items]==[0,0]
+
+    command={'command_id':'mark-a','kind':'mark','episode_id':'a','env_index':0,
+             'payload':{'event':'grasp','frame':1}}
+    w._atomic(root/'commands'/'mark-a.json',{
+        'protocol_version':1,'run_id':root.name,'seq':1,'payload':command})
+    assert w._poll_commands(root,state,'annotation')==(command,)
+    w._stage_event(root,state,{'kind':'command_ack','payload':{
+        'command_id':'mark-a','status':'completed','applied_tick':1}})
+    assert w._read(root/'acks'/'mark-a.json')['applied_tick']==1
+
+    progress(1,'c',0)  # Episode changes publish immediately, even inside the interval.
+    now=.26
+    progress(0,'a',2)
+    statuses=[event['payload'] for event in w.read_events(root).items if event['kind']=='status']
+    assert [(event['episode_id'],event['tick']) for event in statuses]==[('a',0),('b',0),('c',0),('a',2)]
+
+def test_actual_invalid_training_config_is_failed_before_output(tmp_path):
+    import time
+    handle=w.start(request(tmp_path))
+    for _ in range(200):
+        status=w.read_status(handle.run_dir)
+        if status.status in ('failed','completed','cancelled'):break
+        time.sleep(.02)
+    assert status.status=='failed' and status.error['code']=='TRAIN_CONFIG_INVALID'
+    assert not (tmp_path/'output').exists()
+
+def test_claim_without_spawn_ack_is_unknown_and_never_relaunched(tmp_path,monkeypatch):
+    req=request(tmp_path);root=tmp_path/'runs';(root/'requests').mkdir(parents=True)
+    run_id='a'*32;directory=root/run_id;directory.mkdir();w._status(directory,'prepared','preparing')
+    claim=root/'requests'/(w._sha(req.request_id.encode())+'.json')
+    w._atomic(claim,{'run_id':run_id,'run_dir':str(directory),'payload_sha256':w._sha(w._bytes(req))})
+    calls=[];monkeypatch.setattr(w.subprocess,'Popen',lambda *a,**kw:calls.append(1))
+    with pytest.raises(w.RunError) as ex:w.start(req,run_root=root)
+    assert ex.value.code=='RUN_STATE_UNKNOWN' and not calls
+
+
+# Shared application boundaries
+
+def test_shared_preview_reads_new_frames_only_for_the_selected_env(monkeypatch, tmp_path):
+    from robot_learning_workbench import run, run_view
+
+    frames = {'side': ({'generation': 4, 'env_index': 1}, b'one'),
+              'wrist': ({'generation': 2, 'env_index': 0}, b'other')}
+    monkeypatch.setattr(run, 'read_preview_frame', lambda directory, camera: frames[camera])
+    seen = {}
+    assert list(run_view.fresh_preview_frames(tmp_path, frames, seen, env_index=1)) == [
+        ('side', frames['side'][0], b'one')]
+    assert seen == {'side': 4}
+    assert list(run_view.fresh_preview_frames(tmp_path, frames, seen, env_index=1)) == []
+
+
+# Step command conflicts
+
+def _state():return {'steps':0,'paused':False,'cancelled':False,'marks':[]}
+
+def _step(identifier,count=2):
+    return {'command_id':identifier,'kind':'step','payload':{'count':count},'env_index':0,'episode_id':'episode-a'}
+
+def _apply(rows,state,events):
+    control_commands(rows,state,events,tick=7,episode_id='episode-a',env_index=0)
+
+def _acks(events,identifier):
+    return[event['payload']for event in events if event['kind']=='command_ack'and event['payload']['command_id']==identifier]
+
+@pytest.mark.parametrize('same_poll',[True,False])
+def test_second_distinct_step_is_rejected_without_losing_first_or_failing_worker(same_poll):
+    state=_state();events=[];first=_step('first');second=_step('second',1)
+    if same_poll:_apply([first,second],state,events.append)
+    else:
+        _apply([first],state,events.append);_apply([second],state,events.append)
+    assert state['steps']==2 and state['step_command']=='first'and state['paused']
+    assert not _acks(events,'first')
+    rejection=_acks(events,'second')
+    assert len(rejection)==1 and rejection[0]['status']=='rejected'and rejection[0].get('reason')
+    step_completed(state,events.append,8)
+    assert state['steps']==1 and not _acks(events,'first')
+    step_completed(state,events.append,9)
+    assert _acks(events,'first')==[{'command_id':'first','status':'completed','applied_tick':9}]
+    assert state['steps']==0 and 'step_command'not in state
+
+def test_same_pending_step_replay_does_not_send_premature_terminal_ack():
+    state=_state();events=[];row=_step('same')
+    _apply([row],state,events.append);_apply([dict(row)],state,events.append)
+    assert state['steps']==2 and state['step_command']=='same'
+    assert not _acks(events,'same')
+    step_completed(state,events.append,8);step_completed(state,events.append,9)
+    assert _acks(events,'same')==[{'command_id':'same','status':'completed','applied_tick':9}]
+
+@pytest.mark.parametrize('cancel_first',[False,True])
+def test_busy_step_plus_cancel_never_raises_and_cancel_wins(cancel_first):
+    state=_state();events=[];_apply([_step('first')],state,events.append)
+    cancel={'command_id':'cancel','kind':'cancel','payload':{'reason':'stop'}}
+    rows=[cancel,_step('second',1)]if cancel_first else[_step('second',1),cancel]
+    _apply(rows,state,events.append)
+    assert state['cancelled']is True
+    assert not _acks(events,'first'),'Cancellation must not invent completed physics steps'
+    assert _acks(events,'cancel')[0]['status']=='completed'
+
+def test_channel_ack_dedup_cannot_hide_original_step_completion():
+    queue=[_step('first'),_step('first'),_step('second',1)];events=[]
+    def commands():
+        rows=queue.copy();queue.clear();return rows
+    polls,send=command_channels(commands,events.append,1)
+    state=_state();_apply(polls[0](),state,send)
+    assert not _acks(events,'first')
+    assert len(_acks(events,'second'))==1 and _acks(events,'second')[0]['status']=='rejected'
+    step_completed(state,send,8);step_completed(state,send,9)
+    assert _acks(events,'first')==[{'command_id':'first','status':'completed','applied_tick':9}]
+    assert polls[0]()==[]
+
+def test_vector_step_remains_rejected_without_per_env_physics_permission():
+    queue=[_step('vector-step',1)];events=[]
+    def commands():
+        rows=queue.copy();queue.clear();return rows
+    polls,send=command_channels(commands,events.append,2,vector=True)
+    assert polls[0]()==[]and polls[1]()==[]
+    assert len(_acks(events,'vector-step'))==1
+    assert _acks(events,'vector-step')[0]['status']=='rejected'
+
+def test_real_r03_claims_distinct_steps_once_and_records_conflict_as_rejected(tmp_path,monkeypatch):
+    from robot_learning_workbench import run as worker
+    handle,_=claim_without_spawn(tmp_path,monkeypatch)
+    state={'seq':0,'context':{'episode_id':'episode-a','env_index':0},'seen_commands':set(),'command_seq':0}
+    first=_step('first');second=_step('second',1)
+    worker.send_command(handle,first);worker.send_command(handle,first);worker.send_command(handle,second)
+    pending=worker._poll_commands(handle.run_dir,state,'annotation')
+    assert[command['command_id']for command in pending]==['first','second']
+    assert worker._poll_commands(handle.run_dir,state,'annotation')==()
+    events=[]
+    def send(event):
+        events.append(event);worker._stage_event(handle.run_dir,state,event)
+    control=_state();_apply(pending,control,send)
+    assert worker.send_command(handle,first).status=='accepted'
+    assert worker.send_command(handle,second).status=='rejected'
+    step_completed(control,send,8);step_completed(control,send,9)
+    assert worker.send_command(handle,first).status=='completed'
+    assert worker.send_command(handle,first).applied_tick==9
+    assert len(_acks(events,'first'))==1 and len(_acks(events,'second'))==1
+
+def test_annotation_step_flushes_only_its_next_frame_before_the_throttle_deadline(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from robot_learning_workbench import run as worker
+
+    handle, _ = claim_without_spawn(tmp_path, monkeypatch)
+    state = {'seq': 0, 'context': {}, 'seen_commands': set(), 'command_seq': 0, 'frame_progress': {}, 'stage': 'annotation'}
+    monkeypatch.setattr(worker, 'time', SimpleNamespace(monotonic=lambda: 8.))
+
+    def send(event):
+        worker._stage_event(handle.run_dir, state, event)
+
+    def frame(env, tick, episode='episode-a'):
+        send({'kind': 'status', 'payload': {'episode_id': episode, 'env_index': env,
+                                           'tick': tick, 'progress': {'frames': tick}}})
+
+    frame(0, 3)
+    frame(1, 9, 'episode-b')
+    controls = _state()
+    step = _step('step', 1)
+    worker.send_command(handle, step)
+    control_commands(worker._poll_commands(handle.run_dir, state, 'annotation'), controls, send,
+                     tick=4, episode_id='episode-a', env_index=0)
+    frame(0, 4)
+    step_completed(controls, send, 4)
+    assert worker.send_command(handle, step).applied_tick == 4
+    frame(1, 10, 'episode-b')
+    frame(0, 5)
+    frame(0, 5)
+    rows = worker.read_events(handle.run_dir).items
+    assert [(row['payload']['env_index'], row['payload']['tick']) for row in rows if row['kind'] == 'status'] == [
+        (0, 3), (1, 9), (0, 5)]
+
+
+# Worker exit integration
+
+def test_exit_observation_survives_the_short_lived_start_backend(tmp_path):
+    req = worker_exit_integration_request(tmp_path)
+    intent = tmp_path / 'intent.json'
+    intent.write_text(json.dumps(run._plain(req)))
+    # Hold the launched process until the start backend has actually exited.
+    starter = '''import json,sys
+from pathlib import Path
+from robot_learning_workbench import run
+data=json.loads(Path(sys.argv[1]).read_text())
+for key in ('recipe_path','output_path'):data[key]=Path(data[key])
+popen=run.subprocess.Popen
+delay="import os,sys,time; from pathlib import Path; gate=Path(sys.argv[1]); deadline=time.monotonic()+15\\nwhile not gate.exists() and time.monotonic()<deadline:time.sleep(.01)\\nif not gate.exists():raise SystemExit(99)\\nos.execv(sys.executable,[sys.executable,*sys.argv[2:]])"
+def launch(argv,**kw):return popen([argv[0],'-B','-c',delay.replace('\\\\n','\\n'),str(Path(sys.argv[1]).parent/'release'),*argv[1:]],**kw)
+run.subprocess.Popen=launch
+print(json.dumps(run._plain(run.start(run.StartRequest(**data)))),flush=True)
+'''
+    result = subprocess.run([sys.executable, '-B', '-c', starter, str(intent)],
+                            capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr
+    handle = json.loads(result.stdout)
+    folder = Path(handle['run_dir'])
+    assert run.read_status(folder).status == 'prepared'
+    (tmp_path / 'release').touch()
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        state = run.read_status(folder)
+        if getattr(state, 'exit_code', None) is not None:
+            break
+        time.sleep(.02)
+    assert state.status == 'failed' and state.error['code'] == 'TRAIN_CONFIG_INVALID'
+    assert state.exit_code == 1
+    assert state.process_error is not None
+    report = json.loads((folder / 'process_exit.json').read_text())
+    assert not Path(f"/proc/{report['pid']}").exists()  # wait() reaped the execution child.
+
+def test_ui_outcome_preserves_unknown_exit_for_legacy_and_published_task_success():
+    from robot_learning_workbench.ui.operations import run_outcome
+    old = run_outcome({'status': 'completed', 'attempt_summary': {'latest': {'success': True}}})
+    assert old['worker_finished'] and old['task_success'] is True
+    assert old['exit_code'] is None and not old['process_finished']
+
+
+# Worker exit status
+
+def terminal_record(folder, status, *, error=None):
+    folder.mkdir()
+    record = dict(status=status, phase='terminal', progress={'tick': 3},
+                  last_event_seq=2, error=error, output_refs=['published'])
+    run._atomic(folder / 'run.json', record)
+    run._atomic(folder / 'result.json', dict(run_id='exit-test', status=status,
+                                           output_refs=['published'], error=error))
+    return record
+
+@pytest.mark.parametrize(('task_status', 'code'), [
+    ('completed', 0), ('completed', 7), ('failed', 3),
+    ('cancelled', 0), ('cancelled', 9),
+])
+def test_observed_exit_is_independent_of_published_task_result(tmp_path, task_status, code):
+    folder = tmp_path / 'worker'
+    error = {'code': 'TASK_FAILED', 'message': 'task failure', 'issues': [], 'effect': 'unknown'} if task_status == 'failed' else None
+    record = terminal_record(folder, task_status, error=error)
+    original = {name: (folder / name).read_bytes() for name in ('run.json', 'result.json')}
+    with subprocess.Popen([sys.executable, '-B', '-c', f'raise SystemExit({code})']) as child:
+        run._monitor(child, folder)
+    status = run.read_status(folder)
+    assert child.returncode == code
+    assert status.status == task_status and status.error == error
+    assert status.progress == record['progress'] and status.last_event_seq == 2
+    assert status.exit_code == code
+    assert (status.process_error is None) == (code == 0)
+    if code:
+        assert str(code) in status.process_error['message']
+    assert json.loads((folder / 'process_exit.json').read_text())['exit_code'] == code
+    assert {name: (folder / name).read_bytes() for name in original} == original
+
+def test_terminal_status_before_process_exit_does_not_invent_zero(tmp_path):
+    folder = tmp_path / 'worker'
+    terminal_record(folder, 'completed')
+    with subprocess.Popen([sys.executable, '-B', '-c', 'import sys; sys.stdin.read()'], stdin=subprocess.PIPE) as child:
+        try:
+            status = run.read_status(folder)
+            assert child.poll() is None
+            assert status.status == 'completed' and status.exit_code is None
+            assert status.process_error is None
+            assert asdict(status)['exit_code'] is None
+            assert not (folder / 'process_exit.json').exists()
+        finally:
+            child.stdin.close()
+            child.wait(timeout=10)
+        run._monitor(child, folder)
+    assert run.read_status(folder).exit_code == 0
+
+@pytest.mark.parametrize('task_status', ['completed', 'failed', 'cancelled'])
+def test_legacy_terminal_records_remain_readable_with_unknown_exit(tmp_path, task_status):
+    folder = tmp_path / 'legacy'
+    error = {'code': 'OLD_FAILURE', 'message': 'old task error'} if task_status == 'failed' else None
+    terminal_record(folder, task_status, error=error)
+    before = (folder / 'run.json').read_bytes()
+    status = run.read_status(folder)
+    assert status.status == task_status and status.error == error
+    assert status.exit_code is None and status.process_error is None
+    assert (folder / 'run.json').read_bytes() == before
+    assert not (folder / 'process_exit.json').exists()
+
+@pytest.mark.parametrize('code', [0, 7])
+def test_exit_without_terminal_task_record_keeps_existing_failure_contract(tmp_path, code):
+    folder = tmp_path / 'unfinished'
+    folder.mkdir()
+    run._status(folder, 'running', 'running')
+    with subprocess.Popen([sys.executable, '-B', '-c', f'raise SystemExit({code})']) as child:
+        run._monitor(child, folder)
+    status = run.read_status(folder)
+    assert status.status == 'failed' and status.phase == 'terminal'
+    assert status.error['code'] == 'WORKER_EXITED'
+    assert status.exit_code == code
+
+def test_launcher_exit_before_worker_handoff_is_observed(tmp_path):
+    folder = tmp_path / 'unlaunched-worker'
+    folder.mkdir()
+    run._status(folder, 'prepared', 'preparing')
+    with subprocess.Popen([sys.executable, '-B', '-c', 'raise SystemExit(7)']) as launcher:
+        run._monitor(launcher, folder, execution_child=False)
+    state = run.read_status(folder)
+    assert state.status == 'failed' and state.exit_code == 7
+    assert state.error['code'] == 'WORKER_EXITED'
+    assert json.loads((folder / 'process_exit.json').read_text())['pid'] == launcher.pid
+
+def test_launcher_exit_cannot_replace_execution_exit_after_handoff(tmp_path):
+    folder = tmp_path / 'pending-execution-worker'
+    folder.mkdir()
+    run._status(folder, 'prepared', 'preparing')
+    with subprocess.Popen([sys.executable, '-B', '-c', 'raise SystemExit(7)']) as launcher:
+        run._exclusive(folder / 'execution.launch', {'pid': launcher.pid})
+        run._monitor(launcher, folder, execution_child=False)
+    assert run.read_status(folder).exit_code is None
+    assert not (folder / 'process_exit.json').exists()
+
+def test_signal_termination_preserves_the_actual_negative_exit_code(tmp_path):
+    folder = tmp_path / 'worker'
+    terminal_record(folder, 'completed')
+    with subprocess.Popen([sys.executable, '-B', '-c',
+                           'import os,signal; os.kill(os.getpid(),signal.SIGTERM)']) as child:
+        run._monitor(child, folder)
+    status = run.read_status(folder)
+    assert child.returncode == -signal.SIGTERM
+    assert status.status == 'completed' and status.exit_code == -signal.SIGTERM
+    assert status.process_error is not None
+
+def test_nonzero_shutdown_does_not_invalidate_an_atomically_published_native_dataset(tmp_path):
+    from robot_learning_workbench.data import native
+    from test_native_dataset import episode
+    from test_native_dataset import execution
+
+    writer = native.NativeRun(tmp_path / 'published', execution())
+    segment = writer.segment('saved')
+    segment.write_episode(episode(), episode_id='recorded')
+    segment.commit()
+    writer.close()
+    catalog = native.load_catalog(writer.root)
+    identity = catalog.identity
+    actions = native.read_array(catalog.episodes[0], 'actions').copy()
+    files = {str(path.relative_to(writer.root)): hashlib.sha256(path.read_bytes()).hexdigest()
+             for path in writer.root.rglob('*') if path.is_file()}
+    folder = tmp_path / 'worker'
+    terminal_record(folder, 'completed')
+    with subprocess.Popen([sys.executable, '-B', '-c', 'raise SystemExit(7)']) as child:
+        run._monitor(child, folder)
+    status = run.read_status(folder)
+    assert status.status == 'completed' and status.exit_code == 7
+    current = native.load_catalog(writer.root, expected=identity)
+    assert current.identity == identity and len(current.episodes) == 1
+    assert native.read_array(current.episodes[0], 'actions').tobytes() == actions.tobytes()
+    assert {str(path.relative_to(writer.root)): hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in writer.root.rglob('*') if path.is_file()} == files
+
+@pytest.mark.parametrize('raw', ['{', '{"exit_code":null}', '{"exit_code":true}'])
+def test_invalid_exit_metadata_cannot_turn_a_published_result_into_successful_shutdown(tmp_path, raw):
+    folder = tmp_path / 'worker'
+    terminal_record(folder, 'completed')
+    (folder / 'process_exit.json').write_text(raw)
+    before = (folder / 'run.json').read_bytes()
+    state = run.read_status(folder)
+    assert state.status == 'completed' and state.error is None
+    assert state.exit_code is None and state.process_error['code'] == 'WORKER_EXIT_UNKNOWN'
+    assert (folder / 'run.json').read_bytes() == before
+
+
+# Worker protocol
+
+def claim_without_spawn(tmp_path,monkeypatch):
+    class Process:pid=os.getpid()
+    with monkeypatch.context() as patch:
+        patch.setattr(w.subprocess,'Popen',lambda *a,**kw:Process())
+        handle=w.start(worker_exit_integration_request(tmp_path))
+    return handle,w.load_worker_request(handle.run_dir)
+
+def test_execute_fixture_and_second_worker_claim_is_rejected(tmp_path,monkeypatch):
+    handle,req=claim_without_spawn(tmp_path,monkeypatch);calls=[]
+    def runner(plan,*,events,commands):
+        calls.append(plan.recipe_sha256);events({'kind':'log','payload':{'level':'info','message':'fixture log'}})
+        return w.StageResult('completed')
+    result=w.execute(req,_runner=runner)
+    assert result.status=='completed' and len(calls)==1
+    assert w.read_status(handle.run_dir).status=='completed'
+    assert w._read(handle.run_dir/'run.json')['fixture_runner'] is True
+    with pytest.raises(w.RunError):w.execute(req,_runner=runner)
+    events=w.read_events(handle.run_dir,after_seq=0,limit=2)
+    assert len(events.items)==2 and events.next_seq==2
+    assert w.read_events(handle.run_dir,after_seq=2).items[-1]['payload']['status']=='completed'
+
+def test_changed_saved_yaml_is_blocked_before_runner(tmp_path,monkeypatch):
+    handle,req=claim_without_spawn(tmp_path,monkeypatch);req.request.recipe_path.write_text('changed')
+    calls=[];result=w.execute(req,_runner=lambda *a,**kw:calls.append(1))
+    assert result.status=='failed' and result.error['code'] in ('INPUT_CHANGED','RECIPE_INVALID') and not calls
+
+def test_command_dedup_unsupported_and_cooperative_cancel(tmp_path,monkeypatch):
+    handle,req=claim_without_spawn(tmp_path,monkeypatch);applied=[]
+    bad={'command_id':'step1','kind':'step','payload':{'count':1}}
+    assert w.send_command(handle,bad).status=='queued'
+    cancel={'command_id':'cancel1','kind':'cancel','payload':{'reason':'test'}}
+    w.send_command(handle,cancel)
+    assert w.send_command(handle,cancel).command_id=='cancel1'
+    with pytest.raises(w.RunError):w.send_command(handle,{**cancel,'payload':{'reason':'different'}})
+    def runner(plan,*,events,commands):
+        rows=commands();applied.extend(c['command_id'] for c in rows)
+        assert commands()==()
+        events({'kind':'command_ack','payload':{'command_id':'cancel1','status':'completed'}})
+        return w.StageResult('cancelled')
+    assert w.execute(req,_runner=runner).status=='cancelled'
+    assert applied==['cancel1']
+    assert w.send_command(handle,bad).status=='rejected'
+    assert w.send_command(handle,cancel).status=='completed'
+
+@pytest.mark.parametrize('mode', ['execute', 'observe_only'])
+def test_policy_approval_command_is_only_dispatched_for_live_execution(tmp_path, monkeypatch, mode):
+    from types import SimpleNamespace
+
+    handle, _ = claim_without_spawn(tmp_path, monkeypatch)
+    command = {'command_id': 'safety-confirmation', 'kind': 'policy_approve',
+               'payload': {'workspace_clear': True, 'emergency_stop_ready': True}}
+    with pytest.raises(w.RunError, match='confirmations'):
+        w.send_command(handle, {**command, 'payload': {'workspace_clear': True}})
+    assert w.send_command(handle, command).status == 'queued'
+    plan = SimpleNamespace(stage='real_evaluation', input_documents={},
+                           effective_settings={'execution': {'mode': mode, 'enable_motion': mode == 'execute'}})
+    state = {'command_seq': 0, 'seen_commands': set(), 'context': {}, 'seq': 0}
+    rows = w._poll_commands(handle.run_dir, state, plan.stage, plan=plan)
+    assert rows == ((command,) if mode == 'execute' else ())
+    assert w.send_command(handle, command).status == ('accepted' if mode == 'execute' else 'rejected')
+
+def test_recipe_edit_after_one_read_does_not_override_current_plan(tmp_path,monkeypatch):
+    handle,req=claim_without_spawn(tmp_path,monkeypatch)
+    def runner(plan,*,events,commands):
+        req.request.recipe_path.write_text('new edit for next run')
+        assert plan.stage=='train' and plan.recipe_sha256==req.request.expected_recipe_sha256
+        return w.StageResult('completed')
+    assert w.execute(req,_runner=runner).status=='completed'
+
+def test_preview_is_bounded_snapshot_and_stdout_not_control(tmp_path,monkeypatch):
+    handle,req=claim_without_spawn(tmp_path,monkeypatch)
+    def runner(plan,*,events,commands):
+        for i in range(200):events({'kind':'preview','payload':{'camera':'side','slot':0,'generation':i,'frame_index':i,'time_s':i/30}})
+        events({'kind':'status','payload':{'progress':{'frames':200}}})
+        return w.StageResult('completed')
+    w.execute(req,_runner=runner)
+    assert w.read_preview(handle.run_dir)['payload']['generation']==199
+    assert len(w.read_events(handle.run_dir,after_seq=0,limit=1000).items)<10
+
+def wait_for(fn,timeout=8):
+    end=time.monotonic()+timeout
+    while time.monotonic()<end:
+        value=fn()
+        if value:return value
+        time.sleep(.01)
+    pytest.fail('worker did not reach expected state')
+
+def test_real_process_commands_ack_targets_stdout_and_cancel(tmp_path,scene,monkeypatch):
+    dataset(tmp_path,scene);doc=annotation_doc(tmp_path)
+    modules=Path(__file__).resolve().parents[1]/'task_modules.yaml'
+    script=tmp_path/'fixture_worker.py';script.write_text('''import json,sys,time
+from pathlib import Path
+from robot_learning_workbench.run import execute,load_worker_request,StageResult
+request=load_worker_request(Path(sys.argv[1]))
+def runner(plan,*,events,commands):
+ print('{"kind":"status","payload":{"status":"completed"}}',flush=True)
+ plan.output_path.mkdir();applied=[]
+ events({'kind':'status','payload':{'progress':{'fixture_ready':True},'episode_id':'episode_a','env_index':0,'tick':7}})
+ end=time.monotonic()+6
+ while time.monotonic()<end:
+  for command in commands():
+   applied.append(command['command_id'])
+   events({'kind':'command_ack','payload':{'command_id':command['command_id'],'status':'completed','applied_tick':7+len(applied)}})
+   if command['kind']=='cancel':
+    path=plan.output_path/'fixture-applied.json';path.write_text(json.dumps(applied))
+    return StageResult('cancelled',(str(path),))
+  time.sleep(.005)
+ raise RuntimeError('fixture timeout')
+result=execute(request,_runner=runner)
+raise SystemExit(0 if result.status=='cancelled' else 1)
+''')
+    popen=w.subprocess.Popen
+    def launch(argv,**kw):
+        return popen([argv[0],'-B',str(script),argv[-1]],**kw)
+    with monkeypatch.context() as patch:
+        patch.setattr(w.subprocess,'Popen',launch)
+        handle=w.start(w.StartRequest('real-ipc',doc.path,doc.sha256,'annotation',tmp_path/'annotation',modules,w._sha(modules.read_bytes())))
+    wait_for(lambda:w.read_status(handle.run_dir).progress.get('fixture_ready'))
+    stale={'command_id':'old','kind':'mark','episode_id':'old_episode','env_index':0,'payload':{'event':'grasp','frame':203}}
+    w.send_command(handle,stale)
+    step={'command_id':'step','kind':'step','episode_id':'episode_a','env_index':0,'payload':{'count':1}}
+    w.send_command(handle,step);w.send_command(handle,step)
+    wait_for(lambda:w.send_command(handle,step).status=='completed')
+    mark={'command_id':'mark','kind':'mark','episode_id':'episode_a','env_index':0,'payload':{'event':'grasp','frame':203}}
+    w.send_command(handle,mark);wait_for(lambda:w.send_command(handle,mark).status=='completed')
+    w.send_command(handle,{'command_id':'stop','kind':'cancel','payload':{'reason':'done'}})
+    wait_for(lambda:w.read_status(handle.run_dir).status=='cancelled')
+    assert json.loads((tmp_path/'annotation/fixture-applied.json').read_text())==['step','mark','stop']
+    assert w.send_command(handle,stale).status=='rejected'
+    assert w.send_command(handle,step).applied_tick==8
+    assert '"status":"completed"' in (handle.run_dir/'stdout.log').read_text()
+    events=w.read_events(handle.run_dir,after_seq=0,limit=1000)
+    assert not any(e['kind']=='status' and e['payload'].get('status')=='completed' for e in events.items)
+
+def test_invalid_handle_cannot_inject_other_run_command(tmp_path,monkeypatch):
+    handle,req=claim_without_spawn(tmp_path,monkeypatch)
+    with pytest.raises(w.RunError):w.send_command(replace(handle,run_id='other'),{'command_id':'bad','kind':'cancel','payload':{}})
+    assert not list((handle.run_dir/'commands').iterdir())
+
+@pytest.mark.parametrize('event',[
+ {'kind':'log','payload':{'level':'info','message':42}},
+ {'kind':'status','payload':{'progress':[1,2]}},
+ {'kind':'status','payload':{'status':'completed'}},
+ {'kind':'preview','payload':{'camera':False,'slot':0,'generation':1,'frame_index':1,'time_s':0.}},
+])
+def test_invalid_producer_messages_fail_explicitly(tmp_path,monkeypatch,event):
+    handle,req=claim_without_spawn(tmp_path,monkeypatch)
+    def runner(plan,*,events,commands):events(event);return w.StageResult('completed')
+    result=w.execute(req,_runner=runner)
+    assert result.status=='failed' and result.error['code']=='PROTOCOL_INVALID'
+
+def test_actual_worker_kill_preserves_episode_and_unresolved_ack(tmp_path,monkeypatch):
+    req=worker_exit_integration_request(tmp_path,'kill-probe');script=tmp_path/'kill_fixture.py'
+    script.write_text('''import sys,time
+from pathlib import Path
+import numpy as np
+from robot_learning_workbench.run import execute,load_worker_request
+from robot_learning_workbench.data.native import NativeRun,load_catalog
+from isaaclab.utils.datasets import EpisodeData
+import torch
+request=load_worker_request(Path(sys.argv[1]))
+def runner(plan,*,events,commands):
+ with NativeRun(plan.output_path,{'stage':'source'}) as owner:
+  segment=owner.segment('saved')
+  ep=EpisodeData();ep.data={'actions':torch.zeros((1,7)),'obs':{'q':torch.zeros((1,6))}}
+  segment.write_episode(ep,episode_id='saved');segment.commit()
+ dataset=load_catalog(plan.output_path)
+ events({'kind':'episode_committed','payload':{'dataset_path':str(dataset.root),'dataset_identity':{'dataset_id':dataset.identity.dataset_id,'metadata_sha256':dataset.identity.metadata_sha256},'episode_id':'saved'}})
+ events({'kind':'status','payload':{'progress':{'fixture_ready':True}}})
+ while True:
+  if commands():
+   events({'kind':'status','payload':{'progress':{'accepted_no_ack':True}}})
+   time.sleep(10)
+  time.sleep(.005)
+execute(request,_runner=runner)
+''')
+    original=w.subprocess.Popen;children=[]
+    def launch(argv,**kw):
+        process=original([argv[0],'-B',str(script),argv[-1]],**kw);children.append(process);return process
+    with monkeypatch.context() as patch:
+        patch.setattr(w.subprocess,'Popen',launch);handle=w.start(req)
+    wait_for(lambda:w.read_status(handle.run_dir).progress.get('fixture_ready'))
+    command={'command_id':'pending-cancel','kind':'cancel','payload':{}}
+    w.send_command(handle,command);wait_for(lambda:w.read_status(handle.run_dir).progress.get('accepted_no_ack'))
+    import os,signal
+    identity=w._read(handle.run_dir/'run.json')['worker_identity'];assert identity['pid']==children[0].pid
+    os.kill(children[0].pid,signal.SIGKILL)
+    wait_for(lambda:w.read_status(handle.run_dir).status=='failed')
+    assert w.read_status(handle.run_dir).error['code']=='WORKER_EXITED'
+    assert w.send_command(handle,command).status=='accepted'  # not completed, never replayed
+    assert w.start(req).run_id==handle.run_id and len(children)==1
+    from robot_learning_workbench.data.native import load_catalog
+    assert load_catalog(tmp_path/'output').episodes[0].num_frames==1
+
+def test_worker_never_reads_a_command_before_sender_finishes(tmp_path,monkeypatch):
+    handle,req=claim_without_spawn(tmp_path,monkeypatch);started=threading.Event();finish=threading.Event();original=w._exclusive;result=[];errors=[]
+    def slow(path,value):
+        if path.parent.name!='commands':return original(path,value)
+        with path.open('xb') as stream:
+            started.set();assert finish.wait(2);stream.write(w._bytes(value));stream.flush()
+    def send():
+        try:w.send_command(handle,{'command_id':'one','kind':'cancel','payload':{}})
+        except Exception as ex:errors.append(ex)
+    def poll():
+        try:result.extend(w._poll_commands(handle.run_dir,{'seq':0,'context':{},'seen_commands':set(),'command_seq':0},'train'))
+        except Exception as ex:errors.append(ex)
+    from robot_learning_workbench import ipc
+
+    monkeypatch.setattr(ipc,'_exclusive',slow);sender=threading.Thread(target=send);sender.start();assert started.wait(2)
+    reader=threading.Thread(target=poll);reader.start();time.sleep(.02);assert not result and not errors
+    finish.set();sender.join(2);reader.join(2)
+    assert not errors and [row['command_id'] for row in result]==['one']
+
+def test_full_prepared_identity_change_is_rejected_before_runner(tmp_path,monkeypatch):
+    handle,req=claim_without_spawn(tmp_path,monkeypatch)
+    from robot_learning_workbench.cli import prepare
+    plan=prepare(req.request.recipe_path)
+    # A newly persisted request may pin the preceding validation result.
+    changed=replace(req,request=replace(req.request,expected_prepared_sha256=plan.sha256))
+    w._atomic(handle.run_dir/'worker_request.json',w._plain(changed))
+    claim=w._read(Path(w._read(handle.run_dir/'run.json')['claim_path']));claim['payload_sha256']=w._sha(w._bytes(changed.request));claim['worker_request_sha256']=w._sha((handle.run_dir/'worker_request.json').read_bytes());w._atomic(Path(w._read(handle.run_dir/'run.json')['claim_path']),claim)
+    (tmp_path/'train.json').write_text('{"policy":{"type":"smolvla"}}')
+    called=[];result=w.execute(changed,_runner=lambda *a,**kw:called.append(1))
+    assert result.status=='failed' and result.error['code']=='INPUT_CHANGED' and not called
+
+def test_control_payload_bounds_and_duplicate_json_keys(tmp_path,monkeypatch):
+    handle,req=claim_without_spawn(tmp_path,monkeypatch)
+    with pytest.raises(w.RunError):w.send_command(handle,{'command_id':'large','kind':'cancel','payload':{'reason':'x'*70000}})
+    assert not list((handle.run_dir/'commands').iterdir())
+    with pytest.raises(ValueError):w._decode('{"count":1,"count":2}')
+
+@pytest.mark.parametrize('result',[None,w.StageResult('completed',output_refs=''),w.StageResult('completed',completed_episodes=True)])
+def test_invalid_stage_return_is_not_success(tmp_path,monkeypatch,result):
+    handle,req=claim_without_spawn(tmp_path,monkeypatch)
+    value=w.execute(req,_runner=lambda *a,**kw:result)
+    assert value.status=='failed' and value.error['code']=='STAGE_RESULT_INVALID'
+
+def test_preview_accepts_full_resolution_env_timing_metadata(tmp_path):
+    from robot_learning_workbench.run import _stage_event
+    state={'preview_seq':0};value={'camera':'side','slot':1,'generation':1,'frame_index':0,'time_s':0.,'env_index':3,'shape':[480,640,3],'published_monotonic_ns':4}
+    _stage_event(tmp_path,state,{'kind':'preview','payload':value})
+    assert state['preview']['payload']['env_index']==3
+
+@pytest.mark.parametrize(('stage', 'engine', 'inputs', 'execution', 'functions'), [
+    ('source', 'mujoco', {'scene': 'scene/scene.json'}, {'episodes': 1}, {}),
+    ('simulation_evaluation', 'mujoco', {'scene': 'scene/scene.json', 'policy': 'policy'},
+     {'episodes': 1, 'seed': 7},
+     {'success': {'function': 'pick_place.placement', 'params': {}}}),
+    ('real_sim', 'mujoco', {'scene': 'scene/scene.json', 'device_profile': 'device.json'},
+     {'mode': 'offline'}, {}),
+    ('paired_session', 'isaaclab',
+     {key: 'scene/' + key for key in ('project', 'scene', 'engine_config', 'device_profile',
+                              'calibration_profile', 'camera_config', 'robot_model')},
+     {'device_source': 'memory'}, {}),
+])
+def test_frame_status_throttle_keeps_commands_immediate(tmp_path, monkeypatch, stage, engine,
+                                                        inputs, execution, functions):
+    from types import SimpleNamespace
+    from robot_learning_workbench import recipe
+    from robot_learning_workbench.commands import control_commands, step_completed
+
+    output = tmp_path / 'output'
+    path = tmp_path / 'recipe.yaml'
+    spec = dict(schema_version=1, stage=stage, engine=engine, inputs=inputs,
+                execution=execution, output={'directory': 'output'})
+    if functions:
+        spec['functions'] = functions
+    path.write_text(json.dumps(spec))
+    doc = recipe.read_recipe(path)
+    modules = Path(__file__).resolve().parents[1] / 'task_modules.yaml'
+    with monkeypatch.context() as patch:
+        patch.setattr(w.subprocess, 'Popen', lambda *a, **kw: SimpleNamespace(pid=os.getpid()))
+        patch.setattr(w, '_worker_environment', lambda *args: {})
+        handle = w.start(w.StartRequest('frame-status', path, doc.sha256, stage, output,
+                                        modules, w._sha(modules.read_bytes())))
+    prepared = SimpleNamespace(stage=stage, engine='isaac' if engine == 'isaaclab' else engine,
+                               output_path=output, summary=lambda: {})
+    monkeypatch.setattr(recipe, 'prepare_recipe', lambda *a, **kw: prepared)
+    monkeypatch.setattr(w, 'verify_prepared_inputs', lambda plan: None)
+    sim_episode = stage in ('source', 'simulation_evaluation')
+    target = {'episode_id': 'a', 'env_index': 0} if sim_episode else {}
+    controls = dict(paused=False, steps=0, cancelled=False)
+
+    def runner(plan, *, events, commands):
+        monkeypatch.setattr(w.time, 'monotonic', lambda: 20.)
+        seen_ticks = []
+
+        def tick(number):
+            events({'kind': 'status', 'payload': {**target, 'tick': number, 'progress': {'frames': number}}})
+            statuses = w.read_events(handle.run_dir).items
+            seen_ticks[:] = [row['payload']['tick'] for row in statuses if row['kind'] == 'status'
+                             and 'tick' in row['payload']]
+
+        def accept(number, kind, payload=None):
+            command = dict(target, command_id=kind, kind=kind, payload=payload or {})
+            assert w.send_command(handle, command).status == 'queued'
+            tick(number)
+            assert seen_ticks == [0]
+            rows = commands()
+            assert rows == (command,)
+            assert w.send_command(handle, command).status == 'accepted'
+            if sim_episode:
+                control_commands(rows, controls, events, tick=number, **target)
+            else:
+                events({'kind': 'command_ack', 'payload': {'command_id': kind, 'status': 'completed'}})
+            return command
+
+        tick(0)
+        assert commands() == ()
+        if sim_episode:
+            pause = accept(1, 'pause')
+            assert controls['paused'] and w.send_command(handle, pause).applied_tick == 1
+            step = accept(2, 'step', {'count': 1})
+            assert w.send_command(handle, step).status == 'accepted'
+            step_completed(controls, events, 2)
+            assert w.send_command(handle, step).applied_tick == 2
+            resume = accept(3, 'resume')
+            assert not controls['paused'] and w.send_command(handle, resume).applied_tick == 3
+            if stage == 'source':
+                save = accept(4, 'save')
+                assert controls['save'] and w.send_command(handle, save).applied_tick == 4
+                discard = accept(5, 'discard')
+                assert controls['discard'] and w.send_command(handle, discard).applied_tick == 5
+        if stage == 'paired_session':
+            stop = accept(6, 'teleop_stop')
+            assert w.send_command(handle, stop).status == 'completed'
+            events({'kind': 'status', 'payload': {'progress': {'session_state': 'OBSERVING'}}})
+            assert w.read_status(handle.run_dir).progress['session_state'] == 'OBSERVING'
+        cancel = accept(7, 'cancel')
+        assert w.send_command(handle, cancel).status == 'completed'
+        assert w.read_status(handle.run_dir).phase == 'stopping'
+        return w.StageResult('cancelled')
+
+    assert w.execute(w.load_worker_request(handle.run_dir), _runner=runner).status == 'cancelled'
+    assert w.read_status(handle.run_dir).phase == 'terminal'
+
+def test_vector_telemetry_shares_one_durable_window_and_keeps_each_context(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from robot_learning_workbench.attempt_progress import attach_progress
+
+    root = tmp_path / 'vector'
+    root.mkdir()
+    (root / 'run.json').write_text('{}')
+    state = {'seq': 0, 'context': {}, 'frame_progress': {}}
+    clock = SimpleNamespace(now=20.)
+    monkeypatch.setattr(w.time, 'monotonic', lambda: clock.now)
+
+    def emit(event):
+        return w._stage_event(root, state, event)
+
+    # Begin with the same aggregate projection used by Annotation/Datagen/Eval.
+    import robot_learning_workbench.data.native as native
+    monkeypatch.setattr(native, 'history', lambda _: [])
+    attach_progress(SimpleNamespace(root=root), emit, 16, total_episodes=16)
+
+    def frame(index, number, episode=None):
+        return emit({'kind': 'status', 'payload': {'env_index': index, 'tick': number,
+            'episode_id': episode or f'ep_{index}', 'progress': {'frames': number}}})
+
+    for tick in range(32):
+        clock.now = 20. + tick / 32
+        for env in range(16):
+            frame(env, tick)
+    rows = [row['payload'] for row in w.read_events(root).items if 'tick' in row['payload']]
+    assert len(rows) == 16 + 3
+    assert [row['frames'] for row in rows[-1]['progress']['per_env']] == [24] + [23] * 15
+    assert [row['tick'] for row in state['env_contexts'].values()] == [31] * 16
+    assert frame(7, 0, episode='new_episode')['payload']['episode_id'] == 'new_episode'
+    assert state['env_contexts'][7]['tick'] == 0
+
+def test_worker_public_protocol_imports_are_compatible_after_extraction():
+    from robot_learning_workbench import ipc, preview
+
+    assert w.RunError is ipc.RunError
+    assert w.EventPage is ipc.EventPage
+    assert w.CommandReceipt is ipc.CommandReceipt
+    assert w.RunStatus is ipc.RunStatus
+    assert w.send_command is ipc.send_command
+    assert w.read_events is ipc.read_events
+    assert w.read_status is ipc.read_status
+    assert w.preview_session is preview.preview_session
+    assert w.read_preview_frame is preview.read_preview_frame
+
+# Names used by fixtures imported from the original sections.
+worker_exit_integration_request = request

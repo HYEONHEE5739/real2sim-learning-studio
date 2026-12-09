@@ -59,11 +59,12 @@ CHECKS = {
     ),
     ("quick", "capture"): (
         "Capture queue admission and frozen request contract",
-        [WORKBENCH + "test_capture_stage_queues.py"],
+        [WORKBENCH + "test_capture_storage.py::test_raw_slots_return_before_sim_completion_without_growing_total_backlog",
+         WORKBENCH + "test_capture_storage.py::test_capture_priority_blocks_a_new_live_request_until_the_next_frozen_request"],
     ),
     ("runtime", "capture"): (
         "Published raw and Pair files, interrupted registration and retry with a memory device",
-        [WORKBENCH + "test_session_snapshots.py::test_pair_registration_keeps_prior_capture_bytes_and_original_identity"],
+        [WORKBENCH + "test_capture_sessions.py::test_pair_registration_keeps_prior_capture_bytes_and_original_identity"],
     ),
     ("quick", "initial-alignment"): (
         "Agent composition, protected shared Camera and immutable recorded q",
@@ -74,7 +75,7 @@ CHECKS = {
     ("runtime", "initial-alignment"): (
         "Synthetic Rig and q replay against verified fixed optical derivative plus real Native render fixture",
         [BUILDER + "test_alignment_rig.py::test_original_rig_can_replay_only_against_its_checked_fixed_optical_derivative",
-         WORKBENCH + "test_native_only_execution.py::test_registered_native_pose_flows_through_recipe_and_actual_render_child"],
+         WORKBENCH + "test_mujoco_model.py::test_registered_native_pose_flows_through_recipe_and_actual_render_child"],
     ),
     ("quick", "precision-alignment"): (
         "Real/Sim selection and Agent handoff from the immutable source Revision",
@@ -99,13 +100,13 @@ CHECKS = {
     ),
     ("quick", "native-simulation"): (
         "Native execution rejects an unsupported renderer",
-        [WORKBENCH + "test_native_only_execution.py::test_authored_configuration_is_rejected_before_candidate_or_child_work"],
+        [WORKBENCH + "test_engine_boundaries.py::test_authored_configuration_is_rejected_before_candidate_or_child_work"],
     ),
     ("runtime", "native-simulation"): (
         "Synthetic MuJoCo Native Pose render Child, Native Physics steps and open-container contact",
-        [WORKBENCH + "test_native_only_execution.py::test_registered_native_pose_flows_through_recipe_and_actual_render_child",
-         WORKBENCH + "test_native_only_execution.py::test_native_pose_renders_fixed_accessory_without_claiming_its_inertia",
-         WORKBENCH + "test_native_reconstruction_execution.py::test_new_native_physics_has_actual_steps_gravity_contacts_and_joint_error",
+        [WORKBENCH + "test_mujoco_model.py::test_registered_native_pose_flows_through_recipe_and_actual_render_child",
+         WORKBENCH + "test_mujoco_model.py::test_native_pose_renders_fixed_accessory_without_claiming_its_inertia",
+         WORKBENCH + "test_mujoco_model.py::test_new_native_physics_has_actual_steps_gravity_contacts_and_joint_error",
          BUILDER + "test_builder_export.py::test_block_drop_stays_above_thin_convex_cup_floor"],
     ),
     ("quick", "native-export"): (

@@ -1,10 +1,105 @@
-"""T01 declaration tests; no v8 predicates or engines are implemented here."""
+"""Task registry contracts and regressions."""
+
+import importlib
+import pytest
 import sys
 
-import pytest
+from dataclasses import asdict
+from robot_learning_workbench import recipe
+from robot_learning_workbench.data import native
+from robot_learning_workbench.tasks.registry import (
+    load_registry,
+    read_module_names,
+    resolve,
+    TaskError,
+    validate_params,
+)
+from test_native_dataset import episode, execution
+from test_recipe_preparation import (
+    annotation_doc,
+    recipe_preparation_registry as registry,
+    scene as task_objects_scene,
+)
+from types import SimpleNamespace
 
-from robot_learning_workbench.tasks.registry import TaskError, read_module_names
 
+# Isaac workflows
+
+@pytest.mark.parametrize(
+    'acceptance,marks,manual_events,expected',
+    [
+        ('pick_place.annotation', [1], {}, {'grasp': 1, 'place': 3}),
+        ('custom.accept', [], {'contact': 2}, {'contact': 2}),
+        ('custom.accept', [], {'contact': 3}, None),
+    ],
+)
+def test_shared_annotation_retains_manual_boundary_schema(acceptance, marks, manual_events, expected):
+    from types import SimpleNamespace as NS
+
+    import torch
+
+    from robot_learning_workbench.engines.common import finish_annotation
+    from test_native_dataset import episode
+
+    native = episode(4)
+    native.success = False
+    native.data['obs']['events'] = {'place': torch.zeros((4, 1), dtype=torch.uint8)}
+    native.data['obs']['datagen_info'] = {'subtask_term_signals': {}}
+    plan = NS(effective_settings={'execution': {'mode': 'manual'}},
+              function_bindings={'acceptance': NS(name=acceptance)})
+    report = {}
+    accepted = finish_annotation(plan, native, frames=4,
+                                 controls={'marks': marks, 'event_marks': manual_events},
+                                 passed=True, report=report)
+    assert accepted == native.success == (expected is not None)
+    assert report['physical_replay_passed'] is True
+    assert report['status'] == ('success' if accepted else 'failure')
+    if expected is None:
+        assert 'annotation' not in report
+    else:
+        assert report['annotation'] == {**expected, 'method': 'manual', 'acceptance_function': acceptance}
+        for name in expected.keys() - {'place'}:
+            event = native.data['obs']['events'][name]
+            assert event.dtype == torch.uint8
+            assert torch.equal(event, native.data['obs']['datagen_info']['subtask_term_signals'][name])
+
+
+# Task objects
+
+def test_annotation_inherits_recorded_task_objects(tmp_path,task_objects_scene):
+    with native.NativeRun(tmp_path/'data',dict(stage='source',scene_identity=asdict(task_objects_scene.identity),active_objects=['cube_red','cube_blue'],task_objects=['cube_blue'])):pass
+    plan=recipe.prepare_recipe(annotation_doc(tmp_path),scene=task_objects_scene,tasks=registry())
+    assert list(plan.effective_settings['task_objects'])==['cube_blue']
+
+def test_initial_distribution_uses_episode_start_even_when_training_range_is_trimmed(tmp_path):
+    import numpy as np,torch
+    from robot_learning_workbench.data.curation import save_curation
+    from robot_learning_workbench.data.quality import motion_quality
+    settings=execution('source');settings.update(task_objects=['cube_blue'])
+    settings['recording'].update(units='m_rad_s',pose_frame='robot_base')
+    with native.NativeRun(tmp_path/'data',settings)as run:
+        segment=run.segment('one');e=episode(6);poses=np.tile(np.eye(4),(6,1,1));poses[:,0,3]=np.arange(6)*.01
+        e.data['obs']['datagen_info']={'object_pose':{'cube_blue':torch.from_numpy(poses)}}
+        segment.write_episode(e,episode_id='e');segment.commit()
+    selected=save_curation(tmp_path/'trim.json',run.root,frame_ranges={'e':(3,6)})
+    assert motion_quality(selected)['e']['initial_objects']['cube_blue']==[0.,0.,0.]
+
+def test_annotation_uses_recorded_instances_even_with_an_engine_template(tmp_path):
+    from robot_learning_workbench.data.recording import replay_settings
+    from robot_learning_workbench.robot.calibration import JOINTS
+    settings=execution('source');settings.update(active_objects=['blue'])
+    settings['recording'].update(joint_order=list(JOINTS),units='m_rad_s',pose_frame='robot_base',observation_phase='pre_step',task_phase='post_step',fps=30,resolution=[640,480])
+    with native.NativeRun(tmp_path/'source',settings):pass
+    catalog=native.load_catalog(tmp_path/'source')
+    template={'active_object_ids':['red','blue','green'],'initial_joint_rad':[0.]*6}
+    for engine in('mujoco','isaac'):
+        plan=SimpleNamespace(scene_identity=settings['scene_identity'],engine=engine,input_documents={'engine_config':template})
+        resolved=replay_settings(plan,catalog)
+        assert resolved['active_object_ids']==['blue']
+        assert template['active_object_ids']==['red','blue','green']
+
+
+# Task registry
 
 def test_module_list_is_data_only_and_preserves_order(tmp_path):
     path=tmp_path/"task_modules.yaml"
@@ -12,11 +107,9 @@ def test_module_list_is_data_only_and_preserves_order(tmp_path):
     assert read_module_names(path)==("not_imported_task_b","not_imported_task_a")
     assert "not_imported_task_b" not in sys.modules
 
-
 def test_empty_explicit_list_is_valid(tmp_path):
     path=tmp_path/"task_modules.yaml";path.write_text("modules: []\n")
     assert read_module_names(path)==()
-
 
 @pytest.mark.parametrize("text",["modules: [a, a]", "modules: a", "modules: [true]", "modules: [../a.py]",
     "modules: ['a:b']", "modules: ['a..b']", "modules: [a]\nmodules: [b]", "modules: []\nextra: true",
@@ -28,14 +121,8 @@ def test_invalid_module_lists_are_rejected_without_import(tmp_path,text):
     assert raised.value.effect=="not_started"
     assert raised.value.issues[0].field
 
-
 def test_module_list_read_errors_are_structured(tmp_path):
     with pytest.raises(TaskError):read_module_names(tmp_path/"missing.yaml")
-
-from dataclasses import dataclass
-import importlib
-from robot_learning_workbench.tasks.registry import FunctionSpec, load_registry, resolve
-
 
 MODULE = '''from dataclasses import dataclass
 from robot_learning_workbench.tasks.registry import FunctionSpec
@@ -52,7 +139,6 @@ FUNCTIONS = {
 }
 '''
 
-
 @pytest.fixture
 def task_module(tmp_path, monkeypatch):
     import uuid
@@ -65,7 +151,6 @@ def task_module(tmp_path, monkeypatch):
     yield write
     sys.modules.pop(name,None)
 
-
 def test_explicit_registration_keeps_plain_callable_without_running_it(task_module,tmp_path):
     name=task_module()
     path=tmp_path/"task_modules.yaml";path.write_text(f"modules: [{name}]\n")
@@ -77,7 +162,6 @@ def test_explicit_registration_keeps_plain_callable_without_running_it(task_modu
     assert resolve(registry,"test.tracker",kind="tracker",stage="annotation",engine=None).callable is sys.modules[name].create
     with pytest.raises(TypeError):registry.functions["extra"]=spec
     with pytest.raises(AttributeError):spec.engines.add("isaac")
-
 
 @pytest.mark.parametrize("change",[
     'kind="bad"', 'stages={"train"}', 'engines={"unknown"}',
@@ -95,7 +179,6 @@ def test_invalid_declarations(task_module,change):
     with pytest.raises(TaskError) as raised:load_registry((task_module(body),))
     assert raised.value.code=="TASK_DECLARATION_INVALID"
 
-
 @pytest.mark.parametrize("body",[
     MODULE.replace('"test.check"','"bad/name"'),
     MODULE.replace('FUNCTIONS = {','DECLARATIONS = {'),
@@ -108,14 +191,12 @@ def test_invalid_declarations(task_module,change):
 def test_bad_names_missing_declaration_and_callable_contract(task_module,body):
     with pytest.raises(TaskError):load_registry((task_module(body),))
 
-
 def test_duplicate_modules_names_and_import_failures(task_module):
     name=task_module()
     with pytest.raises(TaskError):load_registry((name,name))
     with pytest.raises(TaskError) as raised:load_registry((name,"t01_missing_module"))
     assert raised.value.__cause__ is not None
     with pytest.raises(TaskError):load_registry([name])
-
 
 @pytest.mark.parametrize("name,kind,stage,engine,code",[
     ("missing","predicate","annotation","mujoco","TASK_UNKNOWN"),
@@ -128,7 +209,6 @@ def test_resolve_refuses_fallback(task_module,name,kind,stage,engine,code):
     with pytest.raises(TaskError) as raised:resolve(load_registry((task_module(),)),name,kind=kind,stage=stage,engine=engine)
     assert raised.value.code==code
 
-
 def test_only_listed_modules_imported_and_duplicate_global_names_refused(task_module,tmp_path):
     (tmp_path/"unlisted_t01.py").write_text('raise AssertionError("must not discover")')
     name=task_module()
@@ -139,9 +219,6 @@ def test_only_listed_modules_imported_and_duplicate_global_names_refused(task_mo
         with pytest.raises(TaskError):load_registry((name,"duplicate_t01"))
     finally:sys.modules.pop("duplicate_t01",None)
     assert len(registry.functions)==2
-
-from robot_learning_workbench.tasks.registry import validate_params
-
 
 PARAM_MODULE = '''from dataclasses import dataclass, field
 from typing import Literal
@@ -168,7 +245,6 @@ def validate_params(params, scene):
 FUNCTIONS={"test.refs": FunctionSpec(kind="predicate", stages={"annotation"}, engines={"independent"}, params_type=Params, callable=check)}
 '''
 
-
 @pytest.fixture
 def scene(tmp_path):
     import hashlib,json
@@ -185,13 +261,10 @@ def scene(tmp_path):
     (root/"manifest.json").write_text(json.dumps({"schema_version":1,"files":entries}))
     return load_scene(root/"scene.json")
 
-
 def values():return {"object_id":"red","frame_id":"world","support_id":"table","bounds":{"xy":[0.1,0.2]}}
-
 
 def parameters(registry,data,scene=None,**kwargs):
     return validate_params(registry,"test.refs",data,kind="predicate",stage="annotation",scene=scene,**kwargs)
-
 
 def test_typed_params_and_real_scene_contract(task_module,scene):
     registry=load_registry((task_module(PARAM_MODULE),))
@@ -203,7 +276,6 @@ def test_typed_params_and_real_scene_contract(task_module,scene):
     data["targets"].append("blue")
     assert result.targets==["cup"]
     assert scene.identity.revision=="r1"
-
 
 @pytest.mark.parametrize("change",[
     {"extra":0}, {"count":True}, {"count":1.5}, {"count":0}, {"enabled":1}, {"mode":"unknown"},
@@ -219,7 +291,6 @@ def test_bad_params_and_scene_references(task_module,scene,change):
     assert raised.value.issues[0].field
     assert raised.value.effect=="not_started"
 
-
 def test_missing_scene_required_param_and_selection(task_module,scene):
     registry=load_registry((task_module(PARAM_MODULE),))
     with pytest.raises(TaskError):parameters(registry,values())
@@ -228,12 +299,10 @@ def test_missing_scene_required_param_and_selection(task_module,scene):
     assert raised.value.code=="OBJECT_NOT_SELECTED"
     with pytest.raises(TaskError):parameters(registry,values(),scene,selected_objects=("unknown",))
 
-
 def test_scalar_params_do_not_require_scene_and_no_task_call(task_module):
     registry=load_registry((task_module(),))
     params=validate_params(registry,"test.check",{},kind="predicate",stage="annotation",engine="mujoco")
     assert params.threshold==0.03
-
 
 @pytest.mark.parametrize("body",[
     PARAM_MODULE.replace('metadata={"reference": "object"}','metadata={"reference": "bad"}',1),
@@ -245,12 +314,10 @@ def test_bad_parameter_schemas_rejected_at_registration(task_module,body):
     with pytest.raises(TaskError) as raised:load_registry((task_module(body),))
     assert raised.value.code=="TASK_DECLARATION_INVALID"
 
-
 def test_invalid_custom_validator_result(task_module,scene):
     body=PARAM_MODULE.replace('if params.count < 1:raise ValueError("count must be positive")','return True')
     registry=load_registry((task_module(body),))
     with pytest.raises(TaskError):parameters(registry,values(),scene)
-
 
 BINDING_MODULE = MODULE + '''
 FUNCTIONS["test.accept"] = FunctionSpec(kind="acceptance", stages={"annotation"}, engines={"mujoco"}, params_type=Params,
@@ -258,13 +325,11 @@ FUNCTIONS["test.accept"] = FunctionSpec(kind="acceptance", stages={"annotation"}
     bindings={"annotation":{"phase":"episode_end", "signals":{"grasp":{"function":"test.tracker", "params":{"threshold":0.1}}}}})
 '''
 
-
 def test_literal_bindings_checked_and_preserved_without_runtime_scheduler(task_module):
     registry=load_registry((task_module(BINDING_MODULE),))
     spec=resolve(registry,"test.accept",kind="acceptance",stage="annotation",engine="mujoco")
     assert spec.bindings["annotation"]["signals"]["grasp"]["function"]=="test.tracker"
     with pytest.raises(TypeError):spec.bindings["annotation"]["phase"]="pre_step"
-
 
 @pytest.mark.parametrize("body",[
     BINDING_MODULE.replace('"function":"test.tracker"','"function":"missing"'),
@@ -275,7 +340,6 @@ def test_literal_bindings_checked_and_preserved_without_runtime_scheduler(task_m
 ])
 def test_binding_provider_and_partial_parameter_defaults(task_module,body):
     with pytest.raises(TaskError):load_registry((task_module(body),))
-
 
 @pytest.mark.parametrize("change",[
     'kind=[]', 'bindings={"annotation": {"phase": []}}', 'requires=[[]]',
@@ -289,12 +353,10 @@ def test_malformed_declaration_values_have_structured_errors(task_module,change)
     with pytest.raises(TaskError) as raised:load_registry((task_module(body),))
     assert raised.value.code=="TASK_DECLARATION_INVALID"
 
-
 @pytest.mark.parametrize("provider",['{"function": []}', '{"function": "test.tracker", "extra": 1}', '{"function": "test.tracker", "delayed": 1}'])
 def test_malformed_binding_providers_are_structured(task_module,provider):
     body=BINDING_MODULE.replace('{"function":"test.tracker", "params":{"threshold":0.1}}',provider)
     with pytest.raises(TaskError):load_registry((task_module(body),))
-
 
 def test_explicit_binding_cycles_and_post_to_pre_are_rejected(task_module):
     tail='''
@@ -303,7 +365,6 @@ FUNCTIONS["test.tracker"] = FunctionSpec(kind="tracker", stages={"annotation"}, 
 '''
     with pytest.raises(TaskError):load_registry((task_module(MODULE+tail),))
 
-
 def test_binding_phase_requires_delayed_for_previous_post_signal(task_module):
     tracker='''
 FUNCTIONS["test.tracker"] = FunctionSpec(kind="tracker", stages={"annotation"}, engines={"independent"}, params_type=Params, callable=create,
@@ -311,7 +372,6 @@ FUNCTIONS["test.tracker"] = FunctionSpec(kind="tracker", stages={"annotation"}, 
 '''
     pre=BINDING_MODULE.replace('"phase":"episode_end"','"phase":"pre_step"')+tracker
     with pytest.raises(TaskError):load_registry((task_module(pre),))
-
 
 def test_delayed_binding_is_preserved_not_executed(task_module):
     body=BINDING_MODULE.replace('"phase":"episode_end"','"phase":"pre_step"').replace('"function":"test.tracker",','"function":"test.tracker", "delayed":True,')
@@ -322,25 +382,21 @@ FUNCTIONS["test.tracker"] = FunctionSpec(kind="tracker", stages={"annotation"}, 
     registry=load_registry((task_module(body),))
     assert registry.functions["test.accept"].bindings["annotation"]["signals"]["grasp"]["delayed"] is True
 
-
 @pytest.mark.parametrize("kind,signature",[("placement","request, *, params"),("metrics","sample, *, params"),("acceptance","final, *, params")])
 def test_other_plain_roles(task_module,kind,signature):
     body=MODULE.replace('kind="predicate"',f'kind="{kind}"',1).replace('sample, *, params',signature,1)
     registry=load_registry((task_module(body),))
     assert resolve(registry,"test.check",kind=kind,stage="annotation",engine="mujoco").kind==kind
 
-
 def test_defaults_factory_is_not_executed_at_registration(task_module):
     body=MODULE.replace('threshold: float = 0.03','threshold: float = __import__("dataclasses").field(default_factory=lambda: float("nan"))')
     registry=load_registry((task_module(body),))
     with pytest.raises(TaskError):validate_params(registry,"test.check",{},kind="predicate",stage="annotation",engine="mujoco")
 
-
 def test_import_error_keeps_original_cause(task_module):
     with pytest.raises(TaskError) as raised:load_registry((task_module('raise RuntimeError("declared module failed")'),))
     assert raised.value.code=="TASK_IMPORT_ERROR"
     assert isinstance(raised.value.__cause__,RuntimeError)
-
 
 def test_optional_reference_none_does_not_require_scene(task_module):
     body=MODULE.replace('from dataclasses import dataclass','from dataclasses import dataclass, field').replace('threshold: float = 0.03','object_id: str | None = field(default=None, metadata={"reference":"object"})')
@@ -348,11 +404,9 @@ def test_optional_reference_none_does_not_require_scene(task_module):
     result=validate_params(registry,"test.check",{},kind="predicate",stage="annotation",engine="mujoco")
     assert result.object_id is None
 
-
 def test_nonfinite_literal_schema_is_rejected(task_module):
     body=MODULE.replace('from dataclasses import dataclass','from typing import Literal\nfrom dataclasses import dataclass').replace('threshold: float = 0.03','threshold: Literal[float("inf")] = float("inf")')
     with pytest.raises(TaskError):load_registry((task_module(body),))
-
 
 def test_non_string_resolution_arguments_are_structured(task_module):
     registry=load_registry((task_module(),))
@@ -360,11 +414,9 @@ def test_non_string_resolution_arguments_are_structured(task_module):
         args={"kind":"predicate","stage":"annotation","engine":"mujoco"}|arguments
         with pytest.raises(TaskError):resolve(registry,"test.check",**args)
 
-
 def test_binding_function_reference_must_be_string(task_module):
     body=BINDING_MODULE.replace('"function":"test.tracker"','"function":{}')
     with pytest.raises(TaskError):load_registry((task_module(body),))
-
 
 def test_explicit_module_params_then_direct_plain_function_call(task_module):
     body=MODULE.replace('raise AssertionError("registration must not execute predicates")','return sample["value"] < params.threshold')
@@ -374,13 +426,11 @@ def test_explicit_module_params_then_direct_plain_function_call(task_module):
     assert spec.callable({"value":0.09},params=params) is True
     assert spec.callable({"value":0.11},params=params) is False
 
-
 def test_empty_declaration_module_still_has_source_identity(task_module):
     name=task_module('FUNCTIONS = {}\n')
     registry=load_registry((name,))
     assert not registry.functions
     assert str(__import__('pathlib').Path(sys.modules[name].__file__).resolve()) in registry.source_sha256
-
 
 def test_changed_task_module_is_not_revalidated_from_old_import_cache(task_module):
     name = task_module()

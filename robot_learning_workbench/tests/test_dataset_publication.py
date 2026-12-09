@@ -1,0 +1,1376 @@
+"""Dataset publication contracts and regressions."""
+
+import copy
+import json
+import numpy as np
+import pytest
+import shutil
+import yaml
+
+from dataclasses import replace
+from fractions import Fraction
+from pathlib import Path
+from robot_learning_workbench import run as worker
+from robot_learning_workbench.data import (
+    curation,
+    curation as c,
+    lerobot,
+    lerobot as l,
+    native,
+    native as n,
+    publication,
+    quality,
+    review,
+    validation,
+)
+from robot_learning_workbench.data.native import Catalog, DatasetIdentity, NativeRun
+from robot_learning_workbench.data.video import AsyncVideoWriter
+from robot_learning_workbench.learning import validate
+from robot_learning_workbench.recipe import prepare_recipe, read_recipe
+from robot_learning_workbench.ui.operations import execute
+from test_native_dataset import episode, execution
+from types import SimpleNamespace
+
+
+# Conversion cancel
+
+@pytest.mark.parametrize('stage',['convert','merge'])
+def test_cancel_after_first_episode_closes_writer_and_preserves_staging(tmp_path,monkeypatch,stage):
+    from lerobot.datasets.lerobot_dataset import LeRobotDatasetMetadata,LeRobotDataset
+    roots=[source(tmp_path,'one').root]
+    if stage=='merge':roots.append(source(tmp_path,'two','isaac').root)
+    before={p:n.file_sha256(p)for root in roots for p in root.rglob('*')if p.is_file()}
+    output=tmp_path/'out';path=tmp_path/'job.yaml'
+    path.write_text(yaml.safe_dump(dict(schema_version=1,stage=stage,
+        inputs={'datasets':[str(p)for p in roots]}if stage=='merge'else{'dataset':str(roots[0])},
+        execution={'task_instruction':'pick cube'},output={'directory':str(output)})))
+    plan=prepare_recipe(read_recipe(path));saved=[];closed=[];events=[]
+    save=LeRobotDatasetMetadata.save_episode;finalize=LeRobotDataset.finalize
+    def track_save(self,*args,**kwargs):
+        result=save(self,*args,**kwargs);saved.append(self.root);return result
+    def track_close(self,*args,**kwargs):
+        result=finalize(self,*args,**kwargs);closed.append(self.root);return result
+    monkeypatch.setattr(LeRobotDatasetMetadata,'save_episode',track_save)
+    monkeypatch.setattr(LeRobotDataset,'finalize',track_close)
+    def commands():
+        return ({'command_id':'stop','kind':'cancel'},)if saved else ()
+    result=l.run(plan,events=events.append,commands=commands)
+    assert result.status=='cancelled'and not result.output_refs
+    assert len(saved)==1 and output.with_name('out.staging')in closed
+    assert not output.exists()and output.with_name('out.staging').is_dir()
+    assert [r['payload']['status']for r in events if r['kind']=='command_ack']==['completed']
+    import pyarrow.parquet as pq
+    for p in output.with_name('out.staging').rglob('*.parquet'):pq.read_metadata(p)
+    assert before=={p:n.file_sha256(p)for root in roots for p in root.rglob('*')if p.is_file()}
+    with pytest.raises(n.DataError,match='unfinished'):l.materialize(roots[0],output,task='pick cube')
+
+def test_cancel_is_polled_during_video_decode(tmp_path,monkeypatch):
+    """A single long video must not postpone Cancel until the Episode ends."""
+    import av
+    import numpy as np
+    path=tmp_path/'small.mp4'
+    with av.open(str(path),'w')as output:
+        stream=output.add_stream('libx264',rate=30);stream.width=32;stream.height=32;stream.pix_fmt='yuv420p'
+        for _ in range(16):
+            for packet in stream.encode(av.VideoFrame.from_ndarray(np.zeros((32,32,3),np.uint8),format='rgb24')):output.mux(packet)
+        for packet in stream.encode():output.mux(packet)
+    count=0
+    def checkpoint():
+        nonlocal count
+        count+=1
+        if count==3:raise InterruptedError('Synthetic cancellation')
+    with pytest.raises(InterruptedError,match='Synthetic cancellation'):
+        l._video_window({'path':path,'fps':30,'shape':[32,32,3]},0,16,checkpoint=checkpoint)
+    assert count==3
+
+def test_normal_convert_still_completes_and_failure_is_not_cancelled(tmp_path,monkeypatch):
+    root=source(tmp_path).root;path=tmp_path/'job.yaml'
+    path.write_text(yaml.safe_dump(dict(schema_version=1,stage='convert',inputs={'dataset':str(root)},
+        execution={'task_instruction':'pick cube'},output={'directory':str(tmp_path/'out')})))
+    plan=prepare_recipe(read_recipe(path));result=l.run(plan,events=lambda _:None,commands=lambda:())
+    assert result.status=='completed'and len(n.load_catalog(tmp_path/'out').episodes)==2
+    def failed(*args,**kwargs):raise OSError('disk full')
+    monkeypatch.setattr(l,'materialize',failed)
+    with pytest.raises(OSError,match='disk full'):l.run(plan,events=lambda _:None,commands=lambda:())
+
+
+# Curation export
+
+@pytest.fixture
+def video_source(tmp_path):
+    from robot_learning_workbench.data.video import AsyncVideoWriter
+    video=tmp_path/'camera.mp4';writer=AsyncVideoWriter(video,width=64,height=48)
+    for i in range(6):writer.write(np.full((48,64,3),i*30,np.uint8))
+    writer.close()
+    with n.NativeRun(tmp_path/'source',execution()) as run:
+        segment=run.segment('one');segment.write_episode(episode(6),episode_id='e0',media={'side':video});segment.commit()
+    return n.load_catalog(run.root)
+
+def test_selected_video_review_uses_absolute_frame_without_previous_fallback(video_source,tmp_path):
+    view=c.save_curation(tmp_path/'view.json',video_source,frame_ranges={'e0':(2,5)})
+    item=c.review_frame(view,'e0',0,cameras=('side',))
+    assert item['original_frame']==2 and item['selection_frame']==0
+    assert abs(item['rgb']['side'].mean()-60)<3 and item['video_pts_s']['side']==pytest.approx(2/30)
+    np.testing.assert_array_equal(item['values']['joint_targets'],n.read_array(view.episodes[0],'joint_targets')[0])
+    with pytest.raises(n.DataError):c.review_frame(view,'e0',3)
+    with pytest.raises(n.DataError):c.review_frame(view,'e0',0,cameras=('missing',))
+
+def test_rgb_statistics_state_sampling_scope(video_source,tmp_path):
+    view=c.save_curation(tmp_path/'view.json',video_source,frame_ranges={'e0':(2,5)})
+    stats=c.rgb_statistics(view,'side',stride=1)
+    assert stats['decoded_frames']==3 and stats['scope']['frames']==3
+    assert len(stats['mean_rgb_0_255'])==3 and abs(stats['mean_rgb_0_255'][0]-90)<3
+    assert stats['sampled'] is False and stats['unit']=='uint8_rgb_0_255'
+
+def test_revision_lineage_reload_and_independent_export_are_unchanged(video_source,tmp_path):
+    v1=c.save_curation(tmp_path/'v1.json',video_source)
+    v2=c.save_curation(tmp_path/'v2.json',n.load_catalog(v1.root))
+    before=n.file_sha256(video_source.episodes[0].file)
+    archive=c.export_native(v2,tmp_path/'archive')
+    assert archive.execution['archive_only'] is True
+    assert archive.episodes[0].file.stat().st_ino!=video_source.episodes[0].file.stat().st_ino
+    assert Path(archive.episodes[0].media['side']['path']).stat().st_ino!=Path(video_source.episodes[0].media['side']['path']).stat().st_ino
+    np.testing.assert_array_equal(n.read_array(archive.episodes[0],'joint_targets'),n.read_array(video_source.episodes[0],'joint_targets'))
+    assert n.file_sha256(video_source.episodes[0].file)==before
+    history=c.revision_history(v2)
+    assert [r['kind'] for r in history]==['curated','curated','native']
+    assert history[0]['identity']==__import__('dataclasses').asdict(v2.identity)
+
+def test_rgb_stride_counts_actual_decoded_and_used_frames_separately(video_source):
+    stats=c.rgb_statistics(video_source,'side',stride=2)
+    assert stats['decoded_frames']==6 and stats['sampled_frames']==3
+
+@pytest.mark.parametrize(('fps', 'timescale'), [(Fraction(30000, 1001), '30000'), (30, '1000')])
+def test_review_accepts_fractional_rates_and_quantized_cfr_timestamps(tmp_path, fps, timescale):
+    import av
+    from robot_learning_workbench.data.review import EpisodeReview
+
+    video = tmp_path / 'camera.mp4'
+    with av.open(str(video), 'w', options={'video_track_timescale': timescale}) as output:
+        stream = output.add_stream('libx264', rate=fps)
+        stream.width = 64
+        stream.height = 48
+        stream.pix_fmt = 'yuv420p'
+        for i in range(6):
+            frame = av.VideoFrame.from_ndarray(np.full((48, 64, 3), i * 30, np.uint8), format='rgb24')
+            for packet in stream.encode(frame):
+                output.mux(packet)
+        for packet in stream.encode(None):
+            output.mux(packet)
+    with n.NativeRun(tmp_path / 'source', execution()) as run:
+        segment = run.segment('one')
+        segment.write_episode(episode(6), episode_id='e0', media={'side': video})
+        segment.commit()
+    with av.open(str(video)) as decoded:
+        frames = list(decoded.decode(video=0))
+    if timescale == '30000':
+        assert n.load_catalog(run.root).episodes[0].media['side']['fps'] == '30000/1001'
+    else:
+        assert frames[1].time_base == Fraction(1, 1000)
+        assert abs(float(frames[1].pts * frames[1].time_base) - 1 / 30) > 1e-5
+
+    item = c.review_frame(run.root, 'e0', 1, cameras=('side',))
+    assert abs(item['rgb']['side'].mean() - 30) < 3
+    assert item['video_pts_s']['side'] == pytest.approx(1 / float(fps), abs=1 / int(timescale))
+    with EpisodeReview(run.root, 'e0') as reader:
+        assert abs(reader.frame(2)['rgb']['side'].mean() - 60) < 3
+        assert abs(reader.frame(1)['rgb']['side'].mean() - 30) < 3
+
+def test_review_frame_closes_partially_read_hdf5_and_video_generators(video_source, monkeypatch):
+    opened = []
+    for name in ('_chunks', '_video_frames'):
+        original = getattr(c, name)
+        def remember(*args, original=original):
+            stream = original(*args)
+            opened.append(stream)
+            return stream
+        monkeypatch.setattr(c, name, remember)
+    c.review_frame(video_source, 'e0', 2)
+    assert len(opened) == 3
+    assert all(stream.gi_frame is None for stream in opened)
+
+def test_review_releases_handles_on_context_exit(video_source):
+    from robot_learning_workbench.data.review import EpisodeReview
+
+    with EpisodeReview(video_source.root, 'e0') as reader:
+        reader.frame(2)
+        decoder = reader.decoders['side']
+        file = reader.file
+        assert file.id.valid and decoder.gi_frame is not None
+    assert not file.id.valid and decoder.gi_frame is None
+
+def test_review_closes_hdf5_on_constructor_failure(video_source, monkeypatch):
+    import h5py
+    from robot_learning_workbench.data import review
+
+    original_getitem = h5py.File.__getitem__
+    opened = []
+    def fail_group_lookup(file, key):
+        if key == 'data/'+video_source.episodes[0].key:
+            opened.append(file)
+            raise RuntimeError('failed to open Episode group')
+        return original_getitem(file, key)
+    monkeypatch.setattr(review, 'load_catalog', lambda source: video_source)
+    monkeypatch.setattr(h5py.File, '__getitem__', fail_group_lookup)
+    with pytest.raises(RuntimeError, match='failed to open Episode group'):
+        review.EpisodeReview(video_source.root, 'e0')
+    assert len(opened) == 1 and not opened[0].id.valid
+
+def test_recipe_worker_convert_reuses_materialize_and_official_consumer(tmp_path):
+    import yaml
+    source = lerobot_dataset_source
+    from robot_learning_workbench.recipe import read_recipe,prepare_recipe
+    from robot_learning_workbench.run import _run_stage
+    from lerobot.datasets.lerobot_dataset import LeRobotDataset
+    src=source(tmp_path);path=tmp_path/'convert.yaml'
+    path.write_text(yaml.safe_dump(dict(schema_version=1,stage='convert',inputs={'dataset':str(src.root)},execution={'task_instruction':'pick red cube'},output={'directory':str(tmp_path/'official')})))
+    result=_run_stage(prepare_recipe(read_recipe(path)),events=lambda _:None,commands=lambda:())
+    assert result.status=='completed'
+    d=LeRobotDataset('workbench/native',root=tmp_path/'official',video_backend='pyav')
+    assert len(d)==6 and tuple(d[0]['action'].shape)==(6,)
+
+
+# Curation library
+
+@pytest.fixture
+def library(tmp_path):
+    workspace=tmp_path/'workspace';video=tmp_path/'camera.mp4'
+    writer=AsyncVideoWriter(video,width=64,height=48)
+    for value in (30,60,90,120):writer.write(np.full((48,64,3),value,np.uint8))
+    writer.close();paths={}
+    for stage in ('source','annotation','datagen'):
+        with native.NativeRun(workspace/stage/('my-'+stage),execution(stage))as run:
+            segment=run.segment('one');segment.write_episode(episode(4),episode_id='source-11' if stage=='source' else 'episode-1',
+                metadata={'success_source':'recording_only'if stage=='source'else'physical_task'},media={'side':video,'wrist':video});segment.commit()
+        paths[stage]=run.root
+    paths['lerobot']=lerobot.materialize(paths['source'],workspace/'dataset'/'official',task='Pick the red cube')
+    return workspace,paths
+
+def test_catalog_discovers_source_annotation_datagen_and_official_and_reviews_each(library,tmp_path):
+    workspace,paths=library
+    before={p:native.file_sha256(p)for p in workspace.rglob('*')if p.is_file()}
+    rows=execute({'operation':'curation_datasets','arguments':{'workspace':str(workspace)}})['datasets']
+    assert {r['category']for r in rows}=={'source','annotation','datagen','lerobot'}
+    assert {r['path']for r in rows}=={str(p)for p in paths.values()}
+    for row in rows:
+        assert row['episodes']==1 and row['frames']==4 and row['readable']
+        catalog=execute({'operation':'catalog','arguments':{'path':row['path']}})
+        selection=catalog['inspection']['episodes'][0]['selection_id']
+        review=execute({'operation':'frame','arguments':{'source':row['path'],'selection_id':selection,'frame':2,'preview_directory':str(tmp_path/'preview')}})
+        assert review['original_frame']==2 and set(review['images'])=={'side','wrist'}
+        for image in review['images'].values():
+            header,pixels=Path(image).read_bytes().split(b'\n255\n',1)
+            assert b'64 48'in header  # Review retains the stored camera resolution.
+            assert abs(np.frombuffer(pixels,np.uint8).mean()-90)<3
+        plot=execute({'operation':'episode_plot','arguments':{'source':row['path'],'selection_id':selection}})
+        assert plot['frames']==4 and len(plot['targets'])==4
+    assert before=={p:native.file_sha256(p)for p in workspace.rglob('*')if p.is_file()}
+
+def test_library_reports_broken_and_empty_runs_without_hiding_good_results(library):
+    workspace,paths=library
+    broken=workspace/'source'/'broken';broken.mkdir();(broken/'run.json').write_text('{}')
+    with native.NativeRun(workspace/'source'/'empty',execution('source')):pass
+    rows=execute({'operation':'curation_datasets','arguments':{'workspace':str(workspace)}})['datasets']
+    by_path={r['path']:r for r in rows}
+    assert all(by_path[str(path)]['readable']for path in paths.values())
+    assert not by_path[str(broken)]['readable'] and by_path[str(broken)]['error']
+    assert by_path[str(workspace/'source'/'empty')]['episodes']==0
+
+def test_persistent_reader_seeks_exact_recorded_frames_for_all_four_types(library):
+    from robot_learning_workbench.data.review import EpisodeReview
+    workspace,paths=library
+    before={p:native.file_sha256(p)for p in workspace.rglob('*')if p.is_file()}
+    for source in paths.values():
+        ep=native.load_catalog(source).episodes[0]
+        reader=EpisodeReview(source,ep.selection_id or ep.episode_id)
+        try:
+            first=reader.frame(0);decoder=reader.decoders['side']
+            second=reader.frame(1)
+            assert reader.decoders['side']is decoder  # Sequential playback reuses the codec.
+            assert second['timestamp_s']>first['timestamp_s']
+            for index in (3,2,2,0,1):
+                result=reader.frame(index)
+                assert result['original_frame']==index
+                assert abs(result['rgb']['side'].mean()-(30+index*30))<3
+                assert abs(result['video_pts_s']['side']-index/30)<1e-6
+        finally:reader.close()
+        assert not reader.decoders and reader.file is None
+    assert before=={p:native.file_sha256(p)for p in workspace.rglob('*')if p.is_file()}
+
+def test_manual_deletion_isolated_in_dataset_picker_and_stale_recipe_blocks(library):
+    from shutil import rmtree
+    from real2sim_builder.files import write
+    from robot_learning_workbench.data.curation import discover_datasets
+    from robot_learning_workbench.recipe import RecipeError, prepare_recipe, read_recipe
+
+    workspace, paths = library
+    recipe = workspace/'annotation.yaml'
+    write(recipe, {'schema_version':1,'stage':'annotation','engine':'mujoco',
+                   'inputs':{'dataset':str(paths['source']), 'scene':str(workspace/'missing-scene.json')},
+                   'execution':{'mode':'manual'}, 'output':{'directory':'unstarted'},
+                   'functions':{'acceptance':{'function':'acceptance.manual','params':{}}}})
+    doc = read_recipe(recipe)
+    rmtree(paths['source'])
+    (paths['annotation']/'run.json').write_text('[')
+    rows = {row['category']:row for row in discover_datasets(workspace)}
+    assert 'source' not in rows
+    assert rows['datagen']['readable'] and rows['lerobot']['readable']
+    assert not rows['annotation']['readable'] and rows['annotation']['error']
+    with pytest.raises(RecipeError,match='inputs.dataset') as error:
+        prepare_recipe(doc)
+    assert error.value.effect=='not_started' and not (workspace/'unstarted').exists()
+
+
+# Dataset io performance
+
+def test_owned_publication_reuses_commits_with_canonical_identity(tmp_path, monkeypatch):
+    event_dir = tmp_path / 'worker'
+    event_dir.mkdir()
+    (event_dir / 'run.json').write_text('{}')
+    state = {'seq': 0, 'context': {}}
+    observed = []
+    opens = []
+    real_open = native.h5py.File
+
+    def file(path, *args, **kwargs):
+        if '/segments/' in str(path):
+            opens.append(path.parent.name)
+        return real_open(path, *args, **kwargs)
+
+    def events(event):
+        worker._stage_event(event_dir, state, event)
+        observed.append(event['payload']['dataset_identity']['metadata_sha256'])
+
+    with native.NativeRun(tmp_path / 'native', execution('simulation_evaluation')) as owner:
+        segments = [owner.segment(f'ep-{i}') for i in range(4)]
+        claims = [owner.claim_attempt(segment) for segment in segments]
+        for ordinal in (1, 0, 2, 3):
+            with monkeypatch.context() as patch:
+                patch.setattr(native.h5py, 'File', file)
+                summary = publication.publish_attempt(
+                    owner, segments[ordinal], claims[ordinal], episode(), {},
+                    {'category': 'max_steps', 'success': False}, events)
+            catalog = native.load_catalog(owner.root)
+            assert observed[-1] == catalog.identity.metadata_sha256
+            assert summary['completed_episodes'] == summary['failures'] == len(observed)
+        assert [ep.episode_id for ep in catalog.episodes] == [f'evaluation-{i}' for i in range(1, 5)]
+    assert opens == ['00000001-ep-1']
+
+def test_resumed_publication_revalidates_unknown_events(tmp_path):
+    config = execution('source')
+    config['task_code'] = {'placement.py': 'b'*64}
+    with native.NativeRun(tmp_path / 'dataset', config) as owner:
+        segment = owner.segment('old')
+        claim = owner.claim_attempt(segment)
+        segment.write_episode(episode(), episode_id='old')
+        segment.record_attempt(claim, status='success', episode_id='old')
+        segment.commit()
+    with native.NativeRun(owner.root, config, append=True) as resumed:
+        segment = resumed.segment('new')
+        claim = resumed.claim_attempt(segment)
+        segment.write_episode(episode(), episode_id='new')
+        segment.record_attempt(claim, status='success', episode_id='new')
+        segment.commit()
+        events = []
+        publication.publish_event(resumed, 'new', events.append)
+        full = native.load_catalog(owner.root)
+        assert events[0]['payload']['dataset_identity']['metadata_sha256'] == full.identity.metadata_sha256
+        # Plain protocol input cannot use writer-local proof. An old segment
+        # disappearing after the event was sent changes the verified identity.
+        import shutil
+        shutil.rmtree(full.episodes[0].file.parent)
+        event_dir = tmp_path / 'worker'
+        event_dir.mkdir()
+        (event_dir / 'run.json').write_text('{}')
+        with pytest.raises(native.DataError, match='metadata identity changed'):
+            worker._stage_event(event_dir, {'seq': 0, 'context': {}}, dict(events[0]))
+
+@pytest.mark.parametrize('initial_pts', [0, 3])
+def test_late_video_window_preserves_the_index_and_uses_seek_on_bound_clock(tmp_path, initial_pts):
+    import av
+    from lerobot.datasets.compute_stats import sample_indices, auto_downsample_height_width, get_feature_stats
+    from robot_learning_workbench.data.lerobot import _video_window
+
+    path = tmp_path / 'shard.mp4'
+    with av.open(path, 'w') as output:
+        stream = output.add_stream('libx264', rate=30)
+        stream.width, stream.height, stream.pix_fmt = 64, 48, 'yuv420p'
+        stream.options = {'g': '12', 'sc_threshold': '0'}
+        for index in range(180):
+            rgb = np.full((48, 64, 3), index, dtype=np.uint8)
+            frame = av.VideoFrame.from_ndarray(rgb, format='rgb24')
+            frame.pts = index + initial_pts
+            for packet in stream.encode(frame):
+                output.mux(packet)
+        for packet in stream.encode():
+            output.mux(packet)
+    with av.open(path) as source:
+        frames = list(source.decode(video=0))
+    window = 132 if initial_pts == 0 else 132 + initial_pts
+    indices = [window - initial_pts + i for i in sample_indices(8)]
+    pixels = [auto_downsample_height_width(frames[i].to_ndarray(format='rgb24').transpose(2, 0, 1)) for i in indices]
+    expected = get_feature_stats(np.stack(pixels), axis=(0, 2, 3), keepdims=True)
+    decoded = []
+    offset, start_frame = (4., 12) if initial_pts == 0 else (0., 132)
+    start, stop, stats = _video_window(dict(path=path, fps=30, shape=[48, 64, 3], from_timestamp=offset),
+                                       start_frame, start_frame + 8, checkpoint=lambda: decoded.append(1))
+    assert (start, stop) == pytest.approx((window / 30, (window + 8) / 30))
+    for key, value in expected.items():
+        np.testing.assert_array_equal(stats[key], value if key == 'count' else np.squeeze(value / 255., axis=0))
+    assert len(decoded) <= 20 if initial_pts == 0 else len(decoded) == 140
+
+@pytest.mark.parametrize('operation', ['quality', 'review', 'validation'])
+def test_trimmed_analysis_reuses_one_hdf5_handle(tmp_path, monkeypatch, operation):
+    with native.NativeRun(tmp_path / 'native', execution()) as owner:
+        segment = owner.segment('one')
+        segment.write_episode(episode(8), episode_id='original')
+        segment.commit()
+    catalog = native.load_catalog(owner.root)
+    ep = replace(catalog.episodes[0], start=2, stop=7)
+    catalog = replace(catalog, episodes=(ep,))
+    monkeypatch.setattr(review, 'load_catalog', lambda _: catalog)
+    monkeypatch.setattr(curation, '_catalog', lambda _: catalog)
+    original = native.h5py.File
+    opened = []
+
+    def file(*args, **kwargs):
+        handle = original(*args, **kwargs)
+        opened.append(handle)
+        return handle
+
+    monkeypatch.setattr(native.h5py, 'File', file)
+    if operation == 'quality':
+        result = quality.episode_quality(catalog, ep, {})
+        assert result['duration'] == pytest.approx(5 / 30)
+    elif operation == 'review':
+        with review.EpisodeReview(catalog.root, 'original') as reader:
+            info = reader.info()
+            assert info['plot']['original_range'] == [2, 7]
+            assert reader.frame(0)['original_frame'] == 2
+    else:
+        assert validation.validate_dataset(catalog, inspect_video=False)['episodes'][0]['frames'] == 5
+    assert len(opened) == 1
+    assert not opened[0].id.valid
+
+@pytest.mark.parametrize('dtype', [np.float32, np.float64])
+def test_motion_metrics_match_framewise_reference_across_chunk_boundaries(tmp_path, dtype):
+    import torch
+
+    frames = 4300
+    rng = np.random.default_rng(41)
+    times = np.cumsum(rng.uniform(.025, .047, frames))
+    targets = (2e-4*rng.normal(size=(frames, 6))).astype(dtype)
+    positions = np.cumsum(rng.normal(0., 4e-5, (frames, 3)), axis=0).astype(dtype)
+    poses = np.repeat(np.eye(4, dtype=dtype)[None], frames, axis=0)
+    poses[:, :3, 3] = positions
+    sample = episode(frames)
+    sample.data['joint_targets'] = torch.from_numpy(targets)
+    sample.data['obs']['timestamp'] = torch.from_numpy(times[:, None])
+    sample.data['obs']['datagen_info'] = {
+        'eef_pose': {'tool0': torch.from_numpy(poses)}, 'object_pose': {'cube_red': torch.from_numpy(poses)}}
+    config = execution('source')
+    config['recording'].update(pose_frame='robot_base', units='m_rad_s')
+    with native.NativeRun(tmp_path / 'native', config) as owner:
+        segment = owner.segment('curve')
+        segment.write_episode(sample, episode_id='curve')
+        segment.commit()
+    catalog = native.load_catalog(owner.root)
+    first, stop = 7, 4231
+    ep = replace(catalog.episodes[0], start=first, stop=stop)
+    old_velocity = None
+    acceleration = np.zeros(6)
+    idle = cmd_idle = 0
+    distance = 0.
+    for index in range(first+1, stop):
+        dt = float(times[index] - times[index-1])
+        velocity = (targets[index] - targets[index-1]) / dt
+        if old_velocity is not None:
+            acceleration += ((velocity - old_velocity) / dt)**2
+        old_velocity = velocity
+        step = np.linalg.norm(positions[index] - positions[index-1])
+        cmd_idle += np.max(np.abs(velocity)) < np.deg2rad(1)
+        idle += step / dt < .002
+        distance += float(step)
+    result = quality.episode_quality(catalog, ep, {})
+    intervals = stop-first-1
+    assert result['command_stop_fraction'] == cmd_idle / intervals
+    assert result['stop_fraction'] == idle / intervals
+    assert result['jitter'] == pytest.approx(np.sqrt(acceleration[:5].mean() / (intervals-1)), rel=1e-12)
+    assert result['gripper_jitter'] == pytest.approx(np.sqrt(acceleration[5] / (intervals-1)), rel=1e-12)
+    assert result['target_movement_m'] == pytest.approx(distance, rel=2e-8)
+    assert result['lift_height_m'] == float(positions[first:stop, 2].max()) - float(positions[first, 2])
+    assert result['initial_objects']['cube_red'] == positions[0].tolist()
+
+
+# Dataset merge
+
+def test_ui_operation_merges_three_official_datasets_with_exact_actions_and_unchanged_inputs(tmp_path):
+    source = lerobot_dataset_source
+    from lerobot.datasets.lerobot_dataset import LeRobotDataset
+    originals=[source(tmp_path,'source'+str(i))for i in range(3)]
+    roots=[lerobot.materialize(cat,tmp_path/f'dataset{i}',task='Pick the red cube')for i,cat in enumerate(originals)]
+    before={p:native.file_sha256(p)for root in roots for p in root.rglob('*')if p.is_file()}
+    result=execute({'operation':'merge','arguments':{'sources':[str(root)for root in roots],'output':str(tmp_path/'merged')}})
+    ds=LeRobotDataset('workbench/native',root=result['path'],video_backend='pyav')
+    assert ds.num_episodes==6 and len(ds)==18
+    expected=np.concatenate([native.read_array(ep,'joint_targets')for cat in originals for ep in cat.episodes])
+    np.testing.assert_array_equal(np.asarray(ds.hf_dataset.with_format(None)[:]['action']),expected)
+    assert before=={p:native.file_sha256(p)for root in roots for p in root.rglob('*')if p.is_file()}
+    with pytest.raises(native.DataError):
+        execute({'operation':'merge','arguments':{'sources':[str(roots[0]),str(roots[0])],'output':str(tmp_path/'duplicate')}})
+    assert not(tmp_path/'duplicate').exists()
+
+def test_ui_merge_requires_official_folders_before_creating_output(tmp_path):
+    source = lerobot_dataset_source
+    one=source(tmp_path,'one');two=source(tmp_path,'two')
+    with pytest.raises(native.DataError,match='LeRobot'):
+        execute({'operation':'merge','arguments':{'sources':[str(one.root),str(two.root)],'output':str(tmp_path/'bad')}})
+    assert not(tmp_path/'bad').exists() and not(tmp_path/'bad.staging').exists()
+
+
+# Dataset publication visibility
+
+def test_failure_after_one_official_episode_is_not_discoverable_or_directly_readable(tmp_path,monkeypatch):
+    from lerobot.datasets.lerobot_dataset import LeRobotDataset,LeRobotDatasetMetadata
+    cat=source(tmp_path,'source');base=tmp_path/'workspace/dataset';base.mkdir(parents=True)
+    good=l.materialize(cat,base/'good',task='pick cube');before={p:n.file_sha256(p)for p in good.rglob('*')if p.is_file()}
+    save=LeRobotDatasetMetadata.save_episode;write=LeRobotDataset._save_episode_data;count=0;during=[]
+    def observed(self,*args,**kwargs):
+        result=save(self,*args,**kwargs);during.extend(c.discover_datasets(base.parent));return result
+    def failed(self,*args,**kwargs):
+        nonlocal count
+        count+=1
+        if count==2:raise OSError('second Episode disk failure')
+        return write(self,*args,**kwargs)
+    monkeypatch.setattr(LeRobotDatasetMetadata,'save_episode',observed);monkeypatch.setattr(LeRobotDataset,'_save_episode_data',failed)
+    with pytest.raises(OSError,match='second Episode'):l.materialize(cat,base/'failed',task='pick cube')
+    pending=base/'failed.staging';assert pending.is_dir()and not(base/'failed').exists()
+    evidence={p:n.file_sha256(p)for p in pending.rglob('*')if p.is_file()}
+    assert all(Path(row['path'])!=pending for row in during)
+    assert all(Path(row['path'])!=pending for row in c.discover_datasets(base.parent))
+    with pytest.raises(n.DataError):n.load_catalog(pending)
+    with pytest.raises(n.DataError):l.lerobot_catalog(pending)
+    assert evidence=={p:n.file_sha256(p)for p in pending.rglob('*')if p.is_file()}
+    assert before=={p:n.file_sha256(p)for p in good.rglob('*')if p.is_file()}
+
+def test_failed_final_rename_cannot_be_read_even_after_writers_are_closed(tmp_path,monkeypatch):
+    cat=source(tmp_path);output=tmp_path/'workspace/dataset/final';output.parent.mkdir(parents=True)
+    rename=l.os.rename
+    def failed(a,b):
+        if Path(b)==output:raise OSError('publish rename denied')
+        return rename(a,b)
+    monkeypatch.setattr(l.os,'rename',failed)
+    with pytest.raises(OSError,match='publish rename denied'):l.materialize(cat,output,task='pick cube')
+    pending=output.with_name('final.staging')
+    assert not output.exists()and pending.is_dir()
+    with pytest.raises(n.DataError):n.load_catalog(pending)
+    assert c.discover_datasets(tmp_path/'workspace')==[]
+    renamed=output.parent/'renamed-failure';shutil.copytree(pending,renamed)
+    with pytest.raises(n.DataError):n.load_catalog(renamed)
+
+def test_atomic_publish_is_readable_at_the_rename_boundary(tmp_path, monkeypatch):
+    catalog = source(tmp_path)
+    output = tmp_path / 'final'
+    original_rename = l.os.rename
+
+    def publication_boundary(old, new):
+        if Path(new) != output:
+            return original_rename(old, new)
+        assert n.read_json(Path(old) / 'workbench-publication.json')['state'] == 'complete'
+        with pytest.raises(n.DataError, match='publication is incomplete'):
+            l.lerobot_catalog(old)
+        original_rename(old, new)
+        assert len(l.lerobot_catalog(new).episodes) == 2
+        raise SystemExit('worker stopped directly after rename')
+
+    monkeypatch.setattr(l.os, 'rename', publication_boundary)
+    with pytest.raises(SystemExit, match='directly after rename'):
+        l.materialize(catalog, output, task='pick cube')
+    assert len(l.lerobot_catalog(output).episodes) == 2
+
+def test_published_and_external_legacy_official_datasets_remain_readable(tmp_path):
+    cat=source(tmp_path);base=tmp_path/'workspace/dataset';base.mkdir(parents=True)
+    good=l.materialize(cat,base/'good',task='pick cube')
+    legacy=base/'external';shutil.copytree(good,legacy)
+    (legacy/'workbench-publication.json').unlink(missing_ok=True)
+    assert len(n.load_catalog(good).episodes)==2 and len(n.load_catalog(legacy).episodes)==2
+    assert {row['name']for row in c.discover_datasets(base.parent)if row['readable']}=={'good','external'}
+
+def test_failed_publication_intent_write_closes_official_dataset(tmp_path,monkeypatch):
+    from lerobot.datasets.lerobot_dataset import LeRobotDataset
+    close=LeRobotDataset.finalize;closed=[];atomic=l.atomic_json
+    def tracked(self):closed.append(self.root);return close(self)
+    def fail(path,*args,**kwargs):
+        if Path(path).name=='workbench-publication.json':raise OSError('intent write failed')
+        return atomic(path,*args,**kwargs)
+    monkeypatch.setattr(LeRobotDataset,'finalize',tracked);monkeypatch.setattr(l,'atomic_json',fail)
+    with pytest.raises(OSError,match='intent write failed'):
+        l.create_staging(tmp_path/'out',features={'action':{'dtype':'float32','shape':(6,),'names':None}},fps=30)
+    assert tmp_path/'out.staging'in closed
+    assert not(tmp_path/'out').exists()and(tmp_path/'out.staging').is_dir()
+
+
+# Dataset validation
+
+def test_recorded_quality_reports_clock_nonfinite_and_saturation_without_writes(tmp_path):
+    import torch
+    from robot_learning_workbench.data.validation import validate_dataset
+
+    path = tmp_path / 'dataset'
+    execution = {'stage': 'source', 'engine': 'mujoco', 'recording': {'fps': 30, 'units': 'model_rad'}}
+    with NativeRun(path, execution) as run:
+        segment = run.segment('fixture')
+        ep = episode(5)
+        ep.data['obs']['timestamp'] = torch.tensor([0., 1/30, 1/30, 3/30, 4/30])
+        ep.data['obs']['policy'] = {'joint_pos': torch.zeros(5, 6)}
+        ep.data['obs']['policy']['joint_pos'][-1, 0] = float('nan')
+        ep.data['joint_targets'] = torch.tensor([[0.]*6, [0.]*6, [0.]*6, [1.]*6, [1.]*6])
+        ep.data['commands'] = {'saturation_mask': torch.tensor([[False]*6]*4 + [[True] + [False]*5])}
+        segment.write_episode(ep, episode_id='e0')
+        segment.commit()
+    original = {p: p.read_bytes() for p in path.rglob('*') if p.is_file()}
+    report = validate_dataset(path)
+    row = report['episodes'][0]
+    assert row['clock']['duplicates'] == row['clock']['estimated_missing'] == 1
+    assert row['nonfinite']['obs/policy/joint_pos'] == 1
+    assert row['saturation']['saturated_frames'] == 1
+    assert row['timing_coverage']['missing_views'] == ['side', 'wrist']
+    assert report['summary']['episode_length_frames']['min'] == 5
+    assert original == {p: p.read_bytes() for p in path.rglob('*') if p.is_file()}
+
+def test_lerobot_original_frame_indices_are_used_for_drops_and_duplicates(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from robot_learning_workbench.data import validation
+
+    values = {'timestamp': np.arange(4) / 30, 'source.timestamp': np.array([0., 1/30, 1/30, 4/30]),
+              'source.frame_index': np.array([0, 1, 1, 4]), 'observation.state': np.zeros((4, 6)),
+              'action': np.zeros((4, 6))}
+    ep = SimpleNamespace(format='lerobot', episode_id='e0', selection_id=None, start=0, stop=None,
+                         num_frames=4, metadata={}, media={})
+    dataset = Catalog(Path(tmp_path), DatasetIdentity('fixture', '0'*64), (ep,),
+                      {'recording': {'fps': 30, 'units': 'model_rad'}}, kind='lerobot')
+    monkeypatch.setattr(curation, '_catalog', lambda source: dataset)
+
+    def chunks(episode, name, size, official, **kwargs):
+        if name not in values:
+            raise validation.DataError('CURATION_FIELD_MISSING', name, 'test fixture field is not recorded')
+        yield values[name]
+
+    monkeypatch.setattr(validation, '_chunks', chunks)
+    row = validation.validate_dataset(dataset)['episodes'][0]
+    assert row['clock']['frame_indices'] == 'source.frame_index'
+    assert row['clock']['estimated_missing'] == 2
+    assert row['clock']['duplicates'] == 1
+
+def test_video_skew_uses_original_joint_clock_and_reports_additional_camera(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from robot_learning_workbench.data import validation
+
+    info = _millisecond_video(tmp_path / 'overhead.mp4', [0, 33, 67])
+    values = {'timestamp': np.arange(3) / 30, 'source.timestamp': np.array([12., 12.05, 12.1]),
+              'observation.state': np.zeros((3, 6)), 'action': np.zeros((3, 6))}
+    ep = SimpleNamespace(format='lerobot', episode_id='e0', selection_id=None, start=0, stop=None,
+                         num_frames=3, metadata={}, media={'overhead': info})
+    dataset = Catalog(tmp_path, DatasetIdentity('fixture', '0'*64), (ep,), {'recording': {'fps': 30}}, kind='lerobot')
+    monkeypatch.setattr(curation, '_catalog', lambda source: dataset)
+    monkeypatch.setattr(validation, '_read', lambda episode, name, official, group: values.get(name))
+
+    row = validation.validate_dataset(dataset)['episodes'][0]['timing_coverage']
+    assert row['missing_views'] == ['side', 'wrist']
+    video = row['cameras']['overhead']['video']
+    assert video['off_grid_frames'] == video['missing_frames'] == 0
+    np.testing.assert_allclose(video['video_to_joint_clock_skew_ms']['max'], 33.)
+
+
+# Hub transfer
+
+def test_resolve_pins_commit_and_download_reuses_official_cache(tmp_path,monkeypatch):
+    from robot_learning_workbench.learning import hub
+    calls=[]
+    class API:
+        def repo_info(self,repo_id,**kw):calls.append(kw);return SimpleNamespace(sha='a'*40,private=False)
+    monkeypatch.setattr(hub,'api',lambda:API())
+    monkeypatch.setattr(hub,'snapshot_download',lambda **kw:(calls.append(kw) or str(tmp_path)))
+    resolved=hub.resolve('owner/data','dataset','main')
+    assert resolved['commit']=='a'*40
+    assert hub.download(resolved)==str(tmp_path)
+    assert calls[-1]['revision']=='a'*40 and 'local_dir' not in calls[-1]
+
+def test_upload_needs_explicit_scope_parent_and_confirmation(tmp_path,monkeypatch):
+    from robot_learning_workbench.learning import hub
+    (tmp_path/'meta').mkdir();(tmp_path/'meta/info.json').write_text('{}')
+    calls=[]
+    class API:
+        def repo_info(self,*args,**kw):return SimpleNamespace(sha='a'*40,private=True)
+        def upload_folder(self,**kw):calls.append(kw);return SimpleNamespace(oid='b'*40,commit_url='https://huggingface.co/owner/data/commit/'+ 'b'*40)
+    monkeypatch.setattr(hub,'api',lambda:API())
+    with pytest.raises(ValueError):hub.upload(tmp_path,'owner/data','dataset',parent='a'*40,private=True,confirm=False)
+    with pytest.raises(ValueError):hub.upload(tmp_path,'owner/data','dataset',parent='c'*40,private=True,confirm=True)
+    assert not calls
+    result=hub.upload(tmp_path,'owner/data','dataset',parent='a'*40,private=True,confirm=True)
+    assert result['commit']=='b'*40 and calls[0]['parent_commit']=='a'*40
+    assert 'token' not in calls[0] and 'delete_patterns' not in calls[0]
+
+def test_upload_rejects_disguised_external_credential_symlink(tmp_path,monkeypatch):
+    from robot_learning_workbench.learning import hub
+    artifact=tmp_path/'artifact';(artifact/'meta').mkdir(parents=True);(artifact/'meta/info.json').write_text('{}')
+    secret=tmp_path/'token';secret.write_text('controlled-fixture-secret');(artifact/'notes.bin').symlink_to(secret)
+    monkeypatch.setattr(hub,'api',lambda:pytest.fail('Must reject before any remote call'))
+    with pytest.raises(ValueError,match='symlink'):hub.upload(artifact,'owner/data','dataset',parent='a'*40,private=True,confirm=True)
+
+def test_create_repository_needs_explicit_approval_and_never_reuses_existing(tmp_path,monkeypatch):
+    from robot_learning_workbench.learning import hub
+    calls=[]
+    class API:
+        def create_repo(self,**kw):calls.append(kw);return 'https://huggingface.co/datasets/owner/new-data'
+    monkeypatch.setattr(hub,'api',lambda:API())
+    with pytest.raises(ValueError):hub.create_repository('owner/new-data','dataset',private=True,confirm=False)
+    assert calls==[]
+    out=hub.create_repository('owner/new-data','dataset',private=True,confirm=True)
+    assert out['private'] is True and calls==[{'repo_id':'owner/new-data','repo_type':'dataset','private':True,'exist_ok':False}]
+
+def test_empty_remote_repository_is_explicitly_blocked_instead_of_typeerror(monkeypatch):
+    from robot_learning_workbench.learning import hub
+    monkeypatch.setattr(hub,'api',lambda:SimpleNamespace(repo_info=lambda *a,**kw:SimpleNamespace(sha=None,private=True)))
+    with pytest.raises(ValueError,match='initial')as error:hub.resolve('owner/empty','dataset','main')
+    assert error.value.code=='HUB_EMPTY_REPOSITORY'
+
+
+# Lerobot dataset
+
+ROOT=Path(__file__).resolve().parents[2]
+
+def lerobot_dataset_source(tmp_path,name='source',engine='mujoco',dtype='float64',episode_metadata=None):
+    import torch
+    # Declared synthetic numerical fixture, not a physical robot/simulation trial.
+    meta=json.loads((ROOT/'docs/evidence/l03-lerobot/input-contracts.json').read_text())[engine]['execution']
+    with n.NativeRun(tmp_path/name,copy.deepcopy(meta)) as run:
+        seg=run.segment('batch')
+        for i in range(2):
+            e=n.native_api()[0]();q=np.arange(18,dtype=dtype).reshape(3,6)/100+i
+            e.data={'actions':torch.zeros((3,7),dtype=torch.float64),'obs':{'policy':{'joint_pos':torch.from_numpy(q)},'timestamp':torch.arange(3,dtype=torch.float64).reshape(-1,1)/30},'joint_targets':torch.from_numpy(q.astype('float64')+.25),'states':{'joint_pos':torch.from_numpy(q+10)},'ik':{'applied_joint_rad':torch.from_numpy(q+.5)}}
+            metadata = episode_metadata if episode_metadata is not None else {
+                'source_lineage': {'dataset': {'dataset_id': f'fixture-{name}'}, 'episode_id': f'source-{i}'}}
+            e.success=True;seg.write_episode(e,episode_id='ep'+str(i),metadata=metadata)
+        seg.commit()
+    return n.load_catalog(run.root)
+
+def test_materialization_preserves_lineage_and_saturation_without_training_features(tmp_path):
+    from robot_learning_workbench.data.validation import validate_dataset
+
+    metadata = {'source_lineage': {'dataset': {'dataset_id': 'original'}, 'episode_id': 'one'},
+                'saturation': {'steps': 3, 'saturated_steps': 1, 'joint_events': 2}}
+    original = lerobot_dataset_source(tmp_path, episode_metadata=metadata)
+    official = l.materialize(original, tmp_path/'official', task='Pick and place')
+    output = n.load_catalog(official)
+    assert all(ep.metadata['source_lineage'] == metadata['source_lineage'] for ep in output.episodes)
+    with pytest.raises(n.DataError, match='two independent'):
+        c.split_dataset(output)
+    report = validate_dataset(official, inspect_video=False)
+    assert all(row['saturation']['saturated_frames'] == 1 for row in report['episodes'])
+    info = json.loads((official/'meta/info.json').read_text())
+    assert 'commands/saturation_mask' not in info['features']
+
+    train = c.save_curation(tmp_path/'train.json', original, order=['ep0'], splits={'train': ['ep0']})
+    val = c.save_curation(tmp_path/'val.json', original, order=['ep1'], splits={'val': ['ep1']})
+    with pytest.raises(n.DataError, match='Shared source ancestry'):
+        l.merge([train, val], tmp_path/'merged')
+
+def test_control_contract_is_measured_pre_state_and_recorded_absolute_model_rad(tmp_path):
+    src=lerobot_dataset_source(tmp_path)
+    contract=l.control_contract(src)
+    assert contract['joint_order']==src.execution['recording']['joint_order']
+    assert contract['observation']['source']=='obs/policy/joint_pos'
+    assert contract['observation']['phase']=='pre_step'
+    assert contract['action']['source']=='joint_targets'
+    assert contract['action']['meaning']=='absolute_model_joint_position_target'
+    assert contract['action']['units']==['rad']*6
+    assert contract['policy_tensor_dtype']=='float32'
+
+@pytest.mark.parametrize('wrong',['ik/applied_joint_rad','states/joint_pos','actions'])
+def test_diagnostic_or_post_step_action_never_silently_replaces_target(tmp_path,wrong):
+    src=lerobot_dataset_source(tmp_path)
+    with pytest.raises(n.DataError):l.materialize(src,tmp_path/'out',feature_map={'observation.state':'obs/policy/joint_pos','action':wrong})
+    assert not (tmp_path/'out.staging').exists()
+
+def test_named_features_and_projection_keep_raw_precision_and_exclude_diagnostics(tmp_path):
+    src=lerobot_dataset_source(tmp_path);out=l.materialize(src,tmp_path/'out',task='pick red cube')
+    from lerobot.datasets.lerobot_dataset import LeRobotDataset
+    d=LeRobotDataset('workbench/native',root=out,video_backend='pyav');raw=d.hf_dataset.with_format(None)[:]
+    np.testing.assert_array_equal(np.asarray(raw['action']),n.read_array(src.episodes[0],'joint_targets').tolist()+n.read_array(src.episodes[1],'joint_targets').tolist())
+    assert d.features['action']['dtype']=='float64'
+    assert d.features['action']['names']==src.execution['recording']['joint_order']
+    assert set(k for k in d.features if k.startswith(('ik','states'))) == set()
+    assert json.loads((out/'workbench.json').read_text())['control_contract']['action']['source']=='joint_targets'
+
+def test_cross_engine_merge_promotes_storage_without_changing_policy_units(tmp_path):
+    a=lerobot_dataset_source(tmp_path,'mj','mujoco');b=lerobot_dataset_source(tmp_path,'isaac','isaac','float32')
+    out=l.merge([a,b],tmp_path/'merged',task='pick red cube')
+    from lerobot.datasets.lerobot_dataset import LeRobotDataset
+    d=LeRobotDataset('workbench/native',root=out,video_backend='pyav');raw=d.hf_dataset.with_format(None)[:]
+    assert len(d)==12 and d.num_episodes==4 and d.features['observation.state']['dtype']=='float64'
+    expected=np.concatenate([n.read_array(ep,'obs/policy/joint_pos') for cat in (a,b) for ep in cat.episodes])
+    np.testing.assert_array_equal(np.asarray(raw['observation.state']),expected)
+    assert len(set(e.episode_id for e in n.load_catalog(out).episodes))==4
+    assert len(set(raw['source.dataset_id']))==2 and len(set(raw['source.episode_uid']))==4
+
+def test_merge_rejects_unproven_control_spaces_and_duplicate_samples_before_creation(tmp_path):
+    from dataclasses import replace
+    a=lerobot_dataset_source(tmp_path)
+    altered=copy.deepcopy(a.execution);altered['recording']['units']='degree'
+    with pytest.raises(n.DataError):l.merge([a,replace(a,execution=altered)],tmp_path/'bad')
+    with pytest.raises(n.DataError):l.merge([a,a],tmp_path/'duplicate')
+    assert not (tmp_path/'bad.staging').exists() and not (tmp_path/'duplicate.staging').exists()
+
+def test_merge_detects_episode_leakage_between_independently_saved_views(tmp_path):
+    a=lerobot_dataset_source(tmp_path)
+    train=c.save_curation(tmp_path/'train.json',a,order=['ep0'],frame_ranges={'ep0':(0,2)},splits={'train':['ep0']})
+    val=c.save_curation(tmp_path/'val.json',a,order=['ep0'],frame_ranges={'ep0':(1,3)},splits={'val':['ep0']})
+    with pytest.raises(n.DataError):l.merge([train,val],tmp_path/'leaked')
+    assert not (tmp_path/'leaked.staging').exists()
+
+def test_policy_dataset_requires_language_instruction_not_code_hash_as_task(tmp_path):
+    src=lerobot_dataset_source(tmp_path)
+    with pytest.raises(n.DataError):l.materialize(src,tmp_path/'unlabelled')
+    assert not (tmp_path/'unlabelled.staging').exists()
+
+def test_official_merge_and_rematerialized_split_keep_original_ids(tmp_path):
+    a=lerobot_dataset_source(tmp_path,'mj','mujoco');b=lerobot_dataset_source(tmp_path,'isaac','isaac','float32')
+    views=[c.save_curation(tmp_path/(name+'.json'),cat,frame_ranges={'ep0':(1,3)},splits={'train':['ep0'],'val':['ep1']}) for name,cat in [('mj',a),('isaac',b)]]
+    merged=l.merge(views,tmp_path/'all',task='pick red cube')
+    cat=n.load_catalog(merged)
+    assert sorted(map(len,cat.splits.values()))==[2,2]
+    train=l.materialize(cat,tmp_path/'train',split='train')
+    from lerobot.datasets.lerobot_dataset import LeRobotDataset
+    d=LeRobotDataset('workbench/native',root=train,video_backend='pyav');raw=d.hf_dataset.with_format(None)[:]
+    assert len(d)==4 and raw['source.frame_index']==[1,2,1,2]
+    assert set(raw['source.episode_id'])=={'ep0'}
+    # No dtype/units special case for official inputs.
+    left=l.materialize(a,tmp_path/'left',task='pick red cube');right=l.materialize(b,tmp_path/'right',task='pick red cube')
+    out=l.merge([left,right],tmp_path/'official-merge')
+    assert len(n.load_catalog(out).episodes)==4
+
+def test_same_engine_independent_datasets_are_supported_and_saved_contract_cannot_change_phase(tmp_path):
+    a=lerobot_dataset_source(tmp_path,'a');b=lerobot_dataset_source(tmp_path,'b')
+    out=l.merge([a,b],tmp_path/'same-engine',task='pick red cube')
+    assert len(n.load_catalog(out).episodes)==4
+    doc=json.loads((out/'workbench.json').read_text());doc['control_contract']['observation']['phase']='post_step';(out/'workbench.json').write_text(json.dumps(doc))
+    with pytest.raises(n.DataError):l.materialize(out,tmp_path/'mislabelled',task='pick red cube')
+    assert not (tmp_path/'mislabelled.staging').exists()
+
+def test_curation_of_merged_official_dataset_preserves_verified_control_contract(tmp_path):
+    a=lerobot_dataset_source(tmp_path,'a');b=lerobot_dataset_source(tmp_path,'b','isaac','float32')
+    out=l.merge([a,b],tmp_path/'merged',task='pick red cube');cat=n.load_catalog(out)
+    view=c.save_curation(tmp_path/'selected.json',cat,order=[cat.episodes[0].episode_id])
+    selected=l.materialize(view,tmp_path/'selected')
+    assert n.load_catalog(selected).metadata['control_contract']==cat.metadata['control_contract']
+
+def test_merge_checks_second_official_joint_order_before_relabelling(tmp_path):
+    left=l.materialize(lerobot_dataset_source(tmp_path,'a'),tmp_path/'left',task='pick red cube')
+    right=l.materialize(lerobot_dataset_source(tmp_path,'b','isaac','float32'),tmp_path/'right',task='pick red cube')
+    p=right/'meta/info.json';doc=json.loads(p.read_text());doc['features']['action']['names'].reverse();p.write_text(json.dumps(doc))
+    with pytest.raises(n.DataError):l.merge([left,right],tmp_path/'wrong-order')
+    assert not (tmp_path/'wrong-order.staging').exists()
+
+@pytest.mark.parametrize('key,value',[('pose_frame','world'),('control_hz',60),('cameras',{'side':{'shape':[480,640,3],'fps':30,'color':'rgb'}})])
+def test_saved_contract_must_match_frame_clock_and_official_camera_metadata(tmp_path,key,value):
+    out=l.materialize(lerobot_dataset_source(tmp_path),tmp_path/'original',task='pick red cube')
+    p=out/'workbench.json';doc=json.loads(p.read_text());doc['control_contract'][key]=value;p.write_text(json.dumps(doc))
+    with pytest.raises(n.DataError):l.materialize(out,tmp_path/'wrong',task='pick red cube')
+    assert not (tmp_path/'wrong.staging').exists()
+
+def test_unknown_curated_archive_origin_is_not_automatically_merged(tmp_path):
+    src=lerobot_dataset_source(tmp_path)
+    view=c.save_curation(tmp_path/'v.json',src,order=['ep0'])
+    archive=c.export_native(view,tmp_path/'archive')
+    with pytest.raises(n.DataError):l.merge([src,archive],tmp_path/'duplicate-archive',task='pick red cube')
+    assert not (tmp_path/'duplicate-archive.staging').exists()
+
+def test_original_nan_timestamp_never_publishes(tmp_path):
+    import h5py
+    src=lerobot_dataset_source(tmp_path)
+    with h5py.File(src.episodes[0].file,'r+') as f:f['data/'+src.episodes[0].key+'/obs/timestamp'][1]=np.nan
+    with pytest.raises(n.DataError):l.materialize(src,tmp_path/'bad-time',task='pick red cube')
+    assert not (tmp_path/'bad-time').exists()
+
+def test_copied_resume_cannot_bypass_episode_duplicate_checks_via_official_conversion(tmp_path):
+    src=lerobot_dataset_source(tmp_path,'fixture');reader=n.open_native(src.episodes[0])
+    try:data=reader.load_episode(src.episodes[0].key,'cpu')
+    finally:reader.close()
+    with n.NativeRun(tmp_path/'original',src.execution) as owner:
+        seg=owner.segment('one');claim=owner.claim_attempt(seg);seg.write_episode(data,episode_id='e0');seg.record_attempt(claim,status='success',episode_id='e0');seg.commit()
+    with n.resume_to(owner.root,tmp_path/'copy',src.execution,independent=True):pass
+    with pytest.raises(n.DataError):l.merge([owner.root,tmp_path/'copy'],tmp_path/'raw-duplicate',task='pick red cube')
+    first=l.materialize(owner.root,tmp_path/'official-original',task='pick red cube');second=l.materialize(tmp_path/'copy',tmp_path/'official-copy',task='pick red cube')
+    with pytest.raises(n.DataError):l.merge([first,second],tmp_path/'official-duplicate')
+
+def test_known_workbench_recording_with_reversed_order_cannot_become_generic_projection(tmp_path):
+    from dataclasses import replace
+    src=lerobot_dataset_source(tmp_path);bad=copy.deepcopy(src.execution);bad['recording']['joint_order'].reverse()
+    with pytest.raises(n.DataError):l.materialize(replace(src,execution=bad),tmp_path/'bad-order',task='pick red cube')
+    assert not (tmp_path/'bad-order.staging').exists()
+
+def lerobot_dataset__millisecond_video(path, ticks, *, rate=30):
+    from fractions import Fraction
+    import av
+
+    with av.open(str(path), 'w', options={'video_track_timescale': '1000'}) as container:
+        stream = container.add_stream('libx264', rate=rate)
+        stream.width = stream.height = 32
+        stream.pix_fmt = 'yuv420p'
+        stream.codec_context.time_base = Fraction(1, 1000)
+        for index, tick in enumerate(ticks):
+            frame = av.VideoFrame.from_ndarray(np.full((32, 32, 3), 30 * index, np.uint8), format='rgb24')
+            frame.pts = tick
+            frame.time_base = Fraction(1, 1000)
+            for packet in stream.encode(frame):
+                container.mux(packet)
+        for packet in stream.encode():
+            container.mux(packet)
+    return {'path': str(path), 'fps': str(rate), 'shape': [32, 32, 3]}
+
+@pytest.mark.parametrize('fps', ['30', '30000/1001'])
+def test_video_window_parses_fractional_rate_and_accepts_millisecond_cfr(tmp_path, fps):
+    from fractions import Fraction
+    import av
+
+    rate = Fraction(fps)
+    info = lerobot_dataset__millisecond_video(tmp_path / 'cfr.mp4', [round(i * 1000 / rate) for i in range(5)], rate=rate)
+    with av.open(info['path']) as container:
+        assert container.streams.video[0].time_base == Fraction(1, 1000)
+    first, end, stats = l._video_window(info, 0, 5)
+    assert first == 0.
+    assert end == pytest.approx(.133 + 1 / float(rate))
+    assert stats['count'].item() == 5
+
+def test_video_window_rejects_variable_rate_and_missing_pts(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    from fractions import Fraction
+    from types import SimpleNamespace
+
+    info = lerobot_dataset__millisecond_video(tmp_path / 'vfr.mp4', [0, 33, 67, 111, 144])
+    with pytest.raises(n.DataError, match='non-CFR'):
+        l._video_window(info, 0, 5)
+    container = SimpleNamespace(streams=SimpleNamespace(video=[SimpleNamespace(time_base=Fraction(1, 1000))]),
+                                decode=lambda **kwargs: iter([SimpleNamespace(pts=None)]))
+    monkeypatch.setattr(l.av, 'open', lambda path: nullcontext(container))
+    with pytest.raises(n.DataError, match='PTS'):
+        l._video_window(info, 0, 5)
+
+def test_materialize_accepts_reordered_cameras_and_equivalent_rate_metadata(tmp_path):
+    from dataclasses import replace
+
+    catalog = lerobot_dataset_source(tmp_path)
+    side = lerobot_dataset__millisecond_video(tmp_path / 'side.mp4', [0, 33, 67])
+    wrist = lerobot_dataset__millisecond_video(tmp_path / 'wrist.mp4', [0, 33, 67])
+    ep0, ep1 = catalog.episodes
+    reordered = replace(catalog, episodes=(replace(ep0, media={'side': side, 'wrist': wrist}),
+        replace(ep1, media={'wrist': {**wrist, 'fps': '30/1'}, 'side': {**side, 'fps': '60/2'}})))
+    output = l.materialize(reordered, tmp_path / 'official', task='pick red cube')
+    reopened = l.lerobot_catalog(output)
+    assert all(set(episode.media) == {'side', 'wrist'} for episode in reopened.episodes)
+
+
+# Native lerobot
+
+def test_exact_train_val_and_frame_range_through_official_factory(tmp_path):
+    with n.NativeRun(tmp_path/'source',execution()) as run:
+        seg=run.segment('source')
+        for i in range(6):seg.write_episode(episode(5),episode_id=f'e{i}')
+        seg.commit()
+    view=c.save_curation(tmp_path/'view.json',n.load_catalog(run.root),order=['e4','e2','e5'],frame_ranges={'e4':(1,4)},splits={'train':['e4','e2'],'val':['e5']})
+    train=l.materialize(view,tmp_path/'train',split='train');val=l.materialize(view,tmp_path/'val',split='val')
+    from lerobot.datasets.lerobot_dataset import LeRobotDataset
+    a=LeRobotDataset('workbench/native',root=train,video_backend='pyav');b=LeRobotDataset('workbench/native',root=val,video_backend='pyav')
+    assert len(a)==8 and len(b)==5 and a.num_episodes==2 and b.num_episodes==1
+    assert set(a.hf_dataset.unique('source.episode_id'))=={'e4','e2'} and set(b.hf_dataset.unique('source.episode_id'))=={'e5'}
+    raw=a.hf_dataset.with_format(None)[:]
+    assert raw['source.frame_index']==[1,2,3,0,1,2,3,4]
+    assert raw['source.timestamp']==pytest.approx([1/30,2/30,3/30,0,1/30,2/30,3/30,4/30])
+    from lerobot.datasets.factory import make_dataset
+    from lerobot.datasets.transforms import ImageTransformsConfig
+    from types import SimpleNamespace as NS
+    cfg=NS(dataset=NS(repo_id='workbench/native',root=train,revision=None,episodes=None,streaming=False,image_transforms=ImageTransformsConfig(enable=False),video_backend='pyav',use_imagenet_stats=False),policy=NS(reward_delta_indices=None,action_delta_indices=None,observation_delta_indices=None))
+    official=make_dataset(cfg)
+    from torch.utils.data import DataLoader
+    actual=[]
+    for batch in DataLoader(official,batch_size=3,shuffle=False,num_workers=0):actual.extend(batch['source.episode_id'])
+    assert actual==['e4']*3+['e2']*5
+
+def test_original_video_is_linked_and_clip_offsets_decode_exactly(tmp_path):
+    samples=json.loads((Path(__file__).resolve().parents[2]/'docs/evidence/b02/samples.json').read_text())
+    source=n.import_hdf5(samples['historical_source']['path'],tmp_path/'source',stage='source',groups=['demo_0'])
+    view=c.save_curation(tmp_path/'clip.json',source,frame_ranges={'demo_0':(10,18)})
+    output=l.materialize(view,tmp_path/'training')
+    from lerobot.datasets.lerobot_dataset import LeRobotDataset
+    ds=LeRobotDataset('workbench/native',root=output,video_backend='pyav')
+    assert len(ds)==8 and len(ds.meta.video_keys)==2
+    import av
+    for camera,info in source.episodes[0].media.items():
+        key='observation.images.'+camera;video_path=output/ds.meta.get_video_file_path(0,key)
+        assert video_path.stat().st_ino==Path(info['path']).stat().st_ino
+        assert n.file_sha256(video_path)==n.file_sha256(info['path'])
+        frames=[]
+        with av.open(info['path']) as container:
+            for i,frame in enumerate(container.decode(video=0)):
+                if 10<=i<18:frames.append(frame.to_ndarray(format='rgb24'))
+                if i>=18:break
+        for i in (0,3,7):
+            actual=(ds[i][key].permute(1,2,0).numpy()*255).round().astype(np.uint8)
+            np.testing.assert_array_equal(actual,frames[i])
+
+    # Re-edit an already materialized official video Dataset, retaining offsets.
+    official_view=c.save_curation(tmp_path/'second-clip.json',n.load_catalog(output),frame_ranges={'demo_0':(1,4)})
+    second=l.materialize(official_view,tmp_path/'second-training')
+    data=LeRobotDataset('workbench/native',root=second,video_backend='pyav')
+    assert len(data)==3 and data.hf_dataset.with_format(None)[:]['source.frame_index']==[11,12,13]
+    for camera,info in source.episodes[0].media.items():
+        key='observation.images.'+camera
+        with av.open(info['path']) as container:
+            expected=next(frame.to_ndarray(format='rgb24') for i,frame in enumerate(container.decode(video=0)) if i==11)
+        actual=(data[0][key].permute(1,2,0).numpy()*255).round().astype(np.uint8)
+        np.testing.assert_array_equal(actual,expected)
+
+def test_official_dataset_can_be_curated_and_rematerialized_without_sdk_selection(tmp_path):
+    with n.NativeRun(tmp_path/'source',execution()) as run:
+        seg=run.segment('initial')
+        for i in range(4):seg.write_episode(episode(5),episode_id=f'e{i}')
+        seg.commit()
+    first=l.materialize(run.root,tmp_path/'first')
+    official=n.load_catalog(first)
+    view=c.save_curation(tmp_path/'curated.json',official,order=['e3','e1'],frame_ranges={'e3':(1,4)})
+    output=l.materialize(view,tmp_path/'second')
+    from lerobot.datasets.lerobot_dataset import LeRobotDataset
+    data=LeRobotDataset('workbench/native',root=output,video_backend='pyav')
+    assert len(data)==8 and list(data.hf_dataset.unique('source.episode_id'))==['e3','e1']
+    assert data.hf_dataset.with_format(None)[:]['source.frame_index']==[1,2,3,0,1,2,3,4]
+
+def test_failed_official_parquet_write_never_publishes_and_does_not_change_prior(tmp_path,monkeypatch):
+    with n.NativeRun(tmp_path/'source',execution()) as run:
+        seg=run.segment('first');seg.write_episode(episode(),episode_id='e');seg.commit()
+    first=l.materialize(run.root,tmp_path/'good');before={p:n.file_sha256(p) for p in first.rglob('*') if p.is_file()}
+    import pyarrow.parquet as pq
+    def fail(*args,**kwargs):raise OSError('disk full')
+    with monkeypatch.context() as patch:
+        patch.setattr(pq,'ParquetWriter',fail)
+        with pytest.raises(OSError):l.materialize(run.root,tmp_path/'broken')
+    assert not (tmp_path/'broken').exists()
+    assert before=={p:n.file_sha256(p) for p in first.rglob('*') if p.is_file()}
+    with pytest.raises(n.DataError):l.materialize(run.root,tmp_path/'broken')
+
+def test_materialization_refuses_writing_inside_original_native_dataset(tmp_path):
+    with n.NativeRun(tmp_path/'source',execution()) as run:
+        s=run.segment('one');s.write_episode(episode(),episode_id='first');s.commit()
+    before=set(run.root.rglob('*'))
+    with pytest.raises(n.DataError):l.materialize(run.root,run.root/'training')
+    assert before==set(run.root.rglob('*'))
+
+def test_no_video_dataset_uses_recorded_clock_instead_of_assuming_30hz(tmp_path):
+    import torch
+    cfg=execution();cfg['recording']['fps']=50
+    with n.NativeRun(tmp_path/'source',cfg) as run:
+        s=run.segment('one');e=episode(4);e.data['obs']['timestamp']=torch.arange(4,dtype=torch.float64).reshape(-1,1)/50;s.write_episode(e,episode_id='e');s.commit()
+    out=l.materialize(run.root,tmp_path/'training')
+    from lerobot.datasets.lerobot_dataset import LeRobotDataset
+    d=LeRobotDataset('workbench/native',root=out,video_backend='pyav')
+    assert d.meta.fps==50
+    assert d.hf_dataset.with_format(None)[:]['timestamp']==pytest.approx([0,.02,.04,.06])
+
+@pytest.mark.parametrize('fps',[0,-1,True])
+def test_invalid_recorded_fps_is_rejected_before_official_creation(tmp_path,fps):
+    cfg=execution();cfg['recording']['fps']=fps
+    with n.NativeRun(tmp_path/'source',cfg) as run:
+        s=run.segment('one');s.write_episode(episode());s.commit()
+    with pytest.raises(n.DataError):l.materialize(run.root,tmp_path/'invalid')
+    assert not (tmp_path/'invalid.staging').exists()
+
+
+# Single task
+
+TASK='Pick the red cube and place it in cup 1.'
+
+def labelled_source(root,task=TASK):
+    from robot_learning_workbench.robot.calibration import JOINTS
+    settings=execution('source');settings.update(single_task=task,calibration={'records':{}},urdf_sha256='d'*64)
+    settings['recording'].update(joint_order=list(JOINTS),units='m_rad_s',pose_frame='robot_base',observation_phase='pre_step',task_phase='post_step',fps=30)
+    with native.NativeRun(root,settings)as run:
+        segment=run.segment('one');segment.write_episode(episode(4),episode_id='demo');segment.commit()
+    return native.load_catalog(root)
+
+def test_revision_export_and_merge_preserve_each_recorded_task(tmp_path):
+    left=labelled_source(tmp_path/'left');right=labelled_source(tmp_path/'right',TASK.replace('cup 1','cup 2'))
+    before={ep.file:native.file_sha256(ep.file)for cat in(left,right)for ep in cat.episodes}
+    view=curation.save_curation(tmp_path/'view.json',left,frame_ranges={'demo':(1,4)})
+    output=lerobot.materialize(view,tmp_path/'official')
+    from lerobot.datasets.lerobot_dataset import LeRobotDataset
+    ds=LeRobotDataset('workbench/native',root=output,video_backend='pyav')
+    assert ds[0]['task']==TASK and len(ds)==3
+    merged=lerobot.merge([view,right],tmp_path/'merged')
+    again=lerobot.materialize(merged,tmp_path/'again')
+    final=LeRobotDataset('workbench/native',root=again,video_backend='pyav')
+    assert [final[i]['task']for i in(0,3)]==[TASK,TASK.replace('cup 1','cup 2')]
+    with pytest.raises(native.DataError):lerobot.materialize(left,tmp_path/'wrong',task='Different task')
+    assert before=={ep.file:native.file_sha256(ep.file)for cat in(left,right)for ep in cat.episodes}
+
+
+# Source randomness
+
+def test_seedless_source_converts_without_inventing_episode_seed(tmp_path):
+    from robot_learning_workbench.robot.calibration import JOINTS
+    from robot_learning_workbench.data.lerobot import materialize
+    from robot_learning_workbench.data.curation import inspect_dataset
+    from lerobot.datasets.lerobot_dataset import LeRobotDataset
+    cfg=copy.deepcopy(execution('source'));cfg.pop('seed')
+    cfg.update(single_task='Pick the red cube.',calibration={'records':{}},urdf_sha256='d'*64)
+    cfg['recording'].update(joint_order=list(JOINTS),units='m_rad_s',pose_frame='robot_base',observation_phase='pre_step',task_phase='post_step',fps=30)
+    with native.NativeRun(tmp_path/'source',cfg)as run:
+        segment=run.segment('one');claim=run.claim_attempt(segment);ep=episode(4);ep.seed=None
+        segment.write_episode(ep,episode_id='one');segment.record_attempt(claim,status='success',episode_id='one');segment.commit()
+    assert inspect_dataset(run.root)['episodes'][0]['seed']is None
+    root=materialize(run.root,tmp_path/'official');dataset=LeRobotDataset('workbench/native',root=root,video_backend='pyav')
+    assert dataset.num_episodes==1 and len(dataset)==4 and dataset[0]['task']=='Pick the red cube.'
+
+
+# Task objects
+
+def test_task_distribution_survives_lerobot_conversion_without_native_file_access(tmp_path):
+    import numpy as np,torch,shutil
+    from robot_learning_workbench.data.lerobot import materialize
+    from robot_learning_workbench.data.quality import motion_quality
+    from robot_learning_workbench.data.curation import save_curation
+    settings=execution('source');settings.update(task_objects=['cube_blue'],single_task='Pick blue')
+    settings['recording'].update(units='m_rad_s',pose_frame='robot_base')
+    with native.NativeRun(tmp_path/'source',settings)as run:
+        segment=run.segment('one');e=episode(6);poses=np.tile(np.eye(4),(6,1,1));poses[:,0,3]=np.arange(6)*.01
+        e.data['obs']['datagen_info']={'object_pose':{'cube_blue':torch.from_numpy(poses),'cube_red':torch.from_numpy(poses)}}
+        segment.write_episode(e,episode_id='e');segment.commit()
+    selected=save_curation(tmp_path/'trimmed.json',run.root,frame_ranges={'e':(3,6)})
+    output=materialize(selected,tmp_path/'official')
+    shutil.rmtree(run.root)
+    catalog=native.load_catalog(output)
+    assert catalog.execution['task_objects']==['cube_blue']
+    assert motion_quality(catalog)['e']['initial_objects']=={'cube_blue':[0.,0.,0.]}
+
+
+# Validation episode lineage
+
+VALIDATION_EPISODE_LINEAGE_ROOT=Path(__file__).resolve().parents[2]
+
+def _write_native(path,execution,*,metadata=None):
+    import torch
+    with native.NativeRun(path,copy.deepcopy(execution))as owner:
+        for number in range(2):
+            segment=owner.segment('batch-'+str(number));claim=owner.claim_attempt(segment)
+            episode=native.native_api()[0]()
+            q=torch.arange(18,dtype=torch.float64).reshape(3,6)/100+number
+            episode.data={'actions':torch.zeros((3,7),dtype=torch.float64),
+                'obs':{'policy':{'joint_pos':q},'timestamp':torch.arange(3,dtype=torch.float64).reshape(-1,1)/30},
+                'joint_targets':q+.25}
+            episode.success=True;identifier='ep'+str(number)
+            segment.write_episode(episode,episode_id=identifier,metadata=metadata)
+            segment.record_attempt(claim,status='success',episode_id=identifier);segment.commit()
+    return native.load_catalog(path)
+
+@pytest.fixture(scope='module')
+def lineage_data(tmp_path_factory):
+    root=tmp_path_factory.mktemp('real-native-lineage')
+    execution=json.loads((VALIDATION_EPISODE_LINEAGE_ROOT/'docs/evidence/l03-lerobot/input-contracts.json').read_text())['mujoco']['execution']
+    execution.update(stage='source',partition='unpartitioned',rng_policy='source_base_seed_plus_attempt_minus_one',episodes=2)
+    execution['model_sha256']=execution['urdf_sha256']
+    original=_write_native(root/'original',execution)
+    original_files={path:native.file_sha256(path)for path in original.root.rglob('*')if path.is_file()}
+    with native.resume_to(original.root,root/'resume-hardlink',execution):pass
+    with native.resume_to(original.root,root/'resume-copy',execution,independent=True):pass
+    hardlink=native.load_catalog(root/'resume-hardlink');copied=native.load_catalog(root/'resume-copy')
+    independent=_write_native(root/'independent',execution)
+    def export(label,catalog,episode='ep0',window=None):
+        view=curation.save_curation(root/(label+'.json'),catalog,order=[episode],
+            frame_ranges={}if window is None else{episode:window})
+        return lerobot.materialize(view,root/label,task='pick red cube')
+    rows={'root':root,'original_native':original,'hardlink_native':hardlink,'copy_native':copied,
+        'independent_native':independent,'train':export('train',original),
+        'hardlink':export('hardlink',hardlink),'copy':export('copy',copied),
+        'trim':export('trim',hardlink,window=(1,3)),
+        'repeat_export':export('repeat-export',original),
+        'independent':export('independent-export',independent),
+        'new_episode':export('new-episode',original,episode='ep1')}
+    rows['official_rematerialize']=lerobot.materialize(rows['hardlink'],root/'official-again')
+    yield rows
+    assert original_files=={path:native.file_sha256(path)for path in original.root.rglob('*')if path.is_file()}
+
+def _origin(path):
+    row=native.load_catalog(path).episodes[0].metadata['official_episode_metadata']
+    return {name:row.get('workbench/source_'+name)for name in
+        ('episode_uid','native_alias','dataset_id','parent_dataset_id','original_episode_id','start','stop')}
+
+def _evaluate(monkeypatch,tmp_path,training,validation,*,external=False,checkpoint=None):
+    from lerobot.datasets.utils import dataset_to_policy_features
+    training=native.load_catalog(training);dataset=native.load_catalog(validation)
+    features=dataset_to_policy_features(native.read_json(dataset.root/'meta/info.json')['features'])
+    config=SimpleNamespace(input_features={'observation.state':features['observation.state']},
+        output_features={'action':features['action']})
+    policy=SimpleNamespace(config=config,reset=lambda:None)
+    record={'dataset_path':str(training.root),'dataset_identity':vars(training.identity),
+        'control_contract':lerobot.control_contract(training),'step':1,'external_official':external}
+    if checkpoint is not None:
+        from robot_learning_workbench.learning.policy import checkpoint_record
+        record=checkpoint_record(checkpoint)
+    monkeypatch.setattr(validate,'load_policy',lambda *args,**kwargs:(policy,None,None,record))
+    import robot_learning_workbench.recipe as recipe
+    monkeypatch.setattr(recipe,'verify_prepared_inputs',lambda plan:None)
+    calls=[]
+    def inference(policy,pre,post,batch,**kwargs):
+        calls.append(int(batch['episode_index'][0]));return np.zeros(tuple(batch['action'].shape))
+    monkeypatch.setattr(validate,'infer',inference);monkeypatch.setattr(validate,'predict',inference)
+    plan=SimpleNamespace(input_documents={},resolved_inputs={'dataset':{'path':str(dataset.root)},
+        'policy':{'path':'inference-is-replaced'}},output_path=tmp_path/'validation',
+        effective_settings={'execution':{'max_batches':1,'batch_size':1}})
+    return plan,calls
+
+@pytest.mark.parametrize('evidence',[
+    {'source_lineage':[{'dataset_id':'source-run','episode_id':'original-demo'}]},
+    {'source_session_id':'source-session'},
+])
+def test_distinct_datagen_episodes_with_shared_ancestry_are_blocked(tmp_path,monkeypatch,lineage_data,evidence):
+    execution=copy.deepcopy(lineage_data['original_native'].execution)
+    execution['stage']='datagen'
+    left=_write_native(tmp_path/'generated-a',execution,metadata=evidence)
+    right=_write_native(tmp_path/'generated-b',execution,metadata=evidence)
+    training=lerobot.materialize(left,tmp_path/'train-derived',task='pick red cube')
+    validation=lerobot.materialize(right,tmp_path/'val-derived',task='pick red cube')
+    assert _origin(training)['episode_uid']!=_origin(validation)['episode_uid']
+    plan,calls=_evaluate(monkeypatch,tmp_path,training,validation)
+    with pytest.raises(native.DataError) as error:
+        validate.evaluate(plan,events=lambda _:None,commands=lambda:())
+    assert error.value.code=='DATA_LEAKAGE'
+    assert calls==[]
+
+@pytest.mark.parametrize('variant',['hardlink','copy','trim','repeat_export','official_rematerialize'])
+def test_inherited_or_reexported_episode_is_rejected_before_inference(tmp_path,monkeypatch,lineage_data,variant):
+    training=_origin(lineage_data['train']);validation=_origin(lineage_data[variant])
+    assert training['original_episode_id']==validation['original_episode_id']=='ep0'
+    original=lineage_data['original_native'].episodes[0]
+    resumed=lineage_data['hardlink_native'if variant!='copy'else'copy_native'].episodes[0]
+    if variant in('hardlink','trim','official_rematerialize'):
+        assert training['episode_uid']!=validation['episode_uid']
+        assert training['native_alias']==validation['native_alias']
+        assert(original.file.stat().st_dev,original.file.stat().st_ino)==(resumed.file.stat().st_dev,resumed.file.stat().st_ino)
+    if variant=='copy':
+        assert original.file.stat().st_ino!=resumed.file.stat().st_ino
+        assert training['native_alias']!=validation['native_alias']
+        assert validation['parent_dataset_id']==lineage_data['original_native'].identity.dataset_id
+        np.testing.assert_array_equal(native.read_array(original,'joint_targets'),native.read_array(resumed,'joint_targets'))
+    if variant=='trim':assert(validation['start'],validation['stop'])==(1,3)
+    plan,calls=_evaluate(monkeypatch,tmp_path,lineage_data['train'],lineage_data[variant])
+    with pytest.raises(native.DataError)as error:validate.evaluate(plan,events=lambda _:None,commands=lambda:())
+    assert error.value.code=='DATA_LEAKAGE'
+    assert not calls and not plan.output_path.exists()
+
+@pytest.mark.parametrize('variant',['independent','new_episode'])
+def test_proven_independent_episodes_allow_validation_even_with_equal_names_or_arrays(tmp_path,monkeypatch,lineage_data,variant):
+    before=_origin(lineage_data['train']);after=_origin(lineage_data[variant])
+    assert before['episode_uid']!=after['episode_uid']and before['native_alias']!=after['native_alias']
+    if variant=='independent':
+        assert before['original_episode_id']==after['original_episode_id']=='ep0'
+        # Payload equality is not lineage: independently recorded fixtures may
+        # contain the same numbers and Episode ID without sharing an origin.
+        np.testing.assert_array_equal(native.read_array(lineage_data['original_native'].episodes[0],'joint_targets'),
+            native.read_array(lineage_data['independent_native'].episodes[0],'joint_targets'))
+    plan,calls=_evaluate(monkeypatch,tmp_path,lineage_data['train'],lineage_data[variant])
+    result=validate.evaluate(plan,events=lambda _:None,commands=lambda:())
+    assert result.status=='completed'and calls==[0]
+    report=native.read_json(plan.output_path/'validation.json')
+    assert report['lineage_status']=='verified'and report['train_val_episode_overlap']==0
+    assert report['robot_control_approved']is False
+
+@pytest.mark.parametrize('external',[False,True])
+def test_incomplete_legacy_origin_is_never_certified_independent(tmp_path,monkeypatch,lineage_data,external):
+    import pyarrow.parquet as pq
+    copied=tmp_path/'legacy';shutil.copytree(lineage_data['independent'],copied)
+    for path in(copied/'meta/episodes').glob('*/*.parquet'):
+        table=pq.read_table(path)
+        table=table.drop([key for key in ('workbench/source_parent_dataset_id','workbench/source_native_alias')if key in table.column_names])
+        pq.write_table(table,path)
+    plan,calls=_evaluate(monkeypatch,tmp_path,lineage_data['train'],copied,external=external)
+    if external:
+        try:validate.evaluate(plan,events=lambda _:None,commands=lambda:())
+        except native.DataError:
+            assert not calls and not plan.output_path.exists()
+        else:assert native.read_json(plan.output_path/'validation.json')['lineage_status']!='verified'
+    else:
+        with pytest.raises(native.DataError):validate.evaluate(plan,events=lambda _:None,commands=lambda:())
+        assert not calls and not plan.output_path.exists()
+
+def test_copy_with_same_saved_lineage_is_still_the_original_episode(tmp_path,monkeypatch,lineage_data):
+    copied=tmp_path/'copied-native';shutil.copytree(lineage_data['original_native'].root,copied)
+    catalog=native.load_catalog(copied)
+    original=lineage_data['original_native'].episodes[0]
+    assert catalog.identity==lineage_data['original_native'].identity
+    assert catalog.episodes[0].file.stat().st_ino!=original.file.stat().st_ino
+    view=curation.save_curation(tmp_path/'selection.json',catalog,order=['ep0'])
+    exported=lerobot.materialize(view,tmp_path/'copied-export',task='pick red cube')
+    assert _origin(exported)['episode_uid']==_origin(lineage_data['train'])['episode_uid']
+    plan,calls=_evaluate(monkeypatch,tmp_path,lineage_data['train'],exported)
+    with pytest.raises(native.DataError,match='overlap'):validate.evaluate(plan,events=lambda _:None,commands=lambda:())
+    assert not calls and not plan.output_path.exists()
+
+def test_mixed_validation_is_rejected_before_even_the_first_independent_batch(tmp_path,monkeypatch,lineage_data):
+    view=curation.save_curation(tmp_path/'mixed.json',lineage_data['hardlink_native'],order=['ep1','ep0'])
+    exported=lerobot.materialize(view,tmp_path/'mixed-export',task='pick red cube')
+    assert len(native.load_catalog(exported).episodes)==2
+    plan,calls=_evaluate(monkeypatch,tmp_path,lineage_data['train'],exported)
+    with pytest.raises(native.DataError,match='overlap'):validate.evaluate(plan,events=lambda _:None,commands=lambda:())
+    assert not calls and not plan.output_path.exists()
+
+def test_new_episode_after_resume_is_independent_in_canonical_run_selections(tmp_path,monkeypatch,lineage_data):
+    import torch
+    original=lineage_data['original_native'];execution=copy.deepcopy(original.execution)
+    execution['episodes']=3
+    with native.resume_to(original.root,tmp_path/'canonical-resume',execution)as owner:
+        segment=owner.segment('new-after-resume');claim=owner.claim_attempt(segment)
+        episode=native.native_api()[0]();q=torch.zeros((3,6),dtype=torch.float64)
+        episode.data={'actions':torch.zeros((3,7),dtype=torch.float64),'joint_targets':q+.5,
+            'obs':{'policy':{'joint_pos':q},'timestamp':torch.arange(3,dtype=torch.float64).reshape(-1,1)/30}}
+        episode.success=True;segment.write_episode(episode,episode_id='new-ep')
+        segment.record_attempt(claim,status='success',episode_id='new-ep');segment.commit()
+    canonical=native.load_catalog(owner.root)
+    assert len(canonical.episodes)==3
+    exports=[]
+    for name,identifier in [('train','ep0'),('val','new-ep')]:
+        view=curation.save_curation(tmp_path/(name+'.json'),canonical,order=[identifier])
+        exports.append(lerobot.materialize(view,tmp_path/(name+'-export'),task='pick red cube'))
+    assert _origin(exports[0])['dataset_id']==_origin(exports[1])['dataset_id']
+    plan,calls=_evaluate(monkeypatch,tmp_path,*exports)
+    assert validate.evaluate(plan,events=lambda _:None,commands=lambda:()).status=='completed'
+    assert calls==[0]and native.read_json(plan.output_path/'validation.json')['lineage_status']=='verified'
+
+@pytest.mark.parametrize('variant',['hardlink','independent'])
+def test_official_sealed_training_record_feeds_real_validation_recipe(tmp_path,monkeypatch,lineage_data,variant):
+    import yaml
+    import robot_learning_workbench.recipe as recipe
+    from test_learning_training import _ui_config
+    from test_learning_training import _official_validate
+    from test_learning_training import _tiny_checkpoint
+    from robot_learning_workbench.learning.policy import seal_checkpoint
+    verify=recipe.verify_prepared_inputs
+    requested=_ui_config(lineage_data['train'],tmp_path/'training-output')
+    resolved=_official_validate(requested,tmp_path/'request/train_config.json',monkeypatch)
+    checkpoint=_tiny_checkpoint(tmp_path/'checkpoint/000001',resolved)
+    seal_checkpoint(checkpoint,dataset=lineage_data['train'],config=requested,recipe_sha256='d'*64)
+    _,calls=_evaluate(monkeypatch,tmp_path,lineage_data['train'],lineage_data[variant],checkpoint=checkpoint)
+    monkeypatch.setattr(recipe,'verify_prepared_inputs',verify)
+    path=tmp_path/'validation.yaml'
+    path.write_text(yaml.safe_dump({'schema_version':1,'stage':'offline_validation',
+        'inputs':{'dataset':str(lineage_data[variant]),'policy':str(checkpoint)},
+        'execution':{'batch_size':1,'max_batches':1},'output':{'directory':str(tmp_path/'validation')}}))
+    plan=recipe.prepare_recipe(recipe.read_recipe(path))
+    if variant=='hardlink':
+        with pytest.raises(native.DataError)as error:validate.evaluate(plan,events=lambda _:None,commands=lambda:())
+        assert error.value.code=='DATA_LEAKAGE'and not calls and not plan.output_path.exists()
+    else:
+        assert validate.evaluate(plan,events=lambda _:None,commands=lambda:()).status=='completed'
+        assert calls==[0]and native.read_json(plan.output_path/'validation.json')['lineage_status']=='verified'
+
+# Names used by fixtures imported from the original sections.
+_millisecond_video = lerobot_dataset__millisecond_video
+source = lerobot_dataset_source

@@ -1,10 +1,214 @@
-"""Official Native data files and minimal publish lifecycle, no engine/device."""
-import copy,errno,json,os
-from pathlib import Path
-from types import SimpleNamespace
+"""Native dataset contracts and regressions."""
+
+import av
+import errno
+import json
 import numpy as np
+import os
 import pytest
+import subprocess
+import sys
+import time
+
+from pathlib import Path
+from robot_learning_workbench import run
+from robot_learning_workbench.data import lerobot as l, native as n, video
+from robot_learning_workbench.data.native import (
+    DataError,
+    history,
+    load_catalog,
+    native_api,
+    NativeRun,
+)
+from robot_learning_workbench.data.video import AsyncVideoWriter
+from types import SimpleNamespace
+
+
+# Dataset append
+
+def dataset_append_execution():
+    return dict(stage='source',engine='mujoco',scene_identity={'revision':'r'},model_sha256='model',calibration={},task_code={},seed=7,recording={'joint_order':['q'],'position_target_policy':'saturation_inward_v1'},active_objects=['cube'],partition='unpartitioned',rng_policy='source_base_seed_plus_attempt_minus_one',episodes=2)
+
+def add(owner):
+    import torch
+    number=max((r['attempt'] for r in history(owner.root)),default=0)+1
+    segment=owner.segment('source-'+str(number));claim=owner.claim_attempt(segment);ep=native_api()[0]();ep.data={'actions':torch.zeros((2,7))};ep.success=True
+    segment.write_episode(ep,episode_id='source-'+str(number));segment.record_attempt(claim,status='success',episode_id='source-'+str(number));segment.commit()
+
+def test_same_path_append_keeps_old_official_bytes_and_unique_ids(tmp_path):
+    path=tmp_path/'data';cfg=dataset_append_execution()
+    with NativeRun(path,cfg) as run:add(run);add(run)
+    before=load_catalog(path);original={ep.file:ep.file.read_bytes() for ep in before.episodes};dataset_id=before.identity.dataset_id
+    with NativeRun(path,{**cfg,'episodes':4},append=True) as run:add(run);add(run)
+    after=load_catalog(path);assert after.identity.dataset_id==dataset_id
+    assert [e.episode_id for e in after.episodes]==['source-1','source-2','source-3','source-4']
+    assert all(p.read_bytes()==data for p,data in original.items()) and len(history(path))==4
+
+def test_append_mismatch_and_concurrent_owner_cannot_modify_dataset(tmp_path):
+    path=tmp_path/'data';cfg=dataset_append_execution()
+    with NativeRun(path,cfg) as owner:
+        add(owner)
+        with pytest.raises(DataError):NativeRun(path,cfg,append=True)
+    raw=(path/'run.json').read_bytes()
+    for field in ['scene_identity','model_sha256','recording','stage']:
+        with pytest.raises(DataError):NativeRun(path,{**cfg,field:'different'},append=True)
+        assert (path/'run.json').read_bytes()==raw
+    with pytest.raises(DataError):NativeRun(path,cfg)
+
+def test_explicit_append_marks_dead_incomplete_attempt_unknown_never_promotes(tmp_path):
+    path=tmp_path/'data';cfg=dataset_append_execution()
+    with NativeRun(path,cfg) as run:
+        add(run);segment=run.segment('source-2');run.claim_attempt(segment)
+    with NativeRun(path,cfg,append=True) as run:add(run)
+    assert [e.episode_id for e in load_catalog(path).episodes]==['source-1','source-3']
+    assert [r['status'] for r in history(path)]==['success','interrupted_unknown','success']
+    assert not (path/'segments/00000001-source-2').exists()
+
+def test_additional_success_goal_and_attempt_budget_are_separate(tmp_path):
+    from robot_learning_workbench.data.native import collection_settings
+    cfg=dataset_append_execution();path=tmp_path/'data'
+    with NativeRun(path,cfg) as run:
+        add(run);add(run)
+        s=run.segment('source-3');c=run.claim_attempt(s);s.record_attempt(c,status='failure');s.commit()
+    settings=collection_settings({'num_episodes':2,'resume':True,'max_attempts':5},path,stage='datagen')
+    assert settings['target_successes']==4 and settings['max_attempts']==8
+    assert settings['previous_episodes']==2 and settings['requested_additions']==2
+
+def test_recorded_source_can_use_its_original_initial_without_placement_override(tmp_path):
+    import yaml
+    from robot_learning_workbench.recipe import read_recipe
+    spec={'schema_version':1,'stage':'source','engine':'mujoco','inputs':{'scene':'scene.json','source_dataset':'original'},'execution':{'num_episodes':2},'output':{'directory':'new'}}
+    path=tmp_path/'r.yaml';path.write_text(yaml.safe_dump(spec));assert not read_recipe(path).spec.objects
+    spec['inputs'].pop('source_dataset');spec['inputs']['device_profile']='leader.json';path.write_text(yaml.safe_dump(spec))
+    assert not read_recipe(path).spec.objects  # Live input may keep the Scene's default layout.
+    spec['inputs']['source_dataset']='original';path.write_text(yaml.safe_dump(spec))
+    with pytest.raises(ValueError,match='cannot be combined'):read_recipe(path)
+
+
+# Live preview
+
+def test_real_video_writer_publishes_bounded_current_rgb_and_cleans(tmp_path):
+    root=tmp_path/'run-a';root.mkdir();events=[];image=np.zeros((480,640,3),np.uint8);image[:,:,1]=177
+    with run.preview_session(root,events.append,interval_s=0):
+        with_writer=video.AsyncVideoWriter(tmp_path/'side.mp4')
+        for _ in range(7):with_writer.write(image)
+        with_writer.close()
+        meta,ppm=run.read_preview_frame(root,'side')
+        assert meta['run_id']=='run-a' and meta['generation']==7 and meta['frame_index']==6
+        assert ppm.endswith(image.tobytes())
+        assert len(list((root/'preview').glob('side-*.ppm')))==2
+        assert len(events)==7
+    assert not (root/'preview').exists()
+    assert run.read_preview_frame(root,'side') is None
+
+def test_preview_generation_and_run_identity_prevent_stale_mixing(tmp_path):
+    root=tmp_path/'one';root.mkdir();image=np.zeros((480,640,3),np.uint8)
+    with run.preview_session(root,lambda _:None,interval_s=0):
+        with_writer=video.AsyncVideoWriter(tmp_path/'wrist.mp4');with_writer.write(image);with_writer.close()
+        meta,ppm=run.read_preview_frame(root,'wrist');path=root/'preview'/('wrist-'+str(meta['slot'])+'.ppm')
+        path.write_bytes(ppm.replace(b'one ',b'old ',1))
+        assert run.read_preview_frame(root,'wrist') is None
+
+def test_display_failure_does_not_drop_recording(tmp_path):
+    root=tmp_path/'test';root.mkdir();events=[]
+    with run.preview_session(root,events.append,interval_s=0):
+        (root/'preview').rmdir();(root/'preview').write_text('controlled IO failure')
+        writer=video.AsyncVideoWriter(tmp_path/'side.mp4');writer.write(np.zeros((480,640,3),np.uint8));writer.close()
+        assert writer.frames==1 and any(e['kind']=='log' for e in events)
+    assert (tmp_path/'side.mp4').is_file()
+
+def test_preview_setup_failure_never_prevents_stage(tmp_path):
+    root=tmp_path/'test';root.mkdir();(root/'preview').write_text('existing path')
+    events=[];ran=False
+    with run.preview_session(root,events.append):ran=True
+    assert ran and (root/'preview').read_text()=='existing path'
+    assert any(e['kind']=='log' for e in events)
+
+def test_preview_selected_env_has_full_resolution_and_bounded_storage(tmp_path):
+    root=tmp_path/'run';root.mkdir();events=[];image=np.zeros((480,640,3),np.uint8)
+    with run.preview_session(root,events.append,interval_s=0):
+        run.select_preview_env(root,3)
+        a=video.AsyncVideoWriter(tmp_path/'a/side.mp4',env_index=0);b=video.AsyncVideoWriter(tmp_path/'b/side.mp4',env_index=3)
+        a.write(image);assert run.read_preview_frame(root,'side') is None
+        image[:,:,2]=200;b.write(image);b.close();a.close()
+        meta,raw=run.read_preview_frame(root,'side');assert meta['env_index']==3 and meta['shape']==[480,640,3]
+        assert raw.endswith(image.tobytes()) and meta['published_monotonic_ns']>0
+    assert not (root/'preview').exists()
+
+def test_pair_preview_has_four_bounded_channels(tmp_path):
+    root=tmp_path/'pair';root.mkdir();rgb=np.full((480,640,3),77,np.uint8)
+    with run.preview_session(root,lambda _:None,interval_s=0):
+        for name in('side','wrist','sim_side','sim_wrist'):
+            video._preview_sink(name,rgb,1,0,0)
+            assert run.read_preview_frame(root,name)[0]['camera']==name
+        assert len(list((root/'preview').glob('*.ppm')))==4
+
+
+# Native crash
+
+def kill_at_marker(code,root):
+    marker=root/'ready'
+    child=subprocess.Popen([sys.executable,'-B','-c',code,str(root)],env=os.environ.copy(),stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+    try:
+        deadline=time.monotonic()+30
+        while not marker.exists():
+            if child.poll() is not None:raise AssertionError(child.communicate())
+            if time.monotonic()>deadline:raise AssertionError('child did not reach controlled boundary')
+            time.sleep(.02)
+        child.kill();child.communicate(timeout=10)
+        assert child.returncode==-9
+    finally:
+        if child.poll() is None:child.kill();child.wait(timeout=10)
+
+def test_killed_hdf5_child_only_exposes_prior_sealed_segment(tmp_path):
+    code='''
+import sys,time,json,torch
+from pathlib import Path
 from robot_learning_workbench.data import native as n
+root=Path(sys.argv[1]);cfg=json.loads((root/'execution.json').read_text())
+r=n.NativeRun(root/'run',cfg)
+def episode():
+ e=n.native_api()[0]();e.data={'actions':torch.zeros((3,7))};e.success=True;return e
+s=r.segment('sealed');a=r.claim_attempt(s);s.write_episode(episode(),episode_id='first');s.record_attempt(a,status='success',episode_id='first');s.commit()
+s=r.segment('unfinished');r.claim_attempt(s);s.write_episode(episode(),episode_id='partial');s.handler.flush()
+(root/'ready').write_text('ready');time.sleep(300)
+'''
+    import json
+    (tmp_path/'execution.json').write_text(json.dumps(native_crash_execution()))
+    kill_at_marker(code,tmp_path)
+    catalog=n.load_catalog(tmp_path/'run');assert [e.episode_id for e in catalog.episodes]==['first']
+    handler=n.open_native(catalog.episodes[0]);assert len(handler.load_episode('demo_0','cpu').data['actions'])==3;handler.close()
+    before=n.file_sha256(catalog.episodes[0].file)
+    with pytest.raises(n.DataError):n.resume_to(tmp_path/'run',tmp_path/'blocked',native_crash_execution())
+    report=n.recover(tmp_path/'run',acknowledge_interrupted=True)
+    assert report['interrupted_attempts']==[2] and not report['staging_promoted']
+    with n.resume_to(tmp_path/'run',tmp_path/'resumed',native_crash_execution()) as run:
+        s=run.segment('next');assert run.claim_attempt(s)['attempt']==3
+    assert n.file_sha256(catalog.episodes[0].file)==before
+
+def test_killed_lerobot_child_cannot_invalidate_prior_finalized_dataset(tmp_path):
+    import json
+    with n.NativeRun(tmp_path/'source',native_crash_execution()) as run:
+        s=run.segment('one');s.write_episode(native_crash_episode(),episode_id='first');s.commit()
+    good=l.materialize(run.root,tmp_path/'good')
+    before={str(p.relative_to(good)):n.file_sha256(p) for p in good.rglob('*') if p.is_file()}
+    code='''
+import sys,time,numpy as np
+from pathlib import Path
+from robot_learning_workbench.data import lerobot as l
+root=Path(sys.argv[1]);d=l.create_staging(root/'pending',features={'action':{'dtype':'float64','shape':(6,),'names':None}},fps=30)
+for i in range(3):d.add_frame({'action':np.zeros(6,dtype=np.float64),'task':'hold'})
+d.save_episode();(root/'ready').write_text('ready');time.sleep(300)
+'''
+    kill_at_marker(code,tmp_path)
+    assert not (tmp_path/'pending').exists()
+    with pytest.raises(n.DataError):l.create_staging(tmp_path/'pending',features={},fps=30)
+    from lerobot.datasets.lerobot_dataset import LeRobotDataset
+    assert len(LeRobotDataset('workbench/native',root=good,video_backend='pyav'))==3
+    assert before=={str(p.relative_to(good)):n.file_sha256(p) for p in good.rglob('*') if p.is_file()}
+
+
+# Native dataset
 
 def episode(frames=3):
     from isaaclab.utils.datasets import EpisodeData
@@ -30,7 +234,6 @@ def test_official_segment_multi_episode_pending_then_atomic_publish(tmp_path):
     assert len(list(run.root.rglob('*.hdf5')))==1
     assert not list(run.root.rglob('*descriptor*')) and not (run.root/'dataset.json').exists()
 
-
 def test_same_intent_is_idempotent_but_unknown_intent_not_restarted(tmp_path):
     run=n.NativeRun(tmp_path/'data',execution());seg=run.segment('batch',request={'x':1});seg.write_episode(episode(),episode_id='a');seg.commit()
     assert run.segment('batch',request={'x':1}).published
@@ -38,7 +241,6 @@ def test_same_intent_is_idempotent_but_unknown_intent_not_restarted(tmp_path):
     pending=run.segment('unknown',request={})
     with pytest.raises(n.DataError):run.segment('unknown',request={})
     pending.abort();run.close()
-
 
 def test_partial_official_write_cannot_publish_or_hide_prior_commits(tmp_path,monkeypatch):
     run=n.NativeRun(tmp_path/'data',execution());first=run.segment('first');first.write_episode(episode(),episode_id='one');first.commit()
@@ -54,7 +256,6 @@ def test_partial_official_write_cannot_publish_or_hide_prior_commits(tmp_path,mo
     run.close();assert [e.episode_id for e in n.load_catalog(run.root).episodes]==['one']
     assert (run.root/'segments/00000000-first/data.hdf5').read_bytes()==before
 
-
 def test_new_run_releases_writer_lock_when_initialization_fails(tmp_path, monkeypatch):
     root = tmp_path / 'run'
 
@@ -68,7 +269,6 @@ def test_new_run_releases_writer_lock_when_initialization_fails(tmp_path, monkey
     with n._inactive(root) as lock:
         assert not lock.closed and error.traceback
 
-
 def test_published_segments_are_no_longer_pending(tmp_path):
     with n.NativeRun(tmp_path / 'run', execution()) as run:
         pending = run.segment('pending')
@@ -79,7 +279,6 @@ def test_published_segments_are_no_longer_pending(tmp_path):
             assert run._pending == [pending]
     assert pending.closed
     assert len(n.load_catalog(run.root).episodes) == 3
-
 
 @pytest.mark.parametrize('failure', ['frame_count', 'cross_mount'])
 def test_invalid_or_unstageable_media_cannot_mutate_hdf5(tmp_path, monkeypatch, failure):
@@ -114,7 +313,6 @@ def test_invalid_or_unstageable_media_cannot_mutate_hdf5(tmp_path, monkeypatch, 
         with pytest.raises(n.DataError, match='failed/closed segment'):
             segment.commit()
 
-
 def test_real_evaluation_publishes_camera_media_across_filesystems(tmp_path, monkeypatch):
     from robot_learning_workbench.data.real_evaluation import RealEvaluationRecording
 
@@ -138,7 +336,6 @@ def test_real_evaluation_publishes_camera_media_across_filesystems(tmp_path, mon
         recording.close()
     assert not temporary_media.exists() and Path(media['path']).is_file()
 
-
 def test_attempt_seed_budget_and_resume_share_closed_native_files(tmp_path):
     run=n.NativeRun(tmp_path/'original',execution());seg=run.segment('batch')
     claim=run.claim_attempt(seg);assert claim['attempt']==1 and claim['seed']==892243098
@@ -154,7 +351,6 @@ def test_attempt_seed_budget_and_resume_share_closed_native_files(tmp_path):
     for key,value in [('seed',2),('calibration','other'),('task_code','other'),('ik',{'solver':'scipy_ls','policy':'strict'})]:
         with pytest.raises(n.DataError):n.resume_to(run.root,tmp_path/('bad-'+key),{**requested,key:value})
 
-
 def test_interrupted_attempt_requires_explicit_recovery_and_never_repeats_seed(tmp_path):
     run=n.NativeRun(tmp_path/'data',execution());seg=run.segment('pending');claim=run.claim_attempt(seg);run.close()
     with pytest.raises(n.DataError):n.resume_to(run.root,tmp_path/'blocked',execution())
@@ -163,7 +359,6 @@ def test_interrupted_attempt_requires_explicit_recovery_and_never_repeats_seed(t
     assert report['interrupted_attempts']==[1]
     resumed=n.resume_to(run.root,tmp_path/'next',execution());seg=resumed.segment('new');new=resumed.claim_attempt(seg)
     assert new['attempt']==2 and new['seed']!=claim['seed'];resumed.close()
-
 
 def test_dataset_order_is_numeric_record_order_and_mimic_pool_order_is_explicit(tmp_path):
     with n.NativeRun(tmp_path/'data',execution()) as run:
@@ -195,7 +390,6 @@ def test_original_hdf5_import_keeps_arrays_and_non_tensor_diagnostics(tmp_path,n
         assert n.file_sha256(info['path'])==n.file_sha256(original)
     with pytest.raises(n.DataError):n.resume_to(catalog.root,tmp_path/'invalid-resume',catalog.execution)
 
-
 def test_normal_commit_never_hashes_arrays_or_decodes_video(tmp_path,monkeypatch):
     with n.NativeRun(tmp_path/'run',execution()) as run:
         seg=run.segment('fast')
@@ -203,7 +397,6 @@ def test_normal_commit_never_hashes_arrays_or_decodes_video(tmp_path,monkeypatch
         monkeypatch.setattr(n,'file_sha256',expensive)
         seg.write_episode(episode(),episode_id='e');seg.commit()
     assert len(n.load_catalog(run.root).episodes)==1
-
 
 def test_known_series_length_mismatch_blocks_publish(tmp_path):
     with n.NativeRun(tmp_path/'run',execution()) as run:
@@ -213,6 +406,7 @@ def test_known_series_length_mismatch_blocks_publish(tmp_path):
     assert not n.load_catalog(run.root).episodes
 
 CANONICAL=json.loads((Path(__file__).resolve().parents[2]/'docs/evidence/b02/legacy-rng.json').read_text())['legacy_folders']
+
 @pytest.mark.parametrize('row',CANONICAL,ids=[str(i) for i in range(len(CANONICAL))])
 def test_original_canonical_arrays_are_explicitly_imported_not_legacy_reader_fallback(tmp_path,row):
     source=Path(row['path']);catalog=n.import_canonical(source,tmp_path/'native',stage='source',episode_ids=[row['first_episode']]);ep=catalog.episodes[0]
@@ -223,7 +417,6 @@ def test_original_canonical_arrays_are_explicitly_imported_not_legacy_reader_fal
         assert original.dtype==value.dtype and original.shape==value.shape and original.tobytes()==value.tobytes()
     assert ep.metadata['replay_resume_available'] is False
 
-
 def test_duplicate_episode_identity_and_inconsistent_attempt_history_cannot_poison_run(tmp_path):
     run=n.NativeRun(tmp_path/'run',execution());a=run.segment('one');a.write_episode(episode(),episode_id='same');a.commit()
     b=run.segment('two')
@@ -233,13 +426,11 @@ def test_duplicate_episode_identity_and_inconsistent_attempt_history_cannot_pois
     n.recover(run.root,acknowledge_interrupted=True)
     with pytest.raises(n.DataError):n.resume_to(run.root,tmp_path/'bad',execution())  # no recorded attempt history
 
-
 def test_resume_requires_complete_explicit_ik_binding_and_cumulative_budget(tmp_path):
     cfg=execution();cfg['ik']={'solver':'pinocchio_dls','policy':'best_effort'}
     with n.NativeRun(tmp_path/'run',cfg) as run:
         s=run.segment('one');a=run.claim_attempt(s);s.write_episode(episode(),episode_id='one');s.record_attempt(a,status='success',episode_id='one');s.commit()
     with pytest.raises(n.DataError):n.resume_to(run.root,tmp_path/'bad',cfg)
-
 
 def test_independent_export_of_full_native_selection_keeps_arrays_and_original_untouched(tmp_path):
     from robot_learning_workbench.data.curation import save_curation,export_native
@@ -257,7 +448,6 @@ def test_independent_export_of_full_native_selection_keeps_arrays_and_original_u
     with pytest.raises(n.DataError):export_native(trimmed,tmp_path/'invalid')
     assert not (tmp_path/'invalid').exists()  # no fabricated mid-trajectory initial state
 
-
 def test_owner_close_does_not_change_already_published_data_identity(tmp_path):
     run=n.NativeRun(tmp_path/'run',execution());s=run.segment('one');s.write_episode(episode());s.commit()
     identity=n.load_catalog(run.root).identity;run.close()
@@ -271,7 +461,6 @@ def test_incomplete_runtime_identity_never_claims_exact_resume(tmp_path,missing)
     with pytest.raises(n.DataError):n.resume_to(run.root,tmp_path/'next',cfg)
     assert not (tmp_path/'next').exists()
 
-
 def test_original_provenance_is_compressed_once_not_duplicated_in_every_native_segment(tmp_path):
     metadata={'source_data_attrs':{'env_args':json.dumps({'env_name':'SO101','legacy_long_evidence':'abc'*100000})}}
     with n.NativeRun(tmp_path/'run',execution(),metadata=metadata) as run:
@@ -281,7 +470,6 @@ def test_original_provenance_is_compressed_once_not_duplicated_in_every_native_s
     assert (run.root/'run.json').stat().st_size<5000
     assert sum(e.file.stat().st_size for e in n.load_catalog(run.root).episodes)<100000
     h=n.open_native(n.load_catalog(run.root).episodes[0]);assert h.get_env_name()=='SO101';h.close()
-
 
 def test_seedless_source_attempts_and_partition_lock(tmp_path):
     cfg=execution('source');cfg.pop('seed');cfg['task_code']={'placement.py':'b'*64}
@@ -294,7 +482,6 @@ def test_seedless_source_attempts_and_partition_lock(tmp_path):
     with n.NativeRun(tmp_path/'signed',signed) as run:
         s=run.segment('first');a=run.claim_attempt(s);s.write_episode(episode(),episode_id='first');s.record_attempt(a,status='success',episode_id='first');s.commit()
     with pytest.raises(n.DataError):n.resume_to(run.root,tmp_path/'wrong',signed)
-
 
 def test_publish_response_loss_is_resolved_by_same_intent_without_duplicate_write(tmp_path,monkeypatch):
     with n.NativeRun(tmp_path/'run',execution()) as run:
@@ -310,10 +497,53 @@ def test_publish_response_loss_is_resolved_by_same_intent_without_duplicate_writ
         assert result.published and [e.episode_id for e in result.episodes]==['one']
         assert len(n.load_catalog(run.root).episodes)==1
 
-
 def test_completed_evaluation_failure_is_complete_without_becoming_task_success(tmp_path):
     with n.NativeRun(tmp_path/'evaluation',execution('simulation_evaluation')) as run:
         s=run.segment('evaluation');e=episode();e.success=False;s.write_episode(e,episode_id='failure',metadata={'outcome':'task_failure'});s.commit()
     ep=n.load_catalog(run.root).episodes[0];handler=n.open_native(ep)
     assert not handler.load_episode(ep.key,'cpu').success and ep.metadata['outcome']=='task_failure';handler.close()
     with pytest.raises(n.DataError):n.resume_to(run.root,tmp_path/'wrong',execution('simulation_evaluation'))
+
+
+# Native video
+
+def test_streaming_rgb_owned_copy_and_pts(tmp_path):
+    path=tmp_path/'video.mp4';writer=AsyncVideoWriter(path,width=64,height=48,fps=30,queue_size=2)
+    image=np.zeros((48,64,3),np.uint8)
+    for i in range(12):image[:]=i*10;writer.write(image)
+    image[:]=255;writer.close();writer.close()
+    with av.open(path) as container:frames=list(container.decode(video=0))
+    assert len(frames)==12 and writer.queue_peak<=3
+    assert [float(f.pts*f.time_base) for f in frames]==pytest.approx([i/30 for i in range(12)])
+    assert frames[0].to_ndarray(format='rgb24').mean()<2 and 107<frames[-1].to_ndarray(format='rgb24').mean()<113
+
+def test_abort_and_invalid_rgb_never_appear_as_closed_media(tmp_path):
+    path=tmp_path/'video.mp4';writer=AsyncVideoWriter(path,width=64,height=48)
+    with pytest.raises(ValueError):writer.write(np.zeros((48,64,3),np.float32))
+    writer.abort();writer.abort();assert not path.exists()
+
+
+# Simulation evaluation
+
+def test_completed_failure_episode_resumes_but_unknown_and_changed_policy_do_not(tmp_path):
+    import torch
+    from robot_learning_workbench.data.native import NativeRun,native_api,resume_to,load_catalog,history
+    execution=dict(stage='simulation_evaluation',scene_identity={'revision':'one'},calibration={},task_code={},seed=7,engine='mujoco',recording={},model_sha256='model',active_objects=['cube'],partition='unpartitioned',rng_policy='fixed',policy_identity='policy-a',evaluation_contract='recipe-a',episodes=1)
+    ep=native_api()[0]();ep.data={'actions':torch.zeros((2,7)),'obs':{'policy':{'joint_pos':torch.zeros((2,6))}}};ep.success=False
+    with NativeRun(tmp_path/'old',execution) as run:
+        segment=run.segment('evaluation-1');claim=run.claim_attempt(segment)
+        segment.write_episode(ep,episode_id='evaluation-1');segment.record_attempt(claim,status='failure',episode_id='evaluation-1',diagnostics={'category':'max_steps'});segment.commit()
+    for key in ('policy_identity','model_sha256','scene_identity','evaluation_contract'):
+        wrong={**execution,key:'different','episodes':2}
+        with pytest.raises(ValueError):resume_to(tmp_path/'old',tmp_path/key,wrong)
+        assert not (tmp_path/key).exists()
+    with resume_to(tmp_path/'old',tmp_path/'new',{**execution,'episodes':2}) as run:
+        assert len(load_catalog(run.root).episodes)==1 and history(run.root)[0]['status']=='failure'
+    with NativeRun(tmp_path/'unknown',execution) as run:
+        run.claim_attempt(run.segment('evaluation-1'))
+    with pytest.raises(ValueError):resume_to(tmp_path/'unknown',tmp_path/'no-auto',execution)
+    assert not (tmp_path/'no-auto').exists()
+
+# Names used by fixtures imported from the original sections.
+native_crash_episode = episode
+native_crash_execution = execution
