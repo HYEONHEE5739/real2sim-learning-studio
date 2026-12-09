@@ -37,9 +37,9 @@
 
 ## 위치
 
-- [새 반투명 비교 페이지](../workbench_runs/scene_autofit_20261101/compare.html): 이전/이후·엔진·자세·투명도 선택. 원 RGB를 warp/이동하지 않는다.
-- [검토 Package](../workbench_runs/scenes/pickplace-colorblock-b7a5592b/exports/scene-v9-auto-fit)
-- [수치·보존 결과](../workbench_runs/scene_autofit_20261101/verification.json)
+- 새 반투명 비교 페이지 (당시 로컬 경로 `../workbench_runs/scene_autofit_20261101/compare.html`): 이전/이후·엔진·자세·투명도 선택. 원 RGB를 warp/이동하지 않는다.
+- 검토 Package (당시 로컬 경로 `../workbench_runs/scenes/pickplace-colorblock-b7a5592b/exports/scene-v9-auto-fit`)
+- 수치·보존 결과 (당시 로컬 경로 `../workbench_runs/scene_autofit_20261101/verification.json`)
 
 Real/Sim에는 `pickplace_colorblock / scene-v9-auto-fit`으로 새 Revision을 등록했다. 실행 중 사용자 창은 재시작하지 않았다. Candidate는 OPEN이고 Export는 UNVALIDATED review다. 로컬 작업이며 Commit/Push/Merge는 수행하지 않았다.
 

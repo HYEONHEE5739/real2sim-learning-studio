@@ -2,40 +2,17 @@ schema_version: 1
 stage: source
 engine: mujoco
 inputs:
-  scene: ../assets-private/scene-v8-native/scene.json
-  source_dataset: ../datasets/source-input
+  scene: ../workbench_runs/scenes/your-project
+  scene_revision: your-export-revision
 execution:
+  single_task: "Pick up the selected object and move it to the target."
   num_episodes: 2
-  seed: 1047
-  resume: false
   env_num: 1
+  episode_time_s: 30.0
+  reset_time_s: 0.0
+  resume: false
+  device_effective_enabled: true
 output:
-  directory: ../workbench_runs/source-mujoco
-objects:
-  cube_red:
-    placement:
-      function: placement.fixed_xy
-      params:
-        frame: world
-        support: table
-        xy_m:
-        - 0.00016576439562532378
-        - -0.2199281034363855
-  cube_blue:
-    placement:
-      function: placement.fixed_xy
-      params:
-        frame: world
-        support: table
-        xy_m:
-        - 0.05516576439562532
-        - -0.2199281034363855
-  cube_green:
-    placement:
-      function: placement.fixed_xy
-      params:
-        frame: world
-        support: table
-        xy_m:
-        - 0.11016576439562532
-        - -0.2199281034363855
+  directory: ../workbench_runs/source/your-first-demo
+objects: {}
+functions: {}

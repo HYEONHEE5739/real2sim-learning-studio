@@ -31,10 +31,10 @@ Stage3은 기존에 모든 평면 위 형상을 물체로 간주해 Robot/폼롤
 
 ## 구현 경계
 
-- [reconstruction_stages.py](../real2sim_builder/src/real2sim_builder/reconstruction_stages.py): 공통 Semantic Preview, 원래 clipping/새 scoped clipping 분리, Stage5 관측 재사용·보류 Gate, Stage7 Memo 누락 Gate.
+- reconstruction_stages.py (당시 경로 `../real2sim_builder/src/real2sim_builder/reconstruction_stages.py`): 공통 Semantic Preview, 원래 clipping/새 scoped clipping 분리, Stage5 관측 재사용·보류 Gate, Stage7 Memo 누락 Gate.
 - [authoring.py](../real2sim_builder/src/real2sim_builder/authoring.py): 기존 엄격 파서는 유지하고, Geometry/Layout을 적용하지 않은 시각 관측 projection을 추가했다.
-- [stage_workers.py](../real2sim_builder/src/real2sim_builder/stage_workers.py): 기존 SAM raw와 원본 pruning/unique assignment/disentangle 수학을 재사용한 CPU Preview 후처리.
-- [automation.py](../real2sim_builder/src/real2sim_builder/automation.py), [stage_artifacts.py](../real2sim_builder/src/real2sim_builder/stage_artifacts.py): Stage3 Memo/Reference/설정 Identity와 고정 baseline의 Stage1/2 호환 검증. 원본 Artifact를 새 코드 실행으로 재작성하지 않는다.
+- stage_workers.py (당시 경로 `../real2sim_builder/src/real2sim_builder/stage_workers.py`): 기존 SAM raw와 원본 pruning/unique assignment/disentangle 수학을 재사용한 CPU Preview 후처리.
+- [automation.py](../real2sim_builder/src/real2sim_builder/automation.py), stage_artifacts.py (당시 경로 `../real2sim_builder/src/real2sim_builder/stage_artifacts.py`): Stage3 Memo/Reference/설정 Identity와 고정 baseline의 Stage1/2 호환 검증. 원본 Artifact를 새 코드 실행으로 재작성하지 않는다.
 
 ## 검증과 보존
 

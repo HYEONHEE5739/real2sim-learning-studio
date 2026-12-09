@@ -18,7 +18,7 @@ Git 저장소가 없으므로 Git diff/log/blame/commit을 수행했다고 주�
 
 적용한 실제 Skill은 source-driven-development, code-review, code-simplification, documentation-and-adrs다. code-review의 두 축은 독립 agent가 병행 조사했으며 결과는 끝의 Standards/Spec에 구분했다. 이번에는 변경 diff 대신 현재 snapshot과 명시 요구를 대조했다. code-simplification은 **후보 탐색까지만** 적용했다. 새 ADR로 미승인 결정을 확정하지 않는다.
 
-기준 문서는 [Architecture](architecture.md), [Interface](interfaces.md), [todo](../tasks/todo.md), [plan](../tasks/plan.md), 관련 SPEC과 [Native C](native-dataset-transition.md), [최신 Random](random-placement-horizontal.md) 보고서다. SDK는 설치된 Isaac Lab2.3.0·Isaac Sim5.1·MuJoCo3.3.7·LeRobot0.4.1·Pinocchio2.7.0 소스/고정 계약을 기준으로 했다. 최신 버전으로 교체할 것을 권하지 않는다.
+기준 문서는 [Architecture](architecture.md), [Interface](interfaces.md), todo (`git show f37be8a:tasks/todo.md`), plan (`git show f37be8a:tasks/plan.md`), 관련 SPEC과 [Native C](native-dataset-transition.md), [최신 Random](random-placement-horizontal.md) 보고서다. SDK는 설치된 Isaac Lab2.3.0·Isaac Sim5.1·MuJoCo3.3.7·LeRobot0.4.1·Pinocchio2.7.0 소스/고정 계약을 기준으로 했다. 최신 버전으로 교체할 것을 권하지 않는다.
 
 ## 2. 실제 실행 구조
 

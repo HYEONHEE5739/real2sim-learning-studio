@@ -7,7 +7,7 @@
 
 이 자료를 읽고 기록하는 함수의 입력·출력·오류·commit/Resume·UI 메시지 계약은 [API·Interface 명세](interfaces.md)에 구체화한다. 아래 예시는 저장 의미를 설명하며, 검증된 Schema 구현이나 실행 결과를 뜻하지 않는다.
 
-2026-10-25: [S01 Scene 파일 계약](s01-scene-package.md)과 [S02 Frame/보정 관계](s02-frames-calibration.md)를 구현했다. 현재 reference Frame Graph와 Calibration 선언/fit binding을 검증한다. [T01](t01-task-registry.md)에서 명시 Task 목록·선언·dataclass 파라미터/Scene ID 참조 검증을 구현했다. [T02](t02-pick-place.md)의 v8 순수 판정/상태·입력 필드/등록과 B01 phase 대조도 구현했다. [T03](t03-placement-reset.md)의 v8 bbox Fixed/Random·RNG/검사도 구현했다. [T04](t04-collision-contact.md)의 지원 다면체/평면 접촉 배치도 구현했다. [D01~D04](episode-data-bundle.md)에서 Episode 저장/영상·변환·Resume/참조 계약의 파일 범위를 구현했다. [R01~R03](recipe-execution-bundle.md)의 저장 Recipe/준비·로컬 worker/IPC 기반도 구현했다. 실제 v8 Scene 패키지 변환·엔진/학습/장치 stage 실행은 미구현이다.
+2026-10-25: S01 Scene 파일 계약 (`git show f37be8a:docs/s01-scene-package.md`)과 S02 Frame/보정 관계 (`git show f37be8a:docs/s02-frames-calibration.md`)를 구현했다. 현재 reference Frame Graph와 Calibration 선언/fit binding을 검증한다. T01 (`git show f37be8a:docs/t01-task-registry.md`)에서 명시 Task 목록·선언·dataclass 파라미터/Scene ID 참조 검증을 구현했다. T02 (`git show f37be8a:docs/t02-pick-place.md`)의 v8 순수 판정/상태·입력 필드/등록과 B01 phase 대조도 구현했다. T03 (`git show f37be8a:docs/t03-placement-reset.md`)의 v8 bbox Fixed/Random·RNG/검사도 구현했다. T04 (`git show f37be8a:docs/t04-collision-contact.md`)의 지원 다면체/평면 접촉 배치도 구현했다. D01~D04 (`git show f37be8a:docs/episode-data-bundle.md`)에서 Episode 저장/영상·변환·Resume/참조 계약의 파일 범위를 구현했다. R01~R03 (`git show f37be8a:docs/recipe-execution-bundle.md`)의 저장 Recipe/준비·로컬 worker/IPC 기반도 구현했다. 실제 v8 Scene 패키지 변환·엔진/학습/장치 stage 실행은 미구현이다.
 
 작성일: 2026-10-25. [통합 아키텍처](architecture.md)의 구현 전 상세 설계다. 예시의 파일·함수 이름은 새 계약 제안이며 아직 실행할 수 있는 파일을 생성하지 않았다. 예시용 Scene 경로는 실제 변환된 패키지 경로가 아니다.
 
@@ -99,7 +99,7 @@ S02는 baked/result Asset SHA, runtime phase/input/output/order_index, input_cal
 
 캡처에서 생성한 원본 장치 프로필을 Builder가 임의 재추정하지 않는다. Builder는 Scene 정합 결과와 장치 프로필 identity를 묶고 runtime 적용 여부를 명시한다. 실행기는 패키지의 보정과 실제 장치 설정의 호환성을 확인한다. 시뮬레이션 완전성은 실물 장치 연결 성공을 뜻하지 않는다.
 
-[B03 근거](b03-calibration-device.md)에 따라 다음 의미를 보존한다. 이는 필드를 중복 추가하거나 기존 형식을 복사하라는 요구가 아니다.
+B03 근거 (`git show f37be8a:docs/b03-calibration-device.md`)에 따라 다음 의미를 보존한다. 이는 필드를 중복 추가하거나 기존 형식을 복사하라는 요구가 아니다.
 
 - raw Present_Position은 이미 homing 적용된 count, native는 팔 degree/그리퍼 percent, model은 JOINTS 순서의 6 rad다. 프로필 JSON의 key 순서는 배열 순서가 아니다. observation·requested·encoded/SDK-returned goal·physical measured를 구분하고 SDK 반환을 실물 도달 ACK로 기록하지 않는다.
 - saved profile의 원 모델 identity와 limits-only 메모리 binding의 실행 identity·persisted=false를 구분한다. 동일 수치/프로필을 중복 저장하지 않으면서 필요한 정확한 모델 증거를 패키지에 포함한다. URDF baked `R_origin × R_axis` 및 USD counterpart와 residual fitting의 mapping identity를 유지하고 command에 재적용하지 않는다.
@@ -241,7 +241,7 @@ output:
 
 max_attempts는 생성 budget 예시이며 Random XY 물체별 1,000회와 다른 카운터다. 기존 생성 seed 규칙(명시 seed와 Source seed 관계 포함)과 budget 계산을 보존한다. DataGen subtask 계획·offset·selection은 등록된 제공 Task의 선언에서 얻고 신규 Task는 자신의 선언을 추가한다. 위 acceptance는 이미 계산된 동일 grasp tracker의 latch를 읽고 중복 tracker를 생성하지 않는다.
 
-위 예시는 IK 선택 필드 없이 **Pinocchio DLS + Best Effort**로 실행한다. 고정 수치는 [상세 SPEC](../SPEC-simulation-workflows.md#datagen-ik-고정-계약)에 정의하고 시스템이 해석된 실행 기록에 넣는다. 유효한 candidate의 적용은 성공 Episode 채택과 별개이며, `pick_place.v8_datagen`은 기존 StableGrasp latch AND Placement를 유지한다.
+위 예시는 IK 선택 필드 없이 **Pinocchio DLS + Best Effort**로 실행한다. 고정 수치는 상세 SPEC (`git show f37be8a:SPEC-simulation-workflows.md`)에 정의하고 시스템이 해석된 실행 기록에 넣는다. 유효한 candidate의 적용은 성공 Episode 채택과 별개이며, `pick_place.v8_datagen`은 기존 StableGrasp latch AND Placement를 유지한다.
 
 ### Simulation Evaluation / Training 예시
 
@@ -303,7 +303,7 @@ T03 지원 범위: v8_preserved의 축 계산 기준은 supports[id].placement_f
 
 T04 구체 계약: 일반 support는 `{frame_id, region_xy_m}`이며 frame의 z=0이 평면, +Z가 법선이다. region은 반시계 convex polygon이다. object.collision은 실제 부품 목록으로 box(kind=primitive, primitive=box, dimensions_m) 또는 mesh(kind=mesh, asset_path)를 받는다. 부품별 scale(기본 [1,1,1])과 frame_id 또는 Object-local local_transform을 사용한다. mesh Asset의 현재 지원 형식은 JSON `{schema_version: 1, vertices_m, triangles}`이며 Manifest에 등록된 폐쇄 convex triangle mesh여야 한다. 원본 native Asset을 자동 변환하지 않고, 엔진별 실제 표현이 다른 경우 선택/동등성 확인을 후속 binding에 남긴다.
 
-일반 높이는 여유 0m의 평면 접촉이다. Fixed/Random 모두 margin을 적용하고 부품별 투영 polygon의 거리로 separation을 검사한다. Random은 footprint가 들어갈 원점 영역을 계산한 뒤 입력 frame XY bounding rectangle에서 uniform 후보를 뽑고 영역·occupied 조건을 검사한다. 후보당 draw 1회, 최대 1000회이며 이 일반 규칙의 분포/RNG 소비는 v8과 다를 수 있다. v8 함수는 변경하지 않는다. 투영 검사는 보수적 2D 조건이고 물리 충돌/안정성 PASS가 아니다. curved primitive·concave 단일 mesh·비평면/구멍 support는 명시적 미지원이다. 상세 수치/자료/완료 경계는 [T04](t04-collision-contact.md)를 따른다.
+일반 높이는 여유 0m의 평면 접촉이다. Fixed/Random 모두 margin을 적용하고 부품별 투영 polygon의 거리로 separation을 검사한다. Random은 footprint가 들어갈 원점 영역을 계산한 뒤 입력 frame XY bounding rectangle에서 uniform 후보를 뽑고 영역·occupied 조건을 검사한다. 후보당 draw 1회, 최대 1000회이며 이 일반 규칙의 분포/RNG 소비는 v8과 다를 수 있다. v8 함수는 변경하지 않는다. 투영 검사는 보수적 2D 조건이고 물리 충돌/안정성 PASS가 아니다. curved primitive·concave 단일 mesh·비평면/구멍 support는 명시적 미지원이다. 상세 수치/자료/완료 경계는 T04 (`git show f37be8a:docs/t04-collision-contact.md`)를 따른다.
 
 ## 5. Episode·Annotation·영상·Resume
 
@@ -349,7 +349,7 @@ training_dataset/            # 명시 materialization 후 official Parquet·MP4�
 
 ### B02에서 확인한 필드 가용성과 기록 phase
 
-2026-10-25 [B02 대응표](b02-episode-resume.md)와 [612개 필드 근거](evidence/b02/field-compatibility.json)를 적용한다. 실제 변환·새 Writer 검증 완료를 뜻하지 않는다.
+2026-10-25 B02 대응표 (`git show f37be8a:docs/b02-episode-resume.md`)와 [612개 필드 근거](evidence/b02/field-compatibility.json)를 적용한다. 실제 변환·새 Writer 검증 완료를 뜻하지 않는다.
 
 - 기존값의 `recorded`, 근거를 포함한 `derived`, `unavailable`, `not_applicable`을 구분한다. 새 수집 단계에서 요구할 값과 과거에 없는 값을 분리하며, 누락 requested/applied 명령·측정 속도·RNG state·코드 hash를 가짜로 채우지 않는다. 필수 재생/Resume 정보가 없으면 해당 사용을 차단하고, 일반 열람/공식 학습에 불필요한 필드를 강요하지 않는다.
 - `joint_targets`는 먼저 **기록된 모델 관절 target** 의미로 보존한다. Native Isaac Source는 float32 target을 기록·적용하지만, Isaac Annotation/Evaluation의 저장 target은 float64이고 실제 engine payload는 float32가 될 수 있다. command 기록 dtype·전달 dtype·phase를 명시하고, 엔진 cast로 도출한 값은 실제 기록된 applied telemetry와 구분한다. Native Isaac Source에는 `collection/requested_action`이 없으며 이를 적용값으로 복제하지 않는다.
@@ -412,7 +412,7 @@ Policy 입출력 feature·camera key·joint order·action 의미·normalization/
 
 MiniVLA는 개발·이관 범위에서 제외한다. MiniVLA Checkpoint 로더·호환 계층·전용 데이터/Checkpoint 변환·학습/추론/평가 계약을 만들지 않는다. 기존 MiniVLA 자료는 원본 위치에 보존하며 새 계약으로 변환할 의무가 없다. Policy 계약은 ACT·SmolVLA 등 지원 대상의 공식 LeRobot CLI/API·processor·Checkpoint 형식을 기준으로 한다. 정책 종류를 늘리기 위한 자체 통합 프레임워크는 만들지 않는다.
 
-2026-10-26 [RO01~RO03](robot-operations-bundle.md): 프로필 bytes SHA와 canonical mapping hash, source/execution 모델 identity·limits-only 메모리 binding을 구분한다. Capture 준비 결과의 model_rad/관절 순서·측정 history·host receipt interval·카메라 원 RGB/해상도·mapping/model identity를 보존하고 hardware_synchronized=false를 명시한다. Unknown mapping/누락 관측/NaN을 기본값으로 채우지 않는다. Stop·SDK ACK·포트 close는 물리 정지/도달/토크 해제 증거가 아니다. 준비 계약을 검증했으며 실제 Capture 파일 publish·촬영/실물/엔진 연결·AC03은 미완료다.
+2026-10-26 RO01~RO03 (`git show f37be8a:docs/robot-operations-bundle.md`): 프로필 bytes SHA와 canonical mapping hash, source/execution 모델 identity·limits-only 메모리 binding을 구분한다. Capture 준비 결과의 model_rad/관절 순서·측정 history·host receipt interval·카메라 원 RGB/해상도·mapping/model identity를 보존하고 hardware_synchronized=false를 명시한다. Unknown mapping/누락 관측/NaN을 기본값으로 채우지 않는다. Stop·SDK ACK·포트 close는 물리 정지/도달/토크 해제 증거가 아니다. 준비 계약을 검증했으며 실제 Capture 파일 publish·촬영/실물/엔진 연결·AC03은 미완료다.
 
 2026-10-26 최종 C 전환: **공식 Native 파일 + 최소 실행 Metadata**를 구현했다. NATIVE-01/02/03의 로컬 파일·공식 CPU 소비자 관문을 통과했다. [전환 보고](native-dataset-transition.md)를 현재 계약으로 사용한다. 이전 [비교·차단 보고](dataset-storage-review.md)는 수정하지 않은 조사 이력이다. 엔진·실물·UI·공식 Trainer 학습 실행은 미검증이며 BU/E를 시작하지 않았다.
 

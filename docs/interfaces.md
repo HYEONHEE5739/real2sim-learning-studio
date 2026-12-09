@@ -5,13 +5,13 @@
 2026-10-25 최종 결정: 새 플랫폼 개발 기준은 **Isaac Sim5.1 / Isaac Lab2.3 / LeRobot0.4.1 / MuJoCo3.3.7**이다. 업그레이드는 진행하지 않는다. 최신 버전 조사는 참고 이력이며 신규 환경 분리·분리 추론·업그레이드 대응 코드는 개발 범위에 포함하지 않는다. 기존 UI/엔진 worker의 필요에 따른 프로세스 분리는 유지한다.
 
 
-후속 구현 명세의 범위·순서는 [기능 범위 색인](../CAPABILITY-MAP.md), v8 미확정 동작·실물/Calibration Interface·Episode 호환성의 착수 조건은 [구현 전 확인 목록](preimplementation-checks.md)에서 관리한다. Interface 방향 유지는 이 확인 항목의 검증 완료를 뜻하지 않는다.
+후속 구현 명세의 범위·순서는 기능 범위 색인 (`git show f37be8a:CAPABILITY-MAP.md`), v8 미확정 동작·실물/Calibration Interface·Episode 호환성의 착수 조건은 [구현 전 확인 목록](preimplementation-checks.md)에서 관리한다. Interface 방향 유지는 이 확인 항목의 검증 완료를 뜻하지 않는다.
 
 작성: 2026-10-25. 상태: 상세 명세 및 S/T·D/R·RO01~RO03의 승인된 순수/파일/프로세스/fake 범위 구현. 별도 Schema 파일·패키지 변환은 생성하지 않았다. [요구사항](requirements.md)이 우선하며 [아키텍처](architecture.md)의 파일 배치와 [데이터 계약](data-contracts.md)의 저장 책임을 구체화한다. 기존 v8 원본과 계산·시점은 [이관 검증](migration-validation.md)을 따른다.
 
 `api-and-interface-design` 스킬의 계약 우선, 입력 검증, 일관된 오류, 상태 소유권과 중복 실행 방지 원칙을 적용한다. 로컬 Python/파일/프로세스 Interface이며 REST 서버·DB·API gateway를 추가하지 않는다. 아래 타입과 signature는 문서 표기이고 새 ABC·Wrapper의 구현 요구가 아니다.
 
-2026-10-25 구현 상태: [S01](s01-scene-package.md)과 [S02](s02-frames-calibration.md)의 Scene 파일·reference Frame Graph/SE(3)·보정 관계를 구현했다. [T01](t01-task-registry.md)의 명시적 Task 선언·파라미터/Scene 참조 검증도 구현했다. 아래 전체 Workflow/엔진 Interface나 Scene의 물리/렌더 동등성까지 구현·검증된 것은 아니다.
+2026-10-25 구현 상태: S01 (`git show f37be8a:docs/s01-scene-package.md`)과 S02 (`git show f37be8a:docs/s02-frames-calibration.md`)의 Scene 파일·reference Frame Graph/SE(3)·보정 관계를 구현했다. T01 (`git show f37be8a:docs/t01-task-registry.md`)의 명시적 Task 선언·파라미터/Scene 참조 검증도 구현했다. 아래 전체 Workflow/엔진 Interface나 Scene의 물리/렌더 동등성까지 구현·검증된 것은 아니다.
 
 ## 1. 공통 표기와 버전 원칙
 
@@ -143,7 +143,7 @@ T01 구체 계약: 모듈 목록은 YAML의 단일 `modules` list이며 duplicat
 
 Task 엔진 ID는 Scene과 같은 isaac/mujoco이며 독립 계산은 단독 independent다. Recipe의 isaaclab 표기를 Scene/Task의 isaac로 명시 연결하는 책임은 R02 준비 단계이며 T01은 Recipe override/엔진 fallback을 수행하지 않는다. bindings의 stage별 자료는 `{phase, signals?: {name: {function, params?, delayed?}}}`다. 선언 provider의 역할/지원·부분 defaults·cycle·역 phase를 검사하고 보존하되 tracker 생성·signal 공급·Recipe 합성은 후속 단계다. T02에서 기본 task_modules.yaml에 robot_learning_workbench.tasks.pick_place를 등록했다. 등록이 엔진 실행/완성을 뜻하지 않는다.
 
-TaskError는 code/message/issues(field,reason,source)/effect=not_started이며 TASK_MODULES_INVALID·TASK_IMPORT_ERROR·TASK_DECLARATION_INVALID·TASK_UNKNOWN·TASK_UNSUPPORTED·TASK_PARAMS_INVALID·OBJECT_NOT_SELECTED를 구분한다. TaskRegistry는 함수 map·모듈 순서·직접 source 파일 SHA·선택적 validate_params 참조의 읽기 전용 데이터다. source SHA는 간접 의존성 전체나 기존 import cache의 메모리 코드 identity를 증명하지 않는다. 신뢰된 모듈 import/type/default/custom validator의 Python 실행을 sandbox로 제한하지 않으며 Task 함수/factory는 등록/파라미터 검사에서 호출하지 않는다. 구체 사용/완료 경계는 [T01 보고서](t01-task-registry.md)를 따른다.
+TaskError는 code/message/issues(field,reason,source)/effect=not_started이며 TASK_MODULES_INVALID·TASK_IMPORT_ERROR·TASK_DECLARATION_INVALID·TASK_UNKNOWN·TASK_UNSUPPORTED·TASK_PARAMS_INVALID·OBJECT_NOT_SELECTED를 구분한다. TaskRegistry는 함수 map·모듈 순서·직접 source 파일 SHA·선택적 validate_params 참조의 읽기 전용 데이터다. source SHA는 간접 의존성 전체나 기존 import cache의 메모리 코드 identity를 증명하지 않는다. 신뢰된 모듈 import/type/default/custom validator의 Python 실행을 sandbox로 제한하지 않으며 Task 함수/factory는 등록/파라미터 검사에서 호출하지 않는다. 구체 사용/완료 경계는 T01 보고서 (`git show f37be8a:docs/t01-task-registry.md`)를 따른다.
 
 ### 5.2 호출 형태와 상태 자료
 
@@ -168,7 +168,7 @@ T02 구체 계약: sample/episode는 읽기용 mapping 자료다. `grasp_inputs=
 
 T02의 `GraspParams(object)`와 `PickPlaceParams(object,target,relation,max_speed_m_s,bounds_m)`는 Task 파일의 일반 dataclass다. 모듈 validate_params hook이 Scene의 task_geometry 치수를 확인해 immutable PlacementGeometry를 private cache에 연결한다. cache는 YAML 입력 필드가 아니며 기준 Metadata를 변경하지 않는다. user-provided Collision Geometry로 기존 판정 치수를 대체하지 않는다.
 
-`create_stable_grasp(*,params,episode)`가 소유한 상태의 `update(sample) → SignalValue`는 post_step에서만 수행한다. `observe(...)`는 기존 raw 수식 그대로인 계산 경계다. pre_step 저장은 completed의 이전 값을 snapshot하며 update로 앞당기지 않는다. SignalValue는 value/tick/phase/읽기 전용 diagnostics이고 object/contact 정의·Quaternion 순서를 남긴다. contacts는 measured bool과 구분된 source_definition을 요구한다. 새 live 입력 오류는 TASK_SAMPLE_INVALID다. T02 함수 6개의 phase/역할·입력·미완료 통합 범위는 [결과 보고서](t02-pick-place.md)를 따른다.
+`create_stable_grasp(*,params,episode)`가 소유한 상태의 `update(sample) → SignalValue`는 post_step에서만 수행한다. `observe(...)`는 기존 raw 수식 그대로인 계산 경계다. pre_step 저장은 completed의 이전 값을 snapshot하며 update로 앞당기지 않는다. SignalValue는 value/tick/phase/읽기 전용 diagnostics이고 object/contact 정의·Quaternion 순서를 남긴다. contacts는 measured bool과 구분된 source_definition을 요구한다. 새 live 입력 오류는 TASK_SAMPLE_INVALID다. T02 함수 6개의 phase/역할·입력·미완료 통합 범위는 결과 보고서 (`git show f37be8a:docs/t02-pick-place.md`)를 따른다.
 
 ### 5.3 v8 호출 순서
 
@@ -190,7 +190,7 @@ StableGrasp의 threshold/window/tick/latch, Placement의 8꼭짓점/속도/부�
 
 PlacementRequest: `object_id`, `frame_id`, `support_id`, `orientation`(해석 완료), `collision_geometry`, `occupied_poses`, `rng`, `rules_id`. Fixed는 추가 `xy_m`, Random은 허용 영역·margin/간격의 검증된 조건을 받는다. rng는 seed stream 소유자가 넘기며 함수가 전역 RNG를 새로 seed하지 않는다.
 
-PlacementResult: `object_id, frame_id, pose: Matrix4, attempts: int, rules_id, diagnostics`. 함수는 위치 보정/영역 확대를 하지 않는다. Random 1,000회는 후보 검사 총 횟수이고 바깥 stage가 카운터를 초기화해 다시 호출하지 않는다. 구조 오류는 후보 실패로 세지 않고 즉시 오류다. 일반 Geometry 배치에서 엔진 로딩 후 확인 가능한 충돌 후보를 재추출한다면 동일 예산을 사용한다. 다만 [B01](b01-baseline.md)에서 확인한 v8 MuJoCo는 sampler 후보 예산과 별개로 engine pose 적용 실패 시 즉시 오류·rollback하고 이 API에서 재추출하지 않는다. 이 v8 경계는 그대로 보존하며 일반 배치 규칙을 암묵 적용하지 않는다.
+PlacementResult: `object_id, frame_id, pose: Matrix4, attempts: int, rules_id, diagnostics`. 함수는 위치 보정/영역 확대를 하지 않는다. Random 1,000회는 후보 검사 총 횟수이고 바깥 stage가 카운터를 초기화해 다시 호출하지 않는다. 구조 오류는 후보 실패로 세지 않고 즉시 오류다. 일반 Geometry 배치에서 엔진 로딩 후 확인 가능한 충돌 후보를 재추출한다면 동일 예산을 사용한다. 다만 B01 (`git show f37be8a:docs/b01-baseline.md`)에서 확인한 v8 MuJoCo는 sampler 후보 예산과 별개로 engine pose 적용 실패 시 즉시 오류·rollback하고 이 API에서 재추출하지 않는다. 이 v8 경계는 그대로 보존하며 일반 배치 규칙을 암묵 적용하지 않는다.
 
 v8 3mm·기존 sampling 검사와 collision_contact의 일반 계산은 별도 rules_id로 구분한다. Recipe에서 자세를 변경했다면 새 계산을 요구하는 입력이므로 v8 기본 자세 Baseline 동등성으로 취급하지 않는다. 새 지원이 기존 동작을 바꿔야 하는 경우만 사용자 결정 대상으로 올린다.
 
@@ -198,11 +198,11 @@ T03 구체화: placement.py의 frozen PlacementRequest/PlacementResult/Placement
 
 Fixed는 XY를 유지하며 기존 support/회전 bbox와 선언 separation을 검사한다. Random은 기존 uniform/축별 separation만 재추출 조건이며 후속 pose/engine 검사를 재시도 예산에 합치지 않는다. attempts는 Random draw 횟수(Fixed=0)다. Result.pose와 diagnostics는 read-only이며 physical_collision_checked=false를 명시한다. PLACEMENT_EXHAUSTED는 object/support/frame/rules·조건/attempts/마지막 XY를 기록하고 run 중단에 연결해야 한다. 실제 중단·완료 Episode 보존·물리 rollback/Writer 검증은 후속 단계다.
 
-`environment_seed(seed,index,*,num_envs)`는 원래 per-env SeedSequence 계산만 제공하고 RNG 생성/전역 seed를 수행하지 않는다. 전체 batch sample_index·Robot joint 초기화·Source/DataGen seed continuation은 stage 소유이며 per-object 함수를 호출할 때 증가시키지 않는다. 등록은 Source/DataGen/Simulation Evaluation으로 한정하고 Annotation initial 복원에 사용하지 않는다. 수치/지원 범위·의도된 Fixed 선행 검사와 four_anchors 제외는 [T03 결과](t03-placement-reset.md)를 따른다.
+`environment_seed(seed,index,*,num_envs)`는 원래 per-env SeedSequence 계산만 제공하고 RNG 생성/전역 seed를 수행하지 않는다. 전체 batch sample_index·Robot joint 초기화·Source/DataGen seed continuation은 stage 소유이며 per-object 함수를 호출할 때 증가시키지 않는다. 등록은 Source/DataGen/Simulation Evaluation으로 한정하고 Annotation initial 복원에 사용하지 않는다. 수치/지원 범위·의도된 Fixed 선행 검사와 four_anchors 제외는 T03 결과 (`git show f37be8a:docs/t03-placement-reset.md`)를 따른다.
 
 T04 구체화: 같은 모듈의 `placement.contact_fixed_xy/contact_random_xy`는 ContactParams(object/frame/support, rules=collision_contact, margin_m=0, separation_m=0)와 기존 요청/결과 타입을 사용한다. v8 함수/파라미터를 자동 대체하지 않는다. 지원 범위는 box 또는 폐쇄 convex triangle mesh 부품과 convex 평면 support다. 준비 시 Scene의 collision 목록/Manifest를 읽고 불변 배열로 연결하며 배치 호출은 파일/엔진을 접근하지 않는다. 자세 생략 시 Metadata 기본 자세를 사용하고 입력 frame XY를 유지한 +Z 접촉 높이를 계산한다.
 
-Support는 frame_id(그 frame의 z=0 평면)와 반시계 region_xy_m polygon이다. primitive box는 dimensions_m, mesh는 asset_path의 JSON schema_version=1/vertices_m/triangles를 사용하며 각 부품은 scale 및 frame_id XOR local_transform이다. 파일 등록/무결성과 폐쇄 convex 조건을 검사한다. 곡면·비평면·미지원 native 형상은 오류이며 task bbox로 대체하지 않는다. 자세/footprint로 가능한 원점 영역을 계산한 뒤 입력 frame XY bounding rectangle에서 후보를 뽑아 검증한다. 후보당 uniform 1회·최대1000회, 구조 오류는 즉시 중단한다. 부품별 투영 간격은 높이가 분리된 물체도 거부할 수 있는 보수적 2D 검사이며 physical_collision_checked=false다. 완전한 3D collision/solver·안정성·엔진 형상 동등성 검증은 아니다. 일반 길이 tolerance=1e-9m, +Z/법선 내적>1e-8이며 v8 tolerance/3mm/RNG와 분리한다. [T04 보고서](t04-collision-contact.md)에 파일 계약·오류/예산·미지원 범위를 명시했다.
+Support는 frame_id(그 frame의 z=0 평면)와 반시계 region_xy_m polygon이다. primitive box는 dimensions_m, mesh는 asset_path의 JSON schema_version=1/vertices_m/triangles를 사용하며 각 부품은 scale 및 frame_id XOR local_transform이다. 파일 등록/무결성과 폐쇄 convex 조건을 검사한다. 곡면·비평면·미지원 native 형상은 오류이며 task bbox로 대체하지 않는다. 자세/footprint로 가능한 원점 영역을 계산한 뒤 입력 frame XY bounding rectangle에서 후보를 뽑아 검증한다. 후보당 uniform 1회·최대1000회, 구조 오류는 즉시 중단한다. 부품별 투영 간격은 높이가 분리된 물체도 거부할 수 있는 보수적 2D 검사이며 physical_collision_checked=false다. 완전한 3D collision/solver·안정성·엔진 형상 동등성 검증은 아니다. 일반 길이 tolerance=1e-9m, +Z/법선 내적>1e-8이며 v8 tolerance/3mm/RNG와 분리한다. T04 보고서 (`git show f37be8a:docs/t04-collision-contact.md`)에 파일 계약·오류/예산·미지원 범위를 명시했다.
 
 ## 6. 엔진별 실행과 공식 API
 
@@ -227,7 +227,7 @@ Isaac은 worker의 선택 분기에서 공식 AppLauncher를 만들고 이후 en
 
 ### DataGen IK의 고정 호출 경계
 
-`generation/mimic.py`의 일반 계산 함수는 engine handle 없이 보정 모델의 Pinocchio 계산 상태, robot_base 기준 target pose, 측정 관절값, 직전 실제 적용 명령, 그리퍼 목표 및 관절 limits를 받는다. 반환은 적용 가능한 6관절 명령과 진단이며, 부적합 candidate는 기존 오류 전달 방식으로 해당 attempt 중단을 알린다. Solver/Failure Policy/튜닝 인자는 없다. 작은 결과 자료/오류는 소유 모듈에 두며 새로운 Solver Interface·ABC·factory는 만들지 않는다. 수치와 경계는 [상세 SPEC](../SPEC-simulation-workflows.md#datagen-ik-고정-계약)을 따른다.
+`generation/mimic.py`의 일반 계산 함수는 engine handle 없이 보정 모델의 Pinocchio 계산 상태, robot_base 기준 target pose, 측정 관절값, 직전 실제 적용 명령, 그리퍼 목표 및 관절 limits를 받는다. 반환은 적용 가능한 6관절 명령과 진단이며, 부적합 candidate는 기존 오류 전달 방식으로 해당 attempt 중단을 알린다. Solver/Failure Policy/튜닝 인자는 없다. 작은 결과 자료/오류는 소유 모듈에 두며 새로운 Solver Interface·ABC·factory는 만들지 않는다. 수치와 경계는 상세 SPEC (`git show f37be8a:SPEC-simulation-workflows.md`)을 따른다.
 
 엔진 `datagen.py`가 env별 mutable Pinocchio Data·previous_command를 소유한다. 측정 팔 관절값은 DLS seed이고 previous_command는 **팔 관절별 >0.5 rad 점프 검사 기준**이다. reset/restore에서 초기 적용 명령을 고정하고 실제 명령 적용 뒤 갱신한다. DLS 미수렴/pose 진단 실패와 candidate 안전 거부를 구분하며, 유효한 candidate는 Best Effort로 적용하고 Hold·SciPy fallback은 없다. 엔진 제어·physics는 기존 공식 경로를 사용한다.
 
@@ -346,13 +346,13 @@ Dataset 변환은 공식 create/add_frame/save_episode/finalize 기능과 새 Ep
 | Missing Revision/보정/Task identity Resume | 오류; 최신·다른 함수로 대체 없음 |
 | 공식 학습 로그 누락·results 오류 | 표시만 실패, Trainer 계산·Resume 유지 |
 
-이번 명세에서 결정한 것은 호출/오류/수명 계약이다. 검증을 수행한 결과는 아니다. 2026-10-25 [B01](b01-baseline.md)에서 대표 stage의 dtype·배열·grasp 시점, contact threshold 분기, Reset 실패 경계와 반복 차이를 확보했다. 이 명세 자체가 새 구현 검증 결과는 아니다. 여러 env/seed·추가 SDK 상태 필드·raw force 전체·각 단계 Resume seed continuation은 추가 확인이 필요하며 숫자를 추측하지 않는다. Isaac DataGen strict IK 실패와 Isaac Evaluation 반복 차이를 신규 구현의 성공/결정성 검증 완료로 해석하지 않는다. 기존 동작과 충돌하면 그 항목만 질문/보고한다.
+이번 명세에서 결정한 것은 호출/오류/수명 계약이다. 검증을 수행한 결과는 아니다. 2026-10-25 B01 (`git show f37be8a:docs/b01-baseline.md`)에서 대표 stage의 dtype·배열·grasp 시점, contact threshold 분기, Reset 실패 경계와 반복 차이를 확보했다. 이 명세 자체가 새 구현 검증 결과는 아니다. 여러 env/seed·추가 SDK 상태 필드·raw force 전체·각 단계 Resume seed continuation은 추가 확인이 필요하며 숫자를 추측하지 않는다. Isaac DataGen strict IK 실패와 Isaac Evaluation 반복 차이를 신규 구현의 성공/결정성 검증 완료로 해석하지 않는다. 기존 동작과 충돌하면 그 항목만 질문/보고한다.
 
 추가 계층 검토: HTTP/DB 없음, Engine ABC 없음, Task base class 없음, 모든 stage 공통 step 없음, 별도 launcher/command bus service 없음. 데이터 타입·오류 타입은 소유 파일에 둔다. Scene 계약과 IPC/Episode 효과의 검사만 강화하며 기존 Calibration·판정의 계산 의미를 바꾸지 않는다.
 
 ## 11. B03에서 확인한 장치·Calibration 경계
 
-[B03](b03-calibration-device.md)의 원래 함수·수치·오류 경로를 §3/8의 계약에 연결한다. 아래 이름은 기존 구체 클래스/함수의 의미이며 새 Device ABC나 Wrapper를 추가하지 않는다. 재배치는 architecture.md의 robot/devices.py·calibration.py·control.py·capture.py 책임 안에서 한다. 신규 구현/실물 검증은 아직 없다.
+B03 (`git show f37be8a:docs/b03-calibration-device.md`)의 원래 함수·수치·오류 경로를 §3/8의 계약에 연결한다. 아래 이름은 기존 구체 클래스/함수의 의미이며 새 Device ABC나 Wrapper를 추가하지 않는다. 재배치는 architecture.md의 robot/devices.py·calibration.py·control.py·capture.py 책임 안에서 한다. 신규 구현/실물 검증은 아직 없다.
 
 | 원래 Interface | 입력/반환·효과 계약 |
 |---|---|
@@ -376,7 +376,7 @@ ROBOT-02 실제 평가는 공식 Policy/processor를 사용하고 Task 성공을
 
 ### RO01~RO03 구현 경계 — 2026-10-26
 
-[묶음 결과](robot-operations-bundle.md)의 calibration.py는 `load_profile(path,expected_sha256?,role?,identity?)`, `profile_for_model(profile,model_hash,*,source_model:bytes|None,execution_model:bytes|None)`, `mapper_from_scene(package,calibration_id,*,role,phase)`를 제공한다. 변경 모델은 S01/S02의 등록된 전체 모델 bytes/SHA가 필요하며 Git/active 포인터를 조회하지 않는다. mapper_from_metadata는 불명 schema를 거부한다. baked residual은 Encoder 변환으로 재적용하지 않는다.
+묶음 결과 (`git show f37be8a:docs/robot-operations-bundle.md`)의 calibration.py는 `load_profile(path,expected_sha256?,role?,identity?)`, `profile_for_model(profile,model_hash,*,source_model:bytes|None,execution_model:bytes|None)`, `mapper_from_scene(package,calibration_id,*,role,phase)`를 제공한다. 변경 모델은 S01/S02의 등록된 전체 모델 bytes/SHA가 필요하며 Git/active 포인터를 조회하지 않는다. mapper_from_metadata는 불명 schema를 거부한다. baked residual은 Encoder 변환으로 재적용하지 않는다.
 
 `Follower/Leader(device,*,profile,calibration_path,identity,model_hash,source_model?,execution_model?)`는 구체 공식 SDK 객체/fake를 받는다. from_config의 SDK 생성과 connect는 별도다. raw read packet/activation hold는 원 정수다. read는 추가 하드웨어 calibration 조회 없이 단일 raw packet을 normalize한다. connect/activate에서 hardware identity를 검사하고 encode/send에서 파일·메모리 identity를 재검사한다. Leader id의 과거 파일명 의미와 Follower SDK id를 유지한다. `DeviceError`는 code/phase/issues/effect/cleanup, `CleanupResult`는 port_closed/torque_release_requested/torque_state/errors를 보유한다. `close_devices({name:device})`는 모든 소유 자원을 시도한 뒤 오류를 합친다. 추가 Manager는 없다.
 
@@ -390,7 +390,7 @@ capture.py의 align_measured/Stability/assess_pair/prepare_snapshot은 B03 수�
 
 ## 12. BU01~BU04에서 구체화한 Builder 경계
 
-[Builder 묶음](builder-bundle.md)의 Project/Candidate는 기존 편집 자료를 사용한다. 기존 unmarked 프로젝트는 readonly이며 새 Project.create/clone_project(source, destination)만 새 작업 공간 소유권을 가진다. 자동 원본 수정·active 보정 대체를 하지 않는다.
+Builder 묶음 (`git show f37be8a:docs/builder-bundle.md`)의 Project/Candidate는 기존 편집 자료를 사용한다. 기존 unmarked 프로젝트는 readonly이며 새 Project.create/clone_project(source, destination)만 새 작업 공간 소유권을 가진다. 자동 원본 수정·active 보정 대체를 하지 않는다.
 
 `export_revision(project, *, destination, candidate=None, calibration=None, required_files=(), engine_sources=None, scene_id=None, revision=None, allow_unvalidated=False, isaac_robot_asset=None, asset_resolutions=None) → SceneIdentity`는 고정 후보/보정 선언을 새 경로에 publish한다. 기존 destination 거부·fresh signature·S01/S02·native closure 검증을 수행한다. `engine_sources` 교체는 binding 미검증이므로 지원하지 않는다. publish 후 directory fsync 실패는 EXPORT_STATE_UNKNOWN/effect=unknown과 위치를 남기고 결과를 삭제하지 않는다. 중단 뒤 lock을 자동 해제하거나 무조건 재실행하지 않는다.
 
@@ -400,7 +400,7 @@ capture.py의 align_measured/Stability/assess_pair/prepare_snapshot은 B03 수�
 
 ## 13. E01·E02·E05의 실제 엔진 기반 경계
 
-[엔진 묶음](simulation-engine-bundle.md)에서 `isaac.build_env_cfg(package, settings, *, runtime_directory, device, num_envs)`와 `mujoco.build_model(package, ModelConfig)`를 구현했다. settings는 명시 engine 입력 자료이며 기존 PreparedRun→입력 조립/worker 실행을 이미 연결한 API가 아니다. `ModelConfig`를 PreparedRun.effective_settings['mujoco']에 제공하는 명시 경계도 가능하나 R02가 현재 이를 생성한다고 주장하지 않는다.
+엔진 묶음 (`git show f37be8a:docs/simulation-engine-bundle.md`)에서 `isaac.build_env_cfg(package, settings, *, runtime_directory, device, num_envs)`와 `mujoco.build_model(package, ModelConfig)`를 구현했다. settings는 명시 engine 입력 자료이며 기존 PreparedRun→입력 조립/worker 실행을 이미 연결한 API가 아니다. `ModelConfig`를 PreparedRun.effective_settings['mujoco']에 제공하는 명시 경계도 가능하나 R02가 현재 이를 생성한다고 주장하지 않는다.
 
 Isaac runtime_directory는 immutable Scene 밖의 신규 경로다. package의 `robot.bindings.isaac.asset_path` 실행 USD를 공식 `UsdFileCfg/spawn_from_usd`로 직접 참조해 root/joint·기존 collider/camera/sensor를 연결하고 reference robot snapshot은 제외한다. baked 실행 URDF는 rad 한계·모델 identity를 확인하는 별도 근거이며 재import fallback은 없다. `initial_state/restore_episode`는 world root·joint·물체의 Episode 경계 상태이며 PhysX 임의 solver checkpoint가 아니다. `apply_joint_targets`는 패키지 URDF rad 한계와 실제 float32 payload로 preflight한다. 2026-10-28 승인 정책에 따라 유한 Position Target은 원 한계 안쪽의 dtype 표현 가능 경계로 Saturation한다. 한계 확대/epsilon 완화/IK fallback은 없다.
 
@@ -412,7 +412,7 @@ E05의 source_pool은 공식 EpisodeData/명시 EpisodeID 순서를 소비한다
 
 ### E01 v8 Collision 보존 결정 (2026-10-26)
 
-`isaac_robot_asset`은 명시적으로 제공한 기존 실행 USD이며 Builder native closure 수집 후 `robot.bindings.isaac.asset_path`에 패키지 상대 경로로 기록한다. `asset_resolutions`는 unresolved SDK material 이름→명시 로컬 원본 파일 매핑이다. 알려진 pinned MDL runtime 모듈만 외부 SDK 의미로 허용하고 상대 module을 패키징하며 알 수 없는 module은 거부한다. 기존 필수 asset/manifest·이전 Revision 불변·보정 baked/runtime 계약을 유지한다. 이는 collider 선택·자동 검색·fallback API가 아니다. Isaac의288 생성·기존 collider 비활성화 경로는 제거하고 기존 USD의 hull/pad/그룹/instance를 그대로 사용한다. MuJoCo Finger JSON과 해당 엔진의288 계산은 유지한다. [실제 재검증](e01-v8-collision-recovery.md): Source initial의388step q/qd·Grasp221/pre222 latch 보존, object settling 최대1.197188790mm/tick310 Y는 OPEN이다.
+`isaac_robot_asset`은 명시적으로 제공한 기존 실행 USD이며 Builder native closure 수집 후 `robot.bindings.isaac.asset_path`에 패키지 상대 경로로 기록한다. `asset_resolutions`는 unresolved SDK material 이름→명시 로컬 원본 파일 매핑이다. 알려진 pinned MDL runtime 모듈만 외부 SDK 의미로 허용하고 상대 module을 패키징하며 알 수 없는 module은 거부한다. 기존 필수 asset/manifest·이전 Revision 불변·보정 baked/runtime 계약을 유지한다. 이는 collider 선택·자동 검색·fallback API가 아니다. Isaac의288 생성·기존 collider 비활성화 경로는 제거하고 기존 USD의 hull/pad/그룹/instance를 그대로 사용한다. MuJoCo Finger JSON과 해당 엔진의288 계산은 유지한다. 실제 재검증 (`git show f37be8a:docs/e01-v8-collision-recovery.md`): Source initial의388step q/qd·Grasp221/pre222 latch 보존, object settling 최대1.197188790mm/tick310 Y는 OPEN이다.
 
 
 ## 2026-10-27 — MuJoCo Source/Annotation 실행 연결
@@ -447,7 +447,7 @@ known Workbench projection은 관측 obs/policy/joint_pos와 action joint_target
 
 `learning.validate.evaluate(plan, *, events, commands)`는 별도 offline_validation worker로 `inputs.dataset/policy`, `execution.batch_size=1/max_batches`와 새 output을 사용한다. checkpoint에 기록한 train Dataset identity 및 source Episode UID 격리/IO 일치를 확인한 뒤 실제 val DataLoader로 추론하며 Episode마다 queue를 Reset한다. MAE/RMSE(rad), 시간/RSS, physical_success=unmeasured를 기록한다. owned provenance가 없는 외부 Policy의 train/val membership을 추측하지 않는다.
 
-상세 [실행·미검증 경계](learning-bundle.md). cancel ACK completed는 현재 child 정리보다 앞설 수 있고 terminal run 상태가 실제 종료 기준이다.
+상세 실행·미검증 경계 (`git show f37be8a:docs/learning-bundle.md`). cancel ACK completed는 현재 child 정리보다 앞설 수 있고 terminal run 상태가 실제 종료 기준이다.
 
 
 ## 2026-10-27 P01 — Simulation Evaluation 연결
@@ -477,7 +477,7 @@ Native execution에는 전체 Policy record digest·파일/processor SHA·checkp
 
 `split_dataset(source, *, train_fraction=.8, seed=0, assignments=None)`는 기존 v8 Episode choice/반올림/순서를 유지하고 전역 RNG를 바꾸지 않는다. 생성 결과의 splits와 split_provenance를 save_curation에 함께 넘기면 seed/규칙/당시 source identity·배정이 저장된다. V2의 현재 membership과 원 배정 provenance는 구분한다. seed가 기록되지 않은 명시 배정은 None이다. 같은 원 Episode UID/alias의 train/val/test 중복을 막으며 알려지지 않은 모든 조상의 독립성을 보장하지 않는다.
 
-같은 identity를 검증한 명시 relocation은 검토 호출과 Native Export에서 유지한다. V2 저장 시 작은 상대 resolution map을 보존하므로 기존 부모를 수정하지 않고 프로세스 종료 뒤 다시 열 수 있다. **변경하지 않은 L03 materialize/merge에는 임시 relocation view를 먼저 영구 V2로 저장한 뒤 전달한다.** 기존 Export의 full Native archive와 trimmed LeRobot materialization 구분은 그대로다. [검증/지원 경계](curation-bundle.md)를 기준으로 UI 조작·thread·작업 취소는 후속 U에서 연결한다.
+같은 identity를 검증한 명시 relocation은 검토 호출과 Native Export에서 유지한다. V2 저장 시 작은 상대 resolution map을 보존하므로 기존 부모를 수정하지 않고 프로세스 종료 뒤 다시 열 수 있다. **변경하지 않은 L03 materialize/merge에는 임시 relocation view를 먼저 영구 V2로 저장한 뒤 전달한다.** 기존 Export의 full Native archive와 trimmed LeRobot materialization 구분은 그대로다. 검증/지원 경계 (`git show f37be8a:docs/curation-bundle.md`)를 기준으로 UI 조작·thread·작업 취소는 후속 U에서 연결한다.
 
 ### 2026-10-27 — Seed 없는 Workspace Random 및 신규 Scene 검사
 
@@ -582,4 +582,4 @@ completion. No hardware calibration runs automatically on connect or selection.
 Additional runtime `simulation_joint_offsets_rad` is retired and rejected. Existing
 baked Geometry uses an explicit Package/Mapping/Manifest binding; measured q is not
 adjusted again. Historical source metadata remains archived. See
-[validation and migration scope](scene-preparation-v8.md).
+validation and migration scope (`git show f37be8a:docs/scene-preparation-v8.md`).

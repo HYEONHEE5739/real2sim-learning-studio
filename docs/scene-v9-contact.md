@@ -40,7 +40,7 @@ Manifest SHA: `841525fca2bc454e757666dc5a669af9794f084e91f7aaf5eed9db706b0368b6`
 
 양 엔진 설정은 `configuration/scene-v9-contact-mujoco.json`, `configuration/scene-v9-contact-isaac.json`이다. Builder 후보는 `scratch/agent/capture_20261031_upright`다. 후보는 OPEN이며, 독립 실측 Calibration을 통과한 ACCEPTED Scene으로 승격하지 않았다. 기존 `working/current_scene.yaml`도 덮어쓰지 않았다. 다음 정합 작업은 이 후보 또는 새 실행 Package의 `authored_scene.json`을 기준으로 시작한다.
 
-[다섯 자세 Real / 이전 MuJoCo / 새 MuJoCo / 새 Isaac 비교](../workbench_runs/scene_refinement_20261031/compare.html)
+다섯 자세 Real / 이전 MuJoCo / 새 MuJoCo / 새 Isaac 비교 (당시 로컬 경로 `../workbench_runs/scene_refinement_20261031/compare.html`)
 
 ## 변경 내용
 

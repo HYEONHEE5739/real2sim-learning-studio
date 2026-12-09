@@ -129,13 +129,13 @@ SAM/Depth Forward가 없으므로 Handoff의 Mask/Depth 파일은 NOT_RECORDED �
 
 ## G. 로컬 Runtime 재연결
 
-개인 설치 경로·가중치·인증은 Commit하지 않는다. 새 Checkout에서는 [예시 YAML](../real2sim_builder/config/simfoundry-reconstruction.example.yaml)의 `/EXISTING/...`만 실제 보유 Interpreter/소스/가중치 경로로 교체해 Git 제외 `workbench_runs/runtime/reconstruction.yaml`에 연결한다. 기존 파일이 있으면 별도 백업하고 필요한 키만 병합한다. 샘플 파일 전체로 덮어쓰지 않는다. Project/명시 설정이 Workspace보다 우선한다.
+개인 설치 경로·가중치·인증은 Commit하지 않는다. 새 Checkout에서는 예시 YAML (당시 경로 `../real2sim_builder/config/simfoundry-reconstruction.example.yaml`)의 `/EXISTING/...`만 실제 보유 Interpreter/소스/가중치 경로로 교체해 Git 제외 `workbench_runs/runtime/reconstruction.yaml`에 연결한다. 기존 파일이 있으면 별도 백업하고 필요한 키만 병합한다. 샘플 파일 전체로 덮어쓰지 않는다. Project/명시 설정이 Workspace보다 우선한다.
 
 1. da3.python/source/model은 기존 Nested b2359bdf726fb44ef62acca04d629dcf158053e7 Snapshot과 Mixed loader 그대로 사용한다.
 2. sam3는 기존 sam31/MultiPlex checkpoint, image_edit는 기존 ComfyUI/GGUF·인코더·VAE/Workflow, prior_depth는 패치 소스·vitl+vitb v1.0, rembg는 승인된 Bria ONNX를 연결한다. 이 문서가 재다운로드 지시를 뜻하지 않는다.
 3. pose는 기존 CPU Open3D/probreg Interpreter와 front 렌더용 원본 SimFoundry source를 연결한다. physics/simulator는 기존 Builder/MuJoCo/Isaac USD source와 bin Bootstrap, Blender는 실제 기존 executable을 연결한다.
 4. VLM은 provider:codex/timeout_s만 사용한다. 기존 UI의 로그인·모델·Thinking Effort를 선택하고, 계정 Home/키를 YAML에 쓰거나 복사하지 않는다. 구형 Gemini vlm 블록은 기존 전환 문서대로 명시 이전한다.
-5. 각 Interpreter에서 `python -B -m pip check`와 실제 Worker Import/Signature를 먼저 확인한다. 경로 확인만으로 모델 Forward·E2E·Isaac 성공을 선언하지 않는다. [기존 Runtime 문서](local-runtime-validation.md)와 [설치 조사](simfoundry-runtime-setup.md)는 당시 실행/미검증 범위를 함께 읽는다.
+5. 각 Interpreter에서 `python -B -m pip check`와 실제 Worker Import/Signature를 먼저 확인한다. 경로 확인만으로 모델 Forward·E2E·Isaac 성공을 선언하지 않는다. [기존 Runtime 문서](local-runtime-validation.md)와 설치 조사 (`git show f37be8a:docs/simfoundry-runtime-setup.md`)는 당시 실행/미검증 범위를 함께 읽는다.
 6. 실제 anchors/capture_layouts·reviewed landmarks·measured-q/모델·Mapping SHA를 기존 Reconstruction 설정으로 제공한다. 예시의 0 좌표·ID를 실제 측정으로 취급하지 않는다. 센서 부족 시 needs를 먼저 해결한다.
 
 이번에 실제 Workspace YAML·UI 선택·계정 설정은 변경하지 않았다.

@@ -4,11 +4,11 @@
 
 
 
-후속 기능별 명세는 [기능 범위 색인](../CAPABILITY-MAP.md)으로 추적한다. 현재 미확정 사항의 상태·해제 증거·구현 차단 범위는 [구현 전 확인 목록](preimplementation-checks.md)에서 관리하며, 아래 검증 매트릭스는 그대로 유지한다.
+후속 기능별 명세는 기능 범위 색인 (`git show f37be8a:CAPABILITY-MAP.md`)으로 추적한다. 현재 미확정 사항의 상태·해제 증거·구현 차단 범위는 [구현 전 확인 목록](preimplementation-checks.md)에서 관리하며, 아래 검증 매트릭스는 그대로 유지한다.
 
 [API·Interface 명세](interfaces.md)의 계약 시험도 이관 검증에 포함한다. 중복 실행 요청, 응답 유실, Episode commit 경계, Task 상태 수명과 pre/post-step 호출 순서는 계산식 동등성과 함께 검증한다. 명세 작성만으로 이 시험을 통과한 것은 아니다.
 
-작성일: 2026-10-25. [통합 설계](architecture.md), [데이터 계약](data-contracts.md)의 검증 계획이다. **실행 결과 보고서가 아니다.** 계획 작성 당시에는 코드/Metadata 읽기만 수행했다. 이후 2026-10-25 [B01](b01-baseline.md)에서 별도 공간의 기존 양 엔진 대표 Baseline 실행·경계 fixture를 확보했다. 신규 패키지 변환·제품 구현·실물 제어는 수행하지 않았다.
+작성일: 2026-10-25. [통합 설계](architecture.md), [데이터 계약](data-contracts.md)의 검증 계획이다. **실행 결과 보고서가 아니다.** 계획 작성 당시에는 코드/Metadata 읽기만 수행했다. 이후 2026-10-25 B01 (`git show f37be8a:docs/b01-baseline.md`)에서 별도 공간의 기존 양 엔진 대표 Baseline 실행·경계 fixture를 확보했다. 신규 패키지 변환·제품 구현·실물 제어는 수행하지 않았다.
 
 ## 1. 원본과 조사 근거
 
@@ -119,7 +119,7 @@ Annotation은 initial state를 복원하고 pre-step 관측/이미지를 기록�
 
 ### 승인된 변경: DataGen 고정 IK
 
-2026-10-25 사용자 결정으로 **Pinocchio DLS + Best Effort**만 신규 DataGen에 이관한다. [상세 수치·명령 경계](../SPEC-simulation-workflows.md#datagen-ik-고정-계약)와 [요구사항](requirements.md)을 따른다. B01의 SciPy + Strict 실행·원본·실패 trace는 변경하지 않는다. 기존 기능 보존의 명시적 예외이며, 다른 Calibration·판정·물리 시점을 변경할 권한은 아니다.
+2026-10-25 사용자 결정으로 **Pinocchio DLS + Best Effort**만 신규 DataGen에 이관한다. 상세 수치·명령 경계 (`git show f37be8a:SPEC-simulation-workflows.md`)와 [요구사항](requirements.md)을 따른다. B01의 SciPy + Strict 실행·원본·실패 trace는 변경하지 않는다. 기존 기능 보존의 명시적 예외이며, 다른 Calibration·판정·물리 시점을 변경할 권한은 아니다.
 
 검증은 두 비교로 나눈다. 첫째, 동일 모델/target/측정 seed/직전 명령으로 **기존 DLS + Best Effort** 계산과 새 계산·안전 거부·그리퍼·좌표 처리를 비교한다. 둘째, B01 입력을 새 고정 정책으로 실행해 명령·궤적·오차·실패/채택 결과의 차이를 승인된 정책 변경 영향으로 보고한다. B01의 strict 실패를 재현하는 것이 새 정책의 완료 조건은 아니며, 새 정책의 성공을 미리 보장하지 않는다. 비교용 DLS fixture 채취 및 양 엔진 실행은 DataGen 구현 단계에서 새 증거에 기록한다.
 
@@ -168,10 +168,10 @@ Annotation은 initial state를 복원하고 pre-step 관측/이미지를 기록�
 
 ## 7. 현재 검증 수준과 제한
 
-- [B02 결과](b02-episode-resume.md): 대표 HDF5 17개 첫 Episode·612개 배열·영상/단위/관절/계약 및 원래 Resume/partition/lineage 25개 관찰을 확보했다. requested 누락·stored target/engine dtype·initial velocity 근거·opaque snapshot 소유권·수동/자동 event·seed/history/pool 순서를 구분했다. 새 Writer/변환/Resume 구현·장애/부하 회귀 시험 결과가 아니다.
+- B02 결과 (`git show f37be8a:docs/b02-episode-resume.md`): 대표 HDF5 17개 첫 Episode·612개 배열·영상/단위/관절/계약 및 원래 Resume/partition/lineage 25개 관찰을 확보했다. requested 누락·stored target/engine dtype·initial velocity 근거·opaque snapshot 소유권·수동/자동 event·seed/history/pool 순서를 구분했다. 새 Writer/변환/Resume 구현·장애/부하 회귀 시험 결과가 아니다.
 - 신규 Resume는 과거 IK 누락의 기본 SciPy/Strict 대체와 code identity 미검사를 이관하지 않는다. SciPy + Best Effort도 신규 DLS와 다른 계약이며, history/identity 검증은 새 Episode 복사·commit 전에 끝낸다. 기존에 없는 Annotation/Evaluation continuation을 구현 완료로 표시하지 않는다.
 
-- [B01 결과](b01-baseline.md): Source·Annotation 대표 실행/채택, MuJoCo DataGen 성공, Isaac DataGen 반복 strict IK 실패, 양 엔진 60 step ACT 평가 실패 기록을 확보했다. 기존 시험 29개 통과. 기존/신규 비교 또는 모든 v8 정상 동작 완료를 뜻하지 않는다. Isaac 평가 반복 차이 원인은 미확정이다.
+- B01 결과 (`git show f37be8a:docs/b01-baseline.md`): Source·Annotation 대표 실행/채택, MuJoCo DataGen 성공, Isaac DataGen 반복 strict IK 실패, 양 엔진 60 step ACT 평가 실패 기록을 확보했다. 기존 시험 29개 통과. 기존/신규 비교 또는 모든 v8 정상 동작 완료를 뜻하지 않는다. Isaac 평가 반복 차이 원인은 미확정이다.
 - Reset 경계 확인: MuJoCo 후보 sampler의 1,000회와 engine pose 적용 실패는 별개이며, 후자는 재추출 없이 rollback한다. 이를 일반 Geometry 배치 재시도 의미로 자동 교체하지 않는다.
 
 - 앞선 읽기 전용 조사에서 Workspace manifest 92개 등록 파일과 Builder export 264개 등록 파일의 해시 일치가 기록되었다. 이것은 모든 외부 참조 closure나 실행 동등성 검증이 아니다. 이번 문서 작성에서 새 패키지 hash를 계산한 것은 아니다.
@@ -182,9 +182,9 @@ Annotation은 initial state를 복원하고 pre-step 관측/이미지를 기록�
 
 ## 8. 구현 착수 시 보고 형식
 
-2026-10-25 [S02](s02-frames-calibration.md)에서는 S01의 파일 계약에 reference 좌표·Calibration 선언 관계를 연결했다. 138개 회귀 시험과 실제 v8 수치/경계 35개·보정 패키지 9개 검사를 통과했다. 원본과 선행 보고서는 보존했으며 새 v8 Export·실행/물리 동등성이나 보정 실행기 이관 완료를 뜻하지 않는다. 해당 근거는 RO01/Builder/각 엔진 구현 때 사용하고 후속 작업을 자동 시작하지 않는다.
+2026-10-25 S02 (`git show f37be8a:docs/s02-frames-calibration.md`)에서는 S01의 파일 계약에 reference 좌표·Calibration 선언 관계를 연결했다. 138개 회귀 시험과 실제 v8 수치/경계 35개·보정 패키지 9개 검사를 통과했다. 원본과 선행 보고서는 보존했으며 새 v8 Export·실행/물리 동등성이나 보정 실행기 이관 완료를 뜻하지 않는다. 해당 근거는 RO01/Builder/각 엔진 구현 때 사용하고 후속 작업을 자동 시작하지 않는다.
 
-2026-10-25 [B03](b03-calibration-device.md)에서 CAL-01/02·ROBOT-01/02의 기존 계산·대표 mock/코드 근거를 확보했다. 실제 활성 프로필의 saved/current URDF identity·limits-only 메모리 binding, 60개 표본·12개 거부와 v8 6관절 `R_origin × R_axis`를 대조했다. 기존 시험 75개와 Camera/Device probe 각 23개가 통과했으며 신규 장치/Calibration 구현·실물 시험은 하지 않았다.
+2026-10-25 B03 (`git show f37be8a:docs/b03-calibration-device.md`)에서 CAL-01/02·ROBOT-01/02의 기존 계산·대표 mock/코드 근거를 확보했다. 실제 활성 프로필의 saved/current URDF identity·limits-only 메모리 binding, 60개 표본·12개 거부와 v8 6관절 `R_origin × R_axis`를 대조했다. 기존 시험 75개와 Camera/Device probe 각 23개가 통과했으며 신규 장치/Calibration 구현·실물 시험은 하지 않았다.
 
 이관 시 관측 범위와 명령 범위, raw/native/model·joint order, baked Geometry와 command 보정, raw K와 virtual K, host receipt와 exposure를 분리한다. Stop hold·일반 Disconnect torque release·readonly Calibration disconnect torque 유지를 보존한다. configure 예외의 SDK torque enable, Leader/Precision cleanup 누락·disconnect 시 port 미해제·real send 뒤 Sim 오류는 RO02/P02/P03의 실패 효과/종료 검증 항목으로 남긴다. 기존 구조의 누락을 그대로 복사하거나 이미 해결된 것으로 표시하지 않는다. B01 Isaac DataGen 실패·Evaluation 비결정성, B02 tick/frame 및 누락 정보도 그대로다.
 

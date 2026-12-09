@@ -7,11 +7,11 @@
 
 호출 signature·입출력·오류·상태 수명은 [API·Interface 명세](interfaces.md)를 함께 검토한다. 저장 형식은 데이터 계약, 호출 계약은 Interface 명세가 담당하며 같은 Schema를 별도로 중복 정의하지 않는다.
 
-작성일: 2026-10-25. 상태: **구현 전 검토용 상세 설계 완성본**. 사용자가 확정한 방향은 [requirements.md](requirements.md), 이전 비교 이력은 [architecture-proposal.md](architecture-proposal.md)에 있다. 아래 구체 파일명·Interface·Schema는 이번 검토를 위한 설계 선택이며 구현 완료를 뜻하지 않는다.
+작성일: 2026-10-25. 상태: **구현 전 검토용 상세 설계 완성본**. 사용자가 확정한 방향은 [requirements.md](requirements.md), 이전 비교 이력은 architecture-proposal.md (`git show f37be8a:docs/architecture-proposal.md`)에 있다. 아래 구체 파일명·Interface·Schema는 이번 검토를 위한 설계 선택이며 구현 완료를 뜻하지 않는다.
 
 ## 1. 설계 결론
 
-구현 단위별 재사용·선행 검증·완료 기준은 [11개 SPEC 색인](../CAPABILITY-MAP.md), 하위 기능별 병행과 전달 순서는 [개발 계획](../tasks/plan.md)을 따른다. 이는 기존 파일 책임을 실행 가능한 작업으로 나눈 문서이며 새로운 런타임 모듈 구분이 아니다.
+구현 단위별 재사용·선행 검증·완료 기준은 11개 SPEC 색인 (`git show f37be8a:CAPABILITY-MAP.md`), 하위 기능별 병행과 전달 순서는 개발 계획 (`git show f37be8a:tasks/plan.md`)을 따른다. 이는 기존 파일 책임을 실행 가능한 작업으로 나눈 문서이며 새로운 런타임 모듈 구분이 아니다.
 
 두 독립 프로젝트를 Scene 패키지로 연결한다. Workbench의 UI는 저장 Recipe를 편집하고 작업 프로세스를 실행한다. Isaac Lab은 공식 SceneCfg/EnvCfg/MDP Terms, MuJoCo는 MjModel/MjData를 직접 사용한다. 공통 Env ABC, 엔진별 기능을 전부 덮는 Adapter, 서비스 계층은 만들지 않는다.
 
@@ -47,7 +47,7 @@ flowchart TB
 
 ## 2. 최종 제안 폴더 구조
 
-아래는 최종 목표 파일 설계다. 2026-10-25 [S01](s01-scene-package.md)과 [S02](s02-frames-calibration.md)에서 scene_contract의 package.py·transforms.py·패키징·tests를 구현했다. [T01](t01-task-registry.md)에서 Workbench의 tasks/registry.py·명시 목록·패키징과 tests를 구현했다. [T02](t02-pick-place.md)에서 tasks/pick_place.py·등록/판정 시험을 추가하고 registry의 명시 sample 필드 두 개를 연결했다. [T03](t03-placement-reset.md)의 tasks/placement.py·등록/시험도 추가했다. [T04](t04-collision-contact.md)의 일반 다면체/평면 배치도 같은 placement.py에 추가했다. [D01~D04](episode-data-bundle.md)의 과거 자체 저장은 [C Native 전환](native-dataset-transition.md)으로 대체했다. data/native.py·curation.py·lerobot.py와 필수 streaming video.py를 사용한다. Recipe/Execution 및 RO 계산·fake 계약도 구현했다. [BU01~BU04](builder-bundle.md)에서 설계된 Builder 파일·패키징·UI/CLI·불변 Export도 구현했다. [E01/E02/E05](simulation-engine-bundle.md)의 구체 엔진 구성/state/control과 Mimic 공통 계산도 구현했다. 실제 E01 수치 동등성 일부는 OPEN이며 Workbench UI·단계별 엔진 Workflow·학습 등 다른 제품 모듈은 아직 없다. 패키지 `__init__.py`는 트리에서 생략했다. 데이터와 실행 결과는 코드 폴더에 넣지 않고 사용자 저장 루트에 둔다.
+아래는 최종 목표 파일 설계다. 2026-10-25 S01 (`git show f37be8a:docs/s01-scene-package.md`)과 S02 (`git show f37be8a:docs/s02-frames-calibration.md`)에서 scene_contract의 package.py·transforms.py·패키징·tests를 구현했다. T01 (`git show f37be8a:docs/t01-task-registry.md`)에서 Workbench의 tasks/registry.py·명시 목록·패키징과 tests를 구현했다. T02 (`git show f37be8a:docs/t02-pick-place.md`)에서 tasks/pick_place.py·등록/판정 시험을 추가하고 registry의 명시 sample 필드 두 개를 연결했다. T03 (`git show f37be8a:docs/t03-placement-reset.md`)의 tasks/placement.py·등록/시험도 추가했다. T04 (`git show f37be8a:docs/t04-collision-contact.md`)의 일반 다면체/평면 배치도 같은 placement.py에 추가했다. D01~D04 (`git show f37be8a:docs/episode-data-bundle.md`)의 과거 자체 저장은 [C Native 전환](native-dataset-transition.md)으로 대체했다. data/native.py·curation.py·lerobot.py와 필수 streaming video.py를 사용한다. Recipe/Execution 및 RO 계산·fake 계약도 구현했다. BU01~BU04 (`git show f37be8a:docs/builder-bundle.md`)에서 설계된 Builder 파일·패키징·UI/CLI·불변 Export도 구현했다. E01/E02/E05 (`git show f37be8a:docs/simulation-engine-bundle.md`)의 구체 엔진 구성/state/control과 Mimic 공통 계산도 구현했다. 실제 E01 수치 동등성 일부는 OPEN이며 Workbench UI·단계별 엔진 Workflow·학습 등 다른 제품 모듈은 아직 없다. 패키지 `__init__.py`는 트리에서 생략했다. 데이터와 실행 결과는 코드 폴더에 넣지 않고 사용자 저장 루트에 둔다.
 
 ```text
 imitation_learnig_project/
@@ -270,7 +270,7 @@ StableGrasp는 환경/Episode별 인스턴스다. reset에서 새 상태, 같은
 
 ## 6. DataGen과 공식 라이브러리 사용 경계
 
-2026-10-25 확정: DataGen IK는 **Pinocchio DLS + Best Effort**만 제공한다. 근거·고정 파라미터·안전 경계는 [simulation-workflows SPEC](../SPEC-simulation-workflows.md#datagen-ik-고정-계약)을 따른다. 과거 SciPy IK 및 Strict/Hold 선택 구조는 이관하지 않으며 UI/Recipe/CLI에 대안 선택·숫자 override를 만들지 않는다. 일반 좌표 변환·정합에서 SciPy를 쓰는 것과 IK Solver 제외는 별개다.
+2026-10-25 확정: DataGen IK는 **Pinocchio DLS + Best Effort**만 제공한다. 근거·고정 파라미터·안전 경계는 simulation-workflows SPEC (`git show f37be8a:SPEC-simulation-workflows.md`)을 따른다. 과거 SciPy IK 및 Strict/Hold 선택 구조는 이관하지 않으며 UI/Recipe/CLI에 대안 선택·숫자 override를 만들지 않는다. 일반 좌표 변환·정합에서 SciPy를 쓰는 것과 IK Solver 제외는 별개다.
 
 의존 흐름은 `엔진 datagen.py의 target/측정 joint/직전 적용 명령 → generation/mimic.py의 고정 DLS·Best Effort 계산 → 해당 엔진의 기존 명령/physics 경로 → post-step StableGrasp/Placement → 기존 채택·budget`이다. Pinocchio의 모델·mutable Data 및 previous_command는 엔진별 env/worker가 소유하고, 계산은 한 번 구현한다. 기존 파일 책임 내에서 연결하며 Solver registry·선택 Wrapper·Engine ABC를 추가하지 않는다.
 
@@ -331,11 +331,11 @@ Curation의 기존 자동 선택/필터 기능을 삭제하지 않는다. 새로
 
 ## 9. 검토 범위와 완료 조건
 
-상세 계약은 [data-contracts.md](data-contracts.md), 기존 코드→새 책임·보존 수치·검증 단계는 [migration-validation.md](migration-validation.md)에 있다. 문서 작성 완료와 이관 완료를 구분한다. 2026-10-25 [B01 Baseline 실행](b01-baseline.md)은 대표 조건에서 완료했다. 새 제품 구현·패키지 변환·기존/신규 동등성·하드웨어 검증은 수행하지 않았다.
+상세 계약은 [data-contracts.md](data-contracts.md), 기존 코드→새 책임·보존 수치·검증 단계는 [migration-validation.md](migration-validation.md)에 있다. 문서 작성 완료와 이관 완료를 구분한다. 2026-10-25 B01 Baseline 실행 (`git show f37be8a:docs/b01-baseline.md`)은 대표 조건에서 완료했다. 새 제품 구현·패키지 변환·기존/신규 동등성·하드웨어 검증은 수행하지 않았다.
 
 새 Schema와 구체 파일 배치는 이 문서의 설계 제안이다. 미확인 엔진 지원은 기능 완성으로 표시하지 않는다. v8 양 엔진·전체 UI 기능·공식 학습 상호운용의 검증을 모두 통과해야 제품 이관을 완료로 판단한다.
 
-2026-10-26 [RO01~RO03](robot-operations-bundle.md)을 robot/calibration.py·devices.py·control.py·capture.py 안에 구현했다. 기존 S01/S02의 선언/무결성 계약으로 Encoder record를 연결하며 구체 공식 SDK와 수치 함수를 직접 사용한다. 새 Manager/Device ABC/환경은 없다. 기존 계산·명령 의미를 보존하고 cleanup 누락/unknown 효과를 명시했다. 실제 장치/엔진/Policy·UI·Capture 파일 publish·Recipe stage runner 완료는 아니며 실물 AC03은 BLOCKED다.
+2026-10-26 RO01~RO03 (`git show f37be8a:docs/robot-operations-bundle.md`)을 robot/calibration.py·devices.py·control.py·capture.py 안에 구현했다. 기존 S01/S02의 선언/무결성 계약으로 Encoder record를 연결하며 구체 공식 SDK와 수치 함수를 직접 사용한다. 새 Manager/Device ABC/환경은 없다. 기존 계산·명령 의미를 보존하고 cleanup 누락/unknown 효과를 명시했다. 실제 장치/엔진/Policy·UI·Capture 파일 publish·Recipe stage runner 완료는 아니며 실물 AC03은 BLOCKED다.
 
 2026-10-26 최종 C 전환: **공식 Native 파일 + 최소 실행 Metadata**를 구현했다. NATIVE-01/02/03의 로컬 파일·공식 CPU 소비자 관문을 통과했다. [전환 보고](native-dataset-transition.md)를 현재 계약으로 사용한다. 이전 [비교·차단 보고](dataset-storage-review.md)는 수정하지 않은 조사 이력이다. 엔진·실물·UI·공식 Trainer 학습 실행은 미검증이며 BU/E를 시작하지 않았다.
 

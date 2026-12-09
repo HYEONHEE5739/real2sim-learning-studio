@@ -34,8 +34,8 @@ Builder Object의 `spawn`은 `always` 또는 `recipe`다. `set_spawn`과 `add_ob
 복원한다. 엔진 템플릿의 기본 3개 목록이 다시 들어오지 않게 했다.
 
 Codex가 사용자 메모를 Builder에 반영하는 절차와 CLI 예시는
-[SCENE_AUTHORING.md](../real2sim_builder/SCENE_AUTHORING.md#1-b-선택형-작업-물체와-실행-구성),
-제작 규칙은 [SCENE_RULES.md](../real2sim_builder/SCENE_RULES.md#1-a-관측-배치와-실행-물체-구성)에 있다.
+[Scene 작성 계약](../real2sim_builder/SCENE_AUTHORING.md),
+제작 규칙은 [Scene 규칙](../real2sim_builder/SCENE_RULES.md)에 있다.
 새 Scene 메모는 실제 편집 가능한 기본 양식으로 시작하며, 기존 메모와 저장한 빈 메모는
 보존한다. 빈 칸·안내 문장을 실측값으로 해석하지 않는다.
 

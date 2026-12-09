@@ -1,9 +1,9 @@
 # 로컬 Runtime 실제 검증 및 Workspace 연결
 
-> 2026-11-10 후속: VLM은 공통 Codex CLI로 전환했고 MASt3R/COLMAP 실행 코드는 제거했다. 현재 설정과 검증 범위는 [Codex VLM 전환](codex-vlm-migration.md)을 따른다. 아래 과거 실행·설치 기록은 당시 상태다.
+> 2026-11-10 후속: VLM은 공통 Codex CLI로 전환했고 MASt3R/COLMAP 실행 코드는 제거했다. 현재 설정과 검증 범위는 Codex VLM 전환 (`git show f37be8a:docs/codex-vlm-migration.md`)을 따른다. 아래 과거 실행·설치 기록은 당시 상태다.
 
 
-**후속(2026-11-10):** FLUX Prompt 손실 수정 후 큐브/그림자 제거는 개선됐으나 배경 경계는 NEEDS_REVIEW다. Bria는 별도 명시 동의 뒤 CPU 환경·ONNX 설치, 합성1회 및 Workspace rembg 연결을 마쳤다. 아래는 당시 기록이며 최신 범위/수치는 [FLUX·Bria·VLM 후속 검증](flux-inpainting-validation.md)을 따른다.
+**후속(2026-11-10):** FLUX Prompt 손실 수정 후 큐브/그림자 제거는 개선됐으나 배경 경계는 NEEDS_REVIEW다. Bria는 별도 명시 동의 뒤 CPU 환경·ONNX 설치, 합성1회 및 Workspace rembg 연결을 마쳤다. 아래는 당시 기록이며 최신 범위/수치는 FLUX·Bria·VLM 후속 검증 (`git show f37be8a:docs/flux-inpainting-validation.md`)을 따른다.
 
 
 2026-11-10. `feat/simfoundry-style-reconstruction`, HEAD `4ffcac002661710571ad0b20a20715b98587a871`. 최신 첨부 지시 기준으로 **SAM Text 1회·FLUX Object Removal 1회만 실제 실행**했다. 패키지 설치/업그레이드·모델 다운로드·전체 회귀·사용자 Scene E2E·Commit/Push/Merge는 하지 않았다.

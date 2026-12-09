@@ -36,7 +36,7 @@
 
 ## 실제 4 Episode·선택·Merge 검증
 
-입력은 [직전 E 묶음](simulation-workflows-bundle.md)의 최종 MuJoCo/Isaac resumed Native Dataset 각2 Episode, 각399 frame이다. 총 **4 Episode/1,596 control frame**, camera별1,596 frame이다. 이번에 시뮬레이터를 다시 실행하거나 Dataset을 재생성하지 않았다.
+입력은 직전 E 묶음 (`git show f37be8a:docs/simulation-workflows-bundle.md`)의 최종 MuJoCo/Isaac resumed Native Dataset 각2 Episode, 각399 frame이다. 총 **4 Episode/1,596 control frame**, camera별1,596 frame이다. 이번에 시뮬레이터를 다시 실행하거나 Dataset을 재생성하지 않았다.
 
 [수치 소비자](evidence/l03-lerobot/numeric-consumer-results.json):
 

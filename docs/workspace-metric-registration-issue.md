@@ -32,7 +32,7 @@ Observed support aspect ratio disagrees with measurements; check mask/occlusion
 | 검은 선 폭 | 2mm | 2mm | 사용자 실측 |
 | 안쪽 흰 영역 | 143mm | 147mm | 바깥 치수에서 양쪽 선 폭을 뺀 계산 |
 
-기존의 150×150mm 정사각형 설명은 사용자 요청으로 정정했다. 현재 [Scene Memo](../workbench_runs/scenes/auto-version/input/scene_memo.txt)의 SHA는 `597fff395798cf7d2452817f5fc8a95f392c96ba320fd5a55e9af2497782dcac`다. 종이 두께는 여전히 미측정이며, 자산의 렌더용 0.15mm 두께는 estimated다.
+기존의 150×150mm 정사각형 설명은 사용자 요청으로 정정했다. 현재 Scene Memo (당시 로컬 경로 `../workbench_runs/scenes/auto-version/input/scene_memo.txt`)의 SHA는 `597fff395798cf7d2452817f5fc8a95f392c96ba320fd5a55e9af2497782dcac`다. 종이 두께는 여전히 미측정이며, 자산의 렌더용 0.15mm 두께는 estimated다.
 
 실측과 검은 선 폭은 기존 Blender 경로로 새 `v002`에 반영했다. `v001`과 다른 Object·Robot/FK·기존 Export는 보존했다. **모델의 치수 수정과, 관측 3D를 실제 크기로 등록하는 문제는 별개다.**
 
@@ -50,13 +50,13 @@ Observed support aspect ratio disagrees with measurements; check mask/occlusion
 
 크기 등록에 사용된 작업판 Mask는 사진 **1·2·3·8**에 있다. 사진 2는 그리퍼가 가린 부분이 제외돼 있다. 나머지 사진에 Mask가 없다는 사실과, SfM Camera 등록 여부는 별도다.
 
-[원본·Mask·겹쳐 보기](../workbench_runs/scenes/auto-version/scratch/agent/auto_mast3r_colmap/fitting/workspace-mask-review/workspace-masks.png)
+원본·Mask·겹쳐 보기 (당시 로컬 경로 `../workbench_runs/scenes/auto-version/scratch/agent/auto_mast3r_colmap/fitting/workspace-mask-review/workspace-masks.png`)
 
-![작업판 Mask 비교](../workbench_runs/scenes/auto-version/scratch/agent/auto_mast3r_colmap/fitting/workspace-mask-review/workspace-masks.png)
+작업판 Mask 비교 (당시 로컬 경로 `../workbench_runs/scenes/auto-version/scratch/agent/auto_mast3r_colmap/fitting/workspace-mask-review/workspace-masks.png`)
 
 사진 2·8의 오른쪽 그림은 **가용 3D 점을 추정 평면에 투영한 결과**다. 초록 점은 실제 점군, 주황 사각형은 그 점들을 감싸는 최소 면적 사각형이다. 흰 점선은 실측 비율을 비교하기 위한 참고 도형으로, 관측된 종이 경계나 보정 결과가 아니다.
 
-![사진 2·8의 원본과 부분 점군](../workbench_runs/scenes/auto-version/scratch/agent/auto_mast3r_colmap/fitting/workspace-mask-review/workspace-2-8-3d.png)
+사진 2·8의 원본과 부분 점군 (당시 로컬 경로 `../workbench_runs/scenes/auto-version/scratch/agent/auto_mast3r_colmap/fitting/workspace-mask-review/workspace-2-8-3d.png`)
 
 **이전 설명 정정:** “사진 2의 작업판은 1.47배, 사진 8의 작업판은 1.62배로 늘어났다”는 표현은 부정확했다. 정확히는 **남아 있는 3D 점들을 감싼 사각형의 긴 변/짧은 변 비율**이다. 사진 픽셀의 비율도, 실제 종이 전체의 크기를 정확히 복원했다는 값도 아니다. 부분 점군이므로 이 수치만으로 작업판의 실제 변형이나 렌즈 왜곡을 단정할 수 없다.
 
@@ -108,9 +108,9 @@ Scene Photos → SAM Mask → MASt3R → COLMAP Pose/K/왜곡
 
 | 위치 | 책임 / 현재 확인 사항 |
 |---|---|
-| [sfm.py:304](../real2sim_builder/src/real2sim_builder/sfm.py#L304), `lens_group()` | 명시 물리 렌즈 ID와 해상도·EXIF/crop 조건으로 K 공유 여부 결정. 현재 결과는 물리 렌즈 ID 미설정 |
-| [sfm.py:310](../real2sim_builder/src/real2sim_builder/sfm.py#L310), `colmap_worker()` | 미보정 렌즈는 SIMPLE_RADIAL, 보호된 렌즈는 기존 명시 Calibration 사용 |
-| [inference.py:37](../real2sim_builder/src/real2sim_builder/inference.py#L37), `object_points()` | 원 Mask와 처리 픽셀 변환, 유효 Depth·confidence, optical ray/왜곡으로 가시점 생성. 없는 Depth는 만들지 않음 |
+| sfm.py:304 (당시 경로 `../real2sim_builder/src/real2sim_builder/sfm.py#L304`), `lens_group()` | 명시 물리 렌즈 ID와 해상도·EXIF/crop 조건으로 K 공유 여부 결정. 현재 결과는 물리 렌즈 ID 미설정 |
+| sfm.py:310 (당시 경로 `../real2sim_builder/src/real2sim_builder/sfm.py#L310`), `colmap_worker()` | 미보정 렌즈는 SIMPLE_RADIAL, 보호된 렌즈는 기존 명시 Calibration 사용 |
+| inference.py:37 (당시 경로 `../real2sim_builder/src/real2sim_builder/inference.py#L37`), `object_points()` | 원 Mask와 처리 픽셀 변환, 유효 Depth·confidence, optical ray/왜곡으로 가시점 생성. 없는 Depth는 만들지 않음 |
 | [observations.py:215](../real2sim_builder/src/real2sim_builder/observations.py#L215), `predict_views()` | 등록 Camera/선택 Depth Batch의 점들을 모아 실제 크기 등록 시도 |
 | [observations.py:331](../real2sim_builder/src/real2sim_builder/observations.py#L331) | 사진별 관측을 합친 후 `metric_plane(np.concatenate(samples), ...)` 호출 |
 | [registration.py:212](../real2sim_builder/src/real2sim_builder/calibration/registration.py#L212), `metric_plane()` | SVD 평면 검사, 투영 Convex Hull의 최소 면적 사각형, 두 축 scale 차이 검사 |
@@ -139,10 +139,10 @@ Candidate: `workbench_runs/scenes/auto-version/scratch/agent/auto_mast3r_colmap`
 
 | 자료 | 내용 |
 |---|---|
-| [pipeline-camera-distortion-diagnostic.json](../workbench_runs/scenes/auto-version/scratch/agent/auto_mast3r_colmap/pipeline-camera-distortion-diagnostic.json) | 사진별 비율·가용 Depth·K/k1·왜곡0 대조·사후 부분집합 진단 |
-| [pipeline-workspace-measurement.json](../workbench_runs/scenes/auto-version/scratch/agent/auto_mast3r_colmap/pipeline-workspace-measurement.json) | 실측 정정 전/후 및 안쪽 치수 대조, metric 실패 |
-| [workspace-measurement-correction.json](../workbench_runs/scenes/auto-version/scratch/agent/auto_mast3r_colmap/workspace-measurement-correction.json) | 사용자 정정 근거·새 메모 SHA·v002 적용 이력 |
-| [workspace-measurement-verification.json](../workbench_runs/scenes/auto-version/scratch/agent/auto_mast3r_colmap/workspace-measurement-verification.json) | 외곽/내측/선 폭·다른 Object/Robot 보존·메모 재열기 검증 |
+| pipeline-camera-distortion-diagnostic.json (당시 로컬 경로 `../workbench_runs/scenes/auto-version/scratch/agent/auto_mast3r_colmap/pipeline-camera-distortion-diagnostic.json`) | 사진별 비율·가용 Depth·K/k1·왜곡0 대조·사후 부분집합 진단 |
+| pipeline-workspace-measurement.json (당시 로컬 경로 `../workbench_runs/scenes/auto-version/scratch/agent/auto_mast3r_colmap/pipeline-workspace-measurement.json`) | 실측 정정 전/후 및 안쪽 치수 대조, metric 실패 |
+| workspace-measurement-correction.json (당시 로컬 경로 `../workbench_runs/scenes/auto-version/scratch/agent/auto_mast3r_colmap/workspace-measurement-correction.json`) | 사용자 정정 근거·새 메모 SHA·v002 적용 이력 |
+| workspace-measurement-verification.json (당시 로컬 경로 `../workbench_runs/scenes/auto-version/scratch/agent/auto_mast3r_colmap/workspace-measurement-verification.json`) | 외곽/내측/선 폭·다른 Object/Robot 보존·메모 재열기 검증 |
 | `.cache/inference/results.json` | 현재 실제 SAM Mask 및 MASt3R/COLMAP 결과·Depth Batch 참조 |
 | `fitting/workspace-mask-review/` | Mask 비교 PNG, 사진2·8의 3D 시각화 PNG와 JSON |
 

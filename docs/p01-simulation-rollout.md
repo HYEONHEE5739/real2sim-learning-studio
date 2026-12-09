@@ -1,6 +1,6 @@
 # P01 — ACT MuJoCo·Isaac Simulation Policy Rollout
 
-2026-10-27. **단일 env·Fixed Scene의 ACT Rollout·Placement 평가·Native 기록·Episode 경계 Resume를 양 엔진에서 실제 검증했다.** [L01/L02](learning-bundle.md)의 **4-step smoke checkpoint**를 그대로 사용했다. 추가 Training·실물 연결·P02/P03·L04/C/U/X는 수행하지 않았다. 성공 Episode는 0개이며 실행 경로의 정상 동작과 학습 성능을 구분한다.
+2026-10-27. **단일 env·Fixed Scene의 ACT Rollout·Placement 평가·Native 기록·Episode 경계 Resume를 양 엔진에서 실제 검증했다.** L01/L02 (`git show f37be8a:docs/learning-bundle.md`)의 **4-step smoke checkpoint**를 그대로 사용했다. 추가 Training·실물 연결·P02/P03·L04/C/U/X는 수행하지 않았다. 성공 Episode는 0개이며 실행 경로의 정상 동작과 학습 성능을 구분한다.
 
 ## 구현과 기존 기능 재사용
 

@@ -1,6 +1,6 @@
 # 구현 전 확인 목록
 
-작성: 2026-10-25. [기능 범위 색인](../CAPABILITY-MAP.md)의 선행 확인 자료다. 기존 [Interface](interfaces.md) 방향은 유지한다. **v8의 대표 조건은 B01에서 근거를 확보했으며, 실물/Calibration·저장 및 남은 실행 범위는 OPEN이다.** 버전 사전 조사의 정적 근거 확보와 실제 실행 검증은 아래 별도 상태로 구분한다. 기존 조사 사실은 migration-validation.md에 근거하며 문서 작성만으로 검증 상태를 승격하지 않는다.
+작성: 2026-10-25. 기능 범위 색인 (`git show f37be8a:CAPABILITY-MAP.md`)의 선행 확인 자료다. 기존 [Interface](interfaces.md) 방향은 유지한다. **v8의 대표 조건은 B01에서 근거를 확보했으며, 실물/Calibration·저장 및 남은 실행 범위는 OPEN이다.** 버전 사전 조사의 정적 근거 확보와 실제 실행 검증은 아래 별도 상태로 구분한다. 기존 조사 사실은 migration-validation.md에 근거하며 문서 작성만으로 검증 상태를 승격하지 않는다.
 
 ## 최신 버전 조사 — 개발 선행조건에서 제외
 
@@ -15,11 +15,11 @@
 | V-COMPAT-03 적용 안 함(업그레이드 취소) | Dataset reader/변환·Policy/processor/action·공식 학습 입력 대조 | 새 학습/추론의 자료 호환 완료 |
 | V-COMPAT-04 적용 안 함(업그레이드 취소) | 기존 B01 대비 신규 engine v8 Scene/Calibration/contact/stage 회귀 | 신규 engine을 v8 지원 완료로 표시 |
 | V-COMPAT-05 적용 안 함(업그레이드 취소) | 분리 추론의 동기 시점·지연·VRAM/throughput | 환경 배치 최종 확정 |
-| ASSET-FINGER-01 OPEN(runtime 적용/접촉) | [BU03](builder-bundle.md)에서 실제 Finger/Contact/source 모델 포함 70파일 Manifest·native closure·상대 payload 로더·이동 후 공식 MjModel/USD parser 확인. 원본 접근 차단 및 source hash 대조 통과 | E01/E02의 실제 robot collider 설치·접촉/rollback·물리 실행. 파일/parser 성공으로 해제하지 않음 |
+| ASSET-FINGER-01 OPEN(runtime 적용/접촉) | BU03 (`git show f37be8a:docs/builder-bundle.md`)에서 실제 Finger/Contact/source 모델 포함 70파일 Manifest·native closure·상대 payload 로더·이동 후 공식 MjModel/USD parser 확인. 원본 접근 차단 및 source hash 대조 통과 | E01/E02의 실제 robot collider 설치·접촉/rollback·물리 실행. 파일/parser 성공으로 해제하지 않음 |
 
 ## 관리 방식
 
-후속 [상세 SPEC 색인](../CAPABILITY-MAP.md)과 [개발 계획](../tasks/plan.md), [작업 목록](../tasks/todo.md)에서 이 ID를 참조한다. 11개 범위 승인과 명세 작성은 OPEN 항목의 해제를 뜻하지 않는다. 관련 하위 기능의 구현 전에 필요한 의미 확인만 차단하며 독립 기능의 병행 작업은 허용한다.
+후속 상세 SPEC 색인 (`git show f37be8a:CAPABILITY-MAP.md`)과 개발 계획 (`git show f37be8a:tasks/plan.md`), 작업 목록 (`git show f37be8a:tasks/todo.md`)에서 이 ID를 참조한다. 11개 범위 승인과 명세 작성은 OPEN 항목의 해제를 뜻하지 않는다. 관련 하위 기능의 구현 전에 필요한 의미 확인만 차단하며 독립 기능의 병행 작업은 허용한다.
 
 - 상태: OPEN → 조사 중 → 근거 확보 → 확인 완료. 근거 확보만으로 확인 완료로 바꾸지 않는다.
 - 확인 완료에는 실제 원본 파일/함수·버전, 대표 입력, 관찰 결과, 보존할 의미, 수용 기준, 차이·영향과 검토 결과가 필요하다.
@@ -38,16 +38,16 @@
 
 ### B01 확인 범위 — 2026-10-25
 
-[B01 결과](b01-baseline.md), [수치/배열/영상](evidence/b01/captured-baseline.json), [경계 fixture](evidence/b01/boundary-fixtures.json), [접촉/rollback](evidence/b01/contact-reset-fixtures.json), [검증](evidence/b01/verification.json)에 대표 입력과 실제 결과를 고정했다. 세 항목을 전 범위 확인 완료로 승격하지 않는다.
+B01 결과 (`git show f37be8a:docs/b01-baseline.md`), [수치/배열/영상](evidence/b01/captured-baseline.json), [경계 fixture](evidence/b01/boundary-fixtures.json), [접촉/rollback](evidence/b01/contact-reset-fixtures.json), [검증](evidence/b01/verification.json)에 대표 입력과 실제 결과를 고정했다. 세 항목을 전 범위 확인 완료로 승격하지 않는다.
 
 - V8-01: env=1, seed=1047에서 Source 24 frame, Annotation 388 frame 양 엔진 실행 및 반복 확보. MuJoCo DataGen 399 step 성공, Isaac DataGen 2 step 후 동일 strict IK 실패. 실제 ACT 평가는 양 엔진 60 step 실패 Episode를 정상 기록했다. Annotation은 post-step grasp tick 다음 pre-step frame에 latch를 저장한다. Isaac 평가/영상 반복 차이의 원인은 미확정이며 임의 tolerance를 승인하지 않는다. 여러 env/seed/Task·장기 성공 평가 trace는 없음.
 - V8-02: 기존 StableGrasp 15 sequence·기존 unit 시험과 contact 추출 9 경계 입력 확보. Native sensor >1e-4 N / Evaluation direct view >0.01 N 및 fallback 차이를 코드와 제어 입력으로 확인했다. MuJoCo 지정 body pair와 dist≤0을 보존한다. 실제 센서 raw force 전체 분포·다중 env 검증은 남는다.
 - V8-03: 원래 four_anchors와 uniform의 RNG/높이, uniform 1,000회 소진 확보. MuJoCo 엔진 적용 실패는 support/penetration 오류 후 qpos/qvel rollback이고 이 API에서 재추출하지 않는다. sampler 재추출과 엔진 적용 실패를 같은 계약으로 취급하지 않는다. Interface의 일반 collision 후보 예산으로 v8 동작을 자동 변경하지 않으며 engine별 재시도 연결은 이 근거를 기준으로 확정한다.
-- B01은 V8-04·CAL/ROBOT/DATA를 완료 처리하지 않았다. 이후 [B02](b02-episode-resume.md)의 대표 필드/Resume 근거와 [B03](b03-calibration-device.md)의 보정·장치 오프라인 근거를 확보했으며 상태는 아래와 같다. 새 구현/실물 회귀가 완료된 것은 아니다.
+- B01은 V8-04·CAL/ROBOT/DATA를 완료 처리하지 않았다. 이후 B02 (`git show f37be8a:docs/b02-episode-resume.md`)의 대표 필드/Resume 근거와 B03 (`git show f37be8a:docs/b03-calibration-device.md`)의 보정·장치 오프라인 근거를 확보했으며 상태는 아래와 같다. 새 구현/실물 회귀가 완료된 것은 아니다.
 
 ### DataGen IK 결정 후 검증 범위 — 2026-10-25
 
-새 정책은 **Pinocchio DLS + Best Effort 단일 방식**으로 확정했다. 이는 미정 선택지가 아니라 승인된 B01 대비 변경이며 [상세 SPEC](../SPEC-simulation-workflows.md#datagen-ik-고정-계약)에 수치·안전 경계·시험을 정의한다. 기존 B01 SciPy + Strict의 실패를 새 구현이 그대로 재현할 필요는 없으며, 새 정책의 성공도 아직 확인하지 않았다. B01 문서·증거를 수정하지 않는다.
+새 정책은 **Pinocchio DLS + Best Effort 단일 방식**으로 확정했다. 이는 미정 선택지가 아니라 승인된 B01 대비 변경이며 상세 SPEC (`git show f37be8a:SPEC-simulation-workflows.md`)에 수치·안전 경계·시험을 정의한다. 기존 B01 SciPy + Strict의 실패를 새 구현이 그대로 재현할 필요는 없으며, 새 정책의 성공도 아직 확인하지 않았다. B01 문서·증거를 수정하지 않는다.
 
 | ID / 상태 | 구현 단계에서 필요한 확인 | 차단 범위 |
 |---|---|---|
@@ -68,7 +68,7 @@
 
 ### B03 확인 범위 — 2026-10-25
 
-[B03 보고서](b03-calibration-device.md), [검증 증거](evidence/b03/verification.json), [구체 Interface](interfaces.md#11-b03에서-확인한-장치calibration-경계)를 따른다. 기존 오프라인 시험 75개와 카메라/장치 probe 각 23개를 통과했다. 실물 로봇·카메라·보정 장치 연결, 실제 torque/goal·Exposure·신규 엔진 실행은 하지 않았다. REVIEWED_MANUAL·physical_verified=false 및 v8 UNVALIDATED를 승격하지 않는다.
+B03 보고서 (`git show f37be8a:docs/b03-calibration-device.md`), [검증 증거](evidence/b03/verification.json), [구체 Interface](interfaces.md#11-b03에서-확인한-장치calibration-경계)를 따른다. 기존 오프라인 시험 75개와 카메라/장치 probe 각 23개를 통과했다. 실물 로봇·카메라·보정 장치 연결, 실제 torque/goal·Exposure·신규 엔진 실행은 하지 않았다. REVIEWED_MANUAL·physical_verified=false 및 v8 UNVALIDATED를 승격하지 않는다.
 
 Stop의 last-goal hold와 일반 Disconnect의 torque release, readonly Calibration disconnect의 torque 유지가 다르다. SDK configure 실패의 finally enable_torque, torque release 실패의 port 미해제 가능성, Leader/Precision cleanup 누락 및 real send 이후 Sim 오류는 B03 §7의 후속 검증 항목이다. 오류를 일괄 not_applied/완료로 처리하거나 자동 명령 재전송하지 않는다. 기존 수식·의미를 보존하면서 종료 실패를 새 구현에서 해결/검증하는 범위는 RO02/P02/P03에 남으며 이번에 구현하지 않았다.
 
@@ -76,7 +76,7 @@ Stop의 last-goal hold와 일반 Disconnect의 torque release, readonly Calibrat
 
 ### S02 보정·좌표 계약 구현 상태
 
-2026-10-25 [S02](s02-frames-calibration.md)에서 reference Frame Graph/SE(3)와 Calibration dependency/phase/order·모델/관절 identity·중복 선언을 구현했다. v8의 실제 mapping fingerprint와 Geometry 곱 순서를 오프라인 대조했다. file-based fit binding은 load_scene이 실제 파라미터 bytes까지 확인하며 direct validate_scene의 파일 미확인과 구분한다. 이후 RO01~RO03에서 새 Encoder/fitter/limits-only 계산과 fake 장치 수명·Capture 준비 계약을 구현/검증했다. CAL-02의 실제 센서·현재 pose, ROBOT의 실제 제어/종료 및 ASSET-FINGER-01의 native closure/엔진 로딩은 계속 미완료다. S02 성공으로 이 상태를 승격하지 않는다.
+2026-10-25 S02 (`git show f37be8a:docs/s02-frames-calibration.md`)에서 reference Frame Graph/SE(3)와 Calibration dependency/phase/order·모델/관절 identity·중복 선언을 구현했다. v8의 실제 mapping fingerprint와 Geometry 곱 순서를 오프라인 대조했다. file-based fit binding은 load_scene이 실제 파라미터 bytes까지 확인하며 direct validate_scene의 파일 미확인과 구분한다. 이후 RO01~RO03에서 새 Encoder/fitter/limits-only 계산과 fake 장치 수명·Capture 준비 계약을 구현/검증했다. CAL-02의 실제 센서·현재 pose, ROBOT의 실제 제어/종료 및 ASSET-FINGER-01의 native closure/엔진 로딩은 계속 미완료다. S02 성공으로 이 상태를 승격하지 않는다.
 
 | ID / 상태 | 확인할 사항과 기존 조사 근거 | 해제에 필요한 증거 | 차단 범위 |
 |---|---|---|---|
@@ -85,13 +85,13 @@ Stop의 last-goal hold와 일반 Disconnect의 torque release, readonly Calibrat
 | DATA-03 파일 Resume/참조 검증(D03), 공식 소비자 OPEN | 기존 Reader/Resume/lineage·pool 순서·partition 및 새 참조 계약 | B02의 읽기/guard 근거 확보. 새 index 참조 이동·독립 export·LeRobot/Curation 통합은 미검증 | Resume/curation/변환 통합 |
 | DATA-04 대표 부하 측정(D04), 전체 엔진 부하 OPEN | Episode별 파일 수·매 commit hash/index 갱신 비용·비동기 copy/backpressure | 기존 자료 규모·해상도·빈도로 대표 부하 정의, 원본과 새 경로 처리량/메모리/기록 손실 비교. 한도는 측정 근거로 확정 | 저장 방식의 최종 채택; 성능 문제를 이유로 미완료 데이터 노출 금지 |
 
-2026-10-26 [D01~D04 증거](episode-data-bundle.md)에서 Common 17개/612 배열·Canonical 9개/104 배열, 영상 bytes/phase, index 장애·강제 종료, 엄격 Resume·참조 이동/독립 Export, 5/50 Episode 및 두 카메라 부하를 검증했다. 위 해제 근거 열의 기존 목표 중 파일/오프라인 부분만 충족했으며 엔진 재생·공식 LeRobot/Curation 연결·장시간/다중 worker·전원 장애는 계속 OPEN이다. 성능 비용을 보고하고 검증을 생략하지 않았다.
+2026-10-26 D01~D04 증거 (`git show f37be8a:docs/episode-data-bundle.md`)에서 Common 17개/612 배열·Canonical 9개/104 배열, 영상 bytes/phase, index 장애·강제 종료, 엄격 Resume·참조 이동/독립 Export, 5/50 Episode 및 두 카메라 부하를 검증했다. 위 해제 근거 열의 기존 목표 중 파일/오프라인 부분만 충족했으며 엔진 재생·공식 LeRobot/Curation 연결·장시간/다중 worker·전원 장애는 계속 OPEN이다. 성능 비용을 보고하고 검증을 생략하지 않았다.
 
 이관 호환성은 과거 프로그램이 새 형식을 그대로 읽어야 한다는 뜻이 아니다. 새 플랫폼의 모든 필요한 소비자가 변환 결과를 같은 의미로 읽고 재생할 수 있어야 한다. 구형 reader를 무기한 유지하거나 불필요한 양방향 writer를 추가하지 않는다. 기존 원본은 비교·복구용으로 보존한다.
 
 ### B02 확인 범위 — 2026-10-25
 
-[B02 보고서](b02-episode-resume.md) 및 [검증 증거](evidence/b02/verification.json)를 따른다. Native Isaac Source의 requested 누락, Isaac의 저장 target/engine 전달 dtype 차이, default/measured initial velocity, Source에서 상속된 opaque snapshot 소유권, 자동/수동 event와 최종 post-step 매핑을 구분한다. 과거 데이터는 누락을 숨겨 채우지 않는다.
+B02 보고서 (`git show f37be8a:docs/b02-episode-resume.md`) 및 [검증 증거](evidence/b02/verification.json)를 따른다. Native Isaac Source의 requested 누락, Isaac의 저장 target/engine 전달 dtype 차이, default/measured initial velocity, Source에서 상속된 opaque snapshot 소유권, 자동/수동 event와 최종 post-step 매핑을 구분한다. 과거 데이터는 누락을 숨겨 채우지 않는다.
 
 원래 Resume guard/partition/lineage 25개 관찰과 seed/history 카운터 검사를 수행했지만 **새 Resume 구현 검증은 아니다**. 기존 IK 누락의 기본값 대체·코드 identity 미검사·history 검증 전 복사 호출은 새 prepare_resume에 이관하지 않는다. 과거 SciPy + Best Effort도 새 DLS와 다른 계약이다. B01 Isaac DataGen 실패와 Evaluation 비결정성은 그대로 유지하며 DATAGEN-IK-01·CAL/ROBOT·DATA-02/04를 해제하지 않는다.
 
@@ -103,7 +103,7 @@ Stop의 last-goal hold와 일반 Disconnect의 torque release, readonly Calibrat
 
 ### RO01~RO03 후속 관문 — 2026-10-26
 
-[RO 묶음](robot-operations-bundle.md)에서 CAL-01 계산/모델 binding·Scene Encoder 연결, ROBOT-01 대표 fake 수명/공식 SDK 실패 경로·자원 정리, CAL-02 host-time/안정성/Capture 준비 계약을 검증했다. 전체647개(신규76)·B03 수치 exact·wheel/보존 통과다. CAL-01/02·ROBOT-01/02의 실물/engine/Policy/UI 부분은 OPEN이며 AC03은 BLOCKED다. 실제 torque/register/port 종료·camera exposure/동기·물리 Stop latency는 장치를 연결하지 않아 미검증이다. 이 결과로 B01 미확정·B02 저장/Resume·ASSET-FINGER-01을 해제하지 않는다.
+RO 묶음 (`git show f37be8a:docs/robot-operations-bundle.md`)에서 CAL-01 계산/모델 binding·Scene Encoder 연결, ROBOT-01 대표 fake 수명/공식 SDK 실패 경로·자원 정리, CAL-02 host-time/안정성/Capture 준비 계약을 검증했다. 전체647개(신규76)·B03 수치 exact·wheel/보존 통과다. CAL-01/02·ROBOT-01/02의 실물/engine/Policy/UI 부분은 OPEN이며 AC03은 BLOCKED다. 실제 torque/register/port 종료·camera exposure/동기·물리 Stop latency는 장치를 연결하지 않아 미검증이다. 이 결과로 B01 미확정·B02 저장/Resume·ASSET-FINGER-01을 해제하지 않는다.
 
 ### Dataset Native 전환 관문 — 2026-10-26
 
@@ -126,8 +126,8 @@ NATIVE-01: 명시 LeRobot materialization/공식 factory·DataLoader 선택 격�
 
 ### BU01~BU04 파일·정합 관문
 
-2026-10-26 [Builder 묶음](builder-bundle.md)에서 기존 정합·후보·입력 의미와 신규 패키지 closure/이동·공식 parser/정적 렌더·UI/CLI를 검증했다. 원본 보존 및 기존 Native Dataset C 계약을 유지했다. 위 S01/S02/RO 시점의 미완료 서술은 당시 결과이며, 현재 파일 관문은 이 결과로 보완한다. CAL-02의 실제 동적 센서/카메라·ROBOT 실물·ASSET-FINGER-01의 실제 collider/접촉은 계속 OPEN이다.
+2026-10-26 Builder 묶음 (`git show f37be8a:docs/builder-bundle.md`)에서 기존 정합·후보·입력 의미와 신규 패키지 closure/이동·공식 parser/정적 렌더·UI/CLI를 검증했다. 원본 보존 및 기존 Native Dataset C 계약을 유지했다. 위 S01/S02/RO 시점의 미완료 서술은 당시 결과이며, 현재 파일 관문은 이 결과로 보완한다. CAL-02의 실제 동적 센서/카메라·ROBOT 실물·ASSET-FINGER-01의 실제 collider/접촉은 계속 OPEN이다.
 
 ### E01·E02 실제 collider·physics 기반 결과
 
-2026-10-26 [엔진 묶음](simulation-engine-bundle.md)에서 동일 새 Revision의 실제 articulation·Finger convex/pad·Step·camera/접촉·state restore를 확인했다. ASSET-FINGER-01의 파일/실제 collider 적용·물리 접촉 근거는 확보했다. MuJoCo B01 post222/pre223, Isaac post221/pre222 latch를 보존했다. Isaac 전체 관절/물체 궤적 차이와 pixel/전체센서동등성은 OPEN이며 기존 B01 Evaluation 비결정성으로 자동 해제하지 않는다. 실물 검증 상태도 그대로다. E01 전체 AC01 및 독립 리뷰는 미완료이며 E03/E04/E06은 시작하지 않았다.
+2026-10-26 엔진 묶음 (`git show f37be8a:docs/simulation-engine-bundle.md`)에서 동일 새 Revision의 실제 articulation·Finger convex/pad·Step·camera/접촉·state restore를 확인했다. ASSET-FINGER-01의 파일/실제 collider 적용·물리 접촉 근거는 확보했다. MuJoCo B01 post222/pre223, Isaac post221/pre222 latch를 보존했다. Isaac 전체 관절/물체 궤적 차이와 pixel/전체센서동등성은 OPEN이며 기존 B01 Evaluation 비결정성으로 자동 해제하지 않는다. 실물 검증 상태도 그대로다. E01 전체 AC01 및 독립 리뷰는 미완료이며 E03/E04/E06은 시작하지 않았다.

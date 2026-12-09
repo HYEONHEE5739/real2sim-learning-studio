@@ -14,7 +14,7 @@ Source files include `simfoundry/pipeline/depth_backends.py`,
 `simfoundry/pipeline/frame_selection.py`,
 `scripts/pipeline/A_reconstruction/stages/4_unify_world_frame.py`,
 and `8_match_object_poses.py`. Source URLs and deliberate differences are
-recorded in `docs/simfoundry-reconstruction-migration.md`.
+available via `git show f37be8a:docs/simfoundry-reconstruction-migration.md`.
 Runtime providers may use the separately installed original project. No models,
 user images, downloaded source checkout, or credentials are bundled here.
 

@@ -12,7 +12,7 @@
 ## 확정: DataGen IK는 Pinocchio DLS + Best Effort 단일 방식 — 2026-10-25
 
 - 새 Workbench DataGen은 **Pinocchio DLS + Best Effort**만 사용한다. 사용자에게 Solver/Failure Policy를 선택하게 하지 않고, SciPy IK Solver 및 Strict/Hold 실행 분기·호환 계층·자동 fallback을 이관하지 않는다. UI 선택 위젯과 Recipe 옵션도 만들지 않는다. 이 제외는 SciPy 라이브러리의 좌표 변환·정합 등 다른 용도를 삭제하라는 뜻이 아니다.
-- 기존 DLS 계산·고정 파라미터·측정 팔 관절각 seed·좌표 변환·joint order를 보존한다. 기존 Best Effort의 candidate shape/유한값/관절 제한 및 **직전 적용 명령 대비 팔 관절별 0.5 rad/step 초과 점프 거부**를 유지한다. 경계값과 내부 수치 처리는 [상세 SPEC](../SPEC-simulation-workflows.md#datagen-ik-고정-계약)을 따른다.
+- 기존 DLS 계산·고정 파라미터·측정 팔 관절각 seed·좌표 변환·joint order를 보존한다. 기존 Best Effort의 candidate shape/유한값/관절 제한 및 **직전 적용 명령 대비 팔 관절별 0.5 rad/step 초과 점프 거부**를 유지한다. 경계값과 내부 수치 처리는 상세 SPEC (`git show f37be8a:SPEC-simulation-workflows.md`)을 따른다.
 - 수렴 또는 pose 오차 기준 미달만으로 candidate를 거부하거나 측정 자세 Hold로 전환하지 않는다. 유효한 candidate를 적용하고, 부적합 candidate는 해당 attempt를 중단·실패 기록한다. DLS 반복 내부 관절 제한 처리는 유지하며, 최종 부적합 명령을 clipping해서 적용하지 않는다.
 - DataGen 성공 데이터 채택은 기존 **latched StableGrasp AND Placement**로 판단한다. IK 수렴·candidate 적용을 Task 성공으로 간주하지 않는다. 두 판정의 계산·threshold·접촉·시간·호출 시점은 변경하지 않는다. Annotation 및 Simulation Evaluation의 기존 단계별 성공 의미도 변경하지 않는다.
 - B01의 SciPy + Strict 실행·원본·실패 trace를 그대로 보존한다. 새 고정 IK로 인한 명령·궤적·실패 분류·성공률 차이는 **승인된 의도적 변경**으로 보고하며 B01과 수치·결과가 같다고 주장하지 않는다. 기존 DLS + Best Effort 계산 재사용과 B01 대비 정책 변경을 나누어 검증한다.
@@ -329,15 +329,15 @@
 - 기존 코드 조사에서 Annotation 및 Production DataGen의 기본 성공은 Placement와 latched StableGrasp의 결합이다. 기본 Simulation Evaluation 성공은 Placement이며 grasp/transport/full_task_success는 별도 지표다. 사용자 함수·Legacy 경로는 각각의 계약을 구분한다.
 - Workspace Manifest의 92개 파일과 원본 Builder Export의 264개 등록 파일은 읽기 전용 해시 대조에서 일치했다. 이는 모든 외부 의존성 또는 동작 동등성을 검증했다는 뜻이 아니다.
 - v8은 실행 상태 READY와 별도로 장면·물성 UNVALIDATED 상태를 가진다. 보존 대상으로 승인한 것을 실물 정합 검증 완료로 해석하지 않는다.
-- 2026-10-25 [B01](b01-baseline.md)에서 원본을 보존한 별도 검증 공간의 대표 Baseline 실행·경계 fixture를 확보했다. Isaac DataGen strict IK 실패와 Isaac Evaluation 반복 차이도 기록했다. 신규 제품 구현·패키지 변환·기존/신규 동등성·실물 검증은 아직 수행하지 않았다.
-- 2026-10-25 [B02](b02-episode-resume.md)에서 대표 Episode 필드·dtype·단위·기록 phase 및 기존 Resume guard/seed/history/partition의 근거를 확보했다. 과거의 누락 정보를 새 측정값으로 만들어 채우지 않는다. 실제 새 저장 형식 변환·Writer/Resume 구현·왕복 재생 검증 완료를 뜻하지 않는다.
-- 2026-10-25 [B03](b03-calibration-device.md)에서 실제 Precision 프로필·모델 binding·v8 baked 회전과 카메라/장치의 대표 수치·mock 계약을 확인했다. 원본/B01/B02를 보존했으며 실제 장치·신규 시뮬레이션/제품 구현은 수행하지 않았다. Stop의 last-goal hold, Calibration disconnect의 토크 유지와 일반 disconnect를 구분한다. SDK/cleanup 예외의 미확정 물리 상태는 후속 검증으로 남기고 physical_verified=false·UNVALIDATED를 승격하지 않는다.
+- 2026-10-25 B01 (`git show f37be8a:docs/b01-baseline.md`)에서 원본을 보존한 별도 검증 공간의 대표 Baseline 실행·경계 fixture를 확보했다. Isaac DataGen strict IK 실패와 Isaac Evaluation 반복 차이도 기록했다. 신규 제품 구현·패키지 변환·기존/신규 동등성·실물 검증은 아직 수행하지 않았다.
+- 2026-10-25 B02 (`git show f37be8a:docs/b02-episode-resume.md`)에서 대표 Episode 필드·dtype·단위·기록 phase 및 기존 Resume guard/seed/history/partition의 근거를 확보했다. 과거의 누락 정보를 새 측정값으로 만들어 채우지 않는다. 실제 새 저장 형식 변환·Writer/Resume 구현·왕복 재생 검증 완료를 뜻하지 않는다.
+- 2026-10-25 B03 (`git show f37be8a:docs/b03-calibration-device.md`)에서 실제 Precision 프로필·모델 binding·v8 baked 회전과 카메라/장치의 대표 수치·mock 계약을 확인했다. 원본/B01/B02를 보존했으며 실제 장치·신규 시뮬레이션/제품 구현은 수행하지 않았다. Stop의 last-goal hold, Calibration disconnect의 토크 유지와 일반 disconnect를 구분한다. SDK/cleanup 예외의 미확정 물리 상태는 후속 검증으로 남기고 physical_verified=false·UNVALIDATED를 승격하지 않는다.
 
 ## 진행 경계
 
-요구사항·설계에 따른 B00·B01 조사/별도 Baseline 검증, B02의 필드/Resume 계약 조사와 B03의 Calibration/장치 오프라인 조사를 수행했다. 2026-10-25 후속 사용자 승인으로 [S01](s01-scene-package.md)의 새 Scene 파일 계약과 [S02](s02-frames-calibration.md)의 reference Frame/Transform·보정 관계 및 [T01](t01-task-registry.md)의 명시 Task 선언·등록·파라미터/참조 검증을 구현했다. 원본과 B01~B03·S01/S02 증거는 보존했다. [T02](t02-pick-place.md)에서 v8 순수 판정/StableGrasp·명시 등록을 구현하고 B01 실제 입력 및 저장 phase를 오프라인 비교했다. T01 증거도 보존했으며 실제 엔진 상태 추출/MDP 연결 검증은 미완료다. [T03](t03-placement-reset.md)에서 v8 bbox Fixed/Random·Reset 순수 검사/RNG를 구현했다. [T04](t04-collision-contact.md)에서 지원 다면체/convex 평면 범위의 일반 Geometry 접촉 배치·다른 입력 frame을 구현했다. 곡면/비평면/native 변환·실제 물리 충돌은 지원/검증 완료가 아니다. [D01~D04](episode-data-bundle.md)의 승인된 첫 묶음에서 새 Episode reader/Writer·영상·명시 변환·Resume/참조 Export·대표 부하를 파일/오프라인 범위로 구현·검증했다. 실제 엔진 재생/Resume·공식 Dataset 변환·Scene Export·UI·실물 제어 및 두 번째 묶음은 자동 시작하지 않는다. 이후 질문의 제안은 답변으로 합의되기 전까지 확정 요구사항으로 취급하지 않는다.
+요구사항·설계에 따른 B00·B01 조사/별도 Baseline 검증, B02의 필드/Resume 계약 조사와 B03의 Calibration/장치 오프라인 조사를 수행했다. 2026-10-25 후속 사용자 승인으로 S01 (`git show f37be8a:docs/s01-scene-package.md`)의 새 Scene 파일 계약과 S02 (`git show f37be8a:docs/s02-frames-calibration.md`)의 reference Frame/Transform·보정 관계 및 T01 (`git show f37be8a:docs/t01-task-registry.md`)의 명시 Task 선언·등록·파라미터/참조 검증을 구현했다. 원본과 B01~B03·S01/S02 증거는 보존했다. T02 (`git show f37be8a:docs/t02-pick-place.md`)에서 v8 순수 판정/StableGrasp·명시 등록을 구현하고 B01 실제 입력 및 저장 phase를 오프라인 비교했다. T01 증거도 보존했으며 실제 엔진 상태 추출/MDP 연결 검증은 미완료다. T03 (`git show f37be8a:docs/t03-placement-reset.md`)에서 v8 bbox Fixed/Random·Reset 순수 검사/RNG를 구현했다. T04 (`git show f37be8a:docs/t04-collision-contact.md`)에서 지원 다면체/convex 평면 범위의 일반 Geometry 접촉 배치·다른 입력 frame을 구현했다. 곡면/비평면/native 변환·실제 물리 충돌은 지원/검증 완료가 아니다. D01~D04 (`git show f37be8a:docs/episode-data-bundle.md`)의 승인된 첫 묶음에서 새 Episode reader/Writer·영상·명시 변환·Resume/참조 Export·대표 부하를 파일/오프라인 범위로 구현·검증했다. 실제 엔진 재생/Resume·공식 Dataset 변환·Scene Export·UI·실물 제어 및 두 번째 묶음은 자동 시작하지 않는다. 이후 질문의 제안은 답변으로 합의되기 전까지 확정 요구사항으로 취급하지 않는다.
 
-2026-10-26 구현 상태: [RO01~RO03](robot-operations-bundle.md)의 계산·fake SDK/장치 수명·host-time Capture 준비 계약을 완료했다. 전체647개(신규76)·B03/기존 수치 exact·wheel/보존을 검증했다. 실제 Stop/토크/port/촬영 동기/실물 정합은 BLOCKED/미검증이며 기존 환경과 원본은 보존한다. 다음 묶음은 승인 없이 시작하지 않는다.
+2026-10-26 구현 상태: RO01~RO03 (`git show f37be8a:docs/robot-operations-bundle.md`)의 계산·fake SDK/장치 수명·host-time Capture 준비 계약을 완료했다. 전체647개(신규76)·B03/기존 수치 exact·wheel/보존을 검증했다. 실제 Stop/토크/port/촬영 동기/실물 정합은 BLOCKED/미검증이며 기존 환경과 원본은 보존한다. 다음 묶음은 승인 없이 시작하지 않는다.
 
 ## 2026-10-26 최종 Dataset 아키텍처 결정
 

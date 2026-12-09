@@ -26,6 +26,6 @@
 - UI의 기본 Agent Workspace와 코드에 남아 있는 다른 제작·정합 진입점의 실제 호출자를 확인한다. 역사 문서의 SimFoundry Stage 절차를 현재 UI의 실행 흐름과 혼동하지 않는다.
 - 사진 기반 제안, 측정 q/FK, 관측 카메라, 장비 보정의 출처가 각 저장 경계에서 유지되는지 검토한다. 실측과 원본 Capture의 무결성, 세션 재개 시 입력 바인딩, Asset Version 고정이 주요 확인 대상이다.
 - 저장 Draft, 시각 정합 점수, 엔진별 Pose/Physics 실행 가능성, 최종 사용자 승인에는 각각 다른 근거가 필요하다. MuJoCo 렌더, USD 파싱, Isaac/PhysX 실제 실행, 실물 로봇 평가도 별도로 확인한다.
-- 소스 검수에는 실제 Scene, 가중치, 결과 영상, 장비 보정 및 런타임 디렉터리가 필요 없다. 실제 워크플로를 재현하려면 별도로 제공된 Scene Package와 SDK가 필요하다. [설치 전제](../README.md#requirements-and-installation-status) · [집중 검증 방법](../.agents/skills/verify-real2sim/SKILL.md)
+- 소스 검수에는 실제 Scene, 가중치, 결과 영상, 장비 보정 및 런타임 디렉터리가 필요 없다. 실제 워크플로를 재현하려면 별도로 제공된 Scene Package와 SDK가 필요하다. [설치 전제](../README.md#start-studio) · [집중 검증 방법](../.agents/skills/verify-real2sim/SKILL.md)
 
-더 자세한 코드를 따라가려면 [개발자 학습 가이드](codebase-guide/README.md)와 [제작·정합 안내](../real2sim_builder/AUTO_SCENE_FITTING.md)를 사용한다.
+더 자세한 코드를 따라가려면 [현행 코드 지도](BUILDER_WORKBENCH_LAYOUT.md)와 [제작·정합 안내](../real2sim_builder/AUTO_SCENE_FITTING.md)를 사용한다.

@@ -3,7 +3,7 @@
 2026-10-25 최종 결정: 새 플랫폼 개발 기준은 **Isaac Sim5.1 / Isaac Lab2.3 / LeRobot0.4.1 / MuJoCo3.3.7**이다. 업그레이드는 진행하지 않는다. 최신 버전 조사는 참고 이력이며 신규 환경 분리·분리 추론·업그레이드 대응 코드는 개발 범위에 포함하지 않는다. 기존 UI/엔진 worker의 필요에 따른 프로세스 분리는 유지한다.
 
 
-작성: 2026-10-25. [기능 색인](../CAPABILITY-MAP.md)의 11개 SPEC에 공통 적용한다. 이 명세 문서 자체가 구현·Baseline 실행·실물 제어의 실행 지시는 아니다. 실제 작업은 사용자 승인 범위를 따르며 현재 B00~B03과 S01·S02·T01~T04·D01~D04의 승인된 범위만 수행했다.
+작성: 2026-10-25. 기능 색인 (`git show f37be8a:CAPABILITY-MAP.md`)의 11개 SPEC에 공통 적용한다. 이 명세 문서 자체가 구현·Baseline 실행·실물 제어의 실행 지시는 아니다. 실제 작업은 사용자 승인 범위를 따르며 현재 B00~B03과 S01·S02·T01~T04·D01~D04의 승인된 범위만 수행했다.
 
 ## 기술 스택과 코드 위치
 
@@ -13,7 +13,7 @@
 
 ## 실행 명령 계약
 
-2026-10-25 S01·S02의 scene_contract 파일/Transform/보정 관계와 테스트를 구현했다. [S01](s01-scene-package.md)/[S02](s02-frames-calibration.md)의 pytest/wheel 명령은 실제 검증했으며 기존 환경에 설치하지 않았다. [T01](t01-task-registry.md)의 235개 통합 pytest(신규 Task 97 + Scene 138)·Workbench wheel/독립 import도 실제 검증했다. 기존 환경에 설치하지 않았다. [T02](t02-pick-place.md)의 전체 307개 pytest와 기존 B01 raw 입력 대조·wheel 임시 해제본 import도 검증했다. [T03](t03-placement-reset.md)의 전체 348개 pytest·v8 Reset 참조 대조·wheel도 검증했다. [T04](t04-collision-contact.md)의 전체 401개 pytest·v8 보존/실제 box 수치 대조·wheel도 검증했다. [D01~D04](episode-data-bundle.md)의 전체 506개 pytest·실제 Common/Canonical 변환·로컬 장애/Resume·대표 부하·wheel도 검증했다. 나머지 아래 명령은 해당 구현 이후의 형식이다. 각 작업은 실행할 Python의 절대 경로와 버전, cwd, argv, 환경/출력 위치를 증거에 남긴다. `python3`는 해당 작업용 환경의 실행기를 뜻한다.
+2026-10-25 S01·S02의 scene_contract 파일/Transform/보정 관계와 테스트를 구현했다. S01 (`git show f37be8a:docs/s01-scene-package.md`)/S02 (`git show f37be8a:docs/s02-frames-calibration.md`)의 pytest/wheel 명령은 실제 검증했으며 기존 환경에 설치하지 않았다. T01 (`git show f37be8a:docs/t01-task-registry.md`)의 235개 통합 pytest(신규 Task 97 + Scene 138)·Workbench wheel/독립 import도 실제 검증했다. 기존 환경에 설치하지 않았다. T02 (`git show f37be8a:docs/t02-pick-place.md`)의 전체 307개 pytest와 기존 B01 raw 입력 대조·wheel 임시 해제본 import도 검증했다. T03 (`git show f37be8a:docs/t03-placement-reset.md`)의 전체 348개 pytest·v8 Reset 참조 대조·wheel도 검증했다. T04 (`git show f37be8a:docs/t04-collision-contact.md`)의 전체 401개 pytest·v8 보존/실제 box 수치 대조·wheel도 검증했다. D01~D04 (`git show f37be8a:docs/episode-data-bundle.md`)의 전체 506개 pytest·실제 Common/Canonical 변환·로컬 장애/Resume·대표 부하·wheel도 검증했다. 나머지 아래 명령은 해당 구현 이후의 형식이다. 각 작업은 실행할 Python의 절대 경로와 버전, cwd, argv, 환경/출력 위치를 증거에 남긴다. `python3`는 해당 작업용 환경의 실행기를 뜻한다.
 
 ```bash
 # 해당 프로젝트의 pyproject 및 테스트 구현 이후, 각각 맞는 환경에서 실행
@@ -55,6 +55,6 @@ None/False/문자열로 오류를 혼용하지 않는다. 정상 Task false와 �
 
 항상 원본 불변·새 출력·공식 API 우선·기존 단위/좌표/시점/명령 의미를 유지한다. 계산 의미 변경·필수 자료 부재·공식 지원 불일치는 먼저 보고한다. 새로운 제품 기능·서비스·DB·추상 계층, MiniVLA, custom Trainer, 자동 부족 영역 분석을 추가하지 않는다. 배치·Recipe UI 변경 등 이미 승인된 예외는 다시 승인받지 않고 차이 기록으로 관리한다.
 
-2026-10-25 승인 예외: DataGen IK는 **Pinocchio DLS + Best Effort 단일 방식**으로 정했다. SciPy IK·Strict/Hold·선택 UI/Recipe 옵션은 이관하지 않는다. [simulation-workflows SPEC](../SPEC-simulation-workflows.md#datagen-ik-고정-계약)의 기존 DLS 수식·안전 경계와 StableGrasp AND Placement는 보존하고, B01 SciPy + Strict 대비 실행 궤적/실패 결과 변화는 의도된 변경으로 보고한다. B01 원본 증거·과거 IK provenance를 재작성하지 않으며 다른 정책 run을 새 정책 Resume로 혼합하지 않는다. 이번 결정 반영은 문서 작업이고 실제 구현·양 엔진 검증은 DataGen 단계에서 수행한다.
+2026-10-25 승인 예외: DataGen IK는 **Pinocchio DLS + Best Effort 단일 방식**으로 정했다. SciPy IK·Strict/Hold·선택 UI/Recipe 옵션은 이관하지 않는다. simulation-workflows SPEC (`git show f37be8a:SPEC-simulation-workflows.md`)의 기존 DLS 수식·안전 경계와 StableGrasp AND Placement는 보존하고, B01 SciPy + Strict 대비 실행 궤적/실패 결과 변화는 의도된 변경으로 보고한다. B01 원본 증거·과거 IK provenance를 재작성하지 않으며 다른 정책 run을 새 정책 Resume로 혼합하지 않는다. 이번 결정 반영은 문서 작업이고 실제 구현·양 엔진 검증은 DataGen 단계에서 수행한다.
 
 2026-10-26 RO01~RO03 검증: [실제 명령](evidence/robot-operations/commands.json)의 기존 interpreter로 오프라인 guard 아래 전체647개(신규76)를 통과했다. wheel/독립 import/계산·기존 CLI/worker smoke와 보존을 검증했다. runtime 의존성 설치/업그레이드는 없으며 OpenCV blur와 공식 SDK factory는 기존 설치 라이브러리를 호출하는 구체 경계다. 물리 장치·실물 AC03은 BLOCKED다.

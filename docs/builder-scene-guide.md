@@ -107,7 +107,7 @@ objects:
 
 **후속 단계:** Source → Annotation(원 초기 상태·적용 Target Replay) → DataGen → Curation → 공식 LeRobot Dataset → 공식 Policy 학습 → Simulation Evaluation. 다른 엔진에서 Annotation하려면 해당 엔진 config를 명시한다. 이 경로는 Replay 시도를 허용할 뿐 물리 결과 동등성을 뜻하지 않는다.
 
-Annotation·Mimic/DataGen·학습·Sim 평가·Offline Validation·Hub 다운로드/업로드·Real Evaluation도 Source와 같은 **입력 선택 → 흰색 YAML → Recipe 불러오기 / 저장 및 적용**으로 연결한다. 숫자·배치·실행 방식·Resume·출력 폼과 전용 동기화 코드는 제거했다. Script는 `workbench_runs/scripts/<stage>/`에서 선택·저장하고 로드 시 재저장 없이 입력을 준비한다. 저장 경로를 옮기면 상대 입력/출력 경로의 의미를 절대 경로로 보존한다. 학습의 공식 JSON 편집, Hub의 명시 Revision 조회/Repo 생성, 현재 Real 관측 전용 범위는 [Pipeline Script UI](pipeline-script-ui.md)에 설명한다. Source Demo는 변경하지 않았다.
+Annotation·Mimic/DataGen·학습·Sim 평가·Offline Validation·Hub 다운로드/업로드·Real Evaluation도 Source와 같은 **입력 선택 → 흰색 YAML → Recipe 불러오기 / 저장 및 적용**으로 연결한다. 숫자·배치·실행 방식·Resume·출력 폼과 전용 동기화 코드는 제거했다. Script는 `workbench_runs/scripts/<stage>/`에서 선택·저장하고 로드 시 재저장 없이 입력을 준비한다. 저장 경로를 옮기면 상대 입력/출력 경로의 의미를 절대 경로로 보존한다. 학습의 공식 JSON 편집, Hub의 명시 Revision 조회/Repo 생성, 현재 Real 관측 전용 범위는 Pipeline Script UI (`git show f37be8a:docs/pipeline-script-ui.md`)에 설명한다. Source Demo는 변경하지 않았다.
 
 **자동 Annotation:** Source Dataset만 지정해서 대상 작업을 추측하지 않는다. 같은 recorded Scene Package와 필요한 엔진 설정을 선택하고, 아래처럼 집을 물체와 목표 컵을 선언한다. 전체 예시는 `examples/annotation-isaac.yaml`이다.
 

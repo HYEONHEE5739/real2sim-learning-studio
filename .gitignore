@@ -34,6 +34,9 @@ htmlcov/
 .coverage
 .coverage.*
 
+# Local MuJoCo diagnostic log.
+/MUJOCO_LOG.TXT
+
 # Per-run IPC/preview/encoder scratch; never a source/config/asset exclusion.
 .workbench-runs/
 .workbench-preview/

@@ -1,6 +1,6 @@
 # Codex 자율 작업 환경 구현 및 검증
 
-이 문서는 2026-11-23 구현과 당시 실행을 기록한다. 최신 Capture 선택, 검증 재제출과 재개 방식은 [자율 실행 후속 검증](agent-workspace-autonomy-2026-11-26.md)에 있다.
+이 문서는 2026-11-23 구현과 당시 실행을 기록한다. 최신 Capture 선택, 검증 재제출과 재개 방식은 자율 실행 후속 검증 (`git show f37be8a:docs/reviews/agent-workspace-autonomy-2026-11-26.md`)에 있다.
 
 2026-11-23 · `feat/agent-real2sim` · 기준 HEAD `56cb96d`. 새 Scene 제작과 Real/Sim 정합에서는 **Codex가 한 작업 폴더에서 코드를 작성하고 도구를 실행하며 결과를 반복 검토한다.** Builder가 제출 검증, Asset Version, Candidate 저장, Native Export를 담당한다.
 
@@ -54,7 +54,7 @@ flowchart LR
 | [ui_reconstruction.py](../../real2sim_builder/src/real2sim_builder/ui_reconstruction.py) | 코드·렌더 실행, Builder 검증, 결과 저장 표시. 기존 계정, 중단 및 후보 선택 재사용 |
 | [WORKSPACE.md](../../real2sim_builder/agent/WORKSPACE.md) · [pyproject.toml](../../real2sim_builder/pyproject.toml) | 현재 제품 Agent가 실제 읽는 기술 지침 및 wheel 포함 |
 | [test_agent_workspace.py](../../real2sim_builder/tests/test_agent_workspace.py) · [test_codex_scene_plan.py](../../real2sim_builder/tests/test_codex_scene_plan.py) · [검증 실행기](../../.agents/skills/verify-real2sim/scripts/check.py) | 측정·경로 보호, 시야 오류, 자체 스크립트, 중단·재개, Native 재렌더 및 양 엔진 Package 확인 |
-| [AGENTS.md](../../AGENTS.md) · [README](../../README.md) · [Builder README](../../real2sim_builder/README.md) · [통합 안내](../../real2sim_builder/AUTO_SCENE_FITTING.md) · [학습 가이드](../codebase-guide/02-scene-reconstruction.md) · [UI 안내](../auto-reconstruction-ui.md) | 현재 경로와 이전 실행의 범위 동기화. 종전 미완료 작업의 재개를 위해 그때 쓰는 기술 Guide의 SHA 유지 |
+| [AGENTS.md](../../AGENTS.md) · [README](../../README.md) · [Builder README](../../real2sim_builder/README.md) · [통합 안내](../../real2sim_builder/AUTO_SCENE_FITTING.md) · 학습 가이드 (`git show f37be8a:docs/codebase-guide/02-scene-reconstruction.md`) · [UI 안내](../auto-reconstruction-ui.md) | 현재 경로와 이전 실행의 범위 동기화. 종전 미완료 작업의 재개를 위해 그때 쓰는 기술 Guide의 SHA 유지 |
 
 공통 master Scene과 Object Instance·Asset Version은 기존 계약을 유지한다. 새 형상은 Project-local에 등록한다. 공용 게시는 사용자가 **Library에 게시**로 선택한다. Scene 검증에 실패해도 Project-local 형상과 실험 파일은 남을 수 있다. Teleop, Mimic, Source/DataGen, 학습·평가 코드는 수정하지 않았다.
 

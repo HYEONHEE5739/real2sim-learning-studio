@@ -6,9 +6,9 @@
 
 | 용도 | 파일 |
 |---|---|
-| 공용 Robot Rig / 이름·모델·Mount·파일 SHA | [rig.yaml](../workbench_runs/robot_rigs/so101_with_camera/rig.yaml) |
-| 카메라를 장착한 전체 로봇 URDF | [so101_with_camera.urdf](../workbench_runs/robot_rigs/so101_with_camera/so101_with_camera.urdf) |
-| Object Library의 카메라 단독 자산 | [wrist_camera_assembly/v006/manifest.json](../workbench_runs/object_assets/wrist_camera_assembly/v006/manifest.json) |
+| 공용 Robot Rig / 이름·모델·Mount·파일 SHA | rig.yaml (당시 로컬 경로 `../workbench_runs/robot_rigs/so101_with_camera/rig.yaml`) |
+| 카메라를 장착한 전체 로봇 URDF | so101_with_camera.urdf (당시 로컬 경로 `../workbench_runs/robot_rigs/so101_with_camera/so101_with_camera.urdf`) |
+| Object Library의 카메라 단독 자산 | wrist_camera_assembly/v006/manifest.json (당시 로컬 경로 `../workbench_runs/object_assets/wrist_camera_assembly/v006/manifest.json`) |
 | 최종 렌더와 두 Capture의 Real / Sim 비교 | [이미지 모음](../workbench_runs/diagnostics/wrist_camera_refinement_20261116_001/index.html) |
 
 1. Scene Prepare에서 사용할 Scene을 선택하거나 새 Scene을 만든다.

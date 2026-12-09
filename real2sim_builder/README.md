@@ -10,7 +10,7 @@ GLB/glTF 입력·Scan 모듈/CLI/UI는 제거했습니다. 과거 의존 자산�
 
 과거 SimFoundry Stage·Runtime·Solver 실행은 구현 이력에서 확인할 수 있습니다. [Reconstruction 기록](../docs/automated-reconstruction.md)
 
-See [BU01–BU04 results](../docs/builder-bundle.md) for commands, fixed installed environments, original-source comparisons, test evidence and limitations.
+See the [current Builder workflow and verification guide](AUTO_SCENE_FITTING.md).
 
 Use `python -m real2sim_builder.cli --help`. Existing unmarked projects open read-only. `clone SOURCE NEW_DESTINATION` creates a separate editable project. Agent authoring and alignment can publish an unapproved Review Package while keeping the Candidate open. Manual `export PROJECT --destination NEW_PACKAGE` requires a fresh successful review unless `--allow-unvalidated` is specified. `verify NEW_PACKAGE` verifies the Scene and native file closure.
 

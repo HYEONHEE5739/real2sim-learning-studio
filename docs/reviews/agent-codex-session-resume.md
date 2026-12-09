@@ -6,7 +6,7 @@ Studio의 **이어서 실행**은 이제 Candidate에 묶인 Codex 대화 ID로 
 
 ## 공식 기능 조사와 선택
 
-기존 Builder는 `--ephemeral`을 사용했다. 이 옵션은 Codex가 대화 기록 파일을 로컬에 저장하는 것을 막는다. 기존 Candidate의 작업 코드와 실험은 보존되지만 그 당시의 대화는 복구할 수 없다. 새 Workspace 실행에서 이 옵션을 제거했다. Codex가 전용 Home에 대화와 도구 기록을 저장하므로 해당 디렉터리도 작업 자료로 보호해야 한다. Builder는 Project에 대화 원문이나 인증을 복사하지 않는다. [CLI 옵션](https://developers.openai.com/codex/cli/reference#codex-exec) · [이전 Builder 설계](agent-workspace-autonomy-2026-11-26.md)
+기존 Builder는 `--ephemeral`을 사용했다. 이 옵션은 Codex가 대화 기록 파일을 로컬에 저장하는 것을 막는다. 기존 Candidate의 작업 코드와 실험은 보존되지만 그 당시의 대화는 복구할 수 없다. 새 Workspace 실행에서 이 옵션을 제거했다. Codex가 전용 Home에 대화와 도구 기록을 저장하므로 해당 디렉터리도 작업 자료로 보호해야 한다. Builder는 Project에 대화 원문이나 인증을 복사하지 않는다. [CLI 옵션](https://developers.openai.com/codex/cli/reference#codex-exec) · 이전 Builder 설계 (`git show f37be8a:docs/reviews/agent-workspace-autonomy-2026-11-26.md`)
 
 CLI는 지정 ID의 재개를 공식 지원한다. 0.166.0 소스는 명시된 ID를 내장 App Server의 `thread/resume`에 전달하고 현재 작업 경로와 승인·권한 설정을 제공한다. App Server를 직접 사용할 경우 스레드·턴과 이벤트를 따로 관리해야 한다. TypeScript SDK도 재개 인터페이스를 제공하지만 Python Builder에 추가 실행 환경이 필요하다. 이미 사용 중인 CLI로 저장과 재개를 연결했다. Builder의 계정과 사용량 조회는 기존 App Server 경로를 사용한다. [비대화형 재개](https://developers.openai.com/codex/noninteractive#resume-a-non-interactive-session) · [0.166.0 exec 구현](https://github.com/openai/codex/blob/rust-v0.166.0/codex-rs/exec/src/lib.rs) · [App Server](https://developers.openai.com/codex/app-server#threads) · [Codex SDK](https://developers.openai.com/codex/sdk)
 
