@@ -33,3 +33,19 @@
 
 - Builder는 새 Candidate의 `workspace/work`에 내부 Codex를 격리한다. `inputs/`는 읽기 전용이고 제출과 실험 파일은 재개할 때 남는다. Agent의 대화는 공식 Codex Home에 저장하고 Candidate는 로컬 세션 ID와 입력 바인딩을 보관한다. 저장 대화 재개가 불가능한 경우 동일 Candidate의 파일을 이용해 진행할 수 있다. 루트 지침은 개발 세션에 적용한다. 동일 배치의 적격 Capture 전체를 입력으로 동결하며 독립 평가 Capture는 정합과 후보 선택에서 제외한다. 새 Agent 작업은 고정 시간·횟수 상한 없이 실험하며 실패한 제출의 근거를 저장한다. 제작과 정합은 `codex-workspace/1`을 사용한다. 이전 엔진의 Candidate는 제작 기록을 열어 볼 수 있으며, 작업을 시작하려면 새 Candidate를 사용한다.
 - 결과는 집중 테스트, 합성·저장 응답, 온라인 Agent, 실제 Native 렌더·물리, 실제 Capture·Task의 증거를 구분해 보고한다. 근거가 부족하면 해당 상태를 남긴다. 한 시점에 맞추기 위해 다른 시점·실측·q/FK의 기준을 완화하지 않는다.
+
+## Directory & File Hygiene Rules (Mandatory)
+
+### 1. Source Code Layout
+
+- **No unnecessary file proliferation:** Do NOT create new `.py` files for small helpers or wrappers. Keep code cohesive in existing domain modules unless a strict dependency boundary (Qt, MuJoCo, Isaac, Hardware I/O) or independent lifecycle requires separation.
+- **Max package depth:** Stay within `src/<package>/<domain>/<module>.py` (max 2 levels below package root).
+- **Single Source of Truth:** When adding or modifying a stage, schema, or contract, extend the existing registry/spec instead of duplicating branching logic across files.
+- **Pre-edit declaration:** Before coding, list every file to be created or modified and justify any newly created file in 1 line.
+
+### 2. Runtime Data Layout (`workbench_runs/` & generated outputs)
+
+- **No Matryoshka nesting:** Never nest the same domain directory inside itself (e.g., no `scenes/.../scenes/...`, no `fitting/.../fitting/...`). Keep generated paths within 4 directory levels from the run/project root whenever possible.
+- **Reference over copy:** Never duplicate immutable artifacts, captures, or identical preview PNGs across checkpoints/reviews. Use manifest references (path + SHA-256) or hardlinks to a single owner path. Never emit byte-identical alias files (e.g., `diff.png` + `difference.png`).
+- **One metadata file per entity:** Consolidate status, config, memo, and metrics into a single structured file (or SQLite store) for new features. Do not write empty placeholder files (e.g., empty memo JSON).
+- **Distinct names & clean IDs:** Do not reuse ambiguous filenames like `run.json` for different roles in new features, and deduplicate identical prefixes when composing IDs (`a == b` → `a`, never `a_a`).
