@@ -45,6 +45,28 @@ def test_triage_recovers_command_response_delay(delay):
     assert report['grade'] == ('RECOLLECT' if delay == 6 else 'PASS')
 
 
+def test_external_schema_does_not_infer_rad_from_six_small_values():
+    from robot_learning_workbench.data.recording import policy_joint_contract
+
+    contract = policy_joint_contract()
+    features = {key: dict(dtype='float32', shape=[6], names=contract['joint_order'])
+                for key in ('action', 'observation.state')}
+    features['observation.images.side'] = dict(dtype='video', shape=[480, 640, 3])
+    metadata = dict(codebase_version='v3.0', fps=30, features=features, robot_type=None)
+    sample = dict(values={'action': [[0.] * 6], 'observation.state': [[0.] * 6]},
+                  cameras={'observation.images.side': dict(shape=[480, 640, 3], fps=30)})
+    assert lerobot.compare_external_schema(metadata, sample, target_views=('side',))['grade'] == 'ADAPTER_REQUIRED'
+    metadata['control_contract'] = contract
+    assert lerobot.compare_external_schema(metadata, sample, target_views=('side',))['grade'] == 'COMPATIBLE'
+    contract['action']['units'] = ['degree'] * 6
+    assert lerobot.compare_external_schema(metadata, sample, target_views=('side',))['required_adapters'] == [
+        'convert_degrees_to_radians']
+    contract['action']['meaning'] = 'eef_pose'
+    assert lerobot.compare_external_schema(metadata, sample, target_views=('side',))['grade'] == 'INCOMPATIBLE'
+    metadata['codebase_version'] = 'v2.1'
+    assert lerobot.compare_external_schema(metadata, sample)['findings'][0]['code'] == 'unsupported_format'
+
+
 def test_triage_rejects_interior_drop_and_does_not_invent_stationary_lag():
     rng = np.random.default_rng(31)
     moving = np.cumsum(rng.normal(size=(90, 6)), axis=0)
@@ -109,6 +131,19 @@ def test_triage_ignores_two_skew_outliers_but_flags_a_sustained_middle_run():
     report = validation.classify_episode(signals, profile='sim')
     assert report['grade'] == 'RECOLLECT'
     assert report['intervals']['sustained_skew'] == [(34, 37)]
+
+
+@pytest.mark.parametrize('command,output_flag', [
+    ('inspect-dataloader', '--contact-sheet'), ('triage-dataset', '--out'), ('audit-external-dataset', '--out'),
+])
+def test_inspection_cli_refuses_outputs_in_input_or_workspace(tmp_path, command, output_flag):
+    from robot_learning_workbench.cli import main
+
+    root = tmp_path / 'input'
+    root.mkdir()
+    for output in (root / 'report.json', tmp_path / 'workbench_runs' / 'report.json'):
+        assert main([command, str(root), output_flag, str(output)]) == 2
+        assert not output.exists()
 
 
 # Conversion cancel

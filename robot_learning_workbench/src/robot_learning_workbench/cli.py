@@ -17,6 +17,64 @@ def prepare(path,*,stage=None,task_modules=None):
     return prepare_recipe(doc,scene=None,tasks=tasks,inputs={})
 
 
+def _inspection_markdown(report):
+    lines = [f'# {report["kind"].replace("_", " ").title()}', '',
+             f'Dataset: `{report["dataset"]}`', '']
+
+    def section(title, value):
+        lines.extend((f'## {title}', '', '````json',
+                      json.dumps(value, indent=2, ensure_ascii=False, allow_nan=False), '````', ''))
+
+    section('Summary', report['summary'])
+    if report['kind'] == 'dataset_triage':
+        lines.extend(('| Episode | Grade | Lag (ticks) | Trim [start, end) | Reasons |',
+                      '|---|---|---:|---|---|'))
+        for row in report['episodes']:
+            episode = str(row['episode_id']).replace('|', '&#124;').replace('\n', ' ')
+            lines.append(f'| {episode} | {row["grade"]} | {row["lag_ticks"]} | {row["trim"]} | '
+                         f'{", ".join(row["reasons"])} |')
+        lines.append('')
+    for key, value in report.items():
+        if key not in ('dataset', 'kind', 'summary'):
+            section(key.replace('_', ' ').title(), value)
+    return '\n'.join(lines)
+
+
+def _inspection_command(args):
+    from .learning.validate import inspection_output
+    from .data.io_primitives import write_atomic_bytes
+
+    inputs = (args.dataset, getattr(args, 'checkpoint', None), getattr(args, 'thresholds', None))
+    destination = inspection_output(args.out, *inputs) if args.out else None
+    contact = getattr(args, 'contact_sheet', None)
+    if contact:
+        contact = inspection_output(contact, *inputs)
+        if contact == destination:
+            raise ValueError('Report and contact sheet must use distinct paths')
+    with contextlib.redirect_stdout(sys.stderr):
+        if args.command == 'inspect-dataloader':
+            from .learning.validate import inspect_dataloader
+            report = inspect_dataloader(args.dataset, checkpoint=args.checkpoint, chunk_size=args.chunk_size,
+                batch_size=args.batch_size, samples=args.samples, seed=args.seed, contact_sheet=contact)
+        elif args.command == 'triage-dataset':
+            from .data.io_primitives import read_json
+            from .learning.validate import _offline_inspection
+
+            thresholds = read_json(args.thresholds) if args.thresholds else None
+            report = _offline_inspection('triage', dict(source=str(args.dataset), split=args.split,
+                                                       profile=args.profile, thresholds=thresholds))
+        else:
+            from .data.lerobot import audit_external_dataset
+            report = audit_external_dataset(args.dataset, target_views=tuple(args.target_views.split(',')))
+    rendered = (json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + '\n'
+                if args.format == 'json' else _inspection_markdown(report))
+    if destination:
+        write_atomic_bytes(destination, rendered.encode(), exclusive=True)
+    else:
+        sys.stdout.write(rendered)
+    return 0
+
+
 def main(argv=None):
     parser=argparse.ArgumentParser(prog='robot-learning-workbench')
     commands=parser.add_subparsers(dest='command',required=True)
@@ -35,8 +93,29 @@ def main(argv=None):
     comparison.add_argument('--baseline', required=True)
     comparison.add_argument('--format', choices=('json', 'md'), default='json')
     comparison.add_argument('--out', type=Path)
+    inspect = commands.add_parser('inspect-dataloader', help='Check local official training batches')
+    sampling = inspect.add_mutually_exclusive_group()
+    sampling.add_argument('--checkpoint', type=Path)
+    sampling.add_argument('--chunk-size', type=int)
+    inspect.add_argument('--batch-size', type=int, default=4)
+    inspect.add_argument('--samples', type=int, default=12)
+    inspect.add_argument('--seed', type=int, default=0)
+    inspect.add_argument('--contact-sheet', type=Path)
+    triage = commands.add_parser('triage-dataset', help='Report episode timing, motion and salvage ranges')
+    triage.add_argument('--split')
+    triage.add_argument('--profile', choices=('auto', 'sim', 'real'), default='auto')
+    triage.add_argument('--thresholds', type=Path, help='JSON object overriding the diagnostic thresholds')
+    audit = commands.add_parser('audit-external-dataset', help='Check a local LeRobot dataset for SO-101 compatibility')
+    audit.add_argument('--target-views', choices=('side', 'side,wrist'), default='side,wrist')
+    inspection_commands = {'inspect-dataloader', 'triage-dataset', 'audit-external-dataset'}
+    for command in (inspect, triage, audit):
+        command.add_argument('dataset', type=Path)
+        command.add_argument('--format', choices=('json', 'md'), default='json')
+        command.add_argument('--out', type=Path)
     args=parser.parse_args(argv)
     try:
+        if args.command in inspection_commands:
+            return _inspection_command(args)
         if args.command == 'dataset-mix':
             from .data.lerobot import materialize_mix
 

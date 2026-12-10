@@ -654,3 +654,257 @@ def run(plan: 'PreparedRun', *, events: Callable[[dict],None], commands: Callabl
         events({'kind':'command_ack','payload':{'command_id':cancelled.args[0],'status':'completed'}})
         return StageResult('cancelled',(),0,{})
     return StageResult('completed',(str(output),),0,{'official_dataset':str(output)})
+
+
+def _rgb_shape(shape, names=None):
+    if not isinstance(shape, (list, tuple)) or len(shape) != 3:
+        return None
+    if shape[-1] == 3:
+        return list(shape)
+    if shape[0] == 3 and (not names or str(names[0]).lower() in ('c', 'channel', 'channels')):
+        return [shape[1], shape[2], 3]
+    return None
+
+
+def compare_external_schema(metadata, sample, *, target_views=('side', 'wrist')) -> dict:
+    """Compare observed local evidence with the SO-101 policy input contract."""
+    from .recording import policy_joint_contract
+
+    target_views = tuple(target_views)
+    if len(set(target_views)) != len(target_views) or set(target_views) not in ({'side'}, {'side', 'wrist'}):
+        raise ValueError('Target views must be side or side,wrist')
+    expected = policy_joint_contract()
+    report = dict(schema_version=1, kind='external_dataset_audit', scope='first_episode_sample',
+                  target_contract={**expected, 'fps': 30, 'cameras': {
+                      name: dict(shape=[480, 640, 3], color='rgb') for name in target_views}},
+                  observed={key: metadata.get(key) for key in ('robot_type', 'fps', 'license')},
+                  required_adapters=[], unknowns=[], findings=[])
+    observed = report['observed']
+    observed.update(version=metadata.get('codebase_version'), task=sample.get('task'))
+    if observed['license'] is None:
+        report['unknowns'].append('license')
+    if not observed['task']:
+        report['unknowns'].append('language_task')
+
+    def finding(code, field, *, incompatible=False, evidence=None):
+        report['findings'].append(dict(code=code, field=field, severity='ERROR' if incompatible else 'WARN',
+                                       evidence=evidence))
+        if not incompatible and code not in report['required_adapters']:
+            report['required_adapters'].append(code)
+
+    if metadata.get('codebase_version') != 'v3.0':
+        finding('unsupported_format', 'codebase_version', incompatible=True)
+    else:
+        features = metadata.get('features', {})
+        if not isinstance(features, dict) or any(not isinstance(value, dict) for value in features.values()):
+            finding('invalid_metadata', 'features', incompatible=True)
+            features = {}
+        eef = [key for key in features if any(token in key.lower() for token in ('eef', 'ee_pose', 'end_effector'))]
+        observed['eef_fields'] = eef
+        saved = metadata.get('control_contract')
+        contract = saved if isinstance(saved, dict) else {}
+        observed['joint_order'] = contract.get('joint_order')
+        robot = str(observed['robot_type']).lower().replace('-', '').replace('_', '')
+        if observed['robot_type'] and robot not in ('so101', 'so101follower', 'so101wristcam'):
+            finding('different_embodiment', 'robot_type',
+                    incompatible=not bool(contract.get('joint_order')))
+        if observed['fps'] != 30:
+            invalid_fps = type(observed['fps']) not in (float, int) or not (
+                np.isfinite(observed['fps']) and observed['fps'] > 0)
+            if invalid_fps:
+                observed['fps'] = None
+            finding('invalid_fps' if invalid_fps else 'resample_to_30fps', 'fps', incompatible=invalid_fps)
+        for key, role in (('observation.state', 'observation'), ('action', 'action')):
+            feature = features.get(key, {})
+            try:
+                rows = np.asarray(sample.get('values', {}).get(key), dtype=float)
+            except (ValueError, TypeError):
+                rows = np.array([])
+            valid = rows.ndim == 2 and rows.size > 0 and np.isfinite(rows).all()
+            axes = feature.get('names') or contract.get('joint_order')
+            semantic = contract.get(role)
+            semantic = semantic if isinstance(semantic, dict) else {}
+            units = semantic.get('units') or feature.get('units') or feature.get('unit')
+            if isinstance(units, str):
+                units = [units] * 6
+            meaning = semantic.get('meaning') or feature.get('meaning') or feature.get('representation')
+            if isinstance(units, (list, tuple)):
+                units = [{'radian': 'rad', 'radians': 'rad', 'deg': 'degree', 'degrees': 'degree'}.get(
+                    str(unit).lower(), str(unit).lower()) for unit in units]
+            observed[key] = dict(shape=feature.get('shape'), dtype=feature.get('dtype'), names=axes,
+                                 units=units, meaning=meaning, range=[float(rows.min()), float(rows.max())] if valid else None,
+                                 unit_hint=('angular_scale_unconfirmed' if valid and abs(rows).max() <= 2*np.pi
+                                            else 'check_units_and_joint_limits' if valid else None))
+            if not valid or feature.get('shape') != [6] or rows.shape[1] != 6:
+                finding('joint_vector_unavailable', key, incompatible=True)
+                continue
+            if feature.get('dtype') not in ('float32', 'float64'):
+                finding('convert_numeric_dtype', key)
+            if axes != expected['joint_order']:
+                if isinstance(axes, list) and all(isinstance(axis, str) for axis in axes) and set(axes) == set(expected['joint_order']):
+                    finding('reorder_joints', key)
+                else:
+                    finding('confirm_joint_mapping', key)
+                    report['unknowns'].append(f'{key}.joint_order')
+            if contract.get('joint_order') is not None and feature.get('names') not in (None, contract['joint_order']):
+                finding('conflicting_joint_metadata', key, incompatible=True)
+            if units != ['rad'] * 6:
+                if units == ['degree'] * 6 or (isinstance(units, list) and len(units) == 6
+                                              and set(units) <= {'rad', 'degree'}):
+                    finding('convert_degrees_to_radians', key)
+                else:
+                    finding('confirm_model_radian_units', key)
+                    report['unknowns'].append(f'{key}.units')
+            if meaning != expected[role]['meaning']:
+                if isinstance(meaning, str) and any(token in meaning.lower() for token in ('eef', 'end_effector')):
+                    finding('eef_to_joint_mapping_unavailable', key, incompatible=True)
+                elif isinstance(meaning, str) and 'delta' in meaning.lower():
+                    finding('convert_delta_to_absolute_joints', key)
+                else:
+                    finding('confirm_joint_representation', key)
+                    report['unknowns'].append(f'{key}.meaning')
+        cameras = {key: feature for key, feature in features.items() if feature.get('dtype') in ('video', 'image')}
+        actual_cameras = sample.get('cameras', {})
+        observed['cameras'] = {}
+        for key, feature in cameras.items():
+            actual = actual_cameras.get(key, {})
+            shape = _rgb_shape(feature.get('shape'), feature.get('names'))
+            video_info = feature.get('info') or {}
+            rate = video_info.get('video.fps', observed['fps'])
+            observed['cameras'][key] = dict(shape=shape, sampled_shape=actual.get('shape'), fps=rate,
+                                             sampled_fps=actual.get('fps'), error=actual.get('error'))
+            if actual.get('error') or shape is None or actual.get('shape') != shape:
+                finding('camera_sample_unavailable_or_invalid', key, incompatible=True, evidence=actual.get('error'))
+            elif shape != [480, 640, 3]:
+                finding('resize_rgb', key)
+            if rate != 30 or actual.get('fps') not in (None, 30):
+                finding('resample_camera', key)
+            if actual.get('fps') is not None and rate != actual['fps']:
+                finding('camera_fps_metadata_differs', key)
+        missing = [name for name in target_views if f'observation.images.{name}' not in cameras]
+        extras = [key for key in cameras if key not in {f'observation.images.{name}' for name in target_views}]
+        if missing:
+            if len(cameras) < len(target_views):
+                finding('required_camera_view_unavailable', 'cameras', incompatible=True, evidence=missing)
+            else:
+                finding('map_camera_keys', 'cameras', evidence=missing)
+        if extras and not missing:
+            finding('project_camera_subset', 'cameras', evidence=extras)
+    report['grade'] = ('INCOMPATIBLE' if any(item['severity'] == 'ERROR' for item in report['findings'])
+                       else 'ADAPTER_REQUIRED' if report['required_adapters'] else 'COMPATIBLE')
+    report['summary'] = dict(grade=report['grade'], adapters=len(report['required_adapters']))
+    return report
+
+
+def _external_sample(root, info):
+    import io
+    from PIL import Image
+    import pyarrow.parquet as pq
+
+    def local(relative):
+        path = (root / relative).resolve()
+        if not path.is_relative_to(root) or not path.is_file():
+            raise ValueError(f'Local dataset file missing or outside dataset: {relative}')
+        return path
+
+    files = sorted((root / 'meta/episodes').glob('*/*.parquet'))
+    if not files:
+        raise ValueError('Local episode metadata missing')
+    ep = next(pq.ParquetFile(local(files[0].relative_to(root))).iter_batches(batch_size=1)).to_pylist()[0]
+    relative = info['data_path'].format(chunk_index=ep['data/chunk_index'], file_index=ep['data/file_index'])
+    features = info['features']
+    image_keys = [key for key, feature in features.items() if feature.get('dtype') == 'image']
+    columns = ('episode_index', 'frame_index', 'observation.state', 'action', *image_keys)
+    parquet = pq.ParquetFile(local(relative))
+    rows = []
+    for batch in parquet.iter_batches(batch_size=128, columns=[key for key in columns if key in parquet.schema_arrow.names]):
+        rows.extend(row for row in batch.to_pylist() if row.get('episode_index') == ep['episode_index'])
+        if len(rows) >= 32:
+            break
+    rows = rows[:32]
+    if not rows or rows[0].get('frame_index') != 0:
+        raise ValueError('First episode rows missing or out of sequence')
+    cameras = {}
+    sources = ['meta/info.json', str(files[0].relative_to(root)), relative]
+    for key, feature in features.items():
+        try:
+            if feature.get('dtype') == 'video':
+                prefix = f'videos/{key}/'
+                video = info['video_path'].format(video_key=key, chunk_index=ep[prefix + 'chunk_index'],
+                                                  file_index=ep[prefix + 'file_index'])
+                path = local(video)
+                with av.open(str(path)) as container:
+                    stream = container.streams.video[0]
+                    start = float(ep[prefix + 'from_timestamp'])
+                    fps = float(stream.average_rate)
+                    container.seek(int(start / float(stream.time_base)), stream=stream, backward=True)
+                    frame = next(frame for frame in container.decode(video=0)
+                                 if frame.time is not None and frame.time >= start - .5/fps)
+                    if abs(frame.time - start) > .5/fps:
+                        raise ValueError('First episode frame is outside its declared PTS')
+                    cameras[key] = dict(shape=list(frame.to_ndarray(format='rgb24').shape), fps=fps)
+                sources.append(video)
+            elif feature.get('dtype') == 'image':
+                item = rows[0][key]
+                with Image.open(io.BytesIO(item['bytes']) if item.get('bytes') else local(item['path'])) as im:
+                    if im.mode != 'RGB':
+                        raise ValueError(f'Expected RGB image, found {im.mode}')
+                    cameras[key] = dict(shape=[im.height, im.width, 3], fps=None)
+        except (ValueError, KeyError, OSError, IndexError, TypeError, StopIteration, ZeroDivisionError) as error:
+            cameras[key] = {'error': str(error) or 'Missing first camera frame'}
+    tasks = ep.get('tasks')
+    task = (next((value for value in tasks if isinstance(value, str) and value.strip()), None)
+            if isinstance(tasks, list) else None)
+    return dict(values={key: [row.get(key) for row in rows] for key in ('observation.state', 'action')},
+                cameras=cameras, task=task, frames=len(rows), episode_index=ep['episode_index']), sources
+
+
+def audit_external_dataset(root, *, target_views=('side', 'wrist')) -> dict:
+    """Audit local metadata and a first-episode sample without using the Hub."""
+    import yaml
+
+    root = Path(root).resolve()
+    if _publication_pending(root):
+        raise DataError('DATA_INCOMPLETE', str(root), 'Finalize dataset publication before auditing')
+    info = read_json(root / 'meta/info.json')
+    if not isinstance(info, dict):
+        raise DataError('DATA_INVALID', 'meta/info.json', 'Expected metadata object')
+    sample, sources = {}, ['meta/info.json']
+    license_source = None
+    sample_error = None
+    if info.get('codebase_version') == 'v3.0':
+        provenance = root / 'workbench.json'
+        if provenance.is_file():
+            record = read_json(provenance)
+            if isinstance(record, dict) and record.get('control_contract'):
+                info['control_contract'] = record['control_contract']
+                sources.append('workbench.json')
+        try:
+            sample, sampled_sources = _external_sample(root, info)
+            sources.extend(sampled_sources)
+        except (ValueError, KeyError, OSError, TypeError, StopIteration) as error:
+            sample_error = str(error) or 'First episode is empty'
+    card = root / 'README.md'
+    if info.get('license'):
+        license_source = 'meta/info.json'
+    elif card.is_file():
+        with card.open(encoding='utf-8') as stream:
+            payload = stream.read(65536)
+        if payload.startswith('---\n'):
+            remaining = payload[4:]
+            frontmatter, separator, _ = remaining.partition('\n---')
+            try:
+                card_meta = yaml.safe_load(frontmatter) if separator else None
+            except yaml.YAMLError:
+                card_meta = None
+            if isinstance(card_meta, dict) and isinstance(card_meta.get('license'), (str, list)):
+                info['license'], license_source = card_meta['license'], 'README.md'
+    if license_source:
+        sources.append(license_source)
+    result = compare_external_schema(info, sample, target_views=target_views)
+    if sample_error:
+        result['findings'].append(dict(code='sample_unreadable', field='first_episode',
+                                       severity='ERROR', evidence=sample_error))
+    result['observed']['license_source'] = license_source
+    return {**result, 'dataset': str(root), 'evidence_sources': list(dict.fromkeys(sources)),
+            'sample': {key: sample.get(key) for key in ('episode_index', 'frames')}}
