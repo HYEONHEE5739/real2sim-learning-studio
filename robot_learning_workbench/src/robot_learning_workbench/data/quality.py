@@ -14,6 +14,10 @@ from .episode_arrays import episode_chunks as _chunks, field_semantics as _field
 from .native import episode_group, task_object_ids
 
 
+def _command_idle(velocity):
+    return np.max(np.abs(velocity), axis=1) < np.deg2rad(1)
+
+
 def initial_positions(catalog,ep,*,object_ids=None,group=None):
     """Object positions at the original Episode start, never the Trim start."""
     if ep.format!='isaac_hdf5':return ep.metadata.get('initial_objects',{})
@@ -65,7 +69,7 @@ def episode_quality(catalog,ep,official):
             deltas=np.diff(values, axis=0) if last_q is None else np.diff(values, axis=0, prepend=last_q[None])
             v=deltas/dt.astype(values.dtype if values.dtype.kind=='f' else np.float64)[:,None]
             if len(v):
-                cmd_idle+=int((np.max(np.abs(v), axis=1)<np.deg2rad(1)).sum());count+=len(v)
+                cmd_idle+=int(_command_idle(v).sum());count+=len(v)
                 velocity_diff=np.diff(v, axis=0) if last_v is None else np.diff(v, axis=0, prepend=last_v[None])
                 accel_dt=dt[-len(velocity_diff):] if len(velocity_diff) else dt[:0]
                 accsum+=np.square(velocity_diff/accel_dt.astype(v.dtype)[:,None]).sum(axis=0, dtype=np.float64)

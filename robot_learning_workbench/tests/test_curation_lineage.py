@@ -278,6 +278,24 @@ def test_excluding_short_episodes_does_not_reclassify_unchanged_motion(tmp_path)
     assert motion_quality(second)['source-1']==full['source-1']
     assert file_sha256(original.episodes[0].file)==before
 
+def test_triage_trim_uses_original_indices_and_keeps_evaluation_ineligible():
+    from robot_learning_workbench.data.validation import classify_episode
+
+    commands = np.repeat(np.r_[np.zeros(20), np.linspace(0, 1, 55), np.ones(20)][:, None], 6, axis=1)
+    signals = dict(target=commands, measured=commands, timestamps=np.arange(len(commands)) / 30,
+                   start=71, fps=30, evaluation=True)
+    report = classify_episode(signals, profile='sim')
+    assert report['grade'] == 'SALVAGE'
+    start, end = report['trim']
+    assert 71 + 19 <= start <= 71 + 22
+    assert 71 + 72 <= end <= 71 + 76
+    selection = slice(start - 71, end - 71)
+    report = classify_episode({**signals, **{key: signals[key][selection]
+                              for key in ('target', 'measured', 'timestamps')}}, profile='sim')
+    assert report['grade'] == 'PASS'
+    assert report['training_eligible'] is False
+
+
 def test_trim_recomputes_metrics_against_the_original_quality_reference(tmp_path):
     from robot_learning_workbench.data.curation import save_curation
     from robot_learning_workbench.data.quality import motion_quality

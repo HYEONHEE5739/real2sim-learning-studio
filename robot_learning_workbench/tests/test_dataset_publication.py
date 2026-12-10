@@ -32,6 +32,85 @@ from test_native_dataset import episode, execution
 from types import SimpleNamespace
 
 
+@pytest.mark.parametrize('delay', [0, 1, 2, 6])
+def test_triage_recovers_command_response_delay(delay):
+    rng = np.random.default_rng(71)
+    target = np.cumsum(rng.normal(0, .025, (120, 6)), axis=0)
+    measured = target[np.maximum(np.arange(len(target)) - delay, 0)]
+    times = np.arange(len(target)) / 30
+    result = validation.estimate_joint_lag(target, measured, times)
+    assert result['lag_ticks'] == delay
+    report = validation.classify_episode(
+        dict(target=target, measured=measured, timestamps=times, fps=30), profile='sim')
+    assert report['grade'] == ('RECOLLECT' if delay == 6 else 'PASS')
+
+
+def test_triage_rejects_interior_drop_and_does_not_invent_stationary_lag():
+    rng = np.random.default_rng(31)
+    moving = np.cumsum(rng.normal(size=(90, 6)), axis=0)
+    missing = np.zeros(90, dtype=bool)
+    missing[31] = True
+    report = validation.classify_episode(
+        dict(target=moving, measured=moving, timestamps=np.arange(90) / 30,
+             fps=30, missing=missing), profile='sim')
+    assert report['grade'] == 'RECOLLECT' and report['trim'] is None
+    assert report['intervals']['missing_or_invalid_frame'] == [(31, 32)]
+    stationary = np.zeros_like(moving)
+    assert validation.estimate_joint_lag(stationary, stationary, np.arange(90)/30)['lag_ticks'] is None
+
+
+def test_real_observe_only_triage_leaves_lag_unmeasured(tmp_path):
+    import torch
+
+    path = tmp_path / 'evaluation'
+    profile = {'stage': 'real_evaluation', 'engine': 'real', 'mode': 'observe_only',
+               'recording': {'fps': 30, 'units': 'model_rad', 'joint_targets_role': 'policy_preview'}}
+    with NativeRun(path, profile) as run:
+        segment = run.segment('fixture')
+        ep = episode(60)
+        ep.data['obs']['events'] = {'command_sent': torch.zeros(60, dtype=torch.bool)}
+        segment.write_episode(ep, episode_id='observed')
+        segment.commit()
+    row = validation.triage_dataset(path)['episodes'][0]
+    assert row['lag']['reason'] == 'no_dispatched_command'
+    assert row['lag_ticks'] is None and row['training_eligible'] is False
+
+
+def test_real_execute_triage_uses_sent_encoded_targets(tmp_path):
+    import torch
+
+    path = tmp_path / 'evaluation'
+    profile = {'stage': 'real_evaluation', 'engine': 'real', 'mode': 'execute',
+               'recording': {'fps': 30, 'units': 'model_rad', 'joint_targets_role': 'policy_preview'}}
+    rng = np.random.default_rng(19)
+    targets = np.cumsum(rng.normal(0, .05, (90, 6)), axis=0)
+    with NativeRun(path, profile) as run:
+        segment = run.segment('fixture')
+        ep = episode(90)
+        ep.data['obs']['events'] = {'command_sent': torch.ones(90, dtype=torch.bool)}
+        ep.data['obs']['evaluation'] = {'encoded_follower_target_rad': torch.from_numpy(targets),
+                                      'encoded_follower_target_rad_available': torch.ones(90, dtype=torch.bool)}
+        ep.data['obs']['policy']['joint_pos'] = torch.from_numpy(targets[np.maximum(np.arange(90) - 2, 0)])
+        segment.write_episode(ep, episode_id='executed')
+        segment.commit()
+    row = validation.triage_dataset(path)['episodes'][0]
+    assert row['lag_ticks'] == 2 and row['training_eligible'] is False
+    assert row['coverage']['command_field'] == 'obs/evaluation/encoded_follower_target_rad'
+
+
+def test_triage_ignores_two_skew_outliers_but_flags_a_sustained_middle_run():
+    rng = np.random.default_rng(7)
+    target = np.cumsum(rng.normal(0, .01, (90, 6)), axis=0)
+    skew = np.zeros(90)
+    signals = dict(target=target, measured=target, timestamps=np.arange(90) / 30, fps=30, skew={'side': skew})
+    skew[34:36] = .09
+    assert validation.classify_episode(signals, profile='sim')['grade'] == 'PASS'
+    skew[36] = .09
+    report = validation.classify_episode(signals, profile='sim')
+    assert report['grade'] == 'RECOLLECT'
+    assert report['intervals']['sustained_skew'] == [(34, 37)]
+
+
 # Conversion cancel
 
 @pytest.mark.parametrize('stage',['convert','merge'])
