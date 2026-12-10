@@ -1374,3 +1374,62 @@ def test_official_sealed_training_record_feeds_real_validation_recipe(tmp_path,m
 # Names used by fixtures imported from the original sections.
 _millisecond_video = lerobot_dataset__millisecond_video
 source = lerobot_dataset_source
+
+
+def test_mix_plans_original_episodes_and_keeps_contiguous_segments():
+    from robot_learning_workbench.data.lerobot import plan_mix
+
+    spec = dict(schema_version=1, kind='lerobot_mix', seed=42,
+                sampling={'unit': 'source_episode', 'total': 3},
+                sources=[{'id': 'base', 'dataset': 'b', 'weight': 2},
+                         {'id': 'target', 'dataset': 't', 'weight': 1}],
+                cameras=['side'], quality={'exclude_saturated_frames': True},
+                output={'directory': 'mix'})
+    candidates = {
+        name: [dict(uid=f'{name}-{i}', selection_id=str(i), start=2, stop=7,
+                    saturated=[False, True, True, False, False]) for i in range(4)]
+        for name in ('base', 'target')
+    }
+    planned = plan_mix(spec, candidates)
+    assert planned['counts'] == {'base': 2, 'target': 1}
+    assert planned['published_episodes'] == 6
+    assert all(row['ranges'] == [[2, 3], [5, 7]] for row in planned['selected'])
+    assert planned == plan_mix(spec, {key: list(reversed(rows)) for key, rows in candidates.items()})
+
+
+def test_mix_materializes_side_video_with_aligned_saturation_fragments(tmp_path):
+    import torch
+
+    execution = json.loads((ROOT / 'docs/evidence/l03-lerobot/input-contracts.json').read_text())['mujoco']['execution']
+    execution['single_task'] = 'Place in cup'
+    video = tmp_path / 'camera.mp4'
+    writer = AsyncVideoWriter(video, width=64, height=48)
+    for value in (20, 55, 90, 125, 160):
+        writer.write(np.full((48, 64, 3), value, np.uint8))
+    writer.close()
+    with NativeRun(tmp_path / 'native', execution) as run:
+        segment = run.segment('one')
+        data = episode(5)
+        data.data['commands'] = {'saturation_mask': torch.tensor([[False]*6, [False]*6,
+                                                                  [True]*6, [False]*6, [False]*6])}
+        segment.write_episode(data, episode_id='e0', media={'side': video, 'wrist': video},
+                              metadata={'source_lineage': {'dataset_id': 'original', 'episode_id': 'source-0'}})
+        segment.commit()
+    before = {p: n.file_sha256(p) for p in run.root.rglob('*') if p.is_file()}
+    spec = dict(schema_version=1, kind='lerobot_mix', seed=42, sampling={'unit': 'source_episode'},
+                sources=[{'id': 'base', 'dataset': str(run.root), 'count': 1}],
+                cameras=['side'], quality={'exclude_saturated_frames': True},
+                output={'directory': str(tmp_path / 'mixed')})
+    plan = l.materialize_mix(spec, dry_run=True)
+    assert plan['selected'][0]['ranges'] == [[0, 2], [3, 5]]
+    assert not Path(plan['output']).exists()
+    ds_root = l.materialize_mix(spec)
+    ds = n.load_catalog(ds_root)
+    assert len(ds.episodes) == 2
+    assert all(set(row.media) == {'side'} and row.num_frames == 2 for row in ds.episodes)
+    assert set(l.control_contract(ds)['cameras']) == {'side'}
+    assert ds.metadata['mix']['plan'] == {k: v for k, v in plan.items() if k != 'output'}
+    assert ds.episodes[0].metadata['source_lineage'] == ds.episodes[1].metadata['source_lineage']
+    frame = c.review_frame(ds, ds.episodes[1].episode_id, 0, cameras=('side',))
+    assert abs(frame['rgb']['side'].mean() - 125) < 10
+    assert before == {p: n.file_sha256(p) for p in before}

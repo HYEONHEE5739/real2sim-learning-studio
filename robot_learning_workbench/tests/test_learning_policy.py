@@ -826,3 +826,37 @@ def test_semantic_patch_identity_accepts_only_current_and_reviewed_legacy_record
     assert not matches_identity({**current, 'patch_sha256': '0' * 64})
     assert not matches_identity({**current, 'upstream_sha256': '0' * 64})
     assert not matches_identity(None)
+
+
+def test_policy_inference_projects_side_only_from_a_full_sim_observation(monkeypatch):
+    camera = {'color': 'rgb', 'fps': 30., 'shape': [480, 640, 3]}
+    rgb = np.zeros((480, 640, 3), dtype=np.uint8)
+    batch = observation_batch(np.zeros(6), {'side': rgb, 'wrist': rgb}, joint_order=JOINTS)
+    received = []
+    monkeypatch.setattr(policy, 'predict', lambda *args, **kwargs: received.append(args[-1]) or np.zeros((1, 6)))
+    policy.infer(None, None, None, batch, contract={'joint_order': JOINTS, 'cameras': {'side': camera}})
+    assert set(received[0]) == {'observation.state', 'observation.images.side'}
+    policy.infer(None, None, None, batch, contract={'joint_order': JOINTS, 'cameras': {'side': camera, 'wrist': camera}})
+    assert received[1] is batch
+
+
+def test_side_only_policy_binding_is_specific_to_simulation(monkeypatch):
+    from robot_learning_workbench.data.io_primitives import digest
+    from robot_learning_workbench.data.recording import policy_joint_contract
+
+    identity = {'scene_id': 'scene', 'revision': 'r1', 'manifest_sha256': 'a' * 64}
+    scene = NS(calibration={})
+    contract = dict(schema_version=1, scene_identity=identity, calibration_sha256=digest({}), robot_model_sha256='urdf',
+                    pose_frame='robot_base', control_hz=30, policy_tensor_dtype='float32',
+                    cameras={'side': {'color': 'rgb', 'fps': 30., 'shape': [480, 640, 3]}},
+                    **policy_joint_contract())
+    model = NS(config=NS(input_features={'observation.state': NS(shape=(6,)),
+                                        'observation.images.side': NS(shape=(3, 480, 640))},
+                         output_features={'action': NS(shape=(6,))}))
+    monkeypatch.setattr(policy, 'load_policy', lambda *args, **kwargs: (model, None, None, {'control_contract': contract}))
+    prepared = NS(stage='simulation_evaluation', scene=scene, scene_identity=identity,
+                  effective_settings={'execution': {}}, resolved_inputs={'policy': {'path': 'sealed'}}, input_documents={})
+    assert policy.policy_inputs(prepared, 'urdf')[-1] == contract
+    prepared.stage = 'real_evaluation'
+    with pytest.raises(ValueError, match='cameras'):
+        policy.policy_inputs(prepared, 'urdf')

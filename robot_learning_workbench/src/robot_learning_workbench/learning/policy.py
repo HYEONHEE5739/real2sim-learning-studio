@@ -336,6 +336,10 @@ def predict(policy,pre,post,batch: dict,*,timing=None):
 
 def infer(policy,pre,post,batch: dict,*,contract: dict,limits=None,timing=None):
     if contract is None:raise ValueError('Explicit Policy control contract required')
+    expected = contract.get('cameras')
+    if expected and set(expected) == {'side'}:
+        wrist = 'observation.images.wrist'
+        batch = {key: value for key, value in batch.items() if key != wrist}
     result=predict(policy,pre,post,batch,timing=timing)
     try:return validate_action(result,joint_order=contract['joint_order'],units='model_rad',limits=limits)
     except ValueError as error:raise ActionRejected(str(error),action_diagnostics(result)) from error
@@ -359,6 +363,9 @@ def policy_inputs(plan,urdf_sha256):
         pose_frame='robot_base',control_hz=30,policy_tensor_dtype='float32',
         cameras={n:dict(color='rgb',fps=30.,shape=[480,640,3]) for n in ('side','wrist')},
         **policy_joint_contract())
+    if (plan.stage == 'simulation_evaluation' and contract
+            and contract.get('cameras') == {'side': expected['cameras']['side']}):
+        expected['cameras'] = {'side': expected['cameras']['side']}
     if contract and 'command_processing' in contract:expected['command_processing']={'position_target_policy':'saturation_inward_v1','training_target':'applied'}
     comparison=expected
     if plan.stage=='simulation_evaluation':
@@ -369,6 +376,6 @@ def policy_inputs(plan,urdf_sha256):
     if differing:
         raise DataError('POLICY_INCOMPATIBLE','policy','Policy/live input contracts differ in: '+', '.join(differing)+'. Select a matching Scene/Policy or provide an explicit policy_contract; action units are never inferred.')
     if any(getattr(policy.config,k,False) for k in ('adapt_to_pi_aloha','use_delta_joint_actions_aloha')):raise DataError('POLICY_INCOMPATIBLE','policy.action','Absolute model-radian targets required; Aloha/delta remapping is incompatible')
-    features={'observation.state':(6,),**{'observation.images.'+n:(3,480,640) for n in ('side','wrist')}}
+    features={'observation.state':(6,),**{'observation.images.'+n:(3,480,640) for n in expected['cameras']}}
     if {k:tuple(v.shape) for k,v in policy.config.input_features.items()}!=features or tuple(policy.config.output_features['action'].shape)!=(6,):raise DataError('POLICY_INCOMPATIBLE','features','Policy features differ from actual live inputs')
     return policy,pre,post,record,contract

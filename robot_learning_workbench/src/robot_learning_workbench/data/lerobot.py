@@ -4,7 +4,7 @@ No Dataset subclass, monkeypatch, intermediate payload format or Trainer hook.
 The pinned _save_episode_data boundary is used because save_episode re-encodes
 existing MP4. Metadata.save_episode and feature statistics remain official.
 """
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from collections.abc import Sequence,Callable,Iterable
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
@@ -234,11 +234,7 @@ def merge(sources: Sequence[Catalog|Path|str],output: Path|str,*,split: str|None
     return materialize(catalogs,output,split=split,independent=independent,task=task,checkpoint=checkpoint)
 
 
-def materialize(source: Catalog|Path|str|Sequence[Catalog|Path|str],output: Path|str,*,split: str|None=None,feature_map: dict[str,str]|None=None,independent: bool=False,task: str|None=None,checkpoint: Callable[[],None]|None=None) -> Path:
-    """Build exactly the chosen rows in an official Dataset; episodes= is not used."""
-    catalogs=source if isinstance(source,Sequence) and not isinstance(source,str) else [source]
-    catalogs=[s if isinstance(s,Catalog) else load_catalog(s) for s in catalogs]
-    if checkpoint:checkpoint()
+def _publication_inputs(catalogs, split):
     if not catalogs:raise DataError('MERGE_INCOMPATIBLE','sources','Empty source list')
     for cat in catalogs:
         load_catalog(cat.root, expected=cat.identity)
@@ -275,6 +271,211 @@ def materialize(source: Catalog|Path|str|Sequence[Catalog|Path|str],output: Path
         seen.add(uid)
         if alias:aliases.add(alias)
     if chosen and len({ep.format for ep in chosen})!=1:raise DataError('MERGE_INCOMPATIBLE','format','Convert Native and official format families separately before merging')
+    return pairs, contracts, origins
+
+
+def plan_mix(spec, candidates):
+    """Select original episodes reproducibly from measured, eligible candidates."""
+    from fractions import Fraction
+    from random import Random
+
+    def invalid(field, reason):
+        raise DataError('MIX_INVALID', field, reason)
+
+    if (not isinstance(spec, dict) or set(spec) - {'schema_version', 'kind', 'seed', 'sampling', 'sources', 'cameras', 'quality', 'output', 'feedback_evaluations'}
+            or type(spec.get('schema_version')) is not int or spec['schema_version'] != 1 or spec.get('kind') != 'lerobot_mix'):
+        invalid('recipe', 'Expected a schema_version: 1 lerobot_mix recipe')
+    seed = spec.get('seed')
+    sources = spec.get('sources')
+    cameras = spec.get('cameras')
+    quality = spec.get('quality', {})
+    sampling = spec.get('sampling')
+    if type(seed) is not int or seed < 0 or not isinstance(sources, list) or not sources:
+        invalid('sources', 'Provide a nonnegative integer seed and named sources')
+    if not isinstance(cameras, list) or cameras not in (['side'], ['side', 'wrist'], ['wrist', 'side']):
+        invalid('cameras', 'Select Side or both Side and Wrist')
+    if (not isinstance(sampling, dict) or set(sampling) - {'unit', 'total'}
+            or sampling.get('unit') != 'source_episode'):
+        invalid('sampling', 'Expected source_episode sampling')
+    if not isinstance(quality, dict) or set(quality) - {'max_command_idle_fraction', 'exclude_saturated_frames'}:
+        invalid('quality', 'Unsupported quality cutoff')
+    idle_cap = quality.get('max_command_idle_fraction')
+    if 'max_command_idle_fraction' in quality and (type(idle_cap) not in (int, float) or not 0 <= idle_cap <= 1):
+        invalid('max_command_idle_fraction', 'Expected a fraction between 0 and 1')
+    cut_saturation = quality.get('exclude_saturated_frames', False)
+    if type(cut_saturation) is not bool:
+        invalid('exclude_saturated_frames', 'Expected a boolean')
+    if any(not isinstance(row, dict) or set(row) not in ({'id', 'dataset', 'count'}, {'id', 'dataset', 'weight'})
+           or any(not isinstance(row[key], str) or not row[key].strip() for key in ('id', 'dataset')) for row in sources):
+        invalid('sources', 'Each source requires an id, dataset and exactly one of count or weight')
+    ids = [source['id'] for source in sources]
+    if len(set(ids)) != len(ids) or set(ids) != set(candidates):
+        invalid('sources', 'Source IDs must be unique and match the candidates')
+    counts = {}
+    if all('count' in row for row in sources):
+        if 'total' in sampling or any(type(row['count']) is not int or row['count'] <= 0 for row in sources):
+            invalid('count', 'Use positive fixed counts without a sampling total')
+        counts = {row['id']: row['count'] for row in sources}
+    elif all('weight' in row for row in sources):
+        total = sampling.get('total')
+        if (type(total) is not int or total <= 0
+                or any(type(row['weight']) not in (int, float) or not 0 < row['weight'] < float('inf') for row in sources)):
+            invalid('weight', 'Use finite positive weights and a positive integer sampling total')
+        weights = [Fraction(str(row['weight'])) for row in sources]
+        shares = dict(zip(ids, (total * weight / sum(weights) for weight in weights)))
+        counts = {name: int(share) for name, share in shares.items()}
+        remainder = total - sum(counts.values())
+        for name in sorted(ids, key=lambda name: (counts[name] - shares[name], name))[:remainder]:
+            counts[name] += 1
+    else:
+        invalid('sources', 'Use weights or counts for every source')
+    rng, selected, excluded, seen = Random(seed), [], [], set()
+    for name in sorted(ids):
+        eligible = []
+        for row in sorted(candidates[name], key=lambda row: (row['uid'], row['selection_id'])):
+            uid = row['uid']
+            if uid in seen:
+                invalid('sources', f'Duplicate original episode {uid}')
+            seen.add(uid)
+            reason = None
+            if idle_cap is not None:
+                idle = row.get('idle_fraction')
+                if idle is None or not np.isfinite(idle):
+                    reason = 'idle_unmeasured'
+                elif idle > idle_cap:
+                    reason = 'idle_above_limit'
+            start, stop = row['start'], row['stop']
+            if type(start) is not int or type(stop) is not int or not 0 <= start < stop:
+                invalid('selection', 'Candidates require a nonempty original frame range')
+            ranges = [[start, stop]]
+            if not reason and cut_saturation:
+                mask = row.get('saturated')
+                if mask is None:
+                    reason = 'saturation_mask_unavailable'
+                elif len(mask) != stop - start or any(type(value) is not bool for value in mask):
+                    invalid('quality', 'Saturation mask must align to the source range')
+                else:
+                    edges = [index for index in range(len(mask) + 1)
+                             if (index > 0 and not mask[index - 1]) != (index < len(mask) and not mask[index])]
+                    ranges = [[start + lo, start + hi] for lo, hi in zip(edges[::2], edges[1::2])]
+                    if not ranges:
+                        reason = 'all_frames_saturated'
+            entry = dict(source=name, uid=uid, selection_id=row['selection_id'])
+            if reason:
+                excluded.append({**entry, 'reason': reason})
+            else:
+                eligible.append({**entry, 'ranges': ranges})
+        if len(eligible) < counts[name]:
+            invalid(name, f'Requested {counts[name]} original episodes but only {len(eligible)} qualify')
+        selected.extend(rng.sample(eligible, counts[name]))
+    return dict(counts=counts, selected=selected, excluded=excluded,
+                published_episodes=sum(len(row['ranges']) for row in selected),
+                published_frames=sum(hi - lo for row in selected for lo, hi in row['ranges']))
+
+
+def _mix_candidates(pairs, catalogs, spec, origins):
+    from .quality import episode_quality
+    from .validation import recorded_saturation
+
+    quality = spec.get('quality', {})
+    names = {id(catalog): row['id'] for catalog, row in zip(catalogs, spec['sources'])}
+    candidates = {name: [] for name in names.values()}
+    official = {}
+    for catalog, ep in pairs:
+        start, stop = ep.start, ep.num_frames if ep.stop is None else ep.stop
+        row = dict(uid=episode_origin(ep, origins)['uid'], selection_id=ep.selection_id or ep.episode_id,
+                   start=start, stop=stop)
+        if isinstance(quality, dict) and 'max_command_idle_fraction' in quality:
+            row['idle_fraction'] = episode_quality(catalog, ep, official).get('command_stop_fraction')
+        if isinstance(quality, dict) and quality.get('exclude_saturated_frames') is True:
+            if ep.format == 'isaac_hdf5':
+                try:
+                    mask = read_array(ep, 'commands/saturation_mask')
+                except KeyError:
+                    mask = None
+                if mask is not None and (mask.shape != (stop - start, 6) or not np.isin(mask, [0, 1]).all()):
+                    raise DataError('MIX_INVALID', ep.episode_id, 'Invalid recorded saturation mask')
+                row['saturated'] = (mask == 1).any(axis=1).tolist() if mask is not None else None
+            if row.get('saturated') is None:
+                full = replace(ep, start=0, stop=None)
+                summary = recorded_saturation(full)
+                if summary and summary['saturated_frames'] == 0:
+                    row['saturated'] = [False] * (stop - start)
+        candidates[names[id(catalog)]].append(row)
+    return candidates
+
+
+def materialize_mix(recipe, *, output=None, base_dir=None, dry_run=False):
+    """Plan or publish a declarative version using the standard LeRobot writer."""
+    import yaml
+
+    if isinstance(recipe, (str, Path)):
+        path = Path(recipe).resolve()
+        spec = yaml.safe_load(path.read_text())
+        base_dir = path.parent
+    else:
+        spec = recipe
+    if not isinstance(spec, dict) or not isinstance(spec.get('sources'), list):
+        raise DataError('MIX_INVALID', 'recipe', 'Expected a mix recipe and a source list')
+    if any(not isinstance(row, dict) or not isinstance(row.get('id'), str) or not isinstance(row.get('dataset'), str)
+           for row in spec['sources']):
+        raise DataError('MIX_INVALID', 'sources', 'Each source requires an id and dataset path')
+    directory = spec.get('output')
+    if not isinstance(directory, dict) or set(directory) != {'directory'} or not isinstance(directory['directory'], str) or not directory['directory'].strip():
+        raise DataError('MIX_INVALID', 'output', 'Specify a new output directory')
+    base = Path(base_dir or Path.cwd())
+    catalogs = [load_catalog(base / row['dataset']) for row in spec['sources']]
+    feedback = spec.get('feedback_evaluations', [])
+    if not isinstance(feedback, list) or any(not isinstance(path, str) or not path.strip() for path in feedback):
+        raise DataError('MIX_INVALID', 'feedback_evaluations', 'Expected a list of evaluation run folders')
+    exposures = {}
+    for catalog in catalogs:
+        for identity in ((catalog.metadata or {}).get('mix') or {}).get('plan', {}).get('feedback_evaluations', []):
+            exposures[identity['dataset_id']] = identity
+    for path in feedback:
+        evaluation = load_catalog(base / path)
+        if evaluation.kind != 'native' or evaluation.execution.get('stage') not in EVALUATION_STAGES:
+            raise DataError('MIX_INVALID', 'feedback_evaluations', 'Feedback must identify original evaluation runs')
+        exposures[evaluation.identity.dataset_id] = asdict(evaluation.identity)
+    feedback_ids = [exposures[key] for key in sorted(exposures)]
+    if not dry_run:
+        return materialize(catalogs, output if output is not None else base / directory['directory'], _mix=(spec, feedback_ids))
+    pairs, contracts, origins = _publication_inputs(catalogs, None)
+    plan = _plan_materialization(spec, catalogs, pairs, contracts, origins, feedback_ids)
+    return {**plan, 'output': str(Path(output if output is not None else base / directory['directory']).resolve())}
+
+
+def _plan_materialization(spec, catalogs, pairs, contracts, origins, feedback_ids):
+    if not pairs or any(contract is None for contract in contracts):
+        raise DataError('MIX_INVALID', 'sources', 'Nonempty datasets with verified control contracts required')
+    requested = spec.get('cameras')
+    if (not isinstance(requested, list) or any(not isinstance(camera, str) for camera in requested)
+            or any(not set(requested) <= contract['cameras'].keys() for contract in contracts)):
+        raise DataError('MIX_INVALID', 'cameras', 'Requested camera subset must exist in every source')
+    plan = plan_mix(spec, _mix_candidates(pairs, catalogs, spec, origins))
+    return {**plan, 'source_identities': {row['id']: asdict(cat.identity) for row, cat in zip(spec['sources'], catalogs)},
+            'recipe_sha256': digest(spec), 'feedback_evaluations': feedback_ids}
+
+
+def materialize(source: Catalog|Path|str|Sequence[Catalog|Path|str],output: Path|str,*,split: str|None=None,feature_map: dict[str,str]|None=None,independent: bool=False,task: str|None=None,checkpoint: Callable[[],None]|None=None,_mix=None) -> Path:
+    """Build exactly the chosen rows in an official Dataset."""
+    catalogs=source if isinstance(source,Sequence) and not isinstance(source,str) else [source]
+    catalogs=[s if isinstance(s,Catalog) else load_catalog(s) for s in catalogs]
+    if checkpoint:
+        checkpoint()
+    pairs, contracts, origins = _publication_inputs(catalogs, split)
+    catalog, merged = catalogs[0], len(catalogs) > 1
+    mix_plan = None
+    if _mix is not None:
+        _mix, feedback_ids = _mix
+        mix_plan = _plan_materialization(_mix, catalogs, pairs, contracts, origins, feedback_ids)
+        name_by_catalog = {id(cat): row['id'] for row, cat in zip(_mix['sources'], catalogs)}
+        by_id = {(name_by_catalog[id(cat)], ep.selection_id or ep.episode_id): (cat, ep) for cat, ep in pairs}
+        pairs = []
+        for row in mix_plan['selected']:
+            cat, ep = by_id[row['source'], row['selection_id']]
+            pairs.extend((cat, replace(ep, start=lo, stop=hi)) for lo, hi in row['ranges'])
+    chosen = [ep for _, ep in pairs]
     output=Path(output).resolve()
     if any(output.is_relative_to(ep.source_root) or ep.source_root.is_relative_to(output) for ep in chosen):raise DataError('OUTPUT_CONFLICT','output','separate materialization space required')
     if not chosen:raise DataError('CURATION_INVALID','selection','empty requested split')
@@ -323,7 +524,9 @@ def materialize(source: Catalog|Path|str|Sequence[Catalog|Path|str],output: Path
             if chosen[0].format=='lerobot' and features[key]['names']!=contract['joint_order']:raise DataError('CONTROL_CONTRACT_INVALID',key,'Official feature joint order differs')
             features[key]['names']=contract['joint_order']
     for key,dtype in [('source.episode_id','string'),('source.dataset_id','string'),('source.episode_uid','string'),('source.frame_index','int64'),('source.timestamp','float64')]:features[key]={'dtype':dtype,'shape':(1,),'names':None}
-    cameras=tuple(chosen[0].media)
+    cameras = tuple(chosen[0].media) if _mix is None else tuple(sorted(_mix['cameras']))
+    if _mix is not None:
+        contract = {**contract, 'cameras': {name: contract['cameras'][name] for name in cameras}}
     if cameras:fps_value=chosen[0].media[cameras[0]]['fps']
     elif chosen[0].format=='lerobot':fps_value=original.meta.fps
     else:
@@ -353,8 +556,8 @@ def materialize(source: Catalog|Path|str|Sequence[Catalog|Path|str],output: Path
             if checkpoint:checkpoint()
             origin=episode_origin(ep,origins)
             stop=ep.num_frames if ep.stop is None else ep.stop;nframes=stop-ep.start
-            if set(ep.media)!=camera_ids:raise DataError('DATA_INVALID','cameras','mixed camera contracts')
-            if any(parse_fps(info['fps'])!=fps or list(info['shape'])!=list(chosen[0].media[camera]['shape']) for camera,info in ep.media.items()):raise DataError('DATA_INVALID','video','mixed camera FPS/shape')
+            if (_mix is None and set(ep.media) != camera_ids) or not camera_ids <= ep.media.keys():raise DataError('DATA_INVALID','cameras','mixed camera contracts')
+            if any(parse_fps(info['fps'])!=fps or list(info['shape'])!=list(chosen[0].media[camera]['shape']) for camera,info in ep.media.items() if camera in camera_ids):raise DataError('DATA_INVALID','video','mixed camera FPS/shape')
             if ep.format=='isaac_hdf5':
                 with episode_group(ep) as group:
                     payload={key:read_array(ep,name,group=group) for key,name in mapping.items()}
@@ -402,6 +605,8 @@ def materialize(source: Catalog|Path|str|Sequence[Catalog|Path|str],output: Path
                                 f'videos/{key}/from_timestamp':first,f'videos/{key}/to_timestamp':last})
                 if index==0:ds.meta.update_video_info(key)
             output_id=origin['uid']+':'+origin['episode_id'] if merged else ep.episode_id
+            if _mix is not None:
+                output_id = f'{output_id}:{ep.start}-{stop}'
             ep_meta.update({'workbench/source_episode_id':output_id,'workbench/source_original_episode_id':str(source_ids[0]),'workbench/source_dataset_id':str(dataset_ids[0]),'workbench/source_episode_uid':str(episode_uids[0]),'workbench/source_engine':origin.get('engine') or '', 'workbench/source_parent_dataset_id':origin.get('parent') or '', 'workbench/source_native_alias':origin.get('native_alias'),'workbench/source_split':_split_name(source_catalog,ep) or '', 'workbench/source_start':ep.start,'workbench/source_stop':stop})
             ep_meta['workbench/initial_objects_json']=json.dumps(initial_objects,allow_nan=False)
             ep_meta['workbench/task_objects_json']=json.dumps(ep.metadata.get('task_objects',task_object_ids(source_catalog.execution)))
@@ -416,6 +621,7 @@ def materialize(source: Catalog|Path|str|Sequence[Catalog|Path|str],output: Path
             'execution':catalog.execution if not merged else {'stage':'learning_dataset','domains':[cat.execution.get('engine','unknown') for cat in catalogs],
                 'task_objects':list(dict.fromkeys(name for cat in catalogs for name in task_object_ids(cat.execution)))},'feature_map':mapping,'control_contract':contract,
             'source_identities':[asdict(cat.identity) for cat in catalogs],'merged':merged,
+            **({'mix': {'recipe': _mix, 'plan': mix_plan, 'plan_sha256': digest(mix_plan)}} if _mix is not None else {}),
             'source_locations':[{'identity':asdict(cat.identity),'path':os.path.relpath(cat.root,ds.root)} for cat in catalogs],
             'semantics':{'observation':'recorded measured model rad' if contract else 'unverified explicit projection','action':'recorded joint target, not separately measured applied telemetry' if contract else 'unverified explicit projection','timestamp':'official relative clock; original in source.timestamp'},'independent':independent})
         return publish(ds,output,checkpoint=checkpoint)
