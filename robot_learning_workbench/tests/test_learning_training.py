@@ -724,3 +724,28 @@ def test_trainer_stops_when_nonfinite_metric_spans_reads(tmp_path,monkeypatch):
     assert error.value.code=='TRAIN_NONFINITE'
     assert stopped==[True]
     assert sealed==[1000]
+
+
+def test_experiment_comparison_requires_matching_scoring_and_keeps_missing_metrics(tmp_path):
+    from robot_learning_workbench.learning.experiment import compare_experiments, read_experiment_run, render_comparison_markdown
+
+    runs = []
+    for name, engine, successes in [('a', 'mujoco', 2), ('b', 'mujoco', 3), ('c', 'isaac', 4)]:
+        folder = tmp_path / name
+        folder.mkdir()
+        (folder / 'experiment_manifest.json').write_text(json.dumps(
+            {'stage': 'simulation_evaluation', 'engine': engine, 'scene_revision': 'r1',
+             'evaluation_protocol': {'task': 'red to cup', 'layout': 'same'}}))
+        (folder / 'evaluation-summary.json').write_text(json.dumps(
+            {'attempts': 4, 'successes': successes, 'failures': 4 - successes}))
+        runs.append(read_experiment_run(folder))
+    report = compare_experiments(runs, baseline=runs[0]['path'])
+    assert report['comparisons'][0]['success_rate_delta_pp'] == 25.
+    assert report['comparisons'][1]['success_rate_delta_pp'] is None
+    assert report['runs'][0]['performance']['peak_vram_mb'] is None
+    assert '미측정' in render_comparison_markdown(report)
+    evaluation = {'dataset_id': 'seen-eval', 'metadata_sha256': 'f' * 64}
+    runs[1]['conditions'].update(evaluation_identity=evaluation, mix={'feedback_evaluations': [evaluation]})
+    report = compare_experiments(runs, baseline=runs[0]['path'])
+    assert report['runs'][1]['evaluation_use'] == 'feedback_retest'
+    assert report['comparisons'][0]['success_rate_delta_pp'] is None

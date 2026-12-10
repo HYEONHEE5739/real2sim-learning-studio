@@ -27,8 +27,37 @@ def main(argv=None):
     p=commands.add_parser('events');p.add_argument('run_dir');p.add_argument('--after-seq',type=int,default=0);p.add_argument('--limit',type=int,default=200)
     p=commands.add_parser('command');p.add_argument('run_dir');p.add_argument('--id',required=True);p.add_argument('--kind',required=True);p.add_argument('--payload',default='{}');p.add_argument('--episode-id');p.add_argument('--env-index',type=int)
     p=commands.add_parser('worker',help=argparse.SUPPRESS);p.add_argument('run_dir');p.add_argument('--monitor',action='store_true',help=argparse.SUPPRESS)
+    mix = commands.add_parser('dataset-mix')
+    mix.add_argument('recipe')
+    mix.add_argument('--dry-run', action='store_true')
+    comparison = commands.add_parser('compare-runs')
+    comparison.add_argument('runs', nargs='+')
+    comparison.add_argument('--baseline', required=True)
+    comparison.add_argument('--format', choices=('json', 'md'), default='json')
+    comparison.add_argument('--out', type=Path)
     args=parser.parse_args(argv)
     try:
+        if args.command == 'dataset-mix':
+            from .data.lerobot import materialize_mix
+
+            with contextlib.redirect_stdout(sys.stderr):
+                result = materialize_mix(args.recipe, dry_run=args.dry_run)
+            print(json.dumps(result if args.dry_run else {'output': str(result)}, ensure_ascii=False))
+            return 0
+        if args.command == 'compare-runs':
+            from .learning.experiment import compare_experiments, read_experiment_run, render_comparison_markdown
+
+            runs = [read_experiment_run(path) for path in args.runs]
+            report = compare_experiments(runs, baseline=str(Path(args.baseline).resolve()))
+            rendered = (json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + '\n'
+                        if args.format == 'json' else render_comparison_markdown(report))
+            if args.out:
+                from .data.io_primitives import write_atomic_bytes
+
+                write_atomic_bytes(args.out, rendered.encode(), exclusive=True)
+            else:
+                sys.stdout.write(rendered)
+            return 0
         if args.command=='worker':
             from .run import load_worker_request,execute
             if args.monitor:
