@@ -20,6 +20,23 @@ from test_learning_policy import MODEL, official, VAL, validation
 from types import SimpleNamespace
 
 
+def test_dataloader_inspector_checks_official_episode_padding(tmp_path):
+    from robot_learning_workbench.learning.validate import inspect_dataloader
+
+    from test_dataset_publication import video_source
+    from robot_learning_workbench.data.lerobot import materialize
+
+    source = video_source.__wrapped__(tmp_path)
+    dataset = materialize(source, tmp_path / 'official', task='pick')
+    sheet = tmp_path / 'samples.png'
+    report = inspect_dataloader(dataset, chunk_size=4, contact_sheet=sheet)
+    assert report['alignment']['mismatches'] == []
+    assert any(row['action_is_pad'] == [False, True, True, True]
+               for row in report['alignment']['pad_checks'])
+    assert report['features']['loader']['action']['shape'][-2:] == [4, 6]
+    assert sheet.read_bytes().startswith(b'\x89PNG')
+
+
 # Checkpoint config resolution
 
 @pytest.fixture

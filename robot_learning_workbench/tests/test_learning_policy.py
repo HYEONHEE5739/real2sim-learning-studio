@@ -31,6 +31,35 @@ from types import SimpleNamespace, SimpleNamespace as NS
 
 # Joint data contract
 
+def test_inspector_applies_local_act_processor_once(tmp_path):
+    from lerobot.policies.act.configuration_act import ACTConfig
+    from lerobot.policies.act.processor_act import make_act_pre_post_processors
+    from robot_learning_workbench.data.lerobot import materialize
+    from robot_learning_workbench.learning.validate import inspect_dataloader
+    from test_dataset_publication import video_source
+
+    dataset = materialize(video_source.__wrapped__(tmp_path), tmp_path / 'official', task='pick')
+    checkpoint = tmp_path / 'local_act'
+    checkpoint.mkdir()
+    state = 'observation.state'
+    side = 'observation.images.side'
+    cfg = ACTConfig(device='cpu', chunk_size=3, n_action_steps=3,
+                    input_features={state: PolicyFeature(FeatureType.STATE, (6,)),
+                                    side: PolicyFeature(FeatureType.VISUAL, (3, 48, 64))},
+                    output_features={'action': PolicyFeature(FeatureType.ACTION, (6,))})
+    cfg.save_pretrained(checkpoint)
+    stats = {state: dict(mean=torch.full((6,), 2.), std=torch.full((6,), 2.)),
+             'action': dict(mean=torch.zeros(6), std=torch.ones(6)),
+             side: dict(mean=torch.full((3, 1, 1), .5), std=torch.full((3, 1, 1), .25))}
+    pre, _ = make_act_pre_post_processors(cfg, stats)
+    pre.save_pretrained(checkpoint, config_filename='policy_preprocessor.json')
+    report = inspect_dataloader(dataset, checkpoint=checkpoint, samples=3)
+    assert report['alignment']['offsets']['action'] == [0, 1, 2]
+    assert report['features']['loader'][state]['max'] == 0
+    assert report['features']['processed'][state][0]['max'] == pytest.approx(-1.)
+    assert report['normalization']['processor'][state]['mean'] == [2.] * 6
+
+
 def test_declared_dataset_contract_checks_real_feature_axis_order(tmp_path):
     from test_dataset_publication import lerobot_dataset_source as source
 
