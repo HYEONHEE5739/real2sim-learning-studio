@@ -58,6 +58,10 @@ def test_evaluation_catalog_filters_and_qt_summary(tmp_path):
     (tmp_path / 'editor.json').write_text(json.dumps(state))
     quality = execute({'operation': 'quality_report', 'arguments': {'source': str(root)}})
     (tmp_path / 'quality.json').write_text(json.dumps(quality))
+    from robot_learning_workbench.data.placement_coverage import outcome_grid
+    grid = outcome_grid([{'episode_id': 'evaluation-2', 'xy_m': [0., 0.], 'outcome': 'grasp_failure'}], bins=1)
+    (tmp_path / 'grid.json').write_text(json.dumps({**grid, 'objects': ['cube'], 'frames': ['world'],
+        'object_id': 'cube', 'frame': 'world', 'unrecorded_attempts': 0}))
     qt('''
 import json,sys
 from pathlib import Path
@@ -73,6 +77,9 @@ page.load_source(str(root/'evaluation'/'sim'))
 page.finished({'ok': True, 'result': json.loads((root/'editor.json').read_text())})
 assert '성공률 50.0%' in page.evaluation_summary.text()
 assert 'grasp_failure 1' in page.evaluation_summary.text()
+page.show_failure_grid(json.loads((root/'grid.json').read_text()))
+page.failure_grid.setCurrentCell(0, 0)
+assert page.draft_button.isEnabled() and page.failure_grid.item(0, 0).text() == '1/1'
 assert not page.buttons['LeRobot Export'].isEnabled()
 page.filter.setCurrentIndex(page.filter.findData('grasp_failure'))
 assert page.episode_list.item(0).isHidden() and not page.episode_list.item(1).isHidden()

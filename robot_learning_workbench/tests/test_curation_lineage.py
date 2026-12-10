@@ -728,3 +728,76 @@ def test_episode_plot_is_bounded_and_uses_recorded_targets_and_selection(tmp_pat
 
 # Names used by fixtures imported from the original sections.
 split_revision_datasets_dataset = dataset
+
+
+def test_failure_grid_keeps_counts_reasons_and_unmeasured_rows():
+    from robot_learning_workbench.data.placement_coverage import outcome_grid
+
+    rows = [
+        {'episode_id': 'a', 'xy_m': [0., 0.], 'outcome': 'success'},
+        {'episode_id': 'b', 'xy_m': [1., 1.], 'outcome': 'drop_failure'},
+        {'episode_id': 'c', 'xy_m': [1., 1.], 'outcome': None},
+        {'episode_id': 'd', 'xy_m': None, 'outcome': 'place_failure'},
+        {'episode_id': 'e', 'xy_m': [2., 2.], 'outcome': 'other'},
+    ]
+    grid = outcome_grid(rows, bounds_m=[[0., 0.], [1., 1.]], bins=2)
+    assert grid['cells'][1][1]['failure_reasons'] == {'drop_failure': 1}
+    assert grid['cells'][1][0]['failure_rate'] is None
+    assert grid['successes'] == grid['failures'] == grid['outside_bounds'] == 1
+    assert grid['missing_position'] == grid['unscored'] == 1
+
+
+def test_manual_label_updates_review_without_rewriting_native_result(tmp_path):
+    from robot_learning_workbench.data.real_evaluation import save_manual_label
+
+    with NativeRun(tmp_path / 'real', {**execution('real_evaluation'), 'mode': 'execute'}) as run:
+        section = run.segment('real')
+        claim = run.claim_attempt(section)
+        section.write_episode(episode(), episode_id='observed', metadata={'success': None})
+        section.record_attempt(claim, status='unscored', episode_id='observed')
+        section.commit()
+    before = {p: p.read_bytes() for p in run.root.rglob('*') if p.is_file()}
+    changed = save_manual_label(run.root, 'observed', outcome='drop_failure', note='Reviewed', expected_version=0)
+    assert changed['version'] == 1
+    result = curation.inspect_dataset(run.root)
+    assert result['episodes'][0]['failure_reason'] == 'drop_failure'
+    assert result['evaluation']['manual']['scored'] == 1
+    assert result['evaluation']['manual']['failure_reasons'] == {'drop_failure': 1}
+    assert result['evaluation']['unscored'] == 1
+    with pytest.raises(ValueError, match='version'):
+        save_manual_label(run.root, 'observed', outcome='success', note='', expected_version=0)
+    save_manual_label(run.root, 'observed', outcome=None, expected_version=1)
+    assert curation.inspect_dataset(run.root)['evaluation']['manual']['scored'] == 0
+    assert all(p.read_bytes() == content for p, content in before.items())
+
+
+def test_far_failure_cells_make_distinct_drafts_with_original_annotation():
+    from robot_learning_workbench.data.placement_coverage import target_datagen_drafts
+
+    template = {'stage': 'datagen', 'inputs': {'dataset': '/annotation', 'resume_dataset': '/old'},
+                'execution': {'resume': True}, 'output': {'directory': '/old'},
+                'objects': {'red': {'placement': {'function': 'placement.fixed_xy',
+                  'params': {'xy_m': [0., 0.], 'frame': 'paper', 'support': 'desk', 'yaw_rad': .4}}}},
+                'functions': {'acceptance': {'function': 'pick_place.v8_datagen'}}}
+    drafts = target_datagen_drafts(template, [[{'xy_m': [0., 0.]}], [{'xy_m': [.2, .15]}]],
+        placement={'object_id': 'red', 'frame': 'paper'}, radius_m=.01, output_root='/temp/runs')
+    assert len({draft['output']['directory'] for draft in drafts}) == 2
+    assert all(draft['inputs'] == {'dataset': '/annotation'} and not draft['execution']['resume'] for draft in drafts)
+    assert drafts[0]['objects']['red']['placement']['params']['bounds_m'] == [[-.01, -.01], [.01, .01]]
+    assert drafts[1]['objects']['red']['placement']['params']['bounds_m'][0][0] == pytest.approx(.19)
+    assert template['objects']['red']['placement']['params']['xy_m'] == [0., 0.]
+
+
+def test_manual_outcome_summary_keeps_observation_and_infrastructure_results_separate():
+    attempts = [
+        {'episode_id': 'a', 'status': 'unscored', 'diagnostics': {'execution_mode': 'execute'}},
+        {'episode_id': 'b', 'status': 'unscored', 'diagnostics': {'execution_mode': 'execute'}},
+        {'episode_id': 'dry', 'status': 'unscored', 'diagnostics': {'execution_mode': 'observe_only'}},
+        {'episode_id': 'err', 'status': 'failure', 'diagnostics': {'failure_reason': 'serial_timeout'}},
+    ]
+    labels = {'a': {'outcome': 'success'}, 'dry': {'outcome': 'success'}, 'err': {'outcome': 'other'}}
+    summary = curation.evaluation_summary({'stage': 'real_evaluation'}, attempts, labels=labels)
+    assert summary['manual'] == {'scored': 1, 'successes': 1, 'unscored': 1,
+                                  'failure_reasons': {}, 'success_rate': 1.}
+    assert summary['unscored'] == 3
+    assert summary['failure_reasons'] == {'serial_timeout': 1}

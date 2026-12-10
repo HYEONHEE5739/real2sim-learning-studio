@@ -234,11 +234,25 @@ def inspect_dataset(source,*,split=None):
                 source_attempts=attempts,unresolved_source_intents=pending,attempt_scope='original_native_run' if base.kind=='native' else 'unavailable_in_official_projection',source_runs=runs,
                 original_curated_materialized=catalog.kind,parent_identity=(catalog.metadata or {}).get('parent_identity'))
     if base.execution.get('stage') in EVALUATION_STAGES:
-        result['evaluation'] = evaluation_summary(base.execution, attempts)
+        labels = None
+        if base.execution['stage'] == 'real_evaluation' and base.kind == 'native':
+            from .real_evaluation import read_manual_labels
+
+            sidecar = read_manual_labels(base)
+            labels = sidecar['episodes']
+            result['manual_label_version'] = sidecar['version']
+            for row in rows:
+                label = labels.get(row['episode_id'])
+                row['manual_label'] = label
+                if label:
+                    outcome = label['outcome']
+                    row.update(recorded_success=outcome == 'success', success_source='manual_real_evaluation',
+                               failure_reason=None if outcome == 'success' else outcome)
+        result['evaluation'] = evaluation_summary(base.execution, attempts, labels=labels)
     return result
 
 
-def evaluation_summary(execution, attempts):
+def evaluation_summary(execution, attempts, *, labels=None):
     from collections import Counter
     counts = Counter(row['status'] for row in attempts)
     details = [row.get('diagnostics', {}) for row in attempts]
@@ -246,17 +260,32 @@ def evaluation_summary(execution, attempts):
                        for row, detail in zip(attempts, details) if row['status'] in ('failure', 'ik_failure'))
     stage = execution['stage']
     denominator = len(attempts) if stage == 'simulation_evaluation' else 0
-    return {
+    result = {
         'stage': stage, 'attempts': len(attempts), 'successes': counts['success'],
         'failures': counts['failure'] + counts['ik_failure'], 'unscored': counts['unscored'],
         'cancelled': counts['cancelled'], 'failure_reasons': dict(failures),
         'success_rate': counts['success'] / denominator if denominator else None,
         'unrecorded_attempts': sum(row.get('episode_id') is None for row in attempts),
         'engine': execution.get('engine'),
+        'scene_manifest_sha256': (execution.get('scene_identity') or {}).get('manifest_sha256'),
         'policy_checkpoint': next((d['policy_checkpoint'] for d in details if d.get('policy_checkpoint')), execution.get('policy_checkpoint')),
         'policy_checkpoint_step': execution.get('policy_checkpoint_step'),
         'policy_type': next((d['policy_type'] for d in details if d.get('policy_type')), execution.get('policy_type')),
     }
+
+    if stage == 'real_evaluation':
+        eligible = [
+            row for row in attempts
+            if row['status'] == 'unscored'
+            and row.get('diagnostics', {}).get('execution_mode', execution.get('mode')) == 'execute'
+        ]
+        outcomes = Counter((labels or {}).get(row.get('episode_id'), {}).get('outcome') for row in eligible)
+        unscored = outcomes.pop(None, 0)
+        scored = sum(outcomes.values())
+        successes = outcomes.pop('success', 0)
+        result['manual'] = dict(scored=scored, successes=successes, unscored=unscored,
+                                failure_reasons=dict(outcomes), success_rate=successes / scored if scored else None)
+    return result
 
 
 def filter_episodes(source,*,recorded_success=None,category=None,split=None):

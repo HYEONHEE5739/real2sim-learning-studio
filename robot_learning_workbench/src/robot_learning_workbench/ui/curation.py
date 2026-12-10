@@ -4,7 +4,7 @@ from pathlib import Path
 import uuid
 from PyQt6.QtCore import Qt,QTimer,QElapsedTimer
 from PyQt6.QtGui import QPixmap,QColor
-from PyQt6.QtWidgets import QWidget,QVBoxLayout,QHBoxLayout,QPushButton,QLabel,QFileDialog,QTableWidget,QTableWidgetItem,QAbstractItemView,QSpinBox,QComboBox,QScrollArea,QSplitter,QGridLayout,QListWidget,QListWidgetItem,QTabWidget,QDoubleSpinBox,QInputDialog,QHeaderView,QDialog,QPlainTextEdit
+from PyQt6.QtWidgets import QWidget,QVBoxLayout,QHBoxLayout,QPushButton,QLabel,QFileDialog,QTableWidget,QTableWidgetItem,QAbstractItemView,QSpinBox,QComboBox,QScrollArea,QSplitter,QGridLayout,QListWidget,QListWidgetItem,QTabWidget,QDoubleSpinBox,QInputDialog,QHeaderView,QDialog,QPlainTextEdit,QLineEdit,QFormLayout,QDialogButtonBox
 from .view import ppm_image
 from .jobs import BackendJob
 from .dataset_picker import DatasetPicker, EVAL_LABELS
@@ -16,7 +16,7 @@ from .curation_table import FrameRangeDelegate,SplitDelegate
 
 
 class CurationPage(QWidget):
-    def __init__(self,python,workspace,parent=None,*,source_only=False):
+    def __init__(self,python,workspace,parent=None,*,source_only=False,task_modules=None):
         super().__init__(parent)
         from .view import CameraView,EventTimeline
         from .plots import ReviewPlot
@@ -41,6 +41,13 @@ class CurationPage(QWidget):
         self.evaluation_summary.setWordWrap(True)
         self.evaluation_summary.setTextFormat(Qt.TextFormat.PlainText)
         self.evaluation_summary.hide()
+        self.eval_stage = None
+        self.eval_grid = None
+        self.task_modules = task_modules
+        self.manual_button = QPushButton('실물 수동 판정')
+        self.manual_button.clicked.connect(self.edit_manual_label)
+        self.manual_button.hide()
+        header.addWidget(self.manual_button)
         layout.addWidget(self.evaluation_summary)
         self.page_scroll=QScrollArea();self.page_scroll.setWidgetResizable(True);layout.addWidget(self.page_scroll,1);content=QWidget();page=QVBoxLayout(content);page.setContentsMargins(0,0,0,0);page.setSpacing(10);self.page_scroll.setWidget(content)
         self.splitter=QSplitter();self.splitter.setMinimumHeight(380);page.addWidget(self.splitter,1)
@@ -69,6 +76,35 @@ class CurationPage(QWidget):
         review.addWidget(self.frame_signals)
         self.splitter.setSizes([300,1050]);self.splitter.setStretchFactor(1,1)
         self.analysis_toggle,self.analysis_panel,analysis=self.fold(page,'상세 분석 · 초기 물체 배치 / 품질 / 관절 움직임')
+        self.eval_toggle, _, eval_panel = self.fold(page, '실패 위치 · 타깃 Datagen')
+        self.eval_toggle.hide()
+        controls = QHBoxLayout()
+        eval_panel.addLayout(controls)
+        self.eval_object = QComboBox()
+        self.eval_frame = QComboBox()
+        self.eval_radius = QDoubleSpinBox()
+        self.eval_radius.setDecimals(3)
+        self.eval_radius.setRange(.001, 1.)
+        self.eval_radius.setValue(.010)
+        for label, control in [('물체', self.eval_object), ('좌표계', self.eval_frame), ('반폭 (m)', self.eval_radius)]:
+            controls.addWidget(QLabel(label))
+            controls.addWidget(control)
+        refresh_grid = QPushButton('격자 읽기')
+        refresh_grid.clicked.connect(self.read_failure_grid)
+        controls.addWidget(refresh_grid)
+        self.draft_button = QPushButton('선택 구역 Datagen 초안 저장')
+        self.draft_button.setEnabled(False)
+        self.draft_button.clicked.connect(self.save_datagen_draft)
+        controls.addWidget(self.draft_button)
+        self.eval_note = QLabel()
+        eval_panel.addWidget(self.eval_note)
+        self.failure_grid = QTableWidget()
+        self.failure_grid.setMinimumHeight(280)
+        self.failure_grid.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.failure_grid.currentCellChanged.connect(self.update_draft_button)
+        self.eval_object.currentIndexChanged.connect(self.update_draft_button)
+        self.eval_frame.currentIndexChanged.connect(self.update_draft_button)
+        eval_panel.addWidget(self.failure_grid)
         self.overview=QualityOverview();analysis.addWidget(self.overview);self.overview.selected.connect(self.select_episode);self.scatter=self.overview.scatter
         self.actions=ReviewPlot('actions');self.actions.setMinimumHeight(175);analysis.addWidget(self.actions)
         self.metrics=QLabel('기록되지 않은 EEF·Task·기하 오차는 추정하지 않습니다.');self.metrics.setWordWrap(True);analysis.addWidget(self.metrics)
@@ -147,23 +183,143 @@ class CurationPage(QWidget):
         total=len(self.rows);included=sum(self.table.item(i,0).checkState()==Qt.CheckState.Checked for i in range(total));shown=sum(not self.episode_list.item(i).isHidden()for i in range(total))
         self.selection_count.setText(f'전체 {total}개 중 {included}개 포함 · 제외 {total-included} · 표시 {shown}')
 
+    def edit_manual_label(self):
+        index = self.table.currentRow()
+        if self.busy or self.dirty or not 0 <= index < len(self.rows):
+            self.state.setText('Episode를 선택하고 미저장 편집을 먼저 저장하세요.')
+            return
+        row = self.rows[index]
+        previous = row.get('manual_label') or {}
+        position = previous.get('initial_position') or {}
+        dialog = QDialog(self)
+        dialog.setWindowTitle('실물 수동 판정')
+        form = QFormLayout(dialog)
+        choice = QComboBox()
+        for title, value in [('판정 해제', None), ('성공', 'success'), ('집기 실패', 'grasp_failure'),
+                             ('이동 중 떨어짐', 'drop_failure'), ('배치 실패', 'place_failure'), ('기타 실패', 'other')]:
+            choice.addItem(title, value)
+        choice.setCurrentIndex(choice.findData(previous.get('outcome')))
+        note = QPlainTextEdit(previous.get('note', ''))
+        object_id = QLineEdit(position.get('object_id', ''))
+        frame = QLineEdit(position.get('frame', ''))
+        xy = QLineEdit(', '.join(map(str, position.get('xy_m', ()))))
+        form.addRow('판정', choice)
+        form.addRow('메모', note)
+        form.addRow('물체 ID (선택)', object_id)
+        form.addRow('Scene 좌표계 ID (선택)', frame)
+        form.addRow('실측 X, Y (m, 선택)', xy)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        verdict = choice.currentData()
+        initial = None
+        if verdict is not None and any(box.text().strip() for box in (object_id, frame, xy)):
+            try:
+                coordinates = [float(value.strip()) for value in xy.text().split(',')]
+            except ValueError:
+                self.state.setText('실측 좌표를 X, Y 형식으로 입력하세요.')
+                return
+            initial = dict(object_id=object_id.text().strip(), frame=frame.text().strip(), xy_m=coordinates,
+                           scene_manifest_sha256=self.eval_scene_sha, source='operator_measured')
+        self.perform('manual_eval_label', run=self.original_source, workspace=str(self.workspace), episode_id=row['episode_id'],
+                     outcome=verdict, note=note.toPlainText(), initial_position=initial,
+                     expected_version=self.manual_label_version)
+
+    def read_failure_grid(self):
+        if not self.source or self.busy:
+            return
+        self.perform('eval_grid', source=self.source, workspace=str(self.workspace),
+                     object_id=self.eval_object.currentText(), frame=self.eval_frame.currentText())
+
+    def show_failure_grid(self, grid):
+        self.eval_grid = grid
+        for widget, values, selected in ((self.eval_object, grid['objects'], grid['object_id']),
+                                         (self.eval_frame, grid['frames'], grid['frame'])):
+            widget.blockSignals(True)
+            widget.clear()
+            widget.addItems(values)
+            widget.setCurrentText(selected)
+            widget.blockSignals(False)
+        cells = grid['cells']
+        self.failure_grid.clear()
+        self.failure_grid.setRowCount(len(cells))
+        self.failure_grid.setColumnCount(len(cells))
+        self.failure_grid.setHorizontalHeaderLabels([f'X {x:.3f}' for x in grid['x_edges'][:-1]])
+        self.failure_grid.setVerticalHeaderLabels([f'Y {y:.3f}' for y in grid['y_edges'][:-1]])
+        for y, row in enumerate(cells):
+            for x, cell in enumerate(row):
+                rate = cell['failure_rate']
+                item = QTableWidgetItem('—' if rate is None else f"{cell['failures']}/{cell['scored']}")
+                item.setToolTip(f"실패/채점 · 방문 {cell['visits']} · " +
+                                ', '.join(f'{reason} {count}' for reason, count in cell['failure_reasons'].items()))
+                if rate is not None:
+                    item.setBackground(QColor.fromHsvF((1 - rate) * .34, .62, .45))
+                self.failure_grid.setItem(y, x, item)
+        self.eval_note.setText(f"실패/채점 · 성공 {grid['successes']} · 실패 {grid['failures']} · 미채점 {grid['unscored']} · "
+                               f"위치 없음 {grid['missing_position']} · 미저장 시도 {grid['unrecorded_attempts']}")
+        self.update_draft_button()
+
+    def update_draft_button(self, *_):
+        y, x = self.failure_grid.currentRow(), self.failure_grid.currentColumn()
+        grid = self.eval_grid
+        self.draft_button.setEnabled(bool(grid and y >= 0 and x >= 0 and grid['cells'][y][x]['failures']
+                                          and self.eval_object.currentText() == grid['object_id']
+                                          and self.eval_frame.currentText() == grid['frame']))
+
+    def save_datagen_draft(self):
+        if self.busy or not self.draft_button.isEnabled():
+            return
+        template, _ = QFileDialog.getOpenFileName(self, 'Datagen 템플릿 선택', str(self.workspace), 'YAML (*.yaml *.yml)')
+        if not template:
+            return
+        destination, _ = QFileDialog.getSaveFileName(self, '새 Datagen 초안 저장', str(Path(template).parent / 'targeted.yaml'),
+                                                     'YAML (*.yaml)')
+        if destination:
+            grid = self.eval_grid
+            self.perform('target_datagen_draft', workspace=str(self.workspace), source=self.source,
+                         template=template, destination=destination, task_modules=self.task_modules,
+                         object_id=grid['object_id'], frame=grid['frame'], bounds_m=grid['bounds_m'],
+                         bins=len(grid['cells']), cell=[self.failure_grid.currentRow(), self.failure_grid.currentColumn()],
+                         radius_m=self.eval_radius.value())
+
     def show_evaluation_summary(self, summary):
+        self.eval_stage = summary['stage'] if summary else None
+        self.manual_button.setVisible(self.eval_stage == 'real_evaluation' and not self.source_only)
+        self.eval_toggle.setVisible(bool(summary) and not self.source_only)
+        self.eval_grid = None
+        self.eval_object.clear()
+        self.eval_frame.clear()
+        self.failure_grid.setRowCount(0)
+        self.eval_note.clear()
+        self.update_draft_button()
         self.filter.blockSignals(True)
         while self.filter.count() > 7:
             self.filter.removeItem(self.filter.count() - 1)
         self.filter.setCurrentIndex(0)
         if summary:
-            reason_counts = summary['failure_reasons']
+            manual = summary.get('manual')
+            reason_counts = {**summary['failure_reasons'], **(manual['failure_reasons'] if manual else {})}
             for reason in sorted(reason_counts):
                 self.filter.addItem('실패 사유 · ' + reason, reason)
             rate = summary['success_rate']
             score = f'{rate:.1%}' if rate is not None else '판정 미기록'
+            rate_caption = '' if manual is not None else f' · 성공률 {score}'
             policy = summary.get('policy_checkpoint') or summary.get('policy_checkpoint_step') or '미기록'
             text = (f"[{EVAL_LABELS[summary['stage']]}] {summary.get('engine') or '—'} · 시도 {summary['attempts']} · "
-                    f"성공 {summary['successes']} · 실패 {summary['failures']} · 취소 {summary['cancelled']} · 성공률 {score}\n"
+                    f"성공 {summary['successes']} · 실패 {summary['failures']} · 취소 {summary['cancelled']}{rate_caption}\n"
                     f"정책 {summary.get('policy_type') or ''} {policy}")
             if summary['unscored']:
                 text += f" · 판정 미기록 {summary['unscored']}"
+            if manual is not None:
+                text += f"\n수동 성공 {manual['successes']}/{manual['scored']} · 미채점 {manual['unscored']}"
+                if manual['success_rate'] is not None:
+                    text += f" · {manual['success_rate']:.1%}"
+                if manual['failure_reasons']:
+                    text += ' · ' + ' · '.join(f'{key} {value}' for key, value in sorted(manual['failure_reasons'].items()))
+            reason_counts = summary['failure_reasons']
             if reason_counts:
                 text += '\n실패 사유 · ' + ' · '.join(f'{key} {value}' for key, value in sorted(reason_counts.items()))
             if summary['unrecorded_attempts']:
@@ -373,7 +529,10 @@ class CurationPage(QWidget):
             self.quality_button.setEnabled(True)
             self.datasets.show_original(result['original']);self.revisions.set_source(self.original_source,self.revision_record,result['revisions'])
             self.rows=result['inspection']['episodes'];self.overview.set_rows(self.rows,result.get('task_objects',()));self.loading=True;self.table.setRowCount(len(self.rows))
-            self.show_evaluation_summary(result['inspection'].get('evaluation'))
+            inspection = result['inspection']
+            self.manual_label_version = inspection.get('manual_label_version', 0)
+            self.eval_scene_sha = (inspection.get('evaluation') or {}).get('scene_manifest_sha256')
+            self.show_evaluation_summary(inspection.get('evaluation'))
             try:
                 for i,row in enumerate(self.rows):
                     check=QTableWidgetItem();check.setFlags(Qt.ItemFlag.ItemIsEnabled|(Qt.ItemFlag.ItemIsUserCheckable if not self.source_only else Qt.ItemFlag(0)));check.setCheckState(Qt.CheckState.Checked if row['included']else Qt.CheckState.Unchecked);self.table.setItem(i,0,check)
@@ -395,6 +554,12 @@ class CurationPage(QWidget):
                 self.selection_changed()
             warnings=sum(bool(row.get('quality',{}).get('flags'))for row in self.rows)
             self.state.setText(f'{len(self.rows)} Episode · 확인 필요 {warnings} · 주의 표시는 자동 제외가 아닙니다.'+(' · '+self.load_notice if self.load_notice else''))
+        elif self.operation == 'eval_grid':
+            self.show_failure_grid(result)
+        elif self.operation == 'manual_eval_label':
+            self.load_source(self.source, notice='수동 판정을 저장했습니다.')
+        elif self.operation == 'target_datagen_draft':
+            self.state.setText('검증된 Datagen 초안 · ' + result['path'])
         elif self.operation=='split':
             self.loading=True
             for role,ids in result['splits'].items():

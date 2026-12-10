@@ -170,3 +170,31 @@ def test_isaac_vector_uses_the_urdf_bound_to_the_running_environment(tmp_path,mo
         evaluation.rollout_vector(plan,owner,env,SimpleNamespace(model_sha256='model'),(),
                                   {'episodes':0},events=lambda _:None,commands=lambda:())
     assert used==[bound,bound]
+
+
+def test_eval_heatmap_uses_scene_relative_initial_pose_without_second_origin_subtraction(tmp_path):
+    from robot_learning_workbench.data.placement_coverage import read_eval_starts
+    from robot_learning_workbench.data.recording import add_initial
+    from scene_contract.package import SceneIdentity
+    from dataclasses import asdict
+    from test_native_dataset import episode
+
+    identity = SceneIdentity('project', 'revision', 'a' * 64)
+    world_from_paper = [[0., -1., 0., .2], [1., 0., 0., .3], [0., 0., 1., 0.], [0., 0., 0., 1.]]
+    scene = NS(identity=identity, scene={'objects': {'cube': {}}, 'frames': {
+        'world': {'parent': None, 'state': 'reference', 'T_parent_from_frame': np.eye(4).tolist()},
+        'paper': {'parent': 'world', 'state': 'reference', 'T_parent_from_frame': world_from_paper}}})
+    execution = {'stage': 'simulation_evaluation', 'engine': 'isaac', 'seed': 42, 'scene_identity': asdict(identity)}
+    with n.NativeRun(tmp_path / 'eval', execution) as run:
+        segment = run.segment('evaluation-1')
+        claim = run.claim_attempt(segment)
+        record = episode()
+        add_initial(record, {'rigid_object': {'cube': {'root_pose': [[.18, .31, .01, 1., 0., 0., 0.]]}}})
+        segment.write_episode(record, episode_id='one', metadata={
+            'initial_frame': 'scene_world', 'engine_env_origin': [5., 10., 0.],
+            'success': False, 'failure_reason': 'drop_failure'})
+        segment.record_attempt(claim, status='failure', episode_id='one')
+        segment.commit()
+    starts = read_eval_starts(run.root, scene, object_id='cube', frame='paper')
+    np.testing.assert_allclose(starts['rows'][0]['xy_m'], [.01, .02])
+    assert starts['rows'][0]['outcome'] == 'drop_failure'

@@ -5,6 +5,88 @@ from tempfile import TemporaryDirectory
 from .native import NativeRun, atomic_json, native_api, plain
 
 
+MANUAL_OUTCOMES = ('success', 'grasp_failure', 'drop_failure', 'place_failure', 'other')
+
+
+def _manual_label(outcome, note, position, scene_identity):
+    import math
+
+    if outcome not in MANUAL_OUTCOMES or not isinstance(note, str):
+        raise ValueError('Invalid manual outcome or note')
+    label = {'outcome': outcome, 'note': note}
+    if position is not None:
+        if not isinstance(position, dict) or set(position) != {
+            'object_id', 'frame', 'xy_m', 'scene_manifest_sha256', 'source'
+        }:
+            raise ValueError('Initial position requires object, frame, XY, Scene SHA and source')
+        xy = position['xy_m']
+        scene_sha = (scene_identity or {}).get('manifest_sha256')
+        if (not scene_sha or position['scene_manifest_sha256'] != scene_sha
+                or position['source'] != 'operator_measured'
+                or any(not isinstance(position[key], str) or not position[key].strip() for key in ('object_id', 'frame'))
+                or not isinstance(xy, (tuple, list)) or len(xy) != 2
+                or not all(type(value) in (int, float) and math.isfinite(value) for value in xy)):
+            raise ValueError('Expected measured XY in the recorded Scene frame and metres')
+        label['initial_position'] = {**position, 'xy_m': list(xy)}
+    return label
+
+
+def read_manual_labels(run):
+    """Read the sidecar against the exact original Native catalog."""
+    from dataclasses import asdict
+    from .native import Catalog, load_catalog, read_json
+
+    catalog = run if isinstance(run, Catalog) else load_catalog(run)
+    if catalog.kind != 'native' or catalog.execution.get('stage') != 'real_evaluation':
+        raise ValueError('Manual labels require an original Real Eval run')
+    path = catalog.root / 'manual-labels.json'
+    identity = asdict(catalog.identity)
+    if not path.exists():
+        return dict(schema_version=1, dataset_identity=identity, version=0, episodes={})
+    doc = read_json(path)
+    if (not isinstance(doc, dict) or doc.get('schema_version') != 1 or doc.get('dataset_identity') != identity
+            or type(doc.get('version')) is not int or doc['version'] < 1 or not isinstance(doc.get('episodes'), dict)):
+        raise ValueError('Manual label sidecar schema or Native dataset identity mismatch')
+    valid_ids = {ep.episode_id for ep in catalog.episodes}
+    for episode_id, row in doc['episodes'].items():
+        if episode_id not in valid_ids or not isinstance(row, dict):
+            raise ValueError('Manual label references an unknown episode')
+        _manual_label(row.get('outcome'), row.get('note'), row.get('initial_position'),
+                      catalog.execution.get('scene_identity'))
+    return doc
+
+
+def save_manual_label(run, episode_id, *, outcome, note='', initial_position=None, expected_version):
+    """Serialize writers using the run directory itself and atomically publish the sidecar."""
+    import fcntl
+    import os
+    from .native import load_catalog
+
+    root = Path(run).resolve()
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        catalog = load_catalog(root)
+        current = read_manual_labels(catalog)
+        if type(expected_version) is not int or expected_version != current['version']:
+            raise ValueError('Manual label version changed. Reload the run before saving.')
+        if episode_id not in {ep.episode_id for ep in catalog.episodes}:
+            raise ValueError('Manual label requires a saved episode from this run')
+        labels = current['episodes']
+        if outcome is None:
+            if episode_id not in labels:
+                return current
+            del labels[episode_id]
+        else:
+            labels[episode_id] = _manual_label(outcome, note, initial_position,
+                                              catalog.execution.get('scene_identity'))
+        current['version'] += 1
+        atomic_json(root / 'manual-labels.json', current)
+        return current
+    finally:
+        os.close(fd)
+
+
 class RealEvaluationRecording:
     def __init__(self, plan):
         self.plan = plan

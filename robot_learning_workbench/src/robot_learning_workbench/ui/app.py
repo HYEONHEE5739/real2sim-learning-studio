@@ -27,7 +27,7 @@ class Window(QMainWindow):
         central=QWidget();self.setCentralWidget(central);layout=QVBoxLayout(central);layout.setContentsMargins(8,4,8,4);layout.setSpacing(4)
         self.safety=QLabel();self.safety.setObjectName('safetyBanner');self.safety.setWordWrap(True);layout.addWidget(self.safety)
         self.tabs=LiveSessionTabs();self.tabs.setObjectName('studioTabs');layout.addWidget(self.tabs,1)
-        self.curation=CurationPage(backend_python,self.workspace,self)
+        self.curation=CurationPage(backend_python,self.workspace,self,task_modules=modules)
         self.workflows={stage:WorkflowPage(stage,backend_python,modules,self)for stage in ('annotation','datagen','train','simulation_evaluation','offline_validation','hub_download','hub_upload','real_evaluation')}
         self.source=SourcePage(backend_python,modules,self.workspace,self);self.workflows['source']=self.source
         from .session_page import CapturePage

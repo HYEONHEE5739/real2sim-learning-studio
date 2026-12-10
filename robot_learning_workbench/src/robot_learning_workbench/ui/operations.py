@@ -6,7 +6,7 @@ import sys
 
 _READ_ONLY = {
     'capture_comparisons', 'catalog', 'curation_datasets', 'curation_editor', 'curation_revisions',
-    'episode_plot', 'frame', 'hardware_result', 'pipeline_dataset', 'pipeline_scenes',
+    'episode_plot', 'eval_grid', 'frame', 'hardware_result', 'pipeline_dataset', 'pipeline_scenes',
     'policy_catalog', 'positions', 'precision_profile', 'quality_report', 'refit_captures',
     'device_configurations', 'session_devices', 'session_execution_scenes', 'session_project', 'session_real_setup',
     'source_scenes',
@@ -181,6 +181,19 @@ def episode_plot(source: str, selection_id: str) -> dict:
     return project(source,selection_id)
 
 
+def _evaluation_scene(workspace, catalog):
+    from dataclasses import asdict
+    from ..scene_preparation import catalog_projects, registered_scene
+
+    identity = catalog.execution.get('scene_identity') or {}
+    for project in catalog_projects(workspace):
+        if project.info['id'] == identity.get('scene_id'):
+            scene, settings = registered_scene(project, identity.get('revision'))
+            if asdict(scene.identity) == identity:
+                return scene, settings['scene']
+    raise ValueError('The exact registered Scene used for this evaluation is unavailable')
+
+
 def execute(request: dict) -> dict:
     """Explicit existing function calls, not an extensible operation registry."""
     op=request['operation'];args=request.get('arguments',{})
@@ -273,6 +286,36 @@ def execute(request: dict) -> dict:
         needs_tasks=bool(doc.spec.objects or doc.spec.functions)
         handle=start(StartRequest(args['request_id'],doc.path,doc.sha256,doc.spec.stage,output,modules if needs_tasks else None,file_sha256(modules) if needs_tasks else None,ready['prepared_sha256']))
         return {'run_id':handle.run_id,'request_id':handle.request_id,'run_dir':str(handle.run_dir),'output_path':str(output)}
+    if op == 'manual_eval_label':
+        from ..data.real_evaluation import save_manual_label
+
+        workspace = args.get('workspace')
+        if workspace is not None and args.get('initial_position') is not None:
+            from ..data.native import load_catalog
+
+            scene, _ = _evaluation_scene(workspace, load_catalog(args['run']))
+            position = args['initial_position']
+            if position['object_id'] not in scene.scene['objects'] or position['frame'] not in scene.scene['frames']:
+                raise ValueError('Select an object and coordinate frame from the recorded Scene')
+        return save_manual_label(**{key: value for key, value in args.items() if key != 'workspace'})
+    if op in ('eval_grid', 'target_datagen_draft'):
+        from ..data.native import load_catalog, task_object_ids
+        from ..data.placement_coverage import outcome_grid, read_eval_starts, save_target_drafts
+
+        catalog = load_catalog(args['source'])
+        scene, scene_path = _evaluation_scene(args['workspace'], catalog)
+        object_ids = list(task_object_ids(catalog.execution)) or [
+            name for name, spec in scene.scene['objects'].items() if spec['role'] == 'task_object'
+        ]
+        if not object_ids:
+            raise ValueError('The evaluation has no Scene task objects')
+        if op == 'target_datagen_draft':
+            return save_target_drafts(scene=scene_path, **{key: value for key, value in args.items() if key != 'workspace'})
+        object_id = args.get('object_id') or object_ids[0]
+        frame = args.get('frame') or 'world'
+        starts = read_eval_starts(catalog, scene, object_id=object_id, frame=frame)
+        grid = outcome_grid(starts.pop('rows'), bins=args.get('bins', 8))
+        return {**starts, **grid, 'objects': object_ids, 'frames': sorted(scene.scene['frames'])}
     if op=='curation_datasets':
         from ..data.curation import discover_datasets
         return {'datasets':discover_datasets(args['workspace'])}
