@@ -39,6 +39,10 @@ from robot_learning_workbench.commands import command_channels
 from robot_learning_workbench.data.publication import publish_generation
 from robot_learning_workbench.data import validation, quality, lerobot
 from robot_learning_workbench.learning import validate
+from robot_learning_workbench.learning.policy import reset_inference
+from robot_learning_workbench.robot import live, supervised
+from robot_learning_workbench.recipe import STAGE_SPECS
+assert len(STAGE_SPECS) == 20
 from robot_learning_workbench.tasks.evaluation import evaluation_result
 from robot_learning_workbench.cli import main
 try:

@@ -121,6 +121,15 @@ def _resume_config_matches(old,new,*,resolved=None,checkpoint=None):
     return canonical==_training_config(right,features=True)
 
 
+def reset_inference(policy, pre, post):
+    """Clear queued actions and any stateful processor steps at a rollout boundary."""
+    policy.reset()
+    for processor in (pre, post):
+        reset = getattr(processor, 'reset', None)
+        if callable(reset):
+            reset()
+
+
 def action_queue_depth(policy: object) -> int | None:
     """Known official ACT/SmolVLA/Diffusion queues; unknown is not empty."""
     queue=getattr(policy,'_action_queue',None)

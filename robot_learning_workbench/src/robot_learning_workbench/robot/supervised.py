@@ -387,6 +387,14 @@ class Teleoperation:
             ) from error
 
 
+class PolicyFeedbackExpired(TimeoutError):
+    """The pre-write guard rejected one goal while retaining the verified hold."""
+
+    def __init__(self, message, diagnostic):
+        super().__init__(message)
+        self.diagnostic = diagnostic
+
+
 class PolicyActuation:
     """Write preflighted raw goals with the existing read-only SDK connection."""
 
@@ -410,6 +418,10 @@ class PolicyActuation:
     def send(self, target, measured, guard):
         try:
             return self._send(target, measured, guard)
+        except PolicyFeedbackExpired:
+            # Every guard runs before its write. An activation already in
+            # progress can only have written and verified the current hold.
+            raise
         except BaseException:
             self.stop()
             raise
@@ -459,12 +471,26 @@ class PolicyActuation:
             ):
                 raise ValueError('Policy needs known torque state and position mode on every motor')
             present = dict(follower.last_raw)
-            if bus.sync_read('Present_Position', normalize=False) != present:
-                raise ValueError('Follower moved during policy activation')
+            latest = bus.sync_read('Present_Position', normalize=False)
+            if set(latest) != set(JOINTS) or set(present) != set(JOINTS) or any(
+                    type(latest[name]) is not int or type(present[name]) is not int for name in JOINTS):
+                raise ValueError('Invalid six-axis Present_Position during policy activation')
+            movement = {name: latest[name] - present[name] for name in JOINTS
+                        if abs(latest[name] - present[name]) > 3}
+            if movement:
+                details = ', '.join(f'{name} {delta:+d} raw counts' for name, delta in movement.items())
+                raise ValueError('Follower moved during policy activation · ' + details)
+            entries = follower.precision_mapper.profile['joints']
+            hold = np.array([joint_angle(entries[name], latest[name]) for name in JOINTS])
+            if (any(not bus.calibration[name].range_min <= latest[name] <= bus.calibration[name].range_max
+                    for name in JOINTS)
+                    or not np.isfinite(hold).all()
+                    or np.any((hold < low) | (hold > high) | (np.abs(hold - measured) > tracking))):
+                raise ValueError('Latest Follower hold is outside the safe command range')
             guard()
             follower._begin_supervised_motion()
-            bus.sync_write('Goal_Position', present, normalize=False, num_retry=0)
-            if bus.sync_read('Goal_Position', normalize=False) != present:
+            bus.sync_write('Goal_Position', latest, normalize=False, num_retry=0)
+            if bus.sync_read('Goal_Position', normalize=False) != latest:
                 raise ValueError('Policy hold target readback differs')
             initialize = [n for n in JOINTS if not torque[n]]
             if initialize:
@@ -473,6 +499,8 @@ class PolicyActuation:
                 if bus.sync_read('Torque_Enable', normalize=False) != dict.fromkeys(JOINTS, 1):
                     raise ValueError('Policy torque activation readback differs')
             self.active = True
+            self.previous = hold
+            raw, encoded = latest, hold
         guard()
         try:
             bus.sync_write('Goal_Position', raw, normalize=False, num_retry=0)
