@@ -48,6 +48,10 @@ class CurationPage(QWidget):
         self.manual_button.clicked.connect(self.edit_manual_label)
         self.manual_button.hide()
         header.addWidget(self.manual_button)
+        self.promote_button = QPushButton('학습용 회차 내보내기')
+        self.promote_button.clicked.connect(lambda: self.perform('real_export_candidates', source=self.original_source))
+        self.promote_button.hide()
+        header.addWidget(self.promote_button)
         layout.addWidget(self.evaluation_summary)
         self.page_scroll=QScrollArea();self.page_scroll.setWidgetResizable(True);layout.addWidget(self.page_scroll,1);content=QWidget();page=QVBoxLayout(content);page.setContentsMargins(0,0,0,0);page.setSpacing(10);self.page_scroll.setWidget(content)
         self.splitter=QSplitter();self.splitter.setMinimumHeight(380);page.addWidget(self.splitter,1)
@@ -183,6 +187,37 @@ class CurationPage(QWidget):
         total=len(self.rows);included=sum(self.table.item(i,0).checkState()==Qt.CheckState.Checked for i in range(total));shown=sum(not self.episode_list.item(i).isHidden()for i in range(total))
         self.selection_count.setText(f'전체 {total}개 중 {included}개 포함 · 제외 {total-included} · 표시 {shown}')
 
+    def select_export_rounds(self, result):
+        dialog = QDialog(self)
+        dialog.setWindowTitle('학습용으로 내보낼 실물 회차 선택')
+        layout = QVBoxLayout(dialog)
+        choices = QListWidget()
+        layout.addWidget(choices)
+        for row in result['episodes']:
+            caption = row['reason'] or row['outcome'] or '미채점'
+            item = QListWidgetItem(row['episode_id'] + ' · ' + caption, choices)
+            item.setData(Qt.ItemDataRole.UserRole, row['episode_id'])
+            if row['reason']:
+                item.setFlags(Qt.ItemFlag.NoItemFlags)
+            else:
+                item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                item.setCheckState(Qt.CheckState.Unchecked)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        selected = [choices.item(i).data(Qt.ItemDataRole.UserRole) for i in range(choices.count())
+                    if choices.item(i).checkState() == Qt.CheckState.Checked]
+        if not selected:
+            self.state.setText('내보낼 회차를 선택하세요.')
+            return
+        output, _ = QFileDialog.getSaveFileName(self, '새 LeRobot Dataset 폴더 이름', str(self.workspace / 'dataset'))
+        if output:
+            self.perform('export_real_eval', source=self.original_source, output=output, episode_ids=selected,
+                         expected_identity=result['identity'], expected_label_version=result['label_version'])
+
     def edit_manual_label(self):
         index = self.table.currentRow()
         if self.busy or self.dirty or not 0 <= index < len(self.rows):
@@ -287,6 +322,7 @@ class CurationPage(QWidget):
 
     def show_evaluation_summary(self, summary):
         self.eval_stage = summary['stage'] if summary else None
+        self.promote_button.setVisible(self.eval_stage == 'real_evaluation' and not self.source_only)
         self.manual_button.setVisible(self.eval_stage == 'real_evaluation' and not self.source_only)
         self.eval_toggle.setVisible(bool(summary) and not self.source_only)
         self.eval_grid = None
@@ -554,6 +590,10 @@ class CurationPage(QWidget):
                 self.selection_changed()
             warnings=sum(bool(row.get('quality',{}).get('flags'))for row in self.rows)
             self.state.setText(f'{len(self.rows)} Episode · 확인 필요 {warnings} · 주의 표시는 자동 제외가 아닙니다.'+(' · '+self.load_notice if self.load_notice else''))
+        elif self.operation == 'real_export_candidates':
+            self.select_export_rounds(result)
+        elif self.operation == 'export_real_eval':
+            self.state.setText('학습용 데이터셋 저장 완료 · ' + result['path'])
         elif self.operation == 'eval_grid':
             self.show_failure_grid(result)
         elif self.operation == 'manual_eval_label':

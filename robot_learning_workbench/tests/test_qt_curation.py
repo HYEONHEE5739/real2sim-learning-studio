@@ -263,11 +263,10 @@ p.select_episode(1);wait(lambda:p.last_review.get('selection_id')=='no-wrist')
 assert p.images['wrist'].pixmap().isNull(),'Previous Episode camera leaked into current playback'
 assert '기록된 영상 없음'in p.images['wrist'].text()
 assert p.reader.process.processId()==pid
-p.hide();app.processEvents();assert not p.reader.process.processId()
+p.hide();wait(lambda:not p.reader.process.processId())
 p.show();wait(lambda:not p.plot_busy and bool(p.reader.process.processId())and p.last_review.get('selection_id')=='no-wrist')
-p.close();app.processEvents()
-assert not p.preview_directory.exists()
-assert not p.reader.process.processId()
+p.close()
+wait(lambda:not p.reader.process.processId() and not p.preview_directory.exists())
 '''
     result=subprocess.run([UI,'-B','-c',code,sys.executable,str(workspace)],env=dict(os.environ,QT_QPA_PLATFORM='offscreen'),capture_output=True,text=True,timeout=50)
     assert result.returncode==0,result.stdout+result.stderr
@@ -519,7 +518,7 @@ QFileDialog.getExistingDirectory=lambda *args:str(root/'exports')
 p.export()
 assert calls[-1][0]=='materialize' and 'split'not in calls[-1][1]
 assert calls[-1][1]['source']==str(first)
-p.close();app.processEvents();assert not p.preview_directory.exists()
+p.close();wait(lambda:not p.preview_directory.exists())
 '''
     result=subprocess.run([UI,'-B','-c',code,sys.executable,str(workspace)],env=dict(os.environ,QT_QPA_PLATFORM='offscreen'),capture_output=True,text=True,timeout=110)
     assert result.returncode==0,result.stdout+result.stderr
@@ -650,3 +649,24 @@ p.preview_tabs.setCurrentIndex(1);app.processEvents()
 p.close();app.processEvents()
 '''.replace('BACKEND_PYTHON',sys.executable),tmp_path)
     assert n.file_sha256(n.load_catalog(owner.root).episodes[0].file)==before
+
+
+def test_real_export_controls_only_on_real_eval(tmp_path):
+    from test_qt_shell import qt
+    qt("""
+from PyQt6.QtWidgets import QApplication
+from robot_learning_workbench.ui.curation import CurationPage
+from robot_learning_workbench.ui.jobs import BackendJob
+from pathlib import Path
+import sys
+app = QApplication([])
+BackendJob.start = lambda *args, **kwargs: None
+page = CurationPage('/no/worker', Path(sys.argv[1]))
+assert page.promote_button.isHidden()
+summary = dict(stage='real_evaluation', failure_reasons={}, success_rate=None, attempts=1,
+               successes=0, failures=0, cancelled=0, unscored=0, unrecorded_attempts=0)
+page.show_evaluation_summary(summary)
+assert not page.promote_button.isHidden()
+page.show_evaluation_summary(None)
+assert page.promote_button.isHidden()
+""", tmp_path)

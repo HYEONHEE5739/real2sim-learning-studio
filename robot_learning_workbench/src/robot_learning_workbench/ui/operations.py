@@ -9,7 +9,7 @@ _READ_ONLY = {
     'episode_plot', 'eval_grid', 'frame', 'hardware_result', 'pipeline_dataset', 'pipeline_scenes',
     'policy_catalog', 'positions', 'precision_profile', 'quality_report', 'refit_captures',
     'device_configurations', 'session_devices', 'session_execution_scenes', 'session_project', 'session_real_setup',
-    'source_scenes',
+    'source_scenes', 'real_export_candidates',
 }
 
 def read_only_operation(operation, arguments):
@@ -286,6 +286,12 @@ def execute(request: dict) -> dict:
         needs_tasks=bool(doc.spec.objects or doc.spec.functions)
         handle=start(StartRequest(args['request_id'],doc.path,doc.sha256,doc.spec.stage,output,modules if needs_tasks else None,file_sha256(modules) if needs_tasks else None,ready['prepared_sha256']))
         return {'run_id':handle.run_id,'request_id':handle.request_id,'run_dir':str(handle.run_dir),'output_path':str(output)}
+    if op == 'real_export_candidates':
+        from ..data.curation import real_eval_export_candidates
+        return real_eval_export_candidates(**args)
+    if op == 'export_real_eval':
+        from ..data.lerobot import export_real_eval_episodes
+        return {'path': str(export_real_eval_episodes(**args))}
     if op == 'manual_eval_label':
         from ..data.real_evaluation import save_manual_label
 
