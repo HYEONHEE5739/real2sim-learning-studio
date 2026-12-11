@@ -40,7 +40,9 @@ def discover_datasets(workspace):
                            episodes=len(catalog.episodes),frames=sum((e.num_frames if e.stop is None else e.stop)-e.start for e in catalog.episodes),readable=True)
             except FileNotFoundError:
                 continue
-            except Exception as error:row['error']=str(error)
+            except Exception as error:
+                row['error']=str(error)
+                row['availability']='partial' if getattr(error, 'code', None) == 'DATA_PARTIAL' else 'unreadable'
             rows.append(row)
     return sorted(rows,key=lambda r:(not(r['readable']and r['episodes']),-r['modified_ns'],r['path']))
 
@@ -119,9 +121,17 @@ def load_curation(path,*,expected=None,relocations=None,_seen=None):
     source=(path.parent/document['source']['path']).resolve()
     source=Path(resolved.get(str(source),source)).resolve()
     identity=DatasetIdentity(**document['source']['identity'])
+    if not source.exists():
+        raise DataError('CURATION_SOURCE_MISSING', 'source', f'원본 누락 · {source}')
     try:
         parent=load_curation(source,expected=identity,relocations=resolved,_seen=seen) if source.is_file() else load_catalog(source,expected=identity)
-    except (OSError,ValueError) as exc:raise DataError('CURATION_SOURCE_INVALID',str(source),'source moved/deleted/changed; explicit identity-checked relocation required') from exc
+    except (OSError, ValueError) as exc:
+        if getattr(exc, 'code', None) == 'CURATION_SOURCE_MISSING':
+            raise
+        if getattr(exc, 'code', None) in ('DATA_MISSING', 'DATA_PARTIAL'):
+            raise DataError('CURATION_SOURCE_MISSING', 'source', f'원본 누락 · {source} · {exc}') from exc
+        raise DataError('CURATION_SOURCE_INVALID', str(source),
+                        'source moved/deleted/changed; explicit identity-checked relocation required') from exc
     by_id={e.selection_id or e.episode_id:e for e in parent.episodes};episodes=[];selected=set()
     for row in document['selections']:
         if not isinstance(row,dict) or set(row)!={'selection_id','episode_id','start','stop'} or not isinstance(row['selection_id'],str):raise DataError('CURATION_INVALID','selections','Invalid saved selection row')

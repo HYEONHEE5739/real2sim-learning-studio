@@ -277,10 +277,13 @@ def execution_scenes(workspace, *, mode='pose', project_path=None):
     import time
 
     begin = time.monotonic_ns()
-    projects = (
-        catalog_projects(workspace) if project_path is None
-        else (Project(project_path, read_only=True),)
-    )
+    if project_path is None:
+        projects = catalog_projects(workspace)
+    else:
+        try:
+            projects = (Project(project_path, read_only=True),)
+        except FileNotFoundError:
+            projects = ()
     rows = []
     for project in projects:
         for record in catalog_rows(project.info, 'execution_packages'):
@@ -360,6 +363,8 @@ def registered_scene(project, revision=None, *, engine=None):
     scene = (project.root / record['path'] / 'scene.json').resolve()
     if not scene.is_relative_to(project.root):
         raise ValueError('Scene 실행 자산은 선택 Project 내부에 있어야 합니다.')
+    if not scene.is_file():
+        raise FileNotFoundError(f'등록된 Scene 패키지 누락 · {scene}')
     identity = SceneIdentity(record['scene_id'], record['revision'], record['manifest_sha256'])
     package = load_scene(scene, expected=identity, check_evidence=False)
     if engine is None:

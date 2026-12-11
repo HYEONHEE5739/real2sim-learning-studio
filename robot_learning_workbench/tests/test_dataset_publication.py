@@ -1560,3 +1560,37 @@ def test_execute_promotion_only_trims_unsent_edges():
         validate_training_targets([[np.nan]*6], lambda row: row)
     with pytest.raises(ValueError):
         validate_training_targets([[0]*6], lambda row: row[:4])
+
+
+def test_deleted_parquet_is_reported_and_blocks_training_inspection(library, tmp_path):
+    workspace, paths = library
+    root = paths['lerobot']
+    shard = next((root / 'data').rglob('*.parquet'))
+    shard.unlink()
+    with pytest.raises(native.DataError, match='부분 삭제') as raised:
+        lerobot.lerobot_catalog(root)
+    assert shard.relative_to(root).as_posix() in str(raised.value)
+    rows = {row['path']: row for row in curation.discover_datasets(workspace)}
+    assert rows[str(root)]['availability'] == 'partial'
+    assert rows[str(paths['source'])]['readable']
+    assert not shard.exists()
+
+
+def test_missing_parent_revision_remains_readable_and_child_dataset_is_independent(library, tmp_path):
+    from robot_learning_workbench.data.revisions import editor_catalog
+
+    workspace, paths = library
+    source = paths['source']
+    revision = workspace / 'curation' / 'selection.json'
+    curation.save_curation(revision, source)
+    child_identity = native.load_catalog(paths['lerobot']).identity
+    shutil.rmtree(source)
+    before = revision.read_bytes()
+    result = editor_catalog(workspace, revision)
+    assert result['source_missing'].startswith('source: 원본 누락')
+    assert result['saved_selections'] == 1
+    with pytest.raises(native.DataError, match='원본 누락'):
+        lerobot.materialize(revision, tmp_path / 'blocked', task='pick')
+    assert native.load_catalog(paths['lerobot']).identity == child_identity
+    assert revision.read_bytes() == before
+    assert not source.exists()

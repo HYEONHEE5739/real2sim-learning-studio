@@ -83,6 +83,8 @@ def open_native(episode):
 
 def load_catalog(path,*,expected=None):
     root=Path(path).resolve()
+    if not root.exists():
+        raise DataError('DATA_MISSING', 'dataset', f'데이터 경로 누락 · {root}')
     if root.is_file():
         from .curation import load_curation
         return load_curation(root,expected=expected)
@@ -92,10 +94,39 @@ def load_catalog(path,*,expected=None):
     return _load_native_catalog(root, expected=expected)
 
 
+def _check_published_segments(root, record):
+    """Use the existing run record to distinguish publication from allocation."""
+    segments = root / 'segments'
+    missing = []
+    if not segments.is_dir():
+        missing.append('segments/')
+    else:
+        published = record.get('published_segments', ())
+        if not isinstance(published, (list, tuple)) or any(not isinstance(name, str) for name in published):
+            raise DataError('DATA_INVALID', 'published_segments', f'게시 목록을 읽을 수 없습니다 · {root}')
+        folders = {folder for folder in segments.iterdir() if folder.is_dir()}
+        folders.update(_path(segments, name) for name in published)
+        for folder in sorted(folders):
+            missing.extend(f'segments/{folder.name}/{name}' for name in ('segment.json.gz', 'data.hdf5')
+                           if not (folder / name).is_file())
+    if missing:
+        raise DataError('DATA_PARTIAL', 'dataset', f"부분 삭제 · {root} · {', '.join(missing)}")
+
+
+def _record_identity(record):
+    return {key: value for key, value in record.items() if key not in ('closed', 'published_segments')}
+
+
 def _load_native_catalog(root, *, expected=None, on_segment=None):
+    if not (root/'run.json').is_file():
+        raise DataError('DATA_MISSING', 'dataset', f'실행 메타데이터 누락 · {root / "run.json"}')
     record=read_json(root/'run.json')
     if record.get('kind')!='native_run' or record.get('schema_version')!=1:raise DataError('SCHEMA_UNSUPPORTED','run','Native run required')
-    metadata=read_json(_path(root,record['metadata_file']))
+    _check_published_segments(root, record)
+    metadata_path = _path(root, record['metadata_file'])
+    if not metadata_path.is_file():
+        raise DataError('DATA_PARTIAL', 'dataset', f'부분 삭제 · {metadata_path}')
+    metadata=read_json(metadata_path)
     rows=[];metas=[];seen=set()
     producer_identities={semantic_identity(record['execution'])}
     for previous in record.get('execution_history',[]):
@@ -117,11 +148,11 @@ def _load_native_catalog(root, *, expected=None, on_segment=None):
                 media={camera:{**info,'path':str(_path(folder,info['path']))} for camera,info in item['media'].items()}
                 for info in media.values():
                     p=Path(info['path'])
-                    if not p.is_file() or p.stat().st_size!=info['size_bytes']:raise DataError('DATA_MISSING',str(p),'media missing/size changed')
+                    if not p.is_file() or p.stat().st_size!=info['size_bytes']:raise DataError('DATA_PARTIAL' if not p.is_file() else 'DATA_INCOMPLETE', str(p), '부분 삭제 또는 영상 크기 변경')
                 rows.append(NativeEpisode(item['episode_id'],folder/'data.hdf5',key,count,item['metadata'],media,root))
         if on_segment is not None:
             on_segment(folder.name, meta)
-    identity=DatasetIdentity(record['dataset_id'],digest({'run':{k:v for k,v in record.items() if k!='closed'},'segments':metas,'metadata':metadata}))
+    identity=DatasetIdentity(record['dataset_id'],digest({'run':_record_identity(record),'segments':metas,'metadata':metadata}))
     if expected is not None and identity!=expected:raise DataError('INPUT_CHANGED',str(root),'Native metadata identity changed')
     return Catalog(root,identity,tuple(rows),record['execution'],metadata=metadata)
 
@@ -186,7 +217,7 @@ class _PublicationIndex:
     def __init__(self, record, metadata):
         self.dataset_id = record['dataset_id']
         prefix = (b'{"metadata":' + encoded(metadata)
-                  + b',"run":' + encoded({k:v for k,v in record.items() if k!='closed'})
+                  + b',"run":' + encoded(_record_identity(record))
                   + b',"segments":[')
         self.pending = {}
         self.hasher = hashlib.sha256(prefix)
@@ -288,6 +319,8 @@ class NativeRun:
                 row=read_json(path)
                 if row['attempt'] not in completed:row['state']='interrupted_unknown';atomic_json(path,row)
             self.metadata=catalog.metadata;self.record=read_json(self.root/'run.json')
+            self.record['published_segments'] = sorted(
+                folder.name for folder in (self.root/'segments').iterdir() if folder.is_dir())
             if semantic_identity(self.record['execution'])!=semantic_identity(self.execution):
                 self.record.setdefault('execution_history',[]).append(self.record['execution'])
             self.record['execution']=self.execution;self.record['closed']=False
@@ -419,7 +452,11 @@ class NativeSegment:
                 for info in row['media'].values():
                     with (self.folder/info['path']).open('rb') as f:os.fsync(f.fileno())
             _sync(self.folder)
-            target=_path(self.owner.root,self.claim['target']);os.rename(self.folder,target);_sync(target.parent)
+            target=_path(self.owner.root,self.claim['target'])
+            os.rename(self.folder,target)
+            self.owner.record.setdefault('published_segments', []).append(target.name)
+            atomic_json(self.owner.root / 'run.json', self.owner.record)
+            _sync(target.parent)
             self.published=True
             refs=tuple(NativeEpisode(row['episode_id'],target/'data.hdf5',key,row['num_frames'],row['metadata'],
                        {camera:{**info,'path':str(target/info['path'])} for camera,info in row['media'].items()},self.owner.root) for key,row in self.rows.items())
@@ -486,6 +523,9 @@ def _inactive(root):
 
 def history(root):
     root=Path(root);rows=[]
+    if not root.exists():
+        return rows  # Progress can be queried before collection starts.
+    _check_published_segments(root, read_json(root / 'run.json'))
     for path in sorted((root/'segments').glob('*/segment.json.gz')):rows.extend(read_json(path)['attempts'])
     rows.extend(_interrupted_attempts(root))
     numbers=[row['attempt'] for row in rows]
@@ -591,6 +631,7 @@ def resume_to(previous,output,execution,*,independent=False):
             run._ordinal=max((int(p.name.split('-')[0]) for p in (run.root/'segments').iterdir()),default=-1)+1
             run._episode_ordinal=len(catalog.episodes)
             run._episode_ids={ep.episode_id for ep in catalog.episodes}
+            run.record['published_segments'] = sorted(folder.name for folder in (run.root/'segments').iterdir() if folder.is_dir())
             run.record['parent']={'dataset_id':catalog.identity.dataset_id,'metadata_sha256':catalog.identity.metadata_sha256}
             atomic_json(run.root/'run.json',run.record)
             return run

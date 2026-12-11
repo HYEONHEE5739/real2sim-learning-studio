@@ -418,3 +418,14 @@ def test_exported_task_reads_owned_config_and_rejects_changed_bytes(task_scene):
     assert exported_task(package)==intent()
     config.write_text(yaml.safe_dump({'task':intent()|dict(target_id='other')}))
     with pytest.raises(ValueError,match='changed'):exported_task(package)
+
+
+def test_deleted_projects_are_omitted_from_explicit_and_workspace_scene_catalogs(tmp_path):
+    import shutil
+    from robot_learning_workbench.scene_preparation import execution_scenes
+
+    project = Project.create(tmp_path / 'scenes', 'missing')
+    shutil.rmtree(project.root)
+    assert execution_scenes(tmp_path, project_path=project.root)['scenes'] == []
+    assert execution_scenes(tmp_path)['scenes'] == []
+    assert not project.root.exists()

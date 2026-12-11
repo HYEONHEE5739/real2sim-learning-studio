@@ -34,13 +34,38 @@ def _pinned():
     if version('lerobot')!='0.4.1':raise DataError('VERSION_UNSUPPORTED','lerobot','pinned explicit converter requires 0.4.1')
 
 
-def lerobot_catalog(root,*,expected=None):
-    _pinned();root=Path(root).resolve()
-    if _publication_pending(root):raise DataError('DATA_INCOMPLETE',str(root),'Dataset publication is incomplete; staging is diagnostic evidence only')
-    if not list((root/'meta/episodes').glob('*/*.parquet')) or not (root/'meta/tasks.parquet').is_file():raise DataError('DATA_INCOMPLETE',str(root),'finalized official Metadata required; no implicit Hub fallback')
+def local_lerobot_metadata(root):
+    """Use the pinned official loader without its constructor's Hub fallback."""
     from lerobot.datasets.lerobot_dataset import LeRobotDatasetMetadata
-    meta=LeRobotDatasetMetadata('workbench/native',root=root)
+
+    meta = LeRobotDatasetMetadata.__new__(LeRobotDatasetMetadata)
+    meta.root, meta.repo_id = Path(root), 'workbench/native'
+    meta.writer = None
+    try:
+        meta.load_metadata()
+    except FileNotFoundError as error:
+        raise DataError('DATA_PARTIAL', 'dataset', f'부분 삭제 · {meta.root} · {error.filename or error}') from error
+    return meta
+
+
+def lerobot_catalog(root,*,expected=None):
+    root=Path(root).resolve()
+    if not (root/'meta/info.json').is_file():
+        raise DataError('DATA_MISSING', 'dataset', f'공식 메타데이터 누락 · {root / "meta/info.json"}')
+    _pinned()
+    if _publication_pending(root):raise DataError('DATA_INCOMPLETE',str(root),'Dataset publication is incomplete; staging is diagnostic evidence only')
+    if not list((root/'meta/episodes').glob('*/*.parquet')) or not (root/'meta/tasks.parquet').is_file():raise DataError('DATA_PARTIAL', 'dataset', f'부분 삭제 · {root} · meta/episodes 또는 meta/tasks.parquet 누락')
+    meta=local_lerobot_metadata(root)
+    if len(meta.episodes) != meta.total_episodes:
+        raise DataError('DATA_PARTIAL', 'dataset', f'부분 삭제 · 메타데이터 에피소드 수 불일치 · {root / "meta/episodes"}')
     rows=[meta.episodes[i] for i in range(meta.total_episodes)]
+    shards = set()
+    for index in range(len(rows)):
+        shards.add(meta.get_data_file_path(index))
+        shards.update(meta.get_video_file_path(index, key) for key in meta.video_keys)
+    missing = [str(path) for path in sorted(shards) if not (root / path).is_file()]
+    if missing:
+        raise DataError('DATA_PARTIAL', 'dataset', f"부분 삭제 · {root} · {', '.join(missing)}")
     provenance=read_json(root/'workbench.json') if (root/'workbench.json').is_file() else {}
     identity=DatasetIdentity(provenance.get('dataset_id','lerobot:'+digest({'features':meta.features,'version':meta.info['codebase_version']})),digest({'info':meta.info,'episodes':rows,'provenance':provenance}))
     if expected is not None and identity!=expected:raise DataError('INPUT_CHANGED',str(root),'official Native Metadata changed')

@@ -149,10 +149,23 @@ def editor_catalog(workspace,path):
     """The active Revision is a Dataset containing only its selected Episodes."""
     from .quality import motion_quality
     from .lerobot import recorded_task
-    selected=curation._catalog(path)
+    try:
+        selected=curation._catalog(path)
+    except DataError as error:
+        if error.code != 'CURATION_SOURCE_MISSING':
+            raise
+        path = Path(path).resolve()
+        document = read_json(path)
+        meta = _metadata(document)
+        return dict(path=str(path), kind='curated', source_missing=str(error),
+                    saved_selections=len(document['selections']),
+                    revision=dict(path=str(path), name=meta.get('name', path.stem), number=meta.get('number')))
     inspection=curation.inspect_dataset(selected);quality=motion_quality(selected)
     for row in inspection['episodes']:
         row.update(included=True,edit_range=row['selection_range'],edit_split=row['split']or'',quality=quality[row['selection_id']])
     descriptions=list(dict.fromkeys(recorded_task(selected,ep)for ep in selected.episodes))
+    payloads = sorted({str(ep.file) for ep in selected.episodes}
+                      | {info['path'] for ep in selected.episodes for info in ep.media.values()})
     return dict(**revision_choices(workspace,selected),kind=selected.kind,inspection=inspection,task_descriptions=descriptions,
+                payloads=payloads,
                 active_objects=selected.execution.get('active_objects',[]),task_objects=list(task_object_ids(selected.execution)))

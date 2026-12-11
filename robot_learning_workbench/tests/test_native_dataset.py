@@ -547,3 +547,28 @@ def test_completed_failure_episode_resumes_but_unknown_and_changed_policy_do_not
 # Names used by fixtures imported from the original sections.
 native_crash_episode = episode
 native_crash_execution = execution
+
+
+def test_deleted_published_segment_is_distinct_from_unfinished_attempt(tmp_path):
+    import shutil
+
+    root = tmp_path / 'collection'
+    with n.NativeRun(root, execution()) as owner:
+        segment = owner.segment('published')
+        claim = owner.claim_attempt(segment)
+        segment.write_episode(episode(), episode_id='good')
+        segment.record_attempt(claim, status='success', episode_id='good')
+        published = segment.commit().path
+        unknown = owner.segment('unfinished')
+        owner.claim_attempt(unknown)
+        unknown.abort()
+        assert len(n.load_catalog(root).episodes) == 1
+    shutil.rmtree(published)
+    for query in (n.load_catalog, n.history):
+        with pytest.raises(n.DataError, match='부분 삭제') as raised:
+            query(root)
+        assert raised.value.code == 'DATA_PARTIAL'
+        assert published.name in str(raised.value)
+    with pytest.raises(n.DataError, match='부분 삭제'):
+        n.NativeRun(root, execution(), append=True)
+    assert not published.exists()
