@@ -908,3 +908,174 @@ def audit_external_dataset(root, *, target_views=('side', 'wrist')) -> dict:
     result['observed']['license_source'] = license_source
     return {**result, 'dataset': str(root), 'evidence_sources': list(dict.fromkeys(sources)),
             'sample': {key: sample.get(key) for key in ('episode_index', 'frames')}}
+
+
+def export_real_eval_episodes(source, output, *, episode_ids, expected_identity, expected_label_version):
+    """Explicitly promote operator-selected execute episodes. Pin labels until publication."""
+    import fcntl
+    from .curation import real_eval_export_candidates
+    from .native import _inactive
+
+    _pinned()
+    root, output = Path(source).resolve(), Path(output).resolve()
+    if root.is_relative_to(output) or output.is_relative_to(root):
+        raise ValueError('Select a separate, new output directory')
+    if not episode_ids or len(set(episode_ids)) != len(episode_ids):
+        raise ValueError('Choose distinct execute episodes')
+    with _inactive(root):
+        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH)
+            candidates = real_eval_export_candidates(root)
+            if (candidates['identity'] != expected_identity or type(expected_label_version) is not int
+                    or candidates['label_version'] != expected_label_version):
+                raise ValueError('Evaluation or labels changed; reload the selection')
+            ranges = {row['episode_id']: row['frame_range'] for row in candidates['episodes'] if not row['reason']}
+            if not set(episode_ids) <= ranges.keys():
+                raise ValueError('Selection includes an ineligible Real Eval episode')
+            catalog = load_catalog(root)
+            selected = [(ep, ranges[ep.episode_id]) for ep in catalog.episodes if ep.episode_id in episode_ids]
+            return _publish_execute_dataset(catalog, output, selected, expected_label_version)
+        finally:
+            os.close(fd)
+
+
+def _publish_execute_dataset(catalog, output, selected, label_version):
+    from hashlib import sha256
+    from lerobot.datasets.compute_stats import compute_episode_stats
+    from lerobot.datasets.lerobot_dataset import LeRobotDataset
+    from lerobot.datasets.utils import write_info
+    from .native import file_sha256
+    from .recording import policy_joint_contract
+    from .video import AsyncVideoWriter
+
+    views = ('side', 'wrist')
+    contract = selected[0][0].metadata['training_promotion']['control_contract']
+    if (any(contract.get(k) != v for k, v in policy_joint_contract().items()) or
+            contract.get('control_hz') != 30 or set(contract.get('cameras', {})) != set(views)):
+        raise ValueError('Validated six-axis, two-camera policy contract required')
+    features = {key: dict(dtype='float64', shape=(6,), names=contract['joint_order'])
+                for key in ('observation.state', 'action')}
+    for key, dtype in (('source.timestamp', 'float64'), ('source.frame_index', 'int64'),
+                       ('source.episode_id', 'string'), ('source.dataset_id', 'string'), ('source.episode_uid', 'string')):
+        features[key] = dict(dtype=dtype, shape=(1,), names=None)
+    for view in views:
+        features['observation.images.' + view] = dict(dtype='video', shape=(480, 640, 3),
+                                                       names=['height', 'width', 'channels'])
+    ds = create_staging(output, features=features, fps=30)
+    hashes = {view: [] for view in views}
+    identity = asdict(catalog.identity)
+    selections = []
+    try:
+        for index, (ep, (start, stop)) in enumerate(selected):
+            promotion = ep.metadata['training_promotion']
+            if promotion['control_contract'] != contract:
+                raise ValueError('Selected episodes used different policy contracts')
+            frames = stop - start
+            task = _task_text(catalog, ep, None, True)
+            origin = dict(dataset=identity, episode_id=ep.episode_id)
+            uid = digest({'dataset': identity['dataset_id'], 'episode': ep.episode_id})
+            selections.append(dict(**origin, start=start, stop=stop))
+            ds.meta.save_episode_tasks([task])
+            with episode_group(ep) as group:
+                def field(key):
+                    return np.asarray(group[key][start:stop])
+                state = field('obs/evaluation/policy_observation_rad')
+                action = field('obs/evaluation/sent_target_sim_rad')
+                encoded = field('obs/evaluation/encoded_follower_target_rad')
+                if (not field('obs/evaluation/sent_target_sim_rad_available').all() or
+                        any(a.shape != (frames, 6) or not np.isfinite(a).all() for a in (state, action, encoded))):
+                    raise ValueError('Incomplete or nonfinite policy-coordinate rows')
+                signals = np.stack((state, encoded, action), axis=1)
+                if digest(signals.tolist()) != promotion['signals_sha256']:
+                    raise ValueError('Policy state or delivered target changed since recording')
+                timestamps = field('obs/timestamp').reshape(-1)
+                if not np.isfinite(timestamps).all() or np.any(np.diff(timestamps) <= 0):
+                    raise ValueError('Invalid measured episode clock')
+            payload = {'observation.state': state, 'action': action,
+                       'source.timestamp': timestamps, 'source.frame_index': np.arange(start, stop),
+                       'source.episode_id': np.repeat(ep.episode_id, frames),
+                       'source.dataset_id': np.repeat(identity['dataset_id'], frames),
+                       'source.episode_uid': np.repeat(uid, frames),
+                       'timestamp': np.arange(frames) / 30., 'frame_index': np.arange(frames),
+                       'index': np.arange(ds.meta.total_frames, ds.meta.total_frames + frames),
+                       'episode_index': np.full(frames, index), 'task_index': np.full(frames, ds.meta.get_task_index(task))}
+            stats = compute_episode_stats(payload, {k: v for k, v in ds.features.items() if v['dtype'] != 'video'})
+            metadata = ds._save_episode_data(payload)
+            for view in views:
+                key = 'observation.images.' + view
+                media = promotion['media'][view]
+                source = ep.file.parent / ('policy-' + view + '.mp4')
+                if (source.is_symlink() or file_sha256(source) != media['sha256']
+                        or len(media['frame_sha256']) != ep.num_frames):
+                    raise ValueError('Rectified policy video identity mismatch')
+                chunk, file = divmod(index, ds.meta.chunks_size)
+                dest = ds.root / ds.meta.video_path.format(video_key=key, chunk_index=chunk, file_index=file)
+                if start == 0 and stop == ep.num_frames:
+                    share_file(source, dest, independent=True)
+                else:
+                    writer = AsyncVideoWriter(dest, codec='libx264rgb', crf=0)
+                    try:
+                        with av.open(str(source)) as container:
+                            for i, frame in enumerate(container.decode(video=0)):
+                                if i >= stop:
+                                    break
+                                if i >= start:
+                                    writer.write(frame.to_ndarray(format='rgb24'))
+                        writer.close()
+                    finally:
+                        if not writer._closed:
+                            writer.abort()
+                first, last, stats[key] = _video_window(dict(path=dest, fps=30, shape=(480, 640, 3)), 0, frames)
+                metadata.update({f'videos/{key}/chunk_index': chunk, f'videos/{key}/file_index': file,
+                                 f'videos/{key}/from_timestamp': first, f'videos/{key}/to_timestamp': last})
+                hashes[view].extend(media['frame_sha256'][start:stop])
+                if index == 0:
+                    # LeRobot 0.4.1's metadata probe does not recognize planar
+                    # GBR (the lossless H.264 RGB pixel format). Describe the
+                    # actual stream with the same v3 keys, then verify its decoder.
+                    with av.open(str(dest)) as container:
+                        stream = container.streams.video[0]
+                        ds.meta.info['features'][key]['info'] = {
+                            'video.height': stream.height, 'video.width': stream.width,
+                            'video.codec': stream.codec.canonical_name, 'video.pix_fmt': stream.pix_fmt,
+                            'video.is_depth_map': False, 'video.fps': int(stream.base_rate),
+                            'video.channels': len(stream.format.components), 'has_audio': False}
+            metadata.update({'workbench/source_episode_id': ep.episode_id, 'workbench/source_original_episode_id': ep.episode_id,
+                             'workbench/source_dataset_id': identity['dataset_id'], 'workbench/source_engine': 'real',
+                             'workbench/source_parent_dataset_id': '', 'workbench/source_episode_uid': uid,
+                             'workbench/source_start': start, 'workbench/source_stop': stop,
+                             'workbench/source_lineage_json': json.dumps(origin), 'workbench/lineage_stage': 'learning_dataset'})
+            ds.meta.save_episode(index, frames, [task], stats, metadata)
+        # Weighted means in LeRobot 0.4.1 can round outside even a constant
+        # joint's exact range. Preserve the measured extrema and original rows.
+        from lerobot.datasets.utils import write_stats
+        for key in ('action', 'observation.state', *('observation.images.' + v for v in views)):
+            stats = ds.meta.stats[key]
+            mean = stats['mean']
+            bounded = np.clip(mean, stats['min'], stats['max'])
+            if not np.allclose(mean, bounded, rtol=1e-12, atol=1e-15):
+                raise ValueError('Inconsistent aggregate training statistics: ' + key)
+            stats['mean'] = bounded
+        write_stats(ds.meta.stats, ds.root)
+        write_info(ds.meta.info, ds.root)
+        atomic_json(ds.root / 'workbench.json', dict(schema_version=1, dataset_id=uuid.uuid4().hex,
+                    execution=dict(stage='learning_dataset', engine='real'), control_contract=contract,
+                    source_identity=identity, source_identities=[identity], source_lineage=selections,
+                    manual_label_version=label_version, source_locations=[dict(identity=identity, path=os.path.relpath(catalog.root, output))],
+                    semantics=dict(observation='policy_observation_rad', action='real_to_sim(encoded_follower_target_rad)',
+                                   images='rectified policy RGB')))
+        ds.finalize()
+        # Verify through the same official video decoder used for training before publishing.
+        check = LeRobotDataset('workbench/native', root=ds.root, video_backend='pyav')
+        if len(check) != len(hashes['side']):
+            raise ValueError('Official dataset length differs from selected frames')
+        for i in range(len(check)):
+            row = check[i]
+            for view in views:
+                rgb = row['observation.images.' + view].permute(1, 2, 0).mul(255).round().byte().numpy()
+                if sha256(rgb.tobytes()).hexdigest() != hashes[view][i]:
+                    raise ValueError(f'Official decoder RGB mismatch at frame {i} ({view})')
+        return publish(ds, output)
+    finally:
+        ds.finalize()

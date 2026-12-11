@@ -72,7 +72,8 @@ def test_saved_revision_rejects_unknown_split_and_empty_or_malformed_rows(source
         broken={**doc,key:value};path=tmp_path/(key+'.json');path.write_text(json.dumps(broken))
         with pytest.raises(n.DataError):c.load_curation(path)
 
-def test_split_algorithm_preserves_original_order_and_global_rng(source):
+def test_split_algorithm_preserves_original_order_and_global_rng(tmp_path):
+    source = dataset(tmp_path/'source', count=2)
     before=np.random.get_state();result=c.split_dataset(source,train_fraction=.5,seed=7)
     expected=np.random.default_rng(7).choice(['e0','e1'],1,replace=False).tolist()
     assert result['splits']['train']==expected
@@ -94,7 +95,8 @@ def test_position_distribution_uses_reference_scene_frame_and_selected_start(sou
     np.testing.assert_array_equal(result['points'][0]['xyz_m'],[0,8,0])
     assert result['points'][0]['original_frame']==2
 
-def test_split_seed_and_rule_survive_revision_reload(source,tmp_path):
+def test_split_seed_and_rule_survive_revision_reload(tmp_path):
+    source = dataset(tmp_path/'source', count=2)
     generated=c.split_dataset(source,seed=17,train_fraction=.5)
     v1=c.save_curation(tmp_path/'v1.json',source,splits=generated['splits'],split_provenance=generated)
     loaded=n.load_catalog(v1.root)
@@ -313,10 +315,10 @@ def test_trim_recomputes_metrics_against_the_original_quality_reference(tmp_path
 
 # Curation revisions
 
-def dataset(root,stage='source'):
+def dataset(root,stage='source', *, count=3):
     with native.NativeRun(root,execution(stage))as owner:
         segment=owner.segment('one')
-        for i in range(3):segment.write_episode(episode(6),episode_id='e'+str(i))
+        for i in range(count):segment.write_episode(episode(6),episode_id='e'+str(i))
         segment.commit()
     return native.load_catalog(root)
 
@@ -490,7 +492,7 @@ def test_review_scene_uses_all_parts_of_exported_compound_visual(tmp_path):
 
 @pytest.fixture
 def hundred(tmp_path):
-    with n.NativeRun(tmp_path/'source',execution()) as run:
+    with n.NativeRun(tmp_path/'source',execution('source')) as run:
         for batch in range(10):
             seg=run.segment('batch'+str(batch))
             for i in range(batch*10,(batch+1)*10):seg.write_episode(episode(5),episode_id=f'e{i}')

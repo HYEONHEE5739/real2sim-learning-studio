@@ -294,8 +294,8 @@ def test_review_frame_closes_partially_read_hdf5_and_video_generators(video_sour
     opened = []
     for name in ('_chunks', '_video_frames'):
         original = getattr(c, name)
-        def remember(*args, original=original):
-            stream = original(*args)
+        def remember(*args, original=original, **kwargs):
+            stream = original(*args, **kwargs)
             opened.append(stream)
             return stream
         monkeypatch.setattr(c, name, remember)
@@ -1088,7 +1088,7 @@ def test_materialize_accepts_reordered_cameras_and_equivalent_rate_metadata(tmp_
 # Native lerobot
 
 def test_exact_train_val_and_frame_range_through_official_factory(tmp_path):
-    with n.NativeRun(tmp_path/'source',execution()) as run:
+    with n.NativeRun(tmp_path/'source',execution('source')) as run:
         seg=run.segment('source')
         for i in range(6):seg.write_episode(episode(5),episode_id=f'e{i}')
         seg.commit()
@@ -1547,3 +1547,16 @@ def test_mix_materializes_side_video_with_aligned_saturation_fragments(tmp_path)
     frame = c.review_frame(ds, ds.episodes[1].episode_id, 0, cameras=('side',))
     assert abs(frame['rgb']['side'].mean() - 125) < 10
     assert before == {p: n.file_sha256(p) for p in before}
+
+
+def test_execute_promotion_only_trims_unsent_edges():
+    from robot_learning_workbench.data.real_evaluation import promotion_frame_range, validate_training_targets
+
+    assert promotion_frame_range([False, True, True, False], [False, True, True, False]) == (1, 3)
+    for sent, available in (([True, False, True], [True]*3), ([True], [False]), ([False], [False])):
+        with pytest.raises(ValueError):
+            promotion_frame_range(sent, available)
+    with pytest.raises(ValueError):
+        validate_training_targets([[np.nan]*6], lambda row: row)
+    with pytest.raises(ValueError):
+        validate_training_targets([[0]*6], lambda row: row[:4])

@@ -419,11 +419,11 @@ def test_real_observe_policy_performs_official_path_but_never_sends(tmp_path,mon
     with pytest.raises(ValueError,match='Evaluation recordings'):
         materialize(p.output_path,tmp_path/'training')
 
-def test_observe_only_rejects_multiple_episodes_before_loading_policy(tmp_path,monkeypatch):
+def test_observe_only_rejects_zero_episodes_before_loading_policy(tmp_path,monkeypatch):
     from robot_learning_workbench import recipe
     monkeypatch.setattr(recipe,'verify_prepared_inputs',lambda _:None)
     monkeypatch.setattr(live,'policy_bundle',lambda _:pytest.fail('unsupported episodes reached policy preparation'))
-    plan=NS(stage='real_evaluation',effective_settings={'execution':{'mode':'observe_only','episodes':2}})
+    plan=NS(stage='real_evaluation',effective_settings={'execution':{'mode':'observe_only','episodes':0}})
     with pytest.raises(ValueError,match='episodes'):live.run(plan,events=lambda _:None,commands=lambda:())
 
 def test_real_observation_reports_actual_count_on_timeout(tmp_path,monkeypatch):
@@ -450,7 +450,7 @@ def test_real_observation_reports_actual_count_on_timeout(tmp_path,monkeypatch):
                                     'no_approval', 'rejected_approval', 'missing_p2', 'unsafe_feedback',
                                     'cancel_after_send', 'activation_ack_lost', 'hold_readback_lost',
                                     'cadence', 'expired_after_send', 'feedback_after_pacing',
-                                    'queued_frame_after_pacing', 'hung_inference', 'failure_unknown_stop'])
+                                    'queued_frame_after_pacing', 'hung_inference', 'failure_unknown_stop', 'rounds', 'cancel_between_rounds'])
 def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path, monkeypatch, outcome):
     from threading import Event, current_thread
     import time
@@ -579,8 +579,38 @@ def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path,
         monkeypatch.setattr(device, 'close', end_inference_after_robot_cleanup)
     monkeypatch.setattr(live, '_POLICY_APPROVAL_TIMEOUT_S', .02, raising=False)
     sent_approval = False
+    queued = []
+    def round_events(event):
+        from robot_learning_workbench.data.native import load_catalog
+        from robot_learning_workbench.data.real_evaluation import save_manual_label
+        payload = event['payload']
+        if event['kind'] == 'command_ack':
+            stop_acks.append(event)
+            if payload['command_id'] == 'save' and payload['status'] == 'completed':
+                assert [ep.episode_id for ep in load_catalog(plan.output_path).episodes] == ['real-evaluation-1']
+        if event['kind'] != 'status':
+            return
+        progress = payload['progress']
+        phase = progress['real_eval_state']
+        target = progress['target']
+        if phase == 'recording' and payload.get('tick') == 1 and progress['attempt'] <= 2:
+            kind = 'discard' if progress['attempt'] == 1 else 'save'
+            queued.append(dict(kind=kind, command_id=kind, episode_id=target))
+        elif phase == 'waiting':
+            with pytest.raises(ValueError, match='Finish'):
+                save_manual_label(plan.output_path, 'real-evaluation-1', outcome='success', expected_version=0)
+            if outcome == 'cancel_between_rounds' and progress['round'] == 2:
+                queued.append(dict(kind='cancel', command_id='finish'))
+            else:
+                queued.append(dict(kind='resume', command_id='resume-' + target, episode_id=target))
+        elif phase == 'approval':
+            queued.append(dict(kind='policy_approve', command_id='approve-' + target, episode_id=target,
+                               payload=dict(workspace_clear=True, emergency_stop_ready=True)))
+
     def commands():
         nonlocal sent_approval
+        if queued:
+            return [queued.pop(0)]
         if outcome != 'no_approval' and not sent_approval:
             sent_approval = True
             return [{'kind': 'policy_approve', 'command_id': 'approve',
@@ -598,6 +628,34 @@ def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path,
                                   'inference_timeout_s': .1 if outcome == 'cadence' else .05}},
               resolved_inputs={'device_command_calibration': {'value': 'cmd'},
                                'device_observation_calibration': {'value': 'obs'}}, input_documents={})
+    if outcome in ('rounds', 'cancel_between_rounds'):
+        raw_images = {}
+        for i, view in enumerate(('side', 'wrist')):
+            image = np.zeros((480, 640, 3), np.uint8)
+            image[:, :320] = [17 + i, 203 - i, 151]
+            image[100:300, 380:550] = [211, 79 + i, 67]
+            raw_images[view] = image
+
+        class PatternCamera(Camera):
+            def __init__(self, view):
+                self.view = view
+
+            def nearest(self, *args):
+                return {**super().nearest(*args), 'rgb': raw_images[self.view]}
+
+        monkeypatch.setattr(live, 'open_inputs', lambda _: (device, {v: PatternCamera(v) for v in raw_images}))
+        monkeypatch.setattr('real2sim_builder.cameras.rectify_rgb',
+                            lambda image, grid, **kw: np.ascontiguousarray(image[:, ::-1]))
+        from robot_learning_workbench.data.recording import policy_joint_contract
+        contract = dict(schema_version=1, scene_identity={'manifest_sha256': 'a'*64},
+                        robot_model_sha256='b'*64, calibration_sha256='c'*64,
+                        policy_tensor_dtype='float32', control_hz=30, pose_frame='robot_base',
+                        cameras={n: dict(color='rgb', shape=[480, 640, 3], fps=30) for n in ('side', 'wrist')},
+                        **policy_joint_contract())
+        bundle = live.policy_bundle(plan)
+        monkeypatch.setattr(live, 'policy_bundle', lambda _: (*bundle[:-1], contract))
+        plan.effective_settings['execution'].update(episodes=2, max_frames=3,
+                                                    task_instruction='Pick the red block')
     try:
         if outcome == 'stale':
             original = Camera.nearest
@@ -622,9 +680,10 @@ def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path,
             with pytest.raises(live.DeviceError, match='Stop hold readback lost'):
                 live.run(plan, events=stop_acks.append, commands=commands)
         else:
-            result = live.run(plan, events=lambda row: stop_acks.append(row) if row['kind']=='command_ack' else None,
+            result = live.run(plan, events=round_events if outcome in ('rounds', 'cancel_between_rounds') else
+                              lambda row: stop_acks.append(row) if row['kind']=='command_ack' else None,
                               commands=commands)
-            assert result.status == ('cancelled' if outcome in ('cancel', 'active_cancel', 'cancel_after_send', 'hung_inference')
+            assert result.status == ('cancelled' if outcome in ('cancel', 'active_cancel', 'cancel_after_send', 'hung_inference', 'cancel_between_rounds')
                                      else 'completed')
             if outcome == 'hung_inference':
                 assert ('disconnect', False) in trace
@@ -635,6 +694,42 @@ def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path,
         if outcome == 'hung_inference' and inference_workers:
             inference_workers[0].join(timeout=1.)
     report = json.loads((plan.output_path/'hardware-report.json').read_text())
+    if outcome == 'cancel_between_rounds':
+        from robot_learning_workbench.data.native import load_catalog
+        assert result.completed_episodes == report['completed_episodes'] == 1
+        assert [e.episode_id for e in load_catalog(plan.output_path).episodes] == ['real-evaluation-1']
+        assert report['requested_episodes'] == 2
+        return
+    if outcome == 'rounds':
+        from robot_learning_workbench.data.curation import real_eval_export_candidates
+        from robot_learning_workbench.data.lerobot import export_real_eval_episodes
+        from robot_learning_workbench.data.native import load_catalog, read_array
+        from robot_learning_workbench.learning.validate import inspect_dataloader
+        import pyarrow.parquet as pq
+
+        choices = real_eval_export_candidates(plan.output_path)
+        ids = [row['episode_id'] for row in choices['episodes']]
+        assert ids == ['real-evaluation-1', 'real-evaluation-2']
+        assert [row['frame_range'] for row in choices['episodes']] == [(0, 2), (0, 3)]
+        assert len(policy_resets) == 4 and report['stop_verified']
+        assert result.completed_episodes == 2
+        dataset = export_real_eval_episodes(plan.output_path, tmp_path/'learning', episode_ids=ids,
+                                            expected_identity=choices['identity'], expected_label_version=0)
+        from lerobot.datasets.lerobot_dataset import LeRobotDataset
+        official = LeRobotDataset('workbench/native', root=dataset, video_backend='pyav')
+        for view, raw in raw_images.items():
+            rgb = official[0]['observation.images.' + view].permute(1, 2, 0).mul(255).round().byte().numpy()
+            np.testing.assert_array_equal(rgb, raw[:, ::-1])
+        data = pq.read_table(next((dataset/'data').rglob('*.parquet')))
+        reference = np.concatenate([read_array(ep, 'obs/evaluation/encoded_follower_target_rad')
+                                    for ep in load_catalog(plan.output_path).episodes])
+        np.testing.assert_allclose(data['action'].to_pylist(), reference + .25)
+        inspected = inspect_dataloader(dataset, chunk_size=3, samples=5, batch_size=2)
+        assert inspected['status'] != 'ERROR', inspected
+        assert not inspected['alignment']['mismatches']
+        assert any(any(row['action_is_pad']) for row in inspected['alignment']['pad_checks'])
+        assert {'observation.images.' + n for n in ('side', 'wrist')} <= inspected['features']['loader'].keys()
+        return
     if outcome in ('cancel', 'timeout', 'active_cancel'):
         assert inference_done.is_set() and not inference_workers[-1].is_alive()
         assert policy_resets == [False, True]
@@ -1277,3 +1372,39 @@ def test_offline_real_policy_creates_review_only_native_catalog(tmp_path, monkey
         review.close()
     with pytest.raises(ValueError, match='Evaluation recordings'):
         materialize(output, tmp_path/'train')
+
+
+def test_real_eval_hold_readback_with_continued_movement_blocks_next_round(monkeypatch):
+    stamps = iter(range(100))
+    device = NS(precision_mapper=None, last_raw={}, motor_specs={},
+                read=lambda: ({}, {'end': {'monotonic_ns': next(stamps)}}))
+    session = NS(execute=True, report={'command_sent': True}, device=device,
+                 stop_actuation=lambda: {'state': 'held', 'errors': []})
+    monkeypatch.setattr(live.time, 'sleep', lambda delay: None)
+    monkeypatch.setattr(live, 'observed_positions', lambda *args, **kwargs: dict.fromkeys(JOINTS, next(stamps)*.01))
+    with pytest.raises(live.DeviceError, match='not stationary'):
+        live._LiveSession._confirm_rest(session)
+    assert 'stop_verified' not in session.report
+
+
+def test_promotion_queue_overflow_does_not_interrupt_basic_recording(tmp_path, monkeypatch):
+    from robot_learning_workbench.data import video
+    from robot_learning_workbench.data.real_evaluation import RealEvaluationRecording
+    from robot_learning_workbench.data.native import load_catalog
+    from robot_learning_workbench.data.curation import real_eval_export_candidates
+    record = RealEvaluationRecording(NS(output_path=tmp_path/'run', effective_settings={'execution': {}}))
+    original = video.AsyncVideoWriter.offer
+    monkeypatch.setattr(video.AsyncVideoWriter, 'offer',
+                        lambda self, image: False if self.codec == 'libx264rgb' else original(self, image))
+    images = {k: np.zeros((480, 640, 3), np.uint8) for k in ('side', 'wrist')}
+    try:
+        record.offer_policy_rgb(images)
+        record.add(dict(timestamp_ns=1, q_measured=[0.]*6, policy_action_model_rad=[.2]*6,
+                        policy_observation_model_rad=[.1]*6, command_sent=True, encoded_follower_target_rad=[.1]*6),
+                   images)
+        assert record.commit_episode(dict(mode='execute', status='EXECUTION_COMPLETED')) == 1
+    finally:
+        record.close()
+    catalog = load_catalog(record.plan.output_path)
+    assert set(catalog.episodes[0].media) == {'side', 'wrist'}
+    assert real_eval_export_candidates(catalog.root)['episodes'][0]['reason'] == 'Corrected RGB queue full'

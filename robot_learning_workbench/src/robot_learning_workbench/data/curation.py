@@ -433,3 +433,32 @@ def revision_history(source):
                          frames=sum((e.num_frames if e.stop is None else e.stop)-e.start for e in catalog.episodes)))
         if catalog.kind!='curated':return rows
         catalog=_parent(catalog)
+
+
+def real_eval_export_candidates(source):
+    """List original rounds that have a contiguous, recorded execute interval."""
+    from .native import read_array
+    from dataclasses import asdict
+    from .real_evaluation import promotion_frame_range, read_manual_labels, require_closed_evaluation
+
+    catalog = load_catalog(source)
+    require_closed_evaluation(catalog.root)
+    labels = read_manual_labels(catalog)
+    rows = []
+    for ep in catalog.episodes:
+        record = ep.metadata
+        promotion = record.get('training_promotion') or {}
+        interval, reason = None, None
+        if record.get('execution_mode') != 'execute' or record.get('status') != 'unscored':
+            reason = 'Only completed execute episodes can be exported'
+        elif promotion.get('error') or not promotion.get('media'):
+            reason = promotion.get('error', 'No lossless policy RGB recording')
+        else:
+            try:
+                interval = promotion_frame_range(read_array(ep, 'obs/events/command_sent'),
+                                                read_array(ep, 'obs/evaluation/encoded_follower_target_rad_available'))
+            except ValueError as error:
+                reason = str(error)
+        rows.append(dict(episode_id=ep.episode_id, reason=reason, frame_range=interval,
+                         outcome=labels['episodes'].get(ep.episode_id, {}).get('outcome')))
+    return dict(identity=asdict(catalog.identity), label_version=labels['version'], episodes=rows)
