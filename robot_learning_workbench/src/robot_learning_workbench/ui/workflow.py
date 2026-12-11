@@ -41,7 +41,10 @@ class WorkflowPage(QWidget):
         self.settings_scroll.setWidget(self.settings);self.splitter.addWidget(self.settings_scroll)
         self.splitter.setChildrenCollapsible(False);self.splitter.setStretchFactor(0,1);self.splitter.setStretchFactor(1,0);self.splitter.setSizes([850,240])
         if stage=='real_evaluation':
-            status=QLabel('현재 구현: 실제 관측 → Policy 추론. 자율 모터 Rollout은 연결되지 않았습니다.');status.setWordWrap(True);box.addWidget(status)
+            status = QLabel('observe_only로 정책 출력을 미리 봅니다. execute를 선택하고 시작 시 승인하면 실제 Follower가 움직입니다.')
+            status.setObjectName('safetyBanner')
+            status.setWordWrap(True)
+            box.addWidget(status)
         self.state=QLabel('입력을 선택하거나 Script를 불러오세요.');self.state.setWordWrap(True);self.state.setStyleSheet('background: transparent; padding: 6px;')
         self.action_card=QWidget();self.action_card.setObjectName('actionCard');actions=QHBoxLayout(self.action_card);actions.addWidget(self.state,1);box.addWidget(self.action_card)
         self.start_button=QPushButton({'annotation':'Annotation 시작','datagen':'데이터 생성 시작','train':'학습 시작','simulation_evaluation':'Sim 평가 시작','real_evaluation':'Policy 관측 시작','offline_validation':'Validation 시작','hub_download':'다운로드 시작','hub_upload':'업로드 시작'}[stage]);self.start_button.setObjectName('primaryAction')
@@ -93,11 +96,18 @@ class WorkflowPage(QWidget):
         self.exit_deadline=None
         self.settings.changed.connect(self.invalidate);self.settings.error.connect(self.show_error);self.settings.apply_requested.connect(self.apply_script)
         if stage=='train':
-            button=QPushButton('공식 Training JSON 편집');self.settings.layout().insertWidget(self.settings.layout().indexOf(self.settings.yaml_button),button)
+            button = QPushButton('학습 JSON 편집')
+            button.setToolTip('공식 Training JSON 편집')
+            button.setAccessibleName('공식 Training JSON 편집')
+            self.settings.add_tool(button)
             button.clicked.connect(self.edit_training_json)
         if self.stage_spec.hub_transfer:
             from .hub import HubActions
-            self.hub_actions=HubActions(self);self.settings.layout().insertWidget(self.settings.layout().indexOf(self.settings.yaml_button),self.hub_actions)
+            self.hub_actions = HubActions(self)
+            self.hub_actions.resolve_button.setObjectName('panelTool')
+            self.hub_actions.create_button.setObjectName('panelTool')
+            self.hub_actions.layout().setSpacing(self.settings.tools_grid.spacing())
+            self.settings.tools_grid.addWidget(self.hub_actions, self.settings.tools_grid.rowCount(), 0, 1, 2)
         self.buttons()
 
     def edit_training_json(self):

@@ -2,11 +2,16 @@
 from pathlib import Path
 import yaml
 from PyQt6.QtCore import Qt,pyqtSignal,QProcess
-from PyQt6.QtWidgets import QWidget,QVBoxLayout,QGridLayout,QLabel,QPushButton,QLineEdit,QFileDialog,QComboBox,QDialog
+from PyQt6.QtGui import QPalette
+from PyQt6.QtWidgets import (
+    QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QPushButton, QLineEdit,
+    QFileDialog, QComboBox, QDialog, QFrame, QSizePolicy, QStyle, QStyleOptionFrame, QStylePainter,
+)
 from .recipe_editor import RecipeEditorDialog
 from .pipeline_scripts import DEFAULT_DECISION_FUNCTIONS, default_script, rebase_paths, with_recipe_guide
 from .jobs import BackendJob
 from .view import update_scene_revisions
+from .theme import RECIPE_PANEL_STYLE
 from ..recipe_editing import declared_scene_selection
 from ..recipe import STAGE_SPECS
 
@@ -19,43 +24,235 @@ SELECTORS = {
     'offline_validation': ('dataset', 'policy'),
     'hub_download': (),
     'hub_upload': ('artifact',),
-    'real_evaluation': ('policy', 'scene', 'device_profile', 'calibration_profile', 'camera_config'),
+    'real_evaluation': ('scene', 'policy', 'device_profile', 'calibration_profile', 'camera_config'),
 }
 SCENE_STAGES = tuple(stage for stage in SELECTORS if STAGE_SPECS[stage].scene_binding)
 LABELS={'dataset':'입력 Dataset','training_config':'공식 Training JSON','policy':'Policy / Checkpoint','scene':'Scene Package (scene.json)',
-        'checkpoint':'Resume Checkpoint · 선택','artifact':'업로드할 Dataset / Policy',
+        'checkpoint':'Resume Checkpoint','artifact':'업로드할 Dataset / Policy',
         'device_profile':'Follower 장치 Profile','calibration_profile':'Precision Profile','camera_config':'Camera 설정'}
 
 
-class PipelineSettings(QWidget):
+_STATE_TEXT = {'missing': '● 미선택', 'ready': '✓', 'optional': '○ 선택'}
+
+
+def _set_input_state(widget, state):
+    if widget.property('inputState') != state:
+        widget.setProperty('inputState', state)
+        widget.style().unpolish(widget)
+        widget.style().polish(widget)
+        widget.update()
+
+
+class _SceneCombo(QComboBox):
+    """Elide the closed selector without changing the full item in the popup."""
+
+    def initStyleOption(self, option):
+        super().initStyleOption(option)
+        bounds = self.style().subControlRect(QStyle.ComplexControl.CC_ComboBox, option,
+                                             QStyle.SubControl.SC_ComboBoxEditField, self)
+        # The expanded list and the note already show the engine names.
+        value = self.currentData()
+        if value and option.currentText.startswith(value + ' · '):
+            option.currentText = value
+        option.currentText = self.fontMetrics().elidedText(
+            option.currentText, Qt.TextElideMode.ElideMiddle, max(0, bounds.width() - 4))
+
+
+class _SettingsText(QLineEdit):
+    """Show the start of long values at rest, retaining native text editing on focus."""
+
+    def paintEvent(self, event):
+        option = QStyleOptionFrame()
+        self.initStyleOption(option)
+        area = self.style().subElementRect(QStyle.SubElement.SE_LineEditContents, option, self)
+        area.adjust(2, 0, -2, 0)
+        value = self.text()
+        if self.hasFocus() or self.fontMetrics().horizontalAdvance(value) <= area.width():
+            super().paintEvent(event)
+            return
+        painter = QStylePainter(self)
+        painter.drawPrimitive(QStyle.PrimitiveElement.PE_PanelLineEdit, option)
+        value = self.fontMetrics().elidedText(value, Qt.TextElideMode.ElideRight, area.width())
+        painter.drawItemText(area, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                             self.palette(), self.isEnabled(), value, QPalette.ColorRole.Text)
+
+
+class _PathInput(QPushButton):
+    def __init__(self, title):
+        super().__init__()
+        self.title = title
+        self.detail = ''
+        self.caption = title
+        self.setAccessibleName(title)
+        self.setObjectName('pathInput')
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+
+    def show_value(self, value, *, required, base):
+        missing = bool(value and '://' not in value and not (base / value).exists())
+        state = 'missing' if missing or (required and not value) else 'ready' if value else 'optional'
+        _set_input_state(self, state)
+        marker = '● 경로 누락' if missing else _STATE_TEXT[state]
+        self.caption = f'{self.title}  {marker}'
+        self.detail = Path(value).name if value else ''
+        self.setToolTip(value or self.title)
+        self.setAccessibleDescription(f'{marker} {value}')
+        self._fit_text()
+
+    def _fit_text(self):
+        text = self.caption
+        if self.detail:
+            text += '\n' + self.fontMetrics().elidedText(
+                self.detail, Qt.TextElideMode.ElideMiddle, max(1, self.width() - 20))
+        self.setText(text)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit_text()
+
+
+class RecipeSettingsPanel(QWidget):
+    """Common visual hierarchy for the Source and workflow Recipe forms."""
+
+    def __init__(self, parent, *, script_placeholder):
+        super().__init__(parent)
+        self.setObjectName('recipePanel')
+        self.setStyleSheet(RECIPE_PANEL_STYLE)
+        box = QVBoxLayout(self)
+        box.setContentsMargins(10, 10, 10, 10)
+        box.setSpacing(5)
+        self._heading(box, 'Recipe')
+        self.load_button = QPushButton('Recipe 불러오기')
+        self.load_button.setObjectName('loadRecipe')
+        box.addWidget(self.load_button)
+        self.script_path = _SettingsText()
+        self.script_path.setObjectName('scriptName')
+        self.script_path.setAccessibleName('현재 Script')
+        self.script_path.setReadOnly(True)
+        self.script_path.setPlaceholderText(script_placeholder)
+        box.addWidget(self.script_path)
+
+        self._heading(box, '입력 항목')
+        self.inputs_box = QVBoxLayout()
+        self.inputs_box.setSpacing(4)
+        box.addLayout(self.inputs_box)
+        self._badges = {}
+        box.addStretch()
+        self._heading(box, '보조 도구')
+        self.tools_grid = QGridLayout()
+        self.tools_grid.setSpacing(4)
+        for column in range(2):
+            self.tools_grid.setColumnStretch(column, 1)
+        box.addLayout(self.tools_grid)
+        self.save_button = QPushButton('저장 및 적용')
+        self.save_button.setObjectName('primaryAction')
+        box.addWidget(self.save_button)
+
+    @staticmethod
+    def _heading(box, title):
+        row = QHBoxLayout()
+        label = QLabel(title)
+        label.setObjectName('settingsHeading')
+        rule = QFrame()
+        rule.setObjectName('settingsRule')
+        rule.setFixedHeight(1)
+        row.addWidget(label)
+        row.addWidget(rule, 1)
+        box.addLayout(row)
+
+    def add_tool(self, button):
+        button.setObjectName('panelTool')
+        row, column = divmod(self.tools_grid.count(), 2)
+        self.tools_grid.addWidget(button, row, column)
+
+    def field_heading(self, title, widget):
+        row = QHBoxLayout()
+        label = QLabel(title)
+        label.setObjectName('fieldTitle')
+        label.setBuddy(widget)
+        row.addWidget(label, 1)
+        badge = QLabel()
+        badge.setObjectName('fieldState')
+        self._badges[widget] = badge
+        row.addWidget(badge)
+        self.inputs_box.addLayout(row)
+
+    def field_state(self, widget, state, caption=None):
+        badge = self._badges[widget]
+        badge.setText(caption or _STATE_TEXT[state])
+        _set_input_state(badge, state)
+        _set_input_state(widget, state)
+
+    def text_input(self, title):
+        field = _SettingsText()
+        field.setAccessibleName(title)
+        self.field_heading(title, field)
+        self.inputs_box.addWidget(field)
+        return field
+
+    def add_scene_inputs(self):
+        self.scene = _SceneCombo()
+        self.scene.setObjectName('scenePicker')
+        self.scene.setAccessibleName('Scene')
+        self.scene.addItem('Scene 선택', None)
+        self.field_heading('Scene', self.scene)
+        self.open_scene = QPushButton('폴더…')
+        self.open_scene.setObjectName('panelTool')
+        self.open_scene.setToolTip('등록된 Scene 대신 폴더 직접 선택')
+        row = QHBoxLayout()
+        row.setSpacing(4)
+        row.addWidget(self.scene, 1)
+        row.addWidget(self.open_scene)
+        self.inputs_box.addLayout(row)
+        self.revision = _SceneCombo()
+        self.revision.setAccessibleName('Scene 버전 (Revision)')
+        self.field_heading('Scene 버전 (Revision)', self.revision)
+        for combo in (self.scene, self.revision):
+            combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            combo.view().setMinimumWidth(400)
+        self.inputs_box.addWidget(self.revision)
+        self.revision_note = QLabel()
+        self.revision_note.setObjectName('revisionNote')
+        self.revision_note.setWordWrap(True)
+        self.inputs_box.addWidget(self.revision_note)
+
+    def scene_states(self, path, row, *, required, requested, engine):
+        exists = bool(path and (Path(path).is_file() or (Path(path) / 'project.yaml').is_file()))
+        self.field_state(self.scene, 'ready' if exists else 'missing' if path or required else 'optional',
+                         '● 경로 확인' if path and not exists else None)
+        backend = 'isaac' if engine == 'isaaclab' else engine
+        if row and (not backend or backend in row['engines']):
+            self.field_state(self.revision, 'ready')
+        elif requested or row:
+            self.field_state(self.revision, 'missing', '● 확인 필요')
+        else:
+            self.field_state(self.revision, 'optional')
+        self.scene.setToolTip(path or 'Scene 선택')
+        self.revision.setToolTip(self.revision.currentText())
+
+
+class PipelineSettings(RecipeSettingsPanel):
     changed=pyqtSignal()
     apply_requested=pyqtSignal(object)
     error=pyqtSignal(str)
 
     def __init__(self,stage,python,workspace,engine,parent=None):
-        super().__init__(parent);self.stage=stage;self.python=python;self.workspace=Path(workspace).resolve();self.engine=engine
+        super().__init__(parent, script_placeholder='아직 저장하지 않은 Script')
+        self.stage=stage;self.python=python;self.workspace=Path(workspace).resolve();self.engine=engine
         self.stage_spec = STAGE_SPECS[stage]
         self.directory=self.workspace/'scripts'/stage;self.version=0;self.syncing=False;self.invalid_selection=False;self.query_version=None;self.query_operation=None
-        box=QVBoxLayout(self);box.setContentsMargins(12,12,12,12);box.addWidget(QLabel('실행 설정'))
+        box = self.inputs_box
         self.scene=None;self.scene_rows=[]
         if self.stage_spec.scene_binding:
-            self.scene=QComboBox();self.scene.addItem('Scene 선택',None);box.addWidget(self.scene)
-            self.scene.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-            browse=QPushButton('폴더 선택');box.addWidget(browse);browse.clicked.connect(self.choose_scene);self.scene.currentIndexChanged.connect(self.select_scene)
-            box.addWidget(QLabel('Scene 버전 (Revision)'))
-            self.revision = QComboBox()
-            self.revision.setAccessibleName('Scene 버전 (Revision)')
-            self.revision.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-            self.revision.view().setMinimumWidth(400)
+            self.add_scene_inputs()
+            self.open_scene.clicked.connect(self.choose_scene)
+            self.scene.currentIndexChanged.connect(self.select_scene)
             self.revision.currentIndexChanged.connect(self.select_revision)
-            box.addWidget(self.revision)
-            self.revision_note = QLabel()
-            self.revision_note.setWordWrap(True)
-            box.addWidget(self.revision_note)
         self.selectors={}
-        inputs=QGridLayout();box.addLayout(inputs)
-        for index,key in enumerate(SELECTORS[stage]):
-            button=QPushButton(LABELS[key]);button.clicked.connect(lambda _,k=key:self.choose_input(k));inputs.addWidget(button,index,0);self.selectors[key]=button
+        for key in SELECTORS[stage]:
+            button = _PathInput('scene.json 직접 지정' if key == 'scene' else LABELS[key])
+            button.clicked.connect(lambda _, k=key: self.choose_input(k))
+            box.addWidget(button)
+            self.selectors[key] = button
         fields = ()
         if self.stage_spec.hub_transfer:
             fields = (('inputs','repo_id','Repo ID'),('inputs','revision','Revision'))
@@ -63,38 +260,33 @@ class PipelineSettings(QWidget):
             fields = (('execution','task_instruction','작업 문장'),)
         self.form_fields = {}
         for section,key,title in fields:
-            box.addWidget(QLabel(title))
-            field = QLineEdit()
-            field.setAccessibleName(title)
+            field = self.text_input(title)
             field.textEdited.connect(lambda text,s=section,k=key:self.edit_field(s,k,text))
-            box.addWidget(field)
             self.form_fields[section,key] = field
         self.real_mode = None
         if stage == 'real_evaluation':
-            box.addWidget(QLabel('실행 모드'))
             self.real_mode = QComboBox()
+            self.field_heading('실행 모드', self.real_mode)
             self.real_mode.addItem('관측 · 추론 미리보기', 'observe_only')
             self.real_mode.addItem('실물 자율 구동', 'execute')
             box.addWidget(self.real_mode)
             self.real_mode.currentIndexChanged.connect(self.select_real_mode)
-        self.load_button=QPushButton('Recipe 불러오기');box.addWidget(self.load_button);self.load_button.clicked.connect(self.choose_script)
-        self.script_path=QLineEdit();self.script_path.setReadOnly(True);self.script_path.setPlaceholderText('아직 저장하지 않은 Script');box.addWidget(self.script_path)
+        self.load_button.clicked.connect(self.choose_script)
         placement = None
         if self.stage_spec.allows_objects:
             from .placement_editor import open_placement
             placement = lambda: open_placement(self, python, self.base())
             button = QPushButton('3D 물체 배치')
             button.clicked.connect(placement)
-            box.addWidget(button)
+            self.add_tool(button)
         self.yaml_dialog = RecipeEditorDialog(self, self.save_and_apply, placement=placement, backend_python=python)
         self.editor = self.yaml_dialog.editor
         self.editor.text.setPlainText(default_script(stage,self.workspace,engine.currentText()))
         self.yaml_button = QPushButton('YAML 코드 보기')
         self.yaml_button.clicked.connect(self.yaml_dialog.open)
         self.error.connect(self.yaml_dialog.show_error)
-        box.addWidget(self.yaml_button)
-        box.addStretch()
-        self.save_button=QPushButton('저장 및 적용');self.save_button.setObjectName('primaryAction');box.addWidget(self.save_button);self.save_button.clicked.connect(self.save_and_apply)
+        self.add_tool(self.yaml_button)
+        self.save_button.clicked.connect(self.save_and_apply)
         self.editor.changed.connect(self.edited);self.engine.currentTextChanged.connect(self.engine_changed)
         self.query=BackendJob(python,self);self.query.finished.connect(self.received)
         self.project_query=BackendJob(python,self);self.project_query.finished.connect(self.project_revisions_received)
@@ -135,24 +327,39 @@ class PipelineSettings(QWidget):
             data=self.editor.data()
         except (ValueError,yaml.YAMLError):data={}
         inputs=data.get('inputs',{});inputs=inputs if isinstance(inputs,dict)else{}
+        execution = data.get('execution', {})
+        execution = execution if isinstance(execution, dict) else {}
+        required = set(self.stage_spec.required_inputs)
+        if self.stage == 'train':
+            if execution.get('mode') == 'resume':
+                required.add('checkpoint')
+            elif execution.get('mode') == 'finetune':
+                required.add('policy')
+        elif self.stage == 'real_evaluation':
+            required.update(('scene', 'calibration_profile', 'camera_config'))
         for key,button in self.selectors.items():
             value=inputs.get(key,'');value=value if isinstance(value,str)else''
-            missing=bool(value and '://' not in value and not (self.base()/value).exists())
-            label=LABELS[key]+(' · '+Path(value).name if value else'')+(' · 누락' if missing else '')
-            button.setText(button.fontMetrics().elidedText(label,Qt.TextElideMode.ElideMiddle,183));button.setToolTip(value)
+            # The file picker is an alternate way to fill the same Scene input.
+            if key == 'scene' and Path(value).name != 'scene.json':
+                value = ''
+            button.show_value(value, required=key != 'scene' and key in required, base=self.base())
         for (section,key),field in self.form_fields.items():
             group = data.get(section,{})
             value = group.get(key,'') if isinstance(group,dict) else ''
             if isinstance(value,str) and field.text()!=value:
                 field.setText(value)
+            present = isinstance(value, str) and bool(value.strip())
+            explicit_task = key == 'task_instruction' and key in execution
+            self.field_state(field, 'ready' if present else 'missing' if key in required or explicit_task else 'optional')
+            field.setToolTip(value if isinstance(value, str) else '')
         if self.real_mode is not None:
-            execution = data.get('execution', {})
-            mode = execution.get('mode', 'observe_only') if isinstance(execution, dict) else None
+            mode = execution.get('mode', 'observe_only')
             blocked = self.real_mode.blockSignals(True)
             try:
                 self.real_mode.setCurrentIndex(self.real_mode.findData(mode))
             finally:
                 self.real_mode.blockSignals(blocked)
+            self.field_state(self.real_mode, 'ready' if self.real_mode.currentIndex() >= 0 else 'missing')
         if self.scene is None:return
         engine=data.get('engine')
         if self.stage != 'real_evaluation':
@@ -164,13 +371,22 @@ class PipelineSettings(QWidget):
         blocked=self.scene.blockSignals(True)
         try:
             name=Path(path).parent.name if path and Path(path).name=='scene.json'else Path(path).name if path else''
-            self.scene.setItemText(0,('외부 Scene · ' if Path(path).is_file() else 'Scene 누락 · ')+name if path and index <= 0 else'Scene 선택')
+            fallback = 'Scene 선택'
+            if path and index <= 0:
+                if Path(path).is_file():
+                    fallback = '외부 Scene · ' + name
+                elif (Path(path) / 'project.yaml').is_file():
+                    fallback = name
+                else:
+                    fallback = 'Scene 누락 · ' + name
+            self.scene.setItemText(0, fallback)
             self.scene.setItemData(0,path if index <= 0 else None,Qt.ItemDataRole.ToolTipRole)
             self.scene.setCurrentIndex(max(0, index))
         finally:self.scene.blockSignals(blocked)
-        update_scene_revisions(self.revision, self.revision_note,
+        row = update_scene_revisions(self.revision, self.revision_note,
             [row for row in self.scene_rows if row['project'] == project],
             requested if isinstance(requested, str) else None, engine)
+        self.scene_states(path, row, required='scene' in required, requested=requested, engine=engine)
 
     def set_busy(self,busy):
         self.setEnabled(not busy);self.engine.setEnabled(not busy)

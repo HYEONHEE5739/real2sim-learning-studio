@@ -3,6 +3,31 @@
 from real2sim_builder.ui_theme import COLORS, STYLE, apply_style
 
 
+RECIPE_PANEL_STYLE = """
+QWidget#recipePanel { background: #191a1d; }
+QLabel#settingsHeading { color: #eceef2; font-weight: 650; }
+QFrame#settingsRule { background: #393c42; border: none; }
+QLabel#fieldTitle, QLabel#revisionNote { color: #b3b6bd; font-size: 12px; }
+QLineEdit#scriptName { background: transparent; color: #bcc2cb; padding: 1px 3px; }
+QComboBox#scenePicker { padding-right: 2px; }
+QPushButton#loadRecipe { background: #243447; color: #c9e4ff; text-align: left; }
+QPushButton#loadRecipe:hover { background: #30465e; }
+QPushButton#panelTool { background: transparent; color: #c5cbd3; border: 1px solid #40454d;
+    padding: 3px 5px; font-size: 12px; }
+QPushButton#panelTool:hover { background: #272d35; color: #ffffff; }
+QPushButton#panelTool:focus, QPushButton#loadRecipe:focus { border-color: #69aef6; }
+QPushButton#panelTool:disabled, QPushButton#loadRecipe:disabled { color: #82848b; }
+QPushButton#pathInput { text-align: left; padding: 3px 6px; }
+*[inputState="missing"] { border-left: 2px solid #E09F3E; }
+*[inputState="ready"] { border-left: 2px solid #3FB950; }
+*[inputState="optional"] { border-left: 2px solid #626772; color: #b3b6bd; }
+QLabel#fieldState { border: none; font-size: 11px; }
+QLabel#fieldState[inputState="missing"] { color: #E09F3E; }
+QLabel#fieldState[inputState="ready"] { color: #3FB950; }
+QLabel#fieldState[inputState="optional"] { color: #a3a5ac; }
+"""
+
+
 def action_icon(kind):
     """Small vector glyphs in the native Qt renderer; no raster downloads."""
     from PyQt6.QtCore import Qt,QRectF,QPointF

@@ -2,9 +2,10 @@
 from pathlib import Path
 import json,yaml
 from PyQt6.QtCore import Qt,pyqtSignal
-from PyQt6.QtWidgets import QWidget,QVBoxLayout,QLabel,QComboBox,QPushButton,QLineEdit,QFileDialog,QCheckBox
+from PyQt6.QtWidgets import QPushButton,QFileDialog,QCheckBox
 from .recipe_editor import RecipeEditorDialog
 from .pipeline_scripts import recipe_draft
+from .pipeline_settings import RecipeSettingsPanel
 from .jobs import BackendJob
 from .builder_facade import scene_project_record
 from ..recipe_editing import declared_scene_selection, replace_recipe_scalar
@@ -83,51 +84,36 @@ SOURCE_RECIPE_GUIDE = _SOURCE_RECIPE_INTRO + """# schema_version과 stage는 기
 """
 
 
-class SourceSettings(QWidget):
+class SourceSettings(RecipeSettingsPanel):
     apply_requested=pyqtSignal(object)
     changed=pyqtSignal()
     error=pyqtSignal(str)
 
     def __init__(self,python,workspace,engine,parent=None):
-        super().__init__(parent);self.workspace=Path(workspace);self.engine=engine;self.syncing=False
+        super().__init__(parent, script_placeholder='아직 저장하지 않은 Source Script')
+        self.workspace=Path(workspace);self.engine=engine;self.syncing=False
         self.directory=self.workspace/'scripts/source';self.directory.mkdir(parents=True,exist_ok=True)
         self.revision_rows = []
-        box=QVBoxLayout(self);box.addWidget(QLabel('실행 설정'))
-        self.scene=QComboBox();self.scene.setAccessibleName('Scene');box.addWidget(self.scene)
-        self.scene.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.open_scene=QPushButton('폴더 선택');box.addWidget(self.open_scene)
-        box.addWidget(QLabel('Scene 버전 (Revision)'))
-        self.revision = QComboBox()
-        self.revision.setAccessibleName('Scene 버전 (Revision)')
-        self.revision.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.revision.view().setMinimumWidth(400)
-        box.addWidget(self.revision)
-        self.revision_note = QLabel()
-        self.revision_note.setWordWrap(True)
-        box.addWidget(self.revision_note)
-        box.addWidget(QLabel('작업 문장'))
-        self.task_text=QLineEdit();self.task_text.setPlaceholderText('single_task');box.addWidget(self.task_text)
+        self.add_scene_inputs()
+        self.task_text = self.text_input('작업 문장')
+        self.task_text.setPlaceholderText('single_task')
         self.task_text.textEdited.connect(lambda text:self.update_choice('single_task',text))
         self.joint_correction=QCheckBox('Sim 관절 보정 사용')
         self.joint_correction.setToolTip('Scene 또는 장치의 보정 프로필이 있을 때 적용합니다.')
-        self.joint_correction.setChecked(True);box.addWidget(self.joint_correction)
+        self.joint_correction.setChecked(True);self.inputs_box.addWidget(self.joint_correction)
         self.joint_correction.toggled.connect(lambda enabled:self.update_choice('device_effective_enabled',enabled))
-        self.load_button=QPushButton('Recipe 불러오기');box.addWidget(self.load_button)
-        self.script_path=QLineEdit();self.script_path.setReadOnly(True);self.script_path.setPlaceholderText('아직 저장하지 않은 Source Script');box.addWidget(self.script_path)
         from .placement_editor import open_placement
         placement = lambda: open_placement(self, python, self.editor.path.parent if self.editor.path else self.directory)
         self.yaml_dialog = RecipeEditorDialog(self, self.save_and_apply, placement=placement, backend_python=python)
         self.editor = self.yaml_dialog.editor
         self.placement_button = QPushButton('3D 물체 배치')
         self.placement_button.clicked.connect(placement)
-        box.addWidget(self.placement_button)
+        self.add_tool(self.placement_button)
         self.yaml_button = QPushButton('YAML 코드 보기')
         self.yaml_button.clicked.connect(self.yaml_dialog.open)
         self.error.connect(self.yaml_dialog.show_error)
-        box.addWidget(self.yaml_button)
-        box.addStretch()
-        self.save_button=QPushButton('저장 및 적용');self.save_button.setObjectName('primaryAction');box.addWidget(self.save_button)
-        self.scene.addItem('Scene 선택',None);self.scene.currentIndexChanged.connect(self.select_scene)
+        self.add_tool(self.yaml_button)
+        self.scene.currentIndexChanged.connect(self.select_scene)
         self.revision.currentIndexChanged.connect(self.select_revision)
         self.open_scene.clicked.connect(self.choose_scene);self.load_button.clicked.connect(self.choose_script);self.save_button.clicked.connect(self.save_and_apply)
         self.editor.changed.connect(self.changed);self.engine.currentTextChanged.connect(self.select_engine)
@@ -217,6 +203,9 @@ class SourceSettings(QWidget):
             return
         if isinstance(text,str) and self.task_text.text()!=text:
             self.task_text.setText(text)
+        self.field_state(self.task_text, 'ready' if isinstance(text, str) and text.strip()
+                         else 'missing' if 'single_task' in execution else 'optional')
+        self.task_text.setToolTip(text if isinstance(text, str) else '')
         if type(enabled) is bool:
             blocked = self.joint_correction.blockSignals(True)
             self.joint_correction.setChecked(enabled)
@@ -231,16 +220,19 @@ class SourceSettings(QWidget):
             inputs = data.get('inputs')
             inputs = inputs if isinstance(inputs, dict) else {}
             base = self.editor.path.parent if self.editor.path else self.directory
-            _, path, requested = declared_scene_selection(inputs, base, self.revision_rows)
+            declared, path, requested = declared_scene_selection(inputs, base, self.revision_rows)
             index=self.scene.findData(path)
             if path and index<0:
                 record=scene_project_record(path)
                 if isinstance(record.get('name'),str):
                     self.scene.addItem(record['name'],path);index=self.scene.count()-1
             self.scene.setCurrentIndex(max(index,0))
+            fallback = Path(declared).name if declared and index <= 0 else 'Scene 선택'
+            self.scene.setItemText(0, fallback)
             rows = [row for row in self.revision_rows if row['project'] == path]
-            update_scene_revisions(self.revision, self.revision_note, rows,
+            row = update_scene_revisions(self.revision, self.revision_note, rows,
                                    requested if isinstance(requested, str) else None, self.engine.currentText())
+            self.scene_states(declared, row, required=True, requested=requested, engine=engine)
         finally:self.syncing=False
 
     def sync_script(self,data):
