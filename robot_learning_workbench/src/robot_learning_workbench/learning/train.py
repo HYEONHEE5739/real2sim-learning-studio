@@ -7,6 +7,7 @@ from decimal import Decimal
 from pathlib import Path
 from ..data.native import DataError,atomic_json,load_catalog,DatasetIdentity,read_json
 from ..data.lerobot import _pinned,control_contract
+from ..run import output_auxiliary_path
 from .experiment import write_experiment_manifest
 from .policy import checkpoint_record,seal_checkpoint,_training_config,_resolved_request,_resume_config_matches,register_policy_type
 
@@ -83,7 +84,7 @@ def freeze_inputs(plan,args: list[str],config: dict) -> list[str]:
         source=Path(plan.resolved_inputs['checkpoint']['path']);record=checkpoint_record(source)
         import tempfile
         from ..data.native import link_or_copy_verified,file_sha256
-        root=plan.output_path.with_name(plan.output_path.name+'.resume-input')
+        root=output_auxiliary_path(plan.output_path, '.resume-input')
         if root.exists():
             existing={p.relative_to(root).as_posix():file_sha256(p) for p in root.rglob('*') if p.is_file()}
             if existing!=record['files']:raise DataError('INPUT_CHANGED',str(root),'Conflicting frozen resume snapshot')
@@ -99,7 +100,7 @@ def freeze_inputs(plan,args: list[str],config: dict) -> list[str]:
                 stage.rename(root)
         path=root/'pretrained_model/train_config.json'
     else:
-        path=plan.output_path.with_name(plan.output_path.name+'.official-config.json');atomic_json(path,config,exclusive=True)
+        path=output_auxiliary_path(plan.output_path, '.official-config.json');atomic_json(path,config,exclusive=True)
     return ['--config_path='+str(path) if arg.startswith('--config_path=') else arg for arg in args]
 
 
@@ -179,15 +180,15 @@ def metrics_from_entries(entries, *, log_freq=None, initial_step=0) -> list[dict
 def read_training_metrics(output: Path, *, text: str | None = None, entries=None) -> list[dict]:
     if entries is None:
         if text is None:
-            log = output.with_name(output.name + '.official.log')
+            log = output_auxiliary_path(output, '.official.log')
             text = log.read_text(errors='replace')
         entries = loss_log_entries(text)
     try:
-        config = read_json(output.with_name(output.name + '.training-intent.json'))['config']
+        config = read_json(output_auxiliary_path(output, '.training-intent.json'))['config']
         log_freq = config['log_freq']
         initial_step = 0
         if config.get('resume'):
-            state = output.with_name(output.name + '.resume-input') / 'training_state/training_step.json'
+            state = output_auxiliary_path(output, '.resume-input') / 'training_state/training_step.json'
             initial_step = read_json(state)['step']
     except (ValueError, TypeError, KeyError, AttributeError):
         return metrics_from_entries(entries)
@@ -216,7 +217,7 @@ def train(plan,*,events,commands):
     if config.get('resume'):effective.update(resume=True,steps=config['steps'],output_dir=config['output_dir'])
     resolved=_training_config(effective,config_path=config_path,features=True)
     if resolved!=_resolved_request(config,config_path=config_path,features=True):raise DataError('TRAIN_CONFIG_INVALID','config','Frozen checkpoint and requested training semantics differ')
-    log=plan.output_path.with_name(plan.output_path.name+'.official.log');intent=plan.output_path.with_name(plan.output_path.name+'.training-intent.json')
+    log=output_auxiliary_path(plan.output_path, '.official.log');intent=output_auxiliary_path(plan.output_path, '.training-intent.json')
     atomic_json(intent,{'argv':args,'config':config,'resolved_config':resolved,'recipe_sha256':plan.recipe_sha256,'dataset':dict(plan.resolved_inputs['dataset'])},exclusive=True)
     env=os.environ.copy();env.update(HF_HUB_OFFLINE='1',HF_DATASETS_OFFLINE='1',TRANSFORMERS_OFFLINE='1',WANDB_MODE='disabled',TOKENIZERS_PARALLELISM='false')
     if config['policy'].get('device')=='cpu':env['ACCELERATE_USE_CPU']='true'

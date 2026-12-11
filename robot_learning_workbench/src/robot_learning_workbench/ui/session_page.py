@@ -361,6 +361,10 @@ class CapturePage(QWidget):
             return
         data=response['result']
         if 'project'not in data:return
+        if not (Path(data['project']) / 'project.yaml').is_file():
+            self.deselect_project()
+            self.show_error('선택한 Scene 프로젝트가 삭제되었습니다.')
+            return
         changed=self.project is None or self.project['project']!=data['project']
         self.project=data
         if changed:self.materials.load(data)

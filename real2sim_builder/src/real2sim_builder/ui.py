@@ -25,7 +25,7 @@ class Window(QMainWindow):
         super().__init__()
         from .ui_theme import apply_style
         apply_style(self)
-        self.projects=Path(projects).resolve();self.projects.mkdir(parents=True,exist_ok=True)
+        self.projects=Path(projects).resolve()
         self.project=None;self.worker_kind=None;self.process=QProcess(self);self.setWindowTitle('Real2Sim Builder');self.resize(1300,860)
         root=QWidget();self.setCentralWidget(root);layout=QVBoxLayout(root)
         title=QLabel('Real2Sim Builder');title.setObjectName('dashboardTitle');layout.addWidget(title)
@@ -117,6 +117,18 @@ class Window(QMainWindow):
                 self.list.addItem(path.name+'   READ_ERROR');self.log.append(str(path)+': '+str(exc))
         if selected and Path(selected) in self.paths:self.list.setCurrentRow(self.paths.index(Path(selected)))
         self.list.blockSignals(False)
+        if selected and Path(selected) not in self.paths:self.clear_project()
+
+    def clear_project(self):
+        self.project=None
+        self.state_revision=self.evidence_revision=self.candidate_revision=self.report_revision=None
+        self.name.clear();self.result.clear()
+        self.inputs.clear();self.input_table.setRowCount(0);self.candidates.clear()
+        self.metrics.clear();self.views.clear();self.compare_images.clear()
+        for picture in self.pictures.values():
+            picture.clear()
+            picture.setText('No render yet')
+        self.status.setText('Project를 선택하세요')
 
     def selected(self,row):
         if self.process.state()!=QProcess.ProcessState.NotRunning:return
@@ -195,6 +207,9 @@ class Window(QMainWindow):
 
     def poll(self,force=False):
         if not self.project:return
+        if not (self.project.root/'project.yaml').is_file():
+            self.refresh()
+            return
         try:
             state_path = self.project.root/'working/state.json'
             revision = file_revision(state_path)
@@ -315,7 +330,7 @@ class Window(QMainWindow):
 
     def closeEvent(self,event):
         if self.process.state()!=QProcess.ProcessState.NotRunning:
-            if self.worker_kind=='run':self.project.control('stop')
+            if self.worker_kind=='run' and self.project:self.project.control('stop')
             self.process.waitForFinished(2000)
             if self.process.state()!=QProcess.ProcessState.NotRunning:event.ignore();return
         self.timer.stop();event.accept()

@@ -64,6 +64,9 @@ class SessionClient(QObject):
         if self.active():raise ValueError('기존 실행 종료를 기다리세요')
         self.exit_pending = None
         self.timer.stop()
+        from .view import missing_prepared_input
+        if missing := missing_prepared_input(prepared):
+            raise ValueError(missing)
         import yaml
         self.path=str(path);self.stage=yaml.safe_load(Path(path).read_text())['stage']
         if not hasattr(self,'startup_times_ns'):self.startup_times_ns={}
@@ -92,8 +95,11 @@ class SessionClient(QObject):
         if self.busy:
             return
         if not self.running and self.exit_pending is None:return
-        from ..run import read_status
+        from ..run import RunHandle, read_status
+        from ..ipc import verify_run_handle
         try:
+            handle = self.handle
+            verify_run_handle(RunHandle(handle['run_id'], handle['request_id'], Path(handle['run_dir'])))
             observed=read_status(self.handle['run_dir']if self.running else self.exit_pending)
             if not self.running:
                 while self.read_events():pass
@@ -135,6 +141,9 @@ class SessionClient(QObject):
                 self.exit_pending=None
                 self.timer.stop()
             self.error.emit(str(error))
+            if self.running:
+                self.progress.emit({'session_state':'UNKNOWN', 'command_effect':'unknown',
+                                    'reason':'실행 기록 확인 불가 · 장치 정지 미확인'})
     def read_events(self):
         from ..run import read_events
         page=read_events(self.handle['run_dir'],self.cursor,200);self.cursor=page.next_seq

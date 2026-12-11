@@ -38,17 +38,16 @@ def recipe_output_path(workspace, stage):
 def save_session_recipe(directory, prefix, recipe):
     """Give a fresh session a numbered Recipe and an unused output path."""
     import yaml
-    from ..run import output_reservation_path
+    from ..run import RunError, check_new_output
 
     root = Path(directory).resolve()
     root.mkdir(parents=True, exist_ok=True)
     stamp = time.strftime('%Y%m%d')
     for index in count(1):
         output = root / f'{prefix}_{stamp}_{index:02d}'
-        if output.exists() or output.is_symlink():
-            continue
-        reservation = output_reservation_path(output)
-        if reservation.exists() or reservation.is_symlink():
+        try:
+            check_new_output(output)
+        except RunError:
             continue
         path = output.with_suffix('.yaml')
         content = yaml.safe_dump({**recipe, 'output': {'directory': str(output)}},
@@ -60,6 +59,13 @@ def save_session_recipe(directory, prefix, recipe):
         with stream:
             stream.write(content)
         return path
+
+
+def run_result_path(handle):
+    from ..run import output_matches_run
+
+    path = Path(handle['output_path'])
+    return path if path.exists() and output_matches_run(path, handle.get('run_dir')) else None
 
 
 def input_directory(workspace,stage,key):

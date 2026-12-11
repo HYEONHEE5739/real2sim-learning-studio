@@ -1,6 +1,7 @@
 from scene_contract.naming import numbered_path
 """Native selections and existing Curation APIs; slow reads run outside Qt."""
 from pathlib import Path
+from tempfile import gettempdir
 import uuid
 from PyQt6.QtCore import Qt,QTimer,QElapsedTimer
 from PyQt6.QtGui import QPixmap,QColor
@@ -21,7 +22,7 @@ class CurationPage(QWidget):
         from .view import CameraView,EventTimeline
         from .plots import ReviewPlot
         from .theme import STYLE
-        self.setStyleSheet(STYLE);self.workspace=Path(workspace);self.source_only=source_only;self.source=None;self.original_source=None;self.original_identity=None;self.revision_record=None;self.rows=[];self.dirty=False;self.loading=False;self.operation=None;self.busy=False;self.pending_source=None;self.preview_directory=self.workspace/'.review'/uuid.uuid4().hex
+        self.setStyleSheet(STYLE);self.workspace=Path(workspace);self.source_only=source_only;self.source=None;self.original_source=None;self.original_identity=None;self.revision_record=None;self.rows=[];self.dirty=False;self.loading=False;self.operation=None;self.busy=False;self.pending_source=None;self.preview_directory=Path(gettempdir())/('workbench-review-'+uuid.uuid4().hex)
         self._syncing_review=False;self.playing=False;self.plot_busy=False;self.plot_data=None;self.timestamps=[];self.elapsed=QElapsedTimer();self.play_start=0;self.last_requested=None
         layout=QVBoxLayout(self);layout.setSpacing(10);header=QHBoxLayout();layout.addLayout(header)
         title=QLabel('Source 검토'if source_only else'Data Curation');title.setStyleSheet('font-size:22px; font-weight:600;');header.addWidget(title);header.addStretch()
@@ -138,6 +139,10 @@ class CurationPage(QWidget):
         self.job=BackendJob(python,self);self.job.finished.connect(self.finished)
         self.reader=ReviewClient(python,self.workspace,self.preview_directory,self);self.reader.opened.connect(self.review_opened);self.reader.frame.connect(self.review_finished);self.reader.error.connect(self.review_error)
         self.play_timer=QTimer(self);self.play_timer.setInterval(16);self.play_timer.timeout.connect(self.advance)
+        self.source_files = ()
+        self.source_identity = None
+        self.source_watch=QTimer(self);self.source_watch.setInterval(750)
+        self.source_watch.timeout.connect(self.check_source)
 
     @staticmethod
     def fold(layout,title):
@@ -434,14 +439,32 @@ class CurationPage(QWidget):
         self.playing=False;self.play_timer.stop();self.play_button.setText('재생')
 
     def hideEvent(self,event):
-        self.close_review();super().hideEvent(event)
+        self.source_watch.stop();self.close_review();super().hideEvent(event)
 
     def showEvent(self,event):
         super().showEvent(event)
+        self.source_watch.start()
+        self.check_source()
         if self.source and self.rows:self.request_plot();self.review()
 
     def closeEvent(self,event):
         self.close_review();super().closeEvent(event)
+
+    @staticmethod
+    def file_identity(path):
+        try:
+            stat = Path(path).stat()
+        except OSError:
+            return None
+        return stat.st_dev, stat.st_ino
+
+    def check_source(self):
+        if self.source and self.file_identity(self.source) != self.source_identity:
+            self.datasets.clear_selection()
+            self.load_source('', notice='선택한 Dataset 또는 Revision이 삭제되었습니다.')
+        elif self.source and self.original_source and (
+                not Path(self.original_source).exists() or any(not path.is_file() for path in self.source_files)):
+            self.load_source(self.source, notice='원본 누락 또는 부분 삭제')
 
     def close_review(self):
         self.plot_busy=False;self.stop_playback();self.reader.close()
@@ -502,7 +525,7 @@ class CurationPage(QWidget):
         p=QFileDialog.getExistingDirectory(self,'Dataset 최상위 폴더 선택 · run.json 또는 meta/info.json',str(self.workspace))
         if p:self.load_source(p)
     def choose_revision(self):
-        root=self.workspace/'curation';root.mkdir(parents=True,exist_ok=True)
+        root=self.workspace/'curation'
         p,_=QFileDialog.getOpenFileName(self,'저장 Curation Revision',str(root),'JSON (*.json)')
         if p:self.load_source(p)
     def load_source(self,path,*,notice=''):
@@ -512,6 +535,9 @@ class CurationPage(QWidget):
         self.close_review();self.source=None;self.original_source=None;self.original_identity=None;self.revision_record=None;self.revisions.reset();self.rows=[];self.last_review={};self.plot_data=None;self.timestamps=[];self.plot_busy=False
         self.loading=True;self.table.setRowCount(0);self.episode_list.clear();self.overview.set_rows([]);self.loading=False;self.apply_filter()
         self.show_evaluation_summary(None)
+        self.source_files = ()
+        self.source_identity = None
+        for button in self.buttons.values():button.setEnabled(False)
         self.split_provenance = None
         self.quality_button.setEnabled(False)
         self.actions.row=None;self.trajectory.row=None;self.trajectory.set_scene({});self.actions.update();self.trajectory.update()
@@ -522,7 +548,8 @@ class CurationPage(QWidget):
         self.episode_title.setText('Dataset을 불러오는 중…');self.task_label.setText('작업 설명 · 불러오는 중…');self.clock_label.setText('0.00s / 0.00s')
         for label in self.images.values():label.clear();label.setText('영상 없음')
         if not path:
-            self.state.setText('선택할 Dataset이 없습니다.');self.episode_title.setText('Episode 없음');self.task_label.setText('작업 설명 · Dataset 없음');return
+            self.state.setText(notice or '선택할 Dataset이 없습니다.');self.episode_title.setText('Episode 없음');self.task_label.setText('작업 설명 · Dataset 없음');return
+        self.source_identity = self.file_identity(path)
         self.perform('curation_editor',workspace=str(self.workspace),path=path)
     def edited(self,item=None):
         if self.loading:return
@@ -559,9 +586,27 @@ class CurationPage(QWidget):
             self.stop_playback();self.state.setText(response.get('error',{}).get('message','오류'));return
         result=response['result'];self.state.setText('완료')
         if self.operation=='curation_editor':
+            identity = self.file_identity(result['path'])
+            if identity is None or identity != self.source_identity:
+                self.datasets.clear_selection()
+                self.load_source('', notice='선택한 Dataset 또는 Revision이 삭제되었습니다.')
+                return
+            if result.get('source_missing'):
+                self.source = result['path']
+                self.revision_record = result['revision']
+                self.revisions.set_source(None, self.revision_record, [])
+                self.state.setText(f"원본 누락 · {result['source_missing']}")
+                self.episode_title.setText(f"Revision · {self.revision_record['name']}")
+                self.task_label.setText(f"저장된 선택 {result['saved_selections']}개")
+                return
+            if not Path(result['original_path']).exists():
+                self.load_source(result['path'])
+                return
+            for button in self.buttons.values():button.setEnabled(True)
             self.close_review();self.plot_data=None;self.actions.row=None;self.trajectory.row=None;self.trajectory.set_scene({});self.last_review={};self.timestamps=[]
             descriptions=result.get('task_descriptions',[]);self.task_label.setText('작업 설명 · single_task: '+' / '.join(value or'미기록'for value in descriptions));self.task_label.setToolTip('Source에서 저장한 작업 문장입니다. Export와 Merge는 Episode의 문장을 그대로 사용합니다.')
             self.source=result['path'];self.original_source=result['original_path'];self.original_identity=result['original_identity'];self.revision_record=result['revision']
+            self.source_files = tuple(Path(name) for name in result.get('payloads', ()))
             self.quality_button.setEnabled(True)
             self.datasets.show_original(result['original']);self.revisions.set_source(self.original_source,self.revision_record,result['revisions'])
             self.rows=result['inspection']['episodes'];self.overview.set_rows(self.rows,result.get('task_objects',()));self.loading=True;self.table.setRowCount(len(self.rows))
@@ -621,7 +666,7 @@ class CurationPage(QWidget):
         elif self.operation=='materialize':self.state.setText('LeRobot 저장 완료 · '+result['path'])
 
     def stable(self):
-        if not self.source or self.dirty:self.state.setText('Dataset 선택 후 변경한 선택/구간을 Revision에 저장하세요');return False
+        if not self.source or not self.original_source or self.dirty:self.state.setText('Dataset 선택 후 변경한 선택/구간을 Revision에 저장하세요');return False
         return True
     def review(self):
         if not self.source:return

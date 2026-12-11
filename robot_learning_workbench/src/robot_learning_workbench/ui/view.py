@@ -196,7 +196,16 @@ class LiveCameraView(CameraView):
         event.accept()
 
 
-def update_scene_revisions(combo, note, rows, revision, engine=None):
+def missing_prepared_input(prepared):
+    for name, items in (prepared.get('plan') or {}).get('resolved_inputs', {}).items():
+        for item in items if isinstance(items, list) else [items]:
+            path = item.get('path') if isinstance(item, dict) else None
+            if path and not Path(path).exists():
+                return f'inputs.{name} · 필수 입력 경로 누락 · {path}'
+    return None
+
+
+def update_scene_revisions(combo, note, rows, revision, engine=None, *, previous=None):
     """Show newest registrations first and keep an explicit missing pin visible."""
     labels = {'mujoco': 'MuJoCo', 'isaac': 'Isaac'}
     blocked = combo.blockSignals(True)
@@ -206,10 +215,12 @@ def update_scene_revisions(combo, note, rows, revision, engine=None):
             engines = ' / '.join(labels[key] for key in labels if key in row['engines'])
             combo.addItem(row['revision'] + ' · ' + (engines or '실행 준비 안 됨'), row['revision'])
             combo.setItemData(combo.count() - 1, row['scene'], Qt.ItemDataRole.ToolTipRole)
-        index = combo.findData(revision) if revision else 0
-        if revision and index < 0:
-            combo.addItem(revision + ' · 등록 없음', revision)
+        requested = revision or (previous if previous and combo.findData(previous) < 0 else None)
+        index = combo.findData(requested) if requested else 0
+        if requested and index < 0:
+            combo.addItem(requested + ' · 등록 없음', requested)
             index = combo.count() - 1
+            combo.model().item(index).setEnabled(False)
         if not combo.count():
             combo.addItem('Scene 버전 없음')
         combo.setCurrentIndex(index)

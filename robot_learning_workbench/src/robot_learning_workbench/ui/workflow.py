@@ -10,6 +10,7 @@ from .pipeline_settings import PipelineSettings
 from .view import ppm_image
 from .jobs import BackendJob
 from .operations import run_outcome
+from .paths import run_result_path
 from ..run_view import exit_record_pending, fresh_preview_frames
 from ..recipe import STAGE_SPECS
 
@@ -220,6 +221,13 @@ class WorkflowPage(QWidget):
         self.log.appendPlainText('최근 Run '+str(data.get('status'))+' · 측정 '+str(data.get('frames',0))+' frame · command_sent='+str(data.get('command_sent',False)))
     def show_loss(self):
         if self.stage!='train':return
+        if self.handle:
+            output = run_result_path(self.handle)
+            if output is None:
+                self.loss_chart.set_output(None)
+                self.show_error('선택한 실행의 결과 경로가 누락되었거나 다른 실행에 사용 중입니다.')
+                return
+            self.loss_chart.set_output(output)
         if not hasattr(self,'loss_dialog'):
             self.loss_dialog=QDialog(self);self.loss_dialog.setWindowTitle('학습 Loss · 공식 로그');self.loss_dialog.resize(1000,600);QVBoxLayout(self.loss_dialog).addWidget(self.loss_chart)
         self.loss_chart.refresh(force=True)
@@ -375,7 +383,7 @@ class WorkflowPage(QWidget):
             self.handle={'run_id':wire.run_id,'request_id':req.request_id,'run_dir':str(path),'output_path':str(req.output_path)};self.after_seq=0;self.generations.clear()
             self.exit_deadline=None;self.timer.start(34)
             self.saved_attempt_progress = {}
-            if self.loss_chart:self.loss_chart.set_output(req.output_path)
+            if self.loss_chart:self.loss_chart.set_output(run_result_path(self.handle))
             self.state.setText('기존 Run · '+status.status);self.buttons();self.poll()
         except Exception as error:self.state.setText(str(error))
     def active(self):
@@ -448,6 +456,9 @@ class WorkflowPage(QWidget):
             except OSError as error:self.ready=None;self.show_error(str(error));self.buttons();return
             if self.editor.dirty or current_sha!=data['recipe_sha256']:
                 self.ready=None;self.state.setText('적용 중 Script가 변경되었습니다. 다시 저장 및 적용하세요.');self.buttons();return
+            from .view import missing_prepared_input
+            if missing := missing_prepared_input(data):
+                self.ready=None;self.show_error(missing);self.buttons();return
             self.ready=data if data['runnable']and data['state']=='runtime_ready'else None
             self.state.setText('실행 준비됨 · '+self.editor.path.name if self.ready else data['reason']);self.buttons()
             if self.ready:
@@ -455,6 +466,13 @@ class WorkflowPage(QWidget):
                 if message := prepared_scene_log(data.get('plan', {})):
                     self.log.appendPlainText(message)
             if start and self.ready:self.start_run()
+            return
+        elif (self.operation in ('terminal_hardware', 'terminal_catalog') and self.handle
+              and getattr(self, '_verified_terminal', None) == self.handle['run_id']
+              and run_result_path(self.handle) is None):
+            self.dataset_state = '원본 누락'
+            self.operation = None
+            self.buttons()
             return
         elif self.operation=='terminal_hardware':
             self.dataset_state='실물 결과 재개방 확인 · 측정 frame '+str(data.get('frames',data.get('verified_capture_frames',0)));self.state.setText('측정 frame '+str(data.get('frames',data.get('verified_capture_frames',0)))+' · '+str(data.get('status'))+' · command_sent='+str(data.get('command_sent',False)))
@@ -514,7 +532,10 @@ class WorkflowPage(QWidget):
     def verify_terminal_output(self):
         if self.busy or getattr(self,'_verified_terminal',None)==self.handle['run_id']:
             return
-        output=Path(self.handle['output_path'])
+        output=run_result_path(self.handle)
+        if output is None:
+            self.dataset_state='같은 이름으로 다른 실행이 시작됨'
+            return
         if self.stage=='real_evaluation' and (output/'hardware-report.json').is_file():
             operation,command='terminal_hardware','hardware_result'
         elif self.stage_spec.native_mode == 'physics' or (
@@ -538,8 +559,12 @@ class WorkflowPage(QWidget):
         from ..run import read_status,read_events
         try:
             record=json.loads((Path(self.handle['run_dir'])/'run.json').read_text());status=read_status(self.handle['run_dir'])
+            if (record.get('run_id'), record.get('request_id')) != (self.handle['run_id'], self.handle['request_id']):
+                raise ValueError('선택한 실행 기록이 교체되었습니다.')
             self.observed_status=status.status
-            if self.loss_chart and self.loss_chart.isVisible():self.loss_chart.refresh(force=status.phase=='terminal')
+            if self.loss_chart and self.loss_chart.isVisible():
+                if status.phase=='terminal' and run_result_path(self.handle) is None:self.loss_chart.set_output(None)
+                self.loss_chart.refresh(force=status.phase=='terminal')
             page=read_events(self.handle['run_dir'],self.after_seq,100);self.after_seq=page.next_seq
             for event in page.items:
                 payload=event['payload']
@@ -623,10 +648,26 @@ class WorkflowPage(QWidget):
                 if not image.isNull():
                     label.setPixmap(QPixmap.fromImage(image))
                     label.set_camera_status(f'{label.title} · {image.width()}×{image.height()}')
-        except Exception as error:self.state.setText('상태/Preview 조회 실패: '+str(error))
+        except Exception as error:
+            self.state.setText('실행 기록 확인 불가 · ' + str(error))
+            self.ready = None
+            self.outcome = None
+            self.reset_frame_context()
+            for name, view in self.previews.items():
+                view.clear()
+                view.setText(name + ' · 실행 기록 없음')
+            if self.loss_chart:
+                self.loss_chart.set_output(None)
+            if getattr(self, 'observed_status', None) in ('completed', 'failed', 'cancelled'):
+                self.handle = None
+                self.timer.stop()
+            self.buttons()
     def open_result(self):
         if self.handle:
-            path=Path(self.handle['output_path'])
+            path=run_result_path(self.handle)
+            if path is None:
+                self.show_error('선택한 실행의 결과 경로가 누락되었거나 다른 실행에 사용 중입니다.')
+                return
             if self.stage in ('simulation_evaluation', 'real_evaluation') and (path/'run.json').is_file():
                 window = self.window()
                 if hasattr(window, 'curation_dialog'):
@@ -638,12 +679,14 @@ class WorkflowPage(QWidget):
             if path.exists():QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
             else:self.show_error(f'저장된 결과 경로가 누락되었습니다 · {path}')
     def show_training_result(self):
-        path=Path(self.handle['output_path'])/'training-result.json'
-        if path.is_file() and getattr(self,'_shown_training',None)!=str(path):
+        output=run_result_path(self.handle)
+        if output is None:return
+        path=output/'training-result.json'
+        if path.is_file() and getattr(self,'_shown_training',None)!=self.handle['run_id']:
             from .builder_facade import CATALOG_ERRORS
             try:
                 result=json.loads(path.read_text())
                 message=json.dumps({'loss':result['metrics'],'checkpoints':result['checkpoints']},ensure_ascii=False)
             except CATALOG_ERRORS as error:
                 message='학습 결과 요약을 읽을 수 없습니다 · '+str(error)
-            self.log.appendPlainText(message);self._shown_training=str(path)
+            self.log.appendPlainText(message);self._shown_training=self.handle['run_id']

@@ -1,7 +1,7 @@
 """One saved YAML buffer and compact input selectors for pipeline stages."""
 from pathlib import Path
 import yaml
-from PyQt6.QtCore import Qt,pyqtSignal,QProcess
+from PyQt6.QtCore import Qt,pyqtSignal,QProcess,QTimer
 from PyQt6.QtGui import QPalette
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QPushButton, QLineEdit,
@@ -367,7 +367,7 @@ class PipelineSettings(RecipeSettingsPanel):
             try:self.engine.setCurrentIndex(self.engine.findText(engine)if isinstance(engine,str)else-1)
             finally:self.engine.blockSignals(blocked)
         path, project, requested = declared_scene_selection(inputs, self.base(), self.scene_rows)
-        index = self.scene.findData(project) if project else 0
+        index = self.scene.findData(project) if project and (Path(project)/'project.yaml').is_file() else 0
         blocked=self.scene.blockSignals(True)
         try:
             name=Path(path).parent.name if path and Path(path).name=='scene.json'else Path(path).name if path else''
@@ -383,17 +383,39 @@ class PipelineSettings(RecipeSettingsPanel):
             self.scene.setItemData(0,path if index <= 0 else None,Qt.ItemDataRole.ToolTipRole)
             self.scene.setCurrentIndex(max(0, index))
         finally:self.scene.blockSignals(blocked)
+        old_project, old_revision = getattr(self, 'scene_pin', (None, None))
         row = update_scene_revisions(self.revision, self.revision_note,
             [row for row in self.scene_rows if row['project'] == project],
-            requested if isinstance(requested, str) else None, engine)
+            requested if isinstance(requested, str) else None, engine,
+            previous=old_revision if old_project == project else None)
+        self.scene_pin = (project, self.revision.currentData())
         self.scene_states(path, row, required='scene' in required, requested=requested, engine=engine)
 
     def set_busy(self,busy):
         self.setEnabled(not busy);self.engine.setEnabled(not busy)
         self.yaml_dialog.set_busy(busy)
 
+    def check_inputs(self):
+        if not self.isVisible() or not self.isEnabled():
+            return
+        before = tuple(button.property('inputState') for button in self.selectors.values())
+        rows = [row for row in self.scene_rows if Path(row['scene']).is_file()]
+        removed = rows != self.scene_rows
+        self.scene_rows = rows
+        if removed:
+            self.load_scene_options()
+        else:
+            self.refresh_labels()
+        if removed or before != tuple(button.property('inputState') for button in self.selectors.values()):
+            self.changed.emit()
+
     def showEvent(self,event):
         super().showEvent(event)
+        if not hasattr(self, 'input_watch'):
+            self.input_watch = QTimer(self)
+            self.input_watch.setInterval(1000)
+            self.input_watch.timeout.connect(self.check_inputs)
+            self.input_watch.start()
         if self.scene is not None and self.isEnabled()and self.query.process.state()==QProcess.ProcessState.NotRunning:
             self.query_operation='scenes';self.query_version=self.version;self.query.start('pipeline_scenes',workspace=str(self.workspace))
 
@@ -497,7 +519,7 @@ class PipelineSettings(RecipeSettingsPanel):
         if not response.get('ok'):
             self.error.emit(response.get('error',{}).get('message','Scene 버전 조회 실패'))
             return
-        rows = response['result']['scenes']
+        rows = [row for row in response['result']['scenes'] if Path(row['scene']).is_file()]
         self.scene_rows = [row for row in self.scene_rows if row['project'] != project] + rows
         self.load_scene_options()
         if select and version == self.version and self.isEnabled():
@@ -545,8 +567,16 @@ class PipelineSettings(RecipeSettingsPanel):
                                if not Path(row['project']).is_relative_to(self.workspace / 'scenes')]
             paths = {row['project'] for row in data['scenes']}
             self.scene_rows = [row for row in self.scene_rows if row['project'] not in paths] + data['scenes']
+            self.scene_rows = [row for row in self.scene_rows if Path(row['scene']).is_file()]
             self.load_scene_options();return
         if self.query_version!=self.version:return
+        try:
+            dataset = self.editor.data().get('inputs', {}).get('dataset')
+            if dataset and not (self.base() / dataset).exists():
+                self.changed.emit()
+                return
+        except (ValueError, TypeError, yaml.YAMLError):
+            return
         self.update(lambda doc:(doc.__setitem__('engine',data['engine']),doc.setdefault('inputs',{}).update(data['inputs'])))
         self.request_task()
 
@@ -590,7 +620,6 @@ class PipelineSettings(RecipeSettingsPanel):
         self.update(edit)
 
     def choose_script(self):
-        self.directory.mkdir(parents=True,exist_ok=True)
         path,_=QFileDialog.getOpenFileName(self,'저장된 '+self.stage+' Script',str(self.directory),'YAML (*.yaml *.yml)')
         if path:
             try:self.load_script(path)
@@ -605,6 +634,7 @@ class PipelineSettings(RecipeSettingsPanel):
         except Exception:
             self.invalid_selection=True;self.changed.emit();raise
         self.invalid_selection=False
+        self.scene_pin = (None, None)
         self.editor.load(path, text=with_recipe_guide(self.stage, text))
         value = data.get('inputs', {}).get('scene')
         if self.scene is not None and isinstance(value, str) and value:

@@ -1,4 +1,5 @@
 """Durable Worker command and event journals."""
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 import fcntl
@@ -25,6 +26,21 @@ def _sync(path):
     try:os.fsync(fd)
     finally:os.close(fd)
 
+@contextmanager
+def _directory_lock(path):
+    """Serialize short journal transactions on a stable directory inode."""
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        bound = os.fstat(fd)
+        current = Path(path).stat()
+        if (bound.st_dev, bound.st_ino) != (current.st_dev, current.st_ino):
+            _fail('RUN_STATE_UNKNOWN', 'run', f'실행 디렉터리가 교체되었습니다 · {path}')
+        yield
+    finally:
+        os.close(fd)
+
+
 def _atomic(path,value):
     temp=path.with_name('.'+path.name+'.'+uuid.uuid4().hex)
     try:
@@ -50,6 +66,8 @@ def _decode(raw):
 def _read(path):
     try:
         return _decode(path.read_bytes())
+    except FileNotFoundError as exc:
+        raise RunError('RUN_STATE_UNKNOWN', 'run', f'실행 기록 누락 · {path}') from exc
     except (OSError,ValueError,TypeError) as exc:raise RunError('RUN_STATE_UNKNOWN',str(path),'missing/incomplete state') from exc
 
 @dataclass(frozen=True)
@@ -199,13 +217,22 @@ def _command(command):
     if 'reason' in payload and not isinstance(payload['reason'],str):_fail('PROTOCOL_INVALID','reason','string required')
     return command
 
+def verify_run_handle(handle):
+    root = Path(handle.run_dir)
+    record = _read(root / 'run.json')
+    if (handle.run_id != root.name or handle.run_id != record.get('run_id', root.name)
+            or handle.request_id != record.get('request_id')):
+        _fail('REQUEST_CONFLICT', 'handle', '실행 식별자가 일치하지 않습니다')
+    return record
+
+
 def send_command(handle,command):
     command=_command(_plain(command));root=Path(handle.run_dir)
-    record=_read(root/'run.json')
-    if handle.run_id!=root.name or handle.request_id!=record.get('request_id'):_fail('REQUEST_CONFLICT','handle','run identity mismatch')
+    verify_run_handle(handle)
     command_id=command['command_id'];path=root/'commands'/(command_id+'.json')
     with (root/'control.lock').open('a+b') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX)
+        verify_run_handle(handle)
         if path.exists():
             old=_read(path)
             if old['payload']!=command:_fail('REQUEST_CONFLICT','command_id','same ID with different command')

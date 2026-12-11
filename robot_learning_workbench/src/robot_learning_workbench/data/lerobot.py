@@ -98,7 +98,8 @@ def lerobot_catalog(root,*,expected=None):
 
 def create_staging(output,*,features,fps,repo_id='workbench/native'):
     """Return the unmodified official Dataset; only publish makes it visible."""
-    _pinned();output=Path(output).resolve();staging=output.with_name(output.name+'.staging')
+    from ..run import output_auxiliary_path
+    _pinned();output=Path(output).resolve();staging=output_auxiliary_path(output, '.staging')
     if output.exists():raise DataError('OUTPUT_EXISTS',str(output),'immutable Native Dataset exists')
     if staging.exists():raise DataError('NATIVE_STATE_UNKNOWN',str(staging),'unfinished conversion; explicit inspection/discard required')
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
@@ -114,7 +115,8 @@ def publish(dataset,output,*,checkpoint=None):
     """Close official writers and check footers/counts, not full arrays/video decode."""
     import pyarrow.parquet as pq
     output=Path(output).resolve();staging=dataset.root
-    if staging!=output.with_name(output.name+'.staging'):raise DataError('DATA_INVALID','staging','wrong owned output')
+    from ..run import output_auxiliary_path
+    if staging!=output_auxiliary_path(output, '.staging'):raise DataError('DATA_INVALID','staging','wrong owned output')
     dataset.finalize()
     if checkpoint:checkpoint()
     info=read_json(staging/'meta/info.json')

@@ -17,7 +17,7 @@ class RevisionPicker(QWidget):
     def set_source(self,original,revision,rows):
         self.choices.blockSignals(True)
         try:
-            self.choices.clear();self.choices.addItem('원본 전체',original)
+            self.choices.clear();self.choices.addItem('원본 전체' if original else '원본 누락', original)
             for row in rows:
                 title=row['title']+f" · {row['episodes']} Episode"
                 if not row['readable']:title+=' · 읽기 오류'
@@ -25,7 +25,9 @@ class RevisionPicker(QWidget):
                 self.choices.setItemData(i,row['error']or row['path'],Qt.ItemDataRole.ToolTipRole)
                 self.choices.model().item(i).setEnabled(row['readable'])
             path=revision['path']if revision else original;index=self.choices.findData(path)
-            if index<0:self.choices.addItem(revision['name'],path);index=self.choices.count()-1
+            if index < 0 and revision:
+                self.choices.addItem(revision['name'], path)
+                index = self.choices.count()-1
             self.choices.setCurrentIndex(index)
         finally:self.choices.blockSignals(False)
         self.setEnabled(True)

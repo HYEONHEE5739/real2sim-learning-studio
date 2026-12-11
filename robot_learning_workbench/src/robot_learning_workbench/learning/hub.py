@@ -64,7 +64,7 @@ def run(plan,*,events,commands):
     """R03 owns the attempt; a bounded child owns the explicit network operation."""
     import os,sys,json,time,subprocess
     from ..recipe import verify_prepared_inputs,_plain
-    from ..run import StageResult
+    from ..run import StageResult, output_auxiliary_path
     from .train import stop_child
     verify_prepared_inputs(plan)
     if plan.output_path.exists():raise ValueError('New Hub receipt output required')
@@ -77,7 +77,7 @@ def run(plan,*,events,commands):
         revision=payload['revision']
         if len(revision)!=40 or any(c not in '0123456789abcdef' for c in revision):raise ValueError('Resolve and save a commit before downloading')
     env=os.environ.copy();env.update(HF_HUB_OFFLINE='0',HF_DATASETS_OFFLINE='0')
-    log=plan.output_path.with_name(plan.output_path.name+'.hub.log');result_file=plan.output_path.with_name(plan.output_path.name+'.hub-result.json')
+    log=output_auxiliary_path(plan.output_path, '.hub.log');result_file=output_auxiliary_path(plan.output_path, '.hub-result.json')
     payload['result_file']=str(result_file);cancelled=False
     with log.open('xb') as stream:
         child=subprocess.Popen([sys.executable,'-B','-m',__name__],stdin=subprocess.PIPE,stdout=stream,stderr=subprocess.STDOUT,env=env,start_new_session=True)

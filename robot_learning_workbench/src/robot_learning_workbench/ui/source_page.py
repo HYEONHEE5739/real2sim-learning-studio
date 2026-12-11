@@ -8,7 +8,8 @@ from .view import ppm_image
 from .jobs import BackendJob
 from .session_client import SessionClient
 from .source_settings import SourceSettings
-from .view import LiveCameraView
+from .paths import run_result_path
+from .view import LiveCameraView,missing_prepared_input
 
 
 class SourcePage(QWidget):
@@ -86,6 +87,8 @@ class SourcePage(QWidget):
         current=hashlib.sha256(self.editor.path.read_bytes()).hexdigest()if self.editor.path and self.editor.path.is_file()else None
         if self.editor.dirty or current!=result.get('recipe_sha256'):
             self.show_error('적용 중 Script가 변경되었습니다. 저장 및 적용을 다시 누르세요.');self.buttons();return
+        if missing := missing_prepared_input(result):
+            self.show_error(missing);self.buttons();return
         if result.get('runnable'):
             self.ready=result;self.state.setText('실행 준비됨 · '+self.editor.path.name)
             from .pipeline_scripts import prepared_scene_log
@@ -218,6 +221,9 @@ class SourcePage(QWidget):
 
     def open_result(self):
         if self.handle:
-            path=Path(self.handle['output_path'])
+            path=run_result_path(self.handle)
+            if path is None:
+                self.show_error('선택한 실행의 결과 경로가 누락되었거나 다른 실행에 사용 중입니다.')
+                return
             if path.exists():QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
             else:self.show_error(f'저장된 Source 결과 폴더가 누락되었습니다 · {path}')

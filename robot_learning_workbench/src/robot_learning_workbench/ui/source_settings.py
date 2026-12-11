@@ -1,7 +1,7 @@
 """Scene-name selection and one saved YAML buffer for Live Source collection."""
 from pathlib import Path
 import json,yaml
-from PyQt6.QtCore import Qt,pyqtSignal
+from PyQt6.QtCore import Qt,pyqtSignal,QTimer
 from PyQt6.QtWidgets import QPushButton,QFileDialog,QCheckBox
 from .recipe_editor import RecipeEditorDialog
 from .pipeline_scripts import recipe_draft
@@ -92,8 +92,9 @@ class SourceSettings(RecipeSettingsPanel):
     def __init__(self,python,workspace,engine,parent=None):
         super().__init__(parent, script_placeholder='아직 저장하지 않은 Source Script')
         self.workspace=Path(workspace);self.engine=engine;self.syncing=False
-        self.directory=self.workspace/'scripts/source';self.directory.mkdir(parents=True,exist_ok=True)
+        self.directory=self.workspace/'scripts/source'
         self.revision_rows = []
+        self.scene_pin = (None, None)
         self.add_scene_inputs()
         self.task_text = self.text_input('작업 문장')
         self.task_text.setPlaceholderText('single_task')
@@ -120,6 +121,10 @@ class SourceSettings(RecipeSettingsPanel):
         self.editor.changed.connect(self.sync_execution_fields)
         self.editor.text.setPlainText(self.default_script())
         self.catalog=BackendJob(python,self);self.catalog.finished.connect(self.scenes_loaded)
+        self.scene_watch = QTimer(self)
+        self.scene_watch.setInterval(1000)
+        self.scene_watch.timeout.connect(self.check_scene)
+        self.scene_watch.start()
         self.catalog.start('source_scenes',workspace=str(self.workspace),include_revisions=True)
 
     def showEvent(self,event):
@@ -136,19 +141,36 @@ class SourceSettings(RecipeSettingsPanel):
         for widget in(self.scene,self.open_scene,self.revision,self.task_text,self.joint_correction,self.load_button,self.save_button,self.yaml_button,self.placement_button,self.engine):widget.setEnabled(not busy)
         self.yaml_dialog.set_busy(busy)
 
+    def check_scene(self):
+        if not self.isVisible() or not self.isEnabled():
+            return
+        project, revision = self.scene_pin
+        if not project:
+            return
+        old = self.revision_rows
+        self.revision_rows = [r for r in old if Path(r['scene']).is_file()]
+        if self.revision_rows != old or (self.scene.currentData() and not (Path(project)/'project.yaml').is_file()):
+            self.sync_execution_fields()
+            self.changed.emit()
+
     def scenes_loaded(self,response):
         if not response.get('ok'):self.error.emit(response.get('error',{}).get('message','Scene 목록을 읽지 못했습니다.'));return
         selected=self.scene.currentData();rows=response['result']['scenes'];self.scene.blockSignals(True);self.scene.clear();self.scene.addItem('Scene 선택',None)
         self.revision_rows = [row for row in self.revision_rows
                               if not Path(row['project']).is_relative_to(self.workspace.resolve() / 'scenes')]
         self.revision_rows.extend(response['result'].get('revisions', ()))
+        self.revision_rows = [row for row in self.revision_rows if Path(row['scene']).is_file()]
         for row in rows:self.scene.addItem(row['name'],row['project']);self.scene.setItemData(self.scene.count()-1,row['project'],Qt.ItemDataRole.ToolTipRole)
         index=self.scene.findData(selected)
         if selected and index<0 and (Path(selected)/'project.yaml').is_file():
             if scene_project_record(selected):
                 self.scene.addItem(Path(selected).name,selected);index=self.scene.count()-1
         self.scene.setCurrentIndex(max(index,0));self.scene.blockSignals(False)
+        previous = self.scene_pin[1]
         self.sync_execution_fields()
+        if selected and (index <= 0 or (previous and not any(
+                row['project'] == selected and row['revision'] == previous for row in self.revision_rows))):
+            self.changed.emit()
 
     def choose_scene(self):
         path=QFileDialog.getExistingDirectory(self,'Scene 최상위 폴더 선택',str(self.workspace/'scenes'))
@@ -221,7 +243,10 @@ class SourceSettings(RecipeSettingsPanel):
             inputs = inputs if isinstance(inputs, dict) else {}
             base = self.editor.path.parent if self.editor.path else self.directory
             declared, path, requested = declared_scene_selection(inputs, base, self.revision_rows)
-            index=self.scene.findData(path)
+            if path and not (Path(path)/'project.yaml').is_file():
+                index=-1
+            else:
+                index=self.scene.findData(path)
             if path and index<0:
                 record=scene_project_record(path)
                 if isinstance(record.get('name'),str):
@@ -230,8 +255,10 @@ class SourceSettings(RecipeSettingsPanel):
             fallback = Path(declared).name if declared and index <= 0 else 'Scene 선택'
             self.scene.setItemText(0, fallback)
             rows = [row for row in self.revision_rows if row['project'] == path]
+            previous = self.scene_pin[1] if self.scene_pin[0] == path else None
             row = update_scene_revisions(self.revision, self.revision_note, rows,
-                                   requested if isinstance(requested, str) else None, self.engine.currentText())
+                                   requested if isinstance(requested, str) else None, self.engine.currentText(), previous=previous)
+            self.scene_pin = (path, self.revision.currentData())
             self.scene_states(declared, row, required=True, requested=requested, engine=engine)
         finally:self.syncing=False
 
@@ -259,6 +286,7 @@ class SourceSettings(RecipeSettingsPanel):
             text = SOURCE_RECIPE_GUIDE + text[len(_LEGACY_SOURCE_RECIPE_GUIDE):]
         elif not text.startswith('# Source Demo 사용 안내\n'):
             text = SOURCE_RECIPE_GUIDE + text
+        self.scene_pin = (None, None)
         self.editor.load(path, text=text)
         self.sync_script(data)
         self.apply_requested.emit(self.editor.path)

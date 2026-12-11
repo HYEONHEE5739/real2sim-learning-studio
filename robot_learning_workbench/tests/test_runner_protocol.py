@@ -1139,3 +1139,62 @@ def test_real_rollout_commands_target_the_current_attempt(tmp_path, monkeypatch,
     accepted = w._poll_commands(handle.run_dir, state, plan.stage, plan=plan)
     assert [row['episode_id'] for row in accepted] == ['round2']
     assert not w._poll_commands(handle.run_dir, state, plan.stage, plan=plan)
+
+
+def test_output_lease_survives_journal_and_reservation_deletion(tmp_path, monkeypatch):
+    import shutil
+
+    monkeypatch.setattr(w.subprocess, 'Popen', lambda *a, **kw: None)
+    req = request(tmp_path)
+    first = w.start(req)
+    with w._output_lease(req.output_path):
+        shutil.rmtree(first.run_dir)
+        w.output_reservation_path(req.output_path).unlink()
+        with pytest.raises(w.RunError, match='사용 중인 워커'):
+            w.start(replace(req, request_id='blocked'))
+    prior_log = req.output_path.with_suffix('.official.log')
+    prior_log.write_text('old log')
+    second = w.start(replace(req, request_id='new'))
+    assert w.output_auxiliary_path(req.output_path, '.official.log') == second.run_dir / 'official.log'
+    assert prior_log.read_text() == 'old log'
+    assert first.run_id != second.run_id
+    assert not w.output_matches_run(req.output_path, first.run_dir)
+    with pytest.raises(w.RunError):
+        w.send_command(first, {'command_id': 'stop', 'kind': 'cancel', 'payload': {}})
+    assert not first.run_dir.exists()
+
+
+@pytest.mark.parametrize('lost', ['journal', 'reservation', 'output'])
+def test_worker_checks_generation_before_continuing_after_deletion(tmp_path, monkeypatch, lost):
+    from types import SimpleNamespace
+    from robot_learning_workbench import recipe
+    import shutil
+
+    req = request(tmp_path)
+    monkeypatch.setattr(w.subprocess, 'Popen', lambda *a, **kw: None)
+    handle = w.start(req)
+    wire = w.load_worker_request(handle.run_dir)
+    plan = SimpleNamespace(stage=req.expected_stage, engine=None, output_path=req.output_path, summary=lambda: {})
+    monkeypatch.setattr(recipe, 'prepare_recipe', lambda *a, **kw: plan)
+    monkeypatch.setattr(w, 'verify_prepared_inputs', lambda plan: None)
+
+    def runner(plan, *, events, commands):
+        plan.output_path.mkdir()
+        commands()
+        if lost == 'journal':
+            shutil.rmtree(handle.run_dir)
+        elif lost == 'reservation':
+            w.output_reservation_path(plan.output_path).unlink()
+        else:
+            plan.output_path.rmdir()
+        commands()
+        pytest.fail('worker was allowed to continue after it lost ownership')
+
+    result = w.execute(wire, _runner=runner)
+    assert result.status == 'failed'
+    assert result.error['code'] == 'RUN_STATE_UNKNOWN'
+    assert result.error['effect'] == 'unknown'
+    if lost == 'journal':
+        assert not handle.run_dir.exists()
+    if lost == 'output':
+        assert not req.output_path.exists()

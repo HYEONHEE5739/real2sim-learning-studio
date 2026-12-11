@@ -2,7 +2,8 @@
 from dataclasses import dataclass,field,replace
 from pathlib import Path
 from types import MappingProxyType
-import fcntl
+import errno
+import socket
 import importlib
 import os
 import subprocess
@@ -13,7 +14,7 @@ import uuid
 from .recipe import RecipeError,Issue,STAGE_SPECS,read_recipe,verify_prepared_inputs,_plain,_bytes,_sha,_resolve
 from .ipc import (
     CommandReceipt, EventPage, RunError, RunStatus, _ack, _append_event, _atomic, _command,
-    _decode, _exclusive, _fail, _identifier, _poll_commands, _read, _stage_event,
+    _decode, _directory_lock, _exclusive, _fail, _identifier, _poll_commands, _read, _stage_event,
     _sync, _update_event_context, _validate_event_payload, read_events, read_status, send_command, touch_session,
 )
 from .preview import preview_session, read_preview, read_preview_frame, select_preview_env
@@ -93,11 +94,14 @@ def _monitor(process,run_dir,*,execution_child=True):
                 return code
         if current['status'] not in ('completed','cancelled','failed'):
             _status(run_dir,'failed','terminal',error={'code':'WORKER_EXITED','message':f'worker exited with {code} before terminal record','issues':[],'effect':'unknown'})
-    except (RunError,OSError):
-        if not execution_child:return code
+    except (RunError, OSError):
+        return code
     # Shutdown is a separate fact; never rewrite a published terminal task result.
     if type(code) is int:
-        _atomic(run_dir/'process_exit.json',{'exit_code':code,'pid':process.pid,'observed_at_ns':time.time_ns()})
+        try:
+            _atomic(run_dir/'process_exit.json',{'exit_code':code,'pid':process.pid,'observed_at_ns':time.time_ns()})
+        except FileNotFoundError:
+            pass
     return code
 
 
@@ -105,6 +109,93 @@ def output_reservation_path(output):
     """Locate the durable reservation shared by CLI and session setup."""
     output = Path(output).resolve()
     return output.parent / ('.workbench-output-' + _sha(str(output).encode()) + '.json')
+
+
+def output_auxiliary_path(output, suffix):
+    """Keep retry logs and snapshots separate from files belonging to the previous result."""
+    output = Path(output)
+    marker = output_reservation_path(output)
+    if marker.is_file():
+        owner = _read(marker)
+        if owner.get('isolated_auxiliaries'):
+            run_id = _identifier(owner['run_id'])
+            if suffix == '.staging':
+                # Dataset publication needs a sibling for same-filesystem atomic rename.
+                return output.with_name(f'.workbench-{run_id}.staging')
+            return Path(owner['run_dir']) / suffix.lstrip('.')
+    return output.with_name(output.name + suffix)
+
+
+def _output_lease(output):
+    """Hold the output name in the kernel even if both on-disk records disappear."""
+    lease = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        key = _sha(os.fsencode(Path(output).resolve()))
+        lease.bind('\0robot-learning-workbench-output-' + key)
+        return lease
+    except OSError as error:
+        lease.close()
+        if error.errno != errno.EADDRINUSE:
+            raise
+        _fail('OUTPUT_EXISTS', 'output', f'출력 경로를 사용 중인 워커가 있습니다 · {output}')
+
+
+def _path_identity(path):
+    info = path.stat()
+    return info.st_dev, info.st_ino
+
+
+def check_new_output(output):
+    """Check a fresh destination without changing its reservation or run history."""
+    output = Path(output)
+    if output.exists() or output.is_symlink():
+        _fail('OUTPUT_EXISTS', 'output', 'new output required')
+    with _output_lease(output):
+        pass
+    marker = output_reservation_path(output)
+    if not os.path.lexists(marker):
+        return
+    previous = _read(marker)
+    if not isinstance(previous, dict) or not isinstance(previous.get('run_dir'), str):
+        _fail('RUN_STATE_UNKNOWN', str(marker), 'missing reservation owner')
+    try:
+        status = read_status(previous['run_dir'])
+    except RunError:
+        if previous.get('lifetime_guard') and not (Path(previous['run_dir']) / 'run.json').exists():
+            return
+        raise
+    except (KeyError, TypeError, AttributeError) as error:
+        raise RunError('RUN_STATE_UNKNOWN', str(marker), 'incomplete reservation owner record') from error
+    if status.status in ('completed', 'cancelled', 'failed') or status.exit_code is not None:
+        return
+    if status.status == 'unknown':
+        _fail('RUN_STATE_UNKNOWN', 'output', 'cannot confirm the previous worker has stopped')
+    _fail('OUTPUT_EXISTS', 'output', 'reserved by another active run')
+
+
+def output_matches_run(output, run_dir):
+    """Keep historical result links within one dataset generation, including its appends."""
+    marker = output_reservation_path(output)
+    if not run_dir or not (Path(run_dir)/'run.json').is_file():
+        return False
+    if not os.path.lexists(marker):
+        return False
+
+    try:
+        owner = _read(marker)
+        generation = owner.get('output_generation')
+        previous = Path(run_dir)
+        if generation is None:
+            return previous.name == owner.get('run_id')
+        output_id = _read(previous / 'run.json').get('output_file_identity')
+        if output_id is not None and (not Path(output).exists() or tuple(output_id) != _path_identity(Path(output))):
+            return False
+        if previous.name in (owner['run_id'], generation):
+            return True
+        claim = _read(previous / 'run.json')['claim_path']
+        return _read(Path(claim)).get('output_generation') == generation
+    except (RunError, OSError, KeyError, TypeError, AttributeError):
+        return False
 
 
 def _validate_output_boundaries(doc, output, run_root):
@@ -170,7 +261,6 @@ def start(request,*,run_root=None):
         output=(doc.base_dir/doc.spec.output['directory']).resolve()
         if output!=req.output_path.resolve():_fail('REQUEST_CONFLICT','output','must match saved Recipe')
         appending=STAGE_SPECS[doc.spec.stage].append_counter is not None and doc.spec.execution.get('resume',False)
-        if output.exists() and not appending:_fail('OUTPUT_EXISTS','output','new output required')
         if appending:
             from .data.native import load_catalog
             existing=load_catalog(output)
@@ -179,15 +269,24 @@ def start(request,*,run_root=None):
         if (doc.spec.objects or doc.spec.functions) and (req.task_modules_path is None or req.expected_modules_sha256 is None):_fail('TASK_MODULES_INVALID','task_modules','explicit list and expected bytes SHA required')
         output.parent.mkdir(parents=True,exist_ok=True)
         reservation=output_reservation_path(output)
-        with reservation.with_suffix('.lock').open('a+b') as reservation_lock:
-            fcntl.flock(reservation_lock,fcntl.LOCK_EX)
-            if reservation.exists():
-                old=_read(reservation)
-                if not appending:
-                    _fail('OUTPUT_EXISTS','output','already reserved; choose a new output directory')
-                _validate_resume_reservation(old, output)
-                _atomic(reservation,info)
-            else:_exclusive(reservation,info)
+        with _directory_lock(output.parent):
+            info['lifetime_guard'] = True
+            if appending:
+                with _output_lease(output):
+                    pass
+                if os.path.lexists(reservation):
+                    previous = _read(reservation)
+                    _validate_resume_reservation(previous, output)
+                    info['output_generation'] = previous.get('output_generation')
+            else:
+                check_new_output(output)
+                info['output_generation'] = run_id
+                if reservation.exists() or any(
+                        os.path.lexists(output.with_name(output.name + suffix)) for suffix in (
+                            '.staging', '.official.log', '.official-config.json', '.training-intent.json',
+                            '.resume-input', '.hub.log', '.hub-result.json')):
+                    info['isolated_auxiliaries'] = True
+            _atomic(reservation, info)
         for folder in ('commands','acks'):(run_dir/folder).mkdir()
         wire=WorkerRequest(req,run_id,run_dir,sys.executable,uuid.uuid4().hex);_atomic(run_dir/'worker_request.json',_plain(wire))
         info['worker_request_sha256']=_sha((run_dir/'worker_request.json').read_bytes());_atomic(claim,info)
@@ -246,6 +345,7 @@ def _run_stage(plan,*,events,commands,runtime=None):
 def execute(request,*,_runner=None):
     from contextlib import ExitStack
     with ExitStack() as runtime:
+        runtime.enter_context(_output_lease(request.request.output_path))
         result=_execute(request,_runner=_runner,runtime=runtime)
         if result.status=='failed' and 'carb.settings' in sys.modules:
             # Fast Kit shutdown exits with code zero. Let the CLI return the
@@ -263,14 +363,38 @@ def _execute(request,*,_runner,runtime):
         _fail('INPUT_CHANGED','worker_request','saved request identity changed')
     try:_exclusive(root/'worker.claim',{'worker_token':request.worker_token,'identity':_worker_identity()})
     except FileExistsError:_fail('RUN_STATE_UNKNOWN','worker','worker claim already exists; no restart/replay')
+    output = Path(request.request.output_path).resolve()
+    reservation = output_reservation_path(output)
+    owner = _read(reservation)
+    if owner.get('run_id') != request.run_id or owner.get('run_dir') != str(root):
+        _fail('RUN_STATE_UNKNOWN', 'output', f'이 실행의 출력 예약이 아닙니다 · {output}')
+    root_id, reservation_id = _path_identity(root), _path_identity(reservation)
+    output_id = _path_identity(output) if output.exists() else None
+
+    def check_ownership():
+        nonlocal output_id
+        try:
+            intact = (_path_identity(root) == root_id and (root / 'run.json').is_file()
+                      and _path_identity(reservation) == reservation_id)
+            current_output = _path_identity(output) if output.exists() else None
+        except OSError:
+            intact, current_output = False, None
+        if not intact or (output_id is not None and output_id != current_output):
+            _fail('RUN_STATE_UNKNOWN', 'output', f'실행 중 출력 또는 실행 기록이 삭제·교체되었습니다 · {output}')
+        output_id = current_output
+
     state={'seq':0,'context':{},'seen_commands':set(),'command_seq':0,'preview_seq':0,'preview':None,'frame_progress':{},
            'stage':request.request.expected_stage}
     lock=threading.RLock();started=False
     _status(root,'prepared','preparing',worker_identity=_worker_identity(),fixture_runner=_runner is not None)
     def events(event):
-        with lock:return _stage_event(root,state,event)
+        with lock:
+            check_ownership()
+            return _stage_event(root,state,event)
     def commands():
-        with lock:return _poll_commands(root,state,request.request.expected_stage,plan=plan)
+        with lock:
+            check_ownership()
+            return _poll_commands(root,state,request.request.expected_stage,plan=plan)
     try:
         from .recipe import _parse_recipe,prepare_recipe
         raw=request.request.recipe_path.read_bytes()
@@ -298,6 +422,7 @@ def _execute(request,*,_runner,runtime):
             # threads create their own contexts. The contexts still render in parallel.
             from mujoco import GLContext
             GLContext(16,16).free()
+        check_ownership()
         _append_event(root,state,'status',{'status':'running','phase':'running'})
         started=True
         with preview_session(root,events):
@@ -305,6 +430,7 @@ def _execute(request,*,_runner,runtime):
                 result=_run_stage(plan,events=events,commands=commands,runtime=runtime)
             else:
                 result=_runner(plan,events=events,commands=commands)
+        check_ownership()
         if not isinstance(result,StageResult) or not isinstance(result.output_refs,(tuple,list)) or result.status not in ('completed','cancelled') or type(result.completed_episodes) is not int or result.completed_episodes<0 or not isinstance(result.attempt_summary,dict):
             _fail('STAGE_RESULT_INVALID','stage','concrete StageResult with valid counters required')
         for ref in result.output_refs:
@@ -318,7 +444,8 @@ def _execute(request,*,_runner,runtime):
         outcome=RunResult(request.run_id,result.status,tuple(result.output_refs));_atomic(root/'result.json',_plain(outcome))
         from .attempt_progress import finish_progress
         result.attempt_summary.update(finish_progress(state, root))
-        _status(root,result.status,'terminal',output_refs=_plain(result.output_refs),completed_episodes=result.completed_episodes,attempt_summary=result.attempt_summary)
+        _status(root,result.status,'terminal',output_refs=_plain(result.output_refs),completed_episodes=result.completed_episodes,attempt_summary=result.attempt_summary,
+                output_file_identity=output_id)
         _append_event(root,state,'status',{'status':result.status,'phase':'terminal'});return outcome
     except Exception as exc:
         import traceback
@@ -326,10 +453,16 @@ def _execute(request,*,_runner,runtime):
         error=_error(exc,'unknown' if started and getattr(exc,'code',None)!='STAGE_UNAVAILABLE' else 'not_started')
         result=RunResult(request.run_id,'failed',error=error)
         from .attempt_progress import finish_progress
-        final_progress = finish_progress(state, root)
-        _atomic(root/'result.json',_plain(result));_status(root,'failed','terminal',error=error,**({'attempt_summary': final_progress} if final_progress else {}))
-        try:_append_event(root,state,'error',error);_append_event(root,state,'status',{'status':'failed','phase':'terminal'})
-        except (OSError,RunError):pass
+        try:
+            if _path_identity(root) == root_id and (root / 'run.json').is_file():
+                final_progress = finish_progress(state, root)
+                _atomic(root/'result.json',_plain(result))
+                _status(root,'failed','terminal',error=error,output_refs=[],
+                        **({'attempt_summary': final_progress} if final_progress else {}))
+                _append_event(root,state,'error',error)
+                _append_event(root,state,'status',{'status':'failed','phase':'terminal'})
+        except (OSError, RunError):
+            pass
         return result
 
 

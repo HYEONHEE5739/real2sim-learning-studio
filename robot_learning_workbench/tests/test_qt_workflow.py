@@ -285,6 +285,9 @@ rows=[dict(project=project,name='Work Bench',revision=rev,scene=str(root/path/'s
            engines=engines,engine_config={key:str(root/(rev+'-'+key+'.json')) for key in engines})
       for rev,path,engines in [('old','scratch/agent/a/exports/old',['mujoco']),
                                ('new','exports/new',['mujoco','isaac'])]]
+for row in rows:
+ target=Path(row['scene']);target.parent.mkdir(parents=True,exist_ok=True);target.write_text('{}')
+(root/'project.yaml').write_text('schema: real2sim.project/1')
 for stage in ('source','datagen','real_evaluation'):
  engine=QComboBox();engine.addItems(['isaaclab','mujoco'])
  if stage=='source':
@@ -321,6 +324,10 @@ app=QApplication([]);root=Path(sys.argv[1])
 p=WorkflowPage(STAGE,'/no/worker','modules');s=p.settings
 row={'name':'Scene','revision':'r1','project':str(root/'project'),'scene':str(root/'project/export/scene.json'),
      'engines':['isaac','mujoco'],'engine_config':{'isaac':str(root/'isaac.json'),'mujoco':str(root/'mujoco.json')}}
+for item in [row]:
+ target=Path(item['scene']);target.parent.mkdir(parents=True,exist_ok=True);target.write_text('{}')
+ project=Path(item['project']);project.mkdir(parents=True,exist_ok=True)
+ (project/'project.yaml').write_text('schema: real2sim.project/1')
 s.query_operation='scenes';s.received({'ok':True,'result':{'scenes':[row]}})
 for engine,key in (('isaaclab','isaac'),('mujoco','mujoco')):
  text=p.editor.text.toPlainText().replace('engine: '+p.engine.currentText(),'engine: '+engine)
@@ -350,6 +357,10 @@ from robot_learning_workbench.ui.workflow import WorkflowPage
 app=QApplication([]);root=Path(sys.argv[1]);p=WorkflowPage('datagen','/no/worker','modules');s=p.settings
 script=root/'script.yaml';script.write_text(yaml.safe_dump(p.editor.data()));p.editor.load(script)
 rows=[{'name':'Scene','revision':rev,'project':str(root/'project'),'scene':str(root/rev/'scene.json'),'engines':['mujoco'],'engine_config':{}}for rev in ('old','new')]
+for item in rows:
+ target=Path(item['scene']);target.parent.mkdir(parents=True,exist_ok=True);target.write_text('{}')
+ project=Path(item['project']);project.mkdir(parents=True,exist_ok=True)
+ (project/'project.yaml').write_text('schema: real2sim.project/1')
 s.query_operation='scenes';s.received({'ok':True,'result':{'scenes':rows}})
 for value,index,revision in (('./old/scene.json',1,'old'),('./new/scene.json',1,'new'),('./outside/scene.json',0,None),('',0,None)):
  data=p.editor.data();data['inputs']['scene']=value
@@ -373,6 +384,10 @@ from PyQt6.QtWidgets import QApplication
 from robot_learning_workbench.ui.workflow import WorkflowPage
 app=QApplication([]);root=Path(sys.argv[1]);p=WorkflowPage('annotation','/no/worker','modules');s=p.settings
 row={'name':'Scene','revision':'r','project':str(root),'scene':str(root/'scene.json'),'engines':['mujoco'],'engine_config':{}}
+for item in [row]:
+ target=Path(item['scene']);target.parent.mkdir(parents=True,exist_ok=True);target.write_text('{}')
+ project=Path(item['project']);project.mkdir(parents=True,exist_ok=True)
+ (project/'project.yaml').write_text('schema: real2sim.project/1')
 s.query_operation='scenes';s.received({'ok':True,'result':{'scenes':[row]}})
 good=p.editor.data();good['inputs']['scene']=row['scene'];original=yaml.safe_dump(good)
 for broken in ('inputs: [','engine: {bad: value}\\n','engine: unsupported\\n','inputs: {}\\n'):
@@ -399,6 +414,10 @@ from robot_learning_workbench.ui.workflow import WorkflowPage
 app=QApplication([]);root=Path(sys.argv[1]);p=WorkflowPage(STAGE,'/no/worker','modules');s=p.settings
 row={'name':'Scene','revision':'r','project':str(root),'scene':str(root/'scene.json'),'engines':['mujoco','isaac'],
      'engine_config':{'mujoco':str(root/'mj.json'),'isaac':str(root/'is.json')}}
+for item in [row]:
+ target=Path(item['scene']);target.parent.mkdir(parents=True,exist_ok=True);target.write_text('{}')
+ project=Path(item['project']);project.mkdir(parents=True,exist_ok=True)
+ (project/'project.yaml').write_text('schema: real2sim.project/1')
 s.query_operation='scenes';s.received({'ok':True,'result':{'scenes':[row]}});s.scene.setCurrentIndex(1)
 for engine,key in (('isaaclab','isaac'),('mujoco','mujoco')):
  p.engine.setCurrentText(engine)
@@ -1057,3 +1076,27 @@ assert page.round_retry.isEnabled() and '저장' in page.round_next.text()
 page.show_round({**progress, 'real_eval_state':'saving'}, True)
 assert not page.round_next.isEnabled() and not page.round_retry.isEnabled()
 """, tmp_path)
+
+
+def test_scene_revision_refresh_keeps_missing_pin_and_open_does_not_create_folder(tmp_path):
+    from test_qt_shell import qt
+
+    qt('''
+from pathlib import Path
+import sys
+from PyQt6.QtWidgets import QApplication, QComboBox, QLabel, QFileDialog, QWidget
+from robot_learning_workbench.ui.workflow import WorkflowPage
+from robot_learning_workbench.ui.view import update_scene_revisions
+app = QApplication([])
+root = Path(sys.argv[1])
+combo, note = QComboBox(), QLabel()
+other = dict(revision='other', scene=str(root/'scene.json'), engines=['mujoco'])
+assert update_scene_revisions(combo, note, [other], None, previous='deleted') is None
+assert combo.currentData() == 'deleted'
+assert not combo.model().item(combo.currentIndex()).isEnabled()
+parent = QWidget(); parent.workspace = root
+page = WorkflowPage('datagen','/no/worker','modules',parent)
+QFileDialog.getOpenFileName = lambda *args: ('', '')
+page.settings.choose_script()
+assert not page.settings.directory.exists()
+''', tmp_path)

@@ -40,8 +40,22 @@ import sys
 from PyQt6.QtWidgets import QApplication
 from robot_learning_workbench.ui.app import Window
 app=QApplication([]);root=Path(sys.argv[1]);workspace=root/'workspace';w=Window('/no/worker',root/'modules',workspace)
-assert workspace.is_dir()
-assert not any((workspace/name).exists()for name in ('annotation','datagen','dataset','policy','evaluation'))
+assert not workspace.exists()
+from real2sim_builder.ui import Window as BuilderWindow
+scenes = root/'scenes'
+builder = BuilderWindow(scenes)
+assert not scenes.exists()
+from real2sim_builder.project import Project
+import shutil
+project = Project.create(scenes, 'Scene')
+builder.refresh()
+builder.list.setCurrentRow(0)
+assert builder.project.root == project.root
+shutil.rmtree(scenes)
+builder.poll()
+assert builder.project is None and not scenes.exists()
+assert not builder.name.text() and builder.input_table.rowCount() == 0
+builder.close()
 w.close();app.processEvents()
 ''',tmp_path)
 

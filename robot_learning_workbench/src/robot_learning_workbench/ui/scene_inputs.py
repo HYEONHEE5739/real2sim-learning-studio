@@ -55,11 +55,7 @@ class SceneInputs(QWidget):
     def open_library(self):
         if self.project_path and self.backend_python:
             from .object_library import ObjectLibraryDialog
-            dialog=ObjectLibraryDialog(self.project_path,self.backend_python,self)
-            try:
-                dialog.exec()
-            finally:
-                dialog.deleteLater()
+            self.open_project_dialog(ObjectLibraryDialog)
 
     def note_text(self):
         text=self.notes.toPlainText()
@@ -146,11 +142,22 @@ class SceneInputs(QWidget):
     def open_reconstruction(self):
         if not self.project_path or not self.backend_python:return
         from .builder_facade import reconstruction_dialog
-        dialog=reconstruction_dialog(self.project_path,self.backend_python,self)
+        self.open_project_dialog(reconstruction_dialog)
+
+    def open_project_dialog(self, factory):
         try:
-            dialog.exec()
-        finally:
-            dialog.deleteLater()
+            if not (Path(self.project_path) / 'project.yaml').is_file():
+                self.load({})
+                self.save.setText('선택한 Scene 프로젝트가 삭제되었습니다.')
+                return
+            dialog = factory(self.project_path, self.backend_python, self)
+            try:
+                dialog.exec()
+            finally:
+                dialog.deleteLater()
+        except Exception as error:
+            self.save.setText(str(error))
+
     def choose(self,role='scene_photo'):
         if not self.project_path or self.saving:return
         project_path=self.project_path

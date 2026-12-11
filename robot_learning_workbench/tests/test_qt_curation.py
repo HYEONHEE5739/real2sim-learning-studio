@@ -670,3 +670,33 @@ assert not page.promote_button.isHidden()
 page.show_evaluation_summary(None)
 assert page.promote_button.isHidden()
 """, tmp_path)
+
+
+def test_dataset_refresh_clears_deleted_selection_without_switching(tmp_path):
+    from test_qt_shell import qt
+
+    qt('''
+from pathlib import Path
+import sys
+from PyQt6.QtWidgets import QApplication, QFileDialog
+from robot_learning_workbench.ui.curation import CurationPage
+app = QApplication([])
+root = Path(sys.argv[1])
+first, second = root/'first', root/'second'
+first.mkdir(); second.mkdir()
+page = CurationPage('/no/worker', root)
+picker = page.datasets
+picker.blockSignals(True)
+def row(path):
+    return dict(name=path.name, path=str(path), category='source', readable=True, error='', episodes=1, frames=3)
+picker.finished({'ok': True, 'result': {'datasets': [row(first), row(second)]}})
+assert picker.choices.currentData() == row(first)
+first.rmdir()
+picker.finished({'ok': True, 'result': {'datasets': [row(second)]}})
+assert picker.choices.currentIndex() == -1
+picker.finished({'ok': True, 'result': {'datasets': [row(second)]}})
+assert picker.choices.currentIndex() == -1
+QFileDialog.getOpenFileName = lambda *args: ('', '')
+page.choose_revision()
+assert not (root/'curation').exists()
+''', tmp_path)

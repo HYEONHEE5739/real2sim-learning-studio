@@ -35,8 +35,9 @@ class LossChart(QWidget):
             return
         self.next_refresh = now + .5
         from ..learning.train import loss_log_entries, read_training_metrics
+        from ..run import output_auxiliary_path
 
-        log = self.output.with_name(self.output.name + '.official.log')
+        log = output_auxiliary_path(self.output, '.official.log')
         try:
             with log.open('rb') as stream:
                 stat = os.fstat(stream.fileno())

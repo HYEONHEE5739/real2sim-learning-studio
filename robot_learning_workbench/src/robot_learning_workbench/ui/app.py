@@ -19,7 +19,7 @@ class Window(QMainWindow):
         from scene_contract.naming import check_storage_available
         check_storage_available(workspace)
         from .theme import apply_style
-        apply_style(self);self.setWindowTitle('Real2Sim Learning Studio');self.resize(1320,900);self.workspace=Path(workspace).resolve();self.workspace.mkdir(parents=True,exist_ok=True)
+        apply_style(self);self.setWindowTitle('Real2Sim Learning Studio');self.resize(1320,900);self.workspace=Path(workspace).resolve()
         self.closing=False
         self.close_timer=QTimer(self)
         self.close_timer.setSingleShot(True)

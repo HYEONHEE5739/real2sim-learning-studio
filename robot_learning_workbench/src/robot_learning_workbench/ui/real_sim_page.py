@@ -1,7 +1,7 @@
 """Scene/engine selection, supervised Leader control and measured Follower→Sim views."""
 from pathlib import Path
 from PyQt6.QtGui import QPixmap
-from PyQt6.QtCore import QTimer,QSize
+from PyQt6.QtCore import QTimer,QSize,QProcess
 from PyQt6.QtWidgets import (QAbstractItemView,QComboBox,QGridLayout,QHBoxLayout,QLabel,
                              QPlainTextEdit,QPushButton,QTableWidgetItem,QVBoxLayout,QWidget)
 from .view import ppm_image
@@ -17,6 +17,8 @@ class RealSimPage(QWidget):
     def __init__(self,python,modules,workspace,parent=None):
         super().__init__(parent);self.workspace=Path(workspace);self.template=None;self.project=None;self.last_progress={};self.start_pending=False;self.request_control=False;self.selection_key=None;self.recipe_path=None
         self.selected_correction = {}
+        self.pending_setup_stamp = None
+        self.catalog_loaded = False
         self.client=SessionClient(python,modules,self);self.client.progress.connect(self.update_progress);self.client.preview.connect(self.show_preview);self.client.error.connect(self.show_error);self.client.received.connect(self.event_received);self.client.terminal.connect(self.ended)
         self.job=BackendJob(python,self);self.job.finished.connect(self.loaded);self.job.process.stateChanged.connect(lambda _:self.buttons())
         self.session_layout=LiveSessionLayout(self);box=self.session_layout.content_layout;title=QLabel('2. Real / Sim');title.setObjectName('dashboardTitle');self.session_layout.header.insertWidget(0,title)
@@ -176,7 +178,6 @@ class RealSimPage(QWidget):
     def active(self):return self.client.active()
     def stop_timers(self):self.client.timer.stop();self.catalog_timer.stop()
     def refresh_scenes(self,force=False):
-        from PyQt6.QtCore import QProcess
         if getattr(self.window(),'closing',False):return
         if self.active()or self.job.process.state()!=QProcess.ProcessState.NotRunning:return
         paths=set((self.workspace/'scenes').glob('*/project.yaml'))
@@ -242,8 +243,14 @@ class RealSimPage(QWidget):
         if self.active():return
         row=self.scene_combo.currentData()
         if not row:
-            self.template=None;self.project=None;self.last_progress={};self.buttons()
-            self.selection_key=None;self.reset_capture_history();return
+            self.template=None;self.project=None;self.last_progress={};self.pending_setup_stamp=None
+            self.selection_key=None;self.selected_correction={}
+            for preview in self.previews.values():
+                preview.clear()
+                preview.setText('영상 없음')
+            self.measured.setText('Follower 측정값 (rad) · —')
+            self.simulated.setText('Sim 관절값 (rad) · —')
+            self.reset_capture_history();self.buttons();return
         if row:
             allowed=row.get('engines',[])
             self.engine.blockSignals(True)
@@ -259,18 +266,29 @@ class RealSimPage(QWidget):
             watched.extend(Path(row['project'])/p for p in row.get('engine_config',{}).values())
             stamp=(selection,self.file_stamps(watched),self.correction_stamp())
             if self.template is not None and stamp==self.setup_stamp:self.buttons();return
-            self.template=None;self.project=None;self.last_progress={};self.buttons();self.pending_setup_stamp=stamp
+            self.template=None;self.project=None;self.last_progress={};self.buttons()
             if selection!=self.selection_key:self.reset_capture_history()
             self.selection_key=selection
+            if self.job.process.state()!=QProcess.ProcessState.NotRunning:
+                return
+            self.pending_setup_stamp=stamp
             self.job.start('session_real_setup',workspace=str(self.workspace),project=row['project'],scene=row['scene'],engine=self.engine.currentData())
     def loaded(self,response):
         if getattr(self.window(),'closing',False):return
-        if not response.get('ok'):self.show_error(response.get('error',{}).get('message','Scene 설정 오류'));self.buttons();return
+        if not response.get('ok'):
+            if self.pending_setup_stamp and self.selection_key != self.pending_setup_stamp[0]:
+                self.load_selected()
+                return
+            self.show_error(response.get('error',{}).get('message','Scene 설정 오류'));self.buttons();return
         result=response['result']
         if 'scenes'in result:
             selected=self.scene_combo.currentData();selected=selected['scene']if selected else None
             self.scene_combo.blockSignals(True);self.scene_combo.clear()
-            for row in result['scenes']:self.scene_combo.addItem(row['name']+' · '+row['revision']+' · '+row['project_id']+' / '+', '.join(row['engines']),row)
+            for row in result['scenes']:
+                if Path(row['scene']).is_file():
+                    self.scene_combo.addItem(row['name']+' · '+row['revision']+' · '+row['project_id']+' / '+', '.join(row['engines']),row)
+            self.scene_combo.setCurrentIndex(0 if not self.catalog_loaded and not selected else -1)
+            self.catalog_loaded = True
             if selected:
                 for i in range(self.scene_combo.count()):
                     if self.scene_combo.itemData(i)['scene']==selected:self.scene_combo.setCurrentIndex(i);break
@@ -278,7 +296,18 @@ class RealSimPage(QWidget):
             self.load_selected()
             if not self.scene_combo.currentData():self.capture_hint.setText('등록된 실행 Scene이 없습니다. Builder에서 Scene Package를 준비하세요.')
         else:
-            self.setup_stamp=self.pending_setup_stamp
+            pending=self.pending_setup_stamp
+            row=self.scene_combo.currentData()
+            if not pending or not row or (row['scene'], self.engine.currentData()) != pending[0]:
+                self.load_selected()
+                return
+            if not Path(row['scene']).is_file() or not (Path(row['project'])/'project.yaml').is_file():
+                self.scene_combo.setCurrentIndex(-1)
+                return
+            if any(self.file_stamps([Path(item[0])])[0] != item for item in pending[1]):
+                self.load_selected()
+                return
+            self.setup_stamp=pending
             self.template=result['recipe'];self.project={'project':result['project'],'name':result['name']}
             self.selected_correction = result.get('joint_correction', {})
             self.capture_hint.setText('연결할 준비가 되었습니다.');self.capture_hint.show();self.operation_message.hide();self.buttons()
@@ -288,7 +317,10 @@ class RealSimPage(QWidget):
             if self.client.running:self.start_teleoperation();return
             if self.active():return
             if any(p is not self and p.active()for p in getattr(self.window(),'sessions',{}).values())or any(p.active()for p in getattr(self.window(),'workflows',{}).values()):raise ValueError('다른 장치/Simulation Session을 먼저 중단하세요.')
-            if self.template is None:raise ValueError('실행 Scene을 선택하세요.')
+            row = self.scene_combo.currentData()
+            if self.template is None or not row or not Path(row['scene']).is_file():
+                self.scene_combo.setCurrentIndex(-1)
+                raise ValueError('실행 Scene을 다시 선택하세요.')
             self.request_control = 'leader_device_profile' in self.template['inputs']
             path = save_session_recipe(self.workspace / 'real_sim', 'real_sim', self.template)
             self.last_progress={};self.operation_message.hide();self.recipe_path=path;self.client.connect_session(path);self.reset_capture_history()
