@@ -93,7 +93,7 @@ class AsyncVideoWriter:
             with av.open(str(self.video_path),'w',format='mp4') as container:
                 stream=container.add_stream(self.codec,rate=self.fps,
                     options={'crf':str(self.crf),'preset':'veryfast','threads':'1'})
-                stream.width=self.width;stream.height=self.height;stream.pix_fmt='yuv420p'
+                stream.width=self.width;stream.height=self.height;stream.pix_fmt='rgb24' if self.codec == 'libx264rgb' else 'yuv420p'
                 stream.time_base=1/self.fps
                 while not self._cancel.is_set():
                     try:image=self._queue.get(timeout=.05)

@@ -1,4 +1,6 @@
 """Reviewable Native recordings of real observations and policy outputs."""
+from hashlib import sha256
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -66,30 +68,83 @@ def save_manual_label(run, episode_id, *, outcome, note='', initial_position=Non
     fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        catalog = load_catalog(root)
-        current = read_manual_labels(catalog)
-        if type(expected_version) is not int or expected_version != current['version']:
-            raise ValueError('Manual label version changed. Reload the run before saving.')
-        if episode_id not in {ep.episode_id for ep in catalog.episodes}:
-            raise ValueError('Manual label requires a saved episode from this run')
-        labels = current['episodes']
-        if outcome is None:
-            if episode_id not in labels:
-                return current
-            del labels[episode_id]
-        else:
-            labels[episode_id] = _manual_label(outcome, note, initial_position,
-                                              catalog.execution.get('scene_identity'))
-        current['version'] += 1
-        atomic_json(root / 'manual-labels.json', current)
-        return current
+        require_closed_evaluation(root)
+        from .native import _inactive
+        with _inactive(root):
+            catalog = load_catalog(root)
+            require_closed_evaluation(root)
+            current = read_manual_labels(catalog)
+            if type(expected_version) is not int or expected_version != current['version']:
+                raise ValueError('Manual label version changed. Reload the run before saving.')
+            if episode_id not in {ep.episode_id for ep in catalog.episodes}:
+                raise ValueError('Manual label requires a saved episode from this run')
+            labels = current['episodes']
+            if outcome is None:
+                if episode_id not in labels:
+                    return current
+                del labels[episode_id]
+            else:
+                labels[episode_id] = _manual_label(outcome, note, initial_position,
+                                                  catalog.execution.get('scene_identity'))
+            current['version'] += 1
+            atomic_json(root / 'manual-labels.json', current)
+            return current
     finally:
         os.close(fd)
+
+
+def require_closed_evaluation(root):
+    from .native import read_json
+
+    if read_json(Path(root) / 'run.json').get('closed') is not True:
+        raise ValueError('Finish the Real Evaluation before labeling or exporting it')
+
+
+def promotion_frame_range(sent, available):
+    """Return one contiguous interval of confirmed commands, in frame coordinates."""
+    import numpy as np
+
+    masks = (np.asarray(sent), np.asarray(available))
+    if any(mask.ndim != 1 and not (mask.ndim == 2 and mask.shape[1] == 1) for mask in masks):
+        raise ValueError('One command flag per frame required')
+    sent, available = (mask.reshape(-1) for mask in masks)
+    if sent.dtype != bool or available.dtype != bool or sent.shape != available.shape:
+        raise ValueError('Aligned boolean command masks required')
+    indices = np.flatnonzero(sent)
+    if not len(indices):
+        raise ValueError('No confirmed Follower command')
+    start, stop = int(indices[0]), int(indices[-1]) + 1
+    if not sent[start:stop].all() or not available[start:stop].all():
+        raise ValueError('Missing command or encoded target inside the selected episode')
+    return start, stop
+
+
+def validate_training_targets(encoded, real_to_sim):
+    """Project the delivered encoder targets through the observation calibration."""
+    import numpy as np
+
+    values = np.asarray(encoded, dtype=float)
+    if values.ndim != 2 or values.shape[1] != 6 or not len(values) or not np.isfinite(values).all():
+        raise ValueError('Finite six-axis encoded Follower targets required')
+    corrected = np.asarray([real_to_sim(row) for row in values])
+    if corrected.shape != values.shape or not np.isfinite(corrected).all():
+        raise ValueError('Invalid calibrated Follower target')
+    return corrected
 
 
 class RealEvaluationRecording:
     def __init__(self, plan):
         self.plan = plan
+        self.owner = None
+        self.real_to_sim = None
+        self.saved = 0
+        self.attempt = 1
+        self.new_attempt()
+
+    def new_attempt(self):
+        self.rgb_writers = {}
+        self.rgb_hashes = {}
+        self.promotion_error = None
         self.rows = []
         self.writers = {}
         self.media_error = None
@@ -103,7 +158,8 @@ class RealEvaluationRecording:
         try:
             from .video import AsyncVideoWriter
             if not self.writers:
-                self.temp = TemporaryDirectory(prefix='workbench-real-eval-video-')
+                if self.temp is None:
+                    self.temp = TemporaryDirectory(prefix='workbench-real-eval-video-')
                 for name, image in images.items():
                     height, width = image.shape[:2]
                     self.writers[name] = AsyncVideoWriter(
@@ -115,6 +171,61 @@ class RealEvaluationRecording:
                     raise RuntimeError('Live video encoder did not keep up')
         except Exception as error:
             self.media_error = str(error)
+
+    def offer_policy_rgb(self, pixels):
+        """A full or failed promotion stream disqualifies only this attempt."""
+        if self.promotion_error:
+            return
+        from .video import AsyncVideoWriter
+        try:
+            if set(pixels) != {'side', 'wrist'}:
+                raise ValueError('Both rectified cameras required')
+            if self.temp is None:
+                self.temp = TemporaryDirectory(prefix='workbench-real-eval-video-')
+            for name, image in pixels.items():
+                if name not in self.rgb_writers:
+                    path = Path(self.temp.name) / ('policy-' + name + '.mp4')
+                    self.rgb_writers[name] = AsyncVideoWriter(path, codec='libx264rgb', crf=0)
+                    self.rgb_hashes[name] = []
+                if not self.rgb_writers[name].offer(image):
+                    raise ValueError('Corrected RGB queue full')
+                self.rgb_hashes[name].append(sha256(image.tobytes()).hexdigest())
+        except Exception as error:
+            self.promotion_error = str(error)
+
+    def _promotion(self, segment, report):
+        import shutil
+        from .native import file_sha256
+
+        try:
+            if self.promotion_error:
+                raise ValueError(self.promotion_error)
+            if set(self.rgb_writers) != {'side', 'wrist'}:
+                raise ValueError('Missing lossless policy images')
+            encoded = [row['encoded_follower_target_rad'] for row in self.rows if row.get('command_sent') is True]
+            actions = iter(validate_training_targets(encoded, self.real_to_sim))
+            for row in self.rows:
+                if row.get('command_sent') is True:
+                    row['sent_target_sim_rad'] = next(actions).tolist()
+            media = {}
+            for name, writer in self.rgb_writers.items():
+                writer.close()
+                if writer.frames != len(self.rows):
+                    raise ValueError('Policy RGB count differs from recorded frames')
+                path = segment.folder / writer.video_path.name
+                shutil.copyfile(writer.video_path, path)
+                with path.open('rb') as stream:
+                    os.fsync(stream.fileno())
+                media[name] = dict(file=path.name, sha256=file_sha256(path),
+                                   frame_sha256=self.rgb_hashes[name])
+            from .native import digest
+            signals = [[row.get(key) for key in ('policy_observation_model_rad', 'encoded_follower_target_rad',
+                                                 'sent_target_sim_rad')] for row in self.rows if row.get('command_sent') is True]
+            return dict(media=media, control_contract=report['policy']['control_contract'], signals_sha256=digest(signals))
+        except Exception as error:
+            for view in ('side', 'wrist'):
+                (segment.folder / ('policy-' + view + '.mp4')).unlink(missing_ok=True)
+            return dict(error=str(error))
 
     def _media(self):
         if self.media_error:
@@ -130,13 +241,28 @@ class RealEvaluationRecording:
         return {name: writer.video_path for name, writer in self.writers.items()}
 
     def close(self):
-        for writer in self.writers.values():
+        try:
+            self.close_media()
+        finally:
+            if self.owner is not None:
+                self.owner.close()
+
+    def close_media(self):
+        for writer in (*self.writers.values(), *self.rgb_writers.values()):
             if not writer._closed:
                 writer.abort()
         if self.temp is not None:
             self.temp.cleanup()
 
     def save(self, report):
+        if self.attempt > 1 and not self.rows and report['status'] in ('cancelled', 'FAILED'):
+            return self.saved
+        return self.commit_episode(report, partial=(
+            self.plan.effective_settings['execution'].get('episodes', 1) > 1
+            and report['status'] in ('FAILED', 'cancelled')
+        ))
+
+    def commit_episode(self, report, *, discard=False, partial=False):
         import torch
         from ..robot.calibration import JOINTS
 
@@ -145,7 +271,7 @@ class RealEvaluationRecording:
         instruction = plan.effective_settings['execution'].get('task_instruction')
         checkpoint = getattr(plan, 'resolved_inputs', {}).get('policy', {}).get('path')
         policy_type = getattr(plan, 'input_documents', {}).get('policy_config', {}).get('type')
-        execution = dict(stage='real_evaluation', engine='real', review_only=True, single_task=instruction,
+        execution = dict(stage='real_evaluation', engine='real', review_only=True, training_eligible=False, single_task=instruction,
                          scene_identity=plain(getattr(plan, 'scene_identity', None)),
                          urdf_sha256=(policy.get('control_contract') or {}).get('robot_model_sha256'),
                          policy_checkpoint=checkpoint, policy_checkpoint_step=policy.get('step'),
@@ -172,40 +298,53 @@ class RealEvaluationRecording:
         if self.media_error:
             diagnostics['media_error'] = self.media_error
             report['native_media_error'] = self.media_error
-        with NativeRun(plan.output_path, execution) as owner:
-            segment = owner.segment('real-evaluation-1')
-            claim = owner.claim_attempt(segment)
-            episode_id = None
-            if self.rows:
-                episode, _ = native_api()
-                ep = episode()
-                ep.success = False  # Native HDF5 stores a bool; diagnostics.success preserves unknown.
-                start_ns = self.rows[0]['timestamp_ns']
-                for row in self.rows:
-                    def tensor(key):
-                        return torch.tensor(row[key], dtype=torch.float64)
-                    ep.add('actions', tensor('policy_action_model_rad'))
-                    ep.add('joint_targets', tensor('policy_action_model_rad'))
-                    ep.add('obs/policy/joint_pos', tensor('q_measured'))
-                    ep.add('obs/timestamp', torch.tensor((row['timestamp_ns'] - start_ns) / 1e9, dtype=torch.float64))
-                    ep.add('obs/evaluation/policy_observation_rad', tensor('policy_observation_model_rad'))
-                    ep.add('obs/events/command_sent', torch.tensor(row.get('command_sent') is True))
-                    for name in ('side', 'wrist'):
-                        prefix = 'obs/camera_timing/' + name
-                        stamp = row.get('camera_timing', {}).get(name, {}).get('timestamp_ns')
-                        ep.add(prefix + '/available', torch.tensor(type(stamp) is int))
-                        ep.add(prefix + '/timestamp_s',
-                               torch.tensor((stamp-start_ns)/1e9 if type(stamp) is int else 0., dtype=torch.float64))
-                    for key in ('real_command_preview_rad', 'encoded_follower_target_rad'):
-                        values = row.get(key)
-                        ep.add('obs/evaluation/' + key, torch.tensor(values or [0.] * 6, dtype=torch.float64))
-                        ep.add('obs/evaluation/' + key + '_available', torch.tensor(values is not None))
-                episode_id = 'real-evaluation-1'
-                segment.write_episode(ep, episode_id=episode_id, metadata=diagnostics,
-                                      media=media, independent_media=True)
-            segment.record_attempt(claim, status=status, episode_id=episode_id, diagnostics=diagnostics)
-            segment.commit()
-        return int(episode_id is not None)
+        if self.owner is None:
+            self.owner = NativeRun(plan.output_path, execution)
+        owner = self.owner
+        public_id = f'real-evaluation-{self.saved + 1}'
+        intent = public_id if self.attempt == self.saved + 1 else f'{public_id}-attempt-{self.attempt}'
+        segment = owner.segment(intent)
+        claim = owner.claim_attempt(segment)
+        episode_id = None
+        if discard:
+            diagnostics.update(category='operator_discard', attempt=self.attempt)
+            status = 'cancelled'
+        if self.rows and not discard:
+            if report.get('mode') == 'execute' and status == 'unscored' and not partial:
+                diagnostics['training_promotion'] = self._promotion(segment, report)
+            episode, _ = native_api()
+            ep = episode()
+            ep.success = False  # Native HDF5 stores a bool; diagnostics.success preserves unknown.
+            start_ns = self.rows[0]['timestamp_ns']
+            for row in self.rows:
+                def tensor(key):
+                    return torch.tensor(row[key], dtype=torch.float64)
+                ep.add('actions', tensor('policy_action_model_rad'))
+                ep.add('joint_targets', tensor('policy_action_model_rad'))
+                ep.add('obs/policy/joint_pos', tensor('q_measured'))
+                ep.add('obs/timestamp', torch.tensor((row['timestamp_ns'] - start_ns) / 1e9, dtype=torch.float64))
+                ep.add('obs/evaluation/policy_observation_rad', tensor('policy_observation_model_rad'))
+                ep.add('obs/events/command_sent', torch.tensor(row.get('command_sent') is True))
+                for name in ('side', 'wrist'):
+                    prefix = 'obs/camera_timing/' + name
+                    stamp = row.get('camera_timing', {}).get(name, {}).get('timestamp_ns')
+                    ep.add(prefix + '/available', torch.tensor(type(stamp) is int))
+                    ep.add(prefix + '/timestamp_s',
+                           torch.tensor((stamp-start_ns)/1e9 if type(stamp) is int else 0., dtype=torch.float64))
+                for key in ('real_command_preview_rad', 'encoded_follower_target_rad', 'sent_target_sim_rad'):
+                    values = row.get(key)
+                    ep.add('obs/evaluation/' + key, torch.tensor(values or [0.] * 6, dtype=torch.float64))
+                    ep.add('obs/evaluation/' + key + '_available', torch.tensor(values is not None))
+            episode_id = f'partial-attempt-{self.attempt}' if partial else public_id
+            segment.write_episode(ep, episode_id=episode_id, metadata=diagnostics,
+                                  media=media, independent_media=True)
+        segment.record_attempt(claim, status=status, episode_id=episode_id,
+                               diagnostics={k: v for k, v in diagnostics.items() if k != 'training_promotion'})
+        segment.commit()
+        self.attempt += 1
+        if episode_id is not None and not partial:
+            self.saved += 1
+        return self.saved
 
 
 def save_real_evaluation(recording, report, filename, *, policy_record=None, manifest_writer=None):

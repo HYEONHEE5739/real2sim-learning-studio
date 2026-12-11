@@ -1034,3 +1034,26 @@ page.close()
 
 # Names used by fixtures imported from the original sections.
 pipeline_selection_sync_qt = qt
+
+
+def test_real_rollout_shortcuts_are_scoped_and_phase_dependent(tmp_path):
+    qt("""
+from PyQt6.QtWidgets import QApplication
+from PyQt6.QtGui import QShortcut
+from PyQt6.QtCore import Qt
+from robot_learning_workbench.ui.workflow import WorkflowPage
+app = QApplication([])
+page = WorkflowPage('real_evaluation', '/no/worker', 'modules')
+page.timer.stop()
+page.execution = {'mode': 'observe_only'}
+shortcuts = page.preview_card.findChildren(QShortcut)
+assert {s.key().toString() for s in shortcuts} == {'Right', 'Left', 'Esc'}
+assert all(not s.autoRepeat() and s.context() == Qt.ShortcutContext.WidgetWithChildrenShortcut for s in shortcuts)
+progress = dict(target='attempt2', round=1, episodes=2)
+page.show_round({**progress, 'real_eval_state':'waiting'}, True)
+assert page.round_next.isEnabled() and '다음' in page.round_next.text() and not page.round_retry.isEnabled()
+page.show_round({**progress, 'real_eval_state':'recording'}, True)
+assert page.round_retry.isEnabled() and '저장' in page.round_next.text()
+page.show_round({**progress, 'real_eval_state':'saving'}, True)
+assert not page.round_next.isEnabled() and not page.round_retry.isEnabled()
+""", tmp_path)

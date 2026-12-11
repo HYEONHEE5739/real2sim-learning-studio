@@ -698,3 +698,16 @@ datagen_settings_scene = scene
 datagen_settings_source_doc = source_doc
 registry = recipe_preparation_registry
 revision_inputs_annotation_doc = annotation_doc
+
+
+@pytest.mark.parametrize('episodes', [1, 3, 0])
+def test_real_rollout_recipe_episode_count(tmp_path, episodes):
+    path = tmp_path / 'real.yaml'
+    doc = dict(schema_version=1, stage='real_evaluation', inputs=dict(policy='checkpoint', device_profile='device'),
+               execution=dict(mode='observe_only', episodes=episodes), output=dict(directory='evaluation'))
+    path.write_text(yaml.safe_dump(doc))
+    if episodes:
+        assert read_recipe(path).spec.execution['episodes'] == episodes
+    else:
+        with pytest.raises(ValueError, match='positive integer'):
+            read_recipe(path)

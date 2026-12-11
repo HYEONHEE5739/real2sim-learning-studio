@@ -319,8 +319,6 @@ def _validate(data,path):
         elif key=='mode':
             if value not in stage_spec.modes:_fail(where,'unsupported stage mode',path)
     if stage=='real_evaluation' and data['execution'].get('mode') in ('observe_only', 'execute'):
-        if data['execution']['episodes'] != 1:
-            _fail('execution.episodes','Live Real Eval requires episodes=1; max_frames controls sample count',path)
         execute = data['execution']['mode'] == 'execute'
         if data['execution'].get('enable_motion', False) != execute:
             _fail('execution.enable_motion','Explicit enable_motion is required only for execute',path)

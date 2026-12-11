@@ -80,6 +80,23 @@ class WorkflowPage(QWidget):
             self.previews[name].setMinimumSize(120,90)
             grid.addWidget(self.previews[name],0,col)
             grid.setColumnStretch(col,1)
+        if stage == 'real_evaluation':
+            from PyQt6.QtGui import QShortcut, QKeySequence
+            self.round_target = self.round_phase = self.round_pending = self.round_consent = None
+            self.round_next = QPushButton('회차 종료·저장 (→)')
+            self.round_retry = QPushButton('폐기·다시 (←)')
+            self.cancel_button.setText('전체 종료 (Esc)')
+            self.round_next.clicked.connect(self.advance_round)
+            self.round_retry.clicked.connect(lambda: self.send_round_command('discard'))
+            for index, button in enumerate((self.round_next, self.round_retry)):
+                controls.addWidget(button, 0, index)
+                button.setEnabled(False)
+            self.preview_card.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+            for key, button in (('Right', self.round_next), ('Left', self.round_retry), ('Escape', self.cancel_button)):
+                shortcut = QShortcut(QKeySequence(key), self.preview_card)
+                shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+                shortcut.setAutoRepeat(False)
+                shortcut.activated.connect(button.click)
         self.preview_card.setVisible(preview_kind is not None)
         self.log_card=QWidget();self.log_card.setObjectName('logCard');log_box=QVBoxLayout(self.log_card);self.media_splitter.addWidget(self.log_card)
         tools=QGridLayout();log_box.addLayout(tools);tools.addWidget(QLabel('진행 / 오류 로그'),0,0)
@@ -157,6 +174,11 @@ class WorkflowPage(QWidget):
         try:self.preview_env.setRange(0,max(0,int(self.execution.get('env_num',self.execution.get('num_envs',1)))-1));self.preview_env.setValue(0)
         finally:self.preview_env.blockSignals(False)
         self.manual_controls.setVisible(self.stage=='annotation'and self.execution.get('mode')=='manual')
+        if self.stage == 'real_evaluation':
+            live = self.execution.get('mode') in ('execute', 'observe_only')
+            self.manual_controls.setVisible(live)
+            mode = '실물 구동' if self.execution.get('mode') == 'execute' else '정책 관측'
+            self.start_button.setText(f"회차 1/{self.execution.get('episodes', 1)} 시작 · {mode}" if live else 'Policy 관측 시작')
         if self.stage=='annotation':self.mark_event.clear();self.mark_event.addItems(list(data.get('functions',{}).get('signals',{}))or['grasp'])
 
     def show_attempt_progress(self, progress):
@@ -254,6 +276,62 @@ class WorkflowPage(QWidget):
         context = self.frame_context(index)
         if context.get('episode_id') == episode:
             context['tick'] = max(tick, context.get('tick', -1))
+
+    def show_round(self, progress, active):
+        phase, target = progress.get('real_eval_state'), progress.get('target')
+        self.manual_controls.setVisible(self.execution.get('mode') in ('observe_only', 'execute'))
+        if (self.round_phase, self.round_target) != (phase, target):
+            self.round_pending = None
+        self.round_phase, self.round_target = phase, target
+        self.round_next.setText({'waiting': '다음 회차 시작 (→)', 'approval': '실물 구동 승인 (→)'}.get(
+            phase, '회차 종료·저장 (→)'))
+        enabled = active and bool(target) and not self.round_pending
+        self.round_next.setEnabled(bool(enabled and phase in ('recording', 'waiting', 'approval')))
+        self.round_retry.setEnabled(bool(enabled and phase == 'recording'))
+        if phase:
+            text = {'waiting': '정지 확인 · 블록 재배치 후 다음 회차를 시작하세요',
+                    'approval': '작업 공간 확인 및 실물 구동 승인 대기', 'saving': '정지 확인 · 저장 중',
+                    'discarding': '폐기 중', 'recording': '기록 중'}.get(phase, phase)
+            self.progress_text.setText(f"회차 {progress['round']}/{progress['episodes']} · {text}")
+        if active and phase == 'approval' and self.round_consent == target and not self.round_pending:
+            self.round_consent = None
+            self.send_round_command('policy_approve')
+
+    def advance_round(self):
+        from PyQt6.QtWidgets import QMessageBox
+        if self.round_phase == 'recording':
+            self.send_round_command('save')
+            return
+        if self.round_phase not in ('waiting', 'approval') or self.round_pending:
+            return
+        target = self.round_target
+        if self.execution.get('mode') == 'execute':
+            answer = QMessageBox.question(self, '실물 회차 승인',
+                'Follower가 움직입니다. 재배치를 마쳤고 작업 공간과 비상 정지를 확인했습니까?',
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+            if answer != QMessageBox.StandardButton.Yes or self.round_target != target:
+                return
+            self.round_consent = target if self.round_phase == 'waiting' else None
+        self.send_round_command('resume' if self.round_phase == 'waiting' else 'policy_approve')
+
+    def send_round_command(self, kind):
+        from ..run import RunHandle, send_command
+        if not self.handle or self.stop_requested or self.round_pending or not self.round_target:
+            return
+        handle = self.handle
+        command_id = uuid.uuid4().hex
+        payload = dict(workspace_clear=True, emergency_stop_ready=True) if kind == 'policy_approve' else {}
+        try:
+            receipt = send_command(RunHandle(handle['run_id'], handle['request_id'], Path(handle['run_dir'])),
+                                   dict(command_id=command_id, kind=kind, episode_id=self.round_target, payload=payload))
+            if receipt.status == 'rejected':
+                self.state.setText(receipt.reason)
+                return
+            self.round_pending = command_id
+            self.round_next.setEnabled(False)
+            self.round_retry.setEnabled(False)
+        except Exception as error:
+            self.state.setText(str(error))
 
     def command(self,kind):
         if not self.handle or not self.active()or self.stop_requested:return
@@ -393,6 +471,9 @@ class WorkflowPage(QWidget):
                 summary['total_episodes'] = summary['attempts']
         elif self.operation=='start':
             self.reset_frame_context()
+            if self.stage == 'real_evaluation':
+                self.round_consent = self.round_pending = self.round_target = self.round_phase = None
+                self.preview_card.setFocus()
             self.handle=data;self.observed_status=None;self.owned_runs.add(data['run_dir']);self.dataset_state='미확인';self.after_seq=0;self.generations.clear();self.operation=None
             self.exit_deadline=None;self.timer.start(34)
             if self.loss_chart:self.loss_chart.set_output(data['output_path'])
@@ -469,6 +550,8 @@ class WorkflowPage(QWidget):
                 if event['kind']=='command_ack':
                     self.log.appendPlainText('실제 명령 ACK · '+json.dumps(payload,ensure_ascii=False))
                     self.finish_step(payload)
+                    if payload.get('status') == 'rejected' and payload.get('command_id') == getattr(self, 'round_pending', None):
+                        self.round_pending = self.round_consent = None
                 if event['kind']=='error':self.log.appendPlainText(json.dumps(payload,ensure_ascii=False))
             outcome=run_outcome({**record,'status':status.status,'exit_code':status.exit_code,'process_error':status.process_error});self.outcome=outcome
             terminal=outcome['worker_finished']or status.status=='unknown';self.progress_bar.setRange(0,1 if terminal else 0);self.progress_bar.setValue(1 if status.status=='completed'else 0);self.progress_bar.setFormat('Worker '+status.status)
@@ -482,6 +565,8 @@ class WorkflowPage(QWidget):
                 self.progress_text.setText(f'관측 {observed_frames} 프레임')
             context = self.frame_context(self.preview_env.value())
             controls_enabled = not self.stop_requested and not outcome['worker_finished'] and status.status!='unknown'
+            if self.stage == 'real_evaluation':
+                self.show_round(record.get('progress') or {}, controls_enabled)
             for kind, button in self.commands.items():
                 enabled = controls_enabled
                 if kind == 'step':

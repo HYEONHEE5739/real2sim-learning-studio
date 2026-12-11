@@ -137,7 +137,19 @@ class _PolicyCancelled(Exception):
     pass
 
 
-def _await_policy_approval(events, commands):
+class _RoundEnd(Exception):
+    def __init__(self, command):
+        self.command = command
+
+
+def _episode_transition(state, kind):
+    if kind == 'cancel':
+        return 'ending'
+    return {('recording', 'save'): 'saving', ('recording', 'discard'): 'discarding',
+            ('waiting', 'resume'): 'starting'}.get((state, kind))
+
+
+def _await_policy_approval(events, commands, episode_id=None):
     """Accept the operator's confirmation for this run before opening devices."""
     deadline = time.monotonic() + _POLICY_APPROVAL_TIMEOUT_S
     events({'kind': 'log', 'payload': {'level': 'info', 'message': 'Waiting for Real Eval operator approval'}})
@@ -154,6 +166,7 @@ def _await_policy_approval(events, commands):
                 not cancelled
                 and approval is None
                 and kind == 'policy_approve'
+                and (episode_id is None or command.get('episode_id') == episode_id)
                 and all(command.get('payload', {}).get(key) is True for key in _POLICY_APPROVAL_FIELDS)
             ):
                 approval = dict.fromkeys(_POLICY_APPROVAL_FIELDS, True)
@@ -200,8 +213,9 @@ def run(
         )
     if plan.stage not in ('capture', 'real_evaluation'):
         raise ValueError('Live Real/Sim uses paired_session; real_sim is offline inspection only')
-    if plan.stage == 'real_evaluation' and opts.get('episodes', 1) != 1:
-        raise ValueError('Live Real Eval requires episodes=1')
+    episodes = opts.get('episodes', 1)
+    if type(episodes) is not int or episodes < 1:
+        raise ValueError('Positive episodes required')
     verify_prepared_inputs(plan)
     frames = opts.get('max_frames', 1)
     if type(frames) is not int or frames < 1:
@@ -212,6 +226,8 @@ def run(
     session = _LiveSession(plan, events, commands, execute, approval)
     try:
         session.connect()
+        if plan.stage == 'real_evaluation':
+            return session.rollout(frames)
         for index in range(frames):
             if not session.tick(index, last_frame=index + 1 == frames):
                 break
@@ -246,6 +262,11 @@ class _LiveSession:
         self.rows = []
         self.images = []
         self.stopped = False
+        self.round_state = None
+        self.episode_count = self.options.get('episodes', 1)
+        self.resume_after_ns = None
+        self.round_history = []
+        self.publishing = False
         self.report = dict(
             mode=self.mode,
             hardware_connected=False,
@@ -301,6 +322,8 @@ class _LiveSession:
         self.grids = policy_camera_grids(self.plan.scene)
         self.report['policy_camera_projection_sha256'] = digest(self.grids)
         self.policy_calibration, correction = pipeline_policy_adapter(self.plan, self.device.precision_mapper)
+        if self.execute and self.policy_calibration is not None:
+            self.recording.real_to_sim = self.policy_calibration.real_to_sim
         self.report['joint_correction'] = correction
         log_pipeline_correction(self.events, correction)
 
@@ -340,6 +363,155 @@ class _LiveSession:
         }
         self.check_deadline()
 
+    @property
+    def attempt_id(self):
+        return f'real-evaluation-{self.recording.saved + 1}-attempt-{self.recording.attempt}'
+
+    def _progress(self):
+        return dict(real_eval_state=self.round_state, round=self.recording.saved + 1,
+                    episodes=self.episode_count, attempt=self.recording.attempt,
+                    target=self.attempt_id)
+
+    def _round_status(self, state):
+        self.round_state = state
+        self.events({'kind': 'status', 'payload': {
+            'episode_id': self.attempt_id, 'progress': self._progress()}})
+
+    def _acknowledge(self, command, *, reason=None, tick=None):
+        if command is None:
+            return
+        payload = dict(command_id=command['command_id'], status='rejected' if reason else 'completed')
+        if reason:
+            payload['reason'] = reason
+        elif tick is not None:
+            payload['applied_tick'] = tick
+        self.events({'kind': 'command_ack', 'payload': payload})
+
+    def _confirm_rest(self):
+        result = self.stop_actuation()
+        if not self.execute:
+            return
+        if (result and result['state'] not in ('held', 'unpowered')) or (
+                self.report['command_sent'] and not result):
+            raise DeviceError('policy_stop', 'Follower hold unconfirmed: ' +
+                              '; '.join((result or {}).get('errors', [])), effect='unknown')
+        # A hold register acknowledges a goal. Require three distinct, stationary
+        # encoder samples over two control periods before authorizing rearrangement.
+        samples = []
+        before = -1
+        for index in range(15):
+            if index:
+                time.sleep(_CONTROL_PERIOD_S)
+            try:
+                feedback, interval = self.device.read()
+                positions = observed_positions(self.device.precision_mapper, feedback,
+                                               raw=self.device.last_raw, motor_specs=self.device.motor_specs)
+                sample = [positions[key] for key in JOINTS]
+                stamp = interval['end']['monotonic_ns']
+                if stamp <= before or not np.isfinite(sample).all():
+                    raise ValueError('Invalid stop feedback')
+            except Exception as error:
+                raise DeviceError('policy_stop', str(error), effect='unknown') from error
+            samples.append(sample)
+            before = stamp
+            if len(samples) >= 3 and np.max(np.ptp(samples[-3:], axis=0)) <= .005:
+                self.report['stop_verified'] = True
+                return
+        raise DeviceError('policy_stop', 'Follower is not stationary', effect='unknown')
+
+    def _await_next_round(self):
+        self._round_status('waiting')
+        while True:
+            batch = list(self.commands())
+            chosen = next((c for c in batch if c['kind'] == 'cancel'), None)
+            if chosen is None:
+                chosen = next((c for c in batch if c.get('episode_id') == self.attempt_id
+                               and _episode_transition('waiting', c['kind']) == 'starting'), None)
+            for command in batch:
+                if command is not chosen:
+                    self._acknowledge(command, reason='Waiting for a new episode start')
+            if chosen is not None:
+                self._acknowledge(chosen)
+                if chosen['kind'] == 'cancel':
+                    return False
+                if self.execute:
+                    self._round_status('approval')
+                    approval = _await_policy_approval(self.events, self.commands, self.attempt_id)
+                    if approval is None:
+                        return False
+                    self.report['operator_approval'] = approval
+                return True
+            time.sleep(.015)
+
+    def rollout(self, frames):
+        while True:
+            self._round_status('recording')
+            command = None
+            try:
+                for index in range(frames):
+                    if not self.tick(index, last_frame=index + 1 == frames):
+                        return self.cancel()
+                if self.poll_stop():
+                    return self.cancel()
+            except _RoundEnd as end:
+                command = end.command
+                # A command can arrive while inference is pending. Only complete
+                # rows have synchronized recording data and policy outputs.
+                self.rows = list(self.recording.rows)
+            discard = command is not None and command['kind'] == 'discard'
+            try:
+                self._confirm_rest()
+                self._round_status('discarding' if discard else 'saving')
+                self.update_report()
+                if not discard and self.recording.saved + 1 == self.episode_count:
+                    result = self._result('completed')
+                    self._acknowledge(command, tick=max(0, len(self.rows)-1))
+                    return result
+                self.publishing = True
+                self.recording.commit_episode(self.report, discard=discard)
+                self.publishing = False
+                if not discard:
+                    from ..data.publication import publish_event
+                    publish_event(self.recording.owner, f'real-evaluation-{self.recording.saved}', self.events)
+                self._acknowledge(command, tick=max(0, len(self.rows)-1))
+            except Exception as error:
+                self._acknowledge(command, reason=str(error))
+                raise
+            self.round_history.append(dict(frames=len(self.recording.rows), discarded=discard,
+                                           arm_commands=self.report['arm_commands'],
+                                           inference_benchmark=self.benchmark.summary()))
+            self.recording.close_media()
+            self.recording.new_attempt()
+            self.rows = []
+            self.report.update(frames=0, observations=[], arm_commands=0, command_sent=False)
+            self.report['prior_attempts'] = self.round_history
+            self.report.pop('stop_verified', None)
+            self.report.pop('motion_stop', None)
+            if self.inference_worker is not None:
+                if not self.inference_worker.close():
+                    raise TimeoutError('Prior episode inference has not stopped')
+                self.inference_worker = None
+            if not self._await_next_round():
+                self.stopped = True
+                return self.cancel()
+            from ..learning.benchmark import InferenceBenchmark
+            self.policy.reset()
+            self.benchmark = InferenceBenchmark()
+            self.started = time.monotonic()
+            self.resume_after_ns = time.monotonic_ns()
+            self.last_goal_dispatch = self.timing_span = None
+            self.stability = Stability()
+            self.round_state = 'starting'
+            if self.execute:
+                self._prepare_actuation()
+            while any(not (packet := camera.nearest()) or
+                      packet['read_end']['monotonic_ns'] <= self.resume_after_ns
+                      for camera in self.cameras.values()):
+                self.check_deadline()
+                if time.monotonic() - self.started > 3:
+                    raise TimeoutError('Waiting for fresh episode cameras')
+                time.sleep(.003)
+
     def stop_actuation(self):
         if self.actuation is None:
             return None
@@ -352,27 +524,32 @@ class _LiveSession:
         return result
 
     def poll_stop(self):
-        for command in self.commands():
+        pending = list(self.commands())
+        cancel = any(c['kind'] == 'cancel' for c in pending)
+        ending = None
+        for command in pending:
             kind = command['kind']
+            if cancel and kind != 'cancel':
+                self._acknowledge(command, reason='Cancel takes priority')
+                continue
+            if (self.round_state == 'recording' and command.get('episode_id') == self.attempt_id
+                    and _episode_transition(self.round_state, kind) in ('saving', 'discarding')):
+                if ending is None and (kind == 'discard' or self.recording.rows):
+                    ending = command
+                else:
+                    self._acknowledge(command, reason='No completed frame or transition already pending')
+                continue
             if kind == 'cancel':
                 self.stopped = True
-                result = self.stop_actuation()
-                if result and result['state'] == 'unknown':
-                    reason = 'Follower stop not confirmed: ' + '; '.join(result['errors'])
-                    self.events(
-                        {
-                            'kind': 'command_ack',
-                            'payload': {
-                                'command_id': command['command_id'],
-                                'status': 'rejected',
-                                'reason': reason,
-                            },
-                        }
-                    )
-                    raise DeviceError('policy_stop', reason, effect='unknown')
-                self.events(
-                    {'kind': 'command_ack', 'payload': {'command_id': command['command_id'], 'status': 'completed'}}
-                )
+                try:
+                    if self.execute and self.report['hardware_connected']:
+                        self._confirm_rest()
+                    else:
+                        self.stop_actuation()
+                except Exception as error:
+                    self._acknowledge(command, reason=str(error))
+                    raise
+                self._acknowledge(command)
             else:
                 self.events(
                     {
@@ -384,6 +561,8 @@ class _LiveSession:
                         },
                     }
                 )
+        if ending is not None:
+            raise _RoundEnd(ending)
         return self.stopped
 
     def check_deadline(self):
@@ -425,7 +604,8 @@ class _LiveSession:
                 'kind': 'status',
                 'payload': {
                     'tick': index,
-                    'progress': {'measured_frames': len(self.rows), 'arm_commands': self.report['arm_commands']},
+                    **({'episode_id': self.attempt_id} if self.round_state else {}),
+                    'progress': {**(self._progress() if self.round_state else {}), 'measured_frames': len(self.rows), 'arm_commands': self.report['arm_commands']},
                 },
             }
         )
@@ -462,6 +642,8 @@ class _LiveSession:
             eligible = abs(stamp - t) <= _CAMERA_JOINT_SKEW_NS and 0 <= now - stamp <= _LIVE_FRAME_AGE_NS
             if self.policy is not None:
                 require_policy_camera_time(name, stamp, t, now=now)
+                if self.resume_after_ns is not None and stamp <= self.resume_after_ns:
+                    raise TimeoutError('Camera frame predates episode start')
             if self.execute and (packet['rgb'].shape != (480, 640, 3) or packet['rgb'].dtype != np.uint8):
                 raise ValueError(name + ': invalid live RGB frame')
             rgb[name] = packet['rgb']
@@ -520,9 +702,10 @@ class _LiveSession:
                 row['real_command_preview_rad'] = self.policy_calibration.sim_to_real(action).tolist()
         if self.execute:
             self._dispatch_goal(row)
+            self.recording.offer_policy_rgb(pixels)
             try:
                 self.check_deadline()
-            except (_PolicyCancelled, TimeoutError, DeviceError):
+            except (_RoundEnd, _PolicyCancelled, TimeoutError, DeviceError):
                 self.timing_span.finish()
                 self.recording.add(row, rgb)
                 raise
@@ -598,6 +781,14 @@ class _LiveSession:
         stop_result = self.stop_actuation()
         if stop_result and stop_result['state'] == 'unknown':
             raise DeviceError('policy_stop', '; '.join(stop_result['errors']), effect='unknown')
+        self.update_report()
+        if self.mode == 'live_capture' and not self.stopped:
+            self._save_capture()
+        elif self.recording is None:
+            self.plan.output_path.mkdir()
+        return self._result('cancelled' if self.stopped else 'completed')
+
+    def update_report(self):
         self.report.update(
             frames=len(self.rows),
             observations=self.rows,
@@ -610,12 +801,6 @@ class _LiveSession:
             if self.stopped
             else ('EXECUTION_COMPLETED' if self.execute else 'HARDWARE_READ_VERIFIED'),
         )
-        if self.mode == 'live_capture' and not self.stopped:
-            self._save_capture()
-        elif self.recording is None:
-            self.plan.output_path.mkdir()
-        return self._result('cancelled' if self.stopped else 'completed')
-
     def _save_capture(self):
         from ..recipe import _plain
         from .capture import save_session, prepare_snapshot
@@ -713,6 +898,9 @@ class _LiveSession:
             error=str(error),
             failure_reason='timeout' if isinstance(error, TimeoutError) else self.phase + '_error',
         )
+        if self.publishing:
+            atomic_json(self.plan.output_path / 'hardware-report.json', self.report)
+            return
         if self.recording is None:
             self.plan.output_path.mkdir(exist_ok=True)
         self._save_report()
@@ -721,7 +909,15 @@ class _LiveSession:
         from ..run import StageResult
 
         saved = self._save_report()
+        if self.round_history or self.episode_count > 1:
+            self.report.update(completed_episodes=saved, requested_episodes=self.episode_count)
+            atomic_json(self.plan.output_path / 'hardware-report.json', self.report)
         summary = {key: self.report[key] for key in ('frames', 'arm_commands', 'command_sent')}
+        if self.round_history:
+            summary.update(completed_episodes=saved, requested_episodes=self.episode_count,
+                           frames=sum(row['frames'] for row in self.round_history) + self.report['frames'],
+                           arm_commands=sum(row['arm_commands'] for row in self.round_history) + self.report['arm_commands'])
+            summary['command_sent'] = summary['arm_commands'] > 0
         return StageResult(status, (str(self.plan.output_path),), saved, summary)
 
     def _save_report(self):

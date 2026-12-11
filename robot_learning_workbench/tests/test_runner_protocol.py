@@ -1124,3 +1124,18 @@ def test_worker_public_protocol_imports_are_compatible_after_extraction():
 
 # Names used by fixtures imported from the original sections.
 worker_exit_integration_request = request
+
+
+@pytest.mark.parametrize('kind', ['resume', 'save', 'discard'])
+def test_real_rollout_commands_target_the_current_attempt(tmp_path, monkeypatch, kind):
+    from types import SimpleNamespace
+
+    handle, _ = claim_without_spawn(tmp_path, monkeypatch)
+    plan = SimpleNamespace(stage='real_evaluation', input_documents={},
+                           effective_settings={'execution': {'mode': 'observe_only'}})
+    state = {'command_seq': 0, 'seen_commands': set(), 'context': {'episode_id': 'round2'}, 'seq': 0}
+    for target in ('round1', 'round2'):
+        w.send_command(handle, dict(command_id=target, kind=kind, episode_id=target, payload={}))
+    accepted = w._poll_commands(handle.run_dir, state, plan.stage, plan=plan)
+    assert [row['episode_id'] for row in accepted] == ['round2']
+    assert not w._poll_commands(handle.run_dir, state, plan.stage, plan=plan)

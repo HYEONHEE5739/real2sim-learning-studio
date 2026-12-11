@@ -242,6 +242,8 @@ def _poll_commands(root,state,stage,*,plan=None):
     if stage=='sdk_calibration':allowed.add('calibration_response')
     if plan is not None and plan.stage==stage and stage in('teleoperation','real_evaluation'):
         opts=plan.effective_settings['execution'];device=plan.input_documents.get('device_profile',{})
+        if stage == 'real_evaluation' and opts.get('mode') in ('execute', 'observe_only'):
+            allowed.update(('save', 'discard', 'resume'))
         if stage == 'real_evaluation' and opts.get('mode') == 'execute' and opts.get('enable_motion') is True:
             allowed.add('policy_approve')
         if (opts.get('mode')=='gripper_once'and not opts.get('enable_motion')and plan.scene is not None
@@ -261,6 +263,8 @@ def _poll_commands(root,state,stage,*,plan=None):
         target_context=(state['env_contexts'].get(command.get('env_index'),{}) if 'env_contexts' in state and 'env_index' in command else state['context'])
         for key in ('episode_id','env_index'):
             if key in command and command[key]!=target_context.get(key):reason='command target is not the current Episode/environment'
+        if stage == 'real_evaluation' and command['kind'] == 'resume' and not command.get('episode_id'):
+            reason = 'resume requires the current Real Eval episode'
         if reason:_ack(root,state,cid,'rejected',reason=reason);continue
         _ack(root,state,cid,'accepted');out.append(command)
         if command['kind']=='cancel':_append_event(root,state,'status',{'status':'running','phase':'stopping'})
