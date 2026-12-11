@@ -237,6 +237,8 @@ def read_experiment_run(path):
     execution = {}
     evaluation_identity = None
     outcomes = None
+    if not (root / 'run.json').is_file() and any((root / name).exists() for name in ('segments', '.writer.lock', 'provenance.json.gz')):
+        raise FileNotFoundError(f'Native 실행 메타데이터 누락 · {root / "run.json"}')
     if (root / 'run.json').is_file():
         catalog = load_catalog(root)
         execution = catalog.execution
@@ -323,6 +325,18 @@ def read_experiment_run(path):
         offline_validation=validation or None, training=training or None)
 
 
+def read_comparison_run(path):
+    """Expose a missing or unreadable run without dropping other comparison rows."""
+    root = Path(path).resolve()
+    try:
+        return read_experiment_run(root)
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        status = 'missing' if isinstance(error, FileNotFoundError) or getattr(error, 'code', None) == 'DATA_MISSING' else 'unreadable'
+        return dict(path=str(root), availability=status,
+                    error=f'run · {"실행 결과 누락" if status == "missing" else "실행 결과 읽기 불가"} · {root} · {error}',
+                    stage=None, evidence={}, conditions=None, outcomes=None, performance=None)
+
+
 def compare_experiments(runs, *, baseline):
     """Compare evidence without combining distributions or incomparable verdicts."""
     rows = [dict(run) for run in runs]
@@ -337,8 +351,16 @@ def compare_experiments(runs, *, baseline):
 
     for row in rows:
         conditions, reference = row['conditions'], first['conditions']
-        identity = conditions['dataset_identity']
         row['training_runs'] = []
+        if conditions is None or reference is None:
+            if row['path'] != baseline:
+                comparisons.append(dict(run=row['path'], outcome_comparable=False,
+                    incomparable_conditions=['baseline_unavailable' if reference is None else 'run_unavailable'],
+                    success_rate_delta_pp=None, model_forward_p50_delta_ms=None,
+                    model_forward_p95_delta_ms=None, control_cycle_p95_delta_ms=None, peak_vram_delta_mb=None))
+            if conditions is None:
+                continue
+        identity = conditions['dataset_identity']
         if row['stage'] != 'train' and all(identity.values()):
             for train in rows:
                 trained = train['conditions']
@@ -358,7 +380,7 @@ def compare_experiments(runs, *, baseline):
                     if same_checkpoint:
                         row['training_runs'].append(train['path'])
                         break
-        if row['path'] == baseline:
+        if row['path'] == baseline or reference is None:
             continue
         before, after = first['outcomes'] or {}, row['outcomes'] or {}
         reasons = []
@@ -383,7 +405,7 @@ def compare_experiments(runs, *, baseline):
             peak_vram_delta_mb=diff(old['peak_vram_mb'], new['peak_vram_mb'])
             if same_runtime and old['vram_scope'] and old['vram_scope'] == new['vram_scope'] else None))
     for row in rows:
-        conditions = row['conditions']
+        conditions = row['conditions'] or {}
         evaluation = conditions.get('evaluation_identity')
         related = [indexed[path]['conditions'].get('mix') for path in row['training_runs']]
         exposures = [identity for mix in [conditions.get('mix'), *related] if mix
@@ -414,6 +436,10 @@ def render_comparison_markdown(report):
              '| 실행 | 엔진 | 카메라 | 성공 / 분모 | 성공률 | 실패 사유 | 추론 p50 / p95 (ms) | VRAM (MB) |',
              '|---|---|---|---|---:|---|---:|---:|']
     for run in report['runs']:
+        if run['conditions'] is None:
+            fields = (run['path'], '—', '—', '—', '—', run['error'], '—', '—')
+            lines.append('| ' + ' | '.join(map(cell, fields)) + ' |')
+            continue
         outcome, performance, condition = run['outcomes'] or {}, run['performance'], run['conditions']
         manual = outcome.get('manual')
         score = manual if manual is not None else outcome
@@ -439,6 +465,9 @@ def render_comparison_markdown(report):
         condition, performance = run['conditions'], run['performance']
         lines.append(f"### {run['path']}")
         lines.append('')
+        if condition is None:
+            lines.append(f"- {run['error']}")
+            continue
         identity = condition['dataset_identity']
         lines.append(f"- 데이터 {identity['dataset_id'] or '미기록'} · SHA {identity['metadata_sha256'] or '미기록'}")
         mix = condition.get('mix') or {}

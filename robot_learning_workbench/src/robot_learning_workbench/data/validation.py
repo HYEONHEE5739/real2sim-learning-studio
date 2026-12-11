@@ -1,4 +1,6 @@
 """Report-only checks of recorded clocks, frame alignment and joint telemetry."""
+from pathlib import Path
+
 import numpy as np
 
 from .curation import EVALUATION_STAGES, select_split
@@ -570,6 +572,8 @@ def triage_dataset(source, *, split=None, profile='auto', thresholds=None) -> di
     if profile not in ('auto', 'sim', 'real'):
         raise ValueError('Triage profile must be auto, sim or real')
     settings = _triage_settings(thresholds)
+    if not Path(source).exists():
+        raise ValueError(f'dataset · 데이터 경로 누락 · {Path(source).resolve()}')
     catalog = _catalog(source)
     if profile == 'auto':
         profile = ('real' if catalog.execution.get('engine') == 'real' or

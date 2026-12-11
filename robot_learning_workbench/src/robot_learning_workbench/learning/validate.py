@@ -87,6 +87,10 @@ def inspect_dataloader(root, *, checkpoint=None, chunk_size=None, batch_size=4, 
     if type(seed) is not int or seed < 0:
         raise ValueError('seed must be a nonnegative integer')
     root = Path(root).resolve()
+    if not (root / 'meta/info.json').is_file():
+        raise ValueError(f'dataset · 공식 메타데이터 누락 · {root / "meta/info.json"}')
+    if checkpoint and not Path(checkpoint).exists():
+        raise ValueError(f'checkpoint · 체크포인트 누락 · {Path(checkpoint).resolve()}')
     request = dict(root=str(root), checkpoint=str(Path(checkpoint).resolve()) if checkpoint else None,
                    chunk_size=chunk_size, batch_size=batch_size, samples=samples, seed=seed,
                    contact_sheet=str(inspection_output(contact_sheet, root, checkpoint)) if contact_sheet else None)
@@ -293,28 +297,43 @@ def _save_contact_sheet(path, tiles):
 
 
 def _inspect_local_batches(root, checkpoint, chunk_size, batch_size, samples, seed, contact_sheet):
-    import torch
-    from torch.utils.data import DataLoader
     from lerobot.datasets.factory import resolve_delta_timestamps
-    from lerobot.datasets.lerobot_dataset import LeRobotDataset, LeRobotDatasetMetadata
-    from lerobot.datasets.utils import dataset_to_policy_features
-    from ..data.lerobot import _pinned, _publication_pending
+    from lerobot.datasets.lerobot_dataset import LeRobotDataset
+    from ..data.lerobot import lerobot_catalog, local_lerobot_metadata
 
-    _pinned()
     root = Path(root)
-    if not (root / 'meta/info.json').is_file() or _publication_pending(root):
-        raise ValueError('A finalized local LeRobot dataset is required')
-    meta = LeRobotDatasetMetadata('workbench/local', root=root)
+    catalog = lerobot_catalog(root)
+    meta = local_lerobot_metadata(root)
     cfg, processor = _inspection_checkpoint(checkpoint) if checkpoint else (None, None)
     offsets_s = (resolve_delta_timestamps(cfg, meta) if cfg is not None
                  else {'action': [i / meta.fps for i in range(chunk_size or 1)]})
-    for episode in range(meta.total_episodes):
-        for relative in (meta.get_data_file_path(episode),
-                         *(meta.get_video_file_path(episode, key) for key in meta.video_keys)):
-            if not (root / relative).is_file():
-                raise ValueError(f'Missing local shard {relative}')
-    ds = LeRobotDataset('workbench/local', root=root, delta_timestamps=offsets_s,
-                         video_backend='pyav', download_videos=False)
+    # The official constructor can mkdir or try a local cache reload when an
+    # input vanishes. Give it a disposable view whose leaf files reference the
+    # validated originals. A late deletion can only fail this inspection.
+    from tempfile import TemporaryDirectory
+
+    with TemporaryDirectory(prefix='workbench-lerobot-view-') as directory:
+        local = Path(directory)
+        paths = {path for path in (root / 'meta').rglob('*') if path.is_file()}
+        paths.update(ep.file for ep in catalog.episodes)
+        paths.update(Path(info['path']) for ep in catalog.episodes for info in ep.media.values())
+        for path in sorted(paths):
+            relative = path.relative_to(root)
+            if not path.is_file():
+                raise ValueError(f'dataset · 부분 삭제 · {relative}')
+            target = local / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.symlink_to(path)
+        ds = LeRobotDataset('workbench/local', root=local, delta_timestamps=offsets_s,
+                             video_backend='pyav', download_videos=False)
+        return _inspect_batches(root, ds, meta, cfg, processor, checkpoint, batch_size, samples, seed, contact_sheet)
+
+
+def _inspect_batches(root, ds, meta, cfg, processor, checkpoint, batch_size, samples, seed, contact_sheet):
+    import torch
+    from torch.utils.data import DataLoader
+    from lerobot.datasets.utils import dataset_to_policy_features
+
     indices = _inspection_samples(ds.meta.episodes, samples, seed)
     if not indices:
         raise ValueError('Dataset has no frames to inspect')

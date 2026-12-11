@@ -766,3 +766,36 @@ def test_experiment_comparison_requires_matching_scoring_and_keeps_missing_metri
     report = compare_experiments(runs, baseline=runs[0]['path'])
     assert report['runs'][1]['evaluation_use'] == 'feedback_retest'
     assert report['comparisons'][0]['success_rate_delta_pp'] is None
+
+
+@pytest.mark.parametrize('missing_baseline', [False, True])
+def test_compare_runs_cli_keeps_saved_row_when_other_result_is_deleted(tmp_path, capsys, missing_baseline):
+    from robot_learning_workbench.cli import main
+
+    good = tmp_path / 'train'
+    good.mkdir()
+    (good / 'training-result.json').write_text('{"checkpoints": []}')
+    missing = tmp_path / 'deleted'
+    argv = ['compare-runs', str(good), str(missing), '--baseline', str(missing if missing_baseline else good)]
+    assert main(argv) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report['runs'][0]['stage'] == 'train'
+    assert report['runs'][1]['availability'] == 'missing'
+    assert report['comparisons'][0]['success_rate_delta_pp'] is None
+    assert report['comparisons'][0]['model_forward_p95_delta_ms'] is None
+    assert main([*argv, '--format', 'md']) == 0
+    assert '실행 결과 누락' in capsys.readouterr().out
+    assert not missing.exists()
+
+
+@pytest.mark.parametrize('command', ['inspect-dataloader', 'triage-dataset'])
+def test_read_only_commands_report_missing_inputs_without_recreating(tmp_path, command, capsys):
+    from robot_learning_workbench.cli import main
+
+    dataset = tmp_path/'deleted'
+    report = tmp_path/'report.json'
+    assert main([command, str(dataset), '--out', str(report)]) == 2
+    error = json.loads(capsys.readouterr().err)
+    assert '누락' in error['message'] and str(dataset) in error['message']
+    assert not report.exists()
+    assert not dataset.exists()

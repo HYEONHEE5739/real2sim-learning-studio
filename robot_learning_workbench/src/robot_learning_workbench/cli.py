@@ -124,9 +124,9 @@ def main(argv=None):
             print(json.dumps(result if args.dry_run else {'output': str(result)}, ensure_ascii=False))
             return 0
         if args.command == 'compare-runs':
-            from .learning.experiment import compare_experiments, read_experiment_run, render_comparison_markdown
+            from .learning.experiment import compare_experiments, read_comparison_run, render_comparison_markdown
 
-            runs = [read_experiment_run(path) for path in args.runs]
+            runs = [read_comparison_run(path) for path in args.runs]
             report = compare_experiments(runs, baseline=str(Path(args.baseline).resolve()))
             rendered = (json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + '\n'
                         if args.format == 'json' else render_comparison_markdown(report))
@@ -179,6 +179,11 @@ def main(argv=None):
             with contextlib.redirect_stdout(sys.stderr):plan=prepare(args.recipe,stage=args.stage,task_modules=args.task_modules)
             result=plan.summary();result['status']='prepared';result['prepared_sha256']=plan.sha256
         print(json.dumps(result,ensure_ascii=False));return 0
+    except FileNotFoundError as exc:
+        path = exc.filename or getattr(args, 'run_dir', None) or getattr(args, 'dataset', None)
+        print(json.dumps({'code':'INPUT_MISSING', 'message':f'입력 · 필수 경로 누락 · {path}',
+                          'issues':[], 'effect':'not_started'}, ensure_ascii=False), file=sys.stderr)
+        return 2
     except Exception as exc:
         error={'code':getattr(exc,'code','INPUT_INVALID'),'message':str(exc),'issues':_plain(getattr(exc,'issues',())),'effect':getattr(exc,'effect','not_started')}
         print(json.dumps(error,ensure_ascii=False),file=sys.stderr);return 2

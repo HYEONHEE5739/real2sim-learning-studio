@@ -360,6 +360,7 @@ def _validate(data,path):
 def read_recipe(path,*,expected_stage=None):
     path=Path(path).resolve()
     try:raw=path.read_bytes()
+    except FileNotFoundError as exc:raise RecipeError('INPUT_MISSING','recipe',f'Recipe 파일 누락 · {path}',path) from exc
     except OSError as exc:raise RecipeError('RECIPE_INVALID','path',str(exc),path) from exc
     return _parse_recipe(path,raw,expected_stage)
 
@@ -473,7 +474,12 @@ def _scene_project_binding(project, revision, *, source):
 def _official_dataset(path):
     """Pin small official metadata and file sizes, sharing immutable bulk bytes."""
     from .data.native import file_sha256,load_catalog
-    load_catalog(path)
+    try:
+        load_catalog(path)
+    except ValueError as error:
+        if getattr(error, 'code', None) in ('DATA_MISSING', 'DATA_PARTIAL'):
+            raise RecipeError('INPUT_MISSING', 'inputs.dataset', str(error)) from error
+        raise
     files={p.relative_to(path).as_posix():file_sha256(p) for p in (path/'meta').rglob('*') if p.is_file()}
     if (path/'workbench.json').is_file():files['workbench.json']=file_sha256(path/'workbench.json')
     sizes={p.relative_to(path).as_posix():p.stat().st_size for name in ('data','videos') for p in (path/name).rglob('*') if p.is_file()}
@@ -605,7 +611,7 @@ def prepare_recipe(doc,*,scene=None,tasks=None,inputs=None):
         if previous.kind!='native' or previous.execution.get('stage')!=spec.stage or previous.execution.get('engine')!=engine:_fail('output.directory','Matching native stage/engine required for append',doc.path,code='RESUME_INCOMPATIBLE')
         resolved['append_dataset']=_freeze({'kind':'native_dataset','path':str(output),'identity':_plain(previous.identity)})
     elif output.exists():
-        reason=f'출력 폴더가 이미 존재합니다: {output}. 새 수집/실행에는 아직 사용하지 않은 output.directory를 지정하세요.'
+        reason=f'출력 폴더가 이미 존재합니다: {output}. 새 경로를 선택하거나, 이전 실행이 끝난 뒤 결과 폴더를 이동·삭제하면 같은 이름으로 다시 실행할 수 있습니다.'
         if spec.stage in ('source','datagen'):reason+=' resume: true는 동일 계약의 기존 Dataset에 추가 수집할 때만 사용합니다.'
         elif spec.stage=='train':reason+=' 공식 Trainer Resume에는 별도로 검증된 출력 정책이 필요합니다.'
         _fail('output.directory',reason,doc.path,code='OUTPUT_EXISTS')
@@ -745,9 +751,11 @@ def prepare_recipe(doc,*,scene=None,tasks=None,inputs=None):
 def verify_prepared_inputs(prepared):
     from scene_contract.package import load_scene,SceneIdentity
     from .data.native import load_catalog,DatasetIdentity
-    for value in prepared.resolved_inputs.values():
+    for field, value in prepared.resolved_inputs.items():
         for entry in (value if isinstance(value,tuple) else (value,)):
             if entry['kind']=='identifier':continue
+            if not Path(entry['path']).exists():
+                _fail('inputs.'+field, f'준비 이후 입력 경로 누락 · {entry["path"]}', code='INPUT_MISSING')
             try:
                 if entry['kind']=='scene':load_scene(Path(entry['path']),expected=SceneIdentity(**entry['identity']),check_evidence=False)
                 elif entry['kind']=='native_dataset':
@@ -760,6 +768,7 @@ def verify_prepared_inputs(prepared):
                     if _scene_project_binding(project, entry['revision'], source=entry['source'])['identity'] != entry['identity']:
                         raise ValueError('Registered Scene or Project device binding changed')
                 elif _artifact(Path(entry['path']))['identity']!=entry['identity']:raise ValueError('file bytes changed')
-            except (ValueError,OSError,KeyError,TypeError) as exc:raise RecipeError('INPUT_CHANGED','inputs',str(exc)) from exc
+            except (ValueError,OSError,KeyError,TypeError) as exc:
+                raise RecipeError('INPUT_CHANGED', 'inputs.'+field, f'{exc} · {entry["path"]}') from exc
     for path,digest in {**prepared.effective_settings['task_modules_sha256'],**prepared.effective_settings['code_files']}.items():
         if _sha(Path(path).read_bytes())!=digest:_fail('functions','Task code changed',code='INPUT_CHANGED')

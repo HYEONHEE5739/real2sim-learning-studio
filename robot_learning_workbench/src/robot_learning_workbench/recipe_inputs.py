@@ -32,13 +32,18 @@ def _expand_registered_scene(doc, spec, resolved, binding):
     if revision and root is None and selected is not None and selected.name == 'scene.json':
         root = next((parent for parent in selected.parents if (parent/'project.yaml').is_file()), None)
     if revision and root is None:
-        _fail('inputs.scene_revision','Select a Scene Project folder for an explicit Revision',doc.path)
+        if selected is not None and not selected.exists():
+            _fail('inputs.scene', f'Scene 입력 경로 누락 · {selected}', doc.path, code='INPUT_MISSING')
+        _fail('inputs.scene_revision',f'Scene 프로젝트 메타데이터 누락 · {selected}',doc.path,code='INPUT_MISSING')
     if root is not None:
         from real2sim_builder.project import Project
-        project = Project(root, read_only=True)
         try:
+            project = Project(root, read_only=True)
             resolver = _source_binding if binding == 'source' else _registered_binding
             bound = resolver(project, revision, spec.engine, resolved)
+        except FileNotFoundError as error:
+            _fail('inputs.scene_revision' if revision else 'inputs.scene',
+                  f'Scene 등록 파일 누락 · {error.filename or error}', doc.path, code='INPUT_MISSING')
         except (OSError, ValueError, KeyError, TypeError) as error:
             _fail('inputs.scene_revision' if revision else 'inputs.scene',str(error),doc.path)
         if selected != root and str(selected) != bound['scene']:
@@ -88,6 +93,8 @@ def resolve_recipe_inputs(doc, scene, catalog):
                         or not isinstance(pinned.get('path'),str) or not Path(pinned['path']).is_absolute()):
                     _fail('inputs.'+key,'official resolver must supply a pinned local snapshot; no implicit network/cache write',doc.path,code='INPUT_UNRESOLVED')
             path=Path(pinned['path']).resolve() if pinned is not None else _resolve(doc,item)
+            if not path.exists():
+                _fail('inputs.'+key, f'필수 입력 경로 누락 · {path}', doc.path, code='INPUT_MISSING')
             if key=='project':
                 # Pin Project identity, not its intentionally mutable Evidence.
                 from real2sim_builder.project import Project
@@ -100,7 +107,12 @@ def resolve_recipe_inputs(doc, scene, catalog):
                 actual=load_scene(path,expected=scene.identity if scene is not None else None,check_evidence=False);scene=actual
                 identity=_plain(actual.identity);entry={'kind':'scene','path':str(path),'identity':identity}
             elif key in ('dataset','datasets','resume_dataset','source_dataset') and ((path/'run.json').is_file() or (path.is_file() and path.suffix=='.json' and _json_input(path)[0].get('kind')=='curated_native')):
-                data=load_catalog(path)
+                try:
+                    data=load_catalog(path)
+                except ValueError as error:
+                    if getattr(error, 'code', None) in ('DATA_MISSING', 'DATA_PARTIAL', 'CURATION_SOURCE_MISSING'):
+                        _fail('inputs.'+key, str(error), doc.path, code='INPUT_MISSING')
+                    raise
                 if stage_spec.dataset_format == 'publication' and data.execution.get('stage') in ('simulation_evaluation', 'real_evaluation'):
                     _fail('inputs.'+key,'Evaluation recordings are review-only',doc.path,code='EVALUATION_DATASET')
                 if stage_spec.dataset_format == 'official':_fail('inputs.'+key,'explicit exact Native LeRobot materialization required; no episodes= selection fallback',doc.path,code='MATERIALIZATION_REQUIRED')

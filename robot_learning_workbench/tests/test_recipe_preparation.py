@@ -711,3 +711,21 @@ def test_real_rollout_recipe_episode_count(tmp_path, episodes):
     else:
         with pytest.raises(ValueError, match='positive integer'):
             read_recipe(path)
+
+
+def test_prepare_reports_deleted_dataset_field_and_path(tmp_path):
+    from robot_learning_workbench.recipe import RecipeError
+
+    path = tmp_path / 'train.yaml'
+    path.write_text("""schema_version: 1
+stage: train
+inputs: {dataset: deleted, training_config: config.json}
+execution: {mode: scratch}
+output: {directory: output}
+""")
+    with pytest.raises(RecipeError, match='필수 입력 경로 누락') as raised:
+        prepare_recipe(read_recipe(path))
+    assert raised.value.code == 'INPUT_MISSING'
+    assert raised.value.issues[0].field == 'inputs.dataset'
+    assert str(tmp_path / 'deleted') in str(raised.value)
+    assert not (tmp_path / 'output').exists()
