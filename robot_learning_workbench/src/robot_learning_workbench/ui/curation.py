@@ -18,6 +18,7 @@ from .curation_table import FrameRangeDelegate,SplitDelegate
 
 class CurationPage(QWidget):
     train_requested = pyqtSignal(str)
+    datagen_requested = pyqtSignal(str)
 
     def __init__(self,python,workspace,parent=None,*,source_only=False,task_modules=None):
         super().__init__(parent)
@@ -93,7 +94,7 @@ class CurationPage(QWidget):
         review.addWidget(self.frame_signals)
         self.splitter.setSizes([300,1050]);self.splitter.setStretchFactor(1,1)
         self.analysis_toggle,self.analysis_panel,analysis=self.fold(page,'상세 분석 · 초기 물체 배치 / 품질 / 관절 움직임')
-        self.eval_toggle, _, eval_panel = self.fold(page, '실패 위치 · 타깃 Datagen')
+        self.eval_toggle, self.eval_panel, eval_panel = self.fold(page, '실패 회차의 시작 위치 · 타깃 Datagen')
         self.eval_toggle.hide()
         controls = QHBoxLayout()
         eval_panel.addLayout(controls)
@@ -109,7 +110,7 @@ class CurationPage(QWidget):
         refresh_grid = QPushButton('격자 읽기')
         refresh_grid.clicked.connect(self.read_failure_grid)
         controls.addWidget(refresh_grid)
-        self.draft_button = QPushButton('선택 구역 Datagen 초안 저장')
+        self.draft_button = QPushButton('선택 구역 미리보기')
         self.draft_button.setEnabled(False)
         self.draft_button.clicked.connect(self.save_datagen_draft)
         controls.addWidget(self.draft_button)
@@ -117,11 +118,43 @@ class CurationPage(QWidget):
         eval_panel.addWidget(self.eval_note)
         self.failure_grid = QTableWidget()
         self.failure_grid.setMinimumHeight(280)
+        self.failure_grid.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.failure_grid.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.failure_grid.currentCellChanged.connect(self.update_draft_button)
+        self.failure_grid.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.failure_grid.itemSelectionChanged.connect(self.update_draft_button)
+        self.failure_grid.currentCellChanged.connect(self.update_cell_note)
         self.eval_object.currentIndexChanged.connect(self.update_draft_button)
         self.eval_frame.currentIndexChanged.connect(self.update_draft_button)
+        self.eval_radius.valueChanged.connect(self.update_draft_button)
         eval_panel.addWidget(self.failure_grid)
+        self.cell_note = QLabel('Ctrl 또는 Shift로 여러 칸을 선택할 수 있습니다.')
+        self.cell_note.setWordWrap(True)
+        eval_panel.addWidget(self.cell_note)
+        self.target_request = self.target_plan = None
+        self.drafts_panel = QWidget()
+        drafts = QVBoxLayout(self.drafts_panel)
+        drafts.addWidget(QLabel('구역별 반폭·목표·시도 예산을 편집한 뒤 다시 확인하세요. 저장해도 실행하지 않습니다.'))
+        self.drafts = QTableWidget(0, 7)
+        self.drafts.setHorizontalHeaderLabels(['칸 (Y, X)', '반폭 (m)', '목표', '최대 시도', 'XY 범위 (m)', '출력 폴더', '상태'])
+        self.drafts.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
+        self.drafts.setColumnWidth(4, 256)
+        self.drafts.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.drafts.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.drafts.itemChanged.connect(self.draft_edited)
+        self.drafts.currentCellChanged.connect(self.update_open_draft)
+        drafts.addWidget(self.drafts)
+        actions = QHBoxLayout()
+        drafts.addLayout(actions)
+        self.recheck_drafts = QPushButton('계획 다시 확인')
+        self.save_drafts = QPushButton('초안 저장')
+        self.open_draft = QPushButton('Datagen에서 열기')
+        self.recheck_drafts.clicked.connect(self.recheck_target_plan)
+        self.save_drafts.clicked.connect(self.publish_target_plan)
+        self.open_draft.clicked.connect(self.open_target_draft)
+        for button in (self.recheck_drafts, self.save_drafts, self.open_draft):
+            actions.addWidget(button)
+        self.drafts_panel.hide()
+        eval_panel.addWidget(self.drafts_panel)
         self.overview=QualityOverview();analysis.addWidget(self.overview);self.overview.selected.connect(self.select_episode);self.scatter=self.overview.scatter
         self.actions=ReviewPlot('actions');self.actions.setMinimumHeight(175);analysis.addWidget(self.actions)
         self.metrics=QLabel('기록되지 않은 EEF·Task·기하 오차는 추정하지 않습니다.');self.metrics.setWordWrap(True);analysis.addWidget(self.metrics)
@@ -302,6 +335,7 @@ class CurationPage(QWidget):
             self.update_draft_button()
             self.state.setText('변경된 평가의 격자를 다시 조회하세요.')
             return
+        self.failure_grid.clearSelection()
         self.eval_grid = grid
         for widget, values, selected in ((self.eval_object, grid['objects'], grid['object_id']),
                                          (self.eval_frame, grid['frames'], grid['frame'])):
@@ -320,39 +354,141 @@ class CurationPage(QWidget):
             for x, cell in enumerate(row):
                 rate = cell['failure_rate']
                 item = QTableWidgetItem('—' if rate is None else f"{cell['failures']}/{cell['scored']}")
-                item.setToolTip(f"실패/채점 · 방문 {cell['visits']} · " +
+                item.setToolTip(self.cell_summary(cell) + f" · 방문 {cell['visits']} · " +
                                 ', '.join(f'{reason} {count}' for reason, count in cell['failure_reasons'].items()))
                 if rate is not None:
                     item.setBackground(QColor.fromHsvF((1 - rate) * .34, .62, .45))
                 self.failure_grid.setItem(y, x, item)
-        self.eval_note.setText(f"실패/채점 · 성공 {grid['successes']} · 실패 {grid['failures']} · 미채점 {grid['unscored']} · "
-                               f"위치 없음 {grid['missing_position']} · 미저장 시도 {grid['unrecorded_attempts']}")
+        self.eval_note.setText(f"물체 시작 위치 · 칸마다 실패/채점 · 성공 {grid['successes']} · 실패 {grid['failures']} · "
+                               f"미채점 {grid['unscored']} · 위치 없음 {grid['missing_position']} · "
+                               f"범위 밖 {grid['outside_bounds']} · 미저장 시도 {grid['unrecorded_attempts']}")
         self.update_draft_button()
 
-    def update_draft_button(self, *_):
-        y, x = self.failure_grid.currentRow(), self.failure_grid.currentColumn()
+    @staticmethod
+    def cell_summary(cell):
+        rate = cell['failure_rate']
+        percent = '—' if rate is None else f'{rate:.1%}'
+        return (f"성공 {cell['successes']} · 실패 {cell['failures']} · "
+                f"채점 {cell['scored']} · 실패율 {percent}")
+
+    def selected_failures(self):
         grid = self.eval_grid
-        self.draft_button.setEnabled(bool(grid and y >= 0 and x >= 0 and grid['cells'][y][x]['failures']
-                                          and self.eval_object.currentText() == grid['object_id']
-                                          and self.eval_frame.currentText() == grid['frame']))
+        if not grid or self.eval_object.currentText() != grid['object_id'] or self.eval_frame.currentText() != grid['frame']:
+            return []
+        return sorted([item.row(), item.column()] for item in self.failure_grid.selectedItems()
+                      if grid['cells'][item.row()][item.column()]['failures'])
+
+    def update_draft_button(self, *_):
+        self.target_request = self.target_plan = None
+        self.drafts_panel.hide()
+        cells = self.selected_failures()
+        self.draft_button.setEnabled(bool(cells))
+        self.update_cell_note()
+
+    def update_cell_note(self, *_):
+        item = self.failure_grid.currentItem()
+        note = 'Ctrl 또는 Shift로 여러 칸을 선택할 수 있습니다.'
+        if self.eval_grid and item and item.isSelected():
+            summary = self.cell_summary(self.eval_grid['cells'][item.row()][item.column()])
+            note = f'{summary} · 선택한 실패 구역 {len(self.selected_failures())}개 · Ctrl 또는 Shift로 여러 칸 선택'
+        self.cell_note.setText(note)
 
     def save_datagen_draft(self):
         if self.busy or not self.draft_button.isEnabled():
             return
         grid = self.eval_grid
-        cell = [self.failure_grid.currentRow(), self.failure_grid.currentColumn()]
         template, _ = QFileDialog.getOpenFileName(self, 'Datagen 템플릿 선택', str(self.workspace), 'YAML (*.yaml *.yml)')
         if not template:
             return
-        destination, _ = QFileDialog.getSaveFileName(self, '새 Datagen 초안 저장', str(Path(template).parent / 'targeted.yaml'),
-                                                     'YAML (*.yaml)')
-        if destination and grid is self.eval_grid and grid:
-            self.perform('target_datagen_draft', workspace=str(self.workspace), source=self.source,
-                         expected_identity=grid['dataset_identity'], expected_label_version=grid['label_version'],
-                         template=template, destination=destination, task_modules=self.task_modules,
-                         object_id=grid['object_id'], frame=grid['frame'], bounds_m=grid['bounds_m'],
-                         bins=len(grid['cells']), cell=cell,
-                         radius_m=self.eval_radius.value())
+        destination, _ = QFileDialog.getSaveFileName(self, '초안 이름 선택 · 여러 칸이면 좌표를 덧붙입니다',
+                                                     str(Path(template).parent / 'targeted.yaml'), 'YAML (*.yaml)')
+        if destination and grid is self.eval_grid and self.selected_failures():
+            if not destination.endswith(('.yaml', '.yml')):
+                destination += '.yaml'
+            self.target_request = dict(workspace=str(self.workspace), source=self.source,
+                expected_identity=grid['dataset_identity'], expected_label_version=grid['label_version'],
+                expected_starts_sha256=grid['starts_sha256'], template=template, destination=destination,
+                task_modules=self.task_modules, object_id=grid['object_id'], frame=grid['frame'],
+                bounds_m=grid['bounds_m'], bins=len(grid['cells']),
+                regions=[dict(cell=cell, radius_m=self.eval_radius.value()) for cell in self.selected_failures()])
+            self.target_plan = None
+            self.drafts_panel.hide()
+            self.perform('target_datagen_preview', **self.target_request)
+
+    def draft_edited(self, *_):
+        self.target_plan = None
+        self.save_drafts.setEnabled(False)
+        self.open_draft.setEnabled(False)
+        self.state.setText('구역 설정 변경 · 계획을 다시 확인하세요.')
+
+    def recheck_target_plan(self):
+        if self.busy or not self.target_request:
+            return
+        try:
+            for i, region in enumerate(self.target_request['regions']):
+                region['radius_m'] = float(self.drafts.item(i, 1).text())
+                for col, key in ((2, 'num_episodes'), (3, 'max_attempts')):
+                    value = self.drafts.item(i, col).text().strip()
+                    if value:
+                        region[key] = int(value)
+                    else:
+                        region.pop(key, None)
+        except ValueError:
+            self.state.setText('반폭은 미터 단위 숫자, 목표와 시도 수는 정수를 입력하세요.')
+            return
+        self.perform('target_datagen_preview', **self.target_request)
+
+    def publish_target_plan(self):
+        if not self.busy and self.target_request and self.target_plan and self.save_drafts.isEnabled():
+            self.save_drafts.setEnabled(False)
+            self.perform('target_datagen_draft', expected_plan=self.target_plan, **self.target_request)
+
+    def show_target_plan(self, result):
+        if not self.target_request:
+            return
+        saved = self.operation == 'target_datagen_draft'
+        self.target_plan = result
+        rows = result['regions']
+        self.drafts.blockSignals(True)
+        self.drafts.setRowCount(len(rows))
+        for i, row in enumerate(rows):
+            xy = ' ~ '.join(f'({x:.4f}, {y:.4f})' for x, y in row.get('bounds_m', ()))
+            status = row.get('error') or ('저장 완료' if row.get('saved') else '미저장' if saved else '준비됨')
+            for col, value in enumerate((row['cell'], row['radius_m'], row.get('num_episodes', ''),
+                                         row.get('max_attempts', ''), xy, Path(row['output']).name, status)):
+                item = QTableWidgetItem(str(value))
+                if col not in (1, 2, 3) or row.get('saved'):
+                    item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                item.setToolTip(f"{value}\n{row['path']}\n{row['output']}")
+                self.drafts.setItem(i, col, item)
+        self.drafts.blockSignals(False)
+        self.drafts.setCurrentCell(0, 0)
+        self.drafts_panel.show()
+        self.save_drafts.setEnabled(result['ready'] and not saved)
+        self.update_open_draft()
+        errors = [row['error'] for row in rows if row.get('error')]
+        message = (f"초안 저장 {sum(bool(row.get('saved')) for row in rows)}/{len(rows)}"
+                   if saved else f"선택한 {len(rows)}개 구역 · 발행 경로와 실제 범위를 확인하세요.")
+        self.state.setText(message + (' · ' + errors[0] if errors else ''))
+        QTimer.singleShot(0, lambda: self.page_scroll.ensureWidgetVisible(self.drafts_panel))
+
+    def update_open_draft(self, *_):
+        index = self.drafts.currentRow()
+        self.open_draft.setEnabled(bool(self.target_plan and 0 <= index < len(self.target_plan['regions'])
+                                        and self.target_plan['regions'][index].get('saved')))
+
+    def open_target_draft(self):
+        if self.busy or not self.open_draft.isEnabled() or not self.target_plan:
+            return
+        from hashlib import sha256
+        row = self.target_plan['regions'][self.drafts.currentRow()]
+        try:
+            if sha256(Path(row['path']).read_bytes()).hexdigest() != row['recipe_sha256']:
+                raise ValueError('저장 후 초안이 변경되었습니다. 파일을 확인하세요.')
+        except (OSError, ValueError) as exc:
+            self.state.setText(str(exc))
+            return
+        self.datagen_requested.emit(row['path'])
 
     def show_evaluation_summary(self, summary):
         self.eval_stage = summary['stage'] if summary else None
@@ -468,6 +604,8 @@ class CurationPage(QWidget):
         self.playing=False;self.play_timer.stop();self.play_button.setText('재생')
 
     def hideEvent(self,event):
+        if self.busy and self.operation in ('eval_grid', 'target_datagen_preview'):
+            self.retired_preview = True
         self.source_watch.stop();self.close_review();super().hideEvent(event)
 
     def showEvent(self,event):
@@ -562,6 +700,8 @@ class CurationPage(QWidget):
 
     def perform(self,operation,**arguments):
         if self.busy:self.state.setText('현재 작업이 끝난 뒤 실행하세요');return
+        self.retired_preview = False
+        self.eval_panel.setEnabled(False)
         self.busy=True;self.datasets.setEnabled(operation=='curation_editor');self.revisions.setEnabled(False);self.splitter.setEnabled(False);self.quality_button.setEnabled(False);self.operation=operation;self.state.setText('Dataset 불러오는 중…'if operation=='curation_editor'else '품질 검사 중…'if operation=='quality_report'else operation+' 처리 중…');self.job.start(operation,**arguments)
     def choose_source(self):
         p=QFileDialog.getExistingDirectory(self,'Dataset 최상위 폴더 선택 · run.json 또는 meta/info.json',str(self.workspace))
@@ -620,11 +760,15 @@ class CurationPage(QWidget):
         finally:self._syncing_review=False
         self.overview.select(index);self.last_review={};self.request_plot();self.seek(0)
     def finished(self,response):
+        self.eval_panel.setEnabled(True)
         self.busy=False;self.datasets.setEnabled(True);self.revisions.setEnabled(self.source is not None);self.splitter.setEnabled(True)
         self.quality_button.setEnabled(self.source is not None)
         pending=self.pending_source;self.pending_source=None
         if pending is not None and not(self.operation=='curation_editor'and response.get('ok')and response['result']['path']==pending):
             self.load_source(pending);return
+        if getattr(self, 'retired_preview', False):
+            self.state.setText('이전 미리보기 요청을 닫았습니다. 다시 확인하세요.')
+            return
         if not response.get('ok'):
             self.stop_playback();self.state.setText(response.get('error',{}).get('message','오류'));return
         result=response['result'];self.state.setText('완료')
@@ -692,8 +836,8 @@ class CurationPage(QWidget):
             self.show_failure_grid(result)
         elif self.operation == 'manual_eval_label':
             self.load_source(self.source, notice='수동 판정을 저장했습니다.')
-        elif self.operation == 'target_datagen_draft':
-            self.state.setText('검증된 Datagen 초안 · ' + result['path'])
+        elif self.operation in ('target_datagen_preview', 'target_datagen_draft'):
+            self.show_target_plan(result)
         elif self.operation=='split':
             self.loading=True
             for role,ids in result['splits'].items():

@@ -300,6 +300,63 @@ PIPELINE_SCRIPTS_UI = UI
 studio_theme_qt = ui_restoration_qt
 
 
+def test_completed_evaluation_discovers_without_interrupting_or_reusing_stale_jobs(tmp_path):
+    qt('''
+from pathlib import Path
+import sys
+from PyQt6.QtWidgets import QApplication
+from robot_learning_workbench.ui import paths, workflow
+from robot_learning_workbench.ui.app import Window
+from robot_learning_workbench.ui.jobs import BackendJob
+app = QApplication([])
+root = Path(sys.argv[1])
+requests = []
+BackendJob.start = lambda self, op, **kw: requests.append((self, op, kw))
+w = Window('/no/worker', root/'modules', root/'space')
+w.show()
+w.tabs.setCurrentIndex(2)
+w.navigation.setCurrentRow(w.page_rows['Sim 평가'])
+p = w.workflows['simulation_evaluation']
+p.active = lambda: False
+p.poll = lambda: None
+paths.run_result_path = workflow.run_result_path = lambda _: root/'current'
+def finish(run):
+    p.reset_frame_context()
+    p.handle = {'run_id':run}
+    p.observed_status = 'completed'
+    p.operation = 'terminal_catalog'
+    p._verified_terminal = run
+    p.job_finished({'ok': True,'result':{'inspection':{'episodes':['one'],'unresolved_source_intents':[]}}})
+    job, op, args = requests[-1]
+    assert op == 'auto_compare_evaluation' and args['expected_run_id'] == run
+    return job
+old = finish('prior')
+new = finish('next')
+old.finished.emit({'ok':False})
+assert p.comparison_job is new
+before, after = [dict(path=str(root/name), token=name, stage=p.stage) for name in ('prior','current')]
+pair = dict(run=after['path'], outcome_comparable=False, incomparable_conditions=['feedback_retest'])
+offer = dict(current=after, candidates=[before], reason='review',status='compared',
+             report=dict(baseline=before['path'],runs=[before, after],comparisons=[pair]))
+new.finished.emit({'ok':True, 'result':offer})
+assert w.comparison_dialog is None and p.followup.isVisible() and '평가 비교' in p.log.toPlainText()
+p.followup.click()
+d = w.comparison_dialog
+assert requests[-1][1] == 'comparison_choices'
+requests[-1][0].finished.emit(dict(ok=True,result=dict(items=[before, after])))
+assert requests[-1][1] == 'compare_runs' and d.chosen_baseline() == before
+for size in [(1320,900),(1920,1080)]:
+    w.resize(*size)
+    app.processEvents()
+    assert d.width() <= w.width()
+d.use_followup(offer)
+requests[-1][0].finished.emit(dict(ok=True,result=dict(items=[before, dict(after,token='other')])))
+assert '교체' in d.status.text() and requests[-1][1] == 'comparison_choices'
+d.close()
+assert not any(op=='start' for _,op,kw in requests)
+''', tmp_path)
+
+
 def test_studio_comparison_matches_cli_and_preserves_pipeline(tmp_path, monkeypatch, capsys):
     import json
     import sys

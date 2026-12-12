@@ -301,6 +301,26 @@ def source_doc(tmp_path,objects=None,**changes):
     data.update(changes);(tmp_path/'leader.json').write_text('{"role":"leader"}')
     p=tmp_path/'recipe.yaml';p.write_text(yaml.safe_dump(data,sort_keys=False));return r.read_recipe(p)
 
+
+def targeted_scene(tmp_path):
+    """Synthetic flat board with a bounded placement and no engine initialization."""
+    from test_placement_geometry import spec_box
+
+    root = scene.__wrapped__(tmp_path).root
+    path = root / 'scene.json'
+    data = json.loads(path.read_text())
+    data['objects']['cube_red']['collision'] = [spec_box(size=(.024, .024, .024))]
+    data['supports']['marker_top'].update(frame_id='workspace',
+        region_xy_m=[[-.15, -.15], [.15, -.15], [.15, .15], [-.15, .15]])
+    data['frames']['workspace']['T_parent_from_frame'] = data['frames']['world']['T_parent_from_frame']
+    path.write_text(json.dumps(data))
+    manifest = json.loads((root / 'manifest.json').read_text())
+    entry = next(row for row in manifest['files'] if row['path'] == path.name)
+    entry.update(size_bytes=path.stat().st_size, sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+    (root / 'manifest.json').write_text(json.dumps(manifest))
+    return load_scene(path)
+
+
 def recipe_preparation_registry():return load_registry(('robot_learning_workbench.tasks.pick_place','robot_learning_workbench.tasks.placement'))
 
 @pytest.mark.parametrize('kind', ['non_native', 'wrong_stage', 'wrong_engine', 'source'])
@@ -434,6 +454,28 @@ def test_datagen_fixed_contract_is_provenance_not_fake_runtime_identity(tmp_path
     policy=plan.effective_settings['ik_policy_contract']
     assert policy['algorithm']=='pinocchio_dls' and policy['failure_policy']=='best_effort'
     assert 'code_sha256' not in policy and 'datagen_ik_runtime_identity' in plan.pending_checks
+
+
+def test_targeted_datagen_requires_matching_object_frame_and_explicit_provenance(tmp_path):
+    package = targeted_scene(tmp_path)
+    inputs(tmp_path, package, 'mujoco', None)
+    feedback = dict(evaluations=[dict(dataset_id='evaluation', metadata_sha256='a'*64)],
+                    partial=False, label_version=1, object_id='cube_red', frame='workspace', cell=[0, 1])
+    def draft(**changes):
+        return source_doc(tmp_path, stage='datagen',
+            inputs={'scene':'scene/scene.json', 'dataset':'annotation'},
+            functions={'acceptance':{'function':'pick_place.v8_datagen','params':{'object':'cube_red','target':'cup'}}},
+            objects={'cube_red':{'placement':{'function':'placement.random_xy','params':{
+                'frame':'workspace','support':'marker_top','rules':'collision_contact',
+                'bounds_m':[[-.1,-.1],[.1,.1]]}}}},
+            execution=dict(seed=1047, num_episodes=1, max_attempts=4, target_feedback={**feedback, **changes}))
+    plan = prepare_recipe(draft(), scene=package, tasks=recipe_preparation_registry())
+    assert recipe._plain(plan.effective_settings['execution']['target_feedback']) == feedback
+    for bad in ({'extra': 0}, {'evaluations': []}, {'evaluations':[{'dataset_id':'A','metadata_sha256':'bad'}]},
+                {'partial': 0}, {'label_version': -1}, {'frame': 'world'}, {'cell': [0, True]},
+                {'object_id': 'cube_blue'}):
+        with pytest.raises(recipe.RecipeError, match='target_feedback'):
+            prepare_recipe(draft(**bad), scene=package, tasks=recipe_preparation_registry())
 
 def test_changed_scene_and_task_code_conflicts(tmp_path,scene):
     doc=source_doc(tmp_path);plan=r.prepare_recipe(doc,scene=scene,tasks=recipe_preparation_registry(),inputs={})

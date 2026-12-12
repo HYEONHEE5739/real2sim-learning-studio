@@ -8,7 +8,7 @@ import numpy as np
 from scene_contract.package import load_scene
 from scene_contract.transforms import resolve_transform
 
-from .native import load_catalog
+from .native import digest, load_catalog
 from .quality import initial_positions
 
 
@@ -89,7 +89,7 @@ def read_eval_starts(source, scene, *, object_id, frame):
                         xy = (frame_from_world[:2, :3] @ xyz + frame_from_world[:2, 3]).tolist()
         rows.append({'episode_id': ep.episode_id, 'xy_m': xy, 'outcome': outcome})
     unrecorded = sum(row.get('episode_id') is None for row in inspection['source_attempts']) if catalog.kind == 'native' else 0
-    return dict(rows=rows, unrecorded_attempts=unrecorded, object_id=object_id, frame=frame,
+    return dict(rows=rows, starts_sha256=digest(rows), unrecorded_attempts=unrecorded, object_id=object_id, frame=frame,
                 label_version=inspection.get('manual_label_version', 0),
                 stage=stage, scene_identity=asdict(package.identity), dataset_identity=asdict(catalog.identity))
 
@@ -149,7 +149,7 @@ def target_datagen_drafts(template, failures, *, placement, radius_m, output_roo
     from copy import deepcopy
     from ..recipe import result_input_paths
 
-    if not np.isfinite(radius_m) or radius_m <= 0:
+    if type(radius_m) not in (int, float) or not np.isfinite(radius_m) or radius_m <= 0:
         raise ValueError('radius_m must be positive metres')
     if template.get('stage') != 'datagen':
         raise ValueError('Select a Datagen template with a verified Annotation input')
@@ -196,56 +196,143 @@ def target_datagen_drafts(template, failures, *, placement, radius_m, output_roo
     return drafts
 
 
-def save_target_drafts(source, scene, template, *, object_id, frame, bounds_m, bins,
-                       cell, radius_m, destination, task_modules, expected_identity, expected_label_version):
-    """Validate the exact saved YAML with Prepare before publishing a single selected cell."""
-    from tempfile import TemporaryDirectory
+def _target_region(doc, recipe, region, grid, feedback, output, candidate, scene_identity, task_modules):
+    """Use the same preparation path for preview and publication, including spatial clipping."""
     import yaml
     from ..cli import prepare
-    from ..recipe import read_recipe
-    from .io_primitives import write_atomic_bytes
+    from ..recipe_inputs import bind_result_inputs
     from .native import plain
-    from .real_evaluation import locked_evaluation
 
-    if not expected_identity:
-        raise ValueError('Evaluation identity required. Reload the grid.')
-    with locked_evaluation(source, expected_identity=expected_identity, expected_version=expected_label_version) as locked:
-        catalog = locked[0]
-    starts = read_eval_starts(catalog, scene, object_id=object_id, frame=frame)
-    grid = outcome_grid(starts['rows'], bounds_m=bounds_m, bins=bins)
-    y, x = cell
-    if not (0 <= y < bins and 0 <= x < bins):
+    y, x = region['cell']
+    if any(type(i) is not int or not 0 <= i < len(grid['cells']) for i in (y, x)):
         raise ValueError('Select a valid failure cell')
     failures = grid['cells'][y][x]['failed_starts']
     if not failures:
         raise ValueError('The selected cell contains no measured failures')
-    template = Path(template).resolve()
+    placement = {key: feedback[key] for key in ('object_id', 'frame')}
+    draft, = target_datagen_drafts(recipe, [failures], placement=placement,
+                                   radius_m=region['radius_m'], output_root=output.parent)
+    draft['output']['directory'] = str(output)
+    execution = draft['execution']
+    for key in ('num_episodes', 'max_attempts'):
+        if key in region:
+            if key == 'num_episodes' and 'target_successes' in execution:
+                execution['target_successes'] = region[key]
+            else:
+                execution[key] = region[key]
+    execution['target_feedback'] = dict(feedback, cell=[y, x])
+    bind_result_inputs(draft, doc.base_dir)
+    payload = yaml.safe_dump(draft, allow_unicode=True, sort_keys=False).encode()
+    candidate.write_bytes(payload)
+    prepared = prepare(candidate, stage='datagen', task_modules=task_modules)
+    if plain(prepared.scene_identity) != scene_identity:
+        raise ValueError('Datagen and evaluation must use the same Scene Revision')
+    annotation = prepared.resolved_inputs['dataset']
+    if load_catalog(annotation['path']).execution.get('stage') != 'annotation':
+        raise ValueError('Targeted Datagen requires verified Annotation input')
+    params = draft['objects'][placement['object_id']]['placement']['params']
+    details = dict(bounds_m=params['bounds_m'], seed=execution['seed'],
+                   num_episodes=execution.get('num_episodes', execution.get('target_successes')),
+                   max_attempts=execution['max_attempts'], prepared_sha256=prepared.sha256,
+                   recipe_sha256=prepared.recipe_sha256)
+    return details, payload, prepared
+
+
+def save_target_drafts(source, scene, template, *, object_id, frame, bounds_m, bins,
+                       destination, task_modules, expected_identity, expected_label_version,
+                       cell=None, radius_m=None, regions=None, preview=False, expected_plan=None,
+                       expected_starts_sha256=None, output_root=None):
+    """Preflight the entire batch, then publish each verified draft exclusively, never auto-start."""
+    from tempfile import TemporaryDirectory
+    import yaml
+    from ..recipe import read_recipe, verify_prepared_inputs
+    from .curation import _parent
+    from .io_primitives import write_atomic_bytes
+    from .native import evaluation_sources, file_sha256
+    from .real_evaluation import locked_evaluation
+
+    if not expected_identity:
+        raise ValueError('Evaluation identity required. Reload the grid.')
+    lock = dict(expected_identity=expected_identity, expected_version=expected_label_version)
+    with locked_evaluation(source, **lock) as (catalog, _, _):
+        original = catalog
+        while original.kind == 'curated':
+            original = _parent(original)
+        origins, partial = evaluation_sources(original)
+        starts = read_eval_starts(catalog, scene, object_id=object_id, frame=frame)
+    if expected_starts_sha256 and expected_starts_sha256 != starts['starts_sha256']:
+        raise ValueError('평가 시작 위치나 판정이 변경되었습니다. 격자를 다시 읽으세요.')
+    feedback = dict(evaluations=origins, partial=partial, label_version=expected_label_version,
+                    object_id=object_id, frame=frame)
+    grid = outcome_grid(starts['rows'], bounds_m=bounds_m, bins=bins)
     doc = read_recipe(template, expected_stage='datagen')
-    # Use resolved input paths so moving the draft cannot change its bindings.
     recipe = yaml.safe_load(doc.raw)
     for key in ('scene', 'dataset', 'engine_config'):
         if key in recipe['inputs']:
             recipe['inputs'][key] = str((doc.base_dir / recipe['inputs'][key]).resolve())
-    placement = recipe['objects'][object_id]['placement']['params']
-    if placement['frame'] != frame:
-        raise ValueError('Select the frame used by the template placement')
-    destination = Path(destination).resolve()
-    draft, = target_datagen_drafts(recipe, [failures], placement={'object_id': object_id, 'frame': frame},
-                                 radius_m=radius_m, output_root=destination.parent / (destination.stem + '-runs'))
-    payload = ('# Targeted from evaluation dataset ' + starts['dataset_identity']['dataset_id'] + '\n'
-               + yaml.safe_dump(draft, sort_keys=False)).encode()
+    if recipe['objects'].get(object_id, {}).get('placement', {}).get('params', {}).get('frame') != frame:
+        raise ValueError('템플릿의 물체와 배치 좌표계를 선택하세요.')
+    destination = Path(destination).absolute()
+    output_root = (Path(output_root) if output_root else destination.parent / (destination.stem + '-runs')).resolve()
+    legacy = regions is None
+    if legacy:
+        regions = [dict(cell=cell, radius_m=radius_m)]
+    if not regions or len({tuple(r['cell']) for r in regions}) != len(regions):
+        raise ValueError('서로 다른 실패 칸을 하나 이상 선택하세요.')
+    annotation = load_catalog(recipe['inputs']['dataset'])
+    scene_root = Path(recipe['inputs']['scene'])
+    roots = {original.root, scene_root if scene_root.is_dir() else scene_root.parent}
+    roots.update(ep.source_root for ep in annotation.episodes)
+    if annotation.kind == 'native':
+        roots.add(annotation.root)
+    if any(destination.resolve().is_relative_to(root) or output_root.is_relative_to(root) for root in roots):
+        raise ValueError('원본 밖에 초안과 생성 결과를 저장하세요.')
+    rows, writes = [], []
     with TemporaryDirectory(prefix='target-datagen-') as tmp:
-        candidate = Path(tmp) / destination.name
-        candidate.write_bytes(payload)
-        prepared = prepare(candidate, stage='datagen', task_modules=task_modules)
-        if plain(prepared.scene_identity) != starts['scene_identity']:
-            raise ValueError('Datagen and evaluation must use the same Scene Revision')
-        if load_catalog(prepared.resolved_inputs['dataset']['path']).execution.get('stage') != 'annotation':
-            raise ValueError('Targeted Datagen requires verified Annotation input')
-    # Preparing the draft may take time. Revalidate just before publication.
-    with locked_evaluation(source, expected_identity=expected_identity, expected_version=expected_label_version):
-        write_atomic_bytes(destination, payload, exclusive=True)
-    return {'path': str(destination), 'output': draft['output']['directory']}
+        for i, region in enumerate(regions, 1):
+            y, x = region['cell']
+            path = destination if len(regions) == 1 else destination.with_name(f'{destination.stem}-y{y}-x{x}.yaml')
+            output = output_root / (f'failure-region-{i:03d}' if legacy else path.stem)
+            row = dict(cell=[y, x], radius_m=region['radius_m'], path=str(path), output=str(output))
+            rows.append(row)
+            try:
+                if path.exists() or path.is_symlink() or output.exists() or output.is_symlink():
+                    raise ValueError('초안 또는 출력 폴더가 이미 존재합니다.')
+                details, payload, prepared = _target_region(
+                    doc, recipe, region, grid, feedback, output, Path(tmp) / path.name,
+                    starts['scene_identity'], task_modules)
+                row.update(details)
+                writes.append((path, payload, prepared, row))
+            except (OSError, KeyError, TypeError, ValueError) as exc:
+                if legacy:
+                    raise
+                row['error'] = str(exc)
+    plan = dict(regions=rows, template_sha256=doc.sha256, starts_sha256=starts['starts_sha256'],
+                feedback=feedback, ready=len(rows) == len(writes))
+    if preview:
+        return plan
+    if not plan['ready']:
+        for row in rows:
+            row.update(saved=False)
+        return plan
+    if not legacy and (not expected_plan or digest(plan) != digest(expected_plan)):
+        raise ValueError('격자·입력·템플릿 또는 생성 계획이 변경되었습니다. 저장하지 않았습니다. 다시 확인하세요.')
+    with locked_evaluation(source, **lock):
+        if file_sha256(Path(template)) != doc.sha256:
+            raise ValueError('Datagen 템플릿이 변경되었습니다. 다시 확인하세요.')
+        for path, _, prepared, _ in writes:
+            verify_prepared_inputs(prepared)
+            if path.exists() or path.is_symlink() or prepared.output_path.exists() or prepared.output_path.is_symlink():
+                raise ValueError(f'초안 또는 출력 경로 충돌 · {path} · 저장하지 않았습니다.')
+        for path, payload, _, row in writes:
+            try:
+                write_atomic_bytes(path, payload, exclusive=True)
+                row['saved'] = True
+            except OSError as exc:
+                if legacy:
+                    raise
+                row.update(saved=False, error=str(exc))
+    return rows[0] if legacy else plan
 
 
 def main():

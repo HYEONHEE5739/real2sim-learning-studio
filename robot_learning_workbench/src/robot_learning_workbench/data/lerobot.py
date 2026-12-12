@@ -672,24 +672,52 @@ def _mix_candidates(pairs, catalogs, spec, origins, verified):
 
 
 def _feedback_ids(catalogs, additional=()):
+    return _feedback_plan(catalogs, additional)['feedback_evaluations']
+
+
+def _feedback_plan(catalogs, additional=(), *, partial=False, pairs=None, origins=None):
+    """Keep explicit feedback global, but bind targeted feedback to its generated rows."""
     ids = list(additional)
+    targets = {}
+    selected = {}
+    if pairs is not None:
+        for catalog, ep in pairs:
+            origin = origins[ep.source_root]
+            source_id = (episode_origin(ep, origins)['dataset_id'] if ep.format == 'lerobot'
+                         else origin.identity.dataset_id)
+            selected.setdefault(id(catalog), set()).add(source_id)
+            if ep.format == 'isaac_hdf5' and (feedback := origin.execution.get('target_feedback')):
+                targets[source_id] = dict(feedback, metadata_sha256=origin.identity.metadata_sha256)
     for catalog in catalogs:
+        if pairs is not None and id(catalog) not in selected:
+            continue
         metadata = catalog.metadata or {}
-        ids.extend((metadata.get('mix') or {}).get('plan', {}).get('feedback_evaluations', []))
+        previous = (metadata.get('mix') or {}).get('plan', {})
+        if previous.get('target_sources') and pairs is not None:
+            targets.update({key: value for key, value in previous['target_sources'].items()
+                            if key in selected[id(catalog)]})
+            previous = previous.get('shared_feedback', {})
+        ids.extend(previous.get('feedback_evaluations', []))
+        partial |= previous.get('feedback_history_status') == 'unknown'
         # Promotions published before the mixer carried feedback already have
         # a direct source identity and a recorded policy-command contract.
         if (catalog.execution.get('engine') == 'real' and metadata.get('semantics', {}).get('command_kind') == 'policy'
                 and metadata.get('source_identity')):
             ids.append(metadata['source_identity'])
-    unique = {(value['dataset_id'], value['metadata_sha256']): value for value in ids}
-    return [unique[key] for key in sorted(unique)]
+    def summary():
+        unique = {(value['dataset_id'], value['metadata_sha256']): value for value in ids}
+        result = {'feedback_evaluations': [unique[key] for key in sorted(unique)]}
+        if partial:
+            result['feedback_history_status'] = 'unknown'
+        return result
 
-
-def _feedback_plan(catalogs, additional=(), *, partial=False):
-    plan = {'feedback_evaluations': _feedback_ids(catalogs, additional)}
-    if partial or any(((cat.metadata or {}).get('mix') or {}).get('plan', {}).get('feedback_history_status') == 'unknown'
-                      for cat in catalogs):
-        plan['feedback_history_status'] = 'unknown'
+    plan = {}
+    if targets:
+        plan.update(target_sources=targets, shared_feedback=summary())
+        for target in targets.values():
+            ids.extend(target['evaluations'])
+            partial |= target['partial']
+    plan.update(summary())
     return plan
 
 
@@ -758,7 +786,7 @@ def materialize_mix(recipe, *, output=None, base_dir=None, dry_run=False, expect
     pairs, contract, origins, verified = _publication_inputs(catalogs, None, mix=spec)
     plan, selected = _plan_materialization(spec, catalogs, pairs, origins, verified)
     used = [cat for row, cat in zip(spec['sources'], catalogs) if plan['counts'][row['id']]]
-    plan.update(_feedback_plan(used, exposures, partial=partial))
+    plan.update(_feedback_plan(used, exposures, partial=partial, pairs=selected, origins=origins))
     hashes = {}
     bound = catalogs + evaluations
     plan['input_sha256'] = _mix_input_sha(bound, selected, plan['cameras'], hashes=hashes)
@@ -984,7 +1012,8 @@ def _write_materialization(catalogs, output, pairs, contract, origins, *, verifi
             'execution':catalog.execution if not merged else {'stage':'learning_dataset','domains':[cat.execution.get('engine','unknown') for cat in catalogs],
                 'task_objects':list(dict.fromkeys(name for cat in catalogs for name in task_object_ids(cat.execution)))},'feature_map':mapping,'control_contract':contract,
             'source_identities':[asdict(cat.identity) for cat in catalogs],'merged':merged,
-            **({'mix': {'recipe': mix, 'plan': mix_plan, 'plan_sha256': digest(mix_plan)}} if mix is not None else _feedback_record(_feedback_plan(catalogs))),
+            **({'mix': {'recipe': mix, 'plan': mix_plan, 'plan_sha256': digest(mix_plan)}} if mix is not None else
+               _feedback_record(_feedback_plan(catalogs, pairs=pairs, origins=origins))),
             'source_locations':[{'identity':asdict(cat.identity),'path':os.path.relpath(cat.root,ds.root)} for cat in catalogs],
             'semantics':{'observation':'recorded measured model rad' if contract else 'unverified explicit projection','action':'recorded joint target, not separately measured applied telemetry' if contract else 'unverified explicit projection','timestamp':'official relative clock; original in source.timestamp'},'independent':independent})
         return publish(ds,output,checkpoint=checkpoint,before_publish=verify_inputs)

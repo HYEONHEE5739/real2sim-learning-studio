@@ -111,6 +111,11 @@ class WorkflowPage(QWidget):
         tools=QGridLayout();log_box.addLayout(tools);tools.addWidget(QLabel('진행 / 오류 로그'),0,0)
         self.result_button=QPushButton('결과 상세');self.result_button.clicked.connect(self.open_result);tools.addWidget(self.result_button,0,1)
         self.reopen_button=QPushButton('기존 Run 열기');self.reopen_button.clicked.connect(self.reopen_run);tools.addWidget(self.reopen_button,0,2)
+        self.followup = None
+        if stage in ('datagen', 'simulation_evaluation', 'real_evaluation'):
+            self.followup = QPushButton('학습 데이터 혼합' if stage == 'datagen' else '평가 비교')
+            self.followup.hide()
+            tools.addWidget(self.followup, 1, 0, 1, 3)
         self.loss_chart=None
         if stage=='train':
             from .learning import LossChart
@@ -302,6 +307,13 @@ class WorkflowPage(QWidget):
         for label in self.previews.values():label.clear()
 
     def reset_frame_context(self):
+        self._verified_terminal = None
+        self.comparison_offer = None
+        if getattr(self, 'followup', None) is not None:
+            self.followup.hide()
+        if getattr(self, 'comparison_job', None):
+            self.comparison_job.retire()
+        self.comparison_job = None
         self.context = {}
         self.env_contexts = {}
         self.hardware_report_frames = None
@@ -676,7 +688,14 @@ class WorkflowPage(QWidget):
             else:self.state.setText('worker 실행 중')
         terminal_check=self.operation in ('terminal_catalog', 'terminal_hardware')
         self.operation=None;self.buttons()
-        if terminal_check:self.poll()
+        if terminal_check:
+            if (self.handle and getattr(self, 'observed_status', None) == 'completed' and self.followup
+                    and self._verified_terminal == self.handle['run_id']):
+                if self.stage == 'datagen':
+                    self.followup.setVisible(bool(data['inspection']['episodes']))
+                elif hasattr(self.window(), 'compare_completed'):
+                    self.window().compare_completed(self)
+            self.poll()
     def cancel_run(self):
         self.stop_requested=True;self.start_after_prepare=False
         if self.busy and self.operation in('prepare','start'):
@@ -886,6 +905,8 @@ class WorkflowPage(QWidget):
             try:
                 result=json.loads(path.read_text())
                 message=json.dumps({'loss':result['metrics'],'checkpoints':result['checkpoints']},ensure_ascii=False)
+                if self.observed_status == 'completed':
+                    message += '\n학습 완료 · 새 체크포인트로 평가를 저장하면 이전 모델의 결과와 비교할 수 있습니다.'
             except CATALOG_ERRORS as error:
                 message='학습 결과 요약을 읽을 수 없습니다 · '+str(error)
             self.log.appendPlainText(message);self._shown_training=self.handle['run_id']

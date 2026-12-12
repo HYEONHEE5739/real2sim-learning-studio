@@ -1286,6 +1286,113 @@ def _comparison_fixture(root, successes=1, **changes):
     return root
 
 
+def test_auto_comparison_matches_parent_not_previous_path_and_pins_selection(tmp_path, monkeypatch):
+    from robot_learning_workbench.learning import experiment
+
+    workspace = tmp_path/'evaluation'
+    workspace.mkdir()
+    before = _comparison_fixture(workspace/'parent')
+    after = _comparison_fixture(workspace/'current', 3)
+    unrelated = _comparison_fixture(workspace/'latest', 2)
+
+    def update(path, **changes):
+        manifest = path/'experiment_manifest.json'
+        native.atomic_json(manifest, {**native.read_json(manifest), **changes})
+
+    def compare(**options):
+        return experiment.auto_compare_evaluation(tmp_path, after, **options)
+
+    update(before, checkpoint_sha256='a'*64)
+    update(unrelated, checkpoint_sha256='c'*64)
+    update(after, checkpoint_sha256='b'*64, previous_checkpoint=str(unrelated))
+    assert compare()['report'] is None
+    update(after, input_checkpoint_sha256='a'*64)
+    opened = []
+    original = experiment.read_comparison_run
+
+    def observe(path, **kwargs):
+        opened.append(str(path))
+        return original(path, **kwargs)
+
+    monkeypatch.setattr(experiment, 'read_comparison_run', observe)
+    first = compare()
+    assert first['status'] == 'compared' and first['report']['baseline'] == str(before)
+    assert first['report']['comparisons'][0]['success_rate_delta_pp'] == 50
+    assert sorted(opened) == sorted(map(str, (before, after)))
+    stale = compare(expected_run_id='different')
+    assert stale['status'] == 'unavailable' and not stale['current']
+    assert compare(expected=first['current'])['report'] == first['report']
+    twin = _comparison_fixture(workspace/'other', 2)
+    update(twin, checkpoint_sha256='a'*64)
+    multiple = compare()
+    assert multiple['status'] == 'choose' and multiple['report'] is None
+    picked = next(row for row in multiple['candidates'] if row['path'] == str(twin))
+    assert compare(baseline=picked)['report']['comparisons'][0]['success_rate_delta_pp'] == 25
+    assert compare(baseline=first['current'])['report'] is None
+    twin.rename(tmp_path/'old')
+    update(_comparison_fixture(twin), checkpoint_sha256='a'*64, engine='isaac')
+    assert compare(baseline=picked)['status'] == 'unavailable'
+    assert compare()['report']['baseline'] == str(before)
+    before.rename(tmp_path/'moved')
+    blocked = compare()['report']['comparisons'][0]
+    assert 'engine' in blocked['incomparable_conditions'] and blocked['success_rate_delta_pp'] is None
+    update(after, input_checkpoint_sha256='x'*64)
+    assert compare(expected=first['current'])['status'] == 'unavailable'
+    assert compare()['report'] is None
+
+
+def test_auto_comparison_requires_a_sealed_training_match_and_preserves_feedback(tmp_path):
+    from robot_learning_workbench.learning.experiment import auto_compare_evaluation
+
+    source = _evaluation_run(tmp_path/'evaluation/parent', outcomes=('failure',))
+    train = tmp_path/'policy/train'
+    folder = train/'checkpoints/20'
+    folder.mkdir(parents=True)
+    dataset = dict(dataset_id='training', metadata_sha256='2'*64)
+    seal = dict(complete=True, dataset_identity=dataset, step=20,
+                training_lineage=dict(input_checkpoint_sha256='1'*64))
+    sha = native.digest(seal)
+    evaluation = _evaluation_run(tmp_path/'evaluation/child', policy_sha=sha)
+    path = evaluation/'experiment_manifest.json'
+    manifest = native.read_json(path)
+    manifest.pop('input_checkpoint_sha256')
+    native.atomic_json(path, manifest)
+    native.atomic_json(train/'training-result.json',
+                       dict(checkpoints=[dict(path=str(folder), sha256=sha, step=20)]))
+    native.atomic_json(train/'experiment_manifest.json', dict(
+        stage='train', dataset_id='training', dataset_metadata_sha256='2'*64,
+        checkpoint_path=str(folder), checkpoint_sha256=sha, input_checkpoint_sha256='1'*64,
+        dataset_mix={'feedback_evaluations': [vars(load_catalog(source).identity)]}))
+    assert auto_compare_evaluation(tmp_path, evaluation)['report'] is None
+    native.atomic_json(folder/'workbench-checkpoint.json', seal)
+    offer = auto_compare_evaluation(tmp_path, evaluation)
+    report = offer['report']
+    assert report['baseline'] == str(source)
+    assert [r['path'] for r in report['runs']] == [str(source), str(evaluation)]
+    assert [r['path'] for r in offer['evidence']] == [str(train)]
+    reopened = execute({'operation':'compare_runs', 'arguments':{
+        'items':[*offer['candidates'], offer['current'], *offer['evidence']], 'baseline':str(source)}})
+    assert report['comparisons'][0] == reopened['comparisons'][0]
+    assert report['comparisons'][0]['incomparable_conditions'] == ['feedback_retest']
+    assert report['comparisons'][0]['success_rate_delta_pp'] is None
+    copy_root = tmp_path/'policy/z-copy'
+    copy_step = copy_root/'checkpoints/20'
+    copy_step.mkdir(parents=True)
+    native.atomic_json(copy_step/'workbench-checkpoint.json', seal)
+    native.atomic_json(copy_root/'training-result.json',
+                       dict(checkpoints=[dict(path=str(copy_step), sha256=sha, step=20)]))
+    original = native.read_json(train/'experiment_manifest.json')
+    native.atomic_json(copy_root/'experiment_manifest.json', dict(original, checkpoint_path=str(copy_step),
+                                                                 dataset_mix=None))
+    assert auto_compare_evaluation(tmp_path, evaluation)['report'] is None
+    copy_root.rename(tmp_path/'archive')
+    native.atomic_json(folder/'workbench-checkpoint.json', dict(seal, step=21))
+    assert auto_compare_evaluation(tmp_path, evaluation)['report'] is None
+    native.atomic_json(path, dict(manifest, input_checkpoint_sha256='1'*64))
+    report = auto_compare_evaluation(tmp_path, evaluation)['report']
+    assert report['comparisons'][0]['success_rate_delta_pp'] == 100
+
+
 @pytest.mark.parametrize('key,reason', [('task_instruction', 'task_conflict'), ('success_function', 'success_conflict')])
 def test_legacy_sim_summary_checks_latest_diagnostics(tmp_path, key, reason):
     from robot_learning_workbench.learning.experiment import compare_experiments, read_experiment_run

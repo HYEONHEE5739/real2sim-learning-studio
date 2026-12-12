@@ -1587,13 +1587,16 @@ def test_mix_plans_original_episodes_and_keeps_contiguous_segments():
         plan_mix(spec, dict(candidates, base=candidates['base'][:1]))
 
 
-def _mix_fixture(root):
+def _mix_fixture(root, *, target_feedback=None):
     video = root / 'video.mp4'
     writer = AsyncVideoWriter(video, width=64, height=48)
     for value in (40, 80, 120):
         writer.write(np.full((48, 64, 3), value, np.uint8))
     writer.close()
-    with NativeRun(root / 'native', labelled_execution(TASK)) as run:
+    settings = labelled_execution(TASK)
+    if target_feedback is not None:
+        settings.update(stage='datagen', target_feedback=target_feedback)
+    with NativeRun(root / 'native', settings) as run:
         segment = run.segment('one')
         segment.write_episode(episode(3), episode_id='demo', media={'side': video})
         segment.commit()
@@ -1687,6 +1690,116 @@ def test_mix_zero_allocation_does_not_inherit_unselected_feedback(tmp_path):
     assert result.metadata['mix']['plan']['feedback_evaluations'] == []
     assert result.metadata['source_identity']['dataset_id'] == n.load_catalog(selected).identity.dataset_id
     assert len(result.metadata['source_locations']) == 1
+
+
+def test_targeted_draft_to_mixed_checkpoint_flags_only_feedback_evaluation(tmp_path, monkeypatch):
+    """Use the production preparation, publication, sealing and comparison APIs, no simulator or trainer."""
+    from types import SimpleNamespace
+    from test_curation_lineage import target_batch
+    from test_learning_training import _official_validate, _plan, _tiny_checkpoint, _ui_config
+    from robot_learning_workbench.cli import prepare
+    from robot_learning_workbench.data.placement_coverage import save_target_drafts
+    from robot_learning_workbench.engines.common import generation_execution
+    from robot_learning_workbench.learning.experiment import (
+        compare_experiments, read_experiment_run, write_experiment_manifest,
+    )
+    from robot_learning_workbench.learning.policy import seal_checkpoint
+    from robot_learning_workbench.learning.train import training_preflight
+
+    args = target_batch(tmp_path)
+    preview = save_target_drafts(**args, preview=True)
+    region = save_target_drafts(**args, expected_plan=preview)['regions'][0]
+    assert region['saved'] and not Path(region['output']).exists()
+    plan = prepare(region['path'], stage='datagen', task_modules=args['task_modules'])
+    annotation = n.load_catalog(plan.resolved_inputs['dataset']['path'])
+    base = labelled_execution('pick red')
+    base['scene_identity'] = n.plain(plan.scene_identity)
+    pool = SimpleNamespace(episode_ids=['demo'], env_cfg=SimpleNamespace(subtask_configs={}))
+    config = generation_execution(plan, base, annotation, pool, SimpleNamespace(identity=base['ik']),
+                                  n.collection_settings(plan.effective_settings['execution'], plan.output_path,
+                                                        stage='datagen'))
+    assert config['target_feedback']['evaluations'] == [args['expected_identity']]
+    assert config['target_feedback']['bounds_m'] == region['bounds_m']
+    assert config['target_feedback']['seed'] == 17
+    video = tmp_path / 'camera.mp4'
+    writer = AsyncVideoWriter(video, width=64, height=48)
+    for value in (30, 70, 120):
+        writer.write(np.full((48, 64, 3), value, np.uint8))
+    writer.close()
+    with NativeRun(plan.output_path, config) as run:
+        segment = run.segment('result')
+        segment.write_episode(episode(), episode_id='generated', media={'side': video})
+        segment.commit()
+    curated = curation.save_curation(tmp_path/'picked.json', run.root)
+    converted = l.materialize(curated, tmp_path/'converted')
+    spec = dict(schema_version=1, kind='lerobot_mix', seed=5, sampling={'unit': 'source_episode'},
+                sources=[dict(id='target', dataset=str(converted), count=1)],
+                cameras=['side'], output={'directory': str(tmp_path / 'mixed')})
+    intended = l.materialize_mix(spec, dry_run=True)
+    assert intended['feedback_evaluations'] == [args['expected_identity']]
+    assert intended['target_sources'][run.record['dataset_id']]['cell'] == [0, 0]
+    result = l.materialize_mix(spec, expected_plan=intended)
+    requested = _ui_config(result, tmp_path/'train')
+    request = _plan(tmp_path, requested)
+    assert training_preflight(request)['status'] in ('pass', 'warning')
+    resolved = _official_validate(requested, tmp_path/'parsed.json', monkeypatch)
+    checkpoint = _tiny_checkpoint(tmp_path/'train/checkpoints/000001', resolved)
+    seal = seal_checkpoint(checkpoint, dataset=result, config=requested, recipe_sha256=request.recipe_sha256)
+    assert seal['training_lineage']['feedback_evaluations'] == [args['expected_identity']]
+
+    original = args['source']
+    protocol = n.load_catalog(original).execution
+    for folder, successor in ((original, False), (tmp_path/'independent', False), (tmp_path/'successor', True)):
+        settings = dict(protocol)
+        if successor:
+            settings.update(policy_identity=n.digest(seal), policy_training_dataset=seal['dataset_identity'])
+        if folder != original:
+            with NativeRun(folder, settings) as owner:
+                segment = owner.segment('review')
+                for i, success in enumerate((True, successor)):
+                    sample = episode()
+                    sample.success = success
+                    key = f'e{i}'
+                    segment.write_episode(sample, episode_id=key)
+                    segment.record_attempt(owner.claim_attempt(segment), status='success' if success else 'failure',
+                                           episode_id=key, diagnostics={'task_instruction': 'pick red'})
+                segment.commit()
+        manifest = SimpleNamespace(stage='simulation_evaluation', engine='mujoco', output_path=folder,
+            resolved_inputs={'policy': {'path': str(checkpoint)}} if successor else {}, input_documents={},
+            scene_identity=protocol['scene_identity'], function_bindings=protocol['source_functions'],
+            effective_settings={'execution': dict(timeout_s=10, task_instruction='pick red', seed=protocol['seed'])})
+        write_experiment_manifest(manifest, policy_record=seal if successor else None)
+    parent, independent, child = (read_experiment_run(root)
+                                  for root in (original, tmp_path/'independent', tmp_path/'successor'))
+    def pair(a, b):
+        return compare_experiments([a, b], baseline=a['path'])['comparisons'][0]
+    assert pair(independent, child)['success_rate_delta_pp'] == 50
+    for blocked in (pair(parent, child), pair(child, parent)):
+        assert blocked['success_rate_delta_pp'] is None
+        assert blocked['incomparable_conditions'] == ['feedback_retest']
+
+
+def test_targeted_feedback_follows_generated_origin_after_merge_and_selection(tmp_path):
+    from test_learning_training import _evaluation_run, _resume_evaluation
+    from robot_learning_workbench.learning.experiment import training_lineage
+
+    original = _evaluation_run(tmp_path/'A', outcomes=('failure',))
+    resumed = _resume_evaluation(original, tmp_path/'A1')
+    ancestry, partial = n.evaluation_sources(n.load_catalog(resumed))
+    target = dict(evaluations=ancestry, partial=partial, label_version=0, object_id='cube_red',
+                  frame='workspace', cell=[1,1], seed=17, bounds_m=[[0,0],[.1,.1]])
+    inputs = []
+    for name, feedback in [('original', None), ('augmented', target)]:
+        (tmp_path / name).mkdir()
+        spec = _mix_fixture(tmp_path/name, target_feedback=feedback)
+        inputs.append(spec['sources'][0]['dataset'])
+    merged = n.load_catalog(l.merge(inputs, tmp_path/'combined'))
+    assert len(training_lineage(merged)['feedback_evaluations']) == 2
+    for index, label in enumerate(('clean', 'target')):
+        view = curation.save_curation(tmp_path/f'{label}.json', merged, order=[merged.episodes[index].episode_id])
+        exported = n.load_catalog(l.materialize(view, tmp_path/label))
+        expected = sorted(ancestry, key=lambda item: item['dataset_id']) if index else []
+        assert training_lineage(exported)['feedback_evaluations'] == expected
 
 
 def test_mix_projects_requested_cameras_without_relaxing_merge_or_calibration(tmp_path):

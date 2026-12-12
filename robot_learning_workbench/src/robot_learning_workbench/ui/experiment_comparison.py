@@ -102,6 +102,17 @@ def _score(row, comparison):
     )
 
 
+def followup_summary(offer):
+    report = offer.get('report')
+    if not report:
+        return '평가 비교 · ' + offer['reason']
+    previous, current = report['runs']
+    old = _score(previous, None)
+    new = _score(current, report['comparisons'][0])
+    return (f"평가 비교 · {old[0][0]} {old[1][0]} → {new[0][0]} {new[1][0]} · "
+            f"{new[4][0]} · {new[6][0]}")
+
+
 def _evidence(row):
     c = row.get('conditions') or {}
     perf = row.get('performance') or {}
@@ -200,6 +211,7 @@ class ExperimentComparisonDialog(QDialog):
         self.python, self.workspace = backend_python, str(workspace)
         self.job = self.report = None
         self.selected, self.entries = {}, {}
+        self.suggested = set()
         self.extras = set()
         self.resize(min(parent.width() - 36, 1250), min(parent.height() - 200, 815))
         layout = QVBoxLayout(self)
@@ -428,6 +440,8 @@ class ExperimentComparisonDialog(QDialog):
             for path, row in {**self.entries, **self.selected}.items():
                 selected = path in self.selected
                 name = _STAGES.get(row.get('stage'), '외부')
+                if path in self.suggested:
+                    name = '기준 후보 · ' + name
                 if selected and self._stale(path):
                     name = '누락 또는 교체'
                 item = QListWidgetItem(f'{name}    {Path(path).name}     ·     {path}')
@@ -456,7 +470,9 @@ class ExperimentComparisonDialog(QDialog):
             self.selected.pop(path)
             if stale:
                 self._populate()
-        current = self.baseline.currentData()
+        self._sync_baseline(self.baseline.currentData())
+
+    def _sync_baseline(self, current):
         with QSignalBlocker(self.baseline):
             self.baseline.clear()
             self.baseline.addItem('기준 실행 선택')
@@ -470,6 +486,37 @@ class ExperimentComparisonDialog(QDialog):
         self.baseline.setToolTip(escape(self.baseline.currentData() or ''))
         self._sync_controls()
         self._hint()
+
+    def chosen_baseline(self):
+        return self.selected.get(self.baseline.currentData())
+
+    def use_followup(self, offer):
+        """Refresh seals when opening a background comparison, retaining manual selections."""
+        self._retire()
+        self._clear_report()
+        current = offer['current']
+        candidates = {row['path']: row for row in offer['candidates']}
+        self.suggested = set(candidates) if offer.get('status') in ('choose', 'compared') else set()
+        self.extras.update([*candidates, current['path']])
+        self.selected.setdefault(current['path'], current)
+        for item in offer.get('evidence', []):
+            self.selected.setdefault(item['path'], item)
+            self.extras.add(item['path'])
+        baseline = self.baseline.currentData() or (offer.get('report') or {}).get('baseline')
+        if baseline in candidates:
+            self.selected.setdefault(baseline, candidates[baseline])
+
+        def loaded(response):
+            self._loaded(response)
+            self._sync_baseline(baseline)
+            if not any(self._stale(path) for path in self.selected):
+                if self.compare_button.isEnabled():
+                    self.compare()
+                else:
+                    self.status.setText(offer['reason'])
+
+        self.status.setText('저장된 평가를 다시 확인하고 있습니다…')
+        self._request('comparison_choices', loaded, workspace=self.workspace, extra_paths=sorted(self.extras))
 
     def _baseline_changed(self):
         pending = self.report is not None or self.job is not None

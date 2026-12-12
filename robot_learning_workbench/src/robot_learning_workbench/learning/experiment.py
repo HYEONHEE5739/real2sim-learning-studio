@@ -478,7 +478,10 @@ def _sealed_checkpoints(root, training, manifest, dataset_identity):
             raise ValueError(f'training-result.json · checkpoint identity mismatch · {path}')
         # An unpinned legacy step can be displayed, but its path cannot attest
         # which checkpoint produced the training manifest's feedback history.
-        steps.append(dict(path=str(folder), step=step, dataset_identity=identity, sha256=sha if any(expected) else None))
+        item = dict(path=str(folder), step=step, dataset_identity=identity, sha256=sha if any(expected) else None)
+        if item['sha256'] and seal.get('training_lineage'):
+            item['input_checkpoint_sha256'] = seal['training_lineage'].get('input_checkpoint_sha256')
+        steps.append(item)
     return steps
 
 
@@ -690,6 +693,141 @@ def compare_saved_runs(paths, *, baseline, selections=None):
     rows = [read_comparison_run(path, expected=selections[path] if selections is not None else None)
             for path in paths]
     return compare_experiments(rows, baseline=baseline)
+
+
+def _comparison_hint(choice, name):
+    """Read only small local hints to narrow the search. Recheck ownership on final read."""
+    try:
+        doc = read_json(Path(choice['path']) / name)
+        return doc if isinstance(doc, dict) else {}
+    except (ValueError, OSError):
+        return {}
+
+
+def _parent_training_run(choices, conditions):
+    """Recover a missing model input only from a matching dataset and pinned checkpoint."""
+    identity = conditions['dataset_identity']
+    sha = conditions['checkpoint_sha256']
+    if not sha or not all(identity.values()):
+        return None
+    verified = None
+    for item in choices:
+        if item['stage'] != 'train':
+            continue
+        manifest = _comparison_hint(item, 'experiment_manifest.json')
+        if manifest.get('checkpoint_sha256') != sha:
+            steps = _comparison_hint(item, 'training-result.json').get('checkpoints')
+            if not isinstance(steps, list) or not any(isinstance(s, dict) and s.get('sha256') == sha for s in steps):
+                continue
+        training = read_comparison_run(item['path'], expected=item)
+        trained = training['conditions'] or {}
+        for step in trained.get('sealed_checkpoints', ()):
+            if step['sha256'] != sha or step['dataset_identity'] != identity:
+                continue
+            linked = trained.get('input_checkpoint_sha256')
+            if 'input_checkpoint_sha256' in step:
+                if linked and linked != step['input_checkpoint_sha256']:
+                    return None
+                trained['input_checkpoint_sha256'] = step['input_checkpoint_sha256']
+            if verified and any(verified['conditions'][key] != trained[key]
+                                for key in ('input_checkpoint_sha256', 'mix')):
+                return None  # Duplicate seals with contradictory run metadata are not a unique parent.
+            verified = training
+    return verified
+
+
+def auto_compare_evaluation(workspace, path, *, expected_run_id=None, expected=None, baseline=None):
+    """Resolve a finished evaluation's parent without guessing from paths, step numbers or recency."""
+    from ..data.curation import EVALUATION_STAGES
+    from ..results import comparison_choices, verify_comparison_choice
+
+    path = str(Path(path).resolve())
+    extra = [path] + ([baseline['path']] if baseline else [])
+    choices = comparison_choices(workspace, extra)
+    current = next((item for item in choices if item['path'] == path), None)
+
+    proof = []
+
+    def result(status, reason, candidates=(), report=None):
+        return dict(status=status, reason=reason, current=current, candidates=list(candidates),
+                    evidence=proof, report=report)
+
+    if (not current or current['stage'] not in EVALUATION_STAGES
+            or (expected_run_id is not None and current['run_id'] != expected_run_id)
+            or (expected is not None and current != expected)):
+        current = None
+        return result('unavailable', '평가 결과가 누락되거나 교체되었습니다. 다시 선택하세요.')
+    target = read_comparison_run(path, expected=current)
+    conditions = target['conditions']
+    if not conditions:
+        current = None
+        return result('unavailable', target['error'])
+    others = [item for item in choices if item['stage'] in EVALUATION_STAGES and item['path'] != path]
+    if baseline and baseline not in others:
+        return result('unavailable', '기준 평가가 현재 평가와 같거나 변경되었습니다. 다시 선택하세요.')
+
+    parent = conditions['input_checkpoint_sha256']
+    training = None
+    conflicts = {'checkpoint_conflict', 'dataset_conflict', 'dataset_metadata_conflict'}
+    if conflicts.intersection(conditions['protocol_issues']):
+        parent = None
+    elif parent is None and 'input_checkpoint_sha256' not in _comparison_hint(current, 'experiment_manifest.json'):
+        training = _parent_training_run(choices, conditions)
+        if training:
+            parent = training['conditions']['input_checkpoint_sha256']
+            proof = [item for item in choices if item['path'] == training['path']]
+    if not baseline and (not isinstance(parent, str) or len(parent) != 64
+                         or any(c not in '0123456789abcdef' for c in parent)):
+        return result('choose' if others else 'waiting',
+                      '초기 학습이거나 부모 체크포인트 근거가 없습니다. 기준 평가를 선택하세요.', others)
+
+    matches = []
+    for item in ([baseline] if baseline else others):
+        if not baseline:
+            hint = _comparison_hint(item, 'experiment_manifest.json').get('checkpoint_sha256')
+            if not hint:
+                execution = _comparison_hint(item, 'run.json').get('execution')
+                hint = execution.get('policy_identity') if isinstance(execution, dict) else None
+            if hint != parent:
+                continue
+        prior = read_comparison_run(item['path'], expected=item)
+        evidence = prior['conditions']
+        if not evidence:
+            if baseline:
+                return result('unavailable', prior['error'])
+            continue
+        if not baseline and (evidence['checkpoint_sha256'] != parent
+                             or conflicts.intersection(evidence['protocol_issues'])):
+            continue
+        if conditions['evaluation_identity'] and conditions['evaluation_identity'] == evidence['evaluation_identity']:
+            if baseline:
+                return result('unavailable', '현재 평가와 같은 기록은 기준으로 선택할 수 없습니다.')
+            continue
+        pair = [prior, target]
+        # Let the existing comparator incorporate feedback from a verified
+        # legacy training row. The UI receives only the two evaluated runs.
+        report = compare_experiments(pair + ([training] if training else []), baseline=item['path'])
+        report['runs'] = report['runs'][:2]
+        report['comparisons'] = report['comparisons'][:1]
+        matches.append((item, report))
+    if not matches:
+        return result('waiting', '부모 체크포인트의 저장된 평가가 필요합니다.', others)
+    if len(matches) > 1:
+        compatible = [entry for entry in matches if not set(
+            entry[1]['comparisons'][0]['incomparable_conditions']) - {'feedback_retest'}]
+        if len(compatible) != 1:
+            return result('choose', '가능한 기준 평가가 여러 개입니다. 직접 선택하세요.',
+                          [item for item, _ in matches])
+        matches = compatible
+    prior, report = matches[0]
+    try:
+        for selected in (prior, current, *proof):
+            verify_comparison_choice(Path(selected['path']), selected)
+    except (OSError, ValueError, RuntimeError) as error:
+        current = None
+        return result('unavailable', str(error))
+    return result('compared', '직접 선택한 기준 평가' if baseline else '입력 체크포인트로 연결한 기준 평가',
+                  [prior], report)
 
 
 def compare_experiments(runs, *, baseline):

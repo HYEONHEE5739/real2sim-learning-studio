@@ -983,6 +983,48 @@ assert p.ready is None and not p.start_button.isEnabled() and ('Recipe'in p.stat
 p.timer.stop();p.close()
 ''',tmp_path)
 
+def test_datagen_handoff_requires_explicit_start_and_completed_result(tmp_path):
+    qt('''
+import sys
+from pathlib import Path
+from PyQt6.QtWidgets import QApplication, QMessageBox
+from robot_learning_workbench.ui.app import Window
+from robot_learning_workbench.ui.jobs import BackendJob
+from robot_learning_workbench.ui import workflow, paths
+app = QApplication([])
+root = Path(sys.argv[1])
+requests = []
+BackendJob.start = lambda self, op, **kw: requests.append(op)
+QMessageBox.information = lambda *args: None
+w = Window('/no/worker', root/'modules', root/'space')
+w.show()
+w.tabs.setCurrentIndex(2)
+p = w.workflows['datagen']
+draft = root/'target.yaml'
+draft.write_text(p.editor.text.toPlainText())
+w.curation.datagen_requested.emit(str(draft))
+assert w.stack.currentWidget() is p and p.busy and requests[-1] == 'prepare'
+assert 'start' not in requests
+p.job_finished({'ok':False, 'error':{'message':'fixture'}})
+p.editor.text.appendPlainText('# pending')
+w.curation.datagen_requested.emit(str(draft))
+assert '# pending' in p.editor.text.toPlainText() and not p.busy
+p.poll = lambda: None
+p.active = lambda: False
+paths.run_result_path = workflow.run_result_path = lambda _: root/'generated'
+p.handle = {'run_id':'worker'}
+p._verified_terminal = 'worker'
+for status in ['cancelled','failed','completed']:
+    p.observed_status = status
+    p.operation = 'terminal_catalog'
+    p.job_finished({'ok': True, 'result':{'inspection':{'episodes':['ep'], 'unresolved_source_intents':[]}}})
+    assert p.followup.isVisible() == (status == 'completed')
+p.followup.click()
+assert w.curation.mix_dialog.sources.item(0,1).text() == str(root/'generated')
+assert 'start' not in requests
+''',tmp_path)
+
+
 def test_mixed_dataset_handoff_preserves_drafts_and_invalidates_stale_preflight(tmp_path):
     qt('''
 import sys

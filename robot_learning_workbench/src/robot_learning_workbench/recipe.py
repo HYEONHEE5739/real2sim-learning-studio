@@ -190,7 +190,7 @@ STAGE_SPECS = MappingProxyType({
         'engines.{engine}.datagen.run', {'scene', 'dataset'}, {'max_attempts', 'seed'},
         optional_inputs={'resume_dataset', 'engine_config'},
         optional_execution=_PHYSICS_OPTIONS | {'target_successes', 'num_episodes', 'resume',
-                                               'max_episode_steps', 'mimic_object', 'mimic_target'},
+                                               'max_episode_steps', 'mimic_object', 'mimic_target', 'target_feedback'},
         function_roles={'signals', 'acceptance', 'metrics'}, decision_role='acceptance',
         allows_objects=True, scene_binding='recorded', native_mode='physics', vector_pause=True,
         dataset_format='replay', append_counter='target_successes',
@@ -269,6 +269,28 @@ def _declaration(value,field,path):
     if not isinstance(value.get('params',{}),dict):_fail(field+'.params','expected parameter mapping',path)
 
 
+def _validate_target_feedback(value, field, path):
+    keys = {'evaluations', 'partial', 'label_version', 'object_id', 'frame', 'cell'}
+    _mapping(value, keys, keys, field, path)
+    origins = value['evaluations']
+    if not isinstance(origins, list) or not origins or type(value['partial']) is not bool:
+        _fail(field, '평가 출처 목록과 재개 이력의 완전성 표시가 필요합니다.', path)
+    seen = set()
+    for origin in origins:
+        keys = {'dataset_id', 'metadata_sha256'}
+        _mapping(origin, keys, keys, field+'.evaluations', path)
+        name, sha = origin['dataset_id'], origin['metadata_sha256']
+        if (not isinstance(name, str) or not name.strip() or name in seen
+                or not isinstance(sha, str) or not re.fullmatch('[0-9a-f]{64}', sha)):
+            _fail(field+'.evaluations', '평가별 고유 ID와 SHA-256이 필요합니다.', path)
+        seen.add(name)
+    cell = value['cell']
+    if (not isinstance(cell, list) or len(cell) != 2
+            or any(type(i) is not int or i < 0 for i in [*cell, value['label_version']])
+            or any(not isinstance(value[k], str) or not value[k].strip() for k in ('object_id', 'frame'))):
+        _fail(field, '격자 행·열, 라벨 버전, 대상 물체와 기준 프레임을 확인하세요.', path)
+
+
 def result_input_paths(data):
     """Include the existing output only when this Recipe consumes it as an append input."""
     paths = {k:v for k,v in data['inputs'].items() if k in RESULT_INPUTS}
@@ -334,6 +356,8 @@ def _validate(data,path):
             if not isinstance(value,str) or len(value)!=40 or any(c not in '0123456789abcdef' for c in value):_fail(where,'resolved parent commit required',path)
         elif key=='seed':
             if type(value) is not int or not 0<=value<2**32:_fail(where,'uint32 integer required',path)
+        elif key=='target_feedback':
+            _validate_target_feedback(value, where, path)
         elif key in ('headless','enable_motion','resume','private','confirm_upload','confirm_on_site','device_effective_enabled'):
             if type(value) is not bool:_fail(where,'boolean required',path)
         elif key in ('timeout_s','episode_time_s','reset_time_s'):
@@ -655,6 +679,12 @@ def prepare_recipe(doc,*,scene=None,tasks=None,inputs=None):
     selected=order if order else tuple(dataset.execution.get('active_objects',())) if dataset else ()
     if dataset is not None and spec.stage=='datagen' and not selected:_fail('inputs.dataset','Object-relative Mimic needs a recorded moving object selection',doc.path)
     bindings=_function_bindings(doc,scene,tasks,selected,engine)
+    if feedback := spec.execution.get('target_feedback'):
+        placement = bindings.get(f"objects.{feedback['object_id']}.placement")
+        if (dataset.execution.get('stage') != 'annotation' or placement is None
+                or placement.name != 'placement.surface_random_xy'
+                or placement.params.frame != feedback['frame'] or placement.params.bounds_m is None):
+            _fail('execution.target_feedback', '검증된 Annotation과 같은 물체·프레임의 Random Area가 필요합니다.', doc.path)
     output=_resolve(doc,spec.output['directory'])
     if spec.stage=='train':
         config=documents['training_config']

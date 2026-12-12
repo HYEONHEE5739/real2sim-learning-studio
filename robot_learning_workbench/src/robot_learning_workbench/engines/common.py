@@ -142,7 +142,7 @@ def load_generation_pool(catalog, config):
 
 
 def generation_execution(plan, base, catalog, pool, kin, opts):
-    return dict(
+    execution = dict(
         base, stage='datagen', seed=opts['seed'], task_bindings=_plain(plan.function_bindings),
         partition=_plain(catalog.execution['partition']), ik=kin.identity,
         annotated_input=_plain(catalog.identity), source_pool_order=list(pool.episode_ids),
@@ -151,6 +151,11 @@ def generation_execution(plan, base, catalog, pool, kin, opts):
         rng_policy='attempt_seed_mimic_entropy_placement_v1',
         mimic_configuration=_plain(pool.env_cfg.subtask_configs),
     )
+    if feedback := opts.get('target_feedback'):
+        placement = plan.function_bindings[f"objects.{feedback['object_id']}.placement"]
+        execution['target_feedback'] = dict(_plain(feedback), bounds_m=_plain(placement.params.bounds_m),
+                                            seed=opts['seed'])
+    return execution
 
 
 def run_generation_attempts(owner, catalog, kin, opts, *, reset, place, generate,

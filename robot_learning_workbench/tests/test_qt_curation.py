@@ -900,3 +900,91 @@ d.remove_source()
 assert not d.train_button.isEnabled() and not d.publish_button.isEnabled()
 d.close()
 ''', tmp_path)
+
+
+def test_qt_multiple_target_regions_preview_and_open_without_start(tmp_path, monkeypatch):
+    import json
+    from test_curation_lineage import target_batch
+    from scene_contract.package import load_scene
+    from robot_learning_workbench.ui import operations
+
+    args = target_batch(tmp_path)
+    scene = load_scene(args['scene'])
+    monkeypatch.setattr(operations, '_evaluation_scene', lambda *_: (scene, args['scene']))
+    request = {k: str(v) if k in ('source', 'template', 'destination', 'task_modules') else v
+               for k, v in args.items() if k not in ('scene', 'output_root')}
+    request['workspace'] = str(tmp_path)
+    grid = execute(dict(operation='eval_grid', arguments=request))
+    request['bounds_m'] = grid['bounds_m']
+    assert operations.read_only_operation('target_datagen_preview', request)
+    assert not operations.read_only_operation('target_datagen_draft', request)
+    plan = execute(dict(operation='target_datagen_preview', arguments=request))
+    assert plan['ready'], plan
+    published = execute(dict(operation='target_datagen_draft', arguments=dict(request, expected_plan=plan)))
+    assert all(row['saved'] for row in published['regions'])
+    (tmp_path / 'view.json').write_text(json.dumps([grid, plan, published]))
+    qt(r'''
+import json, sys
+from pathlib import Path
+from PyQt6.QtWidgets import QApplication, QFileDialog
+from robot_learning_workbench.ui.curation import CurationPage
+app = QApplication([])
+root = Path(sys.argv[1])
+grid, plan, published = json.loads((root / 'view.json').read_text())
+p = CurationPage('/no/worker', root)
+p.datasets.refresh = lambda: None
+p.resize(1320, 900)
+p.show()
+p.source = str(root / 'evaluation')
+p.source_identity = p.file_identity(p.source)
+p.eval_identity = grid['dataset_identity']
+p.eval_toggle.show()
+p.eval_toggle.setChecked(True)
+p.show_failure_grid(grid)
+p.failure_grid.setCurrentCell(0, 0)
+p.failure_grid.item(1, 1).setSelected(True)
+assert p.selected_failures() == [[0,0],[1,1]]
+assert '실패율 100.0%' in p.failure_grid.item(0, 0).toolTip()
+assert '시작 위치' in p.eval_note.text() and '범위 밖 0' in p.eval_note.text()
+QFileDialog.getOpenFileName = lambda *a: (str(root / 'recipe.yaml'), '')
+QFileDialog.getSaveFileName = lambda *a: (str(root / 'target.yaml'), '')
+jobs, opened = [], []
+p.datagen_requested.connect(opened.append)
+p.job.start = lambda op, **args: jobs.append((op, args))
+p.draft_button.click()
+assert jobs[-1][0] == 'target_datagen_preview' and len(jobs[-1][1]['regions']) == 2
+p.hide()
+p.show()
+p.finished({'ok':True,'result':plan})
+assert p.target_plan is None and not p.drafts_panel.isVisible()
+p.draft_button.click()
+p.finished({'ok':True,'result':plan})
+assert p.save_drafts.isEnabled() and not p.open_draft.isEnabled()
+p.drafts.item(1, 2).setText('2')
+assert not p.save_drafts.isEnabled()
+p.drafts.item(1, 2).setText('3')
+p.recheck_drafts.click()
+assert jobs[-1][1]['regions'][1]['num_episodes'] == 3
+p.finished({'ok':True,'result':plan})
+p.save_drafts.click()
+assert jobs[-1][0] == 'target_datagen_draft' and jobs[-1][1]['expected_plan'] == plan
+p.finished({'ok':True,'result':published})
+assert not opened and not p.save_drafts.isEnabled()
+for width, height in [(1320,900),(1920,1080)]:
+    p.resize(width, height)
+    app.processEvents()
+    p.page_scroll.ensureWidgetVisible(p.drafts_panel)
+    app.processEvents()
+    assert p.width() <= width and p.drafts.isVisible() and p.open_draft.isVisible()
+    assert p.grab().save(str(root / f'target-{width}.png'))
+p.drafts.setCurrentCell(1,0)
+p.open_draft.click()
+assert opened == [published['regions'][1]['path']]
+Path(opened[0]).write_text('external change')
+p.open_draft.click()
+assert len(opened) == 1 and '변경' in p.state.text()
+p.failure_grid.clearSelection()
+p.show_target_plan(published)
+assert p.target_plan is None and not p.drafts_panel.isVisible()
+p.close()
+''', tmp_path)

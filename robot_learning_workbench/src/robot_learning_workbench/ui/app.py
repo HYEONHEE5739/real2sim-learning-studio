@@ -29,8 +29,12 @@ class Window(QMainWindow):
         self.tabs=LiveSessionTabs();self.tabs.setObjectName('studioTabs');layout.addWidget(self.tabs,1)
         self.curation=CurationPage(backend_python,self.workspace,self,task_modules=modules)
         self.curation.train_requested.connect(self.use_training_dataset)
+        self.curation.datagen_requested.connect(self.open_target_recipe)
         self.workflows={stage:WorkflowPage(stage,backend_python,modules,self)for stage in ('annotation','datagen','train','simulation_evaluation','offline_validation','hub_download','hub_upload','real_evaluation')}
         self.source=SourcePage(backend_python,modules,self.workspace,self);self.workflows['source']=self.source
+        for stage in ('datagen', 'simulation_evaluation', 'real_evaluation'):
+            page = self.workflows[stage]
+            page.followup.clicked.connect(lambda _, current=page: self.open_followup(current))
         from .session_page import CapturePage
         from .real_sim_page import RealSimPage
         from .precision_page import PrecisionPage
@@ -109,7 +113,79 @@ class Window(QMainWindow):
         self.navigation.setCurrentRow(self.page_rows['모델 학습'])
         train.state.setText('Dataset 연결됨 · 추가 데이터는 Fine-tune을 권장합니다. 학습 JSON을 맞춘 뒤 저장 및 적용하세요.')
 
-    def open_comparison(self, backend_python):
+    def open_target_recipe(self, path):
+        import yaml
+        from PyQt6.QtWidgets import QMessageBox
+        page = self.workflows['datagen']
+        if page.active() or (page.editor.dirty and page.settings.version):
+            QMessageBox.information(self.curation, 'Mimic / Datagen',
+                                    '실행을 마치고 편집 중인 초안을 저장한 뒤 다시 여세요.')
+            return
+        try:
+            page.settings.load_script(path)  # apply_requested prepares without starting a worker
+        except (OSError, ValueError, RuntimeError, yaml.YAMLError) as error:
+            QMessageBox.warning(self.curation, 'Datagen Recipe', str(error))
+            return
+        self.curation_dialog.close()
+        self.section.setCurrentIndex(0)
+        self.navigation.setCurrentRow(self.page_rows['Mimic / Datagen'])
+
+    def compare_completed(self, page):
+        from .paths import run_result_path
+        from .experiment_comparison import followup_summary
+
+        handle = page.handle
+        output = run_result_path(handle)
+        if self.closing or output is None:
+            return
+        if page.comparison_job:
+            page.comparison_job.retire()
+        job = page.comparison_job = BackendJob(page.backend_python, page)
+        dialog = self.comparison_dialog
+        baseline = dialog.chosen_baseline() if dialog else None
+        page.followup.hide()
+
+        def received(response):
+            if page.comparison_job is not job:
+                return
+            page.comparison_job = None
+            job.deleteLater()
+            if self.closing or page.handle is not handle or run_result_path(handle) != output:
+                return
+            if not response.get('ok'):
+                page.log.appendPlainText('자동 비교 보류 · ' + response.get('error', {}).get('message', '조회 실패'))
+                return
+            offer = response['result']
+            selected = self.comparison_dialog.chosen_baseline() if self.comparison_dialog else None
+            if selected != baseline:
+                self.compare_completed(page)
+                return
+            page.comparison_offer = offer
+            page.log.appendPlainText(followup_summary(offer))
+            page.followup.setText('전후 비교 열기' if offer.get('report') else '비교 기준 선택')
+            page.followup.setVisible(bool(offer.get('current')))
+
+        job.finished.connect(received)
+        try:
+            job.start('auto_compare_evaluation', workspace=str(self.workspace), path=str(output),
+                      expected_run_id=handle['run_id'], baseline=baseline)
+        except (OSError, RuntimeError, ValueError) as error:
+            received({'error': {'message': str(error)}})
+
+    def open_followup(self, page):
+        from .paths import run_result_path
+        output = run_result_path(page.handle) if page.handle else None
+        if output is None or page.active() or page.observed_status != 'completed':
+            page.followup.hide()
+            page.show_error('저장된 완료 결과를 다시 확인하세요.')
+            return
+        if page.stage == 'datagen':
+            self.curation_dialog.show()
+            self.curation.open_mix(output)
+        elif page.comparison_offer:
+            self.open_comparison(page.backend_python, offer=page.comparison_offer)
+
+    def open_comparison(self, backend_python, *, offer=None):
         if self.comparison_dialog is None:
             from .experiment_comparison import ExperimentComparisonDialog
 
@@ -121,7 +197,10 @@ class Window(QMainWindow):
             dialog.resize(dialog.width(), max(440, self.geometry().bottom() - top - 45))
             dialog.move(self.geometry().center().x() - dialog.width() // 2, top)
             dialog.show()
-            dialog.refresh()
+            if not offer:
+                dialog.refresh()
+        if offer:
+            self.comparison_dialog.use_followup(offer)
         if self.comparison_dialog.isMinimized():
             self.comparison_dialog.showNormal()
         self.comparison_dialog.raise_()

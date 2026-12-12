@@ -985,3 +985,101 @@ def test_manual_outcome_summary_keeps_observation_and_infrastructure_results_sep
                                   'failure_reasons': {}, 'success_rate': 1.}
     assert summary['unscored'] == 3
     assert summary['failure_reasons'] == {'serial_timeout': 1}
+
+
+def target_batch(tmp_path):
+    import torch
+    from test_recipe_preparation import inputs, source_doc, targeted_scene
+    from robot_learning_workbench.data.placement_coverage import read_eval_starts
+
+    scene = targeted_scene(tmp_path)
+    inputs(tmp_path, scene, 'mujoco', None)
+    doc = source_doc(tmp_path, stage='datagen', inputs=dict(scene='scene/scene.json', dataset='annotation'),
+        functions={'acceptance': {'function': 'pick_place.v8_datagen', 'params': {'object': 'cube_red', 'target': 'cup'}}},
+        objects={'cube_red': {'placement': {'function': 'placement.random_xy', 'params': {
+            'frame': 'workspace', 'support': 'marker_top', 'rules': 'collision_contact',
+            'bounds_m': [[-.1, -.1], [.1, .1]]}}}},
+        execution=dict(seed=17, num_episodes=1, max_attempts=4))
+    cfg = dict(execution('simulation_evaluation'), scene_identity=asdict(scene.identity),
+               source_functions={'success': {'name': 'pick_place.success'}}, placements={}, max_steps=300,
+               evaluation_contract='sim', policy_identity='1' * 64,
+               policy_training_dataset={'dataset_id': 'training', 'metadata_sha256': '2' * 64})
+    with NativeRun(tmp_path / 'evaluation', cfg) as run:
+        segment = run.segment('grid')
+        for index, x in enumerate((-.09, .09)):
+            claim = run.claim_attempt(segment)
+            sample = episode(3)
+            sample.success = False
+            sample.data['initial_state'] = {'rigid_object': {'cube_red': {
+                'root_pose': torch.tensor([[x, x, .1, 1., 0., 0., 0.]], dtype=torch.float64)}}}
+            key = f'episode-{index}'
+            segment.write_episode(sample, episode_id=key, metadata={'category': 'max_steps'})
+            segment.record_attempt(claim, status='failure', episode_id=key, diagnostics={'task_instruction': 'pick red'})
+        segment.commit()
+    starts = read_eval_starts(run.root, scene, object_id='cube_red', frame='workspace')
+    return dict(source=run.root, scene=scene.root / 'scene.json', template=doc.path,
+                object_id='cube_red', frame='workspace', bins=2, bounds_m=[[-.1, -.1], [.1, .1]],
+                destination=tmp_path / 'target.yaml', output_root=tmp_path / 'datagen',
+                task_modules=Path(__file__).parents[1] / 'task_modules.yaml',
+                expected_identity=starts['dataset_identity'], expected_label_version=0,
+                expected_starts_sha256=starts['starts_sha256'],
+                regions=[dict(cell=[0, 0], radius_m=.02), dict(cell=[1, 1], radius_m=.03,
+                                                           num_episodes=3, max_attempts=8)])
+
+
+def test_multiple_failure_cells_preview_save_and_recheck(tmp_path):
+    import yaml
+    from robot_learning_workbench.data.placement_coverage import save_target_drafts
+
+    args = target_batch(tmp_path)
+    plan = save_target_drafts(**args, preview=True)
+    assert plan['ready'], plan
+    first, second = plan['regions']
+    assert first['bounds_m'][0] == [-.1, -.1] and second['bounds_m'][1] == [.1, .1]
+    assert first['bounds_m'][1][0] < second['bounds_m'][0][0]
+    assert first['output'] != second['output']
+    assert (first['num_episodes'], second['num_episodes'], second['max_attempts']) == (1, 3, 8)
+    assert not any(Path(row['path']).exists() for row in plan['regions'])
+    args['template'].write_bytes(args['template'].read_bytes() + b'\n')
+    with pytest.raises(ValueError, match='변경'):
+        save_target_drafts(**args, expected_plan=plan)
+    with pytest.raises(ValueError, match='시작 위치'):
+        save_target_drafts(**dict(args, expected_starts_sha256='a' * 64), preview=True)
+    plan = save_target_drafts(**args, preview=True)
+    collision = Path(second['path'])
+    collision.write_text('existing')
+    blocked = save_target_drafts(**args, expected_plan=plan)
+    assert not any(row['saved'] for row in blocked['regions'])
+    assert collision.read_text() == 'existing' and not Path(first['path']).exists()
+    collision.unlink()
+    result = save_target_drafts(**args, expected_plan=plan)
+    for row in result['regions']:
+        assert row['saved'] and not Path(row['output']).exists()
+        draft = yaml.safe_load(Path(row['path']).read_text())
+        assert draft['input_identities']['dataset']['dataset_id'] == load_catalog(tmp_path / 'annotation').identity.dataset_id
+        assert draft['execution']['target_feedback'] == dict(plan['feedback'], cell=row['cell'])
+        assert draft['execution']['target_feedback']['evaluations'] == [args['expected_identity']]
+        assert draft['execution']['seed'] == row['seed'] == 17
+        assert draft['objects']['cube_red']['placement']['params']['bounds_m'] == row['bounds_m']
+
+
+def test_target_batch_keeps_exact_partial_write_results(tmp_path, monkeypatch):
+    from robot_learning_workbench.data import io_primitives
+    from robot_learning_workbench.data.placement_coverage import save_target_drafts
+
+    args = target_batch(tmp_path)
+    plan = save_target_drafts(**args, preview=True)
+    empty = [dict(cell=[0, 1], radius_m=.01)]
+    assert not save_target_drafts(**dict(args, regions=empty), preview=True)['ready']
+    with pytest.raises(ValueError, match='좌표계'):
+        save_target_drafts(**dict(args, frame='world'), preview=True)
+
+    original_write = io_primitives.write_atomic_bytes
+    def write(path, raw, **kwargs):
+        if str(path) == plan['regions'][1]['path']:
+            raise OSError('disk full')
+        return original_write(path, raw, **kwargs)
+    monkeypatch.setattr(io_primitives, 'write_atomic_bytes', write)
+    first, second = save_target_drafts(**args, expected_plan=plan)['regions']
+    assert first['saved'] and file_sha256(Path(first['path'])) == first['recipe_sha256']
+    assert not second['saved'] and not Path(second['path']).exists() and second['error'] == 'disk full'

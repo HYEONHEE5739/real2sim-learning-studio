@@ -6,11 +6,11 @@ import sys
 
 _READ_ONLY = {
     'capture_comparisons', 'catalog', 'curation_datasets', 'curation_editor', 'curation_revisions',
-    'episode_plot', 'eval_grid', 'frame', 'hardware_result', 'pipeline_dataset', 'pipeline_scenes',
+    'episode_plot', 'eval_grid', 'target_datagen_preview', 'frame', 'hardware_result', 'pipeline_dataset', 'pipeline_scenes',
     'policy_catalog', 'positions', 'precision_profile', 'quality_report', 'refit_captures',
     'device_configurations', 'session_devices', 'session_execution_scenes', 'session_project', 'session_real_setup',
     'source_scenes', 'real_export_candidates', 'result_history', 'inspect_result',
-    'comparison_choices', 'compare_runs', 'mix_preview',
+    'comparison_choices', 'compare_runs', 'mix_preview', 'auto_compare_evaluation',
 }
 
 def read_only_operation(operation, arguments):
@@ -218,6 +218,9 @@ def execute(request: dict) -> dict:
             raise ValueError('혼합 계획을 먼저 확인하세요.')
         path = materialize_mix(recipe, base_dir=base, expected_plan=args['expected_plan'])
         return {'output': str(path)}
+    if op == 'auto_compare_evaluation':
+        from ..learning.experiment import auto_compare_evaluation
+        return auto_compare_evaluation(**args)
     if op == 'comparison_choices':
         from ..results import comparison_choices
         return {'items': comparison_choices(**args)}
@@ -349,7 +352,7 @@ def execute(request: dict) -> dict:
             if position['object_id'] not in scene.scene['objects'] or position['frame'] not in scene.scene['frames']:
                 raise ValueError('Select an object and coordinate frame from the recorded Scene')
         return save_manual_label(**{key: value for key, value in args.items() if key != 'workspace'})
-    if op in ('eval_grid', 'target_datagen_draft'):
+    if op in ('eval_grid', 'target_datagen_preview', 'target_datagen_draft'):
         from ..data.native import load_catalog, task_object_ids
         from ..data.placement_coverage import outcome_grid, read_eval_starts, save_target_drafts
 
@@ -360,8 +363,16 @@ def execute(request: dict) -> dict:
         ]
         if not object_ids:
             raise ValueError('The evaluation has no Scene task objects')
-        if op == 'target_datagen_draft':
-            return save_target_drafts(scene=scene_path, **{key: value for key, value in args.items() if key != 'workspace'})
+        if op != 'eval_grid':
+            from .paths import protected_destination
+            workspace = args['workspace']
+            root = Path(workspace) / 'datagen'
+            if any(protected_destination(path, workspace=workspace) for path in (args['destination'], root)):
+                raise ValueError('원본·자산·런타임 밖에 초안을 저장하세요.')
+            if op == 'target_datagen_draft' and 'regions' in args and not args.get('expected_plan'):
+                raise ValueError('저장 전에 구역별 계획을 확인하세요.')
+            return save_target_drafts(scene=scene_path, preview=op == 'target_datagen_preview',
+                                      output_root=root, **{k: v for k, v in args.items() if k != 'workspace'})
         object_id = args.get('object_id') or object_ids[0]
         frame = args.get('frame') or 'world'
         starts = read_eval_starts(catalog, scene, object_id=object_id, frame=frame)
