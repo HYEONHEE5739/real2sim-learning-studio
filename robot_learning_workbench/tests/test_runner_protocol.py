@@ -1233,11 +1233,7 @@ def _managed_result(tmp_path, monkeypatch):
     return root, handle
 
 
-@pytest.mark.parametrize('key', ['dataset', 'policy', 'checkpoint'])
-def test_saved_recipe_cannot_follow_a_reused_output_generation(tmp_path, monkeypatch, key):
-    import shutil
-    from robot_learning_workbench import recipe, recipe_inputs
-
+def _reuse_fixture(tmp_path, monkeypatch, key):
     monkeypatch.setattr(w.subprocess, 'Popen', lambda *a, **kw: None)
     dataset = tmp_path / 'dataset' / 'demo'
     policy = tmp_path / 'policy' / 'act'
@@ -1265,13 +1261,22 @@ def test_saved_recipe_cannot_follow_a_reused_output_generation(tmp_path, monkeyp
         assert w.execute(w.load_worker_request(handle.run_dir), _runner=runner).status == 'completed'
         return handle
     publish(policy if output == dataset else dataset)
-    first = produce('A')
     paths = {'dataset':'dataset/demo', 'policy':'policy/act/checkpoints/000100/pretrained_model'}
     data = dict(schema_version=1, stage='offline_validation', inputs=paths, execution={}, output={'directory':'check'})
     if key == 'checkpoint':
         (tmp_path/'training.json').write_text('{"resume":true}')
         data.update(stage='train', inputs=dict(dataset=paths['dataset'], training_config='training.json',
                     checkpoint='policy/act/checkpoints/000100'), execution={'mode':'resume'})
+    return output, produce, data
+
+
+@pytest.mark.parametrize('key', ['dataset', 'policy', 'checkpoint'])
+def test_saved_recipe_cannot_follow_a_reused_output_generation(tmp_path, monkeypatch, key):
+    import shutil
+    from robot_learning_workbench import recipe, recipe_inputs
+
+    output, produce, data = _reuse_fixture(tmp_path, monkeypatch, key)
+    first = produce('A')
     old = tmp_path/'old.yaml'
     old.write_text(yaml.safe_dump(data))
     before = old.read_bytes()
@@ -1314,6 +1319,66 @@ def test_saved_recipe_cannot_follow_a_reused_output_generation(tmp_path, monkeyp
     recipe_inputs.bind_result_inputs(data, tmp_path, selected={key})
     new.write_text(yaml.safe_dump(data))
     recipe.verify_prepared_inputs(recipe.prepare_recipe(read_recipe(new)))
+
+
+@pytest.mark.parametrize('key', ['dataset', 'policy', 'checkpoint'])
+def test_result_trash_distinguishes_verified_recipe_generations(tmp_path, monkeypatch, key):
+    import shutil
+    from robot_learning_workbench import recipe_inputs, results
+
+    output, produce, data = _reuse_fixture(tmp_path, monkeypatch, key)
+    first = produce('A')
+    data['output']['directory'] = 'evaluation/check'
+    recipe_inputs.bind_result_inputs(data, tmp_path)
+    script = tmp_path/'selected.yaml'
+    script.write_text(yaml.safe_dump(data))
+    assert not results.inspect_result(tmp_path, output)['can_trash']
+    shutil.rmtree(output)
+    if key == 'policy':
+        w.output_reservation_path(output).unlink()
+    second = produce('B')
+    preview = results.inspect_result(tmp_path, output)
+    assert preview['can_trash'] and preview['generation'] == second.run_id
+    assert any(not edge['required'] and '과거 세대 참조' in edge['reason']
+               for edge in preview['references'] if edge['path'] == script.name)
+
+    # Live inputs remain protected even when the script itself is pinned to A.
+    job = w.start(w.StartRequest('consumer', script, read_recipe(script).sha256,
+                                 data['stage'], tmp_path/'evaluation/check'))
+    assert not results.inspect_result(tmp_path, output)['can_trash']
+    w._status(job.run_dir, 'failed', 'terminal')
+
+    pin = data['input_identities'][key]
+    duplicate = yaml.safe_dump(data).replace(f'generation: {first.run_id}',
+                                             f'generation: {second.run_id}\n    generation: {first.run_id}')
+    script.write_text(duplicate)
+    with pytest.raises(ValueError, match='duplicate'):
+        read_recipe(script)
+    assert not results.inspect_result(tmp_path, output)['can_trash']
+    for suspect in (None, dict(pin, generation='a'*32), dict(pin, sha256='invalid')):
+        script.write_text(yaml.safe_dump(dict(data, input_identities={key: suspect} if suspect else {})))
+        blocked = results.inspect_result(tmp_path, output)
+        assert not blocked['can_trash']
+        assert any(e['required'] and '다시 선택' in e['reason'] for e in blocked['references'])
+    script.write_text(yaml.safe_dump(data))
+    proof = first.run_dir/'worker_request.json'
+    original = proof.read_bytes()
+    proof.write_bytes(original + b' ')
+    assert not results.inspect_result(tmp_path, output)['can_trash']
+    proof.write_bytes(original)
+
+    current = dict(data)
+    recipe_inputs.bind_result_inputs(current, tmp_path, selected={key})
+    script.write_text(yaml.safe_dump(current))
+    assert not results.inspect_result(tmp_path, output)['can_trash']
+    with pytest.raises(ValueError, match='참조'):
+        results.change_result(tmp_path, output, 'trash', expected=preview['token'])
+    assert output.is_dir()
+    script.write_text(yaml.safe_dump(data))
+    results.change_result(tmp_path, output, 'trash', expected=preview['token'])
+    trashed = results.inspect_result(tmp_path, output)
+    results.change_result(tmp_path, output, 'restore', expected=trashed['token'])
+    assert w.output_matches_run(output, second.run_dir)
 
 
 @pytest.mark.parametrize('fault', ['clean', 'episode', 'episode_init', 'unknown_stop', 'cleanup', 'replaced', 'active_writer'])
@@ -1418,6 +1483,14 @@ def test_native_selection_survives_append_but_not_another_dataset(tmp_path, monk
     path.write_text(yaml.safe_dump(data))
     previous = recipe.prepare_recipe(read_recipe(path))
     collect('additional', resume=True)
+    resume = tmp_path/'source.yaml'
+    resume_data = yaml.safe_load(resume.read_bytes())
+    recipe_inputs.bind_result_inputs(resume_data, tmp_path)
+    resume.write_text(yaml.safe_dump(resume_data))
+    original_resume = resume.read_bytes()
+    impact = results.inspect_result(tmp_path, output)
+    assert impact['generation'] == first.run_id
+    assert {edge['path'] for edge in impact['references'] if edge['required']} == {path.name, resume.name}
     assert w.output_matches_run(output, first.run_dir)
     current = recipe.prepare_recipe(read_recipe(path))
     assert current.sha256 != previous.sha256
@@ -1431,12 +1504,41 @@ def test_native_selection_survives_append_but_not_another_dataset(tmp_path, monk
         collect('ambiguous', resume=True)
     assert marker.read_bytes() == before
     collect('appended', resume=True, select=True)
+    impact = results.inspect_result(tmp_path, output)
+    assert {edge['path'] for edge in impact['references'] if edge['required']} == {resume.name}
+    resume.write_bytes(original_resume)
+    assert results.inspect_result(tmp_path, output)['can_trash']
     with pytest.raises(recipe.RecipeError, match='다시 선택'):
         recipe.prepare_recipe(read_recipe(path))
     data.pop('input_identities')
     path.write_text(yaml.safe_dump(data))
     with pytest.raises(recipe.RecipeError, match='다시 선택'):
         recipe.prepare_recipe(read_recipe(path))
+
+
+def test_result_trash_checks_each_merge_input_and_rejects_incomplete_pins(tmp_path, monkeypatch):
+    from robot_learning_workbench import recipe_inputs, results
+
+    output, produce, _ = _reuse_fixture(tmp_path, monkeypatch, 'dataset')
+    produce('A')
+    script = tmp_path/'merge.yaml'
+    data = dict(schema_version=1, stage='merge', inputs={'datasets':['other', 'dataset/demo']},
+                execution={}, output={'directory':'merged'})
+    # A and B have identical metadata. Only the second entry refers to this path.
+    other = tmp_path/'other'
+    other.write_text('{}')
+    recipe_inputs.bind_result_inputs(data, tmp_path)
+    output.rename(tmp_path/'old')
+    produce('B')
+    script.write_text(yaml.safe_dump(data))
+    assert results.inspect_result(tmp_path, output)['can_trash']
+    pins = data['input_identities']['datasets']
+    pins.reverse()
+    script.write_text(yaml.safe_dump(data))
+    assert not results.inspect_result(tmp_path, output)['can_trash']
+    pins.pop()
+    script.write_text(yaml.safe_dump(data))
+    assert not results.inspect_result(tmp_path, output)['can_trash']
 
 
 def test_curated_and_merged_selections_are_bound_to_each_revision(tmp_path):

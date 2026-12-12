@@ -517,11 +517,12 @@ def test_real_observation_reports_actual_count_on_timeout(tmp_path,monkeypatch):
                                     'camera_limit', 'feedback_recover', 'feedback_limit',
                                     'camera_future', 'camera_invalid', 'camera_error', 'preprocess_timeout',
                                     'base_late', 'base_warm', 'base_unstable', 'activation_gap', 'pre_torque_gap',
+                                    'base_before_hold', 'base_after_hold', 'base_cancel_hold', 'base_ui_loss_hold',
                                     'base_observe_cancel', 'base_observe_duration', 'base_slow_valid', 'hold_only'])
 def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path, monkeypatch, outcome):
     from threading import Event, current_thread
     import time
-    from robot_learning_workbench import recipe
+    from robot_learning_workbench import ipc, recipe
     from robot_learning_workbench.learning import policy
     from robot_learning_workbench.robot import calibration, configuration, effective_profile
 
@@ -536,7 +537,8 @@ def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path,
     wrist_samples = 0
     pacing = outcome in ('feedback_after_pacing', 'queued_frame_after_pacing')
     activation_gap = outcome in ('activation_gap', 'pre_torque_gap')
-    if pacing or activation_gap:
+    hold_boundary = outcome in ('base_before_hold', 'base_after_hold', 'base_cancel_hold', 'base_ui_loss_hold')
+    if pacing or activation_gap or hold_boundary:
         # Delay only the first delivery. Cached subsequent actions are immediate.
         now = [10.]
         def sleep(seconds):
@@ -560,6 +562,10 @@ def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path,
     clock_offset_ns = 0
     read, write = bus.sync_read, bus.sync_write
     def read_register(name, **opts):
+        if outcome == 'base_before_hold' and name == 'Operating_Mode' and inverted:
+            now[0] += .30
+        if outcome == 'base_after_hold' and name == 'Goal_Position' and len(packets) == 1:
+            now[0] += .30  # Verified write, before Torque_Enable.
         if name == 'Goal_Position' and outcome == 'pre_torque_gap' and len(packets) == 1:
             now[0] += .11
         if name == 'Torque_Enable':
@@ -606,7 +612,7 @@ def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path,
         def close(self): pass
         def nearest(self, *args):
             nonlocal wrist_samples
-            now = live.time.monotonic_ns() if activation_gap or pacing else time.monotonic_ns()
+            now = live.time.monotonic_ns() if activation_gap or pacing or hold_boundary else time.monotonic_ns()
             if self.view == 'wrist' and args:
                 wrist_samples += 1
                 if (activation_gap and wrist_samples in (2, 4, 6)
@@ -722,6 +728,10 @@ def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path,
 
     def commands():
         nonlocal sent_approval
+        if len(packets) == 1 and outcome == 'base_ui_loss_hold':
+            return ipc._poll_commands(tmp_path, {'supervised_ui': True}, plan.stage, plan=plan)
+        if len(packets) == 1 and outcome == 'base_cancel_hold':
+            return [{'kind': 'cancel', 'command_id': 'stop'}]
         if queued:
             return [queued.pop(0)]
         if outcome != 'no_approval' and not sent_approval:
@@ -797,6 +807,26 @@ def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path,
                     enable_motion=execute)
         monkeypatch.setattr('robot_learning_workbench.data.real_evaluation.RealEvaluationRecording',
                             lambda *_: pytest.fail('Base opened Native recording'))
+        if hold_boundary:
+            if outcome == 'base_ui_loss_hold':
+                with pytest.raises(ipc.RunError, match='UI 연결 유실'):
+                    live.run(plan, events=stop_acks.append, commands=commands)
+            else:
+                result = live.run(plan, events=stop_acks.append, commands=commands)
+                assert result.status == ('cancelled' if outcome == 'base_cancel_hold' else 'completed')
+            report = json.loads((plan.output_path/'hardware-report.json').read_text())
+            sent = outcome != 'base_before_hold'
+            assert packets == ([initial_raw] if sent else [])
+            assert report['policy_actions'] == report['torque_commands'] == bus.torque == 0
+            assert report['holds'] == report['arm_commands'] == int(sent)
+            assert report['command_sent'] is sent and ('disconnect', False) in trace
+            if sent:
+                assert report['motion_stop']['state'] == 'unpowered'
+            if outcome == 'base_ui_loss_hold':
+                assert report['status'] == 'FAILED' and report['command_effect'] == 'unknown'
+            else:
+                assert report['stop_verified'] and result.attempt_summary['command_sent'] is sent
+            return
         def observe_commands():
             if outcome == 'base_observe_cancel' and inference_started.is_set():
                 return [dict(kind='cancel', command_id='stop')]

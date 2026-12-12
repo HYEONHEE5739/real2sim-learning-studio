@@ -10,6 +10,7 @@ import stat
 import yaml
 
 from .ipc import _atomic, _directory_lock, _sync, read_status
+from .recipe import RESULT_INPUTS, _bytes, _parse_recipe, _sha
 from .run import _output_lease, _path_identity, output_reservation_path
 
 _GROUPS = {'source', 'annotation', 'datagen', 'dataset', 'policy', 'training', 'evaluation', 'curation'}
@@ -21,14 +22,19 @@ _ANCHORS = ('run.json', 'workbench.json', 'training-result.json', 'hardware-repo
             'validation.json', 'evaluation-summary.json', 'meta/info.json')
 
 
-def _document(path):
+def _read_document(path):
+    """Return the parsed mapping and the exact bytes used for validation."""
     if path.resolve() != path or not path.is_file():
         raise ValueError(f'파일 누락 또는 링크 · {path}')
     raw = path.read_bytes()
     data = yaml.safe_load(raw) if path.suffix in ('.yaml', '.yml') else json.loads(raw)
     if not isinstance(data, dict):
         raise ValueError(f'메타데이터 형식 오류 · {path}')
-    return data
+    return data, raw
+
+
+def _document(path):
+    return _read_document(path)[0]
 
 
 def _digest(value):
@@ -176,9 +182,10 @@ def result_history(workspace):
     return sorted(rows, key=lambda row: (row['path'], row['run_id'] or ''))
 
 
-def _references(workspace, root):
+def _references(workspace, root, *, generation=None):
     """Read actual input edges. An old run's own output directory is never an input."""
     edges = set()
+    past_generations = set()
     def report(path, reason, required):
         name = path.relative_to(workspace) if path.is_relative_to(workspace) else path
         edges.add((str(name), reason, required))
@@ -190,24 +197,57 @@ def _references(workspace, root):
         if path == root or path.is_relative_to(root):
             report(file, reason, required)
 
-    def inputs(file, data, active):
+    def inputs(file, data, active, *, recipe_bytes=None):
+        # Only static Recipes may lose a dependency. Live jobs still own their paths.
+        pins = {}
+        if recipe_bytes is not None and generation and data.get('input_identities'):
+            try:
+                # The general YAML reader silently collapses duplicate keys.
+                pins = _parse_recipe(file, recipe_bytes).spec.input_identities
+            except _ERRORS:
+                pass  # Incomplete or malformed Recipe: keep every path protected.
+
+        def declared(key, value, reason, index=0):
+            required = active
+            if recipe_bytes is not None and generation and key in RESULT_INPUTS:
+                pin = pins.get(key)
+                if key == 'datasets' and pin:
+                    pin = pin[index]
+                selected = pin and pin.get('generation')
+                if selected in past_generations:
+                    reason += ' · 과거 세대 참조'
+                    required = False
+                elif selected != generation:
+                    reason += ' · 세대 확인 불가 · 입력을 다시 선택하세요'
+            check(file, value, reason, required)
+
         for key, raw in data.get('inputs', {}).items():
-            for item in raw if isinstance(raw, list) else [raw]:
+            for index, item in enumerate(raw if isinstance(raw, list) else [raw]):
                 if isinstance(item, dict):
                     item = item.get('path')
                 if key in ('repo_id', 'revision', 'scene_revision'):
                     continue
-                check(file, item, f"{data.get('stage', '')} · {key}", active)
+                declared(key, item, f"{data.get('stage', '')} · {key}", index)
                 if key == 'scene' and data['inputs'].get('scene_revision') and isinstance(item, str):
                     check(file, str(Path(item)/'exports'/data['inputs']['scene_revision']), 'Scene Revision', active)
         if data.get('execution', {}).get('resume'):
-            check(file, data.get('output', {}).get('directory'), '이어쓰기', active)
+            declared('append_dataset', data.get('output', {}).get('directory'), '이어쓰기')
         if data.get('kind') == 'lerobot_mix':
             for item in data.get('sources', []):
                 check(file, item.get('path'), 'Dataset mixer', active)
 
     for journal, output in _jobs(workspace):
         if output == root:
+            # A generation starts with its creating job. Appends have their own
+            # run IDs but keep the original generation. Never open a path from a pin.
+            if generation and journal.name != generation:
+                try:
+                    item, proof = _journal_claim(root, journal)
+                    if (proof['output_generation'] == journal.name and item['phase'] == 'terminal'
+                            and item.get('output_file_identity') and item.get('result_seal')):
+                        past_generations.add(journal.name)
+                except _ERRORS:
+                    pass  # Missing history cannot prove a reference is obsolete.
             continue
         try:
             status = _document(journal/'run.json')
@@ -251,9 +291,9 @@ def _references(workspace, root):
                                                    'candidate.json', 'scene.json', 'train_config.json')):
                 continue
             try:
-                data = _document(file)
+                data, raw = _read_document(file)
                 if recipe and ('stage' in data or data.get('kind') == 'lerobot_mix'):
-                    inputs(file, data, True)
+                    inputs(file, data, True, recipe_bytes=raw)
                 if data.get('kind') == 'curated_native':
                     original = data['source']['path']
                     redirected = data.get('relocations', {}).get(original, original)
@@ -282,13 +322,9 @@ def _references(workspace, root):
                     report(file, '참조 확인 불가', True)
     return [dict(path=p, reason=s, required=r) for p,s,r in sorted(edges)]
 
-def _owner(root):
-    marker = _document(output_reservation_path(root))
-    journal = Path(marker['run_dir'])
-    if journal.parent != root.parent/'.workbench-runs' or marker['run_id'] != journal.name:
-        raise ValueError('기본 실행 이력과 일치하지 않습니다.')
+def _journal_claim(root, journal):
     item = _document(journal/'run.json')
-    request = _document(journal/'worker_request.json')
+    request, raw = _read_document(journal/'worker_request.json')
     claim = Path(item['claim_path'])
     if claim.parent != journal.parent/'requests':
         raise ValueError('실행 요청 위치 불일치')
@@ -296,9 +332,21 @@ def _owner(root):
     if (item['run_id'] != journal.name or request['run_id'] != journal.name
             or Path(request['request']['output_path']) != root
             or request['request']['expected_stage'] != item['stage']
-            or not marker.get('output_generation')
-            or any(proof.get(k) != marker[k] for k in ('run_id','output_generation','payload_sha256'))
-            or proof['worker_request_sha256'] != _hash(journal/'worker_request.json')):
+            or proof['run_id'] != journal.name or proof['run_dir'] != str(journal)
+            or proof['payload_sha256'] != _sha(_bytes(request['request']))
+            or proof['worker_request_sha256'] != _sha(raw)):
+        raise ValueError('실행 예약·세대·요청 검증 실패')
+    return item, proof
+
+
+def _owner(root):
+    marker = _document(output_reservation_path(root))
+    journal = Path(marker['run_dir'])
+    if journal.parent != root.parent/'.workbench-runs' or marker['run_id'] != journal.name:
+        raise ValueError('기본 실행 이력과 일치하지 않습니다.')
+    item, proof = _journal_claim(root, journal)
+    if (not marker.get('output_generation')
+            or any(proof.get(k) != marker[k] for k in ('output_generation','payload_sha256'))):
         raise ValueError('실행 예약·세대·요청 검증 실패')
     return journal, item, marker['output_generation']
 
@@ -367,14 +415,20 @@ def inspect_result(workspace, path, *, run_id=None):
     try:
         if not root.is_relative_to(workspace) or root == workspace or root.resolve() != root:
             return dict(result, state='보호 대상')
-        result['references'] = _references(workspace, root)
-        if not _managed(workspace, root):
+        managed = _managed(workspace, root)
+        generation = None
+        try:
+            if managed:
+                journal, item, generation = _owner(root)
+        finally:
+            # Keep the path-only impact view even when ownership is missing.
+            result['references'] = _references(workspace, root, generation=generation)
+        if not managed:
             if root.parent.name in ('real_sim', 'capture') and root.parent.parent == workspace:
                 journal, item, _ = _owner(root)
                 if (not run_id or run_id == journal.name) and item.get('attempt_summary', {}).get('saved') is False:
                     return dict(result, state='미저장')
             return dict(result, state='보호 대상')
-        journal, item, generation = _owner(root)
         result.update(run_id=journal.name, generation=generation)
         if run_id and run_id != journal.name:
             return dict(result, state='과거 실행 · 현재 결과와 분리')

@@ -1167,7 +1167,9 @@ class _LiveSession:
                 confirmed(*hold)
             try:
                 check_freshness()
-            except (_PolicyCancelled, _RoundEnd, TimeoutError) as error:
+            except Exception as error:
+                # Base expiry and lost UI supervision also interrupt this guard.
+                # Account only for a verified readback, then propagate the stop.
                 if hold and self.actuation.activation_pending:
                     confirmed(*hold)
                     if isinstance(error, PolicyFeedbackExpired):
