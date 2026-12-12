@@ -598,7 +598,8 @@ def test_annotation_step_flushes_only_its_next_frame_before_the_throttle_deadlin
 
     handle, _ = claim_without_spawn(tmp_path, monkeypatch)
     state = {'seq': 0, 'context': {}, 'seen_commands': set(), 'command_seq': 0, 'frame_progress': {}, 'stage': 'annotation'}
-    monkeypatch.setattr(worker, 'time', SimpleNamespace(monotonic=lambda: 8.))
+    from robot_learning_workbench import ipc
+    monkeypatch.setattr(ipc, 'time', SimpleNamespace(monotonic=lambda: 8.))
 
     def send(event):
         worker._stage_event(handle.run_dir, state, event)
@@ -1062,6 +1063,74 @@ def test_commands_and_retries_share_one_durable_file(tmp_path, monkeypatch):
         assert w.send_command(handle, command) == w.send_command(handle, command)
     assert [row['seq'] for row in ipc.command_rows(root)] == list(range(1, 51))
     assert set(root.iterdir()) - initial == {root/'control.sqlite3'}
+
+
+@pytest.mark.parametrize('damage', ['missing', 'replacement', 'rollback', 'foreign', 'truncated'])
+def test_command_journal_loss_never_queues_or_replays_cancel(tmp_path, monkeypatch, damage):
+    from robot_learning_workbench import ipc
+    handle, _ = claim_without_spawn(tmp_path, monkeypatch)
+    journal = handle.run_dir / 'control.sqlite3'
+    cancel = dict(kind='cancel', command_id='stop')
+    assert w.send_command(handle, cancel).status == 'queued'
+    queued = journal.read_bytes()
+    state = dict(seq=0, context={}, seen_commands=set(), command_seq=0)
+    assert w._poll_commands(handle.run_dir, state, 'train') == (cancel,)
+    w._stage_event(handle.run_dir, state, {'kind': 'command_ack', 'payload': dict(command_id='stop', status='completed')})
+    assert w.send_command(handle, cancel).status == 'completed'
+    if damage == 'replacement':
+        journal.rename(tmp_path / 'copy')
+        journal.write_bytes((tmp_path / 'copy').read_bytes())
+    elif damage == 'missing':
+        journal.unlink()
+    elif damage == 'foreign':
+        other = tmp_path / 'other'
+        other.mkdir()
+        second, _ = claim_without_spawn(other, monkeypatch)
+        w.send_command(second, cancel)
+        journal.write_bytes((second.run_dir / journal.name).read_bytes())
+    else:
+        journal.write_bytes(queued if damage == 'rollback' else b'')
+    before = journal.read_bytes() if journal.exists() else None
+    for command_id in ('stop', 'another'):
+        with pytest.raises(ipc.RunError, match='control.sqlite3'):
+            w.send_command(handle, dict(cancel, command_id=command_id))
+    with pytest.raises(ipc.RunError, match='control.sqlite3'):
+        w._poll_commands(handle.run_dir, state, 'train')
+    assert (journal.read_bytes() if journal.exists() else None) == before
+
+
+def test_interrupted_command_binding_cannot_be_adopted(tmp_path, monkeypatch):
+    from robot_learning_workbench import ipc
+    handle, _ = claim_without_spawn(tmp_path, monkeypatch)
+    command = dict(kind='cancel', command_id='stop')
+
+    def interrupted(path, value):
+        assert path == handle.run_dir / 'run.json' and value.get('command_store')
+        raise OSError('interrupted ownership write')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ipc, '_atomic', interrupted)
+        with pytest.raises(OSError, match='interrupted ownership'):
+            w.send_command(handle, command)
+    with pytest.raises(ipc.RunError, match='control.sqlite3'):
+        ipc.command_rows(handle.run_dir)
+    with pytest.raises(ipc.RunError, match='control.sqlite3'):
+        w.send_command(handle, command)
+
+
+def test_mock_worker_stops_when_command_store_disappears(tmp_path, monkeypatch):
+    handle, req = claim_without_spawn(tmp_path, monkeypatch)
+
+    def runner(plan, *, events, commands):
+        w.send_command(handle, dict(kind='cancel', command_id='stop'))
+        (handle.run_dir / 'control.sqlite3').unlink()
+        commands()
+        pytest.fail('Worker ignored a missing command store')
+
+    result = w.execute(req, _runner=runner)
+    status = w.read_status(handle.run_dir)
+    assert result.status == status.status == 'failed'
+    assert status.error['code'] == 'RUN_STATE_UNKNOWN' and status.error['effect'] == 'unknown'
 
 
 def test_control_payload_bounds_and_duplicate_json_keys(tmp_path,monkeypatch):

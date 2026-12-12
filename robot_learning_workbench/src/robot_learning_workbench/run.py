@@ -72,8 +72,9 @@ def _error(exc,effect=None):
 
 
 def _status(path,status,phase,*,error=None,**extra):
-    data=_read(path/'run.json') if (path/'run.json').exists() else {'progress':{},'last_event_seq':0}
-    _atomic(path/'run.json',{**data,**extra,'status':status,'phase':phase,'error':error})
+    with _directory_lock(path):
+        data=_read(path/'run.json') if (path/'run.json').exists() else {'progress':{},'last_event_seq':0}
+        _atomic(path/'run.json',{**data,**extra,'status':status,'phase':phase,'error':error})
 
 
 def _yaml_snapshot(raw):
@@ -490,7 +491,8 @@ def _execute(request,*,_runner,runtime):
             if len(dataset.episodes)<result.completed_episodes:_fail('STAGE_RESULT_INVALID','completed_episodes','more than published Native Episodes')
         outcome=RunResult(request.run_id,result.status,tuple(result.output_refs))
         from .attempt_progress import finish_progress
-        result.attempt_summary.update(finish_progress(state, root))
+        with _directory_lock(root):
+            result.attempt_summary.update(finish_progress(state, root))
         from .results import MANAGED_STAGES, seal_result
         seal = {}
         if output_id and plan.stage in MANAGED_STAGES:
@@ -511,7 +513,8 @@ def _execute(request,*,_runner,runtime):
         from .attempt_progress import finish_progress
         try:
             if _path_identity(root) == root_id and (root / 'run.json').is_file():
-                final_progress = finish_progress(state, root)
+                with _directory_lock(root):
+                    final_progress = finish_progress(state, root)
                 failure = {}
                 if failure_closed:
                     from .results import seal_failed_report

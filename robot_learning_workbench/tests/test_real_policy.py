@@ -510,8 +510,97 @@ def test_real_observation_reports_actual_count_on_timeout(tmp_path,monkeypatch):
     assert report['status']=='FAILED' and 0<report['frames']<100
     assert 'send' not in trace
 
+def test_approval_window_starts_after_slow_preparation_and_rotates_on_reconnect(monkeypatch):
+    from robot_learning_workbench import recipe
+
+    clock = NS(now=0.)
+    clock.monotonic = lambda: clock.now
+    clock.monotonic_ns = lambda: int(clock.now * 1e9)
+    clock.sleep = lambda _: setattr(clock, 'now', clock.now + 1)
+    monkeypatch.setattr(live, 'time', clock)
+    monkeypatch.setattr(recipe, 'verify_prepared_inputs', lambda _: None)
+    targets, starts, pending = [], [], []
+
+    class Session:
+        def __init__(self, *args):
+            self.report = {}
+            self.phase = 'device'
+
+        def connect(self):
+            clock.now += 60
+
+        def check_deadline(self):
+            assert not self.report
+
+        def rollout(self, frames):
+            starts.append(self.report['operator_approval']['target'])
+
+        def close(self):
+            return True
+
+    monkeypatch.setattr(live, '_LiveSession', Session)
+
+    def events(event):
+        if event['kind'] == 'status':
+            assert clock.now == (len(targets) + 1) * 60
+            targets.append(event['payload']['progress']['policy_approval_target'])
+            pending.append(dict(kind='policy_approve', command_id='confirm', episode_id=targets[0],
+                                payload=dict(workspace_clear=True, emergency_stop_ready=True)))
+
+    plan = NS(stage='real_evaluation', effective_settings=dict(execution=dict(mode='execute', enable_motion=True)))
+    commands = lambda: [pending.pop()] if pending else []
+    live.run(plan, events=events, commands=commands)
+    with pytest.raises(live.DataError, match='operator approval'):
+        live.run(plan, events=events, commands=commands)
+    assert len(set(targets)) == 2 and starts == targets[:1]
+
+
+@pytest.mark.parametrize('changed', [True, False])
+def test_later_execute_round_rechecks_inputs_before_fresh_consent(tmp_path, changed):
+    from robot_learning_workbench import recipe
+
+    profile = tmp_path / 'profile.json'
+    profile.write_text('{}')
+    session = live._LiveSession.__new__(live._LiveSession)
+    session.plan = NS(resolved_inputs={'device_profile': recipe._artifact(profile)},
+                      effective_settings={'task_modules_sha256': {}, 'code_files': {}})
+    session.recording = NS(saved=1, attempt=2)
+    session.episode_count = 2
+    session.execute, session.stopped = True, False
+    session.report = {}
+    session.actuation = NS(active=False)
+    session.started = None
+    events, pending = [], []
+
+    def on_event(event):
+        events.append(event)
+        phase = event['payload'].get('progress', {}).get('real_eval_state')
+        if phase == 'waiting':
+            if changed:
+                profile.write_text('{"changed":true}')
+            pending.append(dict(kind='resume', command_id='resume', episode_id=session.attempt_id))
+        if phase in ('waiting', 'approval'):
+            target = event['payload']['episode_id']
+            if phase == 'approval':
+                assert target != session.attempt_id and event['payload']['progress']['target'] == target
+            pending.append(dict(kind='policy_approve', command_id=phase, episode_id=target,
+                                payload=dict(workspace_clear=True, emergency_stop_ready=True)))
+
+    session.events = on_event
+    session.commands = lambda: [pending.pop(0)] if pending else []
+    if changed:
+        with pytest.raises(recipe.RecipeError, match='file bytes changed'):
+            session._await_next_round()
+        assert session.round_state == 'waiting' and 'operator_approval' not in session.report
+    else:
+        assert session._await_next_round()
+        assert session.report['operator_approval']['command_id'] == 'approval'
+        assert any(e['payload'].get('command_id') == 'waiting' and e['payload']['status'] == 'rejected'
+                   for e in events)
+
+
 @pytest.mark.parametrize('outcome', ['base_observe', 'base_execute', 'execute', 'nonfinite', 'cancel', 'timeout', 'active_cancel', 'stale',
-                                    'no_approval', 'rejected_approval', 'missing_p2', 'unsafe_feedback',
+                                    'no_approval', 'rejected_approval', 'old_approval', 'early_approval', 'cancel_ready', 'cancel_warmup', 'missing_p2', 'unsafe_feedback',
                                     'cancel_after_send', 'activation_ack_lost', 'hold_readback_lost',
                                     'cadence', 'expired_after_send', 'feedback_after_pacing',
                                     'queued_frame_after_pacing', 'hung_inference', 'failure_unknown_stop', 'rounds',
@@ -699,8 +788,22 @@ def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path,
 
         monkeypatch.setattr(device, 'close', end_inference_after_robot_cleanup)
     monkeypatch.setattr(live, '_POLICY_APPROVAL_TIMEOUT_S', .02, raising=False)
-    sent_approval = False
     queued = []
+    def operator_events(event):
+        target = event['payload'].get('progress', {}).get('policy_approval_target')
+        if target:
+            assert len(warmup_workers) >= 2 and 'connect' in trace and not packets
+            if outcome == 'cancel_ready':
+                queued.append(dict(kind='cancel', command_id='cancel_ready'))
+            elif outcome not in ('no_approval', 'early_approval'):
+                queued.append(dict(kind='policy_approve', command_id='approve',
+                                   episode_id='prior-connection' if outcome == 'old_approval' else target,
+                                   payload=dict(workspace_clear=outcome != 'rejected_approval', emergency_stop_ready=True)))
+        elif outcome in ('rounds', 'cancel_between_rounds'):
+            round_events(event)
+        elif event['kind'] == 'command_ack':
+            stop_acks.append(event)
+
     def round_events(event):
         from robot_learning_workbench.data.native import load_catalog
         from robot_learning_workbench.data.real_evaluation import save_manual_label
@@ -729,17 +832,17 @@ def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path,
                                payload=dict(workspace_clear=True, emergency_stop_ready=True)))
 
     def commands():
-        nonlocal sent_approval
+        if outcome == 'early_approval' and not stop_acks:
+            return [dict(kind='policy_approve', command_id='early',
+                         payload=dict(workspace_clear=True, emergency_stop_ready=True))]
+        if outcome == 'cancel_warmup' and warmup_workers and not stop_acks:
+            return [dict(kind='cancel', command_id='stop-warmup')]
         if len(packets) == 1 and outcome == 'base_ui_loss_hold':
             return ipc._poll_commands(tmp_path, {'supervised_ui': True}, plan.stage, plan=plan)
         if len(packets) == 1 and outcome == 'base_cancel_hold':
             return [{'kind': 'cancel', 'command_id': 'stop'}]
         if queued:
             return [queued.pop(0)]
-        if outcome != 'no_approval' and not sent_approval:
-            sent_approval = True
-            return [{'kind': 'policy_approve', 'command_id': 'approve',
-                     'payload': {'workspace_clear': outcome != 'rejected_approval', 'emergency_stop_ready': True}}]
         if (outcome in ('cancel', 'active_cancel', 'hung_inference') and inference_started.is_set()
                 or outcome in ('cancel_after_send', 'hold_readback_lost') and len(packets) == 2):
             return [{'kind': 'cancel', 'command_id': 'stop'}]
@@ -758,7 +861,7 @@ def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path,
     if activation_gap:
         plan.effective_settings['execution']['max_frames'] = 6
         with pytest.raises(TimeoutError):
-            live.run(plan, events=stop_acks.append, commands=commands)
+            live.run(plan, events=operator_events, commands=commands)
         report = json.loads((plan.output_path/'hardware-report.json').read_text())
         assert report['failure_diagnostic']['stage'] in ('L03', 'L08')
         assert report['policy_actions'] == 0 and bus.torque == 0
@@ -779,7 +882,7 @@ def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path,
         from robot_learning_workbench.data.curation import real_eval_export_candidates
         from robot_learning_workbench.data.native import load_catalog, read_array
         plan.effective_settings['execution'].pop('max_frames')
-        result = live.run(plan, events=stop_acks.append, commands=commands)
+        result = live.run(plan, events=operator_events, commands=commands)
         report = json.loads((plan.output_path/'hardware-report.json').read_text())
         assert report['frames'] == report['holds'] == 1 and report['policy_actions'] == 0
         assert report['execution_outcome'] == 'no_policy_action'
@@ -812,9 +915,9 @@ def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path,
         if hold_boundary:
             if outcome == 'base_ui_loss_hold':
                 with pytest.raises(ipc.RunError, match='UI 연결 유실'):
-                    live.run(plan, events=stop_acks.append, commands=commands)
+                    live.run(plan, events=operator_events, commands=commands)
             else:
-                result = live.run(plan, events=stop_acks.append, commands=commands)
+                result = live.run(plan, events=operator_events, commands=commands)
                 assert result.status == ('cancelled' if outcome == 'base_cancel_hold' else 'completed')
             report = json.loads((plan.output_path/'hardware-report.json').read_text())
             sent = outcome != 'base_before_hold'
@@ -833,7 +936,7 @@ def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path,
             if outcome == 'base_observe_cancel' and inference_started.is_set():
                 return [dict(kind='cancel', command_id='stop')]
             return []
-        result = live.run(plan, events=stop_acks.append, commands=commands if execute else observe_commands)
+        result = live.run(plan, events=operator_events, commands=commands if execute else observe_commands)
         assert result.completed_episodes == 0
         assert result.status == ('cancelled' if outcome == 'base_observe_cancel' else 'completed')
         report = json.loads((plan.output_path/'hardware-report.json').read_text())
@@ -930,28 +1033,35 @@ def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path,
                 packet['read_end']['monotonic_ns'] -= 300_000_000
                 return packet
             monkeypatch.setattr(Camera, 'nearest', stale)
-        if outcome in ('no_approval', 'rejected_approval'):
+        if outcome in ('cancel_ready', 'cancel_warmup'):
+            result = live.run(plan, events=operator_events, commands=commands)
+            assert result.status == 'cancelled'
+            assert not packets and bus.torque == 0 and ('disconnect', False) in trace
+            assert any(e['payload']['status'] == 'completed' for e in stop_acks)
+            return
+        if outcome in ('no_approval', 'rejected_approval', 'old_approval', 'early_approval'):
             with pytest.raises(Exception, match='operator approval'):
-                live.run(plan, events=stop_acks.append, commands=commands)
-            assert packets == [] and 'connect' not in trace and not plan.output_path.exists()
+                live.run(plan, events=operator_events, commands=commands)
+            assert 'connect' in trace and ('disconnect', False) in trace
+            assert packets == [] and bus.torque == 0 and not plan.output_path.exists()
+            if outcome != 'no_approval':
+                assert stop_acks[-1]['payload']['status'] == 'rejected'
             return
         if outcome in ('camera_limit', 'feedback_limit', 'warm_timeout', 'camera_future', 'camera_invalid', 'camera_error', 'preprocess_timeout'):
             with pytest.raises(live.DeviceError if outcome == 'camera_error' else TimeoutError):
-                live.run(plan, events=stop_acks.append, commands=commands)
+                live.run(plan, events=operator_events, commands=commands)
         elif outcome in ('nonfinite', 'timeout', 'stale', 'missing_p2', 'unsafe_feedback', 'activation_ack_lost'):
             expected = TimeoutError if outcome in ('timeout', 'stale', 'activation_ack_lost') else ValueError
             with pytest.raises(expected):
-                live.run(plan, events=stop_acks.append, commands=commands)
+                live.run(plan, events=operator_events, commands=commands)
         elif outcome == 'failure_unknown_stop':
             with pytest.raises((ValueError, live.DeviceError)):
-                live.run(plan, events=stop_acks.append, commands=commands)
+                live.run(plan, events=operator_events, commands=commands)
         elif outcome == 'hold_readback_lost':
             with pytest.raises(live.DeviceError, match='Stop hold readback lost'):
-                live.run(plan, events=stop_acks.append, commands=commands)
+                live.run(plan, events=operator_events, commands=commands)
         else:
-            result = live.run(plan, events=round_events if outcome in ('rounds', 'cancel_between_rounds') else
-                              lambda row: stop_acks.append(row) if row['kind']=='command_ack' else None,
-                              commands=commands)
+            result = live.run(plan, events=operator_events, commands=commands)
             assert result.status == ('cancelled' if outcome in ('cancel', 'active_cancel', 'cancel_after_send', 'hung_inference', 'cancel_between_rounds')
                                      else 'completed')
             if outcome == 'hung_inference':
@@ -1101,7 +1211,9 @@ def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path,
         assert command_read >= earliest_read
         assert report['inference_benchmark']['latency_ms']['command_delivery']['max'] < 1.
     elif outcome == 'failure_unknown_stop':
+        assert 'second policy input invalid' in report['error']
         assert report['motion_stop']['state'] == 'unknown'
+        assert 'Stop hold readback lost' in str(report['motion_stop']['errors'])
         assert report.get('command_effect') == 'unknown'
         assert report['status'] == 'FAILED' and report['arm_commands'] == 1
     elif outcome == 'expired_after_send':
@@ -1744,6 +1856,12 @@ def test_real_eval_confirms_rest_only_after_three_stationary_samples(monkeypatch
         assert error.value.effect == 'unknown'
         assert 'stop_verified' not in session.report and latest == 45
         assert session.report['failure_diagnostic']['sample_limit'] == 45
+        session.report['failure_diagnostic'] = dict(stage='L06')
+        session.stop_actuation = lambda: {'state': 'unknown', 'errors': ['no readback']}
+        with pytest.raises(live.DeviceError, match='no readback'):
+            session._confirm_rest()
+        assert session.report['failure_diagnostic'] == {'stage': 'L06'}
+        assert 'no readback' in session.report['stop_diagnostic']['error']
 
 
 @pytest.mark.parametrize(('delta', 'late'), [(-4, False), (-3, False), (3, False), (4, False), (3, True)])

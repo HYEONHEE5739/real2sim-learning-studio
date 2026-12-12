@@ -8,6 +8,7 @@ from functools import partial
 from queue import Empty, Queue
 from threading import Thread
 import time
+import uuid
 import numpy as np
 from ..data.native import DataError, atomic_json
 from ..learning.experiment import write_experiment_manifest
@@ -168,8 +169,8 @@ def _episode_transition(state, kind):
             ('waiting', 'resume'): 'starting'}.get((state, kind))
 
 
-def _await_policy_approval(events, commands, episode_id=None):
-    """Accept the operator's confirmation for this run before opening devices."""
+def _await_policy_approval(events, commands, episode_id):
+    """Accept only a confirmation scoped to the current prepared connection or attempt."""
     deadline = time.monotonic() + _POLICY_APPROVAL_TIMEOUT_S
     events({'kind': 'log', 'payload': {'level': 'info', 'message': 'Waiting for Real Eval operator approval'}})
     while time.monotonic() < deadline:
@@ -185,11 +186,12 @@ def _await_policy_approval(events, commands, episode_id=None):
                 not cancelled
                 and approval is None
                 and kind == 'policy_approve'
-                and (episode_id is None or command.get('episode_id') == episode_id)
+                and command.get('episode_id') == episode_id
+                and time.monotonic() < deadline
                 and all(command.get('payload', {}).get(key) is True for key in _POLICY_APPROVAL_FIELDS)
             ):
                 approval = dict.fromkeys(_POLICY_APPROVAL_FIELDS, True)
-                approval.update(command_id=command['command_id'], approved_monotonic_ns=time.monotonic_ns())
+                approval.update(target=episode_id, command_id=command['command_id'], approved_monotonic_ns=time.monotonic_ns())
                 payload['status'] = 'completed'
             else:
                 reason = (
@@ -262,17 +264,27 @@ def run(
     frames = opts.get('max_frames', 1)
     if type(frames) is not int or frames < 1:
         raise ValueError('Positive observation max_frames required')
-    approval = _await_policy_approval(events, commands) if execute else None
-    if execute and approval is None:
-        return StageResult('cancelled', (), 0, {'frames': 0, 'arm_commands': 0, 'command_sent': False})
     try:
-        session = _LiveSession(plan, events, commands, execute, approval)
+        session = _LiveSession(plan, events, commands, execute)
     except Exception as error:
         error.add_note('정책·장치 초기화 실패 · command_sent=False · 구동 시작 전')
         raise
     failed_report = False
     try:
         session.connect()
+        if execute:
+            # A command queued before this connection was ready cannot approve motion.
+            verify_prepared_inputs(plan)
+            session.check_deadline()
+            session.phase = 'operator_approval'
+            target = 'approval-' + uuid.uuid4().hex
+            events({'kind': 'status', 'payload': {'episode_id': target,
+                    'progress': {'policy_approval_target': target}}})
+            approval = _await_policy_approval(events, commands, target)
+            if approval is None:
+                return StageResult('cancelled', (), 0, {'frames': 0, 'arm_commands': 0, 'command_sent': False})
+            session.report['operator_approval'] = approval
+            session.phase = 'policy_ready'
         if plan.stage == 'real_evaluation':
             return session.rollout(frames)
         for index in range(frames):
@@ -282,6 +294,8 @@ def run(
     except _PolicyCancelled:
         return session.cancel()
     except Exception as error:
+        if session.phase == 'operator_approval' and getattr(error, 'code', None) == 'ARM_MOTION_NOT_APPROVED':
+            raise  # No rollout started, leave the output path unused.
         with cleanup_step():
             session.record_failure(error)
             failed_report = plan.stage == 'real_evaluation'
@@ -301,7 +315,7 @@ def run(
 class _LiveSession:
     """Own hardware, inference and recording for one approved or observation-only run."""
 
-    def __init__(self, plan, events, commands, execute, approval):
+    def __init__(self, plan, events, commands, execute):
         self.plan = plan
         self.options = plan.effective_settings['execution']
         self.mode = self.options.get('mode')
@@ -340,8 +354,6 @@ class _LiveSession:
             command_sent=False,
             frames=0,
         )
-        if approval is not None:
-            self.report['operator_approval'] = approval
         self.connected_started = time.monotonic()
         self.started = None if plan.stage == 'real_evaluation' else self.connected_started
         self.warmup = None
@@ -492,8 +504,13 @@ class _LiveSession:
 
     def _round_status(self, state):
         self.round_state = state
+        progress = self._progress()
+        if state == 'approval':
+            # A command issued with the waiting target cannot authorize motion.
+            progress.update(attempt_id=self.attempt_id, target='approval-' + uuid.uuid4().hex)
         self.events({'kind': 'status', 'payload': {
-            'episode_id': self.attempt_id, 'progress': self._progress()}})
+            'episode_id': progress['target'], 'progress': progress}})
+        return progress['target']
 
     def _acknowledge(self, command, *, reason=None, tick=None):
         if command is None:
@@ -550,7 +567,8 @@ class _LiveSession:
 
         def stop_error(message):
             evidence = diagnostic()
-            self.report['failure_diagnostic'] = evidence
+            evidence['error'] = message
+            self.report.setdefault('failure_diagnostic', evidence)
             span = evidence['span_rad']
             return DeviceError('policy_stop', self._diagnostic_message(
                 f'정지 미확인 · {message} · 축별 span(rad) {span}', evidence), effect='unknown')
@@ -602,11 +620,19 @@ class _LiveSession:
                 if chosen['kind'] == 'cancel':
                     return False
                 if self.execute:
-                    self._round_status('approval')
-                    approval = _await_policy_approval(self.events, self.commands, self.attempt_id)
+                    from ..recipe import verify_prepared_inputs
+
+                    # Later failures still need to finalize the already published run.
+                    self.phase = 'round_approval'
+                    self.report.pop('operator_approval', None)
+                    verify_prepared_inputs(self.plan)
+                    self.check_deadline()
+                    target = self._round_status('approval')
+                    approval = _await_policy_approval(self.events, self.commands, target)
                     if approval is None:
                         return False
                     self.report['operator_approval'] = approval
+                    self.phase = 'policy_ready'
                 return True
             time.sleep(.015)
 

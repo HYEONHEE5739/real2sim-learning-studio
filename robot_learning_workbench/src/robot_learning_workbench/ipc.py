@@ -136,13 +136,14 @@ def _append_event(run_dir,state,kind,payload):
     with (run_dir/'events.jsonl').open('ab') as stream:
         offset=stream.tell();stream.write(raw+b'\n');stream.flush();os.fsync(stream.fileno())
     with (run_dir/'events.idx').open('ab') as index:index.write(struct.pack('<Q',offset));index.flush();os.fsync(index.fileno())
-    state['seq']=seq;current=_read(run_dir/'run.json');current['last_event_seq']=seq
-    if kind=='status':
-        for key in ('status','phase','progress'):
-            if key in payload:current[key]=_plain(payload[key])
-        _update_event_context(state,payload)
-    if state.get('preview') is not None:current['latest_preview']=state['preview']
-    _atomic(run_dir/'run.json',current)
+    with _directory_lock(run_dir):
+        state['seq']=seq;current=_read(run_dir/'run.json');current['last_event_seq']=seq
+        if kind=='status':
+            for key in ('status','phase','progress'):
+                if key in payload:current[key]=_plain(payload[key])
+            _update_event_context(state,payload)
+        if state.get('preview') is not None:current['latest_preview']=state['preview']
+        _atomic(run_dir/'run.json',current)
     return event
 
 def read_events(run_dir,after_seq=0,limit=200):
@@ -165,31 +166,77 @@ def read_events(run_dir,after_seq=0,limit=200):
             rows.append(row)
     return EventPage(tuple(rows),after_seq+len(rows))
 
+def _journal_file(path):
+    if path.is_symlink():
+        _fail('RUN_STATE_UNKNOWN', 'control.sqlite3', '명령 저장소 링크로 교체됨')
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        return None
+    return [stat.st_dev, stat.st_ino]
+
+
 @contextmanager
 def _command_store(root, *, create=False):
-    """One command and its latest acknowledgement share a transaction and a row."""
+    """Under the directory lock, bind this run to one journal and its latest commit."""
     path = Path(root) / 'control.sqlite3'
-    if not create and not path.exists():
+    record_path = Path(root) / 'run.json'
+    record = _read(record_path)
+    expected = record.get('command_store')
+    identity = _journal_file(path)
+    if 'command_store' in record and (not isinstance(expected, dict) or not expected.get('id')
+                                      or type(expected.get('revision')) is not int):
+        _fail('RUN_STATE_UNKNOWN', 'control.sqlite3', '명령 저장소 소유 정보가 잘못되었습니다')
+    if expected is not None and (not identity or identity != expected.get('file')):
+        _fail('RUN_STATE_UNKNOWN', 'control.sqlite3', '명령 저장소가 삭제되거나 교체되었습니다')
+    if not create and identity is None:
         yield None
         return
-    mode = 'rwc' if create else 'ro'
-    with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=' + mode, uri=True)) as db:
-        with db:
-            if create:
-                db.execute('BEGIN IMMEDIATE')
-                db.execute('CREATE TABLE IF NOT EXISTS commands ('
-                           'seq INTEGER PRIMARY KEY, command_id TEXT UNIQUE NOT NULL, '
-                           'envelope BLOB NOT NULL, receipt BLOB)')
-            elif not db.execute("SELECT 1 FROM sqlite_master WHERE type='table'").fetchone():
-                # An interrupted first transaction may leave an empty SQLite file.
-                yield None
-                return
-            yield db
+    mode = 'rwc' if create and identity is None else 'rw' if create else 'ro'
+    try:
+        with closing(sqlite3.connect(path.absolute().as_uri() + '?mode=' + mode, uri=True)) as db:
+            identity = identity or _journal_file(path)
+            with db:
+                db.execute('BEGIN IMMEDIATE' if create else 'BEGIN')
+                if expected is None:
+                    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table'").fetchone():
+                        # Old terminal journals can still be inspected, never adopted by a live worker.
+                        if not create and record.get('phase') == 'terminal':
+                            yield db
+                            return
+                        _fail('RUN_STATE_UNKNOWN', 'control.sqlite3', '실행에 연결되지 않은 명령 저장소')
+                    if not create:  # Interrupted first transaction, no command committed.
+                        yield None
+                        return
+                    db.execute('CREATE TABLE commands (seq INTEGER PRIMARY KEY, command_id TEXT UNIQUE NOT NULL, '
+                               'envelope BLOB NOT NULL, receipt BLOB)')
+                    db.execute('CREATE TABLE journal (id TEXT PRIMARY KEY, revision INTEGER NOT NULL)')
+                    store_id, revision = uuid.uuid4().hex, 0
+                    db.execute('INSERT INTO journal VALUES (?, ?)', (store_id, revision))
+                else:
+                    store_id, revision = expected['id'], expected['revision']
+                    if db.execute('SELECT id, revision FROM journal').fetchall() != [(store_id, revision)]:
+                        _fail('RUN_STATE_UNKNOWN', 'control.sqlite3', '명령 저장소 ID 또는 커밋 순번 불일치')
+                yield db
+                if identity != _journal_file(path):
+                    _fail('RUN_STATE_UNKNOWN', 'control.sqlite3', '명령 처리 중 저장소가 교체되었습니다')
+                if db.total_changes:
+                    db.execute('UPDATE journal SET revision = revision + 1')
+            if db.total_changes:
+                # A crash between commits leaves a detectable mismatch, never a fresh empty queue.
+                record['command_store'] = dict(file=identity, id=store_id, revision=revision + 1)
+                _atomic(record_path, record)
+                if identity != _journal_file(path):
+                    _fail('RUN_STATE_UNKNOWN', 'control.sqlite3', '명령 게시 중 저장소가 교체되었습니다')
+    except sqlite3.Error as exc:
+        raise RunError('RUN_STATE_UNKNOWN', 'control.sqlite3', f'명령 저장소 확인 실패 · {exc}') from exc
 
 
 def command_rows(root, after=0):
     """Read committed command envelopes in issue order without creating a store."""
     with _directory_lock(root), _command_store(root) as db:
+        if after and (db is None or db.execute('SELECT COALESCE(MAX(seq),0) FROM commands').fetchone()[0] < after):
+            _fail('RUN_STATE_UNKNOWN', 'control.sqlite3', '이미 읽은 명령 순번이 사라졌습니다')
         if db is None:
             return []
         rows = []
@@ -318,7 +365,8 @@ def touch_session(handle,timestamp_ns):
     _atomic(root/'session-heartbeat.json',{'run_id':handle.run_id,'timestamp_ns':timestamp_ns})
 
 def _poll_commands(root,state,stage,*,plan=None):
-    rows = command_rows(root, state['command_seq']) if (root/'control.sqlite3').exists() else ()
+    # The worker owns a cursor even before its first command. Never gate reads on DB existence.
+    rows = command_rows(root, state.get('command_seq', 0)) if 'command_seq' in state or (root / 'run.json').exists() else ()
     out = []
     allowed={'cancel'}|({'pause','resume','step'} if stage in ('source','annotation','datagen','simulation_evaluation','real_sim') else set())|({'mark','skip'} if stage=='annotation' else set())|({'save','discard'} if stage=='source' else set())
     if stage in('scene_capture','capture_session','paired_session'):allowed|=set(_SESSION_COMMANDS)

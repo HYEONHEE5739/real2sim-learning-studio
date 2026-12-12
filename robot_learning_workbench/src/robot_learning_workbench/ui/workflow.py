@@ -150,10 +150,25 @@ class WorkflowPage(QWidget):
         if self.editor.dirty:self.state.setText('Script 편집 중 · 저장 및 적용하세요.')
         self.buttons()
 
+    def verify_recipe(self, path, prepared=None):
+        try:
+            expected = self.editor.saved_sha256 if prepared is None else prepared.get('recipe_sha256')
+            self.editor.verify_saved(path, expected_sha256=expected)
+        except (OSError, ValueError) as error:
+            self.ready = None
+            self.start_after_prepare = False
+            self.policy_approval_pending = False
+            self.show_error(str(error))
+            self.buttons()
+            return False
+        return True
+
     def apply_script(self,path,*,start=False):
         if self.active():self.show_error('현재 실행이 끝난 뒤 Script를 적용하세요.');return
         if self.settings.query_operation=='dataset'and self.settings.query_version==self.settings.version and self.settings.query.process.state()!=QProcess.ProcessState.NotRunning:
             self.show_error('입력 데이터의 Scene 조회가 끝난 뒤 적용하세요.');return
+        if not self.verify_recipe(path):
+            return
         try:
             data=self.editor.data();self.settings.validate_stage(data);self.sync_execution(data)
             if self.env_progress is not None:
@@ -241,9 +256,11 @@ class WorkflowPage(QWidget):
             self.log.appendPlainText('이번 회차에 정책 동작 없음 · 학습용 내보내기 불가')
         if data.get('drive_checks_not_run'):
             self.log.appendPlainText('관측 전용 · 구동 미검증 (승인, 명령 보정, 워밍업, 토크 활성화, 추종 및 정지 확인)')
-        for key in ('error', 'failure_diagnostic', 'motion_stop', 'stop_diagnostic', 'native_recording_error'):
+        for key, title in (('error', '실행 오류'), ('failure_diagnostic', '실패 진단'),
+                           ('motion_stop', '정지 명령 결과'), ('stop_diagnostic', '정지 확인'),
+                           ('native_recording_error', '기록 오류')):
             if data.get(key):
-                self.log.appendPlainText(f'{key} · {data[key]}')
+                self.log.appendPlainText(f'{title} · {key} · {data[key]}')
     def show_loss(self):
         if self.stage!='train':return
         if self.handle:
@@ -311,6 +328,10 @@ class WorkflowPage(QWidget):
         if context.get('episode_id') == episode:
             context['tick'] = max(tick, context.get('tick', -1))
 
+    def can_approve_round(self):
+        return bool(self.ready and self.handle and
+                    getattr(self, '_supervised_run', None) == self.handle['run_id'])
+
     def show_round(self, progress, active):
         phase, target = progress.get('real_eval_state'), progress.get('target')
         self.manual_controls.setVisible(self.execution.get('mode') in ('observe_only', 'execute'))
@@ -320,6 +341,14 @@ class WorkflowPage(QWidget):
         self.round_next.setText({'waiting': '다음 회차 시작 (→)', 'approval': '실물 구동 승인 (→)'}.get(
             phase, '회차 종료·저장 (→)'))
         enabled = active and bool(target) and not self.round_pending
+        if (active and phase in ('waiting', 'approval') and self.execution.get('mode') == 'execute'
+                and not self.can_approve_round()):
+            self.round_consent = None
+            self.round_next.setEnabled(False)
+            self.round_retry.setEnabled(False)
+            self.progress_text.setText(f"회차 {progress['round']}/{progress['episodes']} · 구동 승인 불가 · "
+                                       "실행을 시작한 화면과 적용한 Recipe를 확인하세요.")
+            return
         self.round_next.setEnabled(bool(enabled and phase in ('recording', 'waiting', 'approval')))
         self.round_retry.setEnabled(bool(enabled and phase == 'recording'))
         if active and phase:
@@ -327,9 +356,10 @@ class WorkflowPage(QWidget):
                     'approval': '작업 공간 확인 및 실물 구동 승인 대기', 'saving': '정지 확인 · 저장 중',
                     'discarding': '폐기 중', 'recording': '기록 중'}.get(phase, phase)
             self.progress_text.setText(f"회차 {progress['round']}/{progress['episodes']} · {text}")
-        if active and phase == 'approval' and self.round_consent == target and not self.round_pending:
+        if (active and phase == 'approval' and self.round_consent == progress.get('attempt_id', target)
+                and not self.round_pending):
             self.round_consent = None
-            self.send_round_command('policy_approve')
+            self.advance_round()
 
     def advance_round(self):
         from PyQt6.QtWidgets import QMessageBox
@@ -338,15 +368,24 @@ class WorkflowPage(QWidget):
             return
         if self.round_phase not in ('waiting', 'approval') or self.round_pending:
             return
-        target = self.round_target
+        target, handle, ready = self.round_target, self.handle, self.ready
         if self.execution.get('mode') == 'execute':
-            answer = QMessageBox.question(self, '실물 회차 승인',
-                'Follower가 움직입니다. 재배치를 마쳤고 작업 공간과 비상 정지를 확인했습니까?',
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
-            if answer != QMessageBox.StandardButton.Yes or self.round_target != target:
+            if not self.can_approve_round() or not self.verify_recipe(self.editor.path, ready):
                 return
-            self.round_consent = target if self.round_phase == 'waiting' else None
-        self.send_round_command('resume' if self.round_phase == 'waiting' else 'policy_approve')
+        if self.round_phase == 'waiting':
+            # Resume requests preparation only. Consent follows the worker's approval status.
+            self.round_consent = self.round_target if self.execution.get('mode') == 'execute' else None
+            self.send_round_command('resume')
+            return
+        if self.execution.get('mode') != 'execute':
+            return
+        answer = QMessageBox.question(self, '실물 회차 승인',
+            'Follower가 움직입니다. 재배치를 마쳤고 작업 공간과 비상 정지를 확인했습니까?',
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+        if (answer == QMessageBox.StandardButton.Yes and self.handle is handle and self.can_approve_round()
+                and self.round_phase == 'approval'
+                and self.round_target == target and self.ready is ready and self.verify_recipe(self.editor.path, ready)):
+            self.send_round_command('policy_approve')
 
     def send_round_command(self, kind):
         from ..run import RunHandle, send_command
@@ -422,29 +461,60 @@ class WorkflowPage(QWidget):
             # A missing status file cannot prove that a launched worker exited.
             pass
         return getattr(self,'observed_status',None) not in ('completed','cancelled','failed','unknown')
+
+    def confirm_policy_start(self, target):
+        from PyQt6.QtWidgets import QMessageBox
+        from ..run import RunHandle, read_status, send_command
+
+        # Latch before opening a modal dialog: its nested event loop keeps polling.
+        self.policy_approval_pending = False
+        current, ready = self.handle, self.ready
+        if not ready or not self.verify_recipe(self.editor.path, ready):
+            self.cancel_run()
+            return
+        speed = self.execution.get('max_joint_speed_rad_s', .5)
+        delta = self.execution.get('max_joint_delta_rad', .05)
+        timeout = self.execution.get('inference_timeout_s', .1)
+        answer = QMessageBox.question(self, '실물 정책 구동 시작',
+            f'Follower가 실제로 움직입니다. 작업 공간을 비우고 물리 비상 정지를 준비하세요.\n\n'
+            f'관절 속도 상한 {speed:g} rad/s · 스텝 변화량 상한 {delta:g} rad · '
+            f'추론 제한 {timeout:g}초\n'
+            '첫 명령은 측정 자세를 유지한 뒤 속도를 점진적으로 높입니다.\n'
+            '중단 버튼을 누르면 새 명령을 멈추고 마지막 목표를 유지합니다.\n'
+            '작업 공간이 안전하고 물리 비상 정지가 준비됐습니까?',
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+        if self.handle is not current or self.stop_requested:
+            return
+        if answer != QMessageBox.StandardButton.Yes or self.ready is not ready or not self.verify_recipe(self.editor.path, ready):
+            self.cancel_run()
+            return
+        handle = RunHandle(current['run_id'], current['request_id'], Path(current['run_dir']))
+        try:
+            status = read_status(handle.run_dir)
+            if (status.status != 'running' or status.phase != 'running'
+                    or status.progress.get('policy_approval_target') != target):
+                self.show_error('실물 구동 승인 요청이 만료되거나 바뀌었습니다.')
+                return
+            receipt = send_command(handle, {'command_id': uuid.uuid4().hex, 'kind': 'policy_approve',
+                                   'episode_id': target,
+                                   'payload': {'workspace_clear': True, 'emergency_stop_ready': True}})
+            if receipt.status == 'rejected':
+                raise ValueError(receipt.reason)
+            self.state.setText('운영자 승인 전달 · 워커 확인 대기')
+        except Exception as error:
+            self.cancel_run()
+            self.show_error('운영자 승인 전달 실패 · ' + str(error))
+
     def start_run(self):
         if self.editor.path is None or self.editor.dirty or self.settings.invalid_selection or self.active():return
         if hasattr(self,'hub_actions')and self.hub_actions.job.process.state()!=QProcess.ProcessState.NotRunning:self.show_error('Hub 조회가 끝난 뒤 실행하세요.');return
         if any(page is not self and page.active() for page in [*getattr(self.window(),'workflows',{}).values(),*getattr(self.window(),'sessions',{}).values()]):
             self.state.setText('현재 실행 중인 worker를 종료한 뒤 시작하세요');return
         if self.ready is None:self.apply_script(self.editor.path,start=True);return
-        self.policy_approval_pending = False
-        if self.stage == 'real_evaluation' and self.execution.get('mode') == 'execute':
-            from PyQt6.QtWidgets import QMessageBox
-            speed = self.execution.get('max_joint_speed_rad_s', .5)
-            delta = self.execution.get('max_joint_delta_rad', .05)
-            timeout = self.execution.get('inference_timeout_s', .1)
-            answer = QMessageBox.question(self, '실물 정책 구동 시작',
-                f'Follower가 실제로 움직입니다. 작업 공간을 비우고 물리 비상 정지를 준비하세요.\n\n'
-                f'관절 속도 상한 {speed:g} rad/s · 스텝 변화량 상한 {delta:g} rad · '
-                f'추론 제한 {timeout:g}초\n'
-                '첫 명령은 측정 자세를 유지한 뒤 속도를 점진적으로 높입니다.\n'
-                '중단 버튼을 누르면 새 명령을 멈추고 마지막 목표를 유지합니다.\n'
-                '작업 공간이 안전하고 물리 비상 정지가 준비됐습니까?',
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
-            if answer != QMessageBox.StandardButton.Yes:
-                return
-            self.policy_approval_pending = True
+        ready = self.ready
+        if not self.verify_recipe(self.editor.path, ready):
+            return
+        self.policy_approval_pending = self.stage == 'real_evaluation' and self.execution.get('mode') == 'execute'
         if self.stage=='hub_upload':
             from PyQt6.QtWidgets import QMessageBox
             data=self.editor.data()
@@ -475,13 +545,10 @@ class WorkflowPage(QWidget):
             return
         data=response['result']
         if self.operation=='prepare':
-            import hashlib
             start=self.start_after_prepare;self.start_after_prepare=False;self.operation=None
             if self.stop_requested:self.ready=None;self.state.setText('Script 적용을 취소했습니다.');self.buttons();return
-            try:current_sha=hashlib.sha256(self.editor.path.read_bytes()).hexdigest()if self.editor.path else None
-            except OSError as error:self.ready=None;self.show_error(str(error));self.buttons();return
-            if self.editor.dirty or current_sha!=data['recipe_sha256']:
-                self.ready=None;self.state.setText('적용 중 Script가 변경되었습니다. 다시 저장 및 적용하세요.');self.buttons();return
+            if not self.verify_recipe(self.editor.path, data):
+                return
             from .view import missing_prepared_input
             if missing := missing_prepared_input(data):
                 self.ready=None;self.show_error(missing);self.buttons();return
@@ -524,23 +591,17 @@ class WorkflowPage(QWidget):
             if self.loss_chart:self.loss_chart.set_output(data['output_path'])
             if self.stop_requested:self.send_cancel()
             elif getattr(self, 'policy_approval_pending', False):
-                from ..run import RunHandle, send_command
+                from ..run import RunHandle, touch_session
 
-                self.policy_approval_pending = False
                 handle = RunHandle(data['run_id'], data['request_id'], Path(data['run_dir']))
                 try:
-                    from ..ipc import touch_session
                     self._supervised_run = handle.run_id
                     self._last_heartbeat = time.monotonic_ns()
                     touch_session(handle, self._last_heartbeat)
-                    receipt = send_command(handle, {'command_id': uuid.uuid4().hex, 'kind': 'policy_approve',
-                                          'payload': {'workspace_clear': True, 'emergency_stop_ready': True}})
-                    if receipt.status == 'rejected':
-                        raise ValueError(receipt.reason)
-                    self.state.setText('운영자 승인 전달 · 실물 실행 준비 중')
+                    self.state.setText('장치 연결 · 정책 워밍업 중 · 준비 후 실물 구동 승인')
                 except Exception as error:
                     self.cancel_run()
-                    self.show_error('운영자 승인 전달 실패 · '+str(error))
+                    self.show_error('운영자 연결 실패 · '+str(error))
             else:self.state.setText('worker 실행 중')
         terminal_check=self.operation in ('terminal_catalog', 'terminal_hardware')
         self.operation=None;self.buttons()
@@ -646,6 +707,12 @@ class WorkflowPage(QWidget):
             context = self.frame_context(self.preview_env.value())
             controls_enabled = not self.stop_requested and not outcome['worker_finished'] and status.status!='unknown'
             if self.stage == 'real_evaluation':
+                target = round_progress.get('policy_approval_target')
+                if (target and controls_enabled and status.phase == 'running' and status.status == 'running'
+                        and getattr(self, 'policy_approval_pending', False)
+                        and getattr(self, '_supervised_run', None) == self.handle['run_id']):
+                    self.confirm_policy_start(target)
+                    return
                 if self.execution.get('strategy') == 'base':
                     self.progress_text.setText(f"Base · 관측 {observed_frames or 0} · 현재 자세 유지 {round_progress.get('holds', 0)} · 정책 동작 {round_progress.get('policy_actions', 0)}")
                 else:

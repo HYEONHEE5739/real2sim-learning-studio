@@ -404,6 +404,7 @@ class PipelineSettings(RecipeSettingsPanel):
     def set_duration(self):
         if self.strategy.currentData() != 'base':
             return
+        self.duration.setModified(False)
         try:
             import math
             value = float(self.duration.text())
@@ -514,7 +515,9 @@ class PipelineSettings(RecipeSettingsPanel):
             strategy = execution.get('strategy', 'episodic')
             self.strategy.setCurrentIndex(self.strategy.findData(strategy))
             self.duration.setVisible(strategy == 'base')
-            self.duration.setText(str(execution.get('duration_s', '')))
+            # The input watcher refreshes labels while the operator is typing.
+            if not (self.duration.hasFocus() and self.duration.isModified()):
+                self.duration.setText(str(execution.get('duration_s', '')))
             mode = execution.get('mode', 'observe_only')
             blocked = self.real_mode.blockSignals(True)
             try:
@@ -806,11 +809,11 @@ class PipelineSettings(RecipeSettingsPanel):
             text = Path(path).read_text(encoding='utf-8-sig')
             data = yaml.safe_load(text)
             self.validate_stage(data)
+            self.editor.load(path, text=with_recipe_guide(self.stage, text))
         except Exception:
             self.invalid_selection=True;self.changed.emit();raise
         self.invalid_selection=False
         self.scene_pin = (None, None)
-        self.editor.load(path, text=with_recipe_guide(self.stage, text))
         value = data.get('inputs', {}).get('scene')
         if self.scene is not None and isinstance(value, str) and value:
             project = (Path(path).resolve().parent / value).resolve()

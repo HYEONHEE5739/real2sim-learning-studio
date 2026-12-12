@@ -1,6 +1,5 @@
 """Live Leader → Simulation Source collection with saved YAML and R03 commands."""
 from pathlib import Path
-import hashlib
 from PyQt6.QtCore import QLocale,Qt,QUrl
 from PyQt6.QtGui import QPixmap,QShortcut,QKeySequence,QDesktopServices
 from PyQt6.QtWidgets import QWidget,QVBoxLayout,QHBoxLayout,QLabel,QPushButton,QComboBox,QScrollArea,QSplitter,QGridLayout,QPlainTextEdit,QCheckBox
@@ -75,7 +74,9 @@ class SourcePage(QWidget):
     def apply_script(self,path,*,start=False):
         if self.active():self.show_error('현재 실행이 끝난 뒤 Script를 적용하세요.');return
         self.ready=None;self.busy=True;self.apply_cancelled=False;self.start_after_prepare=start;self.state.setText('Scene과 Script 준비 중…');self.buttons()
-        try:self.job.start('prepare',path=str(path),modules=self.modules)
+        try:
+            self.editor.verify_saved(path, expected_sha256=self.editor.saved_sha256)
+            self.job.start('prepare',path=str(path),modules=self.modules)
         except Exception as error:
             self.busy=False;self.start_after_prepare=False;self.show_error(str(error));self.buttons()
 
@@ -84,9 +85,10 @@ class SourcePage(QWidget):
         if self.apply_cancelled:self.state.setText('Script 적용을 취소했습니다.');self.buttons();return
         if not response.get('ok'):self.show_error(response.get('error',{}).get('message','Script 적용 실패'));self.buttons();return
         result=response['result']
-        current=hashlib.sha256(self.editor.path.read_bytes()).hexdigest()if self.editor.path and self.editor.path.is_file()else None
-        if self.editor.dirty or current!=result.get('recipe_sha256'):
-            self.show_error('적용 중 Script가 변경되었습니다. 저장 및 적용을 다시 누르세요.');self.buttons();return
+        try:
+            self.editor.verify_saved(self.editor.path, expected_sha256=result.get('recipe_sha256'))
+        except (OSError, ValueError) as error:
+            self.ready=None;self.show_error(str(error));self.buttons();return
         if missing := missing_prepared_input(result):
             self.show_error(missing);self.buttons();return
         if result.get('runnable'):
@@ -102,6 +104,10 @@ class SourcePage(QWidget):
         if self.active()or self.editor.path is None or self.editor.dirty:return
         if any(page is not self and page.active()for page in [*getattr(self.window(),'workflows',{}).values(),*getattr(self.window(),'sessions',{}).values()]):self.show_error('다른 실행을 종료한 뒤 시작하세요.');return
         if self.ready is None:self.apply_script(self.editor.path,start=True);return
+        try:
+            self.editor.verify_saved(self.editor.path, expected_sha256=self.ready.get('recipe_sha256'))
+        except (OSError, ValueError) as error:
+            self.ready=None;self.show_error(str(error));self.buttons();return
         self.contexts.clear();self.saved.clear();self.pending_commands.clear();self.last_error=None;self.state.setText('Simulation과 Leader 연결 중…')
         self.episode_number = None
         self.stop_speech()

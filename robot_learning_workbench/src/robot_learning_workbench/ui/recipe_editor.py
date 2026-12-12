@@ -1,4 +1,5 @@
 """Saved Recipe editor state. A buffer is never a runnable configuration."""
+import hashlib
 from pathlib import Path
 import yaml
 from PyQt6.QtCore import Qt,pyqtSignal,QRegularExpression,QIODevice,QSaveFile
@@ -7,21 +8,46 @@ from PyQt6.QtWidgets import QWidget,QVBoxLayout,QPlainTextEdit,QLabel,QDialog,QD
 from .theme import COLORS
 
 
+def _split_guide(text):
+    """Selectors may replace the leading comments, never the saved YAML body."""
+    offset = 0
+    for line in text.splitlines(keepends=True):
+        if line.strip() and not line.lstrip().startswith('#'):
+            break
+        offset += len(line)
+    return text[:offset], text[offset:]
+
+
 class RecipeEditor(QWidget):
     changed=pyqtSignal()
     def __init__(self,parent=None,*,backend_python=None):
         super().__init__(parent);self.path=None;self.dirty=False;self.state='편집 중'
+        self.saved_sha256 = None
         self.backend_python=backend_python
         layout=QVBoxLayout(self);self.label=QLabel('저장 Recipe를 선택하세요');self.text=QPlainTextEdit();self.text.setObjectName('codeEditor');layout.addWidget(self.label);layout.addWidget(self.text)
         self.text.textChanged.connect(self.edited)
     def edited(self):
         self.dirty=True;self.state='편집 중';self.label.setText('편집 중 — 저장한 뒤 검사하세요');self.changed.emit()
     def load(self, path, *, text=None):
-        self.path = Path(path).resolve()
-        self.text.setPlainText(self.path.read_text() if text is None else text)
+        target = Path(path).resolve()
+        raw = target.read_bytes()
+        original = raw.decode('utf-8-sig').replace('\r\n', '\n').replace('\r', '\n')
+        if text is not None and _split_guide(text)[1] != _split_guide(original)[1]:
+            raise ValueError('불러오는 동안 Recipe가 변경되었습니다. 파일을 다시 선택하세요.')
+        self.path = target
+        self.saved_sha256 = hashlib.sha256(raw).hexdigest()
+        self.text.setPlainText(original if text is None else text)
         self.dirty = False
         self.state = '저장됨'
         self.label.setText('저장됨 · ' + self.path.name)
+
+    def verify_saved(self, path, *, expected_sha256):
+        if self.dirty or self.path is None or self.path != Path(path).resolve():
+            raise ValueError('화면의 Recipe를 저장하고 다시 적용하세요.')
+        current_sha256 = hashlib.sha256(self.path.read_bytes()).hexdigest()
+        if current_sha256 != self.saved_sha256 or self.saved_sha256 != expected_sha256:
+            raise ValueError('Recipe가 변경되었습니다. 파일을 다시 불러오거나 다른 이름으로 저장하세요.')
+
     def data(self):
         result=yaml.safe_load(self.text.toPlainText())
         if not isinstance(result,dict):raise ValueError('Recipe는 YAML mapping이어야 합니다')
@@ -31,12 +57,7 @@ class RecipeEditor(QWidget):
         """Retain the leading YAML guide when selectors regenerate the mapping."""
         if template is None:
             template = self.text.toPlainText()
-        header = []
-        for line in template.splitlines(keepends=True):
-            if line.strip() and not line.lstrip().startswith('#'):
-                break
-            header.append(line)
-        prefix = ''.join(header)
+        prefix, _ = _split_guide(template)
         if prefix and not prefix.endswith('\n'):
             prefix += '\n'
         self.text.setPlainText(prefix + yaml.safe_dump(data, sort_keys=False, allow_unicode=True))
@@ -52,6 +73,9 @@ class RecipeEditor(QWidget):
         from .paths import protected_destination
         if protected_destination(target,backend_python=self.backend_python) or ('docs' in target.parts and 'evidence' in target.parts and target.exists()):
             raise ValueError('보존 자료입니다. 다른 이름으로 저장하세요')
+        if target == self.path and self.saved_sha256 and target.exists():
+            if hashlib.sha256(target.read_bytes()).hexdigest() != self.saved_sha256:
+                raise ValueError('Recipe가 변경되었습니다. 파일을 다시 불러오거나 다른 이름으로 저장하세요.')
         target.parent.mkdir(parents=True,exist_ok=True)
         file=QSaveFile(str(target))
         if not file.open(QIODevice.OpenModeFlag.WriteOnly):
@@ -63,6 +87,7 @@ class RecipeEditor(QWidget):
             raise OSError(reason)
         if not file.commit():
             raise OSError(file.errorString())
+        self.saved_sha256 = hashlib.sha256(content).hexdigest()
         self.path=target;self.dirty=False;self.state='저장됨';self.label.setText('저장됨 · '+target.name);self.changed.emit()
 
 

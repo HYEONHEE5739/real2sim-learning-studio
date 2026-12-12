@@ -113,7 +113,41 @@ for stage in ('annotation','datagen','train','simulation_evaluation','offline_va
 assert not any(name in sys.modules for name in ('torch','mujoco','isaaclab','lerobot','serial'))
 ''',tmp_path)
 
-def test_real_eval_mode_selection_requires_start_confirmation(tmp_path):
+def test_real_eval_duration_survives_input_watch_until_edit_finishes(tmp_path):
+    qt('''
+import sys
+from pathlib import Path
+from PyQt6.QtCore import Qt
+from PyQt6.QtTest import QTest
+from PyQt6.QtWidgets import QApplication, QComboBox
+from robot_learning_workbench.ui.jobs import BackendJob
+from robot_learning_workbench.ui.pipeline_settings import PipelineSettings
+
+app = QApplication([])
+BackendJob.start = lambda *args, **kwargs: None
+settings = PipelineSettings('real_evaluation', sys.executable, Path(sys.argv[1]), QComboBox())
+settings.show()
+settings.activateWindow()
+field = settings.duration
+field.setFocus()
+app.processEvents()
+assert field.hasFocus()
+field.selectAll()
+QTest.keyClicks(field, '5.5')
+settings.input_watch.timeout.emit()
+assert field.text() == '5.5'
+assert settings.editor.data()['execution']['duration_s'] == 20.0
+QTest.keyClick(field, Qt.Key.Key_Return)
+assert settings.editor.data()['execution']['duration_s'] == 5.5
+field.selectAll()
+QTest.keyClicks(field, '0')
+QTest.keyClick(field, Qt.Key.Key_Return)
+assert field.text() == '5.5'
+assert settings.editor.data()['execution']['duration_s'] == 5.5
+''', tmp_path)
+
+@pytest.mark.parametrize('choice', ['yes', 'no', 'changed'])
+def test_real_eval_mode_selection_requires_start_confirmation(tmp_path, choice):
     qt('''
 import json,sys
 from pathlib import Path
@@ -136,30 +170,45 @@ data=p.editor.data();p.settings.validate_stage(data);p.sync_execution(data)
 assert data['execution']['enable_motion'] is True
 path=Path(sys.argv[1])/'eval.yaml'
 path.write_text(p.editor.text.toPlainText());p.editor.load(path)
-p.ready={'recipe_sha256':'a','prepared_sha256':'b'}
+p.ready={'recipe_sha256':p.editor.saved_sha256,'prepared_sha256':'b'}
 messages=[];requests=[]
 p.job.start=lambda *args,**kw:requests.append((args,kw))
-QMessageBox.question=lambda *args: (messages.append(args[2]) or QMessageBox.StandardButton.No)
+choice=CHOICE
+def confirm(*args):
+    messages.append(args[2])
+    p.poll()  # A modal dialog can re-enter the event loop.
+    if choice == 'changed':
+        path.write_bytes(path.read_bytes()+b'# external change')
+    return QMessageBox.StandardButton.No if choice == 'no' else QMessageBox.StandardButton.Yes
+QMessageBox.question=confirm
 p.start_run()
-assert not requests and '0.5 rad/s' in messages[0] and '비상 정지' in messages[0]
-QMessageBox.question=lambda *args: QMessageBox.StandardButton.Yes
-p.start_run()
-assert requests[0][0]==('start',)
+assert requests[0][0]==('start',) and not messages
 run=Path(sys.argv[1])/'run1';run.mkdir();(run/'commands').mkdir()
 (run/'run.json').write_text(json.dumps(dict(run_id='run1',request_id='request1',stage='real_evaluation',status='running',phase='running')))
 p.job_finished({'ok':True,'result':dict(run_id='run1',request_id='request1',run_dir=str(run),output_path=str(run/'out'))})
 from robot_learning_workbench.ipc import command_rows
+p.poll()
+assert not messages and not command_rows(run)
+record=json.loads((run/'run.json').read_text())
+record['progress']={'policy_approval_target':'ready-after-warmup'}
+(run/'run.json').write_text(json.dumps(record))
+p.poll()
+assert len(messages)==1 and '0.5 rad/s' in messages[0] and '비상 정지' in messages[0]
 command=command_rows(run)[0]['payload']
-assert command['kind']=='policy_approve'
-assert command['payload']==dict(workspace_clear=True,emergency_stop_ready=True)
+if choice == 'yes':
+    assert command['episode_id']=='ready-after-warmup'
+    assert command['kind']=='policy_approve'
+    assert command['payload']==dict(workspace_clear=True,emergency_stop_ready=True)
+else:
+    assert command['kind']=='cancel'
 heartbeat = run/'session-heartbeat.json'
 before = json.loads(heartbeat.read_text())['timestamp_ns']
 p._last_heartbeat -= 500_000_000
 p.poll()
 assert json.loads(heartbeat.read_text())['timestamp_ns'] > before
-assert len(command_rows(run)) == 1
+assert len(command_rows(run)) == 1 and len(messages)==1
 p.timer.stop();p.close()
-''',tmp_path)
+'''.replace('CHOICE',repr(choice)),tmp_path)
 
 def test_load_apply_and_prepare_identity_do_not_start_or_overwrite_input(tmp_path):
     qt('''
@@ -190,6 +239,7 @@ assert target.read_text().count('# Annotation 사용 안내')==1
 assert '# keep my task note' in target.read_text()
 assert Path(saved['inputs']['dataset'])==root/'source'and Path(saved['output']['directory'])==root/'annotation'
 assert r.read_bytes()==original and not p.editor.dirty and p.busy
+assert p.editor.saved_sha256 == hashlib.sha256(target.read_bytes()).hexdigest()
 p.cancel_run();p.job_finished({'ok':True,'result':{'runnable':True,'state':'runtime_ready','reason':'late','recipe_sha256':hashlib.sha256(target.read_bytes()).hexdigest(),'prepared_sha256':'late'}})
 assert p.ready is None and not p.busy and all(op=='prepare'for op,_ in requests)
 p.settings.restore_run_script(target.read_bytes(),target.parent,target)
@@ -197,6 +247,71 @@ assert p.editor.text.toPlainText().count('# Annotation 사용 안내')==1
 assert '# keep my task note' in p.editor.text.toPlainText()
 p.timer.stop();p.close()
 ''',tmp_path)
+
+def test_external_recipe_replacement_requires_reload_even_after_retry(tmp_path):
+    qt(r'''
+import hashlib, sys, yaml
+from pathlib import Path
+from PyQt6.QtWidgets import QApplication, QMessageBox
+from robot_learning_workbench.ui.workflow import WorkflowPage
+
+app = QApplication([])
+page = WorkflowPage('hub_upload', '/no/worker', 'modules')
+path = Path(sys.argv[1]) / 'upload.yaml'
+data = page.editor.data()
+data['inputs'].update(artifact='dataset', repo_id='owner/first', revision='main')
+data['execution'].update(parent_commit='a'*40, confirm_upload=True)
+first = b'\xef\xbb\xbf' + yaml.safe_dump(data, line_break='\r\n').encode()
+second = first.replace(b'owner/first', b'owner/second')
+calls, prompts = [], []
+page.job.start = lambda operation, **kwargs: calls.append(operation)
+QMessageBox.question = lambda *args: prompts.append(args[2]) or QMessageBox.StandardButton.No
+def complete(raw):
+    page.job_finished(dict(ok=True, result=dict(runnable=True, state='runtime_ready',
+        recipe_sha256=hashlib.sha256(raw).hexdigest(), prepared_sha256='plan', upload_files=['meta/info.json'])))
+
+path.write_bytes(first)
+page.settings.load_script(path)
+shown = page.editor.text.toPlainText()
+assert shown.startswith('# Hub 업로드') and 'owner/first' in shown
+assert page.editor.saved_sha256 == hashlib.sha256(first).hexdigest()
+path.write_bytes(second)
+complete(second)  # Backend and disk agree, the editor does not.
+assert page.ready is None
+page.start_run()
+page.start_run()
+assert calls == ['prepare'] and not prompts
+assert page.editor.text.toPlainText() == shown and path.read_bytes() == second
+
+page.settings.load_script(path)
+complete(second)
+assert page.ready
+path.write_bytes(first)
+page.start_run()
+page.start_run()
+assert page.ready is None and calls == ['prepare', 'prepare'] and not prompts
+page.settings.load_script(path)
+complete(first)
+def replace_during_confirmation(*args):
+    prompts.append(args[2])
+    path.write_bytes(second)
+    return QMessageBox.StandardButton.Yes
+QMessageBox.question = replace_during_confirmation
+page.start_run()
+assert len(prompts) == 1 and 'owner/first' in prompts[0]
+assert '브랜치 main' in prompts[0] and '비공개' in prompts[0] and 'meta/info.json' in prompts[0]
+assert page.ready is None and 'start' not in calls
+assert page.editor.text.toPlainText() == shown and path.read_bytes() == second
+try:
+    page.editor.save()
+except ValueError as exc:
+    assert '변경' in str(exc)
+else:
+    raise AssertionError('External edits must survive a stale save')
+assert path.read_bytes() == second
+page.timer.stop()
+page.close()
+''', tmp_path)
 
 def test_hub_actions_discard_stale_resolve_and_upload_requires_click_confirmation(tmp_path):
     qt('''
@@ -757,6 +872,15 @@ for name,header in (('legacy',old_guide),('plain',''),('current',SOURCE_RECIPE_G
     assert displayed.count('# Source Demo 사용 안내')==1
     assert page.editor.data()==yaml.safe_load(original)
     assert not page.editor.dirty and path.read_text()==original
+page.busy=False
+page.ready={'recipe_sha256':page.editor.saved_sha256}
+requests=[]
+page.client.start_prepared=lambda *a:requests.append('start')
+page.job.start=lambda *a,**kw:requests.append('prepare')
+path.write_text(original+'# external change\\n')
+page.start_run()
+page.start_run()
+assert not requests and page.ready is None
 page.timer.stop();page.close()
 ''',tmp_path)
 
@@ -1028,7 +1152,7 @@ from robot_learning_workbench.ui.workflow import WorkflowPage
 app=QApplication([]);root=Path(sys.argv[1]);p=WorkflowPage('offline_validation','/no/worker','modules');p.timer.stop()
 folder=root/'old';folder.mkdir();(folder/'run.json').write_text(json.dumps(dict(status='completed',phase='terminal',request_id='old-request')))
 p.handle={'run_id':'old','request_id':'old-request','run_dir':str(folder),'output_path':str(root/'old-output')}
-script=root/'r.yaml';script.write_text(yaml.safe_dump(p.editor.data()));p.editor.load(script);p.ready={'recipe_sha256':'sha','prepared_sha256':'plan'}
+script=root/'r.yaml';script.write_text(yaml.safe_dump(p.editor.data()));p.editor.load(script);p.ready={'recipe_sha256':p.editor.saved_sha256,'prepared_sha256':'plan'}
 requests=[];p.job.start=lambda op,**kw:requests.append((op,kw));p.start_run()
 assert p.handle is None and p.operation=='start'and p.active()and requests[-1][0]=='start'
 p.cancel_run();p.job_finished({'ok':False,'error':{'message':'controlled start failure'}});p.close()
@@ -1169,6 +1293,10 @@ text = display(hardware)
 assert '정책 동작 없음' in text and '100ms 이상 2회' in text and '폐기 1회' in text, text
 assert '112.5ms' in text and '62.0ms' in text and '150ms' in text
 assert '구동 미검증' in display(dict(status='HARDWARE_READ_VERIFIED', drive_checks_not_run=['activation']))
+text = display(dict(status='FAILED', error='Policy timeout', failure_diagnostic=dict(stage='L06'),
+                    motion_stop=dict(state='unknown'), stop_diagnostic=dict(stage='S03', error='no readback')))
+assert '실행 오류 · error · Policy timeout' in text and 'L06' in text
+assert '정지 확인 · stop_diagnostic' in text and 'S03' in text and 'no readback' in text
 page.close()
 ''',tmp_path)
 
@@ -1196,6 +1324,31 @@ page.show_round({**progress, 'real_eval_state':'recording'}, True)
 assert page.round_retry.isEnabled() and '저장' in page.round_next.text()
 page.show_round({**progress, 'real_eval_state':'saving'}, True)
 assert not page.round_next.isEnabled() and not page.round_retry.isEnabled()
+sent = []
+page.send_round_command = sent.append
+page.execution = {'mode': 'execute'}
+page.handle = {'run_id':'reopened'}
+page.ready = None
+page.show_round({**progress, 'real_eval_state':'waiting'}, True)
+page.advance_round()
+assert not sent and '승인' in page.progress_text.text()
+assert not page.round_next.isEnabled()
+page.ready = {'recipe_sha256': 'ready'}
+page._supervised_run = 'reopened'
+page.verify_recipe = lambda *args: False
+page.advance_round()
+assert not sent
+page.verify_recipe = lambda *args: True
+page.show_round({**progress, 'real_eval_state':'waiting'}, True)
+page.advance_round()
+assert sent == ['resume']
+from PyQt6.QtWidgets import QMessageBox
+QMessageBox.question = lambda *args: QMessageBox.StandardButton.Yes
+approval = dict(progress, real_eval_state='approval', attempt_id='attempt2', target='approval-fresh')
+page.show_round(approval, True)
+assert sent == ['resume', 'policy_approve'] and page.round_target == 'approval-fresh'
+page.show_round(approval, True)
+assert sent == ['resume', 'policy_approve']
 """, tmp_path)
 
 
