@@ -41,9 +41,10 @@ def test_dataloader_inspector_checks_official_episode_padding(tmp_path):
 
 @pytest.fixture
 def training_data(tmp_path):
-    from test_dataset_publication import lerobot_dataset_source as source
+    from test_dataset_publication import lerobot_dataset_source as source, _three_frame_video
     from robot_learning_workbench.data.lerobot import materialize
-    return materialize(source(tmp_path),tmp_path/'dataset',task='pick red cube')
+    return materialize(source(tmp_path, media={'side': _three_frame_video(tmp_path)}),
+                       tmp_path/'dataset',task='pick red cube')
 
 def _ui_config(dataset,output):
     cfg=execute({'operation':'training_config','arguments':{
@@ -168,6 +169,137 @@ def test_training_rejects_held_out_episodes(tmp_path, training_data, monkeypatch
     monkeypatch.setattr(train, 'load_catalog', lambda path: held)
     with pytest.raises(native.DataError, match='val/test'):
         training_command(plan)
+
+
+@pytest.mark.parametrize('route', ['studio', 'command', 'cli', 'frozen'])
+def test_act_requires_images_or_environment_state_before_training(tmp_path, route, capsys):
+    from robot_learning_workbench import cli
+    from robot_learning_workbench.learning import train
+    from robot_learning_workbench.data.lerobot import materialize
+    from test_dataset_publication import lerobot_dataset_source
+
+    dataset = materialize(lerobot_dataset_source(tmp_path), tmp_path/'data', task='pick')
+    cfg = _ui_config(dataset, tmp_path/'out')
+    plan = _plan(tmp_path, cfg)
+    if route == 'cli':
+        assert cli.main(['prepare', str(tmp_path/'recipe.yaml')]) == 2
+        assert 'environment state' in capsys.readouterr().err
+    else:
+        call = {'studio':train.training_preflight, 'command':training_command,
+                'frozen':lambda _: train._training_config(cfg, features=True)}[route]
+        with pytest.raises(native.DataError, match='environment state'):
+            call(plan)
+    assert not plan.output_path.exists()
+
+
+def test_act_metadata_can_supply_environment_state_without_a_camera(tmp_path):
+    from robot_learning_workbench.learning import train
+    from robot_learning_workbench.data.lerobot import materialize
+    from test_dataset_publication import lerobot_dataset_source
+
+    dataset = materialize(lerobot_dataset_source(tmp_path), tmp_path/'data', task='pick')
+    info = native.read_json(dataset/'meta/info.json')
+    info['features']['observation.environment_state'] = dict(dtype='float32', shape=[3], names=None)
+    native.atomic_json(dataset/'meta/info.json', info)
+    cfg = _ui_config(dataset, tmp_path/'out')
+    assert train.training_preflight(_plan(tmp_path, cfg))['status'] in ('pass', 'warning')
+    cfg['policy']['input_features'] = {'observation.state':dict(type='STATE', shape=[6])}
+    with pytest.raises(native.DataError, match='environment state'):
+        training_command(_plan(tmp_path, cfg))
+
+
+@pytest.mark.parametrize('view', [True, False])
+def test_smolvla_padding_views_do_not_replace_a_recorded_camera(tmp_path, view):
+    from robot_learning_workbench.data.lerobot import materialize
+    from test_dataset_publication import lerobot_dataset_source, _three_frame_video
+
+    source = lerobot_dataset_source(tmp_path, media={'side': _three_frame_video(tmp_path)} if view else None)
+    dataset = materialize(source, tmp_path/'data', task='pick')
+    cfg = _ui_config(dataset, tmp_path/'out')
+    vlm = tmp_path/'local-config'
+    vlm.mkdir()
+    (vlm/'config.json').write_text('{}')
+    cfg['policy'] = dict(type='smolvla', device='cpu', push_to_hub=False,
+                         vlm_model_name=str(vlm), empty_cameras=1)
+    plan = _plan(tmp_path, cfg)
+    if view:
+        assert training_command(plan)[1] == cfg
+    else:
+        with pytest.raises(native.DataError, match='SmolVLA'):
+            training_command(plan)
+
+
+@pytest.mark.parametrize('case', ['identity', 'removed', 'mapped', 'missing_stats', 'wrong_stats', 'imagenet_source',
+                                  'collision', 'processor', 'shape', 'scratch', 'no_normalization', 'role_swap'])
+def test_training_uses_actual_processor_camera_keys_and_stats(tmp_path, monkeypatch, case):
+    from lerobot.datasets.utils import load_stats
+    from lerobot.policies.factory import make_pre_post_processors
+    from lerobot.processor.rename_processor import RenameObservationsProcessorStep
+    from robot_learning_workbench.data.lerobot import materialize
+    from test_dataset_publication import lerobot_dataset_source, _three_frame_video
+
+    name = 'side' if case in ('identity', 'removed', 'collision') else 'front'
+    if case == 'role_swap':
+        name = 'wrist'
+    raw = 'observation.images.' + name
+    source = lerobot_dataset_source(tmp_path, media={name: _three_frame_video(tmp_path)})
+    dataset = materialize(source, tmp_path/'camera-data', task='pick')
+    if case != 'role_swap':
+        (dataset/'workbench.json').unlink()  # External dataset without Workbench camera provenance.
+    cfg = _ui_config(dataset, tmp_path/'fine')
+    side, front = 'observation.images.side', 'observation.images.front'
+    cfg['policy']['input_features'] = {
+        'observation.state':dict(type='STATE', shape=[6]),
+        side:dict(type='VISUAL', shape=[3,64,48] if case == 'shape' else [3,48,64])}
+    cfg['policy']['output_features'] = {'action':dict(type='ACTION', shape=[6])}
+    cfg['dataset']['use_imagenet_stats'] = case == 'imagenet_source'
+    cfg['rename_map'] = {raw: {'removed':front, 'collision':'observation.state'}.get(case, side)}
+    if case == 'no_normalization':
+        cfg['policy']['normalization_mapping']['VISUAL'] = 'IDENTITY'
+    if case == 'scratch':
+        with pytest.raises(native.DataError, match=side):
+            training_command(_plan(tmp_path, cfg))
+        return
+    parsed = _official_validate(cfg, tmp_path/'input/train_config.json', monkeypatch)
+    folder = _tiny_checkpoint(tmp_path/'base', parsed)/'pretrained_model'
+    pre, post = make_pre_post_processors(parsed.policy)
+    if case != 'processor':
+        pre.save_pretrained(folder)
+    post.save_pretrained(folder)
+    cfg['policy']['pretrained_path'] = str(folder)
+    stats = native.read_json(dataset/'meta/stats.json')
+    if raw != side and case not in ('missing_stats', 'no_normalization'):
+        stats[side] = copy.deepcopy(stats[raw])
+        if case == 'wrong_stats':
+            stats[side]['mean'] = [[[-1.]]] * 3
+        if case == 'imagenet_source':
+            from lerobot.datasets.factory import IMAGENET_STATS
+            del stats[raw]
+            stats[side].update(IMAGENET_STATS)
+        native.atomic_json(dataset/'meta/stats.json', stats)
+    plan = _plan(tmp_path, cfg, mode='finetune', policy=folder)
+    mapped = RenameObservationsProcessorStep(rename_map=cfg['rename_map']).observation({raw:1})
+    if case in ('identity', 'mapped', 'no_normalization'):
+        assert mapped == {side:1}
+        assert training_command(plan)[1] == cfg
+        # Exercise the actual 0.4.1 overrides with a CPU batch, without creating a policy.
+        processor, _ = make_pre_post_processors(
+            policy_cfg=parsed.policy, pretrained_path=str(folder), preprocessor_overrides={
+                'device_processor': {'device':'cpu'},
+                'rename_observations_processor': {'rename_map':cfg['rename_map']},
+                'normalizer_processor': {'stats':load_stats(dataset),
+                    'features':{**parsed.policy.input_features, **parsed.policy.output_features},
+                    'norm_map':parsed.policy.normalization_mapping}})
+        batch = processor({raw:torch.zeros(1,3,48,64), 'observation.state':torch.zeros(1,6)})
+        assert front not in batch and batch[side].shape == (1,3,48,64)
+        assert torch.isfinite(batch[side]).all()
+        assert (batch[side].count_nonzero().item() == 0) == (case == 'no_normalization')
+    else:
+        expected = dict(removed=side, collision='rename_map', processor='processor', shape=side, role_swap='rename_map',
+                        missing_stats='stats', wrong_stats='stats', imagenet_source='stats')
+        with pytest.raises(native.DataError, match=expected[case]):
+            training_command(plan)
+    assert not plan.output_path.exists()
 
 
 def test_preflight_compares_official_shapes_cameras_and_time_before_freezing(tmp_path, monkeypatch):

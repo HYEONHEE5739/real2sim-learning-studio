@@ -134,7 +134,7 @@ class DatasetMixDialog(QDialog):
         self.base_dir = self.workspace = Path(workspace).resolve()
         self.loaded = {}
         self.saved_path = self.saved_content = None
-        self.job = self.plan = self.published = None
+        self.job = self.plan = self.published = self.publication = None
         self.publishing = False
         self.setWindowTitle('학습 데이터 혼합')
         self.resize(1100, 650)
@@ -220,7 +220,7 @@ class DatasetMixDialog(QDialog):
         if self.job:
             job, self.job = self.job, None
             job.retire()
-        self.plan = self.published = None
+        self.plan = self.published = self.publication = None
         self.publish_button.setEnabled(False)
         self.train_button.setEnabled(False)
         self.preview_button.setEnabled(True)
@@ -407,6 +407,7 @@ class DatasetMixDialog(QDialog):
                 raise ValueError(reply.get('error', {}).get('message', '혼합 실패'))
             result = reply['result']
             if published:
+                self.publication = result['publication']
                 self.published = result['output']
                 self.status.setText('발행 완료 · ' + self.published)
                 self.train_button.setEnabled(True)

@@ -15,7 +15,7 @@ from .view import update_scene_revisions
 from .theme import RECIPE_PANEL_STYLE
 from ..recipe_editing import declared_scene_selection
 from ..recipe import STAGE_SPECS, TRAIN_MODEL_INPUT, policy_model_path
-from ..recipe_inputs import bind_result_inputs
+from ..recipe_inputs import bind_result_inputs, mixed_dataset_selection
 
 
 SELECTORS = {
@@ -445,10 +445,13 @@ class PipelineSettings(RecipeSettingsPanel):
             except (ValueError, AttributeError, yaml.YAMLError) as error:
                 self.error.emit('YAML을 먼저 수정하세요: '+str(error))
 
-    def set_inputs(self,values):
+    def set_inputs(self,values,*,publication=None):
         def edit(data):
             data.setdefault('inputs',{}).update(values)
             bind_result_inputs(data, self.base(), selected=values)
+            if publication is not None:
+                mixed_dataset_selection(values['dataset'], expected=publication,
+                                        bound=data.get('input_identities', {}).get('dataset', {}))
         self.update(edit)
 
     def base(self):return self.editor.path.parent if self.editor.path else self.directory

@@ -887,7 +887,7 @@ def test_empty_remote_repository_is_explicitly_blocked_instead_of_typeerror(monk
 
 ROOT=Path(__file__).resolve().parents[2]
 
-def lerobot_dataset_source(tmp_path,name='source',engine='mujoco',dtype='float64',episode_metadata=None):
+def lerobot_dataset_source(tmp_path,name='source',engine='mujoco',dtype='float64',episode_metadata=None,media=None):
     import torch
     # Declared synthetic numerical fixture, not a physical robot/simulation trial.
     meta=json.loads((ROOT/'docs/evidence/l03-lerobot/input-contracts.json').read_text())[engine]['execution']
@@ -898,7 +898,7 @@ def lerobot_dataset_source(tmp_path,name='source',engine='mujoco',dtype='float64
             e.data={'actions':torch.zeros((3,7),dtype=torch.float64),'obs':{'policy':{'joint_pos':torch.from_numpy(q)},'timestamp':torch.arange(3,dtype=torch.float64).reshape(-1,1)/30},'joint_targets':torch.from_numpy(q.astype('float64')+.25),'states':{'joint_pos':torch.from_numpy(q+10)},'ik':{'applied_joint_rad':torch.from_numpy(q+.5)}}
             metadata = episode_metadata if episode_metadata is not None else {
                 'source_lineage': {'dataset': {'dataset_id': f'fixture-{name}'}, 'episode_id': f'source-{i}'}}
-            e.success=True;seg.write_episode(e,episode_id='ep'+str(i),metadata=metadata)
+            e.success=True;seg.write_episode(e,episode_id='ep'+str(i),metadata=metadata,media=media)
         seg.commit()
     return n.load_catalog(run.root)
 
@@ -1344,7 +1344,7 @@ def test_task_distribution_survives_lerobot_conversion_without_native_file_acces
 
 VALIDATION_EPISODE_LINEAGE_ROOT=Path(__file__).resolve().parents[2]
 
-def _write_native(path,execution,*,metadata=None):
+def _write_native(path,execution,*,metadata=None,media=None):
     import torch
     with native.NativeRun(path,copy.deepcopy(execution))as owner:
         for number in range(2):
@@ -1355,7 +1355,7 @@ def _write_native(path,execution,*,metadata=None):
                 'obs':{'policy':{'joint_pos':q},'timestamp':torch.arange(3,dtype=torch.float64).reshape(-1,1)/30},
                 'joint_targets':q+.25}
             episode.success=True;identifier='ep'+str(number)
-            segment.write_episode(episode,episode_id=identifier,metadata=metadata)
+            segment.write_episode(episode,episode_id=identifier,metadata=metadata,media=media)
             segment.record_attempt(claim,status='success',episode_id=identifier);segment.commit()
     return native.load_catalog(path)
 
@@ -1365,12 +1365,13 @@ def lineage_data(tmp_path_factory):
     execution=json.loads((VALIDATION_EPISODE_LINEAGE_ROOT/'docs/evidence/l03-lerobot/input-contracts.json').read_text())['mujoco']['execution']
     execution.update(stage='source',partition='unpartitioned',rng_policy='source_base_seed_plus_attempt_minus_one',episodes=2)
     execution['model_sha256']=execution['urdf_sha256']
-    original=_write_native(root/'original',execution)
+    media = {'side': _three_frame_video(root)}
+    original=_write_native(root/'original',execution,media=media)
     original_files={path:native.file_sha256(path)for path in original.root.rglob('*')if path.is_file()}
     with native.resume_to(original.root,root/'resume-hardlink',execution):pass
     with native.resume_to(original.root,root/'resume-copy',execution,independent=True):pass
     hardlink=native.load_catalog(root/'resume-hardlink');copied=native.load_catalog(root/'resume-copy')
-    independent=_write_native(root/'independent',execution)
+    independent=_write_native(root/'independent',execution,media=media)
     def export(label,catalog,episode='ep0',window=None):
         view=curation.save_curation(root/(label+'.json'),catalog,order=[episode],
             frame_ranges={}if window is None else{episode:window})
@@ -1519,7 +1520,8 @@ def test_new_episode_after_resume_is_independent_in_canonical_run_selections(tmp
         episode=native.native_api()[0]();q=torch.zeros((3,6),dtype=torch.float64)
         episode.data={'actions':torch.zeros((3,7),dtype=torch.float64),'joint_targets':q+.5,
             'obs':{'policy':{'joint_pos':q},'timestamp':torch.arange(3,dtype=torch.float64).reshape(-1,1)/30}}
-        episode.success=True;segment.write_episode(episode,episode_id='new-ep')
+        episode.success=True
+        segment.write_episode(episode, episode_id='new-ep', media={'side': _three_frame_video(tmp_path)})
         segment.record_attempt(claim,status='success',episode_id='new-ep');segment.commit()
     canonical=native.load_catalog(owner.root)
     assert len(canonical.episodes)==3
@@ -1587,12 +1589,17 @@ def test_mix_plans_original_episodes_and_keeps_contiguous_segments():
         plan_mix(spec, dict(candidates, base=candidates['base'][:1]))
 
 
-def _mix_fixture(root, *, target_feedback=None):
+def _three_frame_video(root):
     video = root / 'video.mp4'
     writer = AsyncVideoWriter(video, width=64, height=48)
     for value in (40, 80, 120):
         writer.write(np.full((48, 64, 3), value, np.uint8))
     writer.close()
+    return video
+
+
+def _mix_fixture(root, *, target_feedback=None):
+    video = _three_frame_video(root)
     settings = labelled_execution(TASK)
     if target_feedback is not None:
         settings.update(stage='datagen', target_feedback=target_feedback)
@@ -1625,6 +1632,58 @@ def test_mix_preview_pins_selected_data_and_destination(tmp_path):
         l.materialize_mix(spec, expected_plan=preview)
     assert not (tmp_path / 'mixed').exists()
     assert not (tmp_path / 'mixed.staging').exists()
+
+
+@pytest.mark.parametrize('curated', [False, True])
+@pytest.mark.parametrize('change', ['none', 'before', 'during'])
+def test_mix_pins_multitask_mapping_from_selected_official_origin(tmp_path, curated, change):
+    import pandas as pd
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from lerobot.datasets.lerobot_dataset import LeRobotDataset
+
+    spec = _mix_fixture(tmp_path)
+    source = spec['sources'][0]
+    root = l.materialize(source['dataset'], tmp_path/'official')
+    tasks_path = root/'meta/tasks.parquet'
+    tasks = pd.DataFrame({'task_index': [0, 1]}, index=['pick', 'place'])
+    tasks.to_parquet(tasks_path)
+    info_path = root/'meta/info.json'
+    n.atomic_json(info_path, dict(n.read_json(info_path), total_tasks=2))
+    for directory, key, values in [('data', 'task_index', [0, 1, 0]),
+                                   ('meta/episodes', 'tasks', [['pick', 'place']])]:
+        path, = (root/directory).rglob('*.parquet')
+        table = pq.read_table(path)
+        field = table.schema.field(key)
+        pq.write_table(table.set_column(table.schema.get_field_index(key), field,
+                                        pa.array(values, type=field.type)), path)
+    identity = n.load_catalog(root).identity
+    view = curation.save_curation(tmp_path/'view.json', root, frame_ranges={'demo': (1, 3)}) if curated else None
+    source['dataset'] = str(view.root if curated else root)
+    preview = l.materialize_mix(spec, dry_run=True)
+    if change == 'none':
+        output = l.materialize_mix(spec, expected_plan=preview)
+        dataset = LeRobotDataset('workbench/native', root=output, video_backend='pyav')
+        expected = ['place', 'pick'] if curated else ['pick', 'place', 'pick']
+        assert [dataset[i]['task'] for i in range(len(dataset))] == expected
+        return
+
+    staging = tmp_path/'mixed.staging'
+    changed = False
+
+    def swap_tasks():
+        nonlocal changed
+        if not changed and (change == 'before' or staging.exists()):
+            tasks.index = ['place', 'pick']
+            tasks.to_parquet(tasks_path)
+            changed = True
+
+    swap_tasks()
+    with pytest.raises(n.DataError) as exc:
+        l.materialize_mix(spec, expected_plan=preview, checkpoint=swap_tasks)
+    assert changed and exc.value.code == 'INPUT_CHANGED'
+    assert n.load_catalog(root).identity == identity
+    assert not (tmp_path/'mixed').exists() and not staging.exists()
 
 
 def test_mix_cancel_during_write_and_retry_exact_preview(tmp_path):

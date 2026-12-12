@@ -175,7 +175,13 @@ def main(argv=None):
         if args.command=='validate':
             doc=read_recipe(args.recipe,expected_stage=args.stage);result={'recipe_sha256':doc.sha256,'stage':doc.spec.stage,'status':'syntax_valid'}
         else:
-            with contextlib.redirect_stdout(sys.stderr):plan=prepare(args.recipe,stage=args.stage,task_modules=args.task_modules)
+            with contextlib.redirect_stdout(sys.stderr):
+                plan=prepare(args.recipe,stage=args.stage,task_modules=args.task_modules)
+                # Generic artifacts retain deferred checks. A resolved official dataset
+                # has enough local metadata to check the trainer's input contract now.
+                if plan.stage == 'train' and plan.resolved_inputs['dataset']['kind'] == 'lerobot_dataset':
+                    from .learning.train import training_command
+                    training_command(plan)
             result=plan.summary();result['status']='prepared';result['prepared_sha256']=plan.sha256
         print(json.dumps(result,ensure_ascii=False));return 0
     except FileNotFoundError as exc:

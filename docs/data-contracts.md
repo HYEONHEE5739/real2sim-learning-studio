@@ -451,7 +451,11 @@ DataGen의 IK 진단에는 고정 알고리즘/정책 identity, 파라미터, �
 
 **학습 데이터 혼합**은 `schema_version: 1`, `kind: lerobot_mix`, `sampling.unit: source_episode`를 쓴다. 고정 수량은 소스별 `count`, 상대 가중치는 소스별 `weight`와 `sampling.total`로 지정한다. Studio의 발행 요청은 미리보기 계획과 재계산한 계획을 대조한다. 소스 경로와 신원, 선택 데이터와 영상 지문, 참고 평가, Recipe와 구간, 출력 위치가 달라지면 다시 미리 봐야 한다. 배정량 0인 소스의 피드백을 자동으로 물려받지 않는다.
 
-**모델 학습**의 준비 검사는 로컬 메타데이터와 정책 설정으로 키·형상·시간 창·제어 계약·분할·기기를 확인한다. 정책이 입력을 명시하고 별도 매핑이 없을 때 LeRobot 0.4.1이 거부하는 추가 카메라는 혼합에서 제외한다. 외부 입력의 제어 이력이 없으면 확인 필요로 표시한다. 준비 중에는 학습 입력 동결이나 모델 다운로드를 하지 않는다. 실제 실행에서 저장된 입력과 봉인을 다시 검증한다.
+LeRobot 원본에서는 프레임의 `task_index`와 문장을 연결하는 `meta/tasks.parquet`도 혼합 입력 지문에 포함한다. 선별본도 실제 원본의 표를 확인한다. 기존 Dataset ID는 유지한다. 발행한 폴더를 Studio가 학습으로 넘길 때는 디렉터리 세대와 발행 메타데이터를 대조한다. Recipe에는 기존 `input_identities.dataset`에 ID와 SHA를 남긴다. 이 SHA는 `meta/`와 혼합 계획을 담은 `workbench.json`을 포함한다.
+
+**모델 학습**의 준비 검사는 로컬 메타데이터와 정책 설정으로 키·형상·시간 창·제어 계약·분할을 확인한다. Studio는 기기도 확인한다. 명시된 입력 또는 원본에서 추론한 입력에 LeRobot 0.4.1의 정책별 `validate_features()`를 적용한다. ACT는 관절 `observation.state` 외에 영상 한 뷰 이상이나 `observation.environment_state`가 필요하다. 외부 입력의 제어 이력이 없으면 확인 필요로 표시한다. 준비 중에는 학습 입력 동결이나 모델 다운로드를 하지 않는다. 실제 실행에서 저장된 입력과 봉인을 다시 검증한다.
+
+Scratch에서는 `rename_map`을 적어도 관측 키가 바뀌지 않는다. Fine-tune과 Resume은 저장된 전처리기를 읽는다. 예를 들어 외부 데이터의 Front를 Side로 쓸 때 모델 입력은 Side로 선언하고 Front 원본의 형상·주기와 실제 시점이 맞는지 확인한다. 키 충돌, 필수 입력 누락, Workbench에 명시된 Side와 Wrist의 맞교환은 차단한다. 이 버전의 학습기는 관측만 변환하고 통계 키는 그대로 전달하므로 정규화가 필요한 입력은 대상 키에도 원본과 맞는 유효한 통계가 있어야 한다. SmolVLA가 채우는 빈 카메라 슬롯은 파일로 요구하지 않는다. 실제로 읽을 영상은 최소 한 뷰가 필요하다.
 
 **실패 구역의 출처**는 Datagen의 선택 필드 `execution.target_feedback`에 저장된다. `evaluations`는 기준 평가 및 재개 원본의 ID·SHA이고 `partial`은 이력이 불완전한 경우를 표시한다. `label_version`, `object_id`, `frame`, `cell: [y, x]`와 실제 배치 범위·seed를 함께 추적한다. 두 번째 구역 초안에서 이전 초안을 재사용하면 `regions`에 각 구역의 `evaluation_ids`와 라벨 버전·물체·좌표계·셀을 보존한다. 마지막 구역이 현재 배치다. 이전 단일 구역 형식도 읽는다. 동일한 평가 ID·SHA는 한 번만 기록하며, 같은 ID에 서로 다른 SHA가 있으면 중단한다. 어느 한쪽이라도 이력이 불완전하면 합친 이력도 불완전하다. 발행·선별·혼합 시 `target_sources`는 선택된 원본별로, 명시한 공통 출처는 `shared_feedback`으로 전달된다. 평가를 참고한 구역을 학습한 모델과 그 평가의 비교는 양방향 모두 `feedback_retest`이며 개선폭은 `null`이다.
 

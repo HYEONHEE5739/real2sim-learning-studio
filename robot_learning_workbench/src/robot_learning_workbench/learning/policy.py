@@ -56,7 +56,7 @@ def fork_policy_bundle(bundle):
     return replica, deepcopy(pre), deepcopy(post), record, contract
 
 
-def _training_config(config,*,config_path=None,validate=True,features=False):
+def _training_config(config,*,config_path=None,validate=True,features=False,dataset_features=None):
     """Official0.4.1 config semantics, without constructing a Policy/Trainer.
 
     validate() consults argv for Resume. Scope that context to our owned input,
@@ -90,15 +90,19 @@ def _training_config(config,*,config_path=None,validate=True,features=False):
                 parsed.output_dir=Path(directory)/'output'
                 parsed.validate()
             finally:sys.argv=previous;parsed.output_dir=output
-        supplied_features=bool(parsed.policy.input_features)
-        if features:
+        if features or dataset_features is not None:
             from lerobot.datasets.utils import dataset_to_policy_features
             from lerobot.configs.types import FeatureType
-            available=dataset_to_policy_features(read_json(Path(parsed.dataset.root)/'meta/info.json')['features'])
+            available = dataset_features
+            if available is None:
+                available = dataset_to_policy_features(read_json(Path(parsed.dataset.root)/'meta/info.json')['features'])
             if not parsed.policy.output_features:parsed.policy.output_features={k:v for k,v in available.items()if v.type is FeatureType.ACTION}
             if not parsed.policy.input_features:parsed.policy.input_features={k:v for k,v in available.items()if k not in parsed.policy.output_features}
-            if supplied_features or config['policy']['type'] == 'simvla':
+            try:
                 parsed.policy.validate_features()
+            except ValueError as error:
+                raise DataError('TRAIN_CONFIG_INVALID', 'policy.input_features',
+                                f"{parsed.policy.type} 입력 조건을 확인하세요 · {error}") from error
         return parsed.to_dict()
 
 

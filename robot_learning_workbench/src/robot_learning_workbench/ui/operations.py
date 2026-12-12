@@ -216,8 +216,18 @@ def execute(request: dict) -> dict:
             return materialize_mix(recipe, base_dir=base, dry_run=True)
         if not args.get('expected_plan'):
             raise ValueError('혼합 계획을 먼저 확인하세요.')
-        path = materialize_mix(recipe, base_dir=base, expected_plan=args['expected_plan'])
-        return {'output': str(path)}
+        from ..data.native import load_catalog
+        from ..recipe_inputs import mixed_dataset_selection
+
+        publication = {}
+        def pin(staging):
+            publication.update(mixed_dataset_selection(staging))
+
+        path = materialize_mix(recipe, base_dir=base, expected_plan=args['expected_plan'], on_staged=pin)
+        catalog = load_catalog(path)
+        mixed_dataset_selection(path, expected=publication)
+        publication.update(identity=vars(catalog.identity), plan_sha256=catalog.metadata['mix']['plan_sha256'])
+        return {'output': str(path), 'publication': publication}
     if op == 'auto_compare_evaluation':
         from ..learning.experiment import auto_compare_evaluation
         return auto_compare_evaluation(**args)

@@ -1025,11 +1025,101 @@ assert 'start' not in requests
 ''',tmp_path)
 
 
+def test_mix_to_train_never_repins_replaced_dataset_or_overwrites_a_new_selection(tmp_path):
+    import json
+    from test_dataset_publication import _mix_fixture
+    from robot_learning_workbench.data.native import load_catalog
+    from robot_learning_workbench.ui.operations import execute
+
+    spec = _mix_fixture(tmp_path)
+    def publish(name):
+        args = dict(workspace=str(tmp_path), base_dir=str(tmp_path),
+                    recipe=dict(spec, output={'directory':name}))
+        args['expected_plan'] = execute(dict(operation='mix_preview', arguments=args))
+        return execute(dict(operation='mix_publish', arguments=args))
+
+    first = publish('A')
+    publish('B')
+    a, b = [load_catalog(tmp_path/name) for name in ('A', 'B')]
+    assert a.identity != b.identity
+    (tmp_path/'receipt.json').write_text(json.dumps(first))
+    qt(r'''
+import json, sys
+from pathlib import Path
+from PyQt6.QtWidgets import QApplication, QMessageBox
+from robot_learning_workbench.ui.app import Window
+from robot_learning_workbench.ui.jobs import BackendJob
+from robot_learning_workbench.ui import pipeline_settings
+BackendJob.start = lambda *args, **kwargs: None
+app = QApplication([])
+root = Path(sys.argv[1])
+a, b = root/'A', root/'B'
+w = Window('/no/worker', root/'modules', root)
+w.show()
+w.tabs.setCurrentIndex(2)
+w.curation_shortcut.click()
+w.curation.mix_button.click()
+train = w.workflows['train']
+train.settings.set_inputs({'dataset':'old selection'})
+d = w.curation.mix_dialog
+reply = json.loads((root/'receipt.json').read_text())
+d.job = BackendJob('/no/worker', d)
+d.publishing = True
+d.finished_job(d.job, dict(ok=True, result=reply))
+assert d.train_button.isEnabled()
+warnings = []
+QMessageBox.warning = lambda _, title, text: warnings.append(text)
+QMessageBox.question = lambda *a, **kw: QMessageBox.StandardButton.Yes
+def swap():
+    a.rename(root/'hold')
+    b.rename(a)
+    (root/'hold').rename(b)
+def draft():
+    return train.editor.text.toPlainText(), train.settings.version, train.editor.dirty
+before = draft()
+swap()
+d.train_button.click()
+assert draft() == before and d.isVisible() and '다시 선택' in warnings.pop()
+swap()
+tasks = a/'meta/tasks.parquet'
+original = tasks.read_bytes()
+tasks.write_bytes(original + b'modified')
+d.train_button.click()
+assert draft() == before and d.isVisible() and '다시 선택' in warnings.pop()
+tasks.write_bytes(original)
+bind = pipeline_settings.bind_result_inputs
+def swap_at_binding(*args, **kwargs):
+    swap()
+    bind(*args, **kwargs)
+pipeline_settings.bind_result_inputs = swap_at_binding
+d.train_button.click()
+assert draft() == before and d.isVisible() and '다시 선택' in warnings.pop()
+swap()
+pipeline_settings.bind_result_inputs = bind
+def changed(*args, **kwargs):
+    train.settings.set_inputs({'dataset':'new selection'})
+    return QMessageBox.StandardButton.Yes
+QMessageBox.question = changed
+d.train_button.click()
+assert train.editor.data()['inputs']['dataset'] == 'new selection' and d.isVisible()
+QMessageBox.question = lambda *a, **kw: QMessageBox.StandardButton.Yes
+d.train_button.click()
+assert not d.isVisible()
+data = train.editor.data()
+assert data['inputs']['dataset'] == str(a)
+assert data['input_identities']['dataset'] == reply['publication']['pin']
+assert not {'torch','lerobot'} & set(sys.modules)
+''', tmp_path)
+    assert first['publication']['identity'] == vars(a.identity)
+    assert first['publication']['plan_sha256'] == a.metadata['mix']['plan_sha256']
+
+
 def test_mixed_dataset_handoff_preserves_drafts_and_invalidates_stale_preflight(tmp_path):
     qt('''
 import sys
 from pathlib import Path
 from PyQt6.QtWidgets import QApplication, QMessageBox
+from robot_learning_workbench.recipe_inputs import mixed_dataset_selection
 from robot_learning_workbench.ui.app import Window
 from robot_learning_workbench.ui.jobs import BackendJob
 BackendJob.start = lambda *args, **kwargs: None
@@ -1038,6 +1128,7 @@ root = Path(sys.argv[1])
 output = root / "mix"
 (output / "meta").mkdir(parents=True)
 (output / "meta/info.json").write_text("{}")
+(output / "workbench.json").write_text('{"dataset_id":"published"}')
 w = Window("/no/worker", root/"modules", root/"space")
 w.show()
 w.tabs.setCurrentIndex(2)
@@ -1046,6 +1137,8 @@ w.curation.mix_button.click()
 page = w.workflows["train"]
 page.settings.set_inputs({"dataset": "other"})
 dialog = w.curation.mix_dialog
+dialog.published = str(output)
+dialog.publication = mixed_dataset_selection(output)
 QMessageBox.question = lambda *a, **kw: QMessageBox.StandardButton.No
 dialog.train_requested.emit(str(output))
 assert page.editor.data()["inputs"]["dataset"] == "other" and dialog.isVisible()

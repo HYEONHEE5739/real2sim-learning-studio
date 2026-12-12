@@ -768,6 +768,8 @@ def _mix_input_sha(catalogs, selected, cameras, *, hashes):
         labels = read_manual_labels(cat) if cat.execution.get('stage') == 'real_evaluation' else None
         inputs.append((str(cat.root), stat.st_dev, stat.st_ino, asdict(cat.identity), labels))
     files = {ep.file for _, ep in selected}
+    # task_index is only meaningful with its original LeRobot table, also for curated views.
+    files.update(ep.source_root / 'meta/tasks.parquet' for _, ep in selected if ep.format == 'lerobot')
     files.update(Path(ep.media[name]['path']) for _, ep in selected for name in cameras)
     for path in sorted(files):
         # Shards are shared by many rows. Reuse the digest only within this operation.
@@ -779,7 +781,8 @@ def _mix_input_sha(catalogs, selected, cameras, *, hashes):
     return digest(inputs)
 
 
-def materialize_mix(recipe, *, output=None, base_dir=None, dry_run=False, expected_plan=None, checkpoint=None):
+def materialize_mix(recipe, *, output=None, base_dir=None, dry_run=False, expected_plan=None,
+                    checkpoint=None, on_staged=None):
     """Preview, or publish exactly the approved selection using the standard writer."""
     import yaml
     from ..run import output_auxiliary_path
@@ -845,6 +848,9 @@ def materialize_mix(recipe, *, output=None, base_dir=None, dry_run=False, expect
         if (destination.resolve() != target or destination.is_symlink() or
                 _mix_input_sha(current, selected, plan['cameras'], hashes=hashes) != plan['input_sha256']):
             raise DataError('INPUT_CHANGED', 'mix', '미리보기 이후 원본 또는 경로가 바뀌었습니다.')
+        if on_staged is not None and stage.is_dir():
+            # The second verification runs after finalization, before the atomic rename.
+            on_staged(stage)
 
     return _write_materialization(used, target, selected, contract, origins, checkpoint=checkpoint,
                                   mix=spec, mix_plan=plan, verify_inputs=verify_inputs)

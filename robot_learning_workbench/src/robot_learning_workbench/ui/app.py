@@ -92,18 +92,29 @@ class Window(QMainWindow):
 
     def use_training_dataset(self, path):
         from PyQt6.QtWidgets import QMessageBox
+        from ..recipe_inputs import mixed_dataset_selection
         train = self.workflows['train']
         parent = self.curation.mix_dialog or self.curation
-        if train.active() or not (Path(path) / 'meta' / 'info.json').is_file():
-            QMessageBox.warning(parent, '학습 입력', '학습 실행이 종료되었는지, 발행한 Dataset이 남아 있는지 확인하세요.')
+        publication = parent.publication if self.curation.mix_dialog and parent.published == path else None
+        if train.active() or not publication or not (Path(path) / 'meta' / 'info.json').is_file():
+            QMessageBox.warning(parent, '학습 입력', '학습 상태와 발행 결과를 확인하고 Dataset을 다시 선택하세요.')
+            return
+        version = train.settings.version
+        try:
+            mixed_dataset_selection(path, expected=publication)
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError) as error:
+            QMessageBox.warning(parent, '학습 입력', str(error))
             return
         if train.editor.dirty and train.settings.version:
             if QMessageBox.question(parent, '학습 초안 변경', '편집 중인 학습 YAML의 Dataset을 변경할까요? '
                                     '저장된 파일은 유지되며 본문 서식이 다시 작성됩니다.',
                                     defaultButton=QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
                 return
+        if train.active() or version != train.settings.version or publication is not parent.publication:
+            QMessageBox.warning(parent, '학습 입력', '편집 중인 입력이 변경되었습니다. Dataset을 다시 선택하세요.')
+            return
         try:
-            train.settings.set_inputs({'dataset': path})
+            train.settings.set_inputs({'dataset': path}, publication=publication)
         except Exception as error:
             QMessageBox.warning(parent, '학습 YAML을 확인하세요', str(error))
             return

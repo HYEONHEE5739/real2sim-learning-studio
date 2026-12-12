@@ -85,7 +85,66 @@ def validate_config(config: dict,*,dataset: Path,output: Path,mode: str) -> None
             raise DataError('TRAIN_CONFIG_INVALID', 'weights', 'Set policy.pretrained_backbone_weights to null to avoid an implicit download')
 
 
-def _training_checks(config, catalog, mode, record):
+def _observation_sources(features, rename_map, processor_folder):
+    """LeRobot 0.4.1 injects rename_map only into a loaded observation processor."""
+    from lerobot.processor.rename_processor import RenameObservationsProcessorStep
+
+    raw = {key: key for key in features if key.startswith('observation.')}
+    if not processor_folder or not rename_map:
+        return raw
+    sources = RenameObservationsProcessorStep(rename_map=rename_map).observation(raw)
+    if len(sources) != len(raw) or not all(key.startswith('observation.') for key in sources):
+        raise DataError('TRAIN_CONFIG_INVALID', 'rename_map', '변환 후 관측 키가 중복되거나 관측 영역을 벗어납니다.')
+    if sources.get('observation.state') != 'observation.state':
+        raise DataError('TRAIN_CONFIG_INVALID', 'rename_map', '6축 관절 상태의 의미를 바꿀 수 없습니다.')
+    return sources
+
+
+def _check_mapped_inputs(parsed, root, folder, mapped, features):
+    """The trainer renames observations but passes dataset statistics under their original keys."""
+    import numpy as np
+    from lerobot.datasets.factory import IMAGENET_STATS
+    from lerobot.datasets.utils import load_stats
+
+    steps = read_json(folder/'policy_preprocessor.json').get('steps', [])
+    names = [step.get('registry_name') for step in steps]
+    rename, normalize = 'rename_observations_processor', 'normalizer_processor'
+    if (names.count(rename) != 1 or normalize not in names or 'device_processor' not in names
+            or names.index(rename) > names.index(normalize)):
+        raise DataError('TRAIN_CONFIG_INVALID', 'policy_preprocessor', '관측 이름 변환과 정규화 순서를 확인하세요.')
+    keys = steps[names.index(normalize)].get('config', {}).get('normalize_observation_keys')
+    stats = load_stats(root) or {}
+    if parsed['dataset']['use_imagenet_stats']:
+        for name, feature in features.items():
+            if feature['dtype'] in ('video', 'image'):
+                if not isinstance(stats.get(name), dict):
+                    raise DataError('TRAIN_CONFIG_INVALID', 'dataset.stats',
+                                    f'{name} · ImageNet 통계를 적용할 원본 카메라 통계가 없습니다.')
+                stats[name].update(IMAGENET_STATS)
+    normalization = parsed['policy'].get('normalization_mapping', {})
+    fields = {'MEAN_STD': ('mean','std'), 'MIN_MAX': ('min','max'),
+              'QUANTILES': ('q01','q99'), 'QUANTILE10': ('q10','q90')}
+    for dest, source in mapped.items():
+        spec = parsed['policy']['input_features'][dest]
+        mode = normalization.get(spec['type'], 'IDENTITY')
+        if mode == 'IDENTITY':
+            continue
+        if keys is not None and dest not in keys:
+            raise DataError('TRAIN_CONFIG_INVALID', 'policy_preprocessor', f'{dest} 정규화가 비활성화되어 있습니다.')
+        for field in fields[mode]:
+            try:
+                value = np.asarray(stats[dest][field], dtype=np.float32)
+                expected = np.asarray(stats[source][field], dtype=np.float32)
+                shape = spec['shape']
+                if (not np.isfinite(value).all() or (field == 'std' and (value < 0).any())
+                        or not np.array_equal(np.broadcast_to(value, shape), np.broadcast_to(expected, shape))):
+                    raise ValueError
+            except (KeyError, TypeError, ValueError) as error:
+                raise DataError('TRAIN_CONFIG_INVALID', 'dataset.stats',
+                                f'{source} → {dest} · 정규화 통계 {field} 누락 또는 불일치') from error
+
+
+def _training_checks(config, catalog, mode, record, *, processor_folder=None):
     """Mirror the local trainer's feature inference without building a model or dataset."""
     from lerobot.datasets.utils import dataset_to_policy_features
     from ..data.recording import policy_joint_contract
@@ -132,22 +191,40 @@ def _training_checks(config, catalog, mode, record):
            ', '.join(joints['joint_order']) + ' · rad' if contract else '제어 출처 미기록',
            '' if contract else '원본의 관절 순서와 절대 위치 단위를 확인하세요.')
 
-    # Read declared requirements separately from inferred defaults. LeRobot
-    # 0.4.1 checks visuals but does not compare joint names or shapes.
-    policy = _training_config(config, validate=False, features=config['policy']['type']=='simvla')['policy']
+    # The model infers features from raw metadata before the batch is renamed.
+    raw_features = dataset_to_policy_features(features)
+    parsed = _training_config(config, validate=False, dataset_features=raw_features)
+    policy = parsed['policy']
+    sources = _observation_sources(features, parsed.get('rename_map'), processor_folder)
     available = {key: dict(type=value.type.value, shape=list(value.shape))
-                 for key, value in dataset_to_policy_features(features).items()}
+                 for key, value in raw_features.items()}
+    model = policy['type']
+    # SmolVLAConfig.validate_features adds synthetic slots. prepare_images
+    # pads those slots only after finding at least one image in the batch.
+    padding = {f'observation.images.empty_camera_{i}' for i in range(policy.get('empty_cameras', 0))}
     declared = {}
     for role, required in (('input_features', 'observation.state'), ('output_features', 'action')):
         group = policy.get(role) or {}
         if group and required not in group:
             mismatch(role, required, list(group), '필수 관절 feature를 추가하세요.')
         for key, expected in group.items():
-            if expected != available.get(key) or (role == 'output_features') != (expected['type'] == 'ACTION'):
-                mismatch(key, expected, available.get(key, '키 누락'), '모델과 데이터의 키, 종류 및 형상을 맞추세요.')
+            source = sources.get(key) if role == 'input_features' else key
+            if model == 'smolvla' and source is None and key in padding:
+                continue
+            if expected != available.get(source) or (role == 'output_features') != (expected['type'] == 'ACTION'):
+                mismatch(key, expected, available.get(source, '키 누락'), '모델과 데이터의 키, 종류 및 형상을 맞추세요.')
             declared[key] = expected
-    cameras = {key: spec['shape'] for key, spec in available.items() if spec['type'] == 'VISUAL'}
-    if policy.get('input_features') and not config.get('rename_map'):
+    mapped = {key: src for key, src in sources.items() if key in declared and key != src}
+    if mapped:
+        roles = {'observation.images.side', 'observation.images.wrist'}
+        if contract and any({dest, source} == roles for dest, source in mapped.items()):
+            raise DataError('TRAIN_CONFIG_INVALID', 'rename_map', '기록된 Side와 Wrist 시점은 서로 바꿀 수 없습니다.')
+        _check_mapped_inputs(parsed, catalog.root, processor_folder, mapped, features)
+    cameras = {key: available[src]['shape'] for key, src in sources.items()
+               if src in available and available[src]['type'] == 'VISUAL'}
+    if model == 'smolvla' and not cameras.keys() & declared.keys():
+        mismatch('input_features', 'SmolVLA 영상 한 뷰 이상', list(cameras), '실제 카메라 입력을 확인하세요.')
+    if not config.get('rename_map'):
         # make_policy() in the pinned version rejects unlisted visuals even
         # though it accepts additional non-visual fields.
         extra = cameras.keys() - declared.keys()
@@ -162,7 +239,7 @@ def _training_checks(config, catalog, mode, record):
     for name, shape in cameras.items():
         if policy.get('input_features') and name not in declared:
             continue
-        video = features[name].get('info') or {}
+        video = features[sources[name]].get('info') or {}
         for field, expected in zip(('video.channels','video.height','video.width','video.fps'), (*shape, fps)):
             if field in video and video[field] != expected:
                 mismatch(name+'.'+field, expected, video[field], '카메라 격자와 영상 주기를 확인하세요.')
@@ -173,7 +250,6 @@ def _training_checks(config, catalog, mode, record):
         if type(value) is not int or value < 1:
             mismatch(key, '양의 정수', value, '정책의 시간 설정을 확인하세요.')
     report('시간 설정', '정책 시간 창 · 기록 주기', f'{fps} Hz · {window}')
-    model = config['policy']['type']
     if mode == 'scratch':
         report('새 학습', '초기 정책 없음', model)
     else:
@@ -190,6 +266,7 @@ def training_command(plan, *, checks=None) -> tuple[list[str],dict]:
     validate_config(config,dataset=dataset,output=plan.output_path,mode=mode)
     catalog = load_catalog(dataset)
     record = None
+    folder = None
     if mode=='finetune':
         if 'policy' not in plan.resolved_inputs:raise DataError('TRAIN_CONFIG_INVALID','policy','Recipe must pin local fine-tune Policy')
         folder=policy_model_path(plan.resolved_inputs['policy']['path'])
@@ -202,6 +279,7 @@ def training_command(plan, *, checks=None) -> tuple[list[str],dict]:
     if mode=='resume':
         if 'checkpoint' not in plan.resolved_inputs:raise DataError('RESUME_INCOMPATIBLE','checkpoint','Explicit closed local checkpoint required')
         root=Path(plan.resolved_inputs['checkpoint']['path']);record=checkpoint_record(root)
+        folder = root/'pretrained_model'
         if record['dataset_identity']!=vars(catalog.identity):raise DataError('RESUME_INCOMPATIBLE','dataset','Dataset identity differs from checkpoint')
         if config['policy']['type']=='smolvla':
             from .smol_compat import matches_identity
@@ -210,7 +288,7 @@ def training_command(plan, *, checks=None) -> tuple[list[str],dict]:
         if config['steps']<=record['step']:raise DataError('RESUME_INCOMPATIBLE','steps','New cumulative step target required')
         args[-1]='--config_path='+str(root/'pretrained_model/train_config.json')
         args+=['--resume=true','--output_dir='+str(plan.output_path),'--steps='+str(config['steps'])]
-    rows = _training_checks(config, catalog, mode, record)
+    rows = _training_checks(config, catalog, mode, record, processor_folder=folder)
     if checks is not None:
         checks.extend(rows)
     return args,config

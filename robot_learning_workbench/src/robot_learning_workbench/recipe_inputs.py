@@ -60,6 +60,21 @@ def _selection_identity(path, generation, *, files=None):
     return pin
 
 
+def mixed_dataset_selection(path, *, expected=None, bound=None):
+    """Keep the temporary publication generation separate from the portable Recipe pin."""
+    from .results import SelectionRequired, verify_result_input
+    from .run import _path_identity
+
+    path = Path(path)
+    if bound is None:
+        bound = _selection_identity(path, verify_result_input(path, allow_reused=True))
+    current = dict(directory=list(_path_identity(path)), pin=bound)
+    if (not bound.get('dataset_id') or path.resolve() != path or
+            expected is not None and any(expected.get(k) != v for k, v in current.items())):
+        raise SelectionRequired(f'발행한 Dataset이 변경되었습니다. 학습 입력에서 다시 선택하세요 · {path}')
+    return current
+
+
 def result_generation(doc, key, path, *, index=0, files=None):
     """Apply identical path and generation checks in Prepare, the worker and append reservation."""
     from .results import verify_result_input

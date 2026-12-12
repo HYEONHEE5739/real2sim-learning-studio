@@ -932,11 +932,13 @@ assert d.form.isEnabled() and d.preview_button.isEnabled() and 'source changed' 
 d.preview_button.click()
 d.job.finished.emit(success)
 d.publish_button.click()
-d.job.finished.emit(dict(ok=True,result={'output':d.output.text()}))
+d.job.finished.emit(dict(ok=True,result={'output':d.output.text(),'publication':{'pin':{'dataset_id':'mixed'}}}))
+assert d.publication['pin']['dataset_id'] == 'mixed'
 assert d.train_button.isEnabled() and not transfers
 d.train_button.click()
 assert transfers == [d.output.text()]
 d.remove_source()
+assert d.publication is None
 assert not d.train_button.isEnabled() and not d.publish_button.isEnabled()
 d.close()
 ''', tmp_path)
