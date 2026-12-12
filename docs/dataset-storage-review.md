@@ -8,7 +8,7 @@
 
 ## 1. 먼저 해결해야 하는 실제 차단 문제
 
-### NATIVE-01 — LeRobot 0.4.1 설치본의 Episode 선택과 학습 경계
+### 선택한 에피소드만 LeRobot 0.4.1 학습기에 전달되는가
 
 실제 50 Episode/21,284 frame으로 공식 LeRobotDataset을 생성·finalize·다시 읽었다. `episodes=[0]`은 404 frame, `[49]`는 459 frame만 보여야 하지만 **둘 다 21,284 frame/0~49 전체 Episode를 노출**했다. `num_episodes`만 1이었고 val `[49]`의 첫 item도 Episode 0이었다. 이는 추측이나 문서 비교가 아니라 실제 공개 생성자/`hf_dataset`/`__getitem__` 관찰이다. [결과](evidence/native-data-review/lerobot-api-results.json)
 
@@ -18,7 +18,7 @@
 
 공식 HF `Dataset.select/filter` 또는 EpisodeAwareSampler의 선택 인자는 쓸 수 있는 후보지만, 현재 공식 train factory에 이를 연결할 공개 주입 인자가 있는 것은 아니다. 공식 Trainer/설치 환경을 패치하거나 호환 Dataset/Trainer를 몰래 추가하지 않았다. **영상 바이트를 공유하고 필요한 수치 재색인만 하는 Native materialization**도 후보이나, 현재 고정 API에서 실제 학습 경계까지 검증된 해결책으로 보고하지 않는다.
 
-### NATIVE-02 — Native save/flush와 Episode commit·Resume는 같지 않음
+### 저장 도중 멈춰도 완료된 에피소드만 다시 열리는가
 
 [실제 API 장애 시험](evidence/native-data-review/crash-results.json):
 
@@ -29,7 +29,7 @@
 
 LeRobot `finalize()`는 필수이며 정상 완료 경로에서는 동작한다. 하지만 마지막 정상 finalize 한 번이나 Sidecar에 complete=true를 적는 것만으로 다음 쓰기의 장애까지 안전해지지는 않는다. **닫힌 Native shard/segment를 불변 보존하고 staging→검증→publish하는 경계**, 단일 출력 소유권·미완료 제외·원본 불변 새 run Resume·중복 의도와 attempt history의 commit 순서를 먼저 구체화/검증해야 한다. 이것을 빌미로 폐기 대상 자체 Index/Descriptor를 새 이름으로 복제하지 않아야 한다. 현재 연구는 그 새 복구 구현을 만들거나 검증한 것이 아니다.
 
-### NATIVE-03 — 기존 MP4를 공식 Dataset에 무손실로 연결하는 경계
+### 기존 MP4 영상을 화질 손실 없이 LeRobot에 연결할 수 있는가
 
 실제 원본 H.264에서 decode한 RGB 8 frame을 공식 `LeRobotDataset.add_frame/save_episode` 기본 경로로 저장했다. 저장 경로는 `libsvtav1` 기본 encoder를 호출했고 결과는 AV1(libdav1d decoder)였다. **RGB 최대 차이 129**, decoded RGB exact=false였다. 해당 예제의 PTS/time_base는 일치했지만 영상 바이트/화질은 보존되지 않았다. 이 결과의 용량을 개선 수치로 사용하지 않았다.
 
@@ -81,7 +81,7 @@ Sidecar 후보는 Recipe/Scene·Calibration·Task/IK code identity, seed/attempt
 
 ### Isaac/Mimic
 
-[실제 Reader/Pool 결과](evidence/native-data-review/isaac-api-results.json): B02의 17개 대표 HDF5 첫 Episode 중 15개는 공식 Reader에서 **490개 배열 값/dtype/shape**가 그대로 읽혔다. DataGen 2개는 `ik/failure_reason: |S64` 때문에 torch 변환에서 거부됐다. 고정 문자열 배열을 삭제하거나 float로 cast하지 않았다.
+[실제 Reader/Pool 결과](evidence/native-data-review/isaac-api-results.json): 옛 시연을 담은 대표 HDF5 파일 17개 중 15개는 첫 에피소드를 열었을 때 공식 Reader에서 **490개 배열 값/dtype/shape**가 그대로 읽혔다. DataGen 2개는 `ik/failure_reason: |S64` 때문에 torch 변환에서 거부됐다. 고정 문자열 배열을 삭제하거나 float로 cast하지 않았다.
 
 원래 배열 key·dtype·shape를 그대로 공식 EpisodeData에 넣고 S64만 별도로 보존한 임시 실험은 공식 Reader/Pool에서 읽혔다. 50개 실제 DataGen에서는 **3,000개 Tensor 배열 + 50개 S64 배열**, seed/IK/lineage 등 모든 기존 root/data/Episode attr를 보존했다. [Metadata 실험](evidence/native-data-review/metadata-results.json)의 gzip Sidecar는 308,240B였으며 문자열의 원 dtype/shape/bytes까지 roundtrip했다. 이는 최종 Sidecar Schema나 transaction 구현을 확정한 결과가 아니다.
 
@@ -97,7 +97,7 @@ Pool/DatagenInfo는 설치된 **수정하지 않은 실제 모듈**이다. eager
 
 ### 영상·순서·기타 의미
 
-[100개 MP4 계약](evidence/native-data-review/video-contract-results.json)은 실제 50 Episode 양 camera의 **42,568 frame** 전체 PTS·FPS30·640×480·SHA를 읽기 전용으로 확인했다. 비교 출력의 100개 MP4는 원본 bytes SHA와 같았다. 재인코딩/해상도 저하/프레임 누락으로 용량을 줄이지 않았다. B02의 dtype·phase·관측/명령·initial·seed/IK/lineage 원문은 보존 실험과 원 Metadata 대조로 확인했다. 실제 새 run Resume나 engine 재생으로 검증했다고 주장하지 않는다.
+[100개 MP4 계약](evidence/native-data-review/video-contract-results.json)은 실제 50 Episode 양 camera의 **42,568 frame** 전체 PTS·FPS30·640×480·SHA를 읽기 전용으로 확인했다. 비교 출력의 100개 MP4는 원본 bytes SHA와 같았다. 재인코딩/해상도 저하/프레임 누락으로 용량을 줄이지 않았다. 시연에 기록된 숫자 형식, 기록 시점, 관측과 명령, 초기 상태, 난수 시드, 역기구학 설정, 원본 시연과의 관계는 보존 실험과 원 Metadata 대조로 확인했다. 실제 새 run Resume나 engine 재생으로 검증했다고 주장하지 않는다.
 
 ## 5. 50 Episode 저장·속도·메모리 비교
 
@@ -144,4 +144,4 @@ Sidecar의 필요성 자체는 S64/lineage/identity 보존 실험으로 확인�
 
 [보존 대조](evidence/native-data-review/preservation-after.json)는 기존 56,100개 파일 stat·선택 SHA·B01~RO03/D/R 증거/보고서·현재 제품/시험을 확인한다. 조사 입력 및 설치 소스의 SHA도 별도 대조했다. 전체 corpus/SDK binary의 전수 byte 증명은 아니다. 설치/업그레이드·환경 분리·원본 수정·실제 Dataset 변경·로봇/카메라 연결·SDK 모터 명령·Hub 업로드는 없다. 폐기 가능한 실험 child만 SIGKILL했으며 실제 worker/장치 프로세스는 건드리지 않았다. 초기 영상 probe의 camera key 가정 오류는 실제 Metadata key로 고쳤고 최초 로그를 남겼다.
 
-B01 Isaac DataGen 실패/Evaluation 비결정성·B02 과거 누락/정책별 Resume·B03 실물·ASSET-FINGER-01은 그대로다. Native CPU Reader/Pool 검증은 공식 engine state restore·IK/물리/렌더·새 영상 수집 검증을 대체하지 않는다. **이번은 데이터 아키텍처 재검토의 차단 결과 보고이며 BU/E나 다음 구현 묶음을 시작하지 않는다.**
+옛 시연의 누락값과 실행 방식별 재개 제한은 남아 있다. Isaac의 데이터 생성 실패·평가 결과 편차, 실물 장치와 손가락 충돌 형상의 검증도 별도 항목이다. Native CPU Reader/Pool 검증은 공식 engine state restore·IK/물리/렌더·새 영상 수집 검증을 대체하지 않는다. **이번은 데이터 아키텍처 재검토의 차단 결과 보고이며 BU/E나 다음 구현 묶음을 시작하지 않는다.**

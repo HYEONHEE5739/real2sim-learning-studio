@@ -168,7 +168,7 @@ Annotation은 initial state를 복원하고 pre-step 관측/이미지를 기록�
 
 ## 7. 현재 검증 수준과 제한
 
-- B02 결과 (`git show f37be8a:docs/b02-episode-resume.md`): 대표 HDF5 17개 첫 Episode·612개 배열·영상/단위/관절/계약 및 원래 Resume/partition/lineage 25개 관찰을 확보했다. requested 누락·stored target/engine dtype·initial velocity 근거·opaque snapshot 소유권·수동/자동 event·seed/history/pool 순서를 구분했다. 새 Writer/변환/Resume 구현·장애/부하 회귀 시험 결과가 아니다.
+- [옛 시연의 저장값과 이어 기록 조건](preimplementation-checks.md#demonstration-data-compatibility) 조사에서 대표 HDF5 17개 첫 Episode·612개 배열·영상/단위/관절/계약 및 원래 Resume/partition/lineage 25개 관찰을 확보했다. requested 누락·stored target/engine dtype·initial velocity 근거·opaque snapshot 소유권·수동/자동 event·seed/history/pool 순서를 구분했다. 새 Writer/변환/Resume 구현·장애/부하 회귀 시험 결과가 아니다.
 - 신규 Resume는 과거 IK 누락의 기본 SciPy/Strict 대체와 code identity 미검사를 이관하지 않는다. SciPy + Best Effort도 신규 DLS와 다른 계약이며, history/identity 검증은 새 Episode 복사·commit 전에 끝낸다. 기존에 없는 Annotation/Evaluation continuation을 구현 완료로 표시하지 않는다.
 
 - B01 결과 (`git show f37be8a:docs/b01-baseline.md`): Source·Annotation 대표 실행/채택, MuJoCo DataGen 성공, Isaac DataGen 반복 strict IK 실패, 양 엔진 60 step ACT 평가 실패 기록을 확보했다. 기존 시험 29개 통과. 기존/신규 비교 또는 모든 v8 정상 동작 완료를 뜻하지 않는다. Isaac 평가 반복 차이 원인은 미확정이다.
@@ -186,7 +186,7 @@ Annotation은 initial state를 복원하고 pre-step 관측/이미지를 기록�
 
 2026-10-25 B03 (`git show f37be8a:docs/b03-calibration-device.md`)에서 CAL-01/02·ROBOT-01/02의 기존 계산·대표 mock/코드 근거를 확보했다. 실제 활성 프로필의 saved/current URDF identity·limits-only 메모리 binding, 60개 표본·12개 거부와 v8 6관절 `R_origin × R_axis`를 대조했다. 기존 시험 75개와 Camera/Device probe 각 23개가 통과했으며 신규 장치/Calibration 구현·실물 시험은 하지 않았다.
 
-이관 시 관측 범위와 명령 범위, raw/native/model·joint order, baked Geometry와 command 보정, raw K와 virtual K, host receipt와 exposure를 분리한다. Stop hold·일반 Disconnect torque release·readonly Calibration disconnect torque 유지를 보존한다. configure 예외의 SDK torque enable, Leader/Precision cleanup 누락·disconnect 시 port 미해제·real send 뒤 Sim 오류는 RO02/P02/P03의 실패 효과/종료 검증 항목으로 남긴다. 기존 구조의 누락을 그대로 복사하거나 이미 해결된 것으로 표시하지 않는다. B01 Isaac DataGen 실패·Evaluation 비결정성, B02 tick/frame 및 누락 정보도 그대로다.
+이관 시 관측 범위와 명령 범위, raw/native/model·joint order, baked Geometry와 command 보정, raw K와 virtual K, host receipt와 exposure를 분리한다. Stop hold·일반 Disconnect torque release·readonly Calibration disconnect torque 유지를 보존한다. configure 예외의 SDK torque enable, Leader/Precision cleanup 누락·disconnect 시 port 미해제·real send 뒤 Sim 오류는 RO02/P02/P03의 실패 효과/종료 검증 항목으로 남긴다. 기존 구조의 누락을 그대로 복사하거나 이미 해결된 것으로 표시하지 않는다. 시뮬레이터 기준 실행에서 확인한 Isaac 데이터 생성 실패와 평가 결과의 반복 편차는 남았다. 옛 시연 파일에서는 시뮬레이션 스텝과 저장 프레임을 구분하고 누락된 값도 그대로 표시한다.
 
 각 기능은 확인된 기존 구현 / 새 구현 / 검증 입력 / 수치·동작 결과 / 승인된 변경과 미승인 회귀 / 차이·영향 / 미검증 범위로 보고한다. DataGen의 고정 DLS + Best Effort 변경은 승인 범위로 기록하되 성공 판정·안전 threshold를 추가 완화하지 않는다. 미승인 조건 완화·새 기본값·새 엔진 결과를 임의 정답으로 채택하지 않는다. 문서상 요구와 기존 코드의 결함이 충돌하면 차이를 먼저 보고한다.
 

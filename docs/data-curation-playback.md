@@ -1,90 +1,113 @@
-# Data Curation 재생·로봇/물체·품질 검토
+# Data Curation 사용 안내 — 파이프라인별 데이터 읽기와 선별
 
-2026-11-02. Workspace Pipeline → Data Curation에서 Source, Annotation, DataGen,
-LeRobot Dataset을 선택한다. 외부 Dataset과 저장된 Curation Revision도 열 수 있다.
-상단 Dataset을 고르면 Episode·영상·분석이 바로 바뀐다. ‘선택 Dataset 열기’와
-‘새로고침’ 버튼은 제거했으며 창을 다시 표시할 때 목록을 자동 검색한다.
-빠른 연속 선택은 마지막 요청으로 전환하고, 빈 종류/읽기 오류에 이전 데이터가 남지 않게 한다.
-포함 여부는 Episode 체크박스로 관리하고 ‘전체 N개 중 M개 포함 · 제외 K · 표시 L’을
-항상 표시한다. ‘선택 Episode 제외/포함’ 버튼은 제거했다. 필터는 표시 개수만 바꾼다.
-다른 Dataset으로 전환하기 전에 보존할 편집은 Revision으로 저장해야 한다.
+Studio의 **Workspace Pipeline → Data Curation**에서 저장한 에피소드를 다시 보고, 학습에 쓸 시연과 구간을 고르고, 평가 때 정책이 어떤 행동을 했는지 확인할 수 있다. 예를 들어 빨간 블록이 컵에 들어가는 장면이라도 **Source는 사람이 조작한 시연**, **Datagen은 시연을 바탕으로 생성한 궤적**, **Sim Eval은 학습된 정책이 직접 시도한 결과**다. 어떤 질문에 답하려는지에 따라 열 폴더가 달라진다.
 
-## Split 저장과 Dataset Merge
+## 1. 파이프라인에서 무엇을 열면 되나
 
-Split이 모두 빈칸이면 포함·구간 편집을 `<이름>_r001.json` 하나로 저장한다.
-train/val을 지정하면 같은 원본 폴더의 `<이름>_r001/train.json`, `val.json`으로 각각 저장한다.
-예를 들어 포함 10개 중 train 8개·val 2개라면 두 Revision은 각각 8개와 2개만 가진다.
-포함 Episode에 빈 Split이 섞이면 모두 지정하도록 안내한다. 비어 있는 역할은 파일을 만들지 않는다.
+아래 경로는 모두 `workbench_runs/` 기준이다. 목록에 표시되는 **Episode**는 저장이 완료되어 열 수 있는 기록 한 건이고, **시도**는 실행을 한 번 시도했다는 이력이다. 영상을 남기기 전에 실패하거나 취소된 시도도 있다.
 
-저장 후 train을 먼저 열고 두 역할의 저장 수를 상태에 알린다. 같은 원본의 Revision 목록에서
-val도 따로 고를 수 있다. Annotation/DataGen 입력 선택창에서도 이 두 파일을 독립적으로 선택한다.
-자동으로 두 실행을 시작하거나 생성 결과의 역할을 추측하지 않는다.
+| 단계 | Curation에서 고를 종류와 입력 | 여기서 확인할 것 | 다음 단계에 넘기는 것 |
+|---|---|---|---|
+| Scene Prepare · Real/Sim | Scene 패키지와 촬영 Pair는 각 페이지의 제작 기록·촬영 기록에서 연다 | 캡처 정합, Side/Wrist 실물·Sim 비교, Scene Revision | 발행된 Scene이 Source와 평가의 환경이 된다. Curation에서 저장하는 Revision은 **에피소드 선별본**이다. |
+| 01 Source Demo | **Source** → `source/<시연 이름>/` | Leader로 Sim을 조작해 저장한 두 카메라 영상, 관절 상태와 목표, 작업 물체의 시작 위치. `Source Demo · 성공 판정 전`은 시연 저장을 뜻한다. | Annotation에 원본 또는 **에피소드 전체를 골라서** 저장한 Source Revision을 지정한다. |
+| 02 Annotation | **Annotation** → `annotation/<주석 실행>/` | 같은 시연을 재생하며 판정한 잡기·배치 시점. 저장된 신호의 첫 표시를 눌러 그 순간의 Side/Wrist 장면을 확인한다. | 검증·저장된 Annotation 에피소드와 하위 작업 경계를 Datagen에 전달한다. 판정 함수를 바꾸거나 주석을 다시 찍는 작업은 Annotation 단계에서 한다. |
+| 03 Mimic / Datagen | **DataGen** → `datagen/<생성 실행>/` | 바뀐 물체 배치에서 생성한 궤적, 초기 위치 분포, 관절 움직임, 저장된 성공 에피소드. 생성 실패는 시도 이력에 남을 수 있다. | 선별·분할한 뒤 **LeRobot Export**로 학습 입력을 만든다. |
+| LeRobot 변환 · 병합 | **LeRobot Dataset** → `dataset/<데이터셋>/` | 학습기가 실제로 읽을 영상, `observation.state`, `action`, 에피소드별 작업 문장, 프레임 수 | 학습에는 원본 또는 내보낸 train 데이터셋 폴더를, Offline Validation에는 독립 val 폴더를 지정한다. |
+| 05 모델 학습 | Curation에서는 **학습에 넣은 LeRobot Dataset**을 다시 연다 | 입력 영상과 관절 목표를 점검한다. 학습 Loss와 체크포인트는 모델 학습 화면 및 `policy/<학습 실행>/`에서 확인한다. | 선택한 정책 체크포인트를 Sim Eval 또는 Real Evaluation의 입력으로 쓴다. |
+| 06 Sim Eval | **Sim Eval** → `evaluation/<평가 실행>/`. 실행 화면의 **결과 상세**로도 연다. | 전체 시도 수, 성공·실패·취소, 실패 사유별 건수, 정책 정보, 재생 가능한 시도의 영상·신호 | 정책 성능과 실패 동작을 검토한다. 평가 기록의 학습용 분할·변환은 차단된다. |
+| 07 Offline Validation | 평가에 사용한 **LeRobot Dataset**의 val 데이터를 연다 | 정답 관절 목표가 담긴 프레임을 볼 수 있다. 예측 오차(MAE/RMSE, rad)와 지연 수치는 해당 실행의 `validation.json`에서 확인한다. | 저장 데이터에 대한 예측 오차 보고서가 생성된다. 새 로봇 동작 영상이나 컵 투입 성공률을 생성하는 단계는 아니다. |
+| Real Evaluation | **Real Eval** → `evaluation/<실물 평가 실행>/`의 Native 기록. **결과 상세**에서도 연다. | 실물 Side/Wrist, 측정 관절, 정책 출력, 프레임별 명령 송신 여부, 종료·오류 사유를 대조한다. | 실물 동작을 검토하는 기록으로 보관한다. 현재 기록기는 컵 투입 성공을 자동 채점하지 않는다. |
+| Hub 다운로드 · 업로드 | 내려받은 **공식 LeRobot Dataset**은 **데이터 열기**로 연다 | 외부 데이터에 실제로 들어 있는 카메라·프레임·상태를 확인한다. | Hub의 모델 폴더·업로드 영수증은 각 단계에서 확인한다. |
 
-LeRobot Export는 **현재 열린 Revision 전체**를 변환한다. 내보내기 범위 선택은 제거했다.
-학습용 train Revision을 열어 Export하고, val Revision을 열어 별도 Export한다.
+목록은 `source/`, `annotation/`, `datagen/`, `dataset/`, `evaluation/`을 검색하고 Native의 `run.json` 또는 LeRobot의 `meta/info.json`이 있는 폴더에서 멈춘다. **데이터 열기**는 외부 데이터셋 폴더를, **Revision 열기**는 선별 JSON을 고르는 버튼이다. 평가 유형은 폴더 이름 대신 실행 메타데이터의 `stage`로 구분한다. [데이터셋 검색](../robot_learning_workbench/src/robot_learning_workbench/data/curation.py) · [화면 목록](../robot_learning_workbench/src/robot_learning_workbench/ui/dataset_picker.py) · [평가 결과 열기](../robot_learning_workbench/src/robot_learning_workbench/ui/workflow.py)
 
-Dataset Merge는 현재 편집 대상과 무관하게 여러 공식 LeRobot Dataset 폴더를 체크해서 선택한다.
-Workspace 목록과 외부 폴더 추가를 지원하며, 둘 이상 선택한 뒤 새 출력의 상위 폴더를 고른다.
-기존 공식 merge와 같은 계약/중복 검사를 사용하고, 완료하면 새 Dataset을 연다. 현재 미저장 편집이 있으면 그 편집을 유지하고 병합 결과 경로만 알린다.
-원본을 수정하거나 현재의 Source/Revision을 자동으로 끼워 넣지 않는다.
-상세 계약과 검증 범위는 [Split Dataset 문서](curation-split-datasets.md)를 따른다.
+## 2. 실제 예시 — 빨간 블록을 cup_1에 넣는 데이터
 
-## Revision 위치·버전·다시 편집
+아래 수치는 2026-12-10에 각 Native 실행의 발행된 세그먼트 인덱스, 공식 데이터셋의 `meta/info.json`, Sim Eval의 `evaluation-summary.json`을 읽어 확인했다. Source → Annotation → Datagen 연결은 각 실행에 저장된 입력 데이터셋 ID도 대조했다.
 
-위쪽 `전체 / Source / Annotation / DataGen / LeRobot Dataset` 목록은 원본을 고른다.
-그 아래 Revision 목록은 해당 원본의 `원본 전체`와 저장한 선별본을 고른다.
-선별본 이름 옆에는 그 데이터셋의 개수만 표시한다(`8 Episode`).
-`Revision 열기`의 시작 폴더는 `workbench_runs/curation/`이다.
+| 직접 열 폴더 | 저장된 에피소드 | 프레임 | 확인 예시 |
+|---|---:|---:|---|
+| `source/red_to_cup_1_10/` | 10 | 2,647 | 사람이 기록한 시연이다. 원본 `source-1`은 357프레임이다. |
+| `annotation/red_to_cup/` | 10 | 2,647 | 위 `source-1`을 참조하는 에피소드에 자동 주석 `grasp=222`, `place=285`가 저장돼 있다. 두 지점 근처를 재생해 손가락과 블록을 볼 수 있다. |
+| `datagen/red_to_cup_50/` | 50 | 14,806 | 위 Annotation에서 구간을 골라 생성한 결과다. **상세 분석 → Task objects → red_block**에서 50개 시작 위치의 분포를 본다. |
+| `dataset/red_to_cup_50_lerobot/` | 50 | 14,806 | 학습용으로 변환된 30 FPS 데이터다. 두 카메라와 6축 상태·목표가 있고, `source.episode_id`·`source.frame_index` 등으로 출처를 보존한다. |
+| `evaluation/train_002_act_cup_1/` | 100 | 23,484 | MuJoCo에서 체크포인트 40,000 step을 평가했다. 이 실행의 집계는 **100시도·100성공·0실패·0취소**이고, 시작부터 성공 조건을 만족한 시도는 0건이다. |
 
-```text
-workbench_runs/
-  source/demo1/                       # 원본
-  annotation/annotation1/             # 원본
-  datagen/datagen1/                   # 원본
-  dataset/lerobot1/                   # 공식 Dataset
-  curation/
-    source/demo1/기본선별_r001.json
-    source/demo1/기본선별_r002.json
-    annotation/annotation1/학습용선별_r001.json
-    datagen/datagen1/정지구간제거_r001.json
-    lerobot/lerobot1/분할_r001.json
-```
+수집한 **10개**, 학습용 **50개**, 평가 **100회**는 각각 다른 모집단이다. 위 100%는 이 MuJoCo 실행의 결과다. 같은 작업의 실물 결과는 Real Evaluation 실행 뒤 **Real Eval**에서 별도로 확인한다.
 
-Revision 저장 시 이름만 입력한다. 기존 Revision을 편집한 경우 이름이 미리 채워진다.
-저장 위치와 다음 `r001/r002` 번호는 Backend가 결정하며 기존 JSON을 덮어쓰지 않는다.
-Workspace 밖 또는 중첩 경로의 동명 Dataset은 원본 ID에서 만든 짧은 suffix로 구분한다.
-목록은 폴더 이름뿐 아니라 원본 Dataset ID를 대조하여 다른 원본의 Revision을 섞지 않는다.
+## 3. Curation 화면에서 한 에피소드 읽기
 
-새 JSON은 기존 `curated_native/1` 선택 계약을 사용하며 원본 경로·identity, 포함 Episode의
-구간·Split과 이름·버전·생성 시각을 저장한다. 제외한 Episode는 새 데이터셋의 구성에
-포함하지 않는다. 이전 Revision ID는 이력 정보이고 새 JSON은 원본을 직접 참조한다.
-따라서 r002를 읽기 위해 r001 JSON이 필요하지 않다. 원본 영상·관절 파일은 필요하다.
+1. **데이터 종류 → 데이터셋 → 원본 전체 또는 저장한 Revision** 순서로 선택한다. 이름 옆의 Episode·frame 수로 의도한 실행인지 확인한다. 다른 데이터셋으로 넘어가기 전에 보존할 선택은 **Revision 저장**을 누른다.
+2. **Episode 목록**에서 항목을 클릭하면 재생 대상이 바뀐다. 왼쪽 체크박스는 저장할 선별본에 포함할지를 바꾼다. 위 필터(`작업 성공`, `작업 실패`, `Source Demo`, `train`, `val`, `확인 필요` 등)는 화면에서 보이는 행만 좁힌다. **전체·포함·제외·표시**를 따로 세는 이유다. 실패 사례를 필터로 보기만 해도 원본과 선별 상태는 그대로다.
+3. **영상 · Side / Wrist**에서 두 시점을 같은 선택 프레임으로 본다. Side는 팔과 컵의 상대 위치, Wrist는 그리퍼 접촉·블록의 이탈을 보기 좋다. 재생 배속은 0.25×·0.5×·1×·2×이며, 타임라인을 움직이면 해당 프레임으로 이동한다. 기록된 이벤트는 선택 구간에서 처음 참이 된 지점에 표시한다. 해당 카메라 기록이 없으면 화면에 누락이 표시된다.
+4. **로봇 · 물체 경로**에서 3D 또는 XY/XZ/YZ 투영을 고르고, 드래그로 회전하거나 휠로 확대한다. 재생기는 원 Scene과 URDF를 연결할 수 있을 때 측정 관절값으로 로봇 자세를 복원하고, 저장된 물체 자세와 말단 경로를 표시한다. 연결할 Scene이나 경로 데이터가 부족하면 사용 가능한 영상과 기록만 표시한다.
+5. **상세 분석 · 초기 물체 배치 / 품질 / 관절 움직임**을 펼친다. 작업 물체 선택창에서 각 점을 누르면 그 에피소드로 이동한다. 점은 로봇 베이스 기준 미터 단위로 **원본 첫 프레임** 위치를 표시한다. Trim 후에도 같은 시작점이다. 같은 쪽에 빨간 블록이 몰렸는지 확인할 때 이 화면을 쓴다. 그 아래 시간 그래프로 관절 목표 변화를 확인한다. 긴 기록은 그래프 표시용으로 최대 512점을 뽑고, 재생과 내보내기는 저장된 프레임을 사용한다.
 
-Revision은 **선별된 하나의 논리 데이터셋**이다. 원본 10개에서 2개를 빼고 저장하면,
-그 Revision에는 8개만 표시되고 전체 개수도 8개다. 원본 Episode ID는 유지하므로
-번호 사이가 비어 있을 수 있다. 그 8개에서 하나를 더 제외하면 새 Revision은 7개가 된다.
-원본에 있던 제외 Episode를 복구하거나 Trim 구간을 다시 늘리려면 `원본 전체`를 열어
-새로 선별한다. 현재 Revision 안에서는 그 선택 범위를 넘어 확장하지 않는다.
-통계·영상·로봇 경로·LeRobot Export도 같은 선별본을 읽는다. 아직 저장하지 않은 편집은
-먼저 Revision으로 저장해야 한다. 원본 목록에는 원본 Dataset만 표시한다.
+**프레임을 읽을 때 자주 혼동하는 값**
 
-Annotation의 입력 Dataset 선택창은 Source 원본과 그 Revision을, DataGen은 Annotation
-원본과 그 Revision을 선택할 수 있다. `외부 Dataset 폴더`와 `Revision 파일`로 다른 위치의
-자료도 고를 수 있다. 선택한 경로는 기존 Recipe의 `inputs.dataset`에 들어간다.
-예를 들어 Source 10 → 선별 8 → Annotation 8 → DataGen → 선별 Revision → LeRobot
-변환 순서로 사용한다. 저장된 `single_task`도 그대로 계승한다.
+| 화면·파일의 값 | 의미 |
+|---|---|
+| `obs/policy/joint_pos` → `observation.state` | 일반 시뮬레이션 기록에서 현재 스텝 명령을 적용하기 전의 6축 관절 상태(rad). |
+| `joint_targets` → `action` | Source·Annotation·Datagen에서 해당 스텝에 줄 6축 절대 관절 목표(rad). LeRobot 변환이 학습 정답으로 사용한다. Native `actions`의 7개 값은 말단 이동 3개·회전 벡터 3개·그리퍼 1개로 Mimic에 쓰인다. |
+| `single_task` / `task_index` | 예를 들어 “Pick up the red block and place it in cup_1.”이라는 작업 문장이다. Curation은 기록된 문장을 표시하고 Export/Merge에 이어 준다. 문장을 보는 화면에서 목표 컵이나 성공 규칙을 변경할 수는 없다. |
+| `obs/events/*`, `obs/datagen_info/subtask_term_signals/*` | 기록기가 남긴 이벤트와 하위 작업 신호다. 타임라인에서 저장 당시의 잡기·배치 시점으로 이동할 때 쓴다. |
+| 실물 평가의 `joint_targets`, `obs/events/command_sent` | 실물 평가에서는 `joint_targets`에 정책 출력을 기록한다. 실제 송신은 별도 불리언으로 확인한다. `observe_only`에서 목표 그래프가 움직여도 실물 명령을 보냈다는 뜻이 아니다. |
 
-**Episode 단위 제외와 Frame Trim은 구분한다.** Annotation/DataGen의 물리 재생은
-기록된 초기 상태가 있는 완전한 Episode만 허용한다. 중간부터 자른 Frame 구간은
-새 시작점의 물리 상태를 기록하지 않았으므로 기존 `REPLAY_INITIAL_UNAVAILABLE`로
-거부한다. Trim된 선별본을 LeRobot 학습 데이터로 변환하는 경로는 지원한다.
+[Qt 재생·선택 화면](../robot_learning_workbench/src/robot_learning_workbench/ui/curation.py) · [프레임·이벤트 판독](../robot_learning_workbench/src/robot_learning_workbench/data/review.py) · [시뮬레이션 기록 필드](../robot_learning_workbench/src/robot_learning_workbench/data/recording.py) · [실물 평가 기록 필드](../robot_learning_workbench/src/robot_learning_workbench/data/real_evaluation.py)
 
-`data/revisions.py`는 위치/버전과 편집 문맥을 소유하고 기존 `data/curation.py`가 실제
-선택 검증·불변 JSON 게시·재로딩을 담당한다. Qt `revision_picker.py`는 목록 표시만 한다.
-기존 Canonical Revision Reader는 선택한 Episode만 반환하는 의미를 유지한다.
-기존 파일은 자동으로 이동하지 않는다. 예전 위치의 JSON을 `Revision 열기`로 열어
-다시 저장하면 새 관리 경로에 원본을 참조하는 Revision을 만든다.
-원본이 바뀌거나 없어진 경우 기존 identity 검사를 유지하며, 목록에는 읽기 오류로 표시한다.
+## 4. 품질 검사와 ‘확인 필요’ 읽기
+
+| 기능 | 무엇을 검사하나 | 어떻게 쓰나 |
+|---|---|---|
+| **확인 필요** 필터와 주황색 표시 | 길이, 말단 정지 비율, 팔 관절 목표 변화의 흔들림 등을 원본 데이터셋의 다른 에피소드와 비교해 튀는 기록을 표시한다. | 먼저 열어 볼 시연을 고른다. 긴 정지가 시연자의 실수인지, 컵 위에서 의도적으로 대기한 것인지는 영상을 보고 정한다. 자동 제외나 실패 판정은 수행하지 않는다. |
+| **품질 검사** 버튼 | 저장된 선택 범위를 에피소드별로 읽어 타임스탬프 역행·중복, 프레임 누락, NaN/Inf, 필드 누락·잘못된 배열 크기, 관절 속도 변화와 기록된 포화를 검사한다. | 결과 창에서 이상이 있는 에피소드를 찾는다. 예를 들어 기본 5 rad/s는 **연속한 두 속도 추정값 사이의 변화**에 쓰이는 참고 기준이다. 실물 구동 속도 제한과는 용도가 다르다. |
+| **카메라 시간 검사** | 촬영 시각이 기록된 경우 영상 획득 시각과 관절 관측 시각의 차이·반복을 본다. 별도로 MP4 표시 시각(PTS)과 관절 시계 차이, 영상 프레임 누락·중복도 검사한다. | 센서 동기화를 확인할 때는 측정된 촬영 시각 항목을 본다. MP4의 재생 시각만 있는 기록으로 실제 센서 지연까지 알 수는 없다. |
+
+정지 비율 계산에는 말단 속도 2 mm/s 미만, 6축 모두 1°/s 미만인 명령 같은 기준을 쓴다. 상대 경고는 비교 가능한 에피소드가 5개 이상일 때 중앙값과 절대중앙편차를 사용한다. 다른 에피소드를 제외해도 원본 비교 기준은 유지되고, Trim한 행은 선택 구간의 수치를 다시 계산한다. 미저장 편집이 있으면 Revision으로 저장한 후 품질 검사를 실행한다. [상대 품질 지표](../robot_learning_workbench/src/robot_learning_workbench/data/quality.py) · [프레임·관절·영상 검사](../robot_learning_workbench/src/robot_learning_workbench/data/validation.py) · [결과창 표시](../robot_learning_workbench/src/robot_learning_workbench/ui/curation_quality.py)
+
+## 5. 포함·제외, Trim, Train/Val, Export, Merge
+
+| 원하는 결과 | 조작 | 저장 효과와 주의할 점 |
+|---|---|---|
+| 10개 시연 중 8개만 Annotation에 사용 | Source 원본 → 2개 체크 해제 → **Revision 저장** → Annotation에서 이 Revision 선택 | 새 선별본의 전체는 8개이고 원본은 여전히 10개다. 제외한 2개를 다시 넣으려면 **원본 전체**를 연다. |
+| 앞뒤 대기 시간을 뺀 학습 데이터 | **Dataset 구성 → 원본 시작 / 원본 끝(미포함)** 편집 → **Revision 저장** → **LeRobot Export** | `[30, 90)`은 원본 프레임 30부터 89까지 60개다. Trim은 저장된 원 에피소드의 성공 여부를 다시 채점하지 않는다. |
+| 생성 결과를 학습·독립 검증으로 분리 | 저장한 원본/선별본에서 Train 비율·Split Seed 설정 → **Train/Val 배치 미리보기** → 분포·목록 확인 → **Revision 저장** | 기본 Train 80%, Seed 0이다. 같은 Source 에피소드 또는 기록된 수집 세션을 공유하면 하나의 그룹으로 묶으므로 실제 비율이 요청값과 다를 수 있다. |
+| 직접 train/val 지정 | 상세 표의 **Split** 셀 편집 → 저장 | 역할을 쓰기 시작하면 포함할 모든 행에 역할을 정한다. 서로 다른 역할에 같은 원본 계보가 걸치거나 필요한 계보를 검증할 수 없으면 저장이 거부된다. |
+| 선별본을 학습기에 전달 | train 선별본을 열어 **LeRobot Export**, val 선별본을 열어 별도로 Export | 현재 연 원본/Revision의 전체 선택 구간을 새 공식 데이터셋으로 만든다. 상위 출력 폴더를 선택하면 그 아래 새 `lerobot_…/`가 생긴다. 학습 Recipe는 해당 데이터셋 폴더를 가리킨다. |
+| 여러 공식 데이터셋을 하나로 사용 | **Dataset Merge** → 공식 LeRobot 폴더 2개 이상을 직접 체크 → 출력 상위 폴더 선택 | 새 `merged_…/`에 게시한다. 병합 입력의 Scene·보정·상태·명령·카메라 계약 및 원본 중복·계보 충돌을 검사한다. 현재 화면에 열린 Native 데이터는 자동 추가되지 않는다. |
+
+**물리 재생에 넘길 때.** Annotation과 Datagen의 물리 재생은 원본 초기 상태와 **전체 프레임 범위**가 있는 에피소드를 요구한다. 앞부분만 남기거나 뒷부분만 잘라도 `REPLAY_INITIAL_UNAVAILABLE`로 거부된다. 다음 단계가 Annotation/Datagen이라면 에피소드 단위로 선별하고, 학습용으로 자를 때는 LeRobot Export를 사용한다. [Recipe 재생 조건](../robot_learning_workbench/src/robot_learning_workbench/recipe.py)
+
+**분할이 안 될 때.** 예를 들어 시연 A에서 파생된 두 궤적을 서로 다른 역할에 넣으면 검증 데이터에 학습에 쓰인 동작이 다시 들어간다. 자동 분할은 공통 조상으로 연결된 궤적을 통째로 배정한다. 독립 그룹이 하나뿐이면 Seed를 바꿔도 두 세트를 만들 수 없다. [분할 알고리즘](../robot_learning_workbench/src/robot_learning_workbench/data/curation.py) · [계보 판정](../robot_learning_workbench/src/robot_learning_workbench/data/lineage.py)
+
+**무엇이 디스크에 생기나.** 분할 없는 선별은 `curation/<종류>/<원본 이름>/<선별 이름>_r001.json` 하나, 분할한 경우 같은 자리의 `<선별 이름>_r001/train.json`·`val.json`에 구성된 역할만 저장한다. 이 JSON은 원본 ID·무결성 정보, 포함한 에피소드·프레임 범위·역할을 참조한다. 영상과 관절 데이터를 복사하지 않으므로 **원본은 보관해야 한다**. 새 버전은 원본을 직접 참조하므로 이전 선별 JSON을 차례로 열 필요는 없다. 반면 Export/Merge 결과에는 `meta/info.json`, Parquet 데이터, 영상이 생긴다. 공유 가능한 영상은 재사용하며 Workbench 변환본은 원본 에피소드·프레임 출처도 보존한다. [Revision 저장](../robot_learning_workbench/src/robot_learning_workbench/data/revisions.py) · [LeRobot 발행](../robot_learning_workbench/src/robot_learning_workbench/data/lerobot.py) · [Split·Merge 상세 계약](curation-split-datasets.md)
+
+## 6. 평가 데이터를 읽는 법 — 실물과 시뮬레이션
+
+**Sim Eval.** 상단에 정책과 엔진, 시도·성공·실패·취소·성공률, 존재하는 실패 사유별 건수가 나온다. 성공률 분모는 취소 등을 포함한 **원 실행에 기록된 모든 시도**다. 예를 들어 성공 8, 실패 1, 취소 1이면 80%다. 영상 없는 시도도 집계에 남고, 아래에는 저장된 에피소드만 재생할 수 있다. 실패 필터나 선별 Revision으로 일부만 보더라도 상단 요약의 범위는 원 평가 실행 전체다.
+
+| 기록된 사유 | 빨간 블록 → 컵 작업에서 읽는 법 |
+|---|---|
+| `grasp_failure` | 제한 스텝까지 잡기 신호가 한 번도 확정되지 않았다. 손가락이 접근한 시점을 Wrist 영상으로 본다. |
+| `drop_failure` | 잡기 확정 후 드롭 시점이 기록됐다. 블록을 놓친 위치와 그리퍼 동작을 함께 본다. |
+| `place_failure` | 잡기는 기록됐고 드롭 증거는 없지만 제한 스텝까지 배치 조건을 충족하지 못했다. 어떤 컵에 놓았는지, 안착했는지 영상을 확인한다. |
+| `max_steps`, `initial_state_satisfied`, `action_safety_rejection` 등 | 각각 스텝 한도, 시작부터 배치 완료 상태, 액션 안전 검사 거부를 뜻한다. 실행 중 기록된 근거에 따라 집계되는 사유가 달라진다. |
+
+위 세 가지 잡기·드롭·배치 세분류는 **Sim Eval에서 `max_steps`로 끝나고 잡기 신호를 추적한 경우**에 적용된다. UI는 그 실행에서 관측한 사유만 필터로 추가한다. Datagen도 실패 이력을 남기지만 생성 실패 시 에피소드·MP4 발행을 생략할 수 있다. 따라서 Datagen 목록에 재생할 실패 영상이 없더라도 실패 시도가 0건이었다고 결론 내릴 수 없다. [Annotation·Datagen·Sim Eval 발행](../robot_learning_workbench/src/robot_learning_workbench/data/publication.py) · [평가 집계](../robot_learning_workbench/src/robot_learning_workbench/data/curation.py)
+
+**Real Eval.** 실물 실행 후 **결과 상세 → Real Eval**에서 정책이 낸 목표와 실물 로봇이 한 일을 구분해서 본다.
+
+- **관측·추론 미리보기(`observe_only`)**에서는 측정한 6축 관절과 카메라 영상으로 정책을 실행한다. 프레임에서 정책 목표가 변하는지, **명령 송신** 신호가 꺼져 있는지 확인한다.
+- **실물 구동(`execute`)**에서는 같은 타임라인에서 정책 출력·실측 상태와 **명령 송신** 신호를 대조한다. Native 기록에는 가용할 때 실물 좌표로 환산한 명령 미리보기와 인코딩 목표도 들어간다. ‘명령 송신’은 해당 프레임에 명령을 보냈다는 증거이며 컵에 블록이 들어갔다는 판정과 구분한다.
+- **판정 미기록(`unscored`)**은 실행은 기록됐지만 실물 작업 성공을 계측하지 않았다는 뜻이다. 실행 오류와 취소는 별도로 집계한다. 정상 종료만으로 성공률을 계산하거나 영상을 보고 성공 라벨을 다시 쓰는 기능은 현재 Curation에 없다. 저장 프레임이 없으면 시도 이력만 남을 수 있으며, 상세 오류는 해당 실행의 `hardware-report.json`에서 확인한다.
+- **Sim Eval과 Real Eval**은 검토용이다. 화면에서 Train/Val 자동 분할과 LeRobot Export가 비활성화되고, 변환·병합 경로에서도 평가 입력을 거부한다. 실물 평가를 돌리는 설정과 승인 절차는 **Real Evaluation → 실행 설정**에 있다. Curation에서는 저장 결과를 읽는다.
+
+[실물 기록과 미채점 처리](../robot_learning_workbench/src/robot_learning_workbench/data/real_evaluation.py) · [실물 실행 설정](../robot_learning_workbench/src/robot_learning_workbench/ui/pipeline_settings.py) · [평가 결과 표시](../robot_learning_workbench/src/robot_learning_workbench/ui/curation.py)
+
+<details>
+<summary>이전 UI 개편 당시의 검증 기록 (2026-11)</summary>
+
+아래 수치와 임시 경로는 당시 버전에서 기록한 결과다.
 
 선별 데이터셋 후속 검증: 관련 집중 검사 54개 통과, 입력 선택·Recipe·공식 LeRobot
 소비자 검사 4개 통과. 실제 저장된 `filltered_r001.json`을 Qt에서 열어 8개만 표시하고
@@ -107,101 +130,6 @@ Revision 입력 선택도 확인했다. 실제 엔진·로봇·학습 실행 검
 `/tmp/revision-quality-focused.xml`, `/tmp/revision-quality-full.xml`,
 `/tmp/revision-quality-regression-comparison.json`, `/tmp/revision-quality-eight.png`다.
 
-## Source 작업 문장 계승
-
-새 Source Script의 `execution.single_task`에 실제 작업 문장을 입력한다.
-
-```yaml
-execution:
-  single_task: "Pick the red cube and place it in cup 1."
-  num_episodes: 20
-```
-
-위 예시는 execution 일부이며 기존 Scene·장치·출력과 다른 설정은 유지한다.
-양 엔진 Source는 문장을 Native execution에 저장한다. Annotation은 원 실행 Metadata를
-계승하고, DataGen prepare는 입력 Annotation의 문장을 effective execution으로 가져와
-새 Native에도 보존한다. Resume의 기존 semantic identity 검사에 이 값도 포함된다.
-문장은 물체·대상 컵·성공 판정 설정을 대신하지 않는다.
-
-Curation에는 문장 입력칸이 없고 저장된 작업 설명만 표시한다. Revision은 원 실행을
-참조하므로 문장을 별도로 입력하지 않는다. LeRobot Export·Merge는 각 입력의 문장을
-사용하고 공식 task/task_index로 저장한다. 여러 작업의 공식 Dataset을 다시 선별·Merge해도
-Episode별 문장을 유지한다. 저장된 문장과 다른 Export override는 거부한다.
-
-과거 Dataset을 수정하거나 문장을 자동 생성하지 않는다. 문장이 없는 기존 데이터는
-명시 `execution.task_instruction`이 있는 기존 Convert Recipe로 별도 변환할 수 있다.
-과거 Source Script는 새 수집 전에 `single_task`를 명시하고 새 데이터에 기록한다.
-
-## 재생
-
-Side/Wrist는 저장된 해상도의 MP4를 디코딩하며 화면 비율을 유지해 확대한다.
-재생 시간은 저장된 timestamp를 따른다. 1×는 기록 시간과 같은 속도이고,
-느린 화면에서는 지난 표시 프레임을 건너뛰어 현재 기록 시각을 따라간다.
-이는 Dataset 프레임을 삭제하거나 영상을 다시 저장하는 동작이 아니다.
-일시정지·슬라이더 이동은 해당 원본 프레임을 정확히 요청한다.
-
-기존의 프레임별 BackendJob/프로세스 생성·영상 재열기 경로를 재생에서 제거했다.
-`ui/review_client.py`가 하나의 `ui/review_worker.py` 프로세스를 유지한다.
-`data/review.py`는 선택 Episode의 HDF5/공식 Reader와 Camera별 디코더를 유지한다.
-표시 요청은 실행 중 하나와 최신 대기 요청 하나만 보유한다.
-기존 two-slot RGB mmap을 이용하고, Qt는 받은 RGB를 표시한다.
-프레임 표시마다 전체 Dataset을 다시 읽거나 상태 문구를 갱신하지 않는다.
-창을 닫으면 이 창의 재생 프로세스와 임시 Preview만 정리한다.
-
-## 로봇·물체 경로
-
-기록된 Scene identity와 실행 URDF SHA가 일치하는 Workspace Export를 찾는다.
-Builder의 기존 FK와 원 모델을 사용해 **측정 관절 상태**로 로봇을 표시하고,
-물체는 같은 프레임에 저장된 object pose로 움직인다. Physics를 재실행하지 않는다.
-표시용 Mesh는 축약하며 원 Scene Mesh·충돌체·Dataset은 바꾸지 않는다.
-원 모델이나 단위/좌표 근거가 없는 Dataset은 모델 표시 불가를 안내한다.
-EEF/물체 pose가 없는 일반 LeRobot Dataset에 가짜 경로를 만들지 않는다.
-3D/XY/XZ/YZ, 드래그 회전, 휠 확대를 사용할 수 있다.
-
-`recording_only`는 **Source Demo · 성공 판정 전**으로 표시한다.
-기록 완료를 Task 성공으로 분류하지 않는 기존 저장 의미는 유지한다.
-
-## 확인 필요와 분포
-
-- Episode 목록의 주황색과 ‘확인 필요’ 필터는 검토 힌트다. 자동 제외하거나
-  성공/실패·Split을 바꾸지 않는다.
-- 기존 Curation 규칙의 EE 정지(<2mm/s), 정지 명령(모든 축 <1°/s), 팔/그리퍼
-  명령 가속도 RMS를 기록값으로 계산한다. 비교 가능한 Episode가 5개 이상이면
-  중앙값 ±3×spread를 사용한다. spread는 `max(1.4826×MAD, abs(중앙값)×0.1, 1e-6)`이다.
-  비교 기준은 원본 Dataset 전체에 고정한다. 다른 Episode를 제외했을 뿐인 경우 남은
-  Episode의 경고가 새로 생기거나 사라지지 않는다. 중첩 Revision도 같은 원본 기준을 쓴다.
-  Trim하면 해당 구간의 수치를 다시 측정해 같은 기준과 비교하므로 경고가 달라질 수 있다.
-  바뀌지 않은 구간은 이미 읽은 원본 수치를 재사용한다. 짧거나 긴 시간, 높은 정지 비율과
-  팔 Jitter를 주의 표시하며 누락된 측정은 추정하지 않는다.
-- 상세 분석의 **Task objects**는 기록된 작업 대상만 고른다. Source Script의
-  `objects.<id>.task_object`로 지정하며, 여러 대상이면 선택창에서 바꾼다. Scene 전체 물체나
-  이름에 `cube`가 들어간 물체를 임의로 나열하지 않는다. 초기 위치는 Trim 시작이 아닌
-  **원 Episode 첫 기록 위치**다. 물체를 고르고 점을
-  클릭하면 해당 Episode가 열린다. 분포는 패널 전체 폭을 쓰며, 멀리 있는 로봇 원점/책상 전체가
-  점들의 확대 범위를 축소하지 않는다. 기본 요약은 판정·포함/제외·시간·EE 정지·주의만
-  표시한다. RMS 등 상세 수치는 기본 화면에서 제거했으며 주의 계산의 수치 근거는 유지한다.
-  LeRobot 변환은 작업 대상의 시작 위치를 Episode metadata에 보존하므로 Native 파일이
-  없어도 새 변환본의 초기 분포를 볼 수 있다. 과거 외부 Dataset에 없는 위치는 추정하지 않는다.
-  주의는 주황 테두리, 제외는 회색,
-  Train/Validation은 각 색으로 보인다. 기록된 Random Workspace 근거가 있으면
-  지지면/허용 중심 경계와 로봇 기준 위치도 표시한다.
-- 다른 Dataset 배치 비교와 비교 지우기 버튼 및 전용 비교 경로는 제거했다.
-  현재 Dataset의 Task objects 선택·초기 위치 분포·점 클릭은 유지한다.
-- 관절값 히스토그램과 관절값 Dataset 비교 화면은 제거했다. 관절 움직임은 시간 그래프에서
-  확인하며, 물체 초기 위치 분포와 품질 주의 표시는 유지한다.
-- 프레임 번호 입력칸과 ‘저장 Frame 검토’ 버튼은 제거했다. 재생바를 움직이면 해당 영상과
-  기록을 자동으로 읽는다. Trim은 표의 원본 시작·끝 셀을 클릭해 편집한다. 별도 구간 입력칸은 제거했다.
-- 끝 프레임은 포함하지 않는다. 표의 **원본 최대 끝** 열은 Trim을 바꿔도 원본 전체 프레임 수를 유지한다.
-  Revision의 편집 가능 구간은 셀 설명에 표시하며, 정수 편집기는 그 구간 안의 시작 < 끝을 유지한다.
-- 표의 Split 셀을 클릭하면 빈칸·`train`·`val`을 선택한다. 별도 Split 지정 선택창·버튼은 제거했다.
-- Train 비율·Split Seed·배치 미리보기는 한 줄에 있다. 저장된 현재 선택에서 미리보기하면
-  표와 점 색을 갱신하고 분석 패널을 열어 물체 분포로 자동 이동한다. 미리보기 결과는 Revision 저장으로 확정한다.
-- 원본 attempt JSON 영역은 제거했다. 저장 오류는 상태에, Export/Merge 완료 시 출력 경로를 상태에 표시한다.
-  원본의 attempt·진단 Metadata는 변경하지 않는다.
-- LeRobot Export는 현재 선택된 독립 Revision의 모든 Episode와 Trim을 사용한다.
-- Trim과 Split 편집은 ‘Dataset 구성’, 포함/제외는 Episode 체크박스에서 한다. 변경한 선택은 새
-  Revision에 저장한 뒤 Export에 사용한다. 원 HDF5/MP4는 덮어쓰지 않는다.
-
 실제 로컬 `demo-b633eb88-retry6`(10 Episode/3,986 frame)을 읽기 전용으로 열었다.
 짧은 시간 주의 2개, 원 Scene 기반 로봇/물체 표시, 1× 영상의 약30 표시 frame/s,
 축약 Mesh 보기의 약24 표시 frame/s를 짧은 offscreen Qt 관측에서 확인했다.
@@ -215,3 +143,5 @@ EEF/물체 pose가 없는 일반 LeRobot Dataset에 가짜 경로를 만들지 �
 누락 Camera의 이전 프레임 차단, 창 재열기와 소유 Worker/임시 Preview 정리를
 별도 실제 Qt/Backend 경로로 확인했다. JUnit과 화면 확인 자료는 `/tmp/curation-*`에
 두었고 대용량 Evidence 폴더를 새로 만들지 않았다.
+
+</details>

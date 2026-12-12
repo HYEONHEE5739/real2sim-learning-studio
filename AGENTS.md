@@ -46,6 +46,7 @@
 
 ### 2. Runtime Data Layout (`workbench_runs/` & generated outputs)
 
+- **Temporary diagnostic runs:** Use an isolated temporary directory for tests and profiling. Publish only explicitly requested evidence to a durable location. Keep the Studio workspace for operator-selected artifacts.
 - **No Matryoshka nesting:** Never nest the same domain directory inside itself (e.g., no `scenes/.../scenes/...`, no `fitting/.../fitting/...`). Keep generated paths within 4 directory levels from the run/project root whenever possible.
 - **Reference over copy:** Never duplicate immutable artifacts, captures, or identical preview PNGs across checkpoints/reviews. Use manifest references (path + SHA-256) or hardlinks to a single owner path. Never emit byte-identical alias files (e.g., `diff.png` + `difference.png`).
 - **One metadata file per entity:** Consolidate status, config, memo, and metrics into a single structured file (or SQLite store) for new features. Do not write empty placeholder files (e.g., empty memo JSON).

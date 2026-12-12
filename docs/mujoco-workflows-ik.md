@@ -1,6 +1,6 @@
-# MuJoCo E03/E04 · E06-a — Source·Annotation·고정 IK
+# MuJoCo 시연 기록·주석 재생과 데이터 생성용 역기구학 검증
 
-2026-10-27. **MuJoCo의 기본 Source/Manual·Auto Annotation 실행과 E06-a 공통 IK 계산을 구현·검증했다.** 실제 MuJoCo 3.3.7 Step/640×480 렌더·Native publish·공식 Mimic Pool을 사용했다. 실물 입력 장치는 연결하지 않았고, Isaac E03/E04·E06 엔진별 DataGen·L 작업은 시작하지 않았다. E01 cube–cup 충돌 이후 최대 성분 **1.197188790mm/tick310 Y 잔차는 OPEN**이다.
+2026-10-27. **MuJoCo에서 시연을 기록하고 수동·자동 주석을 재생했다. 목표 손끝 위치에서 관절 각도를 구하는 공통 역기구학 계산도 검증했다.** 실제 MuJoCo 3.3.7 Step/640×480 렌더·Native publish·공식 Mimic Pool을 사용했다. 실물 입력 장치는 연결하지 않았고, Isaac E03/E04·E06 엔진별 DataGen·L 작업은 시작하지 않았다. E01 cube–cup 충돌 이후 최대 성분 **1.197188790mm/tick310 Y 잔차는 OPEN**이다.
 
 ## 구현 범위와 실행 경계
 
@@ -49,7 +49,7 @@ Auto는 pre-step 이전 latch 저장→실제 Step→post-step tracker 한 번�
 
 공식 Pool은 설치된 수정 없는 child module을 namespace 경로로 읽어 eager simulator import를 피했다. gripper action callback은 배열 계약 fixture다. 이것을 Isaac Environment/Mimic 전체 DataGenerator 실행 완료라고 확대하지 않는다. 영상 검증 도구의 NativeEpisode 속성명 오류는 별도 소비자 script에서 수정하여 **이미 완료된 실제 실행을 반복하지 않고** 검증했다. 초기 실패 로그도 보존했다.
 
-## E06-a 수치·안전 경계
+## 역기구학 계산에서 검사하는 수치와 안전 한계
 
 기존 DLS의 float64·Jacobian·`pin.log3`·곱/반복 순서를 유지한다. 파라미터는 position1/orientation.01/iterations200/tolerance1e-3/damping1e-3/step.3이다. damping을 제곱하거나 measured seed를 previous target으로 바꾸지 않았다. mutable Pinocchio Data는 바인딩 인스턴스별 소유다.
 
@@ -69,4 +69,4 @@ candidate의 shape/finite, model limit±1e-7, 직전 **실제 적용** arm targe
 
 기존 대비 의도된 실행 경계는 이미 확정된 Native C의 불변 segment publish/새 출력 Resume·명시 attempt history와 Recipe/IPC다. discard를 추적하지 못한 과거 Source Resume를 정확한 RNG continuation이라고 승격하지 않는다. 신규 실행은 기록한 attempt 순서로 이어가며 partition/identity/불명 상태를 검사한다. Solver 정책 변경은 기존 승인된 DLS+Best Effort 단일 방식이다.
 
-남은 실제 검증은 Leader 실물 연결·토크/해제·USB/timeout·실시간 수집, 다양한 Scene/여러 물체·다중 env/사용자 Task의 전체 실행, 별도 signal/metric 실행, Isaac Workflow, E06 엔진별 연결 및 전체 장시간 부하다. B02 과거 누락/Resume 제한, B03 실물 미검증·v8 UNVALIDATED, E01 물체 잔차는 유지한다. **이번 묶음까지만 수행하고 다음 작업은 자동 시작하지 않는다.**
+남은 실제 검증은 Leader 실물 연결·토크/해제·USB/timeout·실시간 수집, 다양한 Scene/여러 물체·다중 env/사용자 Task의 전체 실행, 별도 signal/metric 실행, Isaac Workflow, E06 엔진별 연결 및 전체 장시간 부하다. 옛 시연의 누락값과 이어 기록 제한, 장치 보정의 실물 미검증 상태(v8 UNVALIDATED), Isaac에서 측정된 물체 위치 오차는 남아 있다. **이번 묶음까지만 수행하고 다음 작업은 자동 시작하지 않는다.**

@@ -310,27 +310,53 @@ T04 구체 계약: 일반 support는 `{frame_id, region_xy_m}`이며 frame의 z=
 ### 공식 Native 저장 구성
 
 ```text
-worker_run_directory/        # run.py의 status/events/Recipe, Dataset payload와 별개
+worker_run_directory/        # 실행 상태 및 재현에 필요한 입력
+  run.json                   # 상태·종료 결과·출력 참조
+  prepared.json              # Prepare 요약과 원본 YAML 스냅샷(saved_yaml)
+  events.jsonl               # 실행 중 발행된 이벤트
 native_dataset_directory/
   run.json                   # dataset_id/execution/closed, 작은 파일
   provenance.json.gz         # 한 번 보존하는 원 attrs/근거/문자열 진단
   .writer.lock
-  .claims/<intent>.json      # 실행 의도 재전송/불명 상태
-  attempts/<number>.json     # 예약 seed·attempt, 성공 상태는 sealed segment가 소유
+  collection.sqlite3         # intents(재전송/복구), attempts(예약 번호·seed)를 트랜잭션으로 저장
   .staging/<intent>/         # 외부 완료 목록에 노출하지 않음
   segments/<order>-<intent>/
     data.hdf5                # 실제 공식 data/demo_N, 여러 Episode 가능
     segment.json.gz          # id/lineage/phase·영상 위치/성공과 attempt, 자체 array descriptor 아님
-    media/demo_N/*.mp4       # 원본 bytes link 또는 명시 독립 copy
+    demo_N/*.mp4             # 원본 bytes link 또는 명시 독립 copy
 curated_v1.json              # source identity/선택/순서/범위/split만 저장
 training_dataset/            # 명시 materialization 후 official Parquet·MP4·meta
 ```
 
-공식 close와 저비용 header/known-count 검사, fsync 뒤 디렉터리 publish가 완료 기준이다. 별도 자체 index/배열 Descriptor/파일 SHA 재검사는 없다. 이전 published segment를 다시 열어 쓰지 않는다. 오류·SIGKILL에서 pending은 자동 채택하지 않으며 새 run Resume만 지원한다. Curation은 bulk payload를 복제하지 않고 학습 시 정확한 선택 rows만 공식 LeRobot으로 materialize한다. 원 MP4는 재인코딩 없이 offset 참조하며 동일 filesystem에서 hardlink한다. 독립 Export만 copy, 다른 filesystem에서 silent fallback은 없다.
+Native 예약 기록은 실행당 SQLite 파일 하나에 누적된다. 캡처·Real/Sim의 Native 기록, Source·Annotation·Datagen·평가가 이 저장 계약을 공유한다. 저장 전 폐기한 Source 촬영은 예약 두 행을 한 트랜잭션에서 지운다. 재개 시에는 미확정 시도 번호도 보존한다. 확정된 성공·실패와 영상 참조는 발행된 세그먼트가 소유한다. 워커 종료 결과와 출력 경로는 워커의 `run.json`에서 읽고, 프로세스의 실제 종료 코드는 독립 감시자가 `process_exit.json`에 기록한다.
+
+공식 close와 저비용 header/known-count 검사, fsync 뒤 디렉터리 publish가 완료 기준이다. 별도 자체 index/배열 Descriptor/파일 SHA 재검사는 없다. 이전 published segment를 다시 열어 쓰지 않는다. 중단된 미발행 시도는 자동 채택하지 않는다. Source·Datagen·Sim Eval은 실행 계약과 시도 이력을 검증한 뒤, 같은 출력에 이어 기록하거나 새 출력 경로에서 재개할 수 있다. Curation은 bulk payload를 복제하지 않고 학습 시 정확한 선택 rows만 공식 LeRobot으로 materialize한다. 원 MP4는 재인코딩 없이 offset 참조하며 동일 filesystem에서 hardlink한다. 독립 Export만 copy, 다른 filesystem에서 silent fallback은 없다.
 
 원본 provenance와 S64/opaque JSON은 최소 압축 Metadata에 보존한다. 배열은 공식 HDF5 이외의 자체 bulk 포맷으로 포장하지 않는다. archive_only import는 기록에 없는 runtime identity/속도/requested/RNG state를 채우지 않으며 재생·Resume에 필요한 identity 부족은 차단한다.
 
 
+
+### 워크스페이스에서 기록이 늘어나는 단위
+
+| 위치 | 생성 단위와 보존 이유 |
+|---|---|
+| `capture/`, `real_sim/`, `source/`, `annotation/`, `datagen/`, `evaluation/` | Native 실행 하나가 예약 DB 하나를 소유한다. 저장을 확정한 세그먼트마다 HDF5와 봉인 메타데이터가 생기며, 영상이 있는 에피소드에는 카메라별 MP4가 추가된다. |
+| 단계별 `.workbench-runs/` | 실행별 `prepared.json`은 원본 Recipe와 선택한 모듈 YAML 바이트를 함께 보관한다. 일반 UTF-8은 문자열로 읽을 수 있고, 다른 인코딩은 Base64로 원본을 보존한다. Qt에서 다시 열 때 Recipe SHA를 검증한다. 제어 명령과 ACK는 실행의 `control.sqlite3`를 사용한다. |
+| `calibration/`, `devices/`, `robot_rigs/` | Precision 연결·해제 이력은 공용 DB의 세션 행으로 쌓인다. 저장한 장치별 SDK·Precision·P2 프로필과 로봇 리그는 해당 장치나 모델을 선택하는 입력이다. |
+| `scenes/`, `object_assets/`, `.assets/` | 캡처와 발행 Revision에는 봉인된 매니페스트가 있다. Candidate 검토 이미지와 버전별 자산은 참조와 SHA로 원본을 식별한다. Agent의 자유 실험은 별도 파일을 만들 수 있다. |
+| `curation/`, `dataset/`, `policy/`, `scripts/` | 선별 결과·스플릿·사용자 Recipe는 별도로 선택할 수 있다. LeRobot 데이터셋, 모델 체크포인트와 프로세서에는 외부 로더가 요구하는 파일명이 있다. 워커 결과 통합은 이 영역에서 실행한 작업에도 적용된다. |
+| `diagnostics/`, `runtime/`, `.review/`, `review_bundles/` | 진단 중 Native 수집을 실행하면 같은 예약 DB를 사용한다. 개별 진단 리포트, 설치된 런타임 파일과 요청 시 생성하는 리뷰 번들은 각각 생성 도구가 소유한다. |
+
+### 이전 기록은 지금 어디서 찾나
+
+| 이전 위치 | 현재 위치 | 확인할 내용 |
+|---|---|---|
+| Native 실행의 `.claims/<id>.json`, `attempts/<번호>.json` | 같은 실행의 `collection.sqlite3` | `intents`에 저장 의도와 복구 상태, `attempts`에 시도 번호와 예약 정보가 있다. |
+| 워커 실행 폴더의 `recipe.yaml`, `task_modules.yaml` | `prepared.json`의 `saved_yaml.recipe`, `saved_yaml.task_modules` | 실행 당시 입력이다. 작업 함수 목록은 지정한 실행에만 있다. 사용자가 직접 작성한 Recipe는 기존 위치에서 편집한다. |
+| 워커 실행 폴더의 `result.json` | 같은 폴더의 `run.json` | `status`, `error`, `output_refs`로 작업 결과를 확인한다. 실제 프로세스 종료 코드는 `process_exit.json`에 있다. |
+| Precision의 `calibration/sessions/` 아래 세션별 결과 | `calibration/precision-history.sqlite3` | 연결·해제만 한 세션도 안전 이력 한 행을 남긴다. 보정 프로필 자체는 장치 설정에서 참조한다. |
+
+**2026-12-10 로컬 이관 검증.** `workbench_runs/` 전체 파일은 37,545개에서 36,202개, 하위 폴더는 6,812개에서 6,700개로 줄었다. Native 런 56개의 568에피소드·155,589프레임과 시도·복구 이력, 워커 106건의 입력 원본 바이트와 종료 결과 103건을 대조했다. Source 10편·Datagen 50편·Sim Eval 100편은 임시 위치에서 재개했고, 당시 등록된 Scene Revision은 `refit_001-cup-ids` 한 건이었다. 폴더별 전후 집계와 복구용 원본은 로컬 백업 `~/real2sim-backups/run-metadata-ho2le6jp/`의 `verification.json`과 `original/`에 보관했다.
 
 ### 의미 계약
 
@@ -347,9 +373,9 @@ training_dataset/            # 명시 materialization 후 official Parquet·MP4�
 
 관측 obs[t]는 command[t]를 적용하기 전인지 후인지 명시한다. 기존 Source/Annotation pre-step 기록과 post-step grasp update를 그대로 보존한다. LeRobot action으로 무엇을 변환하는지 명시하고 measured q를 target으로 조용히 바꾸지 않는다. 기본 gripper를 임의로 [0,1] 정규화하지 않는다.
 
-### B02에서 확인한 필드 가용성과 기록 phase
+### 예전 시연 파일에 어떤 값이 언제 저장됐나
 
-2026-10-25 B02 대응표 (`git show f37be8a:docs/b02-episode-resume.md`)와 [612개 필드 근거](evidence/b02/field-compatibility.json)를 적용한다. 실제 변환·새 Writer 검증 완료를 뜻하지 않는다.
+2026-10-25에 시연 파일 17개의 첫 에피소드에서 총 612개 배열을 대조했다. 예를 들어 블록을 집을 때에는 명령을 보내기 전의 관절 위치, 보낸 목표값, 한 스텝 뒤의 접촉 판정을 따로 읽어야 한다. 아래 규칙은 과거 파일을 해석할 때 쓴다. [시연 데이터 호환성 조사](preimplementation-checks.md#demonstration-data-compatibility) · [배열별 원본 대조표](evidence/demonstration-data-compatibility/field-compatibility.json)
 
 - 기존값의 `recorded`, 근거를 포함한 `derived`, `unavailable`, `not_applicable`을 구분한다. 새 수집 단계에서 요구할 값과 과거에 없는 값을 분리하며, 누락 requested/applied 명령·측정 속도·RNG state·코드 hash를 가짜로 채우지 않는다. 필수 재생/Resume 정보가 없으면 해당 사용을 차단하고, 일반 열람/공식 학습에 불필요한 필드를 강요하지 않는다.
 - `joint_targets`는 먼저 **기록된 모델 관절 target** 의미로 보존한다. Native Isaac Source는 float32 target을 기록·적용하지만, Isaac Annotation/Evaluation의 저장 target은 float64이고 실제 engine payload는 float32가 될 수 있다. command 기록 dtype·전달 dtype·phase를 명시하고, 엔진 cast로 도출한 값은 실제 기록된 applied telemetry와 구분한다. Native Isaac Source에는 `collection/requested_action`이 없으며 이를 적용값으로 복제하지 않는다.
@@ -376,7 +402,7 @@ Resume는 이전 자료를 읽기 전용 입력으로 두고 새 run/segment를 
 
 DataGen Resume에는 실제 IK 알고리즘·Best Effort 적용 의미·고정 파라미터·안전 조건·계산 코드 identity도 포함한다. 과거 SciPy/Strict/Hold run 또는 필수 IK identity가 확인되지 않은 run은 새 정책으로 이어 생성하지 않고 `RESUME_INCOMPATIBLE`로 거부한다. 과거 Episode 열람·변환·학습 사용이나 적합한 annotated 입력에서 시작하는 새 DataGen run까지 막는 규칙은 아니다. 과거 기록의 solver/policy 명칭·수치·실패를 새 값으로 다시 쓰지 않는다.
 
-B02에서 실제 과거 `scipy_ls + best_effort` 생성 자료도 확인했다. 정책 이름이 Best Effort라고 신규 Pinocchio DLS와 같게 취급하지 않는다. 옛 `_resume`의 IK 누락→SciPy/Strict 기본값 대체 및 코드 identity 미검사는 이관하지 않는다. resume_to는 identity·완료/attempt history·호환 검사를 기존 Episode 복사나 새 commit **전에** 끝낸다. 역사적인 Scene/코드 hash가 없으면 현재 hash를 당시 기록으로 소급 기재하지 않는다.
+옛 시연 파일을 대조하면서 `scipy_ls + best_effort` 생성 자료도 확인했다. 정책 이름이 Best Effort라고 신규 Pinocchio DLS와 같게 취급하지 않는다. 옛 `_resume`의 IK 누락→SciPy/Strict 기본값 대체 및 코드 identity 미검사는 이관하지 않는다. resume_to는 identity·완료/attempt history·호환 검사를 기존 Episode 복사나 새 commit **전에** 끝낸다. 역사적인 Scene/코드 hash가 없으면 현재 hash를 당시 기록으로 소급 기재하지 않는다.
 
 Source의 기존 seed 규칙은 base seed+attempt이고 Resume에서 attempt는 완료 Episode 수로 다시 시작한다. 미저장/discard 시도와 RNG state 전체의 정확한 복원을 보장하지 않는다. DataGen은 완료 성공 수와 별개로 `max(history.attempt)`·성공/실패/중단·전역 attempt budget을 보존한다. source pool의 실제 HDF5 key 순서와 화면용 numeric Episode 순서도 분리한다. 동일 seed만으로 병렬 schedule·Reset RNG·Policy/영상 결정성을 주장하지 않는다.
 
@@ -417,10 +443,16 @@ MiniVLA는 개발·이관 범위에서 제외한다. MiniVLA Checkpoint 로더·
 2026-10-26 최종 C 전환: **공식 Native 파일 + 최소 실행 Metadata**를 구현했다. NATIVE-01/02/03의 로컬 파일·공식 CPU 소비자 관문을 통과했다. [전환 보고](native-dataset-transition.md)를 현재 계약으로 사용한다. 이전 [비교·차단 보고](dataset-storage-review.md)는 수정하지 않은 조사 이력이다. 엔진·실물·UI·공식 Trainer 학습 실행은 미검증이며 BU/E를 시작하지 않았다.
 
 
-## 2026-10-27 P01 Evaluation의 Native 완료·Resume
+## 시뮬레이션 평가를 저장하고 이어서 실행하는 조건 (2026-10-27)
 
 simulation_evaluation의 완료 Episode는 success=true인 Placement뿐 아니라 정상 max_steps/완결된 안전 거부의 success=false 기록도 포함한다. 적용0 frame/취소/엔진 오류로 부정확한 중간 기록은 Episode를 publish하지 않고 관측된 attempt/outcome만 남긴다. 기존 C NativeRun/segment만 사용하며 새 Dataset 형식이 아니다.
 
 Evaluation Resume는 source/datagen과 별도로 policy_identity/evaluation_contract를 필수로 검사한다. 모델/processor/학습 Dataset·Scene/Calibration/엔진 모델·Task/단위/phase/seed/배치/시간/strict 명령 정책이 같아야 하며 새 output에 닫힌 segment를 공유한다. success attempt뿐 아니라 episode_id가 있는 failure도 완료 Episode 목록과 대조한다. episodes는 누적 평가 attempt 목표다. 기존 Source/DataGen의 성공 채택/Resume 검사는 변경하지 않았다.
 
 원 Policy 후처리 Action인 joint_targets, commands/applied_joint_rad, pre obs와 post states, engine physics timestamps와 Episode-relative 30Hz 영상 시각을 구분한다. 큰 배열은 official HDF5에만 기록하며 summary JSON에 복제하지 않는다. [실제 결과](p01-simulation-rollout.md)를 참조한다.
+
+Precision 화면은 시스템 임시 디렉터리에서 연결용 Recipe와 Worker를 실행한다. 장치 연결, 종료, 토크 해제 결과와 오류는 `calibration/precision-history.sqlite3`의 세션별 한 행에 기록한다. 기준 자세를 측정한 뒤 저장을 선택하면 선택한 프로필 경로가 실행 결과로 반환된다. 같은 세션에서 기준점 변경 없이 같은 파일에 다시 저장하면 기존 저장 결과를 반환한다.
+
+Native의 `segment.json.gz`에서 카메라 영상 경로는 `demo_N/<camera>.mp4`다. 로더는 에피소드·카메라 ID로 이 경로를 검증한다. Dataset 지문을 계산할 때만 기존에 발행한 논리 이름 `media/demo_N/<camera>.mp4`를 사용하므로 Curation과 Recipe에 저장된 SHA가 계속 유효하다.
+
+Worker 명령과 응답은 실행 폴더의 `control.sqlite3`에 보관한다. 첫 명령에서만 파일을 생성하고, 명령 ID가 같은 재시도에는 저장된 응답을 반환한다. 실행 도중의 상태 전이는 기존 이벤트 타임라인에서도 확인할 수 있다. 출력 예약은 출력 상위 폴더의 잠금과 출력별 예약 JSON으로 보호한다.

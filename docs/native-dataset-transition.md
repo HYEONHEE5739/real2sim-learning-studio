@@ -27,7 +27,7 @@
 
 Workbench 패키지는 breaking 저장 API 변경으로 0.3.0이다. optional native extra는 LeRobot==0.4.1이며 설치/업그레이드는 하지 않았다. Isaac 데이터 도구는 고정 설치 소스 PYTHONPATH로 검증했다. 제품에 새로운 Manager/Framework/장치·엔진 추상화를 추가하지 않았다. 공식 API·작은 자료 타입/함수 계약은 [Interface §7](interfaces.md#7-native-episodecurationpublishresume)에 있다.
 
-## 3. NATIVE-01 — 영구 Curation과 실제 소비자 격리
+## 3. 선택한 에피소드만 학습기에 전달되는지 확인
 
 100개 합성 Episode의 원본에서 20개 제외 → V1의 80개 저장 → **별도 Python 프로세스 종료/재로드** → 10개 추가 제외 → V2의 70개 저장을 확인했다. 원본 100개의 전체 파일 SHA는 동일했고 Curation 버전마다 배열/영상 복사는 0이다. V1/V2 각각을 실제 공식 LeRobotDataset으로 만들어 **80/70 Episode, 400/350 frame**과 membership을 확인했다. 원본과 view는 Catalog.kind로 구분한다.
 
@@ -37,7 +37,7 @@ Workbench 패키지는 breaking 저장 API 변경으로 0.3.0이다. optional na
 
 각 선택은 하나의 연속 half-open 구간이다. 중간 구간을 독립 물리 replay Episode로 만들 때 필요한 새 initial state를 만들어내지 않고 REPLAY_INITIAL_UNAVAILABLE로 차단한다. 구간 학습은 LeRobot materialize를 사용한다. 전체 Episode의 독립 Native export는 원 배열/원 MP4/global provenance를 보존하며 실제 copy를 수행한다. 불연속 구간 접합·GOP 중간 독립 MP4 crop/remux/re-encode는 구현하지 않았다.
 
-## 4. NATIVE-02 — 정상 경로·publish·Resume
+## 4. 에피소드 저장이 완료되는 시점과 중단 후 재개 조건
 
 정상 경로는 공식 EpisodeData.add/pre_export/write_episode·flush/close를 사용한다. 알고 있는 time-series T/shape, 닫힌 영상 header의 count/FPS/해상도와 공식 HDF5 header를 확인한다. **매 Episode 전체 SHA·영상 전체 decode·과거 완료 자료 재해시는 없다.** 큰 원 provenance는 매 segment에 반복 저장하지 않고 한 번 gzip 보존한다.
 
@@ -52,11 +52,11 @@ Workbench 패키지는 breaking 저장 API 변경으로 0.3.0이다. optional na
 - accepted attempt와 완료 Episode ID/개수, 누적 목표·전역 budget을 비교한다. Source partition은 이어 수집을 막는다. Source seed wrap과 DataGen1047/attempt1→892243098 및 다음 attempt를 검증했다.
 - pending attempt는 명시 recovery acknowledgement 후에도 **interrupted_unknown**이다. 이전 seed를 재실행하거나 성공으로 승격하지 않는다. 새 run으로 닫힌 segment를 공유하며 이전 파일을 append하지 않는다.
 
-과거 archive의 누락 runtime identity·RNG 전체 state를 만들지 않는다. B02의 원래 Source discard/옛 Resume seed 제한과 새 명시 claim continuation을 구분한다. old Source/DataGen이 새 정확 Resume로 소급 승격되지 않는다. Annotation/Evaluation 또는 물리 중간 tick continuation은 없다. 로컬 filesystem atomic rename/fsync 범위이며 NFS·전원 장애·사후 디스크 손상 전수 탐지 보장이 아니다. 원본/링크된 파일은 불변으로 사용해야 한다.
+과거 archive의 누락 runtime identity·RNG 전체 state를 만들지 않는다. 옛 시연을 폐기했을 때와 재개했을 때의 난수 정보는 제한적이다. 새 수집기는 각 시도 번호를 먼저 기록해 이어 기록의 기준으로 삼는다. old Source/DataGen이 새 정확 Resume로 소급 승격되지 않는다. Annotation/Evaluation 또는 물리 중간 tick continuation은 없다. 로컬 filesystem atomic rename/fsync 범위이며 NFS·전원 장애·사후 디스크 손상 전수 탐지 보장이 아니다. 원본/링크된 파일은 불변으로 사용해야 한다.
 
-## 5. NATIVE-03·B02 의미·공식 Mimic
+## 5. 옛 시연의 영상·관절값 보존과 Isaac Lab Mimic에서 읽기
 
-[보존 probe](evidence/native-dataset/preservation-probe.json)에서 B02 **Common17개 첫 Episode/612 배열**, Canonical **9개/104 배열**의 값·dtype·shape·bytes와 원 attrs/근거를 확인했다. numeric은 공식 HDF5/CPU Reader로 읽고 S64는 dtype/shape/원 bytes의 압축 Metadata로 보존했다. 요청/적용/측정값을 합치거나 누락 값을 채우지 않았다. 원래 initial·opaque replay·Mimic plan·seed/lineage·IK 진단/attempt history를 보존했다.
+[원본과 변환본 비교](evidence/native-dataset/preservation-probe.json)에서 옛 Common 형식 **17개 파일의 첫 에피소드에 있는 612개 배열**과 Canonical 형식 **9개 자료의 104개 배열**의 값·dtype·shape·bytes와 원 attrs/근거를 확인했다. numeric은 공식 HDF5/CPU Reader로 읽고 S64는 dtype/shape/원 bytes의 압축 Metadata로 보존했다. 요청/적용/측정값을 합치거나 누락 값을 채우지 않았다. 원래 initial·opaque replay·Mimic plan·seed/lineage·IK 진단/attempt history를 보존했다.
 
 자동 Annotation의 MuJoCo post tick222→저장223, Isaac221→222, manual203은 그대로다. 공식 Pool의 half-open 끝224/223/204와 물리 판정 tick을 구분한다. 실제 설치 Pool/DatagenInfo를 사용했으며 eager simulator import만 namespace path로 피하고 gripper-action callback fixture를 제공했다. [50개 전체 Pool 입력](evidence/native-dataset/mimic-pool.json)은 5개 Native segment에서 명시적 기존 HDF5 lexical source pool 순서로 로딩했다. 실제 엔진/IK 연결 시험은 아니다.
 

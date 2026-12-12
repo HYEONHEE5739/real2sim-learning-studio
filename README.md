@@ -146,6 +146,8 @@ extends the deadline. Expired actions are discarded, and recovery is bounded.
   [Builder / Workbench code map](docs/BUILDER_WORKBENCH_LAYOUT.md)
 - [Track 1 and Track 2 refactoring report](docs/audit/REFACTORING_REPORT.md) and
   [saved Phase 1–5 verification](docs/reviews/phase1-5-verification/README.md)
+- [What the historical checks measured](docs/preimplementation-checks.md) ·
+  [How to read older demonstrations and their resume records](docs/preimplementation-checks.md#demonstration-data-compatibility)
 - [Offline focused verification](.agents/skills/verify-real2sim/SKILL.md)
 
 A native package readiness result establishes the checks recorded for its engine

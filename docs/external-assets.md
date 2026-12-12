@@ -32,6 +32,12 @@ The current package uses internal relative asset/layer/mesh references and still
 passes the existing Scene contract's Manifest/hash/binding validation. Historical
 source paths in provenance are not runtime substitutes for missing package files.
 
+## Historical demonstration data used by tests
+
+Developers use the local `docs/evidence/demonstration-data-compatibility/` folder to check that older demonstrations still import with the same joint values, units and recording times. For example, `samples.json` locates recordings used by import tests. Those source recordings must also be present to replay them. `legacy-rng.json` records what the older format saved about randomization and prior attempts.
+
+On the development workstation, the old `docs/evidence/b02` name is a relative symbolic link to this directory. Older tests and archived commands can therefore open the same files. The evidence and the link are local. When restoring a separate copy of the evidence under the descriptive name, keep the relative link `b02 -> demonstration-data-compatibility` beside it for those readers. [Demonstration data compatibility checks](preimplementation-checks.md#demonstration-data-compatibility)
+
 ## Size and licensing decision
 
 The largest file is about **80.969MiB**. GitHub warns above50MiB and blocks files
@@ -58,7 +64,7 @@ is inferred from that authorization and no local asset is deleted or modified.
 
 The source-only Git payload contains three Python packages, tests, SPECs, architecture,
 interfaces, history reports, and adapted Recipe/config examples. It excludes local
-SDK/Conda/Qt installations, v8 Scene, historical B fixtures, videos, HDF5/Parquet,
+SDK/Conda/Qt installations, v8 Scene, historical simulation, demonstration and device calibration fixtures, videos, HDF5/Parquet,
 checkpoints and pretrained caches.
 
 Static package imports and CLI syntax help can be checked independently. Actual

@@ -138,7 +138,7 @@ Isaac Random은 `datagen.py:180`에서 한 attempt 뒤 break하고 `fresh_worker
 1. **Scene/모델/보정 identity와 source/execution 구분.** stale assets·보정 이중 적용·잘못된 joint order는 실제 물리/실물 의미를 바꾼다. S01 파일 검사, S02 선언 관계, RO 계수 binding, engine 실제 모델 binding은 같은 검사의 이름만 바꾼 것이 아니다.
 2. **Native staging→close→검사→fsync→rename 및 미확정 claim.** 공식 HDF5 Writer의 write/flush나 LeRobot save/finalize만으로 과거 완료 Dataset 보존·중단 원자성을 얻지 못했던 반례가 있다. [Native 조사](dataset-storage-review.md)와 [전환](native-dataset-transition.md)의 근거를 유지한다.
 3. **독립적인 Request/Command idempotency와 Dataset commit.** 중복 UI 클릭·중복 물리 step 방지는 run.py, 부분 Episode 공개 방지는 Native가 맡는다. lock 이름이 둘이라는 이유로 합치면 보호 경계가 깨진다.
-4. **수치/Action 의미 구분.** pre measured observation, solver command, applied payload, post state, Task 결과는 서로 다른 데이터다. B02/L03의 dtype·phase 차이 때문에 이 배열들을 “중복 저장”으로 지울 수 없다.
+4. **수치/Action 의미 구분.** pre measured observation, solver command, applied payload, post state, Task 결과는 서로 다른 데이터다. 옛 시연 파일과 LeRobot 학습 입력을 대조하면 같은 관절의 값도 기록 시점이나 숫자 형식이 다르다. 하나를 지우면 명령 전의 관측과 명령 후의 결과를 비교할 수 없다.
 5. **실제 적용 dtype의 명령/Geometry 재검사.** Policy original→payload 변환, DLS previous-applied jump, Random native Pose 경계는 변환 후 새 위험을 검사하므로 필요하다. 임의 tolerance 확대나 command clipping으로 치환하면 안 된다.
 6. **SDK 수명·Stop/close·unknown effect.** configure가 예외 전에 토크를 켤 수 있고 port 정리가 실패할 수 있다. Follower/Leader 경계는 단순 전달 Wrapper가 아니다. Stop의 “새 명령 차단/마지막 hardware target 유지”와 Policy 실패 시 자동 fallback Hold는 구분한다. 둘 다 실물 안전 검증 완료라는 뜻은 아니다.
 7. **MP4 수명·공유 및 선택 offset.** AsyncVideoWriter는 bounded queue·worker 오류 전달·flush/abort·원 PTS를 소유한다. LeRobot 기본 이미지 인코딩으로 대체하면 원 MP4 재인코딩/품질 변경이 생길 수 있다.

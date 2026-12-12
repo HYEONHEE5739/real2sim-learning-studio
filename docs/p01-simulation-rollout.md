@@ -1,6 +1,6 @@
-# P01 — ACT MuJoCo·Isaac Simulation Policy Rollout
+# 학습한 ACT 정책을 MuJoCo와 Isaac에서 실행한 평가 결과
 
-2026-10-27. **단일 env·Fixed Scene의 ACT Rollout·Placement 평가·Native 기록·Episode 경계 Resume를 양 엔진에서 실제 검증했다.** L01/L02 (`git show f37be8a:docs/learning-bundle.md`)의 **4-step smoke checkpoint**를 그대로 사용했다. 추가 Training·실물 연결·P02/P03·L04/C/U/X는 수행하지 않았다. 성공 Episode는 0개이며 실행 경로의 정상 동작과 학습 성능을 구분한다.
+2026-10-27. **단일 env·Fixed Scene의 ACT Rollout·Placement 평가·Native 기록·Episode 경계 Resume를 양 엔진에서 실제 검증했다.** 학습 파이프라인을 점검하려고 **학습을 4스텝만 진행해 저장한 모델**을 사용했다. 당시 학습 기록은 `git show f37be8a:docs/learning-bundle.md`로 확인할 수 있다. 추가 Training·실물 연결·P02/P03·L04/C/U/X는 수행하지 않았다. 성공 Episode는 0개이며 실행 경로의 정상 동작과 학습 성능을 구분한다.
 
 ## 구현과 기존 기능 재사용
 
@@ -59,7 +59,7 @@ Isaac의 기존 엔진 preflight는 float32로 변환된 bounds를 비교하므�
 
 기본 종료 category는 placement_success, max_steps, action_safety_rejection, engine_error/camera_error/policy_error/execution_error, cancelled다. observed Reset 오류도 attempt 실패/history에 남긴 뒤 원래 오류 code/issues/effect·traceback을 전파한다. 실제 step 이후 Task/센서 오류는 not_applied라고 추정하지 않는다. 취소/오류로 끝나 기록이 불완전하면 완료 Episode를 publish하지 않는다. 정상 최대 step/안전 거부로 종료돼 이미 적용한 행이 완결된 경우에는 success=false인 완료 Episode를 보존한다. 첫 명령 거부처럼0 frame이면 Episode는 만들지 않고 실패 attempt만 남긴다.
 
-### 기존 v8/B01 대비 차이
+### 기존 v8 시뮬레이터의 기준 실행과 비교
 
 기존 `workflow/policy.py:ActionGuard.apply`에는 model clip과 rate/tracking 제한이 있었다. **사용자의 이번 명시적 no-clipping 결정에 따라 이를 이관하지 않았다.** 속도 평활화·target 수정도 없다. 이는 승인된 제어 정책 차이이며 기존 수치 동등성을 주장할 수 없다.
 

@@ -1,6 +1,6 @@
-# L03 — Native Dataset·Action 매핑·공식 소비자 검증
+# 기록한 시연을 LeRobot 학습 데이터로 변환하고 관절 목표값 검증하기
 
-2026-10-27. **L03의 Dataset 변환·지원 범위 Merge·Curation/공식 소비자 검증을 완료했다.** 기존 Native C materialization을 보강했으며 새 Dataset 포맷이나 중간 대용량 변환 계층은 없다. ACT/SmolVLA의 실제 Dataset factory·DataLoader·공식 processor를 실행했다. Policy/model 가중치·forward/backward·optimizer·Training은 실행하지 않았고, L01/L02/L04 및 P/C/U/X 작업을 시작하지 않았다.
+2026-10-27. **기록한 시연을 LeRobot 형식으로 변환·병합하고, 선택한 에피소드만 공식 학습 도구에서 열리는지 확인했다.** 기존 Native C materialization을 보강했으며 새 Dataset 포맷이나 중간 대용량 변환 계층은 없다. ACT/SmolVLA의 실제 Dataset factory·DataLoader·공식 processor를 실행했다. Policy/model 가중치·forward/backward·optimizer·Training은 실행하지 않았고, L01/L02/L04 및 P/C/U/X 작업을 시작하지 않았다.
 
 **학습 파일 호환성과 제어 배포 호환성은 다르다.** SmolVLA 0.4.1의 loss padding 키, MuJoCo float32 Policy 출력의 엄격한 관절 제한, 현재 Follower 보정/command binding에는 아래 미해결 관문이 있다. 이 결과를 Training 성공이나 실물 제어 승인으로 해석하지 않는다.
 
@@ -85,7 +85,7 @@ Resume lineage의 한계도 차단한다. 현재 Native parent는 run 수준이�
 
 정규화된 Policy 내부 출력을 모터에 보내면 안 된다. 공식 postprocessor 뒤 model rad 절대 명령을 엔진 preflight로 전달하고, 실물은 승인된 `device_command` mapping·strict inverse·SDK integer encoder 검사를 거쳐야 한다. 여기서 실제 Policy/엔진 배포·Follower command를 구현하거나 전송하지 않았다.
 
-E01 cube–cup 위치1.197188790mm 잔차, Isaac Random persistent RNG·복수 Episode Annotation·같은 앱 재사용, MuJoCo 현재 Scene legacy uniform 배치, B02 과거 누락·B03 physical_verified=false/실물 미검증 상태는 모두 유지한다.
+E01 cube–cup 위치1.197188790mm 잔차, Isaac Random persistent RNG·복수 Episode Annotation·같은 앱 재사용, MuJoCo 현재 Scene legacy uniform 배치, 옛 시연 파일의 누락값과 보정의 실물 미검증 상태(`physical_verified=false`)는 모두 유지한다.
 
 ## 시간·메모리·용량
 

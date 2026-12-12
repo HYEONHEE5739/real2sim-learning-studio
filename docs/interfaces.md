@@ -235,7 +235,7 @@ stage는 안전 거부를 실패 attempt로 분류하고 기존 budget 안에서
 
 ## 7. Native Episode·Curation·publish·Resume
 
-2026-10-26: C를 최종 채택했다. 폐기한 A의 EpisodeWriter/Reader/Index/Descriptor/source_ref API는 제공하지 않는다. B02의 원래 배열 경로·dtype·단위·phase·initial·성공 의미를 공식 HDF5에 그대로 넣는다. S64 등 Tensor 밖 필드와 attrs/lineage/identity만 압축 Sidecar에 보존한다.
+2026-10-26: C를 최종 채택했다. 폐기한 A의 EpisodeWriter/Reader/Index/Descriptor/source_ref API는 제공하지 않는다. 옛 시연과 비교할 수 있도록 배열 경로, 숫자 형식, 단위, 기록 시점, 초기 상태, 성공 판정의 의미를 HDF5에 보존한다. S64 등 Tensor 밖 필드와 attrs/lineage/identity만 압축 Sidecar에 보존한다.
 
 | 소유 파일 / 호출 | 계약 |
 |---|---|
@@ -273,7 +273,7 @@ Raw Parquet float64와 공식 __getitem__ float32 도출을 구분한다. 기본
 
 Source/DataGen과 P01의 simulation_evaluation은 완료 파일 경계 재개를 지원한다. Evaluation의 추가 identity·실패/완료 의미는 아래 P01 절을 따른다. engine/Scene/Calibration/Task/model/recording frame·unit·phase·joint order/active objects/partition/RNG policy/seed가 명시돼야 한다. DataGen에는 annotated_input/source_pool_order와 IK solver/policy/code/model/frame/joint_order/parameters/safety/seed_reference가 필수다. 고정 Pinocchio DLS + Best Effort만 continuation하며 SciPy/Strict/Hold/불명 identity는 거부한다. Source partition 자료는 수집 이어가기를 거부한다. 실제 runtime binding은 E06의 책임이고 이번에 가짜 hash를 생성하지 않았다.
 
-성공 attempt와 완료 Episode identity/개수 일치, max attempt·누적 목표를 출력 생성 전에 검사한다. Source 새 claim은 base_seed+attempt-1, DataGen은 SeedSequence([seed,attempt]); 미확정 attempt 번호/seed를 다시 실행하지 않는다. B02 옛 discard/RNG 전체 state 누락이 정확 continuation으로 승격되는 것은 아니다. 중간 physics tick/Annotation/Evaluation continuation은 제공하지 않는다.
+성공 attempt와 완료 Episode identity/개수 일치, max attempt·누적 목표를 출력 생성 전에 검사한다. Source 새 claim은 base_seed+attempt-1, DataGen은 SeedSequence([seed,attempt]); 미확정 attempt 번호/seed를 다시 실행하지 않는다. 옛 파일에서 시연을 폐기한 이력이나 난수 생성기의 전체 상태가 빠졌다면, 당시의 다음 시도를 정확하게 재현할 수 없다. 중간 physics tick/Annotation/Evaluation continuation은 제공하지 않는다.
 
 B01의 post tick222→저장223, Isaac221→222, manual203은 원 배열 그대로다. 공식 Pool의 half-open 끝 first1+1을 post-step 물리 tick으로 재해석하지 않는다. Source recording_only, Annotation/DataGen 채택 AND, Evaluation Placement 종료/완료 failure 의미는 그대로다.
 
@@ -350,7 +350,9 @@ Dataset 변환은 공식 create/add_frame/save_episode/finalize 기능과 새 Ep
 
 추가 계층 검토: HTTP/DB 없음, Engine ABC 없음, Task base class 없음, 모든 stage 공통 step 없음, 별도 launcher/command bus service 없음. 데이터 타입·오류 타입은 소유 파일에 둔다. Scene 계약과 IPC/Episode 효과의 검사만 강화하며 기존 Calibration·판정의 계산 의미를 바꾸지 않는다.
 
-## 11. B03에서 확인한 장치·Calibration 경계
+<a id="11-b03에서-확인한-장치calibration-경계"></a>
+
+## 11. 로봇과 카메라의 장치 설정과 보정값
 
 B03 (`git show f37be8a:docs/b03-calibration-device.md`)의 원래 함수·수치·오류 경로를 §3/8의 계약에 연결한다. 아래 이름은 기존 구체 클래스/함수의 의미이며 새 Device ABC나 Wrapper를 추가하지 않는다. 재배치는 architecture.md의 robot/devices.py·calibration.py·control.py·capture.py 책임 안에서 한다. 신규 구현/실물 검증은 아직 없다.
 
@@ -371,10 +373,10 @@ B03 (`git show f37be8a:docs/b03-calibration-device.md`)의 원래 함수·수치
 
 §8 cancel acknowledgement와 worker 종료는 실제 torque/port 상태 증명이 아니다. 기존 Stop hold·Calibration close의 토크 유지 의미를 보존하면서 owner가 종료를 처리해야 한다. 기존 Leader/Precision cleanup 누락과 sim backend UI close의 stop 분기는 RO02/U03의 명시 검증 대상이다. UI 종료·heartbeat·SDK timeout의 실제 latency와 물리 상태는 이번 B03에서 측정하지 않았다.
 
-ROBOT-02 실제 평가는 공식 Policy/processor를 사용하고 Task 성공을 자동 측정하지 않았다는 현재 의미를 유지한다. B01/B02의 Sim 성공 판정·Annotation tick/frame 차이·기록 계약과 혼합하지 않는다. 현재 개발 버전·DataGen 고정 DLS 정책·MiniVLA 제외도 변경하지 않는다.
+ROBOT-02 실제 평가는 공식 Policy/processor를 사용하고 Task 성공을 자동 측정하지 않았다는 현재 의미를 유지한다. 시뮬레이션 성공 판정과 옛 시연의 주석 기록 시점은 별도로 확인한다. 현재 개발 버전·DataGen 고정 DLS 정책·MiniVLA 제외도 변경하지 않는다.
 
 
-### RO01~RO03 구현 경계 — 2026-10-26
+### 장치 연결·보정·촬영에서 확인한 범위 — 2026-10-26
 
 묶음 결과 (`git show f37be8a:docs/robot-operations-bundle.md`)의 calibration.py는 `load_profile(path,expected_sha256?,role?,identity?)`, `profile_for_model(profile,model_hash,*,source_model:bytes|None,execution_model:bytes|None)`, `mapper_from_scene(package,calibration_id,*,role,phase)`를 제공한다. 변경 모델은 S01/S02의 등록된 전체 모델 bytes/SHA가 필요하며 Git/active 포인터를 조회하지 않는다. mapper_from_metadata는 불명 schema를 거부한다. baked residual은 Encoder 변환으로 재적용하지 않는다.
 
@@ -388,7 +390,7 @@ capture.py의 align_measured/Stability/assess_pair/prepare_snapshot은 B03 수�
 
 2026-10-26 최종 C 전환: **공식 Native 파일 + 최소 실행 Metadata**를 구현했다. NATIVE-01/02/03의 로컬 파일·공식 CPU 소비자 관문을 통과했다. [전환 보고](native-dataset-transition.md)를 현재 계약으로 사용한다. 이전 [비교·차단 보고](dataset-storage-review.md)는 수정하지 않은 조사 이력이다. 엔진·실물·UI·공식 Trainer 학습 실행은 미검증이며 BU/E를 시작하지 않았다.
 
-## 12. BU01~BU04에서 구체화한 Builder 경계
+## 12. Builder가 Scene을 만들고 검증한 뒤 발행하는 과정
 
 Builder 묶음 (`git show f37be8a:docs/builder-bundle.md`)의 Project/Candidate는 기존 편집 자료를 사용한다. 기존 unmarked 프로젝트는 readonly이며 새 Project.create/clone_project(source, destination)만 새 작업 공간 소유권을 가진다. 자동 원본 수정·active 보정 대체를 하지 않는다.
 
@@ -398,7 +400,7 @@ Builder 묶음 (`git show f37be8a:docs/builder-bundle.md`)의 Project/Candidate�
 
 현재 생성 USD/MJCF는 Builder reference geometry snapshot이다. 정적 파일 parsing과 EGL/Blender 렌더가 완료되어도 Isaac articulation/PhysX/Fabric·동적 카메라·센서·실제 contact/solver 의미가 검증된 것은 아니다. C Native Dataset·Curation·Resume 계약은 변경하지 않는다.
 
-## 13. E01·E02·E05의 실제 엔진 기반 경계
+## 13. Isaac·MuJoCo의 물리 상태와 Mimic의 시연 선택
 
 엔진 묶음 (`git show f37be8a:docs/simulation-engine-bundle.md`)에서 `isaac.build_env_cfg(package, settings, *, runtime_directory, device, num_envs)`와 `mujoco.build_model(package, ModelConfig)`를 구현했다. settings는 명시 engine 입력 자료이며 기존 PreparedRun→입력 조립/worker 실행을 이미 연결한 API가 아니다. `ModelConfig`를 PreparedRun.effective_settings['mujoco']에 제공하는 명시 경계도 가능하나 R02가 현재 이를 생성한다고 주장하지 않는다.
 
@@ -410,7 +412,7 @@ E05의 source_pool은 공식 EpisodeData/명시 EpisodeID 순서를 소비한다
 
 기존 Shape/dtype·단위·Quaternion/Calibration·pre/post 의미를 유지한다. E01 전체 numeric trace는 OPEN, E03/E04/E06 runner 및 Native C commit/Resume 연결은 후속이다. 구조화 worker 오류/effect 직렬화까지 현재 concrete 함수만으로 구현됐다고 해석하지 않는다.
 
-### E01 v8 Collision 보존 결정 (2026-10-26)
+### Isaac에서 기존 v8 로봇의 충돌 형상을 보존한 이유 (2026-10-26)
 
 `isaac_robot_asset`은 명시적으로 제공한 기존 실행 USD이며 Builder native closure 수집 후 `robot.bindings.isaac.asset_path`에 패키지 상대 경로로 기록한다. `asset_resolutions`는 unresolved SDK material 이름→명시 로컬 원본 파일 매핑이다. 알려진 pinned MDL runtime 모듈만 외부 SDK 의미로 허용하고 상대 module을 패키징하며 알 수 없는 module은 거부한다. 기존 필수 asset/manifest·이전 Revision 불변·보정 baked/runtime 계약을 유지한다. 이는 collider 선택·자동 검색·fallback API가 아니다. Isaac의288 생성·기존 collider 비활성화 경로는 제거하고 기존 USD의 hull/pad/그룹/instance를 그대로 사용한다. MuJoCo Finger JSON과 해당 엔진의288 계산은 유지한다. 실제 재검증 (`git show f37be8a:docs/e01-v8-collision-recovery.md`): Source initial의388step q/qd·Grasp221/pre222 latch 보존, object settling 최대1.197188790mm/tick310 Y는 OPEN이다.
 
@@ -424,7 +426,7 @@ Annotation은 기록된 original Source의 ModelConfig/units/frame/joint order/p
 E06-a bind_kinematics/solve_dls는 URDF SHA·robot_base/tool0·m/rad·관절 순서를 고정하고 측정 seed/previous_applied를 구분한다. 반환 IKResult는 후보 명령/진단/고정 identity, IKFailure는 invalid candidate와 not_applied를 나타낸다. 이 함수는 engine target/previous 상태를 갱신하지 않으며 엔진 DataGen 연결은 미착수다.
 
 
-## L03 — 공식 Dataset 변환·Merge의 구현 경계
+## LeRobot 학습 데이터셋 변환과 병합
 
 2026-10-27 [구현·근거](l03-lerobot-dataset.md). `data.lerobot.control_contract(source)`는 검증된 JOINTS/model rad/pre-step measured state와 recorded absolute joint_targets의 의미 및 Scene/Calibration/모델·카메라/control clock identity를 반환한다. 외부 공식 Dataset에 이 Metadata를 강제하지 않으며 불명 의미의 자동 Merge는 거부한다.
 
@@ -450,7 +452,7 @@ known Workbench projection은 관측 obs/policy/joint_pos와 action joint_target
 상세 실행·미검증 경계 (`git show f37be8a:docs/learning-bundle.md`). cancel ACK completed는 현재 child 정리보다 앞설 수 있고 terminal run 상태가 실제 종료 기준이다.
 
 
-## 2026-10-27 P01 — Simulation Evaluation 연결
+## 시뮬레이션에서 학습된 정책 평가하기 (2026-10-27)
 
 기존 `simulation_evaluation` stage가 `engines/{mujoco,isaac}/evaluation.run(plan, *, events, commands)`를 호출한다. 필수 inputs.scene/policy 및 기존 objects/functions.success를 사용한다. `engine_config`, `resume_dataset`, 외부 official Policy용 `policy_contract`를 선택 입력으로 추가한다. 실제 runner에는 명시 engine_config가 필요하다. execution.episodes/seed와 선택 timeout_s/num_envs/headless를 사용하며 현재 num_envs=1·Fixed만 지원한다. timeout_s는 30Hz의 최대 control step으로 환산하고 기본10s=300step이다. wall-clock timeout이 아니다.
 

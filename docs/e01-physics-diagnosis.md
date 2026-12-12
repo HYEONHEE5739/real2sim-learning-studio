@@ -1,6 +1,6 @@
-# E01 — v8 ↔ Workbench Isaac 물리 차이 진단 및 수정
+# Isaac 물리 재현 진단 — 기존 v8과 Workbench에서 블록의 움직임이 어디서 달라졌나
 
-2026-10-26. **이관 오류 2건 수정·실제 엔진 재검증 완료. E01 수치/판정 보존 관문은 OPEN이다.** 수정한 제품에서 오차가 감소했다고 보고하지 않는다. 기존 보고서의 0.011330187rad/2.416924mm는 정확히 재현됐지만, 중복 collider를 제거한 현재 288-part 구성은 **0.145632699rad/29.650773mm, Grasp post222**다. 221에 맞추는 target/tolerance/판정 변경은 하지 않았다. E03/E04/E06은 시작하지 않았다.
+2026-10-26. **이관 오류 2건 수정·실제 엔진 재검증 완료. 기존 실행과 같은 관절값과 잡기 판정을 재현하는지는 아직 미확정이다.** 수정한 제품에서 오차가 감소했다고 보고하지 않는다. 기존 보고서의 0.011330187rad/2.416924mm는 정확히 재현됐지만, 중복 collider를 제거한 현재 288-part 구성은 **0.145632699rad/29.650773mm, Grasp post222**다. 221에 맞추는 target/tolerance/판정 변경은 하지 않았다. E03/E04/E06은 시작하지 않았다.
 
 이 문서는 기존 엔진 보고서 (`git show f37be8a:docs/simulation-engine-bundle.md`)를 대체해 고쳐 쓰지 않는 후속 기록이다. B01~RO03·BU·E01/E02/E05의 기존 증거는 보존한다. 실제 시험은 별도 `evidence/e01-diagnosis/`에서 고정 Sim5.1/Lab2.3.0·Python3.11.15 환경으로 수행했다. 실제 로봇·모터·카메라 연결, SDK/원본/데이터 변경, 설치/업그레이드는 없다.
 
@@ -106,6 +106,6 @@ B01 원 trace와 신규 모두 마지막 양측 접촉302,303부터 양측false�
 
 **E01 완료 불가.** 288-part 요구와 v8 Isaac의 실제 기존 collision/cooking 구성이 같지 않다는 사실이 확인됐다. 중복/컵 override 이관 오류는 수정했지만 현재 분할 형상은 B01 궤적과 grasp tick을 보존하지 못한다. 기존 hull 진단에서도 남는 수치의 compound/group collision·pad Mesh/Cube·joint frame/importer 미세 차이별 기여는 완전히 분리하지 못했다. 이를 임의로 보정하거나 기존 USD로 제품을 되돌리지 않았다.
 
-후속 판단에는 기존 Isaac의 compound/cooked shape와 요구된288part의 물리 의미를 어떻게 맞출지, 과거 Annotation의 재저장 초기 상태로 어느 재현 수준을 약속할지 명시해야 한다. Scene·Native Dataset C·Calibration/Task 계약을 근거 없이 바꾸거나 이 문제를 새로운 비결정성으로 면제하지 않는다. B01 Isaac DataGen 실패·Evaluation의 별도 비결정성, B02 누락/Resume identity, B03 실물 검증 상태는 그대로다. **이번은 E01 진단·확인된 오류 수정까지만 수행하고 E03/E04/E06은 시작하지 않는다.**
+후속 판단에는 기존 Isaac의 compound/cooked shape와 요구된288part의 물리 의미를 어떻게 맞출지, 과거 Annotation의 재저장 초기 상태로 어느 재현 수준을 약속할지 명시해야 한다. Scene·Native Dataset C·Calibration/Task 계약을 근거 없이 바꾸거나 이 문제를 새로운 비결정성으로 면제하지 않는다. 기준 실행에서 나타난 Isaac 데이터 생성 실패와 평가 편차, 옛 시연의 누락값과 재개에 필요한 실행 식별 정보, 실물 장치의 검증 상태는 별도로 다룬다. **이번은 E01 진단·확인된 오류 수정까지만 수행하고 E03/E04/E06은 시작하지 않는다.**
 
 공식 근거: [OpenUSD instance 편집/탐색](https://openusd.org/release/api/_usd__page__scenegraph_instancing.html), [Lab2.3 URDF converter](https://isaac-sim.github.io/IsaacLab/v2.3.0/source/api/lab/isaaclab.sim.converters.html), [Lab2.3 ContactSensor](https://isaac-sim.github.io/IsaacLab/v2.3.0/source/api/lab/isaaclab.sensors.html#isaaclab.sensors.ContactSensor). 실제 tensor API·공식 converter와 ImplicitActuator의 설치 소스도 읽고 SHA를 남겼다. incremental-implementation/source-driven-development/diagnosing-bugs/TDD 및 두 축 review·최소화·문서 기록 지침을 적용했다.
