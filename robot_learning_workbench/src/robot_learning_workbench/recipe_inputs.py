@@ -180,6 +180,10 @@ def resolve_recipe_inputs(doc, scene, catalog):
     resolved = {}
     documents = {}
     dataset = None
+    if spec.stage == 'hub_download':
+        revision = spec.inputs.get('revision', '')
+        if len(revision) != 40 or any(c not in '0123456789abcdef' for c in revision):
+            _fail('inputs.revision', 'Revision 조회 후 다운로드할 커밋 SHA를 저장하세요.', doc.path)
     if spec.engine in ('isaac', 'isaaclab') and stage_spec.native_mode == 'physics':
         from .engines.isaac.env_cfg import prepare_camera_schema
 
@@ -247,7 +251,13 @@ def resolve_recipe_inputs(doc, scene, catalog):
                 if key in ('dataset','datasets'):
                     if stage_spec.dataset_format == 'replay' or not path.is_dir() or not (path/'meta/info.json').is_file():
                         _fail('inputs.'+key,'Native recording required for replay; policy inputs require official LeRobot Metadata, with explicit conversion and no retired-format fallback',doc.path,code='INPUT_FORMAT_UNSUPPORTED')
-                entry=_official_dataset(path) if (key=='dataset' and stage_spec.dataset_format == 'official' or key=='artifact' and stage_spec.hub_transfer and spec.execution['repo_type']=='dataset') and (path/'meta/tasks.parquet').is_file() else _artifact(path)
+                if key == 'artifact' and spec.stage == 'hub_upload' and spec.execution['repo_type'] == 'dataset':
+                    load_catalog(path)
+                # External transfer pins the bytes of every file, including shared video shards.
+                if key == 'dataset' and stage_spec.dataset_format == 'official' and (path/'meta/tasks.parquet').is_file():
+                    entry = _official_dataset(path)
+                else:
+                    entry = _artifact(path)
                 if path.is_file() and path.suffix=='.json':
                     data,digest=_json_input(path)
                     if entry['files'][path.name]!=digest:_fail('inputs.'+key,'changed during read',doc.path,code='INPUT_CHANGED')

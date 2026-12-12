@@ -1841,3 +1841,141 @@ def test_missing_parent_revision_remains_readable_and_child_dataset_is_independe
     assert native.load_catalog(paths['lerobot']).identity == child_identity
     assert revision.read_bytes() == before
     assert not source.exists()
+
+
+def test_hub_upload_only_selected_frames_on_shared_video(tmp_path, monkeypatch):
+    import av
+    import torch
+    from robot_learning_workbench.learning import hub
+    from robot_learning_workbench.recipe import _artifact
+
+    path = tmp_path / 'private.mp4'
+    writer = AsyncVideoWriter(path, width=64, height=48, codec='libx264rgb', crf=0)
+    for value in (10, 30, 40, 255, 60, 70, 240):
+        writer.write(np.full((48, 64, 3), value, np.uint8))
+    writer.close()
+    with NativeRun(tmp_path / 'native', labelled_execution(TASK)) as run:
+        segment = run.segment('one')
+        data = episode(7)
+        data.data['commands'] = {'saturation_mask': torch.tensor([[v]*6 for v in [True,False,False,True,False,False,True]])}
+        segment.write_episode(data, episode_id='e0', media={'side': path})
+        segment.commit()
+    spec = dict(schema_version=1, kind='lerobot_mix', seed=42, sampling={'unit':'source_episode'},
+                sources=[dict(id='base', dataset=str(run.root), count=1)],
+                cameras=['side'], quality={'exclude_saturated_frames': True},
+                output={'directory': str(tmp_path / 'mixed')})
+    root = l.materialize_mix(spec)
+    expected = _artifact(root)['files']
+    calls = []
+    class API:
+        def repo_info(self, *args, **kwargs):
+            return SimpleNamespace(sha='a'*40, private=True)
+        def upload_folder(self, **kwargs):
+            calls.append(kwargs)
+            folder = Path(kwargs['folder_path'])
+            files = sorted(p.relative_to(folder).as_posix() for p in folder.rglob('*') if p.is_file())
+            assert files == hub.upload_files(expected, 'dataset')
+            assert 'workbench.json' not in files
+            assert all(str(tmp_path).encode() not in (folder / f).read_bytes() for f in files)
+            video, = (folder / 'videos').rglob('*.mp4')
+            with av.open(str(video)) as stream:
+                assert [int(frame.to_ndarray(format='rgb24').mean()) for frame in stream.decode(video=0)] == [30, 40, 60, 70]
+            ds = n.load_catalog(folder)
+            assert [e.media['side']['from_timestamp'] for e in ds.episodes] == pytest.approx([0, 2/30])
+            return SimpleNamespace(oid='b'*40, commit_url='fake')
+    monkeypatch.setattr(hub, 'api', API)
+    def send():
+        hub.upload(root, 'owner/data', 'dataset', parent='a'*40, private=True, confirm=True, expected_files=expected)
+    send()
+    assert _artifact(root)['files'] == expected
+    (root / 'data/surprise.parquet').write_bytes(b'not approved')
+    with pytest.raises(ValueError, match='changed'):
+        send()
+    assert len(calls) == 1
+    (root / 'data/surprise.parquet').unlink()
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    shard = next((root / 'data').rglob('*.parquet'))
+    original = pq.read_table(shard)
+    for changed, reason in ((original.replace_schema_metadata({b'path': str(tmp_path).encode()}), 'local path'),
+                            (pa.concat_tables([original, original.slice(0, 1)]), 'Unselected Parquet')):
+        pq.write_table(changed, shard)
+        expected = _artifact(root)['files']
+        with pytest.raises(ValueError, match=reason):
+            send()
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize('change', ['unused_task', 'prefixed_path', 'image'])
+def test_hub_rejects_unused_task_or_local_path_but_not_embedded_image(tmp_path, change):
+    import io
+    import pyarrow.parquet as pq
+    from PIL import Image
+    import pyarrow as pa
+
+    root = tmp_path / 'published'
+    features = {'action': dict(dtype='float32', shape=(6,), names=None)}
+    ds = l.create_staging(root, features=features, fps=30)
+    ds.add_frame({'action': np.zeros(6, dtype=np.float32), 'task': 'selected'})
+    ds.save_episode()
+    l.publish(ds, root)
+    info_path = root / 'meta/info.json'
+    info = n.read_json(info_path)
+    if change == 'unused_task':
+        task_path = root / 'meta/tasks.parquet'
+        tasks = pq.read_table(task_path).to_pandas()
+        tasks.loc['unselected private task'] = 1
+        tasks.to_parquet(task_path)
+        info['total_tasks'] = 2
+        n.atomic_json(info_path, info)
+        with pytest.raises(ValueError, match='Unselected task'):
+            l.prepare_upload_dataset(root)
+    elif change == 'prefixed_path':
+        n.atomic_json(info_path, {**info, 'capture': 'source:/home/operator/private'})
+        with pytest.raises(ValueError, match='local path'):
+            l.prepare_upload_dataset(root)
+    else:
+        key = 'observation.images.side'
+        info['features'][key] = dict(dtype='image', shape=[12, 16, 3])
+        n.atomic_json(info_path, info)
+        buffer = io.BytesIO()
+        Image.new('RGB', (16, 12)).save(buffer, format='PNG')
+        shard = next((root / 'data').rglob('*.parquet'))
+        table = pq.read_table(shard)
+        for path in ('frame.png', '/home/operator/private/frame.png'):
+            images = pa.array([dict(bytes=buffer.getvalue(), path=path)])
+            pq.write_table(table.append_column(key, images), shard)
+            if path == 'frame.png':
+                l.prepare_upload_dataset(root)
+            else:
+                with pytest.raises(ValueError, match='local path'):
+                    l.prepare_upload_dataset(root)
+
+
+@pytest.mark.parametrize('damaged_file', ['meta/info.json', 'videos/later.mp4'])
+def test_hub_download_and_audit_share_snapshot_blob_boundary(tmp_path, monkeypatch, damaged_file):
+    from robot_learning_workbench.learning import hub
+    cache = tmp_path / 'datasets--owner--dataset'
+    root = cache / 'snapshots' / ('a' * 40)
+    (root / 'meta').mkdir(parents=True)
+    blob = cache / 'blobs' / ('b'*40)
+    blob.parent.mkdir()
+    blob.write_text('{"codebase_version":"v2.0"}')
+    link = root / 'meta/info.json'
+    monkeypatch.setattr(hub, 'snapshot_download', lambda **kw: str(root))
+    resolved = dict(repo_type='dataset', repo_id='owner/dataset', commit=root.name)
+    link.symlink_to(blob)
+    assert hub.download(resolved) == str(root)
+    assert l.audit_external_dataset(root)['grade'] == 'INCOMPATIBLE'
+    other = tmp_path / 'datasets--other--dataset/blobs/data'
+    other.parent.mkdir(parents=True)
+    other.write_bytes(blob.read_bytes())
+    link = root / damaged_file
+    link.parent.mkdir(exist_ok=True)
+    for bad in (other, blob.with_name('missing')):
+        link.unlink(missing_ok=True)
+        link.symlink_to(bad)
+        with pytest.raises(ValueError):
+            hub.download(resolved)
+        with pytest.raises(ValueError):
+            l.audit_external_dataset(root)

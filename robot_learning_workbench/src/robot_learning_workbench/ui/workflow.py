@@ -519,7 +519,34 @@ class WorkflowPage(QWidget):
             from PyQt6.QtWidgets import QMessageBox
             data=self.editor.data()
             if not data.get('execution',{}).get('confirm_upload'):self.show_error('업로드할 Script의 confirm_upload: true를 저장 및 적용하세요.');return
-            if QMessageBox.question(self,'Hub 업로드',str(data['inputs'].get('artifact',''))+' → '+str(data['inputs'].get('repo_id',''))+'\n이 Script로 업로드할까요?',QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes:return
+            inputs, opts = data['inputs'], data['execution']
+            files = ready.get('upload_files', [])
+            if not files:
+                self.show_error('전송 파일 목록이 없습니다. 저장 및 적용 후 다시 확인하세요.')
+                return
+            scope = '비공개' if opts.get('private') else '공개'
+            message = (f"{inputs.get('artifact', '')} → {inputs.get('repo_id', '')}\n"
+                       f"브랜치 {inputs.get('revision') or 'main'} · {scope}\n")
+            if opts.get('repo_type') == 'dataset':
+                message += '선별 영상은 선택 구간만 다시 인코딩합니다.\n'
+            manifest = '\n'.join(files)
+            buttons = QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+            message += f"전송 파일 {len(files)}개\n"
+            if len(files) > 10 or len(manifest) > 600:
+                dialog = QMessageBox(QMessageBox.Icon.Question, 'Hub 업로드',
+                    message + '세부 정보에서 목록을 확인하세요. 이 Script로 업로드할까요?', buttons, self)
+                dialog.setTextFormat(Qt.TextFormat.PlainText)
+                dialog.setDetailedText(manifest)
+                dialog.setDefaultButton(QMessageBox.StandardButton.No)
+                answer = dialog.exec()
+            else:
+                answer = QMessageBox.question(self, 'Hub 업로드', message + manifest + '\n이 Script로 업로드할까요?',
+                                              buttons, QMessageBox.StandardButton.No)
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+            # The confirmation dialog runs a nested Qt event loop.
+            if self.ready is not ready or not self.verify_recipe(self.editor.path, ready):
+                return
         for name,label in self.previews.items():label.clear();label.setText(name+' · 새 Run 대기')
         self.reset_frame_context()
         self.handle=None;self.after_seq=0;self.generations.clear()

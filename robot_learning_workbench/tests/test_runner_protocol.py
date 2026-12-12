@@ -1421,7 +1421,7 @@ def _reuse_fixture(tmp_path, monkeypatch, key):
     def produce(name):
         path = tmp_path/'producer.yaml'
         path.write_text(yaml.safe_dump(dict(schema_version=1, stage='hub_download',
-            inputs={'repo_id':'fixture/local'}, execution={'repo_type':'dataset' if key == 'dataset' else 'model'},
+            inputs={'repo_id':'fixture/local', 'revision':'a'*40}, execution={'repo_type':'dataset' if key == 'dataset' else 'model'},
             output={'directory':str(output)})))
         handle = w.start(w.StartRequest(name, path, read_recipe(path).sha256, 'hub_download', output))
         def runner(plan, **kw):

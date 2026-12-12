@@ -39,6 +39,9 @@ class HubActions(QWidget):
         if self.operation=='create':self.page.show_error('Repo 생성 완료 · '+result['url']);return
         if self.version!=self.page.settings.version:self.page.show_error('조회 중 Script가 변경되어 결과를 적용하지 않았습니다.');return
         def edit(data):
-            data['inputs']['revision']=result['commit']
-            if self.page.stage=='hub_upload':data['execution'].update(parent_commit=result['commit'],private=result['private'],confirm_upload=False)
+            if self.page.stage == 'hub_upload':
+                data['inputs']['revision'] = result['revision']
+                data['execution'].update(parent_commit=result['commit'], private=result['private'], confirm_upload=False)
+            else:
+                data['inputs']['revision'] = result['commit']
         self.page.settings.update(edit);self.page.show_error('Commit '+result['commit']+' · 저장 및 적용 후 실행하세요.')

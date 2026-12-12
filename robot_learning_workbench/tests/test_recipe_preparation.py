@@ -24,6 +24,21 @@ from test_placement_geometry import scene as v8_scene
 
 # Capture session protocol
 
+@pytest.mark.parametrize('revision', [None, 'main', 'x' * 40, 'b' * 40])
+def test_hub_download_requires_a_resolved_revision_at_prepare(tmp_path, revision):
+    inputs = {'repo_id': 'test/repo'}
+    if revision is not None:
+        inputs['revision'] = revision
+    path = tmp_path / 'download.yaml'
+    path.write_text(yaml.safe_dump(dict(schema_version=1, stage='hub_download', inputs=inputs,
+                                       execution={'repo_type': 'dataset'}, output={'directory': 'result'})))
+    doc = read_recipe(path)
+    if revision == 'b' * 40:
+        assert prepare_recipe(doc).resolved_inputs['revision']['value'] == revision
+    else:
+        with pytest.raises(ValueError, match='SHA'):
+            prepare_recipe(doc)
+
 def session_recipe(tmp_path):
     root=Path(__file__).resolve().parents[2];e=root/'docs/evidence/hardware-read-gripper'
     project=Project.create(tmp_path/'projects','Session project')

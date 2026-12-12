@@ -217,8 +217,12 @@ def _video_window(info,start,stop,*,checkpoint=None,emit=None):
                           abs(seconds - first - (index-start)*period) > tolerance):
                         raise DataError('VIDEO_UNSUPPORTED', 'PTS', 'non-CFR selection needs an explicit timing conversion')
                     previous = seconds
-                    if index-start in sampled:
-                        images.append(auto_downsample_height_width(frame.to_ndarray(format='rgb24').transpose(2,0,1)))
+                    if emit is not None or index-start in sampled:
+                        rgb = frame.to_ndarray(format='rgb24')
+                        if emit is not None:
+                            emit(rgb)
+                        if index-start in sampled:
+                            images.append(auto_downsample_height_width(rgb.transpose(2,0,1)))
                 index += 1
                 if index >= stop:
                     return first, previous, images
@@ -226,11 +230,165 @@ def _video_window(info,start,stop,*,checkpoint=None,emit=None):
             return None
         raise DataError('DATA_INCOMPLETE', 'video', 'selected frame range missing')
 
-    selected = decode(seek=True) if offset + start * period > period else None
+    selected = decode(seek=True) if emit is None and offset + start * period > period else None
     first, previous, images = selected if selected is not None else decode(seek=False)
     stats=get_feature_stats(np.stack(images),axis=(0,2,3),keepdims=True)
     stats={k:v if k=='count' else np.squeeze(v/255.,axis=0) for k,v in stats.items()}
     return first, previous + period, stats
+
+
+def _check_publishable_text(value):
+    import re
+
+    if isinstance(value, bytes):
+        value = value.decode('utf-8', errors='replace')
+    if isinstance(value, dict):
+        for key, item in value.items():
+            _check_publishable_text(key)
+            _check_publishable_text(item)
+    elif isinstance(value, list):
+        for item in value:
+            _check_publishable_text(item)
+    elif isinstance(value, str) and re.search(r':/(?!/)|(?:^|[\s"\'=])(?:/|[A-Za-z]:[\\/]|file:|~\/|\.\./)', value):
+        raise ValueError('Dataset contains a local path in its public metadata')
+
+
+def _upload_table(path, image_keys=()):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    parquet = pq.ParquetFile(path)
+    _check_publishable_text(parquet.schema_arrow.metadata)
+    table = parquet.read()
+    for field in table.schema:
+        _check_publishable_text(field.metadata)
+        _check_publishable_text(field.name)
+        if field.name in image_keys:
+            # Embedded image bytes are not strings. Keep checking their path
+            # and any other text fields, without materializing the PNG payload.
+            if pa.types.is_struct(field.type):
+                for child, column in zip(field.type, table[field.name].flatten()):
+                    _check_publishable_text(child.metadata)
+                    _check_publishable_text(child.name)
+                    if child.name != 'bytes' or not (pa.types.is_binary(child.type) or pa.types.is_large_binary(child.type)):
+                        _check_publishable_text(column.to_pylist())
+                continue
+            if pa.types.is_binary(field.type) or pa.types.is_large_binary(field.type):
+                continue
+        if not (pa.types.is_integer(field.type) or pa.types.is_floating(field.type)):
+            _check_publishable_text(table[field.name].to_pylist())
+    return table
+
+
+def prepare_upload_dataset(root):
+    """Rewrite only the Hub worker's private staging copy. No raw MP4 is published."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from lerobot.datasets.compute_stats import aggregate_stats
+    from lerobot.datasets.utils import load_stats, write_info, write_stats
+    from .video import AsyncVideoWriter
+
+    info = read_json(root / 'meta/info.json')
+    _check_publishable_text(info)
+    if (root / 'meta/stats.json').is_file():
+        _check_publishable_text(read_json(root / 'meta/stats.json'))
+    tasks = {}
+    if (root / 'meta/tasks.parquet').is_file():
+        frame = _upload_table(root / 'meta/tasks.parquet').to_pandas()
+        if (list(frame.columns) != ['task_index'] or not frame.index.is_unique
+                or list(frame['task_index']) != list(range(len(frame))) or info['total_tasks'] != len(frame)):
+            raise ValueError('Unexpected task index or count')
+        tasks = dict(enumerate(frame.index))
+    tables, episodes = {}, []
+    for path in sorted((root / 'meta/episodes').rglob('*.parquet')):
+        table = _upload_table(path)
+        rows = table.to_pylist()
+        tables[path] = table.schema, rows
+        episodes.extend(rows)
+    videos = set((root / 'videos').rglob('*.mp4'))
+    shards = set((root / 'data').rglob('*.parquet'))
+    keys = [key for key, feature in info.get('features', {}).items() if feature.get('dtype') == 'video']
+    if not tasks and not episodes and not shards and not videos and not info.get('total_episodes'):
+        return
+    if not episodes or len(episodes) != info['total_episodes']:
+        raise ValueError('Missing episode metadata')
+    data, groups, stats = {}, {}, []
+    fps, index = info['fps'], 0
+    for i, row in enumerate(episodes):
+        if (row['episode_index'] != i or row['dataset_from_index'] != index or row['length'] <= 0
+                or row['dataset_to_index'] != index + row['length']):
+            raise ValueError('Unexpected dataset frame range')
+        path = root / info['data_path'].format(chunk_index=row['data/chunk_index'], file_index=row['data/file_index'])
+        data.setdefault(path, []).append(row)
+        index += row['length']
+        stats.append({})
+        for key in keys:
+            prefix = f'videos/{key}/'
+            path = root / info['video_path'].format(video_key=key, chunk_index=row[prefix+'chunk_index'],
+                                                    file_index=row[prefix+'file_index'])
+            groups.setdefault(path, []).append((key, i, row))
+    if index != info['total_frames'] or set(groups) != videos or set(data) != shards:
+        raise ValueError('Shard list or frame count differs from selected episodes')
+    # Never send extra rows, even in a referenced shared Parquet shard.
+    used_tasks = set()
+    image_keys = {key for key, feature in info['features'].items() if feature.get('dtype') == 'image'}
+    for path, rows in data.items():
+        table = _upload_table(path, image_keys)
+        cursor = 0
+        for row in rows:
+            length = row['length']
+            window = table.slice(cursor, length)
+            frames = np.arange(length)
+            if (not np.array_equal(window['index'], frames + row['dataset_from_index'])
+                    or not np.array_equal(window['frame_index'], frames)
+                    or not np.all(np.asarray(window['episode_index']) == row['episode_index'])
+                    or not np.allclose(window['timestamp'], frames / fps, atol=.1/fps, rtol=0)):
+                raise ValueError('Unexpected Parquet frame indices or timestamps')
+            indices = set(window['task_index'].to_pylist())
+            if not indices <= tasks.keys() or {tasks[i] for i in indices} != set(row['tasks']):
+                raise ValueError('Unselected task or inconsistent episode task indices')
+            used_tasks.update(indices)
+            cursor += length
+        if cursor != table.num_rows:
+            raise ValueError('Unselected Parquet rows')
+    if used_tasks != tasks.keys():
+        raise ValueError('Unselected task metadata')
+    if not videos:
+        return
+    for path, windows in groups.items():
+        key = windows[0][0]
+        prefix = f'videos/{key}/'
+        feature = info['features'][key]
+        height, width, _ = feature['shape']
+        temporary = path.with_suffix('.staged.mp4')
+        writer = AsyncVideoWriter(temporary, codec='libx264rgb', crf=0, fps=fps, width=width, height=height)
+        try:
+            for camera, i, row in windows:
+                if camera != key:
+                    raise ValueError('Ambiguous shared camera shard')
+                start = row[prefix+'from_timestamp']
+                first = writer.frames
+                window = dict(path=path, fps=fps, shape=feature['shape'], from_timestamp=start)
+                actual, end, measures = _video_window(window, 0, row['length'], emit=writer.write)
+                if (not np.isfinite(row[prefix+'to_timestamp']) or abs(actual-start) > .1 / fps
+                        or abs(row[prefix+'to_timestamp']-end) > .1 / fps
+                        or writer.frames - first != row['length']):
+                    raise ValueError('Selected video interval does not match frame timestamps')
+                row[prefix+'from_timestamp'] = first / fps
+                row[prefix+'to_timestamp'] = writer.frames / fps
+                stats[i][key] = measures
+                for name, values in measures.items():
+                    row[f'stats/{key}/{name}'] = values.tolist()
+            writer.close()
+        finally:
+            if not writer._closed:
+                writer.abort()
+        os.replace(temporary, path)
+        feature['info'] = _video_info(path)
+    for path, (schema, rows) in tables.items():
+        pq.write_table(pa.Table.from_pylist(rows, schema=schema), path)
+    write_stats({**(load_stats(root) or {}), **aggregate_stats(stats)}, root)
+    write_info(info, root)
 
 
 def _split_name(catalog: Catalog,ep: NativeEpisode) -> str|None:
@@ -924,16 +1082,39 @@ def compare_external_schema(metadata, sample, *, target_views=('side', 'wrist'))
     return report
 
 
+def local_artifact_file(root, relative):
+    """Allow a file inside the artifact or a snapshot link to its own repository's blob."""
+    relative = Path(relative)
+    if relative.is_absolute() or '..' in relative.parts:
+        raise ValueError(f'Artifact path outside dataset: {relative}')
+    path = root / relative
+    resolved = path.resolve()
+    if path.is_file():
+        if resolved.is_relative_to(root):
+            return resolved
+        blobs = root.parent.parent / 'blobs'
+        if (path.is_symlink() and root.parent.name == 'snapshots' and len(root.name) == 40
+                and all(c in '0123456789abcdef' for c in root.name)
+                and root.parent.parent.name.startswith(('datasets--', 'models--'))
+                and resolved.parent == blobs and not blobs.is_symlink()):
+            return resolved
+    raise ValueError(f'Artifact symlink or file missing or outside dataset: {relative}')
+
+
+def check_artifact_links(root):
+    """Validate every link, even when the reader samples just the first episode."""
+    for path in root.rglob('*'):
+        if path.is_symlink():
+            local_artifact_file(root, path.relative_to(root))
+
+
 def _external_sample(root, info):
     import io
     from PIL import Image
     import pyarrow.parquet as pq
 
     def local(relative):
-        path = (root / relative).resolve()
-        if not path.is_relative_to(root) or not path.is_file():
-            raise ValueError(f'Local dataset file missing or outside dataset: {relative}')
-        return path
+        return local_artifact_file(root, relative)
 
     files = sorted((root / 'meta/episodes').glob('*/*.parquet'))
     if not files:
@@ -994,7 +1175,8 @@ def audit_external_dataset(root, *, target_views=('side', 'wrist')) -> dict:
     root = Path(root).resolve()
     if _publication_pending(root):
         raise DataError('DATA_INCOMPLETE', str(root), 'Finalize dataset publication before auditing')
-    info = read_json(root / 'meta/info.json')
+    check_artifact_links(root)
+    info = read_json(local_artifact_file(root, 'meta/info.json'))
     if not isinstance(info, dict):
         raise DataError('DATA_INVALID', 'meta/info.json', 'Expected metadata object')
     sample, sources = {}, ['meta/info.json']
@@ -1002,8 +1184,8 @@ def audit_external_dataset(root, *, target_views=('side', 'wrist')) -> dict:
     sample_error = None
     if info.get('codebase_version') == 'v3.0':
         provenance = root / 'workbench.json'
-        if provenance.is_file():
-            record = read_json(provenance)
+        if provenance.is_file() or provenance.is_symlink():
+            record = read_json(local_artifact_file(root, 'workbench.json'))
             if isinstance(record, dict) and record.get('control_contract'):
                 info['control_contract'] = record['control_contract']
                 sources.append('workbench.json')
@@ -1015,8 +1197,8 @@ def audit_external_dataset(root, *, target_views=('side', 'wrist')) -> dict:
     card = root / 'README.md'
     if info.get('license'):
         license_source = 'meta/info.json'
-    elif card.is_file():
-        with card.open(encoding='utf-8') as stream:
+    elif card.is_file() or card.is_symlink():
+        with local_artifact_file(root, 'README.md').open(encoding='utf-8') as stream:
             payload = stream.read(65536)
         if payload.startswith('---\n'):
             remaining = payload[4:]

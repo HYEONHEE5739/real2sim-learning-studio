@@ -313,6 +313,39 @@ page.timer.stop()
 page.close()
 ''', tmp_path)
 
+def test_hub_resolution_preserves_upload_branch_and_pins_download(tmp_path):
+    qt('''
+from PyQt6.QtWidgets import QApplication
+from robot_learning_workbench.ui.workflow import WorkflowPage
+
+app = QApplication([])
+commit = 'b' * 40
+for stage, revision in [('hub_upload', 'release'), ('hub_upload', ''), ('hub_download', 'release')]:
+    page = WorkflowPage(stage, '/no/worker', 'modules')
+    data = page.editor.data()
+    data['inputs'].update(repo_id='owner/repo', revision=revision)
+    if stage == 'hub_upload':
+        data['execution']['confirm_upload'] = True
+    page.editor.set_data(data)
+    hub = page.hub_actions
+    calls = []
+    hub.job.start = lambda op, **kw: calls.append(kw)
+    hub.resolve()
+    assert calls[0]['revision'] == (revision or 'main')
+    hub.received({'ok': True, 'result': dict(calls[0], commit=commit, private=False)})
+    saved = page.editor.data()
+    if stage == 'hub_upload':
+        assert saved['inputs']['revision'] == (revision or 'main')
+        assert saved['execution']['parent_commit'] == commit
+        assert saved['execution']['private'] is False
+        assert saved['execution']['confirm_upload'] is False
+    else:
+        assert saved['inputs']['revision'] == commit
+        assert 'parent_commit' not in saved['execution']
+    page.timer.stop()
+    page.close()
+''', tmp_path)
+
 def test_hub_actions_discard_stale_resolve_and_upload_requires_click_confirmation(tmp_path):
     qt('''
 import sys,hashlib,yaml
@@ -330,8 +363,12 @@ p.editor.text.appendPlainText('# edit');before=p.editor.text.toPlainText()
 p.hub_actions.received({'ok':True,'result':{'commit':'b'*40,'private':False}})
 assert p.editor.text.toPlainText()==before
 p.settings.load_script(r);p.job_finished({'ok':True,'result':{'runnable':True,'state':'runtime_ready','reason':'ready','recipe_sha256':sha,'prepared_sha256':'plan'}})
-QMessageBox.question=lambda *a,**kw:QMessageBox.StandardButton.No
+prompts=[]
+QMessageBox.question=lambda *a,**kw:prompts.append(a[2]) or QMessageBox.StandardButton.No
+p.start_run();assert not prompts and all(op=='prepare'for op,_ in requests)
+p.ready['upload_files']=['meta/info.json','videos/a.mp4']
 p.start_run();assert all(op=='prepare'for op,_ in requests)
+assert len(prompts)==1 and all(path in prompts[0] for path in p.ready['upload_files'])
 QMessageBox.question=lambda *a,**kw:QMessageBox.StandardButton.Yes
 p.start_run();assert requests[-1][0]=='start'and requests[-1][1]['expected_prepared_sha256']=='plan'
 p.busy=False;p.timer.stop();p.close()

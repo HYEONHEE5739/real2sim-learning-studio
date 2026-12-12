@@ -35,28 +35,67 @@ def resolve(repo_id: str,repo_type: str,revision: str) -> dict:
 
 
 def download(resolved: dict) -> str:
+    from ..data.lerobot import check_artifact_links
+
     commit=resolved['commit'];validate(resolved['repo_id'],resolved['repo_type'],commit)
     if len(commit)!=40 or any(c not in '0123456789abcdef' for c in commit):raise ValueError('Resolve revision before download')
     # Official cache owns immutable blobs. No second full copy into Workspace.
-    return snapshot_download(repo_id=resolved['repo_id'],repo_type=resolved['repo_type'],revision=commit)
+    result = snapshot_download(repo_id=resolved['repo_id'],repo_type=resolved['repo_type'],revision=commit)
+    root = Path(result).resolve()
+    if root.parent.name == 'snapshots' and root.name != commit:
+        raise ValueError('Downloaded snapshot differs from requested revision')
+    check_artifact_links(root)
+    return result
 
 
-def upload(folder: Path,repo_id: str,repo_type: str,*,parent: str,private: bool,confirm: bool,revision: str='main') -> dict:
+def upload_files(files, repo_type):
+    """Shared with the final approval dialog. Local provenance is never a Hub file."""
+    if repo_type == 'model':
+        return sorted(files)
+    return sorted(name for name in files if name in {'meta/info.json', 'meta/stats.json', 'meta/tasks.parquet'}
+                  or name.startswith(('data/', 'meta/episodes/')) and name.endswith('.parquet')
+                  or name.startswith('videos/') and name.endswith('.mp4'))
+
+
+def upload(folder: Path,repo_id: str,repo_type: str,*,parent: str,private: bool,confirm: bool,revision: str='main', expected_files=None) -> dict:
+    from ..data.lerobot import check_artifact_links, prepare_upload_dataset
+
     validate(repo_id,repo_type,revision)
     if confirm is not True or type(private) is not bool or len(parent)!=40:raise ValueError('Explicit upload confirmation, visibility and existing parent commit required')
     root=Path(folder).resolve()
     if not root.is_dir():raise ValueError('Explicit local artifact directory required')
     # Never upload workstation credentials/caches or a complete Workspace by accident.
-    blob_root=root.parent.parent/'blobs' if root.parent.name=='snapshots' and len(root.name)==40 and root.parent.parent.name.startswith(('models--','datasets--')) else None
-    for path in root.rglob('*'):
-        if path.is_symlink() and (not path.is_file() or not (path.resolve().is_relative_to(root) or blob_root is not None and path.resolve().is_relative_to(blob_root))):raise ValueError('Artifact symlink escapes approved files/cache blobs')
+    check_artifact_links(root)
     forbidden={'.git','.env','.netrc','.git-credentials','.cache','.ssh','token','stored_tokens'}
     if any(p.name in forbidden or p.suffix.lower() in ('.pem','.key') for p in root.rglob('*')):raise ValueError('Credential/cache files are not publishable artifacts')
     if repo_type=='dataset' and not (root/'meta/info.json').is_file():raise ValueError('Official LeRobot Dataset artifact required')
     if repo_type=='model' and not all((root/n).is_file() for n in ('config.json','model.safetensors','policy_preprocessor.json','policy_postprocessor.json')):raise ValueError('Official Policy and processors required')
-    current=resolve(repo_id,repo_type,revision)
-    if current['commit']!=parent or current['private']!=private:raise DataError('HUB_CONFLICT','revision','Remote parent/visibility changed; resolve and review again')
-    result=api().upload_folder(repo_id=repo_id,repo_type=repo_type,folder_path=root,revision=revision,parent_commit=parent,commit_message='Workbench explicit artifact publication')
+    import shutil
+    from tempfile import TemporaryDirectory
+    from ..data.native import file_sha256
+    from ..recipe import _artifact
+
+    current_files = _artifact(root)['files']
+    if expected_files is not None and current_files != expected_files:
+        raise ValueError('Approved artifact files changed before upload')
+    paths = upload_files(current_files, repo_type)
+    # Freeze all bytes and isolate all rewrites from local originals and hardlinks.
+    with TemporaryDirectory(prefix='hub-upload-') as tmp:
+        staging = Path(tmp)
+        for name in paths:
+            target = staging / name
+            target.parent.mkdir(exist_ok=True, parents=True)
+            shutil.copyfile(root / name, target)
+            if file_sha256(target) != current_files[name]:
+                raise ValueError(f'Approved file changed during staging: {name}')
+        if repo_type == 'dataset':
+            prepare_upload_dataset(staging)
+        if sorted(p.relative_to(staging).as_posix() for p in staging.rglob('*') if p.is_file()) != paths:
+            raise ValueError('Upload list changed during staging')
+        current=resolve(repo_id,repo_type,revision)
+        if current['commit']!=parent or current['private']!=private:raise DataError('HUB_CONFLICT','revision','Remote parent/visibility changed; resolve and review again')
+        result=api().upload_folder(repo_id=repo_id,repo_type=repo_type,folder_path=staging,revision=revision,
+                                   parent_commit=parent,commit_message='Workbench explicit artifact publication')
     return dict(repo_id=repo_id,repo_type=repo_type,commit=result.oid,url=result.commit_url,private=private)
 
 
@@ -72,7 +111,7 @@ def run(plan,*,events,commands):
     payload=dict(operation=plan.stage,repo_id=inputs['repo_id']['value'],repo_type=opts['repo_type'],revision=inputs.get('revision',{}).get('value','main'))
     if plan.stage=='hub_upload':
         if opts.get('confirm_upload') is not True:raise ValueError('Explicit upload confirmation required')
-        payload.update(folder=inputs['artifact']['path'],parent=opts['parent_commit'],private=opts['private'],confirm=True)
+        payload.update(folder=inputs['artifact']['path'],expected_files=_plain(inputs['artifact']['files']),parent=opts['parent_commit'],private=opts['private'],confirm=True)
     else:
         revision=payload['revision']
         if len(revision)!=40 or any(c not in '0123456789abcdef' for c in revision):raise ValueError('Resolve and save a commit before downloading')

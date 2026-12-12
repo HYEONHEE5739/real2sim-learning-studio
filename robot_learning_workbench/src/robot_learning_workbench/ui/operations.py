@@ -173,7 +173,12 @@ def prepared(path: str,modules: str) -> dict:
         name=plan.input_documents['policy_config'].get('type')
         register_policy_type(name)
         if name not in PreTrainedConfig.get_known_choices():raise ValueError('설치된 LeRobot에 등록되지 않은 Policy입니다')
-    return {**support,'state':'runtime_ready','plan':plan.summary(),'prepared_sha256':plan.sha256,'recipe_sha256':plan.recipe_sha256}
+    result = {**support,'state':'runtime_ready','plan':plan.summary(),'prepared_sha256':plan.sha256,'recipe_sha256':plan.recipe_sha256}
+    if plan.stage == 'hub_upload':
+        from ..learning.hub import upload_files
+        result['upload_files'] = upload_files(plan.resolved_inputs['artifact']['files'],
+                                              plan.effective_settings['execution']['repo_type'])
+    return result
 
 
 def episode_plot(source: str, selection_id: str) -> dict:
