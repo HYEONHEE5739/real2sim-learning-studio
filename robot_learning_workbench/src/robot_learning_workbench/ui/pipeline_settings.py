@@ -14,7 +14,7 @@ from .jobs import BackendJob
 from .view import update_scene_revisions
 from .theme import RECIPE_PANEL_STYLE
 from ..recipe_editing import declared_scene_selection
-from ..recipe import STAGE_SPECS
+from ..recipe import STAGE_SPECS, policy_model_path
 from ..recipe_inputs import bind_result_inputs
 
 
@@ -35,6 +35,30 @@ LABELS={'dataset':'입력 Dataset','training_config':'공식 Training JSON','pol
 
 
 _STATE_TEXT = {'missing': '● 미선택', 'ready': '✓', 'optional': '○ 선택'}
+
+_TRAIN_MODES = {
+    'scratch': ('처음부터 학습', None,
+                '두 체크포인트 칸을 비워 두세요. 새 정책 학습을 0스텝에서 시작합니다.'),
+    'finetune': ('가중치로 새 학습', 'policy',
+                 '초기 가중치를 선택하세요. 새 데이터로 학습할 수 있고 스텝은 0부터 셉니다.'),
+    'resume': ('학습 이어가기', 'checkpoint',
+               '같은 데이터로 이어갈 체크포인트를 선택하세요. 학습 상태와 스텝을 복원합니다. '
+               '4만에서 1만 스텝 더 학습하려면 JSON의 steps를 50000으로 설정하세요.'),
+}
+_TRAIN_PICKERS = {'policy': ('초기 가중치', 'finetune'), 'checkpoint': ('재개할 체크포인트', 'resume')}
+
+
+def _model_type(path):
+    """Read only the policy type from a local model or training configuration."""
+    if not path.is_file():
+        return None
+    with path.open(encoding='utf-8-sig') as stream:
+        config = json.load(stream)
+    if isinstance(config, dict):
+        policy = config.get('policy', config)
+        if isinstance(policy, dict) and isinstance(policy.get('type'), str):
+            return policy['type']
+    return None
 
 
 def _set_input_state(widget, state):
@@ -89,11 +113,18 @@ class _PathInput(QPushButton):
         self.setObjectName('pathInput')
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
 
-    def show_value(self, value, *, required, base):
+    def show_value(self, value, *, required, base, inactive_mode=None, mismatch=False):
         missing = bool(value and '://' not in value and not (base / value).exists())
-        state = 'missing' if missing or (required and not value) else 'ready' if value else 'optional'
+        if inactive_mode:
+            state, marker = 'optional', f'{inactive_mode} 전용'
+        elif mismatch:
+            state, marker = 'missing', '● 모델 불일치'
+        elif missing or (required and not value):
+            state, marker = 'missing', '● 경로 누락' if missing else _STATE_TEXT['missing']
+        else:
+            state = 'ready' if value else 'optional'
+            marker = _STATE_TEXT[state]
         _set_input_state(self, state)
-        marker = '● 경로 누락' if missing else _STATE_TEXT[state]
         self.caption = f'{self.title}  {marker}'
         self.detail = Path(value).name if value else ''
         self.setToolTip(value or self.title)
@@ -251,6 +282,22 @@ class PipelineSettings(RecipeSettingsPanel):
         self.directory=self.workspace/'scripts'/stage;self.version=0;self.syncing=False;self.invalid_selection=False;self.query_version=None;self.query_operation=None
         box = self.inputs_box
         self.scene=None;self.scene_rows=[]
+        if stage == 'train':
+            self.train_mode = QComboBox()
+            self.train_mode.setAccessibleName('학습 방식')
+            self.train_mode.setPlaceholderText('학습 방식 선택')
+            self.train_mode.setToolTip('Recipe를 불러오면 학습 방식과 저장된 체크포인트 경로가 자동으로 표시됩니다.')
+            self.train_mode.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            self.field_heading('학습 방식', self.train_mode)
+            for mode in self.stage_spec.modes:
+                self.train_mode.addItem(f'{_TRAIN_MODES[mode][0]} ({mode})', mode)
+            box.addWidget(self.train_mode)
+            self.train_mode.activated.connect(
+                lambda index: self.edit_field('execution', 'mode', self.train_mode.itemData(index)))
+            self.train_help = QLabel()
+            self.train_help.setWordWrap(True)
+            self.train_help.setTextFormat(Qt.TextFormat.PlainText)
+            box.addWidget(self.train_help)
         if self.stage_spec.scene_binding:
             self.add_scene_inputs()
             self.open_scene.clicked.connect(self.choose_scene)
@@ -258,7 +305,10 @@ class PipelineSettings(RecipeSettingsPanel):
             self.revision.currentIndexChanged.connect(self.select_revision)
         self.selectors={}
         for key in SELECTORS[stage]:
-            button = _PathInput('scene.json 직접 지정' if key == 'scene' else LABELS[key])
+            title = 'scene.json 직접 지정' if key == 'scene' else LABELS[key]
+            if stage == 'train' and key in _TRAIN_PICKERS:
+                title = _TRAIN_PICKERS[key][0]
+            button = _PathInput(title)
             button.clicked.connect(lambda _, k=key: self.choose_input(k))
             box.addWidget(button)
             self.selectors[key] = button
@@ -381,6 +431,31 @@ class PipelineSettings(RecipeSettingsPanel):
 
     def base(self):return self.editor.path.parent if self.editor.path else self.directory
 
+    def refresh_train_mode(self, mode, inputs):
+        index = self.train_mode.findData(mode) if isinstance(mode, str) else -1
+        self.train_mode.setCurrentIndex(index)
+        self.field_state(self.train_mode, 'ready' if index >= 0 else 'missing')
+        if index < 0:
+            self.train_help.setText('학습 방식을 선택하면 사용할 체크포인트가 표시됩니다.')
+            return None, False
+        _, active, guide = _TRAIN_MODES[mode]
+        mismatch = False
+        selected = inputs.get(active)
+        training = inputs.get('training_config')
+        if isinstance(selected, str) and selected and isinstance(training, str) and training:
+            try:
+                expected = _model_type(self.base() / training)
+                actual = _model_type(policy_model_path(self.base() / selected) / 'config.json')
+            except (OSError, ValueError, RuntimeError):
+                expected = actual = None
+            if expected and actual and expected != actual:
+                mismatch = True
+                guide += f'\n학습 JSON은 {expected}, 체크포인트는 {actual}입니다. 같은 모델 종류를 선택하세요.'
+        if any(inputs.get(key) for key in _TRAIN_PICKERS if key != active):
+            guide += '\n비활성 칸의 경로는 YAML에 남아 있지만 이 학습 방식에 사용되지 않습니다.'
+        self.train_help.setText(guide)
+        return active, mismatch
+
     def refresh_labels(self):
         try:
             data=self.editor.data()
@@ -408,10 +483,9 @@ class PipelineSettings(RecipeSettingsPanel):
             self.inference_device.setCurrentText(device)
         required = set(self.stage_spec.required_inputs)
         if self.stage == 'train':
-            if execution.get('mode') == 'resume':
-                required.add('checkpoint')
-            elif execution.get('mode') == 'finetune':
-                required.add('policy')
+            active, mismatch = self.refresh_train_mode(execution.get('mode'), inputs)
+            if active:
+                required.add(active)
         elif self.stage == 'real_evaluation':
             required.update(('scene', 'calibration_profile', 'camera_config'))
         for key,button in self.selectors.items():
@@ -419,7 +493,13 @@ class PipelineSettings(RecipeSettingsPanel):
             # The file picker is an alternate way to fill the same Scene input.
             if key == 'scene' and Path(value).name != 'scene.json':
                 value = ''
-            button.show_value(value, required=key != 'scene' and key in required, base=self.base())
+            if self.stage == 'train' and key in _TRAIN_PICKERS:
+                button.setEnabled(key == active)
+                button.show_value(value, required=key == active, base=self.base(),
+                                  inactive_mode=_TRAIN_PICKERS[key][1] if key != active else None,
+                                  mismatch=key == active and mismatch)
+            else:
+                button.show_value(value, required=key != 'scene' and key in required, base=self.base())
         for (section,key),field in self.form_fields.items():
             group = data.get(section,{})
             value = group.get(key,'') if isinstance(group,dict) else ''

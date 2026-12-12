@@ -148,7 +148,8 @@ assert requests[0][0]==('start',)
 run=Path(sys.argv[1])/'run1';run.mkdir();(run/'commands').mkdir()
 (run/'run.json').write_text(json.dumps(dict(run_id='run1',request_id='request1',stage='real_evaluation',status='running',phase='running')))
 p.job_finished({'ok':True,'result':dict(run_id='run1',request_id='request1',run_dir=str(run),output_path=str(run/'out'))})
-command=json.loads(next((run/'commands').glob('*.json')).read_text())['payload']
+from robot_learning_workbench.ipc import command_rows
+command=command_rows(run)[0]['payload']
 assert command['kind']=='policy_approve'
 assert command['payload']==dict(workspace_clear=True,emergency_stop_ready=True)
 heartbeat = run/'session-heartbeat.json'
@@ -156,7 +157,7 @@ before = json.loads(heartbeat.read_text())['timestamp_ns']
 p._last_heartbeat -= 500_000_000
 p.poll()
 assert json.loads(heartbeat.read_text())['timestamp_ns'] > before
-assert len(list((run/'commands').glob('*.json'))) == 1
+assert len(command_rows(run)) == 1
 p.timer.stop();p.close()
 ''',tmp_path)
 
@@ -220,6 +221,56 @@ QMessageBox.question=lambda *a,**kw:QMessageBox.StandardButton.Yes
 p.start_run();assert requests[-1][0]=='start'and requests[-1][1]['expected_prepared_sha256']=='plan'
 p.busy=False;p.timer.stop();p.close()
 ''',tmp_path)
+
+def test_train_mode_explains_and_selects_checkpoint_for_the_saved_recipe(tmp_path):
+    qt('''
+import json, sys, yaml
+from pathlib import Path
+from PyQt6.QtCore import Qt
+from PyQt6.QtTest import QTest
+from PyQt6.QtWidgets import QApplication, QComboBox
+from robot_learning_workbench.ui.pipeline_settings import PipelineSettings
+
+app = QApplication([])
+root = Path(sys.argv[1])
+settings = PipelineSettings('train', sys.executable, root, QComboBox())
+initial = settings.selectors['policy']
+resume = settings.selectors['checkpoint']
+assert settings.train_mode.currentData() == 'scratch'
+assert not initial.isEnabled() and not resume.isEnabled()
+assert '비워' in settings.train_help.text()
+
+checkpoint = root / '040000' / 'pretrained_model'
+checkpoint.mkdir(parents=True)
+(checkpoint / 'config.json').write_text('{"type":"act"}')
+config = root / 'train.json'
+config.write_text('{"policy":{"type":"smolvla"}}')
+doc = settings.editor.data()
+doc['execution']['mode'] = 'finetune'
+doc['inputs'].update(policy='040000', training_config='train.json')
+script = root / 'recipe.yaml'
+script.write_text(yaml.safe_dump(doc))
+settings.load_script(script)
+assert settings.train_mode.currentData() == 'finetune'
+assert initial.isEnabled() and not resume.isEnabled() and '040000' in initial.text()
+assert '모델 불일치' in initial.text()
+assert all(name in settings.train_help.text() for name in ('smolvla', 'act', '0부터'))
+assert not settings.editor.dirty
+config.write_text('{"policy":{"type":"act"}}')
+settings.load_script(script)
+assert initial.property('inputState') == 'ready' and '모델 불일치' not in initial.text()
+
+QTest.keyClick(settings.train_mode, Qt.Key.Key_Down)
+assert settings.editor.data()['execution']['mode'] == 'resume'
+assert not initial.isEnabled() and resume.isEnabled()
+assert resume.property('inputState') == 'missing' and '50000' in settings.train_help.text()
+assert '040000' in initial.text() and '✓' not in initial.text()
+settings.set_inputs({'checkpoint':'040000'})
+assert resume.property('inputState') == 'ready'
+assert yaml.safe_load(script.read_text()) == doc
+assert json.loads(config.read_text()) == {'policy': {'type':'act'}}
+''', tmp_path)
+
 
 def test_training_json_save_preserves_official_fields_and_source_config(tmp_path):
     qt('''
@@ -898,18 +949,19 @@ def run(name,status):
  handle={'run_id':name,'request_id':name+'-request','run_dir':str(folder),'output_path':str(root/(name+'-output'))}
  (folder/'run.json').write_text(json.dumps(dict(stage='offline_validation',status=status,phase='running',request_id=handle['request_id'],run_id=name,completed_episodes=0)))
  return handle
+from robot_learning_workbench.ipc import command_rows
 old=run('previous','completed');new=run('new','running')
 if PREVIOUS:p.handle=old
 p.operation='start';p.busy=True;p.buttons()
 p.cancel_button.click();p.poll()
-assert not list((root/'previous/commands').glob('*.json'))
+assert not command_rows(root/'previous')
 assert '취소'in p.state.text()or '중단'in p.state.text()
 p.job_finished({'ok':True,'result':new})
-commands=list((root/'new/commands').glob('*.json'))
-assert len(commands)==1 and json.loads(commands[0].read_text())['payload']['kind']=='cancel'
-assert not list((root/'previous/commands').glob('*.json'))
+commands=command_rows(root/'new')
+assert len(commands)==1 and commands[0]['payload']['kind']=='cancel'
+assert not command_rows(root/'previous')
 assert '취소'in p.state.text()or '중단'in p.state.text()
-p.cancel_run();assert len(list((root/'new/commands').glob('*.json')))==1
+p.cancel_run();assert len(command_rows(root/'new'))==1
 p.poll();assert '중단'in p.state.text()and not p.cancel_button.isEnabled()
 data=json.loads((root/'new/run.json').read_text());data.update(status='cancelled',phase='terminal');(root/'new/run.json').write_text(json.dumps(data))
 p.poll();assert not p.active()and not p.cancel_button.isEnabled()
@@ -949,7 +1001,8 @@ def controlled(handle,command):
 with patch.object(run,'send_command',side_effect=controlled):
  p.cancel_run();assert p.cancel_button.isEnabled()and '전달 실패'in p.state.text()
  p.cancel_run();assert not p.cancel_button.isEnabled()
-assert len(ids)==2 and ids[0]==ids[1]and len(list((folder/'commands').glob('*.json')))==1
+from robot_learning_workbench.ipc import command_rows
+assert len(ids)==2 and ids[0]==ids[1]and len(command_rows(folder))==1
 p.close()
 ''',tmp_path)
 
@@ -1011,7 +1064,7 @@ req=StartRequest('request',original,hashlib.sha256(raw).hexdigest(),'annotation'
 (folder/'worker_request.json').write_text(json.dumps(_plain(WorkerRequest(req,folder.name,folder,sys.executable,'fixture'))))
 (folder/'run.json').write_text(json.dumps(dict(run_id=folder.name,request_id='request',stage='annotation',status='running',phase='running',completed_episodes=0)))
 if SNAPSHOT:
- (folder/'recipe.yaml').write_bytes(raw);original.write_text('stage: source\\n')
+ (folder/'prepared.json').write_text(json.dumps({'saved_yaml':{'recipe':raw.decode()}}));original.write_text('stage: source\\n')
 before={str(f):f.read_bytes()for f in(folder/'worker_request.json',folder/'run.json',original)}
 requests=[];p.job.start=lambda *a,**k:requests.append((a,k));QFileDialog.getExistingDirectory=lambda *a,**k:str(folder)
 p.reopen_run()
@@ -1038,11 +1091,29 @@ original=root/'original.yaml';original.write_text('schema_version: 1\\nstage: an
 folder=root/'saved-run';folder.mkdir();req=StartRequest('request',original,hashlib.sha256(original.read_bytes()).hexdigest(),'annotation',root/'output')
 (folder/'worker_request.json').write_text(json.dumps(_plain(WorkerRequest(req,folder.name,folder,sys.executable,'fixture'))))
 (folder/'run.json').write_text(json.dumps(dict(run_id=folder.name,request_id='request',stage='annotation',status='completed',phase='terminal')))
-(folder/'recipe.yaml').write_bytes(original.read_bytes()+b'# changed\\n')
+(folder/'prepared.json').write_text(json.dumps({'saved_yaml':{'recipe':original.read_text()+'# changed\\n'}}))
 QFileDialog.getExistingDirectory=lambda *a,**k:str(folder);p.reopen_run()
 assert p.handle is None and not p.active()and not p.start_button.isEnabled()
 assert '변경'in p.state.text()or 'identity'in p.state.text()
 p.close()
+''',tmp_path)
+
+def test_reused_output_path_cannot_show_new_report_in_old_evaluation(tmp_path):
+    pipeline_selection_sync_qt('''
+import sys
+from pathlib import Path
+from PyQt6.QtWidgets import QApplication
+from robot_learning_workbench import run
+from robot_learning_workbench.ui.workflow import WorkflowPage
+app=QApplication([]);root=Path(sys.argv[1]);output=root/'evaluation';output.mkdir()
+(output/'hardware-report.json').write_text('{}')
+page=WorkflowPage('real_evaluation','/no/worker','modules');page.timer.stop()
+page.handle={'run_dir':str(root/'previous'),'run_id':'previous','output_path':str(output)}
+run._atomic(run.output_reservation_path(output),{'run_dir':str(root/'current'),'run_id':'current','output_generation':'current'})
+requests=[];page.job.start=lambda *a,**kw:requests.append(a)
+page.verify_terminal_output();page.open_result()
+assert not requests and '다른 실행' in page.dataset_state and '다른 실행' in page.state.text()
+page.handle=None;page.close()
 ''',tmp_path)
 
 def test_real_observation_frame_count_in_running_and_terminal_ui(tmp_path):
@@ -1062,6 +1133,14 @@ record.update(status='completed',phase='terminal',attempt_summary={'frames':3})
 page.poll()
 assert '관측 3 프레임' in page.state.text(),page.state.text()
 assert 'Episode' not in page.state.text()
+record.update(status='failed',attempt_summary=None,progress={
+    'measured_frames':1, 'real_eval_state':'recording', 'target':'attempt1', 'round':1, 'episodes':10})
+(root/'run.json').write_text(json.dumps(record))
+page.operation='terminal_hardware'
+page.job_finished({'ok':True,'result':{'status':'FAILED','frames':3,'command_sent':False}})
+assert '관측 3 프레임' in page.state.text(),page.state.text()
+assert page.progress_text.text()=='회차 1/10 · 실패',page.progress_text.text()
+assert not page.round_next.isEnabled() and not page.round_retry.isEnabled()
 from robot_learning_workbench.ui.operations import execute
 hardware = dict(status='EXECUTION_COMPLETED', frames=1, control_ticks=1, holds=1,
                 command_sent=True, execution_outcome='no_policy_action', policy_actions=0,
