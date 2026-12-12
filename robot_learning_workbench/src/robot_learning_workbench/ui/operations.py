@@ -310,6 +310,8 @@ def execute(request: dict) -> dict:
     if op == 'manual_eval_label':
         from ..data.real_evaluation import save_manual_label
 
+        if not args.get('expected_identity'):
+            raise ValueError('평가 원본 ID가 없습니다. 다시 열어 주세요.')
         workspace = args.get('workspace')
         if workspace is not None and args.get('initial_position') is not None:
             from ..data.native import load_catalog
@@ -335,6 +337,9 @@ def execute(request: dict) -> dict:
         object_id = args.get('object_id') or object_ids[0]
         frame = args.get('frame') or 'world'
         starts = read_eval_starts(catalog, scene, object_id=object_id, frame=frame)
+        if (args.get('expected_identity') != starts['dataset_identity']
+                or args.get('expected_label_version') != starts['label_version']):
+            raise ValueError('평가 원본 또는 수동 판정이 변경되었습니다. 다시 열어 주세요.')
         grid = outcome_grid(starts.pop('rows'), bins=args.get('bins', 8))
         return {**starts, **grid, 'objects': object_ids, 'frames': sorted(scene.scene['frames'])}
     if op=='curation_datasets':

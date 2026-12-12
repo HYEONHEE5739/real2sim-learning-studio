@@ -492,12 +492,22 @@ def test_resumed_publication_revalidates_unknown_events(tmp_path):
         # Plain protocol input cannot use writer-local proof. An old segment
         # disappearing after the event was sent changes the verified identity.
         import shutil
-        shutil.rmtree(full.episodes[0].file.parent)
         event_dir = tmp_path / 'worker'
         event_dir.mkdir()
         (event_dir / 'run.json').write_text('{}')
+        metadata = owner.root / native.read_json(owner.root/'run.json')['metadata_file']
+        original = metadata.read_bytes()
+        native.atomic_json(metadata, {'changed': True})
         with pytest.raises(native.DataError, match='metadata identity changed'):
             worker._stage_event(event_dir, {'seq': 0, 'context': {}}, dict(events[0]))
+        metadata.write_bytes(original)
+        old_segment = full.episodes[0].file.parent
+        shutil.rmtree(old_segment)
+        with pytest.raises(native.DataError, match='부분 삭제') as partial:
+            worker._stage_event(event_dir, {'seq': 0, 'context': {}}, dict(events[0]))
+        assert partial.value.code == 'DATA_PARTIAL'
+        for name in ('segment.json.gz', 'data.hdf5'):
+            assert f'segments/{old_segment.name}/{name}' in str(partial.value)
 
 @pytest.mark.parametrize('initial_pts', [0, 3])
 def test_late_video_window_preserves_the_index_and_uses_seek_on_bound_clock(tmp_path, initial_pts):
@@ -1137,6 +1147,25 @@ def test_exact_train_val_and_frame_range_through_official_factory(tmp_path):
 def test_original_video_is_linked_and_clip_offsets_decode_exactly(tmp_path):
     samples=json.loads((Path(__file__).resolve().parents[2]/'docs/evidence/b02/samples.json').read_text())
     source=n.import_hdf5(samples['historical_source']['path'],tmp_path/'source',stage='source',groups=['demo_0'])
+    _assert_linked_clip(source, tmp_path)
+
+
+def test_synthetic_video_is_linked_and_clip_offsets_decode_exactly(tmp_path):
+    media = {}
+    for i, camera in enumerate(('side', 'wrist')):
+        media[camera] = tmp_path / f'{camera}.mp4'
+        writer = AsyncVideoWriter(media[camera], width=64, height=48)
+        for frame in range(20):
+            writer.write(np.full((48, 64, 3), 10*frame + i*30, np.uint8))
+        writer.close()
+    with NativeRun(tmp_path / 'source', labelled_execution(TASK)) as run:
+        segment = run.segment('one')
+        segment.write_episode(episode(20), episode_id='demo_0', media=media)
+        segment.commit()
+    _assert_linked_clip(n.load_catalog(run.root), tmp_path)
+
+
+def _assert_linked_clip(source, tmp_path):
     view=c.save_curation(tmp_path/'clip.json',source,frame_ranges={'demo_0':(10,18)})
     output=l.materialize(view,tmp_path/'training')
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
@@ -1226,11 +1255,14 @@ def test_invalid_recorded_fps_is_rejected_before_official_creation(tmp_path,fps)
 
 TASK='Pick the red cube and place it in cup 1.'
 
-def labelled_source(root,task=TASK):
+def labelled_execution(task):
     from robot_learning_workbench.robot.calibration import JOINTS
     settings=execution('source');settings.update(single_task=task,calibration={'records':{}},urdf_sha256='d'*64)
     settings['recording'].update(joint_order=list(JOINTS),units='m_rad_s',pose_frame='robot_base',observation_phase='pre_step',task_phase='post_step',fps=30)
-    with native.NativeRun(root,settings)as run:
+    return settings
+
+def labelled_source(root,task=TASK):
+    with native.NativeRun(root,labelled_execution(task))as run:
         segment=run.segment('one');segment.write_episode(episode(4),episode_id='demo');segment.commit()
     return native.load_catalog(root)
 
@@ -1248,6 +1280,25 @@ def test_revision_export_and_merge_preserve_each_recorded_task(tmp_path):
     assert [final[i]['task']for i in(0,3)]==[TASK,TASK.replace('cup 1','cup 2')]
     with pytest.raises(native.DataError):lerobot.materialize(left,tmp_path/'wrong',task='Different task')
     assert before=={ep.file:native.file_sha256(ep.file)for cat in(left,right)for ep in cat.episodes}
+
+
+def test_official_multitask_episode_rejects_label_overwrite(tmp_path):
+    source = tmp_path / 'multi'
+    features = {'action': dict(dtype='float32', shape=(6,), names=None)}
+    dataset = l.create_staging(source, features=features, fps=30)
+    for task in ('pick', 'place'):
+        dataset.add_frame({'action': np.zeros(6, dtype=np.float32), 'task': task})
+    dataset.save_episode()
+    l.publish(dataset, source)
+
+    from lerobot.datasets.lerobot_dataset import LeRobotDataset
+    result = l.materialize(source, tmp_path / 'preserved')
+    ds = LeRobotDataset('workbench/native', root=result)
+    assert [ds[i]['task'] for i in range(2)] == ['pick', 'place']
+    for task in ('pick', 'different'):
+        with pytest.raises(n.DataError, match='multiple recorded tasks'):
+            l.materialize(source, tmp_path / 'flattened', task=task)
+    assert not (tmp_path / 'flattened').exists()
 
 
 # Source randomness
@@ -1534,11 +1585,47 @@ def test_mix_plans_original_episodes_and_keeps_contiguous_segments():
     assert planned == plan_mix(spec, {key: list(reversed(rows)) for key, rows in candidates.items()})
 
 
+def test_mix_projects_requested_cameras_without_relaxing_merge_or_calibration(tmp_path):
+    video = tmp_path / 'camera.mp4'
+    writer = AsyncVideoWriter(video, width=64, height=48)
+    for value in (20, 55, 90, 125):
+        writer.write(np.full((48, 64, 3), value, np.uint8))
+    writer.close()
+
+    def source(name, cameras, *, changed_calibration=False):
+        settings = labelled_execution(TASK)
+        if changed_calibration:
+            settings['calibration']['revision'] = 'other'
+        with NativeRun(tmp_path / name, settings) as run:
+            segment = run.segment('one')
+            segment.write_episode(episode(4), episode_id='demo', media={key: video for key in cameras})
+            segment.commit()
+        return dict(id=name, dataset=str(run.root), count=1)
+
+    paired = source('paired', ['side', 'wrist'])
+    single = source('single', ['side'])
+    spec = dict(schema_version=1, kind='lerobot_mix', seed=42, sampling={'unit': 'source_episode'},
+                sources=[paired, single], cameras=['side'], output={'directory': str(tmp_path / 'mix')})
+    assert l.materialize_mix(spec, dry_run=True)['published_frames'] == 8
+    mixed = n.load_catalog(l.materialize_mix(spec))
+    assert len(mixed.episodes) == 2
+    assert all(set(ep.media) == {'side'} for ep in mixed.episodes)
+    assert l.control_contract(mixed) == l.control_contract(single['dataset'])
+    assert set(l.control_contract(paired['dataset'])['cameras']) == {'side', 'wrist'}
+
+    with pytest.raises(n.DataError, match='control_contract'):
+        l.merge([paired['dataset'], single['dataset']], tmp_path / 'merge')
+    with pytest.raises(n.DataError, match='Requested camera subset'):
+        l.materialize_mix({**spec, 'cameras': ['side', 'wrist']}, dry_run=True)
+    other = source('different', ['side'], changed_calibration=True)
+    with pytest.raises(n.DataError, match='control_contract'):
+        l.materialize_mix({**spec, 'sources': [paired, other]}, dry_run=True)
+
+
 def test_mix_materializes_side_video_with_aligned_saturation_fragments(tmp_path):
     import torch
 
-    execution = json.loads((ROOT / 'docs/evidence/l03-lerobot/input-contracts.json').read_text())['mujoco']['execution']
-    execution['single_task'] = 'Place in cup'
+    execution = labelled_execution('Place in cup')
     video = tmp_path / 'camera.mp4'
     writer = AsyncVideoWriter(video, width=64, height=48)
     for value in (20, 55, 90, 125, 160):
@@ -1565,11 +1652,29 @@ def test_mix_materializes_side_video_with_aligned_saturation_fragments(tmp_path)
     assert len(ds.episodes) == 2
     assert all(set(row.media) == {'side'} and row.num_frames == 2 for row in ds.episodes)
     assert set(l.control_contract(ds)['cameras']) == {'side'}
+    again = {**spec, 'sources':[dict(id='base', dataset=str(ds_root), count=1)]}
+    preview = l.materialize_mix(again, dry_run=True)
+    assert preview['counts'] == {'base': 1}
+    assert preview['split_counts'] == {'train': 0, 'val': 0, 'test': 0, 'unassigned': 2}
+    remixed = n.load_catalog(l.materialize_mix(again, output=tmp_path / 'remixed'))
+    assert [(ep.metadata['official_episode_metadata']['workbench/source_start'],
+             ep.metadata['official_episode_metadata']['workbench/source_stop']) for ep in remixed.episodes] == [(0, 2), (3, 5)]
     assert ds.metadata['mix']['plan'] == {k: v for k, v in plan.items() if k != 'output'}
     assert ds.episodes[0].metadata['source_lineage'] == ds.episodes[1].metadata['source_lineage']
     frame = c.review_frame(ds, ds.episodes[1].episode_id, 0, cameras=('side',))
     assert abs(frame['rgb']['side'].mean() - 125) < 10
     assert before == {p: n.file_sha256(p) for p in before}
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    path = ds.episodes[1].file
+    table = pq.read_table(path)
+    frames = table['source.frame_index'].to_pylist()
+    frames[-2:] = [1, 2]
+    pq.write_table(table.set_column(table.schema.get_field_index('source.frame_index'), 'source.frame_index',
+                                    pa.array(frames)), path)
+    with pytest.raises(n.DataError, match='overlapping frame ranges'):
+        l.materialize_mix(again, dry_run=True)
 
 
 def test_execute_promotion_only_trims_unsent_edges():
@@ -1600,7 +1705,9 @@ def test_execute_promotes_only_contiguous_policy_frames(tmp_path, kinds, expecte
 
     source = tmp_path / 'real-eval'
     views = ('side', 'wrist')
-    contract = dict(policy_joint_contract(), control_hz=30, cameras={view: {'shape': [480, 640, 3]} for view in views})
+    contract = dict(l.control_contract(labelled_source(tmp_path / 'template')),
+                    cameras={view: {'shape': [480, 640, 3], 'fps': 30., 'color': 'rgb'} for view in views})
+    assert all(contract[key] == value for key, value in policy_joint_contract().items())
     record = RealEvaluationRecording(SimpleNamespace(output_path=source,
         effective_settings={'execution': {'task_instruction': 'Pick up the cube'}}))
     record.real_to_sim = lambda q: q + .25
@@ -1654,6 +1761,37 @@ def test_execute_promotes_only_contiguous_policy_frames(tmp_path, kinds, expecte
         for offset, view in enumerate(views):
             image = dataset[frame]['observation.images.' + view]
             assert (image.mul(255).round() == 40 * original + offset).all()
+
+    converted = l.materialize(output, tmp_path / 'converted')
+    remixed = LeRobotDataset('workbench/native', root=converted, video_backend='pyav')
+    assert n.load_catalog(converted).metadata['mix']['plan']['feedback_evaluations'] == [choices['identity']]
+    for frame in range(len(dataset)):
+        for view in views:
+            key = 'observation.images.' + view
+            assert remixed.features[key]['info']['video.channels'] == 3
+            assert (dataset[frame][key] == remixed[frame][key]).all()
+
+    if kinds[0] == 'initial_hold':
+        video = tmp_path / 'sim.mp4'
+        writer = AsyncVideoWriter(video)
+        for i in range(2):
+            writer.write(np.full((480, 640, 3), 190+i, np.uint8))
+        writer.close()
+        with NativeRun(tmp_path / 'sim', labelled_execution(TASK)) as run:
+            segment = run.segment('one')
+            segment.write_episode(episode(2), episode_id='sim', media={view: video for view in views})
+            segment.commit()
+        sim = l.materialize(run.root, tmp_path / 'sim-official')
+        for i, order in enumerate(((output, sim), (sim, output))):
+            merged = l.merge(order, tmp_path / f'merged-{i}')
+            reader = LeRobotDataset('workbench/native', root=merged, video_backend='pyav')
+            assert len(reader) == 4
+            assert n.load_catalog(merged).metadata['mix']['plan']['feedback_evaluations'] == [choices['identity']]
+            for view in views:
+                key = 'observation.images.' + view
+                assert reader.features[key]['info']['video.channels'] == 3
+                assert (reader[2*i][key] == dataset[0][key]).all()
+                assert abs(reader[2*(1-i)][key].mean().item()*255 - 190) < 6
 
     # The HDF5 payload can change without changing the catalog metadata.
     import h5py

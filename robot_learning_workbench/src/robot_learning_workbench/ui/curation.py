@@ -48,6 +48,8 @@ class CurationPage(QWidget):
         self.evaluation_summary.hide()
         self.eval_stage = None
         self.eval_grid = None
+        self.eval_identity = None
+        self.manual_label_version = 0
         self.task_modules = task_modules
         self.manual_button = QPushButton('실물 수동 판정')
         self.manual_button.clicked.connect(self.edit_manual_label)
@@ -197,6 +199,9 @@ class CurationPage(QWidget):
         self.selection_count.setText(f'전체 {total}개 중 {included}개 포함 · 제외 {total-included} · 표시 {shown}')
 
     def select_export_rounds(self, result):
+        if result['identity'] != self.original_identity or result['label_version'] != self.manual_label_version:
+            self.state.setText('평가 원본 또는 수동 판정이 변경되었습니다. 다시 열어 주세요.')
+            return
         dialog = QDialog(self)
         dialog.setWindowTitle('학습용으로 내보낼 실물 회차 선택')
         layout = QVBoxLayout(dialog)
@@ -232,6 +237,7 @@ class CurationPage(QWidget):
         if self.busy or self.dirty or not 0 <= index < len(self.rows):
             self.state.setText('Episode를 선택하고 미저장 편집을 먼저 저장하세요.')
             return
+        source, identity, version = self.original_source, self.original_identity, self.manual_label_version
         row = self.rows[index]
         previous = row.get('manual_label') or {}
         position = previous.get('initial_position') or {}
@@ -258,6 +264,9 @@ class CurationPage(QWidget):
         form.addRow(buttons)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
+        if (source, identity, version) != (self.original_source, self.original_identity, self.manual_label_version):
+            self.state.setText('평가 원본 또는 수동 판정이 변경되었습니다. 다시 열어 주세요.')
+            return
         verdict = choice.currentData()
         initial = None
         if verdict is not None and any(box.text().strip() for box in (object_id, frame, xy)):
@@ -268,17 +277,25 @@ class CurationPage(QWidget):
                 return
             initial = dict(object_id=object_id.text().strip(), frame=frame.text().strip(), xy_m=coordinates,
                            scene_manifest_sha256=self.eval_scene_sha, source='operator_measured')
-        self.perform('manual_eval_label', run=self.original_source, workspace=str(self.workspace), episode_id=row['episode_id'],
+        self.perform('manual_eval_label', run=source, workspace=str(self.workspace), episode_id=row['episode_id'],
                      outcome=verdict, note=note.toPlainText(), initial_position=initial,
-                     expected_version=self.manual_label_version)
+                     expected_identity=identity, expected_version=version)
 
     def read_failure_grid(self):
         if not self.source or self.busy:
             return
         self.perform('eval_grid', source=self.source, workspace=str(self.workspace),
+                     expected_identity=self.eval_identity, expected_label_version=self.manual_label_version,
                      object_id=self.eval_object.currentText(), frame=self.eval_frame.currentText())
 
     def show_failure_grid(self, grid):
+        if (not self.source or not self.eval_identity or grid.get('dataset_identity') != self.eval_identity
+                or grid.get('label_version') != self.manual_label_version):
+            self.eval_grid = None
+            self.failure_grid.setRowCount(0)
+            self.update_draft_button()
+            self.state.setText('변경된 평가의 격자를 다시 조회하세요.')
+            return
         self.eval_grid = grid
         for widget, values, selected in ((self.eval_object, grid['objects'], grid['object_id']),
                                          (self.eval_frame, grid['frames'], grid['frame'])):
@@ -316,17 +333,19 @@ class CurationPage(QWidget):
     def save_datagen_draft(self):
         if self.busy or not self.draft_button.isEnabled():
             return
+        grid = self.eval_grid
+        cell = [self.failure_grid.currentRow(), self.failure_grid.currentColumn()]
         template, _ = QFileDialog.getOpenFileName(self, 'Datagen 템플릿 선택', str(self.workspace), 'YAML (*.yaml *.yml)')
         if not template:
             return
         destination, _ = QFileDialog.getSaveFileName(self, '새 Datagen 초안 저장', str(Path(template).parent / 'targeted.yaml'),
                                                      'YAML (*.yaml)')
-        if destination:
-            grid = self.eval_grid
+        if destination and grid is self.eval_grid and grid:
             self.perform('target_datagen_draft', workspace=str(self.workspace), source=self.source,
+                         expected_identity=grid['dataset_identity'], expected_label_version=grid['label_version'],
                          template=template, destination=destination, task_modules=self.task_modules,
                          object_id=grid['object_id'], frame=grid['frame'], bounds_m=grid['bounds_m'],
-                         bins=len(grid['cells']), cell=[self.failure_grid.currentRow(), self.failure_grid.currentColumn()],
+                         bins=len(grid['cells']), cell=cell,
                          radius_m=self.eval_radius.value())
 
     def show_evaluation_summary(self, summary):
@@ -552,6 +571,7 @@ class CurationPage(QWidget):
         self.close_review();self.source=None;self.original_source=None;self.original_identity=None;self.revision_record=None;self.revisions.reset();self.rows=[];self.last_review={};self.plot_data=None;self.timestamps=[];self.plot_busy=False
         self.loading=True;self.table.setRowCount(0);self.episode_list.clear();self.overview.set_rows([]);self.loading=False;self.apply_filter()
         self.show_evaluation_summary(None)
+        self.eval_identity = None
         self.source_files = ()
         self.source_identity = None
         for button in self.buttons.values():button.setEnabled(False)
@@ -616,6 +636,12 @@ class CurationPage(QWidget):
                 self.episode_title.setText(f"Revision · {self.revision_record['name']}")
                 self.task_label.setText(f"저장된 선택 {result['saved_selections']}개")
                 return
+            inspection = result['inspection']
+            if (inspection.get('source_runs') and
+                    inspection['source_runs'][0]['identity'] != result['original_identity']):
+                self.datasets.clear_selection()
+                self.load_source('', notice='조회 중 평가 원본이 변경되었습니다. 다시 열어 주세요.')
+                return
             if not Path(result['original_path']).exists():
                 self.load_source(result['path'])
                 return
@@ -627,7 +653,7 @@ class CurationPage(QWidget):
             self.quality_button.setEnabled(True)
             self.datasets.show_original(result['original']);self.revisions.set_source(self.original_source,self.revision_record,result['revisions'])
             self.rows=result['inspection']['episodes'];self.overview.set_rows(self.rows,result.get('task_objects',()));self.loading=True;self.table.setRowCount(len(self.rows))
-            inspection = result['inspection']
+            self.eval_identity = inspection.get('scope', {}).get('identity')
             self.manual_label_version = inspection.get('manual_label_version', 0)
             self.eval_scene_sha = (inspection.get('evaluation') or {}).get('scene_manifest_sha256')
             self.show_evaluation_summary(inspection.get('evaluation'))

@@ -233,8 +233,22 @@ def _references(workspace, root, *, generation=None):
         if data.get('execution', {}).get('resume'):
             declared('append_dataset', data.get('output', {}).get('directory'), '이어쓰기')
         if data.get('kind') == 'lerobot_mix':
-            for item in data.get('sources', []):
-                check(file, item.get('path'), 'Dataset mixer', active)
+            sources = data.get('sources')
+            feedback = data.get('feedback_evaluations', [])
+            if not isinstance(sources, list) or not isinstance(feedback, list):
+                report(file, '혼합 입력 확인 불가', True)
+                return
+            for item in sources:
+                value = item.get('dataset', item.get('path')) if isinstance(item, dict) else None
+                if not isinstance(value, str) or not value.strip():
+                    report(file, '혼합 입력 확인 불가', True)
+                else:
+                    check(file, value, 'Dataset mixer', active)
+            for value in feedback:
+                if not isinstance(value, str) or not value.strip():
+                    report(file, '환류 평가 확인 불가', True)
+                else:
+                    check(file, value, 'Dataset mixer · 환류 평가', active)
 
     for journal, output in _jobs(workspace):
         if output == root:

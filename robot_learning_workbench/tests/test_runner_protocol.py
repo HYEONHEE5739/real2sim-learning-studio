@@ -1688,6 +1688,31 @@ def test_upload_model_binding_is_the_selected_leaf_only(tmp_path):
         recipe.prepare_recipe(read_recipe(script))
 
 
+@pytest.mark.parametrize('reference', ['dataset', 'path', 'feedback', 'malformed'])
+def test_mix_recipe_protects_inputs_and_rechecks_before_trash(tmp_path, monkeypatch, reference):
+    from robot_learning_workbench import results
+
+    root, _ = _managed_result(tmp_path, monkeypatch)
+    script = tmp_path/'scripts'/'mix.yaml'
+    script.parent.mkdir(exist_ok=True)
+    spec = dict(schema_version=1, kind='lerobot_mix', sources=[{'id':'one', 'dataset':'../dataset/other'}],
+                output={'directory':str(root)})
+    script.write_text(yaml.safe_dump(spec))
+    preview = results.inspect_result(tmp_path, root)
+    assert preview['can_trash']
+    if reference in ('dataset', 'path'):
+        spec['sources'] = [{'id':'one', reference:os.path.relpath(root, script.parent)}]
+    elif reference == 'feedback':
+        spec['feedback_evaluations'] = [str(root)]
+    else:
+        spec['feedback_evaluations'] = str(root)
+    script.write_text(yaml.safe_dump(spec))
+    assert not results.inspect_result(tmp_path, root)['can_trash']
+    with pytest.raises(ValueError):
+        results.change_result(tmp_path, root, 'trash', expected=preview['token'])
+    assert root.exists()
+
+
 def test_result_trash_rechecks_impact_and_restores_without_clobber(tmp_path, monkeypatch):
     from robot_learning_workbench import results
 

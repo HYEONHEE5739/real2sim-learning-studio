@@ -36,6 +36,9 @@ def discover_datasets(workspace):
                 row['modified_ns']=(info if info.is_file()else record).stat().st_mtime_ns
                 if info.is_file()and publication_pending(root):continue
                 catalog=load_catalog(root);stage=catalog.execution.get('stage')
+                if catalog.kind == 'native' and stage in EVALUATION_STAGES and read_json(record).get('closed'):
+                    from .native import history
+                    history(root, require_final=True)
                 row.update(identity=asdict(catalog.identity),kind=catalog.kind,category='lerobot'if catalog.kind=='lerobot'else stage or category,
                            episodes=len(catalog.episodes),frames=sum((e.num_frames if e.stop is None else e.stop)-e.start for e in catalog.episodes),readable=True)
             except FileNotFoundError:
@@ -76,7 +79,7 @@ def save_curation(path,source,*,exclude=(),order=None,frame_ranges=None,splits=N
         assigned.extend(values)
     if len(assigned)!=len(set(assigned)):raise DataError('CURATION_INVALID','splits','membership overlaps')
     _split_origins(tuple(by_id[id_] for id_ in ids),resolved_splits)
-    _check_lineage_assignments(source, resolved_splits)
+    _check_lineage_assignments(source, resolved_splits, ids)
     document={'kind':'curated_native','schema_version':1,'view_id':uuid.uuid4().hex,
         'source':{'path':os.path.relpath(source.root,path.parent),'identity':asdict(source.identity)},
         'selections':selections,'splits':resolved_splits}
@@ -144,13 +147,19 @@ def load_curation(path,*,expected=None,relocations=None,_seen=None):
     assigned=[x for values in document['splits'].values() for x in values]
     if len(set(assigned))!=len(assigned) or not set(assigned)<=selected:raise DataError('CURATION_INVALID','splits','overlap/unknown saved membership')
     _split_origins(episodes,document['splits'])
-    _check_lineage_assignments(parent, document['splits'])
+    _check_lineage_assignments(parent, document['splits'], selected)
     current=DatasetIdentity(document['view_id'],digest(document))
     if expected is not None and current!=expected:raise DataError('INPUT_CHANGED',str(path),'Curation revision changed')
     provenance=document.get('split_provenance')
     if provenance is not None:_check_split_provenance(provenance)
     inherited=(parent.metadata or {}).get('resolved_relocations',{})
-    return Catalog(path,current,tuple(episodes),parent.execution,'curated',document['splits'],{'parent_identity':document['source']['identity'],'source_kind':parent.kind,'split_provenance':provenance,'resolved_relocations':{**inherited,**resolved}})
+    metadata = {'parent_identity': document['source']['identity'], 'source_kind': parent.kind,
+                'split_provenance': provenance, 'resolved_relocations': {**inherited, **resolved}}
+    # Preserve explicit feedback and the evidence on older Real Eval promotions.
+    for key in ('mix', 'source_identity', 'semantics'):
+        if key in (parent.metadata or {}):
+            metadata[key] = parent.metadata[key]
+    return Catalog(path, current, tuple(episodes), parent.execution, 'curated', document['splits'], metadata)
 
 
 def select_split(catalog,split=None):
@@ -238,7 +247,11 @@ def inspect_dataset(source,*,split=None):
     while base.kind=='curated':
         base=_parent(base)
     if base.kind=='native':
-        attempts=history(base.root);pending=recover_unlocked(base.root);record=read_json(base.root/'run.json')
+        record = read_json(base.root/'run.json')
+        final_eval = base.execution.get('stage') in EVALUATION_STAGES and record['closed']
+        attempts = history(base.root, require_final=final_eval)
+        if not final_eval:
+            pending = recover_unlocked(base.root)
         runs=[dict(identity=asdict(base.identity),closed=record['closed'])]
     result = dict(scope=_scope(catalog,split,episodes),selected_frames=_scope(catalog,split,episodes)['frames'],episodes=rows,
                 source_attempts=attempts,unresolved_source_intents=pending,attempt_scope='original_native_run' if base.kind=='native' else 'unavailable_in_official_projection',source_runs=runs,
@@ -246,15 +259,18 @@ def inspect_dataset(source,*,split=None):
     if base.execution.get('stage') in EVALUATION_STAGES:
         labels = None
         if base.execution['stage'] == 'real_evaluation' and base.kind == 'native':
-            from .real_evaluation import read_manual_labels
+            from .real_evaluation import attempts_with_policy_counts, manual_score_eligible, read_manual_labels
 
             sidecar = read_manual_labels(base)
             labels = sidecar['episodes']
             result['manual_label_version'] = sidecar['version']
+            attempts = attempts_with_policy_counts(base, attempts)
+            result['source_attempts'] = attempts
+            eligible = {row['episode_id'] for row in attempts if manual_score_eligible(base.execution, row)}
             for row in rows:
                 label = labels.get(row['episode_id'])
                 row['manual_label'] = label
-                if label:
+                if label and row['episode_id'] in eligible:
                     outcome = label['outcome']
                     row.update(recorded_success=outcome == 'success', success_source='manual_real_evaluation',
                                failure_reason=None if outcome == 'success' else outcome)
@@ -262,7 +278,7 @@ def inspect_dataset(source,*,split=None):
     return result
 
 
-def evaluation_summary(execution, attempts, *, labels=None):
+def evaluation_summary(execution, attempts, *, labels=None, catalog=None):
     from collections import Counter
     counts = Counter(row['status'] for row in attempts)
     details = [row.get('diagnostics', {}) for row in attempts]
@@ -284,11 +300,11 @@ def evaluation_summary(execution, attempts, *, labels=None):
     }
 
     if stage == 'real_evaluation':
-        eligible = [
-            row for row in attempts
-            if row['status'] == 'unscored'
-            and row.get('diagnostics', {}).get('execution_mode', execution.get('mode')) == 'execute'
-        ]
+        from .real_evaluation import attempts_with_policy_counts, manual_score_eligible
+
+        if catalog is not None:
+            attempts = attempts_with_policy_counts(catalog, attempts)
+        eligible = [row for row in attempts if manual_score_eligible(execution, row)]
         outcomes = Counter((labels or {}).get(row.get('episode_id'), {}).get('outcome') for row in eligible)
         unscored = outcomes.pop(None, 0)
         scored = sum(outcomes.values())
@@ -332,11 +348,14 @@ def _source_ancestry(catalog, episodes):
             for ep in episodes}
 
 
-def _check_lineage_assignments(catalog, splits):
+def _check_lineage_assignments(catalog, splits, selected):
+    assignments = {id_: role for role, values in splits.items() for id_ in values}
+    for role, members in (catalog.splits or {}).items():
+        if any(assignments.get(id_) != role for id_ in members if id_ in selected):
+            raise DataError('CURATION_INVALID', 'splits', 'Selected episodes must retain their saved split')
     if sum(bool(values) for values in splits.values()) < 2:
         return
 
-    assignments = {id_: role for role, values in splits.items() for id_ in values}
     episodes = [ep for ep in catalog.episodes if (ep.selection_id or ep.episode_id) in assignments]
     ancestry = _source_ancestry(catalog, episodes)
     require_disjoint_lineage((role, *ancestry[id_]) for id_, role in assignments.items())

@@ -810,6 +810,114 @@ def test_manual_label_updates_review_without_rewriting_native_result(tmp_path):
     assert all(p.read_bytes() == content for p, content in before.items())
 
 
+def test_replaced_real_run_rejects_stale_label_and_grid_even_at_equal_version(tmp_path):
+    from robot_learning_workbench.data.real_evaluation import save_manual_label
+    from robot_learning_workbench.data.placement_coverage import save_target_drafts
+
+    root = tmp_path / 'real'
+    def build_run():
+        with NativeRun(root, {**execution('real_evaluation'), 'mode': 'execute'}) as run:
+            section = run.segment('real')
+            claim = run.claim_attempt(section)
+            section.write_episode(episode(), episode_id='observed', metadata={'success': None})
+            section.record_attempt(claim, status='unscored', episode_id='observed')
+            section.commit()
+        return save_manual_label(root, 'observed', outcome='drop_failure', expected_version=0)
+
+    old = build_run()
+    root.rename(tmp_path / 'old')
+    current = build_run()
+    assert current['dataset_identity'] != old['dataset_identity']
+    before = {p: file_sha256(p) for p in tmp_path.rglob('*') if p.is_file()}
+    for verdict in ('success', None):
+        with pytest.raises(ValueError, match='identity'):
+            save_manual_label(root, 'observed', outcome=verdict, expected_version=1,
+                              expected_identity=old['dataset_identity'])
+    for identity, version in [(old['dataset_identity'], 1), (current['dataset_identity'], 0)]:
+        with pytest.raises(ValueError, match='identity|version'):
+            save_target_drafts(root, None, None, object_id='red', frame='world', bounds_m=None, bins=2,
+                               cell=[0, 0], radius_m=.01, destination=tmp_path / 'new.yaml', task_modules=None,
+                               expected_identity=identity, expected_label_version=version)
+    assert before == {p: file_sha256(p) for p in tmp_path.rglob('*') if p.is_file()}
+
+
+def test_child_selection_cannot_reassign_or_erase_held_out_episodes(source, tmp_path):
+    parent = save_curation(tmp_path / 'split.json', source, splits={'train': ['e0'], 'val': ['e1']})
+    for splits in ({}, {'train': ['e1']}):
+        with pytest.raises(DataError, match='split'):
+            save_curation(tmp_path / 'unsafe.json', parent, order=['e1'], splits=splits)
+    selected = save_curation(tmp_path / 'subset.json', parent, order=['e0'])
+    assert selected.splits['train'] == ['e0'] and not selected.splits['val']
+
+
+def test_missing_final_ledger_is_isolated_in_curation(source, tmp_path):
+    folder = tmp_path / 'evaluation'
+    folder.mkdir()
+    root = source.root.rename(folder / 'evaluation')
+    (root / 'collection.sqlite3').rename(tmp_path / 'detached')
+    row, = c.discover_datasets(tmp_path)
+    assert not row['readable'] and row['availability'] == 'partial'
+    assert 'collection.sqlite3' in row['error']
+    with pytest.raises(DataError, match='collection.sqlite3'):
+        c.inspect_dataset(root)
+    assert not (root / 'collection.sqlite3').exists()
+
+
+def test_real_scores_share_dispatch_evidence_and_preserve_manual_notes(tmp_path):
+    import torch
+    from robot_learning_workbench.data.placement_coverage import read_eval_starts
+    from robot_learning_workbench.data.real_evaluation import COMMAND_KINDS, save_manual_label
+
+    cfg = {**execution('real_evaluation'), 'mode': 'execute'}
+    cfg['recording']['command_kinds'] = COMMAND_KINDS
+    with NativeRun(tmp_path / 'real', cfg) as run:
+        segment = run.segment('manual')
+        for name, status, kinds in [('held', 'unscored', ['initial_hold']),
+                                    ('normal', 'unscored', ['initial_hold', 'policy']),
+                                    ('failed', 'failure', ['initial_hold', 'policy'])]:
+            claim = run.claim_attempt(segment)
+            sample = episode(len(kinds))
+            sample.data['obs']['events'] = {
+                'command_sent': torch.ones(len(kinds), dtype=torch.bool),
+                'command_kind': torch.tensor([COMMAND_KINDS[key] for key in kinds], dtype=torch.uint8),
+            }
+            detail = {'success': None, 'command_sent': True, 'execution_mode': 'execute'}
+            if status == 'failure':
+                detail.update(success=False, failure_reason='serial_timeout')
+            segment.write_episode(sample, episode_id=name, metadata=detail)
+            segment.record_attempt(claim, status=status, episode_id=name, diagnostics=detail)
+        segment.commit()
+    for version, name in enumerate(('held', 'normal', 'failed')):
+        save_manual_label(run.root, name, outcome='success', note=name, expected_version=version)
+
+    review = curation.inspect_dataset(run.root)
+    rows = {row['episode_id']: row for row in review['episodes']}
+    assert all(row['manual_label']['note'] == name for name, row in rows.items())
+    assert rows['held']['recorded_success'] is None
+    assert rows['failed']['failure_reason'] == 'serial_timeout'
+    assert curation.filter_episodes(run.root, recorded_success=True) == ('normal',)
+    assert review['evaluation']['manual']['scored'] == 1
+    original = n.history(run.root)
+    assert all('policy_actions' not in row['diagnostics'] for row in original)
+    assert curation.evaluation_summary(cfg, original, labels={key: row['manual_label'] for key, row in rows.items()},
+                                      catalog=load_catalog(run.root)) == review['evaluation']
+    scene = SimpleNamespace(identity=SceneIdentity(**cfg['scene_identity']), scene={
+        'objects': {'red': {}}, 'frames': {'world': {'parent': None, 'state': 'reference',
+                                                    'T_parent_from_frame': np.eye(4).tolist()}}})
+    starts = read_eval_starts(run.root, scene, object_id='red', frame='world')
+    assert {row['episode_id']: row['outcome'] for row in starts['rows']} == {
+        'held': None, 'failed': None, 'normal': 'success'}
+
+
+def test_real_score_excludes_confirmed_no_action_but_preserves_unknown_history():
+    evidence = {'legacy': {}, 'sent': {'policy_actions': 2}, 'held': {'policy_actions': 0},
+                'idle': {'command_sent': False}, 'dry': {'execution_outcome': 'no_policy_action'}}
+    attempts = [dict(episode_id=key, status='unscored', diagnostics=detail) for key, detail in evidence.items()]
+    labels = {key: {'outcome': 'success'} for key in evidence}
+    summary = curation.evaluation_summary({'stage': 'real_evaluation', 'mode': 'execute'}, attempts, labels=labels)
+    assert summary['manual']['scored'] == summary['manual']['successes'] == 2
+
+
 def test_far_failure_cells_make_distinct_drafts_with_original_annotation():
     from robot_learning_workbench.data.placement_coverage import target_datagen_drafts
 
@@ -825,6 +933,43 @@ def test_far_failure_cells_make_distinct_drafts_with_original_annotation():
     assert drafts[0]['objects']['red']['placement']['params']['bounds_m'] == [[-.01, -.01], [.01, .01]]
     assert drafts[1]['objects']['red']['placement']['params']['bounds_m'][0][0] == pytest.approx(.19)
     assert template['objects']['red']['placement']['params']['xy_m'] == [0., 0.]
+
+
+@pytest.mark.parametrize('previous', ['resume_dataset', 'append_dataset'])
+@pytest.mark.parametrize('pin_annotation', [True, False])
+def test_target_datagen_draft_retains_only_active_input_identities(tmp_path, previous, pin_annotation):
+    import yaml
+    from robot_learning_workbench.data.placement_coverage import target_datagen_drafts
+    from robot_learning_workbench.recipe import read_recipe
+
+    annotation = {'dataset_id': 'annotation', 'generation': 'gen-a', 'sha256': 'a' * 64}
+    pins = {previous: {'dataset_id': 'old-run', 'sha256': 'b' * 64}}
+    if pin_annotation:
+        pins['dataset'] = annotation
+    template = {
+        'schema_version': 1, 'stage': 'datagen', 'engine': 'mujoco',
+        'inputs': {'scene': 'scene.json', 'dataset': 'annotation'}, 'input_identities': pins,
+        'execution': {'seed': 1, 'max_attempts': 5, 'num_episodes': 2, 'resume': previous == 'append_dataset'},
+        'output': {'directory': 'previous-output'},
+        'objects': {'red': {'placement': {'function': 'placement.fixed_xy',
+                                         'params': {'frame': 'paper', 'xy_m': [0., 0.]}}}},
+        'functions': {'acceptance': {'function': 'pick_place.v8_datagen'}},
+    }
+    if previous == 'resume_dataset':
+        template['inputs']['resume_dataset'] = 'old-input'
+    source = tmp_path / 'template.yaml'
+    source.write_text(yaml.safe_dump(template))
+    original = read_recipe(source, expected_stage='datagen')
+
+    draft, = target_datagen_drafts(template, [[{'xy_m': [0., 0.]}]],
+        placement={'object_id': 'red', 'frame': 'paper'}, radius_m=.01, output_root=tmp_path)
+    assert template == yaml.safe_load(original.raw)
+    assert 'resume_dataset' not in draft['inputs'] and not draft['execution']['resume']
+    assert ('input_identities' in draft) == pin_annotation
+    target = tmp_path / 'draft.yaml'
+    target.write_text(yaml.safe_dump(draft))
+    parsed = read_recipe(target, expected_stage='datagen')
+    assert parsed.spec.input_identities == ({'dataset': annotation} if pin_annotation else {})
 
 
 def test_manual_outcome_summary_keeps_observation_and_infrastructure_results_separate():

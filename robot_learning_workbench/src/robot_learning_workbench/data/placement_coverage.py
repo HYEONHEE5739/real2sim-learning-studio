@@ -49,6 +49,7 @@ def read_eval_starts(source, scene, *, object_id, frame):
     """Return measured episode starts in one frame of the exact recorded Scene."""
     from .curation import EVALUATION_STAGES, inspect_dataset
     from .native import Catalog, episode_group
+    from .real_evaluation import manual_score_eligible
 
     catalog = source if isinstance(source, Catalog) else load_catalog(source)
     package = load_scene(scene) if isinstance(scene, (str, Path)) else scene
@@ -68,8 +69,7 @@ def read_eval_starts(source, scene, *, object_id, frame):
         xy = None
         if stage == 'real_evaluation':
             attempt = attempts.get(ep.episode_id, {})
-            mode = attempt.get('diagnostics', {}).get('execution_mode', catalog.execution.get('mode'))
-            outcome = label.get('outcome') if mode == 'execute' and attempt.get('status') == 'unscored' else None
+            outcome = label.get('outcome') if manual_score_eligible(catalog.execution, attempt) else None
             position = label.get('initial_position')
             if position and position['object_id'] == object_id:
                 # XY alone can be transferred between parallel planes, where omitted Z cannot shift XY.
@@ -90,6 +90,7 @@ def read_eval_starts(source, scene, *, object_id, frame):
         rows.append({'episode_id': ep.episode_id, 'xy_m': xy, 'outcome': outcome})
     unrecorded = sum(row.get('episode_id') is None for row in inspection['source_attempts']) if catalog.kind == 'native' else 0
     return dict(rows=rows, unrecorded_attempts=unrecorded, object_id=object_id, frame=frame,
+                label_version=inspection.get('manual_label_version', 0),
                 stage=stage, scene_identity=asdict(package.identity), dataset_identity=asdict(catalog.identity))
 
 
@@ -146,6 +147,7 @@ def outcome_grid(rows, *, bounds_m=None, bins=8):
 def target_datagen_drafts(template, failures, *, placement, radius_m, output_root):
     """Create one draft per supplied failure region represented by its measured starts."""
     from copy import deepcopy
+    from ..recipe import result_input_paths
 
     if not np.isfinite(radius_m) or radius_m <= 0:
         raise ValueError('radius_m must be positive metres')
@@ -183,12 +185,19 @@ def target_datagen_drafts(template, failures, *, placement, radius_m, output_roo
         recipe['inputs'].pop('resume_dataset', None)
         recipe['execution']['resume'] = False
         recipe['output']['directory'] = str(Path(output_root) / f'failure-region-{index:03d}')
+        # A fresh run still consumes the pinned Annotation, but not the old output.
+        paths = result_input_paths(recipe)
+        pins = {key: pin for key, pin in recipe.get('input_identities', {}).items() if key in paths}
+        if pins:
+            recipe['input_identities'] = pins
+        else:
+            recipe.pop('input_identities', None)
         drafts.append(recipe)
     return drafts
 
 
 def save_target_drafts(source, scene, template, *, object_id, frame, bounds_m, bins,
-                       cell, radius_m, destination, task_modules):
+                       cell, radius_m, destination, task_modules, expected_identity, expected_label_version):
     """Validate the exact saved YAML with Prepare before publishing a single selected cell."""
     from tempfile import TemporaryDirectory
     import yaml
@@ -196,8 +205,13 @@ def save_target_drafts(source, scene, template, *, object_id, frame, bounds_m, b
     from ..recipe import read_recipe
     from .io_primitives import write_atomic_bytes
     from .native import plain
+    from .real_evaluation import locked_evaluation
 
-    starts = read_eval_starts(source, scene, object_id=object_id, frame=frame)
+    if not expected_identity:
+        raise ValueError('Evaluation identity required. Reload the grid.')
+    with locked_evaluation(source, expected_identity=expected_identity, expected_version=expected_label_version) as locked:
+        catalog = locked[0]
+    starts = read_eval_starts(catalog, scene, object_id=object_id, frame=frame)
     grid = outcome_grid(starts['rows'], bounds_m=bounds_m, bins=bins)
     y, x = cell
     if not (0 <= y < bins and 0 <= x < bins):
@@ -228,7 +242,9 @@ def save_target_drafts(source, scene, template, *, object_id, frame, bounds_m, b
             raise ValueError('Datagen and evaluation must use the same Scene Revision')
         if load_catalog(prepared.resolved_inputs['dataset']['path']).execution.get('stage') != 'annotation':
             raise ValueError('Targeted Datagen requires verified Annotation input')
-    write_atomic_bytes(destination, payload, exclusive=True)
+    # Preparing the draft may take time. Revalidate just before publication.
+    with locked_evaluation(source, expected_identity=expected_identity, expected_version=expected_label_version):
+        write_atomic_bytes(destination, payload, exclusive=True)
     return {'path': str(destination), 'output': draft['output']['directory']}
 
 

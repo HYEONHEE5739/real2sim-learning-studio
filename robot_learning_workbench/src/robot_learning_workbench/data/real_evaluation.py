@@ -1,4 +1,6 @@
 """Reviewable Native recordings of real observations and policy outputs."""
+from contextlib import contextmanager
+from dataclasses import asdict
 from hashlib import sha256
 import os
 from pathlib import Path
@@ -9,6 +11,61 @@ from .native import NativeRun, atomic_json, native_api, plain
 
 MANUAL_OUTCOMES = ('success', 'grasp_failure', 'drop_failure', 'place_failure', 'other')
 COMMAND_KINDS = {'none': 0, 'initial_hold': 1, 'policy': 2, 'gripper': 3, 'unknown': 4}
+
+
+def manual_score_eligible(execution, attempt):
+    """Older execute attempts may lack a count. Only explicit evidence rules out action."""
+    detail = attempt.get('diagnostics', {})
+    return (bool(attempt.get('episode_id')) and attempt.get('status') == 'unscored'
+            and detail.get('execution_mode', execution.get('mode')) == 'execute'
+            and detail.get('command_sent') is not False
+            and detail.get('execution_outcome') != 'no_policy_action'
+            and detail.get('policy_actions') != 0)
+
+
+def _policy_action_count(sent, kinds):
+    """Count confirmed policy dispatches, keeping ambiguous legacy commands unknown."""
+    import numpy as np
+
+    sent, kinds = np.asarray(sent).reshape(-1), np.asarray(kinds).reshape(-1)
+    if (sent.dtype.kind != 'b' or kinds.dtype.kind not in 'iu' or sent.shape != kinds.shape
+            or not np.array_equal(sent, kinds != COMMAND_KINDS['none'])
+            or not np.isin(kinds, [COMMAND_KINDS[k] for k in ('none', 'initial_hold', 'policy', 'gripper')]).all()):
+        return None
+    return int(np.count_nonzero(kinds == COMMAND_KINDS['policy']))
+
+
+def _legacy_policy_count(episode):
+    from .native import episode_group
+
+    # A successful promotion already established a nonempty policy interval.
+    if (episode.metadata.get('training_promotion') or {}).get('frame_range'):
+        return None
+    with episode_group(episode) as group:
+        events = group.get('obs/events') if group is not None else None
+        shapes = ((episode.num_frames,), (episode.num_frames, 1))
+        if events is None or any(key not in events or events[key].shape not in shapes
+                                 for key in ('command_sent', 'command_kind')):
+            return None
+        return _policy_action_count(events['command_sent'][()], events['command_kind'][()])
+
+
+def attempts_with_policy_counts(catalog, attempts):
+    """Recover missing per-episode counts in memory from older typed recordings."""
+    if catalog.execution.get('recording', {}).get('command_kinds') != COMMAND_KINDS:
+        return attempts
+    episodes = {ep.episode_id: ep for ep in catalog.episodes}
+    result = []
+    for attempt in attempts:
+        detail = attempt.get('diagnostics', {})
+        ep = episodes.get(attempt.get('episode_id'))
+        if (ep is not None and detail.get('policy_actions') is None
+                and manual_score_eligible(catalog.execution, attempt)):
+            count = _legacy_policy_count(ep)
+            if count is not None:
+                attempt = dict(attempt, diagnostics=dict(detail, policy_actions=count))
+        result.append(attempt)
+    return result
 
 
 def _manual_label(outcome, note, position, scene_identity):
@@ -36,7 +93,6 @@ def _manual_label(outcome, note, position, scene_identity):
 
 def read_manual_labels(run):
     """Read the sidecar against the exact original Native catalog."""
-    from dataclasses import asdict
     from .native import Catalog, load_catalog, read_json
 
     catalog = run if isinstance(run, Catalog) else load_catalog(run)
@@ -59,39 +115,57 @@ def read_manual_labels(run):
     return doc
 
 
-def save_manual_label(run, episode_id, *, outcome, note='', initial_position=None, expected_version):
-    """Serialize writers using the run directory itself and atomically publish the sidecar."""
+@contextmanager
+def locked_evaluation(source, *, expected_identity, expected_version):
+    """Lock the underlying run even for a curated selection, then recheck both bindings."""
     import fcntl
-    import os
-    from .native import load_catalog
+    from .curation import _parent
+    from .native import _inactive, load_catalog
 
-    root = Path(run).resolve()
+    selected = base = load_catalog(source)
+    while base.kind == 'curated':
+        base = _parent(base)
+    root = base.root
     fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         require_closed_evaluation(root)
-        from .native import _inactive
         with _inactive(root):
-            catalog = load_catalog(root)
+            current = load_catalog(source, expected=selected.identity)
+            original = load_catalog(root, expected=base.identity) if selected.kind == 'curated' else current
             require_closed_evaluation(root)
-            current = read_manual_labels(catalog)
-            if type(expected_version) is not int or expected_version != current['version']:
+            if (not os.path.samestat(os.fstat(fd), root.stat())
+                    or expected_identity is not None and asdict(current.identity) != expected_identity):
+                raise ValueError('Evaluation identity changed. Reload the run before saving.')
+            labels = read_manual_labels(original) if original.execution.get('stage') == 'real_evaluation' else None
+            if type(expected_version) is not int or expected_version != (labels['version'] if labels else 0):
                 raise ValueError('Manual label version changed. Reload the run before saving.')
-            if episode_id not in {ep.episode_id for ep in catalog.episodes}:
-                raise ValueError('Manual label requires a saved episode from this run')
-            labels = current['episodes']
-            if outcome is None:
-                if episode_id not in labels:
-                    return current
-                del labels[episode_id]
-            else:
-                labels[episode_id] = _manual_label(outcome, note, initial_position,
-                                                  catalog.execution.get('scene_identity'))
-            current['version'] += 1
-            atomic_json(root / 'manual-labels.json', current)
-            return current
+            # Keep the write on the locked inode even if the directory is renamed on Linux.
+            directory = Path('/proc/self/fd') / str(fd)
+            yield current, labels, directory if directory.is_dir() else root
     finally:
         os.close(fd)
+
+
+def save_manual_label(run, episode_id, *, outcome, note='', initial_position=None, expected_version,
+                      expected_identity=None):
+    """Serialize writers using the run directory itself and atomically publish the sidecar."""
+    with locked_evaluation(run, expected_identity=expected_identity, expected_version=expected_version) as locked:
+        catalog, current, directory = locked
+        if catalog.kind != 'native' or current is None:
+            raise ValueError('Manual labels require an original Real Eval run')
+        if episode_id not in {ep.episode_id for ep in catalog.episodes}:
+            raise ValueError('Manual label requires a saved episode from this run')
+        labels = current['episodes']
+        if outcome is None:
+            if episode_id not in labels:
+                return current
+            del labels[episode_id]
+        else:
+            labels[episode_id] = _manual_label(outcome, note, initial_position, catalog.execution.get('scene_identity'))
+        current['version'] += 1
+        atomic_json(directory / 'manual-labels.json', current)
+        return current
 
 
 def require_closed_evaluation(root):
@@ -368,6 +442,8 @@ class RealEvaluationRecording:
             command_kinds = [COMMAND_KINDS.get(row.get('command_kind', 'unknown' if row.get('command_sent') else 'none'),
                                                COMMAND_KINDS['unknown']) for row in self.rows]
             if report.get('mode') == 'execute' and status == 'unscored' and not partial:
+                diagnostics['policy_actions'] = _policy_action_count(
+                    [row.get('command_sent') is True for row in self.rows], command_kinds)
                 diagnostics['training_promotion'] = self._promotion(segment, report, command_kinds)
             episode, _ = native_api()
             ep = episode()
