@@ -3,7 +3,7 @@
 No array serializer, Dataset index, per-Episode descriptor or legacy-format reader.
 Isaac Lab 2.3 EpisodeData/handler are imported only when their data API is needed.
 """
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import uuid
 import numpy as np
 
@@ -101,6 +102,24 @@ def load_catalog(path,*,expected=None):
     return _load_native_catalog(root, expected=expected)
 
 
+def _segment_identity_record(metadata):
+    """Bind media to its episode and camera using the published identity namespace.
+
+    The physical path is derived from those two IDs. Validate it before hashing
+    so changing a manifest cannot redirect a pinned recording to another file.
+    """
+    episodes = {}
+    for key, row in metadata['episodes'].items():
+        media = {}
+        for camera, info in row['media'].items():
+            relative = f'{_id(key)}/{_id(camera)}.mp4'
+            if info['path'] != relative:
+                raise DataError('DATA_INVALID', 'media.path', f'Expected {relative}')
+            media[camera] = {**info, 'path': 'media/' + relative}
+        episodes[key] = {**row, 'media': media}
+    return {**metadata, 'episodes': episodes}
+
+
 def _check_published_segments(root, record):
     """Use the existing run record to distinguish publication from allocation."""
     segments = root / 'segments'
@@ -141,10 +160,11 @@ def _load_native_catalog(root, *, expected=None, on_segment=None):
         producer_identities.add(semantic_identity(previous))
     for folder in sorted((root/'segments').iterdir()):
         if not folder.is_dir():continue
-        meta=read_json(folder/'segment.json.gz');metas.append(meta)
+        meta=read_json(folder/'segment.json.gz')
         if meta.get('execution_identity') not in producer_identities:raise DataError('RESUME_INCOMPATIBLE','execution','segment identity mismatch')
         if meta.get('complete') is not True:raise DataError('DATA_INCOMPLETE',str(folder),'unsealed published segment')
         import h5py
+        metas.append(_segment_identity_record(meta))
         with h5py.File(folder/'data.hdf5','r') as f:
             names=set(f['data'])
             if names!=set(meta['episodes']):raise DataError('DATA_INCOMPLETE',str(folder),'published header/count mismatch')
@@ -246,7 +266,7 @@ class _PublicationIndex:
             self.categories[category] += 1
 
     def add(self, name, metadata):
-        self.pending[name] = encoded(metadata)
+        self.pending[name] = encoded(_segment_identity_record(metadata))
         self.episodes.update((row['episode_id'], name) for row in metadata['episodes'].values())
         for row in metadata['attempts']:
             self.record_attempt(row)
@@ -273,6 +293,39 @@ class _PublicationIndex:
         return DatasetIdentity(self.dataset_id, hasher.hexdigest())
 
 
+@contextmanager
+def _ledger(root, *, mode='ro'):
+    """One short-lived transaction per allocation. Readers never create a database."""
+    path = Path(root).resolve() / 'collection.sqlite3'
+    try:
+        with closing(sqlite3.connect(f'{path.as_uri()}?mode={mode}', uri=True)) as db, db:
+            if mode != 'ro':
+                db.execute('BEGIN IMMEDIATE')
+            if mode == 'rwc':
+                db.execute('CREATE TABLE intents (intent_id TEXT PRIMARY KEY, record BLOB NOT NULL)')
+                db.execute('CREATE TABLE attempts (attempt INTEGER PRIMARY KEY, record BLOB NOT NULL)')
+            yield db
+    except sqlite3.Error as exc:
+        raise DataError('DATA_INVALID', str(path), str(exc)) from exc
+
+
+def _ledger_record(cursor):
+    row = cursor.fetchone()
+    return None if row is None else decode_json(row[0])
+
+
+def _last_attempt(db):
+    return db.execute('SELECT COALESCE(MAX(attempt), 0) FROM attempts').fetchone()[0]
+
+
+def _next_segment_ordinal(root):
+    ordinals = [int(p.name.split('-')[0]) for p in (root / 'segments').iterdir()]
+    with _ledger(root) as db:
+        for (raw,) in db.execute('SELECT record FROM intents'):
+            ordinals.append(int(Path(decode_json(raw)['target']).name.split('-')[0]))
+    return max(ordinals, default=-1) + 1
+
+
 class NativeRun:
     """Own the lifetime of immutable official files, not an Episode serialization API."""
     def __init__(self,output,execution,*,metadata=None,append=False):
@@ -288,8 +341,10 @@ class NativeRun:
         self._lock = (self.root / '.writer.lock').open('xb')
         try:
             fcntl.flock(self._lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            for name in ('segments', '.staging', '.claims', 'attempts'):
+            for name in ('segments', '.staging'):
                 (self.root / name).mkdir()
+            with _ledger(self.root, mode='rwc'):
+                pass
             self.metadata = plain(metadata or {})
             atomic_json(self.root / 'provenance.json.gz', self.metadata, exclusive=True)
             self.record = {'kind': 'native_run', 'schema_version': 1, 'dataset_id': uuid.uuid4().hex,
@@ -319,14 +374,7 @@ class NativeRun:
             if metadata is not None and plain(metadata)!=catalog.metadata:raise DataError('RESUME_INCOMPATIBLE','metadata','Existing provenance must be preserved')
             # The explicit append request may continue past an inactive crashed
             # attempt. Preserve its unknown outcome and consume its ID, no retry.
-            completed={r['attempt'] for r in history(self.root)}
-            for path in (self.root/'.claims').glob('*.json'):
-                claim=read_json(path)
-                if claim['state']=='claimed' and not (self.root/claim['target']).is_dir():
-                    claim['state']='interrupted_unknown';atomic_json(path,claim)
-            for path in (self.root/'attempts').glob('*.json'):
-                row=read_json(path)
-                if row['attempt'] not in completed:row['state']='interrupted_unknown';atomic_json(path,row)
+            _unresolved_claims(self.root, acknowledge=True)
             self.metadata=catalog.metadata;self.record=read_json(self.root/'run.json')
             self.record['published_segments'] = sorted(
                 folder.name for folder in (self.root/'segments').iterdir() if folder.is_dir())
@@ -335,9 +383,7 @@ class NativeRun:
             self.record['execution']=self.execution;self.record['closed']=False
             atomic_json(self.root/'run.json',self.record)
             self._pending=[];self._closed=False
-            ordinals=[int(p.name.split('-')[0]) for p in (self.root/'segments').iterdir()]
-            ordinals += [int(Path(read_json(p)['target']).name.split('-')[0]) for p in (self.root/'.claims').glob('*.json')]
-            self._ordinal=max(ordinals,default=-1)+1;self._episode_ordinal=len(catalog.episodes);self._episode_ids={ep.episode_id for ep in catalog.episodes}
+            self._ordinal=_next_segment_ordinal(self.root);self._episode_ordinal=len(catalog.episodes);self._episode_ids={ep.episode_id for ep in catalog.episodes}
         except BaseException:self._lock.close();raise
 
     def _check_writer(self):
@@ -352,33 +398,41 @@ class NativeRun:
     def claim_attempt(self,segment):
         self._check_writer()
         if segment.owner is not self or segment.closed:raise DataError('DATA_INVALID','attempt','live owned segment required')
-        numbers=[int(p.stem) for p in (self.root/'attempts').glob('*.json')]
-        number=max(numbers,default=0)+1
-        limit=self.execution.get('max_attempts')
-        if limit is not None and number>limit:raise DataError('BUDGET_EXHAUSTED','attempt','global max attempts reached')
-        claim={'attempt':number,'intent_id':segment.claim['intent_id'],'state':'claimed'}
-        if self.execution['stage']not in('source','annotation','real_evaluation'):
-            base=self.execution.get('seed')
-            if type(base)is not int or base<0:raise DataError('DATA_INVALID','seed','explicit seed required')
-            claim['seed']=int(np.random.SeedSequence([base,number]).generate_state(1)[0])if self.execution['stage']=='datagen'else(base+number-1)%2**32
-        atomic_json(self.root/'attempts'/f'{number:08d}.json',claim,exclusive=True)
+        with _ledger(self.root, mode='rw') as db:
+            number = _last_attempt(db) + 1
+            limit = self.execution.get('max_attempts')
+            if limit is not None and number > limit:
+                raise DataError('BUDGET_EXHAUSTED','attempt','global max attempts reached')
+            claim = {'attempt':number, 'intent_id':segment.claim['intent_id'], 'state':'claimed'}
+            if self.execution['stage'] not in ('source','annotation','real_evaluation'):
+                base = self.execution.get('seed')
+                if type(base) is not int or base < 0:
+                    raise DataError('DATA_INVALID','seed','explicit seed required')
+                claim['seed'] = (int(np.random.SeedSequence([base,number]).generate_state(1)[0])
+                                 if self.execution['stage']=='datagen' else (base+number-1)%2**32)
+            db.execute('INSERT INTO attempts VALUES (?, ?)', (number, encoded(claim)))
         return claim
 
     def segment(self,intent_id,*,request=None):
         self._check_writer()
         if self._closed:raise DataError('DATA_INVALID','run','closed owner')
-        _id(intent_id);request=plain(request or {});claim_path=self.root/'.claims'/(intent_id+'.json')
-        if claim_path.exists():
-            claim=read_json(claim_path)
-            if claim['request_sha256']!=digest(request):raise DataError('REQUEST_CONFLICT',intent_id,'same intent with different payload')
-            target=_path(self.root,claim['target'])
-            if target.is_dir():
-                catalog=load_catalog(self.root)
+        _id(intent_id)
+        request_hash = digest(request or {})
+        with _ledger(self.root, mode='rw') as db:
+            claim = _ledger_record(db.execute('SELECT record FROM intents WHERE intent_id=?', (intent_id,)))
+            if claim is None:
+                target = f'segments/{self._ordinal:08d}-{intent_id}'
+                claim = {'intent_id':intent_id, 'request_sha256':request_hash, 'target':target, 'state':'claimed'}
+                db.execute('INSERT INTO intents VALUES (?, ?)', (intent_id, encoded(claim)))
+                self._ordinal += 1
+            elif claim['request_sha256'] != request_hash:
+                raise DataError('REQUEST_CONFLICT',intent_id,'same intent with different payload')
+            else:
+                target = _path(self.root,claim['target'])
+                if not target.is_dir():
+                    raise DataError('NATIVE_STATE_UNKNOWN',intent_id,'claimed but not published; explicit recovery, never automatic retry')
+                catalog = load_catalog(self.root)
                 return PublishedSegment(target,tuple(e for e in catalog.episodes if e.file.parent==target))
-            raise DataError('NATIVE_STATE_UNKNOWN',intent_id,'claimed but not published; explicit recovery, never automatic retry')
-        target=f'segments/{self._ordinal:08d}-{intent_id}';self._ordinal+=1
-        claim={'intent_id':intent_id,'request_sha256':digest(request),'target':target,'state':'claimed'}
-        atomic_json(claim_path,claim,exclusive=True)
         segment=NativeSegment(self,claim);self._pending.append(segment);return segment
 
     def close(self):
@@ -412,7 +466,8 @@ class NativeSegment:
         if status not in ('success','failure','ik_failure','cancelled','interrupted','unscored'):raise DataError('DATA_INVALID','status','unknown attempt outcome')
         if status=='unscored' and self.owner.execution['stage']!='real_evaluation':raise DataError('DATA_INVALID','status','unscored is reserved for Real Evaluation')
         if status=='success' and not any(row['episode_id']==episode_id for row in self.rows.values()):raise DataError('DATA_INVALID','attempt','success needs a pending real Episode')
-        actual=read_json(self.owner.root/'attempts'/f'{claim["attempt"]:08d}.json')
+        with _ledger(self.owner.root) as db:
+            actual = _ledger_record(db.execute('SELECT record FROM attempts WHERE attempt=?', (claim['attempt'],)))
         if actual!=claim:raise DataError('REQUEST_CONFLICT','attempt','claim identity changed')
         record={**claim,'status':status,'episode_id':episode_id,'diagnostics':plain(diagnostics or {})}
         if any(row['attempt']==claim['attempt'] for row in self.attempts):raise DataError('REQUEST_CONFLICT','attempt','already completed')
@@ -423,7 +478,7 @@ class NativeSegment:
         episode_id=_id(episode_id or uuid.uuid4().hex)
         if episode_id in self.owner._episode_ids:raise DataError('EPISODE_CONFLICT',episode_id,'duplicate run Episode identity')
         key = f'demo_{self.handler.demo_count}'
-        media_folder = self.folder / 'media' / key
+        media_folder = self.folder / key
         try:
             episode.pre_export()
             if 'actions' not in episode.data or len(episode.data['actions'])<1:raise DataError('DATA_INVALID','actions','nonempty official actions required')
@@ -471,9 +526,11 @@ class NativeSegment:
             with (self.folder/'data.hdf5').open('rb') as f:os.fsync(f.fileno())
             metadata={'complete':True,'execution_identity':semantic_identity(self.owner.execution),'intent':self.claim,'episodes':self.rows,'episode_order':list(self.rows),'attempts':self.attempts}
             atomic_json(self.folder/'segment.json.gz',metadata,exclusive=True)
-            for row in self.rows.values():
+            for key, row in self.rows.items():
                 for info in row['media'].values():
                     with (self.folder/info['path']).open('rb') as f:os.fsync(f.fileno())
+                if row['media']:
+                    _sync(self.folder/key)
             _sync(self.folder)
             self.owner._check_writer()
             target=_path(self.owner.root,self.claim['target'])
@@ -517,20 +574,18 @@ class NativeSegment:
         if (owner.execution['stage'] != 'source' or self.closed or self.rows or self.attempts
                 or owner._pending[-1:] != [self] or self.claim['target'] != f'segments/{ordinal}'):
             raise DataError('DATA_INVALID', 'discard', 'latest unpublished Source recording required')
-        intent = owner.root / '.claims' / (self.claim['intent_id'] + '.json')
-        attempt = owner.root / 'attempts' / f'{claim["attempt"]:08d}.json'
-        if (claim['intent_id'] != self.claim['intent_id'] or read_json(intent) != self.claim
-                or read_json(attempt) != claim):
-            raise DataError('REQUEST_CONFLICT', 'discard', 'recording claim changed')
-        self.abort()
-        shutil.rmtree(self.folder)
-        _sync(self.folder.parent)
-        # Retire the intent before releasing the numeric attempt. A crash before
-        # both are retired still leaves a recoverable, uncompleted claim.
-        intent.unlink()
-        _sync(intent.parent)
-        attempt.unlink()
-        _sync(attempt.parent)
+        intent_id = self.claim['intent_id']
+        number = claim['attempt']
+        with _ledger(owner.root, mode='rw') as db:
+            intent = _ledger_record(db.execute('SELECT record FROM intents WHERE intent_id=?', (intent_id,)))
+            attempt = _ledger_record(db.execute('SELECT record FROM attempts WHERE attempt=?', (number,)))
+            if claim['intent_id'] != intent_id or intent != self.claim or attempt != claim:
+                raise DataError('REQUEST_CONFLICT', 'discard', 'recording claim changed')
+            self.abort()
+            shutil.rmtree(self.folder)
+            _sync(self.folder.parent)
+            db.execute('DELETE FROM intents WHERE intent_id=?', (intent_id,))
+            db.execute('DELETE FROM attempts WHERE attempt=?', (number,))
         owner._ordinal -= 1
 
 
@@ -560,31 +615,43 @@ def history(root):
 
 
 def _interrupted_attempts(root):
-    for path in sorted((root/'attempts').glob('*.json')):
-        row=read_json(path)
-        if row.get('state')=='interrupted_unknown':
-            yield {**row,'status':'interrupted_unknown'}
+    if not (root / 'collection.sqlite3').is_file():
+        for path in sorted((root / 'attempts').glob('*.json')):
+            row = read_json(path)
+            if row.get('state') == 'interrupted_unknown':
+                yield {**row, 'status': 'interrupted_unknown'}
+        return
+    with _ledger(root) as db:
+        for (raw,) in db.execute('SELECT record FROM attempts ORDER BY attempt'):
+            row = decode_json(raw)
+            if row['state'] == 'interrupted_unknown':
+                yield {**row, 'status':'interrupted_unknown'}
+
+
+def _unresolved_claims(root, *, acknowledge=False):
+    completed = {row['attempt'] for row in history(root)}
+    with _ledger(root, mode='rw' if acknowledge else 'ro') as db:
+        intents = [row for (raw,) in db.execute('SELECT record FROM intents ORDER BY intent_id')
+                   if (row := decode_json(raw))['state']=='claimed' and not _path(root,row['target']).is_dir()]
+        attempts = [row for (raw,) in db.execute('SELECT record FROM attempts ORDER BY attempt')
+                    if (row := decode_json(raw))['attempt'] not in completed]
+        if acknowledge:
+            db.executemany('UPDATE intents SET record=? WHERE intent_id=?',
+                           [(encoded({**r,'state':'interrupted_unknown'}),r['intent_id']) for r in intents])
+            db.executemany('UPDATE attempts SET record=? WHERE attempt=?',
+                           [(encoded({**r,'state':'interrupted_unknown'}),r['attempt']) for r in attempts])
+    return intents, attempts
 
 
 def recover(root,*,acknowledge_interrupted=False):
     """Explicit recovery only, with no live owner and no automatic staging promotion."""
-    root=Path(root).resolve();lock=_inactive(root)
-    try:
-        catalog=load_catalog(root);unresolved=[];claimed=[]
-        for path in sorted((root/'.claims').glob('*.json')):
-            row=read_json(path)
-            if not (root/row['target']).is_dir() and row['state']=='claimed':
-                unresolved.append(row['intent_id'])
-                if acknowledge_interrupted:row['state']='interrupted_unknown';atomic_json(path,row)
-        completed={row['attempt'] for row in history(root)}
-        for path in sorted((root/'attempts').glob('*.json')):
-            row=read_json(path)
-            if row['attempt'] not in completed:
-                claimed.append(row['attempt'])
-                if acknowledge_interrupted:row['state']='interrupted_unknown';atomic_json(path,row)
-        return {'completed_episodes':len(catalog.episodes),'unresolved_intents':unresolved,'interrupted_attempts':claimed,
-                'acknowledged':acknowledge_interrupted,'staging_promoted':False}
-    finally:lock.close()
+    root = Path(root).resolve()
+    with _inactive(root):
+        catalog = load_catalog(root)
+        intents, attempts = _unresolved_claims(root, acknowledge=acknowledge_interrupted)
+        return {'completed_episodes':len(catalog.episodes), 'unresolved_intents':[r['intent_id'] for r in intents],
+                'interrupted_attempts':[r['attempt'] for r in attempts], 'acknowledged':acknowledge_interrupted,
+                'staging_promoted':False}
 
 
 def _validate_continuation(catalog,execution,*,allow_producer_update=False):
@@ -653,8 +720,9 @@ def resume_to(previous,output,execution,*,independent=False):
                 for path in folder.rglob('*'):
                     if path.is_file():share_file(path,staging/path.relative_to(folder),independent=independent)
                 _sync(staging);os.rename(staging,target);_sync(target.parent)
-            for path in (previous/'attempts').glob('*.json'):shutil.copyfile(path,run.root/'attempts'/path.name)
-            run._ordinal=max((int(p.name.split('-')[0]) for p in (run.root/'segments').iterdir()),default=-1)+1
+            with _ledger(previous) as source, closing(sqlite3.connect(run.root / 'collection.sqlite3')) as target_db:
+                source.backup(target_db)
+            run._ordinal = _next_segment_ordinal(run.root)
             run._episode_ordinal=len(catalog.episodes)
             run._episode_ids={ep.episode_id for ep in catalog.episodes}
             run.record['published_segments'] = sorted(folder.name for folder in (run.root/'segments').iterdir() if folder.is_dir())
@@ -666,10 +734,8 @@ def resume_to(previous,output,execution,*,independent=False):
 
 
 def recover_unlocked(root):
-    completed={row['attempt'] for row in history(root)}
-    unknown=[row for path in (root/'.claims').glob('*.json') if (row:=read_json(path))['state']=='claimed' and not (root/row['target']).is_dir()]
-    unknown.extend(read_json(path) for path in (root/'attempts').glob('*.json') if read_json(path)['attempt'] not in completed)
-    return unknown
+    intents, attempts = _unresolved_claims(root)
+    return intents + attempts
 
 
 def import_hdf5(source,output,*,stage,groups=None,segment_episodes=10,execution=None,independent_media=False):
@@ -773,7 +839,8 @@ def collection_settings(options,output,*,stage):
         catalog=load_catalog(output);count=len(catalog.episodes)
         attempt=max((row['attempt'] for row in history(output)),default=0)
         # A killed in-flight attempt also consumes its allocated number.
-        attempt=max(attempt,max((int(p.stem) for p in (Path(output)/'attempts').glob('*.json')),default=0))
+        with _ledger(output) as db:
+            attempt = max(attempt, _last_attempt(db))
     settings['episodes' if stage=='source' else 'target_successes']=count+settings['num_episodes']
     if stage=='datagen':settings['max_attempts']=attempt+settings['max_attempts']
     settings['previous_episodes']=count;settings['requested_additions']=settings['num_episodes']

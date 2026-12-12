@@ -111,12 +111,13 @@ def test_session_control_uses_explicit_existing_r03_envelope(tmp_path):
 def test_session_heartbeat_is_bounded_latest_liveness_not_durable_user_commands(tmp_path):
     import time
     from robot_learning_workbench.run import touch_session,RunHandle,_poll_commands
-    root=tmp_path/'runone';root.mkdir();(root/'commands').mkdir();(root/'run.json').write_text(json.dumps({'request_id':'req','stage':'capture_session'}))
+    root=tmp_path/'runone';root.mkdir();(root/'run.json').write_text(json.dumps({'request_id':'req','stage':'capture_session'}))
     handle=RunHandle('runone','req',root)
     for _ in range(5):touch_session(handle,time.monotonic_ns())
-    assert not list((root/'commands').iterdir())
+    assert not (root/'control.sqlite3').exists()
     state={'seen_commands':set(),'command_seq':0}
     rows=_poll_commands(root,state,'capture_session');assert rows[-1]['kind']=='session_heartbeat'
+    assert not (root/'control.lock').exists()
     assert len(list(root.glob('session-heartbeat.json')))==1 and not state['seen_commands']
 
 
@@ -131,6 +132,13 @@ execution: {mode: scratch}
 output: {directory: output}
 ''')
     return w.StartRequest(request_id,path,read_recipe(path).sha256,'train',tmp_path/'output')
+
+@pytest.mark.parametrize('raw', [b'\xef\xbb\xbf# note\r\n', 'stage: source'.encode('utf-16')])
+def test_saved_recipe_bytes_preserve_original_encoding(tmp_path, raw):
+    p = tmp_path / 'prepared.json'
+    run._atomic(p, {'saved_yaml':{'recipe':run._yaml_snapshot(raw)}})
+    assert run.saved_recipe_bytes(tmp_path,tmp_path/'original.yaml') == (raw, p)
+
 
 def test_concurrent_same_request_starts_only_one_process(tmp_path,monkeypatch):
     calls=[]
@@ -161,6 +169,76 @@ def test_different_requests_cannot_reserve_same_output(tmp_path,monkeypatch):
     req=request(tmp_path);w.start(req)
     with pytest.raises(w.RunError):w.start(replace(req,request_id='second'))
     assert len(calls)==1
+    assert not w.output_reservation_path(req.output_path).with_suffix('.lock').exists()
+
+@pytest.mark.parametrize('terminal', ['completed', 'cancelled', 'failed'])
+def test_deleted_workflow_output_can_be_reused_after_terminal_run(tmp_path, monkeypatch, terminal):
+    calls = []
+    monkeypatch.setattr(w.subprocess, 'Popen', lambda *a, **kw: calls.append(a))
+    req = request(tmp_path)
+    first = w.start(req)
+    output = req.output_path
+    output.mkdir()
+    w._status(first.run_dir, terminal, 'terminal')
+    marker = w.output_reservation_path(output)
+    # Also exercise markers written before output generations were introduced.
+    prior = w._read(marker)
+    prior.pop('output_generation', None)
+    w._atomic(marker, prior)
+    with pytest.raises(w.RunError) as exc:
+        w.start(replace(req, request_id='existing-folder'))
+    assert exc.value.code == 'OUTPUT_EXISTS' and w._read(marker) == prior
+    output.rmdir()
+    def compete(i):
+        try:
+            return w.start(replace(req, request_id=f'new-{i}'))
+        except w.RunError as error:
+            assert error.code == 'OUTPUT_EXISTS'
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        second, = filter(None, pool.map(compete, range(4)))
+    assert len(calls) == 2 and second.run_id != first.run_id
+    assert w._read(marker)['run_id'] == second.run_id
+    assert w.read_status(first.run_dir).status == terminal and w.start(req) == first
+    assert not w.output_matches_run(output, first.run_dir)
+    assert w.output_matches_run(output, second.run_dir)
+
+def test_unobservable_owner_still_protects_absent_output(tmp_path, monkeypatch):
+    monkeypatch.setattr(w.subprocess, 'Popen', lambda *a, **kw: None)
+    req = request(tmp_path)
+    first = w.start(req)
+    w._atomic(first.run_dir/'spawn.json', {'identity_unobservable': True})
+    assert w.read_status(first.run_dir).status == 'unknown'
+    marker = w.output_reservation_path(req.output_path)
+    before = marker.read_bytes()
+    with pytest.raises(w.RunError):
+        w.start(replace(req, request_id='another'))
+    assert marker.read_bytes() == before
+
+def test_appended_recordings_share_history_only_until_output_is_replaced(tmp_path, monkeypatch):
+    from robot_learning_workbench.data.native import NativeRun
+
+    (tmp_path / 'project').mkdir()
+    script = tmp_path / 'source.yaml'
+    output = tmp_path / 'demo'
+    recipe = dict(schema_version=1, stage='source', engine='mujoco', inputs={'scene': 'project'},
+                  execution={'num_episodes': 1}, output={'directory': str(output)})
+    monkeypatch.setattr(w.subprocess, 'Popen', lambda *a, **kw: None)
+    def collect(request_id, resume=False):
+        recipe['execution']['resume'] = resume
+        script.write_text(yaml.safe_dump(recipe))
+        h = w.start(w.StartRequest(request_id, script, read_recipe(script).sha256, 'source', output))
+        w._status(h.run_dir, 'completed', 'terminal')
+        return h.run_dir
+    first = collect('first')
+    with NativeRun(output, {'stage': 'source', 'engine': 'mujoco'}):
+        pass
+    middle = collect('middle', resume=True)
+    last = collect('last', resume=True)
+    assert all(w.output_matches_run(output, h) for h in (first, middle, last))
+    output.rename(tmp_path / 'saved')
+    new = collect('fresh')
+    assert w.output_matches_run(output, new)
+    assert not any(w.output_matches_run(output, h) for h in (first, middle, last))
 
 def test_project_scene_input_allows_sibling_output(tmp_path, monkeypatch):
     project = tmp_path / 'project'
@@ -360,8 +438,7 @@ def test_nvidia_probe_timeout_is_unavailable(monkeypatch):
 
 def test_frame_progress_coalesces_per_env_and_keeps_command_context_current(tmp_path,monkeypatch):
     root=tmp_path/'run';root.mkdir()
-    (root/'commands').mkdir();(root/'acks').mkdir()
-    w._status(root,'running','running')
+    w._status(root,'running','running',request_id='frame')
     state=dict(seq=0,context={},seen_commands=set(),command_seq=0,preview=None,frame_progress={})
     now=0.
     monkeypatch.setattr(w.time,'monotonic',lambda:now)
@@ -379,12 +456,12 @@ def test_frame_progress_coalesces_per_env_and_keeps_command_context_current(tmp_
 
     command={'command_id':'mark-a','kind':'mark','episode_id':'a','env_index':0,
              'payload':{'event':'grasp','frame':1}}
-    w._atomic(root/'commands'/'mark-a.json',{
-        'protocol_version':1,'run_id':root.name,'seq':1,'payload':command})
+    handle = w.RunHandle(root.name,'frame',root)
+    assert w.send_command(handle,command).status=='queued'
     assert w._poll_commands(root,state,'annotation')==(command,)
     w._stage_event(root,state,{'kind':'command_ack','payload':{
         'command_id':'mark-a','status':'completed','applied_tick':1}})
-    assert w._read(root/'acks'/'mark-a.json')['applied_tick']==1
+    assert w.send_command(handle,command).applied_tick==1
 
     progress(1,'c',0)  # Episode changes publish immediately, even inside the interval.
     now=.26
@@ -596,11 +673,9 @@ def test_ui_outcome_preserves_unknown_exit_for_legacy_and_published_task_success
 
 def terminal_record(folder, status, *, error=None):
     folder.mkdir()
-    record = dict(status=status, phase='terminal', progress={'tick': 3},
+    record = dict(run_id='exit-test', status=status, phase='terminal', progress={'tick': 3},
                   last_event_seq=2, error=error, output_refs=['published'])
     run._atomic(folder / 'run.json', record)
-    run._atomic(folder / 'result.json', dict(run_id='exit-test', status=status,
-                                           output_refs=['published'], error=error))
     return record
 
 @pytest.mark.parametrize(('task_status', 'code'), [
@@ -611,7 +686,7 @@ def test_observed_exit_is_independent_of_published_task_result(tmp_path, task_st
     folder = tmp_path / 'worker'
     error = {'code': 'TASK_FAILED', 'message': 'task failure', 'issues': [], 'effect': 'unknown'} if task_status == 'failed' else None
     record = terminal_record(folder, task_status, error=error)
-    original = {name: (folder / name).read_bytes() for name in ('run.json', 'result.json')}
+    original = (folder / 'run.json').read_bytes()
     with subprocess.Popen([sys.executable, '-B', '-c', f'raise SystemExit({code})']) as child:
         run._monitor(child, folder)
     status = run.read_status(folder)
@@ -623,7 +698,8 @@ def test_observed_exit_is_independent_of_published_task_result(tmp_path, task_st
     if code:
         assert str(code) in status.process_error['message']
     assert json.loads((folder / 'process_exit.json').read_text())['exit_code'] == code
-    assert {name: (folder / name).read_bytes() for name in original} == original
+    assert (folder / 'run.json').read_bytes() == original
+    assert not (folder / 'result.json').exists()
 
 def test_terminal_status_before_process_exit_does_not_invent_zero(tmp_path):
     folder = tmp_path / 'worker'
@@ -754,7 +830,12 @@ def test_execute_fixture_and_second_worker_claim_is_rejected(tmp_path,monkeypatc
     result=w.execute(req,_runner=runner)
     assert result.status=='completed' and len(calls)==1
     assert w.read_status(handle.run_dir).status=='completed'
-    assert w._read(handle.run_dir/'run.json')['fixture_runner'] is True
+    record = w._read(handle.run_dir/'run.json')
+    assert record['fixture_runner'] is True
+    assert (record['run_id'], record['status'], record['output_refs'], record['error']) == (
+        result.run_id, result.status, list(result.output_refs), result.error)
+    assert not any((handle.run_dir / name).exists() for name in ('result.json','recipe.yaml','task_modules.yaml'))
+    assert w.saved_recipe_bytes(handle.run_dir, req.request.recipe_path)[0] == req.request.recipe_path.read_bytes()
     with pytest.raises(w.RunError):w.execute(req,_runner=runner)
     events=w.read_events(handle.run_dir,after_seq=0,limit=2)
     assert len(events.items)==2 and events.next_seq==2
@@ -767,6 +848,7 @@ def test_changed_saved_yaml_is_blocked_before_runner(tmp_path,monkeypatch):
 
 def test_command_dedup_unsupported_and_cooperative_cancel(tmp_path,monkeypatch):
     handle,req=claim_without_spawn(tmp_path,monkeypatch);applied=[]
+    assert not (handle.run_dir/'acks').exists()
     bad={'command_id':'step1','kind':'step','payload':{'count':1}}
     assert w.send_command(handle,bad).status=='queued'
     cancel={'command_id':'cancel1','kind':'cancel','payload':{'reason':'test'}}
@@ -782,6 +864,7 @@ def test_command_dedup_unsupported_and_cooperative_cancel(tmp_path,monkeypatch):
     assert applied==['cancel1']
     assert w.send_command(handle,bad).status=='rejected'
     assert w.send_command(handle,cancel).status=='completed'
+    assert not (handle.run_dir/'control.lock').exists()
 
 @pytest.mark.parametrize('mode', ['execute', 'observe_only'])
 def test_policy_approval_command_is_only_dispatched_for_live_execution(tmp_path, monkeypatch, mode):
@@ -876,7 +959,7 @@ raise SystemExit(0 if result.status=='cancelled' else 1)
 def test_invalid_handle_cannot_inject_other_run_command(tmp_path,monkeypatch):
     handle,req=claim_without_spawn(tmp_path,monkeypatch)
     with pytest.raises(w.RunError):w.send_command(replace(handle,run_id='other'),{'command_id':'bad','kind':'cancel','payload':{}})
-    assert not list((handle.run_dir/'commands').iterdir())
+    assert not (handle.run_dir/'control.sqlite3').exists()
 
 @pytest.mark.parametrize('event',[
  {'kind':'log','payload':{'level':'info','message':42}},
@@ -934,20 +1017,20 @@ execute(request,_runner=runner)
     assert load_catalog(tmp_path/'output').episodes[0].num_frames==1
 
 def test_worker_never_reads_a_command_before_sender_finishes(tmp_path,monkeypatch):
-    handle,req=claim_without_spawn(tmp_path,monkeypatch);started=threading.Event();finish=threading.Event();original=w._exclusive;result=[];errors=[]
-    def slow(path,value):
-        if path.parent.name!='commands':return original(path,value)
-        with path.open('xb') as stream:
-            started.set();assert finish.wait(2);stream.write(w._bytes(value));stream.flush()
+    from robot_learning_workbench import ipc
+    handle,req=claim_without_spawn(tmp_path,monkeypatch);started=threading.Event();finish=threading.Event();result=[];errors=[]
+    encode = ipc._bytes
+    def slow(value):
+        if isinstance(value,dict) and value.get('kind')=='command':
+            started.set();assert finish.wait(2)
+        return encode(value)
     def send():
         try:w.send_command(handle,{'command_id':'one','kind':'cancel','payload':{}})
         except Exception as ex:errors.append(ex)
     def poll():
         try:result.extend(w._poll_commands(handle.run_dir,{'seq':0,'context':{},'seen_commands':set(),'command_seq':0},'train'))
         except Exception as ex:errors.append(ex)
-    from robot_learning_workbench import ipc
-
-    monkeypatch.setattr(ipc,'_exclusive',slow);sender=threading.Thread(target=send);sender.start();assert started.wait(2)
+    monkeypatch.setattr(ipc,'_bytes',slow);sender=threading.Thread(target=send);sender.start();assert started.wait(2)
     reader=threading.Thread(target=poll);reader.start();time.sleep(.02);assert not result and not errors
     finish.set();sender.join(2);reader.join(2)
     assert not errors and [row['command_id'] for row in result]==['one']
@@ -964,10 +1047,27 @@ def test_full_prepared_identity_change_is_rejected_before_runner(tmp_path,monkey
     called=[];result=w.execute(changed,_runner=lambda *a,**kw:called.append(1))
     assert result.status=='failed' and result.error['code']=='INPUT_CHANGED' and not called
 
+def test_commands_and_retries_share_one_durable_file(tmp_path, monkeypatch):
+    from robot_learning_workbench import ipc
+    handle, _ = claim_without_spawn(tmp_path, monkeypatch)
+    root = handle.run_dir
+    initial = set(root.iterdir())
+    assert ipc.command_rows(root) == []
+    with pytest.raises(RuntimeError):
+        with ipc._command_store(root, create=True):
+            raise RuntimeError('interrupted first write')
+    assert ipc.command_rows(root) == []
+    for i in range(50):
+        command = {'command_id': f'retry_{i}', 'kind': 'cancel', 'payload': {}}
+        assert w.send_command(handle, command) == w.send_command(handle, command)
+    assert [row['seq'] for row in ipc.command_rows(root)] == list(range(1, 51))
+    assert set(root.iterdir()) - initial == {root/'control.sqlite3'}
+
+
 def test_control_payload_bounds_and_duplicate_json_keys(tmp_path,monkeypatch):
     handle,req=claim_without_spawn(tmp_path,monkeypatch)
     with pytest.raises(w.RunError):w.send_command(handle,{'command_id':'large','kind':'cancel','payload':{'reason':'x'*70000}})
-    assert not list((handle.run_dir/'commands').iterdir())
+    assert not (handle.run_dir/'control.sqlite3').exists()
     with pytest.raises(ValueError):w._decode('{"count":1,"count":2}')
 
 @pytest.mark.parametrize('result',[None,w.StageResult('completed',output_refs=''),w.StageResult('completed',completed_episodes=True)])

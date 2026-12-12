@@ -34,7 +34,7 @@ def candidate_fixture(tmp_path):
 
 REPOSITORY = Path(__file__).resolve().parents[2]
 
-POSE_REVISION = 'refit_001-fingertip-contact-review'
+POSE_REVISION = 'refit_001-cup-ids'
 
 def saved_device_recipe():
     path = REPOSITORY / 'workbench_runs/devices/so-101-device/capture.yaml'

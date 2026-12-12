@@ -272,6 +272,7 @@ class WorkflowPage(QWidget):
     def reset_frame_context(self):
         self.context = {}
         self.env_contexts = {}
+        self.hardware_report_frames = None
         self.pending_step_id = None
         self.pending_step_target = None
 
@@ -321,7 +322,7 @@ class WorkflowPage(QWidget):
         enabled = active and bool(target) and not self.round_pending
         self.round_next.setEnabled(bool(enabled and phase in ('recording', 'waiting', 'approval')))
         self.round_retry.setEnabled(bool(enabled and phase == 'recording'))
-        if phase:
+        if active and phase:
             text = {'waiting': '정지 확인 · 블록 재배치 후 다음 회차를 시작하세요',
                     'approval': '작업 공간 확인 및 실물 구동 승인 대기', 'saving': '정지 확인 · 저장 중',
                     'discarding': '폐기 중', 'recording': '기록 중'}.get(phase, phase)
@@ -391,12 +392,12 @@ class WorkflowPage(QWidget):
         folder=QFileDialog.getExistingDirectory(self,'기존 Run 폴더 (run.json)')
         if not folder:return
         try:
-            from ..run import load_worker_request,read_status
+            from ..run import load_worker_request,read_status,saved_recipe_bytes
             from ..recipe import _parse_recipe
             path=Path(folder).resolve();record=json.loads((path/'run.json').read_text());wire=load_worker_request(path);req=wire.request
             if record['stage']!=self.stage or req.expected_stage!=self.stage:raise ValueError('현재 화면과 Run stage가 다릅니다')
             if wire.run_id!=path.name or record['run_id']!=wire.run_id or record['request_id']!=req.request_id or wire.run_dir.resolve()!=path:raise ValueError('Run identity가 저장된 실행과 다릅니다.')
-            snapshot=path/'recipe.yaml';raw=(snapshot if snapshot.exists()else req.recipe_path).read_bytes()
+            raw,snapshot=saved_recipe_bytes(path,req.recipe_path)
             doc=_parse_recipe(req.recipe_path,raw,self.stage)
             if doc.sha256!=req.expected_recipe_sha256:raise ValueError('저장된 Run Script가 변경되었습니다.')
             if(doc.base_dir/doc.spec.output['directory']).resolve()!=req.output_path.resolve():raise ValueError('저장된 Run 출력 identity가 다릅니다.')
@@ -500,6 +501,7 @@ class WorkflowPage(QWidget):
             self.buttons()
             return
         elif self.operation=='terminal_hardware':
+            self.hardware_report_frames = data.get('frames')
             self.dataset_state='실물 결과 재개방 확인 · 측정 frame '+str(data.get('frames',data.get('verified_capture_frames',0)));self.state.setText('측정 frame '+str(data.get('frames',data.get('verified_capture_frames',0)))+' · '+str(data.get('status'))+' · command_sent='+str(data.get('command_sent',False)))
             self.display_hardware_result(data)
             self.log.appendPlainText('결과: '+str(data.get('status'))+' · 측정 '+str(data.get('frames',0))+' frame · command_sent='+str(data.get('command_sent',False)))
@@ -540,7 +542,7 @@ class WorkflowPage(QWidget):
                     self.cancel_run()
                     self.show_error('운영자 승인 전달 실패 · '+str(error))
             else:self.state.setText('worker 실행 중')
-        terminal_check=self.operation=='terminal_catalog'
+        terminal_check=self.operation in ('terminal_catalog', 'terminal_hardware')
         self.operation=None;self.buttons()
         if terminal_check:self.poll()
     def cancel_run(self):
@@ -633,17 +635,24 @@ class WorkflowPage(QWidget):
                 progress = outcome['summary'] if outcome['summary'].get('summary') else getattr(self, 'saved_attempt_progress', {})
             if not self.show_attempt_progress(progress):
                 self.progress_text.setText('Episode '+str(outcome['completed_episodes'])+' · Attempt '+str(outcome['attempts']if outcome['attempts']is not None else'미집계')+' · Env '+str(self.context.get('env_index','—'))+' / tick '+str(self.context.get('tick','—'))+(' · 목표 미달'if outcome['goal_reached']is False else''))
-            observed_frames=(record.get('attempt_summary') or {}).get('frames', (record.get('progress') or {}).get('measured_frames'))
+            round_progress = record.get('progress') or {}
+            observed_frames=(record.get('attempt_summary') or {}).get('frames')
+            if observed_frames is None:
+                observed_frames = self.hardware_report_frames if terminal else None
+            if observed_frames is None:
+                observed_frames = round_progress.get('measured_frames')
             if self.stage=='real_evaluation' and observed_frames is not None:
                 self.progress_text.setText(f'관측 {observed_frames} 프레임')
             context = self.frame_context(self.preview_env.value())
             controls_enabled = not self.stop_requested and not outcome['worker_finished'] and status.status!='unknown'
             if self.stage == 'real_evaluation':
-                round_progress = record.get('progress') or {}
                 if self.execution.get('strategy') == 'base':
                     self.progress_text.setText(f"Base · 관측 {observed_frames or 0} · 현재 자세 유지 {round_progress.get('holds', 0)} · 정책 동작 {round_progress.get('policy_actions', 0)}")
                 else:
                     self.show_round(round_progress, controls_enabled)
+                if terminal and round_progress.get('real_eval_state'):
+                    label = {'failed': '실패', 'cancelled': '중단', 'completed': '완료'}.get(status.status, '상태 미확인')
+                    self.progress_text.setText(f"회차 {round_progress['round']}/{round_progress['episodes']} · {label}")
             for kind, button in self.commands.items():
                 enabled = controls_enabled
                 if kind == 'step':

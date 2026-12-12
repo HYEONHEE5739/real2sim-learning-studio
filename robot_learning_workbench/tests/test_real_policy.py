@@ -276,7 +276,9 @@ def test_one_shot_memory_gripper_consumes_r03_approval_without_expanding_arm_aut
     if case=='timeout':
         assert result.attempt_summary['status']=='APPROVAL_TIMEOUT'and not queued and not polled
         return
-    ack=worker.send_command(handle,{'command_id':'approve','kind':'gripper_approve','payload':worker._read(handle.run_dir/'commands/approve.json')['payload']['payload']})
+    from robot_learning_workbench.ipc import command_rows
+    approval = next(row['payload'] for row in command_rows(handle.run_dir) if row['payload']['command_id']=='approve')
+    ack=worker.send_command(handle,approval)
     assert ack.status==('completed'if case=='approve'else'rejected')
     assert result.attempt_summary['arm_commands']==0
 

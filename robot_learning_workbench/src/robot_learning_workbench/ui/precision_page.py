@@ -1,6 +1,7 @@
 """Guided reference-angle calibration; R03 owns Torque release and manual reference collection."""
 from pathlib import Path
 import math,yaml
+from tempfile import TemporaryDirectory
 from PyQt6.QtCore import Qt,pyqtSignal
 from PyQt6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QFormLayout,QLabel,
     QComboBox,QPushButton,QLineEdit,QFileDialog,QDoubleSpinBox,QTableWidget,
@@ -16,6 +17,7 @@ class PrecisionPage(QWidget):
     def __init__(self,python,modules,workspace,parent=None):
         super().__init__(parent)
         self.workspace=Path(workspace);self.results={};self.pending={};self.latest={};self.selection_sent=False
+        self._session_files = None
         self.client=SessionClient(python,modules,self)
         self.approval_job = BackendJob(python, self)
         self.approval_job.finished.connect(self.effective_profile_saved)
@@ -174,7 +176,9 @@ class PrecisionPage(QWidget):
             if self.profile_file.text():inputs['calibration_profile']=str(Path(self.profile_file.text()).resolve())
             if 'source_robot_model'in data['inputs']:inputs['source_robot_model']=str((path.parent/data['inputs']['source_robot_model']).resolve())
             recipe={'schema_version':1,'stage':'precision_session','inputs':inputs,'execution':{'role':role,'device_source':data['execution']['device_source']}}
-            target = save_session_recipe(self.workspace / 'calibration/sessions', 'precision', recipe)
+            if self._session_files is None:
+                self._session_files = TemporaryDirectory(prefix='workbench-precision-')
+            target = save_session_recipe(self._session_files.name, 'precision', recipe)
             self.saved_status.clear();self.results.clear();self.pending.clear();self.latest={};self.selection_sent=False;self.show_references()
             self.client.connect_session(target);self.state.setText('연결 중 · 선택 로봇의 토크를 해제합니다.');self.buttons()
         except Exception as error:self.error(str(error))

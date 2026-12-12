@@ -2,6 +2,7 @@
 from dataclasses import dataclass,field,replace
 from pathlib import Path
 from types import MappingProxyType
+import base64
 import errno
 import socket
 import importlib
@@ -73,6 +74,23 @@ def _error(exc,effect=None):
 def _status(path,status,phase,*,error=None,**extra):
     data=_read(path/'run.json') if (path/'run.json').exists() else {'progress':{},'last_event_seq':0}
     _atomic(path/'run.json',{**data,**extra,'status':status,'phase':phase,'error':error})
+
+
+def _yaml_snapshot(raw):
+    """Preserve byte identity including BOM and CRLF, keeping normal UTF-8 readable."""
+    try:
+        return raw.decode('utf-8')
+    except UnicodeDecodeError:
+        return {'base64':base64.b64encode(raw).decode('ascii')}
+
+
+def saved_recipe_bytes(root, original):
+    prepared = root / 'prepared.json'
+    if not prepared.exists():  # Worker stopped before capturing its inputs.
+        return original.read_bytes(), original
+    value = _read(prepared)['saved_yaml']['recipe']
+    raw = value.encode('utf-8') if isinstance(value,str) else base64.b64decode(value['base64'],validate=True)
+    return raw, prepared
 
 
 def _worker_identity():
@@ -304,7 +322,6 @@ def start(request,*,run_root=None):
                             '.resume-input', '.hub.log', '.hub-result.json')):
                     info['isolated_auxiliaries'] = True
             _atomic(reservation, info)
-        for folder in ('commands','acks'):(run_dir/folder).mkdir()
         wire=WorkerRequest(req,run_id,run_dir,sys.executable,uuid.uuid4().hex);_atomic(run_dir/'worker_request.json',_plain(wire))
         info['worker_request_sha256']=_sha((run_dir/'worker_request.json').read_bytes());_atomic(claim,info)
         with (run_dir/'stdout.log').open('ab',buffering=0) as log:
@@ -430,6 +447,7 @@ def _execute(request,*,_runner,runtime):
         if _sha(raw)!=request.request.expected_recipe_sha256:_fail('INPUT_CHANGED','recipe','saved YAML changed before worker read')
         doc=_parse_recipe(request.request.recipe_path,raw,request.request.expected_stage)
         if str(request.request.output_path.resolve())!=str((doc.base_dir/doc.spec.output['directory']).resolve()):_fail('REQUEST_CONFLICT','output','worker output differs from Recipe')
+        saved_yaml = {'recipe':_yaml_snapshot(raw)}
         tasks=None;module_path=request.request.task_modules_path
         if module_path is not None:
             raw_modules=module_path.read_bytes()
@@ -437,13 +455,13 @@ def _execute(request,*,_runner,runtime):
             from .tasks.registry import read_module_names,load_registry
             tasks=load_registry(read_module_names(module_path))
             if _sha(module_path.read_bytes())!=_sha(raw_modules):_fail('INPUT_CHANGED','task_modules','module list changed during import')
-            with (root/'task_modules.yaml').open('xb') as f:f.write(raw_modules);f.flush();os.fsync(f.fileno())
+            saved_yaml['task_modules'] = _yaml_snapshot(raw_modules)
+        _atomic(root/'prepared.json', {'saved_yaml':saved_yaml})
         plan=prepare_recipe(doc,scene=None,tasks=tasks,inputs={})
         state['vector_pause'] = (plan.engine == 'isaac' and STAGE_SPECS[doc.spec.stage].vector_pause
                                  and doc.spec.execution.get('env_num', doc.spec.execution.get('num_envs', 1)) > 1)
         if request.request.expected_prepared_sha256 is not None and request.request.expected_prepared_sha256!=plan.sha256:_fail('INPUT_CHANGED','prepared','validated plan/input identities changed')
-        with (root/'recipe.yaml').open('xb') as f:f.write(doc.raw);f.flush();os.fsync(f.fileno())
-        _atomic(root/'prepared.json',plan.summary());_sync(root)
+        _atomic(root/'prepared.json', {**plan.summary(), 'saved_yaml':saved_yaml})
         _append_event(root,state,'status',{'status':'prepared','phase':'preparing'})
         verify_prepared_inputs(plan)
         if _runner is None and _parallel_mujoco(doc.spec) and os.environ.get('MUJOCO_GL','').strip().lower()=='egl':
@@ -470,7 +488,7 @@ def _execute(request,*,_runner,runtime):
             from .data.native import load_catalog
             dataset=load_catalog(plan.output_path)
             if len(dataset.episodes)<result.completed_episodes:_fail('STAGE_RESULT_INVALID','completed_episodes','more than published Native Episodes')
-        outcome=RunResult(request.run_id,result.status,tuple(result.output_refs));_atomic(root/'result.json',_plain(outcome))
+        outcome=RunResult(request.run_id,result.status,tuple(result.output_refs))
         from .attempt_progress import finish_progress
         result.attempt_summary.update(finish_progress(state, root))
         from .results import MANAGED_STAGES, seal_result
@@ -494,7 +512,6 @@ def _execute(request,*,_runner,runtime):
         try:
             if _path_identity(root) == root_id and (root / 'run.json').is_file():
                 final_progress = finish_progress(state, root)
-                _atomic(root/'result.json',_plain(result))
                 failure = {}
                 if failure_closed:
                     from .results import seal_failed_report

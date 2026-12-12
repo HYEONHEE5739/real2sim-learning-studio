@@ -64,6 +64,7 @@ def _training_config(config,*,config_path=None,validate=True,features=False):
     reject the already-existing run output: only validate against a temporary
     nonexistent output, then retain the declared output in the returned config.
     """
+    from ..run import output_auxiliary_path
     _pinned()
     register_policy_type(config.get('policy', {}).get('type'))
     import sys,tempfile,json
@@ -73,7 +74,7 @@ def _training_config(config,*,config_path=None,validate=True,features=False):
         path=Path(directory)/'train_config.json';path.write_text(json.dumps(config,allow_nan=False))
         parsed=TrainPipelineConfig.from_pretrained(path,local_files_only=True)
         if validate:
-            context=Path(config_path)if config_path else Path(str(config['output_dir'])+'.resume-input')/'pretrained_model/train_config.json'
+            context=Path(config_path)if config_path else output_auxiliary_path(str(config['output_dir']), '.resume-input')/'pretrained_model/train_config.json'
             previous=sys.argv;output=parsed.output_dir
             try:
                 sys.argv=['lerobot_train','--config_path='+str(context)]

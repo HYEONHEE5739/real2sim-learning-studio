@@ -545,6 +545,33 @@ def test_scratch_official_config_is_frozen_before_subprocess(tmp_path):
     snapshot=Path(argv[-1].split('=',1)[1]);path.write_text('{}')
     assert snapshot!=path and read_json(snapshot)==cfg
 
+def test_reused_training_output_keeps_previous_sidecars_and_reads_its_own_loss(tmp_path, monkeypatch):
+    from robot_learning_workbench import run
+    from robot_learning_workbench.learning.train import read_training_metrics
+    from test_runner_protocol import request
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(run.subprocess, 'Popen', lambda *args, **kwargs: None)
+    req = request(tmp_path)
+    output = req.output_path
+    first = run.start(req)
+    plan = SimpleNamespace(output_path=output, effective_settings={'execution': {'mode': 'scratch'}})
+    [old_arg] = freeze_inputs(plan, ['--config_path=input'], {'steps': 25})
+    old_log = output.with_name(output.name + '.official.log')
+    old_log.write_text('step:1 loss:8.0\n')
+    old_intent = output.with_name(output.name + '.training-intent.json')
+    old_intent.write_text('{"config": {"log_freq": 1}}')
+    run._status(first.run_dir, 'failed', 'terminal')
+    second = run.start(replace(req, request_id='retry'))
+    [new_arg] = freeze_inputs(plan, ['--config_path=input'], {'steps': 100})
+    assert new_arg != old_arg and json.loads(Path(old_arg.split('=', 1)[1]).read_text()) == {'steps': 25}
+    assert Path(new_arg.split('=', 1)[1]).parent == second.run_dir
+    run.output_auxiliary_path(output, '.official.log').write_text('step:1 loss:2.0\n')
+    run.output_auxiliary_path(output, '.training-intent.json').write_text(old_intent.read_text())
+    assert read_training_metrics(output) == [{'step': 1, 'loss': 2.0}]
+    assert old_log.read_text() == 'step:1 loss:8.0\n'
+
 @pytest.mark.parametrize('nonfinite',[True,False])
 def test_final_log_preserves_closed_checkpoint_and_frozen_config(tmp_path,monkeypatch,nonfinite):
     """Child can exit between polls; its final log must not hide earlier output."""

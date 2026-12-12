@@ -401,8 +401,11 @@ def test_source_demo_native_targets_prefer_pinned_profile_and_preserve_leader(tm
         episode = catalog.episodes[0]
         assert episode.episode_id == 'source-1'
         assert len(list((plan.output_path / 'segments').iterdir())) == 1
-        assert len(list((plan.output_path / 'attempts').iterdir())) == 1
-        assert len(list((plan.output_path / '.claims').iterdir())) == 1
+        import sqlite3
+        from contextlib import closing
+        with closing(sqlite3.connect((plan.output_path / 'collection.sqlite3').as_uri() + '?mode=ro', uri=True)) as db:
+            assert db.execute('SELECT attempt FROM attempts').fetchall() == [(1,)]
+            assert db.execute('SELECT count(*) FROM intents').fetchone() == (1,)
         assert not list((plan.output_path / '.staging').iterdir())
         if exercise_retry:
             assert any(event['kind'] == 'command_ack' and event['payload']['command_id'] == 'stale-save'

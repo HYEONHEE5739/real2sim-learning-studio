@@ -129,7 +129,7 @@ def test_temporary_refit_export_records_inferred_geometry_without_rewriting_orig
     from real2sim_builder.export import export_revision, verify_package
     from real2sim_builder.project import Project
 
-    actual_refit = registered_cup_revision(PROJECT, 'refit_001-fingertip-contact-review')
+    actual_refit = registered_cup_revision(PROJECT, 'refit_001-cup-ids')
     candidate = PROJECT / 'scratch/agent/refit_001'
     protected = [candidate / name for name in ('candidate.json', 'metrics.json', 'candidate_scene.yaml')]
     protected += [PROJECT / 'project.yaml', actual_refit.root / 'manifest.json']
@@ -147,7 +147,7 @@ def test_temporary_refit_export_records_inferred_geometry_without_rewriting_orig
     exported = verify_package(destination)
     assert exported.identity == identity
     authored = {row['id']: row for row in read(destination / 'authored_scene.json')['objects']}
-    for name in ('cup_far', 'cup_near'):
+    for name in ('cup_2', 'cup_1'):
         geometry = read(destination / 'scene.json')['objects'][name]['task_geometry']
         assert geometry == authored[name]['task_geometry']
         assert geometry['wall_m'] == pytest.approx(.00124446, abs=1e-7)
@@ -454,16 +454,28 @@ def test_actual_mujoco_reset_uses_entropy_and_applies_whole_batch(tmp_path):
     import yaml,mujoco
     from robot_learning_workbench.recipe import read_recipe,prepare_recipe
     from robot_learning_workbench.tasks.registry import load_registry
-    from robot_learning_workbench.engines.mujoco.datagen import load_inputs
+    from robot_learning_workbench.engines.mujoco.source import resolved_model_config
     from robot_learning_workbench.engines.mujoco.model import build_model
     from robot_learning_workbench.engines.mujoco.source import reset_placements
     from robot_learning_workbench.engines.mujoco.state import restore_episode
     root=Path(__file__).resolve().parents[2]
     spec=yaml.safe_load((root/'docs/evidence/simulation-workflows/mujoco-worker-final.yaml').read_text())
+    # Placement reset needs the recorded model settings, not a replay of its videos.
+    recording = json.loads((Path(spec['inputs'].pop('dataset'))/'run.json').read_text())
+    settings = tmp_path/'physics.json'
+    settings.write_text(json.dumps(recording['execution']['model_config']))
+    spec['inputs']['engine_config'] = str(settings)
+    policy = tmp_path/'policy'
+    policy.mkdir()
+    write(policy/'config.json', {'type': 'act'})
+    spec['inputs']['policy'] = str(policy)
+    spec.update(stage='simulation_evaluation', execution={'episodes': 1, 'seed': 1047},
+                functions={'success': {'function': 'pick_place.v8_evaluation',
+                                       'params': {'object': 'cube_red', 'target': 'cup_a'}}})
     spec['output']['directory']=str(tmp_path/'dataset')
     for item in spec['objects'].values():item['placement']={'function':'placement.random_workspace','params':{'frame':'object_marker','support':'table','workspace':'marker'}}
     path=tmp_path/'r.yaml';path.write_text(yaml.safe_dump(spec,sort_keys=False));plan=prepare_recipe(read_recipe(path),tasks=load_registry(('robot_learning_workbench.tasks.pick_place','robot_learning_workbench.tasks.placement')))
-    _,_,cfg,_=load_inputs(plan);model,b=build_model(plan.scene,cfg);data=mujoco.MjData(model);restore_episode(model,data,b,None)
+    model,b=build_model(plan.scene,resolved_model_config(plan));data=mujoco.MjData(model);restore_episode(model,data,b,None)
     with patch.object(np.random,'default_rng',side_effect=lambda *a,**kw:np.random.Generator(np.random.PCG64(9))) as rng:
         records=reset_placements(plan,model,data,b)
     assert all(call.args==() and call.kwargs=={} for call in rng.call_args_list)

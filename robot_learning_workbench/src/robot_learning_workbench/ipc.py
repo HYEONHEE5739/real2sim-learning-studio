@@ -1,11 +1,12 @@
 """Durable Worker command and event journals."""
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 import fcntl
 import json
 import os
 import re
+import sqlite3
 import struct
 import time
 import uuid
@@ -164,14 +165,68 @@ def read_events(run_dir,after_seq=0,limit=200):
             rows.append(row)
     return EventPage(tuple(rows),after_seq+len(rows))
 
+@contextmanager
+def _command_store(root, *, create=False):
+    """One command and its latest acknowledgement share a transaction and a row."""
+    path = Path(root) / 'control.sqlite3'
+    if not create and not path.exists():
+        yield None
+        return
+    mode = 'rwc' if create else 'ro'
+    with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=' + mode, uri=True)) as db:
+        with db:
+            if create:
+                db.execute('BEGIN IMMEDIATE')
+                db.execute('CREATE TABLE IF NOT EXISTS commands ('
+                           'seq INTEGER PRIMARY KEY, command_id TEXT UNIQUE NOT NULL, '
+                           'envelope BLOB NOT NULL, receipt BLOB)')
+            elif not db.execute("SELECT 1 FROM sqlite_master WHERE type='table'").fetchone():
+                # An interrupted first transaction may leave an empty SQLite file.
+                yield None
+                return
+            yield db
+
+
+def command_rows(root, after=0):
+    """Read committed command envelopes in issue order without creating a store."""
+    with _directory_lock(root), _command_store(root) as db:
+        if db is None:
+            return []
+        rows = []
+        for seq, key, data in db.execute(
+                'SELECT seq, command_id, envelope FROM commands WHERE seq > ? ORDER BY seq', (after,)):
+            row = _decode(data)
+            if row.get('payload', {}).get('command_id') != key or row.get('seq') != seq:
+                _fail('PROTOCOL_INVALID', 'command_id', 'stored command identity or sequence mismatch')
+            rows.append(row)
+        return rows
+
+
+def _command_entry(db, command_id):
+    row = db.execute('SELECT envelope, receipt FROM commands WHERE command_id = ?', (command_id,)).fetchone()
+    if row is None:
+        return None, None
+    return _decode(row[0])['payload'], CommandReceipt(**_decode(row[1])) if row[1] else None
+
+
+def _save_receipt(db, receipt):
+    db.execute('UPDATE commands SET receipt = ? WHERE command_id = ?',
+               (_bytes(_plain(receipt)), receipt.command_id))
+
+
 def _ack(run_dir,state,command_id,status,*,applied_tick=None,reason=None):
-    path=run_dir/'acks'/(_identifier(command_id)+'.json');receipt=CommandReceipt(command_id,status,applied_tick,reason)
-    if path.exists():
-        old=_read(path)
-        if old['status'] in ('completed','rejected'):
-            if old!=_plain(receipt):_fail('REQUEST_CONFLICT','command_ack','different terminal acknowledgement')
-            return CommandReceipt(**old)
-    _atomic(path,_plain(receipt));_append_event(run_dir,state,'command_ack',_plain(receipt));return receipt
+    receipt = CommandReceipt(_identifier(command_id),status,applied_tick,reason)
+    with _directory_lock(run_dir), _command_store(run_dir, create=True) as db:
+        command, previous = _command_entry(db, command_id)
+        if command is None:
+            _fail('PROTOCOL_INVALID','command_ack','unknown command')
+        if previous and previous.status in ('completed', 'rejected'):
+            if previous != receipt:
+                _fail('REQUEST_CONFLICT','command_ack','different terminal acknowledgement')
+            return previous
+        _save_receipt(db, receipt)
+    _append_event(run_dir,state,'command_ack',_plain(receipt))
+    return receipt
 
 _COMMANDS={'gripper_approve':{'proposal_sha256','target_raw','supervised','clear','stop_ready'},'cancel':{'reason'},'pause':set(),'resume':set(),'step':{'count'},'mark':{'event','frame'},'skip':{'reason'},'save':set(),'discard':{'reason'}}
 _SESSION_COMMANDS={'session_snapshot':{'requested_ns','policy'},'session_disconnect':set(),'session_finish':set(),'teleop_stop':set(),
@@ -229,20 +284,28 @@ def verify_run_handle(handle):
 def send_command(handle,command):
     command=_command(_plain(command));root=Path(handle.run_dir)
     verify_run_handle(handle)
-    command_id=command['command_id'];path=root/'commands'/(command_id+'.json')
-    with (root/'control.lock').open('a+b') as lock:
-        fcntl.flock(lock,fcntl.LOCK_EX)
+    command_id = command['command_id']
+    with _directory_lock(root):
         verify_run_handle(handle)
-        if path.exists():
-            old=_read(path)
-            if old['payload']!=command:_fail('REQUEST_CONFLICT','command_id','same ID with different command')
-        else:
-            counter=root/'commands.seq';seq=(_read(counter) if counter.exists() else 0)+1;_atomic(counter,seq)
-            envelope={'protocol_version':1,'run_id':handle.run_id,'seq':seq,'kind':'command','payload':command};_exclusive(path,envelope)
-        ack=root/'acks'/(command_id+'.json')
-        if ack.exists():return CommandReceipt(**_read(ack))
+        return _enqueue_command(handle, root, command, command_id)
+
+
+def _enqueue_command(handle, root, command, command_id):
+    with _command_store(root, create=True) as db:
+        previous, receipt = _command_entry(db, command_id)
+        if previous is None:
+            seq = db.execute('SELECT COALESCE(MAX(seq),0)+1 FROM commands').fetchone()[0]
+            envelope = {'protocol_version':1,'run_id':handle.run_id,'seq':seq,'kind':'command','payload':command}
+            db.execute('INSERT INTO commands(seq,command_id,envelope) VALUES (?,?,?)',
+                       (seq, command_id, _bytes(envelope)))
+        elif previous != command:
+            _fail('REQUEST_CONFLICT','command_id','same ID with different command')
+        if receipt:
+            return receipt
         if read_status(root).status in ('completed','failed','cancelled','unknown'):
-            receipt=CommandReceipt(command_id,'rejected',reason='run is terminal or unknown');_atomic(ack,_plain(receipt));return receipt
+            receipt = CommandReceipt(command_id,'rejected',reason='run is terminal or unknown')
+            _save_receipt(db, receipt)
+            return receipt
     return CommandReceipt(command_id,'queued')
 
 def touch_session(handle,timestamp_ns):
@@ -255,15 +318,8 @@ def touch_session(handle,timestamp_ns):
     _atomic(root/'session-heartbeat.json',{'run_id':handle.run_id,'timestamp_ns':timestamp_ns})
 
 def _poll_commands(root,state,stage,*,plan=None):
-    with (root/'control.lock').open('a+b') as lock:
-        fcntl.flock(lock,fcntl.LOCK_EX)
-        rows=[]
-        for path in (root/'commands').glob('*.json'):
-            if path.stem in state['seen_commands']:continue
-            row=_read(path)
-            if row.get('payload',{}).get('command_id')!=path.stem:_fail('PROTOCOL_INVALID','command_id','file identity mismatch')
-            rows.append(row)
-    rows.sort(key=lambda row:row['seq']);out=[]
+    rows = command_rows(root, state['command_seq']) if (root/'control.sqlite3').exists() else ()
+    out = []
     allowed={'cancel'}|({'pause','resume','step'} if stage in ('source','annotation','datagen','simulation_evaluation','real_sim') else set())|({'mark','skip'} if stage=='annotation' else set())|({'save','discard'} if stage=='source' else set())
     if stage in('scene_capture','capture_session','paired_session'):allowed|=set(_SESSION_COMMANDS)
     if stage!='paired_session':allowed.discard('sim_joint_correction')
@@ -317,12 +373,14 @@ def _stage_event(root,state,event):
     if not isinstance(event,dict) or set(event)!={'kind','payload'} or not isinstance(event['payload'],dict):_fail('PROTOCOL_INVALID','event','kind/payload required')
     kind=event['kind'];payload=event['payload'];_validate_event_payload(kind,payload);_bytes(payload)
     if kind=='command_ack':
-        cid=payload.get('command_id');_identifier(cid);ack=root/'acks'/(cid+'.json')
-        if not ack.exists() or _read(ack)['status'] not in ('accepted','completed'):_fail('PROTOCOL_INVALID','command_ack','command must be accepted first')
+        cid = _identifier(payload.get('command_id'))
+        with _directory_lock(root), _command_store(root) as db:
+            command, receipt = _command_entry(db, cid) if db is not None else (None, None)
+        if receipt is None or receipt.status not in ('accepted','completed'):_fail('PROTOCOL_INVALID','command_ack','command must be accepted first')
         if payload.get('status')=='rejected':
             if set(payload)!={'command_id','status','reason'} or not isinstance(payload['reason'],str) or not payload['reason']:_fail('PROTOCOL_INVALID','command_ack','rejection reason required')
             return _ack(root,state,cid,'rejected',reason=payload['reason'])
-        command=_read(root/'commands'/(cid+'.json'))['payload'];tick=payload.get('applied_tick')
+        tick=payload.get('applied_tick')
         if payload.get('status')=='accepted'and command['kind']in('session_snapshot','session_import')and set(payload)=={'command_id','status'}:
             return _ack(root,state,cid,'accepted')
         if payload.get('status')!='completed' or (command['kind'] in ('mark','skip','step','save','discard') and (type(tick) is not int or tick<0)):_fail('PROTOCOL_INVALID','command_ack','completion/applied tick required')

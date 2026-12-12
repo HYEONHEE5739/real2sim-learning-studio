@@ -1,10 +1,12 @@
 """Manual reference calibration; connect releases Torque, save applies the selected file."""
+from contextlib import closing
 from pathlib import Path
+import sqlite3
 import copy,math,time,uuid
 import yaml
 from .calibration import JOINTS,SCHEMA,LEGACY_MAPPER,joint_specs,joint_angle,fit_joint,load_profile,profile_for_model,PrecisionMapper
 from .devices import serial_lease
-from ..data.native import atomic_json,file_sha256
+from ..data.native import encoded, file_sha256
 
 
 class PrecisionSession:
@@ -83,6 +85,11 @@ class PrecisionSession:
 
     def save(self,path,overwrite):
         if not self.candidates:raise ValueError('Record a reference pose before saving')
+        selected = str(Path(path).resolve())
+        if overwrite and Path(path).is_absolute() and self.source_profile == Path(selected) and selected in self.saved:
+            if all(self.profile['joints'].get(name) == row for name, row in self.candidates.items()):
+                self.unchanged()
+                return self.saved[selected]
         profile=copy.deepcopy(self.profile);joints=profile.get('joints',{});joints.update(copy.deepcopy(self.candidates))
         profile.update(schema=SCHEMA,id='profile_'+uuid.uuid4().hex,role=self.role,identity=copy.deepcopy(self.identity),urdf_sha256=self.model_hash,joints=joints,created_ns=time.time_ns(),physical_verified=False)
         profile.pop('runtime_model_binding',None);PrecisionMapper(profile)
@@ -123,10 +130,25 @@ def construct(plan,*,events):
     return PrecisionSession(workspace,configuration,role,plan.resolved_inputs['robot_model']['path'],device,events=events,profile_path=plan.resolved_inputs.get('calibration_profile',{}).get('path'))
 
 
+def _record_session(workspace, session_id, report):
+    directory = Path(workspace) / 'calibration'
+    directory.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(directory / 'precision-history.sqlite3')) as db, db:
+        db.execute('CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, report TEXT NOT NULL)')
+        db.execute('INSERT INTO sessions VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET report=excluded.report',
+                   (session_id, encoded(report).decode('utf-8')))
+
+
 def run(plan,*,events,commands):
     from ..recipe import verify_prepared_inputs
     from ..run import StageResult
-    verify_prepared_inputs(plan);session=construct(plan,events=events);plan.output_path.mkdir();joint=JOINTS[0];seen=set();cancelled=False;error=None;heartbeat=time.monotonic_ns()
+    verify_prepared_inputs(plan)
+    session=construct(plan,events=events)
+    session_id = uuid.uuid4().hex
+    identity = {'role': session.role, 'configuration': str(session.configuration),
+                'started_ns': time.time_ns(), 'physical_verified': False}
+    _record_session(session.workspace, session_id, {**identity, 'state': 'CONNECTING'})
+    joint=JOINTS[0];seen=set();cancelled=False;error=None;heartbeat=time.monotonic_ns()
     tick=0
     def emit(*,tick=None,**progress):
         payload={'progress':{'precision_state':'CONNECTED','role':session.role,**progress}}
@@ -169,6 +191,18 @@ def run(plan,*,events,commands):
             time.sleep(max(0,.1-(time.monotonic()-begin)))
     except Exception as failure:error=str(failure);raise
     finally:
-        try:session.close()
-        finally:atomic_json(plan.output_path/'precision-report.json',{'state':'FAILED'if error else'DISCONNECTED','error':error,'role':session.role,'references':session.references,'saved_profiles':session.saved,'goal_commands':0,'torque_commands':len(session.device.calibration_release['joints'])if session.device.calibration_release else 0,'calibration_release':session.device.calibration_release,'physical_verified':False})
-    return StageResult('cancelled'if cancelled else'completed',(str(plan.output_path),),0,{'saved_profiles':len(session.saved),'physical_verified':False})
+        try:
+            session.close()
+        except Exception as failure:
+            error = str(failure)
+            raise
+        finally:
+            release = session.device.calibration_release
+            report = {**identity, 'state': 'FAILED' if error else 'DISCONNECTED', 'error': error,
+                      'ended_ns': time.time_ns(), 'references': session.references, 'saved_profiles': session.saved,
+                      'goal_commands': 0, 'torque_commands': len(release['joints']) if release else 0,
+                      'calibration_release': release}
+            _record_session(session.workspace, session_id, report)
+    return StageResult('cancelled' if cancelled else 'completed', tuple(session.saved), 0,
+                       {'saved_profiles': len(session.saved), 'precision_session_id': session_id,
+                        'physical_verified': False})

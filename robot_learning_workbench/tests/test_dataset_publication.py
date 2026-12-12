@@ -702,6 +702,29 @@ def test_atomic_publish_is_readable_at_the_rename_boundary(tmp_path, monkeypatch
         l.materialize(catalog, output, task='pick cube')
     assert len(l.lerobot_catalog(output).episodes) == 2
 
+def test_retried_conversion_publishes_without_touching_old_staging(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from robot_learning_workbench import run
+
+    catalog = source(tmp_path)
+    output = tmp_path / 'converted'
+    script = tmp_path / 'convert.yaml'
+    script.write_text(yaml.safe_dump(dict(schema_version=1, stage='convert', inputs={'dataset': str(catalog.root)},
+                                          execution={'task_instruction': 'pick cube'}, output={'directory': str(output)})))
+    req = run.StartRequest('convert-first', script, read_recipe(script).sha256, 'convert', output)
+    with monkeypatch.context() as worker:
+        worker.setattr(run.subprocess, 'Popen', lambda *a, **kw: None)
+        first = run.start(req)
+        pending = run.output_auxiliary_path(output, '.staging')
+        pending.mkdir()
+        (pending / 'unfinished').write_text('old worker')
+        run._status(first.run_dir, 'failed', 'terminal')
+        run.start(replace(req, request_id='convert-again'))
+    assert l.materialize(catalog, output, task='pick cube') == output
+    assert len(l.lerobot_catalog(output).episodes) == 2
+    assert (pending / 'unfinished').read_text() == 'old worker'
+    assert not run.output_auxiliary_path(output, '.staging').exists()
+
 def test_published_and_external_legacy_official_datasets_remain_readable(tmp_path):
     cat=source(tmp_path);base=tmp_path/'workspace/dataset';base.mkdir(parents=True)
     good=l.materialize(cat,base/'good',task='pick cube')

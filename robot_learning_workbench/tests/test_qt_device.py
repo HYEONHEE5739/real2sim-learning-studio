@@ -331,6 +331,33 @@ assert received==[saved]and p.profile_file.text()=='/saved/profile.json'
 p.client.running=False;w.close();app.processEvents()
 ''',tmp_path)
 
+def test_precision_connections_do_not_create_workspace_session_recipes(tmp_path):
+    qt('''
+import sys, yaml
+from pathlib import Path
+from PyQt6.QtWidgets import QApplication
+from robot_learning_workbench.ui.precision_page import PrecisionPage
+app=QApplication([])
+root=Path(sys.argv[1])
+cfg=root/'capture.yaml'
+cfg.write_text(yaml.safe_dump({'inputs': {'device_profile':'follower.json','robot_model':'robot.urdf'},
+                              'execution': {'device_source':'memory'}}))
+p=PrecisionPage('/unused',root/'modules',root)
+p.configuration.addItem('fixture',str(cfg))
+p.model.setText(str(root/'robot.urdf'))
+paths=[]
+p.client.connect_session=paths.append
+p.connect_session()
+p.connect_session()
+assert len(paths)==2 and paths[0]!=paths[1]
+for path in paths:
+ data=yaml.safe_load(path.read_text())
+ assert data['stage']=='precision_session' and not path.is_relative_to(root)
+ assert not Path(data['output']['directory']).is_relative_to(root)
+assert not (root/'calibration').exists()
+p.close()
+''',tmp_path)
+
 def test_real_sim_export_refresh_preserves_revision_and_disables_undeclared_engines(tmp_path):
     qt('''
 from pathlib import Path

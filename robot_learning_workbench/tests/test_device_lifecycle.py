@@ -298,7 +298,7 @@ class MemoryCalibrationDevice:
 def precision_fixture(tmp_path):
     """Own the small SDK/Profile/URDF inputs; don't depend on deleted USD/weights."""
     from robot_learning_workbench.robot.precision import PrecisionSession
-    from test_mujoco_workflows import saved_device_recipe
+    from authoring_fixture import saved_device_recipe
     source_data=saved_device_recipe()
     workspace=tmp_path/'workspace';directory=workspace/'devices/original';directory.mkdir(parents=True)
     data=copy.deepcopy(source_data);data['inputs']={};data['execution']={'device_source':'memory'};data['output']={'directory':'unused'}
@@ -335,7 +335,10 @@ def test_zero_reference_calculates_and_save_as_applies_selected_profile(tmp_path
         assert new_config!=configuration and Path(updated['inputs']['calibration_profile']).resolve()==path.resolve()
         assert saved['automatically_applied']and saved['source_configuration_path']==str(configuration)
         assert configuration.read_bytes()==original_config and old_profile.read_bytes()==original_profile
+        published = path.read_bytes()
+        history = sorted((workspace/'calibration/history').iterdir())
         session.command('precision_save',{'path':str(path),'overwrite':True})
+        assert path.read_bytes() == published and sorted((workspace/'calibration/history').iterdir()) == history
         assert session.source_profile==path and set(device.trace)<={'connect','release','sample'}
     finally:session.close()
     assert not device.connected and device.torque==0
@@ -375,6 +378,20 @@ def test_precision_recipe_and_worker_commands_pin_owned_inputs_without_connectin
     assert _command({'command_id':'zero','kind':'precision_record','payload':{'joint':'shoulder_pan','angle_rad':0.}})['kind']=='precision_record'
     with pytest.raises(Exception):_command({'command_id':'bad','kind':'precision_record','payload':{'joint':'shoulder_pan','angle_rad':float('nan')}})
 
+def test_precision_sessions_reserve_distinct_execution_paths(tmp_path):
+    from robot_learning_workbench.ui.paths import save_session_recipe
+
+    recipe = {'stage': 'precision_session'}
+    first = save_session_recipe(tmp_path, 'precision', recipe)
+    output = Path(yaml.safe_load(first.read_text())['output']['directory'])
+    assert output == first.with_suffix('')
+    assert not output.exists()
+    second = save_session_recipe(tmp_path, 'precision', recipe)
+    assert second != first and Path(yaml.safe_load(second.read_text())['output']['directory']) != output
+    capture = save_session_recipe(tmp_path, 'session', {'stage': 'capture_session'})
+    assert Path(yaml.safe_load(capture.read_text())['output']['directory']) == capture.with_suffix('')
+
+
 def test_production_precision_runner_reads_memory_sdk_and_closes_without_motion(tmp_path):
     from robot_learning_workbench.recipe import read_recipe,prepare_recipe
     from robot_learning_workbench.robot.precision import run
@@ -392,11 +409,20 @@ def test_production_precision_runner_reads_memory_sdk_and_closes_without_motion(
             events=worker.read_events(handle.run_dir,limit=200).items
             if not recorded and any(e['kind']=='status'and e['payload'].get('progress',{}).get('current_measurement')for e in events):
                 worker.send_command(handle,{'command_id':'zero','kind':'precision_record','payload':{'joint':'shoulder_pan','angle_rad':0.}});recorded=True
-            if recorded and (handle.run_dir/'acks/zero.json').exists()and json.loads((handle.run_dir/'acks/zero.json').read_text())['status']=='completed'and not finished:
+            if recorded and not finished and any(e['kind']=='command_ack' and e['payload']['command_id']=='zero' and e['payload']['status']=='completed' for e in events):
                 worker.send_command(handle,{'command_id':'end','kind':'session_finish','payload':{}});finished=True
             time.sleep(.03)
         assert worker.read_status(handle.run_dir).status=='completed',json.loads((handle.run_dir/'run.json').read_text())
-        report=json.loads((plan.output_path/'precision-report.json').read_text());assert report['goal_commands']==0 and report['torque_commands']==6 and len(report['references']['shoulder_pan'])==1
+        import sqlite3
+        from contextlib import closing
+        assert not plan.output_path.exists()
+        assert json.loads((handle.run_dir/'run.json').read_text())['output_refs']==[]
+        assert not (handle.run_dir/'result.json').exists()
+        with closing(sqlite3.connect(workspace/'calibration/precision-history.sqlite3')) as db:
+            [(raw,)] = db.execute('SELECT report FROM sessions').fetchall()
+        report=json.loads(raw)
+        assert report['goal_commands']==0 and report['torque_commands']==6 and len(report['references']['shoulder_pan'])==1
+        assert report['saved_profiles']=={} and report['state']=='DISCONNECTED'
     finally:
         if worker.read_status(handle.run_dir).status not in('completed','failed','cancelled','unknown'):
             worker.send_command(handle,{'command_id':'cancel-test','kind':'cancel','payload':{}})

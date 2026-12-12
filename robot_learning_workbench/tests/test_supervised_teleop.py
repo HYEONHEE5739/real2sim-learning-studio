@@ -116,11 +116,12 @@ def test_paired_recipe_prepares_leader_without_connecting_devices(tmp_path):
 
 def test_paired_worker_accepts_current_session_teleoperation_commands(tmp_path,monkeypatch):
     from robot_learning_workbench import ipc, run
-    root=tmp_path/'paired-worker';(root/'commands').mkdir(parents=True)
+    root=tmp_path/'paired-worker';root.mkdir()
+    ipc._atomic(root/'run.json',dict(request_id='pair',stage='paired_session',status='running',phase='running'))
     commands=[{'command_id':'start','kind':'teleop_start','payload':{}},
               {'command_id':'stop','kind':'teleop_stop','payload':{}}]
-    for index,command in enumerate(commands,1):
-        (root/'commands'/(command['command_id']+'.json')).write_text(json.dumps({'protocol_version':1,'run_id':root.name,'seq':index,'payload':command}))
+    for command in commands:
+        run.send_command(run.RunHandle(root.name,'pair',root),command)
     acknowledgements=[]
     monkeypatch.setattr(ipc,'_ack',lambda root,state,cid,status,**kwargs:acknowledgements.append((cid,status)))
     actual=run._poll_commands(root,{'seen_commands':set(),'command_seq':0,'context':{}},'paired_session')

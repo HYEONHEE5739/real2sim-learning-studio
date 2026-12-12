@@ -6,13 +6,13 @@ import json
 import numpy as np
 import os
 import pytest
-import shutil
 import signal
 import subprocess
 import sys
 import time
 import yaml
 
+from authoring_fixture import copy_pose_revision, saved_device_recipe
 from collections import deque
 from concurrent.futures import Future
 from contextlib import contextmanager
@@ -377,9 +377,9 @@ def test_request_timestamp_and_nonterminal_receipt_travel_through_actual_r03(tmp
     assert send_command(handle,command).status=='queued'
     assert _poll_commands(root,state,'capture_session')==(command,)
     _stage_event(root,state,dict(kind='command_ack',payload=dict(command_id='click',status='accepted')))
-    assert json.loads((root/'acks/click.json').read_text())['status']=='accepted'
+    assert send_command(handle,command).status=='accepted'
     _stage_event(root,state,dict(kind='command_ack',payload=dict(command_id='click',status='completed')))
-    assert json.loads((root/'acks/click.json').read_text())['status']=='completed'
+    assert send_command(handle,command).status=='completed'
     for bad in[{'requested_ns':True},{'requested_ns':-1},{'policy':'made_up'}]:
         with pytest.raises(Exception):_command(dict(command_id='bad',kind='session_snapshot',payload=bad))
 
@@ -769,24 +769,6 @@ def test_save_child_failure_reports_renamed_capture_and_preserves_explicit_retry
 
 # Real sim observation
 
-R=Path(__file__).resolve().parents[2]
-
-POSE_REVISION = 'refit_001-fingertip-contact-review'
-
-def saved_device_recipe():
-    path = R/'workbench_runs/devices/so-101-device/capture.yaml'
-    recipe = yaml.safe_load(path.read_text())
-    recipe['inputs'] = {key:str((path.parent/value).resolve()) for key,value in recipe['inputs'].items()}
-    return recipe
-
-def copy_pose_revision(project):
-    from real2sim_builder.registration import register_export
-
-    source = R / 'workbench_runs/scenes/colorblock-pickplace/exports' / POSE_REVISION
-    destination = project.root / 'exports' / POSE_REVISION
-    shutil.copytree(source, destination)
-    return destination / 'scene.json', register_export(project, destination)
-
 def observation_recipe(tmp_path,engine='mujoco'):
     project=Project.create(tmp_path/'projects','Scene observation')
     config=saved_device_recipe()
@@ -1024,13 +1006,14 @@ def test_precision_measurement_is_ticked_but_command_result_is_immediate(tmp_pat
     joint = precision.JOINTS[1]
     batches = iter([[], [{'kind': 'precision_select', 'command_id': 'select', 'payload': {'joint': joint}}],
                     [], [{'kind': 'session_finish', 'command_id': 'finish', 'payload': {}}]])
-    session = SimpleNamespace(role='follower', references={joint: []}, candidates={}, saved=[],
+    session = SimpleNamespace(role='follower', workspace=tmp_path, configuration=tmp_path/'capture.yaml',
+                              references={joint: []}, candidates={}, saved={},
                               device=SimpleNamespace(calibration_release=None),
                               connect=lambda **_: True, close=lambda: None, unchanged=lambda: None,
                               measure=lambda name: {'joint': name})
     monkeypatch.setattr(recipe, 'verify_prepared_inputs', lambda _: None)
     monkeypatch.setattr(precision, 'construct', lambda *_, **__: session)
-    monkeypatch.setattr(precision, 'time', SimpleNamespace(monotonic=lambda: 1., monotonic_ns=lambda: 1_000_000_000,
+    monkeypatch.setattr(precision, 'time', SimpleNamespace(time_ns=lambda: 1_000_000_000, monotonic=lambda: 1., monotonic_ns=lambda: 1_000_000_000,
                                                          sleep=lambda _: None))
     plan = SimpleNamespace(output_path=tmp_path/'precision')
     assert precision.run(plan, events=events.append, commands=lambda: next(batches)).status == 'completed'

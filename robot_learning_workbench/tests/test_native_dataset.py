@@ -44,6 +44,30 @@ def test_same_path_append_keeps_old_official_bytes_and_unique_ids(tmp_path):
     assert [e.episode_id for e in after.episodes]==['source-1','source-2','source-3','source-4']
     assert all(p.read_bytes()==data for p,data in original.items()) and len(history(path))==4
 
+def test_collection_ledger_is_bounded_and_copied_independently_on_resume(tmp_path):
+    cfg = dataset_append_execution()
+    source = tmp_path / 'source'
+    with NativeRun(source, cfg) as writer:
+        initial_files = set(source.iterdir())
+        add(writer)
+        add(writer)
+        abandoned = writer.segment('unfinished')
+        writer.claim_attempt(abandoned)
+    assert set(source.iterdir()) == initial_files
+    assert source / 'collection.sqlite3' in initial_files
+    assert not ({'.claims', 'attempts'} & {p.name for p in initial_files})
+    n.recover(source, acknowledge_interrupted=True)
+    with n.resume_to(source, tmp_path/'next', {**cfg, 'episodes':4}) as writer:
+        assert writer.segment('source-1').episodes[0].episode_id == 'source-1'
+        with pytest.raises(DataError, match='claimed but not published'):
+            writer.segment('unfinished')
+        next_segment = writer.segment('next')
+        assert next_segment.claim['target'].startswith('segments/00000003-')
+        assert writer.claim_attempt(next_segment)['attempt'] == 4
+    assert [r['attempt'] for r in history(source)] == [1,2,3]
+    assert n.recover_unlocked(source) == []
+
+
 def test_append_mismatch_and_concurrent_owner_cannot_modify_dataset(tmp_path):
     path=tmp_path/'data';cfg=dataset_append_execution()
     with NativeRun(path,cfg) as owner:
@@ -279,6 +303,36 @@ def test_published_segments_are_no_longer_pending(tmp_path):
             assert run._pending == [pending]
     assert pending.closed
     assert len(n.load_catalog(run.root).episodes) == 3
+
+def test_episode_media_location_preserves_catalog_and_publication_identity(tmp_path):
+    path = tmp_path / 'side.mp4'
+    writer = AsyncVideoWriter(path, width=16, height=16)
+    for _ in range(3):
+        writer.write(np.zeros((16, 16, 3), dtype=np.uint8))
+    writer.close()
+    with NativeRun(tmp_path / 'run', execution()) as owner:
+        segment = owner.segment('batch')
+        for i in range(2):
+            segment.write_episode(episode(), episode_id=f'ep-{i}', media={'side': path})
+        published = segment.commit()
+        catalog = load_catalog(owner.root)
+        assert owner.publication_index().identity == catalog.identity
+        header = published.path / 'segment.json.gz'
+        manifest = n.read_json(header)
+        for i, ep in enumerate(catalog.episodes):
+            stored = published.path / f'demo_{i}/side.mp4'
+            assert Path(ep.media['side']['path']) == stored
+            assert stored.samefile(path)
+            manifest['episodes'][ep.key]['media']['side']['path'] = f'media/{ep.key}/side.mp4'
+        assert not (published.path / 'media').exists()
+        run_fields = {k:v for k,v in owner.record.items() if k != 'closed'}
+        assert catalog.identity.metadata_sha256 == n.digest(
+            {'run': run_fields, 'segments': [manifest], 'metadata': owner.metadata})
+        manifest['episodes']['demo_0']['media']['side']['path'] = 'demo_1/side.mp4'
+        n.atomic_json(header, manifest)
+        with pytest.raises(DataError, match='media.path'):
+            load_catalog(owner.root)
+
 
 @pytest.mark.parametrize('failure', ['frame_count', 'cross_mount'])
 def test_invalid_or_unstageable_media_cannot_mutate_hdf5(tmp_path, monkeypatch, failure):
