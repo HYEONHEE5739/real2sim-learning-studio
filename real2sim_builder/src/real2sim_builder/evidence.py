@@ -98,13 +98,18 @@ def register_observation_images(project, root):
 
 
 def sdk_reference_image(row):
-    """Give sealed SDK RGB a stable appearance identity, including old index rows."""
+    """Resolve unbound photos and sealed SDK RGB for appearance only, without changing the index."""
     path = Path(row.get('path', ''))
-    if row.get('role') != 'scene_photo' or path.parts[:2] != ('input', 'observations'):
+    unbound = (path.parts[:2] == ('input', 'scene_photos') and not (row.get('id') and row.get('scene_state_id'))
+               and not row.get('capture_manifest'))
+    if row.get('role') != 'scene_photo' or not (unbound or path.parts[:2] == ('input', 'observations')):
         return row
     from .files import digest
     identity = digest([path.as_posix(), row.get('sha256'), row.get('camera')])[:24]
+    # Rectification can persist a resolved image. Preserve original file and timing provenance.
     original = {key:val for key,val in row.items() if key not in ('q_measured', 'joint_names', 'runtime_baseline', 'runtime_baseline_ref')}
+    if unbound:
+        return {**original, 'id': row.get('id') or 'photo_' + identity, 'role': 'appearance_reference', 'eligible': False}
     return {**original, 'id':row.get('id') or 'sdk_rgb_'+identity, 'role':'sdk_reference',
             'scene_state_id':row.get('scene_state_id') or 'sdk_appearance', 'eligible':False}
 

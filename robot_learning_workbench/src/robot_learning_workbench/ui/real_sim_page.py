@@ -283,24 +283,23 @@ class RealSimPage(QWidget):
         result=response['result']
         if 'scenes'in result:
             previous = self.scene_combo.currentData()
-            selected = previous['scene'] if previous else None
+            rows = [row for row in result['scenes'] if Path(row['scene']).is_file()]
             self.scene_combo.blockSignals(True);self.scene_combo.clear()
-            for row in result['scenes']:
-                if Path(row['scene']).is_file():
-                    self.scene_combo.addItem(row['name']+' · '+row['revision']+' · '+row['project_id']+' / '+', '.join(row['engines']),row)
-            first = self.scene_combo.itemData(0)
-            latest_available = first and any(row.get('project_id') == first.get('project_id')
-                                             and row['revision'] == first.get('last_registered', first['revision'])
-                                             and Path(row['scene']).is_file() for row in result['scenes'])
-            self.scene_combo.setCurrentIndex(0 if latest_available and not self.catalog_loaded and not selected else -1)
+            for row in rows:
+                self.scene_combo.addItem(row['name']+' · '+row['revision']+' · '+row['project_id']+' / '+', '.join(row['engines']),row)
+            index = -1
+            if previous:
+                keys = ('scene', 'manifest_sha256', 'project_id', 'scene_id')
+                index = next((i for i, row in enumerate(rows)
+                              if all(row.get(key) == previous.get(key) for key in keys)), -1)
+            elif rows and not self.catalog_loaded:
+                first = rows[0]
+                latest = first.get('last_registered', first['revision'])
+                index = next((i for i, row in enumerate(rows)
+                              if row['project_id'] == first['project_id'] and row['project'] == first['project']
+                              and row['revision'] == latest), -1)
+            self.scene_combo.setCurrentIndex(index)
             self.catalog_loaded = True
-            if selected:
-                for i in range(self.scene_combo.count()):
-                    current = self.scene_combo.itemData(i)
-                    if current['scene'] == selected and all(current.get(k) == previous.get(k)
-                                                            for k in ('manifest_sha256', 'project_id', 'scene_id')):
-                        self.scene_combo.setCurrentIndex(i)
-                        break
             self.scene_combo.blockSignals(False)
             self.load_selected()
             if not self.scene_combo.currentData():

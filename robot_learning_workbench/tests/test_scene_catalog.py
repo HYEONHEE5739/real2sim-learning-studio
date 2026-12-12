@@ -9,11 +9,10 @@ from pathlib import Path
 from real2sim_builder.files import read, sha, write
 from real2sim_builder.project import Project
 from restore_scene_fixtures import restore
-from robot_learning_workbench.robot.registration import bind_configuration, save_configuration
 from robot_learning_workbench.tasks.registry import load_registry, validate_params
 from robot_learning_workbench.ui.session_operations import real_sim_setup
-from authoring_fixture import copy_pose_revision, saved_device_recipe
 from test_pick_place import final_sample, task_scene
+from test_task_registry import scene
 
 
 # Fixture assets
@@ -43,14 +42,43 @@ def test_wrong_original_hash_cannot_partially_restore_a_fixture(tmp_path):
 
 # Real sim setup
 
-def test_real_sim_setup_checks_registered_manifest_before_selecting_scene(tmp_path):
-    p=Project.create(tmp_path/'scenes','Chosen Scene')
-    scene, record = copy_pose_revision(p)
+def test_scene_catalog_ignores_malformed_previous_path_without_changing_registration(tmp_path):
+    from robot_learning_workbench.scene_preparation import execution_scenes
+
+    project = Project.create(tmp_path / 'scenes', 'Versions')
+    records = []
+    for revision, former in [('v1', 123), ('v2', 'exports/original')]:
+        root = project.root / 'exports' / revision
+        data = json.dumps(dict(scene_id='example', revision=revision, engines={})).encode()
+        manifest(root, {'scene.json': data})
+        (root / 'scene.json').write_bytes(data)
+        records.append(dict(scene_id='example', revision=revision, path='exports/' + revision,
+                            manifest_sha256=sha(root / 'manifest.json'), previous_path=former))
+    index = project.root / 'project.yaml'
+    write(index, {**project.info, 'execution_packages': records})
+    before = index.read_bytes()
+    first, second = execution_scenes(tmp_path)['scenes']
+    assert first['revision'] == 'v1' and first['valid'] and 'previous_scene' not in first
+    assert second['previous_scene'] == str(project.root / 'exports/original/scene.json')
+    assert index.read_bytes() == before
+
+
+def test_real_sim_setup_checks_registered_manifest_before_selecting_scene(tmp_path, monkeypatch):
+    from real2sim_builder.export import export_revision
+    from robot_learning_workbench.robot import registration
+    from test_mujoco_model import export_registration_export_project
+
+    workspace, p = export_registration_export_project(tmp_path)
+    folder = p.root / 'exports' / 'review'
+    export_revision(p, destination=folder, revision='review', allow_unvalidated=True)
     info = read(p.root/'project.yaml')
+    record, = info['execution_packages']
+    assert record['manifest_sha256'] == sha(folder / 'manifest.json')
     info['execution_packages'] = [{**record, 'manifest_sha256': '0'*64}]
     write(p.root/'project.yaml',info)
-    config=save_configuration(tmp_path,'devices',saved_device_recipe());bind_configuration(p.root,config,tmp_path)
-    with pytest.raises(ValueError,match='[Ii]dentity|[Mm]anifest|[Rr]evision'):real_sim_setup(tmp_path,p.root,scene,'mujoco')
+    monkeypatch.setattr(registration, 'bound_configuration', lambda *_: pytest.fail('device lookup before manifest'))
+    with pytest.raises(ValueError, match='Registered Manifest hash changed'):
+        real_sim_setup(workspace, p.root, folder / 'scene.json', 'mujoco')
 
 def test_missing_content_addressed_model_resolves_only_from_pinned_identical_rig(tmp_path, monkeypatch):
     from real2sim_builder import evidence

@@ -48,3 +48,56 @@ def test_cli_review_export_and_verify_use_actual_native_package_without_promotin
     assert project.state['status']=='DRAFT' and project.state['export_destination']==str(destination)
     assert main(['verify',str(destination)])==0
     verified=json.loads(capsys.readouterr().out);assert verified['identity']==report['identity'] and verified['files']>=5
+
+
+@pytest.mark.parametrize('legacy', [True, False])
+def test_single_cli_photo_available_without_claiming_automatic_alignment(tmp_path, capsys, legacy):
+    from PIL import Image
+    from real2sim_builder.cli import main
+    from real2sim_builder.candidate import Candidate
+    from real2sim_builder.evidence import add_image
+    from real2sim_builder.project import Project
+    from real2sim_builder.workspace_inputs import _setup, freeze_inputs
+
+    project = Project.create(tmp_path / 'scenes', 'single photo')
+    path = tmp_path / 'side.png'
+    Image.new('RGB', (48, 32), 'orange').save(path)
+    if legacy:
+        add_image(project, path, timestamp=12345)
+    else:
+        main(['add', str(project.root), str(path)])
+        result = json.loads(capsys.readouterr().out)
+        assert result['candidate_images'] == 1 and result['automatic_alignment'] is False
+    original = (project.root / 'input/evidence.yaml').read_bytes()
+    candidate = Candidate.create(project, 'draft', pending_capture_selection=True)
+    context, _ = _setup(candidate, {}, None, False)
+    row, = project.evidence['images']
+    if legacy:
+        assert (row['source'], row['original_name'], row['timestamp']) == (str(path), path.name, 12345)
+    assert context['training_ids'] == [] and not row['eligible']
+    assert context['appearance_ids' if legacy else 'phone_reference_ids'] == [row['id']]
+    freeze_inputs(project, candidate.scene, context, tmp_path / 'workspace', {})
+    assert (project.root / 'input/evidence.yaml').read_bytes() == original
+
+
+@pytest.mark.parametrize('first, second', [('image', 'reference'), ('reference', 'image')])
+def test_cli_rejects_conflicting_photo_role_without_rewriting_evidence(tmp_path, capsys, first, second):
+    from PIL import Image
+    from real2sim_builder.cli import main
+    from real2sim_builder.project import Project
+
+    project = Project.create(tmp_path / 'scenes', 'photo roles')
+    photo = tmp_path / 'photo.png'
+    Image.new('RGB', (48, 32), 'green').save(photo)
+    args = ['add', str(project.root), str(photo), '--kind']
+    main([*args, first])
+    result = json.loads(capsys.readouterr().out)
+    assert result['candidate_images'] == (1 if first == 'image' else 0)
+    index = project.root / 'input/evidence.yaml'
+    original = index.read_bytes()
+    main([*args, first])
+    assert json.loads(capsys.readouterr().out) == result
+    with pytest.raises(ValueError, match='role'):
+        main([*args, second])
+    assert not capsys.readouterr().out
+    assert index.read_bytes() == original

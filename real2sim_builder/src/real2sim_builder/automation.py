@@ -158,7 +158,7 @@ def agent_export_inputs(project,scene):
         return native,()
     from scene_contract.so101 import PrecisionMapper,mapper_from_metadata
     folder=local_path(project.root,image['capture_manifest']).parent
-    manifest,_,_=load_snapshots(folder,scene_state=image['scene_state_id'])
+    manifest,_,_=load_snapshots(folder,scene_state=image['scene_state_id'],snapshot_ids={image['snapshot_id']})
     original=folder/manifest['robot']['path']
     if sha(original)!=binding['source_model_sha256'] or source['model_sha256']!=binding['target_model_sha256']:
         raise ValueError('Verified fixed Camera derivative changed before Export')

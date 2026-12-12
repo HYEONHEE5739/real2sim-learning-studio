@@ -318,7 +318,8 @@ def execution_scenes(workspace, *, mode='pose', project_path=None):
                 'readiness': record.get('execution_readiness', {}),
                 'asset_integrity': 'CHECKED_AT_PREPARE',
             }
-            if former := record.get('previous_path'):
+            former = record.get('previous_path')
+            if isinstance(former, str) and former:
                 row['previous_scene'] = str(project.root / former / 'scene.json')
             rows.append(row)
     return {'scenes': rows, 'catalog_ms': (time.monotonic_ns() - begin) / 1e6}

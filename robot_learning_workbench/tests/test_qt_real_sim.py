@@ -64,7 +64,7 @@ def test_both_live_pages_show_all_four_corners_without_cropping_or_stretching(tm
 from pathlib import Path
 import sys
 from PyQt6.QtGui import QColor,QPainter,QPixmap
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtWidgets import QApplication,QWidget
 from robot_learning_workbench.ui.app import Window
 from robot_learning_workbench.ui.jobs import BackendJob
 BackendJob.start=lambda *a,**k:None
@@ -85,11 +85,20 @@ for width,height in[(1650,920),(1920,1080),(1280,720)]:
    app.processEvents()
    for camera,view in page.previews.items():
     if not view.isVisible():continue
-    image=view.grab().toImage();scale=min(view.width()/640,view.height()/480)
+    # The camera label is a child widget over the top-left pixels. Check both layers.
+    assert view.hud.isVisible() and view.title in view.hud.text()
+    composite=view.grab().toImage()
+    frame_layer=QPixmap(view.size())
+    view.render(frame_layer,flags=QWidget.RenderFlag.DrawWindowBackground)
+    image=frame_layer.toImage()
+    hud=view.hud.geometry()
+    assert composite.copy(hud)!=image.copy(hud), 'Camera label must be painted over the frame'
+    scale=min(view.width()/640,view.height()/480)
     left=(view.width()-640*scale)/2;top=(view.height()-480*scale)/2
     for x,y,color in corners:
      px=round(left+(x+16)*scale);py=round(top+(y+16)*scale)
      assert image.pixelColor(px,py)==color,('Cropped live corner',name,camera,width,height,mode,x,y,view.size())
+     if not hud.contains(px,py):assert composite.pixelColor(px,py)==color
     assert view.pixmap().toImage()==original, 'Display must preserve the complete 640x480 source'
 w.close();app.processEvents()
 assert not any(n in sys.modules for n in['torch','mujoco','isaaclab','lerobot','serial'])
@@ -200,6 +209,46 @@ p.close();app.processEvents()
 
 # Real sim page
 
+def test_real_sim_defaults_to_latest_and_preserves_explicit_revision(tmp_path):
+    qt('''
+import sys
+from pathlib import Path
+from PyQt6.QtWidgets import QApplication
+from robot_learning_workbench.ui.real_sim_page import RealSimPage
+app = QApplication([])
+root = Path(sys.argv[1])
+RealSimPage.refresh_scenes = lambda *args, **kwargs: None
+RealSimPage.load_selected = lambda *args: None
+def page():
+    widget = RealSimPage('/no/worker', [], root)
+    widget.stop_timers()
+    return widget
+def catalog(*rows):
+    return {'ok': True, 'result': {'scenes': rows}}
+def revision(name):
+    scene = root / name / 'scene.json'
+    scene.parent.mkdir()
+    scene.write_text('{}')
+    return dict(name='Example', project=str(root), project_id='p', scene_id='s', engines=['mujoco'],
+                scene=str(scene), manifest_sha256=name, revision=name, last_registered='v2')
+old, latest = revision('v1'), revision('v2')
+p = page()
+p.loaded(catalog(old, latest))
+assert p.scene_combo.currentData()['revision'] == 'v2'
+p.scene_combo.setCurrentIndex(0)
+p.loaded(catalog(latest, old))
+assert p.scene_combo.currentData()['revision'] == 'v1'
+p.loaded(catalog(dict(old, manifest_sha256='replaced'), latest))
+assert p.scene_combo.currentIndex() == -1
+p.close()
+Path(latest['scene']).unlink()
+p = page()
+p.loaded(catalog(old, latest))
+assert p.scene_combo.count() == 1 and p.scene_combo.currentIndex() == -1
+p.close()
+''', tmp_path)
+
+
 def test_real_sim_has_scene_engine_and_combined_teleop_capture_stop_without_authoring(tmp_path):
     qt('''
 from pathlib import Path
@@ -223,7 +272,9 @@ from pathlib import Path
 import sys
 from PyQt6.QtWidgets import QApplication,QPushButton
 from robot_learning_workbench.ui.real_sim_page import RealSimPage
+from robot_learning_workbench.ui.jobs import BackendJob
 from real2sim_builder import ui_reconstruction
+from real2sim_builder.refit_catalog import capture_catalog
 from real2sim_builder.project import Project
 from scene_contract import package
 from scene_contract.package import SceneIdentity
@@ -233,6 +284,8 @@ app=QApplication([]);root=Path(sys.argv[1])
 project=Project.create(root/'scenes','Demo scene')
 RealSimPage.refresh_scenes=lambda self,force=False:None
 package.load_scene=lambda path: SimpleNamespace(identity=SceneIdentity(project.info['id'],'auto_003','a'*64))
+requests=[]
+BackendJob.start=lambda self,operation,**kwargs:requests.append((operation,kwargs))
 page=RealSimPage('/no/worker',[],root);page.stop_timers()
 row={'project':str(project.root),'revision':'auto_003','scene':str(project.root/'exports/source/scene.json'),'engines':['mujoco']}
 page.scene_combo.blockSignals(True);page.scene_combo.addItem('selected',row);page.scene_combo.blockSignals(False)
@@ -251,6 +304,13 @@ popup=page.session_layout.history_dialog
 assert popup.isVisible() and popup.windowTitle()=='촬영 · 정밀 정합'
 assert page.snapshot_table.rowCount()==0 and page.snapshot_table.horizontalHeaderItem(8).text()=='정합 사용'
 assert page.refit_inputs.advanced.isHidden()
+assert requests==[('refit_captures',dict(project=str(project.root),source=row['scene'],sessions=[]))]
+assert page.refit_inputs.loading and not page.refit_button.isEnabled()
+page.refit_button.click()
+assert not seen
+page.refit_inputs.job.finished.emit(dict(ok=True,result=capture_catalog(**requests[0][1])))
+assert not page.refit_inputs.loading and page.refit_button.isEnabled()
+assert page.refit_inputs.identity['revision']==row['revision']
 page.refit_inputs.memo.setPlainText('컵 위치 조정')
 page.refit_inputs.relock.setChecked(True)
 page.refit_button.click()

@@ -24,7 +24,7 @@ def captured_robot(candidate,images,*,scene=None):
     image=next((i for i in images if i.get('capture_manifest')and i.get('q_measured')is not None),None)
     if image is None:return {'status':'UNRESOLVED','needs':['No mapped Robot Capture; relative RGB analysis remains available']}
     root=local_path(candidate.project.root,image['capture_manifest']).parent
-    manifest,_,_=load_snapshots(root,scene_state=image['scene_state_id'])
+    manifest,_,_=load_snapshots(root,scene_state=image['scene_state_id'],snapshot_ids={image['snapshot_id']})
     model=root/manifest['robot']['path'];joints=dict(zip(image['joint_names'],image['q_measured']))
     scene['frames']['robot_base']={'parent':'world','transform':value(np.eye(4).tolist(),'estimated',['robot-base coordinate gauge, not measured World registration'])}
     importer=asset_importer(candidate.project,scene)
@@ -65,13 +65,16 @@ def check_agent_captures(project, scene, captures, rig=None, *, target_model_pat
     for image in captures:
         if image.get('split')!='train' or view_quality_reasons(image, rechecked=rechecked):
             continue
-        key=image['capture_manifest']
+        key = image['capture_manifest'], image['scene_state_id'], image['snapshot_id']
         if key not in archives:
-            path=local_path(project.root,key)
-            if sha(path)!=sessions.get(key):
+            path=local_path(project.root,image['capture_manifest'])
+            if sha(path)!=sessions.get(image['capture_manifest']):
                 raise ValueError('Initial Capture manifest differs from registered evidence')
             folder=path.parent
-            manifest, samples, _=load_snapshots(folder,scene_state=image['scene_state_id'])
+            # Sibling snapshots are independently eligible. Keep the shared
+            # manifest, Robot, mapping and selected per-frame hashes mandatory.
+            manifest, samples, _ = load_snapshots(folder, scene_state=image['scene_state_id'],
+                                                   snapshot_ids={image['snapshot_id']})
             if manifest.get('pair_scene_identity'):
                 raise ValueError('Choose an original Scene Prepare Capture for initial placement')
             source_sha=manifest['files'][manifest['robot']['path']]
@@ -448,7 +451,8 @@ def initial_capture_availability(project, config):
     from .observations import input_images
 
     registered = project.read_evidence(resolve=False, live_only=True)
-    evidence = registered['images']
+    from .evidence import sdk_reference_image
+    evidence = [row for item in registered['images'] if (row := sdk_reference_image(item)).get('id')]
     has_captures = (any(row.get('capture_manifest') for row in evidence)
                     or bool(registered.get('capture_sessions'))
                     or any(row.get('role') == 'unbound_sdk_camera_observation'
@@ -562,7 +566,7 @@ def _setup(candidate, config, scene_state, refit):
             'Select a matching Capture layout or record eligible Side/Wrist RGB and measured q')
         bound = {row['id'] for row in [*photos, *captures]}
         appearance = [row for row in usable if row['id'] not in bound
-                      and row.get('role') in ('capture', 'scene_photo', 'scene_video_frame', 'sdk_reference')]
+                      and row.get('role') in ('capture', 'scene_photo', 'scene_video_frame', 'sdk_reference', 'appearance_reference')]
         if not photos and not captures and not appearance:
             return None, ['No readable Scene image in the supplied creation inputs', *unreadable.values()]
         state = captures[0]['scene_state_id'] if captures else photo_state

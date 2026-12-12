@@ -243,14 +243,30 @@ def main(argv=None):
             print(json.dumps({'status':'UNAVAILABLE','engine':'blender','reason':str(exc)}));return 3
     if args.command=='add':
         from . import project as evidence
+        from .observations import register_image
         with exclusive(project):
+            image_ids = set()
             for path in args.paths:
                 if args.kind=='brief':evidence.save_scene_memo(project,Path(path).read_bytes().decode('utf-8'))
-                elif args.kind in ('image','reference'):evidence.add_image(project,path,args.camera,args.split,context_only=args.kind=='reference')
+                elif args.kind in ('image','reference'):
+                    # No measured q or pose comes with a standalone photo.
+                    role = 'scene_photo' if args.kind == 'image' else 'model_reference'
+                    row = register_image(project, path, camera=args.camera, camera_type='external',
+                                         scene_state='photo_layout', split=args.split, role=role)
+                    if row.get('role', 'scene_photo') != role:
+                        raise ValueError(f'Image already registered with a different role for {args.camera}: {path}')
+                    image_ids.add(row['id'])
                 elif args.kind=='video':evidence.add_video(project,path,args.camera,args.split)
                 elif args.kind=='scene':evidence.import_scene(project,path)
                 elif args.kind in ('calibration','measurements'):evidence.import_metadata(project,path,args.kind)
                 elif args.kind=='robot':evidence.import_robot(project,path,read(args.joints) if args.joints else {},read(args.base) if args.base else None)
+            if image_ids:
+                from .workspace_inputs import _usable_initial_images
+                images = project.read_evidence(resolve=False)['images']
+                usable, _ = _usable_initial_images(project, [row for row in images if row.get('id')],
+                                                   set(), only=image_ids)
+                print(json.dumps({'candidate_images': sum(row.get('role') == 'scene_photo' for row in usable),
+                                  'automatic_alignment': False}))
     elif args.command=='import-reference':
         from .project import import_reference
         with exclusive(project):

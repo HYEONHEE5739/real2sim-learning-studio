@@ -1468,3 +1468,61 @@ def test_validated_workspace_receipt_uses_semantic_contract(tmp_path, monkeypatc
     else:
         assert resumed['status'] == 'FAILED'
         assert 'Validation' in resumed['error']
+
+
+def test_shared_archive_keeps_two_valid_pairs_when_third_state_is_damaged(tmp_path):
+    from pathlib import Path
+    from shutil import copytree
+    from real2sim_builder.candidate import Candidate
+    from real2sim_builder.capture import import_snapshots
+    from real2sim_builder.files import read, sha
+    from real2sim_builder.workspace_inputs import _setup, initial_capture_availability
+    import test_capture_sensor_contract as sensor
+
+    project, _, captures = scene_prepare_fixture(tmp_path, 'shared archive', multiple=True)
+    model, mapper = sensor._robot(tmp_path)
+    third = sensor._write_snapshot(tmp_path, model, mapper, paired=False, bound=False, sequence=3)
+    import_snapshots(project, third)
+    evidence = project.read_evidence(resolve=False)
+    target = captures[0]['capture_manifest']
+    manifest_path = project.root / target
+    manifest = read(manifest_path)
+    for session in evidence['capture_sessions']:
+        if session['path'] == target:
+            continue
+        source = project.root / session['path']
+        entry, = read(source)['snapshots']
+        folder = manifest_path.parent / entry['id']
+        copytree(source.parent, folder)
+        # A shared session may contain multiple views of the same layout.
+        layout = manifest['snapshots'][0]['scene_state_id']
+        metadata = folder / 'metadata.json'
+        write(metadata, {**read(metadata), 'scene_state_id':layout})
+        manifest['snapshots'].append({**entry, 'path': entry['id'], 'scene_state_id': layout,
+                                      'metadata_sha256': sha(metadata)})
+        for row in evidence['images']:
+            if row.get('capture_manifest') == session['path']:
+                row['capture_manifest'] = target
+                row['scene_state_id'] = layout
+                row['path'] = (folder / Path(row['path']).name).relative_to(project.root).as_posix()
+    assert len(manifest['snapshots']) == 3
+    write(manifest_path, manifest)
+    evidence['capture_sessions'] = [dict(evidence['capture_sessions'][0], path=target, sha256=sha(manifest_path))]
+    project.write_evidence(evidence)
+    bad = manifest['snapshots'][-1]
+    (manifest_path.parent / bad['path'] / 'state.json').write_text('{}')
+    project.save_scene(empty('without selected rig'))
+    candidate = Candidate.create(project, 'draft', pending_capture_selection=True)
+    context, _ = _setup(candidate, {}, None, False)
+    assert set(context['training_ids']) == {row['id'] for row in captures}, context['excluded_captures']
+    assert 'hash mismatch' in context['excluded_captures'][bad['id']]
+    assert initial_capture_availability(project, {}) == (True, True)
+
+    from real2sim_builder.automation import agent_export_inputs
+    scene = candidate.scene
+    scene['view_registrations'] = {name: {} for name in context['training_ids']}
+    model_sha = scene['robot_model']['model_sha256']
+    scene['robot_model']['capture_kinematics'] = {
+        'source_model_sha256':model_sha, 'target_model_sha256':model_sha}
+    native, required = agent_export_inputs(project, scene)
+    assert len(native['initial_joint_rad']) == 6 and required[0]['usage'] == 'identity_evidence'
