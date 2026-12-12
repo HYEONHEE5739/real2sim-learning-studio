@@ -219,11 +219,6 @@ def test_sealed_raw_capture_can_be_recovered_after_its_session_owner_closed(tmp_
 @pytest.mark.parametrize('kind',['scene_prepare','real_sim'])
 def test_two_capture_clicks_are_observed_before_the_first_save_finishes(tmp_path,kind,monkeypatch):
     with capture_evidence_batch_active_session(tmp_path,kind)as(session,events,_):
-        for camera in session.cameras.values():camera.start()
-        deadline=time.monotonic()+2
-        while any(camera.nearest()is None for camera in session.cameras.values()):
-            assert time.monotonic()<deadline
-            time.sleep(.002)
         original=session.writer.submit;held=[]
         def slow_save(*args,**kwargs):
             future=Future();held.append(future);return future
@@ -265,7 +260,6 @@ def test_moving_observation_can_be_archived_but_is_never_calibration_eligible(tm
 @pytest.mark.parametrize('kind',['scene_prepare','real_sim'])
 def test_capture_queue_is_bounded_and_full_is_explicit_without_stopping_teleop(tmp_path,kind,monkeypatch):
     with capture_evidence_batch_active_session(tmp_path,kind)as(session,events,_):
-        for camera in session.cameras.values():camera.start()
         time.sleep(.06);held=[];original=session.writer.submit
         def slow(*args,**kwargs):
             future=Future();held.append(future);return future
@@ -293,6 +287,8 @@ def test_request_uses_the_recorded_instant_and_never_a_later_frame(tmp_path,monk
         session.history.clear()
         session.history.extend(dict(timestamp_ns=t-offset,native=native,raw=dict(follower.last_raw),feedback_interval=interval)for offset in(30_000_000,0))
         for camera in session.cameras.values():
+            camera.close()
+            camera.frames.clear()
             for number,stamp,color in[(1,t-2_000_000,30),(2,t+20_000_000,200)]:
                 camera.frames.append(dict(sequence=number,read_start={'monotonic_ns':stamp-1_000_000},read_end={'monotonic_ns':stamp},rgb=np.full((480,640,3),color,np.uint8)))
         monkeypatch.setattr(session,'read_observation',lambda:None);time.sleep(.03)
@@ -329,6 +325,8 @@ def test_scene_prepare_saves_camera_frames_covered_by_measured_stability(tmp_pat
         gray=((np.indices((480,640))//8).sum(axis=0)%2*255).astype(np.uint8)
         sharp=np.repeat(gray[:,:,None],3,axis=2)
         for name,camera in session.cameras.items():
+            camera.close()
+            camera.frames.clear()
             rgb=np.zeros_like(sharp) if case=='flat_wrist' and name=='wrist' else sharp
             late=2_880_000 if case=='late_2.88' else 15_170_000
             if case in ('moving','flat_wrist'):late=-2_000_000
@@ -475,6 +473,13 @@ def active_session(tmp_path,kind):
         if kind=='scene_prepare':
             from robot_learning_workbench.robot.telemetry import Recorder
             session.recorder=Recorder(plan,follower)
+        for camera in session.cameras.values():
+            camera.start()
+        deadline = time.monotonic() + 2
+        while any(camera.nearest() is None for camera in session.cameras.values()):
+            assert time.monotonic() < deadline
+            time.sleep(.002)
+        session.dispatch([dict(kind='session_heartbeat', command_id='heartbeat', payload={'timestamp_ns': time.monotonic_ns()})])
         session.control.start('explicit_start');session.state='TELEOP_ACTIVE'
         yield session,events,pending
     finally:
@@ -603,6 +608,7 @@ def test_capture_cpu_work_cannot_expire_fresh_control_feedback(tmp_path,kind):
         marker.unlink()
         leader=session.devices['leader'];follower=session.devices['follower']
         control=Teleoperation(leader,follower,model_bounds={n:e['limits']for n,e in follower.profile['joints'].items()},session_id='isolation_probe')
+        control.heartbeat(time.monotonic_ns())
         control.start(command_id='explicit_isolation_probe')
         target=control._target;future=None
         def target_during_capture(*, step_bounds=None):
@@ -711,6 +717,7 @@ def test_genuine_feedback_deadline_still_stops_and_records_the_failing_cycle(tmp
     with capture_evidence_batch_active_session(tmp_path,'real_sim')as(session,events,pending):
         session.control.stop();leader=session.devices['leader'];follower=session.devices['follower']
         control=Teleoperation(leader,follower,model_bounds={n:e['limits']for n,e in follower.profile['joints'].items()},session_id='deadline_probe')
+        control.heartbeat(time.monotonic_ns())
         control.start(command_id='explicit_deadline_probe');target=control._target
         def slow_target(*, step_bounds=None):
             time.sleep(.12)
@@ -1121,7 +1128,9 @@ def test_fake_supervised_cycle_records_native_targets_and_next_feedback(tmp_path
     path,project,spec=session_recipe(tmp_path);spec['inputs']['source_robot_model']=str(OLD);path.write_text(yaml.safe_dump(spec));plan=prepare_recipe(read_recipe(path))
     devices,cameras,bounds=construct(plan);events=[];s=HardwareSession(plan,devices,cameras,bounds,events=events.append)
     try:
-        s.connect();s.command({'kind':'teleop_start','command_id':'start','payload':{}})
+        s.connect()
+        s.dispatch([dict(kind='session_heartbeat', command_id='heartbeat', payload={'timestamp_ns': time.monotonic_ns()}),
+                    {'kind':'teleop_start','command_id':'start','payload':{}}])
         assert s.teleoperation.active
         for _ in range(4):s.observe();time.sleep(.035)
         s.command({'kind':'teleop_stop','command_id':'stop','payload':{}});assert not s.teleoperation.active
@@ -1690,7 +1699,8 @@ def test_unrecorded_session_has_no_dataset_queue(tmp_path, monkeypatch, purpose)
     worker = session.HardwareSession(plan, devices, cameras, bounds, events=events.append)
     try:
         worker.connect()
-        worker.command(dict(kind='teleop_start', command_id='one', payload={}))
+        worker.dispatch([dict(kind='session_heartbeat', command_id='heartbeat', payload={'timestamp_ns': time.monotonic_ns()}),
+                         dict(kind='teleop_start', command_id='one', payload={})])
         time.sleep(.09)
         worker.observe()
         assert worker.teleop_active and worker.control.latest

@@ -960,7 +960,7 @@ def export_real_eval_episodes(source, output, *, episode_ids, expected_identity,
             ranges = {row['episode_id']: row['frame_range'] for row in candidates['episodes'] if not row['reason']}
             if not set(episode_ids) <= ranges.keys():
                 raise ValueError('Selection includes an ineligible Real Eval episode')
-            catalog = load_catalog(root)
+            catalog = load_catalog(root, expected=DatasetIdentity(**expected_identity))
             selected = [(ep, ranges[ep.episode_id]) for ep in catalog.episodes if ep.episode_id in episode_ids]
             return _publish_execute_dataset(catalog, output, selected, expected_label_version)
         finally:
@@ -973,6 +973,7 @@ def _publish_execute_dataset(catalog, output, selected, label_version):
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
     from lerobot.datasets.utils import write_info
     from .native import file_sha256
+    from .real_evaluation import recorded_policy_range
     from .recording import policy_joint_contract
     from .video import AsyncVideoWriter
 
@@ -1005,6 +1006,8 @@ def _publish_execute_dataset(catalog, output, selected, label_version):
             selections.append(dict(**origin, start=start, stop=stop))
             ds.meta.save_episode_tasks([task])
             with episode_group(ep) as group:
+                if recorded_policy_range(group, ep) != (start, stop):
+                    raise ValueError('Selected policy frame range changed before export')
                 def field(key):
                     return np.asarray(group[key][start:stop])
                 state = field('obs/evaluation/policy_observation_rad')
@@ -1091,6 +1094,7 @@ def _publish_execute_dataset(catalog, output, selected, label_version):
                     source_identity=identity, source_identities=[identity], source_lineage=selections,
                     manual_label_version=label_version, source_locations=[dict(identity=identity, path=os.path.relpath(catalog.root, output))],
                     semantics=dict(observation='policy_observation_rad', action='real_to_sim(encoded_follower_target_rad)',
+                                   command_kind='policy',
                                    images='rectified policy RGB')))
         ds.finalize()
         # Verify through the same official video decoder used for training before publishing.

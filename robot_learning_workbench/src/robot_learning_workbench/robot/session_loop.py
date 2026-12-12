@@ -8,13 +8,45 @@ import time
 from .devices import DeviceError
 
 
+STOP_COMMANDS = ('cancel', 'session_disconnect', 'session_finish', 'teleop_stop')
+
+
+def session_commands(session, commands):
+    """IPC appends liveness at the end of a batch. Stop before any other ACK."""
+    rows = list(commands)
+    stops = [c for c in rows if c['kind'] in STOP_COMMANDS]
+    if stops and session.control:
+        session.control.request_stop()
+    now = time.monotonic_ns()
+    pending = []
+    for command in rows:
+        if command['kind'] == 'session_heartbeat':
+            stamp = command['payload']['timestamp_ns']
+            if (type(stamp) is int and 0 <= now - stamp <= 1_000_000_000 and
+                    (session.last_heartbeat is None or stamp > session.last_heartbeat)):
+                session.last_heartbeat = stamp
+                if session.teleoperation:
+                    session.teleoperation.heartbeat(stamp)
+        elif command['kind'] not in STOP_COMMANDS:
+            pending.append(command)
+    if not stops:
+        yield from pending
+        return
+    yield from sorted(stops, key=lambda c: c['kind'] != 'cancel')
+    for command in pending:
+        if command['command_id'] not in session.seen:
+            session.seen.add(command['command_id'])
+            session.ack(command, 'rejected', 'Stop/cancel takes precedence')
+
+
 def run_observation_loop(session, commands, *, heartbeat_stage, heartbeat_message, after_observe=None):
     while not session.terminal:
         begin = time.monotonic()
         session.dispatch(commands())
         if session.terminal:
             break
-        if time.monotonic_ns() - session.last_heartbeat > 3_000_000_000:
+        last = session.last_heartbeat if session.last_heartbeat is not None else session.created_ns
+        if time.monotonic_ns() - last > 3_000_000_000:
             raise DeviceError(heartbeat_stage, heartbeat_message, effect='not_applied')
         session.observe()
         if after_observe is not None:

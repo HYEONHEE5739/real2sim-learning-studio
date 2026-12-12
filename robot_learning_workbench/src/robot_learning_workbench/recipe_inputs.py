@@ -4,9 +4,115 @@ from dataclasses import replace
 from pathlib import Path
 
 from .recipe import (
-    STAGE_SPECS, _artifact, _fail, _freeze, _json_input, _plain,
-    _resolve, _scene_project_binding, _official_dataset, policy_model_path,
+    RESULT_INPUTS, STAGE_SPECS, _artifact, _bytes, _fail, _freeze, _json_input, _plain, _sha,
+    _resolve, _scene_project_binding, _official_dataset, policy_model_path, result_input_paths,
 )
+
+
+def _policy_root(path):
+    """Only Policy consumers expand a selected model leaf to its Workbench checkpoint."""
+    folder = policy_model_path(path)
+    if folder.name == 'pretrained_model' and (folder.parent/'workbench-checkpoint.json').is_file():
+        return folder.parent
+    return path
+
+
+def _selection_identity(path, generation, *, files=None):
+    """Read immutable selection evidence without importing a model or dataset backend."""
+    from .results import _document, _hash
+
+    pin = {'generation': generation} if generation else {}
+    if path.is_file():  # Curation revision
+        pin['sha256'] = _hash(path)
+        if path.suffix == '.json' and (view := _document(path)).get('kind') == 'curated_native':
+            pin['dataset_id'] = view['view_id']
+    elif (path/'run.json').is_file():
+        # Native append changes the segment catalog and producer history, never
+        # the Dataset ID or the original provenance document.
+        record = _document(path/'run.json')
+        metadata = (path/record['metadata_file']).resolve()
+        if not metadata.is_relative_to(path):
+            raise ValueError('Dataset 메타데이터 경로 오류')
+        pin.update(dataset_id=record['dataset_id'], sha256=_hash(metadata))
+    elif (path/'meta/info.json').is_file():
+        manifest = path/'workbench.json'
+        if manifest.is_file():
+            dataset_id = _document(manifest).get('dataset_id')
+            if dataset_id:
+                pin['dataset_id'] = dataset_id
+        if files is None:
+            files = {p.relative_to(path).as_posix():_hash(p) for p in (path/'meta').rglob('*') if p.is_file()}
+            if manifest.is_file():
+                files['workbench.json'] = _hash(manifest)
+        pin['sha256'] = _sha(_bytes({k:v for k,v in files.items() if k.startswith('meta/') or k == 'workbench.json'}))
+    else:
+        checkpoint = path/'workbench-checkpoint.json'
+        if checkpoint.is_file():
+            pin['sha256'] = _hash(checkpoint)
+            if files is not None and any(files.get(name) != sha for name, sha in _document(checkpoint).get('files', {}).items()):
+                raise ValueError(f'저장된 체크포인트 파일의 SHA-256 불일치 · {path}')
+        else:
+            if files is None:
+                if not ((path/'config.json').is_file() or (path/'pretrained_model/config.json').is_file()):
+                    raise ValueError(f'Dataset 또는 정책 메타데이터가 없습니다 · {path}')
+                files = {p.relative_to(path).as_posix():_hash(p) for p in path.rglob('*') if p.is_file()}
+            pin['sha256'] = _sha(_bytes(files))
+    return pin
+
+
+def result_generation(doc, key, path, *, index=0, files=None):
+    """Apply identical path and generation checks in Prepare, the worker and append reservation."""
+    from .results import verify_result_input
+
+    expected = (doc.spec.input_identities or {}).get(key)
+    if expected and key == 'datasets':
+        expected = expected[index]
+    try:
+        generation = verify_result_input(path, allow_reused=expected is not None)
+        if expected is not None and _selection_identity(path, generation, files=files) != expected:
+            raise ValueError(f'저장한 원본과 다릅니다. 입력을 다시 선택하세요 · {path}')
+    except (ValueError, OSError, KeyError, TypeError, RuntimeError, AttributeError) as error:
+        field = 'output.directory' if key == 'append_dataset' else 'inputs.'+key
+        _fail(field, str(error), doc.path, code='INPUT_CHANGED')
+    # A deliberate selection can pin the artifact by ID and hash even when
+    # the reservation is gone. It must never recreate a missing owner.
+    return {'output_generation':generation} if generation or expected is not None else {}
+
+
+def bind_result_inputs(data, base, *, selected=None, reselect_append=None):
+    """Pin an explicit picker choice or fill unambiguous missing pins on save."""
+    from .results import SelectionRequired, verify_result_input
+
+    inputs = result_input_paths(data)
+    pins = {k:v for k,v in data.get('input_identities', {}).items() if k in inputs}
+    for key, value in inputs.items():
+        if selected is not None and key not in selected:
+            continue
+        if selected is None and key in pins and key != 'append_dataset':
+            continue
+        values = value if key == 'datasets' else [value]
+        if not values or not all(isinstance(v, str) and v and not v.startswith('hf://') and (base/v).exists() for v in values):
+            continue  # Incomplete drafts are allowed. Prepare enforces required files.
+        identities = []
+        for value in values:
+            path = (base/value).resolve()
+            if key == 'policy':
+                path = _policy_root(path)
+            try:
+                generation = verify_result_input(path, allow_reused=selected is not None or key in pins)
+                identity = _selection_identity(path, generation)
+                if selected is None and key in pins and identity != pins[key]:
+                    raise SelectionRequired(f'이어쓰기 원본이 변경되었습니다. 다시 선택하세요 · {path}')
+            except SelectionRequired:
+                if key != 'append_dataset' or not reselect_append or not reselect_append(path):
+                    raise
+                identity = _selection_identity(path, verify_result_input(path, allow_reused=True))
+            identities.append(identity)
+        pins[key] = identities if key == 'datasets' else identities[0]
+    if pins:
+        data['input_identities'] = pins
+    else:
+        data.pop('input_identities', None)
 
 
 def _source_binding(project, revision, engine, resolved):
@@ -84,7 +190,7 @@ def resolve_recipe_inputs(doc, scene, catalog):
         if key in ('repo_id','revision'):
             resolved[key]=_freeze({'kind':'identifier','value':value});continue
         values=value if key=='datasets' else (value,);items=[]
-        for item in values:
+        for index, item in enumerate(values):
             pinned=None
             if item.startswith('hf://'):
                 pinned=catalog.get(key)
@@ -95,20 +201,13 @@ def resolve_recipe_inputs(doc, scene, catalog):
             path=Path(pinned['path']).resolve() if pinned is not None else _resolve(doc,item)
             if not path.exists():
                 _fail('inputs.'+key, f'필수 입력 경로 누락 · {path}', doc.path, code='INPUT_MISSING')
-            if key in ('policy', 'dataset', 'datasets', 'resume_dataset', 'source_dataset', 'checkpoint', 'artifact'):
-                from .results import verify_result_input
-                try:
-                    verify_result_input(path)
-                except (ValueError, OSError, KeyError, TypeError, RuntimeError) as error:
-                    _fail('inputs.'+key, str(error), doc.path, code='INPUT_CHANGED')
             if key=='project':
                 # Pin Project identity, not its intentionally mutable Evidence.
                 from real2sim_builder.project import Project
                 project=Project(path);project.require_writable();entry=_artifact(path/'project.yaml');entry['root']=str(path)
                 items.append(_freeze(entry));continue
             if key=='policy':
-                folder=policy_model_path(path)
-                if folder.name=='pretrained_model' and (folder.parent/'workbench-checkpoint.json').is_file():path=folder.parent
+                path = _policy_root(path)
             if key=='scene':
                 actual=load_scene(path,expected=scene.identity if scene is not None else None,check_evidence=False);scene=actual
                 identity=_plain(actual.identity);entry={'kind':'scene','path':str(path),'identity':identity}
@@ -143,6 +242,8 @@ def resolve_recipe_inputs(doc, scene, catalog):
                     documents['policy_config']=_freeze(config)
                 if key=='dataset' and stage_spec.dataset_format == 'official' and (not path.is_dir() or not (path/'meta/info.json').is_file()):
                     _fail('inputs.dataset','official Dataset metadata required; legacy inputs need explicit conversion',doc.path)
+            if key in RESULT_INPUTS:
+                entry.update(result_generation(doc, key, path, index=index, files=entry.get('files')))
             if pinned is not None:entry.update(source_uri=item,revision=pinned['revision'],resolution='caller_pinned_snapshot')
             provided=catalog.get(key)
             if provided is not None:

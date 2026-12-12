@@ -191,7 +191,12 @@ def configure_selected(workspace,name,choices,*,existing=None):
     """Persist explicit device choices; never invent motor/Precision calibration."""
     from real2sim_builder.files import write,read
     if choices.get('robot')not in('so101','cameras'):raise ValueError('Unsupported robot; register its model and SDK before use')
-    if any(choices.get(key) in (None, '') for key in ('side', 'wrist')) or choices['side']==choices['wrist']:raise ValueError('Choose distinct Side/Wrist cameras')
+    direct = choices.get('direct_sight') is True
+    if direct:
+        if choices['robot'] != 'so101':
+            raise ValueError('직접 시야 Teleop에는 Leader와 Follower가 필요합니다.')
+    elif any(choices.get(key) in (None, '') for key in ('side', 'wrist')) or choices['side'] == choices['wrist']:
+        raise ValueError('Choose distinct Side/Wrist cameras')
     devices = Path(workspace).resolve() / 'devices'
     slug = re.sub('[^a-z0-9]+','-',name.lower()).strip('-') or 'so101'
     root = devices / slug
@@ -211,27 +216,15 @@ def configure_selected(workspace,name,choices,*,existing=None):
     same_cameras_only = (previous is not None and choices['robot'] == 'cameras'
                          and not {'device_profile', 'leader_device_profile'} & previous['inputs'].keys())
     same_devices = same_pair or same_cameras_only
-    cameras = {'cameras': {key: {'index_or_path': choices[key], 'width':640, 'height':480, 'fps':30}
-                           for key in ('side', 'wrist')}}
-    if same_devices:
-        old_camera_path = (existing.parent / previous['inputs']['camera_config']).resolve()
-        if old_camera_path.is_file():
-            cameras = read(old_camera_path)
-            for key in ('side', 'wrist'):
-                cameras['cameras'][key]['index_or_path'] = choices[key]
     path = root / 'capture.yaml'
-    if existing == path:
-        if not same_devices:
-            raise ValueError('로봇 구성이 바뀌면 새 이름으로 저장하고 해당 장치의 보정을 준비하세요.')
-        if not old_camera_path.is_relative_to(root):
-            raise ValueError('공유 카메라 설정을 분리하려면 새 이름으로 저장하세요.')
-        if not old_camera_path.is_file() or read(old_camera_path) != cameras:
-            write(old_camera_path, cameras)
-        return path
-
+    updating = existing == path
+    if updating and not same_devices:
+        raise ValueError('로봇 구성이 바뀌면 새 이름으로 저장하고 해당 장치의 보정을 준비하세요.')
     recipe={'schema_version':1,'stage':'scene_capture','inputs':{},'execution':{'device_source':'hardware'},'output':{'directory':str(Path(workspace).resolve()/'capture/new-session')}}
     copied_profile = None
-    if len(unchanged)==2 and previous:
+    if updating:
+        recipe = copy.deepcopy(previous)
+    elif same_pair:
         recipe=copy.deepcopy(previous);recipe.pop('engine',None);recipe['inputs'].pop('project',None);recipe['inputs'].pop('candidate',None)
         recipe['stage']='capture_session'if previous['stage']!='scene_capture'else'scene_capture'
         recipe['inputs']={k:str((existing.parent/v).resolve())for k,v in recipe['inputs'].items()}
@@ -240,12 +233,36 @@ def configure_selected(workspace,name,choices,*,existing=None):
         if old_profile.is_file():
             copied_profile = load_device_profile(old_profile)
             copied_profile['device_id'] = root.name
-    try:
-        root.mkdir(parents=True, exist_ok=False)
-    except FileExistsError as error:
-        raise ValueError('이미 있는 구성 이름입니다. 저장 구성에서 선택하거나 새 이름을 입력하세요.') from error
-    write(root/'cameras.json',cameras);recipe['inputs']['camera_config']=str(root/'cameras.json')
-    if choices['robot']=='so101':
+    if direct:
+        # A fresh pair is a calibration draft. Apply and Prepare still require
+        # both SDK/Precision profiles and the selected model.
+        recipe['stage'] = 'capture_session'
+        recipe['inputs'].pop('camera_config', None)
+        recipe['execution'].update(purpose='manual', direct_sight=True, record_control=False)
+    else:
+        old_camera = previous['inputs'].get('camera_config') if same_devices else None
+        source = (existing.parent / old_camera).resolve() if old_camera else None
+        destination = source if updating and source else root / 'cameras.json'
+        if updating and not destination.resolve().is_relative_to(root):
+            raise ValueError('공유 카메라 설정을 분리하려면 새 이름으로 저장하세요.')
+        if updating and not source:
+            source = destination
+        cameras = (read(source) if source and source.is_file() else
+                   {'cameras': {key: {'width':640, 'height':480, 'fps':30} for key in ('side', 'wrist')}})
+        for key in ('side', 'wrist'):
+            cameras['cameras'][key]['index_or_path'] = choices[key]
+        if not updating or not old_camera:
+            recipe['inputs']['camera_config'] = str(destination)
+        if recipe['execution'].get('direct_sight') is True:
+            recipe['execution']['direct_sight'] = False
+    if not updating:
+        try:
+            root.mkdir(parents=True, exist_ok=False)
+        except FileExistsError as error:
+            raise ValueError('이미 있는 구성 이름입니다. 저장 구성에서 선택하거나 새 이름을 입력하세요.') from error
+    if not direct and (not destination.is_file() or read(destination) != cameras):
+        write(destination, cameras)
+    if not updating and choices['robot']=='so101':
         for role,key in(('follower','device_profile'),('leader','leader_device_profile')):
             if key in unchanged:recipe['inputs'][key]=unchanged[key];continue
             selected=choices[role];identifier='so101_'+role+'_'+re.sub('[^a-zA-Z0-9_-]','_',selected['serial'])
@@ -254,4 +271,6 @@ def configure_selected(workspace,name,choices,*,existing=None):
             write(root/(role+'.json'),spec);recipe['inputs'][key]=str(root/(role+'.json'))
     if copied_profile is not None:
         write(device_profile_path(path), copied_profile)
-    write(path,recipe);return path
+    if not updating or recipe != previous:
+        write(path, recipe)
+    return path

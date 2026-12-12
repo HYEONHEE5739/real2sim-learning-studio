@@ -52,6 +52,25 @@ def test_review_keeps_completed_failure_and_attempt_scope(source,tmp_path):
     assert c.filter_episodes(source,recorded_success=False)==('e0',)
     assert c.filter_episodes(source,category='placement_success')==('e1',)
 
+def test_legacy_execute_preserves_first_frame_and_reports_missing_command_kind(tmp_path):
+    import torch
+    root = tmp_path / 'legacy'
+    with NativeRun(root, dict(stage='real_evaluation', mode='execute')) as run:
+        segment = run.segment('legacy')
+        data = episode(2)
+        data.data['obs']['events'] = {'command_sent': torch.ones(2, dtype=torch.bool)}
+        data.data['obs']['evaluation'] = {'encoded_follower_target_rad_available': torch.ones(2, dtype=torch.bool)}
+        segment.write_episode(data, episode_id='old', metadata=dict(
+            execution_mode='execute', status='unscored', training_promotion={'media': {'side': {}, 'wrist': {}}}))
+        segment.commit()
+    before = {p: file_sha256(p) for p in root.rglob('*') if p.is_file()}
+    row, = c.real_eval_export_candidates(root)['episodes']
+    assert row['frame_range'] is None
+    assert 'command_kind' in row['reason']
+    assert n.read_array(load_catalog(root).episodes[0], 'obs/events/command_sent').tolist() == [True, True]
+    assert before == {p: file_sha256(p) for p in before}
+
+
 def test_selected_half_open_rows_and_split_stream_only_selected_frames(source,tmp_path):
     view=c.save_curation(tmp_path/'view.json',source,frame_ranges={'e0':(1,4),'e1':(2,6)},splits={'train':['e0'],'val':['e1']})
     selected=c.select_split(view,'train')

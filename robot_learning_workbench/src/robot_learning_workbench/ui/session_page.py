@@ -244,6 +244,7 @@ class CapturePage(QWidget):
 
         previous = self.settings.saved_recipe
         self.settings.project = self.project['project'] if self.project else None
+        self.settings.set_direct_sight(self.purpose.currentData() == 'manual')
         if self.settings.exec() == QDialog.DialogCode.Accepted and self.settings.saved_recipe:
             path = self.settings.saved_recipe
             if self.project:
@@ -431,6 +432,8 @@ class CapturePage(QWidget):
             purpose = self.purpose.currentData()
             manual = purpose in ('manual', 'monitored')
             opts = data['execution']
+            if purpose != 'manual' and opts.get('direct_sight') is True and 'camera_config' not in data['inputs']:
+                raise ValueError('이 운용에는 Side/Wrist 카메라가 필요합니다. 장치 설정에서 두 카메라를 선택하세요.')
             if manual:
                 if data['stage'] != 'capture_session':
                     raise ValueError('일반 Teleop은 Leader/Follower Precision 구성이 필요합니다')

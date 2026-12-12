@@ -6,7 +6,7 @@ from .capture import Stability,observed_positions,snapshot_state,capture_reason
 from .calibration import JOINTS
 from .devices import close_devices,DeviceError
 from .session_loop import (cleanup_step, close_capture_writer, finish_session,
-                           run_observation_loop, session_output, stop_session)
+                           run_observation_loop, session_commands, session_output, STOP_COMMANDS, stop_session)
 from .snapshots import SnapshotStore,snapshot_writer,start_snapshot_writer,CaptureQueue
 from .render_transport import RenderProcess
 from .supervised import Teleoperation
@@ -70,7 +70,9 @@ class RealSimSession:
         self.project=Project(plan.resolved_inputs['project']['root']);self.history=deque(maxlen=180);self.stability=Stability();self.packets={}
         self.preview_sequences={};self.observation_tick=0
         self.store=SnapshotStore(self.project,session_id=plan.output_path.name.replace('-','_'),model=plan.resolved_inputs['robot_model']['path'],mapping=self.follower.precision_mapper.metadata())
-        self.state='DISCONNECTED';self.terminal=False;self.closing=False;self.cancelled=False;self.renderer=None;self.snapshots=[];self.seen=set();self.last_heartbeat=time.monotonic_ns()
+        self.state='DISCONNECTED';self.terminal=False;self.closing=False;self.cancelled=False;self.renderer=None;self.snapshots=[];self.seen=set()
+        self.created_ns = time.monotonic_ns()
+        self.last_heartbeat = None
         self.writer=snapshot_writer(self.store);self.capture_queue=CaptureQueue(self,paired=True)
         self.teleoperation=None;self.control=None;self.control_history=deque(maxlen=300);self.last_error=None;self.connection_times_ns={}
         if 'leader'in devices:
@@ -109,17 +111,9 @@ class RealSimSession:
             with cleanup_step(): self.close()
             raise
     def dispatch(self,commands):
-        rows=list(commands);stops=[c for c in rows if c['kind']in('cancel','session_disconnect','session_finish','teleop_stop')]
-        for c in rows:
-            if c['kind']=='session_heartbeat':
-                t=c['payload']['timestamp_ns']
-                if 0<=time.monotonic_ns()-t<=1000000000:
-                    self.last_heartbeat=max(self.last_heartbeat,t)
-                    if self.teleoperation:self.teleoperation.heartbeat(t)
-                continue
+        for c in session_commands(self, commands):
             if c['command_id']in self.seen:continue
             self.seen.add(c['command_id'])
-            if stops and c not in stops:self.ack(c,'rejected','Stop/cancel takes precedence');continue
             if self.terminal:self.ack(c,'rejected','Session is disconnected');continue
             if c['kind']=='cancel':
                 self.cancelled=True
@@ -128,7 +122,7 @@ class RealSimSession:
                 try:self.ack(c)
                 finally:self.close()
                 continue
-            if c in stops:
+            if c['kind'] in STOP_COMMANDS:
                 try:
                     if c['kind']=='teleop_stop':
                         stop=self.control.stop() if self.control else None

@@ -242,6 +242,15 @@ def execute(request: dict) -> dict:
         root=Path(args['path']);file=root/'hardware-report.json'if(root/'hardware-report.json').is_file()else root/'gripper-report.json'
         result=json.loads(file.read_text())
         small={k:result[k]for k in ('status','frames','command_sent','physical_verified','snapshot_quality','policy','precision','real_sim','motion','arm_commands','control_ticks','holds','policy_actions','slow_inferences','measured_hz','torque_commands','effect','error','proposal','failure_diagnostic','motion_stop','stop_diagnostic','native_recording_error')if k in result}
+        for key in ('execution_outcome', 'inference_discards', 'drive_checks_not_run', 'activation_retries'):
+            if key in result:
+                small[key] = result[key]
+        benchmark = result.get('inference_benchmark') or {}
+        latency = (benchmark.get('latency_ms') or {}).get('policy_input_to_action') or {}
+        skip = (result.get('skipped_ticks') or {}).get('last') or {}
+        failure = result.get('failure_diagnostic') or {}
+        small.update(inference_p95_ms=latency.get('p95'), inference_deadline_ms=benchmark.get('inference_deadline_ms'),
+                     remaining_control_ms=failure.get('remaining_control_ms', skip.get('remaining_control_ms')))
         observations=result.get('observations',[])
         if observations:
             row=observations[-1];small['last_observation']={k:row[k]for k in ('timestamp_ns','q_measured','raw','native')if k in row};small['last_observation']['joint_order']=result.get('mapping',{}).get('joint_order',[])

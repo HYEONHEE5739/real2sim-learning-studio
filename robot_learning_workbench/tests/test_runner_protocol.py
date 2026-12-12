@@ -1233,6 +1233,259 @@ def _managed_result(tmp_path, monkeypatch):
     return root, handle
 
 
+@pytest.mark.parametrize('key', ['dataset', 'policy', 'checkpoint'])
+def test_saved_recipe_cannot_follow_a_reused_output_generation(tmp_path, monkeypatch, key):
+    import shutil
+    from robot_learning_workbench import recipe, recipe_inputs
+
+    monkeypatch.setattr(w.subprocess, 'Popen', lambda *a, **kw: None)
+    dataset = tmp_path / 'dataset' / 'demo'
+    policy = tmp_path / 'policy' / 'act'
+    output = dataset if key == 'dataset' else policy
+    def publish(path):
+        if path == dataset:
+            (path/'meta').mkdir(parents=True)
+            (path/'meta/info.json').write_text('{}')
+            (path/'workbench.json').write_text('{"dataset_id":"same-bytes"}')
+        else:
+            model = path/'checkpoints/000100/pretrained_model'
+            model.mkdir(parents=True)
+            (model/'config.json').write_text('{"type":"act"}')
+            (model.parent/'workbench-checkpoint.json').write_text('{"step":100}')
+            (path/'training-result.json').write_text('{}')
+    def produce(name):
+        path = tmp_path/'producer.yaml'
+        path.write_text(yaml.safe_dump(dict(schema_version=1, stage='hub_download',
+            inputs={'repo_id':'fixture/local'}, execution={'repo_type':'dataset' if key == 'dataset' else 'model'},
+            output={'directory':str(output)})))
+        handle = w.start(w.StartRequest(name, path, read_recipe(path).sha256, 'hub_download', output))
+        def runner(plan, **kw):
+            publish(plan.output_path)
+            return w.StageResult('completed', (str(output),))
+        assert w.execute(w.load_worker_request(handle.run_dir), _runner=runner).status == 'completed'
+        return handle
+    publish(policy if output == dataset else dataset)
+    first = produce('A')
+    paths = {'dataset':'dataset/demo', 'policy':'policy/act/checkpoints/000100/pretrained_model'}
+    data = dict(schema_version=1, stage='offline_validation', inputs=paths, execution={}, output={'directory':'check'})
+    if key == 'checkpoint':
+        (tmp_path/'training.json').write_text('{"resume":true}')
+        data.update(stage='train', inputs=dict(dataset=paths['dataset'], training_config='training.json',
+                    checkpoint='policy/act/checkpoints/000100'), execution={'mode':'resume'})
+    old = tmp_path/'old.yaml'
+    old.write_text(yaml.safe_dump(data))
+    before = old.read_bytes()
+    plan = recipe.prepare_recipe(read_recipe(old))
+    shutil.rmtree(output)
+    if key == 'policy':
+        w.output_reservation_path(output).unlink()  # Only worker history identifies the old generation.
+    second = produce('B')
+    assert not w.output_matches_run(output, first.run_dir) and w.output_matches_run(output, second.run_dir)
+    with pytest.raises(recipe.RecipeError, match='다시 선택') as exc:
+        recipe.prepare_recipe(read_recipe(old))
+    assert exc.value.code == 'INPUT_CHANGED' and old.read_bytes() == before
+    with pytest.raises(recipe.RecipeError, match='다시 선택'):
+        recipe.verify_prepared_inputs(plan)
+    req = w.StartRequest('stale', old, read_recipe(old).sha256, data['stage'], tmp_path/'check')
+    handle = w.start(req)
+    failed = w.execute(w.load_worker_request(handle.run_dir), _runner=lambda *a, **kw: pytest.fail('stale worker'))
+    assert failed.error['code'] == 'INPUT_CHANGED' and failed.error['effect'] == 'not_started'
+    with pytest.raises(ValueError, match='다시 선택'):
+        recipe_inputs.bind_result_inputs(data, tmp_path)
+    recipe_inputs.bind_result_inputs(data, tmp_path, selected={key})
+    pin = data['input_identities'][key]
+    assert pin['generation'] == second.run_id and len(pin['sha256']) == 64
+    new = tmp_path/'selected.yaml'
+    new.write_text(yaml.safe_dump(data))
+    recipe.verify_prepared_inputs(recipe.prepare_recipe(read_recipe(new)))
+    saved_sha = pin['sha256']
+    pin['sha256'] = '0'*64
+    new.write_text(yaml.safe_dump(data))
+    with pytest.raises(recipe.RecipeError, match='다시 선택'):
+        recipe.prepare_recipe(read_recipe(new))
+    pin['sha256'] = saved_sha
+    pin['generation'] = first.run_id
+    new.write_text(yaml.safe_dump(data))
+    with pytest.raises(recipe.RecipeError, match='다시 선택'):
+        recipe.prepare_recipe(read_recipe(new))
+    w.output_reservation_path(output).unlink()
+    with pytest.raises(recipe.RecipeError, match='다시 선택'):
+        recipe.prepare_recipe(read_recipe(old))
+    recipe_inputs.bind_result_inputs(data, tmp_path, selected={key})
+    new.write_text(yaml.safe_dump(data))
+    recipe.verify_prepared_inputs(recipe.prepare_recipe(read_recipe(new)))
+
+
+@pytest.mark.parametrize('fault', ['clean', 'episode', 'episode_init', 'unknown_stop', 'cleanup', 'replaced', 'active_writer'])
+def test_failed_report_needs_confirmed_cleanup_and_is_never_a_normal_input(tmp_path, monkeypatch, fault):
+    from types import SimpleNamespace
+    from robot_learning_workbench import results
+    from robot_learning_workbench.robot import live
+    from robot_learning_workbench.data.native import _inactive
+
+    output = tmp_path/'evaluation/base'
+    script = tmp_path/'base.yaml'
+    (tmp_path/'device.json').write_text('{}')
+    (tmp_path/'model').mkdir()
+    (tmp_path/'model/config.json').write_text('{"type":"act"}')
+    execution = dict(mode='observe_only', episodes=1) if fault.startswith('episode') else dict(strategy='base', mode='observe_only', duration_s=1)
+    script.write_text(yaml.safe_dump(dict(schema_version=1, stage='real_evaluation',
+        inputs=dict(device_profile='device.json', policy='model'), output=dict(directory=str(output)),
+        execution=execution)))
+    monkeypatch.setattr(live, 'policy_bundle', lambda p: (SimpleNamespace(reset=lambda: None), None, None, {}, {}))
+    monkeypatch.setattr(live, 'open_inputs', lambda p: (SimpleNamespace(torque_commands=0), {}))
+    def connect(session):
+        if fault == 'episode':
+            from robot_learning_workbench.data.real_evaluation import RealEvaluationRecording
+            session.recording = RealEvaluationRecording(session.plan)
+            session.recording.check_ownership = session.events.check_ownership
+        if fault == 'unknown_stop':
+            session.actuation = SimpleNamespace(stopped=True, stop=lambda: {'state':'unknown', 'errors':['stop']})
+        raise TimeoutError('fixture timeout')
+    locks = []
+    def close(devices):
+        if fault == 'cleanup':
+            raise RuntimeError('fixture closure')
+        if fault == 'replaced':
+            output.rename(output.with_name('original'))
+            output.mkdir()
+            (output/'hardware-report.json').write_text('{"status":"FAILED"}')
+        if fault == 'active_writer':
+            (output/'.writer.lock').touch()
+            locks.append(_inactive(output))
+    monkeypatch.setattr(live._LiveSession, 'connect', connect)
+    monkeypatch.setattr(live, 'close_devices', close)
+    with monkeypatch.context() as patch:
+        patch.setattr(w.subprocess, 'Popen', lambda *a, **kw: None)
+        handle = w.start(w.StartRequest('failed', script, read_recipe(script).sha256, 'real_evaluation', output))
+    try:
+        result = w.execute(w.load_worker_request(handle.run_dir), _runner=live.run)
+    finally:
+        for lock in locks:
+            lock.close()
+    assert result.status == 'failed' and 'fixture timeout' in result.error['message']
+    assert (output/'hardware-report.json').is_file()
+    view = results.inspect_result(tmp_path, output)
+    if fault not in ('clean', 'episode', 'episode_init'):
+        assert not view['can_trash'] and not view['can_reconnect']
+        return
+    if fault == 'episode':
+        assert w._read(output/'run.json')['closed'] is True
+    assert view['can_trash'] and '실패' in view['state']
+    assert any('실패' in row['state'] for row in results.result_history(tmp_path) if row['run_id'] == handle.run_id)
+    with pytest.raises(ValueError, match='실패'):
+        results.verify_result_input(output)
+    results.change_result(tmp_path, output, 'trash', expected=view['token'])
+    trashed = results.inspect_result(tmp_path, output)
+    results.change_result(tmp_path, output, 'restore', expected=trashed['token'])
+    assert w.read_status(handle.run_dir).status == 'failed'
+    (output/'hardware-report.json').write_text('{}')
+    assert not results.inspect_result(tmp_path, output)['can_trash']
+
+
+def test_native_selection_survives_append_but_not_another_dataset(tmp_path, monkeypatch):
+    from robot_learning_workbench import recipe, recipe_inputs, results
+    from robot_learning_workbench.data.native import NativeRun, load_catalog
+    from test_native_dataset import execution
+
+    output = tmp_path/'source/demo'
+    def collect(name, resume=False, select=False):
+        path = tmp_path/'source.yaml'
+        source = dict(schema_version=1, stage='source', engine='mujoco',
+                      inputs={'scene':'project'}, execution={'num_episodes':1, 'resume':resume}, output={'directory':str(output)})
+        if select:
+            recipe_inputs.bind_result_inputs(source, tmp_path, selected={'append_dataset'})
+        path.write_text(yaml.safe_dump(source))
+        with monkeypatch.context() as patch:
+            patch.setattr(w.subprocess, 'Popen', lambda *a, **kw: None)
+            handle = w.start(w.StartRequest(name, path, read_recipe(path).sha256, 'source', output))
+        contract = dict(execution('source'), task_code={'fixture.py':'b'*64})
+        with NativeRun(output, contract, append=resume) as owner:
+            segment = owner.segment(name)
+            claim = owner.claim_attempt(segment)
+            segment.record_attempt(claim, status='failure')
+            segment.commit()
+        w._status(handle.run_dir, 'completed', 'terminal', output_file_identity=w._path_identity(output),
+                  result_seal=results.seal_result(output))
+        return handle
+    first = collect('initial')
+    path = tmp_path/'convert.yaml'
+    data = dict(schema_version=1, stage='convert', inputs={'dataset':'source/demo'}, execution={},
+                output={'directory':'dataset/converted'})
+    recipe_inputs.bind_result_inputs(data, tmp_path)
+    pin = data['input_identities']['dataset']
+    assert pin['dataset_id'] == load_catalog(output).identity.dataset_id and pin['generation'] == first.run_id
+    path.write_text(yaml.safe_dump(data))
+    previous = recipe.prepare_recipe(read_recipe(path))
+    collect('additional', resume=True)
+    assert w.output_matches_run(output, first.run_dir)
+    current = recipe.prepare_recipe(read_recipe(path))
+    assert current.sha256 != previous.sha256
+    with pytest.raises(recipe.RecipeError):
+        recipe.verify_prepared_inputs(previous)
+    output.rename(tmp_path/'old')
+    collect('new')
+    marker = w.output_reservation_path(output)
+    before = marker.read_bytes()
+    with pytest.raises(w.RunError, match='다시 선택'):
+        collect('ambiguous', resume=True)
+    assert marker.read_bytes() == before
+    collect('appended', resume=True, select=True)
+    with pytest.raises(recipe.RecipeError, match='다시 선택'):
+        recipe.prepare_recipe(read_recipe(path))
+    data.pop('input_identities')
+    path.write_text(yaml.safe_dump(data))
+    with pytest.raises(recipe.RecipeError, match='다시 선택'):
+        recipe.prepare_recipe(read_recipe(path))
+
+
+def test_curated_and_merged_selections_are_bound_to_each_revision(tmp_path):
+    from robot_learning_workbench import recipe, recipe_inputs
+    from robot_learning_workbench.data.curation import save_curation
+    from test_curation_lineage import dataset
+
+    source = dataset(tmp_path/'source/demo')
+    views = [save_curation(tmp_path/f'view-{i}.json', source, order=[f'e{i}']) for i in range(2)]
+    data = dict(schema_version=1, stage='merge', inputs={'datasets':[str(view.root) for view in views]},
+                execution={}, output={'directory':'merged'})
+    recipe_inputs.bind_result_inputs(data, tmp_path)
+    assert [pin['dataset_id'] for pin in data['input_identities']['datasets']] == [v.identity.dataset_id for v in views]
+    path = tmp_path/'merge.yaml'
+    path.write_text(yaml.safe_dump(data))
+    recipe.verify_prepared_inputs(recipe.prepare_recipe(read_recipe(path)))
+    data['inputs']['datasets'].reverse()
+    path.write_text(yaml.safe_dump(data))
+    with pytest.raises(recipe.RecipeError, match='다시 선택'):
+        recipe.prepare_recipe(read_recipe(path))
+
+
+def test_upload_model_binding_is_the_selected_leaf_only(tmp_path):
+    from robot_learning_workbench import recipe, recipe_inputs
+
+    checkpoint = tmp_path/'policy/step'
+    leaf = checkpoint/'pretrained_model'
+    leaf.mkdir(parents=True)
+    for name in ('config.json', 'model.safetensors', 'policy_preprocessor.json', 'policy_postprocessor.json'):
+        (leaf/name).write_text('{}')
+    (checkpoint/'training_state').mkdir()
+    (checkpoint/'training_state/state.json').write_text('{}')
+    hashes = recipe._artifact(checkpoint)['files']
+    w._atomic(checkpoint/'workbench-checkpoint.json', {'files':hashes})
+    data = dict(schema_version=1, stage='hub_upload', inputs=dict(artifact=str(leaf), repo_id='fixture/local'),
+                execution=dict(repo_type='model', parent_commit='1'*40, private=True, confirm_upload=True),
+                output={'directory':'receipt'})
+    recipe_inputs.bind_result_inputs(data, tmp_path, selected={'artifact'})
+    script = tmp_path/'upload.yaml'
+    script.write_text(yaml.safe_dump(data))
+    plan = recipe.prepare_recipe(read_recipe(script))
+    assert plan.resolved_inputs['artifact']['path'] == str(leaf)
+    (checkpoint/'training_state/state.json').write_text('{"step":1}')
+    recipe.verify_prepared_inputs(plan)
+    (leaf/'model.safetensors').write_text('changed')
+    with pytest.raises(recipe.RecipeError, match='다시 선택'):
+        recipe.prepare_recipe(read_recipe(script))
+
+
 def test_result_trash_rechecks_impact_and_restores_without_clobber(tmp_path, monkeypatch):
     from robot_learning_workbench import results
 

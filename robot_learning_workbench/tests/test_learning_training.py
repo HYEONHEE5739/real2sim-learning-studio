@@ -104,6 +104,59 @@ def test_full_ui_act_defaults_seal_after_official_normalization(tmp_path,trainin
     assert checkpoint_record(checkpoint)['dataset_identity']==vars(native.load_catalog(training_data).identity)
     assert requested==before
 
+
+@pytest.mark.parametrize('verified', [False, True])
+def test_trainer_requires_batch_check_before_publishing_checkpoint(tmp_path, training_data, monkeypatch, verified):
+    from robot_learning_workbench.learning import train
+
+    config = _ui_config(training_data, tmp_path / 'training')
+    plan = _plan(tmp_path, config)
+    checkpoint = plan.output_path / 'checkpoints/000002'
+    sealed = []
+
+    def seal(folder, **kwargs):
+        sealed.append(folder)
+        (folder / 'workbench-checkpoint.json').touch()
+        return {'step': 2}
+
+    class TrainerChild:
+        pid = 0
+
+        def __init__(self, args, *, stdout, **kwargs):
+            assert args[3:6] == ['robot_learning_workbench.learning.train', 'cpu', 'lerobot.scripts.lerobot_train']
+            checkpoint.mkdir(parents=True)
+            (checkpoint.parent / 'last').symlink_to(checkpoint.name)
+            if verified:
+                stdout.write((train._device_check_marker('cpu') + '\n').encode())
+            else:
+                stdout.write(('job_name=' + train._device_check_marker('cpu') + '\n').encode())
+            stdout.write(b'step:2 loss:0.1\n')
+            self.running = True
+
+        def poll(self):
+            if self.running:
+                self.running = False
+                return None
+            return 0
+
+        def wait(self):
+            return 0
+
+    monkeypatch.setattr(train.subprocess, 'Popen', TrainerChild)
+    monkeypatch.setattr(train, 'seal_checkpoint', seal)
+    monkeypatch.setattr(train, 'write_experiment_manifest', lambda *args, **kwargs: None)
+    result = plan.output_path / 'training-result.json'
+    if verified:
+        assert train.train(plan, events=lambda _: None, commands=lambda: ()).status == 'completed'
+        assert sealed == [checkpoint]
+        assert json.loads(result.read_text())['first_batch_device_verified'] is True
+    else:
+        with pytest.raises(native.DataError, match='첫 배치'):
+            train.train(plan, events=lambda _: None, commands=lambda: ())
+        assert not sealed and not (checkpoint / 'workbench-checkpoint.json').exists()
+        assert not result.exists()
+
+
 def test_full_ui_request_reaches_training_command_and_owned_frozen_resume_seals(tmp_path,training_data,monkeypatch):
     requested=_ui_config(training_data,tmp_path/'scratch')
     scratch_plan=_plan(tmp_path,requested)
@@ -526,6 +579,7 @@ def test_final_log_preserves_closed_checkpoint_and_frozen_config(tmp_path,monkey
                     parsed.save_pretrained(dest.parent)
                 else:os.link(p,dest)
             (target.parent/'last').symlink_to('000001')
+            stdout.write((module._device_check_marker('cpu') + '\n').encode())
             stdout.write(b'step:1 loss:1.0\n'+(b'step:2 loss:nan\n' if nonfinite else b''))
             config_file.write_text('{}')  # Next run's editable config, not this run's frozen bytes.
         def poll(self):return int(nonfinite)
@@ -701,6 +755,7 @@ def test_trainer_stops_when_nonfinite_metric_spans_reads(tmp_path,monkeypatch):
 
         def __init__(self,*args,stdout,**kwargs):
             self.stdout=stdout
+            stdout.write((train._device_check_marker('cpu') + '\n').encode())
             stdout.write(b'step:1K loss:0.65\nstep:2K lo')
             self.checkpoints=output/'checkpoints'
             self.checkpoints.mkdir(parents=True)
@@ -802,10 +857,11 @@ def test_read_only_commands_report_missing_inputs_without_recreating(tmp_path, c
     assert not dataset.exists()
 
 
-def test_trainer_child_checks_actual_accelerator_and_batch_device(monkeypatch, capsys):
+@pytest.mark.parametrize('call', ['forward', 'microbatch', 'missing', 'model_mismatch', 'input_mismatch'])
+def test_trainer_child_checks_actual_accelerator_and_batch_device(monkeypatch, capsys, call):
     import accelerate
     import runpy
-    from robot_learning_workbench.learning.train import _checked_launcher
+    from robot_learning_workbench.learning.train import _checked_launcher, _device_check_marker
 
     class Trainer:
         device = torch.device('cpu')
@@ -813,18 +869,51 @@ def test_trainer_child_checks_actual_accelerator_and_batch_device(monkeypatch, c
         def prepare(self, *objects):
             return objects
 
+    forwarded = []
+
+    class Policy(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.empty(1, device='meta' if call == 'model_mismatch' else 'cpu'))
+
+        def forward(self, batch, *, scalar_metrics=True):
+            forwarded.append((batch, scalar_metrics))
+            return 'fixture'
+
+    batch = {'observation.state': torch.zeros(1, 6, device='meta' if call == 'input_mismatch' else 'cpu')}
+
     def train(module, run_name):
         assert run_name == '__main__' and module == 'local.trainer'
-        model, _ = Trainer().prepare(torch.nn.Linear(6, 6), object())
-        model.register_forward_pre_hook(lambda _, inputs: (inputs[0]['observation.state'],))
-        model({'observation.state': torch.zeros(1, 6)})
+        model, _ = Trainer().prepare(Policy(), object())
+        if call != 'missing':
+            for _ in range(2):
+                if call == 'microbatch':
+                    assert model(batch, scalar_metrics=False) == 'fixture'
+                else:
+                    assert model.forward(batch) == 'fixture'
 
     monkeypatch.setattr(accelerate, 'Accelerator', Trainer)
     monkeypatch.setattr(runpy, 'run_module', train)
     monkeypatch.setattr(sys, 'argv', ['launcher', 'cpu', 'local.trainer'])
+    if call in ('missing', 'model_mismatch', 'input_mismatch'):
+        with pytest.raises(ValueError, match='첫 배치' if call == 'missing' else '정책 장치 불일치'):
+            _checked_launcher()
+        assert not forwarded and '학습 장치' not in capsys.readouterr().out
+        return
     _checked_launcher()
-    assert "학습 장치" in capsys.readouterr().out
+    assert capsys.readouterr().out.count(_device_check_marker('cpu')) == 1
+    assert forwarded == [(batch, call != 'microbatch')] * 2
     Trainer.device = torch.device('cuda:0')
     monkeypatch.setattr(sys, 'argv', ['launcher', 'cpu', 'local.trainer'])
     with pytest.raises(ValueError, match='Accelerate 장치 충돌'):
         _checked_launcher()
+
+
+@pytest.mark.parametrize('available, device', [(False, 'cuda'), (True, 'cuda:1')])
+def test_training_rejects_unavailable_cuda_before_launch(monkeypatch, available, device):
+    from robot_learning_workbench.learning.policy import check_device
+    monkeypatch.delenv('ACCELERATE_USE_CPU', raising=False)
+    monkeypatch.setattr(torch.cuda, 'is_available', lambda: available)
+    monkeypatch.setattr(torch.cuda, 'device_count', lambda: 1)
+    with pytest.raises(ValueError, match='CUDA 장치 .* 사용 불가'):
+        check_device(device, {}, training=True)

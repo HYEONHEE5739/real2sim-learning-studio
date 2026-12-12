@@ -8,6 +8,7 @@ from .native import NativeRun, atomic_json, native_api, plain
 
 
 MANUAL_OUTCOMES = ('success', 'grasp_failure', 'drop_failure', 'place_failure', 'other')
+COMMAND_KINDS = {'none': 0, 'initial_hold': 1, 'policy': 2, 'gripper': 3, 'unknown': 4}
 
 
 def _manual_label(outcome, note, position, scene_identity):
@@ -115,8 +116,43 @@ def promotion_frame_range(sent, available):
         raise ValueError('No confirmed Follower command')
     start, stop = int(indices[0]), int(indices[-1]) + 1
     if not sent[start:stop].all() or not available[start:stop].all():
-        raise ValueError('Missing command or encoded target inside the selected episode')
+        raise ValueError('Missing command or encoded target inside the selected policy episode')
     return start, stop
+
+
+def _policy_frame_range(sent, available, command_kind):
+    """Keep a leading hold for review and require an uninterrupted policy interval."""
+    import numpy as np
+
+    start, stop = promotion_frame_range(sent, available)
+    sent = np.asarray(sent).reshape(-1)
+    kinds = np.asarray(command_kind)
+    if kinds.shape not in (sent.shape, (len(sent), 1)) or kinds.dtype.kind not in 'iu':
+        raise ValueError('One integer command_kind per frame required')
+    kinds = kinds.reshape(-1)
+    if not np.array_equal(sent, kinds != COMMAND_KINDS['none']):
+        raise ValueError('command_kind and command_sent disagree')
+    while start < stop and kinds[start] == COMMAND_KINDS['initial_hold']:
+        start += 1
+    if start == stop:
+        raise ValueError('정책 동작 0건 · initial_hold만 송신하여 policy 학습 대상에서 제외')
+    if not (kinds[start:stop] == COMMAND_KINDS['policy']).all():
+        raise ValueError('Unknown or non-policy command_kind inside the selected interval')
+    return start, stop
+
+
+def recorded_policy_range(group, episode):
+    """Revalidate the original HDF5 flags against the interval sealed at recording."""
+    if 'obs/events/command_kind' not in group:
+        raise ValueError('명령 종류(command_kind)가 없어 정책 동작을 확인할 수 없습니다')
+    sent = group['obs/events/command_sent'][()]
+    if sent.size != episode.num_frames:
+        raise ValueError('Recorded command count differs from the episode')
+    interval = _policy_frame_range(sent, group['obs/evaluation/encoded_follower_target_rad_available'][()],
+                                   group['obs/events/command_kind'][()])
+    if list(interval) != episode.metadata['training_promotion'].get('frame_range'):
+        raise ValueError('Policy frame range changed since recording')
+    return interval
 
 
 def validate_training_targets(encoded, real_to_sim):
@@ -204,20 +240,24 @@ class RealEvaluationRecording:
         except Exception as error:
             self.promotion_error = str(error)
 
-    def _promotion(self, segment, report):
+    def _promotion(self, segment, report, command_kinds):
+        import numpy as np
         import shutil
         from .native import file_sha256
 
         try:
             if self.promotion_error:
                 raise ValueError(self.promotion_error)
+            start, stop = _policy_frame_range(
+                [row.get('command_sent') is True for row in self.rows],
+                [row.get('encoded_follower_target_rad') is not None for row in self.rows],
+                command_kinds)
             if set(self.rgb_writers) != {'side', 'wrist'}:
                 raise ValueError('Missing lossless policy images')
-            encoded = [row['encoded_follower_target_rad'] for row in self.rows if row.get('command_sent') is True]
-            actions = iter(validate_training_targets(encoded, self.real_to_sim))
-            for row in self.rows:
-                if row.get('command_sent') is True:
-                    row['sent_target_sim_rad'] = next(actions).tolist()
+            selected = self.rows[start:stop]
+            encoded = [row['encoded_follower_target_rad'] for row in selected]
+            for row, action in zip(selected, validate_training_targets(encoded, self.real_to_sim), strict=True):
+                row['sent_target_sim_rad'] = action.tolist()
             media = {}
             for name, writer in self.rgb_writers.items():
                 writer.close()
@@ -230,9 +270,10 @@ class RealEvaluationRecording:
                 media[name] = dict(file=path.name, sha256=file_sha256(path),
                                    frame_sha256=self.rgb_hashes[name])
             from .native import digest
-            signals = [[row.get(key) for key in ('policy_observation_model_rad', 'encoded_follower_target_rad',
-                                                 'sent_target_sim_rad')] for row in self.rows if row.get('command_sent') is True]
-            return dict(media=media, control_contract=report['policy']['control_contract'], signals_sha256=digest(signals))
+            signals = [[row[key] for key in ('policy_observation_model_rad', 'encoded_follower_target_rad',
+                                             'sent_target_sim_rad')] for row in selected]
+            return dict(media=media, control_contract=report['policy']['control_contract'],
+                        frame_range=[start, stop], signals_sha256=digest(np.asarray(signals, dtype=np.float64).tolist()))
         except Exception as error:
             for view in ('side', 'wrist'):
                 (segment.folder / ('policy-' + view + '.mp4')).unlink(missing_ok=True)
@@ -287,7 +328,7 @@ class RealEvaluationRecording:
                          urdf_sha256=(policy.get('control_contract') or {}).get('robot_model_sha256'),
                          policy_checkpoint=checkpoint, policy_checkpoint_step=policy.get('step'),
                          policy_type=policy_type, mode=report.get('mode'),
-                         recording=dict(units='model_rad', fps=30, joint_order=list(JOINTS),
+                         recording=dict(units='model_rad', fps=30, joint_order=list(JOINTS), command_kinds=COMMAND_KINDS,
                                         joint_targets_role='policy_preview', timestamp_clock='measured_monotonic_relative'))
         source_status = report['status']
         failed = source_status in ('FAILED', 'REJECTED')
@@ -324,13 +365,15 @@ class RealEvaluationRecording:
             diagnostics.update(category='operator_discard', attempt=self.attempt)
             status = 'cancelled'
         if self.rows and not discard:
+            command_kinds = [COMMAND_KINDS.get(row.get('command_kind', 'unknown' if row.get('command_sent') else 'none'),
+                                               COMMAND_KINDS['unknown']) for row in self.rows]
             if report.get('mode') == 'execute' and status == 'unscored' and not partial:
-                diagnostics['training_promotion'] = self._promotion(segment, report)
+                diagnostics['training_promotion'] = self._promotion(segment, report, command_kinds)
             episode, _ = native_api()
             ep = episode()
             ep.success = False  # Native HDF5 stores a bool; diagnostics.success preserves unknown.
             start_ns = self.rows[0]['timestamp_ns']
-            for row in self.rows:
+            for row, kind in zip(self.rows, command_kinds, strict=True):
                 def tensor(key):
                     return torch.tensor(row[key], dtype=torch.float64)
                 ep.add('actions', tensor('policy_action_model_rad'))
@@ -339,6 +382,7 @@ class RealEvaluationRecording:
                 ep.add('obs/timestamp', torch.tensor((row['timestamp_ns'] - start_ns) / 1e9, dtype=torch.float64))
                 ep.add('obs/evaluation/policy_observation_rad', tensor('policy_observation_model_rad'))
                 ep.add('obs/events/command_sent', torch.tensor(row.get('command_sent') is True))
+                ep.add('obs/events/command_kind', torch.tensor(kind, dtype=torch.uint8))
                 for name in ('side', 'wrist'):
                     prefix = 'obs/camera_timing/' + name
                     stamp = row.get('camera_timing', {}).get(name, {}).get('timestamp_ns')

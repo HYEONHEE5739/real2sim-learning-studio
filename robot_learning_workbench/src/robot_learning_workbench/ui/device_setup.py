@@ -24,6 +24,7 @@ class DeviceSetup(QDialog):
         for key,label in(('leader','Leader'),('follower','Follower'),('side','Side Camera'),('wrist','Wrist Camera')):
             combo=QComboBox();setattr(self,key,combo);form.addRow(label,combo);combo.currentIndexChanged.connect(self.changed)
         self.robot.currentIndexChanged.connect(self.changed)
+        self.set_direct_sight(False)
         self.status=QLabel('장치 검색은 포트를 열거나 모터를 활성화하지 않습니다.');self.status.setWordWrap(True);box.addWidget(self.status)
         advanced_panel = QWidget()
         advanced_box = QVBoxLayout(advanced_panel);advanced_box.setContentsMargins(0,0,0,0)
@@ -48,6 +49,11 @@ class DeviceSetup(QDialog):
     def changed(self,*_):
         self.dirty=True
         self.apply_button.setEnabled(False)
+    def set_direct_sight(self, enabled):
+        self.direct_sight = enabled
+        self.setWindowTitle('장치 설정 · 일반 Teleop 직접 시야' if enabled else '장치 설정')
+        self.side.setEnabled(not enabled)
+        self.wrist.setEnabled(not enabled)
     def showEvent(self,event):
         super().showEvent(event)
         self.request_configurations()
@@ -109,7 +115,10 @@ class DeviceSetup(QDialog):
                 combo.setCurrentIndex(index)
             combo.blockSignals(False)
     def save_selected(self):
-        self.request('session_device_configure',workspace=str(self.workspace),name=self.name.text(),existing=str(self.saved_recipe)if self.saved_recipe else None,choices={k:getattr(self,k).currentData()for k in('robot','leader','follower','side','wrist')})
+        choices = {k: getattr(self, k).currentData() for k in ('robot', 'leader', 'follower', 'side', 'wrist')}
+        choices['direct_sight'] = self.direct_sight
+        self.request('session_device_configure', workspace=str(self.workspace), name=self.name.text(),
+                     existing=str(self.saved_recipe) if self.saved_recipe else None, choices=choices)
     def apply_selected(self):
         if self.saved_recipe and not self.dirty:
             self.request('session_device_apply', workspace=str(self.workspace),
@@ -125,7 +134,8 @@ class DeviceSetup(QDialog):
                     self.accept()
                 else:
                     if self.isVisible():self.request_configurations()
-                    self.status.setText('저장됨 · 이 구성을 사용하려면 선택 구성 적용을 누르세요.')
+                    self.status.setText('저장됨 · 직접 시야 Teleop 적용에는 Leader와 Follower의 SDK·Precision 보정과 로봇 모델이 필요합니다.'
+                                        if self.direct_sight else '저장됨 · 이 구성을 사용하려면 선택 구성 적용을 누르세요.')
             except Exception as error:self.status.setText(str(error))
     def select_saved(self):
         if self.configuration.currentData():

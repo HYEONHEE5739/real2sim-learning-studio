@@ -229,7 +229,18 @@ class WorkflowPage(QWidget):
         if 'control_ticks' in data:
             self.log.appendPlainText(
                 f"제어 {data['control_ticks']}틱 · 자세 유지 {data.get('holds', 0)}회 · "
-                f"정책 동작 {data.get('policy_actions', 0)}회 · 추론 지연 {data.get('slow_inferences', 0)}회")
+                f"정책 동작 {data.get('policy_actions', 0)}회 · 활성화 재시도 {data.get('activation_retries', 0)}회")
+        if 'inference_discards' in data:
+            timing = [f"추론 100ms 이상 {data.get('slow_inferences', 0)}회", f"기한 초과 폐기 {data['inference_discards']}회"]
+            for key, label in (('inference_deadline_ms', '사용 기한'), ('inference_p95_ms', '완료한 추론 p95'),
+                               ('remaining_control_ms', '마지막 스킵 또는 정지 시 복구 잔여')):
+                if isinstance(value := data.get(key), (float, int)):
+                    timing.append(f'{label} {value:g}ms' if key == 'inference_deadline_ms' else f'{label} {value:.1f}ms')
+            self.log.appendPlainText(' · '.join(timing))
+        if data.get('execution_outcome') == 'no_policy_action':
+            self.log.appendPlainText('이번 회차에 정책 동작 없음 · 학습용 내보내기 불가')
+        if data.get('drive_checks_not_run'):
+            self.log.appendPlainText('관측 전용 · 구동 미검증 (승인, 명령 보정, 워밍업, 토크 활성화, 추종 및 정지 확인)')
         for key in ('error', 'failure_diagnostic', 'motion_stop', 'stop_diagnostic', 'native_recording_error'):
             if data.get(key):
                 self.log.appendPlainText(f'{key} · {data[key]}')

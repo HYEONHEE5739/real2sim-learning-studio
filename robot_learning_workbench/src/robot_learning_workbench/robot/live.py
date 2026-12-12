@@ -99,6 +99,7 @@ _LIVE_FRAME_AGE_NS = 200_000_000
 _COMMAND_FEEDBACK_AGE_NS = 100_000_000
 _CAMERA_SKIP_LIMIT = 5
 _COMMAND_SKIP_LIMIT = 3
+_INFERENCE_WARNING_S = .1
 _STOP_SAMPLE_LIMIT = 45
 _STOP_SPAN_RAD = .005
 _WARMUP_PROBE_TIMEOUT_S = 15
@@ -269,6 +270,7 @@ def run(
     except Exception as error:
         error.add_note('정책·장치 초기화 실패 · command_sent=False · 구동 시작 전')
         raise
+    failed_report = False
     try:
         session.connect()
         if plan.stage == 'real_evaluation':
@@ -282,12 +284,18 @@ def run(
     except Exception as error:
         with cleanup_step():
             session.record_failure(error)
+            failed_report = plan.stage == 'real_evaluation'
         error.add_note(f"{session.phase} · command_sent={session.report['command_sent']} · "
                        f"정지={session.report.get('motion_stop', '확인 정보 없음')}")
         raise
     finally:
         with cleanup_step():
-            session.close()
+            closed = session.close()
+            if failed_report and closed and session.report.get('command_effect') != 'unknown':
+                stop = session.report.get('motion_stop')
+                if (not stop and not session.report['command_sent'] and not session.report['torque_commands']
+                        or stop and stop['state'] in ('held', 'unpowered')):
+                    getattr(events, 'confirm_failed_output', lambda: None)()
 
 
 class _LiveSession:
@@ -302,9 +310,11 @@ class _LiveSession:
         self.control_ticks = 0
         self.holds = 0
         self.policy_actions = 0
+        self.round_start_actions = 0
         self.events = events
         self.commands = commands
         self.execute = execute
+        self.inference_limit = self.options.get('inference_timeout_s', 0.1)
         self.policy = None
         if plan.stage == 'real_evaluation':
             from ..learning.benchmark import InferenceBenchmark
@@ -351,10 +361,17 @@ class _LiveSession:
         self.last_goal_dispatch = None
         self.timing_span = None
         self.phase = 'device'
+        if self.policy is not None:
+            self.report.update(slow_inferences=0, inference_discards=0)
+            if not self.execute:
+                self.report['drive_checks_not_run'] = [
+                    'operator_approval', 'command_calibration', 'warmup', 'activation',
+                    'dispatch_freshness', 'tracking', 'stop_verification']
 
     def connect(self):
         if self.policy is not None:
             self._prepare_policy()
+            self.inference_worker = _InferenceWorker()
         if self.execute:
             self._prepare_actuation()
         self.device.connect()
@@ -447,11 +464,8 @@ class _LiveSession:
         )
         delta = self.options.get('max_joint_delta_rad', 0.05)
         speed = self.options.get('max_joint_speed_rad_s', 0.5)
-        self.inference_limit = self.options.get('inference_timeout_s', 0.1)
         step_limit = min(delta, speed * _CONTROL_PERIOD_S)
         self.actuation = PolicyActuation(self.device, bounds, step_limit)
-        if self.inference_worker is None:
-            self.inference_worker = _InferenceWorker()
         if set(self.cameras) != {'side', 'wrist'}:
             raise ValueError('Policy execution requires both live cameras')
         self.report['motion_limits'] = {
@@ -492,6 +506,10 @@ class _LiveSession:
         self.events({'kind': 'command_ack', 'payload': payload})
 
     def _diagnostic(self, stage, started=None, deadline_ms=None, **detail):
+        if getattr(self, 'last_goal_dispatch', None) is not None:
+            gap = (time.monotonic() - self.last_goal_dispatch) * 1000
+            limit = _LIVE_FRAME_AGE_NS / 1e6
+            detail.update(control_gap_ms=gap, control_gap_limit_ms=limit, remaining_control_ms=max(0., limit - gap))
         return dict(stage=stage, round=None if getattr(self, 'base', False) else self.recording.saved + 1, episodes=None if getattr(self, 'base', False) else self.episode_count,
                     elapsed_ms=None if started is None else (time.monotonic() - started) * 1000,
                     deadline_ms=deadline_ms, signed_skew_ms=None, age_ms=None,
@@ -505,6 +523,8 @@ class _LiveSession:
             '' if deadline is None else f' / 기한 {deadline:g}ms')
         packet = ''.join(f' · {name} {diagnostic[name]:+.1f}ms'
                          for name in ('signed_skew_ms', 'age_ms') if diagnostic[name] is not None)
+        if 'remaining_control_ms' in diagnostic:
+            timing += f" · 복구 잔여 {diagnostic['remaining_control_ms']:.1f}ms"
         scope = 'Base' if diagnostic['round'] is None else f"회차 {diagnostic['round']}/{diagnostic['episodes']}"
         return (f"{scope} · {diagnostic['stage']} · {message}"
                 f"{timing}{packet} · 연속 스킵 {diagnostic['consecutive_skips']} · 전송 {diagnostic['round_arm_commands']}")
@@ -642,11 +662,14 @@ class _LiveSession:
                 raise
             self.round_history.append(dict(frames=len(self.recording.rows), discarded=discard,
                                            arm_commands=self.report['arm_commands'],
+                                           policy_actions=self.policy_actions - self.round_start_actions,
+                                           execution_outcome=self.report.pop('execution_outcome', None),
                                            stop_diagnostic=self.report.get('stop_diagnostic'),
                                            inference_benchmark=self._benchmark_summary()))
             self.recording.close_media()
             self.recording.new_attempt()
             self.rows = []
+            self.round_start_actions = self.policy_actions
             self.report.update(frames=0, observations=[], arm_commands=0, command_sent=False)
             self.report['prior_attempts'] = self.round_history
             self.report.pop('stop_verified', None)
@@ -737,6 +760,11 @@ class _LiveSession:
             raise _DurationReached
         if self.started is not None and self.limit is not None and time.monotonic() - self.started >= self.limit:
             raise TimeoutError('Real Evaluation session deadline exceeded')
+        if (self.execute and self.actuation.active and self.last_goal_dispatch is not None
+                and time.monotonic() >= self.last_goal_dispatch + _LIVE_FRAME_AGE_NS / 1e9):
+            self.stop_actuation()
+            raise self._timing_failure('L08', '마지막 유효 제어 이후 복구 기한 초과',
+                                       self.last_goal_dispatch, _LIVE_FRAME_AGE_NS / 1e6)
 
     def wait_until(self, deadline):
         while (remaining := deadline - time.monotonic()) > 0:
@@ -828,10 +856,10 @@ class _LiveSession:
         self.last_skip = self._diagnostic(stage, started, details.get('limit_ms'),
                                           consecutive_skips=streak, skip_limit=limit, **details)
         # Alternating L03/L08 failures must not restart the recovery budget.
-        if self.last_goal_dispatch is not None:
-            self.last_skip.update(control_gap_ms=(time.monotonic() - self.last_goal_dispatch) * 1000,
-                                  control_gap_limit_ms=_LIVE_FRAME_AGE_NS / 1e6)
-        if streak >= limit or self.last_skip.get('control_gap_ms', 0) >= _LIVE_FRAME_AGE_NS / 1e6:
+        if self.last_goal_dispatch is None and self.actuation.active:
+            self.stop_actuation()
+            raise self._timing_failure(stage, '활성화 이후 유효한 목표 전송 시각을 확인할 수 없습니다')
+        if streak >= limit or self.last_skip.get('remaining_control_ms') == 0:
             self.report['failure_diagnostic'] = self.last_skip
             self.stop_actuation()
             raise TimeoutError(self._diagnostic_message(str(error), self.last_skip)) from error
@@ -856,8 +884,7 @@ class _LiveSession:
                 if not may_resample:
                     raise
                 now = time.monotonic()
-                if now >= deadline or (not self.execute and error.diagnostic['reason'] == 'skew'
-                                       and error.diagnostic['signed_skew_ms'] > 0):
+                if now >= deadline:
                     raise self._timing_failure('L03', str(error), started, _LIVE_FRAME_AGE_NS / 1e6,
                                                **error.diagnostic) from error
                 retry = error
@@ -968,16 +995,20 @@ class _LiveSession:
         predict = partial(
             infer, self.policy, self.pre, self.post, batch, contract=self.contract, timing=self.timing_span
         )
-        if self.execute:
+        try:
             action = self._await_action(predict, inference_start, row)
-            self.inference_streak = 0
-            if time.monotonic() - inference_start > .1:
-                self.report['slow_inferences'] = self.report.get('slow_inferences', 0) + 1
-        else:
-            action = predict()[0]
+        except TimeoutError as error:
+            if isinstance(error, _LateInference) or self.report.get('failure_diagnostic', {}).get('stage') in ('L06', 'L08'):
+                self.report['inference_discards'] += 1
+                self.report['slow_inferences'] += int(time.monotonic() - inference_start >= _INFERENCE_WARNING_S)
+            raise
+        self.inference_streak = 0
+        elapsed = time.monotonic() - inference_start
+        self.report['slow_inferences'] += int(elapsed >= _INFERENCE_WARNING_S)
+        self.timing_span.record_ms('policy_input_to_action', elapsed * 1000)
         row.update(
             policy_action_model_rad=action.tolist(),
-            inference_s=time.monotonic() - inference_start,
+            inference_s=elapsed,
             observation_latency_s=(time.monotonic_ns() - row['timestamp_ns']) / 1e9,
             policy_queue_depth=action_queue_depth(self.policy),
         )
@@ -991,6 +1022,11 @@ class _LiveSession:
                 self._dispatch_goal(row)
             except PolicyFeedbackExpired as error:
                 expired = error
+            except (TimeoutError, _RoundEnd, _PolicyCancelled, DeviceError):
+                if self.recording is not None and row['command_sent']:
+                    self.recording.offer_policy_rgb(pixels)
+                    self.recording.add(row, rgb)
+                raise
             except ActivationUnstable as error:
                 self.activation_attempts += 1
                 if self.activation_wait is None:
@@ -998,6 +1034,7 @@ class _LiveSession:
                 if self.activation_attempts >= 3 or time.monotonic() - self.activation_wait >= .2:
                     raise self._timing_failure('L11', str(error), self.activation_wait, 200) from error
                 self.report['activation_retry'] = str(error)
+                self.report['activation_retries'] = self.report.get('activation_retries', 0) + 1
                 from ..learning.policy import reset_inference
                 reset_inference(self.policy, self.pre, self.post)
                 row['policy_queue_depth'] = 0
@@ -1033,7 +1070,8 @@ class _LiveSession:
         self.timing_span.finish()
 
     def _await_action(self, predict, inference_start, row):
-        inference_deadline = inference_start + self.inference_limit
+        # Observing has a session deadline and cancellation, but no motor deadline.
+        inference_deadline = inference_start + self.inference_limit if self.execute else None
 
         def expired(stage, message):
             details = self._packet_diagnostic(row, time.monotonic_ns())
@@ -1041,7 +1079,7 @@ class _LiveSession:
             return _LateInference(stage, message, details)
 
         self.check_deadline()
-        if time.monotonic() >= inference_deadline:
+        if self.execute and time.monotonic() >= inference_deadline:
             raise expired('L05', 'Policy preprocessing deadline exceeded')
         pending = self.pending_inference = self.inference_worker.submit(predict)
         # Drain a late call before reset. This never extends action validity.
@@ -1050,7 +1088,7 @@ class _LiveSession:
             drain_deadline = min(drain_deadline, self.last_goal_dispatch + _LIVE_FRAME_AGE_NS / 1e9)
         while not pending.done():
             self.check_deadline()
-            if time.monotonic() >= drain_deadline:
+            if self.execute and time.monotonic() >= drain_deadline:
                 raise self._timing_failure('L06', 'Policy inference deadline exceeded', inference_start,
                                            self.inference_limit * 1000, **self._packet_diagnostic(row, time.monotonic_ns()))
             time.sleep(.003)
@@ -1059,7 +1097,7 @@ class _LiveSession:
         action = np.asarray(pending.result()[0])
         if action.shape != (6,) or action.dtype.kind not in 'fiu' or not np.isfinite(action).all():
             raise ValueError('Nonfinite or invalid six-axis Policy action')
-        if time.monotonic() >= inference_deadline:
+        if self.execute and time.monotonic() >= inference_deadline:
             raise expired('L06', 'Policy inference deadline exceeded')
         return action
 
@@ -1085,15 +1123,25 @@ class _LiveSession:
         if type(command_end) is not int:
             raise ValueError('Invalid Follower command feedback timestamp')
         dispatch_started = None
+        holding = not self.actuation.active
 
-        def guard():
+        def confirmed(started, goal):
+            self.last_goal_dispatch = started
+            self.holds += int(holding)
+            self.policy_actions += int(not holding)
+            self.activation_wait = None
+            self.benchmark.command_dispatched()
+            row.update(command_kind='initial_hold' if holding else 'policy',
+                       command_feedback_model_rad=command_q.tolist(), command_feedback_interval=command_feedback,
+                       encoded_follower_target_rad=goal.tolist(), command_sent=True, command_applied='unverified')
+            self.report.update(arm_commands=self.report['arm_commands'] + 1, command_sent=True)
+
+        def check_freshness():
             nonlocal dispatch_started
             self.check_deadline()
             now = time.monotonic_ns()
             if self.activation_wait is not None and not self.actuation.active and time.monotonic() - self.activation_wait >= .2:
                 raise self._timing_failure('L11', '활성화 전 안정 자세 확인 기한 초과', self.activation_wait, 200)
-            if self.last_goal_dispatch is not None and time.monotonic() - self.last_goal_dispatch >= _LIVE_FRAME_AGE_NS / 1e9:
-                raise self._timing_failure('L08', '마지막 유효 제어 이후 복구 기한 초과', self.last_goal_dispatch, 200)
             ages = {'command_joint': now - command_end, 'policy_joint': now - row['timestamp_ns']}
             ages.update({name: now - camera['timestamp_ns'] for name, camera in row['camera_timing'].items()})
             expired = next((name for name, age in ages.items()
@@ -1111,24 +1159,28 @@ class _LiveSession:
                                             diagnostic)
             dispatch_started = time.monotonic()
 
+        def guard():
+            # A verified hold precedes torque enable. Count it once at activation,
+            # or when a guard interrupts activation before the torque write.
+            hold = self.actuation.activation_hold if holding and not row['command_sent'] else None
+            if hold and self.actuation.active:
+                confirmed(*hold)
+            try:
+                check_freshness()
+            except (_PolicyCancelled, _RoundEnd, TimeoutError) as error:
+                if hold and self.actuation.activation_pending:
+                    confirmed(*hold)
+                    if isinstance(error, PolicyFeedbackExpired):
+                        # Never retry a partially activated bus. PolicyActuation.send stops on this error.
+                        raise self._timing_failure('L08', '홀드 확인 후 활성화 중 관측 만료 · 재시도 중단',
+                                                   hold[0], error.diagnostic['limit_ms'], **error.diagnostic) from error
+                raise
+
         with self.timing_span.measure('command_delivery'):
             guard()
-            holding = not self.actuation.active
             goal = self.actuation.send(target, command_q, guard)
-        row['command_kind'] = 'initial_hold' if holding else 'policy'
-        self.holds += int(holding)
-        self.policy_actions += int(not holding)
-        self.activation_wait = None
-        self.last_goal_dispatch = dispatch_started
-        self.benchmark.command_dispatched()
-        row.update(
-            command_feedback_model_rad=command_q.tolist(),
-            command_feedback_interval=command_feedback,
-            encoded_follower_target_rad=goal.tolist(),
-            command_sent=True,
-            command_applied='unverified',
-        )
-        self.report.update(arm_commands=self.report['arm_commands'] + 1, command_sent=True)
+        if not holding:
+            confirmed(dispatch_started, goal)
 
     def finish(self):
         stop_result = self.stop_actuation()
@@ -1143,6 +1195,9 @@ class _LiveSession:
 
     def update_report(self):
         elapsed = time.monotonic() - self.started
+        if self.execute:
+            self.report['execution_outcome'] = (
+                'policy_actions_sent' if self.policy_actions > self.round_start_actions else 'no_policy_action')
         self.report.update(
             frames=len(self.rows),
             observations=self.rows,
@@ -1243,7 +1298,7 @@ class _LiveSession:
 
     def record_failure(self, error):
         self.stop_actuation()
-        if getattr(error, 'effect', None) == 'unknown':
+        if getattr(error, 'effect', None) == 'unknown' or getattr(self.actuation, 'activation_pending', False):
             self.report['command_effect'] = 'unknown'
         self.report.update(
             status='FAILED',
@@ -1262,6 +1317,8 @@ class _LiveSession:
         if self.recording is None and not self.base:
             getattr(self.events, 'check_ownership', lambda: None)()
             self.plan.output_path.mkdir()
+            # A failure before recorder construction still owns this newly created directory.
+            getattr(self.events, 'check_ownership', lambda: None)()
         self._save_report()
 
     def _result(self, status):
@@ -1282,12 +1339,18 @@ class _LiveSession:
 
     def _benchmark_summary(self):
         result = self.benchmark.summary()
+        result.update(inference_warning_ms=_INFERENCE_WARNING_S * 1000,
+                      inference_deadline_ms=self.inference_limit * 1000 if self.execute else None,
+                      slow_inferences=self.report['slow_inferences'],
+                      inference_discards=self.report['inference_discards'])
         if self.execute:
             result.update(warmup=self.warmup,
                           skipped_ticks=dict(total=sum(self.skip_counts.values()), by_reason=dict(self.skip_counts),
                                              round_by_reason=dict(self.round_skips), last=self.last_skip),
                           stop_diagnostic=self.report.get('stop_diagnostic'),
                           failure_diagnostic=self.report.get('failure_diagnostic'))
+        else:
+            result['drive_checks_not_run'] = self.report['drive_checks_not_run']
         return result
 
     def _report_benchmark(self):
@@ -1326,6 +1389,7 @@ class _LiveSession:
         )
 
     def close(self):
+        devices_closed = False
         try:
             try:
                 if self.actuation is not None and not self.actuation.stopped:
@@ -1333,6 +1397,7 @@ class _LiveSession:
             finally:
                 with cleanup_step():
                     close_devices({'device': self.device, **self.cameras})
+                    devices_closed = True
         finally:
             try:
                 if self.recording is not None and not self.recording.finalized:
@@ -1343,6 +1408,7 @@ class _LiveSession:
                 inference_finished = self.inference_worker is None or self.inference_worker.close()
                 if inference_finished and self.policy is not None:
                     self.policy.reset()
+        return devices_closed and inference_finished
 
 
 def gripper_trial(
@@ -1523,7 +1589,7 @@ def gripper_trial(
                         report['command_sent'] = True
                         approved = True
                         if recording is not None:
-                            observation_row['command_sent'] = True
+                            observation_row.update(command_sent=True, command_kind='gripper')
                 ack = {'command_id': command['command_id'], 'status': 'completed' if ok else 'rejected'}
                 if not ok:
                     ack['reason'] = (

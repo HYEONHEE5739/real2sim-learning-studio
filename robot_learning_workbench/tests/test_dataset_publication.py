@@ -1562,6 +1562,92 @@ def test_execute_promotion_only_trims_unsent_edges():
         validate_training_targets([[0]*6], lambda row: row[:4])
 
 
+@pytest.mark.parametrize('kinds, expected', [
+    (['initial_hold'], None),
+    (['initial_hold', 'policy', 'policy'], (1, 3)),
+    (['policy', 'policy'], (0, 2)),
+    (['initial_hold', 'policy', 'none', 'policy'], None),
+    (['initial_hold', 'policy', 'initial_hold', 'policy'], None),
+])
+def test_execute_promotes_only_contiguous_policy_frames(tmp_path, kinds, expected):
+    import pyarrow.parquet as pq
+    from lerobot.datasets.lerobot_dataset import LeRobotDataset
+    from robot_learning_workbench.data.real_evaluation import RealEvaluationRecording
+    from robot_learning_workbench.data.recording import policy_joint_contract
+
+    source = tmp_path / 'real-eval'
+    views = ('side', 'wrist')
+    contract = dict(policy_joint_contract(), control_hz=30, cameras={view: {'shape': [480, 640, 3]} for view in views})
+    record = RealEvaluationRecording(SimpleNamespace(output_path=source,
+        effective_settings={'execution': {'task_instruction': 'Pick up the cube'}}))
+    record.real_to_sim = lambda q: q + .25
+    try:
+        for i, kind in enumerate(kinds):
+            sent = kind != 'none'
+            rgb = {view: np.full((480, 640, 3), 40 * i + offset, np.uint8) for offset, view in enumerate(views)}
+            record.offer_policy_rgb(rgb)
+            record.add(dict(timestamp_ns=i * 33_333_333, q_measured=[0.] * 6,
+                            policy_action_model_rad=[9.] * 6, policy_observation_model_rad=[i + .5] * 6,
+                            command_sent=sent, command_kind=kind,
+                            encoded_follower_target_rad=[i + .125] * 6 if sent else None), {})
+        record.save(dict(mode='execute', status='EXECUTION_COMPLETED', command_sent=True,
+                         policy={'control_contract': contract}))
+    finally:
+        record.close()
+    catalog = n.load_catalog(source)
+    ep, = catalog.episodes
+    assert n.read_array(ep, 'obs/events/command_sent').tolist() == [kind != 'none' for kind in kinds]
+    choices = c.real_eval_export_candidates(source)
+    row, = choices['episodes']
+    assert row['frame_range'] == expected
+    codes = catalog.execution['recording']['command_kinds']
+    assert n.read_array(ep, 'obs/events/command_kind').tolist() == [codes[kind] for kind in kinds]
+    output = tmp_path / 'dataset'
+
+    def export():
+        return l.export_real_eval_episodes(source, output, episode_ids=[ep.episode_id],
+                                           expected_identity=choices['identity'], expected_label_version=0)
+
+    if expected is None:
+        assert 'policy' in row['reason']
+        with pytest.raises(ValueError, match='ineligible'):
+            export()
+        assert not output.exists()
+        return
+
+    indices = list(range(*expected))
+    assert row['reason'] is None
+    signals = [[[i + offset] * 6 for offset in (.5, .125, .375)] for i in indices]
+    assert ep.metadata['training_promotion']['signals_sha256'] == n.digest(signals)
+    export()
+    data = pq.read_table(next((output / 'data').rglob('*.parquet')))
+    assert data['source.frame_index'].to_pylist() == indices
+    assert data['source.timestamp'].to_pylist() == [i * 33_333_333 / 1e9 for i in indices]
+    assert data['action'].to_pylist() == [signal[2] for signal in signals]
+    assert data['observation.state'].to_pylist() == [signal[0] for signal in signals]
+    dataset = LeRobotDataset('workbench/native', root=output, video_backend='pyav')
+    assert len(dataset) == len(indices)
+    for frame, original in enumerate(indices):
+        for offset, view in enumerate(views):
+            image = dataset[frame]['observation.images.' + view]
+            assert (image.mul(255).round() == 40 * original + offset).all()
+
+    # The HDF5 payload can change without changing the catalog metadata.
+    import h5py
+    with h5py.File(ep.file, 'r+') as hdf5:
+        group = hdf5['data/' + ep.key]
+        if kinds[0] == 'initial_hold':
+            group['obs/events/command_kind'][0] = codes['policy']
+            failure = 'ineligible'
+        else:
+            group['obs/evaluation/sent_target_sim_rad'][0, 0] = 123.
+            failure = 'delivered target changed'
+    output = tmp_path / 'changed'
+    with pytest.raises(ValueError, match=failure):
+        export()
+    assert not output.exists()
+
+
 def test_deleted_parquet_is_reported_and_blocks_training_inspection(library, tmp_path):
     workspace, paths = library
     root = paths['lerobot']

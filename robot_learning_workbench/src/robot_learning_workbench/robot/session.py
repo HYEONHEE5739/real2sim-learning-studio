@@ -4,7 +4,7 @@ from collections import deque
 from .capture import Stability,observed_positions,snapshot_state
 from .devices import close_devices,DeviceError
 from .session_loop import (cleanup_step, close_capture_writer, finish_session,
-                           run_observation_loop, session_output, stop_session)
+                           run_observation_loop, session_commands, session_output, stop_session)
 from .supervised import Teleoperation
 from .teleop_loop import TeleoperationLoop,control_diagnostics
 from .snapshots import SnapshotStore,snapshot_writer,start_snapshot_writer,CaptureQueue
@@ -16,7 +16,9 @@ class HardwareSession:
     def __init__(self,plan,devices,cameras,bounds,*,events):
         self.plan=plan;self.devices=devices;self.cameras=cameras;self.events=events
         self.state='DISCONNECTED';self.terminal=False;self.closing=False;self.cancelled=False;self.finished=False;self.snapshots=[]
-        self.history=deque(maxlen=180);self.packets={};self.stability=Stability();self.last_heartbeat=time.monotonic_ns();self.capture_error='연결 후 안정된 관측을 기다립니다';self.seen=set()
+        self.history=deque(maxlen=180);self.packets={};self.stability=Stability();self.capture_error='연결 후 안정된 관측을 기다립니다';self.seen=set()
+        self.created_ns = time.monotonic_ns()
+        self.last_heartbeat = None
         opts = plan.effective_settings['execution']
         self.manual = opts.get('purpose') == 'manual'
         self.record_enabled = not self.manual and opts.get('record_control', True)
@@ -108,20 +110,8 @@ class HardwareSession:
         return not self.capture_error
 
     def dispatch(self,commands):
-        commands=list(commands)
-        for command in commands:
-            if command['kind']=='session_heartbeat':
-                t=command['payload']['timestamp_ns']
-                if 0<=time.monotonic_ns()-t<=1_000_000_000:
-                    self.last_heartbeat=max(self.last_heartbeat,t)
-                    if self.teleoperation:self.teleoperation.heartbeat(t)
-        commands=[c for c in commands if c['kind']!='session_heartbeat'];stops=[c for c in commands if c['kind']in('cancel','session_disconnect','session_finish','teleop_stop')]
-        if stops:
-            for c in commands:
-                if c not in stops:self.ack(c,'rejected','Stop/cancel takes precedence')
-            for c in stops:self.command(c)
-        else:
-            for c in commands:self.command(c)
+        for command in session_commands(self, commands):
+            self.command(command)
 
     def command(self,command):
         key=command['command_id']
@@ -154,6 +144,7 @@ class HardwareSession:
                 self.finished=kind=='session_finish';self.close()
             elif kind=='teleop_start':
                 if self.control is None:raise ValueError('Leader/Precision 구성이 필요합니다. Follower 관측과 Snapshot은 계속 사용할 수 있습니다.')
+                self.teleoperation.require_heartbeat()
                 if self.record_enabled and not hasattr(self,'recorder'):
                     from .telemetry import Recorder
                     self.recorder = Recorder(self.plan, self.devices['follower'])

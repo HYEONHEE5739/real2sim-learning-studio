@@ -222,11 +222,6 @@ def _validate_output_boundaries(doc, output, run_root):
 
 
 def _validate_resume_reservation(reservation, output):
-    from .results import verify_result_input
-    try:
-        verify_result_input(output)
-    except (ValueError, OSError, KeyError, TypeError, RuntimeError) as error:
-        _fail('INPUT_CHANGED', 'output', str(error))
     previous = Path(reservation['run_dir'])
     try:
         status = read_status(previous)
@@ -292,11 +287,18 @@ def start(request,*,run_root=None):
                 if os.path.lexists(reservation):
                     previous = _read(reservation)
                     _validate_resume_reservation(previous, output)
-                    info['output_generation'] = previous.get('output_generation')
+                    if 'output_reused' in previous:
+                        info['output_reused'] = previous['output_reused']
+                from .recipe_inputs import result_generation
+                try:
+                    info.update(result_generation(doc, 'append_dataset', output))
+                except RecipeError as error:
+                    _fail('INPUT_CHANGED', 'output', str(error))
             else:
                 check_new_output(output)
                 info['output_generation'] = run_id
-                if reservation.exists() or any(
+                info['output_reused'] = reservation.exists()
+                if info['output_reused'] or any(
                         os.path.lexists(output.with_name(output.name + suffix)) for suffix in (
                             '.staging', '.official.log', '.official-config.json', '.training-intent.json',
                             '.resume-input', '.hub.log', '.hub-result.json')):
@@ -385,6 +387,8 @@ def _execute(request,*,_runner,runtime):
         _fail('RUN_STATE_UNKNOWN', 'output', f'이 실행의 출력 예약이 아닙니다 · {output}')
     root_id, reservation_id = _path_identity(root), _path_identity(reservation)
     output_id = _path_identity(output) if output.exists() else None
+    new_output = output_id is None and owner.get('output_generation') == request.run_id
+    failure_closed = False
 
     def check_ownership():
         nonlocal output_id
@@ -407,6 +411,15 @@ def _execute(request,*,_runner,runtime):
             check_ownership()
             return _stage_event(root,state,event)
     events.check_ownership = check_ownership
+
+    def confirm_failed_output():
+        # Only the stage knows when its report, shutdown and cleanup all finished.
+        # Never adopt a directory first discovered while handling an exception.
+        nonlocal failure_closed
+        if started and new_output and output_id and request.request.expected_stage == 'real_evaluation':
+            check_ownership()
+            failure_closed = True
+    events.confirm_failed_output = confirm_failed_output
     def commands():
         with lock:
             check_ownership()
@@ -482,7 +495,18 @@ def _execute(request,*,_runner,runtime):
             if _path_identity(root) == root_id and (root / 'run.json').is_file():
                 final_progress = finish_progress(state, root)
                 _atomic(root/'result.json',_plain(result))
+                failure = {}
+                if failure_closed:
+                    from .results import seal_failed_report
+                    try:
+                        check_ownership()
+                        seal = seal_failed_report(output)
+                        check_ownership()
+                        failure.update(result_seal=seal, output_file_identity=output_id, failure_cleanup_confirmed=True)
+                    except (OSError, ValueError, TypeError, KeyError, RuntimeError) as seal_error:
+                        failure['result_seal_error'] = str(seal_error)
                 _status(root,'failed','terminal',error=error,output_refs=[],
+                        **failure,
                         **({'attempt_summary': final_progress} if final_progress else {}))
                 _append_event(root,state,'error',error)
                 _append_event(root,state,'status',{'status':'failed','phase':'terminal'})

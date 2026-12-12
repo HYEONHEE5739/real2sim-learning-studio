@@ -316,6 +316,12 @@ class SourceSettings(RecipeSettingsPanel):
                 if not Path(value).is_absolute() and target.resolve().parent != base:
                     self.update_choice('scene', str((base / value).resolve()))
                     data = self.editor.data()
+            base = self.editor.path.parent if self.editor.path else self.directory
+            self.bind_script_inputs(data, base)
+            if data.get('execution', {}).get('resume') and target.resolve().parent != base:
+                data['output']['directory'] = str((base/data['output']['directory']).resolve())
+            if data != self.editor.data():
+                self.editor.set_data(data)
             self.editor.save(target);self.sync_script(data)
             if self.yaml_dialog.isVisible():self.yaml_dialog.accept()
             self.apply_requested.emit(self.editor.path)

@@ -1062,6 +1062,21 @@ record.update(status='completed',phase='terminal',attempt_summary={'frames':3})
 page.poll()
 assert '관측 3 프레임' in page.state.text(),page.state.text()
 assert 'Episode' not in page.state.text()
+from robot_learning_workbench.ui.operations import execute
+hardware = dict(status='EXECUTION_COMPLETED', frames=1, control_ticks=1, holds=1,
+                command_sent=True, execution_outcome='no_policy_action', policy_actions=0,
+                slow_inferences=2, inference_discards=1,
+                inference_benchmark=dict(inference_deadline_ms=150,
+                    latency_ms=dict(policy_input_to_action=dict(p95=112.5))),
+                skipped_ticks=dict(last=dict(remaining_control_ms=62.)))
+def display(report):
+    (root/'hardware-report.json').write_text(json.dumps(report))
+    page.display_hardware_result(execute(dict(operation='hardware_result', arguments=dict(path=str(root)))))
+    return page.log.toPlainText()
+text = display(hardware)
+assert '정책 동작 없음' in text and '100ms 이상 2회' in text and '폐기 1회' in text, text
+assert '112.5ms' in text and '62.0ms' in text and '150ms' in text
+assert '구동 미검증' in display(dict(status='HARDWARE_READ_VERIFIED', drive_checks_not_run=['activation']))
 page.close()
 ''',tmp_path)
 
@@ -1117,4 +1132,100 @@ page = WorkflowPage('datagen','/no/worker','modules',parent)
 QFileDialog.getOpenFileName = lambda *args: ('', '')
 page.settings.choose_script()
 assert not page.settings.directory.exists()
+''', tmp_path)
+
+
+def test_pipeline_save_pins_inputs_and_reselection_is_explicit(tmp_path):
+    qt('''
+from pathlib import Path
+import sys, yaml
+from PyQt6.QtWidgets import QApplication, QComboBox, QFileDialog
+from robot_learning_workbench.ui.pipeline_settings import PipelineSettings
+from robot_learning_workbench.run import _atomic, output_reservation_path
+app = QApplication([])
+root = Path(sys.argv[1])
+dataset = root/'dataset/demo'
+(dataset/'meta').mkdir(parents=True)
+(dataset/'meta/info.json').write_text('{}')
+(dataset/'workbench.json').write_text('{"dataset_id":"first"}')
+policy = root/'policy/model'
+(policy/'pretrained_model').mkdir(parents=True)
+(policy/'pretrained_model/config.json').write_text('{"type":"act"}')
+(policy/'workbench-checkpoint.json').write_text('{"step":42}')
+source = root/'original.yaml'
+source.write_text(yaml.safe_dump(dict(schema_version=1, stage='offline_validation',
+    inputs={'dataset':'dataset/demo','policy':'policy/model/pretrained_model'},
+    execution={}, output={'directory':'eval'})))
+old = source.read_bytes()
+target = root/'saved.yaml'
+QFileDialog.getSaveFileName = lambda *args: (str(target), '')
+def publish(name):
+    journal = root/'dataset/.workbench-runs'/name
+    journal.mkdir(parents=True)
+    _atomic(journal/'run.json', dict(status='completed', phase='terminal', run_id=name))
+    _atomic(output_reservation_path(dataset), dict(run_dir=str(journal), run_id=name, output_generation=name,
+                                                   output_reused=name=='B'))
+publish('A')
+panel = PipelineSettings('offline_validation', sys.executable, root, QComboBox())
+panel.load_script(source)
+assert panel.save_and_apply() and source.read_bytes() == old
+pins = yaml.safe_load(target.read_bytes())['input_identities']
+assert pins['dataset']['generation'] == 'A' and pins['dataset']['dataset_id'] == 'first'
+assert len(pins['policy']['sha256']) == 64
+publish('B')
+reopened = PipelineSettings('offline_validation', sys.executable, root, QComboBox())
+reopened.load_script(source)
+assert not reopened.save_and_apply() and source.read_bytes() == old
+assert yaml.safe_load(target.read_bytes())['input_identities'] == pins
+QFileDialog.getExistingDirectory = lambda *args: str(dataset)
+reopened.choose_input('dataset')
+assert reopened.editor.data()['input_identities']['dataset']['generation'] == 'B'
+assert reopened.save_and_apply() and yaml.safe_load(target.read_bytes())['input_identities']['dataset']['generation'] == 'B'
+assert not any(n in sys.modules for n in ('torch','lerobot','mujoco','isaaclab'))
+''', tmp_path)
+
+
+def test_append_reselection_and_removing_unused_training_pins(tmp_path):
+    qt('''
+from pathlib import Path
+import sys, yaml
+from PyQt6.QtWidgets import QApplication, QComboBox, QFileDialog
+from robot_learning_workbench.ui.jobs import BackendJob
+from robot_learning_workbench.ui.pipeline_settings import PipelineSettings
+from robot_learning_workbench.ui.source_settings import SourceSettings
+from robot_learning_workbench.run import _atomic, output_reservation_path
+app = QApplication([])
+root = Path(sys.argv[1])
+BackendJob.start = lambda *a, **kw: None
+engine = QComboBox()
+engine.addItem('mujoco')
+panel = SourceSettings(sys.executable, root, engine)
+output = root/'source/demo'
+output.mkdir(parents=True)
+_atomic(output/'run.json', dict(kind='native_run', dataset_id='d', metadata_file='provenance.json.gz'))
+(output/'provenance.json.gz').write_bytes(b'fixture')
+journal = root/'source/.workbench-runs/B'
+journal.mkdir(parents=True)
+_atomic(journal/'run.json', dict(status='completed', phase='terminal', run_id='B'))
+_atomic(output_reservation_path(output), dict(run_dir=str(journal), run_id='B', output_generation='B', output_reused=True))
+doc = panel.editor.data()
+doc['execution']['resume'] = True
+doc['output']['directory'] = str(output)
+panel.editor.set_data(doc)
+target = root/'source.yaml'
+QFileDialog.getSaveFileName = lambda *a: (str(target), '')
+QFileDialog.getExistingDirectory = lambda *a: ''
+assert not panel.save_and_apply() and not target.exists()
+QFileDialog.getExistingDirectory = lambda *a: str(output)
+assert panel.save_and_apply()
+assert yaml.safe_load(target.read_bytes())['input_identities']['append_dataset']['generation'] == 'B'
+model = root/'weights'
+model.mkdir()
+_atomic(model/'config.json', dict(type='act'))
+train = PipelineSettings('train', sys.executable, root, engine)
+train.set_inputs({'policy':str(model)})
+assert 'policy' in train.editor.data()['input_identities']
+train.update(lambda data: data['inputs'].pop('policy'))
+train.set_inputs({'checkpoint':str(model)})
+assert set(train.editor.data()['input_identities']) == {'checkpoint'}
 ''', tmp_path)

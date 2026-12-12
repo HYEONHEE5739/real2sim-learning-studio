@@ -81,6 +81,27 @@ def seal_result(root):
     return dict(anchor=name, sha256=_hash(root/name), tree=_tree_hash(root))
 
 
+def seal_failed_report(root):
+    """Recovery evidence only. The stage has already closed its devices and writers."""
+    from .data.native import _inactive
+
+    with ExitStack() as locks:
+        report = _document(root/'hardware-report.json')
+        if report.get('status') != 'FAILED':
+            raise ValueError('실패 보고서가 확인되지 않았습니다.')
+        writer = root/'.writer.lock'
+        if os.path.lexists(writer):
+            if writer.is_symlink() or not writer.is_file():
+                raise ValueError('잘못된 기록 잠금')
+            locks.enter_context(_inactive(root))
+        if (root/'run.json').exists() and _document(root/'run.json').get('closed') is not True:
+            raise ValueError('Native 기록 종료를 확인할 수 없습니다.')
+        seal = seal_result(root)
+        if not seal:
+            raise ValueError('실패 결과의 원본을 확인할 수 없습니다.')
+        return seal
+
+
 def anchor_matches(path, seal):
     anchor = seal['anchor']
     file = Path(path)/anchor
@@ -136,7 +157,12 @@ def result_history(workspace):
                 row['state'] = '교체'
             else:
                 seal = data.get('result_seal')
-                row['state'] = '손상 또는 교체' if seal and not anchor_matches(root, seal) else '종료 · 참조 확인 필요'
+                if seal and not anchor_matches(root, seal):
+                    row['state'] = '손상 또는 교체'
+                elif data['status'] == 'failed':
+                    row['state'] = '실패 · 참조 확인 필요' if data.get('failure_cleanup_confirmed') else '실패 · 소유권 미확인'
+                else:
+                    row['state'] = '종료 · 참조 확인 필요'
         except _ERRORS:
             pass
         rows.append(row)
@@ -277,25 +303,61 @@ def _owner(root):
     return journal, item, marker['output_generation']
 
 
-def verify_result_input(path):
-    """Reject substituted managed outputs before binding a new recipe to them."""
+class SelectionRequired(ValueError):
+    """An old path alone no longer identifies the selected result."""
+
+
+def _reused_output(root, marker):
+    """An earlier marker may have been removed. Count generations, never append jobs."""
+    if marker.get('output_reused'):
+        return True
+    history = Path(marker['run_dir']).parent if marker else root.parent/'.workbench-runs'
+    generation = marker.get('output_generation')
+    generations = {generation} if generation else set()
+    for file in history.glob('*/worker_request.json'):
+        if file.parent.name in (marker.get('run_id'), generation):
+            continue
+        try:
+            request = _document(file)['request']
+            if Path(request['output_path']) != root:
+                continue
+            record = _document(file.parent/'run.json')
+            claim = _document(Path(record['claim_path']))
+            if claim.get('output_generation'):
+                generations.add(claim['output_generation'])
+                if len(generations) > 1:
+                    return True
+        except _ERRORS:
+            continue
+    return False
+
+
+def verify_result_input(path, *, allow_reused=False):
+    """Check the current owner and return the append-stable generation, when available."""
     path = Path(path)
     for root in (path, *path.parents):
-        if root.parent.name not in _GROUPS or not root.is_dir():
+        if not root.is_dir():
             continue
         marker = output_reservation_path(root)
-        if not marker.is_file():
+        owner = _document(marker) if os.path.lexists(marker) else {}
+        if not owner and not (root.parent/'.workbench-runs').is_dir():
             continue
-        journal = Path(_document(marker)['run_dir'])
+        if not allow_reused and _reused_output(root, owner):
+            raise SelectionRequired(f'같은 경로에 여러 세대의 실행 결과가 있습니다. 입력을 다시 선택하세요 · {root}')
+        if not owner:
+            continue  # History can establish ambiguity, never confer ownership.
+        journal = Path(owner['run_dir'])
         if not (journal/'run.json').is_file():
-            continue  # Unavailable journals cannot authorize moves. Use the input's own schema checks.
+            return owner.get('output_generation')  # The input's own schema checks still apply.
         record = _document(journal/'run.json')
+        if record.get('status') == 'failed' and record.get('stage') == 'real_evaluation':
+            raise ValueError(f'실패한 평가 결과를 실행 입력으로 사용할 수 없습니다 · {root}')
         if record.get('output_file_identity') and tuple(record['output_file_identity']) != _path_identity(root):
             raise ValueError(f'동일 경로의 결과 폴더가 교체되었습니다 · {root}')
         seal = record.get('result_seal')
         if seal and not anchor_matches(root, seal):
             raise ValueError(f'기록된 실행 결과의 메타데이터 SHA-256 불일치 · {root}')
-        break
+        return owner.get('output_generation')
 
 
 def inspect_result(workspace, path, *, run_id=None):
@@ -323,6 +385,8 @@ def inspect_result(workspace, path, *, run_id=None):
             return result
         if item['phase'] != 'terminal' or status.status not in ('completed', 'failed', 'cancelled'):
             return dict(result, state='진행 중')
+        if status.status == 'failed' and item.get('failure_cleanup_confirmed') is not True:
+            return dict(result, state='실패 · 소유권 또는 정리 완료 미확인')
         if item.get('attempt_summary', {}).get('saved') is False:
             return dict(result, state='미저장')
         stored = item.get('result_seal')
@@ -357,7 +421,8 @@ def inspect_result(workspace, path, *, run_id=None):
                     return dict(result, state='휴지통 검증 실패')
                 result.update(state='휴지통', can_restore=True)
             else:
-                result.update(state='정상', can_trash=not any(e['required'] for e in result['references']))
+                result.update(state='실패 · 정리 전용' if status.status == 'failed' else '정상',
+                              can_trash=not any(e['required'] for e in result['references']))
         result['token'] = _digest([result, stored, expected, item['status']])
     except _ERRORS as error:
         return dict(result, reason=str(error), can_trash=False, can_restore=False, can_reconnect=False)

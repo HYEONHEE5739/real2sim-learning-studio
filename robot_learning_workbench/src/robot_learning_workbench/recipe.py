@@ -73,6 +73,11 @@ class RecipeSpec:
     engine:str|None=None
     objects:Mapping=None
     functions:Mapping=None
+    input_identities:Mapping=None
+
+
+RESULT_INPUTS = frozenset({'policy', 'dataset', 'datasets', 'resume_dataset', 'source_dataset',
+                           'checkpoint', 'artifact', 'append_dataset'})
 
 
 @dataclass(frozen=True)
@@ -263,9 +268,17 @@ def _declaration(value,field,path):
     if not isinstance(value.get('params',{}),dict):_fail(field+'.params','expected parameter mapping',path)
 
 
+def result_input_paths(data):
+    """Include the existing output only when this Recipe consumes it as an append input."""
+    paths = {k:v for k,v in data['inputs'].items() if k in RESULT_INPUTS}
+    if STAGE_SPECS[data['stage']].append_counter and data['execution'].get('resume'):
+        paths['append_dataset'] = data['output']['directory']
+    return paths
+
+
 def _validate(data,path):
     required={'schema_version','stage','inputs','execution','output'}
-    _mapping(data,required|{'engine','objects','functions'},required,'recipe',path)
+    _mapping(data,required|{'engine','objects','functions','input_identities'},required,'recipe',path)
     if type(data['schema_version']) is not int or data['schema_version']!=1:_fail('schema_version','unsupported Schema',path,code='SCHEMA_UNSUPPORTED')
     stage=data['stage']
     if not isinstance(stage,str) or stage not in STAGE_SPECS:_fail('stage','unknown stage',path)
@@ -367,6 +380,19 @@ def _validate(data,path):
     if 'env_num' in data['execution'] and 'num_envs' in data['execution']:_fail('execution','Use env_num only, not two environment-count names',path)
     _mapping(data['output'],{'directory'}|({'repo_id'} if stage_spec.allows_output_repo else set()),{'directory'},'output',path)
     if any(not isinstance(v,str) or not v.strip() for v in data['output'].values()):_fail('output','nonempty paths/IDs required',path)
+    identities = data.get('input_identities', {})
+    paths = result_input_paths(data)
+    _mapping(identities, paths, set(), 'input_identities', path)
+    for key, identity in identities.items():
+        pins = identity if key == 'datasets' else [identity]
+        field = 'input_identities.' + key
+        if not isinstance(pins, list) or len(pins) != (len(paths[key]) if key == 'datasets' else 1):
+            _fail(field, 'one identity per input required', path)
+        for pin in pins:
+            _mapping(pin, {'generation', 'dataset_id', 'sha256'}, {'sha256'}, field, path)
+            if (not all(isinstance(v, str) and v for v in pin.values())
+                    or not re.fullmatch('[0-9a-f]{64}', pin['sha256'])):
+                _fail(field, 'invalid input identity', path)
     objects=data.get('objects',{})
     if stage_spec.allows_objects:
         if not isinstance(objects,dict):_fail('objects','explicit creation list required',path)
@@ -387,7 +413,7 @@ def _validate(data,path):
         else:_declaration(value,'functions.'+role,path)
     needed = stage_spec.decision_role
     if needed and needed not in functions:_fail('functions.'+needed,'explicit stage decision required',path)
-    return RecipeSpec(1,stage,_freeze(data['inputs']),_freeze(data['execution']),_freeze(data['output']),data.get('engine'),_freeze(objects),_freeze(functions))
+    return RecipeSpec(1,stage,_freeze(data['inputs']),_freeze(data['execution']),_freeze(data['output']),data.get('engine'),_freeze(objects),_freeze(functions),_freeze(identities))
 
 
 def read_recipe(path,*,expected_stage=None):
@@ -604,7 +630,7 @@ def _function_bindings(doc,scene,tasks,selected,engine):
 
 def prepare_recipe(doc,*,scene=None,tasks=None,inputs=None):
     from .data.native import load_catalog
-    from .recipe_inputs import resolve_recipe_inputs
+    from .recipe_inputs import resolve_recipe_inputs, result_generation
 
     spec, scene, dataset, resolved, documents = resolve_recipe_inputs(doc, scene, inputs or {})
     stage_spec = STAGE_SPECS[spec.stage]
@@ -642,7 +668,8 @@ def prepare_recipe(doc,*,scene=None,tasks=None,inputs=None):
     if appending:
         previous=load_catalog(output)
         if previous.kind!='native' or previous.execution.get('stage')!=spec.stage or previous.execution.get('engine')!=engine:_fail('output.directory','Matching native stage/engine required for append',doc.path,code='RESUME_INCOMPATIBLE')
-        resolved['append_dataset']=_freeze({'kind':'native_dataset','path':str(output),'identity':_plain(previous.identity)})
+        generation = result_generation(doc, 'append_dataset', output)
+        resolved['append_dataset']=_freeze({'kind':'native_dataset','path':str(output),'identity':_plain(previous.identity), **generation})
     elif output.exists():
         reason=f'출력 폴더가 이미 존재합니다: {output}. 새 경로를 선택하거나, 이전 실행이 끝난 뒤 결과 폴더를 이동·삭제하면 같은 이름으로 다시 실행할 수 있습니다.'
         index = 1
@@ -668,7 +695,7 @@ def prepare_recipe(doc,*,scene=None,tasks=None,inputs=None):
         used.update(Path(inspect.getsourcefile(tasks.validators[b.name])).resolve()for b in bindings.values()if b.name in tasks.validators)
         used.update(Path(inspect.getsourcefile(tasks.functions[b.name].params_type)).resolve()for b in bindings.values())
         source_files={name:digest for name,digest in tasks.source_sha256.items()if Path(name).resolve()in used}
-    code_names=['recipe.py','recipe_inputs.py','run.py','ipc.py','preview.py','cli.py']
+    code_names=['recipe.py','recipe_inputs.py','results.py','run.py','ipc.py','preview.py','cli.py']
     if spec.stage=='precision_session':code_names+=['robot/precision.py','robot/precision_storage.py','robot/calibration.py','robot/devices.py','robot/registration.py','robot/configuration.py','robot/teleoperation.py','robot/offline.py']
     if engine in ('mujoco','isaac') and stage_spec.native_mode == 'physics':
         code_names.extend(('engines/common.py', 'data/workflow_migration.py', 'data/_legacy_workflow_pins.py'))
@@ -796,6 +823,11 @@ def verify_prepared_inputs(prepared):
             if not Path(entry['path']).exists():
                 _fail('inputs.'+field, f'준비 이후 입력 경로 누락 · {entry["path"]}', code='INPUT_MISSING')
             try:
+                if field in RESULT_INPUTS:
+                    from .results import verify_result_input
+                    generation = verify_result_input(entry['path'], allow_reused='output_generation' in entry)
+                    if generation != entry.get('output_generation'):
+                        raise ValueError('실행 결과 세대가 변경되었습니다. 입력을 다시 선택하세요.')
                 if entry['kind']=='scene':load_scene(Path(entry['path']),expected=SceneIdentity(**entry['identity']),check_evidence=False)
                 elif entry['kind']=='native_dataset':
                     load_catalog(entry['path'],expected=DatasetIdentity(**entry['identity']))

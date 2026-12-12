@@ -1,5 +1,6 @@
 """One saved YAML buffer and compact input selectors for pipeline stages."""
 from pathlib import Path
+import json
 import yaml
 from PyQt6.QtCore import Qt,pyqtSignal,QProcess,QTimer
 from PyQt6.QtGui import QPalette
@@ -14,6 +15,7 @@ from .view import update_scene_revisions
 from .theme import RECIPE_PANEL_STYLE
 from ..recipe_editing import declared_scene_selection
 from ..recipe import STAGE_SPECS
+from ..recipe_inputs import bind_result_inputs
 
 
 SELECTORS = {
@@ -146,6 +148,13 @@ class RecipeSettingsPanel(QWidget):
         self.save_button = QPushButton('저장 및 적용')
         self.save_button.setObjectName('primaryAction')
         box.addWidget(self.save_button)
+
+    def bind_script_inputs(self, data, base):
+        def reselect(output):
+            value = QFileDialog.getExistingDirectory(self, '동일 경로가 변경되었습니다. 이어쓸 Dataset을 다시 선택하세요.',
+                                                     str(output.parent))
+            return bool(value and Path(value).resolve() == output)
+        bind_result_inputs(data, base, reselect_append=reselect)
 
     @staticmethod
     def _heading(box, title):
@@ -365,7 +374,9 @@ class PipelineSettings(RecipeSettingsPanel):
                 self.error.emit('YAML을 먼저 수정하세요: '+str(error))
 
     def set_inputs(self,values):
-        def edit(data):data.setdefault('inputs',{}).update(values)
+        def edit(data):
+            data.setdefault('inputs',{}).update(values)
+            bind_result_inputs(data, self.base(), selected=values)
         self.update(edit)
 
     def base(self):return self.editor.path.parent if self.editor.path else self.directory
@@ -629,6 +640,7 @@ class PipelineSettings(RecipeSettingsPanel):
                 def edit(data):
                     data.setdefault('inputs',{}).update(dataset=value,scene='');data['inputs'].pop('engine_config',None)
                     data['inputs'].pop('scene_revision',None)
+                    bind_result_inputs(data, self.base(), selected={'dataset'})
                 self.update(edit)
             elif key == 'scene':
                 row = next((row for row in self.scene_rows if row['scene'] == str(Path(value).resolve())), None)
@@ -764,6 +776,7 @@ class PipelineSettings(RecipeSettingsPanel):
             opts = data.get('execution', {})
             if self.stage in ('simulation_evaluation', 'real_evaluation') and isinstance(opts.get('task_instruction'), str) and not opts['task_instruction'].strip():
                 opts.pop('task_instruction')
+            self.bind_script_inputs(data, self.base())
             if path.parent != self.base() or pin or data != self.editor.data():
                 rebased = rebase_paths(data, self.base())
                 if rebased != self.editor.data():

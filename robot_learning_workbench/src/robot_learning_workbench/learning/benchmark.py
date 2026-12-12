@@ -56,12 +56,15 @@ class InferenceBenchmark:
             import torch
 
             peak = {str(index): torch.cuda.max_memory_allocated(index) / 1e6 for index in devices}
+        stages = self._stages
+        if any('policy_input_to_action' in sample for sample in samples):
+            stages = (*stages, 'policy_input_to_action')
         return dict(schema_version=1, policy_devices=self.policy_devices, sample_window=self._samples.maxlen, control_hz=30, control_deadline_ms=deadline_ms,
                     control_cycles=len(cycle_ms), control_deadline_misses=sum(v > deadline_ms for v in cycle_ms),
                     command_period_ms=_summary(gaps), command_period_misses=sum(v > deadline_ms for v in gaps),
                     cycle_scope='active camera/observation through command or inference return',
                     latency_ms={name: _summary([sample[name] for sample in samples if name in sample])
-                                for name in (*self._stages, 'control_cycle')},
+                                for name in (*stages, 'control_cycle')},
                     peak_vram_mb=max(peak.values(), default=None), peak_vram_mb_by_cuda_device=peak,
                     vram_scope='process PyTorch allocations; excludes external graphics and PhysX allocations')
 

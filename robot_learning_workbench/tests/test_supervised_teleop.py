@@ -181,7 +181,7 @@ def test_started_leader_motion_reaches_follower_and_native_sim_then_four_image_c
     try:
         s.connect();until(lambda:s.state=='OBSERVING')
         assert not s.teleoperation.active
-        s.dispatch([{'kind':'teleop_start','command_id':'start','payload':{}}]);assert s.teleoperation.active
+        s.dispatch([{'kind':'teleop_start','command_id':'start','payload':{}}, ui_heartbeat()]);assert s.teleoperation.active
         q=dict(zip(JOINTS,s.history[-1]['q_measured']));q['shoulder_pan']+=.03
         leader=devices['leader'];native=leader.precision_mapper.urdf_to_calibrated(q)
         changed={n:round(raw_from_native(native[n],leader.motor_specs[n]))for n in JOINTS};read=leader.bus.sync_read
@@ -232,7 +232,7 @@ def test_capture_can_start_and_follow_leader(tmp_path):
     path,_,data=session_recipe(tmp_path);data['inputs']['source_robot_model']=str(OLD);data['execution']={'device_source':'memory'};path.write_text(yaml.safe_dump(data))
     plan=prepare_recipe(read_recipe(path));devices,cameras,bounds=construct(plan);s=HardwareSession(plan,devices,cameras,bounds,events=lambda e:None)
     try:
-        s.connect();s.command({'kind':'teleop_start','command_id':'start','payload':{}});assert s.teleoperation.active
+        s.connect();s.dispatch([ui_heartbeat(), {'kind':'teleop_start','command_id':'start','payload':{}}]);assert s.teleoperation.active
         s.read_observation();before=s.history[-1]['q_measured'][0];target=dict(zip(JOINTS,s.history[-1]['q_measured']));target['shoulder_pan']+=.03
         l=devices['leader'];native=l.precision_mapper.urdf_to_calibrated(target);raw={n:round(raw_from_native(native[n],l.motor_specs[n]))for n in JOINTS};read=l.bus.sync_read
         l.bus.sync_read=lambda name,**kw:raw.copy()if name=='Present_Position'else read(name,**kw)
@@ -288,7 +288,142 @@ def supervised_session_controller(tmp_path):
     from robot_learning_workbench.robot.supervised import Teleoperation
     l,f,lt,ft,registers=devices(tmp_path)
     control=Teleoperation(l,f,model_bounds={n:e['limits']for n,e in f.profile['joints'].items()},session_id='session')
+    control.heartbeat(time.monotonic_ns())
     return control,l,f,lt,ft,registers
+
+
+def ui_heartbeat(timestamp_ns=None):
+    return dict(kind='session_heartbeat', command_id='liveness',
+                payload={'timestamp_ns': time.monotonic_ns() if timestamp_ns is None else timestamp_ns})
+
+
+@pytest.fixture(params=['manual', 'capture', 'paired'])
+def supervised_worker(request, tmp_path, monkeypatch):
+    from real2sim_builder.project import Project
+    from test_calibration_contract import CURRENT
+
+    now = [10_000_000_000]
+    monkeypatch.setattr(time, 'monotonic_ns', lambda: now[0])
+    leader, follower, lt, ft, registers = devices(tmp_path)
+    pair = {'leader': leader, 'follower': follower}
+    bounds = {name: entry['limits'] for name, entry in follower.profile['joints'].items()}
+    execution = dict(device_source='memory', purpose=request.param, record_control=False)
+    plan = SimpleNamespace(output_path=tmp_path/'session', effective_settings={'execution': execution},
+                           resolved_inputs={'project': {'root': Project.create(tmp_path/'projects', 'Test').root},
+                                            'robot_model': {'path': CURRENT}})
+    cameras = {} if request.param == 'manual' else {
+        key: SimpleNamespace(nearest=lambda **_: {'read_end': {'monotonic_ns': now[0]}}, close=lambda: None)
+        for key in ('side', 'wrist')}
+    events = []
+    session = (RealSimSession(plan, pair, cameras, events=events.append) if request.param == 'paired'
+               else HardwareSession(plan, pair, cameras, bounds, events=events.append))
+    session.state = 'OBSERVING'
+    try:
+        yield session, now, events, lt, ft, registers
+    finally:
+        session.close()
+
+
+@pytest.mark.parametrize('age', [None, 3_100_000_000, -1])
+def test_session_start_requires_real_ui_heartbeat(supervised_worker, age):
+    session, now, events, lt, ft, _ = supervised_worker
+    batch = [dict(kind='teleop_start', command_id='start', payload={})]
+    if age is not None:
+        batch.append(ui_heartbeat(now[0] - age))
+    session.dispatch(batch)
+    assert [e for e in lt + ft if e in ('write_Goal_Position', 'write_Torque_Enable', 'send')] == []
+    assert not session.teleoperation.active
+    ack, = [e['payload'] for e in events if e['kind'] == 'command_ack']
+    assert ack['status'] == 'rejected' and 'heartbeat' in ack['reason']
+
+
+def test_delayed_ipc_start_is_rejected_before_lost_ui_disconnect(supervised_worker, tmp_path):
+    from robot_learning_workbench import ipc, run
+    from robot_learning_workbench.robot.session_loop import run_observation_loop
+
+    session, now, _, lt, ft, _ = supervised_worker
+    stage = 'paired_session' if isinstance(session, RealSimSession) else 'capture_session'
+    root = tmp_path/'delayed-start'
+    root.mkdir()
+    (root/'commands').mkdir()
+    (root/'acks').mkdir()
+    ipc._atomic(root/'run.json', dict(request_id='req', stage=stage, status='running', phase='running'))
+    handle = run.RunHandle(root.name, 'req', root)
+    state = dict(seq=0, seen_commands=set(), command_seq=0, context={})
+    session.events = lambda event: run._stage_event(root, state, event)
+    command = dict(kind='teleop_start', command_id='start', payload={})
+    run.touch_session(handle, now[0])
+    assert run.send_command(handle, command).status == 'queued'
+    now[0] += 3_100_000_000
+    with pytest.raises(DeviceError, match='UI heartbeat lost'):
+        run_observation_loop(session, lambda: run._poll_commands(root, state, stage),
+                             heartbeat_stage=stage, heartbeat_message='UI heartbeat lost')
+    assert run.send_command(handle, command).status == 'rejected'
+    assert [e for e in lt + ft if e in ('write_Goal_Position', 'write_Torque_Enable', 'send')] == []
+
+
+@pytest.mark.parametrize('heartbeat_first', [False, True])
+def test_batch_heartbeat_authorizes_start_but_expires_before_restart(supervised_worker, heartbeat_first):
+    session, now, events, lt, ft, registers = supervised_worker
+    stamp = now[0] - 500_000_000
+    batch = [dict(kind='teleop_start', command_id='first', payload={}), ui_heartbeat(stamp)]
+    session.dispatch(batch[::-1] if heartbeat_first else batch)
+    assert session.teleoperation.active
+    assert ft.count('write_Goal_Position') == ft.count('write_Torque_Enable') == 1
+    session.dispatch([dict(kind='teleop_stop', command_id='stop', payload={})])
+    registers['Torque_Enable'].update(dict.fromkeys(JOINTS, 0))
+    lt.clear()
+    ft.clear()
+    now[0] += 1_100_000_000
+    session.dispatch([dict(kind='teleop_start', command_id='again', payload={}), ui_heartbeat(stamp)])
+    assert [e for e in lt + ft if e in ('write_Goal_Position', 'write_Torque_Enable', 'send')] == []
+    assert not session.teleoperation.active and session.teleoperation.last_heartbeat_ns == stamp
+    assert [e['payload']['status'] for e in events if e['kind'] == 'command_ack'] == [
+        'completed', 'completed', 'rejected']
+    session.dispatch([dict(kind='teleop_start', command_id='fresh', payload={}), ui_heartbeat()])
+    assert session.teleoperation.active
+    assert ft.count('write_Goal_Position') == ft.count('write_Torque_Enable') == 1
+
+
+@pytest.mark.parametrize('kind', ['teleop_stop', 'cancel'])
+def test_session_stop_precedes_start_rejection(supervised_worker, kind):
+    session, now, events, lt, ft, _ = supervised_worker
+    session.dispatch([dict(kind='teleop_start', command_id='first', payload={}),
+                      dict(kind=kind, command_id='stop', payload={}), ui_heartbeat()])
+    assert [e for e in lt + ft if e in ('write_Goal_Position', 'write_Torque_Enable', 'send')] == []
+    assert not session.teleoperation.active and session.control.stopped.is_set()
+    assert [(e['payload']['command_id'], e['payload']['status']) for e in events
+            if e['kind'] == 'command_ack'] == [('stop', 'completed'), ('first', 'rejected')]
+
+
+@pytest.mark.parametrize('boundary', ['leader', 'goal', 'torque'])
+def test_heartbeat_expiry_during_activation_blocks_next_write(supervised_worker, monkeypatch, boundary):
+    session, now, events, lt, ft, _ = supervised_worker
+    control = session.teleoperation
+    if boundary == 'leader':
+        read = control.leader.bus.sync_read
+        monkeypatch.setattr(control.leader.bus, 'sync_read',
+                            lambda name, **kw: dict.fromkeys(JOINTS, 1) if name == 'Torque_Enable' else read(name, **kw))
+    view = control.check_view
+    calls = []
+
+    def delayed_view():
+        calls.append(1)
+        if len(calls) == 1:
+            now[0] += 480_000_000 if boundary == 'torque' else 510_000_000
+        elif len(calls) == 3:
+            now[0] += 40_000_000
+        view()
+
+    monkeypatch.setattr(control, 'check_view', delayed_view)
+    session.dispatch([dict(kind='teleop_start', command_id='start', payload={}),
+                      ui_heartbeat(now[0] - 1_000_000_000)])
+    assert [e for e in lt + ft if e in ('write_Goal_Position', 'write_Torque_Enable', 'send')] == (
+        ['write_Goal_Position'] if boundary == 'torque' else [])
+    assert not control.active
+    ack, = [e['payload'] for e in events if e['kind'] == 'command_ack']
+    assert ack['status'] == 'rejected' and 'heartbeat' in ack['reason']
+
 
 def move_leader_pan(leader, delta_rad):
     native, _ = leader.read()
@@ -411,7 +546,7 @@ def test_delayed_sdk_send_blocks_subsequent_goals_even_after_fresh_heartbeat(tmp
         with pytest.raises(Exception,match='deadline|delay'):c.tick()
         assert not c.active
         assert c.last_attempt['effect']=='unknown'and c.last_attempt['command_sent']=='unknown'and len(c.last_attempt['target_payload_rad'])==6
-        c.heartbeat()
+        c.heartbeat(time.monotonic_ns())
         with pytest.raises(Exception,match='start command'):c.tick()
         assert ft.count('send')==1
     finally:l.close();f.close()
@@ -746,7 +881,7 @@ def test_capture_failure_reports_unconfirmed_stop_and_enters_observation(session
 def test_capture_observation_delay_does_not_suspend_approved_leader_control(tmp_path):
     path,_,data=session_recipe(tmp_path);data['inputs']['source_robot_model']=str(OLD);path.write_text(yaml.safe_dump(data));plan=prepare_recipe(read_recipe(path));devices,cameras,bounds=construct(plan);s=HardwareSession(plan,devices,cameras,bounds,events=lambda e:None)
     try:
-        s.connect();s.command({'kind':'teleop_start','command_id':'start','payload':{}});assert s.teleoperation.active
+        s.connect();s.dispatch([ui_heartbeat(), {'kind':'teleop_start','command_id':'start','payload':{}}]);assert s.teleoperation.active
         follower=devices['follower'];native,_=follower.read();before=follower.precision_mapper.calibrated_to_urdf(native);target=before.copy();target['shoulder_pan']+=.03
         leader=devices['leader'];native=leader.precision_mapper.urdf_to_calibrated(target);raw={n:round(raw_from_native(native[n],leader.motor_specs[n]))for n in JOINTS};read=leader.bus.sync_read
         leader.bus.sync_read=lambda name,**kw:raw.copy()if name=='Present_Position'else read(name,**kw)

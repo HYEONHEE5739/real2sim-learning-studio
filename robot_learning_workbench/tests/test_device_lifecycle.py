@@ -98,6 +98,76 @@ def test_unrelated_device_inventory_latency_cannot_stall_an_active_control_cycle
 
 # Device registration
 
+def test_direct_sight_first_save_and_resave_require_calibration_before_use(tmp_path):
+    from real2sim_builder.files import read
+    from robot_learning_workbench.ui.session_operations import execute
+
+    choices = dict(robot='so101', direct_sight=True,
+                   leader=dict(serial='l', path='/memory/leader'), follower=dict(serial='f', path='/memory/follower'))
+    arguments = dict(workspace=str(tmp_path), name='direct', choices=choices)
+    path = Path(execute('session_device_configure', arguments)['path'])
+    data = read(path)
+    assert data['stage'] == 'capture_session'
+    assert data['execution'] == dict(device_source='hardware', purpose='manual', direct_sight=True, record_control=False)
+    assert set(data['inputs']) == {'device_profile', 'leader_device_profile'}
+    assert not (path.parent/'cameras.json').exists()
+    for spec in data['inputs'].values():
+        assert not Path(read(spec)['calibration_path']).exists()
+    before = path.read_bytes()
+    assert execute('session_device_configure', dict(arguments, existing=str(path)))['path'] == str(path)
+    assert path.read_bytes() == before
+    with pytest.raises(ValueError, match='calibration_profile.*leader_calibration_profile.*robot_model'):
+        registration.activate_device_configuration(tmp_path, path)
+    with pytest.raises(ValueError, match='Leader'):
+        registration.configure_selected(tmp_path, 'invalid', dict(choices, robot='cameras'))
+    for pair in [(None, None), ('side', None), ('same', 'same')]:
+        with pytest.raises(ValueError, match='Side/Wrist'):
+            registration.configure_selected(tmp_path, 'invalid', dict(choices, direct_sight=False,
+                                                                        side=pair[0], wrist=pair[1]))
+    assert not (tmp_path/'devices/invalid').exists()
+
+
+def test_direct_sight_switch_restores_camera_inputs_without_replacing_robot_files(tmp_path):
+    from real2sim_builder.files import read, write
+    from robot_learning_workbench.recipe import prepare_recipe, read_recipe
+    from test_calibration_contract import OLD
+    from test_runner_protocol import session_recipe
+
+    _, _, data = session_recipe(tmp_path)
+    inputs = data['inputs']
+    inputs.pop('project')
+    inputs.pop('camera_config')
+    inputs['source_robot_model'] = str(OLD)
+    data['execution'].update(purpose='manual', direct_sight=True, record_control=False)
+    choices = dict(robot='so101', side='/memory/side', wrist='/memory/wrist')
+    for role, key in [('leader', 'leader_device_profile'), ('follower', 'device_profile')]:
+        spec = read(inputs[key])
+        spec['usb_identity'] = {'serial': role}
+        write(inputs[key], spec)
+        choices[role] = dict(serial=role, path=spec['sdk']['port'])
+    saved = registration.save_configuration(tmp_path, 'direct', data)
+    assert registration.activate_device_configuration(tmp_path, saved) == saved
+    assert 'camera_config' not in prepare_recipe(read_recipe(saved)).resolved_inputs
+    protected = {Path(path): Path(path).read_bytes() for path in inputs.values()}
+    camera = registration.configure_selected(tmp_path, saved.parent.name, choices, existing=saved)
+    assert camera == saved
+    assert registration.validate_device_configuration(tmp_path, camera) == saved
+    config = read(camera)
+    assert not config['execution'].get('direct_sight')
+    camera_path = Path(config['inputs'].pop('camera_config'))
+    assert config['inputs'] == inputs
+    assert read(camera_path)['cameras']['side']['index_or_path'] == choices['side']
+    original = camera_path.read_bytes()
+    direct = dict(choices, direct_sight=True, side=None, wrist=None)
+    clone = registration.configure_selected(tmp_path, 'without-cameras', direct, existing=camera)
+    assert read(clone)['inputs'] == inputs and not (clone.parent/'cameras.json').exists()
+    assert registration.validate_device_configuration(tmp_path, clone) == clone
+    registration.configure_selected(tmp_path, saved.parent.name, direct, existing=camera)
+    assert read(saved)['inputs'] == inputs and read(saved)['execution'] == data['execution']
+    assert camera_path.read_bytes() == original
+    assert all(path.read_bytes() == raw for path, raw in protected.items())
+
+
 def test_usb_resolution_requires_unique_serial_identity_not_tty_number(tmp_path):
     from robot_learning_workbench.robot.registration import resolve_serial
     inventory=[{'path':'/dev/ttyACM7','serial':'leader123','vid':6790,'pid':21972},{'path':'/dev/ttyACM3','serial':'follower456','vid':6790,'pid':21972}]

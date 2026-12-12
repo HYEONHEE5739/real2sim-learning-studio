@@ -203,6 +203,10 @@ def nonfinite_step(text: str,*,log_freq=None,initial_step=0,conservative=False) 
     return min(bad,default=None)
 
 
+def _device_check_marker(requested):
+    return f'[Workbench] 첫 배치 학습 장치 확인 ({requested})'
+
+
 def train(plan,*,events,commands):
     from ..recipe import verify_prepared_inputs
     from ..run import StageResult
@@ -224,6 +228,10 @@ def train(plan,*,events,commands):
     log=output_auxiliary_path(plan.output_path, '.official.log');intent=output_auxiliary_path(plan.output_path, '.training-intent.json')
     if requested and args[2:3] == ['-m']:
         args[3:3] = ['robot_learning_workbench.learning.train', requested]
+    # A child can create checkpoints before exiting. Wait for the first-batch
+    # check in this run's exclusive log before sealing even an interim checkpoint.
+    marker = _device_check_marker(requested)
+    device_ready = not requested
     atomic_json(intent,{'argv':args,'config':config,'resolved_config':resolved,'recipe_sha256':plan.recipe_sha256,'dataset':dict(plan.resolved_inputs['dataset'])},exclusive=True)
     env=os.environ.copy();env.update(HF_HUB_OFFLINE='1',HF_DATASETS_OFFLINE='1',TRANSFORMERS_OFFLINE='1',WANDB_MODE='disabled',TOKENIZERS_PARALLELISM='false')
     if config['policy'].get('device')=='cpu':env['ACCELERATE_USE_CPU']='true'
@@ -237,7 +245,7 @@ def train(plan,*,events,commands):
         return last.resolve() if last.is_symlink() else None
 
     def seal_finished(cutoff,maximum=None):
-        if cutoff is None:return
+        if cutoff is None or not device_ready:return
         for folder in sorted(folders.glob('[0-9]*')):
             if folder.name>cutoff.name or (maximum is not None and int(folder.name)>maximum) or (folder/'workbench-checkpoint.json').exists():continue
             record=seal_checkpoint(folder,dataset=plan.resolved_inputs['dataset']['path'],config=config,recipe_sha256=plan.recipe_sha256,expected_dataset=dataset_identity,resolved_config=resolved)
@@ -259,6 +267,7 @@ def train(plan,*,events,commands):
                     offset=reader.tell()
                 chunk=complete.decode(errors='replace')
                 if chunk:
+                    device_ready = device_ready or any(line.startswith(marker) for line in chunk.splitlines())
                     if _NONFINITE.search(chunk):
                         nonfinite=True
                         break
@@ -274,6 +283,7 @@ def train(plan,*,events,commands):
             if process.poll() is None:
                 stop_child(process)
     text=log.read_text(errors='replace')
+    device_ready = device_ready or any(line.startswith(marker) for line in text.splitlines())
     metrics=read_training_metrics(plan.output_path,text=text)
     nonfinite=nonfinite or bool(_NONFINITE.search(text))
     if nonfinite:
@@ -282,9 +292,12 @@ def train(plan,*,events,commands):
         if plan.output_path.exists():
             write_experiment_manifest(plan, dataset=dataset, training_config=resolved, checkpoints=checkpoints)
         raise DataError('TRAIN_NONFINITE','loss','Nonfinite official metric; previously sealed finite checkpoints preserved',effect='unknown')
+    if not device_ready and not cancelled and not code:
+        raise DataError('TRAIN_DEVICE_UNVERIFIED', 'policy.device', f'첫 배치 장치 검사를 확인할 수 없습니다 · {log}')
     # Editable source config is for the next run; this child used frozen bytes.
     dataset = load_catalog(plan.resolved_inputs['dataset']['path'], expected=DatasetIdentity(**dataset_identity))
-    for folder in sorted((plan.output_path/'checkpoints').glob('[0-9]*')):
+    finished = sorted(folders.glob('[0-9]*')) if device_ready else ()
+    for folder in finished:
         if folder.is_dir():
             if (folder/'workbench-checkpoint.json').exists():continue
             try:record=seal_checkpoint(folder,dataset=plan.resolved_inputs['dataset']['path'],config=config,recipe_sha256=plan.recipe_sha256,expected_dataset=dataset_identity,resolved_config=resolved)
@@ -297,7 +310,11 @@ def train(plan,*,events,commands):
     if not cancelled and code:raise DataError('TRAIN_PROCESS_FAILED','official_trainer',f'Exit {code}; see {log}',effect='unknown')
     if not cancelled and (not checkpoints or checkpoints[-1]['step']!=config['steps']):raise DataError('CHECKPOINT_INCOMPLETE','training','Final closed checkpoint missing')
     if plan.output_path.exists():
-        atomic_json(plan.output_path/'training-result.json',{'cancelled':cancelled,'exit_code':code,'metrics':metrics,'checkpoints':checkpoints,'argv':args,'elapsed_s':time.perf_counter()-started,'child_peak_rss_mib':peak_rss_kib/1024})
+        atomic_json(plan.output_path/'training-result.json', {
+            'cancelled': cancelled, 'exit_code': code, 'metrics': metrics, 'checkpoints': checkpoints, 'argv': args,
+            'elapsed_s': time.perf_counter() - started, 'child_peak_rss_mib': peak_rss_kib / 1024,
+            'first_batch_device_verified': device_ready if requested else None,
+        })
     return StageResult('cancelled' if cancelled else 'completed',tuple(c['path'] for c in checkpoints),0,{'metrics':metrics,'checkpoints':checkpoints,'official_exit_code':code})
 
 
@@ -305,6 +322,7 @@ def _checked_launcher():
     """Check Accelerate and the first prepared batch inside the real Trainer child."""
     import runpy
     import torch
+    from contextlib import ExitStack
     from accelerate import Accelerator
     from unittest.mock import patch
     from .policy import device_report
@@ -316,22 +334,33 @@ def _checked_launcher():
         target = torch.device('cuda', target.index or 0)
         torch.cuda.set_device(target)
     prepare = Accelerator.prepare
+    verified = False
 
     def checked(accelerator, *objects, **kwargs):
         if accelerator.device != target:
             raise ValueError(f'Accelerate 장치 충돌 · 요청 {target} · 실제 {accelerator.device}')
         prepared = prepare(accelerator, *objects, **kwargs)
-        if objects and isinstance(objects[0], torch.nn.Module):
+        if not verified and objects and isinstance(objects[0], torch.nn.Module):
             model = prepared[0] if isinstance(prepared, tuple) else prepared
-            def inspect(policy, inputs):
-                details = device_report(requested, policy, inputs[0])
-                print(f'Accelerate {accelerator.device} · 학습 장치 {details}', flush=True)
-                hook.remove()
-            hook = model.register_forward_pre_hook(inspect)
+            forward = model.forward
+
+            def first_forward(batch, *args, **kwargs):
+                nonlocal verified
+                details = device_report(requested, model, batch)
+                restore.close()
+                verified = True
+                print(f'\n{_device_check_marker(requested)} · Accelerate {accelerator.device} · {details}', flush=True)
+                return forward(batch, *args, **kwargs)
+
+            # LeRobot 0.4.1 calls policy.forward(batch) directly. SimVLA's
+            # policy(piece, scalar_metrics=False) enters the same prepared method.
+            restore.enter_context(patch.object(model, 'forward', first_forward))
         return prepared
 
-    with patch.object(Accelerator, 'prepare', checked):
+    with ExitStack() as restore, patch.object(Accelerator, 'prepare', checked):
         runpy.run_module(module, run_name='__main__')
+    if not verified:
+        raise ValueError('첫 배치 장치 검사가 실행되지 않았습니다')
 
 
 if __name__ == '__main__':

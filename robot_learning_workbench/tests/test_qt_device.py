@@ -8,6 +8,64 @@ from test_qt_shell import UI
 
 # Device setup ui
 
+def test_direct_sight_purpose_reaches_basic_device_save_and_camera_switch(tmp_path):
+    qt('''
+from pathlib import Path
+import sys
+from PyQt6.QtWidgets import QApplication, QDialog, QMessageBox
+from robot_learning_workbench.ui.session_page import CapturePage
+from robot_learning_workbench.ui.session_operations import execute
+app=QApplication([])
+root=Path(sys.argv[1])
+page=CapturePage('/no/worker', 'modules', root)
+setup=page.settings
+inventory={'serial':[dict(path='/memory/'+role, serial=role) for role in ('leader','follower')],
+           'cameras':[dict(path='/memory/'+name) for name in ('side','wrist')]}
+def dispatch(operation, **arguments):
+    assert operation == 'session_device_configure'
+    setup.result({'ok':True, 'result':execute(operation, arguments)})
+setup.job.start=dispatch
+def save():
+    setup.discovered(inventory)
+    setup.leader.setCurrentIndex(1)
+    setup.follower.setCurrentIndex(2)
+    setup.name.setText('direct')
+    if page.purpose.currentData() == 'monitored':
+        assert setup.side.isEnabled() and setup.wrist.isEnabled()
+        setup.side.setCurrentIndex(1)
+        setup.wrist.setCurrentIndex(2)
+    setup.save_selected()
+    return QDialog.DialogCode.Accepted
+setup.exec=save
+page.purpose.setCurrentIndex(page.purpose.findData('manual'))
+page.edit_settings()
+path=root/'devices/direct/capture.yaml'
+assert setup.saved_recipe == path, setup.status.text()
+assert not setup.side.isEnabled() and not setup.wrist.isEnabled()
+setup.load_recipe(path)
+assert setup.recipe()['execution']['direct_sight'] and 'camera_config' not in setup.recipe()['inputs']
+setup.save_selected()
+attempts=[]
+page.client.connect_session=attempts.append
+asked=[]
+def decline(*args):
+    asked.append(args[1])
+    return QMessageBox.StandardButton.No
+QMessageBox.question=decline
+page.connect_session()
+assert not attempts and asked==['직접 시야 확인']
+for purpose in ('capture', 'no_record', 'monitored'):
+    page.purpose.setCurrentIndex(page.purpose.findData(purpose))
+    page.connect_session()
+    assert not attempts and 'Side/Wrist' in page.operation_message.text()
+page.edit_settings()
+assert setup.saved_recipe == path and 'camera_config' in setup.recipe()['inputs']
+assert not setup.recipe()['execution'].get('direct_sight')
+assert not any(m in sys.modules for m in ('serial','lerobot','torch','mujoco'))
+page.close()
+''', tmp_path)
+
+
 def test_new_device_ui_has_basic_choices_and_one_advanced_recipe_buffer(tmp_path):
     qt('''
 from pathlib import Path

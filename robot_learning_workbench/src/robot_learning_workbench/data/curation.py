@@ -447,9 +447,7 @@ def revision_history(source):
 
 def real_eval_export_candidates(source):
     """List original rounds that have a contiguous, recorded execute interval."""
-    from .native import read_array
-    from dataclasses import asdict
-    from .real_evaluation import promotion_frame_range, read_manual_labels, require_closed_evaluation
+    from .real_evaluation import COMMAND_KINDS, read_manual_labels, recorded_policy_range, require_closed_evaluation
 
     catalog = load_catalog(source)
     require_closed_evaluation(catalog.root)
@@ -461,13 +459,15 @@ def real_eval_export_candidates(source):
         interval, reason = None, None
         if record.get('execution_mode') != 'execute' or record.get('status') != 'unscored':
             reason = 'Only completed execute episodes can be exported'
+        elif catalog.execution.get('recording', {}).get('command_kinds') != COMMAND_KINDS:
+            reason = '명령 종류(command_kind) 정보가 없거나 호환되지 않아 정책 동작을 확인할 수 없습니다'
         elif promotion.get('error') or not promotion.get('media'):
             reason = promotion.get('error', 'No lossless policy RGB recording')
         else:
             try:
-                interval = promotion_frame_range(read_array(ep, 'obs/events/command_sent'),
-                                                read_array(ep, 'obs/evaluation/encoded_follower_target_rad_available'))
-            except ValueError as error:
+                with episode_group(ep) as group:
+                    interval = recorded_policy_range(group, ep)
+            except (ValueError, KeyError, OSError) as error:
                 reason = str(error)
         rows.append(dict(episode_id=ep.episode_id, reason=reason, frame_range=interval,
                          outcome=labels['episodes'].get(ep.episode_id, {}).get('outcome')))

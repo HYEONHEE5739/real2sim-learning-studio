@@ -20,6 +20,7 @@ class _RefreshBeforeWrite(Exception):
 
 
 class Teleoperation:
+    heartbeat_timeout_ns = 1_500_000_000
     max_initial_displacement_rad = 0.35
     max_joint_delta_rad = 0.05
     max_tracking_error_rad = 0.15
@@ -32,7 +33,7 @@ class Teleoperation:
         self.active = False
         self.consumed = set()
         self._heartbeat_lock = Lock()
-        self._heartbeat_ns = time.monotonic_ns()
+        self._heartbeat_ns = None
         self.last_tick_ns = None
         self.last_write_ns = None
         self.check_view = lambda: None
@@ -54,11 +55,20 @@ class Teleoperation:
         with self._heartbeat_lock:
             self._heartbeat_ns = timestamp_ns
 
-    def heartbeat(self, timestamp_ns=None):
+    def heartbeat(self, timestamp_ns):
         with self._heartbeat_lock:
-            self._heartbeat_ns = max(
-                self._heartbeat_ns, time.monotonic_ns() if timestamp_ns is None else timestamp_ns
-            )
+            if self._heartbeat_ns is None or timestamp_ns > self._heartbeat_ns:
+                self._heartbeat_ns = timestamp_ns
+
+    def require_heartbeat(self):
+        stamp = self.last_heartbeat_ns
+        if stamp is None or not 0 <= time.monotonic_ns() - stamp <= self.heartbeat_timeout_ns:
+            raise ValueError('Missing or stale UI heartbeat · Teleoperation 시작 불가')
+
+    def _check_activation(self):
+        self.require_heartbeat()
+        if self.cancelled():
+            raise ValueError('Teleoperation stopped before activation')
 
     def feedback(self):
         native, interval = self.follower.read()
@@ -172,6 +182,7 @@ class Teleoperation:
 
     def _enable_unpowered_joints(self, current, initialize, goals, goal_rad, begin):
         initial_goal = {n: goals[n] for n in initialize}
+        self._check_activation()
         self.last_activation['effect'] = 'unknown'
         self.follower.bus.sync_write('Goal_Position', initial_goal, normalize=False, num_retry=0)
         readback = self.follower.bus.sync_read('Goal_Position', normalize=False)
@@ -187,10 +198,11 @@ class Teleoperation:
             raise ValueError('Follower Torque changed during activation')
         if self.follower.bus.sync_read('Operating_Mode', normalize=False) != current['mode']:
             raise ValueError('Follower position mode changed during activation')
-        if self.cancelled() or time.monotonic_ns() - begin > 200_000_000:
+        self.check_view()
+        self._check_activation()
+        if time.monotonic_ns() - begin > 200_000_000:
             raise ValueError('Activation cancelled or deadline exceeded; torque remains unchanged')
         self.last_activation['effect'] = 'unknown'
-        self.check_view()
         self.follower._enable_supervised_torque(initialize)
         if self.follower.bus.sync_read('Torque_Enable', normalize=False) != dict.fromkeys(JOINTS, 1):
             raise ValueError('Torque activation readback differs')
@@ -205,6 +217,7 @@ class Teleoperation:
             raise ValueError('Start command already consumed')
         if self.follower.supervised_stop and self.follower.supervised_stop['state'] == 'unknown':
             raise ValueError('Follower stop was not verified; reconnect before starting motion')
+        self._check_activation()
         for device in (self.leader, self.follower):
             try:
                 execution_command_bounds(device.precision_mapper, self.bounds)
@@ -243,6 +256,7 @@ class Teleoperation:
             self._check_start_pose(current, measured)
             self._activation_goals(current, measured, current['raw'])
             if release:
+                self._check_activation()
                 self.last_activation['effect'] = 'unknown'
                 self.leader.bus.sync_write('Torque_Enable', dict.fromkeys(release, 0), normalize=False, num_retry=0)
                 if any(self.leader.bus.sync_read('Torque_Enable', normalize=False).values()):
@@ -271,6 +285,7 @@ class Teleoperation:
             now = time.monotonic_ns()
             if any(not 0 <= now - current[k] <= 100_000_000 for k in fields):
                 raise ValueError('Stale activation feedback (100 ms); no Follower commands')
+            self._check_activation()
             self.follower._begin_supervised_motion()
             if initialize:
                 self._enable_unpowered_joints(current, initialize, goals, goal_rad, begin)
@@ -279,7 +294,7 @@ class Teleoperation:
             self.last_raw_goal = {self.follower.bus.motors[n].id: goals[n] for n in JOINTS}
             self.last_goal_rad = goal_rad
             self.last_tick_ns = time.monotonic_ns()
-            self.heartbeat()
+            self._check_activation()
             self.active = True
             self.last_activation['effect'] = 'sdk_returned'
         except Exception as error:
@@ -327,7 +342,7 @@ class Teleoperation:
                 timing_ms={'heartbeat_age': heartbeat_age / 1e6, 'control_gap': (now - self.last_tick_ns) / 1e6},
             )
             self.last_attempt = attempt
-            if heartbeat_age > 1_500_000_000 or now - self.last_tick_ns > 200_000_000:
+            if heartbeat_age > self.heartbeat_timeout_ns or now - self.last_tick_ns > 200_000_000:
                 raise ValueError('Stale session heartbeat/control cycle')
             self.check_view()
             self.leader._check_identity()
@@ -369,7 +384,7 @@ class Teleoperation:
                 )
             if self.cancelled():
                 raise ValueError('Teleoperation stopped before Goal transmission')
-            if begin - self.last_heartbeat_ns > 1_500_000_000 or begin - self.last_tick_ns > 200_000_000:
+            if begin - self.last_heartbeat_ns > self.heartbeat_timeout_ns or begin - self.last_tick_ns > 200_000_000:
                 raise ValueError('Control deadline exceeded before Goal transmission')
             if not duplicate:
                 # Encoding already ran strict model/motor/Precision/SDK checks.
@@ -447,6 +462,8 @@ class PolicyActuation:
         self.step_limit = step_limit
         self.previous = None
         self.ramp_started = None
+        self.activation_hold = None
+        self.activation_pending = False
         self.active = False
         self.stopped = False
 
@@ -531,9 +548,12 @@ class PolicyActuation:
                 raise ValueError('Latest Follower hold is outside the safe command range')
             guard()
             follower._begin_supervised_motion()
+            hold_started = time.monotonic()
+            self.activation_pending = True
             bus.sync_write('Goal_Position', latest, normalize=False, num_retry=0)
             if bus.sync_read('Goal_Position', normalize=False) != latest:
                 raise ValueError('Policy hold target readback differs')
+            self.activation_hold = (hold_started, hold)
             initialize = [n for n in JOINTS if not torque[n]]
             if initialize:
                 guard()
@@ -541,9 +561,15 @@ class PolicyActuation:
                 if bus.sync_read('Torque_Enable', normalize=False) != dict.fromkeys(JOINTS, 1):
                     raise ValueError('Policy torque activation readback differs')
             self.active = True
+            self.activation_pending = False
             self.previous = hold
             raw, encoded = latest, hold
-        guard()
+        try:
+            guard()
+        except PolicyFeedbackExpired:
+            if self.ramp_started is None:
+                self.ramp_started = time.monotonic()
+            raise
         try:
             bus.sync_write('Goal_Position', raw, normalize=False, num_retry=0)
         except Exception as error:
