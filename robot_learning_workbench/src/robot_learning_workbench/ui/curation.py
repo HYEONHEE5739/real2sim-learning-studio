@@ -19,6 +19,7 @@ from .curation_table import FrameRangeDelegate,SplitDelegate
 class CurationPage(QWidget):
     train_requested = pyqtSignal(str)
     datagen_requested = pyqtSignal(str)
+    label_saved = pyqtSignal(object)
 
     def __init__(self,python,workspace,parent=None,*,source_only=False,task_modules=None):
         super().__init__(parent)
@@ -790,6 +791,8 @@ class CurationPage(QWidget):
         self.busy=False;self.datasets.setEnabled(True);self.revisions.setEnabled(self.source is not None);self.splitter.setEnabled(True)
         self.quality_button.setEnabled(self.source is not None)
         pending=self.pending_source;self.pending_source=None
+        if self.operation == 'manual_eval_label' and response.get('ok'):
+            self.label_saved.emit(response['result']['comparison_change'])
         if pending is not None and not(self.operation=='curation_editor'and response.get('ok')and response['result']['path']==pending):
             self.load_source(pending);return
         if getattr(self, 'retired_preview', False):

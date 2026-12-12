@@ -125,23 +125,26 @@ def _managed(workspace, path):
 
 def _jobs(workspace):
     for group in sorted(_HISTORY_GROUPS):
-        parent = workspace/group
-        if parent.is_symlink():
+        yield from _jobs_in(workspace/group)
+
+
+def _jobs_in(parent):
+    if parent.is_symlink():
+        return
+    for file in parent.glob('.workbench-runs/*/worker_request.json'):
+        try:
+            req = _document(file)['request']
+            output = Path(req['output_path'])
+            if output.parent == parent:
+                yield file.parent, output
+        except _ERRORS:
             continue
-        for file in parent.glob('.workbench-runs/*/worker_request.json'):
-            try:
-                req = _document(file)['request']
-                output = Path(req['output_path'])
-                if output.parent == parent:
-                    yield file.parent, output
-            except _ERRORS:
-                continue
 
 
-def _history_row(workspace, journal, root):
+def _history_row(workspace, journal, root, *, record=None):
     row = dict(path=str(root), run_id=journal.name, state='상태 불명')
     try:
-        data = _document(journal/'run.json')
+        data = _document(journal/'run.json') if record is None else record
         marker = _document(output_reservation_path(root))
         if marker['run_id'] != journal.name:
             row['state'] = '과거 실행' if root.exists() else '누락'
@@ -195,21 +198,40 @@ _EXPERIMENT_FILES = {'training-result.json': 'train', 'validation.json': 'offlin
                      'evaluation-summary.json': 'simulation_evaluation', 'hardware-report.json': 'real_evaluation'}
 
 
-def _comparison_token(root, run_id):
+def _comparison_token(root, run_id, *, with_origin=False):
     """Pin the directory and result metadata without reading media or model weights."""
     if (not root.is_dir() or root.resolve() != root or '.workbench-trash' in root.parts
             or '.workbench-runs' in root.parts):
         return None
-    if not run_id and os.path.lexists(output_reservation_path(root)):
-        return None  # An unavailable journal cannot be bypassed by adding its path directly.
+    reservation = output_reservation_path(root)
     stamp = [_path_identity(root), run_id]
+    if run_id:
+        if not reservation.is_file():
+            return None
+        marker = _document(reservation)
+        if marker['run_id'] != run_id:
+            return None
+        stamp.extend((marker['run_dir'], marker.get('output_generation')))
+    elif os.path.lexists(reservation):
+        return None  # An unavailable journal cannot be bypassed by adding its path directly.
+    labels = []
     for name in ('run.json', 'experiment_manifest.json', 'inference_benchmark.json',
                  'manual-labels.json', *_EXPERIMENT_FILES):
         file = root/name
         if file.is_file():
             info = file.stat()
-            stamp.extend((name, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns))
-    return _digest(stamp)
+            target = labels if name == 'manual-labels.json' else stamp
+            target.extend((name, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns))
+    token = _digest(stamp + labels)
+    return (token, _digest(stamp)) if with_origin else token
+
+
+def _explicit_result(workspace, root):
+    """Check the selected path's own claim without broadening workspace discovery."""
+    journal, item, _ = _owner(root, allow_custom_journal=True)
+    if not item.get('output_file_identity') or not item.get('result_seal'):
+        raise ValueError('실행 결과의 지문을 확인할 수 없습니다.')
+    return _history_row(workspace, journal, root, record=item)
 
 
 def comparison_choices(workspace, extra_paths=()):
@@ -222,7 +244,19 @@ def comparison_choices(workspace, extra_paths=()):
             extras.add(str(Path(path).resolve(strict=True)))
         except _ERRORS:
             continue
-    rows.extend(dict(path=path, run_id=None, state='외부 폴더') for path in extras - known)
+    # Older journals may name the same output. Only a current published row
+    # already covers this selection. Never discover unrelated nested results.
+    scoped = set()
+    for path in extras - {row['path'] for row in rows if row.get('published_stage')}:
+        root = Path(path)
+        try:
+            if os.path.lexists(output_reservation_path(root)):
+                rows.append(_explicit_result(Path(workspace), root))
+                scoped.add(path)
+            elif path not in known and not any(output == root for _, output in _jobs_in(root.parent)):
+                rows.append(dict(path=path, run_id=None, state='외부 폴더'))
+        except _ERRORS:
+            continue
     choices = []
     for row in rows:
         root, run_id = Path(row['path']), row['run_id']
@@ -255,7 +289,10 @@ def comparison_choices(workspace, extra_paths=()):
                 if str(root) not in extras:
                     continue
                 stage = None
-        choices.append(dict(path=str(root), run_id=run_id, state=row['state'], stage=stage, token=token))
+        choice = dict(path=str(root), run_id=run_id, state=row['state'], stage=stage, token=token)
+        if row['path'] in scoped:
+            choice['explicit_owner'] = True
+        choices.append(choice)
     return sorted(choices, key=lambda row: row['path'])
 
 
@@ -265,16 +302,34 @@ def verify_comparison_choice(path, expected):
     if not root.exists():
         raise FileNotFoundError(f'실행 결과 누락 · {root}')
     run_id = expected['run_id']
-    token = _comparison_token(root, run_id)
-    if token and token == expected['token'] and str(root) == expected['path']:
-        if run_id is None:
-            return
-        journal = root.parent/'.workbench-runs'/run_id
-        state = _history_row(root.parent.parent, journal, root)
-        if (state.get('published_stage') and state['published_stage'] == expected['stage']
-                and (journal/'worker_request.json').is_file()):
-            return
+    try:
+        token = _comparison_token(root, run_id)
+        if token and token == expected['token'] and str(root) == expected['path']:
+            if run_id is None:
+                return
+            if expected.get('explicit_owner'):
+                state = _explicit_result(root.parent.parent, root)
+            else:
+                journal = root.parent/'.workbench-runs'/run_id
+                state = _history_row(root.parent.parent, journal, root)
+                if Path(_document(journal/'worker_request.json')['request']['output_path']) != root:
+                    raise ValueError('실행 요청의 출력 위치가 다릅니다.')
+            if (state['run_id'] == run_id and state.get('published_stage') == expected['stage']
+                    and 'expert_round' not in state):
+                return
+    except _ERRORS:
+        pass
     raise ValueError(f'실행 결과나 소유자가 변경되었습니다. 새로고침 후 다시 선택하세요 · {root}')
+
+
+def label_comparison_tokens(root):
+    """Snapshot the selected result and its label-independent generation around a sidecar write."""
+    try:
+        reservation = output_reservation_path(root)
+        owner = _document(reservation)['run_id'] if os.path.lexists(reservation) else None
+        return _comparison_token(root, owner, with_origin=True) or (None, None)
+    except _ERRORS:
+        return None, None  # An unavailable comparison must not prevent a valid label save.
 
 
 def _references(workspace, root, *, generation=None):
@@ -448,10 +503,11 @@ def _journal_claim(root, journal):
     return item, proof
 
 
-def _owner(root):
+def _owner(root, *, allow_custom_journal=False):
     marker = _document(output_reservation_path(root))
     journal = Path(marker['run_dir'])
-    if journal.parent != root.parent/'.workbench-runs' or marker['run_id'] != journal.name:
+    if (marker['run_id'] != journal.name or '.workbench-trash' in journal.parts
+            or (not allow_custom_journal and journal.parent != root.parent/'.workbench-runs')):
         raise ValueError('기본 실행 이력과 일치하지 않습니다.')
     item, proof = _journal_claim(root, journal)
     if (not marker.get('output_generation')

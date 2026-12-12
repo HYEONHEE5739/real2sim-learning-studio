@@ -198,6 +198,23 @@ def target_datagen_drafts(template, failures, *, placement, radius_m, output_roo
     return drafts
 
 
+def _merge_target_feedback(previous, current):
+    """A reused template still constrains placement, even when its first bounds are clipped again."""
+    from ..recipe import target_feedback_regions
+
+    if not previous or previous == current:
+        return current
+    origins = {}
+    for origin in [*previous['evaluations'], *current['evaluations']]:
+        name = origin['dataset_id']
+        if origins.setdefault(name, origin) != origin:
+            raise ValueError(f'같은 평가 ID의 SHA-256이 서로 다릅니다 · {name}')
+    latest, = target_feedback_regions(current)
+    regions = [r for r in target_feedback_regions(previous) if r != latest]
+    return dict(evaluations=list(origins.values()), partial=previous['partial'] or current['partial'],
+                regions=[*regions, latest])
+
+
 def _target_region(doc, recipe, region, grid, feedback, output, candidate, scene_identity, task_modules):
     """Use the same preparation path for preview and publication, including spatial clipping."""
     import yaml
@@ -222,7 +239,8 @@ def _target_region(doc, recipe, region, grid, feedback, output, candidate, scene
                 execution['target_successes'] = region[key]
             else:
                 execution[key] = region[key]
-    execution['target_feedback'] = dict(feedback, cell=[y, x])
+    execution['target_feedback'] = _merge_target_feedback(
+        execution.get('target_feedback'), dict(feedback, cell=[y, x]))
     bind_result_inputs(draft, doc.base_dir)
     payload = yaml.safe_dump(draft, allow_unicode=True, sort_keys=False).encode()
     candidate.write_bytes(payload)

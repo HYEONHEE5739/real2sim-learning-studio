@@ -1452,6 +1452,98 @@ def _managed_result(tmp_path, monkeypatch):
     return root, handle
 
 
+@pytest.mark.parametrize('relative', ['evaluation/group/A', 'other/A', 'other/custom-log'])
+def test_comparison_follows_only_requested_sealed_evaluation(tmp_path, monkeypatch, relative):
+    from test_learning_training import _comparison_fixture
+    from robot_learning_workbench import results
+    from robot_learning_workbench.learning.experiment import auto_compare_evaluation
+
+    monkeypatch.setattr(w.subprocess, 'Popen', lambda *a, **kw: None)
+    (tmp_path/'evaluation').mkdir()
+    previous = _comparison_fixture(tmp_path/'evaluation'/'parent')
+    output = tmp_path/relative
+    recipe = tmp_path/'sim.yaml'
+    recipe.write_text(yaml.safe_dump(dict(schema_version=1, stage='simulation_evaluation', engine='mujoco',
+        inputs={'scene':'scene','policy':'policy'}, execution={'episodes':4,'seed':1},
+        functions={'success':{'function':'fixture.success'}}, output={'directory':relative})))
+    modules = tmp_path/'modules.yaml'
+    modules.write_text('[]')
+    request = w.StartRequest('A', recipe, read_recipe(recipe).sha256, 'simulation_evaluation', output,
+                             modules, w._sha(modules.read_bytes()))
+    custom = tmp_path/'journals' if output.name == 'custom-log' else None
+    handle = w.start(request, run_root=custom)
+    _comparison_fixture(output, 3)
+    for path, extra in ((previous, dict(checkpoint_sha256='a'*64)),
+                        (output, dict(checkpoint_sha256='b'*64, input_checkpoint_sha256='a'*64))):
+        manifest = path/'experiment_manifest.json'
+        w._atomic(manifest, {**json.loads(manifest.read_bytes()), **extra})
+
+    def choices():
+        return [row for row in results.comparison_choices(tmp_path, [output]) if row['path']==str(output)]
+
+    assert choices() == []  # Still active.
+    w._status(handle.run_dir, 'completed', 'terminal', output_file_identity=w._path_identity(output),
+              result_seal=results.seal_result(output))
+    assert w.output_matches_run(output, handle.run_dir)
+    assert all(row['path'] != str(output) for row in results.comparison_choices(tmp_path))
+    choice, = choices()
+    assert choice['run_id'] == handle.run_id
+    offer = auto_compare_evaluation(tmp_path, output, expected_run_id=handle.run_id)
+    assert offer['status'] == 'compared' and offer['current'] == choice
+    assert offer['report']['comparisons'][0]['success_rate_delta_pp'] == 50
+    assert auto_compare_evaluation(tmp_path, output, expected_run_id='old')['status'] == 'unavailable'
+
+    marker = w.output_reservation_path(output)
+    if custom is None:
+        saved = marker.read_bytes()
+        marker.unlink()
+        assert not choices()  # A retained journal is not a standalone external import.
+        marker.write_bytes(saved)
+    for file, key, value in ((marker, 'output_generation', 'stale'),
+                             (handle.run_dir/'worker_request.json', 'request', {'output_path':str(previous)}),
+                             (handle.run_dir/'run.json', 'phase', 'running')):
+        original = file.read_bytes()
+        w._atomic(file, {**json.loads(original), key:value})
+        assert not choices()
+        with pytest.raises(ValueError):
+            results.verify_comparison_choice(output, choice)
+        file.write_bytes(original)
+    moved = tmp_path/'.workbench-trash'/handle.run_id/'result'
+    moved.parent.mkdir(parents=True)
+    output.rename(moved)
+    assert all(row['path'] != str(moved) for row in results.comparison_choices(tmp_path, [moved]))
+    _comparison_fixture(output, 3)
+    assert not choices()
+    with pytest.raises(ValueError):
+        results.verify_comparison_choice(output, choice)
+
+
+def test_explicit_comparison_preserves_legacy_and_follows_new_custom_owner(tmp_path, monkeypatch):
+    from robot_learning_workbench import results
+
+    root, old = _managed_result(tmp_path, monkeypatch)
+    record = old.run_dir/'run.json'
+    original = record.read_bytes()
+    legacy = json.loads(original)
+    del legacy['result_seal']
+    w._atomic(record, legacy)
+    choice, = results.comparison_choices(tmp_path, [root])
+    results.verify_comparison_choice(root, choice)
+    record.write_bytes(original)
+    saved = tmp_path/'previous'
+    root.rename(saved)
+    handle = w.start(request(tmp_path/'policy', request_id='new'), run_root=tmp_path/'custom-history')
+    saved.rename(root)
+    w._status(handle.run_dir, 'completed', 'terminal', output_file_identity=w._path_identity(root),
+              result_seal=results.seal_result(root))
+    assert not results.comparison_choices(tmp_path)
+    current, = results.comparison_choices(tmp_path, [root])
+    assert current['run_id'] == handle.run_id
+    results.verify_comparison_choice(root, current)
+    with pytest.raises(ValueError):
+        results.verify_comparison_choice(root, choice)
+
+
 def test_comparison_choices_pin_current_owner_without_writes(tmp_path, monkeypatch):
     from robot_learning_workbench import results
 

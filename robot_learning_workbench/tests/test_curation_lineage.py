@@ -997,8 +997,7 @@ def test_manual_outcome_summary_keeps_observation_and_infrastructure_results_sep
     assert summary['failure_reasons'] == {'serial_timeout': 1}
 
 
-def target_batch(tmp_path):
-    import torch
+def target_batch(tmp_path, *, positions=(-.09, .09)):
     from test_recipe_preparation import inputs, source_doc, targeted_scene
     from robot_learning_workbench.data.placement_coverage import read_eval_starts
 
@@ -1014,20 +1013,9 @@ def target_batch(tmp_path):
                source_functions={'success': {'name': 'pick_place.success'}}, placements={}, max_steps=300,
                evaluation_contract='sim', policy_identity='1' * 64,
                policy_training_dataset={'dataset_id': 'training', 'metadata_sha256': '2' * 64})
-    with NativeRun(tmp_path / 'evaluation', cfg) as run:
-        segment = run.segment('grid')
-        for index, x in enumerate((-.09, .09)):
-            claim = run.claim_attempt(segment)
-            sample = episode(3)
-            sample.success = False
-            sample.data['initial_state'] = {'rigid_object': {'cube_red': {
-                'root_pose': torch.tensor([[x, x, .1, 1., 0., 0., 0.]], dtype=torch.float64)}}}
-            key = f'episode-{index}'
-            segment.write_episode(sample, episode_id=key, metadata={'category': 'max_steps'})
-            segment.record_attempt(claim, status='failure', episode_id=key, diagnostics={'task_instruction': 'pick red'})
-        segment.commit()
-    starts = read_eval_starts(run.root, scene, object_id='cube_red', frame='workspace')
-    return dict(source=run.root, scene=scene.root / 'scene.json', template=doc.path,
+    root = target_evaluation(tmp_path / 'evaluation', cfg, positions)
+    starts = read_eval_starts(root, scene, object_id='cube_red', frame='workspace')
+    return dict(source=root, scene=scene.root / 'scene.json', template=doc.path,
                 object_id='cube_red', frame='workspace', bins=2, bounds_m=[[-.1, -.1], [.1, .1]],
                 destination=tmp_path / 'target.yaml', output_root=tmp_path / 'datagen',
                 task_modules=Path(__file__).parents[1] / 'task_modules.yaml',
@@ -1035,6 +1023,26 @@ def target_batch(tmp_path):
                 expected_starts_sha256=starts['starts_sha256'],
                 regions=[dict(cell=[0, 0], radius_m=.02), dict(cell=[1, 1], radius_m=.03,
                                                            num_episodes=3, max_attempts=8)])
+
+
+def target_evaluation(root, cfg, positions, *, successes=()):
+    import torch
+
+    with NativeRun(root, cfg) as run:
+        segment = run.segment('grid')
+        for index, x in enumerate(positions):
+            claim = run.claim_attempt(segment)
+            sample = episode(3)
+            sample.success = index in successes
+            sample.data['initial_state'] = {'rigid_object': {'cube_red': {
+                'root_pose': torch.tensor([[x, x, .1, 1., 0., 0., 0.]], dtype=torch.float64)}}}
+            key = f'episode-{index}'
+            category = 'task_success' if sample.success else 'max_steps'
+            segment.write_episode(sample, episode_id=key, metadata={'category': category})
+            segment.record_attempt(claim, status='success' if sample.success else 'failure',
+                                   episode_id=key, diagnostics={'task_instruction': 'pick red'})
+        segment.commit()
+    return root
 
 
 def test_multiple_failure_cells_preview_save_and_recheck(tmp_path):
@@ -1071,6 +1079,38 @@ def test_multiple_failure_cells_preview_save_and_recheck(tmp_path):
         assert draft['execution']['target_feedback']['evaluations'] == [args['expected_identity']]
         assert draft['execution']['seed'] == row['seed'] == 17
         assert draft['objects']['cube_red']['placement']['params']['bounds_m'] == row['bounds_m']
+
+
+def test_target_batch_preserves_partial_history_and_rejects_conflicting_sha(tmp_path):
+    import yaml
+    from robot_learning_workbench.data.placement_coverage import save_target_drafts
+
+    args = target_batch(tmp_path)
+    args['regions'] = args['regions'][:1]
+    template = yaml.safe_load(args['template'].read_bytes())
+    identity = args['expected_identity']
+    previous = dict(evaluations=[identity], partial=True, label_version=3,
+                    object_id='cube_red', frame='world', cell=[7, 2])
+    template['execution']['target_feedback'] = previous
+    args['template'].write_text(yaml.safe_dump(template))
+    preview = save_target_drafts(**args, preview=True)
+    result, = save_target_drafts(**args, expected_plan=preview)['regions']
+    assert result['saved']
+    history = yaml.safe_load(Path(result['path']).read_bytes())['execution']['target_feedback']
+    assert history['partial'] is True and history['evaluations'] == [identity]
+    assert [(r['label_version'], r['frame'], r['cell']) for r in history['regions']] == [
+        (3, 'world', [7, 2]), (0, 'workspace', [0, 0])]
+    args.update(template=result['path'], destination=tmp_path/'third.yaml')
+    preview = save_target_drafts(**args, preview=True)
+    third, = save_target_drafts(**args, expected_plan=preview)['regions']
+    assert yaml.safe_load(Path(third['path']).read_bytes())['execution']['target_feedback'] == history
+
+    args.update(template=tmp_path/'tampered.yaml', destination=tmp_path/'conflict.yaml')
+    previous['evaluations'] = [dict(identity, metadata_sha256='0'*64)]
+    args['template'].write_text(yaml.safe_dump(template))
+    preview = save_target_drafts(**args, preview=True)
+    assert not preview['ready'] and 'SHA' in preview['regions'][0]['error']
+    assert not args['destination'].exists()
 
 
 def test_target_batch_keeps_exact_partial_write_results(tmp_path, monkeypatch):

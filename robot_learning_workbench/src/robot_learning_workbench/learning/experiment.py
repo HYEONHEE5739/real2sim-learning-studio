@@ -18,6 +18,12 @@ def _git_commit():
         return None
 
 
+def _manifest_matches_step(metadata, identity, sha):
+    return (metadata.get('stage') == 'train' and sha and metadata.get('checkpoint_sha256') == sha
+            and identity.get('dataset_id') and metadata.get('dataset_id') == identity['dataset_id']
+            and identity.get('metadata_sha256') and metadata.get('dataset_metadata_sha256') == identity['metadata_sha256'])
+
+
 def _training_origin(checkpoint_path, record):
     if not checkpoint_path:
         return {}
@@ -34,7 +40,7 @@ def _training_origin(checkpoint_path, record):
             or metadata.get('dataset_id') not in (None, dataset_identity.get('dataset_id'))
             or metadata.get('dataset_metadata_sha256') != dataset_identity['metadata_sha256']):
         return {}
-    if metadata.get('dataset_id') and metadata.get('checkpoint_sha256') == digest(record):
+    if _manifest_matches_step(metadata, dataset_identity, digest(record)):
         return metadata
     if metadata.get('checkpoint_sha256') and metadata.get('checkpoint_path') == str(path):
         return {}
@@ -86,24 +92,29 @@ def _recorded_dataset(record):
     return None, []
 
 
-def checkpoint_evidence(checkpoint_path, record):
-    """Resolve the same verified history for training, evaluation and correction capture."""
+def _checkpoint_history(record, origin, feedback=()):
+    """Union known uses without asserting completeness for a legacy model."""
     from ..data.lerobot import _feedback_ids
 
-    origin = _training_origin(checkpoint_path, record)
     lineage = record.get('training_lineage') or dict(
         input_checkpoint_sha256=None, feedback_history_status='unknown', feedback_evaluations=[])
-    partial = lineage.get('feedback_history_status') != 'recorded'
+    known = (origin.get('dataset_mix') or {}).get('feedback_evaluations') or []
+    if not (known or feedback):
+        return lineage
+    uses = [*lineage.get('feedback_evaluations', ()), *known, *feedback]
+    return dict(lineage, feedback_evaluations=_feedback_ids([], uses))
+
+
+def checkpoint_evidence(checkpoint_path, record):
+    """Resolve the same verified history for training, evaluation and correction capture."""
+    origin = _training_origin(checkpoint_path, record)
+    partial = (record.get('training_lineage') or {}).get('feedback_history_status') != 'recorded'
+    feedback = []
     if partial or not origin.get('dataset_version'):
         version, feedback = _recorded_dataset(record)
         if version and not origin.get('dataset_version'):
             origin = dict(origin, dataset_version=version)
-        if partial:
-            known = (origin.get('dataset_mix') or {}).get('feedback_evaluations') or []
-            if known or feedback:
-                ids = [*lineage['feedback_evaluations'], *known, *feedback]
-                lineage = dict(lineage, feedback_evaluations=_feedback_ids([], ids))
-    return origin, lineage
+    return origin, _checkpoint_history(record, origin, feedback if partial else ())
 
 
 def training_lineage(dataset, *, parent=None, resume=False, prepared_files=None):
@@ -462,6 +473,15 @@ def _comparison_performance(benchmark, warnings):
                 cycle_scope=field(benchmark, 'cycle_scope', kind=str))
 
 
+def _checked_feedback(history, root):
+    feedback = history.get('feedback_evaluations', []) if isinstance(history, dict) else None
+    if not isinstance(feedback, list) or any(
+            not isinstance(row, dict) or not isinstance(row.get('dataset_id'), str) or not row['dataset_id']
+            for row in feedback):
+        raise ValueError(f'Invalid feedback evaluation history in {root}')
+    return feedback
+
+
 def _sealed_checkpoints(root, training, manifest, dataset_identity):
     """Match completed steps to their recorded seals without loading model weights."""
     candidates = training.get('checkpoints', [])
@@ -491,8 +511,12 @@ def _sealed_checkpoints(root, training, manifest, dataset_identity):
         # An unpinned legacy step can be displayed, but its path cannot attest
         # which checkpoint produced the training manifest's feedback history.
         item = dict(path=str(folder), step=step, dataset_identity=identity, sha256=sha if any(expected) else None)
-        if item['sha256'] and seal.get('training_lineage'):
-            item['input_checkpoint_sha256'] = seal['training_lineage'].get('input_checkpoint_sha256')
+        if item['sha256']:
+            origin = manifest if _manifest_matches_step(manifest, identity, sha) else {}
+            history = _checkpoint_history(seal, origin)
+            item['feedback_evaluations'] = _checked_feedback(history, path)
+            if 'input_checkpoint_sha256' in (seal.get('training_lineage') or {}):
+                item['input_checkpoint_sha256'] = history['input_checkpoint_sha256']
         steps.append(item)
     return steps
 
@@ -526,11 +550,7 @@ def read_experiment_run(path):
     manifest = read('experiment_manifest.json')
     mix = manifest.get('dataset_mix')
     if mix is not None:
-        feedback = mix.get('feedback_evaluations', []) if isinstance(mix, dict) else None
-        if not isinstance(feedback, list) or any(
-                not isinstance(row, dict) or not isinstance(row.get('dataset_id'), str) or not row['dataset_id']
-                for row in feedback):
-            raise ValueError(f'Invalid feedback evaluation history in {root}')
+        _checked_feedback(mix, root)
     benchmark = measurements('inference_benchmark.json')
     validation = measurements('validation.json')
     for key in ('mae', 'rmse', 'mae_rad', 'rmse_rad', 'latency_mean_s', 'peak_rss_mib'):
@@ -720,13 +740,13 @@ def _comparison_hint(choice, name):
         return {}
 
 
-def _parent_training_run(choices, conditions):
-    """Recover a missing model input only from a matching dataset and pinned checkpoint."""
+def _training_evidence(choices, conditions):
+    """Keep all verified uses. Only infer a parent from unambiguous evidence."""
     identity = conditions['dataset_identity']
     sha = conditions['checkpoint_sha256']
     if not sha or not all(identity.values()):
-        return None
-    verified = None
+        return {}, None
+    runs, claims = {}, set()
     for item in choices:
         if item['stage'] != 'train':
             continue
@@ -740,16 +760,14 @@ def _parent_training_run(choices, conditions):
         for step in trained.get('sealed_checkpoints', ()):
             if step['sha256'] != sha or step['dataset_identity'] != identity:
                 continue
-            linked = trained.get('input_checkpoint_sha256')
-            if 'input_checkpoint_sha256' in step:
-                if linked and linked != step['input_checkpoint_sha256']:
-                    return None
-                trained['input_checkpoint_sha256'] = step['input_checkpoint_sha256']
-            if verified and any(verified['conditions'][key] != trained[key]
-                                for key in ('input_checkpoint_sha256', 'mix')):
-                return None  # Duplicate seals with contradictory run metadata are not a unique parent.
-            verified = training
-    return verified
+            runs[item['path']] = training
+            history = digest(step['feedback_evaluations'])
+            parent = trained['input_checkpoint_sha256'] if trained['checkpoint_sha256'] == sha else None
+            if isinstance(parent, str) and parent:
+                claims.add((parent, history))
+            parent = step.get('input_checkpoint_sha256', parent)
+            claims.add((parent if isinstance(parent, str) else None, history))
+    return runs, claims.pop()[0] if len(claims) == 1 else None
 
 
 def auto_compare_evaluation(workspace, path, *, expected_run_id=None, expected=None, baseline=None):
@@ -783,15 +801,18 @@ def auto_compare_evaluation(workspace, path, *, expected_run_id=None, expected=N
         return result('unavailable', '기준 평가가 현재 평가와 같거나 변경되었습니다. 다시 선택하세요.')
 
     parent = conditions['input_checkpoint_sha256']
-    training = None
     conflicts = {'checkpoint_conflict', 'dataset_conflict', 'dataset_metadata_conflict'}
+
+    def evidence_for(row):
+        if conflicts.intersection(row['protocol_issues']):
+            return {}, None
+        return _training_evidence(choices, row)
+
+    training, verified_parent = evidence_for(conditions)
     if conflicts.intersection(conditions['protocol_issues']):
         parent = None
     elif parent is None and 'input_checkpoint_sha256' not in _comparison_hint(current, 'experiment_manifest.json'):
-        training = _parent_training_run(choices, conditions)
-        if training:
-            parent = training['conditions']['input_checkpoint_sha256']
-            proof = [item for item in choices if item['path'] == training['path']]
+        parent = verified_parent
     if not baseline and (not isinstance(parent, str) or len(parent) != 64
                          or any(c not in '0123456789abcdef' for c in parent)):
         return result('choose' if others else 'waiting',
@@ -819,13 +840,14 @@ def auto_compare_evaluation(workspace, path, *, expected_run_id=None, expected=N
             if baseline:
                 return result('unavailable', '현재 평가와 같은 기록은 기준으로 선택할 수 없습니다.')
             continue
-        pair = [prior, target]
+        prior_training, _ = evidence_for(evidence)
+        linked = training | prior_training
         # Let the existing comparator incorporate feedback from a verified
         # legacy training row. The UI receives only the two evaluated runs.
-        report = compare_experiments(pair + ([training] if training else []), baseline=item['path'])
+        report = compare_experiments([prior, target, *linked.values()], baseline=item['path'])
         report['runs'] = report['runs'][:2]
         report['comparisons'] = report['comparisons'][:1]
-        matches.append((item, report))
+        matches.append((item, report, linked))
     if not matches:
         return result('waiting', '부모 체크포인트의 저장된 평가가 필요합니다.', others)
     if len(matches) > 1:
@@ -833,9 +855,10 @@ def auto_compare_evaluation(workspace, path, *, expected_run_id=None, expected=N
             entry[1]['comparisons'][0]['incomparable_conditions']) - {'feedback_retest'}]
         if len(compatible) != 1:
             return result('choose', '가능한 기준 평가가 여러 개입니다. 직접 선택하세요.',
-                          [item for item, _ in matches])
+                          [item for item, _, _ in matches])
         matches = compatible
-    prior, report = matches[0]
+    prior, report, linked = matches[0]
+    proof = [item for item in choices if item['path'] in linked]
     try:
         for selected in (prior, current, *proof):
             verify_comparison_choice(Path(selected['path']), selected)
@@ -854,6 +877,7 @@ def compare_experiments(runs, *, baseline):
         raise ValueError('Provide at least two distinct runs and a baseline from that set')
     first = indexed[baseline]
     comparisons = []
+    linked_feedback = {row['path']: set() for row in rows}
 
     def diff(before, after, scale=1.):
         return None if before is None or after is None else (after - before) * scale
@@ -877,6 +901,7 @@ def compare_experiments(runs, *, baseline):
                     continue
                 checkpoints = trained['sealed_checkpoints'] or [
                     {'sha256': trained['checkpoint_sha256'], 'path': trained['checkpoint'],
+                     'feedback_evaluations': (trained.get('mix') or {}).get('feedback_evaluations', []),
                      'dataset_identity': trained['dataset_identity']}
                 ]
                 for checkpoint in checkpoints:
@@ -884,11 +909,17 @@ def compare_experiments(runs, *, baseline):
                         continue
                     if conditions['checkpoint_sha256'] and checkpoint['sha256'] == conditions['checkpoint_sha256']:
                         row['training_runs'].append(train['path'])
+                        linked_feedback[row['path']].update(
+                            item['dataset_id'] for item in checkpoint.get('feedback_evaluations', ()))
                         break
         if row['path'] == baseline or reference is None:
             continue
         before, after = first['outcomes'] or {}, row['outcomes'] or {}
         reasons = []
+        evaluation = reference.get('evaluation_identity') or {}
+        if (evaluation.get('dataset_id') and evaluation.get('metadata_sha256')
+                and evaluation == conditions.get('evaluation_identity')):
+            reasons.append('same_evaluation')
         for name, left, right in (
             ('stage', first['stage'], row['stage']), ('engine', reference['engine'], conditions['engine']),
             ('scene', reference['scene_identity'] or reference['scene_revision'], conditions['scene_identity'] or conditions['scene_revision']),
@@ -932,9 +963,8 @@ def compare_experiments(runs, *, baseline):
         evaluation = (conditions.get('evaluation_identity') or {}).get('dataset_id')
         evaluations[path] = {evaluation} if evaluation else set()
         evaluations[path].update(origin['dataset_id'] for origin in conditions.get('evaluation_ancestors', ()))
-        related = [indexed[train]['conditions'].get('mix') for train in row['training_runs']]
-        feedback[path] = {identity['dataset_id'] for mix in [conditions.get('mix'), *related] if mix
-                          for identity in mix.get('feedback_evaluations', [])}
+        feedback[path] = linked_feedback[path] | {
+            identity['dataset_id'] for identity in (conditions.get('mix') or {}).get('feedback_evaluations', [])}
         row['evaluation_use'] = ('feedback_retest' if evaluations[path] & feedback[path] else 'undetermined')
     for comparison in comparisons:
         path = comparison['run']

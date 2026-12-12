@@ -30,6 +30,7 @@ class Window(QMainWindow):
         self.curation=CurationPage(backend_python,self.workspace,self,task_modules=modules)
         self.curation.train_requested.connect(self.use_training_dataset)
         self.curation.datagen_requested.connect(self.open_target_recipe)
+        self.curation.label_saved.connect(self.refresh_label)
         self.workflows={stage:WorkflowPage(stage,backend_python,modules,self)for stage in ('annotation','datagen','train','simulation_evaluation','offline_validation','hub_download','hub_upload','real_evaluation')}
         self.source=SourcePage(backend_python,modules,self.workspace,self);self.workflows['source']=self.source
         for stage in ('datagen', 'simulation_evaluation', 'real_evaluation'):
@@ -130,7 +131,35 @@ class Window(QMainWindow):
         self.section.setCurrentIndex(0)
         self.navigation.setCurrentRow(self.page_rows['Mimic / Datagen'])
 
-    def compare_completed(self, page):
+    def refresh_label(self, change):
+        from .experiment_comparison import relabelled_selection
+
+        if self.comparison_dialog:
+            self.comparison_dialog.refresh_label(change)
+        page = self.workflows['real_evaluation']
+        offer = page.comparison_offer
+        if not offer or not offer.get('current'):
+            return
+        current = offer['current']
+        changed = next((item for item in (current, *offer['candidates']) if item['path'] == change['path']), None)
+        if not changed:
+            return
+        fresh = relabelled_selection(changed, change, offer.get('report'))
+        page.followup.hide()
+        if not fresh:
+            if page.comparison_job:
+                page.comparison_job.retire()
+                page.comparison_job = None
+            page.comparison_offer = None
+            page.log.appendPlainText('평가 결과가 변경되었습니다. 비교 대상을 다시 선택하세요.')
+            return
+        # Keep the new selection available for another label edit while the read is pending.
+        current = fresh if changed is current else current
+        candidates = [fresh if item is changed else item for item in offer['candidates']]
+        page.comparison_offer = dict(current=current, candidates=candidates)
+        self.compare_completed(page, expected=current)
+
+    def compare_completed(self, page, *, expected=None):
         from .paths import run_result_path
         from .experiment_comparison import followup_summary
 
@@ -162,7 +191,7 @@ class Window(QMainWindow):
             offer = response['result']
             selected = self.comparison_dialog.chosen_baseline() if self.comparison_dialog else None
             if selected != baseline:
-                self.compare_completed(page)
+                self.compare_completed(page, expected=expected)
                 return
             page.comparison_offer = offer
             page.log.appendPlainText(followup_summary(offer))
@@ -172,7 +201,7 @@ class Window(QMainWindow):
         job.finished.connect(received)
         try:
             job.start('auto_compare_evaluation', workspace=str(self.workspace), path=str(output),
-                      expected_run_id=handle['run_id'], baseline=baseline)
+                      expected_run_id=handle['run_id'], expected=expected, baseline=baseline)
         except (OSError, RuntimeError, ValueError) as error:
             received({'error': {'message': str(error)}})
 

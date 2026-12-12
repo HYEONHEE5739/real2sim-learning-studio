@@ -10,7 +10,7 @@ from ..attempt_progress import attempt_result_summary
 from ..data.native import NativeRun, collection_settings, history, load_catalog, open_native, resume_to
 from ..data.workflow_migration import WORKFLOW_CONTRACT_VERSION
 from ..data.publication import publish_attempt, publish_generation
-from ..recipe import _plain, workflow_sources
+from ..recipe import _plain, target_feedback_regions, workflow_sources
 from ..tasks.registry import TaskError
 
 
@@ -152,7 +152,8 @@ def generation_execution(plan, base, catalog, pool, kin, opts):
         mimic_configuration=_plain(pool.env_cfg.subtask_configs),
     )
     if feedback := opts.get('target_feedback'):
-        placement = plan.function_bindings[f"objects.{feedback['object_id']}.placement"]
+        current = target_feedback_regions(feedback)[-1]
+        placement = plan.function_bindings[f"objects.{current['object_id']}.placement"]
         execution['target_feedback'] = dict(_plain(feedback), bounds_m=_plain(placement.params.bounds_m),
                                             seed=opts['seed'])
     return execution

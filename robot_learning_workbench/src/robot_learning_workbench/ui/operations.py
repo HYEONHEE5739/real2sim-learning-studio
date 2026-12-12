@@ -347,6 +347,7 @@ def execute(request: dict) -> dict:
         return {'path': str(path)}
     if op == 'manual_eval_label':
         from ..data.real_evaluation import save_manual_label
+        from ..results import label_comparison_tokens
 
         if not args.get('expected_identity'):
             raise ValueError('평가 원본 ID가 없습니다. 다시 열어 주세요.')
@@ -358,7 +359,13 @@ def execute(request: dict) -> dict:
             position = args['initial_position']
             if position['object_id'] not in scene.scene['objects'] or position['frame'] not in scene.scene['frames']:
                 raise ValueError('Select an object and coordinate frame from the recorded Scene')
-        return save_manual_label(**{key: value for key, value in args.items() if key != 'workspace'})
+        root = Path(args['run']).resolve()
+        before, original = label_comparison_tokens(root)
+        labels = save_manual_label(**{key: value for key, value in args.items() if key != 'workspace'})
+        after, current = label_comparison_tokens(root)
+        change = dict(path=str(root), identity=labels['dataset_identity'], before=before,
+                      after=after if original and original == current else None)
+        return dict(labels, comparison_change=change)
     if op in ('eval_grid', 'target_datagen_preview', 'target_datagen_draft'):
         from ..data.native import load_catalog, task_object_ids
         from ..data.placement_coverage import outcome_grid, read_eval_starts, save_target_drafts

@@ -28,6 +28,7 @@ _FIELDS = {'task': '작업 문장', 'success': '성공 조건', 'placements': '�
 _REASONS = {**{key: name + ' 다름' for key, name in _FIELDS.items()},
             'protocol': '세부 평가 조건 다름', 'denominator': '분모 정의 다름',
             'feedback_retest': '학습에 재사용', 'no_scored_episodes': '수동 채점 없음',
+            'same_evaluation': '동일 평가 기록',
             'no_attempts': '기록한 시도 없음', 'baseline_unavailable': '기준 실행 확인 불가',
             'run_unavailable': '후보 실행 확인 불가', 'evaluation_lineage_invalid': '재개 출처 손상'}
 _LEDGERS = {'verified': '종료 지문 일치', 'legacy_unsealed': '구형 원장 · 종료 지문 없음',
@@ -100,6 +101,17 @@ def _score(row, comparison):
         (rate_text, rate), ('기준' if base else _number(delta, '%p', signed=True), delta),
         (_number(latency, ' ms'), latency), (status, None),
     )
+
+
+def relabelled_selection(item, change, report):
+    """Renew only the exact choice that was pinned before this label edit."""
+    if (not change['after'] or item['token'] != change['before']
+            or item['path'] != change['path'] or item['stage'] != 'real_evaluation'):
+        return None
+    for row in (report or {}).get('runs', ()):
+        if row['path'] == item['path'] and (row.get('conditions') or {}).get('evaluation_identity') != change['identity']:
+            return None
+    return dict(item, token=change['after'])
 
 
 def followup_summary(offer):
@@ -489,6 +501,27 @@ class ExperimentComparisonDialog(QDialog):
 
     def chosen_baseline(self):
         return self.selected.get(self.baseline.currentData())
+
+    def refresh_label(self, change):
+        path = change['path']
+        item = self.selected.get(path) or self.entries.get(path)
+        if not item:
+            return
+        fresh = relabelled_selection(item, change, self.report)
+        if not fresh:
+            self.refresh()
+            return
+        self.entries[path] = fresh
+        if path in self.selected:
+            self.selected[path] = fresh
+            if not self.choices.isEnabled():
+                self.refresh()
+                return
+            self._retire()
+            self._clear_report()
+            self._sync_controls()
+            self._hint()
+            self.compare()
 
     def use_followup(self, offer):
         """Refresh seals when opening a background comparison, retaining manual selections."""

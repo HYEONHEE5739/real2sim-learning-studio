@@ -269,8 +269,20 @@ def _declaration(value,field,path):
     if not isinstance(value.get('params',{}),dict):_fail(field+'.params','expected parameter mapping',path)
 
 
+_REGION_KEYS = ('label_version', 'object_id', 'frame', 'cell')
+
+
+def target_feedback_regions(value):
+    """Ordered region contexts, latest placement last. Original drafts have one flat context."""
+    if 'regions' in value:
+        return value['regions']
+    ids = [origin['dataset_id'] for origin in value['evaluations']]
+    return [dict(evaluation_ids=ids, **{key: value[key] for key in _REGION_KEYS})]
+
+
 def _validate_target_feedback(value, field, path):
-    keys = {'evaluations', 'partial', 'label_version', 'object_id', 'frame', 'cell'}
+    grouped = isinstance(value, dict) and 'regions' in value
+    keys = {'evaluations', 'partial'} | ({'regions'} if grouped else set(_REGION_KEYS))
     _mapping(value, keys, keys, field, path)
     origins = value['evaluations']
     if not isinstance(origins, list) or not origins or type(value['partial']) is not bool:
@@ -284,11 +296,23 @@ def _validate_target_feedback(value, field, path):
                 or not isinstance(sha, str) or not re.fullmatch('[0-9a-f]{64}', sha)):
             _fail(field+'.evaluations', '평가별 고유 ID와 SHA-256이 필요합니다.', path)
         seen.add(name)
-    cell = value['cell']
-    if (not isinstance(cell, list) or len(cell) != 2
-            or any(type(i) is not int or i < 0 for i in [*cell, value['label_version']])
-            or any(not isinstance(value[k], str) or not value[k].strip() for k in ('object_id', 'frame'))):
-        _fail(field, '격자 행·열, 라벨 버전, 대상 물체와 기준 프레임을 확인하세요.', path)
+    regions = target_feedback_regions(value)
+    if not isinstance(regions, list) or not regions:
+        _fail(field, '평가 구역 목록이 필요합니다.', path)
+    referenced = set()
+    for region in regions:
+        keys = {'evaluation_ids', *_REGION_KEYS}
+        _mapping(region, keys, keys, field+'.regions', path)
+        ids, cell = region['evaluation_ids'], region['cell']
+        if not isinstance(ids, list) or not ids or any(not isinstance(i, str) for i in ids):
+            _fail(field, '구역별 평가 ID 목록이 필요합니다.', path)
+        referenced.update(ids)
+        if (not isinstance(cell, list) or len(cell) != 2
+                or any(type(i) is not int or i < 0 for i in [*cell, region['label_version']])
+                or any(not isinstance(region[k], str) or not region[k].strip() for k in ('object_id', 'frame'))):
+            _fail(field, '격자 행·열, 라벨 버전, 대상 물체와 기준 프레임을 확인하세요.', path)
+    if referenced != seen:
+        _fail(field, '구역별 평가 ID와 평가 출처가 일치하지 않습니다.', path)
 
 
 def result_input_paths(data):
@@ -688,10 +712,11 @@ def prepare_recipe(doc,*,scene=None,tasks=None,inputs=None):
     if dataset is not None and spec.stage=='datagen' and not selected:_fail('inputs.dataset','Object-relative Mimic needs a recorded moving object selection',doc.path)
     bindings=_function_bindings(doc,scene,tasks,selected,engine)
     if feedback := spec.execution.get('target_feedback'):
-        placement = bindings.get(f"objects.{feedback['object_id']}.placement")
+        current = target_feedback_regions(feedback)[-1]
+        placement = bindings.get(f"objects.{current['object_id']}.placement")
         if (dataset.execution.get('stage') != 'annotation' or placement is None
                 or placement.name != 'placement.surface_random_xy'
-                or placement.params.frame != feedback['frame'] or placement.params.bounds_m is None):
+                or placement.params.frame != current['frame'] or placement.params.bounds_m is None):
             _fail('execution.target_feedback', '검증된 Annotation과 같은 물체·프레임의 Random Area가 필요합니다.', doc.path)
     output=_resolve(doc,spec.output['directory'])
     if spec.stage=='train':

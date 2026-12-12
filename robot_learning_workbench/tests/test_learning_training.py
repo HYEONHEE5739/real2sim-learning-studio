@@ -1361,6 +1361,115 @@ def test_auto_comparison_matches_parent_not_previous_path_and_pins_selection(tmp
     assert compare()['report'] is None
 
 
+@pytest.mark.parametrize('explicit_parent', [True, False])
+def test_auto_compare_preserves_feedback_recorded_only_in_seal(tmp_path, explicit_parent):
+    from robot_learning_workbench.learning.experiment import auto_compare_evaluation
+
+    source = _evaluation_run(tmp_path / "evaluation/A", outcomes=("failure",))
+    train = tmp_path / "policy/train"
+    folder = train / "checkpoints/20"
+    folder.mkdir(parents=True)
+    seal = dict(
+        complete=True, step=20,
+        dataset_identity={"dataset_id": "training", "metadata_sha256": "2" * 64},
+        training_lineage=dict(
+            input_checkpoint_sha256="1" * 64,
+            feedback_history_status="recorded",
+            feedback_evaluations=[vars(load_catalog(source).identity)],
+        ),
+    )
+    sha = native.digest(seal)
+    native.atomic_json(folder / "workbench-checkpoint.json", seal)
+    native.atomic_json(train / "training-result.json", {
+        "checkpoints": [dict(path=str(folder), sha256=sha, step=20)]
+    })
+    child = _evaluation_run(tmp_path / "evaluation/B", policy_sha=sha)
+    file = child / "experiment_manifest.json"
+    manifest = native.read_json(file)
+    for key in ("input_checkpoint_sha256", "dataset_mix"):
+        manifest.pop(key, None)
+    native.atomic_json(file, manifest)
+    if explicit_parent:
+        native.atomic_json(file, dict(manifest, input_checkpoint_sha256='1'*64))
+    offer = auto_compare_evaluation(tmp_path, child)
+    report = offer["report"]
+    assert report["baseline"] == str(source)
+    pair = report["comparisons"][0]
+    assert "feedback_retest" in pair["incomparable_conditions"]
+    assert pair["outcome_comparable"] is False
+    assert pair["success_rate_delta_pp"] is None
+
+    assert [entry['path'] for entry in offer['evidence']] == [str(train)]
+    reopened = execute(dict(operation='compare_runs', arguments=dict(
+        items=[*offer['candidates'], offer['current'], *offer['evidence']], baseline=str(source))))
+    assert reopened['comparisons'][0] == pair
+    reverse = auto_compare_evaluation(tmp_path, source, baseline=offer['current'])['report']
+    assert reverse['comparisons'][0]['incomparable_conditions'] == ['feedback_retest']
+    assert reverse['comparisons'][0]['success_rate_delta_pp'] is None
+
+
+def test_sibling_step_feedback_cannot_contaminate_earlier_checkpoint(tmp_path):
+    from robot_learning_workbench.learning.experiment import auto_compare_evaluation, compare_saved_runs
+
+    source = _evaluation_run(tmp_path/'evaluation/A', outcomes=('failure',))
+    train = tmp_path/'policy/train'
+    entries = []
+    for step in (10, 20):
+        folder = train/f'checkpoints/{step}'
+        folder.mkdir(parents=True)
+        seal = dict(complete=True, step=step, dataset_identity=dict(dataset_id='training', metadata_sha256='2'*64),
+                    training_lineage=dict(input_checkpoint_sha256='1'*64, feedback_history_status='recorded',
+                                          feedback_evaluations=[]))
+        native.atomic_json(folder/'workbench-checkpoint.json', seal)
+        entries.append(dict(path=str(folder), sha256=native.digest(seal), step=step))
+    native.atomic_json(train/'training-result.json', dict(checkpoints=entries))
+    native.atomic_json(train/'experiment_manifest.json', dict(
+        stage='train', dataset_id='training', dataset_metadata_sha256='2'*64,
+        checkpoint_path=str(folder), checkpoint_sha256=entries[-1]['sha256'],
+        dataset_mix={'feedback_evaluations':[vars(load_catalog(source).identity)]}))
+    child = _evaluation_run(tmp_path/'evaluation/B', policy_sha=entries[0]['sha256'])
+    manifest = child/'experiment_manifest.json'
+    native.atomic_json(manifest, dict(native.read_json(manifest), input_checkpoint_sha256='1'*64))
+    for report in (auto_compare_evaluation(tmp_path, child)['report'],
+                   compare_saved_runs([source, child, train], baseline=source)):
+        assert report['comparisons'][0]['success_rate_delta_pp'] == 100
+
+
+def test_invalid_step_history_is_isolated_to_training_row(tmp_path):
+    from robot_learning_workbench.learning.experiment import compare_saved_runs
+
+    train = tmp_path/'train'
+    folder = train/'checkpoints/20'
+    folder.mkdir(parents=True)
+    seal = dict(complete=True, step=20, dataset_identity=dict(dataset_id='training', metadata_sha256='2'*64),
+                training_lineage=dict(feedback_evaluations=[{}]))
+    sha = native.digest(seal)
+    native.atomic_json(folder/'workbench-checkpoint.json', seal)
+    native.atomic_json(train/'training-result.json', dict(checkpoints=[dict(path=str(folder), sha256=sha, step=20)]))
+    child = _evaluation_run(tmp_path/'evaluation/B', policy_sha=sha)
+    rows = compare_saved_runs([child, train], baseline=child)['runs']
+    assert rows[0]['outcomes']['success_rate'] == 1
+    assert rows[1]['availability'] == 'unreadable'
+
+
+def test_manual_compare_separates_relabelled_copy_from_independent_eval(tmp_path):
+    import shutil
+    from robot_learning_workbench.data.real_evaluation import save_manual_label
+    from robot_learning_workbench.learning.experiment import compare_saved_runs
+
+    a = _evaluation_run(tmp_path / "A", real=True, outcomes=("drop_failure",))
+    b = shutil.copytree(a, tmp_path / "B")
+    save_manual_label(b, "e0", outcome="success", expected_version=1)
+    c = _evaluation_run(tmp_path / "C", real=True, outcomes=("success",))
+    assert load_catalog(a).identity == load_catalog(b).identity
+    for left, right in ((a, b), (b, a)):
+        pair = compare_saved_runs([left, right], baseline=left)["comparisons"][0]
+        assert "same_evaluation" in pair["incomparable_conditions"]
+        assert pair["success_rate_delta_pp"] is None
+    normal = compare_saved_runs([a, c], baseline=a)["comparisons"][0]
+    assert normal["success_rate_delta_pp"] == 100
+
+
 def test_auto_comparison_requires_a_sealed_training_match_and_preserves_feedback(tmp_path):
     from robot_learning_workbench.learning.experiment import auto_compare_evaluation
 
@@ -1405,6 +1514,12 @@ def test_auto_comparison_requires_a_sealed_training_match_and_preserves_feedback
     native.atomic_json(copy_root/'experiment_manifest.json', dict(original, checkpoint_path=str(copy_step),
                                                                  dataset_mix=None))
     assert auto_compare_evaluation(tmp_path, evaluation)['report'] is None
+    # A known parent resolves the baseline, not the conflicting history. Keep every proven use.
+    native.atomic_json(path, dict(manifest, input_checkpoint_sha256='1'*64))
+    pair, = auto_compare_evaluation(tmp_path, evaluation)['report']['comparisons']
+    assert pair['incomparable_conditions'] == ['feedback_retest']
+    assert pair['success_rate_delta_pp'] is None
+    native.atomic_json(path, manifest)
     copy_root.rename(tmp_path/'archive')
     native.atomic_json(folder/'workbench-checkpoint.json', dict(seal, step=21))
     assert auto_compare_evaluation(tmp_path, evaluation)['report'] is None
@@ -1876,6 +1991,11 @@ def test_legacy_expert_feedback_reaches_scratch_after_mix(tmp_path, monkeypatch)
     scratch = training_lineage(native.load_catalog(tmp_path/'mixed'))
     assert scratch['feedback_evaluations'] == [prior]
     assert scratch['feedback_history_status'] == 'unknown'
+    # ID-only legacy evidence is still enough to prevent a retest.
+    origin['dataset_mix']['feedback_evaluations'] = [{'dataset_id':'prior'}]
+    path.write_text(json.dumps(origin))
+    assert read()['feedback_evaluations'] == [{'dataset_id':'prior'}]
+    assert read()['feedback_history_status'] == 'unknown'
 
 
 def test_training_lineage_pins_prepared_parent_across_resume_and_legacy(tmp_path):

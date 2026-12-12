@@ -453,9 +453,9 @@ DataGen의 IK 진단에는 고정 알고리즘/정책 identity, 파라미터, �
 
 **모델 학습**의 준비 검사는 로컬 메타데이터와 정책 설정으로 키·형상·시간 창·제어 계약·분할·기기를 확인한다. 정책이 입력을 명시하고 별도 매핑이 없을 때 LeRobot 0.4.1이 거부하는 추가 카메라는 혼합에서 제외한다. 외부 입력의 제어 이력이 없으면 확인 필요로 표시한다. 준비 중에는 학습 입력 동결이나 모델 다운로드를 하지 않는다. 실제 실행에서 저장된 입력과 봉인을 다시 검증한다.
 
-**실패 구역의 출처**는 Datagen의 선택 필드 `execution.target_feedback`에 저장된다. `evaluations`는 기준 평가 및 재개 원본의 ID·SHA이고 `partial`은 이력이 불완전한 경우를 표시한다. `label_version`, `object_id`, `frame`, `cell: [y, x]`와 실제 배치 범위·seed를 함께 추적한다. 발행·선별·혼합 시 `target_sources`는 선택된 원본별로, 명시한 공통 출처는 `shared_feedback`으로 전달된다. 평가를 참고한 구역을 학습한 모델과 그 평가의 비교는 양방향 모두 `feedback_retest`이며 개선폭은 `null`이다.
+**실패 구역의 출처**는 Datagen의 선택 필드 `execution.target_feedback`에 저장된다. `evaluations`는 기준 평가 및 재개 원본의 ID·SHA이고 `partial`은 이력이 불완전한 경우를 표시한다. `label_version`, `object_id`, `frame`, `cell: [y, x]`와 실제 배치 범위·seed를 함께 추적한다. 두 번째 구역 초안에서 이전 초안을 재사용하면 `regions`에 각 구역의 `evaluation_ids`와 라벨 버전·물체·좌표계·셀을 보존한다. 마지막 구역이 현재 배치다. 이전 단일 구역 형식도 읽는다. 동일한 평가 ID·SHA는 한 번만 기록하며, 같은 ID에 서로 다른 SHA가 있으면 중단한다. 어느 한쪽이라도 이력이 불완전하면 합친 이력도 불완전하다. 발행·선별·혼합 시 `target_sources`는 선택된 원본별로, 명시한 공통 출처는 `shared_feedback`으로 전달된다. 평가를 참고한 구역을 학습한 모델과 그 평가의 비교는 양방향 모두 `feedback_retest`이며 개선폭은 `null`이다.
 
-**자동 비교**는 새 평가의 `input_checkpoint_sha256`과 이전 평가의 `checkpoint_sha256`을 맞춘다. 부모 필드가 없는 옛 기록은 같은 데이터 신원과 봉인된 모델을 확인할 수 있는 학습 이력으로 보완한다. 파일명, 시간순, 직전 저장 스텝만으로는 연결하지 않는다. 절대 점수와 비교 보류 사유는 직접 선택한 비교와 같은 판정을 사용한다.
+**자동 비교**는 새 평가의 `input_checkpoint_sha256`과 이전 평가의 `checkpoint_sha256`을 맞춘다. 부모 필드가 없는 옛 기록은 같은 데이터 신원과 봉인된 모델을 확인할 수 있는 학습 이력으로 보완한다. 부모가 이미 명시돼도 두 평가 각각의 모델 SHA와 학습 데이터 ID·SHA를 대조해 해당 스텝 봉인에만 남은 피드백도 확인한다. 다른 스텝의 이력을 빌리지 않는다. 부모 추론 근거가 서로 다르면 기준을 자동 선택하지 않는다. 파일명, 시간순, 직전 저장 스텝만으로는 연결하지 않는다. 절대 점수와 비교 보류 사유는 직접 선택한 비교와 같은 판정을 사용한다.
 
 **Sim 평가 재개와 모델 학습 재개는 서로 다른 이력이다.** [Native 재개](../robot_learning_workbench/src/robot_learning_workbench/data/native.py)의 `resume_to`는 새 폴더에 별도 평가 ID를 발급한다. 기존 `run.json.parent`는 직전 실행을 가리킨다. 새 Sim 재개 기록은 최초 게시할 때 다음 값도 같은 파일의 `evaluation_ancestry`에 넣는다.
 

@@ -476,6 +476,15 @@ def test_targeted_datagen_requires_matching_object_frame_and_explicit_provenance
                 {'object_id': 'cube_blue'}):
         with pytest.raises(recipe.RecipeError, match='target_feedback'):
             prepare_recipe(draft(**bad), scene=package, tasks=recipe_preparation_registry())
+    region = {key: feedback.pop(key) for key in ('object_id', 'frame', 'cell', 'label_version')}
+    region['evaluation_ids'] = ['evaluation']
+    before = dict(region, frame='world', label_version=0, evaluation_ids=['evaluation'], cell=[0, 0])
+    plan = prepare_recipe(draft(regions=[before, region]), scene=package, tasks=recipe_preparation_registry())
+    assert recipe._plain(plan.effective_settings['execution']['target_feedback']['regions']) == [before, region]
+    for bad in ([], [dict(region, evaluation_ids=['missing'])], [dict(region, evaluation_ids=[])],
+                [dict(before, label_version=-1), region], [region, before]):
+        with pytest.raises(recipe.RecipeError, match='target_feedback'):
+            prepare_recipe(draft(regions=bad), scene=package, tasks=recipe_preparation_registry())
 
 def test_changed_scene_and_task_code_conflicts(tmp_path,scene):
     doc=source_doc(tmp_path);plan=r.prepare_recipe(doc,scene=scene,tasks=recipe_preparation_registry(),inputs={})

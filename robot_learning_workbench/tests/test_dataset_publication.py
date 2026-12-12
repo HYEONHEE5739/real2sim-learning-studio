@@ -1692,13 +1692,14 @@ def test_mix_zero_allocation_does_not_inherit_unselected_feedback(tmp_path):
     assert len(result.metadata['source_locations']) == 1
 
 
-def test_targeted_draft_to_mixed_checkpoint_flags_only_feedback_evaluation(tmp_path, monkeypatch):
+@pytest.mark.parametrize('chained', [False, True])
+def test_targeted_draft_to_mixed_checkpoint_flags_only_feedback_evaluation(tmp_path, monkeypatch, chained):
     """Use the production preparation, publication, sealing and comparison APIs, no simulator or trainer."""
     from types import SimpleNamespace
-    from test_curation_lineage import target_batch
+    from test_curation_lineage import target_batch, target_evaluation
     from test_learning_training import _official_validate, _plan, _tiny_checkpoint, _ui_config
     from robot_learning_workbench.cli import prepare
-    from robot_learning_workbench.data.placement_coverage import save_target_drafts
+    from robot_learning_workbench.data.placement_coverage import read_eval_starts, save_target_drafts
     from robot_learning_workbench.engines.common import generation_execution
     from robot_learning_workbench.learning.experiment import (
         compare_experiments, read_experiment_run, write_experiment_manifest,
@@ -1706,10 +1707,35 @@ def test_targeted_draft_to_mixed_checkpoint_flags_only_feedback_evaluation(tmp_p
     from robot_learning_workbench.learning.policy import seal_checkpoint
     from robot_learning_workbench.learning.train import training_preflight
 
-    args = target_batch(tmp_path)
+    args = target_batch(tmp_path, positions=(0., -.09)) if chained else target_batch(tmp_path)
+    if chained:
+        args['regions'] = [dict(cell=[1, 1], radius_m=.02)]
+    originals = [args['source']]
+    identities = [args['expected_identity']]
+    protocol = n.load_catalog(args['source']).execution
+    control = target_evaluation(tmp_path/'independent', protocol, (-.09, .09), successes=(0,))
+    # A saved draft that never supplied training rows must not contaminate the control.
+    starts = read_eval_starts(control, args['scene'], object_id='cube_red', frame='workspace')
+    unused = dict(args, source=control, destination=tmp_path/'unused.yaml',
+                  expected_identity=starts['dataset_identity'], expected_starts_sha256=starts['starts_sha256'],
+                  regions=[dict(cell=[1, 1], radius_m=.02)])
+    unused_plan = save_target_drafts(**unused, preview=True)
+    unused_row, = save_target_drafts(**unused, expected_plan=unused_plan)['regions']
+    assert unused_row['saved'] and not Path(unused_row['output']).exists()
     preview = save_target_drafts(**args, preview=True)
     region = save_target_drafts(**args, expected_plan=preview)['regions'][0]
     assert region['saved'] and not Path(region['output']).exists()
+    if chained:
+        second = target_evaluation(tmp_path/'B', protocol, (.015, -.09))
+        starts = read_eval_starts(second, args['scene'], object_id='cube_red', frame='workspace')
+        args.update(source=second, expected_identity=starts['dataset_identity'], template=region['path'],
+                    expected_starts_sha256=starts['starts_sha256'], destination=tmp_path/'second.yaml',
+                    bins=4, regions=[dict(cell=[2, 2], radius_m=.04)])
+        preview = save_target_drafts(**args, preview=True)
+        region, = save_target_drafts(**args, expected_plan=preview)['regions']
+        assert region['saved'] and region['bounds_m'] == [[-.02, -.02], [.02, .02]]
+        originals.append(second)
+        identities.append(starts['dataset_identity'])
     plan = prepare(region['path'], stage='datagen', task_modules=args['task_modules'])
     annotation = n.load_catalog(plan.resolved_inputs['dataset']['path'])
     base = labelled_execution('pick red')
@@ -1718,7 +1744,7 @@ def test_targeted_draft_to_mixed_checkpoint_flags_only_feedback_evaluation(tmp_p
     config = generation_execution(plan, base, annotation, pool, SimpleNamespace(identity=base['ik']),
                                   n.collection_settings(plan.effective_settings['execution'], plan.output_path,
                                                         stage='datagen'))
-    assert config['target_feedback']['evaluations'] == [args['expected_identity']]
+    assert config['target_feedback']['evaluations'] == identities
     assert config['target_feedback']['bounds_m'] == region['bounds_m']
     assert config['target_feedback']['seed'] == 17
     video = tmp_path / 'camera.mp4'
@@ -1736,8 +1762,16 @@ def test_targeted_draft_to_mixed_checkpoint_flags_only_feedback_evaluation(tmp_p
                 sources=[dict(id='target', dataset=str(converted), count=1)],
                 cameras=['side'], output={'directory': str(tmp_path / 'mixed')})
     intended = l.materialize_mix(spec, dry_run=True)
-    assert intended['feedback_evaluations'] == [args['expected_identity']]
-    assert intended['target_sources'][run.record['dataset_id']]['cell'] == [0, 0]
+    expected = sorted(identities, key=lambda item: item['dataset_id'])
+    assert intended['feedback_evaluations'] == expected
+    recorded = intended['target_sources'][run.record['dataset_id']]
+    if chained:
+        assert recorded['regions'] == [
+            dict(evaluation_ids=[identity['dataset_id']], cell=[i, i], frame='workspace',
+                 object_id='cube_red', label_version=0)
+            for i, identity in enumerate(identities, 1)]
+    else:
+        assert recorded['cell'] == [0, 0]
     result = l.materialize_mix(spec, expected_plan=intended)
     requested = _ui_config(result, tmp_path/'train')
     request = _plan(tmp_path, requested)
@@ -1745,38 +1779,26 @@ def test_targeted_draft_to_mixed_checkpoint_flags_only_feedback_evaluation(tmp_p
     resolved = _official_validate(requested, tmp_path/'parsed.json', monkeypatch)
     checkpoint = _tiny_checkpoint(tmp_path/'train/checkpoints/000001', resolved)
     seal = seal_checkpoint(checkpoint, dataset=result, config=requested, recipe_sha256=request.recipe_sha256)
-    assert seal['training_lineage']['feedback_evaluations'] == [args['expected_identity']]
+    assert seal['training_lineage']['feedback_evaluations'] == expected
 
-    original = args['source']
-    protocol = n.load_catalog(original).execution
-    for folder, successor in ((original, False), (tmp_path/'independent', False), (tmp_path/'successor', True)):
-        settings = dict(protocol)
-        if successor:
-            settings.update(policy_identity=n.digest(seal), policy_training_dataset=seal['dataset_identity'])
-        if folder != original:
-            with NativeRun(folder, settings) as owner:
-                segment = owner.segment('review')
-                for i, success in enumerate((True, successor)):
-                    sample = episode()
-                    sample.success = success
-                    key = f'e{i}'
-                    segment.write_episode(sample, episode_id=key)
-                    segment.record_attempt(owner.claim_attempt(segment), status='success' if success else 'failure',
-                                           episode_id=key, diagnostics={'task_instruction': 'pick red'})
-                segment.commit()
+    settings = dict(protocol, policy_identity=n.digest(seal), policy_training_dataset=seal['dataset_identity'])
+    following = target_evaluation(tmp_path/'successor', settings, (-.09, .09), successes=(0, 1))
+    for folder in [*originals, control, following]:
+        successor = folder == following
         manifest = SimpleNamespace(stage='simulation_evaluation', engine='mujoco', output_path=folder,
             resolved_inputs={'policy': {'path': str(checkpoint)}} if successor else {}, input_documents={},
             scene_identity=protocol['scene_identity'], function_bindings=protocol['source_functions'],
             effective_settings={'execution': dict(timeout_s=10, task_instruction='pick red', seed=protocol['seed'])})
         write_experiment_manifest(manifest, policy_record=seal if successor else None)
-    parent, independent, child = (read_experiment_run(root)
-                                  for root in (original, tmp_path/'independent', tmp_path/'successor'))
+    independent, child = map(read_experiment_run, (control, following))
     def pair(a, b):
         return compare_experiments([a, b], baseline=a['path'])['comparisons'][0]
     assert pair(independent, child)['success_rate_delta_pp'] == 50
-    for blocked in (pair(parent, child), pair(child, parent)):
-        assert blocked['success_rate_delta_pp'] is None
-        assert blocked['incomparable_conditions'] == ['feedback_retest']
+    for original in originals:
+        parent = read_experiment_run(original)
+        for blocked in (pair(parent, child), pair(child, parent)):
+            assert blocked['success_rate_delta_pp'] is None
+            assert blocked['incomparable_conditions'] == ['feedback_retest']
 
 
 def test_targeted_feedback_follows_generated_origin_after_merge_and_selection(tmp_path):
@@ -1800,6 +1822,14 @@ def test_targeted_feedback_follows_generated_origin_after_merge_and_selection(tm
         exported = n.load_catalog(l.materialize(view, tmp_path/label))
         expected = sorted(ancestry, key=lambda item: item['dataset_id']) if index else []
         assert training_lineage(exported)['feedback_evaluations'] == expected
+    spec = dict(schema_version=1, kind='lerobot_mix', seed=5, sampling={'unit': 'source_episode', 'total': 1},
+                sources=[dict(id='clean', dataset=str(inputs[0]), weight=3),
+                         dict(id='target', dataset=str(inputs[1]), weight=1)],
+                cameras=['side'], output={'directory': str(tmp_path / 'zero-target')})
+    preview = l.materialize_mix(spec, dry_run=True)
+    assert preview['counts'] == {'clean': 1, 'target': 0} and preview['feedback_evaluations'] == []
+    output = l.materialize_mix(spec, expected_plan=preview)
+    assert training_lineage(n.load_catalog(output))['feedback_evaluations'] == []
 
 
 def test_mix_projects_requested_cameras_without_relaxing_merge_or_calibration(tmp_path):

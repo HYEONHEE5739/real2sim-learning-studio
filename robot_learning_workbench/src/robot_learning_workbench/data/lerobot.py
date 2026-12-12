@@ -730,9 +730,10 @@ def _feedback_plan(catalogs, additional=(), *, partial=False, pairs=None, origin
                 and metadata.get('source_identity')):
             ids.append(metadata['source_identity'])
     def summary():
-        unique = {(value['dataset_id'], value['metadata_sha256']): value for value in ids}
+        # Old verified manifests can identify a previous use by ID only.
+        unique = {(value['dataset_id'], value.get('metadata_sha256') or ''): value for value in ids}
         result = {'feedback_evaluations': [unique[key] for key in sorted(unique)]}
-        if partial:
+        if partial or any(not sha for _, sha in unique):
             result['feedback_history_status'] = 'unknown'
         return result
 

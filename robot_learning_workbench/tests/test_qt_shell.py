@@ -490,6 +490,113 @@ assert not {'torch', 'lerobot', 'isaaclab', 'mujoco', 'serial'} & set(sys.module
     assert snapshot() == before
 
 
+def test_saved_labels_refresh_real_comparison_but_never_adopt_a_replacement(tmp_path, monkeypatch):
+    import json
+    import shutil
+    from robot_learning_workbench.data.native import load_catalog
+    from robot_learning_workbench.data import real_evaluation
+    from robot_learning_workbench.learning.experiment import auto_compare_evaluation
+    from robot_learning_workbench.results import comparison_choices
+    from robot_learning_workbench.ui.operations import execute
+    from test_learning_training import _evaluation_run
+
+    a = _evaluation_run(tmp_path/'evaluation/A', real=True, outcomes=('drop_failure',))
+    b = _evaluation_run(tmp_path/'evaluation/B', real=True, outcomes=(None,))
+    baseline, current = comparison_choices(tmp_path)
+    old = auto_compare_evaluation(tmp_path, b, baseline=baseline)
+    assert old['report']['comparisons'][0]['incomparable_conditions'] == ['no_scored_episodes']
+
+    def save(path, version, outcome):
+        return execute(dict(operation='manual_eval_label', arguments=dict(
+            workspace=str(tmp_path), run=str(path), expected_identity=vars(load_catalog(path).identity),
+            expected_version=version, episode_id='e0', outcome=outcome)))
+
+    scored = save(b, 0, 'success')
+    assert scored['comparison_change']['before'] == current['token']
+    assert scored['comparison_change']['identity'] == vars(load_catalog(b).identity)
+    refreshed = auto_compare_evaluation(tmp_path, b, baseline=baseline)
+    assert refreshed['report']['comparisons'][0]['success_rate_delta_pp'] == 100
+    assert auto_compare_evaluation(tmp_path, b, expected=current, baseline=baseline)['status'] == 'unavailable'
+    rescored = save(a, 1, 'success')
+    items = comparison_choices(tmp_path)
+    tied = auto_compare_evaluation(tmp_path, b, baseline=items[0])
+    assert tied['report']['comparisons'][0]['success_rate_delta_pp'] == 0
+    shutil.copytree(b.rename(tmp_path/'archived'), b)
+    replaced = save(b, 1, 'other')
+    copied = comparison_choices(tmp_path)
+    assert replaced['comparison_change']['before'] != items[1]['token']
+    write_label = real_evaluation.save_manual_label
+
+    def concurrent_update(**kwargs):
+        labels = write_label(**kwargs)
+        (b/'inference_benchmark.json').write_text('{}')
+        return labels
+
+    monkeypatch.setattr(real_evaluation, 'save_manual_label', concurrent_update)
+    assert save(b, 2, 'success')['comparison_change']['after'] is None
+    (tmp_path/'cases.json').write_text(json.dumps(
+        [old, scored, refreshed, rescored, items, tied, replaced, copied]))
+    qt(r'''
+import json, sys
+from pathlib import Path
+from PyQt6.QtWidgets import QApplication
+from robot_learning_workbench.ui import paths
+from robot_learning_workbench.ui.app import Window
+from robot_learning_workbench.ui.experiment_comparison import relabelled_selection
+from robot_learning_workbench.ui.jobs import BackendJob
+
+app = QApplication([])
+root = Path(sys.argv[1])
+old, scored, refreshed, rescored, items, tied, replaced, copied = json.loads((root/'cases.json').read_text())
+assert relabelled_selection(old['current'], dict(scored['comparison_change'], identity={}), old['report']) is None
+assert relabelled_selection(old['current'], dict(scored['comparison_change'], after=None), old['report']) is None
+requests = []
+BackendJob.start = lambda self, op, **kw: requests.append((self, op, kw))
+w = Window('/no/worker', root/'modules', root)
+w.show()
+w.source.editor.text.setPlainText('unsaved')
+p = w.workflows['real_evaluation']
+p.reset_frame_context()
+p.observed_status = 'completed'
+p.active = lambda: False
+p.handle = {'run_id':None}
+p.comparison_offer = old
+paths.run_result_path = lambda _: root/'evaluation/B'
+w.open_comparison('/no/worker', offer=old)
+d = w.comparison_dialog
+def respond(job, data):
+    job.finished.emit(dict(ok=True, result=data))
+respond(d.job, dict(items=[*old['candidates'], old['current']]))
+respond(d.job, old['report'])
+w.curation.load_source = lambda *a, **kw: None
+def label(result):
+    w.curation.operation = 'manual_eval_label'
+    w.curation.finished(dict(ok=True, result=result))
+def verify(offer):
+    assert p.comparison_job is not None
+    args = next(kw for job, op, kw in requests if job is p.comparison_job)
+    assert args['baseline'] == offer['candidates'][0] == d.chosen_baseline()
+    assert args['expected'] == offer['current']
+    respond(p.comparison_job, offer)
+    assert p.comparison_offer == offer
+    assert d.job is not None and d.selected[offer['current']['path']] == offer['current']
+    respond(d.job, offer['report'])
+    assert d.report == offer['report']
+label(scored)
+verify(refreshed)
+label(rescored)
+verify(tied)
+label(replaced)
+assert d.report is None and p.comparison_offer is None
+assert requests[-1][1] == 'comparison_choices'
+respond(d.job, dict(items=copied))
+assert '교체' in d.status.text() and d.chosen_baseline() == items[0]
+assert d.selected[items[1]['path']] == items[1] and d._stale(items[1]['path'])
+assert w.source.editor.text.toPlainText() == 'unsaved' and w.source.editor.dirty
+assert not any(op == 'start' for _, op, _ in requests)
+''', tmp_path)
+
+
 def test_comparison_manual_denominators_and_stale_replies(tmp_path):
     import json
     from robot_learning_workbench.learning.experiment import compare_saved_runs
