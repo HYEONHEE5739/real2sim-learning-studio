@@ -86,6 +86,26 @@ def _recorded_dataset(record):
     return None, []
 
 
+def checkpoint_evidence(checkpoint_path, record):
+    """Resolve the same verified history for training, evaluation and correction capture."""
+    from ..data.lerobot import _feedback_ids
+
+    origin = _training_origin(checkpoint_path, record)
+    lineage = record.get('training_lineage') or dict(
+        input_checkpoint_sha256=None, feedback_history_status='unknown', feedback_evaluations=[])
+    partial = lineage.get('feedback_history_status') != 'recorded'
+    if partial or not origin.get('dataset_version'):
+        version, feedback = _recorded_dataset(record)
+        if version and not origin.get('dataset_version'):
+            origin = dict(origin, dataset_version=version)
+        if partial:
+            known = (origin.get('dataset_mix') or {}).get('feedback_evaluations') or []
+            if known or feedback:
+                ids = [*lineage['feedback_evaluations'], *known, *feedback]
+                lineage = dict(lineage, feedback_evaluations=_feedback_ids([], ids))
+    return origin, lineage
+
+
 def training_lineage(dataset, *, parent=None, resume=False, prepared_files=None):
     """Freeze feedback once, while the initial model is still the verified input."""
     from ..data.lerobot import _feedback_ids
@@ -117,13 +137,10 @@ def training_lineage(dataset, *, parent=None, resume=False, prepared_files=None)
             record = None
         if record:
             parent_sha = digest(record)
-            lineage = record.get('training_lineage')
-            if lineage:
-                inherited = lineage['feedback_evaluations']
-                if known:
-                    status = lineage['feedback_history_status']
-            else:
-                _, inherited = _recorded_dataset(record)
+            _, lineage = checkpoint_evidence(root, record)
+            inherited = lineage['feedback_evaluations']
+            if known:
+                status = lineage['feedback_history_status']
     return dict(input_checkpoint_sha256=parent_sha, feedback_history_status=status,
                 feedback_evaluations=_feedback_ids(sources, inherited))
 
@@ -214,16 +231,9 @@ def write_experiment_manifest(plan, *, dataset=None, training_config=None, check
                   'settings': plan.effective_settings, 'policy': policy_config,
                   'engine': documents.get('engine_config'), 'functions': getattr(plan, 'function_bindings', {})}
         seed = execution.get('seed')
-        origin = _training_origin(checkpoint_path, policy_record)
+        origin, lineage = checkpoint_evidence(checkpoint_path, policy_record)
         dataset_version = origin.get('dataset_version')
         dataset_mix = origin.get('dataset_mix')
-        lineage = policy_record.get('training_lineage')
-        if not dataset_version or lineage is None:
-            version, feedback = _recorded_dataset(policy_record)
-            dataset_version = dataset_version or version
-            if lineage is None:
-                lineage = dict(feedback_evaluations=(dataset_mix or {}).get('feedback_evaluations') or feedback,
-                               feedback_history_status='unknown')
         dataset_sha = origin.get('dataset_sha256')
         previous_checkpoint = origin.get('previous_checkpoint')
         if not previous_checkpoint or not Path(previous_checkpoint).is_dir():

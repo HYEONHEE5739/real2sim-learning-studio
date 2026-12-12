@@ -327,6 +327,7 @@ def expert_intervals(episode, attempt, expert_round):
     """Return disjoint, applied operator ranges on the original pre-step clock."""
     import numpy as np
     from scene_contract.joint_targets import checked_target
+    from .recording import ExpertControlDigest
     from .validation import _intervals
 
     report = attempt.get('diagnostics', {})
@@ -370,6 +371,15 @@ def expert_intervals(episode, attempt, expert_round):
         applied = read('commands/applied_joint_rad', 6)
         mask = read('commands/saturation_mask', 6)
         delta = read('commands/saturation_delta_rad', 6)
+        proof = report.get('expert_controls')
+        if proof is None:
+            raise DataError('EXPERT_UNVERIFIED', 'expert_controls',
+                            f'{episode.episode_id} · 수집 당시 교정 지문이 없어 열람만 가능합니다.')
+        evidence = ExpertControlDigest(episode.episode_id, expert_round)
+        for tick, actor in enumerate(active):
+            evidence.update(tick, actor, requested[tick], targets[tick])
+        if evidence.record() != proof or episode.metadata.get('expert_controls') != proof:
+            invalid('expert_controls')
         clips = []
         for start, stop in _intervals(active.astype(bool)):
             events = []

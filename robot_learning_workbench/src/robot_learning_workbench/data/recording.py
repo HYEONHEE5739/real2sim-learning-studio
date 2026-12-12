@@ -1,8 +1,23 @@
 """Pre-step recording and recorded-input contracts shared by concrete engines."""
+import hashlib
+import struct
 from pathlib import Path
 import numpy as np
 from scipy.spatial.transform import Rotation
 from ..robot.calibration import JOINTS
+
+
+class ExpertControlDigest:
+    """Ordered applied steps, including policy ticks. v1 uses little-endian u64, bool and 12 float64s."""
+
+    def __init__(self, episode_id, expert_round):
+        self._hash = hashlib.sha256(f'expert-controls/1\0{episode_id}\0{expert_round}\0'.encode())
+
+    def update(self, tick, expert, requested, applied):
+        self._hash.update(struct.pack('<Q?12d', tick, expert, *requested, *applied))
+
+    def record(self):
+        return {'version': 1, 'sha256': self._hash.hexdigest()}
 
 
 def policy_joint_contract():

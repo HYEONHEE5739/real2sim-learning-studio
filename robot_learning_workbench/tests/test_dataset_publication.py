@@ -2040,6 +2040,7 @@ def test_expert_two_rounds_through_curation_mix_and_finetune_preparation(tmp_pat
     def project(number, policy):
         native = _expert_rollout_fixture(tmp_path/f'round-{number}', monkeypatch, expert_round=number,
             policy_identity=n.digest(policy), training_lineage=policy['training_lineage'],
+            first_step_failure='reject' if number == 1 else None,
             scene_identity=settings['scene_identity'])
         return Path(op('export_expert_corrections', source=str(native.root),
                        output=str(tmp_path/f'clips-{number}'), expected_identity=vars(native.identity))['path'])
@@ -2099,6 +2100,11 @@ def test_expert_export_rejects_incomplete_and_misaligned_corrections(tmp_path, m
 
     catalog = _expert_rollout_fixture(tmp_path/'run', monkeypatch, cancel=change == 'cancel',
                                       intervene=change != 'empty')
+    if change == 'cancel':
+        attempt, = n.history(catalog.root, require_final=True)
+        assert attempt['diagnostics']['expert_frames'] == 1
+        assert attempt['diagnostics']['expert_controls']['version'] == 1
+        assert not catalog.episodes
     if change in ('frame', 'target', 'clock'):
         episode, = catalog.episodes
         with h5py.File(episode.file, 'r+') as h5:
@@ -2108,6 +2114,60 @@ def test_expert_export_rejects_incomplete_and_misaligned_corrections(tmp_path, m
     with pytest.raises(n.DataError, match='교정'):
         l.export_expert_corrections(catalog.root, tmp_path/'invalid', expected_identity=vars(catalog.identity))
     assert not (tmp_path/'invalid').exists()
+
+
+@pytest.mark.parametrize('change', ['actor', 'commands', 'order', 'legacy'])
+def test_expert_export_checks_collection_time_evidence(tmp_path, monkeypatch, change):
+    import h5py
+    from test_mujoco_evaluation import _expert_rollout_fixture
+    from robot_learning_workbench.engines.mujoco import evaluation
+
+    if change == 'legacy':
+        rollout = evaluation.rollout
+
+        def legacy_rollout(*args, **kwargs):
+            ep, media, report = rollout(*args, **kwargs)
+            report.pop('expert_controls', None)
+            return ep, media, report
+
+        monkeypatch.setattr(evaluation, 'rollout', legacy_rollout)
+    catalog = _expert_rollout_fixture(tmp_path/'run', monkeypatch)
+    episode, = catalog.episodes
+    if change != 'legacy':
+        with h5py.File(episode.file, 'r+') as h5:
+            group = h5['data/'+episode.key]
+            if change == 'actor':
+                active = group['expert/active'][()]
+                active[[0, 2]] = active[[2, 0]]
+                group['expert/active'][...] = active
+            else:
+                for key in ('expert/requested_rad', 'commands/requested_joint_rad',
+                            'joint_targets', 'commands/applied_joint_rad'):
+                    values = group[key][()]
+                    if change == 'commands':
+                        values[0] += .01
+                    else:
+                        values = values[[3, 4, 2, 0, 1, 5]]
+                    group[key][...] = values
+    before = {p: n.file_sha256(p) for p in catalog.root.rglob('*') if p.is_file()}
+    assert c.inspect_dataset(catalog)['episodes'][0]['expert_frames'] == 4
+    with pytest.raises(n.DataError, match='수집 당시' if change == 'legacy' else '교정'):
+        l.export_expert_corrections(catalog.root, tmp_path/'invalid', expected_identity=vars(catalog.identity))
+    assert not (tmp_path/'invalid').exists()
+    assert before == {p: n.file_sha256(p) for p in catalog.root.rglob('*') if p.is_file()}
+
+
+def test_expert_export_accepts_equal_policy_and_operator_commands(tmp_path, monkeypatch):
+    from test_mujoco_evaluation import _expert_rollout_fixture
+
+    catalog = _expert_rollout_fixture(tmp_path/'run', monkeypatch, same_target=True)
+    episode, = catalog.episodes
+    np.testing.assert_array_equal(n.read_array(episode, 'expert/requested_rad'),
+                                  n.read_array(episode, 'expert/policy_target_rad'))
+    assert episode.metadata['expert_controls']['version'] == 1
+    output = l.export_expert_corrections(catalog.root, tmp_path/'valid', expected_identity=vars(catalog.identity))
+    ranges = [ep.metadata['source_lineage']['frame_range'] for ep in n.load_catalog(output).episodes]
+    assert ranges == [[0, 2], [3, 5]]
 
 
 def test_execute_promotion_only_trims_unsent_edges():

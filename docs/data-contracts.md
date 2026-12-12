@@ -384,7 +384,7 @@ Native 예약 기록은 실행당 SQLite 파일 하나에 누적된다. 캡처·
 
 ### 예전 시연 파일에 어떤 값이 언제 저장됐나
 
-2026-10-25에 시연 파일 17개의 첫 에피소드에서 총 612개 배열을 대조했다. 예를 들어 블록을 집을 때에는 명령을 보내기 전의 관절 위치, 보낸 목표값, 한 스텝 뒤의 접촉 판정을 따로 읽어야 한다. 아래 규칙은 과거 파일을 해석할 때 쓴다. [시연 데이터 호환성 조사](preimplementation-checks.md#demonstration-data-compatibility) · [배열별 원본 대조표](evidence/demonstration-data-compatibility/field-compatibility.json)
+2026-10-25에 시연 파일 17개의 첫 에피소드에서 총 612개 배열을 대조했다. 예를 들어 블록을 집을 때에는 명령을 보내기 전의 관절 위치, 보낸 목표값, 한 스텝 뒤의 접촉 판정을 따로 읽어야 한다. 아래 규칙은 과거 파일을 해석할 때 쓴다. [시연 데이터 호환성 조사](preimplementation-checks.md#demonstration-data-compatibility) · 로컬 대조표 `docs/evidence/demonstration-data-compatibility/field-compatibility.json`
 
 - 기존값의 `recorded`, 근거를 포함한 `derived`, `unavailable`, `not_applicable`을 구분한다. 새 수집 단계에서 요구할 값과 과거에 없는 값을 분리하며, 누락 requested/applied 명령·측정 속도·RNG state·코드 hash를 가짜로 채우지 않는다. 필수 재생/Resume 정보가 없으면 해당 사용을 차단하고, 일반 열람/공식 학습에 불필요한 필드를 강요하지 않는다.
 - `joint_targets`는 먼저 **기록된 모델 관절 target** 의미로 보존한다. Native Isaac Source는 float32 target을 기록·적용하지만, Isaac Annotation/Evaluation의 저장 target은 float64이고 실제 engine payload는 float32가 될 수 있다. command 기록 dtype·전달 dtype·phase를 명시하고, 엔진 cast로 도출한 값은 실제 기록된 applied telemetry와 구분한다. Native Isaac Source에는 `collection/requested_action`이 없으며 이를 적용값으로 복제하지 않는다.
@@ -483,9 +483,12 @@ DataGen의 IK 진단에는 고정 알고리즘/정책 identity, 파라미터, �
 | `expert/frame_index`, `expert/active` | 회차의 0부터 시작하는 프레임 번호와 제어 주체(1은 전문가, 0은 정책)다. 관측·명령·두 카메라의 시간은 프레임 번호를 30으로 나눈 초 단위다. |
 | `expert/policy_target_rad`, `expert/requested_rad` | 같은 관측에 대한 정책 제안과 선택한 제어 주체의 요청이다. 전문가 개입 여부는 두 값의 차이로 추정하지 않는다. |
 | `joint_targets`, `commands/applied_joint_rad` | 실제 적용한 6축 절대 목표다. 요청·한계·포화 마스크와 차이를 재검사한다. 관측은 `obs/policy/joint_pos`이고 `actions`는 말단 변화량이다. |
+| `expert_controls` | 수집 시 회차 ID·라운드에 연결한 SHA-256 지문이다. v1은 적용 순서대로 틱 번호, 전문가 여부, 요청 6축과 적용 6축을 리틀엔디언 `<Q?12d`로 누적한다. 내보낼 때 원장·에피소드 메타데이터·배열 재계산 결과가 일치해야 한다. |
 | `source_lineage`, `mix.plan.expert_sources` | 원본 ID·SHA, 회차, 원본 프레임 구간, 교정 라운드, 정책 체크포인트 지문과 상속한 평가 사용 이력을 보존한다. 혼합 시 실제 선택된 원본의 출처를 이어받는다. |
 
 [교정 내보내기](../robot_learning_workbench/src/robot_learning_workbench/data/lerobot.py)는 종료된 원본의 신원을 확인하고 [검증한 연속 구간](../robot_learning_workbench/src/robot_learning_workbench/data/curation.py)만 train으로 발행한다. 취소·제어 오류 회차, 정책 단독 프레임은 제외하고 기록과 적용 근거가 다르면 발행을 중단한다. 일반 평가 원본의 직접 변환·혼합 차단은 그대로 적용된다.
+
+평가 매니페스트와 교정 실행은 같은 체크포인트 근거를 사용한다. 이력이 불완전한 경우 체크포인트 SHA와 학습 데이터 ID·메타데이터 SHA가 일치하는 학습 매니페스트, 또는 신원을 검증한 데이터에서 확인된 평가 ID를 이어받는다. 교정 구간을 혼합해 처음부터 학습해도 확인된 ID와 이력 불완전 표시(`unknown`)가 남는다.
 
 ### 학습 로그와 시각화 계약
 

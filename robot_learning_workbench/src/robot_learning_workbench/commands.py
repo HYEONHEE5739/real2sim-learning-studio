@@ -66,6 +66,14 @@ def step_completed(state,events,tick):
             events({'kind':'command_ack','payload':{'command_id':state.pop('step_command'),'status':'completed','applied_tick':tick}})
 
 
+def reject_unapplied_step(state, events, reason):
+    """Close a pending step only when its target is known not to have been applied."""
+    command_id = state.pop('step_command', None)
+    if command_id is not None:
+        state['steps'] = 0
+        state.pop('expert_target', None)
+        events(dict(kind='command_ack', payload=dict(command_id=command_id, status='rejected', reason=reason)))
+
 
 def command_channels(commands,events,count,*,vector=False):
     """Route explicit env commands; vector pause/resume applies to the whole scene."""

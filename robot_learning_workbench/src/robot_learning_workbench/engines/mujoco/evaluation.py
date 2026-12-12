@@ -9,8 +9,8 @@ import numpy as np
 from .rendering import camera_rgb, episode_renderer, RendererSlot, render_workers
 from ...learning.policy import load_policy,infer,observation_batch,preflight_action,ActionRejected
 from ...data.native import NativeRun,load_catalog,history,resume_to,digest,atomic_json,native_api,DataError
-from robot_learning_workbench.data.recording import add_initial, record_frame
-from robot_learning_workbench.commands import control_commands, step_completed
+from robot_learning_workbench.data.recording import ExpertControlDigest, add_initial, record_frame
+from robot_learning_workbench.commands import control_commands, reject_unapplied_step, step_completed
 from robot_learning_workbench.data.publication import publish_event
 
 
@@ -64,6 +64,7 @@ def rollout(plan,model,data,b,kin,policy_bundle,segment,claim,*,events,commands,
     controls=dict(paused=False,steps=0,cancelled=False,marks=[],skipped=False)
     if expert_round:
         controls.update(paused=True, expert_round=expert_round)
+        evidence = ExpertControlDigest(eid, expert_round)
         report.update(expert_round=expert_round, expert_frames=0, expert_limits_rad=np.asarray(b.limits).tolist())
     def sample(phase,t):
         from ...tasks.execution import contact_object,add_placement_points
@@ -127,7 +128,11 @@ def rollout(plan,model,data,b,kin,policy_bundle,segment,claim,*,events,commands,
                     step(model,data,b,target)
                 timing.finish()
                 applying=False
+                report['physics_effect']='applied'
                 if expert_round:
+                    # A post-step observation failure cannot undo a confirmed correction.
+                    step_completed(controls, events, tick)
+                    evidence.update(tick, correction is not None, requested, target)
                     ep.add('expert/active',torch.tensor(int(correction is not None),dtype=torch.uint8))
                     ep.add('expert/frame_index',torch.tensor(tick,dtype=torch.int64))
                     ep.add('expert/policy_target_rad',torch.tensor(original,dtype=torch.float64))
@@ -140,7 +145,10 @@ def rollout(plan,model,data,b,kin,policy_bundle,segment,claim,*,events,commands,
                 ep.add('states/grasp_latched',torch.tensor([grasp],dtype=torch.uint8));ep.add('states/placement',torch.tensor([placement_signal(plan,after)],dtype=torch.uint8));ep.add('states/task_success',torch.tensor([placed],dtype=torch.uint8))
                 ep.add('states/physics_timestamp',torch.tensor(float(data.time),dtype=torch.float64))
                 ep.add('policy/action_queue_remaining',torch.tensor(len(policy._action_queue) if hasattr(policy,'_action_queue') else len(policy._queues['action']) if hasattr(policy,'_queues') and 'action' in policy._queues else -1,dtype=torch.int64))
-                previous=goal;step_completed(controls,events,tick);tick+=1;report['physics_effect']='applied'
+                previous=goal
+                if not expert_round:
+                    step_completed(controls,events,tick)
+                tick+=1
                 if placed:report.update(success=True,category='task_success');break
         if expert_round:
             events(dict(kind='status', payload=dict(episode_id=eid, env_index=env_index, tick=tick,
@@ -158,15 +166,21 @@ def rollout(plan,model,data,b,kin,policy_bundle,segment,claim,*,events,commands,
         for writer in videos.values():writer.close()
         return ep,{name:writer.video_path for name,writer in videos.items()},report
     except Exception as error:
+        if applying:
+            report['physics_effect'] = 'unknown'
         report.update(execution_failure(error,phase=phase,steps=tick,applying=applying))
         return None,{},report
     finally:
+        if expert_round:
+            report['expert_controls'] = evidence.record()
         if timing is not None:
             timing.finish()
         from robot_learning_workbench.data.recording import command_summary
         try:report['saturation']=command_summary(ep)
         except Exception as error:report['saturation']={'status':'unavailable','reason':str(error)}
         abort_videos(videos,report)
+        if expert_round and not applying:
+            reject_unapplied_step(controls, events, f"교정 적용 전 회차 종료 · {report['category']}")
 
 
 def run(plan,*,events,commands):

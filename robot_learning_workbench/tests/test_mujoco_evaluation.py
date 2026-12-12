@@ -55,19 +55,22 @@ def test_expert_round_is_single_mujoco_and_never_resumes(tmp_path):
 
 def _expert_rollout_fixture(root, monkeypatch, *, expert_round=1, policy_identity='a'*64,
                             training_lineage=None, scene_identity=None, cancel=False, intervene=True,
-                            saturate=False):
+                            saturate=False, same_target=False, first_step_failure=None):
     """Actual worker rollout and Native publication, synthetic model, camera, policy and operator."""
     from contextlib import nullcontext
     from robot_learning_workbench.engines.mujoco import evaluation, source, state, control
     from robot_learning_workbench.preview import preview_session, read_preview_frame
     from robot_learning_workbench.recipe import FunctionBinding
     from robot_learning_workbench.robot.calibration import JOINTS
-    from robot_learning_workbench.data.publication import publish_attempt
+    from robot_learning_workbench import ipc, run
     from robot_learning_workbench.tasks.evaluation import evaluation_execution
 
     binding = FunctionBinding('success','fixture.success','predicate',None,'post_step',{},())
     opts = dict(expert_round=expert_round, episodes=1, seed=1, timeout_s=.2, task_instruction='pick red cube')
-    plan = NS(recipe_sha256='a'*64, function_bindings={'success':binding}, input_documents={},
+    if first_step_failure:
+        opts['episodes'] = 2
+    plan = NS(stage='simulation_evaluation', engine='mujoco',
+              recipe_sha256='a'*64, function_bindings={'success':binding}, input_documents={},
               tasks=NS(functions={'fixture.success':NS(callable=lambda row,params:False)}),
               effective_settings={'execution':opts})
     record = dict(step=20,files={},training_lineage=training_lineage or dict(
@@ -85,13 +88,24 @@ def _expert_rollout_fixture(root, monkeypatch, *, expert_round=1, policy_identit
     kin = NS(forward_kinematics=lambda _:np.eye(4))
     actions, queue, pending, previewed, final = [], [], [], [], []
     resets = [[], [], []]
+    journal = root.with_name(root.name+'-ipc')
+    sent = []
+    if first_step_failure:
+        journal.mkdir()
+        run._status(journal, 'running', 'running', request_id='one')
+        worker = dict(seq=0, context={}, seen_commands=set(), command_seq=0, frame_progress={})
+        handle = run.RunHandle(journal.name, 'one', journal)
 
     def sample(model, data, b, phase, tick, **kwargs):
+        if first_step_failure == 'after' and phase == 'post_step':
+            raise RuntimeError('post-step failed')
         return dict(phase=phase,tick=tick,object_poses={},joint_order=JOINTS,
                     joint_positions=np.full(6,data.frame*.01),eef_pose=np.eye(4))
 
     def step(model, data, b, target):
         actions.append(target.copy())
+        if first_step_failure == 'unknown':
+            raise RuntimeError('physics failed')
         data.frame += 1
         data.time = data.frame/30
 
@@ -101,6 +115,8 @@ def _expert_rollout_fixture(root, monkeypatch, *, expert_round=1, policy_identit
 
     def infer(policy, pre, post, batch, **kwargs):
         t = data.frame
+        if first_step_failure == 'reject' and polls == 1:
+            raise evaluation.ActionRejected('unsafe policy action', {})
         assert abs(float(batch['observation.state'][0,0]) - t*.01) < 1e-6
         assert abs(float(batch['observation.images.side'][0,0,0,0])*255 - t*20) < 1e-4
         if t in (2, 5) and intervene:
@@ -117,14 +133,24 @@ def _expert_rollout_fixture(root, monkeypatch, *, expert_round=1, policy_identit
         polls += 1
         assert polls < 60, 'No progress at paused correction boundary'
         rows, pending[:] = pending.copy(), []
+        if first_step_failure:
+            for row in rows:
+                assert ipc.send_command(handle, row).status == 'queued'
+                sent.append(row)
+            routed = ipc._poll_commands(journal, worker, plan.stage, plan=plan)
+            if rows:
+                assert ipc.send_command(handle, rows[0]).status == 'accepted'
+            return routed
         return rows
 
     def events(event):
+        if first_step_failure and event['kind'] in ('status', 'command_ack'):
+            ipc._stage_event(journal, worker, event)
         if event['kind'] != 'status':
             return
         progress = event['payload']['progress']
         t = event['payload']['tick']
-        command = dict(command_id='request-'+str(polls), episode_id='evaluation-1', env_index=0)
+        command = dict(command_id='request-'+str(polls), episode_id=event['payload']['episode_id'], env_index=0)
         if progress.get('expert_paused'):
             assert progress['expert_tick'] == t
             assert progress['expert_joint_rad'] == [t*.01]*6
@@ -138,15 +164,17 @@ def _expert_rollout_fixture(root, monkeypatch, *, expert_round=1, policy_identit
                 pending.append(dict(command,kind='resume'))
             else:
                 requested = [2.0]*6 if saturate and t == 1 else [.3+t*.02]*6
+                if same_target:
+                    requested = [.1+t*.01]*6
                 pending.append(dict(command,kind='step',payload=dict(count=1,tick=t,target_rad=requested)))
+                if first_step_failure == 'cancel':
+                    pending.append(dict(kind='cancel', command_id='stop'))
         elif progress['expert_paused'] is None:
             final.append((progress['expert_tick'],progress['expert_frames']))
         elif t == 3 and intervene:
             pending.append(dict(command,kind='pause'))
 
     with n.NativeRun(root,execution) as owner, monkeypatch.context() as patch:
-        segment = owner.segment('one')
-        claim = owner.claim_attempt(segment)
         patch.setattr(evaluation,'episode_renderer',lambda *args:nullcontext(None))
         patch.setattr(evaluation,'camera_rgb',lambda r,d,k:np.full((480,640,3),d.frame*20+60*(k=='wrist'),np.uint8))
         patch.setattr(source,'initial_arrays',lambda *a:dict(articulation={},rigid_object={}))
@@ -154,18 +182,60 @@ def _expert_rollout_fixture(root, monkeypatch, *, expert_round=1, policy_identit
         patch.setattr(state,'read_sample',sample)
         patch.setattr(evaluation,'infer',infer)
         patch.setattr(control,'step',step)
-        with preview_session(root,events,interval_s=100):
+        fatal = first_step_failure in ('unknown','after')
+
+        def rollout(segment, claim):
             episode,media,report = evaluation.rollout(plan,model,data,b,kin,bundle,segment,claim,
                                                       events=events,commands=commands)
-        assert '_exception' not in report, report.get('_exception')
+            if not fatal:
+                assert '_exception' not in report, report.get('_exception')
+            return episode,media,report
+
+        expectation = pytest.raises(RuntimeError, match='failed') if fatal else nullcontext()
+        with preview_session(root,events,interval_s=100), expectation as failure:
+            evaluation.run_evaluation_attempts(owner,execution,reset=lambda:None,rollout=rollout,events=events)
+        if fatal:
+            assert failure.value.effect == 'unknown' and len(actions) == 1
+        if first_step_failure:
+            def receipts(row):
+                return [e['payload'] for e in ipc.read_events(journal).items
+                        if e['kind']=='command_ack' and e['payload']['command_id']==row['command_id']]
+            first = receipts(sent[0])
+            expected = {'unknown':['accepted'], 'after':['accepted','completed']}.get(
+                first_step_failure, ['accepted','rejected'])
+            assert [r['status'] for r in first] == expected
+            assert ipc.send_command(handle, sent[0]).status == expected[-1]
+            if first_step_failure in ('cancel','reject'):
+                assert first[-1]['reason']
+                assert len(actions) == (0 if first_step_failure == 'cancel' else 6)
+            if first_step_failure == 'after':
+                assert first[-1]['applied_tick'] == 0
+            if first_step_failure != 'reject':
+                assert previewed == [0] and len(n.history(root)) == 1
+                return n.load_catalog(root)
+            assert sent[1]['episode_id'] == 'evaluation-2'
+            assert [r['status'] for r in receipts(sent[1])] == ['accepted','completed']
+            assert ipc.send_command(handle, sent[1]).applied_tick == 0
+            assert not ipc._poll_commands(journal, worker, plan.stage, plan=plan)
+            assert previewed.pop(0) == 0
+            assert final.pop(0) == (0, 0)
         assert previewed == ([0,1] if cancel else list(range(6)) if intervene else [0])
         if not cancel:
             assert final == [(6, 4 if intervene else 0)]
-        publish_attempt(owner,segment,claim,episode,media,report,lambda _:None)
     catalog = n.load_catalog(root)
     if not cancel:
         np.testing.assert_array_equal(n.read_array(catalog.episodes[0],'joint_targets'), actions)
     return catalog
+
+
+@pytest.mark.parametrize('failure', ['reject','cancel','unknown','after'])
+def test_expert_step_receipt_tracks_physical_application(tmp_path, monkeypatch, failure):
+    catalog = _expert_rollout_fixture(tmp_path/'audit', monkeypatch, first_step_failure=failure)
+    assert [e.episode_id for e in catalog.episodes] == (['evaluation-2'] if failure=='reject' else [])
+    report = n.history(catalog.root, require_final=True)[0]['diagnostics']
+    assert report['category'] == dict(reject='action_safety_rejection', cancel='cancelled',
+                                      unknown='engine_error', after='execution_error')[failure]
+    assert report['physics_effect'] == {'unknown':'unknown', 'after':'applied'}.get(failure, 'not_started')
 
 
 def test_expert_rollout_keeps_same_frame_policy_correction_and_applied_target(tmp_path,monkeypatch):

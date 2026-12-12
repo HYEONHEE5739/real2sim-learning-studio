@@ -1836,6 +1836,48 @@ def test_same_path_manifest_cannot_lend_feedback_to_unverified_checkpoint(tmp_pa
     assert not write_experiment_manifest(plan, policy_record=old).get('dataset_mix')
 
 
+def test_legacy_expert_feedback_reaches_scratch_after_mix(tmp_path, monkeypatch):
+    from test_mujoco_evaluation import _expert_rollout_fixture
+    from robot_learning_workbench.data import lerobot
+    from robot_learning_workbench.learning.experiment import training_lineage, write_experiment_manifest
+    from robot_learning_workbench.tasks.evaluation import evaluation_execution
+
+    folder = tmp_path/'train/checkpoints/20'
+    folder.mkdir(parents=True)
+    prior = dict(dataset_id='prior', metadata_sha256='b'*64)
+    record = dict(step=20, files={}, dataset_identity=dict(dataset_id='train', metadata_sha256='2'*64))
+    origin = dict(stage='train', checkpoint_sha256=native.digest(record), checkpoint_path=str(folder),
+                  dataset_id='train', dataset_metadata_sha256='2'*64, dataset_mix={'feedback_evaluations':[prior]})
+    path = folder.parents[1]/'experiment_manifest.json'
+    path.write_text(json.dumps(origin))
+    plan = SimpleNamespace(stage='simulation_evaluation', engine='mujoco', output_path=tmp_path,
+        resolved_inputs={'policy':{'path':str(folder)}}, input_documents={}, function_bindings={},
+        effective_settings={'execution':dict(expert_round=1, seed=1, episodes=1, task_instruction='pick red cube')})
+
+    def read():
+        return evaluation_execution(plan, {'recording':{}}, record)['training_lineage']
+
+    lineage = read()
+    manifest = write_experiment_manifest(plan, policy_record=record)
+    assert lineage['feedback_evaluations'] == manifest['dataset_mix']['feedback_evaluations'] == [prior]
+    assert lineage['feedback_history_status'] == manifest['feedback_history_status'] == 'unknown'
+    assert native.digest(record) == origin['checkpoint_sha256']
+    for change in (dict(checkpoint_sha256='c'*64), dict(dataset_id='different')):
+        path.write_text(json.dumps({**origin, **change}))
+        assert read()['feedback_evaluations'] == []
+    evaluation = _expert_rollout_fixture(tmp_path/'run', monkeypatch, training_lineage=lineage,
+                                         policy_identity=native.digest(record))
+    clips = lerobot.export_expert_corrections(evaluation.root, tmp_path/'clips',
+                                              expected_identity=vars(evaluation.identity))
+    spec = dict(schema_version=1, kind='lerobot_mix', seed=17, sampling={'unit':'source_episode'},
+                sources=[dict(id='clips', dataset=str(clips), count=1)], cameras=['side','wrist'],
+                output={'directory':'mixed'})
+    lerobot.materialize_mix(spec, base_dir=tmp_path)
+    scratch = training_lineage(native.load_catalog(tmp_path/'mixed'))
+    assert scratch['feedback_evaluations'] == [prior]
+    assert scratch['feedback_history_status'] == 'unknown'
+
+
 def test_training_lineage_pins_prepared_parent_across_resume_and_legacy(tmp_path):
     from robot_learning_workbench.learning.experiment import training_lineage
 
