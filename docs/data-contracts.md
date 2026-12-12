@@ -336,6 +336,15 @@ Native 예약 기록은 실행당 SQLite 파일 하나에 누적된다. 캡처·
 
 
 
+### 평가 시도 수와 이력 검증
+
+새 Sim Eval과 Real Eval은 종료할 때 `run.json`에 `attempt_ledger_version: 1`과 `attempt_ledger`를 함께 저장한다. [Native 저장소](../robot_learning_workbench/src/robot_learning_workbench/data/native.py)의 `_ledger_seal()`은 SQLite의 예약·시도 행을 키 순으로 읽어 논리 내용의 SHA-256, 시도 수(`count`), 마지막 시도 번호(`last_attempt`), 마지막 세그먼트 순번(`last_ordinal`)을 구한다. 영상이나 SQLite 파일의 페이지 전체를 다시 해시하지 않는다.
+
+- `history(require_final=True)`는 종료 상태, 게시된 세그먼트, 시도별 예약과 지문을 대조한다. 예를 들어 성공 1건과 복구된 중단 1건이 있을 때 첫 성공 당시의 DB만 복원하면 1/1로 표시하지 않고 점수 집계를 차단한다.
+- Sim 평가를 같은 폴더에 이어 쓰거나 새 폴더로 재개할 때 이전 종료 시점까지의 지문을 유지한다. 새 시도는 추가할 수 있고, 이전 범위가 달라지면 종료·복구 시 거부한다.
+- 사용자가 명시적으로 중단을 확인하는 복구 절차에서는 DB 갱신 전후의 지문을 `attempt_ledger`와 `pending_ledger`로 기록한다. 복구 중 끊기면 점수를 보류하고 다시 명시적으로 복구해야 한다. 조회는 원본을 변경하지 않는다. 이 필드들은 Dataset 식별자 계산에서 제외해 기존 수동 판정의 연결을 유지한다.
+- 구형 실행은 남아 있는 예약·시도와 게시 기록을 확인한다. 종료 당시 지문이 없거나 `run.json`과 원장을 함께 일치하는 과거 사본으로 교체하면 그 이전에 더 많은 시도가 있었는지 판별할 수 없다.
+
 ### 워크스페이스에서 기록이 늘어나는 단위
 
 | 위치 | 생성 단위와 보존 이유 |
@@ -437,6 +446,12 @@ DataGen의 IK 진단에는 고정 알고리즘/정책 identity, 파라미터, �
 - 학습 모드는 `scratch`(모델 경로 없음), `finetune`(`inputs.policy`), `resume`(`inputs.checkpoint`) 중 하나다. 비활성 경로는 준비 시 제외한다. 재개할 때는 저장된 학습 설정·상태와 입력을 대조한다.
 - `offline_validation`은 정책의 액션 큐를 순서대로 소비하므로 `batch_size`를 지정한다면 1만 허용한다. 학습 DataLoader 검사와 별개다.
 - Hub 다운로드는 조회한 40자리 소문자 커밋 SHA를 `inputs.revision`에 고정한다. Dataset 업로드는 스테이징 사본에서 선택 프레임만 다시 인코딩하고 메타데이터를 재작성한다. 원본 공유 영상은 변경하지 않는다.
+
+### 평가 데이터의 학습 사용 이력
+
+[학습 실행기](../robot_learning_workbench/src/robot_learning_workbench/learning/train.py)는 학습을 시작할 때 확인한 입력 체크포인트와 현재 Dataset의 평가 사용 이력을 합친다. 같은 평가의 `dataset_id`와 `metadata_sha256` 쌍은 한 번만 기록한다. 각 `workbench-checkpoint.json`의 `training_lineage`에 입력 체크포인트 지문, `feedback_evaluations`, `feedback_history_status`를 넣어 학습 폴더와 분리된 모델도 이력을 전달한다.
+
+`experiment_manifest.json`의 `input_checkpoint`는 학습을 시작할 때 사용한 모델이다. `previous_checkpoint`는 같은 학습의 직전 저장 단계이며, 첫 저장에서는 입력 모델을 가리킬 수 있다. `training-result.json`의 단계별 `sha256`과 평가의 `checkpoint_sha256`은 체크포인트 기록의 지문이다. [비교 로더](../robot_learning_workbench/src/robot_learning_workbench/learning/experiment.py)는 이 지문과 학습 Dataset 식별자가 일치할 때 학습 결과를 연결한다. 구형 또는 외부 모델에서 확인하지 못한 이력은 `unknown`으로 표시하고, 확인된 사용 내역은 그대로 보존한다.
 
 ### 학습 로그와 시각화 계약
 

@@ -108,6 +108,24 @@ Studio의 **Workspace Pipeline → Data Curation**에서 저장한 에피소드�
 
 [실물 기록과 미채점 처리](../robot_learning_workbench/src/robot_learning_workbench/data/real_evaluation.py) · [실물 실행 설정](../robot_learning_workbench/src/robot_learning_workbench/ui/pipeline_settings.py) · [평가 결과 표시](../robot_learning_workbench/src/robot_learning_workbench/ui/curation.py)
 
+### 두 실행의 성공률 차이를 읽는 법
+
+아래 `A`와 `B`를 저장된 실행 폴더로 바꾼다. `--baseline`에 지정한 실행이 기준이고, 차이는 후보 성공률에서 기준 성공률을 뺀 퍼센트포인트(%p)다. 같은 결과를 프로그램에서 읽으려면 `--format json`을 사용한다.
+
+```bash
+python -m robot_learning_workbench.cli compare-runs A B --baseline A --format md
+```
+
+| 비교표에서 보이는 값 | 해석 |
+|---|---|
+| Sim의 `task`, `success`, `placements`, `seed`, `max_steps` | 실제 작업 문장과 성공 판정, 초기 배치, 난수 시드, 평가 기회를 각각 비교한다. 성공 함수가 같아도 작업 문장이 다르면 차이를 비운다. 언어 입력을 사용하지 않은 두 정책은 빈 문장으로 비교할 수 있다. |
+| Real의 `strategy`, `mode`, `max_frames`, `timeout_s`, `duration_s`, `calibration` | 회차 평가는 프레임·시간 제한, Base는 실행 시간을 대조한다. 실제 활성 보정의 SHA와 보정 해제를 구별한다. 구형 기록에서 확인할 수 없는 조건은 `*_unknown`, 서로 다른 근거가 남은 조건은 `*_conflict`로 표시한다. |
+| `no_scored_episodes`, `no_attempts` | 수동 채점 또는 시도가 0건이다. 0%로 처리하지 않는다. 양쪽 분모가 양수라면 회차 수가 달라도 각각의 분모를 표시한다. |
+| `feedback_retest` | 두 실행 중 하나의 평가 데이터를 어느 한쪽 모델이 학습에 사용했다. 부모 모델의 사용 이력도 포함한다. 기준을 바꿔도 해당 쌍의 성공률 차이는 보류한다. `unknown`은 과거 이력을 전부 확인하지 못했다는 뜻이다. |
+| `미측정` 또는 JSON의 `null` | 실제 차이 0과 구분한다. 부가 지표가 손상되면 경고와 함께 해당 값을 비운다. 시도 수보다 성공·실패·취소 합이 크거나 원장이 맞지 않으면 해당 행의 점수를 격리한다. 기준 실행이 손상되면 다른 기준을 자동 선택하지 않는다. |
+
+실행별 점수가 유효하면 비교가 차단돼도 첫 표에 그대로 남는다. 두 번째 표의 ‘비교 조건 차이’와 각 실행 아래의 경고를 함께 읽는다. JSON의 `conditions.ledger`는 종료 지문 대조 완료(`verified`), 지문이 없는 구형 원장(`legacy_unsealed`), 요약만 남은 구형 결과(`summary_only`)를 구분한다. [원장과 학습 이력의 저장 계약](data-contracts.md)
+
 <details>
 <summary>이전 UI 개편 당시의 검증 기록 (2026-11)</summary>
 
