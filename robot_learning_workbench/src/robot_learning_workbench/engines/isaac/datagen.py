@@ -3,11 +3,11 @@
 https://isaac-sim.github.io/IsaacLab/v2.3.0/source/api/lab/isaaclab.envs.html
 """
 from ...attempt_progress import attach_progress, attempt_result_summary
-from ..common import generation_execution, run_generation_attempts
+from ..common import collection_options, generation_execution, load_generation_pool, open_collection, run_generation_attempts
 from pathlib import Path
 import numpy as np
 from ...generation import mimic
-from ...data.native import load_catalog,open_native,file_sha256
+from ...data.native import load_catalog,file_sha256
 from .source import model_identity, settings_for
 from robot_learning_workbench.data.recording import validate_recording,datagen_settings,validate_datagen_annotation
 from ...robot.calibration import JOINTS
@@ -23,13 +23,8 @@ def load_inputs(plan):
     settings=datagen_settings(plan,catalog,resolve=settings_for)
     if catalog.execution.get('model_sha256')!=model_identity(plan.scene,settings):raise ValueError('Annotation model/physics identity differs')
     from ...tasks.execution import mimic_objects
-    obj,target=mimic_objects(plan);conf=mimic.configuration(obj,target,plan.effective_settings['execution']['seed']);records=[]
-    for row in catalog.episodes:
-        if row.start or row.stop not in (None,row.num_frames):raise ValueError('Complete Annotation Episode boundaries required')
-        h=open_native(row)
-        try:records.append((row.episode_id,h.load_episode(row.key,'cpu')))
-        finally:h.close()
-    pool=mimic.source_pool(records,conf);inputs=execution_inputs(plan.scene,settings)
+    obj,target=mimic_objects(plan);conf=mimic.configuration(obj,target,plan.effective_settings['execution']['seed'])
+    pool=load_generation_pool(catalog,conf);inputs=execution_inputs(plan.scene,settings)
     kin=mimic.bind_kinematics(inputs['robot_urdf'],model_sha256=file_sha256(inputs['robot_urdf']),joint_order=JOINTS)
     return catalog,pool,settings,kin
 
@@ -137,28 +132,24 @@ def run(plan,*,events,commands):
     from .env_cfg import build_env_cfg
     from .source import execution_contract,reset_placements
     from ...recipe import verify_prepared_inputs
-    from ...data.native import NativeRun,resume_to
-    from ...data.native import collection_settings
     from ...tasks.placement import uses_workspace_random
     random_poses=uses_workspace_random(plan)
-    verify_prepared_inputs(plan);catalog,pool,settings,kin=load_inputs(plan);opts=collection_settings(plan.effective_settings['execution'],plan.output_path,stage='datagen')
+    verify_prepared_inputs(plan);catalog,pool,settings,kin=load_inputs(plan);opts=collection_options(plan)
     legacy_random_worker=random_poses and 'num_episodes' not in opts
     execution=generation_execution(plan,execution_contract(plan,settings),catalog,pool,kin,opts)
-    previous=plan.resolved_inputs.get('resume_dataset')
-    if previous and len(load_catalog(previous['path']).episodes)>=opts['target_successes']:raise ValueError('Cumulative generation target must exceed previous successes')
     owner=env=None;plan.output_path.parent.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='isaac-datagen-',dir=plan.output_path.parent) as temporary:
         try:
-            owner=resume_to(previous['path'],plan.output_path,execution) if previous else NativeRun(plan.output_path,execution,append=opts.get('resume',False))
+            owner=open_collection(plan,execution)
             attach_progress(owner, events, opts.get('num_envs', 1), target_successes=opts['target_successes'], max_attempts=opts['max_attempts'])
             env=ManagerBasedEnv(cfg=build_env_cfg(plan.scene,settings,num_envs=opts.get('num_envs',1),runtime_directory=Path(temporary)/'runtime'));env.reset()
             if env.num_envs>1:return run_vector(plan,owner,env,pool,catalog,kin,opts,events=events,commands=commands)
             return run_generation_attempts(
                 owner, catalog, kin, opts, reset=env.reset,
                 place=lambda: reset_placements(plan,env,reset_first=False),
-                generate=lambda segment, claim: generate_attempt(
-                    plan,env,pool,kin,segment,claim,events=events,commands=commands),
-                events=events, random_poses=random_poses, legacy_random_worker=legacy_random_worker,
+                generate=lambda segment, claim, poll: generate_attempt(
+                    plan,env,pool,kin,segment,claim,events=events,commands=poll),
+                events=events, commands=commands, random_poses=random_poses, legacy_random_worker=legacy_random_worker,
             )
         finally:
             try:
@@ -184,16 +175,23 @@ def run_vector(plan,owner,env,pool,catalog,kin,opts,*,events,commands):
     try:
         while streams or (available and count<opts['target_successes'] and attempt<opts['max_attempts'] and not cancelled):
             while available and count+len(streams)<opts['target_successes'] and attempt<opts['max_attempts'] and not cancelled:
+                send.refresh()
+                if send.cancelled():
+                    send.ack_cancel()
+                    cancelled = True
+                    break
                 i=available.pop(0);attempt+=1;segment=owner.segment('datagen-'+str(attempt));claim=owner.claim_attempt(segment)
+                phase = 'reset'
                 try:
                     env.reset(env_ids=torch.tensor([i],dtype=torch.long,device=env.device))
+                    phase = 'placement'
                     placements=reset_placements(plan, env, env_index=i, reset_first=False)
-                except TaskError as error:
-                    segment.record_attempt(claim,status='failure',diagnostics={'env_index':i,'category':'invalid_placement','code':error.code,'reason':str(error),'placements':getattr(error,'placement_records',{}),'steps':0});segment.commit();available.append(i);continue
                 except Exception as error:
-                    segment.record_attempt(claim,status='failure',diagnostics={'env_index':i,'category':'engine_reset_error','reason':str(error),'effect':'unknown'});segment.commit();raise
+                    if phase == 'placement' and isinstance(error, TaskError):
+                        segment.record_attempt(claim,status='failure',diagnostics={'env_index':i,'category':'invalid_placement','code':error.code,'reason':str(error),'placements':getattr(error,'placement_records',{}),'steps':0});segment.commit();available.append(i);continue
+                    segment.record_attempt(claim,status='failure',diagnostics={'env_index':i,'category':'engine_reset_error','phase':phase,'reason':str(error),'effect':'unknown'});segment.commit();raise
                 streams[i]=generation_steps(plan,env,pool,kinematics[i],segment,claim,events=send,commands=polls[i],env_index=i);pending[i]=(segment,claim,placements)
-            if not streams:break
+            if cancelled or not streams:break
             send.refresh()
             if send.cancelled():cancelled=True;send.ack_cancel();break
             finished,_=advance_streams(env,streams,ready,pause_check=send.paused)

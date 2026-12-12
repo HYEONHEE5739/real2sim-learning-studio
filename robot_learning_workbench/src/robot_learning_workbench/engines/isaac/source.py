@@ -4,6 +4,7 @@ https://isaac-sim.github.io/IsaacLab/v2.3.0/source/api/lab/isaaclab.envs.html
 """
 from pathlib import Path
 from ..common import (
+    collection_options, open_collection,
     load_recorded_episode, mark_placements_applied, placement_obstacles, plan_placement_reset,
     recorded_source_targets, record_source_success, source_execution_contract, validate_reset_payload,
 )
@@ -198,16 +199,15 @@ def run(plan,*,events,commands,leader=None):
     from .env_cfg import build_env_cfg,execution_inputs
     from ...generation.mimic import bind_kinematics
     from ...recipe import verify_prepared_inputs
-    from ...data.native import NativeRun,resume_to,load_catalog,history,file_sha256
+    from ...data.native import load_catalog,history,file_sha256
     from ...robot.calibration import JOINTS
     from ...robot.capture import observed_positions
     from ...robot.effective_profile import pipeline_joint_adapter, log_pipeline_correction
     from ...run import StageResult
-    from ...data.native import collection_settings
     verify_prepared_inputs(plan)
     if 'source_dataset' in plan.resolved_inputs:return run_recorded(plan,events=events,commands=commands)
     if plan.effective_settings['execution'].get('num_envs',1)>1:raise ValueError('Multi-env Source requires independent recorded streams; no Leader broadcast')
-    settings=settings_for(plan);opts=collection_settings(plan.effective_settings['execution'],plan.output_path,stage='source')
+    settings=settings_for(plan);opts=collection_options(plan)
     if not {'episode_time_s','reset_time_s'}<=opts.keys():raise ValueError('Source timing must be explicit')
     joint_adapter, correction = pipeline_joint_adapter(plan)
     log_pipeline_correction(events, correction)
@@ -221,7 +221,7 @@ def run(plan,*,events,commands,leader=None):
             execution.update(episodes=opts['episodes'],episode_time_s=opts['episode_time_s'],reset_time_s=opts['reset_time_s'],device_identity=dict(plan.resolved_inputs['device_profile']))
             if joint_adapter:
                 execution['effective_joint_profile_sha256'] = correction['sha256']
-            previous=plan.resolved_inputs.get('resume_dataset');owner=resume_to(previous['path'],plan.output_path,execution) if previous else NativeRun(plan.output_path,execution,append=opts.get('resume',False))
+            owner=open_collection(plan,execution)
             count=len(load_catalog(owner.root).episodes)
             if count>=opts['episodes']:raise ValueError('Cumulative target must exceed previous completed count')
             device=device if device is not None else create_leader(plan);device.connect()
@@ -294,21 +294,21 @@ def run_recorded(plan,*,events,commands):
     from .env_cfg import build_env_cfg,execution_inputs
     from .state import restore_episode
     from robot_learning_workbench.data.recording import validate_recording
-    from ...data.native import NativeRun,load_catalog,history,collection_settings,file_sha256
+    from ...data.native import load_catalog,history,file_sha256
     from ...generation.mimic import bind_kinematics
     from ...recipe import _plain
     from ...run import StageResult
     from ...robot.calibration import JOINTS
     catalog=load_catalog(plan.resolved_inputs['source_dataset']['path']);validate_recording(catalog.execution.get('recording',{}))
     if catalog.execution.get('stage')!='source' or catalog.execution.get('engine')!='isaac' or not catalog.episodes:raise ValueError('Matching nonempty Isaac Source streams required')
-    settings=settings_for(plan,catalog.execution['model_config']);opts=collection_settings(plan.effective_settings['execution'],plan.output_path,stage='source')
+    settings=settings_for(plan,catalog.execution['model_config']);opts=collection_options(plan)
     if catalog.execution.get('model_sha256')!=model_identity(plan.scene,settings):raise ValueError('Source stream model identity differs')
     execution=execution_contract(plan,settings);execution.update(episodes=opts['episodes'],source_stream_identity=_plain(catalog.identity),source_input_kind='recorded_target_stream')
     inputs=execution_inputs(plan.scene,settings);kin=bind_kinematics(inputs['robot_urdf'],model_sha256=file_sha256(inputs['robot_urdf']),joint_order=JOINTS)
     env=None;owner=None;cancelled=False;plan.output_path.parent.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='isaac-source-recorded-',dir=plan.output_path.parent) as temp:
         try:
-            owner=NativeRun(plan.output_path,execution,append=opts.get('resume',False));count=len(load_catalog(owner.root).episodes)
+            owner=open_collection(plan,execution);count=len(load_catalog(owner.root).episodes)
             env=ManagerBasedEnv(cfg=build_env_cfg(plan.scene,settings,num_envs=opts.get('num_envs',1),runtime_directory=Path(temp)/'runtime'));env.reset()
             if env.num_envs>1:return collect_vector(plan,owner,env,kin,catalog,opts,events=events,commands=commands)
             baseline=initial_state(env)

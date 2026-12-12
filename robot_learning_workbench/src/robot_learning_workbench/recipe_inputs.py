@@ -156,8 +156,8 @@ def _expand_registered_scene(doc, spec, resolved, binding):
             _fail('inputs.scene_revision','Revision and explicit scene.json path differ',doc.path)
         for key,value in bound.items():
             if binding == 'recorded' and key == 'engine_config' and key not in expanded:
-                # The registered profile establishes readiness. DataGen uses
-                # the engine configuration recorded with the Annotation.
+                # The registered profile establishes readiness. Replay and DataGen
+                # use the engine configuration recorded with the dataset.
                 continue
             if key != 'scene' and key in expanded and _resolve(doc,expanded[key])!=Path(value):
                 _fail('inputs.'+key,'differs from the selected Scene binding',doc.path)
@@ -182,7 +182,10 @@ def resolve_recipe_inputs(doc, scene, catalog):
 
         prepare_camera_schema()  # Before any Package parser opens the first USD Stage.
     if stage_spec.scene_binding:
-        spec = _expand_registered_scene(doc, spec, resolved, stage_spec.scene_binding)
+        binding = stage_spec.scene_binding
+        if binding == 'source' and 'source_dataset' in spec.inputs:
+            binding = 'recorded'
+        spec = _expand_registered_scene(doc, spec, resolved, binding)
     if stage_spec.scene_binding == 'source':
         if ('device_profile'in spec.inputs)==('source_dataset'in spec.inputs):
             _fail('inputs.scene','Scene Project에서 Leader 연결을 찾을 수 없습니다. 등록된 Scene 최상위 폴더를 선택하세요.',doc.path)
@@ -201,6 +204,9 @@ def resolve_recipe_inputs(doc, scene, catalog):
             path=Path(pinned['path']).resolve() if pinned is not None else _resolve(doc,item)
             if not path.exists():
                 _fail('inputs.'+key, f'필수 입력 경로 누락 · {path}', doc.path, code='INPUT_MISSING')
+            if key == 'resume_dataset' and not (path / 'run.json').is_file():
+                _fail('inputs.resume_dataset', '이어갈 Native 원본 실행 폴더를 선택하세요.', doc.path,
+                      code='RESUME_INCOMPATIBLE')
             if key=='project':
                 # Pin Project identity, not its intentionally mutable Evidence.
                 from real2sim_builder.project import Project
@@ -222,6 +228,12 @@ def resolve_recipe_inputs(doc, scene, catalog):
                     _fail('inputs.'+key,'Evaluation recordings are review-only',doc.path,code='EVALUATION_DATASET')
                 if stage_spec.dataset_format == 'official':_fail('inputs.'+key,'explicit exact Native LeRobot materialization required; no episodes= selection fallback',doc.path,code='MATERIALIZATION_REQUIRED')
                 if key=='dataset':dataset=data
+                if key == 'resume_dataset':
+                    engine = 'isaac' if spec.engine == 'isaaclab' else spec.engine
+                    if (data.kind != 'native' or data.execution.get('stage') != spec.stage
+                            or data.execution.get('engine') != engine):
+                        _fail('inputs.resume_dataset', '이어갈 실행의 단계와 엔진이 일치해야 합니다.',
+                              doc.path, code='RESUME_INCOMPATIBLE')
                 entry={'kind':'native_dataset','path':str(data.root),'identity':_plain(data.identity)}
             else:
                 if key in ('dataset','datasets'):

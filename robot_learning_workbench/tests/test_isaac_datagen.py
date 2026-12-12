@@ -216,7 +216,7 @@ def test_single_env_placement_history_separates_candidate_failure_from_worker_sc
                **({'target_successes':2} if kind == 'random_legacy' else {'num_episodes':2})}
     function = 'placement.fixed_xy' if kind == 'fixed' else 'placement.random_workspace'
     binding = recipe.FunctionBinding('objects.cube.placement',function,'placement',{},None,{},())
-    plan = SimpleNamespace(output_path=tmp_path/'dataset',scene=None,resolved_inputs={},
+    plan = SimpleNamespace(stage='datagen',output_path=tmp_path/'dataset',scene=None,resolved_inputs={},
                            effective_settings={'execution':options},
                            function_bindings={binding.role:binding})
     catalog = SimpleNamespace(identity={'dataset_id':'source'},execution={'partition':'train'},episodes=[])
@@ -286,3 +286,22 @@ def test_isaac_recorded_source_binds_its_running_environment_urdf(tmp_path,monke
         source.collect_vector(SimpleNamespace(scene=None),owner,env,SimpleNamespace(model_sha256='bound'),
                               inputs,{'episodes':0},events=lambda _:None,commands=lambda:())
     assert references==[bound,bound]
+
+
+def test_vector_cancel_during_invalid_placement_has_no_new_attempt(tmp_path, monkeypatch):
+    resets, events = [], []
+    env = SimpleNamespace(num_envs=2, device='cpu', reset=lambda *, env_ids:resets.append(env_ids.item()),
+                          cfg=SimpleNamespace(workbench_inputs={'robot_urdf':tmp_path/'bound.urdf'}))
+    monkeypatch.setattr(datagen.mimic, 'bind_kinematics', lambda *a, **kw: None)
+    def place(*a, **kw):
+        raise TaskError('INVALID_PLACEMENT','cube','outside')
+    monkeypatch.setattr(source, 'reset_placements', place)
+    def commands():
+        return [{'kind':'cancel','command_id':'stop'}] if resets else []
+    with NativeRun(tmp_path/'dataset',{'stage':'datagen','seed':7}) as owner:
+        result = datagen.run_vector(None,owner,env,None,None,SimpleNamespace(model_sha256='bound'),
+                                    {'target_successes':2,'max_attempts':5},events=events.append,commands=commands)
+    assert result.status == 'cancelled' and resets == [0]
+    row, = history(owner.root)
+    assert row['diagnostics']['category'] == 'invalid_placement'
+    assert [e['payload']['command_id'] for e in events if e['kind']=='command_ack'] == ['stop']

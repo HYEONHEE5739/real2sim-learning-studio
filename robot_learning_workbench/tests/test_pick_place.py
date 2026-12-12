@@ -284,6 +284,45 @@ def test_explicit_target_corner_input_accepted(task_scene):
     assert spec.callable(s,params=p) is True
 
 
+@pytest.mark.parametrize('metric_target,limit', [('cup', .01), ('other_cup', .03)])
+@pytest.mark.parametrize('metrics_first', [True, False])
+def test_placement_signal_follows_decision_without_overwriting_metrics(metric_target, limit, metrics_first):
+    from types import SimpleNamespace
+    from robot_learning_workbench.recipe import _function_bindings
+    from robot_learning_workbench.tasks.evaluation import post_evaluation
+    from robot_learning_workbench.tasks.execution import add_placement_points, placement_signal
+
+    cup = {'task_geometry': {'dimensions_m': GEOMETRY.target_dimensions_m, 'wall_m': GEOMETRY.wall_m}}
+    scene = SimpleNamespace(scene={'objects': {
+        'red': {'role': 'task_object', 'task_geometry': {'dimensions_m': GEOMETRY.object_dimensions_m}},
+        'cup': cup, 'other_cup': cup,
+    }})
+    functions = {
+        'success': {'function': 'pick_place.v8_evaluation', 'params': {'object': 'red', 'target': 'cup'}},
+        'metrics': {'function': 'pick_place.v8_metrics',
+                    'params': {'object': 'red', 'target': metric_target, 'max_speed_m_s': limit}},
+    }
+    if metrics_first:
+        functions = dict(reversed(functions.items()))
+    registry = load_registry(('robot_learning_workbench.tasks.pick_place',))
+    spec = SimpleNamespace(objects={}, stage='simulation_evaluation', functions=functions)
+    bindings = _function_bindings(SimpleNamespace(spec=spec), scene, registry, ('red',), 'mujoco')
+    plan = SimpleNamespace(function_bindings=bindings, scene=scene, tasks=registry, object_order=('red',))
+    poses = {name: np.eye(4) for name in scene.scene['objects']}
+    poses['other_cup'][0, 3] = .2
+    row = add_placement_points(plan, dict(
+        tick=0, phase='post_step', object_poses=poses, eef_pose=np.eye(4),
+        linear_velocities={'red': np.array([.02, 0., 0.])},
+    ))
+    report = {}
+    placed, _ = post_evaluation(plan, row, {}, {}, {}, {}, report)
+    assert placed is True and placement_signal(plan, row) is True
+    metric = report['declared_metrics']['metrics']
+    assert metric['success'] is False
+    assert metric['wall_ok'] is (metric_target == 'cup')
+    assert metric['speed_ok'] is (limit > .02)
+
+
 def test_bound_geometry_parameters_cannot_change_object_after_validation(task_scene):
     from dataclasses import FrozenInstanceError
     r=load_registry(('robot_learning_workbench.tasks.pick_place',));_,params=prepared(r,task_scene)

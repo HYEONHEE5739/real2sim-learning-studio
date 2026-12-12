@@ -602,30 +602,47 @@ def _inactive(root):
     return lock
 
 
-def history(root):
+def history(root, *, require_final=False):
     root=Path(root);rows=[]
-    if not root.exists():
+    if not require_final and not root.exists():
         return rows  # Progress can be queried before collection starts.
-    _check_published_segments(root, read_json(root / 'run.json'))
+    record = read_json(root / 'run.json')
+    if require_final and record.get('closed') is not True:
+        raise DataError('RUN_ACTIVE', str(root), '평가 기록이 아직 종료되지 않았습니다')
+    _check_published_segments(root, record)
     for path in sorted((root/'segments').glob('*/segment.json.gz')):rows.extend(read_json(path)['attempts'])
-    rows.extend(_interrupted_attempts(root))
+    published = {row['attempt']:row['intent_id'] for row in rows} if require_final else None
+    rows.extend(_interrupted_attempts(root, published=published))
     numbers=[row['attempt'] for row in rows]
     if len(set(numbers))!=len(numbers):raise DataError('DATA_INVALID','attempts','duplicate attempt history')
     return sorted(rows,key=lambda row:row['attempt'])
 
 
-def _interrupted_attempts(root):
-    if not (root / 'collection.sqlite3').is_file():
-        for path in sorted((root / 'attempts').glob('*.json')):
-            row = read_json(path)
-            if row.get('state') == 'interrupted_unknown':
-                yield {**row, 'status': 'interrupted_unknown'}
-        return
-    with _ledger(root) as db:
-        for (raw,) in db.execute('SELECT record FROM attempts ORDER BY attempt'):
-            row = decode_json(raw)
+def _interrupted_attempts(root, *, published=None):
+    """For final comparisons, reconcile published attempts with the allocation ledger."""
+    def interrupted(claims, attempts):
+        if published is not None:
+            for claim in claims:
+                if claim['state'] == 'claimed' and not _path(root, claim['target']).is_dir():
+                    raise DataError('NATIVE_STATE_UNKNOWN', str(root), '미확정 평가 기록이 있습니다')
+        for row in attempts:
             if row['state'] == 'interrupted_unknown':
                 yield {**row, 'status':'interrupted_unknown'}
+            elif published is not None and published.pop(row['attempt'], None) != row['intent_id']:
+                raise DataError('NATIVE_STATE_UNKNOWN', str(root), '평가 시도와 게시 결과가 일치하지 않습니다')
+        if published:
+            raise DataError('DATA_PARTIAL', str(root), '게시된 평가 시도의 원장 기록이 없습니다')
+
+    if not (root / 'collection.sqlite3').is_file():
+        # Both directories were created at run initialization by the JSON writer.
+        if published is not None and not all((root / name).is_dir() for name in ('.claims', 'attempts')):
+            raise DataError('DATA_PARTIAL', str(root), '평가 시도 원장 collection.sqlite3 누락')
+        yield from interrupted((read_json(p) for p in (root/'.claims').glob('*.json')),
+                               (read_json(p) for p in sorted((root/'attempts').glob('*.json'))))
+        return
+    with _ledger(root) as db:
+        claims = (decode_json(raw) for (raw,) in db.execute('SELECT record FROM intents')) if published is not None else ()
+        yield from interrupted(claims, (decode_json(raw) for (raw,) in db.execute('SELECT record FROM attempts ORDER BY attempt')))
 
 
 def _unresolved_claims(root, *, acknowledge=False):
@@ -830,20 +847,27 @@ def import_canonical(source,output,*,stage,episode_ids=None,segment_episodes=10,
     return load_catalog(run.root)
 
 
-def collection_settings(options,output,*,stage):
-    """Additional requested episodes/budget -> runtime cumulative counters only."""
-    settings=dict(options)
-    if 'num_episodes' not in settings:return settings
-    count=0;attempt=0
-    if settings.get('resume'):
-        catalog=load_catalog(output);count=len(catalog.episodes)
-        attempt=max((row['attempt'] for row in history(output)),default=0)
+def collection_settings(options, output, *, stage, resume_dataset=None):
+    """Resolve additional counts against the same run the writer will continue."""
+    settings = dict(options)
+    previous = output if settings.get('resume') else resume_dataset
+    count = len(load_catalog(previous).episodes) if previous is not None else 0
+    if previous is not None or 'num_episodes' in settings:
+        settings['previous_episodes'] = count
+    target = 'episodes' if stage == 'source' else 'target_successes'
+    if 'num_episodes' not in settings:
+        # Legacy targets and budgets are already cumulative.
+        if previous is not None and settings[target] <= count:
+            raise ValueError('Cumulative target must exceed previous completed count')
+        return settings
+    settings[target] = count + settings['num_episodes']
+    if stage == 'datagen' and previous is not None:
+        attempt = max((row['attempt'] for row in history(previous)), default=0)
         # A killed in-flight attempt also consumes its allocated number.
-        with _ledger(output) as db:
+        with _ledger(previous) as db:
             attempt = max(attempt, _last_attempt(db))
-    settings['episodes' if stage=='source' else 'target_successes']=count+settings['num_episodes']
-    if stage=='datagen':settings['max_attempts']=attempt+settings['max_attempts']
-    settings['previous_episodes']=count;settings['requested_additions']=settings['num_episodes']
+        settings['max_attempts'] += attempt
+    settings['requested_additions'] = settings['num_episodes']
     return settings
 
 

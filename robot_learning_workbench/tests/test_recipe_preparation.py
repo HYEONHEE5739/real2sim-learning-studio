@@ -281,6 +281,44 @@ def source_doc(tmp_path,objects=None,**changes):
 
 def recipe_preparation_registry():return load_registry(('robot_learning_workbench.tasks.pick_place','robot_learning_workbench.tasks.placement'))
 
+@pytest.mark.parametrize('kind', ['non_native', 'wrong_stage', 'wrong_engine', 'source'])
+def test_resume_dataset_must_be_a_matching_native_run(tmp_path, scene, kind):
+    previous = tmp_path / 'previous'
+    if kind == 'non_native':
+        previous.mkdir()
+    else:
+        with NativeRun(previous, dict(stage='annotation' if kind == 'wrong_stage' else 'source',
+                                      engine='isaac' if kind == 'wrong_engine' else 'mujoco')):
+            pass
+    doc = source_doc(tmp_path, inputs={'scene': 'scene/scene.json', 'device_profile': 'leader.json',
+                                       'resume_dataset': 'previous'})
+    if kind == 'source':
+        plan = prepare_recipe(doc, scene=scene, tasks=recipe_preparation_registry())
+        assert plan.resolved_inputs['resume_dataset']['kind'] == 'native_dataset'
+    else:
+        with pytest.raises(recipe.RecipeError) as error:
+            prepare_recipe(doc, scene=scene, tasks=recipe_preparation_registry())
+        assert error.value.code == 'RESUME_INCOMPATIBLE'
+
+
+def test_recorded_source_in_registered_project_needs_no_leader(tmp_path, scene, monkeypatch):
+    from robot_learning_workbench import scene_preparation
+
+    project = Project.create(tmp_path/'projects', 'Recorded source')
+    profile = tmp_path/'profile.json'
+    profile.write_text('{}')
+    monkeypatch.setattr(scene_preparation, 'registered_scene',
+                        lambda *_a, **_kw:(scene, {'scene':str(scene.root/'scene.json'), 'engine_config':str(profile)}))
+    monkeypatch.setattr(scene_preparation, 'source_inputs', lambda *_a:pytest.fail('unexpected Leader lookup'))
+    with NativeRun(tmp_path/'previous', {'stage':'source','engine':'mujoco'}):
+        pass
+    doc = source_doc(tmp_path, inputs={'scene':str(project.root), 'source_dataset':'previous'})
+    plan = prepare_recipe(doc, scene=scene, tasks=recipe_preparation_registry())
+    assert {'scene_project_binding','scene','source_dataset'} <= plan.resolved_inputs.keys()
+    assert not {'device_profile','source_device_configuration','engine_config'} & plan.resolved_inputs.keys()
+    verify_prepared_inputs(plan)
+
+
 def test_scene_object_order_params_and_input_identity_are_fixed(tmp_path,scene):
     objects={n:{'placement':{'function':'placement.random_xy','params':{'frame':'workspace','support':'marker_top'}}} for n in ('cube_blue','cube_red')}
     doc=source_doc(tmp_path,objects);plan=r.prepare_recipe(doc,scene=scene,tasks=recipe_preparation_registry(),inputs={})

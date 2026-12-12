@@ -89,7 +89,7 @@ def test_native_annotation_pool_and_fixed_ik_binding():
 
 @pytest.mark.parametrize('env_count', [2, 4])
 def test_parallel_datagen_routes_commands_and_records_cancelled_attempts(tmp_path, monkeypatch, env_count):
-    from threading import Barrier
+    from threading import Barrier, Event
     from types import SimpleNamespace
     import mujoco
     from robot_learning_workbench.commands import control_commands
@@ -101,7 +101,8 @@ def test_parallel_datagen_routes_commands_and_records_cancelled_attempts(tmp_pat
     monkeypatch.setattr(datagen, 'execution_urdf', lambda scene: None)
     monkeypatch.setattr(datagen.mimic, 'bind_kinematics', lambda *a, **k: object())
 
-    all_envs = Barrier(env_count)
+    active = Event()
+    all_envs = Barrier(env_count, action=active.set)
     def generate(plan, model, data, binding, pool, kin, segment, claim, *, events, commands, env_index, renderer_slot):
         assert renderer_slot.model is model and renderer_slot.bindings is binding
         all_envs.wait(timeout=5)
@@ -111,6 +112,7 @@ def test_parallel_datagen_routes_commands_and_records_cancelled_attempts(tmp_pat
                           'category': 'interrupted', 'paused': controls['paused'], 'ik_diagnostics': []}
 
     monkeypatch.setattr(datagen, 'generate_attempt', generate)
+    # Inject after all workers reach the barrier, not during pre-allocation polls.
     messages = iter([[
         {'kind': 'pause', 'command_id': 'pause', 'env_index': env_count - 1},
         {'kind': 'cancel', 'command_id': 'cancel'},
@@ -122,7 +124,7 @@ def test_parallel_datagen_routes_commands_and_records_cancelled_attempts(tmp_pat
         result = datagen.run_parallel(
             SimpleNamespace(scene=None), owner, model, SimpleNamespace(urdf_sha256='rig'), None, None, None,
             {'num_envs': env_count, 'target_successes': env_count, 'max_attempts': env_count},
-            events=events.append, commands=lambda: next(messages, []),
+            events=events.append, commands=lambda: next(messages, []) if active.is_set() else [],
         )
 
     rows = history(output)
@@ -265,3 +267,51 @@ def test_engine_reset_exception_is_not_candidate_rejection(tmp_path):
     rows=history(plan.output_path);assert rows[0]['diagnostics']['category']=='engine_reset_error'
     assert rows[0]['diagnostics']['effect']=='unknown'
     assert rows[0]['diagnostics']['placements']['cube_red']['applied']=='unknown'
+
+
+def test_failed_placement_cancels_before_claiming_another_attempt(tmp_path):
+    from test_native_dataset import execution
+    from robot_learning_workbench.engines.common import run_generation_attempts
+    from robot_learning_workbench.tasks.registry import TaskError
+    events = []
+    def place():
+        raise TaskError('INVALID_PLACEMENT','test','outside')
+    def poll():
+        return [{'kind':'cancel', 'command_id':'stop'}] if history(owner.root) else []
+    with NativeRun(tmp_path/'run', execution()) as owner:
+        result = run_generation_attempts(owner,None,None,execution(),reset=lambda:None,place=place,
+            generate=None,events=events.append,commands=poll,random_poses=True)
+    assert len(history(owner.root)) == 1 and result.status == 'cancelled'
+    assert [e['payload']['command_id'] for e in events if e['kind']=='command_ack'] == ['stop']
+
+
+@pytest.mark.parametrize('phase', ['cancel', 'restore_episode', 'generate_attempt'])
+def test_parallel_datagen_distinguishes_precancel_and_nonplacement_task_error(tmp_path, monkeypatch, phase):
+    from types import SimpleNamespace
+    import mujoco
+    from robot_learning_workbench.engines.mujoco import datagen, source, state
+    from robot_learning_workbench.tasks.registry import TaskError
+
+    def fail(*a, **kw):
+        raise TaskError('TASK_FAILED','simulation','physics failure')
+    monkeypatch.setattr(state,'restore_episode',fail if phase == 'restore_episode' else lambda *a:None)
+    monkeypatch.setattr(source,'reset_placements',lambda *a:{})
+    monkeypatch.setattr(datagen,'execution_urdf',lambda scene:None)
+    monkeypatch.setattr(datagen.mimic,'bind_kinematics',lambda *a, **kw:None)
+    monkeypatch.setattr(datagen,'generate_attempt',fail)
+    model = mujoco.MjModel.from_xml_string('<mujoco/>')
+    events = []
+    with NativeRun(tmp_path/'run',{'stage':'datagen','seed':7}) as owner:
+        args = (SimpleNamespace(scene=None),owner,model,SimpleNamespace(urdf_sha256='rig'),None,None,None,
+                {'num_envs':2,'target_successes':1,'max_attempts':3})
+        if phase == 'cancel':
+            result = datagen.run_parallel(*args,events=events.append,
+                commands=lambda:[{'kind':'cancel','command_id':'stop'}])
+            assert result.status == 'cancelled' and not history(owner.root)
+            assert events == [{'kind':'command_ack','payload':{'command_id':'stop','status':'completed'}}]
+        else:
+            with pytest.raises(TaskError, match='physics failure'):
+                datagen.run_parallel(*args,events=events.append,commands=lambda:())
+            row, = history(owner.root)
+            assert row['diagnostics']['category'] == 'execution_error'
+            assert row['diagnostics']['phase'] == phase

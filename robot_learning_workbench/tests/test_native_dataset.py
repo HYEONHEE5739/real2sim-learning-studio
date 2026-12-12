@@ -325,7 +325,8 @@ def test_episode_media_location_preserves_catalog_and_publication_identity(tmp_p
             assert stored.samefile(path)
             manifest['episodes'][ep.key]['media']['side']['path'] = f'media/{ep.key}/side.mp4'
         assert not (published.path / 'media').exists()
-        run_fields = {k:v for k,v in owner.record.items() if k != 'closed'}
+        # Closure and the publication inventory can change without changing content.
+        run_fields = {k:v for k,v in owner.record.items() if k not in ('closed', 'published_segments')}
         assert catalog.identity.metadata_sha256 == n.digest(
             {'run': run_fields, 'segments': [manifest], 'metadata': owner.metadata})
         manifest['episodes']['demo_0']['media']['side']['path'] = 'demo_1/side.mp4'
@@ -404,6 +405,27 @@ def test_attempt_seed_budget_and_resume_share_closed_native_files(tmp_path):
     assert a.stat().st_ino==b.stat().st_ino
     for key,value in [('seed',2),('calibration','other'),('task_code','other'),('ik',{'solver':'scipy_ls','policy':'strict'})]:
         with pytest.raises(n.DataError):n.resume_to(run.root,tmp_path/('bad-'+key),{**requested,key:value})
+
+def test_final_comparison_never_drops_an_interrupted_evaluation(tmp_path):
+    from robot_learning_workbench.learning.experiment import read_comparison_run
+
+    root = tmp_path/'eval'
+    with NativeRun(root, execution('simulation_evaluation')) as run:
+        segment = run.segment('finished')
+        claim = run.claim_attempt(segment)
+        segment.write_episode(episode(), episode_id='e1')
+        segment.record_attempt(claim, status='success', episode_id='e1')
+        segment.commit()
+        assert read_comparison_run(root)['outcomes'] is None
+        run.claim_attempt(run.segment('unknown'))
+    assert read_comparison_run(root)['outcomes'] is None
+    n.recover(root, acknowledge_interrupted=True)
+    assert read_comparison_run(root)['outcomes']['success_rate'] == .5
+    ledger = root/'collection.sqlite3'
+    ledger.rename(tmp_path/'detached.sqlite3')
+    assert read_comparison_run(root)['outcomes'] is None
+    assert not ledger.exists()
+
 
 def test_interrupted_attempt_requires_explicit_recovery_and_never_repeats_seed(tmp_path):
     run=n.NativeRun(tmp_path/'data',execution());seg=run.segment('pending');claim=run.claim_attempt(seg);run.close()
@@ -638,3 +660,56 @@ def test_native_close_cannot_publish_into_a_replaced_folder(tmp_path):
     with pytest.raises(DataError, match='교체'):
         writer.close()
     assert sentinel.read_bytes() == b'not ours' and writer._lock.closed
+
+
+@pytest.mark.parametrize('engine', ['mujoco', 'isaac'])
+@pytest.mark.parametrize('stage', ['source', 'datagen'])
+def test_collection_continuation_preserves_previous_and_counts_additions(tmp_path, engine, stage):
+    from robot_learning_workbench.engines.common import collection_options, open_collection
+
+    cfg = dict(dataset_append_execution() if stage == 'source' else execution(), engine=engine)
+    goal = 'episodes' if stage == 'source' else 'target_successes'
+    cfg[goal] = 3
+    source = tmp_path / 'first'
+    with NativeRun(source, cfg) as owner:
+        for _ in range(3):
+            add(owner)
+        if stage == 'datagen':
+            failed = owner.segment('failed')
+            failed.record_attempt(owner.claim_attempt(failed), status='failure')
+            failed.commit()
+    plan = SimpleNamespace(stage=stage, output_path=tmp_path/'next',
+                           effective_settings={'execution':{'num_episodes':5,'max_attempts':10}},
+                           resolved_inputs={'resume_dataset':{'path':str(source)}})
+    opts = collection_options(plan)
+    assert opts[goal] == 8 and opts['previous_episodes'] == 3
+    if stage == 'datagen':
+        assert opts['max_attempts'] == 14
+        cfg['max_attempts'] = opts['max_attempts']
+    with open_collection(plan, {**cfg, goal:8}) as resumed:
+        assert len(load_catalog(resumed.root).episodes) == 3
+        add(resumed)
+    assert len(load_catalog(source).episodes) == 3
+    plan.effective_settings['execution'] = {goal:5,'max_attempts':10}
+    assert collection_options(plan) == {goal:5,'max_attempts':10,'previous_episodes':3}
+
+
+def recorded_continuation(tmp_path, engine):
+    from robot_learning_workbench.robot.calibration import JOINTS
+    from robot_learning_workbench.recipe import _plain
+
+    cfg = dict(dataset_append_execution(), engine=engine, model_config={})
+    cfg['recording'].update(joint_order=list(JOINTS), units='m_rad_s', pose_frame='robot_base',
+                            observation_phase='pre_step', task_phase='post_step', fps=30, resolution=[640,480])
+    source, previous = tmp_path/'stream', tmp_path/'first'
+    with NativeRun(source, cfg) as owner:
+        add(owner)
+        add(owner)
+    first = dict(cfg, source_stream_identity=_plain(load_catalog(source).identity),
+                 source_input_kind='recorded_target_stream')
+    with NativeRun(previous, first) as owner:
+        add(owner)
+    plan = SimpleNamespace(stage='source', scene=None, output_path=tmp_path/'next',
+                           effective_settings={'execution':{'num_episodes':2,'num_envs':2}},
+                           resolved_inputs={'resume_dataset':{'path':str(previous)},'source_dataset':{'path':str(source)}})
+    return plan, cfg

@@ -42,7 +42,7 @@ def trackers_for(plan,eid,*,control_dt_s,env_index=0):
 
 def post_evaluation(plan,row,trackers,signals,state,initial_positions,report,command=None):
     from ..tasks.pick_place import object_metrics, release_evidence
-    from .execution import update_signals,success_at
+    from .execution import metrics, update_signals, success_at
     update_signals(plan,row,trackers,signals)
     binding=plan.function_bindings['success'];placed=success_at(plan,row)
     grasp=bool(signals.get('grasp') and signals['grasp'].value)
@@ -61,8 +61,8 @@ def post_evaluation(plan,row,trackers,signals,state,initial_positions,report,com
             state['release_evidence'] = evidence
             report['drop_step'] = evidence[-1]
     report['success_function']=binding.name
-    for role,b in plan.function_bindings.items():
-        if b.kind=='metrics'and b.phase==row['phase']:report.setdefault('declared_metrics',{})[role]=plan.tasks.functions[b.name].callable(row,params=b.params)
+    if declared := metrics(plan, row):
+        report.setdefault('declared_metrics', {}).update(declared)
     return placed,grasp
 
 

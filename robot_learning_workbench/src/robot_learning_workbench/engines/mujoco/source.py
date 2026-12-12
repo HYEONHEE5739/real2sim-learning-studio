@@ -5,6 +5,7 @@ Isaac Lab EpisodeData is a CPU data API, never an Isaac environment here.
 """
 from dataclasses import asdict
 from ..common import (
+    collection_options, open_collection,
     load_recorded_episode, mark_placements_applied, placement_obstacles, plan_placement_reset,
     recorded_source_targets, record_source_success, source_execution_contract, validate_reset_payload,
 )
@@ -15,7 +16,7 @@ from .model import JOINTS,ModelConfig,build_model
 from .state import read_sample,restore_episode,snapshot
 from .control import step,command_target
 from .rendering import camera_rgb, episode_renderer, RendererSlot, render_workers
-from ...data.native import NativeRun,native_api,load_catalog,digest,history,resume_to
+from ...data.native import native_api,load_catalog,digest,history
 from ...data.video import AsyncVideoWriter
 
 
@@ -188,14 +189,13 @@ def run(plan,*,events,commands,leader=None):
     import mujoco
     from ...recipe import verify_prepared_inputs
     from ...run import StageResult
-    from ...data.native import collection_settings
     from ...robot.capture import observed_positions
     from ...robot.effective_profile import pipeline_joint_adapter, log_pipeline_correction
     verify_prepared_inputs(plan)
     if 'source_dataset' in plan.resolved_inputs:return run_recorded(plan,events=events,commands=commands)
     if plan.effective_settings['execution'].get('num_envs',1)>1:raise ValueError('Multi-env Source requires explicit independent recorded streams; no Leader broadcast')
     cfg=resolved_model_config(plan)
-    opts=collection_settings(plan.effective_settings['execution'],plan.output_path,stage='source')
+    opts=collection_options(plan)
     if 'episode_time_s' not in opts or 'reset_time_s' not in opts:raise ValueError('Explicit Source episode_time_s/reset_time_s required')
     frames=max(1,int(np.ceil(opts['episode_time_s']*30)))
     joint_adapter, correction = pipeline_joint_adapter(plan)
@@ -205,13 +205,13 @@ def run(plan,*,events,commands,leader=None):
     execution.update(episodes=opts['episodes'],episode_time_s=opts['episode_time_s'],reset_time_s=opts['reset_time_s'],device_identity=dict(plan.resolved_inputs['device_profile']))
     if joint_adapter:
         execution['effective_joint_profile_sha256'] = correction['sha256']
-    previous=plan.resolved_inputs.get('resume_dataset');owner=None;device=leader;cancelled=False
+    owner=None;device=leader;cancelled=False
     render_slot=RendererSlot(model,b)
     try:
         # Model/sensor construction and Resume validation precede motor activation.
         renderer=render_slot.get()
         for camera in ('side','wrist'):renderer.update_scene(data,camera=camera);renderer.render()
-        owner=resume_to(previous['path'],plan.output_path,execution) if previous else NativeRun(plan.output_path,execution,append=opts.get('resume',False))
+        owner=open_collection(plan,execution)
         count=len(load_catalog(owner.root).episodes)
         if count>=opts['episodes']:raise ValueError('Source cumulative Episode target must exceed completed count')
         device=device if device is not None else create_leader(plan)
@@ -282,7 +282,6 @@ def source_target(requested,b):
 def run_recorded(plan,*,events,commands):
     """Collect actual simulation from explicit recorded target streams, no device."""
     import mujoco
-    from ...data.native import collection_settings
     from ...run import StageResult
     from robot_learning_workbench.data.recording import validate_recording
     from ...recipe import _plain
@@ -290,9 +289,9 @@ def run_recorded(plan,*,events,commands):
     if catalog.execution.get('stage')!='source' or catalog.execution.get('engine')!='mujoco' or not catalog.episodes:raise ValueError('Matching nonempty Source target streams required')
     cfg=resolved_model_config(plan,catalog.execution.get('model_config'));model,b=build_model(plan.scene,cfg);data=mujoco.MjData(model)
     if catalog.execution.get('model_sha256')!=b.model_sha256:raise ValueError('Source stream model binding differs')
-    opts=collection_settings(plan.effective_settings['execution'],plan.output_path,stage='source')
+    opts=collection_options(plan)
     execution=execution_contract(plan,b,cfg);execution.update(episodes=opts['episodes'],source_stream_identity=_plain(catalog.identity),source_input_kind='recorded_target_stream')
-    with NativeRun(plan.output_path,execution,append=opts.get('resume',False)) as owner, RendererSlot(model,b) as render_slot:
+    with open_collection(plan,execution) as owner, RendererSlot(model,b) as render_slot:
         if opts.get('num_envs',1)>1:return collect_streams(plan,owner,model,b,catalog,opts,events=events,commands=commands)
         count=len(load_catalog(owner.root).episodes);cancelled=False
         while count<opts['episodes']:

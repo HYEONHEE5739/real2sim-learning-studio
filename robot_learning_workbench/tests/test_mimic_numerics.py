@@ -302,3 +302,18 @@ def test_pre_ik_waypoints_retarget_pose_and_preserve_gripper(grasp_tick):
         torch.testing.assert_close(torch.stack([w.gripper_action for w in result.waypoints]), commands, atol=0, rtol=0)
         assert all(w.noise == 0 for w in result.waypoints)
         previous = result
+
+
+def test_short_successful_demo_reports_offset_limit_without_rewriting_grasp(monkeypatch):
+    from types import SimpleNamespace
+    from robot_learning_workbench.engines import common
+
+    data = episode(length=100, grasp=92)
+    row = SimpleNamespace(episode_id='demo_17', start=0, stop=None, num_frames=100)
+    catalog = SimpleNamespace(episodes=[row])
+    monkeypatch.setattr(common, 'load_recorded_episode', lambda _: SimpleNamespace(data=data))
+    with pytest.raises(ValueError, match=r'demo_17.*grasp=92.*93 \+ 6 < 100'):
+        common.load_generation_pool(catalog, mimic.configuration('block', 'cup'))
+    assert data['obs']['datagen_info']['subtask_term_signals']['grasp'].sum() == 8
+    cfg = mimic.subtask_configuration([mimic.Subtask('block', 'grasp', (0, 6)), mimic.Subtask('cup', None)])
+    assert common.load_generation_pool(catalog, cfg).subtask_boundaries['tool0'][0][0][1] == 93

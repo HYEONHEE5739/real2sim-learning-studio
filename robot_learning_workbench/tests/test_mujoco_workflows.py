@@ -818,3 +818,18 @@ def test_source_task_flags_are_boolean_and_recorded_separately_from_creation_lis
     assert list(only_blue.effective_settings['task_objects'])==['cube_blue']
     objects['cube_blue']['task_object']='true'
     with pytest.raises(recipe.RecipeError):source_doc(tmp_path,objects)
+
+
+def test_mujoco_recorded_resume_keeps_previous_episodes_before_vector_dispatch(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from test_native_dataset import recorded_continuation
+
+    plan, cfg = recorded_continuation(tmp_path, 'mujoco')
+    model = mujoco.MjModel.from_xml_string('<mujoco/>')
+    monkeypatch.setattr(source, 'resolved_model_config', lambda *_:{})
+    monkeypatch.setattr(source, 'build_model', lambda *_:(model, SimpleNamespace(model_sha256='model')))
+    monkeypatch.setattr(source, 'execution_contract', lambda *_:dict(cfg))
+    monkeypatch.setattr(source, 'collect_streams', lambda *args, **kw:args[-1])
+    opts = source.run_recorded(plan, events=lambda _:None, commands=lambda:())
+    assert opts['episodes'] == 3 and opts['previous_episodes'] == 1
+    assert [row.episode_id for row in load_catalog(plan.output_path).episodes] == ['source-1']

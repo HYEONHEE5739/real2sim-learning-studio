@@ -773,3 +773,23 @@ def test_isaac_annotation_worker_coalesces_frame_progress(tmp_path, scene, monke
     payloads = [row['payload'] for row in w.read_events(handle.run_dir).items if row['kind'] == 'status']
     assert [row['tick'] for row in payloads if 'tick' in row] == [0]
     assert any(row.get('progress', {}).get('source_phase') == 'resetting' for row in payloads)
+
+
+def test_isaac_recorded_resume_keeps_previous_episodes_before_vector_dispatch(tmp_path, monkeypatch):
+    from robot_learning_workbench.engines.isaac import source, env_cfg
+    from robot_learning_workbench.generation import mimic
+    from test_native_dataset import recorded_continuation
+
+    plan, cfg = recorded_continuation(tmp_path, 'isaac')
+    env = NS(num_envs=2, reset=lambda:None, close=lambda:None)
+    monkeypatch.setitem(sys.modules, 'isaaclab.envs', NS(ManagerBasedEnv=lambda **kw:env))
+    monkeypatch.setattr(env_cfg, 'build_env_cfg', lambda *a, **kw:None)
+    monkeypatch.setattr(env_cfg, 'execution_inputs', lambda *_:{'robot_urdf':tmp_path/'first/run.json'})
+    monkeypatch.setattr(mimic, 'bind_kinematics', lambda *a, **kw:None)
+    monkeypatch.setattr(source, 'model_identity', lambda *_:'model')
+    monkeypatch.setattr(source, 'settings_for', lambda *_:{})
+    monkeypatch.setattr(source, 'execution_contract', lambda *_:dict(cfg))
+    monkeypatch.setattr(source, 'collect_vector', lambda *args, **kw:args[-1])
+    opts = source.run_recorded(plan, events=lambda _:None, commands=lambda:())
+    assert opts['episodes'] == 3 and opts['previous_episodes'] == 1
+    assert [row.episode_id for row in n.load_catalog(plan.output_path).episodes] == ['source-1']
