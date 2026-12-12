@@ -3,7 +3,7 @@ from scene_contract.naming import numbered_path
 from pathlib import Path
 from tempfile import gettempdir
 import uuid
-from PyQt6.QtCore import Qt,QTimer,QElapsedTimer
+from PyQt6.QtCore import Qt,QTimer,QElapsedTimer,pyqtSignal
 from PyQt6.QtGui import QPixmap,QColor
 from PyQt6.QtWidgets import QMessageBox,QWidget,QVBoxLayout,QHBoxLayout,QPushButton,QLabel,QFileDialog,QTableWidget,QTableWidgetItem,QAbstractItemView,QSpinBox,QComboBox,QScrollArea,QSplitter,QGridLayout,QListWidget,QListWidgetItem,QTabWidget,QDoubleSpinBox,QInputDialog,QHeaderView,QDialog,QPlainTextEdit,QLineEdit,QFormLayout,QDialogButtonBox
 from .view import ppm_image
@@ -17,6 +17,8 @@ from .curation_table import FrameRangeDelegate,SplitDelegate
 
 
 class CurationPage(QWidget):
+    train_requested = pyqtSignal(str)
+
     def __init__(self,python,workspace,parent=None,*,source_only=False,task_modules=None):
         super().__init__(parent)
         from .view import CameraView,EventTimeline
@@ -35,6 +37,10 @@ class CurationPage(QWidget):
         for text,fn in [('데이터 열기',self.choose_source),('Revision 열기',self.choose_revision)]:
             button=QPushButton(text);button.clicked.connect(fn);header.addWidget(button)
         if not source_only:
+            self.mix_dialog = None
+            self.mix_button = QPushButton('학습 데이터 혼합')
+            self.mix_button.clicked.connect(lambda: self.open_mix())
+            header.addWidget(self.mix_button)
             self.manage_results = QPushButton('결과 관리')
             self.manage_results.clicked.connect(self.open_results)
             header.addWidget(self.manage_results)
@@ -759,6 +765,17 @@ class CurationPage(QWidget):
         if not self.stable():return
         parent=QFileDialog.getExistingDirectory(self,'새 Export 출력 상위 폴더',str(self.workspace/'dataset'))
         if parent:self.perform('materialize',source=self.source,output=str(Path(parent)/numbered_path(parent,'lerobot').name))
+    def open_mix(self, path=None):
+        from .dataset_merge import DatasetMixDialog
+        if self.mix_dialog is None:
+            self.mix_dialog = DatasetMixDialog(self.job.python, self.workspace, self)
+            self.mix_dialog.train_requested.connect(self.train_requested)
+        if path and not self.mix_dialog.publishing:
+            self.mix_dialog.add_folder(str(path))
+        self.mix_dialog.show()
+        self.mix_dialog.raise_()
+        self.mix_dialog.activateWindow()
+
     def merge(self):
         if self.busy:self.state.setText('현재 작업이 끝난 뒤 실행하세요');return
         dialog=DatasetMergeDialog(self.job.python,self.workspace,self.datasets.rows,self)

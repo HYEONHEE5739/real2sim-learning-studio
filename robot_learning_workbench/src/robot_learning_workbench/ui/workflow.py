@@ -50,6 +50,14 @@ class WorkflowPage(QWidget):
         self.action_card=QWidget();self.action_card.setObjectName('actionCard');actions=QHBoxLayout(self.action_card);actions.addWidget(self.state,1);box.addWidget(self.action_card)
         self.start_button=QPushButton({'annotation':'Annotation 시작','datagen':'데이터 생성 시작','train':'학습 시작','simulation_evaluation':'Sim 평가 시작','real_evaluation':'Policy 관측 시작','offline_validation':'Validation 시작','hub_download':'다운로드 시작','hub_upload':'업로드 시작'}[stage]);self.start_button.setObjectName('primaryAction')
         self.cancel_button=QPushButton('현재 workflow 중지');self.cancel_button.setObjectName('stopAction');actions.addWidget(self.start_button);actions.addWidget(self.cancel_button)
+        if stage == 'train':
+            self.preflight = QTreeWidget()
+            self.preflight.setRootIsDecorated(False)
+            self.preflight.setHeaderLabels(['학습 준비', '항목', '예상', '입력값', '조치'])
+            self.preflight.setMaximumHeight(220)
+            self.preflight.setWordWrap(True)
+            self.preflight.hide()
+            box.addWidget(self.preflight)
         self.start_button.setEnabled(False);self.cancel_button.setEnabled(False);self.start_button.clicked.connect(self.start_run);self.cancel_button.clicked.connect(self.cancel_run)
         self.mark_event=QComboBox();self.mark_event.setEditable(True);self.mark_event.addItem('grasp')
         self.commands={};self.mark_frame=QSpinBox();self.mark_frame.setRange(1,1000000);self.manual_controls=QWidget();controls=QGridLayout(self.manual_controls);box.addWidget(self.manual_controls);self.manual_controls.hide()
@@ -147,6 +155,9 @@ class WorkflowPage(QWidget):
 
     def invalidate(self):
         self.ready=None
+        if self.stage == 'train':
+            self.preflight.clear()
+            self.preflight.hide()
         if self.editor.dirty:self.state.setText('Script 편집 중 · 저장 및 적용하세요.')
         self.buttons()
 
@@ -171,6 +182,10 @@ class WorkflowPage(QWidget):
             return
         try:
             data=self.editor.data();self.settings.validate_stage(data);self.sync_execution(data)
+            if self.stage == 'train':
+                self.preflight.hide()
+                self.preflight.clear()
+                self.preflight_version = self.settings.version
             if self.env_progress is not None:
                 self.handle = None
                 self.saved_attempt_progress = {}
@@ -560,8 +575,32 @@ class WorkflowPage(QWidget):
         self.buttons()
         try:self.job.start('start',path=str(self.editor.path),modules=self.modules,request_id=self.request_id,expected_recipe_sha256=self.ready['recipe_sha256'],expected_prepared_sha256=self.ready['prepared_sha256'])
         except Exception as error:self.job_finished({'ok':False,'error':{'message':str(error)}})
+    def show_training_checks(self, report):
+        from PyQt6.QtWidgets import QHeaderView
+        labels = {'pass': '통과', 'warning': '확인 필요', 'blocked': '실행 불가'}
+        self.preflight.clear()
+        for check in report['checks']:
+            values = [labels[check['status']], check['name'], check['expected'], check['actual'], check['fix']]
+            item = QTreeWidgetItem([str(value) for value in values])
+            self.preflight.addTopLevelItem(item)
+        self.preflight.header().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        for column in (0, 1):
+            self.preflight.header().setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
+        self.preflight.show()
+
     def job_finished(self,response):
         self.busy=False
+        if self.stage == 'train' and self.operation == 'prepare':
+            if getattr(self, 'preflight_version', None) != self.settings.version:
+                self.ready = self.operation = None
+                self.start_after_prepare = False
+                self.buttons()
+                return
+            if not response.get('ok') and not self.stop_requested:
+                message = response.get('error', {}).get('message', '입력 확인 실패')
+                self.show_training_checks({'checks': [dict(status='blocked', name='저장된 입력',
+                    expected='Recipe와 Training JSON 일치', actual=message,
+                    fix='데이터·학습 방식·경로를 맞춘 뒤 다시 저장 및 적용하세요.')]})
         if self.operation=='terminal_catalog':self.dataset_state='저장 검증 통과' if response.get('ok') else '저장 검증 실패: '+response.get('error',{}).get('message','오류')
         if self.operation=='terminal_hardware' and not response.get('ok'):
             self.dataset_state='실물 결과 검증 실패: '+response.get('error',{}).get('message','오류')
@@ -581,6 +620,11 @@ class WorkflowPage(QWidget):
                 self.ready=None;self.show_error(missing);self.buttons();return
             self.ready=data if data['runnable']and data['state']=='runtime_ready'else None
             self.state.setText('실행 준비됨 · '+self.editor.path.name if self.ready else data['reason']);self.buttons()
+            if self.stage == 'train' and data.get('training_preflight'):
+                checks = data['training_preflight']
+                self.show_training_checks(checks)
+                if checks['status'] == 'warning':
+                    self.state.setText('학습 준비 · 확인 필요 · 아래 표에서 미확인 항목을 검토하세요.')
             if self.ready:
                 from .pipeline_scripts import prepared_scene_log
                 if message := prepared_scene_log(data.get('plan', {})):

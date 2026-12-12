@@ -10,7 +10,7 @@ _READ_ONLY = {
     'policy_catalog', 'positions', 'precision_profile', 'quality_report', 'refit_captures',
     'device_configurations', 'session_devices', 'session_execution_scenes', 'session_project', 'session_real_setup',
     'source_scenes', 'real_export_candidates', 'result_history', 'inspect_result',
-    'comparison_choices', 'compare_runs',
+    'comparison_choices', 'compare_runs', 'mix_preview',
 }
 
 def read_only_operation(operation, arguments):
@@ -163,8 +163,8 @@ def prepared(path: str,modules: str) -> dict:
             from ..engines.isaac.annotation import validate_source
             validate_source(catalog)
     elif plan.stage=='train':
-        from ..learning.train import training_command
-        training_command(plan)
+        from ..learning.train import training_preflight
+        checks = training_preflight(plan)
     elif plan.stage=='simulation_evaluation':
         from ..learning.policy import checkpoint_record,register_policy_type
         path=Path(plan.resolved_inputs['policy']['path'])
@@ -175,6 +175,8 @@ def prepared(path: str,modules: str) -> dict:
         register_policy_type(name)
         if name not in PreTrainedConfig.get_known_choices():raise ValueError('설치된 LeRobot에 등록되지 않은 Policy입니다')
     result = {**support,'state':'runtime_ready','plan':plan.summary(),'prepared_sha256':plan.sha256,'recipe_sha256':plan.recipe_sha256}
+    if plan.stage == 'train':
+        result['training_preflight'] = checks
     if plan.stage == 'hub_upload':
         from ..learning.hub import upload_files
         result['upload_files'] = upload_files(plan.resolved_inputs['artifact']['files'],
@@ -203,6 +205,19 @@ def _evaluation_scene(workspace, catalog):
 def execute(request: dict) -> dict:
     """Explicit existing function calls, not an extensible operation registry."""
     op=request['operation'];args=request.get('arguments',{})
+    if op in ('mix_preview', 'mix_publish'):
+        from ..data.lerobot import materialize_mix
+        from .paths import protected_destination
+        recipe, base = args['recipe'], Path(args['base_dir'])
+        target = base / recipe['output']['directory']
+        if protected_destination(target, workspace=args.get('workspace')):
+            raise ValueError('원본·자산·런타임 폴더를 피해 새 Dataset 경로를 선택하세요.')
+        if op == 'mix_preview':
+            return materialize_mix(recipe, base_dir=base, dry_run=True)
+        if not args.get('expected_plan'):
+            raise ValueError('혼합 계획을 먼저 확인하세요.')
+        path = materialize_mix(recipe, base_dir=base, expected_plan=args['expected_plan'])
+        return {'output': str(path)}
     if op == 'comparison_choices':
         from ..results import comparison_choices
         return {'items': comparison_choices(**args)}

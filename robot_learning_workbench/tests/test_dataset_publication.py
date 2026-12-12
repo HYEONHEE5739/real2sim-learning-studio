@@ -1583,6 +1583,110 @@ def test_mix_plans_original_episodes_and_keeps_contiguous_segments():
     assert planned['published_episodes'] == 6
     assert all(row['ranges'] == [[2, 3], [5, 7]] for row in planned['selected'])
     assert planned == plan_mix(spec, {key: list(reversed(rows)) for key, rows in candidates.items()})
+    with pytest.raises(n.DataError, match=r'base: .*2.*1'):
+        plan_mix(spec, dict(candidates, base=candidates['base'][:1]))
+
+
+def _mix_fixture(root):
+    video = root / 'video.mp4'
+    writer = AsyncVideoWriter(video, width=64, height=48)
+    for value in (40, 80, 120):
+        writer.write(np.full((48, 64, 3), value, np.uint8))
+    writer.close()
+    with NativeRun(root / 'native', labelled_execution(TASK)) as run:
+        segment = run.segment('one')
+        segment.write_episode(episode(3), episode_id='demo', media={'side': video})
+        segment.commit()
+    return dict(schema_version=1, kind='lerobot_mix', seed=42, sampling={'unit': 'source_episode'},
+                sources=[dict(id='base', dataset=str(run.root), count=1)],
+                cameras=['side'], output={'directory': str(root / 'mixed')})
+
+
+def test_mix_preview_pins_selected_data_and_destination(tmp_path):
+    spec = _mix_fixture(tmp_path)
+    preview = l.materialize_mix(spec, dry_run=True)
+    assert preview == l.materialize_mix(spec, dry_run=True)
+    assert preview['requested_episodes'] == 1 and preview['cameras'] == ['side']
+    assert preview['published_frames'] == 3 and preview['published_episodes'] == 1
+    assert len(preview['input_sha256']) == 64
+    with pytest.raises(n.DataError, match='미리보기'):
+        l.materialize_mix(dict(spec, seed=43), expected_plan=preview)
+    with pytest.raises(n.DataError, match='미리보기'):
+        l.materialize_mix(spec, output=tmp_path / 'other', expected_plan=preview)
+    with pytest.raises(n.DataError, match='미리보기'):
+        l.materialize_mix(spec, expected_plan=dict(preview, selected=[]))
+    original = tmp_path / 'native'
+    original.rename(tmp_path / 'old')
+    shutil.copytree(tmp_path / 'old', original)
+    with pytest.raises(n.DataError, match='미리보기'):
+        l.materialize_mix(spec, expected_plan=preview)
+    assert not (tmp_path / 'mixed').exists()
+    assert not (tmp_path / 'mixed.staging').exists()
+
+
+def test_mix_cancel_during_write_and_retry_exact_preview(tmp_path):
+    spec = _mix_fixture(tmp_path)
+    preview = l.materialize_mix(spec, dry_run=True)
+    staging = tmp_path / 'mixed.staging'
+    def cancel():
+        if staging.exists():
+            raise RuntimeError('operator cancelled')
+    with pytest.raises(RuntimeError, match='operator cancelled'):
+        l.materialize_mix(spec, expected_plan=preview, checkpoint=cancel)
+    assert not (tmp_path / 'mixed').exists() and not staging.exists()
+    published = l.materialize_mix(spec, expected_plan=json.loads(json.dumps(preview)))
+    actual = n.load_catalog(published)
+    assert actual.metadata['mix']['plan'] == {k: v for k, v in preview.items() if k != 'output'}
+    assert l.materialize_mix(spec, dry_run=True)['output_conflict']
+    with pytest.raises(n.DataError) as conflict:
+        l.materialize_mix(spec, expected_plan=preview)
+    assert conflict.value.code == 'OUTPUT_EXISTS'
+    assert n.load_catalog(published).identity == actual.identity
+
+
+def test_mix_rechecks_feedback_labels_during_write(tmp_path):
+    from robot_learning_workbench.data.real_evaluation import save_manual_label
+    from test_learning_training import _evaluation_run
+
+    evaluation = _evaluation_run(tmp_path / 'eval', real=True)
+    spec = dict(_mix_fixture(tmp_path), feedback_evaluations=[str(evaluation)])
+    preview = l.materialize_mix(spec, dry_run=True)
+    staging = tmp_path / 'mixed.staging'
+    updated = False
+
+    def change_label():
+        nonlocal updated
+        if staging.exists() and not updated:
+            save_manual_label(evaluation, 'e0', outcome='other', expected_version=1)
+            updated = True
+
+    with pytest.raises(n.DataError, match='미리보기'):
+        l.materialize_mix(spec, expected_plan=preview, checkpoint=change_label)
+    assert updated and not staging.exists() and not (tmp_path / 'mixed').exists()
+    with pytest.raises(n.DataError, match='미리보기'):
+        l.materialize_mix(spec, expected_plan=preview)
+
+
+def test_mix_zero_allocation_does_not_inherit_unselected_feedback(tmp_path):
+    from test_learning_training import _evaluation_run
+
+    specs = []
+    for name in ('unused', 'selected'):
+        (tmp_path / name).mkdir()
+        specs.append(_mix_fixture(tmp_path / name))
+    specs[0]['feedback_evaluations'] = [str(_evaluation_run(tmp_path / 'evaluation', outcomes=('failure',)))]
+    unused, selected = (l.materialize_mix(spec) for spec in specs)
+    spec = dict(specs[1], sampling={'unit': 'source_episode', 'total': 1},
+                output={'directory': str(tmp_path / 'combined')},
+                sources=[dict(id='unused', dataset=str(unused), weight=1),
+                         dict(id='selected', dataset=str(selected), weight=2)])
+    preview = l.materialize_mix(spec, dry_run=True)
+    assert preview['counts'] == {'unused': 0, 'selected': 1}
+    assert preview['feedback_evaluations'] == []
+    result = n.load_catalog(l.materialize_mix(spec, expected_plan=preview))
+    assert result.metadata['mix']['plan']['feedback_evaluations'] == []
+    assert result.metadata['source_identity']['dataset_id'] == n.load_catalog(selected).identity.dataset_id
+    assert len(result.metadata['source_locations']) == 1
 
 
 def test_mix_projects_requested_cameras_without_relaxing_merge_or_calibration(tmp_path):

@@ -746,3 +746,157 @@ dialog.items.setCurrentIndex(0)
 assert not any(b.isEnabled() for b in dialog.actions.values())
 assert not (root/'.workbench-trash').exists()
 ''', tmp_path)
+
+
+def test_qt_mix_yaml_roundtrip_and_non_destructive_save(tmp_path):
+    qt(r'''
+from pathlib import Path
+import sys, yaml
+from PyQt6.QtWidgets import QApplication, QFileDialog
+from robot_learning_workbench.ui.dataset_merge import DatasetMixDialog
+
+app = QApplication([])
+root = Path(sys.argv[1])
+d = DatasetMixDialog('/no/worker', root)
+recipe = dict(schema_version=1, kind='lerobot_mix', seed=17,
+              sources=[dict(id='demo', dataset='../demo', weight=0.25)],
+              sampling=dict(unit='source_episode', total=3), cameras=['side'],
+              quality=dict(max_command_idle_fraction=0.23, exclude_saturated_frames=True),
+              feedback_evaluations=['../eval'], output=dict(directory='../train'))
+folder = root / 'recipes'
+folder.mkdir()
+path = folder / 'input.yaml'
+path.write_text(yaml.safe_dump(recipe))
+QFileDialog.getOpenFileName = lambda *a: (str(path), '')
+d.load_recipe()
+assert d.recipe() == recipe and d.base_dir == folder
+assert d.total.isEnabled() and d.saturation.isChecked()
+dest = folder / 'copy.yaml'
+QFileDialog.getSaveFileName = lambda *a: (str(dest), '')
+d.save_recipe()
+assert dest.is_file(), d.status.text()
+assert yaml.safe_load(dest.read_text()) == recipe
+d.seed.setText('42')
+d.save_recipe()
+assert yaml.safe_load(dest.read_text()) == recipe
+dest = root / 'new.yaml'
+d.save_recipe()
+moved = yaml.safe_load(dest.read_text())
+for value, target in [(moved['sources'][0]['dataset'], 'demo'), (moved['output']['directory'], 'train'),
+                      (moved['feedback_evaluations'][0], 'eval')]:
+    assert (dest.parent / value).resolve() == root / target
+dest = root / 'devices' / 'protected.yaml'
+dest.parent.mkdir()
+d.save_recipe()
+assert not dest.exists() and '보존' in d.status.text()
+previous = d.recipe()
+for bad in [dict(recipe, kind='merge'),dict(recipe, sources=[dict(recipe['sources'][0], count=2)]),
+            dict(recipe, unknown=True), dict(recipe, cameras=['wrist'])]:
+    path.write_text(yaml.safe_dump(bad))
+    d.load_recipe()
+    assert d.recipe() == previous
+(root / 'new.yaml').write_text(yaml.safe_dump(recipe))
+d.preview_button.click()
+assert not d.job and '변경' in d.status.text()
+d.mode.setCurrentIndex(0)
+d.sources.item(0, 2).setText('8')
+d.add_folder(root / 'demo')
+assert not d.total.isEnabled() and d.recipe()['sampling'] == {'unit':'source_episode'}
+assert d.recipe()['sources'][0]['count'] == 8 and d.recipe()['sources'][1]['id'] != 'demo'
+d.remove_source()
+assert len(d.recipe()['sources']) == 1
+''', tmp_path)
+
+
+def test_qt_mix_preview_retirement_publish_and_handoff(tmp_path):
+    qt(r'''
+import sys
+from pathlib import Path
+from PyQt6.QtCore import QObject, pyqtSignal
+from PyQt6.QtWidgets import QApplication
+from robot_learning_workbench.ui import dataset_merge as ui
+from robot_learning_workbench.ui.theme import apply_style
+
+class FakeJob(QObject):
+    finished = pyqtSignal(object)
+    def __init__(self, python, parent):
+        super().__init__(parent)
+        self.retired = False
+    def start(self, operation, **args):
+        self.operation, self.args = operation, args
+        calls.append(self)
+    def retire(self):
+        self.retired = True
+
+ui.BackendJob = FakeJob
+app = QApplication([])
+root = Path(sys.argv[1])
+calls, transfers = [], []
+d = ui.DatasetMixDialog('/no/worker', root)
+apply_style(d)
+d.train_requested.connect(transfers.append)
+d.add_folder(root / 'demo')
+d.output.setText(str(root / 'result'))
+d.show()
+app.processEvents()
+d.preview_button.click()
+first = d.job
+assert first.operation == 'mix_preview' and first.args['recipe'] == d.recipe()
+assert first.args['workspace'] == first.args['base_dir'] == str(root)
+assert not d.publish_button.isEnabled() and not d.train_button.isEnabled()
+d.seed.setText('7')
+assert first.retired and d.job is None
+d.preview_button.click()
+second = d.job
+d.close()
+assert second.retired and not d.isVisible()
+d.show()
+assert d.seed.text() == '7'
+d.preview_button.click()
+third = d.job
+plan = dict(counts={'demo':1}, split_counts={'train':2,'test':0,'val':0},
+            excluded=[dict(source='demo',reason='idle')], requested_episodes=1,
+            published_episodes=2, published_frames=48, cameras=['side','wrist'], output=d.output.text())
+success = dict(ok=True,result=plan)
+first.finished.emit(success)
+second.finished.emit(success)
+assert d.job is third and not d.publish_button.isEnabled()
+third.finished.emit(dict(ok=True,result=dict(plan,output_conflict='occupied')))
+assert not d.publish_button.isEnabled() and 'occupied' in d.summary.toPlainText()
+d.preview_button.click()
+d.job.finished.emit(success)
+assert d.publish_button.isEnabled() and not d.train_button.isEnabled()
+for text in ['원본 요청 1회', '발행 2구간', '48프레임', 'demo', 'idle', 'train 2', 'side', 'wrist', d.output.text()]:
+    assert text in d.summary.toPlainText(), text
+for w, h in [(1320,900), (1920,1080)]:
+    d.resize(w,h)
+    app.processEvents()
+    assert d.width() <= w and d.height() <= h
+    for control in [d.sources,d.summary,d.preview_button,d.publish_button,d.train_button,d.close_button]:
+        assert control.isVisible() and d.rect().contains(control.mapTo(d, control.rect().bottomRight()))
+    assert d.grab().save(str(root / f'mix-{w}.png'))
+d.saturation.setChecked(True)
+assert not d.publish_button.isEnabled()
+d.preview_button.click()
+d.job.finished.emit(success)
+d.publish_button.click()
+writer = d.job
+d.publish_button.click()
+d.reject()
+d.close()
+assert d.isVisible() and d.job is writer and not writer.retired and calls.count(writer) == 1
+assert not d.form.isEnabled() and writer.operation == 'mix_publish' and writer.args['expected_plan'] == plan
+writer.finished.emit(dict(ok=False,error={'message':'source changed'}))
+assert not d.train_button.isEnabled() and not d.publish_button.isEnabled()
+assert d.form.isEnabled() and d.preview_button.isEnabled() and 'source changed' in d.status.text()
+d.preview_button.click()
+d.job.finished.emit(success)
+d.publish_button.click()
+d.job.finished.emit(dict(ok=True,result={'output':d.output.text()}))
+assert d.train_button.isEnabled() and not transfers
+d.train_button.click()
+assert transfers == [d.output.text()]
+d.remove_source()
+assert not d.train_button.isEnabled() and not d.publish_button.isEnabled()
+d.close()
+''', tmp_path)

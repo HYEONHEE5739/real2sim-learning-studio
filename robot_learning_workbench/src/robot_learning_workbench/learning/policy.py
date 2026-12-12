@@ -68,11 +68,20 @@ def _training_config(config,*,config_path=None,validate=True,features=False):
     _pinned()
     register_policy_type(config.get('policy', {}).get('type'))
     import sys,tempfile,json
+    from draccus.utils import ParsingError
     from lerobot.policies import factory
     from lerobot.configs.train import TrainPipelineConfig
     with tempfile.TemporaryDirectory(prefix='workbench-train-config-')as directory:
         path=Path(directory)/'train_config.json';path.write_text(json.dumps(config,allow_nan=False))
-        parsed=TrainPipelineConfig.from_pretrained(path,local_files_only=True)
+        try:
+            parsed=TrainPipelineConfig.from_pretrained(path,local_files_only=True)
+        except ParsingError as error:
+            # Keep the actual policy constraint (e.g. chunk_size) nested by draccus.
+            reason = error
+            while isinstance(reason, ParsingError) and reason.__cause__ is not None:
+                reason = reason.__cause__
+            raise DataError('TRAIN_CONFIG_INVALID', 'training_config',
+                            f'공식 학습 설정 해석 실패 · {reason}') from error
         if validate:
             context=Path(config_path)if config_path else output_auxiliary_path(str(config['output_dir']), '.resume-input')/'pretrained_model/train_config.json'
             previous=sys.argv;output=parsed.output_dir
@@ -88,7 +97,8 @@ def _training_config(config,*,config_path=None,validate=True,features=False):
             available=dataset_to_policy_features(read_json(Path(parsed.dataset.root)/'meta/info.json')['features'])
             if not parsed.policy.output_features:parsed.policy.output_features={k:v for k,v in available.items()if v.type is FeatureType.ACTION}
             if not parsed.policy.input_features:parsed.policy.input_features={k:v for k,v in available.items()if k not in parsed.policy.output_features}
-            if supplied_features:parsed.policy.validate_features()
+            if supplied_features or config['policy']['type'] == 'simvla':
+                parsed.policy.validate_features()
         return parsed.to_dict()
 
 

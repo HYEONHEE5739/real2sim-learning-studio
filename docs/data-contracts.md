@@ -449,6 +449,10 @@ DataGen의 IK 진단에는 고정 알고리즘/정책 identity, 파라미터, �
 
 ### 평가 데이터의 학습 사용 이력
 
+**학습 데이터 혼합**은 `schema_version: 1`, `kind: lerobot_mix`, `sampling.unit: source_episode`를 쓴다. 고정 수량은 소스별 `count`, 상대 가중치는 소스별 `weight`와 `sampling.total`로 지정한다. Studio의 발행 요청은 미리보기 계획과 재계산한 계획을 대조한다. 소스 경로와 신원, 선택 데이터와 영상 지문, 참고 평가, Recipe와 구간, 출력 위치가 달라지면 다시 미리 봐야 한다. 배정량 0인 소스의 피드백을 자동으로 물려받지 않는다.
+
+**모델 학습**의 준비 검사는 로컬 메타데이터와 정책 설정으로 키·형상·시간 창·제어 계약·분할·기기를 확인한다. 정책이 입력을 명시하고 별도 매핑이 없을 때 LeRobot 0.4.1이 거부하는 추가 카메라는 혼합에서 제외한다. 외부 입력의 제어 이력이 없으면 확인 필요로 표시한다. 준비 중에는 학습 입력 동결이나 모델 다운로드를 하지 않는다. 실제 실행에서 저장된 입력과 봉인을 다시 검증한다.
+
 **Sim 평가 재개와 모델 학습 재개는 서로 다른 이력이다.** [Native 재개](../robot_learning_workbench/src/robot_learning_workbench/data/native.py)의 `resume_to`는 새 폴더에 별도 평가 ID를 발급한다. 기존 `run.json.parent`는 직전 실행을 가리킨다. 새 Sim 재개 기록은 최초 게시할 때 다음 값도 같은 파일의 `evaluation_ancestry`에 넣는다.
 
 | 필드 | 의미 |

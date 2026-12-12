@@ -85,19 +85,117 @@ def validate_config(config: dict,*,dataset: Path,output: Path,mode: str) -> None
             raise DataError('TRAIN_CONFIG_INVALID', 'weights', 'Set policy.pretrained_backbone_weights to null to avoid an implicit download')
 
 
-def training_command(plan) -> tuple[list[str],dict]:
+def _training_checks(config, catalog, mode, record):
+    """Mirror the local trainer's feature inference without building a model or dataset."""
+    from lerobot.datasets.utils import dataset_to_policy_features
+    from ..data.recording import policy_joint_contract
+
+    rows = []
+
+    def report(name, expected, actual, fix=''):
+        rows.append(dict(name=name, expected=str(expected), actual=str(actual), fix=fix,
+                         status='warning' if fix else 'pass'))
+
+    def mismatch(field, expected, actual, fix):
+        raise DataError('TRAIN_CONFIG_INVALID', field, f'예상 {expected} · 실제 {actual} · {fix}')
+
+    info = read_json(catalog.root/'meta/info.json')
+    for role in ('val', 'validation', 'test'):
+        # External official datasets may only declare split ranges in info.json.
+        selection = (info.get('splits') or {}).get(role)
+        span = re.fullmatch(r'(\d+):(\d+)', str(selection))
+        if (catalog.splits or {}).get(role) or (selection and not (span and span[1] == span[2])):
+            mismatch('dataset', 'train', f'val/test 회차 포함 ({role})', 'train 분할만 발행해 주세요.')
+    report('Dataset · 분할', 'val/test 제외', f'{catalog.root} · {len(catalog.episodes)}회')
+    contract = control_contract(catalog)
+    previous = (record or {}).get('control_contract') or {}
+    joints = policy_joint_contract()
+    features = info['features']
+    for key in ('observation.state', 'action'):
+        feature = features.get(key, {})
+        if feature.get('shape') != [6]:
+            mismatch(key, '[6]', feature.get('shape'), 'SO-101의 상태와 명령 6축을 확인하세요.')
+        names = feature.get('names')
+        if (isinstance(names, list) and names != joints['joint_order']
+                and sorted(map(str, names)) == sorted(joints['joint_order'])):
+            mismatch(key, joints['joint_order'], names, '관절 순서를 맞춰 다시 발행하세요.')
+        units = feature.get('units') or feature.get('unit')
+        if isinstance(units, str):
+            units = [units]
+        if units and any(str(unit).lower() in ('deg', 'degree', 'degrees', '°') for unit in units):
+            mismatch(key, 'model rad', units, '관절 단위를 변환하세요.')
+    if contract:
+        for key in (*joints, 'robot_model_sha256', 'pose_frame'):
+            if key in previous and previous[key] != contract[key]:
+                mismatch(key, previous[key], contract[key], '같은 로봇과 관절 의미의 데이터를 선택하세요.')
+    report('관절 순서 · 단위', 'SO-101 · 절대 model rad',
+           ', '.join(joints['joint_order']) + ' · rad' if contract else '제어 출처 미기록',
+           '' if contract else '원본의 관절 순서와 절대 위치 단위를 확인하세요.')
+
+    # Read declared requirements separately from inferred defaults. LeRobot
+    # 0.4.1 checks visuals but does not compare joint names or shapes.
+    policy = _training_config(config, validate=False, features=config['policy']['type']=='simvla')['policy']
+    available = {key: dict(type=value.type.value, shape=list(value.shape))
+                 for key, value in dataset_to_policy_features(features).items()}
+    declared = {}
+    for role, required in (('input_features', 'observation.state'), ('output_features', 'action')):
+        group = policy.get(role) or {}
+        if group and required not in group:
+            mismatch(role, required, list(group), '필수 관절 feature를 추가하세요.')
+        for key, expected in group.items():
+            if expected != available.get(key) or (role == 'output_features') != (expected['type'] == 'ACTION'):
+                mismatch(key, expected, available.get(key, '키 누락'), '모델과 데이터의 키, 종류 및 형상을 맞추세요.')
+            declared[key] = expected
+    cameras = {key: spec['shape'] for key, spec in available.items() if spec['type'] == 'VISUAL'}
+    if policy.get('input_features') and not config.get('rename_map'):
+        # make_policy() in the pinned version rejects unlisted visuals even
+        # though it accepts additional non-visual fields.
+        extra = cameras.keys() - declared.keys()
+        if extra:
+            mismatch('input_features', 'LeRobot 0.4.1 카메라 목록 일치', sorted(extra),
+                     '믹서로 필요한 뷰만 발행하거나 입력 목록을 맞추세요.')
+    fps = info['fps']
+    if not isinstance(fps, (float, int)) or not math.isfinite(fps) or fps <= 0:
+        mismatch('fps', '양수', fps, '데이터의 기록 주기를 확인하세요.')
+    if previous.get('control_hz', fps) != fps:
+        mismatch('fps', previous['control_hz'], fps, '모델의 기록 주기에 맞게 재표본화하세요.')
+    for name, shape in cameras.items():
+        if policy.get('input_features') and name not in declared:
+            continue
+        video = features[name].get('info') or {}
+        for field, expected in zip(('video.channels','video.height','video.width','video.fps'), (*shape, fps)):
+            if field in video and video[field] != expected:
+                mismatch(name+'.'+field, expected, video[field], '카메라 격자와 영상 주기를 확인하세요.')
+    report('상태 · 행동', 'observation.state → action', '6축 → 6축')
+    report('카메라 · CHW', '모델 선언 또는 데이터에서 추론', cameras or '영상 없음')
+    window = {k: policy[k] for k in ('n_obs_steps', 'chunk_size', 'n_action_steps') if k in policy}
+    for key, value in window.items():
+        if type(value) is not int or value < 1:
+            mismatch(key, '양의 정수', value, '정책의 시간 설정을 확인하세요.')
+    report('시간 설정', '정책 시간 창 · 기록 주기', f'{fps} Hz · {window}')
+    model = config['policy']['type']
+    if mode == 'scratch':
+        report('새 학습', '초기 정책 없음', model)
+    else:
+        detail = (f"누적 {record['step']} → {config['steps']} step" if mode=='resume'
+                  else f"초기 가중치 · 새 학습 {config['steps']} step")
+        report('체크포인트', f'{mode} · {model}', detail,
+               '' if previous else '기존 모델의 관절·제어 계약 기록이 없어 호환성을 직접 확인하세요.')
+    return rows
+
+
+def training_command(plan, *, checks=None) -> tuple[list[str],dict]:
     from ..recipe import _plain,policy_model_path
     config=_plain(plan.input_documents['training_config']);dataset=Path(plan.resolved_inputs['dataset']['path']);mode=plan.effective_settings['execution']['mode']
     validate_config(config,dataset=dataset,output=plan.output_path,mode=mode)
     catalog = load_catalog(dataset)
-    if any((catalog.splits or {}).get(role) for role in ('val', 'test')):
-        raise DataError('TRAIN_CONFIG_INVALID', 'dataset', 'val/test 회차가 포함되어 있습니다. train 분할만 발행해 주세요.')
-    control_contract(catalog)  # Known IO must validate; external official data may have no Workbench provenance.
+    record = None
     if mode=='finetune':
         if 'policy' not in plan.resolved_inputs:raise DataError('TRAIN_CONFIG_INVALID','policy','Recipe must pin local fine-tune Policy')
         folder=policy_model_path(plan.resolved_inputs['policy']['path'])
         if folder!=Path(config['policy']['pretrained_path']).resolve():raise DataError('TRAIN_CONFIG_INVALID','policy','Recipe and official pretrained_path differ')
-        if folder.name=='pretrained_model' and (folder.parent/'workbench-checkpoint.json').is_file():checkpoint_record(folder.parent)
+        if folder.name=='pretrained_model' and (folder.parent/'workbench-checkpoint.json').is_file():
+            record=checkpoint_record(folder.parent)
     path=Path(plan.resolved_inputs['training_config']['path'])
     module={'smolvla':'robot_learning_workbench.learning.smol_compat','simvla':'lerobot_policy_simvla.train'}.get(config['policy']['type'],'lerobot.scripts.lerobot_train')
     args=[sys.executable,'-B','-m',module,'--config_path='+str(path)]
@@ -112,7 +210,34 @@ def training_command(plan) -> tuple[list[str],dict]:
         if config['steps']<=record['step']:raise DataError('RESUME_INCOMPATIBLE','steps','New cumulative step target required')
         args[-1]='--config_path='+str(root/'pretrained_model/train_config.json')
         args+=['--resume=true','--output_dir='+str(plan.output_path),'--steps='+str(config['steps'])]
+    rows = _training_checks(config, catalog, mode, record)
+    if checks is not None:
+        checks.extend(rows)
     return args,config
+
+
+def training_preflight(plan):
+    """Read-only Studio preparation. The worker rechecks identities before freezing inputs."""
+    from .policy import check_device
+
+    checks = []
+    try:
+        _, config = training_command(plan, checks=checks)
+        policy = config['policy']
+        device = policy.get('device')
+        actual = check_device(device, policy, training=True) if device else None
+        checks.append(dict(name='학습 기기', expected=str(device or '자동'), actual=str(actual or '자동 선택'),
+                           fix='' if actual else '실행 시 첫 배치의 기기를 확인하세요.',
+                           status='pass' if actual else 'warning'))
+    except DataError as error:
+        field = error.issues[0]['field']
+        fix = ('같은 데이터와 저장 상태를 선택하세요. 데이터가 늘었다면 Fine-tune을 사용하세요.'
+               if error.code == 'RESUME_INCOMPATIBLE' else 'Recipe 입력과 학습 JSON, 모델 구성을 대조하세요.')
+        raise DataError(error.code, field, f"학습 입력 불일치 · {error.issues[0]['reason']} · {fix}") from error
+    except (ValueError, RuntimeError, KeyError, TypeError, OSError) as error:
+        raise DataError('TRAIN_CONFIG_INVALID', 'training_config',
+                        f'학습 설정 확인 실패 · {error} · 입력 데이터와 정책의 시간 설정 및 기기를 확인하세요.') from error
+    return dict(status='warning' if any(row['status']=='warning' for row in checks) else 'pass', checks=checks)
 
 
 def freeze_inputs(plan,args: list[str],config: dict) -> list[str]:

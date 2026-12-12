@@ -983,6 +983,64 @@ assert p.ready is None and not p.start_button.isEnabled() and ('Recipe'in p.stat
 p.timer.stop();p.close()
 ''',tmp_path)
 
+def test_mixed_dataset_handoff_preserves_drafts_and_invalidates_stale_preflight(tmp_path):
+    qt('''
+import sys
+from pathlib import Path
+from PyQt6.QtWidgets import QApplication, QMessageBox
+from robot_learning_workbench.ui.app import Window
+from robot_learning_workbench.ui.jobs import BackendJob
+BackendJob.start = lambda *args, **kwargs: None
+app = QApplication([])
+root = Path(sys.argv[1])
+output = root / "mix"
+(output / "meta").mkdir(parents=True)
+(output / "meta/info.json").write_text("{}")
+w = Window("/no/worker", root/"modules", root/"space")
+w.show()
+w.tabs.setCurrentIndex(2)
+w.curation_shortcut.click()
+w.curation.mix_button.click()
+page = w.workflows["train"]
+page.settings.set_inputs({"dataset": "other"})
+dialog = w.curation.mix_dialog
+QMessageBox.question = lambda *a, **kw: QMessageBox.StandardButton.No
+dialog.train_requested.emit(str(output))
+assert page.editor.data()["inputs"]["dataset"] == "other" and dialog.isVisible()
+QMessageBox.question = lambda *a, **kw: QMessageBox.StandardButton.Yes
+dialog.train_requested.emit(str(output))
+assert page.editor.data()["inputs"]["dataset"] == str(output)
+assert w.stack.currentWidget() is page and not dialog.isVisible()
+def load_saved():
+    script = root / "train.yaml"
+    script.write_text(page.editor.text.toPlainText())
+    page.editor.load(script)
+load_saved()
+page.apply_script(page.editor.path)
+check = dict(status="warning",name="출처",expected="관절 순서",actual="미기록",fix="원본 확인")
+report = dict(training_preflight=dict(status="warning",checks=[check]),
+              recipe_sha256=page.editor.saved_sha256,runnable=True,state="runtime_ready",plan={})
+page.job_finished(dict(ok=True,result=report))
+for size in [(1320,900),(1920,1080)]:
+    w.resize(*size)
+    app.processEvents()
+    assert page.ready and page.preflight.isVisible(), page.state.text()
+    assert page.preflight.topLevelItem(0).text(0) == "확인 필요"
+    assert page.preflight.width() > 400
+page.apply_script(page.editor.path)
+page.settings.set_inputs({"dataset":"new"})
+page.job_finished(dict(ok=True,result=report))
+assert not page.ready and page.preflight.isHidden() and not page.start_button.isEnabled()
+load_saved()
+page.apply_script(page.editor.path)
+page.job_finished(dict(ok=False,error={"message":"split val"}))
+assert page.preflight.topLevelItem(0).text(0) == "실행 불가"
+assert not page.ready and page.preflight.topLevelItem(0).text(3) == "split val"
+page.start_button.click()
+assert page.operation == "prepare" and not page.ready and not page.handle
+''', tmp_path)
+
+
 def test_source_preview_and_training_primary_settings_match_original_priorities(tmp_path):
     ui_restoration_qt('''
 from pathlib import Path

@@ -111,7 +111,7 @@ def create_staging(output,*,features,fps,repo_id='workbench/native'):
     return dataset
 
 
-def publish(dataset,output,*,checkpoint=None):
+def publish(dataset,output,*,checkpoint=None,before_publish=None):
     """Close official writers and check footers/counts, not full arrays/video decode."""
     import pyarrow.parquet as pq
     output=Path(output).resolve();staging=dataset.root
@@ -134,6 +134,8 @@ def publish(dataset,output,*,checkpoint=None):
         if checkpoint:checkpoint()
         _sync(directory)
     if checkpoint:checkpoint()
+    if before_publish:
+        before_publish()
     if output.exists():raise DataError('OUTPUT_EXISTS',str(output),'publish target already exists')
     marker=staging/'workbench-publication.json'
     atomic_json(marker,{'schema_version':1,'state':'complete'})
@@ -517,7 +519,9 @@ def _publication_inputs(catalogs, split, *, mix=None):
         ranges = sorted(fragments.values())
         if any(end > start for (_, end), (start, _) in zip(ranges, ranges[1:])):
             raise DataError('MERGE_INCOMPATIBLE', 'episodes', 'Duplicate original Episode has overlapping frame ranges')
-    if chosen and len({ep.format for ep in chosen})!=1:raise DataError('MERGE_INCOMPATIBLE','format','Convert Native and official format families separately before merging')
+    if chosen and len({ep.format for ep in chosen}) != 1:
+        raise DataError('MERGE_INCOMPATIBLE', 'format',
+                        'Native와 LeRobot 형식을 섞을 수 없습니다. 먼저 Data Curation에서 Native를 LeRobot으로 변환하세요.')
     return pairs, contracts[0], origins, verified_ranges
 
 
@@ -693,9 +697,32 @@ def _feedback_record(plan):
     return {'mix': {'plan': plan, 'plan_sha256': digest(plan)}} if plan['feedback_evaluations'] else {}
 
 
-def materialize_mix(recipe, *, output=None, base_dir=None, dry_run=False):
-    """Plan or publish a declarative version using the standard LeRobot writer."""
+def _mix_input_sha(catalogs, selected, cameras, *, hashes):
+    """Bind paths, catalog seals, current label versions and the actual selected payloads."""
+    from .native import file_sha256
+    from .real_evaluation import read_manual_labels
+
+    inputs = []
+    for cat in catalogs:
+        stat = cat.root.stat()
+        labels = read_manual_labels(cat) if cat.execution.get('stage') == 'real_evaluation' else None
+        inputs.append((str(cat.root), stat.st_dev, stat.st_ino, asdict(cat.identity), labels))
+    files = {ep.file for _, ep in selected}
+    files.update(Path(ep.media[name]['path']) for _, ep in selected for name in cameras)
+    for path in sorted(files):
+        # Shards are shared by many rows. Reuse the digest only within this operation.
+        stat = path.stat()
+        key = stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+        if key not in hashes:
+            hashes[key] = file_sha256(path)
+        inputs.append((str(path.resolve(strict=True)), stat.st_dev, stat.st_ino, hashes[key]))
+    return digest(inputs)
+
+
+def materialize_mix(recipe, *, output=None, base_dir=None, dry_run=False, expected_plan=None, checkpoint=None):
+    """Preview, or publish exactly the approved selection using the standard writer."""
     import yaml
+    from ..run import output_auxiliary_path
 
     if isinstance(recipe, (str, Path)):
         path = Path(recipe).resolve()
@@ -712,30 +739,58 @@ def materialize_mix(recipe, *, output=None, base_dir=None, dry_run=False):
     if not isinstance(directory, dict) or set(directory) != {'directory'} or not isinstance(directory['directory'], str) or not directory['directory'].strip():
         raise DataError('MIX_INVALID', 'output', 'Specify a new output directory')
     base = Path(base_dir or Path.cwd())
-    catalogs = [load_catalog(base / row['dataset']) for row in spec['sources']]
+    paths = [base / row['dataset'] for row in spec['sources']]
+    catalogs = [load_catalog(path) for path in paths]
     feedback = spec.get('feedback_evaluations', [])
     if not isinstance(feedback, list) or any(not isinstance(path, str) or not path.strip() for path in feedback):
         raise DataError('MIX_INVALID', 'feedback_evaluations', 'Expected a list of evaluation run folders')
-    exposures = []
+    exposures, evaluations = [], []
     partial = False
     for path in feedback:
         evaluation = load_catalog(base / path)
         if evaluation.kind != 'native' or evaluation.execution.get('stage') not in EVALUATION_STAGES:
             raise DataError('MIX_INVALID', 'feedback_evaluations', 'Feedback must identify original evaluation runs')
+        paths.append(base / path)
+        evaluations.append(evaluation)
         origins, incomplete = evaluation_sources(evaluation)
         exposures.extend(origins)
         partial |= incomplete
-    feedback_plan = _feedback_plan(catalogs, exposures, partial=partial)
-    if not dry_run:
-        return materialize(catalogs, output if output is not None else base / directory['directory'], _mix=(spec, feedback_plan))
-    pairs, _, origins, verified = _publication_inputs(catalogs, None, mix=spec)
-    plan, selected = _plan_materialization(spec, catalogs, pairs, origins, feedback_plan, verified)
-    for cat, ep in selected:
-        _task_text(cat, ep, None, True)
-    return {**plan, 'output': str(Path(output if output is not None else base / directory['directory']).resolve())}
+    pairs, contract, origins, verified = _publication_inputs(catalogs, None, mix=spec)
+    plan, selected = _plan_materialization(spec, catalogs, pairs, origins, verified)
+    used = [cat for row, cat in zip(spec['sources'], catalogs) if plan['counts'][row['id']]]
+    plan.update(_feedback_plan(used, exposures, partial=partial))
+    hashes = {}
+    bound = catalogs + evaluations
+    plan['input_sha256'] = _mix_input_sha(bound, selected, plan['cameras'], hashes=hashes)
+    destination = Path(output) if output is not None else base / directory['directory']
+    target = destination.resolve()
+    stage = output_auxiliary_path(target, '.staging')
+    roots = {cat.root for cat in bound} | {ep.source_root for _, ep in pairs}
+    if any(target != root and target.is_relative_to(root) for root in roots):
+        raise DataError('OUTPUT_CONFLICT', 'output', '원본과 분리된 새 폴더를 선택하세요.')
+    preview = {**plan, 'output': str(target)}
+    if os.path.lexists(destination) or os.path.lexists(stage):
+        preview['output_conflict'] = f'출력 또는 임시 경로가 이미 있습니다 · {target} · 새 경로를 선택하세요.'
+    if dry_run:
+        for cat, ep in selected:
+            _task_text(cat, ep, None, True)
+        return preview
+    if 'output_conflict' in preview:
+        raise DataError('OUTPUT_EXISTS', 'output', preview['output_conflict'])
+    if expected_plan is not None and digest(expected_plan) != digest(preview):
+        raise DataError('INPUT_CHANGED', 'mix', '미리보기와 입력·선택·출력이 다릅니다. 혼합 계획을 다시 확인하세요.')
+
+    def verify_inputs():
+        current = [load_catalog(path, expected=cat.identity) for path, cat in zip(paths, bound)]
+        if (destination.resolve() != target or destination.is_symlink() or
+                _mix_input_sha(current, selected, plan['cameras'], hashes=hashes) != plan['input_sha256']):
+            raise DataError('INPUT_CHANGED', 'mix', '미리보기 이후 원본 또는 경로가 바뀌었습니다.')
+
+    return _write_materialization(used, target, selected, contract, origins, checkpoint=checkpoint,
+                                  mix=spec, mix_plan=plan, verify_inputs=verify_inputs)
 
 
-def _plan_materialization(spec, catalogs, pairs, origins, feedback_plan, verified):
+def _plan_materialization(spec, catalogs, pairs, origins, verified):
     if not pairs:
         raise DataError('MIX_INVALID', 'sources', 'Nonempty datasets required')
     plan = plan_mix(spec, _mix_candidates(pairs, catalogs, spec, origins, verified))
@@ -749,21 +804,27 @@ def _plan_materialization(spec, catalogs, pairs, origins, feedback_plan, verifie
     for cat, ep in selected:
         split_counts[_split_name(cat, ep) or 'unassigned'] += 1
     return {**plan, 'split_counts': split_counts, 'source_identities': {row['id']: asdict(cat.identity) for row, cat in zip(spec['sources'], catalogs)},
-            'recipe_sha256': digest(spec), **feedback_plan}, selected
+            'recipe_sha256': digest(spec), 'requested_episodes': sum(plan['counts'].values()),
+            'cameras': list(_mix_cameras(spec))}, selected
 
 
-def materialize(source: Catalog|Path|str|Sequence[Catalog|Path|str],output: Path|str,*,split: str|None=None,feature_map: dict[str,str]|None=None,independent: bool=False,task: str|None=None,checkpoint: Callable[[],None]|None=None,_mix=None) -> Path:
+def materialize(source: Catalog|Path|str|Sequence[Catalog|Path|str],output: Path|str,*,split: str|None=None,feature_map: dict[str,str]|None=None,independent: bool=False,task: str|None=None,checkpoint: Callable[[],None]|None=None) -> Path:
     """Build exactly the chosen rows in an official Dataset."""
     catalogs=source if isinstance(source,Sequence) and not isinstance(source,str) else [source]
     catalogs=[s if isinstance(s,Catalog) else load_catalog(s) for s in catalogs]
     if checkpoint:
         checkpoint()
-    _mix, feedback_plan = _mix if _mix is not None else (None, None)
-    pairs, contract, origins, verified = _publication_inputs(catalogs, split, mix=_mix)
+    pairs, contract, origins, verified = _publication_inputs(catalogs, split)
+    return _write_materialization(catalogs, output, pairs, contract, origins, verified=verified,
+                                  split=split, feature_map=feature_map, independent=independent,
+                                  task=task, checkpoint=checkpoint)
+
+
+def _write_materialization(catalogs, output, pairs, contract, origins, *, verified=(), split=None,
+                           feature_map=None, independent=False, task=None, checkpoint=None,
+                           mix=None, mix_plan=None, verify_inputs=None):
+    """Write only the validated rows. Never resample a mix while publishing it."""
     catalog, merged = catalogs[0], len(catalogs) > 1
-    mix_plan = None
-    if _mix is not None:
-        mix_plan, pairs = _plan_materialization(_mix, catalogs, pairs, origins, feedback_plan, verified)
     chosen = [ep for _, ep in pairs]
     output=Path(output).resolve()
     if any(output.is_relative_to(ep.source_root) or ep.source_root.is_relative_to(output) for ep in chosen):raise DataError('OUTPUT_CONFLICT','output','separate materialization space required')
@@ -812,7 +873,7 @@ def materialize(source: Catalog|Path|str|Sequence[Catalog|Path|str],output: Path
             if chosen[0].format=='lerobot' and features[key]['names']!=contract['joint_order']:raise DataError('CONTROL_CONTRACT_INVALID',key,'Official feature joint order differs')
             features[key]['names']=contract['joint_order']
     for key,dtype in [('source.episode_id','string'),('source.dataset_id','string'),('source.episode_uid','string'),('source.frame_index','int64'),('source.timestamp','float64')]:features[key]={'dtype':dtype,'shape':(1,),'names':None}
-    cameras = tuple(chosen[0].media) if _mix is None else tuple(contract['cameras'])
+    cameras = tuple(chosen[0].media) if mix is None else tuple(contract['cameras'])
     if cameras:fps_value=chosen[0].media[cameras[0]]['fps']
     elif chosen[0].format=='lerobot':fps_value=original.meta.fps
     else:
@@ -831,7 +892,13 @@ def materialize(source: Catalog|Path|str|Sequence[Catalog|Path|str],output: Path
     fps=int(fps_value)
     camera_ids=set(cameras)
     for camera in cameras:features[chosen[0].media[camera].get('feature_key','observation.images.'+camera)]={'dtype':'video','shape':tuple(chosen[0].media[camera]['shape']),'names':['height','width','channels']}
+    if verify_inputs:
+        if checkpoint:
+            checkpoint()
+        verify_inputs()
     ds=create_staging(output,features=features,fps=fps)
+    staging = ds.root
+    owned = staging.stat() if mix is not None else None
     try:
         from lerobot.datasets.compute_stats import compute_episode_stats
         from lerobot.datasets.utils import write_info
@@ -842,7 +909,7 @@ def materialize(source: Catalog|Path|str|Sequence[Catalog|Path|str],output: Path
             if checkpoint:checkpoint()
             origin=episode_origin(ep,origins)
             stop=ep.num_frames if ep.stop is None else ep.stop;nframes=stop-ep.start
-            if (_mix is None and set(ep.media) != camera_ids) or not camera_ids <= ep.media.keys():raise DataError('DATA_INVALID','cameras','mixed camera contracts')
+            if (mix is None and set(ep.media) != camera_ids) or not camera_ids <= ep.media.keys():raise DataError('DATA_INVALID','cameras','mixed camera contracts')
             if any(parse_fps(info['fps'])!=fps or list(info['shape'])!=list(chosen[0].media[camera]['shape']) for camera,info in ep.media.items() if camera in camera_ids):raise DataError('DATA_INVALID','video','mixed camera FPS/shape')
             if ep.format=='isaac_hdf5':
                 with episode_group(ep) as group:
@@ -901,7 +968,7 @@ def materialize(source: Catalog|Path|str|Sequence[Catalog|Path|str],output: Path
                                 f'videos/{key}/from_timestamp':first,f'videos/{key}/to_timestamp':last})
                 if index==0:ds.meta.info['features'][key]['info'] = _video_info(target)
             output_id=origin['uid']+':'+origin['episode_id'] if merged else ep.episode_id
-            if _mix is not None or (merged and id(ep) in verified):
+            if mix is not None or (merged and id(ep) in verified):
                 output_id = f'{output_id}:{source_frames[0]}-{source_frames[-1]+1}'
             ep_meta.update({'workbench/source_episode_id':output_id,'workbench/source_original_episode_id':str(source_ids[0]),'workbench/source_dataset_id':str(dataset_ids[0]),'workbench/source_episode_uid':str(episode_uids[0]),'workbench/source_engine':origin.get('engine') or '', 'workbench/source_parent_dataset_id':origin.get('parent') or '', 'workbench/source_native_alias':origin.get('native_alias'),'workbench/source_split':_split_name(source_catalog,ep) or '', 'workbench/source_start':int(source_frames[0]),'workbench/source_stop':int(source_frames[-1])+1})
             ep_meta['workbench/initial_objects_json']=json.dumps(initial_objects,allow_nan=False)
@@ -917,11 +984,16 @@ def materialize(source: Catalog|Path|str|Sequence[Catalog|Path|str],output: Path
             'execution':catalog.execution if not merged else {'stage':'learning_dataset','domains':[cat.execution.get('engine','unknown') for cat in catalogs],
                 'task_objects':list(dict.fromkeys(name for cat in catalogs for name in task_object_ids(cat.execution)))},'feature_map':mapping,'control_contract':contract,
             'source_identities':[asdict(cat.identity) for cat in catalogs],'merged':merged,
-            **({'mix': {'recipe': _mix, 'plan': mix_plan, 'plan_sha256': digest(mix_plan)}} if _mix is not None else _feedback_record(_feedback_plan(catalogs))),
+            **({'mix': {'recipe': mix, 'plan': mix_plan, 'plan_sha256': digest(mix_plan)}} if mix is not None else _feedback_record(_feedback_plan(catalogs))),
             'source_locations':[{'identity':asdict(cat.identity),'path':os.path.relpath(cat.root,ds.root)} for cat in catalogs],
             'semantics':{'observation':'recorded measured model rad' if contract else 'unverified explicit projection','action':'recorded joint target, not separately measured applied telemetry' if contract else 'unverified explicit projection','timestamp':'official relative clock; original in source.timestamp'},'independent':independent})
-        return publish(ds,output,checkpoint=checkpoint)
-    finally:ds.finalize()
+        return publish(ds,output,checkpoint=checkpoint,before_publish=verify_inputs)
+    finally:
+        ds.finalize()
+        # Only a mix owns disposable staging. Existing conversion/merge diagnostics stay intact.
+        if owned is not None and staging.is_dir() and os.path.samestat(owned, staging.lstat()):
+            import shutil
+            shutil.rmtree(staging)
 
 
 class _ConversionCancelled(Exception):

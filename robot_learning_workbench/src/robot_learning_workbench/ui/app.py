@@ -28,6 +28,7 @@ class Window(QMainWindow):
         self.safety=QLabel();self.safety.setObjectName('safetyBanner');self.safety.setWordWrap(True);layout.addWidget(self.safety)
         self.tabs=LiveSessionTabs();self.tabs.setObjectName('studioTabs');layout.addWidget(self.tabs,1)
         self.curation=CurationPage(backend_python,self.workspace,self,task_modules=modules)
+        self.curation.train_requested.connect(self.use_training_dataset)
         self.workflows={stage:WorkflowPage(stage,backend_python,modules,self)for stage in ('annotation','datagen','train','simulation_evaluation','offline_validation','hub_download','hub_upload','real_evaluation')}
         self.source=SourcePage(backend_python,modules,self.workspace,self);self.workflows['source']=self.source
         from .session_page import CapturePage
@@ -83,6 +84,30 @@ class Window(QMainWindow):
                 return
             capture.buttons(False)
         self.statusBar().showMessage('Precision 저장·자동 적용 완료 · 다음 연결부터 새 보정을 사용합니다.')
+
+    def use_training_dataset(self, path):
+        from PyQt6.QtWidgets import QMessageBox
+        train = self.workflows['train']
+        parent = self.curation.mix_dialog or self.curation
+        if train.active() or not (Path(path) / 'meta' / 'info.json').is_file():
+            QMessageBox.warning(parent, '학습 입력', '학습 실행이 종료되었는지, 발행한 Dataset이 남아 있는지 확인하세요.')
+            return
+        if train.editor.dirty and train.settings.version:
+            if QMessageBox.question(parent, '학습 초안 변경', '편집 중인 학습 YAML의 Dataset을 변경할까요? '
+                                    '저장된 파일은 유지되며 본문 서식이 다시 작성됩니다.',
+                                    defaultButton=QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+                return
+        try:
+            train.settings.set_inputs({'dataset': path})
+        except Exception as error:
+            QMessageBox.warning(parent, '학습 YAML을 확인하세요', str(error))
+            return
+        if self.curation.mix_dialog:
+            self.curation.mix_dialog.close()
+        self.curation_dialog.close()
+        self.section.setCurrentIndex(0)
+        self.navigation.setCurrentRow(self.page_rows['모델 학습'])
+        train.state.setText('Dataset 연결됨 · 추가 데이터는 Fine-tune을 권장합니다. 학습 JSON을 맞춘 뒤 저장 및 적용하세요.')
 
     def open_comparison(self, backend_python):
         if self.comparison_dialog is None:

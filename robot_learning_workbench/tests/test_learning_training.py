@@ -170,6 +170,78 @@ def test_training_rejects_held_out_episodes(tmp_path, training_data, monkeypatch
         training_command(plan)
 
 
+def test_preflight_compares_official_shapes_cameras_and_time_before_freezing(tmp_path, monkeypatch):
+    from robot_learning_workbench.learning import train
+    from robot_learning_workbench.data.lerobot import materialize
+    from test_dataset_publication import video_source
+
+    dataset = materialize(video_source.__wrapped__(tmp_path), tmp_path/'video', task='pick')
+    cfg = _ui_config(dataset, tmp_path/'new')
+    inputs = cfg['policy']['input_features'] = {
+        'observation.state': {'type':'STATE', 'shape':[6]},
+        'observation.images.side': {'type':'VISUAL', 'shape':[3, 48, 64]},
+    }
+    cfg['policy']['output_features'] = {'action': {'type':'ACTION', 'shape':[6]}}
+    monkeypatch.setattr(train, 'freeze_inputs', lambda *_: pytest.fail('frozen during preview'))
+    monkeypatch.setattr(train.subprocess, 'Popen', lambda *_a, **_k: pytest.fail('trainer started'))
+    for key, feature, shape in (
+        ('input_features', 'observation.images.side', [3, 64, 48]),
+        ('input_features', 'observation.state', [7]),
+        ('output_features', 'action', [7]),
+    ):
+        invalid = copy.deepcopy(cfg)
+        invalid['policy'][key][feature]['shape'] = shape
+        with pytest.raises(native.DataError, match=feature):
+            training_command(_plan(tmp_path, invalid))
+    inputs['observation.images.wrist'] = inputs['observation.images.side']
+    with pytest.raises(native.DataError, match='wrist'):
+        training_command(_plan(tmp_path, cfg))
+    del inputs['observation.images.wrist']
+    from robot_learning_workbench.ui.operations import prepared
+
+    _plan(tmp_path, cfg)
+    report = prepared(str(tmp_path/'recipe.yaml'), None)['training_preflight']
+    assert any('3, 48, 64' in row['actual'] for row in report['checks'])
+    assert any('cpu' in row['actual'] for row in report['checks'])
+    cfg['policy']['n_action_steps'] = cfg['policy']['chunk_size'] + 1
+    with pytest.raises(native.DataError, match='n_action_steps'):
+        train.training_preflight(_plan(tmp_path, cfg))
+    cfg['policy']['n_action_steps'] = cfg['policy']['chunk_size']
+    metadata = native.read_json(dataset/'meta/info.json')
+    metadata['features']['observation.images.side']['info']['video.fps'] = 15
+    (dataset/'meta/info.json').write_text(json.dumps(metadata))
+    with pytest.raises(native.DataError, match='video.fps'):
+        train.training_preflight(_plan(tmp_path, cfg))
+    assert not (tmp_path/'new').exists()
+
+
+def test_preflight_external_provenance_unknown_and_declared_conflicts(tmp_path, training_data, monkeypatch):
+    from robot_learning_workbench.learning import train
+    cfg = _ui_config(training_data, tmp_path/'new')
+    (training_data/'workbench.json').unlink()
+    report = train.training_preflight(_plan(tmp_path, cfg))
+    assert report['status'] == 'warning'
+    assert any(row['status'] == 'warning' and '단위' in row['name'] and row['fix']
+               for row in report['checks'])
+    info = training_data/'meta/info.json'
+    metadata = native.read_json(info)
+    metadata['features']['action']['names'].reverse()
+    info.write_text(json.dumps(metadata))
+    with pytest.raises(native.DataError, match='관절'):
+        train.training_preflight(_plan(tmp_path, cfg))
+    metadata['features']['action']['names'].reverse()
+    metadata['splits'] = {'train':'0:1', 'val':'1:2'}
+    info.write_text(json.dumps(metadata))
+    with pytest.raises(native.DataError, match='val/test'):
+        train.training_preflight(_plan(tmp_path, cfg))
+    metadata['splits'] = {'train':'0:2'}
+    info.write_text(json.dumps(metadata))
+    cfg['policy']['device'] = 'cuda'
+    monkeypatch.setattr(torch.cuda, 'is_available', lambda: False)
+    with pytest.raises(native.DataError, match='CUDA'):
+        train.training_preflight(_plan(tmp_path, cfg))
+
+
 @pytest.mark.parametrize('leaf', [False, True])
 def test_full_ui_request_reaches_training_command_and_owned_frozen_resume_seals(tmp_path,training_data,monkeypatch,leaf):
     requested=_ui_config(training_data,tmp_path/'scratch')
