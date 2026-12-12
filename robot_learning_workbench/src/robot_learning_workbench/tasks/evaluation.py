@@ -29,6 +29,13 @@ def evaluation_execution(plan,execution,record):
         evaluation_contract=digest({'bindings':_plain(plan.function_bindings),'max_steps':steps,'control_policy':'position_saturation_inward_v1','policy_device':inference_device(plan),'task_instruction':plan.effective_settings['execution'].get('task_instruction')}),
         episodes=plan.effective_settings['execution']['episodes'],max_steps=steps,rng_policy='evaluation_seed_entropy_placement_v1')
     execution['recording'].update(timestamp_clock='episode_control_relative',engine_clock='physics_simulation_seconds',applied_command='commands/applied_joint_rad')
+    opts = plan.effective_settings['execution']
+    if 'expert_round' in opts:
+        execution.update(expert_round=opts['expert_round'], single_task=opts.get('task_instruction'),
+                         training_lineage=_plain(record.get('training_lineage') or dict(
+                             input_checkpoint_sha256=None, feedback_evaluations=[], feedback_history_status='unknown')))
+        execution['evaluation_contract'] = digest({'policy_contract':execution['evaluation_contract'],
+                                                    'expert_round':opts['expert_round']})
     return execution
 
 

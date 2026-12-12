@@ -1951,6 +1951,165 @@ def test_mix_materializes_side_video_with_aligned_saturation_fragments(tmp_path)
         l.materialize_mix(again, dry_run=True)
 
 
+def test_expert_export_applied_clips_only(tmp_path, monkeypatch):
+    import pyarrow.parquet as pq
+    from test_mujoco_evaluation import _expert_rollout_fixture
+
+    catalog = _expert_rollout_fixture(tmp_path / 'corrections', monkeypatch)
+    before = {p: n.file_sha256(p) for p in catalog.root.rglob('*') if p.is_file()}
+    review = c.inspect_dataset(catalog)
+    assert review['evaluation']['success_rate'] is None
+    assert review['episodes'][0]['expert_frames'] == review['evaluation']['expert_frames'] == 4
+    with pytest.raises(n.DataError, match='review'):
+        l.materialize(catalog, tmp_path / 'ordinary')
+    with pytest.raises(n.DataError, match='review'):
+        l.materialize(replace(catalog, execution={'stage':'source'}), tmp_path / 'relabeled')
+    with pytest.raises(n.DataError, match='원본이 변경'):
+        l.export_expert_corrections(catalog.root, tmp_path/'changed',
+                                  expected_identity=dict(vars(catalog.identity), dataset_id='other'))
+    path = l.export_expert_corrections(catalog.root, tmp_path/'official',
+                                      expected_identity=review['source_runs'][0]['identity'])
+    assert before == {p: n.file_sha256(p) for p in before}
+    ds = n.load_catalog(path)
+    assert len(ds.episodes) == 2 and ds.execution['stage'] == 'learning_dataset'
+    assert len(ds.splits['train']) == 2
+    for ep, first in zip(ds.episodes, [0, 3]):
+        reference = ep.metadata['source_lineage']
+        assert reference['dataset'] == vars(catalog.identity)
+        assert reference['episode_id'] == 'evaluation-1' and reference['frame_range'] == [first, first+2]
+        assert reference['expert_round'] == 1 and reference['policy_checkpoint_sha256'] == 'a'*64
+        table = pq.read_table(ep.file, filters=[('episode_index','=',ep.metadata['official_episode_index'])])
+        frames = np.arange(first, first + 2)
+        np.testing.assert_array_equal(table['source.frame_index'].to_numpy(), frames)
+        np.testing.assert_allclose(table['source.timestamp'].to_numpy(), frames / 30)
+        np.testing.assert_allclose(np.asarray(table['observation.state'].to_pylist())[:,0], frames * .01)
+        np.testing.assert_allclose(np.asarray(table['action'].to_pylist())[:,0], .3 + frames * .02)
+        for i in (0, 1):
+            rgb = c.review_frame(ds, ep.episode_id, i, cameras=('side','wrist'))['rgb']
+            assert abs(rgb['side'].mean() - (first + i)*20) < 8
+            assert abs(rgb['wrist'].mean() - (first + i)*20 - 60) < 8
+
+
+def test_saturated_expert_request_retains_applied_target_and_mix_cutoff(tmp_path, monkeypatch):
+    import pyarrow.parquet as pq
+    from test_mujoco_evaluation import _expert_rollout_fixture
+
+    native = _expert_rollout_fixture(tmp_path/'raw', monkeypatch, saturate=True)
+    output = l.export_expert_corrections(native.root, tmp_path/'clips', expected_identity=vars(native.identity))
+    first, _ = n.load_catalog(output).episodes
+    assert first.metadata['saturation']['events'] == [
+        dict(frame=1, requested_rad=[2.0]*6, applied_rad=[1.0]*6, mask=[True]*6)]
+    assert pq.read_table(first.file)['action'].to_pylist()[1] == [1.0]*6
+    spec = dict(schema_version=1, kind='lerobot_mix', seed=17, sampling={'unit':'source_episode'},
+                sources=[dict(id='clips', dataset=str(output), count=1)],
+                quality=dict(exclude_saturated_frames=True), cameras=['side','wrist'],
+                output={'directory':str(tmp_path/'cut')})
+    cut = n.load_catalog(l.materialize_mix(spec))
+    assert [row.num_frames for row in cut.episodes] == [1,2]
+    assert all(row.metadata['saturation']['saturated_frames'] == 0 for row in cut.episodes)
+    assert pq.read_table(cut.episodes[0].file)['source.frame_index'].to_pylist() == [0,3,4]
+
+
+def test_expert_two_rounds_through_curation_mix_and_finetune_preparation(tmp_path, monkeypatch):
+    """Simulated controls and sealed fixture weights, with no optimizer step or device I/O."""
+    from test_mujoco_evaluation import _expert_rollout_fixture
+    from test_learning_training import _official_validate, _plan, _tiny_checkpoint, _ui_config
+    from test_recipe_preparation import scene, source_doc, recipe_preparation_registry
+    from robot_learning_workbench.learning.policy import seal_checkpoint
+    from robot_learning_workbench.learning.train import training_preflight
+    from robot_learning_workbench.tasks.evaluation import evaluation_execution
+
+    board = scene.__wrapped__(tmp_path)
+    settings = n.read_json(ROOT/'docs/evidence/l03-lerobot/input-contracts.json')['mujoco']['execution']
+    settings.update(stage='source', scene_identity=vars(board.identity), single_task='pick red cube')
+    settings['recording'].update(position_target_policy='saturation_inward_v1', joint_targets_role='applied')
+    camera = tmp_path/'demo.mp4'
+    writer = AsyncVideoWriter(camera)
+    for value in (40, 80, 120):
+        writer.write(np.full((480,640,3), value, np.uint8))
+    writer.close()
+    with NativeRun(tmp_path/'source', settings) as owner:
+        segment = owner.segment('demo')
+        segment.write_episode(episode(3), episode_id='demo', media={'side':camera, 'wrist':camera})
+        segment.commit()
+    demos = l.materialize(owner.root, tmp_path/'demos')
+
+    def op(operation, **args):
+        return execute(dict(operation=operation, arguments=dict(workspace=str(tmp_path), **args)))
+
+    def project(number, policy):
+        native = _expert_rollout_fixture(tmp_path/f'round-{number}', monkeypatch, expert_round=number,
+            policy_identity=n.digest(policy), training_lineage=policy['training_lineage'],
+            scene_identity=settings['scene_identity'])
+        return Path(op('export_expert_corrections', source=str(native.root),
+                       output=str(tmp_path/f'clips-{number}'), expected_identity=vars(native.identity))['path'])
+
+    def mix(name, sources):
+        spec = dict(schema_version=1, kind='lerobot_mix', seed=17, sampling={'unit':'source_episode'},
+                    sources=[dict(id=str(i), dataset=str(path), count=count)
+                             for i,(path,count) in enumerate(sources)],
+                    cameras=['side','wrist'], output={'directory':name})
+        preview = op('mix_preview', recipe=spec, base_dir=str(tmp_path))
+        return Path(op('mix_publish', recipe=spec, base_dir=str(tmp_path), expected_plan=preview)['output'])
+
+    def seal(name, dataset, parent=None, lineage=None):
+        output = tmp_path/name
+        config = _ui_config(dataset, output)
+        if parent:
+            config['policy']['pretrained_path'] = str(parent/'pretrained_model')
+        request = _plan(tmp_path, config, mode='finetune' if parent else 'scratch', policy=parent)
+        assert training_preflight(request)['status'] in ('pass','warning')
+        parsed = _official_validate(config, tmp_path/f'{name}.json', monkeypatch)
+        checkpoint = _tiny_checkpoint(output/'checkpoints/000001', parsed)
+        return checkpoint, seal_checkpoint(checkpoint, dataset=dataset, config=config,
+                                            recipe_sha256=request.recipe_sha256, lineage=lineage)
+
+    prior = {'dataset_id':'prior', 'metadata_sha256':'b'*64}
+    parent, initial = seal('base', demos, lineage=dict(input_checkpoint_sha256=None,
+                              feedback_history_status='recorded', feedback_evaluations=[prior]))
+    first = project(1, initial)
+    mixed = mix('mixed-1', [(demos,1),(first,1)])
+    assert len(n.load_catalog(mixed).episodes) == 3
+    with pytest.raises(n.DataError, match='Duplicate original'):
+        mix('duplicate', [(mixed,2),(first,1)])
+    with pytest.raises(n.DataError, match='retain their saved split'):
+        c.save_curation(tmp_path/'val.json', first, splits={'val':[e.episode_id for e in n.load_catalog(first).episodes]})
+    successor, seal2 = seal('finetune', mixed, parent)
+    assert seal2['training_lineage']['input_checkpoint_sha256'] == n.digest(initial)
+    doc = source_doc(tmp_path, stage='simulation_evaluation',
+        inputs=dict(scene='scene/scene.json', policy=str(successor)),
+        execution=dict(expert_round=2, seed=1, episodes=1, task_instruction='pick red cube'),
+        functions={'success':dict(function='pick_place.v8_evaluation',params=dict(object='cube_red',target='cup'))})
+    plan = prepare_recipe(doc, scene=board, tasks=recipe_preparation_registry(), inputs={})
+    prepared = evaluation_execution(plan, copy.deepcopy(settings), seal2)
+    assert prepared['expert_round'] == 2 and prepared['policy_identity'] == n.digest(seal2)
+    second = project(2, seal2)
+    cumulative = n.load_catalog(mix('mixed-2', [(mixed,2),(second,1)]))
+    assert len(cumulative.episodes) == 5
+    recorded = cumulative.metadata['mix']['plan']
+    assert recorded['feedback_evaluations'] == [prior]
+    assert {row['expert_round']: row['policy_checkpoint_sha256'] for row in recorded['expert_sources'].values()
+            } == {1:n.digest(initial), 2:n.digest(seal2)}
+
+
+@pytest.mark.parametrize('change', ['cancel', 'empty', 'frame', 'target', 'clock'])
+def test_expert_export_rejects_incomplete_and_misaligned_corrections(tmp_path, monkeypatch, change):
+    import h5py
+    from test_mujoco_evaluation import _expert_rollout_fixture
+
+    catalog = _expert_rollout_fixture(tmp_path/'run', monkeypatch, cancel=change == 'cancel',
+                                      intervene=change != 'empty')
+    if change in ('frame', 'target', 'clock'):
+        episode, = catalog.episodes
+        with h5py.File(episode.file, 'r+') as h5:
+            payload = h5['data/'+episode.key]
+            key = {'frame':'expert/frame_index','target':'joint_targets','clock':'obs/camera_timestamps/wrist'}[change]
+            payload[key][0] = payload[key][1]
+    with pytest.raises(n.DataError, match='교정'):
+        l.export_expert_corrections(catalog.root, tmp_path/'invalid', expected_identity=vars(catalog.identity))
+    assert not (tmp_path/'invalid').exists()
+
+
 def test_execute_promotion_only_trims_unsent_edges():
     from robot_learning_workbench.data.real_evaluation import promotion_frame_range, validate_training_targets
 

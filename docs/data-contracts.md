@@ -473,6 +473,20 @@ DataGen의 IK 진단에는 고정 알고리즘/정책 identity, 파라미터, �
 
 `experiment_manifest.json`의 `input_checkpoint`는 학습을 시작할 때 사용한 모델이다. `previous_checkpoint`는 같은 학습의 직전 저장 단계이며, 첫 저장에서는 입력 모델을 가리킬 수 있다. `training-result.json`의 단계별 `sha256`과 평가의 `checkpoint_sha256`은 체크포인트 기록의 지문이다. [비교 로더](../robot_learning_workbench/src/robot_learning_workbench/learning/experiment.py)는 이 지문과 학습 Dataset 식별자가 일치할 때 학습 결과를 연결한다. 구형 또는 외부 모델에서 확인하지 못한 이력은 `unknown`으로 표시하고, 확인된 사용 내역은 그대로 보존한다.
 
+### MuJoCo 전문가 교정 수집과 학습용 구간
+
+`simulation_evaluation`에서 양의 정수 `execution.expert_round`를 지정하면 단일 MuJoCo 환경의 교정 수집으로 실행한다. 작업 문장(`execution.task_instruction`)은 LeRobot의 작업 라벨에도 사용한다. 교정 수집은 새 출력에서 시작하고 일반 평가에는 이 필드를 생략한다. 교정 기록의 성공률은 `null`이며 독립 평가 비교와 실패 위치 격자에서 제외한다.
+
+| 기록 | 뜻과 검사 |
+|---|---|
+| `episode_id`, `env_index=0`, `tick` | 일시정지된 제어 전 관측에 한 번만 목표를 적용한다. Studio에서 두 영상의 세대와 틱을 맞추고 워커에서 현재 회차와 틱을 대조한다. 정책 복귀 시 이전 행동 큐를 비운다. |
+| `expert/frame_index`, `expert/active` | 회차의 0부터 시작하는 프레임 번호와 제어 주체(1은 전문가, 0은 정책)다. 관측·명령·두 카메라의 시간은 프레임 번호를 30으로 나눈 초 단위다. |
+| `expert/policy_target_rad`, `expert/requested_rad` | 같은 관측에 대한 정책 제안과 선택한 제어 주체의 요청이다. 전문가 개입 여부는 두 값의 차이로 추정하지 않는다. |
+| `joint_targets`, `commands/applied_joint_rad` | 실제 적용한 6축 절대 목표다. 요청·한계·포화 마스크와 차이를 재검사한다. 관측은 `obs/policy/joint_pos`이고 `actions`는 말단 변화량이다. |
+| `source_lineage`, `mix.plan.expert_sources` | 원본 ID·SHA, 회차, 원본 프레임 구간, 교정 라운드, 정책 체크포인트 지문과 상속한 평가 사용 이력을 보존한다. 혼합 시 실제 선택된 원본의 출처를 이어받는다. |
+
+[교정 내보내기](../robot_learning_workbench/src/robot_learning_workbench/data/lerobot.py)는 종료된 원본의 신원을 확인하고 [검증한 연속 구간](../robot_learning_workbench/src/robot_learning_workbench/data/curation.py)만 train으로 발행한다. 취소·제어 오류 회차, 정책 단독 프레임은 제외하고 기록과 적용 근거가 다르면 발행을 중단한다. 일반 평가 원본의 직접 변환·혼합 차단은 그대로 적용된다.
+
 ### 학습 로그와 시각화 계약
 
 - 공식 Trainer가 작성한 로그·결과를 원본 지표로 사용한다. 학습 loop·scheduler·optimizer·validation 처리에는 UI를 위한 변경을 가하지 않는다.

@@ -54,6 +54,8 @@ def read_eval_starts(source, scene, *, object_id, frame):
     catalog = source if isinstance(source, Catalog) else load_catalog(source)
     package = load_scene(scene) if isinstance(scene, (str, Path)) else scene
     stage = catalog.execution.get('stage')
+    if 'expert_round' in catalog.execution:
+        raise ValueError('전문가 교정 수집은 독립 평가의 실패 격자에 사용할 수 없습니다.')
     if stage not in EVALUATION_STAGES or catalog.execution.get('scene_identity') != asdict(package.identity):
         raise ValueError('Evaluation starts require the exact recorded Scene identity')
     if object_id not in package.scene['objects']:

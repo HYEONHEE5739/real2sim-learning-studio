@@ -5,7 +5,7 @@ import uuid
 import time
 from PyQt6.QtCore import Qt,QTimer,QUrl,QProcess
 from PyQt6.QtGui import QPixmap,QDesktopServices
-from PyQt6.QtWidgets import QWidget,QVBoxLayout,QHBoxLayout,QLabel,QPushButton,QFileDialog,QComboBox,QSpinBox,QPlainTextEdit,QGridLayout,QSplitter,QScrollArea,QDialog,QProgressBar,QTreeWidget,QTreeWidgetItem
+from PyQt6.QtWidgets import QWidget,QVBoxLayout,QHBoxLayout,QLabel,QPushButton,QFileDialog,QComboBox,QSpinBox,QDoubleSpinBox,QPlainTextEdit,QGridLayout,QSplitter,QScrollArea,QDialog,QProgressBar,QTreeWidget,QTreeWidgetItem
 from .pipeline_settings import PipelineSettings
 from .view import ppm_image
 from .jobs import BackendJob
@@ -65,6 +65,8 @@ class WorkflowPage(QWidget):
             controls.addWidget(self.mark_event,1,0);self.mark_frame.setMaximumWidth(110);controls.addWidget(self.mark_frame,1,1)
             for i,(kind,text) in enumerate([('pause','일시정지'),('resume','재생'),('step','한 스텝'),('mark','Event 표시'),('skip','Episode 건너뛰기')]):
                 button=QPushButton(text);button.setEnabled(False);button.clicked.connect(lambda _,k=kind:self.command(k));controls.addWidget(button,0,i);self.commands[kind]=button
+        elif stage == 'simulation_evaluation':
+            self.build_expert_controls(controls)
         self.preview_env=QSpinBox();self.preview_env.setMaximumWidth(80);self.preview_env.setRange(0,0);self.preview_env.valueChanged.connect(self.select_preview)
         if preview_kind == 'sim':
             env_row=QHBoxLayout();box.addLayout(env_row);env_row.addWidget(QLabel('Preview Env'));env_row.addWidget(self.preview_env);env_row.addStretch()
@@ -141,6 +143,59 @@ class WorkflowPage(QWidget):
             self.settings.tools_grid.addWidget(self.hub_actions, self.settings.tools_grid.rowCount(), 0, 1, 2)
         self.buttons()
 
+    def build_expert_controls(self, controls):
+        from scene_contract.so101 import JOINTS
+        self.expert_targets = []
+        controls.addWidget(QLabel('MuJoCo 단일 환경 · 6축 절대 목표 (rad) · 독립 평가 제외'), 0, 0, 1, 6)
+        for i, (joint, title) in enumerate(zip(JOINTS, ('어깨 회전', '어깨 높이', '팔꿈치', '손목 굽힘', '손목 회전', '그리퍼'), strict=True)):
+            field = QDoubleSpinBox()
+            field.setAccessibleName(joint)
+            field.setToolTip(joint + ' (rad)')
+            field.setDecimals(6)
+            field.setSingleStep(0.01)
+            field.setEnabled(False)
+            controls.addWidget(QLabel(title), 1, i)
+            controls.addWidget(field, 2, i)
+            self.expert_targets.append(field)
+        for i, (kind, title) in enumerate((('pause', '교정 시작 · 일시정지'), ('step', '목표 적용 · 한 틱'), ('resume', '정책 복귀'))):
+            button = QPushButton(title)
+            button.setEnabled(False)
+            button.clicked.connect(lambda _, k=kind: self.command(k))
+            controls.addWidget(button, 3, 2*i, 1, 2)
+            self.commands[kind] = button
+
+    def show_expert_controls(self, progress, active):
+        # Bind edits to the exact two preview frames on screen. A late vector
+        # must never acquire the identity of the next observation.
+        episode, tick = progress.get('expert_episode_id'), progress.get('expert_tick')
+        paused = progress.get('expert_paused')
+        current = (episode, tick, paused)
+        q, limits = progress.get('expert_joint_rad') or (), progress.get('expert_limits_rad') or ()
+        images = progress.get('expert_preview') or {}
+        synced = len(q) == len(limits) == 6 and all(
+            name in images and self.expert_displayed.get(name) == (images[name], tick)
+            for name in self.previews)
+        if current != self.expert_context:
+            self.expert_context = current
+            self.expert_submitted = False
+            self.expert_initialized = False
+        if paused and synced and not self.expert_initialized:
+            from math import ceil, floor
+            for field, value, (low, high) in zip(self.expert_targets, q, limits, strict=True):
+                scale = 10 ** field.decimals()
+                field.setRange(ceil(low * scale) / scale, floor(high * scale) / scale)
+                field.setValue(value)
+            self.expert_initialized = True
+        enabled = bool(active and episode and type(tick) is int and not self.expert_pending and not self.expert_submitted)
+        self.commands['pause'].setEnabled(enabled and paused is False)
+        self.commands['resume'].setEnabled(enabled and paused is True)
+        self.commands['step'].setEnabled(enabled and paused is True and synced)
+        for field in self.expert_targets:
+            field.setEnabled(self.commands['step'].isEnabled())
+        if active:
+            mode = '정책 실행 중' if paused is False else '교정 목표 입력' if paused and synced else '동기 영상 대기'
+            self.state.setText(f"{episode or '준비 중'} · 틱 {tick if tick is not None else '—'} · {mode}")
+
     def edit_training_json(self):
         from .training_json import TrainingJsonDialog
         dialog=TrainingJsonDialog(self)
@@ -210,6 +265,10 @@ class WorkflowPage(QWidget):
         try:self.preview_env.setRange(0,max(0,int(self.execution.get('env_num',self.execution.get('num_envs',1)))-1));self.preview_env.setValue(0)
         finally:self.preview_env.blockSignals(False)
         self.manual_controls.setVisible(self.stage=='annotation'and self.execution.get('mode')=='manual')
+        if self.stage == 'simulation_evaluation':
+            expert = 'expert_round' in self.execution
+            self.manual_controls.setVisible(expert)
+            self.start_button.setText('전문가 교정 수집 시작' if expert else 'Sim 평가 시작')
         if self.stage == 'real_evaluation':
             live = self.execution.get('mode') in ('execute', 'observe_only')
             base = self.execution.get('strategy') == 'base'
@@ -228,6 +287,11 @@ class WorkflowPage(QWidget):
         if self.env_progress is None:
             return False
         summary = progress.get('summary')
+        if self.stage == 'simulation_evaluation' and 'expert_round' in self.execution:
+            self.env_progress.hide()
+            frames = progress.get('expert_frames', '—')
+            self.progress_text.setText(f"교정 라운드 {self.execution['expert_round']} · 이번 회차 교정 {frames} 프레임 · 독립 평가 제외")
+            return True
         if not summary:
             self.env_progress.clear()
             self.env_progress.hide()
@@ -304,6 +368,7 @@ class WorkflowPage(QWidget):
             from ..run import select_preview_env
             select_preview_env(self.handle['run_dir'],index)
         self.generations.clear()
+        self.expert_displayed.clear()
         for label in self.previews.values():label.clear()
 
     def reset_frame_context(self):
@@ -319,6 +384,11 @@ class WorkflowPage(QWidget):
         self.hardware_report_frames = None
         self.pending_step_id = None
         self.pending_step_target = None
+        self.expert_context = self.expert_pending = None
+        self.expert_displayed = {}
+        if hasattr(self, 'expert_targets'):
+            self.generations.clear()
+            self.show_expert_controls({}, False)
 
     def frame_context(self, index):
         return self.env_contexts.get(index, self.context if self.context.get('env_index') == index else {})
@@ -342,6 +412,11 @@ class WorkflowPage(QWidget):
         self.context = context
 
     def finish_step(self, payload):
+        if (self.expert_pending and payload.get('command_id') == self.expert_pending
+                and payload.get('status') in ('completed', 'rejected')):
+            self.expert_pending = None
+            if payload['status'] == 'rejected':
+                self.expert_submitted = False
         if (payload.get('command_id') != self.pending_step_id or
                 payload.get('status') not in ('completed', 'rejected')):
             return
@@ -442,11 +517,25 @@ class WorkflowPage(QWidget):
             self.log.appendPlainText('아직 재생하지 않은 frame은 표시할 수 없습니다');return
         from ..run import RunHandle,send_command
         payload={'count':1} if kind=='step' else ({'event':self.mark_event.currentText().strip(),'frame':self.mark_frame.value()} if kind=='mark' else ({'reason':'user'} if kind=='skip' else {}))
+        expert = self.stage == 'simulation_evaluation'
+        if expert:
+            if not self.expert_context or not self.commands[kind].isEnabled():
+                return
+            episode, tick, _ = self.expert_context
+            context = {'episode_id': episode}
+            if kind == 'step':
+                payload.update(tick=tick, target_rad=[field.value() for field in self.expert_targets])
         try:
             h=self.handle;command={'command_id':uuid.uuid4().hex,'kind':kind,'payload':payload}
             if 'episode_id' in context:command.update(episode_id=context['episode_id'],env_index=index)
             receipt=send_command(RunHandle(h['run_id'],h['request_id'],Path(h['run_dir'])),command)
-            if kind=='step'and receipt.status not in ('completed','rejected'):
+            if expert and receipt.status != 'rejected':
+                self.expert_submitted = True
+                if receipt.status != 'completed':
+                    self.expert_pending = command['command_id']
+                for control in (*self.commands.values(), *self.expert_targets):
+                    control.setEnabled(False)
+            elif kind=='step'and receipt.status not in ('completed','rejected'):
                 self.pending_step_id=command['command_id']
                 self.pending_step_target=(index, context['episode_id']) if 'episode_id' in context else None
                 self.commands['step'].setEnabled(False)
@@ -782,7 +871,8 @@ class WorkflowPage(QWidget):
             outcome=run_outcome({**record,'status':status.status,'exit_code':status.exit_code,'process_error':status.process_error});self.outcome=outcome
             terminal=outcome['worker_finished']or status.status=='unknown';self.progress_bar.setRange(0,1 if terminal else 0);self.progress_bar.setValue(1 if status.status=='completed'else 0);self.progress_bar.setFormat('Worker '+status.status)
             progress = record.get('progress') or {}
-            if not progress.get('summary'):
+            expert = self.stage == 'simulation_evaluation' and 'expert_round' in self.execution
+            if not progress.get('summary') and not (expert and 'expert_frames' in progress):
                 progress = outcome['summary'] if outcome['summary'].get('summary') else getattr(self, 'saved_attempt_progress', {})
             if not self.show_attempt_progress(progress):
                 self.progress_text.setText('Episode '+str(outcome['completed_episodes'])+' · Attempt '+str(outcome['attempts']if outcome['attempts']is not None else'미집계')+' · Env '+str(self.context.get('env_index','—'))+' / tick '+str(self.context.get('tick','—'))+(' · 목표 미달'if outcome['goal_reached']is False else''))
@@ -810,7 +900,7 @@ class WorkflowPage(QWidget):
                 if terminal and round_progress.get('real_eval_state'):
                     label = {'failed': '실패', 'cancelled': '중단', 'completed': '완료'}.get(status.status, '상태 미확인')
                     self.progress_text.setText(f"회차 {round_progress['round']}/{round_progress['episodes']} · {label}")
-            for kind, button in self.commands.items():
+            for kind, button in self.commands.items() if self.stage == 'annotation' else ():
                 enabled = controls_enabled
                 if kind == 'step':
                     vector = self.engine.currentText() == 'isaaclab' and int(self.execution.get('env_num', self.execution.get('num_envs', 1))) > 1
@@ -821,6 +911,8 @@ class WorkflowPage(QWidget):
                 button.setEnabled(enabled)
             if outcome['worker_finished'] or status.status=='unknown':
                 self.cancel_button.setEnabled(False)
+                if expert:
+                    self.show_expert_controls({}, False)
                 if status.status=='unknown' and self.handle['run_dir'] in self.owned_runs:
                     import shutil
                     shutil.rmtree(Path(self.handle['run_dir'])/'preview',ignore_errors=True)
@@ -838,8 +930,11 @@ class WorkflowPage(QWidget):
                 if outcome['goal_reached'] is False:text+=' · 목표 미달'
                 if outcome['needs_resume']:text+=' · 새 worker에서 기존 Dataset 추가 저장 필요'
                 if outcome['budget_exhausted']:text+=' · Attempt 예산 소진'
-                if outcome['successes'] is not None:text+=' · Task 성공 '+str(outcome['successes'])+' / 실패 '+str(outcome['failures'])
-                if outcome['success_rate'] is not None:text+=' · 성공률 '+str(outcome['success_rate'])
+                if expert:
+                    text+=' · 전문가 교정 수집 · 독립 평가 제외'
+                else:
+                    if outcome['successes'] is not None:text+=' · Task 성공 '+str(outcome['successes'])+' / 실패 '+str(outcome['failures'])
+                    if outcome['success_rate'] is not None:text+=' · 성공률 '+str(outcome['success_rate'])
                 if outcome['error']:text+=' · '+outcome['error'].get('message','오류')
                 if outcome['process_error']:text+=' · '+outcome['process_error']['message']
                 self.state.setText(text);self.buttons()
@@ -854,7 +949,10 @@ class WorkflowPage(QWidget):
                 return
             if getattr(self,'_preview_selected',None)!=(self.handle['run_id'],self.preview_env.value()) and (Path(self.handle['run_dir'])/'preview').is_dir():
                 self.select_preview(self.preview_env.value());self._preview_selected=(self.handle['run_id'],self.preview_env.value())
-            self.state.setText('중단 요청됨 · 실제 Worker 종료를 기다립니다.'if self.stop_requested else 'Worker '+status.status+' · '+str(record.get('progress',{}))+(' · Vector pause/resume는 전체 Scene에 적용' if self.engine.currentText()=='isaaclab' and int(self.execution.get('env_num',self.execution.get('num_envs',1)))>1 else ''))
+            if self.stop_requested:
+                self.state.setText('중단 요청됨 · 실제 Worker 종료를 기다립니다.')
+            elif not expert:
+                self.state.setText('Worker '+status.status+' · '+str(record.get('progress',{}))+(' · Vector pause/resume는 전체 Scene에 적용' if self.engine.currentText()=='isaaclab' and int(self.execution.get('env_num',self.execution.get('num_envs',1)))>1 else ''))
             for camera, meta, raw in fresh_preview_frames(
                     self.handle['run_dir'], self.previews, self.generations, env_index=self.preview_env.value()):
                 label = self.previews[camera]
@@ -863,9 +961,15 @@ class WorkflowPage(QWidget):
                 metric['frames']+=1;metric['last_ns']=time.monotonic_ns();metric['latency_ns'].append(metric['last_ns']-meta.get('published_monotonic_ns',metric['last_ns']));metric['generation_skips']+=max(0,meta['generation']-metric['previous_generation']-1) if metric['previous_generation'] else 0;metric['previous_generation']=meta['generation']
                 metric['latency_ns']=metric['latency_ns'][-300:]
                 image=ppm_image(raw)
+                if expert:
+                    self.expert_displayed.pop(camera, None)
                 if not image.isNull():
                     label.setPixmap(QPixmap.fromImage(image))
                     label.set_camera_status(f'{label.title} · {image.width()}×{image.height()}')
+                    if expert:
+                        self.expert_displayed[camera] = (meta['generation'], meta.get('frame_index'))
+            if expert:
+                self.show_expert_controls(round_progress, controls_enabled and status.phase == 'running')
         except Exception as error:
             self.state.setText('실행 기록 확인 불가 · ' + str(error))
             self.ready = None

@@ -275,6 +275,9 @@ def inspect_dataset(source,*,split=None):
                     row.update(recorded_success=outcome == 'success', success_source='manual_real_evaluation',
                                failure_reason=None if outcome == 'success' else outcome)
         result['evaluation'] = evaluation_summary(base.execution, attempts, labels=labels)
+        if 'expert_round' in result['evaluation']:
+            for row, ep in zip(rows, episodes):
+                row['expert_frames'] = ep.metadata.get('expert_frames', 0)
     return result
 
 
@@ -299,6 +302,12 @@ def evaluation_summary(execution, attempts, *, labels=None, catalog=None):
         'policy_type': next((d['policy_type'] for d in details if d.get('policy_type')), execution.get('policy_type')),
     }
 
+    if stage == 'simulation_evaluation' and 'expert_round' in execution:
+        # A terminal task result describes the mixed controller, never the policy alone.
+        result.update(expert_round=execution['expert_round'], success_rate=None,
+                      expert_frames=sum(detail.get('expert_frames', 0)
+                                        for row, detail in zip(attempts, details)
+                                        if row.get('episode_id') and row['status'] in ('success', 'failure')))
     if stage == 'real_evaluation':
         from .real_evaluation import attempts_with_policy_counts, manual_score_eligible
 
@@ -312,6 +321,72 @@ def evaluation_summary(execution, attempts, *, labels=None, catalog=None):
         result['manual'] = dict(scored=scored, successes=successes, unscored=unscored,
                                 failure_reasons=dict(outcomes), success_rate=successes / scored if scored else None)
     return result
+
+
+def expert_intervals(episode, attempt, expert_round):
+    """Return disjoint, applied operator ranges on the original pre-step clock."""
+    import numpy as np
+    from scene_contract.joint_targets import checked_target
+    from .validation import _intervals
+
+    report = attempt.get('diagnostics', {})
+    if (attempt.get('status') not in ('success', 'failure')
+            or report.get('category') not in ('task_success', 'task_failure', 'max_steps')):
+        return []
+    count = episode.num_frames
+
+    def invalid(field):
+        raise DataError('EXPERT_INVALID', field, f'{episode.episode_id} · 전문가 교정 기록과 실제 적용 증거가 다릅니다.')
+
+    with episode_group(episode) as group:
+        def read(field, width=1):
+            if field not in group:
+                invalid(field)
+            array = group[field][()]
+            if (array.shape != (count, width) and not (width == 1 and array.shape == (count,))
+                    or array.dtype.kind not in 'biuf' or not np.isfinite(array).all()):
+                invalid(field)
+            return array.reshape(-1) if width == 1 else array
+
+        active = read('expert/active')
+        if active.dtype.kind not in 'biu' or not np.isin(active, (0, 1)).all():
+            invalid('expert/active')
+        for record in (report, episode.metadata):
+            if (record.get('expert_round') != expert_round or record.get('steps') != count
+                    or record.get('expert_frames') != int(active.sum())):
+                invalid('expert_frames')
+        indices = read('expert/frame_index')
+        if indices.dtype.kind not in 'iu' or not np.array_equal(indices, np.arange(count)):
+            invalid('expert/frame_index')
+        for field in ('obs/timestamp', 'action_timestamp', 'obs/camera_timestamps/side',
+                      'obs/camera_timestamps/wrist'):
+            if not np.array_equal(read(field), indices / 30):
+                invalid(field)
+        read('obs/policy/joint_pos', 6)
+        read('expert/policy_target_rad', 6)
+        requested = read('expert/requested_rad', 6)
+        commands = read('commands/requested_joint_rad', 6)
+        targets = read('joint_targets', 6)
+        applied = read('commands/applied_joint_rad', 6)
+        mask = read('commands/saturation_mask', 6)
+        delta = read('commands/saturation_delta_rad', 6)
+        clips = []
+        for start, stop in _intervals(active.astype(bool)):
+            events = []
+            for index in range(start, stop):
+                diagnostics = {}
+                expected = checked_target(requested[index], limits=report.get('expert_limits_rad'),
+                                          applied_dtype=targets.dtype, diagnostics=diagnostics)
+                if not (np.array_equal(commands[index], requested[index])
+                        and np.array_equal(expected, targets[index]) and np.array_equal(expected, applied[index])
+                        and np.array_equal(mask[index], diagnostics['saturation_mask'])
+                        and np.array_equal(delta[index], diagnostics['delta_rad'])):
+                    invalid(f'joint_targets[{index}]')
+                if mask[index].any():
+                    events.append(dict(frame=index, requested_rad=requested[index].tolist(),
+                                       applied_rad=expected.tolist(), mask=diagnostics['saturation_mask']))
+            clips.append((start, stop, events))
+        return clips
 
 
 def filter_episodes(source,*,recorded_success=None,category=None,split=None):

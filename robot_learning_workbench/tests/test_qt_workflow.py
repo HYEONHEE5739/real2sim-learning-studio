@@ -1611,3 +1611,145 @@ train.update(lambda data: data['inputs'].pop('policy'))
 train.set_inputs({'checkpoint':str(model)})
 assert set(train.editor.data()['input_identities']) == {'checkpoint'}
 ''', tmp_path)
+
+
+def test_expert_round_selection_preserves_sim_recipe_and_unsaved_fields(tmp_path):
+    qt('''
+from PyQt6.QtWidgets import QApplication
+from robot_learning_workbench.ui.workflow import WorkflowPage
+from robot_learning_workbench.ui.jobs import BackendJob
+
+app = QApplication([])
+BackendJob.start = lambda *a, **kw: None
+page = WorkflowPage('simulation_evaluation', '/no/worker', 'modules')
+settings = page.settings
+task = settings.form_fields['execution', 'task_instruction']
+page.editor.update(lambda d: d['execution'].pop('task_instruction', None))
+settings.sim_mode.activated.emit(1)
+assert task.property('inputState') == 'missing'
+settings.sim_mode.activated.emit(0)
+assert task.property('inputState') == 'optional'
+settings.edit_field('execution', 'task_instruction', 'keep this prompt')
+original = page.editor.data()
+assert settings.expert_round.isHidden() and 'expert_round' not in original['execution']
+settings.sim_mode.activated.emit(1)
+assert page.editor.data()['execution']['expert_round'] == 1
+settings.expert_round.setValue(2)
+page.sync_execution(page.editor.data())
+assert not page.manual_controls.isHidden() and '전문가' in page.start_button.text()
+assert page.execution['expert_round'] == 2
+page.editor.update(lambda d: d['execution'].update(expert_round=3))
+assert settings.expert_round.value() == 3
+settings.sim_mode.activated.emit(0)
+page.sync_execution(page.editor.data())
+assert page.editor.data() == original and page.manual_controls.isHidden()
+assert settings.expert_round.isHidden() and page.start_button.text() == 'Sim 평가 시작'
+''', tmp_path)
+
+
+def test_expert_controls_bind_both_previews_and_submit_once_per_tick(tmp_path):
+    qt(r'''
+import json, sys
+from pathlib import Path
+from types import SimpleNamespace as NS
+from PyQt6.QtWidgets import QApplication
+from robot_learning_workbench.ui.app import Window
+from robot_learning_workbench.ui.jobs import BackendJob
+from robot_learning_workbench import run
+
+app = QApplication([])
+BackendJob.start = lambda *a, **kw: None
+root = Path(sys.argv[1])
+window = Window('/no/worker', root / 'modules', root / 'workspace')
+window.tabs.setCurrentIndex(2)
+window.navigation.setCurrentRow(window.page_rows['Sim 평가'])
+p = window.workflows['simulation_evaluation']
+p.settings.sim_mode.activated.emit(1)
+p.sync_execution(p.editor.data())
+folder = root / 'run'
+folder.mkdir()
+(folder / 'commands').mkdir()
+p.handle = dict(run_id='run', request_id='request', run_dir=str(folder), output_path=str(root / 'out'))
+progress = dict(expert_round=1, expert_paused=True, expert_episode_id='evaluation-2', expert_tick=0,
+                expert_joint_rad=[0.1]*6, expert_limits_rad=[[-1, 1]]*6, expert_preview=dict(side=3, wrist=4),
+                expert_frames=0, summary=dict(total_episodes=1, attempts=1, successes=1))
+record = dict(run_id='run', request_id='request', status='running', phase='running',
+              stage='simulation_evaluation', progress=progress)
+events, sent = [], []
+images = dict(side=(3, 0), wrist=(2, 0))
+def preview(path, camera):
+    gen, tick = images[camera]
+    return dict(generation=gen, frame_index=tick), b'P6\n2 2\n255\n' + bytes([100, 110, 120])*4
+run.read_preview_frame = preview
+run.read_events = lambda *a: NS(items=events, next_seq=1)
+def send(handle, command):
+    sent.append(command)
+    return NS(status='accepted')
+run.send_command = send
+def poll(**fields):
+    progress.update(fields)
+    (folder / 'run.json').write_text(json.dumps(record))
+    p.poll()
+    events.clear()
+def ack(status='completed'):
+    events.append(dict(kind='command_ack', payload=dict(command_id=sent[-1]['command_id'], status=status)))
+
+window.show()
+p.buttons()
+poll()
+step, pause, resume = [p.commands[k] for k in ('step', 'pause', 'resume')]
+assert not step.isEnabled() and resume.isEnabled(), p.state.text()
+assert '성공률' not in p.progress_text.text() and '독립 평가 제외' in p.progress_text.text()
+images['wrist'] = (4, 0)
+poll()
+assert step.isEnabled() and not pause.isEnabled(), p.state.text()
+p.expert_targets[1].setValue(-0.332)
+for width, height in ((1320, 900), (1920, 1080)):
+    window.resize(width, height)
+    app.processEvents()
+    assert window.width() == width and window.height() == height
+    assert all(field.isVisible() and field.width() >= field.minimumSizeHint().width() for field in p.expert_targets)
+    assert window.grab().save(str(root / f'expert-{width}.png'))
+    poll()
+step.click()
+step.click()
+assert len(sent) == 1 and sent[0]['episode_id'] == 'evaluation-2' and sent[0]['env_index'] == 0
+assert sent[0]['payload'] == dict(count=1, tick=0, target_rad=[0.1,-0.332,0.1,0.1,0.1,0.1])
+ack()
+poll()
+assert not step.isEnabled()
+images.update(side=(5, 1), wrist=(6, 0))
+poll(expert_tick=1, expert_preview=dict(side=5, wrist=6), expert_frames=1, expert_joint_rad=[0.2]*6)
+assert not step.isEnabled()
+images['wrist'] = (7, 1)
+poll(expert_preview=dict(side=5, wrist=7))
+assert step.isEnabled() and p.expert_targets[1].value() == 0.2
+# A transient status read failure clears the displayed previews. The paused
+# worker will not generate new frames until the current correction is applied.
+(folder / 'run.json').write_text('{')
+p.poll()
+assert not step.isEnabled()
+poll()
+assert step.isEnabled() and p.expert_targets[1].value() == 0.2
+resume.click()
+assert sent[-1]['kind'] == 'resume' and sent[-1]['payload'] == {}
+ack()
+poll(expert_paused=False)
+assert pause.isEnabled() and not step.isEnabled()
+pause.click()
+ack('rejected')
+poll()
+assert pause.isEnabled()
+pause.click()
+ack()
+poll(expert_paused=True)
+assert step.isEnabled()
+p.cancel_run()
+poll()
+assert sent[-1]['kind'] == 'cancel' and not any(b.isEnabled() for b in p.commands.values())
+p.verify_terminal_output = lambda: None
+record.update(status='cancelled', phase='terminal', attempt_summary=dict(successes=1, failures=0, success_rate=1))
+poll()
+assert '독립 평가 제외' in p.state.text() and '성공률' not in p.state.text(), p.state.text()
+window.close()
+''', tmp_path)

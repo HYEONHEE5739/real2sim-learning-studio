@@ -102,6 +102,9 @@ def publish_attempt(owner,segment,claim,ep,media,report,events):
         initial_state_satisfied=index.categories['initial_state_satisfied'],
         safety_rejections=index.categories['action_safety_rejection'],success_rate=successes/attempts if attempts else None,
         denominator='all recorded attempts, including rejection/errors/cancellation',completed_episodes=len(index.episodes),latest=summary_report)
+    if 'expert_round' in owner.execution:
+        summary.update(expert_round=owner.execution['expert_round'], success_rate=None,
+                       denominator='expert correction collection, excluded from policy evaluation')
     atomic_json(owner.root/'evaluation-summary.json',summary)
     return summary
 

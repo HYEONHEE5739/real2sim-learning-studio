@@ -16,11 +16,32 @@ from robot_learning_workbench.data.publication import publish_event
 
 from ...data.publication import publish_attempt
 from ...tasks.evaluation import evaluation_result, evaluation_execution, trackers_for, post_evaluation, report_limit
-from ...learning.policy import policy_inputs
+from ...learning.policy import policy_inputs, reset_inference
 from ...learning.benchmark import InferenceBenchmark
 from ...learning.experiment import write_experiment_manifest
 from ...run import execution_failure
 from ...run import abort_videos
+
+
+def _await_expert(controls, payload, before, rgb, events, commands):
+    """Freeze the pre-step sample until one matching correction or policy handoff."""
+    from ...data import video
+    tick, env = payload['tick'], payload['env_index']
+    generations = {}
+    if video._preview_sink is not None:
+        for view, image in rgb.items():
+            generation = video._preview_sink(view, image, tick, tick/30, env, force=True)
+            if generation is not None:
+                generations[view] = generation
+    progress = dict(payload['progress'], expert_paused=True, expert_preview=generations,
+                    expert_joint_rad=np.asarray(before['joint_positions']).tolist())
+    events(dict(kind='status', payload=dict(payload, progress=progress)))
+    while True:
+        control_commands(commands(), controls, events, tick=tick, episode_id=payload['episode_id'], env_index=env)
+        if controls['cancelled'] or controls['skipped'] or controls['steps'] or not controls['paused']:
+            return
+        time.sleep(.01)
+
 
 def rollout(plan,model,data,b,kin,policy_bundle,segment,claim,*,events,commands,env_index=0,benchmark=None,renderer_slot=None):
     """Each recorded pre-step row has one real, accepted physics command."""
@@ -30,7 +51,10 @@ def rollout(plan,model,data,b,kin,policy_bundle,segment,claim,*,events,commands,
     from .control import command_target,step
     from ...data.video import AsyncVideoWriter
     from ...tasks.execution import placement_signal,recorded_signals,update_signals,success_at,metrics
-    policy,pre,post,record,contract=policy_bundle;policy.reset()
+    policy,pre,post,record,contract=policy_bundle
+    expert_round = plan.effective_settings['execution'].get('expert_round')
+    if not expert_round:
+        policy.reset()
     timing = None
     benchmark = benchmark if benchmark is not None else InferenceBenchmark()
     eid='evaluation-'+str(claim['attempt']);ep=native_api()[0]();ep.seed=claim['seed'];add_initial(ep,initial_arrays(model,data,b))
@@ -38,6 +62,9 @@ def rollout(plan,model,data,b,kin,policy_bundle,segment,claim,*,events,commands,
     signals={};trackers=trackers_for(plan,eid,control_dt_s=float(model.opt.timestep)*b.decimation,env_index=env_index);state={};videos={};previous=None;latencies=[];tick=0;placed=False;grasp=False
     report=dict(env_index=env_index,success=False,category='max_steps',steps=0,first_grasp_post_tick=None,first_placement_post_tick=None,initial_snapshot=initial,policy_reset=True,physics_effect='not_started',recipe_sha256=plan.recipe_sha256)
     controls=dict(paused=False,steps=0,cancelled=False,marks=[],skipped=False)
+    if expert_round:
+        controls.update(paused=True, expert_round=expert_round)
+        report.update(expert_round=expert_round, expert_frames=0, expert_limits_rad=np.asarray(b.limits).tolist())
     def sample(phase,t):
         from ...tasks.execution import contact_object,add_placement_points
         row=read_sample(model,data,b,phase,t,episode_id=eid,env_index=env_index,object_id=contact_object(plan));row['signals']=dict(signals)
@@ -49,17 +76,35 @@ def rollout(plan,model,data,b,kin,policy_bundle,segment,claim,*,events,commands,
         with episode_renderer(model,b,renderer_slot) as renderer:
             for name in ('side','wrist'):videos[name]=AsyncVideoWriter(segment.folder/(name+'.mp4'),env_index=env_index)
             while tick<report_limit(plan)and not placed:
-                events({'kind':'status','payload':{'episode_id':eid,'env_index':env_index,'tick':tick,'progress':{'applied_steps':tick}}})
-                control_commands(commands(),controls,events,tick=tick,episode_id=eid,env_index=env_index)
+                progress = dict(applied_steps=tick)
+                if expert_round:
+                    progress.update(expert_round=expert_round, expert_frames=report['expert_frames'],
+                                    expert_paused=False, expert_tick=tick, expert_episode_id=eid,
+                                    expert_joint_rad=[], expert_limits_rad=report['expert_limits_rad'], expert_preview={})
+                payload = dict(episode_id=eid, env_index=env_index, tick=tick, progress=progress)
+                if not (expert_round and controls['paused']):
+                    events(dict(kind='status',payload=payload))
+                    control_commands(commands(),controls,events,tick=tick,episode_id=eid,env_index=env_index)
                 if controls['cancelled'] or controls['skipped']:
                     report.update(category='cancelled',steps=tick);return None,{},report
-                if controls['paused'] and not controls['steps']:time.sleep(.01);continue
-                timing = benchmark.frame()
+                if not expert_round and controls['paused'] and not controls['steps']:time.sleep(.01);continue
+                timing = None if expert_round and controls['paused'] else benchmark.frame()
                 phase='observation';before=sample('pre_step',tick);update_signals(plan,before,trackers,signals);placed=success_at(plan,before)
                 if placed:report.update(success=True,category='task_success');break
                 rgb={}
                 phase='camera'
                 for name in ('side','wrist'):rgb[name]=camera_rgb(renderer,data,name).copy()
+                if expert_round and controls['paused']:
+                    _await_expert(controls, payload, before, rgb, events, commands)
+                    if controls['cancelled'] or controls['skipped']:
+                        report.update(category='cancelled',steps=tick)
+                        return None,{},report
+                    # Never reuse a chunk predicted before a manual state change.
+                    reset_inference(policy,pre,post)
+                    if not controls['paused']:
+                        events(dict(kind='status',payload=payload))
+                    timing = benchmark.frame()
+                correction = controls.pop('expert_target', None)
                 phase='policy'
                 with timing.measure('preprocessing'):
                     batch=observation_batch(before['joint_positions'],rgb,joint_order=before['joint_order'],task=plan.effective_settings['execution'].get('task_instruction'))
@@ -67,13 +112,14 @@ def rollout(plan,model,data,b,kin,policy_bundle,segment,claim,*,events,commands,
                 try:
                     original=infer(policy,pre,post,batch,contract=contract,timing=timing)[0]
                     with timing.measure('postprocessing'):
-                        target=preflight_action(original,limits=b.limits,applied_dtype=np.float64)
+                        requested = original if correction is None else np.asarray(correction, dtype=np.float64)
+                        target=preflight_action(requested,limits=b.limits,applied_dtype=np.float64)
                         target=command_target(target,b)
                 except ActionRejected as error:
                     error.diagnostics['applied_dtype']='float64';report.update(category='action_safety_rejection',rejection={'tick':tick,**error.diagnostics});break
                 report.setdefault('declared_metrics',{}).update(metrics(plan,before))
                 latencies.append(time.perf_counter()-started);goal=kin.forward_kinematics(target[:5]);phase='recording'
-                record_frame(ep,before,goal,target,time_s=tick/30,base=b.world_from_robot_base,signals={**recorded_signals(signals),'grasp':grasp,'place':placement_signal(plan,before)},previous_pose=previous,command_requested=original,command_limits=b.limits)
+                record_frame(ep,before,goal,target,time_s=tick/30,base=b.world_from_robot_base,signals={**recorded_signals(signals),'grasp':grasp,'place':placement_signal(plan,before)},previous_pose=previous,command_requested=requested,command_limits=b.limits)
                 ep.add('obs/physics_timestamp',torch.tensor(float(data.time),dtype=torch.float64))
                 for name,writer in videos.items():writer.write(rgb[name])
                 phase='physics';applying=True
@@ -81,6 +127,12 @@ def rollout(plan,model,data,b,kin,policy_bundle,segment,claim,*,events,commands,
                     step(model,data,b,target)
                 timing.finish()
                 applying=False
+                if expert_round:
+                    ep.add('expert/active',torch.tensor(int(correction is not None),dtype=torch.uint8))
+                    ep.add('expert/frame_index',torch.tensor(tick,dtype=torch.int64))
+                    ep.add('expert/policy_target_rad',torch.tensor(original,dtype=torch.float64))
+                    ep.add('expert/requested_rad',torch.tensor(requested,dtype=torch.float64))
+                    report['expert_frames'] += int(correction is not None)
                 phase='task';after=sample('post_step',tick);placed,grasp=post_evaluation(plan,after,trackers,signals,state,initial_positions,report,command=target)
                 ep.add('states/joint_pos',torch.from_numpy(after['joint_positions'].copy()))
                 ep.add('states/joint_vel',torch.from_numpy(data.qvel[list(b.v_indices)].copy()))
@@ -90,6 +142,11 @@ def rollout(plan,model,data,b,kin,policy_bundle,segment,claim,*,events,commands,
                 ep.add('policy/action_queue_remaining',torch.tensor(len(policy._action_queue) if hasattr(policy,'_action_queue') else len(policy._queues['action']) if hasattr(policy,'_queues') and 'action' in policy._queues else -1,dtype=torch.int64))
                 previous=goal;step_completed(controls,events,tick);tick+=1;report['physics_effect']='applied'
                 if placed:report.update(success=True,category='task_success');break
+        if expert_round:
+            events(dict(kind='status', payload=dict(episode_id=eid, env_index=env_index, tick=tick,
+                progress=dict(applied_steps=tick, expert_round=expert_round, expert_frames=report['expert_frames'],
+                              expert_tick=tick, expert_paused=None, expert_episode_id=eid,
+                              expert_preview={}, expert_joint_rad=[]))))
         final=sample('episode_end',max(0,tick-1));update_signals(plan,final,trackers,signals);report.setdefault('declared_metrics',{}).update(metrics(plan,final))
         if not placed:placed=success_at(plan,final)
         if placed or tick>=report_limit(plan):report.update(evaluation_result(placed=placed,grasp=grasp,steps=tick,limit=report_limit(plan)))

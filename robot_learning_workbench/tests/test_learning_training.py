@@ -978,7 +978,7 @@ def test_trainer_stops_when_nonfinite_metric_spans_reads(tmp_path,monkeypatch):
     assert sealed==[1000]
 
 
-def _evaluation_run(root, *, task='pick red', real=False, outcomes=('success',),
+def _evaluation_run(root, *, task='pick red', real=False, outcomes=('success',), expert_round=None,
                     max_frames=60, timeout_s=10, profile='a', device='cpu', policy_sha='1' * 64):
     from robot_learning_workbench.data.real_evaluation import save_manual_label
     from robot_learning_workbench.learning.experiment import write_experiment_manifest
@@ -986,6 +986,8 @@ def _evaluation_run(root, *, task='pick red', real=False, outcomes=('success',),
 
     cfg = execution('real_evaluation' if real else 'simulation_evaluation')
     options = {'timeout_s': timeout_s, 'inference_device': device}
+    if expert_round is not None:
+        options['expert_round'] = cfg['expert_round'] = expert_round
     if task is not None:
         options['task_instruction'] = task
     bindings = {}
@@ -1284,6 +1286,24 @@ def _comparison_fixture(root, successes=1, **changes):
     summary = dict(attempts=4, successes=successes, failures=1, cancelled=0)
     (root/'evaluation-summary.json').write_text(json.dumps({**summary, **changes}))
     return root
+
+
+def test_expert_collection_cannot_supply_an_independent_evaluation_score(tmp_path):
+    from robot_learning_workbench.learning.experiment import auto_compare_evaluation, compare_saved_runs
+    from robot_learning_workbench.results import comparison_choices
+
+    root = tmp_path/'evaluation'
+    correction = _evaluation_run(root/'correction', expert_round=2)
+    successor = _evaluation_run(root/'successor', policy_sha='2'*64)
+    manifest = successor/'experiment_manifest.json'
+    native.atomic_json(manifest, {**native.read_json(manifest), 'input_checkpoint_sha256':'1'*64})
+    assert native.read_json(correction/'experiment_manifest.json')['expert_round'] == 2
+    assert all(item['path'] != str(correction) for item in comparison_choices(tmp_path, [correction]))
+    assert auto_compare_evaluation(tmp_path, successor)['report'] is None
+    report = compare_saved_runs([correction,successor],baseline=successor)
+    excluded = next(run for run in report['runs'] if run['path'] == str(correction))
+    assert '교정' in excluded['error'] and excluded['outcomes'] is None
+    assert report['comparisons'][0]['success_rate_delta_pp'] is None
 
 
 def test_auto_comparison_matches_parent_not_previous_path_and_pins_selection(tmp_path, monkeypatch):

@@ -138,6 +138,10 @@ class Window(QMainWindow):
         output = run_result_path(handle)
         if self.closing or output is None:
             return
+        if 'expert_round' in page.execution:
+            page.followup.setText('교정 구간 검토 · LeRobot 내보내기')
+            page.followup.show()
+            return
         if page.comparison_job:
             page.comparison_job.retire()
         job = page.comparison_job = BackendJob(page.backend_python, page)
@@ -182,6 +186,8 @@ class Window(QMainWindow):
         if page.stage == 'datagen':
             self.curation_dialog.show()
             self.curation.open_mix(output)
+        elif 'expert_round' in page.execution:
+            page.open_result()
         elif page.comparison_offer:
             self.open_comparison(page.backend_python, offer=page.comparison_offer)
 

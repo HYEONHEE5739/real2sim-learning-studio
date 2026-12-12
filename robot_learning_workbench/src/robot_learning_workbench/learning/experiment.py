@@ -271,6 +271,8 @@ def write_experiment_manifest(plan, *, dataset=None, training_config=None, check
     if plan.stage == 'simulation_evaluation':
         from ..tasks.evaluation import report_limit
 
+        if 'expert_round' in execution:
+            manifest['expert_round'] = execution['expert_round']
         bindings = config['functions']
         if bindings.get('success'):
             manifest['evaluation_protocol'] = _plain({
@@ -538,6 +540,8 @@ def read_experiment_run(path):
     lineage_invalid = False
     outcomes = None
     record = read('run.json')
+    if 'expert_round' in manifest or 'expert_round' in (record.get('execution') or {}):
+        raise ValueError('전문가 교정 수집은 독립 정책 평가에서 제외됩니다.')
     if 'run.json' in files:
         if not isinstance(record.get('execution'), dict) or not isinstance(record.get('dataset_id'), str):
             raise ValueError('run.json · invalid execution or dataset_id')
@@ -569,6 +573,8 @@ def read_experiment_run(path):
         raise FileNotFoundError(f'Native 실행 메타데이터 누락 · {root / "run.json"}')
     # A cached summary cannot override a ledger or resurrect a broken Native run.
     rollouts = read('evaluation-summary.json') if outcomes is None else {}
+    if 'expert_round' in rollouts:
+        raise ValueError('전문가 교정 수집은 독립 정책 평가에서 제외됩니다.')
     stage = manifest.get('stage') or execution.get('stage')
     if not execution and not rollouts and stage in (None, 'real_evaluation') and (root/'hardware-report.json').is_file():
         hardware = read('hardware-report.json')

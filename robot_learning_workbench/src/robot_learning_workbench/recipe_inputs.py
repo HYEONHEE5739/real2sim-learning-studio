@@ -241,6 +241,9 @@ def resolve_recipe_inputs(doc, scene, catalog):
                 if stage_spec.dataset_format == 'official':_fail('inputs.'+key,'explicit exact Native LeRobot materialization required; no episodes= selection fallback',doc.path,code='MATERIALIZATION_REQUIRED')
                 if key=='dataset':dataset=data
                 if key == 'resume_dataset':
+                    if data.execution.get('expert_round'):
+                        _fail('inputs.resume_dataset', '전문가 교정 기록은 평가로 재개할 수 없습니다.',
+                              doc.path, code='RESUME_INCOMPATIBLE')
                     engine = 'isaac' if spec.engine == 'isaaclab' else spec.engine
                     if (data.kind != 'native' or data.execution.get('stage') != spec.stage
                             or data.execution.get('engine') != engine):

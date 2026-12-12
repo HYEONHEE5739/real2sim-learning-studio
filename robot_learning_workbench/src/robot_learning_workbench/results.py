@@ -167,6 +167,8 @@ def _history_row(workspace, journal, root):
                 if (data['status'] in ('completed', 'cancelled') and data.get('run_id') == journal.name
                         and marker.get('run_dir') == str(journal)):
                     row['published_stage'] = data.get('stage')
+                    if 'expert_round' in data.get('attempt_summary', {}):
+                        row['expert_round'] = data['attempt_summary']['expert_round']
     except _ERRORS:
         pass
     return row
@@ -225,7 +227,7 @@ def comparison_choices(workspace, extra_paths=()):
     for row in rows:
         root, run_id = Path(row['path']), row['run_id']
         stage = row.get('published_stage')
-        if run_id is not None and stage not in _EXPERIMENT_FILES.values():
+        if 'expert_round' in row or (run_id is not None and stage not in _EXPERIMENT_FILES.values()):
             continue
         try:
             token = _comparison_token(root, run_id)
@@ -237,11 +239,14 @@ def comparison_choices(workspace, extra_paths=()):
             try:
                 if (root/'run.json').is_file():
                     record = _document(root/'run.json')
-                    if record.get('closed') is False:
+                    if record.get('closed') is False or 'expert_round' in record.get('execution', {}):
                         continue
                     stage = record.get('execution', {}).get('stage')
                 elif (root/'experiment_manifest.json').is_file():
-                    stage = _document(root/'experiment_manifest.json').get('stage')
+                    manifest = _document(root/'experiment_manifest.json')
+                    if 'expert_round' in manifest:
+                        continue
+                    stage = manifest.get('stage')
                 else:
                     stage = next((kind for file, kind in _EXPERIMENT_FILES.items() if (root/file).is_file()), None)
             except _ERRORS:

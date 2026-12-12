@@ -10,6 +10,182 @@ from types import SimpleNamespace as NS
 
 # Evaluation initial state
 
+def test_expert_round_is_single_mujoco_and_never_resumes(tmp_path):
+    import yaml
+    from robot_learning_workbench.recipe import read_recipe, RecipeError
+    from robot_learning_workbench.tasks.evaluation import evaluation_execution
+
+    path = tmp_path/'expert.yaml'
+    spec = dict(schema_version=1, stage='simulation_evaluation', engine='mujoco',
+                inputs=dict(scene='s', policy='p'), execution=dict(expert_round=1, seed=42, episodes=1),
+                functions={'success':{'function':'fixture.success','params':{}}},
+                output={'directory':'out'})
+    path.write_text(yaml.safe_dump(spec))
+    with pytest.raises(RecipeError, match='작업 문장'):
+        read_recipe(path)
+    spec['execution']['task_instruction'] = 'pick'
+    path.write_text(yaml.safe_dump(spec))
+    assert read_recipe(path).spec.execution['expert_round'] == 1
+    for block, change in (('execution', {'env_num':2}), ('execution', {'num_envs':2}),
+                          ('execution', {'expert_round':0}), ('execution', {'expert_round':True}),
+                          ('inputs', {'resume_dataset':'old'}), ('inputs', {'device_profile':'follower'}),
+                          (None, {'engine':'isaaclab'})):
+        raw = {**spec, block:dict(spec[block], **change)} if block else {**spec, **change}
+        path.write_text(yaml.safe_dump(raw))
+        with pytest.raises(RecipeError):
+            read_recipe(path)
+    plan = NS(effective_settings={'execution':spec['execution']},
+              function_bindings={}, input_documents={})
+    record = {'step':2,'files':{},'training_lineage':{'feedback_evaluations':[{'dataset_id':'prior'}]}}
+    correction = evaluation_execution(plan, {'recording':{}}, record)
+    assert correction['expert_round'] == 1 and correction['policy_identity'] == n.digest(record)
+    assert correction['training_lineage'] == record['training_lineage'] and correction['single_task']=='pick'
+    del plan.effective_settings['execution']['expert_round']
+    normal = evaluation_execution(plan, {'recording':{}}, record)
+    assert 'expert_round' not in normal and normal['evaluation_contract'] != correction['evaluation_contract']
+    from robot_learning_workbench.recipe_inputs import resolve_recipe_inputs
+    with n.NativeRun(tmp_path/'manual', dict(stage='simulation_evaluation', engine='mujoco', expert_round=1)):
+        pass
+    spec['inputs'] = {'resume_dataset':'manual', **spec['inputs']}
+    path.write_text(yaml.safe_dump(spec, sort_keys=False))
+    with pytest.raises(RecipeError, match='전문가 교정') as error:
+        resolve_recipe_inputs(read_recipe(path), None, {})
+    assert error.value.code == 'RESUME_INCOMPATIBLE'
+
+
+def _expert_rollout_fixture(root, monkeypatch, *, expert_round=1, policy_identity='a'*64,
+                            training_lineage=None, scene_identity=None, cancel=False, intervene=True,
+                            saturate=False):
+    """Actual worker rollout and Native publication, synthetic model, camera, policy and operator."""
+    from contextlib import nullcontext
+    from robot_learning_workbench.engines.mujoco import evaluation, source, state, control
+    from robot_learning_workbench.preview import preview_session, read_preview_frame
+    from robot_learning_workbench.recipe import FunctionBinding
+    from robot_learning_workbench.robot.calibration import JOINTS
+    from robot_learning_workbench.data.publication import publish_attempt
+    from robot_learning_workbench.tasks.evaluation import evaluation_execution
+
+    binding = FunctionBinding('success','fixture.success','predicate',None,'post_step',{},())
+    opts = dict(expert_round=expert_round, episodes=1, seed=1, timeout_s=.2, task_instruction='pick red cube')
+    plan = NS(recipe_sha256='a'*64, function_bindings={'success':binding}, input_documents={},
+              tasks=NS(functions={'fixture.success':NS(callable=lambda row,params:False)}),
+              effective_settings={'execution':opts})
+    record = dict(step=20,files={},training_lineage=training_lineage or dict(
+        feedback_evaluations=[], feedback_history_status='recorded', input_checkpoint_sha256=None))
+    cfg = n.read_json(ROOT/'docs/evidence/l03-lerobot/input-contracts.json')['mujoco']['execution']
+    cfg.update(stage='simulation_evaluation', partition='unpartitioned')
+    if scene_identity is not None:
+        cfg['scene_identity'] = scene_identity
+    cfg['recording'].update(position_target_policy='saturation_inward_v1', joint_targets_role='applied')
+    execution = evaluation_execution(plan,cfg,record)
+    execution['policy_identity'] = policy_identity
+    data = NS(time=0., qvel=np.zeros(6), frame=0)
+    b = NS(world_from_robot_base=np.eye(4), limits=np.tile([-1.,1.],(6,1)), v_indices=range(6),decimation=1)
+    model = NS(opt=NS(timestep=1/30))
+    kin = NS(forward_kinematics=lambda _:np.eye(4))
+    actions, queue, pending, previewed, final = [], [], [], [], []
+    resets = [[], [], []]
+
+    def sample(model, data, b, phase, tick, **kwargs):
+        return dict(phase=phase,tick=tick,object_poses={},joint_order=JOINTS,
+                    joint_positions=np.full(6,data.frame*.01),eef_pose=np.eye(4))
+
+    def step(model, data, b, target):
+        actions.append(target.copy())
+        data.frame += 1
+        data.time = data.frame/30
+
+    def policy_reset():
+        queue.clear()
+        resets[0].append(data.frame)
+
+    def infer(policy, pre, post, batch, **kwargs):
+        t = data.frame
+        assert abs(float(batch['observation.state'][0,0]) - t*.01) < 1e-6
+        assert abs(float(batch['observation.images.side'][0,0,0,0])*255 - t*20) < 1e-4
+        if t in (2, 5) and intervene:
+            assert not queue and all(t in called for called in resets)
+        queue.append(t)
+        return np.full((1,6), .1+t*.01)
+
+    bundle = (NS(reset=policy_reset, config=NS(n_action_steps=2)),
+              NS(reset=lambda:resets[1].append(data.frame)), NS(reset=lambda:resets[2].append(data.frame)),
+              record, {'joint_order':JOINTS})
+    polls = 0
+    def commands():
+        nonlocal polls
+        polls += 1
+        assert polls < 60, 'No progress at paused correction boundary'
+        rows, pending[:] = pending.copy(), []
+        return rows
+
+    def events(event):
+        if event['kind'] != 'status':
+            return
+        progress = event['payload']['progress']
+        t = event['payload']['tick']
+        command = dict(command_id='request-'+str(polls), episode_id='evaluation-1', env_index=0)
+        if progress.get('expert_paused'):
+            assert progress['expert_tick'] == t
+            assert progress['expert_joint_rad'] == [t*.01]*6
+            for view in ('side','wrist'):
+                meta, _ = read_preview_frame(root, view)
+                assert meta['frame_index'] == t and meta['generation'] == progress['expert_preview'][view]
+            previewed.append(t)
+            if cancel and t == 1:
+                pending.append(dict(command,kind='cancel'))
+            elif not intervene or t in (2,5):
+                pending.append(dict(command,kind='resume'))
+            else:
+                requested = [2.0]*6 if saturate and t == 1 else [.3+t*.02]*6
+                pending.append(dict(command,kind='step',payload=dict(count=1,tick=t,target_rad=requested)))
+        elif progress['expert_paused'] is None:
+            final.append((progress['expert_tick'],progress['expert_frames']))
+        elif t == 3 and intervene:
+            pending.append(dict(command,kind='pause'))
+
+    with n.NativeRun(root,execution) as owner, monkeypatch.context() as patch:
+        segment = owner.segment('one')
+        claim = owner.claim_attempt(segment)
+        patch.setattr(evaluation,'episode_renderer',lambda *args:nullcontext(None))
+        patch.setattr(evaluation,'camera_rgb',lambda r,d,k:np.full((480,640,3),d.frame*20+60*(k=='wrist'),np.uint8))
+        patch.setattr(source,'initial_arrays',lambda *a:dict(articulation={},rigid_object={}))
+        patch.setattr(state,'snapshot',lambda *a:{})
+        patch.setattr(state,'read_sample',sample)
+        patch.setattr(evaluation,'infer',infer)
+        patch.setattr(control,'step',step)
+        with preview_session(root,events,interval_s=100):
+            episode,media,report = evaluation.rollout(plan,model,data,b,kin,bundle,segment,claim,
+                                                      events=events,commands=commands)
+        assert '_exception' not in report, report.get('_exception')
+        assert previewed == ([0,1] if cancel else list(range(6)) if intervene else [0])
+        if not cancel:
+            assert final == [(6, 4 if intervene else 0)]
+        publish_attempt(owner,segment,claim,episode,media,report,lambda _:None)
+    catalog = n.load_catalog(root)
+    if not cancel:
+        np.testing.assert_array_equal(n.read_array(catalog.episodes[0],'joint_targets'), actions)
+    return catalog
+
+
+def test_expert_rollout_keeps_same_frame_policy_correction_and_applied_target(tmp_path,monkeypatch):
+    ep, = _expert_rollout_fixture(tmp_path/'active',monkeypatch).episodes
+    assert ep.metadata['expert_round'] == 1 and ep.metadata['expert_frames'] == 4
+    assert n.read_array(ep,'expert/active').reshape(-1).tolist() == [1,1,0,1,1,0]
+    assert n.read_array(ep,'expert/frame_index').reshape(-1).tolist() == list(range(6))
+    np.testing.assert_allclose(n.read_array(ep,'obs/policy/joint_pos')[:,0], np.arange(6)*.01)
+    np.testing.assert_allclose(n.read_array(ep,'expert/policy_target_rad')[:,0], np.arange(6)*.01+.1)
+    np.testing.assert_allclose(n.read_array(ep,'joint_targets')[:,0],[.3,.32,.12,.36,.38,.15])
+    assert not _expert_rollout_fixture(tmp_path/'cancel',monkeypatch,cancel=True).episodes
+    empty, = _expert_rollout_fixture(tmp_path/'empty',monkeypatch,intervene=False).episodes
+    assert empty.metadata['expert_frames'] == 0 and not n.read_array(empty,'expert/active').any()
+    clipped, = _expert_rollout_fixture(tmp_path/'clipped',monkeypatch,saturate=True).episodes
+    np.testing.assert_array_equal(n.read_array(clipped, 'expert/requested_rad')[1], [2.0]*6)
+    np.testing.assert_array_equal(n.read_array(clipped, 'commands/requested_joint_rad')[1], [2.0]*6)
+    assert n.read_array(clipped,'commands/saturation_mask')[1].all()
+    np.testing.assert_array_equal(n.read_array(clipped,'joint_targets')[1], [1.0]*6)
+
+
 @pytest.mark.parametrize('engine',['mujoco'])
 @pytest.mark.parametrize('success_phase',['episode_start','pre_step','post_step'])
 def test_initial_success_is_not_policy_success_and_never_creates_fake_action_rows(tmp_path,monkeypatch,engine,success_phase):

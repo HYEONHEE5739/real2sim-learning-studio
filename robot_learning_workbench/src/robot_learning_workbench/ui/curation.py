@@ -66,6 +66,10 @@ class CurationPage(QWidget):
         self.promote_button.clicked.connect(lambda: self.perform('real_export_candidates', source=self.original_source))
         self.promote_button.hide()
         header.addWidget(self.promote_button)
+        self.expert_button = QPushButton('교정 구간 내보내기')
+        self.expert_button.clicked.connect(self.export_corrections)
+        self.expert_button.hide()
+        header.addWidget(self.expert_button)
         layout.addWidget(self.evaluation_summary)
         self.page_scroll=QScrollArea();self.page_scroll.setWidgetResizable(True);layout.addWidget(self.page_scroll,1);content=QWidget();page=QVBoxLayout(content);page.setContentsMargins(0,0,0,0);page.setSpacing(10);self.page_scroll.setWidget(content)
         self.splitter=QSplitter();self.splitter.setMinimumHeight(380);page.addWidget(self.splitter,1)
@@ -236,6 +240,19 @@ class CurationPage(QWidget):
             self.episode_list.item(i).setHidden(not visible)
         total=len(self.rows);included=sum(self.table.item(i,0).checkState()==Qt.CheckState.Checked for i in range(total));shown=sum(not self.episode_list.item(i).isHidden()for i in range(total))
         self.selection_count.setText(f'전체 {total}개 중 {included}개 포함 · 제외 {total-included} · 표시 {shown}')
+
+    def export_corrections(self):
+        if self.busy or not self.original_identity:
+            return
+        if self.dirty or self.source != self.original_source:
+            self.state.setText('원본 교정 수집을 다시 여세요. 원본에서 확인된 모든 교정 구간을 발행합니다.')
+            return
+        source, identity = self.source, self.original_identity
+        output, _ = QFileDialog.getSaveFileName(
+            self, '전체 전문가 교정 구간 · 새 LeRobot Dataset 폴더 이름', str(self.workspace / 'dataset'))
+        if output and source == self.source and identity == self.original_identity:
+            self.perform('export_expert_corrections', workspace=str(self.workspace), source=source,
+                         expected_identity=identity, output=output)
 
     def select_export_rounds(self, result):
         if result['identity'] != self.original_identity or result['label_version'] != self.manual_label_version:
@@ -494,7 +511,12 @@ class CurationPage(QWidget):
         self.eval_stage = summary['stage'] if summary else None
         self.promote_button.setVisible(self.eval_stage == 'real_evaluation' and not self.source_only)
         self.manual_button.setVisible(self.eval_stage == 'real_evaluation' and not self.source_only)
-        self.eval_toggle.setVisible(bool(summary) and not self.source_only)
+        expert = bool(summary and 'expert_round' in summary)
+        self.expert_button.setVisible(expert and not self.source_only)
+        self.expert_button.setEnabled(expert and bool(summary.get('expert_frames')))
+        self.eval_toggle.setVisible(bool(summary) and not self.source_only and not expert)
+        if not summary or expert:
+            self.eval_toggle.setChecked(False)
         self.eval_grid = None
         self.eval_object.clear()
         self.eval_frame.clear()
@@ -505,7 +527,11 @@ class CurationPage(QWidget):
         while self.filter.count() > 7:
             self.filter.removeItem(self.filter.count() - 1)
         self.filter.setCurrentIndex(0)
-        if summary:
+        if expert:
+            self.evaluation_summary.setText(
+                f"전문가 교정 수집 · 라운드 {summary['expert_round']} · 교정 {summary['expert_frames']}프레임 · "
+                "독립 평가 제외 · 원본에서 연속 교정 구간만 발행합니다.")
+        elif summary:
             manual = summary.get('manual')
             reason_counts = {**summary['failure_reasons'], **(manual['failure_reasons'] if manual else {})}
             for reason in sorted(reason_counts):
@@ -832,6 +858,10 @@ class CurationPage(QWidget):
             self.select_export_rounds(result)
         elif self.operation == 'export_real_eval':
             self.state.setText('학습용 데이터셋 저장 완료 · ' + result['path'])
+        elif self.operation == 'export_expert_corrections':
+            self.state.setText('교정 Dataset 발행 완료 · ' + result['path'])
+            if self.isVisible() and not (self.mix_dialog and self.mix_dialog.publishing):
+                self.open_mix(result['path'])
         elif self.operation == 'eval_grid':
             self.show_failure_grid(result)
         elif self.operation == 'manual_eval_label':

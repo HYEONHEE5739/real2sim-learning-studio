@@ -198,7 +198,7 @@ STAGE_SPECS = MappingProxyType({
     'simulation_evaluation': StageSpec(
         'engines.{engine}.evaluation.run', {'scene', 'policy'}, {'episodes', 'seed'},
         optional_inputs={'engine_config', 'resume_dataset', 'policy_contract'},
-        optional_execution=_PHYSICS_OPTIONS | {'timeout_s', 'task_instruction', 'inference_device'},
+        optional_execution=_PHYSICS_OPTIONS | {'timeout_s', 'task_instruction', 'inference_device', 'expert_round'},
         function_roles={'signals', 'success', 'metrics'}, decision_role='success',
         allows_objects=True, scene_binding='registered', native_mode='physics', vector_pause=True,
     ),
@@ -327,6 +327,14 @@ def _validate(data,path):
                 _fail('execution.record_control', '제어 기록은 Capture에서 선택하세요', path)
         elif 'direct_sight' in opts:
             _fail('execution.direct_sight', '직접 시야 설정은 일반 Teleop 전용입니다', path)
+    if isinstance(data['execution'], dict) and 'expert_round' in data['execution']:
+        opts = data['execution']
+        if stage != 'simulation_evaluation' or data.get('engine') != 'mujoco' or opts.get('env_num', opts.get('num_envs',1)) != 1:
+            _fail('execution.expert_round', '전문가 교정은 MuJoCo 단일 환경 Sim 평가만 지원합니다.', path)
+        if isinstance(data['inputs'], dict) and ('resume_dataset' in data['inputs'] or data['inputs'].keys() - input_keys):
+            _fail('inputs', '전문가 교정은 실물 장치나 기존 실행 재개 없이 새 Sim 기록으로 시작하세요.', path)
+        if 'task_instruction' not in opts:
+            _fail('execution.task_instruction', '전문가 교정 데이터를 학습용으로 내보내려면 작업 문장이 필요합니다.', path)
     _mapping(data['inputs'], input_keys, required, 'inputs', path)
     if stage=='paired_session'and('leader_device_profile'in data['inputs'])!=('leader_calibration_profile'in data['inputs']):_fail('inputs','Leader device and Precision profile must be selected together',path)
     for key,value in data['inputs'].items():
@@ -346,7 +354,7 @@ def _validate(data,path):
         elif key=='inference_device':
             if not isinstance(value,str) or not re.fullmatch(r'cpu|mps|cuda(?::(?:0|[1-9][0-9]*))?',value):
                 _fail(where,'expected cpu, mps, cuda or cuda:<index>',path)
-        elif key in ('episodes','target_successes','max_attempts','env_num','num_envs','num_episodes','batch_size','max_batches','max_episode_steps','max_frames','max_gripper_delta_raw'):
+        elif key in ('episodes','expert_round','target_successes','max_attempts','env_num','num_envs','num_episodes','batch_size','max_batches','max_episode_steps','max_frames','max_gripper_delta_raw'):
             if type(value) is not int or value<1:_fail(where,'positive integer required',path)
             if stage == 'offline_validation' and key == 'batch_size' and value != 1:
                 _fail(where,'Sequential Policy action queue validation requires batch_size=1',path)

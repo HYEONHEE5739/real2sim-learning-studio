@@ -24,14 +24,14 @@ def preview_session(run_dir,events,*,interval_s=1/30):
         yield
         return
     previous=video._preview_sink;generation={};last={};warned=False;preview_lock=threading.RLock();slots={}
-    def publish_frame(camera,image,frame_index,time_s,env_index=0):
+    def publish_frame(camera,image,frame_index,time_s,env_index=0,*,force=False):
         nonlocal warned
         if camera not in ('side','wrist','sim_side','sim_wrist'):return
         selection=folder/'selection.json'
         selected=_read(selection).get('env_index',0) if selection.is_file() else 0
         if selected!=env_index:return
         now=time.monotonic()
-        if now-last.get(camera,-float('inf'))<interval_s:return
+        if not force and now-last.get(camera,-float('inf'))<interval_s:return
         last[camera]=now;number=generation.get(camera,0)+1;generation[camera]=number;slot=number%2
         try:
             rgb=np.ascontiguousarray(image);height,width=rgb.shape[:2]
@@ -50,12 +50,13 @@ def preview_session(run_dir,events,*,interval_s=1/30):
             target=folder/(camera+'.json');temporary=folder/(camera+'.json.tmp')
             temporary.write_bytes(_bytes(metadata));os.replace(temporary,target)
             events({'kind':'preview','payload':{k:v for k,v in metadata.items() if k!='run_id'}})
+            return number
         except Exception as error:
             if not warned:
                 warned=True;events({'kind':'log','payload':{'level':'warning','message':'Preview unavailable: '+str(error)}})
-    def publish(*args):
+    def publish(*args, force=False):
         if not preview_lock.acquire(blocking=False):return
-        try:publish_frame(*args)
+        try:return publish_frame(*args, force=force)
         except Exception as error:
             nonlocal warned
             if not warned:

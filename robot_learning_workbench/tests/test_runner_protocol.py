@@ -517,6 +517,56 @@ def _apply(rows,state,events):
 def _acks(events,identifier):
     return[event['payload']for event in events if event['kind']=='command_ack'and event['payload']['command_id']==identifier]
 
+
+def test_expert_step_requires_current_paused_frame_and_single_mujoco_stage(tmp_path):
+    from types import SimpleNamespace
+    from robot_learning_workbench import ipc
+    from robot_learning_workbench.attempt_progress import saved_attempt_progress
+
+    command = dict(_step('manual', 1), payload={'count':1, 'target_rad':[0.1]*6, 'tick':7})
+    assert _command(command) == command
+    for defect in (dict(tick=-1), dict(count=2), dict(target_rad=[0.]*5),
+                   dict(target_rad=[True]*6), dict(target_rad=[float('nan')]*6),
+                   dict(target_rad=[10**400]*6)):
+        with pytest.raises(ipc.RunError):
+            _command(dict(command, payload={**command['payload'], **defect}))
+    with pytest.raises(ipc.RunError):
+        _command({k:v for k,v in command.items() if k != 'episode_id'})
+    for enabled in (False, True):
+        root = tmp_path/f'run-{enabled}'
+        root.mkdir()
+        w._status(root, 'running', 'running', request_id='one')
+        state = dict(seq=0, context={}, seen_commands=set(), command_seq=0, preview=None, frame_progress={})
+        plan = SimpleNamespace(stage='simulation_evaluation', engine='mujoco',
+                               effective_settings={'execution': {'expert_round':1} if enabled else {}})
+        initial = saved_attempt_progress([], {'stage':'simulation_evaluation', 'episodes':1})
+        ipc._stage_event(root,state,dict(kind='status',payload=dict(progress=initial)))
+        for tick in (6, 7):
+            ipc._stage_event(root, state, dict(kind='status', payload=dict(
+                episode_id='episode-a', env_index=0, tick=tick, progress={'expert_paused':True})))
+        assert w.read_events(root).items[-1]['payload']['tick'] == 7
+        assert w.read_events(root).items[-1]['payload']['progress']['per_env'][0]['state'] == 'paused'
+        ipc._stage_event(root, state, dict(kind='status', payload=dict(
+            episode_id='episode-a', env_index=0, tick=7, progress={'expert_paused':False})))
+        assert w.read_events(root).items[-1]['payload']['progress']['expert_paused'] is False
+        assert w.read_events(root).items[-1]['payload']['progress']['per_env'][0]['state'] == 'running'
+        ipc._stage_event(root, state, dict(kind='status', payload=dict(
+            episode_id='episode-a', env_index=0, tick=7, progress={'expert_paused':True})))
+        handle = w.RunHandle(root.name,'one',root)
+        assert ipc.send_command(handle,command).status=='queued'
+        assert ipc._poll_commands(root,state,plan.stage,plan=plan) == ((command,) if enabled else ())
+        if not enabled:
+            assert ipc.send_command(handle, command).status == 'rejected'
+    for paused, tick in ((False, 7), (True, 6)):
+        controls = dict(_state(), paused=paused, expert_round=1)
+        events = []
+        _apply([dict(command, payload={**command['payload'], 'tick':tick})], controls, events.append)
+        assert _acks(events,'manual')[0]['status'] == 'rejected' and not controls['steps']
+    controls = dict(_state(), paused=False, expert_round=1)
+    events = []
+    _apply([dict(kind='pause', command_id='freeze'), command], controls, events.append)
+    assert _acks(events,'manual')[0]['status'] == 'rejected' and not controls['steps']
+
 @pytest.mark.parametrize('same_poll',[True,False])
 def test_second_distinct_step_is_rejected_without_losing_first_or_failing_worker(same_poll):
     state=_state();events=[];first=_step('first');second=_step('second',1)

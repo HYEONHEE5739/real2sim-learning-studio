@@ -5,7 +5,7 @@ import yaml
 from PyQt6.QtCore import Qt,pyqtSignal,QProcess,QTimer
 from PyQt6.QtGui import QPalette
 from PyQt6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QPushButton, QLineEdit,
+    QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QPushButton, QLineEdit, QSpinBox,
     QFileDialog, QComboBox, QDialog, QFrame, QSizePolicy, QStyle, QStyleOptionFrame, QStylePainter,
 )
 from .recipe_editor import RecipeEditorDialog
@@ -331,6 +331,18 @@ class PipelineSettings(RecipeSettingsPanel):
             self.inference_device.activated.connect(lambda _: self.edit_field(
                 'execution', 'inference_device', self.inference_device.currentText().split()[0]))
             box.addWidget(self.inference_device)
+        if stage == 'simulation_evaluation':
+            self.sim_mode = QComboBox()
+            self.sim_mode.addItems(['일반 Sim 평가', '전문가 교정 수집'])
+            self.sim_mode.setToolTip('교정 수집은 MuJoCo 단일 환경에서만 지원합니다. 독립 평가에서 제외됩니다.')
+            self.field_heading('실행 방식', self.sim_mode)
+            box.addWidget(self.sim_mode)
+            self.expert_round = QSpinBox()
+            self.expert_round.setRange(1, 2147483647)
+            self.expert_round.setPrefix('교정 라운드 ')
+            box.addWidget(self.expert_round)
+            self.sim_mode.activated.connect(self.select_sim_mode)
+            self.expert_round.valueChanged.connect(lambda n: self.edit_field('execution', 'expert_round', n))
         self.real_mode = None
         if stage == 'real_evaluation':
             self.strategy = QComboBox()
@@ -385,6 +397,15 @@ class PipelineSettings(RecipeSettingsPanel):
 
     def update(self,fn):
         self.editor.update(fn)
+
+    def select_sim_mode(self, index):
+        if index:
+            self.edit_field('execution', 'expert_round', self.expert_round.value())
+        else:
+            try:
+                self.update(lambda data: data.get('execution', {}).pop('expert_round', None))
+            except (ValueError, AttributeError, yaml.YAMLError) as error:
+                self.error.emit('YAML을 먼저 수정하세요: ' + str(error))
 
     def select_strategy(self, index):
         strategy = self.strategy.itemData(index)
@@ -508,9 +529,22 @@ class PipelineSettings(RecipeSettingsPanel):
             if isinstance(value,str) and field.text()!=value:
                 field.setText(value)
             present = isinstance(value, str) and bool(value.strip())
-            explicit_task = key == 'task_instruction' and key in execution
+            explicit_task = key == 'task_instruction' and (key in execution or 'expert_round' in execution)
             self.field_state(field, 'ready' if present else 'missing' if key in required or explicit_task else 'optional')
             field.setToolTip(value if isinstance(value, str) else '')
+        if self.stage == 'simulation_evaluation':
+            expert = 'expert_round' in execution
+            number = execution.get('expert_round', 1)
+            self.sim_mode.setCurrentIndex(int(expert))
+            self.expert_round.setVisible(expert)
+            valid = type(number) is int and 1 <= number <= self.expert_round.maximum()
+            self.field_state(self.sim_mode, 'ready' if valid else 'missing')
+            if valid and self.expert_round.value() != number:
+                blocked = self.expert_round.blockSignals(True)
+                try:
+                    self.expert_round.setValue(number)
+                finally:
+                    self.expert_round.blockSignals(blocked)
         if self.real_mode is not None:
             strategy = execution.get('strategy', 'episodic')
             self.strategy.setCurrentIndex(self.strategy.findData(strategy))

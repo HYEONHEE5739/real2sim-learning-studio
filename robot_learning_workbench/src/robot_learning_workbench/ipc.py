@@ -275,7 +275,7 @@ def _ack(run_dir,state,command_id,status,*,applied_tick=None,reason=None):
     _append_event(run_dir,state,'command_ack',_plain(receipt))
     return receipt
 
-_COMMANDS={'gripper_approve':{'proposal_sha256','target_raw','supervised','clear','stop_ready'},'cancel':{'reason'},'pause':set(),'resume':set(),'step':{'count'},'mark':{'event','frame'},'skip':{'reason'},'save':set(),'discard':{'reason'}}
+_COMMANDS={'gripper_approve':{'proposal_sha256','target_raw','supervised','clear','stop_ready'},'cancel':{'reason'},'pause':set(),'resume':set(),'step':{'count','tick','target_rad'},'mark':{'event','frame'},'skip':{'reason'},'save':set(),'discard':{'reason'}}
 _SESSION_COMMANDS={'session_snapshot':{'requested_ns','policy'},'session_disconnect':set(),'session_finish':set(),'teleop_stop':set(),
                    'teleop_start':set(),'session_import':{'snapshot_id'},'sim_joint_correction':{'enabled'}}
 _COMMANDS.update(_SESSION_COMMANDS)
@@ -311,6 +311,10 @@ def _command(command):
     if kind == 'policy_approve' and (set(payload) != _COMMANDS[kind] or any(type(value) is not bool for value in payload.values())):
         _fail('PROTOCOL_INVALID', kind, 'Explicit workspace and emergency-stop confirmations required')
     if kind=='step' and (type(payload.get('count')) is not int or not 1<=payload['count']<=1000):_fail('PROTOCOL_INVALID','step.count','expected 1..1000')
+    if kind=='step' and payload.keys() != {'count'}:
+        from .commands import valid_expert_step
+        if not valid_expert_step(command):
+            _fail('PROTOCOL_INVALID','step','교정에는 회차, 환경 0, 현재 tick, 유한한 6축 목표(rad)가 필요합니다.')
     if kind=='mark' and (not isinstance(payload.get('event'),str) or type(payload.get('frame')) is not int or payload['frame']<0):_fail('PROTOCOL_INVALID','mark','event and nonnegative frame required')
     if kind in ('mark','skip','save','discard') and not command.get('episode_id'):_fail('PROTOCOL_INVALID','episode_id','explicit target required')
     if 'episode_id' in command:_identifier(command['episode_id'])
@@ -393,6 +397,11 @@ def _poll_commands(root,state,stage,*,plan=None):
         state['seen_commands'].add(cid);state['command_seq']=row['seq']
         reason=None
         if command['kind'] not in allowed:reason='command unsupported by this stage'
+        if command['kind'] == 'step':
+            opts = getattr(plan, 'effective_settings', {}).get('execution', {})
+            expert = stage == 'simulation_evaluation' and 'expert_round' in opts
+            if expert != ('target_rad' in command['payload']):
+                reason = '전문가 목표는 교정 수집의 한 프레임에만 지정할 수 있습니다.'
         target_context=(state['env_contexts'].get(command.get('env_index'),{}) if 'env_contexts' in state and 'env_index' in command else state['context'])
         for key in ('episode_id','env_index'):
             if key in command and command[key]!=target_context.get(key):reason='command target is not the current Episode/environment'
@@ -460,7 +469,9 @@ def _stage_event(root,state,event):
         env=payload.get('env_index')
         episode=payload.get('episode_id')
         now=time.monotonic()
-        if (env in progress and episode==progress[env]
+        # Publish each manual frame, its policy handoff and the closing count.
+        boundary = payload['progress'].get('expert_paused', False) is not False
+        if (not boundary and env in progress and episode==progress[env]
                 and now-state['last_frame_progress']<_FRAME_PROGRESS_INTERVAL_S):
             # Command validation still sees the current frame.
             from .attempt_progress import observe_frame
@@ -469,7 +480,10 @@ def _stage_event(root,state,event):
             return
         # The status snapshot includes all observed environments. Lifecycle
         # edges (including each new episode or a manual step) stay immediate.
-        progress[env]=episode
+        if boundary:
+            progress.pop(env,None)
+        else:
+            progress[env]=episode
         state['last_frame_progress']=now
     if kind=='episode_committed':
         from .data.publication import EpisodeCommitEvent

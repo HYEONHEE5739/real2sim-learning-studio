@@ -657,6 +657,46 @@ p.close();app.processEvents()
     assert n.file_sha256(n.load_catalog(owner.root).episodes[0].file)==before
 
 
+def test_expert_export_is_explicit_bound_to_source_and_opens_mix_only_on_success(tmp_path):
+    qt('''
+from pathlib import Path
+import sys
+from PyQt6.QtWidgets import QApplication, QFileDialog
+from robot_learning_workbench.ui.jobs import BackendJob
+from robot_learning_workbench.ui.curation import CurationPage
+from robot_learning_workbench.ui.operations import read_only_operation
+app = QApplication([])
+root = Path(sys.argv[1])
+jobs = []
+BackendJob.start = lambda self, op, **args: jobs.append((op, args))
+p = CurationPage("/no/worker",root)
+p.original_source = p.source = str(root/"rollout")
+(root/"rollout").mkdir()
+p.source_identity = p.file_identity(p.source)
+p.source_files = ()
+p.original_identity = {"dataset_id":"r", "metadata_sha256":"a"*64}
+summary = dict(stage="simulation_evaluation",expert_round=2,expert_frames=0)
+p.show()
+p.show_evaluation_summary(summary)
+assert not p.expert_button.isEnabled() and p.eval_toggle.isHidden()
+assert p.promote_button.isHidden() and "성공률" not in p.evaluation_summary.text()
+p.show_evaluation_summary(dict(summary,expert_frames=4))
+assert p.expert_button.isVisible() and p.expert_button.isEnabled()
+QFileDialog.getSaveFileName = lambda *a: (str(root/"round2"), "")
+p.expert_button.click()
+op, args = jobs[-1]
+assert op=="export_expert_corrections" and not read_only_operation(op,args)
+assert args["expected_identity"] == p.original_identity and args["source"] == p.source
+p.finished({"ok":False,"error":{"message":"changed"}})
+assert p.mix_dialog is None
+p.expert_button.click()
+p.finished({"ok":True,"result":{"path":str(root/"round2")}})
+assert p.mix_dialog.sources.item(0,1).text() == str(root/"round2")
+p.show_evaluation_summary(None)
+assert p.expert_button.isHidden()
+''',tmp_path)
+
+
 def test_real_export_controls_only_on_real_eval(tmp_path):
     from test_qt_shell import qt
     qt("""

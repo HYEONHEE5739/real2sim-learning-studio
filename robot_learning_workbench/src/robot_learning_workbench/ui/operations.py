@@ -338,6 +338,13 @@ def execute(request: dict) -> dict:
     if op == 'export_real_eval':
         from ..data.lerobot import export_real_eval_episodes
         return {'path': str(export_real_eval_episodes(**args))}
+    if op == 'export_expert_corrections':
+        from ..data.lerobot import export_expert_corrections
+        from .paths import protected_destination
+        if protected_destination(args['output'], workspace=args['workspace']):
+            raise ValueError('원본과 런타임 밖의 새 Dataset 위치를 선택하세요.')
+        path = export_expert_corrections(args['source'], args['output'], expected_identity=args['expected_identity'])
+        return {'path': str(path)}
     if op == 'manual_eval_label':
         from ..data.real_evaluation import save_manual_label
 

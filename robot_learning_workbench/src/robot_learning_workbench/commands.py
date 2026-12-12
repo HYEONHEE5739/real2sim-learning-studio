@@ -1,8 +1,19 @@
 """Episode-boundary IPC routing/acknowledgements; no physics or device ownership."""
 
 
+def valid_expert_step(command):
+    from sys import float_info
+    payload = command.get('payload', {})
+    q = payload.get('target_rad')
+    return (command.get('episode_id') and command.get('env_index') == 0 and
+            payload.get('count') == 1 and type(payload.get('tick')) is int and payload['tick'] >= 0 and
+            isinstance(q, list) and len(q) == 6 and
+            all(type(x) in (int, float) and -float_info.max <= x <= float_info.max for x in q))
+
+
 def control_commands(rows,state,events,*,tick,episode_id,env_index=0):
     """Execute already claimed IPC commands once at the current control boundary."""
+    paused_at_poll = state.get('paused', False)
     for row in rows:
         if row.get('episode_id',episode_id)!=episode_id or row.get('env_index',env_index)!=env_index:
             events({'kind':'command_ack','payload':{'command_id':row['command_id'],'status':'rejected','reason':'Command targets a previous Episode/environment'}});continue
@@ -12,7 +23,11 @@ def control_commands(rows,state,events,*,tick,episode_id,env_index=0):
             continue
         if kind=='cancel':state['cancelled']=True
         elif kind=='pause':state['paused']=True
-        elif kind=='resume':state['paused']=False
+        elif kind=='resume':
+            if state.get('expert_round') and state['steps']:
+                events({'kind':'command_ack','payload':{'command_id':row['command_id'],'status':'rejected','reason':'교정 적용 중입니다.'}})
+                continue
+            state['paused']=False
         elif kind=='step':
             if state['steps']:
                 # Replayed IDs must keep waiting for the original completion ACK.
@@ -22,6 +37,13 @@ def control_commands(rows,state,events,*,tick,episode_id,env_index=0):
             if state.get('cancelled'):
                 events({'kind':'command_ack','payload':{'command_id':row['command_id'],'status':'rejected','reason':'Run is cancelled'}})
                 continue
+            if state.get('expert_round') or 'target_rad' in payload:
+                if not (state.get('expert_round') and paused_at_poll and state['paused']
+                        and valid_expert_step(row) and payload['tick'] == tick):
+                    events({'kind':'command_ack','payload':{'command_id':row['command_id'],'status':'rejected',
+                            'reason':'교정 대상이 현재 일시정지 프레임과 일치하지 않습니다.'}})
+                    continue
+                state['expert_target'] = payload['target_rad']
             state['steps']=payload['count'];state['paused']=True;state['step_command']=row['command_id']
             continue
         elif kind=='skip':state['skipped']=True

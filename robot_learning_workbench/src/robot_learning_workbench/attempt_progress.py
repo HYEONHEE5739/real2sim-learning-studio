@@ -82,6 +82,7 @@ def observe_frame(state, payload):
     row = book['per_env'].setdefault(index, _environment(index))
     episode_id = payload.get('episode_id')
     paused = row['state'] == 'paused' and row['episode_id'] == episode_id
+    paused = payload.get('progress', {}).get('expert_paused', paused)
     row.update(state='paused' if paused else 'running', episode_id=episode_id, frames=payload['tick'])
 
 

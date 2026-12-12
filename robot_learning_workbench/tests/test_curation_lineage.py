@@ -27,6 +27,16 @@ from types import SimpleNamespace
 
 # Curation
 
+def test_expert_curation_does_not_score_intervened_rollouts():
+    settings = execution('simulation_evaluation')
+    attempts = [dict(status='success', episode_id='evaluation-1', diagnostics={'expert_frames': 3}),
+                dict(status='cancelled', episode_id=None, diagnostics={'expert_frames': 1})]
+    assert c.evaluation_summary(settings, attempts)['success_rate'] == .5
+    report = c.evaluation_summary(dict(settings, expert_round=2), attempts)
+    assert report['expert_round'] == 2 and report['expert_frames'] == 3
+    assert report['success_rate'] is None and report['cancelled'] == 1
+
+
 @pytest.fixture
 def source(tmp_path):
     import torch

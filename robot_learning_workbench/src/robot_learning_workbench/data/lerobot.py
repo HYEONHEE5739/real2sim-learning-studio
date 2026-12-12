@@ -22,7 +22,7 @@ from .control_contract import control_contract
 from .curation import EVALUATION_STAGES, select_split
 from .lineage import (
     _ambiguous_resume_families, _origin_keys, episode_lineage, episode_origin,
-    episode_overlap, require_disjoint_lineage,
+    episode_overlap, require_disjoint_lineage, source_reference,
 )
 from .publication import publication_pending as _publication_pending
 
@@ -460,8 +460,8 @@ def _verified_fragment(ep, origin):
 def _publication_inputs(catalogs, split, *, mix=None):
     if not catalogs:raise DataError('MERGE_INCOMPATIBLE','sources','Empty source list')
     for cat in catalogs:
-        load_catalog(cat.root, expected=cat.identity)
-        if cat.execution.get('stage') in EVALUATION_STAGES:
+        current = load_catalog(cat.root, expected=cat.identity)
+        if any(item.execution.get('stage') in EVALUATION_STAGES for item in (cat, current)):
             raise DataError('EVALUATION_DATASET', 'dataset', 'Evaluation recordings are for review and cannot be converted or merged into training data')
     merged = len(catalogs) > 1
     contracts = [control_contract(cat) for cat in catalogs]
@@ -637,6 +637,20 @@ def plan_mix(spec, candidates):
                 published_frames=sum(hi - lo for row in selected for lo, hi in row['ranges']))
 
 
+def _expert_saturation(ep):
+    """Keep sparse correction diagnostics on the original clock through trims and remixing."""
+    if ep.metadata.get('lineage_stage') != 'expert_corrections':
+        return None
+    events = (ep.metadata.get('saturation') or {}).get('events')
+    if events is None:
+        return None
+    start = ep.metadata.get('official_episode_metadata', {}).get('workbench/source_start', 0) + ep.start
+    size = (ep.stop or ep.num_frames) - ep.start
+    kept = [event for event in events if start <= event['frame'] < start + size]
+    return dict(steps=size, saturated_frames=len(kept), joint_events=sum(sum(e['mask']) for e in kept),
+                events=kept)
+
+
 def _mix_candidates(pairs, catalogs, spec, origins, verified):
     from .quality import episode_quality
     from .validation import recorded_saturation
@@ -662,6 +676,10 @@ def _mix_candidates(pairs, catalogs, spec, origins, verified):
                 if mask is not None and (mask.shape != (stop - start, 6) or not np.isin(mask, [0, 1]).all()):
                     raise DataError('MIX_INVALID', ep.episode_id, 'Invalid recorded saturation mask')
                 row['saturated'] = (mask == 1).any(axis=1).tolist() if mask is not None else None
+            elif recorded := _expert_saturation(ep):
+                first = ep.metadata['official_episode_metadata']['workbench/source_start']
+                saturated = {event['frame'] for event in recorded['events']}
+                row['saturated'] = [first + frame in saturated for frame in range(start, stop)]
             if row.get('saturated') is None:
                 full = replace(ep, start=0, stop=None)
                 summary = recorded_saturation(full)
@@ -676,9 +694,10 @@ def _feedback_ids(catalogs, additional=()):
 
 
 def _feedback_plan(catalogs, additional=(), *, partial=False, pairs=None, origins=None):
-    """Keep explicit feedback global, but bind targeted feedback to its generated rows."""
+    """Keep explicit feedback global and bind derived feedback to selected origins."""
     ids = list(additional)
     targets = {}
+    corrections = {}
     selected = {}
     if pairs is not None:
         for catalog, ep in pairs:
@@ -688,14 +707,20 @@ def _feedback_plan(catalogs, additional=(), *, partial=False, pairs=None, origin
             selected.setdefault(id(catalog), set()).add(source_id)
             if ep.format == 'isaac_hdf5' and (feedback := origin.execution.get('target_feedback')):
                 targets[source_id] = dict(feedback, metadata_sha256=origin.identity.metadata_sha256)
+            if ep.format == 'isaac_hdf5' and ep.metadata.get('lineage_stage') == 'expert_corrections':
+                lineage = origin.execution['training_lineage']
+                corrections[source_id] = dict(metadata_sha256=origin.identity.metadata_sha256,
+                    expert_round=origin.execution['expert_round'], policy_checkpoint_sha256=origin.execution['policy_identity'],
+                    evaluations=lineage['feedback_evaluations'], partial=lineage['feedback_history_status'] != 'recorded')
     for catalog in catalogs:
         if pairs is not None and id(catalog) not in selected:
             continue
         metadata = catalog.metadata or {}
         previous = (metadata.get('mix') or {}).get('plan', {})
-        if previous.get('target_sources') and pairs is not None:
-            targets.update({key: value for key, value in previous['target_sources'].items()
-                            if key in selected[id(catalog)]})
+        if pairs is not None and (previous.get('target_sources') or previous.get('expert_sources')):
+            for kind, collected in (('target_sources', targets), ('expert_sources', corrections)):
+                collected.update({key: value for key, value in previous.get(kind, {}).items()
+                                  if key in selected[id(catalog)]})
             previous = previous.get('shared_feedback', {})
         ids.extend(previous.get('feedback_evaluations', []))
         partial |= previous.get('feedback_history_status') == 'unknown'
@@ -712,9 +737,13 @@ def _feedback_plan(catalogs, additional=(), *, partial=False, pairs=None, origin
         return result
 
     plan = {}
-    if targets:
-        plan.update(target_sources=targets, shared_feedback=summary())
-        for target in targets.values():
+    if targets or corrections:
+        plan['shared_feedback'] = summary()
+        if targets:
+            plan['target_sources'] = targets
+        if corrections:
+            plan['expert_sources'] = corrections
+        for target in (*targets.values(), *corrections.values()):
             ids.extend(target['evaluations'])
             partial |= target['partial']
     plan.update(summary())
@@ -722,7 +751,9 @@ def _feedback_plan(catalogs, additional=(), *, partial=False, pairs=None, origin
 
 
 def _feedback_record(plan):
-    return {'mix': {'plan': plan, 'plan_sha256': digest(plan)}} if plan['feedback_evaluations'] else {}
+    if plan['feedback_evaluations'] or plan.get('expert_sources') or plan.get('feedback_history_status') == 'unknown':
+        return {'mix': {'plan': plan, 'plan_sha256': digest(plan)}}
+    return {}
 
 
 def _mix_input_sha(catalogs, selected, cameras, *, hashes):
@@ -848,6 +879,65 @@ def materialize(source: Catalog|Path|str|Sequence[Catalog|Path|str],output: Path
                                   task=task, checkpoint=checkpoint)
 
 
+def export_expert_corrections(source, output, *, expected_identity):
+    """Project only proven MuJoCo interventions. Raw evaluation publication stays blocked."""
+    from .curation import expert_intervals
+    from .native import _inactive, history
+
+    root = Path(source).resolve()
+    destination = Path(output)
+    target = destination.resolve()
+    if os.path.lexists(destination) or target.is_relative_to(root):
+        raise DataError('OUTPUT_CONFLICT', 'output', '원본과 분리된 새 폴더를 선택하세요.')
+    if not (root / 'run.json').is_file():
+        raise DataError('EXPERT_INVALID', 'source', '종료된 전문가 교정 원본을 선택하세요.')
+    with _inactive(root):
+        catalog = load_catalog(root)
+        if asdict(catalog.identity) != expected_identity:
+            raise DataError('INPUT_CHANGED', 'source', '교정 원본이 변경되었습니다. 다시 선택하세요.')
+        settings = catalog.execution
+        number = settings.get('expert_round')
+        if (catalog.kind != 'native' or settings.get('stage') != 'simulation_evaluation'
+                or settings.get('engine') != 'mujoco' or settings.get('archive_only')
+                or type(number) is not int or number < 1
+                or settings.get('partition') not in (None, 'unpartitioned', 'train')):
+            raise DataError('EXPERT_INVALID', 'source', 'MuJoCo 전문가 교정 원본만 학습용으로 내보낼 수 있습니다.')
+        attempts = {a['episode_id']: a for a in history(root, require_final=True) if a.get('episode_id')}
+        rows = [(catalog, ep) for ep in catalog.episodes if ep.episode_id in attempts]
+        contract = control_contract(catalog)
+        if rows and (not contract or contract.get('command_processing', {}).get('training_target') != 'applied'
+                     or contract['control_hz'] != 30 or set(contract['cameras']) != {'side', 'wrist'}
+                     or any(view['shape'] != [480, 640, 3] for view in contract['cameras'].values())):
+            raise DataError('CONTROL_CONTRACT_INVALID', 'source', '30 Hz Side/Wrist 영상 및 6축 적용 목표가 필요합니다.')
+        hashes = {}
+        seal = _mix_input_sha([catalog], rows, ('side', 'wrist'), hashes=hashes)
+        # Keep the raw catalogue in origins. Only these checked clips get a training projection.
+        execution = dict(stage='learning_dataset', engine='mujoco', recording=settings['recording'],
+                         single_task=settings.get('single_task'), task_objects=list(task_object_ids(settings)))
+        projected = replace(catalog, execution=execution, splits={'train': [ep.episode_id for _, ep in rows]})
+        pairs = []
+        for _, ep in rows:
+            for start, stop, events in expert_intervals(ep, attempts[ep.episode_id], number):
+                lineage = dict(source_reference(catalog, ep), frame_range=[start, stop],
+                               expert_round=number, policy_checkpoint_sha256=settings['policy_identity'])
+                metadata = dict(ep.metadata, source_lineage=lineage, lineage_stage='expert_corrections',
+                                saturation={'events': events})
+                pairs.append((projected, replace(ep, start=start, stop=stop, metadata=metadata)))
+        if not pairs:
+            raise DataError('EXPERT_EMPTY', 'source', '실제 적용이 확인된 전문가 교정 구간이 없습니다.')
+        if not recorded_task(projected, pairs[0][1]):
+            raise DataError('EXPERT_INVALID', 'task_instruction', '교정 수집 시 작업 문장을 입력해야 합니다.')
+
+        def verify():
+            current = load_catalog(root, expected=catalog.identity)
+            if (destination.resolve() != target or destination.is_symlink()
+                    or _mix_input_sha([current], rows, ('side', 'wrist'), hashes=hashes) != seal):
+                raise DataError('INPUT_CHANGED', 'source', '게시 중 교정 원본이나 경로가 변경되었습니다.')
+
+        return _write_materialization([projected], target, pairs, contract, {root: catalog},
+                                      split='train', verify_inputs=verify)
+
+
 def _write_materialization(catalogs, output, pairs, contract, origins, *, verified=(), split=None,
                            feature_map=None, independent=False, task=None, checkpoint=None,
                            mix=None, mix_plan=None, verify_inputs=None):
@@ -926,7 +1016,7 @@ def _write_materialization(catalogs, output, pairs, contract, origins, *, verifi
         verify_inputs()
     ds=create_staging(output,features=features,fps=fps)
     staging = ds.root
-    owned = staging.stat() if mix is not None else None
+    owned = staging.stat() if verify_inputs is not None else None
     try:
         from lerobot.datasets.compute_stats import compute_episode_stats
         from lerobot.datasets.utils import write_info
@@ -944,12 +1034,12 @@ def _write_materialization(catalogs, output, pairs, contract, origins, *, verifi
                     payload={key:read_array(ep,name,group=group) for key,name in mapping.items()}
                     source_time=read_array(ep,'obs/timestamp',group=group).reshape(-1)
                     initial_objects=initial_positions(source_catalog,ep,group=group)
-                    saturation=saturation_for_export(ep,group=group)
+                    saturation=_expert_saturation(ep) or saturation_for_export(ep,group=group)
                 source_frames=np.arange(ep.start,stop)
                 source_ids=np.array([origin['episode_id']]*nframes);dataset_ids=np.array([origin['dataset_id']]*nframes);episode_uids=np.array([origin['uid']]*nframes)
             elif ep.format=='lerobot':
                 initial_objects=initial_positions(source_catalog,ep)
-                saturation=saturation_for_export(ep)
+                saturation=_expert_saturation(ep) or saturation_for_export(ep)
                 original=official[ep.source_root];offset=ep.metadata['dataset_from_index'];data=original.hf_dataset.with_format(None)[offset+ep.start:offset+stop]
                 payload={key:np.asarray(data[name],dtype=features[key]['dtype']) for key,name in mapping.items()}
                 source_frames=np.asarray(data.get('source.frame_index',np.arange(ep.start,stop)),dtype=np.int64)
@@ -996,7 +1086,8 @@ def _write_materialization(catalogs, output, pairs, contract, origins, *, verifi
                                 f'videos/{key}/from_timestamp':first,f'videos/{key}/to_timestamp':last})
                 if index==0:ds.meta.info['features'][key]['info'] = _video_info(target)
             output_id=origin['uid']+':'+origin['episode_id'] if merged else ep.episode_id
-            if mix is not None or (merged and id(ep) in verified):
+            if (mix is not None or (merged and id(ep) in verified)
+                    or (ep.format == 'isaac_hdf5' and ep.metadata.get('lineage_stage') == 'expert_corrections')):
                 output_id = f'{output_id}:{source_frames[0]}-{source_frames[-1]+1}'
             ep_meta.update({'workbench/source_episode_id':output_id,'workbench/source_original_episode_id':str(source_ids[0]),'workbench/source_dataset_id':str(dataset_ids[0]),'workbench/source_episode_uid':str(episode_uids[0]),'workbench/source_engine':origin.get('engine') or '', 'workbench/source_parent_dataset_id':origin.get('parent') or '', 'workbench/source_native_alias':origin.get('native_alias'),'workbench/source_split':_split_name(source_catalog,ep) or '', 'workbench/source_start':int(source_frames[0]),'workbench/source_stop':int(source_frames[-1])+1})
             ep_meta['workbench/initial_objects_json']=json.dumps(initial_objects,allow_nan=False)
@@ -1019,7 +1110,7 @@ def _write_materialization(catalogs, output, pairs, contract, origins, *, verifi
         return publish(ds,output,checkpoint=checkpoint,before_publish=verify_inputs)
     finally:
         ds.finalize()
-        # Only a mix owns disposable staging. Existing conversion/merge diagnostics stay intact.
+        # Preview-bound publications own disposable staging. Ordinary conversion diagnostics stay intact.
         if owned is not None and staging.is_dir() and os.path.samestat(owned, staging.lstat()):
             import shutil
             shutil.rmtree(staging)
