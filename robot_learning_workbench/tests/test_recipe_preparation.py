@@ -242,12 +242,19 @@ output: {directory: new}
     with pytest.raises(r.RecipeError) as error:r.read_recipe(save(tmp_path,text))
     assert error.value.code=='RECIPE_INVALID'
 
+def test_sequential_validation_rejects_large_batch_before_model_loading(tmp_path):
+    data = dict(schema_version=1, stage='offline_validation', inputs={'dataset':'data','policy':'model'},
+                execution={'batch_size':2}, output={'directory':'result'})
+    with pytest.raises(r.RecipeError, match='batch_size=1'):
+        read_recipe(save(tmp_path, yaml.safe_dump(data)))
+
+
 @pytest.mark.parametrize('extra',['functions: {}','objects: {}','engine: mujoco'])
 def test_engine_independent_stage_rejects_irrelevant_sections(tmp_path,extra):
     text='''schema_version: 1
 stage: offline_validation
 inputs: {dataset: data, policy: model}
-execution: {batch_size: 4}
+execution: {batch_size: 1}
 output: {directory: results}
 '''+extra+'\n'
     with pytest.raises(r.RecipeError):r.read_recipe(save(tmp_path,text))
@@ -459,6 +466,32 @@ def test_unregistered_policy_is_rejected_by_official_training_before_output(tmp_
     plan=r.prepare_recipe(r.read_recipe(path))
     with pytest.raises(ValueError)as error:training_command(plan)
     assert error.value.code=='POLICY_UNSUPPORTED' and not (tmp_path/'model').exists()
+
+@pytest.mark.parametrize('mode,active', [('scratch', None), ('finetune', 'policy'), ('resume', 'checkpoint')])
+def test_training_prepare_uses_only_active_model_input(tmp_path, mode, active):
+    data = tmp_path/'official/meta'
+    data.mkdir(parents=True)
+    (data/'info.json').write_text('{}')
+    (tmp_path/'train.json').write_text(json.dumps({'policy':{'type':'act'}, 'resume':mode == 'resume'}))
+    fields = dict(dataset='official', training_config='train.json', policy='missing-initial', checkpoint='missing-step')
+    if active:
+        fields[active] = 'model'
+        (tmp_path/'model').mkdir()
+        (tmp_path/'model/config.json').write_text('{"type":"act"}')
+    spec = dict(schema_version=1, stage='train', execution={'mode':mode}, inputs=fields,
+                input_identities={key:{'sha256':'f'*64} for key in ('policy','checkpoint') if key != active},
+                output={'directory':'new'})
+    path = tmp_path/'train.yaml'
+    path.write_text(yaml.safe_dump(spec))
+    plan = prepare_recipe(read_recipe(path))
+    assert set(plan.resolved_inputs) & {'policy','checkpoint'} == ({active} if active else set())
+    verify_prepared_inputs(plan)
+    assert yaml.safe_load(path.read_bytes()) == spec
+    if active:
+        (tmp_path/'model/config.json').write_text('{"type":"changed"}')
+        with pytest.raises(recipe.RecipeError):
+            verify_prepared_inputs(plan)
+
 
 def test_official_train_config_cannot_override_saved_output(tmp_path):
     data=tmp_path/'official/meta';data.mkdir(parents=True);(data/'info.json').write_text('{}')

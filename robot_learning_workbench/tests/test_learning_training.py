@@ -157,7 +157,21 @@ def test_trainer_requires_batch_check_before_publishing_checkpoint(tmp_path, tra
         assert not result.exists()
 
 
-def test_full_ui_request_reaches_training_command_and_owned_frozen_resume_seals(tmp_path,training_data,monkeypatch):
+@pytest.mark.parametrize('held_out', ['val', 'test'])
+def test_training_rejects_held_out_episodes(tmp_path, training_data, monkeypatch, held_out):
+    from dataclasses import replace
+    from robot_learning_workbench.learning import train
+
+    plan = _plan(tmp_path, _ui_config(training_data, tmp_path / 'scratch'))
+    catalog = native.load_catalog(training_data)
+    held = replace(catalog, splits={held_out: [catalog.episodes[0].episode_id]})
+    monkeypatch.setattr(train, 'load_catalog', lambda path: held)
+    with pytest.raises(native.DataError, match='val/test'):
+        training_command(plan)
+
+
+@pytest.mark.parametrize('leaf', [False, True])
+def test_full_ui_request_reaches_training_command_and_owned_frozen_resume_seals(tmp_path,training_data,monkeypatch,leaf):
     requested=_ui_config(training_data,tmp_path/'scratch')
     scratch_plan=_plan(tmp_path,requested)
     argv,config=training_command(scratch_plan)
@@ -169,7 +183,9 @@ def test_full_ui_request_reaches_training_command_and_owned_frozen_resume_seals(
     seal_checkpoint(checkpoint,dataset=training_data,config=scratch.to_dict(),recipe_sha256='2'*64)
     new=copy.deepcopy(scratch.to_dict());new.update(resume=True,steps=4,output_dir=str(tmp_path/'resumed'))
     resume_dir=tmp_path/'resume-request';resume_dir.mkdir()
-    plan=_plan(resume_dir,new,mode='resume',checkpoint=checkpoint)
+    plan=_plan(resume_dir,new,mode='resume',checkpoint=checkpoint/'pretrained_model' if leaf else checkpoint)
+    assert Path(plan.resolved_inputs['checkpoint']['path']) == checkpoint
+    assert 'training_state/optimizer_state.safetensors' in plan.resolved_inputs['checkpoint']['files']
     args,raw=training_command(plan)
     frozen=freeze_inputs(plan,args,raw)
     config_path=Path(next(arg.split('=',1)[1]for arg in frozen if arg.startswith('--config_path=')))
@@ -216,7 +232,7 @@ def test_finite_checkpoint_integrity_guards_survive_config_resolution(tmp_path,t
         path=checkpoint/'pretrained_model/model.safetensors';path.write_bytes(path.read_bytes()+b'tamper')
         with pytest.raises(native.DataError,match='changed/missing'):checkpoint_record(checkpoint)
 
-@pytest.mark.parametrize('change',['architecture','optimizer','seed','batch','dataset','path'])
+@pytest.mark.parametrize('change',['architecture','optimizer','policy_lr','seed','batch','dataset','path'])
 def test_resume_rejects_real_semantic_changes_before_freezing(tmp_path,training_data,monkeypatch,change):
     requested=_ui_config(training_data,tmp_path/'scratch')
     resolved=_official_validate(requested,tmp_path/'input/train_config.json',monkeypatch)
@@ -225,6 +241,7 @@ def test_resume_rejects_real_semantic_changes_before_freezing(tmp_path,training_
     new=copy.deepcopy(requested);new.update(resume=True,steps=4,output_dir=str(tmp_path/'resumed'))
     if change=='architecture':new['policy']['dim_model']+=8
     elif change=='optimizer':new['optimizer']=resolved.to_dict()['optimizer'];new['optimizer']['lr']*=2
+    elif change=='policy_lr':new['policy']['optimizer_lr']*=2
     elif change=='seed':new['seed']+=1
     elif change=='batch':new['batch_size']+=1
     elif change=='dataset':new['dataset']['repo_id']='other/dataset'
@@ -255,6 +272,61 @@ def test_finetune_official_defaults_and_legacy_checkpoint_read_compatibility(tmp
     new=copy.deepcopy(requested);new.update(resume=True,steps=4,output_dir=str(tmp_path/'resume-legacy'))
     argv,_=training_command(_plan(tmp_path,new,mode='resume',checkpoint=checkpoint))
     assert '--resume=true'in argv
+
+    # Continuing the fine-tune reads its own closed weights and optimizer.
+    checkpoint.rename(tmp_path / 'moved-original')
+    continued = dict(raw, resume=True, steps=4, output_dir=str(tmp_path / 'continued'))
+    plan = _plan(tmp_path, continued, mode='resume', checkpoint=sealed)
+    args, config = training_command(plan)
+    frozen = freeze_inputs(plan, args, config)
+    path = Path(next(arg.split('=', 1)[1] for arg in frozen if arg.startswith('--config_path=')))
+    assert (path.parent / 'model.safetensors').is_file()
+    assert (path.parents[1] / 'training_state/optimizer_state.safetensors').is_file()
+    from robot_learning_workbench.learning.train import validate_config
+    with pytest.raises(native.DataError, match='weights'):
+        validate_config(raw, dataset=training_data, output=tmp_path/'finetune', mode='finetune')
+
+
+def test_act_finetune_resolves_ui_features_and_allows_new_lr(tmp_path, monkeypatch):
+    from lerobot.datasets.utils import dataset_to_policy_features
+    from robot_learning_workbench.data.lerobot import materialize
+    from robot_learning_workbench.learning.train import validate_config
+    from test_dataset_publication import video_source
+
+    dataset = materialize(video_source.__wrapped__(tmp_path), tmp_path / 'official', task='pick')
+    output = tmp_path / 'fine'
+    config = _ui_config(dataset, output)
+    saved = _official_validate(config, tmp_path / 'input/train_config.json', monkeypatch)
+    # Model construction fills the checkpoint from metadata, unlike a blank UI template.
+    features = dataset_to_policy_features(native.read_json(dataset / 'meta/info.json')['features'])
+    saved.policy.output_features = {'action': features.pop('action')}
+    saved.policy.input_features = features
+    folder = _tiny_checkpoint(tmp_path / 'base', saved) / 'pretrained_model'
+    config['policy']['pretrained_path'] = str(folder)
+    config['policy']['optimizer_lr'] *= .5
+    assert not config['policy']['input_features'] and not config['policy']['output_features']
+    _, raw = training_command(_plan(tmp_path, config, mode='finetune', policy=folder))
+    assert raw == config
+    actual = _official_validate(raw, tmp_path / 'next/train_config.json', monkeypatch)
+    assert actual.optimizer.lr == config['policy']['optimizer_lr']
+
+    with pytest.raises(native.DataError, match='optimizer.lr'):
+        validate_config(dict(config, optimizer=saved.to_dict()['optimizer']), dataset=dataset, output=output, mode='finetune')
+    bad = copy.deepcopy(config)
+    bad['policy']['dim_model'] += 8
+    with pytest.raises(native.DataError, match='dim_model'):
+        validate_config(bad, dataset=dataset, output=output, mode='finetune')
+    # An explicit conflict must fail, as must an inferred conflict with the saved model.
+    bad = copy.deepcopy(config)
+    bad['policy']['output_features'] = {'action': {'type': 'ACTION', 'shape': [7]}}
+    with pytest.raises(native.DataError, match='output_features'):
+        validate_config(bad, dataset=dataset, output=output, mode='finetune')
+    incompatible = native.read_json(folder / 'config.json')
+    incompatible['input_features']['observation.state']['shape'] = [7]
+    (folder / 'config.json').write_text(json.dumps(incompatible))
+    with pytest.raises(native.DataError, match='input_features'):
+        validate_config(config, dataset=dataset, output=output, mode='finetune')
+
 
 @pytest.mark.parametrize('step',[0,-1,True,3])
 def test_invalid_or_beyond_target_checkpoint_step_is_not_sealed(tmp_path,training_data,monkeypatch,step):
@@ -491,6 +563,14 @@ def config(output):
 def test_training_plan_is_official_and_refuses_side_effecting_options(tmp_path):
     from robot_learning_workbench.learning.train import validate_config
     cfg=config(tmp_path/'out');validate_config(cfg,dataset=Path(cfg['dataset']['root']),output=tmp_path/'out',mode='scratch')
+    location = dict(dataset=Path(cfg['dataset']['root']), output=tmp_path/'out', mode='scratch')
+    validate_config(dict(cfg, eval_freq=20000), **location)
+    with pytest.raises(ValueError, match='environment'):
+        validate_config(dict(cfg, eval_freq=20000, env={'type':'test'}), **location)
+    implicit = copy.deepcopy(cfg)
+    implicit['policy'].pop('pretrained_backbone_weights')
+    with pytest.raises(ValueError, match='pretrained_backbone_weights'):
+        validate_config(implicit, **location)
     for key,value in [('push_to_hub',True),('pretrained_backbone_weights','ResNet18_Weights.IMAGENET1K_V1'),('type','smolvla')]:
         bad=copy.deepcopy(cfg);bad['policy'][key]=value
         with pytest.raises(ValueError):validate_config(bad,dataset=Path(cfg['dataset']['root']),output=tmp_path/'out',mode='scratch')
@@ -849,6 +929,44 @@ def test_experiment_comparison_requires_matching_scoring_and_keeps_missing_metri
     report = compare_experiments(runs, baseline=runs[0]['path'])
     assert report['runs'][1]['evaluation_use'] == 'feedback_retest'
     assert report['comparisons'][0]['success_rate_delta_pp'] is None
+
+
+    # B used A for feedback. Neither evaluated its own feedback set.
+    runs[0]['conditions']['evaluation_identity'] = evaluation
+    runs[1]['conditions']['evaluation_identity'] = {'dataset_id':'fresh', 'metadata_sha256':'a'*64}
+    runs[2]['conditions']['engine'] = 'mujoco'
+    for baseline, candidate in [(0, 1), (1, 0)]:
+        report = compare_experiments(runs, baseline=runs[baseline]['path'])
+        pair = next(row for row in report['comparisons'] if row['run'] == runs[candidate]['path'])
+        assert pair['incomparable_conditions'] == ['feedback_retest']
+        assert not pair['outcome_comparable'] and pair['success_rate_delta_pp'] is None
+        assert report['runs'][candidate]['outcomes']['success_rate'] == (2+candidate)/4
+    assert report['comparisons'][1]['success_rate_delta_pp'] == 25.
+
+
+def test_compare_reports_preserve_input_seals_and_units(tmp_path, capsys):
+    from robot_learning_workbench.cli import main
+    from robot_learning_workbench.results import seal_result
+
+    a, b = tmp_path/'a', tmp_path/'b'
+    for folder, metrics in [(a, dict(mae=[.5], rmse=[.63], units='unspecified_dataset_units')),
+                            (b, dict(mae_rad=[.2], rmse_rad=[.4], units='rad'))]:
+        folder.mkdir()
+        (folder/'validation.json').write_text(json.dumps(dict(metrics, checkpoint_step=42)))
+    before = [seal_result(folder) for folder in (a,b)]
+    argv = ['compare-runs', str(a), str(b), '--baseline', str(a)]
+    assert main(argv) == 0
+    assert json.loads(capsys.readouterr().out)['runs'][0]['conditions']['checkpoint_step'] == 42
+    alias = tmp_path/'alias'
+    alias.symlink_to(b, target_is_directory=True)
+    for parent in (a, alias, tmp_path/'workbench_runs'):
+        assert main([*argv, '--out', str(parent/'report.md')]) == 2
+        assert not (parent/'report.md').exists()
+    dest = tmp_path/'report.md'
+    assert main([*argv, '--out', str(dest), '--format', 'md']) == 0
+    assert 'MAE [0.5] · RMSE [0.63] (단위 미확인)' in dest.read_text()
+    assert 'MAE [0.2] · RMSE [0.4] (rad)' in dest.read_text()
+    assert [seal_result(folder) for folder in (a,b)] == before
 
 
 @pytest.mark.parametrize('missing_baseline', [False, True])

@@ -184,9 +184,14 @@ def write_experiment_manifest(plan, *, dataset=None, training_config=None, check
                     calibration_profile=calibration, scene_calibration_sha256=contract.get('calibration_sha256'),
                     policy_type=policy_config.get('type'), config_hash=digest(_plain(config)), seed=seed,
                     checkpoint_path=checkpoint_path, previous_checkpoint=previous_checkpoint)
-    dataset_mix = (getattr(dataset, 'metadata', None) or {}).get('mix')
-    if not dataset_mix and plan.stage != 'train':
-        dataset_mix = _training_origin(checkpoint_path, policy_record).get('dataset_mix')
+    # An offline validation set has independent provenance from the checkpoint's training inputs.
+    dataset_mix = ((getattr(dataset, 'metadata', None) or {}).get('mix') if plan.stage == 'train'
+                   else origin.get('dataset_mix'))
+    if plan.stage == 'train' and getattr(dataset, 'metadata', None):
+        from ..data.lerobot import _feedback_ids
+        feedback = _feedback_ids([dataset])
+        if feedback:
+            dataset_mix = {**(dataset_mix or {}), 'plan': {'feedback_evaluations': feedback}}
     if dataset_mix:
         manifest['dataset_mix'] = {'plan_sha256': dataset_mix.get('plan_sha256'),
                                    'recipe': dataset_mix.get('recipe'),
@@ -230,6 +235,13 @@ def read_experiment_run(path):
         return doc
 
     manifest = read('experiment_manifest.json')
+    mix = manifest.get('dataset_mix')
+    if mix is not None:
+        feedback = mix.get('feedback_evaluations', []) if isinstance(mix, dict) else None
+        if not isinstance(feedback, list) or any(
+                not isinstance(row, dict) or not isinstance(row.get('dataset_id'), str) or not row['dataset_id']
+                for row in feedback):
+            raise ValueError(f'Invalid feedback evaluation history in {root}')
     rollouts = read('evaluation-summary.json')
     benchmark = read('inference_benchmark.json')
     validation = read('validation.json')
@@ -252,7 +264,7 @@ def read_experiment_run(path):
                 if (root / 'manual-labels.json').is_file():
                     files['manual-labels.json'] = str(root / 'manual-labels.json')
             files['run.json'] = str(root / 'run.json')
-            outcomes = evaluation_summary(execution, history(root), labels=labels)
+            outcomes = evaluation_summary(execution, history(root, require_final=True), labels=labels, catalog=catalog)
     stage = manifest.get('stage') or execution.get('stage')
     stage = stage or ('simulation_evaluation' if rollouts else 'offline_validation' if validation else 'train' if training else None)
     if stage is None or (manifest.get('stage') and execution.get('stage') and stage != execution['stage']):
@@ -312,8 +324,9 @@ def read_experiment_run(path):
         scene_identity=scene, scene_revision=(scene or {}).get('revision') or manifest.get('scene_revision'),
         policy_type=manifest.get('policy_type') or (outcomes or {}).get('policy_type'),
         checkpoint=checkpoint, checkpoint_sha256=checkpoint_sha, sealed_checkpoints=sealed_checkpoints,
-        checkpoint_step=(outcomes or {}).get('policy_checkpoint_step'), dataset_identity=dataset_identity,
-        mix=manifest.get('dataset_mix'), cameras=manifest.get('policy_cameras'),
+        checkpoint_step=(outcomes or {}).get('policy_checkpoint_step', validation.get('checkpoint_step')),
+        dataset_identity=dataset_identity,
+        mix=mix, cameras=manifest.get('policy_cameras'),
         recipe_sha256=manifest.get('recipe_sha256'), config_hash=manifest.get('config_hash'),
         seed=manifest.get('seed', execution.get('seed')), protocol=protocol,
         evaluation_identity=evaluation_identity),
@@ -404,17 +417,21 @@ def compare_experiments(runs, *, baseline):
             if same_runtime and old['cycle_scope'] and old['cycle_scope'] == new['cycle_scope'] else None,
             peak_vram_delta_mb=diff(old['peak_vram_mb'], new['peak_vram_mb'])
             if same_runtime and old['vram_scope'] and old['vram_scope'] == new['vram_scope'] else None))
+    # A model can have seen the *other* evaluation in this pair. Do not let
+    # an unrelated third model invalidate the comparison.
+    feedback, evaluations = {}, {}
     for row in rows:
+        path = row['path']
         conditions = row['conditions'] or {}
-        evaluation = conditions.get('evaluation_identity')
-        related = [indexed[path]['conditions'].get('mix') for path in row['training_runs']]
-        exposures = [identity for mix in [conditions.get('mix'), *related] if mix
-                     for identity in mix.get('feedback_evaluations', [])]
-        row['evaluation_use'] = ('feedback_retest' if evaluation and
-                                 any(identity['dataset_id'] == evaluation['dataset_id'] for identity in exposures)
-                                 else 'undetermined')
+        evaluation = (conditions.get('evaluation_identity') or {}).get('dataset_id')
+        evaluations[path] = {evaluation} if evaluation else set()
+        related = [indexed[train]['conditions'].get('mix') for train in row['training_runs']]
+        feedback[path] = {identity['dataset_id'] for mix in [conditions.get('mix'), *related] if mix
+                          for identity in mix.get('feedback_evaluations', [])}
+        row['evaluation_use'] = ('feedback_retest' if evaluations[path] & feedback[path] else 'undetermined')
     for comparison in comparisons:
-        if 'feedback_retest' in (first['evaluation_use'], indexed[comparison['run']]['evaluation_use']):
+        path = comparison['run']
+        if (evaluations[baseline] | evaluations[path]) & (feedback[baseline] | feedback[path]):
             comparison['incomparable_conditions'].append('feedback_retest')
             comparison['outcome_comparable'] = False
             comparison['success_rate_delta_pp'] = None
@@ -487,7 +504,11 @@ def render_comparison_markdown(report):
             lines.append('- 데이터 환류에 사용한 평가 세트를 다시 평가한 결과')
         if run['offline_validation']:
             result = run['offline_validation']
-            lines.append(f"- Offline Validation MAE {result.get('mae_rad')} · RMSE {result.get('rmse_rad')} rad")
+            units = result.get('units') or ('rad' if 'mae_rad' in result else 'unspecified_dataset_units')
+            suffix = '_rad' if units == 'rad' else ''
+            unit_label = '단위 미확인' if units == 'unspecified_dataset_units' else units
+            lines.append(f"- Offline Validation MAE {display(result.get('mae'+suffix))} · "
+                         f"RMSE {display(result.get('rmse'+suffix))} ({unit_label})")
         lines.append(f"- 저장 근거 {', '.join(run['evidence']) or '미기록'}")
         lines.append('')
     return '\n'.join(lines)

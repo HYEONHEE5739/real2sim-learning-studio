@@ -290,6 +290,12 @@ dialog.save();saved=json.loads(new.read_text())
 assert all(saved[k]==v for k,v in cfg.items())and json.loads(old.read_text())==cfg
 assert saved['dataset']['root']==str(root/'dataset')and saved['output_dir']==p.editor.data()['output']['directory']and saved['resume']is False
 assert p.editor.data()['inputs']['training_config']==str(new)and p.editor.dirty
+new=root/'scratch.json'
+cfg['policy']['pretrained_path']=str(root/'previous')
+dialog.text.setPlainText(json.dumps(cfg))
+dialog.save()
+assert 'pretrained_path' not in json.loads(new.read_text())['policy']
+assert 'pretrained_path' not in json.loads(old.read_text())['policy']
 dialog.reject();p.timer.stop();p.close()
 ''',tmp_path)
 
@@ -925,11 +931,18 @@ from robot_learning_workbench.ui.workflow import WorkflowPage
 
 app=QApplication([]);root=Path(sys.argv[1]);page=WorkflowPage('train','/no/worker','modules');page.timer.stop()
 for name,text in [('old','step:200 loss:0.05\\nstep:400 loss:0.02\\n'),('new','step:200 loss:6.29\\n')]:
+    from robot_learning_workbench.run import output_reservation_path
     output=root/name
+    output.mkdir()
+    run=root/(name+'-run')
+    run.mkdir()
+    owner=dict(run_id=run.name, request_id=name, output_generation=run.name, status='running', phase='running')
+    (run/'run.json').write_text(json.dumps(owner))
+    output_reservation_path(output).write_text(json.dumps(owner))
     output.with_suffix('.official.log').write_text(text)
     output.with_suffix('.training-intent.json').write_text(json.dumps({'config': {'log_freq': 200}}))
     page.operation='start'
-    page.job_finished({'ok': True, 'result': {'run_dir': str(root/(name+'-run')), 'output_path': str(output)}})
+    page.job_finished({'ok': True, 'result': dict(owner, run_dir=str(run), output_path=str(output))})
     page.show_loss()
     expected=([0.05,0.02] if name=='old' else [6.29])
     assert [point['loss'] for point in page.loss_chart.points]==expected

@@ -12,6 +12,36 @@ from .experiment import write_experiment_manifest
 from .policy import checkpoint_record,seal_checkpoint,_training_config,_resolved_request,_resume_config_matches,register_policy_type
 
 
+def _validate_finetune(config: dict) -> None:
+    policy = config['policy']
+    if not policy.get('pretrained_path'):
+        raise DataError('TRAIN_CONFIG_INVALID', 'weights', 'Fine-tuning needs explicit local pretrained_path')
+    folder = Path(policy['pretrained_path'])
+    if not (folder / 'model.safetensors').is_file():
+        raise DataError('TRAIN_CONFIG_INVALID', 'weights', 'Local pretrained Policy weights required')
+    saved = read_json(folder / 'config.json')
+    if saved.get('type') != policy['type']:
+        raise DataError('TRAIN_CONFIG_INVALID', 'policy.type', 'Fine-tune Policy type differs from pretrained config')
+
+    # LeRobot fills empty feature maps from this run's dataset before saving a
+    # model. Never fill them from the checkpoint being checked against it.
+    infer = any(saved.get(key) and not policy.get(key) for key in ('input_features', 'output_features'))
+    parsed = _training_config(config, validate=False, features=infer)
+    requested = parsed['policy']
+    previous = _training_config({**config, 'policy': saved}, validate=False)['policy']
+    adjustable = {'device', 'use_amp', 'push_to_hub', 'repo_id', 'private', 'tags', 'license',
+                  'pretrained_path', 'pretrained_backbone_weights', 'load_vlm_weights'}
+    if policy['type'] == 'act' and config.get('use_policy_training_preset', True):
+        # An exported train_config can still contain the previous resolved
+        # optimizer. The preset would overwrite it and sealing would fail late.
+        if parsed.get('optimizer') is not None and parsed['optimizer'].get('lr') != requested['optimizer_lr']:
+            raise DataError('TRAIN_CONFIG_INVALID', 'optimizer.lr', 'Match policy.optimizer_lr or use a null optimizer for the ACT preset')
+        adjustable.add('optimizer_lr')
+    for key in sorted(requested.keys() - adjustable):
+        if previous.get(key) != requested[key]:
+            raise DataError('TRAIN_CONFIG_INVALID', f'policy.{key}', 'Fine-tune architecture/features must match pretrained config')
+
+
 def validate_config(config: dict,*,dataset: Path,output: Path,mode: str) -> None:
     _pinned();p=config.get('policy',{});d=config.get('dataset',{})
     if not isinstance(p,dict) or not isinstance(p.get('type'),str):raise DataError('TRAIN_CONFIG_INVALID','policy','Explicit official Policy configuration required')
@@ -35,13 +65,13 @@ def validate_config(config: dict,*,dataset: Path,output: Path,mode: str) -> None
     if p.get('push_to_hub',True) or config.get('wandb',{}).get('enable',False):raise DataError('TRAIN_CONFIG_INVALID','external','Hub and WandB disabled in this runner')
     if p.get('pretrained_backbone_weights') is not None:raise DataError('TRAIN_CONFIG_INVALID','weights','Use provisioned local pretrained Policy; no implicit backbone download')
     if mode=='scratch' and p.get('pretrained_path'):raise DataError('TRAIN_CONFIG_INVALID','weights','Scratch must not load Policy pretrained_path; select finetune')
-    if mode=='finetune' and not p.get('pretrained_path'):raise DataError('TRAIN_CONFIG_INVALID','weights','Fine-tuning needs explicit local pretrained_path')
-    if p.get('pretrained_path') and not (Path(p['pretrained_path'])/'model.safetensors').is_file():raise DataError('TRAIN_CONFIG_INVALID','weights','Local pretrained Policy weights required')
+    # On Resume the official parser replaces the historical base model with
+    # the closed checkpoint verified by training_command and freeze_inputs.
     if mode=='finetune':
-        saved=read_json(Path(p['pretrained_path'])/'config.json')
-        adjustable={'device','use_amp','push_to_hub','repo_id','private','tags','license','pretrained_path','pretrained_backbone_weights','load_vlm_weights'}
-        if any(k not in adjustable and saved.get(k)!=v for k,v in p.items()):raise DataError('TRAIN_CONFIG_INVALID','policy.type/config','Fine-tune architecture/features must match pretrained config')
-    if config.get('env') is not None or config.get('eval_freq',0)!=0:raise DataError('TRAIN_CONFIG_INVALID','evaluation','No automatic physical/evaluation environment')
+        _validate_finetune(config)
+    if config.get('env') is not None:raise DataError('TRAIN_CONFIG_INVALID','evaluation','No automatic physical/evaluation environment')
+    if type(config.get('eval_freq', 0)) is not int or config.get('eval_freq', 0) < 0:
+        raise DataError('TRAIN_CONFIG_INVALID', 'eval_freq', 'Nonnegative evaluation frequency required')
     if bool(config.get('resume',False))!=(mode=='resume'):raise DataError('TRAIN_CONFIG_INVALID','resume','Recipe and official config differ')
     if any(type(config.get(k)) is not int or config[k]<1 for k in ('steps','batch_size','save_freq','log_freq')):raise DataError('TRAIN_CONFIG_INVALID','steps','Explicit positive steps/batch/save/log required')
     if not config.get('save_checkpoint',True):raise DataError('TRAIN_CONFIG_INVALID','save_checkpoint','Closed checkpoints required')
@@ -49,13 +79,20 @@ def validate_config(config: dict,*,dataset: Path,output: Path,mode: str) -> None
     from lerobot.configs.policies import PreTrainedConfig
     from lerobot.policies import factory
     if p.get('type') not in PreTrainedConfig.get_known_choices():raise DataError('POLICY_UNSUPPORTED','policy','Policy is not registered in installed LeRobot')
+    if 'pretrained_backbone_weights' not in p:
+        # An omitted ACT field resolves to ImageNet weights in the pinned release.
+        if _training_config(config, validate=False)['policy'].get('pretrained_backbone_weights') is not None:
+            raise DataError('TRAIN_CONFIG_INVALID', 'weights', 'Set policy.pretrained_backbone_weights to null to avoid an implicit download')
 
 
 def training_command(plan) -> tuple[list[str],dict]:
     from ..recipe import _plain,policy_model_path
     config=_plain(plan.input_documents['training_config']);dataset=Path(plan.resolved_inputs['dataset']['path']);mode=plan.effective_settings['execution']['mode']
     validate_config(config,dataset=dataset,output=plan.output_path,mode=mode)
-    control_contract(load_catalog(dataset))  # Known IO must validate; external official data may have no Workbench provenance.
+    catalog = load_catalog(dataset)
+    if any((catalog.splits or {}).get(role) for role in ('val', 'test')):
+        raise DataError('TRAIN_CONFIG_INVALID', 'dataset', 'val/test 회차가 포함되어 있습니다. train 분할만 발행해 주세요.')
+    control_contract(catalog)  # Known IO must validate; external official data may have no Workbench provenance.
     if mode=='finetune':
         if 'policy' not in plan.resolved_inputs:raise DataError('TRAIN_CONFIG_INVALID','policy','Recipe must pin local fine-tune Policy')
         folder=policy_model_path(plan.resolved_inputs['policy']['path'])
@@ -67,7 +104,7 @@ def training_command(plan) -> tuple[list[str],dict]:
     if mode=='resume':
         if 'checkpoint' not in plan.resolved_inputs:raise DataError('RESUME_INCOMPATIBLE','checkpoint','Explicit closed local checkpoint required')
         root=Path(plan.resolved_inputs['checkpoint']['path']);record=checkpoint_record(root)
-        if record['dataset_identity']!=vars(load_catalog(dataset).identity):raise DataError('RESUME_INCOMPATIBLE','dataset','Dataset identity differs from checkpoint')
+        if record['dataset_identity']!=vars(catalog.identity):raise DataError('RESUME_INCOMPATIBLE','dataset','Dataset identity differs from checkpoint')
         if config['policy']['type']=='smolvla':
             from .smol_compat import matches_identity
             if not matches_identity(record.get('smol_compatibility')):raise DataError('RESUME_INCOMPATIBLE','smol_compatibility','Pinned loss patch identity differs or missing')

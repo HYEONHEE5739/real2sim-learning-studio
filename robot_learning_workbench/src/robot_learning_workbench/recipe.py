@@ -76,6 +76,7 @@ class RecipeSpec:
     input_identities:Mapping=None
 
 
+TRAIN_MODEL_INPUT = MappingProxyType({'scratch': None, 'finetune': 'policy', 'resume': 'checkpoint'})
 RESULT_INPUTS = frozenset({'policy', 'dataset', 'datasets', 'resume_dataset', 'source_dataset',
                            'checkpoint', 'artifact', 'append_dataset'})
 
@@ -212,7 +213,7 @@ STAGE_SPECS = MappingProxyType({
     ),
     'train': StageSpec(
         'learning.train.train', {'dataset', 'training_config'}, {'mode'},
-        optional_inputs={'policy', 'checkpoint'}, modes=('scratch', 'finetune', 'resume'),
+        optional_inputs={'policy', 'checkpoint'}, modes=tuple(TRAIN_MODEL_INPUT),
         dataset_format='official',
     ),
     'offline_validation': StageSpec(
@@ -325,6 +326,8 @@ def _validate(data,path):
                 _fail(where,'expected cpu, mps, cuda or cuda:<index>',path)
         elif key in ('episodes','target_successes','max_attempts','env_num','num_envs','num_episodes','batch_size','max_batches','max_episode_steps','max_frames','max_gripper_delta_raw'):
             if type(value) is not int or value<1:_fail(where,'positive integer required',path)
+            if stage == 'offline_validation' and key == 'batch_size' and value != 1:
+                _fail(where,'Sequential Policy action queue validation requires batch_size=1',path)
         elif key=='repo_type':
             if value not in ('dataset','model'):_fail(where,'dataset or model required',path)
         elif key=='parent_commit':
@@ -656,6 +659,7 @@ def prepare_recipe(doc,*,scene=None,tasks=None,inputs=None):
     if spec.stage=='train':
         config=documents['training_config']
         if bool(config.get('resume',False))!=(spec.execution['mode']=='resume'):_fail('inputs.training_config.resume','differs from saved mode',doc.path,code='INPUT_CONFLICT')
+        if spec.execution['mode']=='finetune' and 'policy' not in resolved:_fail('inputs.policy','Fine-tuning requires an explicit local Policy',doc.path)
         if spec.execution['mode']=='resume' and 'checkpoint' not in resolved:_fail('inputs.checkpoint','explicit closed local checkpoint required',doc.path,code='RESUME_INCOMPATIBLE')
         if config.get('output_dir') is not None:
             declared=config['output_dir']

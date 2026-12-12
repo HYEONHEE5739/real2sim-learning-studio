@@ -65,6 +65,8 @@ class TrainingJsonDialog(QDialog):
                 from ..recipe import policy_model_path
                 if not inputs.get('policy'):raise ValueError('finetune에는 YAML의 inputs.policy가 필요합니다.')
                 data['policy']['pretrained_path']=str(policy_model_path(base/inputs['policy']))
+            elif mode=='scratch':
+                data['policy'].pop('pretrained_path', None)
             path,_=QFileDialog.getSaveFileName(self,'공식 JSON 새 파일로 저장',str(self.page.workspace/'scripts/train/training.json'),'JSON (*.json)')
             if not path:return
             target=Path(path).resolve()

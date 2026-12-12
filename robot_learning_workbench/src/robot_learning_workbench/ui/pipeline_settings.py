@@ -14,7 +14,7 @@ from .jobs import BackendJob
 from .view import update_scene_revisions
 from .theme import RECIPE_PANEL_STYLE
 from ..recipe_editing import declared_scene_selection
-from ..recipe import STAGE_SPECS, policy_model_path
+from ..recipe import STAGE_SPECS, TRAIN_MODEL_INPUT, policy_model_path
 from ..recipe_inputs import bind_result_inputs
 
 
@@ -37,11 +37,11 @@ LABELS={'dataset':'입력 Dataset','training_config':'공식 Training JSON','pol
 _STATE_TEXT = {'missing': '● 미선택', 'ready': '✓', 'optional': '○ 선택'}
 
 _TRAIN_MODES = {
-    'scratch': ('처음부터 학습', None,
+    'scratch': ('처음부터 학습',
                 '두 체크포인트 칸을 비워 두세요. 새 정책 학습을 0스텝에서 시작합니다.'),
-    'finetune': ('가중치로 새 학습', 'policy',
+    'finetune': ('가중치로 새 학습',
                  '초기 가중치를 선택하세요. 새 데이터로 학습할 수 있고 스텝은 0부터 셉니다.'),
-    'resume': ('학습 이어가기', 'checkpoint',
+    'resume': ('학습 이어가기',
                '같은 데이터로 이어갈 체크포인트를 선택하세요. 학습 상태와 스텝을 복원합니다. '
                '4만에서 1만 스텝 더 학습하려면 JSON의 steps를 50000으로 설정하세요.'),
 }
@@ -438,7 +438,8 @@ class PipelineSettings(RecipeSettingsPanel):
         if index < 0:
             self.train_help.setText('학습 방식을 선택하면 사용할 체크포인트가 표시됩니다.')
             return None, False
-        _, active, guide = _TRAIN_MODES[mode]
+        active = TRAIN_MODEL_INPUT[mode]
+        _, guide = _TRAIN_MODES[mode]
         mismatch = False
         selected = inputs.get(active)
         training = inputs.get('training_config')

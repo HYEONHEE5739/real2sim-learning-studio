@@ -4,13 +4,13 @@ from dataclasses import replace
 from pathlib import Path
 
 from .recipe import (
-    RESULT_INPUTS, STAGE_SPECS, _artifact, _bytes, _fail, _freeze, _json_input, _plain, _sha,
+    RESULT_INPUTS, STAGE_SPECS, TRAIN_MODEL_INPUT, _artifact, _bytes, _fail, _freeze, _json_input, _plain, _sha,
     _resolve, _scene_project_binding, _official_dataset, policy_model_path, result_input_paths,
 )
 
 
 def _policy_root(path):
-    """Only Policy consumers expand a selected model leaf to its Workbench checkpoint."""
+    """Pin a selected Workbench model leaf with its checkpoint and training state."""
     folder = policy_model_path(path)
     if folder.name == 'pretrained_model' and (folder.parent/'workbench-checkpoint.json').is_file():
         return folder.parent
@@ -86,6 +86,9 @@ def bind_result_inputs(data, base, *, selected=None, reselect_append=None):
     inputs = result_input_paths(data)
     pins = {k:v for k,v in data.get('input_identities', {}).items() if k in inputs}
     for key, value in inputs.items():
+        if (selected is None and data['stage'] == 'train' and key in TRAIN_MODEL_INPUT.values()
+                and key != TRAIN_MODEL_INPUT.get(data['execution'].get('mode'))):
+            continue  # Never inspect an inactive saved selection when saving the draft.
         if selected is not None and key not in selected:
             continue
         if selected is None and key in pins and key != 'append_dataset':
@@ -96,7 +99,7 @@ def bind_result_inputs(data, base, *, selected=None, reselect_append=None):
         identities = []
         for value in values:
             path = (base/value).resolve()
-            if key == 'policy':
+            if key in ('policy', 'checkpoint'):
                 path = _policy_root(path)
             try:
                 generation = verify_result_input(path, allow_reused=selected is not None or key in pins)
@@ -181,6 +184,11 @@ def resolve_recipe_inputs(doc, scene, catalog):
         from .engines.isaac.env_cfg import prepare_camera_schema
 
         prepare_camera_schema()  # Before any Package parser opens the first USD Stage.
+    if spec.stage == 'train':
+        # Preserve both selections in the editor. Only the active one is a runtime dependency.
+        active = TRAIN_MODEL_INPUT[spec.execution['mode']]
+        spec = replace(spec, inputs=_freeze({k:v for k,v in spec.inputs.items()
+                                             if k not in TRAIN_MODEL_INPUT.values() or k == active}))
     if stage_spec.scene_binding:
         binding = stage_spec.scene_binding
         if binding == 'source' and 'source_dataset' in spec.inputs:
@@ -212,7 +220,7 @@ def resolve_recipe_inputs(doc, scene, catalog):
                 from real2sim_builder.project import Project
                 project=Project(path);project.require_writable();entry=_artifact(path/'project.yaml');entry['root']=str(path)
                 items.append(_freeze(entry));continue
-            if key=='policy':
+            if key in ('policy', 'checkpoint'):
                 path = _policy_root(path)
             if key=='scene':
                 actual=load_scene(path,expected=scene.identity if scene is not None else None,check_evidence=False);scene=actual

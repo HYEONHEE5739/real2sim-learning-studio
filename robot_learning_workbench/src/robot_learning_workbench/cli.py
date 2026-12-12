@@ -41,8 +41,7 @@ def _inspection_markdown(report):
 
 
 def _inspection_command(args):
-    from .learning.validate import inspection_output
-    from .data.io_primitives import write_atomic_bytes
+    from .data.io_primitives import inspection_output, write_atomic_bytes
 
     inputs = (args.dataset, getattr(args, 'checkpoint', None), getattr(args, 'thresholds', None))
     destination = inspection_output(args.out, *inputs) if args.out else None
@@ -126,14 +125,15 @@ def main(argv=None):
         if args.command == 'compare-runs':
             from .learning.experiment import compare_experiments, read_comparison_run, render_comparison_markdown
 
+            from .data.io_primitives import inspection_output, write_atomic_bytes
+
+            destination = inspection_output(args.out, *args.runs) if args.out else None
             runs = [read_comparison_run(path) for path in args.runs]
             report = compare_experiments(runs, baseline=str(Path(args.baseline).resolve()))
             rendered = (json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + '\n'
                         if args.format == 'json' else render_comparison_markdown(report))
-            if args.out:
-                from .data.io_primitives import write_atomic_bytes
-
-                write_atomic_bytes(args.out, rendered.encode(), exclusive=True)
+            if destination:
+                write_atomic_bytes(destination, rendered.encode(), exclusive=True)
             else:
                 sys.stdout.write(rendered)
             return 0

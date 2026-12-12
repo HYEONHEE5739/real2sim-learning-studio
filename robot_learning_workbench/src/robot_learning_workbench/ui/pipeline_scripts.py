@@ -129,7 +129,7 @@ RECIPE_GUIDES = {
 #
 # inputs.dataset에 LeRobot으로 Export한 검증 Dataset 폴더를,
 # inputs.policy에 평가할 Checkpoint 또는 pretrained_model 폴더를 지정합니다.
-# batch_size는 한 배치의 샘플 수, max_batches는 처리할 최대 배치 수입니다.
+# 정책이 순서대로 한 프레임씩 처리하므로 batch_size는 1로 고정됩니다. max_batches로 검증할 프레임 수를 정합니다.
 # 저장된 샘플에 정책을 실행해 예측 Action과 기록 Action을 비교합니다.
 """,
     'hub_download': """# Hub 다운로드 사용 안내

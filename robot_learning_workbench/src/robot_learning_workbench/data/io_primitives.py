@@ -14,6 +14,20 @@ import numpy as np
 from scene_contract.atomic import sync_directory, write_atomic_bytes
 
 
+def inspection_output(path, *inputs):
+    """Resolve a new report destination before reading inputs or writing results."""
+    original = Path(path).absolute()
+    destination = original.resolve()
+    protected = Path(__file__).resolve().parents[4] / 'workbench_runs'
+    for candidate in (original, destination):
+        if ('workbench_runs' in candidate.parts or candidate.is_relative_to(protected)
+                or any(candidate.is_relative_to(Path(source).resolve()) for source in inputs if source)):
+            raise ValueError('Inspection output must be outside input and workbench_runs directories')
+    if original.exists() or original.is_symlink():
+        raise FileExistsError(original)
+    return destination
+
+
 class DataError(ValueError):
     def __init__(self,code,field,reason,effect='not_started'):
         self.code=code;self.message=f'{field}: {reason}';self.effect=effect

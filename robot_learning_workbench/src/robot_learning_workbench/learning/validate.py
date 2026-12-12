@@ -1,10 +1,12 @@
 """Independent saved Policy inference on validation data; never called by Trainer."""
+from itertools import islice
 from pathlib import Path
 import time,resource
 import numpy as np
 from ..data.native import load_catalog,DatasetIdentity,atomic_json,DataError,read_json
 from ..data.lerobot import control_contract,episode_overlap
-from .policy import inference_device,load_policy,infer,predict
+from ..data.io_primitives import inspection_output
+from .policy import inference_device,load_policy,infer,predict,reset_inference
 
 
 def evaluate(plan,*,events,commands):
@@ -43,13 +45,14 @@ def evaluate(plan,*,events,commands):
     loader=DataLoader(d,batch_size=1,shuffle=False,num_workers=0);errors=[];latencies=[];last=None;cancelled=False
     from .benchmark import InferenceBenchmark
     benchmark = InferenceBenchmark()
-    for index,batch in enumerate(loader):
-        if index>=opts.get('max_batches',len(d)):break
+    for index,batch in enumerate(islice(loader, opts.get('max_batches'))):
         for command in commands():
             if command['kind']=='cancel':cancelled=True;events({'kind':'command_ack','payload':{'command_id':command['command_id'],'status':'completed'}})
         if cancelled:break
         episode=int(batch['episode_index'][0])
-        if episode!=last:policy.reset();last=episode
+        if episode!=last:
+            reset_inference(policy, pre, post)
+            last=episode
         started=time.perf_counter()
         timing = benchmark.frame()
         action = (infer(policy,pre,post,batch,contract=contract,timing=timing) if contract is not None
@@ -68,20 +71,6 @@ def evaluate(plan,*,events,commands):
     plan.output_path.mkdir();atomic_json(plan.output_path/'validation.json',metrics)
     atomic_json(plan.output_path/'inference_benchmark.json', benchmark.summary())
     return StageResult('cancelled' if cancelled else 'completed',(str(plan.output_path/'validation.json'),),0,metrics)
-
-
-def inspection_output(path, *inputs):
-    """Resolve a new report destination before reading inputs or writing results."""
-    original = Path(path).absolute()
-    destination = original.resolve()
-    protected = Path(__file__).resolve().parents[4] / 'workbench_runs'
-    for candidate in (original, destination):
-        if ('workbench_runs' in candidate.parts or candidate.is_relative_to(protected)
-                or any(candidate.is_relative_to(Path(source).resolve()) for source in inputs if source)):
-            raise ValueError('Inspection output must be outside input and workbench_runs directories')
-    if original.exists() or original.is_symlink():
-        raise FileExistsError(original)
-    return destination
 
 
 def inspect_dataloader(root, *, checkpoint=None, chunk_size=None, batch_size=4, samples=12,
