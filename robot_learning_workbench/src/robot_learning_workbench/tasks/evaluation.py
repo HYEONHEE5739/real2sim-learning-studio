@@ -24,7 +24,7 @@ def evaluation_result(*,placed,grasp,steps,limit):
 def evaluation_execution(plan,execution,record):
     from ..recipe import _plain
     from ..learning.policy import inference_device
-    steps=max(1,int(np.ceil(plan.effective_settings['execution'].get('timeout_s',10)*30)))
+    steps = report_limit(plan)
     execution.update(seed=plan.effective_settings['execution']['seed'],policy_identity=digest(record),policy_checkpoint_step=record['step'],policy_files=record['files'],policy_training_dataset=record.get('dataset_identity'),
         evaluation_contract=digest({'bindings':_plain(plan.function_bindings),'max_steps':steps,'control_policy':'position_saturation_inward_v1','policy_device':inference_device(plan),'task_instruction':plan.effective_settings['execution'].get('task_instruction')}),
         episodes=plan.effective_settings['execution']['episodes'],max_steps=steps,rng_policy='evaluation_seed_entropy_placement_v1')
@@ -67,7 +67,14 @@ def post_evaluation(plan,row,trackers,signals,state,initial_positions,report,com
 
 
 
-def report_limit(plan):return max(1,int(np.ceil(plan.effective_settings['execution'].get('timeout_s',10)*30)))
+def evaluation_steps(timeout_s):
+    if timeout_s is None:
+        timeout_s = 10
+    return max(1, int(np.ceil(timeout_s * 30)))
+
+
+def report_limit(plan):
+    return evaluation_steps(plan.effective_settings['execution'].get('timeout_s'))
 
 
 def evaluation_provenance(plan):

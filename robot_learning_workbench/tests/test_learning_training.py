@@ -906,6 +906,168 @@ def test_trainer_stops_when_nonfinite_metric_spans_reads(tmp_path,monkeypatch):
     assert sealed==[1000]
 
 
+def _evaluation_run(root, *, task='pick red', real=False, outcomes=('success',),
+                    max_frames=60, timeout_s=10, profile='a', device='cpu'):
+    from robot_learning_workbench.data.real_evaluation import save_manual_label
+    from robot_learning_workbench.learning.experiment import write_experiment_manifest
+    from test_native_dataset import episode, execution
+
+    cfg = execution('real_evaluation' if real else 'simulation_evaluation')
+    options = {'timeout_s': timeout_s, 'inference_device': device}
+    if task is not None:
+        options['task_instruction'] = task
+    bindings = {}
+    correction = None
+    if real:
+        cfg.update(engine='real', mode='execute', single_task=task)
+        options.update(mode='execute', max_frames=max_frames, episodes=len(outcomes))
+        correction = {'enabled': True, 'sha256': profile * 64}
+    else:
+        bindings['success'] = {'name': 'pick_place.success'}
+        options.update(seed=cfg['seed'])
+        cfg.update(source_functions=bindings, placements={}, max_steps=timeout_s * 30,
+                   policy_identity='1' * 64, policy_training_dataset={'dataset_id': 'training', 'metadata_sha256': '2' * 64})
+    with native.NativeRun(root, cfg) as owner:
+        segment = owner.segment('batch')
+        for i, outcome in enumerate(outcomes):
+            eid = f'e{i}'
+            claim = owner.claim_attempt(segment)
+            sample = episode()
+            sample.success = outcome == 'success'
+            segment.write_episode(sample, episode_id=eid)
+            detail = {'task_instruction': task}
+            if real:
+                detail.update(command_sent=True, policy_actions=1, joint_correction=correction)
+            segment.record_attempt(claim, status='unscored' if real else outcome,
+                                   episode_id=eid, diagnostics=detail)
+        segment.commit()
+    if real:
+        for i, outcome in enumerate(outcomes):
+            if outcome:
+                save_manual_label(root, f'e{i}', outcome=outcome, expected_version=i)
+    plan = SimpleNamespace(stage=cfg['stage'], engine=cfg['engine'], output_path=root,
+                           resolved_inputs={}, input_documents={}, scene_identity=cfg['scene_identity'],
+                           effective_settings={'execution': options}, function_bindings=bindings)
+    write_experiment_manifest(plan, correction=correction)
+    return root
+
+
+def test_sim_comparison_preserves_task_instruction(tmp_path):
+    from robot_learning_workbench.learning.experiment import (
+        compare_experiments, read_comparison_run, read_experiment_run, render_comparison_markdown,
+    )
+
+    baseline = _evaluation_run(tmp_path / 'before', outcomes=('failure',))
+    candidate = _evaluation_run(tmp_path / 'other', task='pick blue')
+    control = _evaluation_run(tmp_path / 'same', device='cuda:0')
+    rows = [read_experiment_run(path) for path in (baseline, candidate, control)]
+    report = compare_experiments([*rows, read_comparison_run(tmp_path / 'missing')], baseline=str(baseline))
+    other, same, missing = report['comparisons']
+    assert missing['incomparable_conditions'] == ['run_unavailable']
+    table = render_comparison_markdown(report).split('## 기준 대비 차이')[1].split('## 실행 조건')[0]
+    assert f'| {control} | 100.000 |' in table
+    assert f'| {candidate} | 미측정 |' in table and 'task' in table
+    assert f"| {tmp_path / 'missing'} | 미측정 |" in table and 'run_unavailable' in table
+    assert other['success_rate_delta_pp'] is None and not other['outcome_comparable']
+    assert 'task' in other['incomparable_conditions']
+    assert same['success_rate_delta_pp'] == 100.
+    assert rows[1]['outcomes']['success_rate'] == 1.
+    path = candidate / 'experiment_manifest.json'
+    doc = json.loads(path.read_bytes())
+    doc['evaluation_protocol']['task'] = 'pick red'
+    path.write_text(json.dumps(doc))
+    conflict = compare_experiments([rows[0], read_experiment_run(candidate)], baseline=str(baseline))
+    assert 'task_conflict' in conflict['comparisons'][0]['incomparable_conditions']
+    assert conflict['comparisons'][0]['success_rate_delta_pp'] is None
+    path.unlink()
+    assert read_experiment_run(candidate)['conditions']['protocol']['task'] == 'pick blue'
+    language_free = [read_experiment_run(_evaluation_run(tmp_path / tag, task=None)) for tag in ('x', 'y')]
+    assert compare_experiments(language_free, baseline=str(tmp_path / 'x'))['comparisons'][0]['outcome_comparable']
+
+
+@pytest.mark.parametrize('field,changed', [
+    ('max_frames', {'max_frames': 600}), ('timeout_s', {'timeout_s': 30}),
+    ('calibration', {'profile': 'b'}), (None, {}),
+])
+def test_real_comparison_checks_eval_limits_and_calibration(tmp_path, field, changed):
+    from robot_learning_workbench.learning.experiment import read_experiment_run, compare_experiments
+
+    a = _evaluation_run(tmp_path / 'a', real=True, outcomes=('success', 'other'))
+    b = _evaluation_run(tmp_path / 'b', real=True, outcomes=('success', 'success'), **changed)
+    rows = [read_experiment_run(root) for root in (a, b)]
+    delta = compare_experiments(rows, baseline=str(a))['comparisons'][0]
+    assert [row['outcomes']['success_rate'] for row in rows] == [.5, 1.]
+    if field:
+        assert not delta['outcome_comparable'] and delta['success_rate_delta_pp'] is None
+        assert field in delta['incomparable_conditions']
+    else:
+        assert delta['outcome_comparable'] and delta['success_rate_delta_pp'] == 50.
+        legacy = b / 'experiment_manifest.json'
+        doc = json.loads(legacy.read_bytes())
+        doc['evaluation_protocol'] = {'task': 'pick red', 'mode': 'execute'}
+        legacy.write_text(json.dumps(doc))
+        older = compare_experiments([rows[0], read_experiment_run(b)], baseline=str(a))
+        assert 'max_frames_unknown' in older['comparisons'][0]['incomparable_conditions']
+        assert older['comparisons'][0]['success_rate_delta_pp'] is None
+
+
+def test_real_comparison_requires_scored_episodes(tmp_path):
+    from robot_learning_workbench.learning.experiment import read_experiment_run, compare_experiments
+
+    a = _evaluation_run(tmp_path / 'a', real=True, outcomes=('success', 'other'))
+    b = _evaluation_run(tmp_path / 'b', real=True, outcomes=(None,))
+    c = _evaluation_run(tmp_path / 'c', real=True, outcomes=('success',))
+    rows = [read_experiment_run(root) for root in (a, b, c)]
+    missing, same = compare_experiments(rows, baseline=str(a))['comparisons']
+    assert not missing['outcome_comparable'] and missing['success_rate_delta_pp'] is None
+    assert 'no_scored_episodes' in missing['incomparable_conditions']
+    assert same['success_rate_delta_pp'] == 50.
+
+
+def test_comparison_protocol_distinguishes_missing_limits_and_conflicting_records():
+    from robot_learning_workbench.learning.experiment import evaluation_protocol
+
+    real = {'strategy': 'episodic', 'mode': 'execute', 'timeout_s': None, 'max_frames': 1}
+    active = {'enabled': True, 'sha256': 'a' * 64}
+    manifest = {'evaluation_protocol': real, 'calibration_profile': active}
+    protocol, issues = evaluation_protocol('real_evaluation', manifest, {}, [])
+    assert not issues and protocol['timeout_s'] is None and protocol['calibration'] == 'a' * 64
+    _, issues = evaluation_protocol('real_evaluation', manifest, {'max_frames': True},
+                                    [{'diagnostics': {'joint_correction': {'enabled': False}}}])
+    assert 'max_frames_invalid' in issues and 'calibration_conflict' in issues
+    _, issues = evaluation_protocol('real_evaluation', {'evaluation_protocol': real}, {}, [])
+    assert 'calibration_unknown' in issues
+    legacy = {'task': {'name': 'placed'}, 'success': {'name': 'placed'}, 'timeout_s': None}
+    protocol, issues = evaluation_protocol('simulation_evaluation', {'evaluation_protocol': legacy}, {}, [])
+    assert not issues and protocol['task'] is None and protocol['max_steps'] == 300
+    _, issues = evaluation_protocol('simulation_evaluation', {'evaluation_protocol': {'timeout_s': '3'}}, {}, [])
+    assert 'timeout_s_invalid' in issues
+    base = {'mode': 'execute', 'strategy': 'base', 'duration_s': 8.5}
+    protocol, issues = evaluation_protocol('real_evaluation', {'evaluation_protocol': base}, {},
+                                           [{'diagnostics': {'joint_correction': {'enabled': False}}}])
+    assert not issues and protocol == dict(base, calibration='disabled')
+
+
+def test_native_evaluation_rejects_foreign_manifest_conditions_but_preserves_score(tmp_path):
+    from robot_learning_workbench.learning.experiment import compare_experiments, read_experiment_run
+
+    base = read_experiment_run(_evaluation_run(tmp_path/'base'))
+    root = _evaluation_run(tmp_path/'other')
+    path = root/'experiment_manifest.json'
+    manifest = json.loads(path.read_text())
+    manifest.update(engine='isaaclab', scene_identity={'revision': 'wrong'}, dataset_id='foreign',
+                    checkpoint_sha256='3' * 64, dataset_mix={'feedback_evaluations': [{'dataset_id': 'foreign'}]})
+    path.write_text(json.dumps(manifest))
+    row = read_experiment_run(root)
+    assert row['outcomes']['success_rate'] == 1.
+    assert row['conditions']['checkpoint_sha256'] == '1' * 64
+    assert row['conditions']['dataset_identity']['dataset_id'] == 'training'
+    assert row['conditions']['mix'] is None
+    pair, = compare_experiments([base, row], baseline=base['path'])['comparisons']
+    assert pair['success_rate_delta_pp'] is None
+    assert {'engine_conflict', 'scene_conflict', 'checkpoint_conflict', 'dataset_conflict'} <= set(pair['incomparable_conditions'])
+
+
 def test_experiment_comparison_requires_matching_scoring_and_keeps_missing_metrics(tmp_path):
     from robot_learning_workbench.learning.experiment import compare_experiments, read_experiment_run, render_comparison_markdown
 
@@ -942,6 +1104,232 @@ def test_experiment_comparison_requires_matching_scoring_and_keeps_missing_metri
         assert not pair['outcome_comparable'] and pair['success_rate_delta_pp'] is None
         assert report['runs'][candidate]['outcomes']['success_rate'] == (2+candidate)/4
     assert report['comparisons'][1]['success_rate_delta_pp'] == 25.
+
+
+def _comparison_fixture(root, successes=1, **changes):
+    root.mkdir()
+    manifest = dict(stage='simulation_evaluation', engine='mujoco', scene_revision='scene',
+                    evaluation_protocol={'task': 'pick red', 'layout': 'same'})
+    (root/'experiment_manifest.json').write_text(json.dumps(manifest))
+    summary = dict(attempts=4, successes=successes, failures=1, cancelled=0)
+    (root/'evaluation-summary.json').write_text(json.dumps({**summary, **changes}))
+    return root
+
+
+@pytest.mark.parametrize('key,reason', [('task_instruction', 'task_conflict'), ('success_function', 'success_conflict')])
+def test_legacy_sim_summary_checks_latest_diagnostics(tmp_path, key, reason):
+    from robot_learning_workbench.learning.experiment import compare_experiments, read_experiment_run
+
+    roots = [_comparison_fixture(tmp_path/name, n) for n, name in enumerate(('a', 'b'), 1)]
+    for root in roots:
+        path = root/'experiment_manifest.json'
+        manifest = json.loads(path.read_text())
+        manifest['evaluation_protocol']['success'] = {'name': 'placed'}
+        path.write_text(json.dumps(manifest))
+    path = roots[1]/'evaluation-summary.json'
+    summary = json.loads(path.read_text())
+    summary['latest'] = {'task_instruction': 'pick red', 'success_function': 'placed'}
+    for conflict in (False, True):
+        if conflict:
+            summary['latest'][key] = 'different'
+        path.write_text(json.dumps(summary))
+        rows = [read_experiment_run(root) for root in roots]
+        delta, = compare_experiments(rows, baseline=str(roots[0]))['comparisons']
+        assert rows[1]['outcomes']['success_rate'] == .5
+        assert delta['success_rate_delta_pp'] == (None if conflict else 25.)
+        assert (reason in delta['incomparable_conditions']) == conflict
+
+
+def test_feedback_link_needs_checkpoint_evidence_not_matching_path(tmp_path):
+    from robot_learning_workbench.learning.experiment import compare_experiments, read_experiment_run
+
+    a, b = [_comparison_fixture(tmp_path/name, n) for n, name in enumerate(('a', 'b'), 1)]
+    original, candidate = map(read_experiment_run, (a, b))
+    train = tmp_path/'training'
+    train.mkdir()
+    seen = {'dataset_id': 'evaluation-A', 'metadata_sha256': 'a'*64}
+    original['conditions']['evaluation_identity'] = seen
+    saved = dict(stage='train', dataset_id='data', dataset_metadata_sha256='b'*64,
+                 checkpoint_path=str(train/'checkpoints/100'), checkpoint_sha256='c'*64,
+                 dataset_mix={'feedback_evaluations': [seen]})
+    (train/'experiment_manifest.json').write_text(json.dumps(saved))
+    training = read_experiment_run(train)
+    candidate['conditions'].update(checkpoint=saved['checkpoint_path'],
+                                   dataset_identity=training['conditions']['dataset_identity'])
+    for sha, linked in [(None, False), ('d'*64, False), ('c'*64, True)]:
+        candidate['conditions']['checkpoint_sha256'] = sha
+        report = compare_experiments([original, candidate, training], baseline=str(a))
+        assert report['runs'][1]['training_runs'] == ([str(train)] if linked else [])
+        delta = report['comparisons'][0]
+        assert delta['success_rate_delta_pp'] == (None if linked else 25.)
+        assert ('feedback_retest' in delta['incomparable_conditions']) == linked
+
+
+@pytest.mark.parametrize('benchmark,field', [
+    ({'latency_ms': ['bad']}, 'latency_ms'),
+    ({'latency_ms': {'model_forward': {'p50': 'fast', 'p95': 12}}}, 'model_forward.p50'),
+    ({'latency_ms': {'control_cycle': [2]}}, 'control_cycle'),
+    ({'peak_vram_mb': -1}, 'peak_vram_mb'),
+    ({'peak_vram_mb': float('inf')}, 'inference_benchmark.json'),
+])
+def test_compare_keeps_scores_when_benchmark_is_damaged(tmp_path, capsys, benchmark, field):
+    from robot_learning_workbench.cli import main
+
+    a = _comparison_fixture(tmp_path/'baseline')
+    b = _comparison_fixture(tmp_path/'candidate', 2)
+    c = _comparison_fixture(tmp_path/'other', 3)
+    good = {'latency_ms': {'model_forward': {'p50': 5, 'p95': 7}}}
+    for run, data in ((a, good), (b, benchmark), (c, good)):
+        (run/'inference_benchmark.json').write_text(json.dumps(data))
+    args = ['compare-runs', str(a), str(b), str(c), '--baseline', str(a)]
+    assert main(args) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert [r['success_rate_delta_pp'] for r in report['comparisons']] == [25., 50.]
+    assert report['comparisons'][0]['model_forward_p50_delta_ms'] is None
+    assert report['comparisons'][1]['model_forward_p50_delta_ms'] == 0
+    row = report['runs'][1]
+    assert field in ' '.join(row['warnings'])
+    assert row['performance']['peak_vram_mb'] is None
+    if field == 'model_forward.p50':
+        assert report['comparisons'][0]['model_forward_p95_delta_ms'] == 5
+    assert main([*args, '--format', 'md']) == 0
+    md = capsys.readouterr().out
+    assert field in md and '미측정' in md and '25.000' in md and '50.000' in md
+
+
+@pytest.mark.parametrize('invalid', [
+    dict(successes=4, failures=3), dict(cancelled=3), dict(failures=-1),
+    dict(failures=True), dict(failure_reasons=['drop']),
+    dict(failure_reasons={'drop': 2}), dict(failure_reasons={'drop': -1}),
+])
+def test_compare_isolates_inconsistent_outcomes_including_baseline(tmp_path, capsys, invalid):
+    from robot_learning_workbench.cli import main
+
+    a = _comparison_fixture(tmp_path/'baseline')
+    b = _comparison_fixture(tmp_path/'broken', **invalid)
+    c = _comparison_fixture(tmp_path/'other', 2)
+    for baseline in (a, b):
+        args = ['compare-runs', str(a), str(b), str(c), '--baseline', str(baseline)]
+        assert main(args) == 0
+        report = json.loads(capsys.readouterr().out)
+        assert report['baseline'] == str(baseline)
+        assert report['runs'][1]['availability'] == 'unreadable'
+        assert report['runs'][1]['outcomes'] is None
+        assert report['runs'][2]['outcomes']['success_rate'] == .5
+        assert [r['success_rate_delta_pp'] for r in report['comparisons']] == [
+            None, 25. if baseline == a else None]
+        assert main([*args, '--format', 'md']) == 0
+        md = capsys.readouterr().out
+        assert '실행 결과 읽기 불가' in md and '2 / 4' in md
+
+
+def test_comparison_does_not_bind_training_feedback_to_replaced_seal(tmp_path):
+    from robot_learning_workbench.learning.experiment import read_comparison_run
+
+    train = tmp_path/'training'
+    checkpoint = train/'checkpoints/1'
+    checkpoint.mkdir(parents=True)
+    dataset = {'dataset_id': 'D', 'metadata_sha256': 'a'*64}
+    seal = dict(step=1, complete=True, dataset_identity=dataset, files={'model': '1'*64})
+    candidate = dict(path=str(checkpoint), step=1, sha256=native.digest(seal))
+    (train/'training-result.json').write_text(json.dumps({'checkpoints': [candidate]}))
+    (train/'experiment_manifest.json').write_text(json.dumps(dict(
+        stage='train', checkpoint_path=str(checkpoint), checkpoint_sha256=candidate['sha256'],
+        dataset_id='D', dataset_metadata_sha256='a'*64,
+        dataset_mix={'feedback_evaluations': [{'dataset_id': 'A'}]})))
+    path = checkpoint/'workbench-checkpoint.json'
+    path.write_text(json.dumps(seal))
+    assert read_comparison_run(train)['conditions']['checkpoint_sha256'] == candidate['sha256']
+    path.write_text(json.dumps(dict(seal, files={'model': '2'*64})))
+    assert read_comparison_run(train)['availability'] == 'unreadable'
+    # A legacy path and step are useful display hints but cannot authenticate a different seal.
+    manifest = json.loads((train/'experiment_manifest.json').read_text())
+    del manifest['checkpoint_sha256'], candidate['sha256']
+    (train/'experiment_manifest.json').write_text(json.dumps(manifest))
+    (train/'training-result.json').write_text(json.dumps({'checkpoints': [candidate]}))
+    assert read_comparison_run(train)['conditions']['checkpoint_sha256'] is None
+
+
+def test_compare_handles_invalid_nested_training_and_validation_metrics(tmp_path, capsys):
+    from robot_learning_workbench.cli import main
+
+    good = _comparison_fixture(tmp_path/'valid')
+    invalid = tmp_path/'broken'
+    invalid.mkdir()
+    (invalid/'training-result.json').write_text('{"checkpoints": ["bad"]}')
+    result = tmp_path/'offline'
+    result.mkdir()
+    (result/'validation.json').write_text('{"mae_rad": [0.1], "rmse_rad": [-2]}')
+    args = ['compare-runs', str(good), str(invalid), str(result), '--baseline', str(good)]
+    assert main(args) == 0
+    run, bad, metrics = json.loads(capsys.readouterr().out)['runs']
+    assert run['outcomes']['success_rate'] == .25
+    assert bad['availability'] == 'unreadable'
+    assert metrics['offline_validation']['mae_rad'] == [.1]
+    assert metrics['offline_validation']['rmse_rad'] is None
+    assert 'rmse_rad' in ' '.join(metrics['warnings'])
+    assert main([*args, '--format', 'md']) == 0
+    assert 'MAE [0.1] · RMSE 미측정' in capsys.readouterr().out
+
+
+def test_legacy_training_identity_without_metadata_hash_is_display_only(tmp_path, capsys):
+    from robot_learning_workbench.cli import main
+
+    good = _comparison_fixture(tmp_path/'good')
+    root = tmp_path/'legacy'
+    folder = root/'checkpoints/1'
+    folder.mkdir(parents=True)
+    native.atomic_json(root/'training-result.json', {'checkpoints': [{'path': str(folder), 'step': 1}]})
+    native.atomic_json(folder/'workbench-checkpoint.json', dict(step=1, complete=True, dataset_identity={'dataset_id': 'D'}))
+    args = ['compare-runs', str(good), str(root), '--baseline', str(good)]
+    assert main(args) == 0
+    row = json.loads(capsys.readouterr().out)['runs'][1]
+    assert row['conditions']['dataset_identity'] == {'dataset_id': 'D', 'metadata_sha256': None}
+    assert main([*args, '--format', 'md']) == 0
+    assert '데이터 D · SHA 미기록' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('damage', ['gzip', 'reason'])
+def test_compare_isolates_damaged_native_segment(tmp_path, capsys, damage):
+    from robot_learning_workbench.cli import main
+
+    good = _comparison_fixture(tmp_path/'good')
+    bad = _evaluation_run(tmp_path/'bad', outcomes=('failure', 'failure'))
+    segment = next((bad/'segments').glob('*/segment.json.gz'))
+    if damage == 'gzip':
+        # Reserved DEFLATE block type after an intact gzip header.
+        segment.write_bytes(segment.read_bytes()[:10] + b'\x07' * 10)
+    else:
+        doc = native.read_json(segment)
+        for row, category in zip(doc['attempts'], [123, 'drop'], strict=True):
+            row['diagnostics']['category'] = category
+        native.atomic_json(segment, doc)
+    args = ['compare-runs', str(good), str(bad), '--baseline', str(good)]
+    assert main(args) == 0
+    rows = json.loads(capsys.readouterr().out)['runs']
+    assert rows[0]['outcomes']['success_rate'] == .25
+    assert rows[1]['availability'] == 'unreadable'
+    assert main([*args, '--format', 'md']) == 0
+    assert 'run_unavailable' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('field', ['dataset_id', 'execution'])
+def test_compare_isolates_malformed_native_identity(tmp_path, capsys, field):
+    from robot_learning_workbench.cli import main
+
+    good = _comparison_fixture(tmp_path/'good')
+    broken = _evaluation_run(tmp_path/'broken')
+    path = broken/'run.json'
+    record = json.loads(path.read_text())
+    record[field] = ['bad']
+    path.write_text(json.dumps(record))
+    args = ['compare-runs', str(good), str(broken), '--baseline', str(good)]
+    assert main(args) == 0
+    valid, invalid = json.loads(capsys.readouterr().out)['runs']
+    assert valid['outcomes']['success_rate'] == .25
+    assert invalid['availability'] == 'unreadable'
+    assert main([*args, '--format', 'md']) == 0
+    assert 'run_unavailable' in capsys.readouterr().out
 
 
 def test_compare_reports_preserve_input_seals_and_units(tmp_path, capsys):

@@ -13,6 +13,14 @@ MANUAL_OUTCOMES = ('success', 'grasp_failure', 'drop_failure', 'place_failure', 
 COMMAND_KINDS = {'none': 0, 'initial_hold': 1, 'policy': 2, 'gripper': 3, 'unknown': 4}
 
 
+def rollout_limits(options):
+    """Persist the live worker's actual defaults, including an explicitly uncapped timeout."""
+    if options.get('strategy') == 'base':
+        return {'strategy': 'base', 'duration_s': options['duration_s']}
+    return {'strategy': 'episodic', 'max_frames': options.get('max_frames', 1),
+            'timeout_s': options.get('timeout_s')}
+
+
 def manual_score_eligible(execution, attempt):
     """Older execute attempts may lack a count. Only explicit evidence rules out action."""
     detail = attempt.get('diagnostics', {})
@@ -402,6 +410,7 @@ class RealEvaluationRecording:
                          urdf_sha256=(policy.get('control_contract') or {}).get('robot_model_sha256'),
                          policy_checkpoint=checkpoint, policy_checkpoint_step=policy.get('step'),
                          policy_type=policy_type, mode=report.get('mode'),
+                         **rollout_limits(plan.effective_settings['execution']),
                          recording=dict(units='model_rad', fps=30, joint_order=list(JOINTS), command_kinds=COMMAND_KINDS,
                                         joint_targets_role='policy_preview', timestamp_clock='measured_monotonic_relative'))
         source_status = report['status']

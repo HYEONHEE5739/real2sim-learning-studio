@@ -3,6 +3,8 @@ from dataclasses import asdict
 from hashlib import sha256
 from pathlib import Path
 import subprocess
+import sys
+import zlib
 
 from ..data.native import atomic_json, decode_json, digest, read_json
 
@@ -266,18 +268,217 @@ def write_experiment_manifest(plan, *, dataset=None, training_config=None, check
     if contract.get('cameras'):
         manifest['policy_cameras'] = sorted(contract['cameras'])
     if plan.stage == 'simulation_evaluation':
+        from ..tasks.evaluation import report_limit
+
         bindings = config['functions']
         if bindings.get('success'):
             manifest['evaluation_protocol'] = _plain({
-                'task': execution.get('task_instruction') or bindings['success'],
+                'task': execution.get('task_instruction'),
                 'success': bindings['success'],
                 'placements': {role: binding for role, binding in bindings.items() if role.startswith('objects.')},
-                'timeout_s': execution.get('timeout_s'), 'seed': seed,
+                'timeout_s': execution.get('timeout_s'), 'max_steps': report_limit(plan), 'seed': seed,
             })
-    if plan.stage == 'real_evaluation' and execution.get('task_instruction'):
-        manifest['evaluation_protocol'] = {'task': execution['task_instruction'], 'mode': execution.get('mode')}
+    if plan.stage == 'real_evaluation':
+        from ..data.real_evaluation import rollout_limits
+
+        manifest['evaluation_protocol'] = {'task': execution.get('task_instruction'), 'mode': execution.get('mode'),
+                                           **rollout_limits(execution)}
     atomic_json(plan.output_path / 'experiment_manifest.json', manifest)
     return manifest
+
+
+def evaluation_protocol(stage, manifest, execution, attempts):
+    """Reconcile recorded evaluation conditions without comparing policy or device identities."""
+    from ..data.curation import EVALUATION_STAGES
+
+    if stage not in EVALUATION_STAGES:
+        return None, []
+    saved = manifest.get('evaluation_protocol')
+    protocol = {}
+    issues = set()
+
+    def merge(field, value):
+        valid = True
+        if field in ('max_steps', 'max_frames'):
+            valid = type(value) is int and value > 0
+        elif field in ('duration_s', 'timeout_s'):
+            valid = ((value is None and field == 'timeout_s')
+                     or (type(value) in (int, float) and 0 < value <= sys.float_info.max / 30))
+        elif field in ('mode', 'calibration') or (field == 'task' and value is not None):
+            valid = isinstance(value, str) and bool(value.strip())
+        elif field == 'strategy':
+            valid = value in ('episodic', 'base')
+        elif field == 'success':
+            valid = isinstance(value, (str, dict)) and bool(value)
+        elif field == 'placements':
+            valid = isinstance(value, dict)
+        elif field == 'seed':
+            valid = type(value) is int
+        if not valid:
+            issues.add(field + '_invalid')
+        elif field in protocol and protocol[field] != value:
+            issues.add(field + '_conflict')
+        else:
+            protocol[field] = value
+
+    def calibration(profile):
+        if profile is None:
+            return
+        if not isinstance(profile, dict):
+            issues.add('calibration_invalid')
+        elif profile.get('enabled') is False:
+            merge('calibration', 'disabled')
+        elif profile.get('enabled') is True:
+            merge('calibration', profile.get('sha256'))
+        elif 'enabled' in profile:
+            issues.add('calibration_invalid')
+
+    # Older Sim manifests put the success binding in task when language input was absent.
+    if saved is not None and not isinstance(saved, dict):
+        issues.add('protocol_invalid')
+    else:
+        for key, value in (saved or {}).items():
+            if key == 'task' and isinstance(value, dict) and value == saved.get('success'):
+                continue
+            merge(key, value)
+    for key in ('single_task', 'task_instruction'):
+        if key in execution:
+            merge('task', execution[key])
+    if stage == 'simulation_evaluation':
+        functions = execution.get('source_functions', {})
+        if not isinstance(functions, dict):
+            issues.add('success_invalid')
+        elif 'success' in functions:
+            merge('success', functions['success'])
+    for attempt in attempts:
+        detail = attempt.get('diagnostics', {})
+        if 'task_instruction' in detail:
+            merge('task', detail['task_instruction'])
+        if stage == 'simulation_evaluation' and 'success_function' in detail:
+            binding = protocol.get('success')
+            if isinstance(binding, dict):
+                if binding.get('name') != detail['success_function']:
+                    issues.add('success_conflict')
+            else:
+                merge('success', detail['success_function'])
+        if stage == 'real_evaluation':
+            calibration(detail.get('joint_correction'))
+            if 'execution_mode' in detail:
+                merge('mode', detail['execution_mode'])
+
+    if stage == 'simulation_evaluation':
+        from ..tasks.evaluation import evaluation_steps
+
+        if 'seed' in manifest and manifest['seed'] is not None:
+            merge('seed', manifest['seed'])
+        for key in ('placements', 'max_steps', 'seed'):
+            if key in execution:
+                merge(key, execution[key])
+        # Compare the actual step budget, including the legacy ten-second default.
+        if 'timeout_s' in protocol:
+            merge('max_steps', evaluation_steps(protocol.pop('timeout_s')))
+        if 'success' in protocol:
+            protocol.setdefault('task', None)
+        elif not saved:
+            issues.add('success_unknown')
+    else:
+        calibration(manifest.get('calibration_profile'))
+        for key in ('strategy', 'mode', 'max_frames', 'timeout_s', 'duration_s'):
+            if key in execution:
+                merge(key, execution[key])
+        limits = ('duration_s',) if protocol.get('strategy') == 'base' else ('max_frames', 'timeout_s')
+        for key in ('strategy', 'mode', 'calibration', *limits):
+            if key not in protocol:
+                issues.add(key + '_unknown')
+    return protocol or None, sorted(issues)
+
+
+def _summary_outcomes(summary):
+    """Only legacy Sim runs without a Native ledger use the exported counters."""
+    counts = {}
+    for key in ('attempts', 'successes', 'failures', 'cancelled', 'unscored'):
+        value = summary.get(key)
+        if value is None and key not in ('attempts', 'successes'):
+            continue
+        if type(value) is not int or value < 0:
+            raise ValueError(f'evaluation-summary.json · invalid {key}')
+        counts[key] = value
+    attempts = counts.pop('attempts')
+    reasons = summary.get('failure_reasons')
+    if reasons is not None:
+        if not isinstance(reasons, dict) or any(type(count) is not int or count < 0 for count in reasons.values()):
+            raise ValueError('evaluation-summary.json · invalid failure_reasons')
+        if sum(reasons.values()) > counts.get('failures', attempts - sum(counts.values())):
+            raise ValueError('evaluation-summary.json · failure_reasons exceed failures')
+    # Unresolved attempts need not have a final verdict.
+    if sum(counts.values()) > attempts:
+        raise ValueError('evaluation-summary.json · outcomes exceed attempts')
+    return dict(attempts=attempts, successes=counts['successes'], failures=counts.get('failures'),
+                cancelled=counts.get('cancelled'), failure_reasons=reasons,
+                success_rate=counts['successes'] / attempts if attempts else None)
+
+
+def _measurement(value):
+    return type(value) in (int, float) and 0 <= value <= sys.float_info.max
+
+
+def _comparison_performance(benchmark, warnings):
+    """Keep valid measurements, even if another counter or percentile is malformed."""
+    def field(mapping, key, prefix='', *, kind=None):
+        value = mapping.get(key)
+        if value is None:
+            return None
+        if kind is not None:
+            valid = type(value) is kind and (kind is not int or value >= 0)
+        else:
+            valid = _measurement(value)
+        if not valid:
+            warnings.append(f'inference_benchmark.json · {prefix}{key} 값 오류 · 미측정')
+            return None
+        return value
+
+    latency = field(benchmark, 'latency_ms', kind=dict) or {}
+
+    def distribution(name):
+        values = field(latency, name, 'latency_ms.', kind=dict) or {}
+        return {key: field(values, key, f'latency_ms.{name}.', kind=int if key == 'samples' else None)
+                for key in ('samples', 'p50', 'p95')}
+
+    return dict(model_forward_ms=distribution('model_forward'), control_cycle_ms=distribution('control_cycle'),
+                peak_vram_mb=field(benchmark, 'peak_vram_mb'), vram_scope=field(benchmark, 'vram_scope', kind=str),
+                cycle_scope=field(benchmark, 'cycle_scope', kind=str))
+
+
+def _sealed_checkpoints(root, training, manifest, dataset_identity):
+    """Match completed steps to their recorded seals without loading model weights."""
+    candidates = training.get('checkpoints', [])
+    if not isinstance(candidates, list):
+        raise ValueError('training-result.json · invalid checkpoints')
+    steps = []
+    for candidate in candidates:
+        if not isinstance(candidate, dict) or not isinstance(candidate.get('path'), str):
+            raise ValueError('training-result.json · invalid checkpoint entry')
+        folder = Path(candidate['path']).resolve()
+        path = folder / 'workbench-checkpoint.json'
+        if not folder.is_relative_to(root / 'checkpoints') or not path.is_file():
+            continue
+        seal = read_json(path)
+        if not isinstance(seal, dict) or seal.get('complete') is not True:
+            continue
+        identity = seal.get('dataset_identity')
+        step = seal.get('step')
+        sha = digest(seal)
+        expected = [candidate.get('sha256')]
+        if manifest.get('checkpoint_path') and Path(manifest['checkpoint_path']).resolve() == folder:
+            expected.append(manifest.get('checkpoint_sha256'))
+        if (type(step) is not int or step != candidate.get('step') or not isinstance(identity, dict)
+                or any(value and identity.get(key) != value for key, value in dataset_identity.items())
+                or any(value and value != sha for value in expected)):
+            raise ValueError(f'training-result.json · checkpoint identity mismatch · {path}')
+        # An unpinned legacy step can be displayed, but its path cannot attest
+        # which checkpoint produced the training manifest's feedback history.
+        steps.append(dict(path=str(folder), step=step, dataset_identity=identity, sha256=sha if any(expected) else None))
+    return steps
 
 
 def read_experiment_run(path):
@@ -288,7 +489,7 @@ def read_experiment_run(path):
     root = Path(path).resolve(strict=True)
     if not root.is_dir():
         raise ValueError('Select a saved training or evaluation directory')
-    files = {}
+    files, warnings = {}, []
 
     def read(name):
         if not (root / name).is_file():
@@ -299,6 +500,13 @@ def read_experiment_run(path):
         files[name] = str(root / name)
         return doc
 
+    def measurements(name):
+        try:
+            return read(name)
+        except (OSError, ValueError) as error:
+            warnings.append(f'{name} · 미측정 · {error}')
+            return {}
+
     manifest = read('experiment_manifest.json')
     mix = manifest.get('dataset_mix')
     if mix is not None:
@@ -307,16 +515,26 @@ def read_experiment_run(path):
                 not isinstance(row, dict) or not isinstance(row.get('dataset_id'), str) or not row['dataset_id']
                 for row in feedback):
             raise ValueError(f'Invalid feedback evaluation history in {root}')
-    rollouts = read('evaluation-summary.json')
-    benchmark = read('inference_benchmark.json')
-    validation = read('validation.json')
+    benchmark = measurements('inference_benchmark.json')
+    validation = measurements('validation.json')
+    for key in ('mae', 'rmse', 'mae_rad', 'rmse_rad', 'latency_mean_s', 'peak_rss_mib'):
+        value = validation.get(key)
+        if value is None:
+            continue
+        values = value if isinstance(value, list) and key.startswith(('mae', 'rmse')) else [value]
+        if not values or not all(map(_measurement, values)):
+            warnings.append(f'validation.json · {key} 값 오류 · 미측정')
+            validation[key] = None
     training = read('training-result.json')
     execution = {}
+    attempts = []
+    ledger = None
     evaluation_identity = None
     outcomes = None
-    if not (root / 'run.json').is_file() and any((root / name).exists() for name in ('segments', '.writer.lock', 'provenance.json.gz')):
-        raise FileNotFoundError(f'Native 실행 메타데이터 누락 · {root / "run.json"}')
-    if (root / 'run.json').is_file():
+    record = read('run.json')
+    if 'run.json' in files:
+        if not isinstance(record.get('execution'), dict) or not isinstance(record.get('dataset_id'), str):
+            raise ValueError('run.json · invalid execution or dataset_id')
         catalog = load_catalog(root)
         execution = catalog.execution
         if execution.get('stage') in EVALUATION_STAGES:
@@ -328,31 +546,56 @@ def read_experiment_run(path):
                 labels = read_manual_labels(catalog)['episodes']
                 if (root / 'manual-labels.json').is_file():
                     files['manual-labels.json'] = str(root / 'manual-labels.json')
-            files['run.json'] = str(root / 'run.json')
-            outcomes = evaluation_summary(execution, history(root, require_final=True), labels=labels, catalog=catalog)
+            attempts = history(root, require_final=True)
+            outcomes = evaluation_summary(execution, attempts, labels=labels, catalog=catalog)
+            ledger = 'verified' if record.get('attempt_ledger_version') == 1 else 'legacy_unsealed'
+            if ledger == 'legacy_unsealed':
+                warnings.append('구형 평가 원장 · 게시 기록은 확인했으나 종료 시점의 원장 지문은 없습니다.')
+    elif any((root / name).exists() for name in ('segments', '.writer.lock', 'provenance.json.gz')):
+        raise FileNotFoundError(f'Native 실행 메타데이터 누락 · {root / "run.json"}')
+    # A cached summary cannot override a ledger or resurrect a broken Native run.
+    rollouts = read('evaluation-summary.json') if outcomes is None else {}
     stage = manifest.get('stage') or execution.get('stage')
     stage = stage or ('simulation_evaluation' if rollouts else 'offline_validation' if validation else 'train' if training else None)
     if stage is None or (manifest.get('stage') and execution.get('stage') and stage != execution['stage']):
         raise ValueError(f'No consistent saved experiment evidence in {root}')
+    if rollouts.get('latest') is not None:
+        # Legacy runs may retain the last attempt's diagnostics only in the summary.
+        attempts = [{'diagnostics': rollouts['latest']}]
+    protocol, issues = evaluation_protocol(stage, manifest, execution, attempts)
+
+    def reconcile(key, recorded, declared):
+        if recorded is not None and declared is not None and recorded != declared:
+            issues.append(key + '_conflict')
+        return recorded if recorded is not None else declared
+
+    def engine_name(value):
+        return 'isaac' if value == 'isaaclab' else value
+
+    engine = reconcile('engine', engine_name(execution.get('engine')), engine_name(manifest.get('engine')))
+    scene = reconcile('scene', execution.get('scene_identity'), manifest.get('scene_identity'))
+    checkpoint_sha = reconcile('checkpoint', execution.get('policy_identity'), manifest.get('checkpoint_sha256'))
     training_dataset = execution.get('policy_training_dataset') or {}
-    dataset_identity = dict(dataset_id=manifest.get('dataset_id') or training_dataset.get('dataset_id'),
-                            metadata_sha256=manifest.get('dataset_metadata_sha256') or training_dataset.get('metadata_sha256'))
-    scene = manifest.get('scene_identity') or execution.get('scene_identity')
-    protocol = manifest.get('evaluation_protocol')
-    if stage == 'simulation_evaluation' and execution.get('source_functions', {}).get('success'):
-        protocol = dict(task=execution.get('single_task') or execution['source_functions']['success'],
-                        placements=execution.get('placements'), success=execution['source_functions']['success'],
-                        max_steps=execution.get('max_steps'), seed=execution.get('seed'))
-    if protocol is None and stage == 'real_evaluation' and execution.get('single_task'):
-        protocol = dict(task=execution['single_task'], mode=execution.get('mode'))
+    if not isinstance(training_dataset, dict):
+        raise ValueError('Invalid policy_training_dataset')
+    dataset_identity = dict(
+        dataset_id=reconcile('dataset', training_dataset.get('dataset_id'), manifest.get('dataset_id')),
+        metadata_sha256=reconcile('dataset_metadata', training_dataset.get('metadata_sha256'), manifest.get('dataset_metadata_sha256')))
+    lineage_status = manifest.get('feedback_history_status', 'unknown')
+    if any(key in issues for key in ('checkpoint_conflict', 'dataset_conflict', 'dataset_metadata_conflict')):
+        mix = None
+        lineage_status = 'unknown'
+        warnings.append('평가 기록과 매니페스트의 모델 또는 학습 데이터가 달라 학습 이력을 연결하지 않았습니다.')
+    if scene is not None and not isinstance(scene, dict):
+        raise ValueError(f'Invalid scene identity in {root}')
     if outcomes is None and rollouts:
-        attempts = rollouts.get('attempts')
-        successes = rollouts.get('successes')
-        if type(attempts) is not int or type(successes) is not int or not 0 <= successes <= attempts:
-            raise ValueError(f'Invalid recorded attempt counts in {root}')
-        outcomes = {key: rollouts.get(key) for key in ('attempts', 'successes', 'failures', 'cancelled', 'failure_reasons')}
-        outcomes['success_rate'] = successes / attempts if attempts else None
+        if stage != 'simulation_evaluation':
+            raise ValueError(f'Unexpected simulation summary for {stage}')
+        outcomes = _summary_outcomes(rollouts)
+        ledger = 'summary_only'
     if outcomes is not None:
+        if any(not isinstance(name, str) or not name.strip() for name in outcomes.get('failure_reasons') or {}):
+            raise ValueError('Invalid failure_reasons in evaluation')
         outcomes['denominator'] = ('all_recorded_attempts' if stage == 'simulation_evaluation'
                                    else 'manually_scored_completed_execute_episodes')
         if stage == 'real_evaluation':
@@ -362,44 +605,33 @@ def read_experiment_run(path):
         ):
             outcomes['denominator'] = rollouts['denominator']
     checkpoint = manifest.get('checkpoint_path') or (outcomes or {}).get('policy_checkpoint')
-    checkpoint_sha = manifest.get('checkpoint_sha256') or execution.get('policy_identity')
     sealed_checkpoints = []
     if stage == 'train':
-        for candidate in training.get('checkpoints', []):
-            if not candidate.get('path'):
-                continue
-            folder = Path(candidate['path'])
-            seal_path = folder / 'workbench-checkpoint.json'
-            if not seal_path.is_file() or not folder.resolve().is_relative_to(root / 'checkpoints'):
-                continue
-            seal = read_json(seal_path)
-            if seal.get('complete') is True and seal.get('step') == candidate.get('step'):
-                identity = seal.get('dataset_identity')
-                sealed_checkpoints.append({'path': str(folder.resolve()), 'step': seal['step'],
-                                           'dataset_identity': identity, 'sha256': digest(seal)})
+        sealed_checkpoints = _sealed_checkpoints(root, training, manifest, dataset_identity)
         if sealed_checkpoints:
             latest = max(sealed_checkpoints, key=lambda row: row['step'])
-            if not all(dataset_identity.values()) and latest['dataset_identity']:
-                dataset_identity = latest['dataset_identity']
+            if not all(dataset_identity.values()):
+                dataset_identity = {key: latest['dataset_identity'].get(key) for key in dataset_identity}
             if checkpoint is None or Path(checkpoint).resolve() == Path(latest['path']):
                 checkpoint, checkpoint_sha = latest['path'], latest['sha256']
-    latency = benchmark.get('latency_ms') or {}
-    return dict(path=str(root), stage=stage, evidence=files, conditions=dict(
-        engine=manifest.get('engine') or execution.get('engine'),
+    cameras = manifest.get('policy_cameras')
+    if cameras is not None and (not isinstance(cameras, list) or not all(isinstance(k, str) for k in cameras)):
+        warnings.append('experiment_manifest.json · policy_cameras 형식 오류')
+        cameras = None
+    return dict(path=str(root), stage=stage, evidence=files, warnings=warnings, conditions=dict(
+        engine=engine,
         scene_identity=scene, scene_revision=(scene or {}).get('revision') or manifest.get('scene_revision'),
         policy_type=manifest.get('policy_type') or (outcomes or {}).get('policy_type'),
         checkpoint=checkpoint, checkpoint_sha256=checkpoint_sha, sealed_checkpoints=sealed_checkpoints,
         checkpoint_step=(outcomes or {}).get('policy_checkpoint_step', validation.get('checkpoint_step')),
         dataset_identity=dataset_identity,
-        mix=mix, cameras=manifest.get('policy_cameras'),
+        mix=mix, cameras=cameras, ledger=ledger, protocol_issues=issues,
+        feedback_history_status=lineage_status,
+        input_checkpoint_sha256=manifest.get('input_checkpoint_sha256'),
         recipe_sha256=manifest.get('recipe_sha256'), config_hash=manifest.get('config_hash'),
         seed=manifest.get('seed', execution.get('seed')), protocol=protocol,
         evaluation_identity=evaluation_identity),
-        outcomes=outcomes, performance=dict(
-            model_forward_ms={key: (latency.get('model_forward') or {}).get(key) for key in ('samples', 'p50', 'p95')},
-            control_cycle_ms={key: (latency.get('control_cycle') or {}).get(key) for key in ('samples', 'p50', 'p95')},
-            peak_vram_mb=benchmark.get('peak_vram_mb'), vram_scope=benchmark.get('vram_scope'),
-            cycle_scope=benchmark.get('cycle_scope')),
+        outcomes=outcomes, performance=_comparison_performance(benchmark, warnings),
         offline_validation=validation or None, training=training or None)
 
 
@@ -408,7 +640,7 @@ def read_comparison_run(path):
     root = Path(path).resolve()
     try:
         return read_experiment_run(root)
-    except (OSError, ValueError, KeyError, TypeError) as error:
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, EOFError, zlib.error) as error:
         status = 'missing' if isinstance(error, FileNotFoundError) or getattr(error, 'code', None) == 'DATA_MISSING' else 'unreadable'
         return dict(path=str(root), availability=status,
                     error=f'run · {"실행 결과 누락" if status == "missing" else "실행 결과 읽기 불가"} · {root} · {error}',
@@ -451,11 +683,7 @@ def compare_experiments(runs, *, baseline):
                 for checkpoint in checkpoints:
                     if checkpoint['dataset_identity'] != identity:
                         continue
-                    if conditions['checkpoint_sha256'] and checkpoint['sha256']:
-                        same_checkpoint = checkpoint['sha256'] == conditions['checkpoint_sha256']
-                    else:
-                        same_checkpoint = bool(conditions['checkpoint']) and conditions['checkpoint'] == checkpoint['path']
-                    if same_checkpoint:
+                    if conditions['checkpoint_sha256'] and checkpoint['sha256'] == conditions['checkpoint_sha256']:
                         row['training_runs'].append(train['path'])
                         break
         if row['path'] == baseline or reference is None:
@@ -470,6 +698,20 @@ def compare_experiments(runs, *, baseline):
         ):
             if left is None or right is None or left != right:
                 reasons.append(name)
+        if 'protocol' in reasons:
+            left, right = reference['protocol'] or {}, conditions['protocol'] or {}
+            reasons.extend(key for key in sorted(left.keys() | right.keys()) if left.get(key) != right.get(key))
+        for entry in (reference, conditions):
+            for issue in entry.get('protocol_issues', ()):
+                if issue not in reasons:
+                    reasons.append(issue)
+        if first['stage'] == row['stage']:
+            if row['stage'] == 'real_evaluation' and not all(
+                    score.get('manual', {}).get('scored') for score in (before, after)):
+                reasons.append('no_scored_episodes')
+            if row['stage'] == 'simulation_evaluation' and not all(
+                    score.get('attempts') for score in (before, after)):
+                reasons.append('no_attempts')
         old, new = first['performance'], row['performance']
         same_engine = bool(reference['engine']) and conditions['engine'] == reference['engine']
         same_runtime = same_engine and row['stage'] == first['stage']
@@ -550,6 +792,8 @@ def render_comparison_markdown(report):
         if condition is None:
             lines.append(f"- {run['error']}")
             continue
+        for warning in run.get('warnings', []):
+            lines.append(f'- 경고 · {cell(warning)}')
         identity = condition['dataset_identity']
         lines.append(f"- 데이터 {identity['dataset_id'] or '미기록'} · SHA {identity['metadata_sha256'] or '미기록'}")
         mix = condition.get('mix') or {}
@@ -567,6 +811,8 @@ def render_comparison_markdown(report):
                 lines.append(f"- 미채점 실물 구동 {outcome['manual']['unscored']}")
         if run['evaluation_use'] == 'feedback_retest':
             lines.append('- 데이터 환류에 사용한 평가 세트를 다시 평가한 결과')
+        if condition.get('feedback_history_status') == 'unknown':
+            lines.append('- 과거 평가 데이터의 학습 사용 이력은 일부 또는 전부 미확인입니다.')
         if run['offline_validation']:
             result = run['offline_validation']
             units = result.get('units') or ('rad' if 'mae_rad' in result else 'unspecified_dataset_units')
