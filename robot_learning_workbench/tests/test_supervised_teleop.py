@@ -302,7 +302,7 @@ def test_start_rejects_large_leader_follower_gap_before_any_write(tmp_path):
     control, leader, follower, leader_trace, follower_trace, _ = supervised_session_controller(tmp_path)
     try:
         move_leader_pan(leader, .60)
-        with pytest.raises(Exception, match='Initial Leader/Follower displacement'):
+        with pytest.raises(Exception, match=r'Initial Leader/Follower displacement .*shoulder_pan.*0.35'):
             control.start(command_id='start')
         assert not control.active
         assert not any(entry.startswith('write_') for entry in (*leader_trace, *follower_trace))
@@ -671,6 +671,8 @@ def test_restart_after_activation_failure_returns_new_unknown_stop(tmp_path, mon
         with pytest.raises(DeviceError, match='second activation failed'):
             loop.start('second')
         assert loop.stop() == follower.supervised_stop
+        with pytest.raises(ValueError, match='정지 미확인'):
+            loop.start('third')
     finally:
         leader.close()
         with pytest.raises(DeviceError, match='hold readback lost'):
@@ -1005,3 +1007,45 @@ def test_full_fake_policy_loop_preserves_action_queue_reset_and_applied_readback
 # Names used by fixtures imported from the original sections.
 controller = supervised_session_controller
 supervised_stop_tracking_policy_measure = policy_measure
+
+
+def test_fresh_tick_replaces_one_stale_sample_before_write(tmp_path, monkeypatch):
+    control, leader, follower, _, trace, _ = supervised_session_controller(tmp_path)
+    try:
+        control.start(command_id='start')
+        move_leader_pan(leader, .10)
+        read = control.feedback
+        calls = []
+        def delayed_once():
+            sample, interval, q = read()
+            if not calls:
+                interval['end']['monotonic_ns'] -= 120_000_000
+            calls.append(trace.count('send'))
+            return sample, interval, q
+        monkeypatch.setattr(control, 'feedback', delayed_once)
+        control.tick()
+        assert calls == [0, 0] and trace.count('send') == 1
+        assert control.last_attempt['retried'] and control.active
+    finally:
+        control.stop()
+        leader.close()
+        follower.close()
+
+
+def test_view_loss_stops_unrecorded_control_without_more_writes(tmp_path):
+    control, leader, follower, _, trace, _ = supervised_session_controller(tmp_path)
+    visible = threading.Event()
+    visible.set()
+    def nearest(**kwargs):
+        return {'read_end': {'monotonic_ns': time.monotonic_ns()}} if visible.is_set() else None
+    loop = TeleoperationLoop(control, record=False, cameras={'side': SimpleNamespace(nearest=nearest)})
+    try:
+        loop.start('explicit')
+        visible.clear()
+        loop.thread.join(1.)
+        assert not loop.thread.is_alive() and not control.active
+        assert '시야 미확인' in loop.error and not loop.rows and 'send' not in trace
+    finally:
+        loop.stop()
+        leader.close()
+        follower.close()

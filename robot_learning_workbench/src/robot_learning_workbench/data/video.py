@@ -5,7 +5,6 @@ import threading
 import time
 from fractions import Fraction
 from pathlib import Path
-import av
 import numpy as np
 
 from .io_primitives import parse_fps
@@ -89,6 +88,7 @@ class AsyncVideoWriter:
 
     def _worker(self):
         try:
+            import av
             self.video_path.parent.mkdir(parents=True,exist_ok=True)
             with av.open(str(self.video_path),'w',format='mp4') as container:
                 stream=container.add_stream(self.codec,rate=self.fps,

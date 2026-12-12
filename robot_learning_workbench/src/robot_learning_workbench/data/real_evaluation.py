@@ -136,10 +136,21 @@ class RealEvaluationRecording:
     def __init__(self, plan):
         self.plan = plan
         self.owner = None
+        self.check_ownership = lambda: None
+        self.directory_identity = None
         self.real_to_sim = None
         self.saved = 0
         self.attempt = 1
         self.new_attempt()
+
+    def check_output(self):
+        self.check_ownership()
+        path = self.plan.output_path
+        if self.directory_identity is None:
+            if os.path.lexists(path):
+                raise FileExistsError(f'다른 실행의 출력 경로입니다 · {path}')
+        elif not os.path.samestat(self.directory_identity, path.lstat()):
+            raise RuntimeError(f'평가 출력이 교체되었습니다 · {path}')
 
     def new_attempt(self):
         self.rgb_writers = {}
@@ -299,7 +310,10 @@ class RealEvaluationRecording:
             diagnostics['media_error'] = self.media_error
             report['native_media_error'] = self.media_error
         if self.owner is None:
+            self.check_output()
             self.owner = NativeRun(plan.output_path, execution)
+            self.directory_identity = plan.output_path.lstat()
+        self.check_output()
         owner = self.owner
         public_id = f'real-evaluation-{self.saved + 1}'
         intent = public_id if self.attempt == self.saved + 1 else f'{public_id}-attempt-{self.attempt}'
@@ -365,7 +379,10 @@ def save_real_evaluation(recording, report, filename, *, policy_record=None, man
             if manifest_writer is None:
                 from ..learning.experiment import write_experiment_manifest as manifest_writer
 
-            output.mkdir(parents=True, exist_ok=True)
+            recording.check_output()
+            if recording.directory_identity is None:
+                output.mkdir(parents=True)
+                recording.directory_identity = output.lstat()
             atomic_json(output / filename, report)
             if 'inference_benchmark' in report:
                 atomic_json(output / 'inference_benchmark.json', report['inference_benchmark'])

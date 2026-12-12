@@ -1,0 +1,438 @@
+"""Read-only result discovery and explicit reversible moves, keyed by existing worker claims."""
+from contextlib import ExitStack
+import ctypes
+import hashlib
+import json
+import os
+from pathlib import Path
+import stat
+
+import yaml
+
+from .ipc import _atomic, _directory_lock, _sync, read_status
+from .run import _output_lease, _path_identity, output_reservation_path
+
+_GROUPS = {'source', 'annotation', 'datagen', 'dataset', 'policy', 'training', 'evaluation', 'curation'}
+_HISTORY_GROUPS = _GROUPS | {'real_sim', 'capture'}
+MANAGED_STAGES = {'source', 'annotation', 'datagen', 'convert', 'merge', 'train', 'simulation_evaluation',
+           'real_evaluation', 'offline_validation', 'hub_download'}
+_ERRORS = (OSError, ValueError, TypeError, AttributeError, KeyError, RuntimeError, yaml.YAMLError)
+_ANCHORS = ('run.json', 'workbench.json', 'training-result.json', 'hardware-report.json',
+            'validation.json', 'evaluation-summary.json', 'meta/info.json')
+
+
+def _document(path):
+    if path.resolve() != path or not path.is_file():
+        raise ValueError(f'파일 누락 또는 링크 · {path}')
+    raw = path.read_bytes()
+    data = yaml.safe_load(raw) if path.suffix in ('.yaml', '.yml') else json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError(f'메타데이터 형식 오류 · {path}')
+    return data
+
+
+def _digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def _hash(path):
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def _tree_hash(root, *, include_labels=False):
+    """Include payload bytes. Never follow links, devices, sockets or other filesystems."""
+    entries = []
+    device = root.stat().st_dev
+    def fail(error):
+        raise error
+    for current, dirs, files in os.walk(root, onerror=fail):
+        for name in dirs + files:
+            path = Path(current)/name
+            relative = str(path.relative_to(root))
+            entry = path.lstat()
+            if entry.st_dev != device:
+                raise ValueError(f'다른 파일시스템 · {relative}')
+            if stat.S_ISLNK(entry.st_mode):
+                target = os.readlink(path)
+                if Path(target).is_absolute() or not path.resolve(strict=True).is_relative_to(root):
+                    raise ValueError(f'외부 또는 절대 링크 · {relative}')
+                value = ['link', target]
+            elif stat.S_ISDIR(entry.st_mode):
+                value = 'directory'
+            elif stat.S_ISREG(entry.st_mode):
+                if not include_labels and relative == 'manual-labels.json':
+                    continue
+                value = _hash(path)
+            else:
+                raise ValueError(f'일반 파일이 아닙니다 · {relative}')
+            entries.append((relative, value))
+    return _digest(sorted(entries))
+
+
+def seal_result(root):
+    """Keep immutable identity in the terminal journal, never in the result itself."""
+    root = Path(root)
+    if root.is_symlink() or not root.is_dir():
+        return None
+    name = next((name for name in _ANCHORS if (root/name).is_file()), None)
+    if not name or (root/name).resolve() != root/name:
+        return None
+    return dict(anchor=name, sha256=_hash(root/name), tree=_tree_hash(root))
+
+
+def anchor_matches(path, seal):
+    anchor = seal['anchor']
+    file = Path(path)/anchor
+    return anchor in _ANCHORS and file == file.resolve() and file.is_file() and _hash(file) == seal['sha256']
+
+
+def _managed(workspace, path):
+    try:
+        parts = path.relative_to(workspace).parts
+        return (len(parts) == 2 and parts[0] in _GROUPS and not parts[1].startswith('.')
+                and path == path.resolve() and not path.is_symlink() and '..' not in parts)
+    except _ERRORS:
+        return False
+
+
+def _jobs(workspace):
+    for group in sorted(_HISTORY_GROUPS):
+        parent = workspace/group
+        if parent.is_symlink():
+            continue
+        for file in parent.glob('.workbench-runs/*/worker_request.json'):
+            try:
+                req = _document(file)['request']
+                output = Path(req['output_path'])
+                if output.parent == parent:
+                    yield file.parent, output
+            except _ERRORS:
+                continue
+
+
+def result_history(workspace):
+    """List missing journals' outputs and orphans separately. No database or index writes."""
+    workspace = Path(workspace).resolve()
+    rows, seen = [], set()
+    for journal, root in _jobs(workspace):
+        seen.add(root)
+        row = dict(path=str(root), run_id=journal.name, state='상태 불명')
+        try:
+            data = _document(journal/'run.json')
+            marker = _document(output_reservation_path(root))
+            if marker['run_id'] != journal.name:
+                row['state'] = '과거 실행' if root.exists() else '누락'
+            elif data.get('attempt_summary', {}).get('saved') is False:
+                row['state'] = '미저장'
+            elif data['phase'] != 'terminal':
+                row['state'] = '상태 불명' if read_status(journal).status == 'unknown' else '진행 중'
+            elif not root.exists():
+                if (workspace/'.workbench-trash'/journal.name/'result').is_dir():
+                    row['state'] = '휴지통'
+                else:
+                    row['state'] = '누락'
+            elif data.get('output_file_identity') and tuple(data['output_file_identity']) != _path_identity(root):
+                row['state'] = '교체'
+            else:
+                seal = data.get('result_seal')
+                row['state'] = '손상 또는 교체' if seal and not anchor_matches(root, seal) else '종료 · 참조 확인 필요'
+        except _ERRORS:
+            pass
+        rows.append(row)
+    for group in sorted(_GROUPS):
+        parent = workspace/group
+        if not parent.is_dir() or parent.is_symlink():
+            continue
+        for root in parent.glob('*'):
+            if root not in seen and not root.name.startswith('.') and not root.is_symlink() and root.is_dir():
+                rows.append(dict(path=str(root), run_id=None, state='별도 발행 또는 소유자 불명'))
+    return sorted(rows, key=lambda row: (row['path'], row['run_id'] or ''))
+
+
+def _references(workspace, root):
+    """Read actual input edges. An old run's own output directory is never an input."""
+    edges = set()
+    def report(path, reason, required):
+        name = path.relative_to(workspace) if path.is_relative_to(workspace) else path
+        edges.add((str(name), reason, required))
+
+    def check(file, value, reason, required=True, *, base=None):
+        if not isinstance(value, str) or not value or value.startswith('hf://'):
+            return
+        path = ((base or file.parent)/value).resolve()
+        if path == root or path.is_relative_to(root):
+            report(file, reason, required)
+
+    def inputs(file, data, active):
+        for key, raw in data.get('inputs', {}).items():
+            for item in raw if isinstance(raw, list) else [raw]:
+                if isinstance(item, dict):
+                    item = item.get('path')
+                if key in ('repo_id', 'revision', 'scene_revision'):
+                    continue
+                check(file, item, f"{data.get('stage', '')} · {key}", active)
+                if key == 'scene' and data['inputs'].get('scene_revision') and isinstance(item, str):
+                    check(file, str(Path(item)/'exports'/data['inputs']['scene_revision']), 'Scene Revision', active)
+        if data.get('execution', {}).get('resume'):
+            check(file, data.get('output', {}).get('directory'), '이어쓰기', active)
+        if data.get('kind') == 'lerobot_mix':
+            for item in data.get('sources', []):
+                check(file, item.get('path'), 'Dataset mixer', active)
+
+    for journal, output in _jobs(workspace):
+        if output == root:
+            continue
+        try:
+            status = _document(journal/'run.json')
+            active = status['phase'] != 'terminal'
+            if (journal/'prepared.json').is_file():
+                prepared = _document(journal/'prepared.json')
+                inputs(journal, dict(stage=status['stage'], inputs=prepared.get('resolved_inputs', {})), active)
+            if active:
+                request = _document(journal/'worker_request.json')['request']
+                script = Path(request['recipe_path'])
+                inputs(script, _document(script), True)
+        except _ERRORS:
+            if not (journal/'process_exit.json').exists():
+                report(journal, '실행 입력 확인 불가', True)
+
+    identity = None
+    for name in ('run.json', 'workbench.json'):
+        if (root/name).is_file():
+            identity = _document(root/name).get('dataset_id')
+            break
+    # Avoid traversing payload, cache, model and vendor trees.
+    def unavailable(error):
+        report(Path(error.filename or workspace), '참조 목록 확인 불가', True)
+
+    for base, dirs, files in os.walk(workspace, onerror=unavailable):
+        parent = Path(base)
+        dirs[:] = [name for name in dirs if not name.startswith('.') and not (parent/name).is_symlink()
+                   and name not in ('runtime','diagnostics','segments','videos','media','assets','__pycache__')]
+        if parent == root:
+            dirs.clear()
+            continue
+        for name in files:
+            file = parent/name
+            if name.startswith('.'):
+                continue
+            kind = file.relative_to(workspace).parts[0]
+            curated = kind == 'curation' and file.suffix == '.json'
+            recipe = file.suffix in ('.yaml', '.yml')
+            if not (curated or recipe or name in ('workbench-checkpoint.json', 'workbench.json',
+                                                   'experiment_manifest.json', 'run.json', 'pair.json',
+                                                   'candidate.json', 'scene.json', 'train_config.json')):
+                continue
+            try:
+                data = _document(file)
+                if recipe and ('stage' in data or data.get('kind') == 'lerobot_mix'):
+                    inputs(file, data, True)
+                if data.get('kind') == 'curated_native':
+                    original = data['source']['path']
+                    redirected = data.get('relocations', {}).get(original, original)
+                    check(file, redirected, 'Curation 원본', True)
+                if name == 'workbench-checkpoint.json':
+                    check(file, data.get('dataset_path'), '학습 재개·Offline Validation 원본')
+                if name == 'train_config.json':
+                    check(file, (data.get('dataset') or {}).get('root'), '학습 Dataset')
+                    check(file, (data.get('policy') or {}).get('pretrained_path'), '학습 초기 가중치', False)
+                if name == 'experiment_manifest.json':
+                    check(file, data.get('checkpoint_path'), '평가 이력', False)
+                if name == 'project.yaml':
+                    for row in data.get('execution_packages', []):
+                        check(file, row['path'], '등록된 실행 Revision')
+                if name == 'pair.json':
+                    for key in ('scene', 'scene_path', 'scene_package'):
+                        check(file, data.get(key), 'Real/Sim 촬영 기준', False)
+                if name == 'evidence.yaml':
+                    for group in ('capture_sessions','images','snapshots','captures','pairs'):
+                        for row in data.get(group, []):
+                            check(file, row['path'], '촬영 원본', base=file.parent.parent)
+                if identity and identity in json.dumps(data, ensure_ascii=False):
+                    report(file, '데이터 계보·출처', False)
+            except _ERRORS:
+                if curated or kind == 'scripts' or name in ('workbench-checkpoint.json','train_config.json','project.yaml','evidence.yaml'):
+                    report(file, '참조 확인 불가', True)
+    return [dict(path=p, reason=s, required=r) for p,s,r in sorted(edges)]
+
+def _owner(root):
+    marker = _document(output_reservation_path(root))
+    journal = Path(marker['run_dir'])
+    if journal.parent != root.parent/'.workbench-runs' or marker['run_id'] != journal.name:
+        raise ValueError('기본 실행 이력과 일치하지 않습니다.')
+    item = _document(journal/'run.json')
+    request = _document(journal/'worker_request.json')
+    claim = Path(item['claim_path'])
+    if claim.parent != journal.parent/'requests':
+        raise ValueError('실행 요청 위치 불일치')
+    proof = _document(claim)
+    if (item['run_id'] != journal.name or request['run_id'] != journal.name
+            or Path(request['request']['output_path']) != root
+            or request['request']['expected_stage'] != item['stage']
+            or not marker.get('output_generation')
+            or any(proof.get(k) != marker[k] for k in ('run_id','output_generation','payload_sha256'))
+            or proof['worker_request_sha256'] != _hash(journal/'worker_request.json')):
+        raise ValueError('실행 예약·세대·요청 검증 실패')
+    return journal, item, marker['output_generation']
+
+
+def verify_result_input(path):
+    """Reject substituted managed outputs before binding a new recipe to them."""
+    path = Path(path)
+    for root in (path, *path.parents):
+        if root.parent.name not in _GROUPS or not root.is_dir():
+            continue
+        marker = output_reservation_path(root)
+        if not marker.is_file():
+            continue
+        journal = Path(_document(marker)['run_dir'])
+        if not (journal/'run.json').is_file():
+            continue  # Unavailable journals cannot authorize moves. Use the input's own schema checks.
+        record = _document(journal/'run.json')
+        if record.get('output_file_identity') and tuple(record['output_file_identity']) != _path_identity(root):
+            raise ValueError(f'동일 경로의 결과 폴더가 교체되었습니다 · {root}')
+        seal = record.get('result_seal')
+        if seal and not anchor_matches(root, seal):
+            raise ValueError(f'기록된 실행 결과의 메타데이터 SHA-256 불일치 · {root}')
+        break
+
+
+def inspect_result(workspace, path, *, run_id=None):
+    workspace, root = Path(workspace).resolve(), Path(path).absolute()
+    result = dict(path=str(root), run_id=run_id, state='상태 불명', references=[],
+                  can_trash=False, can_restore=False, can_reconnect=False, token=None)
+    try:
+        if not root.is_relative_to(workspace) or root == workspace or root.resolve() != root:
+            return dict(result, state='보호 대상')
+        result['references'] = _references(workspace, root)
+        if not _managed(workspace, root):
+            if root.parent.name in ('real_sim', 'capture') and root.parent.parent == workspace:
+                journal, item, _ = _owner(root)
+                if (not run_id or run_id == journal.name) and item.get('attempt_summary', {}).get('saved') is False:
+                    return dict(result, state='미저장')
+            return dict(result, state='보호 대상')
+        journal, item, generation = _owner(root)
+        result.update(run_id=journal.name, generation=generation)
+        if run_id and run_id != journal.name:
+            return dict(result, state='과거 실행 · 현재 결과와 분리')
+        if item['stage'] not in MANAGED_STAGES:
+            return dict(result, state='보호 대상')
+        status = read_status(journal)
+        if status.status == 'unknown':
+            return result
+        if item['phase'] != 'terminal' or status.status not in ('completed', 'failed', 'cancelled'):
+            return dict(result, state='진행 중')
+        if item.get('attempt_summary', {}).get('saved') is False:
+            return dict(result, state='미저장')
+        stored = item.get('result_seal')
+        expected = item.get('output_file_identity')
+        slot = workspace/'.workbench-trash'/journal.name
+        if slot.resolve() != slot:
+            return dict(result, state='보호 대상')
+        payload = slot/'result'
+        stored_in_trash = os.path.lexists(payload)
+        if stored_in_trash and os.path.lexists(root):
+            return dict(result, state='복원 경로 충돌')
+        target = payload if stored_in_trash else root
+        if target.is_symlink():
+            return dict(result, state='보호 대상')
+        if not target.exists():
+            result.update(state='누락', can_reconnect=bool(stored and expected))
+        elif not expected:
+            return dict(result, reason='출력 소유권을 확인할 수 없습니다.')
+        elif tuple(expected) != _path_identity(target):
+            return dict(result, state='교체')
+        else:
+            seal = seal_result(target)
+            if not seal or stored and stored != seal:
+                return dict(result, state='손상 또는 교체')
+            if not stored:
+                return dict(result, reason='과거 실행에 결과 SHA가 없어 이동을 차단했습니다.')
+            result['contents'] = _tree_hash(target, include_labels=True) if (target/'manual-labels.json').exists() else seal['tree']
+            if stored_in_trash:
+                receipt = _document(slot/'receipt.json')
+                if (receipt['path'], receipt['generation'], receipt['run_id'], receipt['contents']) != (
+                        str(root), generation, journal.name, result['contents']):
+                    return dict(result, state='휴지통 검증 실패')
+                result.update(state='휴지통', can_restore=True)
+            else:
+                result.update(state='정상', can_trash=not any(e['required'] for e in result['references']))
+        result['token'] = _digest([result, stored, expected, item['status']])
+    except _ERRORS as error:
+        return dict(result, reason=str(error), can_trash=False, can_restore=False, can_reconnect=False)
+    return result
+
+
+def _move(source, dest):
+    """Same-FS Linux atomic rename with NOREPLACE, including existing empty directories."""
+    rename = getattr(ctypes.CDLL(None, use_errno=True), 'renameat2', None)
+    if rename is None:
+        raise ValueError('덮어쓰기 방지를 지원하지 않는 파일시스템입니다.')
+    if rename(-100, os.fsencode(source), -100, os.fsencode(dest), 1):
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), str(dest))
+
+
+def change_result(workspace, path, action, *, expected, source=None):
+    """Recheck the exact preview under the worker's name lease, never delete or overwrite."""
+    from .data.native import _inactive
+
+    workspace, root = Path(workspace).resolve(), Path(path).absolute()
+    if not expected or action not in ('trash', 'restore', 'reconnect') or not _managed(workspace, root):
+        raise ValueError('결과 선택과 참조 확인이 필요합니다.')
+    with _directory_lock(root.parent), _output_lease(root), ExitStack() as locks:
+        journal, item, generation = _owner(root)
+        slot = workspace/'.workbench-trash'/journal.name
+        payload = slot/'result'
+        origin = root if action == 'trash' else payload
+        dest = payload if action == 'trash' else root
+        if action == 'reconnect':
+            origin = Path(source).absolute()
+            if (not _managed(workspace, origin) or origin == root
+                    or os.path.lexists(output_reservation_path(origin))):
+                raise ValueError('재연결 대상은 다른 예약이 없는 작업공간 내 원본이어야 합니다.')
+            locks.enter_context(_output_lease(origin))
+            if any(edge['required'] for edge in _references(workspace, origin)):
+                raise ValueError('재연결 원본 경로를 참조하는 작업이 있습니다.')
+        if origin.resolve() != origin or not origin.is_dir() or dest.resolve() != dest or os.path.lexists(dest):
+            raise ValueError('경로 누락·링크 또는 목적지 충돌')
+        if (origin/'.writer.lock').is_file():
+            if (origin/'.writer.lock').is_symlink():
+                raise ValueError('잘못된 기록 잠금')
+            locks.enter_context(_inactive(origin))
+        view = inspect_result(workspace, root, run_id=journal.name)
+        if (not view['can_'+action] or view['token'] != expected or view.get('generation') != generation
+                or tuple(item['output_file_identity']) != _path_identity(origin)):
+            raise ValueError('참조·소유권·세대가 달라졌거나 작업이 차단되었습니다. 참조를 다시 확인하세요.')
+        if action == 'reconnect' and seal_result(origin) != item['result_seal']:
+            raise ValueError('재연결 원본의 ID 또는 SHA-256 불일치')
+        if action == 'trash':
+            slot.mkdir(parents=True, exist_ok=True)
+            if slot.resolve() != slot:
+                raise ValueError('휴지통 경로 오류')
+            _sync(slot.parent)
+        receipt = dict(path=str(root), run_id=journal.name, generation=generation,
+                       contents=view.get('contents'), state='moving')
+        if action == 'trash':
+            _atomic(slot/'receipt.json', receipt)
+        if (_path_identity(origin) != tuple(item['output_file_identity']) or origin.resolve() != origin
+                or dest.resolve() != dest or _owner(root) != (journal, item, generation)):
+            raise ValueError('이동 전 대상 또는 소유권이 변경되었습니다.')
+        _move(origin, dest)
+        try:
+            _sync(origin.parent)
+            _sync(dest.parent)
+            if _path_identity(dest) != tuple(item['output_file_identity']):
+                raise ValueError('이동 중 대상이 교체되었습니다.')
+            if action != 'reconnect':
+                _atomic(slot/'receipt.json', dict(receipt, state='trashed' if action == 'trash' else 'restored'))
+        except Exception as error:
+            try:
+                _move(dest, origin)
+                _sync(origin.parent)
+                _sync(dest.parent)
+            except OSError as rollback:
+                raise RuntimeError(f'이동 기록 실패 · 원본 보존 위치 확인 필요 {dest} · {rollback}') from error
+            raise
+        return dict(path=str(root), state='휴지통' if action == 'trash' else '복원 완료')

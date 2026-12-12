@@ -5,7 +5,8 @@ import time
 from .capture import Stability,observed_positions,snapshot_state,capture_reason
 from .calibration import JOINTS
 from .devices import close_devices,DeviceError
-from .session_loop import close_capture_writer, run_observation_loop
+from .session_loop import (cleanup_step, close_capture_writer, finish_session,
+                           run_observation_loop, session_output, stop_session)
 from .snapshots import SnapshotStore,snapshot_writer,start_snapshot_writer,CaptureQueue
 from .render_transport import RenderProcess
 from .supervised import Teleoperation
@@ -76,7 +77,7 @@ class RealSimSession:
             from .calibration import joint_specs
             bounds={n:e['limits']for n,e in joint_specs(plan.resolved_inputs['robot_model']['path']).items()}
             self.teleoperation=Teleoperation(devices['leader'],self.follower,model_bounds=bounds,session_id=plan.output_path.name)
-            self.control=TeleoperationLoop(self.teleoperation)
+            self.control=TeleoperationLoop(self.teleoperation, record=False, cameras=cameras, keep_diagnostics=True)
     def emit(self,*,tick=None,**progress):
         payload={'progress':{'session_state':self.state,'device_source':self.plan.effective_settings['execution']['device_source'],
             'teleop_active':bool(self.teleoperation and self.teleoperation.active),'teleoperation_available':self.teleoperation is not None,
@@ -104,7 +105,9 @@ class RealSimSession:
             self.renderer=RenderProcess(self.plan,self.follower.precision_mapper.metadata());self.render_deadline=time.monotonic()+180
             self.connection_times_ns['renderer_spawned']=time.monotonic_ns()
             self.emit(connection_phase='first_frame',connection_times_ns=dict(self.connection_times_ns))
-        except BaseException:self.close();raise
+        except BaseException:
+            with cleanup_step(): self.close()
+            raise
     def dispatch(self,commands):
         rows=list(commands);stops=[c for c in rows if c['kind']in('cancel','session_disconnect','session_finish','teleop_stop')]
         for c in rows:
@@ -229,7 +232,8 @@ class RealSimSession:
         self.capture_queue.poll()
     def collect_control(self):
         if not self.control:return
-        rows,error=self.control.drain();self.control_history.extend(rows)
+        rows,error=self.control.drain()
+        self.control_history.extend(rows)
         if error:
             self.last_error=error
             if self.state=='TELEOP_ACTIVE':self.state='OBSERVING'
@@ -237,14 +241,8 @@ class RealSimSession:
     def observation_state(self):return 'TELEOP_ACTIVE'if self.teleoperation and self.teleoperation.active else'OBSERVING'
     def close(self):
         if self.terminal:return
-        self.closing=True;self.state='DISCONNECTING';self.emit();errors=[]
-        stopped=True
+        stopped, errors = stop_session(self)
         if self.control:
-            try:
-                stop=self.control.stop()
-                if stop and stop['state']=='unknown':errors.append('Follower stop not confirmed: '+'; '.join(stop['errors']))
-            except Exception as error:errors.append(str(error))
-            stopped=not(self.control.thread and self.control.thread.is_alive())
             if stopped:
                 try:self.collect_control()
                 except Exception as error:errors.append(str(error))
@@ -257,15 +255,14 @@ class RealSimSession:
         try:
             close_capture_writer(self.capture_queue, self.writer)
         except Exception as error:errors.append(str(error))
-        self.terminal=True;self.state='FAILED'if errors else'DISCONNECTED';self.emit(cleanup_errors=errors)
-        if errors:raise DeviceError('real_sim_close','; '.join(errors),effect='unknown')
+        finish_session(self, errors, 'real_sim_close')
 
 
 def run(plan,*,events,commands):
     from ..recipe import verify_prepared_inputs
     from ..run import StageResult
     from .session_devices import construct
-    verify_prepared_inputs(plan);devices,cameras,_=construct(plan);plan.output_path.mkdir();session=None;error=None
+    verify_prepared_inputs(plan);devices,cameras,_=construct(plan);session=None;error=None; saved=False
     try:
         session=RealSimSession(plan,devices,cameras,events=events);session.connect()
         run_observation_loop(
@@ -274,20 +271,21 @@ def run(plan,*,events,commands):
     except Exception as exc:error=str(exc);raise
     finally:
         try:
-            if session:session.close()
-            else:close_devices({**devices,**cameras})
+            with cleanup_step():
+                if session:session.close()
+                else:close_devices({**devices,**cameras})
         finally:
-            report={'state':session.state if session else'FAILED','error':error or(session.last_error if session else None),'scene_identity':dict(plan.scene_identity),'snapshots':session.snapshots if session else[],
-            'pending_snapshot':next((r['pending']for r in session.capture_queue.pending_records()if r.get('pending')),None)if session else None,'pending_captures':session.capture_queue.pending_records()if session else[],'hardware_connected':plan.effective_settings['execution']['device_source']=='hardware',
-            **control_diagnostics(session.control if session else None),
-            'recent_control_records':list(session.control_history)if session else[],
-            'motion_verified':False,
-            'stop_policy':'hold_present_release_session_torque_on_disconnect','motion_stop':devices['follower'].supervised_stop}
-            report['connection_times_ns']=session.connection_times_ns if session else{}
-            if report['error']or report['snapshots']or report['pending_snapshot']or report['pending_control_rows']or report['state']=='FAILED':
-                atomic_json(plan.output_path/'session-report.json',report)
-            else:
-                import shutil
-                shutil.rmtree(plan.output_path)
-    refs=(str(plan.output_path),)if plan.output_path.exists()else()
+            with cleanup_step():
+                report={'state':session.state if session else'FAILED','error':error or(session.last_error if session else None),'scene_identity':dict(plan.scene_identity),'snapshots':session.snapshots if session else[],
+                'pending_snapshot':next((r['pending']for r in session.capture_queue.pending_records()if r.get('pending')),None)if session else None,'pending_captures':session.capture_queue.pending_records()if session else[],'hardware_connected':plan.effective_settings['execution']['device_source']=='hardware',
+                **control_diagnostics(session.control if session else None),
+                'recent_control_records':list(session.control_history)if session else[],
+                'motion_verified':False,
+                'stop_policy':'hold_present_release_session_torque_on_disconnect','motion_stop':devices['follower'].supervised_stop}
+                report['connection_times_ns']=session.connection_times_ns if session else{}
+                if report['error']or report['snapshots']or report['pending_snapshot']or report['pending_control_rows']or report['state']=='FAILED':
+                    with session_output(plan, events) as destination:
+                        atomic_json(destination(), report)
+                        saved = True
+    refs = (str(plan.output_path),) if saved else ()
     return StageResult('cancelled'if session.cancelled else'completed',refs,0,{'snapshots':len(session.snapshots),'saved':bool(refs),'motion_verified':False})

@@ -1198,3 +1198,155 @@ def test_worker_checks_generation_before_continuing_after_deletion(tmp_path, mon
         assert not handle.run_dir.exists()
     if lost == 'output':
         assert not req.output_path.exists()
+
+
+def test_execute_ui_heartbeat_latched_only_for_studio(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from robot_learning_workbench import ipc
+    plan = SimpleNamespace(stage="real_evaluation", input_documents={},
+        effective_settings={"execution": {"mode": "execute", "enable_motion": True}})
+    state = {}
+    assert ipc._poll_commands(tmp_path, state, plan.stage, plan=plan) == ()
+    monkeypatch.setattr(ipc.time, "monotonic_ns", lambda: 4_000_000_001)
+    heartbeat = tmp_path / "session-heartbeat.json"
+    ipc._atomic(heartbeat, {"timestamp_ns": 4_000_000_000, "run_id": tmp_path.name})
+    assert ipc._poll_commands(tmp_path, state, plan.stage, plan=plan) == ()
+    heartbeat.unlink()
+    with pytest.raises(ipc.RunError, match="UI"):
+        ipc._poll_commands(tmp_path, state, plan.stage, plan=plan)
+    plan.effective_settings["execution"]["mode"] = "observe_only"
+    assert ipc._poll_commands(tmp_path, state, plan.stage, plan=plan) == ()
+
+
+def _managed_result(tmp_path, monkeypatch):
+    from robot_learning_workbench import results
+
+    monkeypatch.setattr(w.subprocess, 'Popen', lambda *a, **kw: None)
+    req = request(tmp_path/'policy')
+    handle = w.start(req)
+    root = req.output_path
+    root.mkdir()
+    (root/'training-result.json').write_text('{"metrics":[17]}')
+    (root/'weights').write_bytes(b'original weights')
+    w._status(handle.run_dir, 'completed', 'terminal', output_file_identity=w._path_identity(root),
+              result_seal=results.seal_result(root), output_refs=[str(root)])
+    return root, handle
+
+
+def test_result_trash_rechecks_impact_and_restores_without_clobber(tmp_path, monkeypatch):
+    from robot_learning_workbench import results
+
+    root, handle = _managed_result(tmp_path, monkeypatch)
+    stamps = {p:p.stat().st_mtime_ns for p in tmp_path.rglob('*')}
+    check = results.inspect_result(tmp_path, root)
+    assert check['state'] == '정상' and check['can_trash']
+    assert {p:p.stat().st_mtime_ns for p in tmp_path.rglob('*')} == stamps
+    recipe = tmp_path/'scripts'/'eval.yaml'
+    recipe.parent.mkdir()
+    recipe.write_text('stage: train\nexecution: {mode: resume}\ninputs: {checkpoint: ../policy/output/weights}')
+    with pytest.raises(ValueError):
+        results.change_result(tmp_path, root, 'trash', expected=check['token'])
+    assert root.exists() and not results.inspect_result(tmp_path, root)['can_trash']
+    recipe.unlink()
+    checked = results.inspect_result(tmp_path, root)
+    results.change_result(tmp_path, root, 'trash', expected=checked['token'])
+    assert not root.exists() and (handle.run_dir/'run.json').is_file()
+    trashed = results.inspect_result(tmp_path, root)
+    assert trashed['state'] == '휴지통' and trashed['can_restore']
+    with pytest.raises(w.RunError, match='휴지통'):
+        w.check_new_output(root)
+    root.mkdir()
+    with pytest.raises(ValueError):
+        results.change_result(tmp_path, root, 'restore', expected=trashed['token'])
+    assert not list(root.iterdir())
+    root.rmdir()
+    results.change_result(tmp_path, root, 'restore', expected=trashed['token'])
+    assert (root/'weights').read_bytes() == b'original weights'
+    assert w.output_matches_run(root, handle.run_dir)
+
+
+def test_result_reconnect_checks_original_inode_hash_and_reservation(tmp_path, monkeypatch):
+    from robot_learning_workbench import results
+
+    root, handle = _managed_result(tmp_path, monkeypatch)
+    moved = root.rename(root.with_name('moved'))
+    missing = results.inspect_result(tmp_path, root)
+    assert missing['state'] == '누락' and not missing['can_restore']
+    (moved/'weights').write_bytes(b'tampered weights')
+    with pytest.raises(ValueError):
+        results.change_result(tmp_path, root, 'reconnect', expected=missing['token'], source=moved)
+    (moved/'weights').write_bytes(b'original weights')
+    recipe = tmp_path/'scripts'/'policy.yaml'
+    recipe.parent.mkdir()
+    recipe.write_text('stage: train\ninputs: {checkpoint: ../policy/moved/weights}')
+    with pytest.raises(ValueError, match='참조하는 작업'):
+        results.change_result(tmp_path, root, 'reconnect', expected=missing['token'], source=moved)
+    recipe.unlink()
+    results.change_result(tmp_path, root, 'reconnect', expected=missing['token'], source=moved)
+    assert root.is_dir() and not moved.exists()
+    root.rename(moved)
+    root.mkdir()
+    (root/'training-result.json').write_text('{}')
+    assert results.inspect_result(tmp_path, root)['state'] == '교체'
+    assert not w.output_matches_run(root, handle.run_dir)
+    w.output_reservation_path(root).unlink()
+    assert not results.inspect_result(tmp_path, root)['can_trash']
+
+
+def test_result_protected_links_active_owner_and_interrupted_receipt(tmp_path, monkeypatch):
+    from robot_learning_workbench import results
+
+    root, handle = _managed_result(tmp_path, monkeypatch)
+    checked = results.inspect_result(tmp_path, root)
+    with w._output_lease(root):
+        with pytest.raises(ValueError):
+            results.change_result(tmp_path, root, 'trash', expected=checked['token'])
+    link = root/'external'
+    link.symlink_to(tmp_path)
+    assert not results.inspect_result(tmp_path, root)['can_trash']
+    link.unlink()
+    save = results._atomic
+    def fail(path, data):
+        if data.get('state') == 'trashed':
+            raise OSError('injected')
+        return save(path, data)
+    monkeypatch.setattr(results, '_atomic', fail)
+    with pytest.raises(OSError, match='injected'):
+        results.change_result(tmp_path, root, 'trash', expected=checked['token'])
+    assert root.is_dir()
+    w._status(handle.run_dir, 'running', 'running')
+    assert not results.inspect_result(tmp_path, root)['can_trash']
+    for protected in (tmp_path, tmp_path/'devices', tmp_path/'scenes'/'s'/'exports'/'r'):
+        assert not results.inspect_result(tmp_path, protected)['can_trash']
+
+
+def test_result_history_checks_metadata_capture_and_training_edges(tmp_path, monkeypatch):
+    from robot_learning_workbench import results
+
+    root, handle = _managed_result(tmp_path, monkeypatch)
+    checkpoint = tmp_path / 'policy' / 'training' / 'checkpoints' / '000025'
+    checkpoint.mkdir(parents=True)
+    record = checkpoint / 'workbench-checkpoint.json'
+    record.write_text(json.dumps({'dataset_path': str(root)}))
+    report = results.inspect_result(tmp_path, root)
+    assert not report['can_trash']
+    assert any('Offline Validation' in edge['reason'] for edge in report['references'])
+    project = tmp_path / 'scenes' / 'demo'
+    (project / 'input').mkdir(parents=True)
+    capture = project / 'input' / 'captures' / 'first'
+    (project / 'input' / 'evidence.yaml').write_text('capture_sessions: [{path: input/captures/first/capture_manifest.yaml}]')
+    protected = results.inspect_result(tmp_path, capture)
+    assert protected['state'] == '보호 대상' and any(e['reason'] == '촬영 원본' for e in protected['references'])
+    results.verify_result_input(root / 'weights')
+    (root / 'training-result.json').write_text('{}')
+    def history_state():
+        return next(row['state'] for row in results.result_history(tmp_path) if row['run_id'] == handle.run_id)
+    assert history_state() == '손상 또는 교체'
+    with pytest.raises(ValueError, match='SHA-256'):
+        results.verify_result_input(root / 'weights')
+    assert not w.output_matches_run(root, handle.run_dir)
+    root.rename(tmp_path/'moved')
+    assert history_state() == '누락'
+    root.mkdir()
+    with pytest.raises(ValueError, match='교체'):
+        results.verify_result_input(root)

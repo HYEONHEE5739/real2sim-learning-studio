@@ -66,7 +66,7 @@ class RunResult:
 
 
 def _error(exc,effect=None):
-    return {'code':getattr(exc,'code','WORKER_ERROR'),'message':str(exc),'issues':_plain(getattr(exc,'issues',())),
+    return {'code':getattr(exc,'code','WORKER_ERROR'),'message':' · '.join([str(exc), *getattr(exc, '__notes__', ())]),'issues':_plain(getattr(exc,'issues',())),
         'effect':effect or getattr(exc,'effect','unknown')}
 
 
@@ -158,6 +158,11 @@ def check_new_output(output):
     previous = _read(marker)
     if not isinstance(previous, dict) or not isinstance(previous.get('run_dir'), str):
         _fail('RUN_STATE_UNKNOWN', str(marker), 'missing reservation owner')
+    # Replacing this reservation would orphan the only verified route back from trash.
+    previous_id = Path(previous['run_dir']).name
+    if previous_id and os.path.lexists(output.parent.parent/'.workbench-trash'/previous_id/'result'):
+        _fail('OUTPUT_EXISTS', 'output.directory',
+              f'휴지통 원본의 복원 위치입니다 · 새 출력 이름을 지정하세요 · {output}')
     try:
         status = read_status(previous['run_dir'])
     except RunError:
@@ -187,14 +192,19 @@ def output_matches_run(output, run_dir):
         previous = Path(run_dir)
         if generation is None:
             return previous.name == owner.get('run_id')
-        output_id = _read(previous / 'run.json').get('output_file_identity')
+        record = _read(previous / 'run.json')
+        output_id = record.get('output_file_identity')
+        if previous.name == owner.get('run_id') and record.get('result_seal'):
+            from .results import anchor_matches
+            if not anchor_matches(output, record['result_seal']):
+                return False
         if output_id is not None and (not Path(output).exists() or tuple(output_id) != _path_identity(Path(output))):
             return False
         if previous.name in (owner['run_id'], generation):
             return True
         claim = _read(previous / 'run.json')['claim_path']
         return _read(Path(claim)).get('output_generation') == generation
-    except (RunError, OSError, KeyError, TypeError, AttributeError):
+    except (RunError, OSError, KeyError, ValueError, RuntimeError, TypeError, AttributeError):
         return False
 
 
@@ -212,6 +222,11 @@ def _validate_output_boundaries(doc, output, run_root):
 
 
 def _validate_resume_reservation(reservation, output):
+    from .results import verify_result_input
+    try:
+        verify_result_input(output)
+    except (ValueError, OSError, KeyError, TypeError, RuntimeError) as error:
+        _fail('INPUT_CHANGED', 'output', str(error))
     previous = Path(reservation['run_dir'])
     try:
         status = read_status(previous)
@@ -391,6 +406,7 @@ def _execute(request,*,_runner,runtime):
         with lock:
             check_ownership()
             return _stage_event(root,state,event)
+    events.check_ownership = check_ownership
     def commands():
         with lock:
             check_ownership()
@@ -444,7 +460,16 @@ def _execute(request,*,_runner,runtime):
         outcome=RunResult(request.run_id,result.status,tuple(result.output_refs));_atomic(root/'result.json',_plain(outcome))
         from .attempt_progress import finish_progress
         result.attempt_summary.update(finish_progress(state, root))
-        _status(root,result.status,'terminal',output_refs=_plain(result.output_refs),completed_episodes=result.completed_episodes,attempt_summary=result.attempt_summary,
+        from .results import MANAGED_STAGES, seal_result
+        seal = {}
+        if output_id and plan.stage in MANAGED_STAGES:
+            try:
+                seal['result_seal'] = seal_result(output)
+            except (ValueError, RuntimeError, OSError) as error:
+                # Optional result management cannot invalidate a completed stage.
+                seal['result_seal_error'] = str(error)
+            check_ownership()
+        _status(root,result.status,'terminal',**seal,output_refs=_plain(result.output_refs),completed_episodes=result.completed_episodes,attempt_summary=result.attempt_summary,
                 output_file_identity=output_id)
         _append_event(root,state,'status',{'status':result.status,'phase':'terminal'});return outcome
     except Exception as exc:

@@ -3,7 +3,8 @@ import time
 from collections import deque
 from .capture import Stability,observed_positions,snapshot_state
 from .devices import close_devices,DeviceError
-from .session_loop import close_capture_writer, run_observation_loop
+from .session_loop import (cleanup_step, close_capture_writer, finish_session,
+                           run_observation_loop, session_output, stop_session)
 from .supervised import Teleoperation
 from .teleop_loop import TeleoperationLoop,control_diagnostics
 from .snapshots import SnapshotStore,snapshot_writer,start_snapshot_writer,CaptureQueue
@@ -13,16 +14,25 @@ from ..data.native import atomic_json
 
 class HardwareSession:
     def __init__(self,plan,devices,cameras,bounds,*,events):
-        from real2sim_builder.project import Project
         self.plan=plan;self.devices=devices;self.cameras=cameras;self.events=events
         self.state='DISCONNECTED';self.terminal=False;self.closing=False;self.cancelled=False;self.finished=False;self.snapshots=[]
         self.history=deque(maxlen=180);self.packets={};self.stability=Stability();self.last_heartbeat=time.monotonic_ns();self.capture_error='연결 후 안정된 관측을 기다립니다';self.seen=set()
-        self.project=Project(plan.resolved_inputs['project']['root']);self.session_id=plan.output_path.name.replace('-','_')
-        self.store=SnapshotStore(self.project,session_id=self.session_id,model=plan.resolved_inputs['robot_model']['path'],mapping=devices['follower'].precision_mapper.metadata())
-        self.writer=snapshot_writer(self.store);self.capture_queue=CaptureQueue(self)
+        opts = plan.effective_settings['execution']
+        self.manual = opts.get('purpose') == 'manual'
+        self.record_enabled = not self.manual and opts.get('record_control', True)
+        self.session_id = plan.output_path.name.replace('-', '_')
+        self.project = self.store = self.writer = None
+        if not self.manual:
+            from real2sim_builder.project import Project
+            self.project = Project(plan.resolved_inputs['project']['root'])
+            self.store = SnapshotStore(self.project, session_id=self.session_id,
+                                       model=plan.resolved_inputs['robot_model']['path'],
+                                       mapping=devices['follower'].precision_mapper.metadata())
+            self.writer = snapshot_writer(self.store)
+        self.capture_queue = CaptureQueue(self)
         self.teleoperation=None;self.control=None;self.observation_tick=0
         if 'leader'in devices:
-            self.teleoperation=Teleoperation(devices['leader'],devices['follower'],model_bounds=bounds,session_id=self.session_id);self.control=TeleoperationLoop(self.teleoperation)
+            self.teleoperation=Teleoperation(devices['leader'],devices['follower'],model_bounds=bounds,session_id=self.session_id);self.control=TeleoperationLoop(self.teleoperation, record=self.record_enabled, cameras=cameras)
 
     @property
     def teleop_active(self):return bool(self.teleoperation and self.teleoperation.active)
@@ -33,6 +43,8 @@ class HardwareSession:
             'teleoperation_available':self.teleoperation is not None,'teleoperation_reason':reason,
             **self.capture_queue.progress(),'snapshots':len(self.snapshots),**progress}}
         if tick is not None:payload['tick']=tick
+        if getattr(self, 'manual', False):
+            payload['progress'].update(capture_request_allowed=False, purpose='manual')
         self.events({'kind':'status','payload':payload})
 
     def ack(self,command,status='completed',reason=None):
@@ -42,11 +54,21 @@ class HardwareSession:
         self.state='CONNECTING';self.emit()
         try:
             writer, self.writer = self.writer, None
-            self.writer = start_snapshot_writer(writer)
+            if writer is not None:
+                self.writer = start_snapshot_writer(writer)
             for device in self.devices.values():device.connect()
             for camera in self.cameras.values():camera.start()
+            if self.control and self.cameras:
+                deadline = time.monotonic() + 1
+                while any(c.nearest(copy_rgb=False) is None for c in self.cameras.values()):
+                    if time.monotonic() >= deadline:
+                        raise DeviceError('camera_read', '카메라 시작 시야 미확인', effect='not_applied')
+                    time.sleep(.01)
             self.state='OBSERVING';self.emit(device_source=self.plan.effective_settings['execution']['device_source'],identities={n:d.identity for n,d in self.devices.items()})
-        except Exception:self.state='FAILED';self.close();raise
+        except Exception:
+            self.state='FAILED'
+            with cleanup_step(): self.close()
+            raise
 
     def read_observation(self):
         if self.control:samples=self.control.samples(self.history[-1]['timestamp_ns']if self.history else 0)
@@ -62,8 +84,9 @@ class HardwareSession:
     def observe(self):
         self.read_observation();device=self.devices['follower'];t=self.history[-1]['timestamp_ns']
         self.record_control()
-        from ..data import video
-        if video._preview_sink is not None:
+        if self.packets:
+            from ..data import video
+        if self.packets and video._preview_sink is not None:
             for name,packet in self.packets.items():
                 if packet is not None:video._preview_sink(name,packet['rgb'],packet['sequence'],(t-self.history[0]['timestamp_ns'])/1e9,0)
         self.emit(tick=self.observation_tick,feedback_gap_ms=(self.history[-1]['timestamp_ns']-self.history[-2]['timestamp_ns'])/1e6 if len(self.history)>1 else None,q_measured=self.history[-1]['q_measured'],raw=self.history[-1]['raw'],capture_ready=self.capture_ready(),capture_reason=self.capture_error,
@@ -78,6 +101,9 @@ class HardwareSession:
 
     def capture_ready(self):
         from .capture import capture_reason
+        if self.manual:
+            self.capture_error = '일반 Teleop · 촬영 및 제어 기록 꺼짐'
+            return False
         self.capture_error=capture_reason(self.history,self.stability,self.packets,self.store.last_sequences,busy=False)
         return not self.capture_error
 
@@ -128,9 +154,12 @@ class HardwareSession:
                 self.finished=kind=='session_finish';self.close()
             elif kind=='teleop_start':
                 if self.control is None:raise ValueError('Leader/Precision 구성이 필요합니다. Follower 관측과 Snapshot은 계속 사용할 수 있습니다.')
-                from .telemetry import Recorder
-                if not hasattr(self,'recorder'):self.recorder=Recorder(self.plan,self.devices['follower'])
+                if self.record_enabled and not hasattr(self,'recorder'):
+                    from .telemetry import Recorder
+                    self.recorder = Recorder(self.plan, self.devices['follower'])
                 self.control.start(key);self.state='TELEOP_ACTIVE';self.emit()
+            elif kind in ('session_snapshot', 'session_import') and getattr(self, 'manual', False):
+                raise ValueError('일반 Teleop에서는 촬영을 사용하지 않습니다')
             elif kind=='session_snapshot':
                 if self.closing or self.state not in('OBSERVING','TELEOP_ACTIVE'):raise ValueError('Session is not ready for Capture')
                 self.capture_queue.request(command);return
@@ -155,12 +184,7 @@ class HardwareSession:
 
     def close(self):
         if self.terminal:return
-        self.closing=True;self.state='DISCONNECTING';self.emit();errors=[]
-        try:
-            stop=self.control.stop() if self.control else None
-            if stop and stop['state']=='unknown':errors.append('Follower stop not confirmed: '+'; '.join(stop['errors']))
-        except Exception as error:errors.append(str(error))
-        stopped=not(self.control and self.control.thread and self.control.thread.is_alive())
+        stopped, errors = stop_session(self)
         if stopped:
             try:self.record_control()
             except Exception as error:errors.append(str(error))
@@ -174,28 +198,43 @@ class HardwareSession:
         try:
             close_capture_writer(self.capture_queue, self.writer)
         except Exception as error:errors.append(str(error))
-        self.terminal=True;self.state='FAILED'if errors else'DISCONNECTED';self.emit(cleanup_errors=errors)
-        if errors:raise DeviceError('session_close','; '.join(errors),effect='unknown')
+        finish_session(self, errors, 'session_close')
 
 
 def run(plan,*,events,commands):
     from ..recipe import verify_prepared_inputs
     from ..run import StageResult
     from .session_devices import construct
-    verify_prepared_inputs(plan);devices,cameras,bounds=construct(plan);plan.output_path.mkdir()
-    try:session=HardwareSession(plan,devices,cameras,bounds,events=events)
-    except Exception:close_devices({**devices,**cameras});raise
-    error=None
-    try:
-        session.connect()
-        run_observation_loop(
-            session, commands, heartbeat_stage='session', heartbeat_message='UI heartbeat lost; no further goals',
-            after_observe=session.poll_capture,
-        )
-    except Exception as exc:error=str(exc);raise
-    finally:
-        try:session.close()
-        finally:atomic_json(plan.output_path/'session-report.json',dict(state=session.state,error=error,project_id=session.project.info['id'],snapshots=session.snapshots,
-            pending_snapshot=next((r['pending']for r in session.capture_queue.pending_records()if r.get('pending')),None),pending_captures=session.capture_queue.pending_records(),**control_diagnostics(session.control),device_source=plan.effective_settings['execution']['device_source'],motion_verified=False,
-            stop_policy='hold_present_release_session_torque_on_disconnect', motion_stop=devices['follower'].supervised_stop))
+    verify_prepared_inputs(plan)
+    with session_output(plan, events) as destination:
+        devices, cameras, bounds = construct(plan)
+        try:
+            session = HardwareSession(plan, devices, cameras, bounds, events=events)
+        except Exception:
+            with cleanup_step(): close_devices({**devices, **cameras})
+            raise
+        error = None
+        try:
+            session.connect()
+            run_observation_loop(
+                session, commands, heartbeat_stage='session', heartbeat_message='UI heartbeat lost; no further goals',
+                after_observe=session.poll_capture,
+            )
+        except Exception as exc:
+            error = str(exc)
+            raise
+        finally:
+            try:
+                with cleanup_step(): session.close()
+            finally:
+                with cleanup_step():
+                    pending = session.capture_queue.pending_records()
+                    atomic_json(destination(), dict(
+                        state=session.state, error=error, project_id=session.project.info['id'] if session.project else None,
+                        snapshots=session.snapshots, pending_snapshot=next((r['pending'] for r in pending if r.get('pending')), None),
+                        pending_captures=pending, **control_diagnostics(session.control),
+                        device_source=plan.effective_settings['execution']['device_source'], motion_verified=False,
+                        stop_policy='hold_present_release_session_torque_on_disconnect',
+                        motion_stop=devices['follower'].supervised_stop,
+                    ))
     return StageResult('cancelled'if session.cancelled else'completed',(str(plan.output_path),),0,{'snapshots':len(session.snapshots),'disconnected':True,'task_finished':session.finished})

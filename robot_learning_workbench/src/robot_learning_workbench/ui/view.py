@@ -216,6 +216,8 @@ def update_scene_revisions(combo, note, rows, revision, engine=None, *, previous
             combo.addItem(row['revision'] + ' · ' + (engines or '실행 준비 안 됨'), row['revision'])
             combo.setItemData(combo.count() - 1, row['scene'], Qt.ItemDataRole.ToolTipRole)
         requested = revision or (previous if previous and combo.findData(previous) < 0 else None)
+        if not requested and rows:
+            requested = rows[-1].get('last_registered')
         index = combo.findData(requested) if requested else 0
         if requested and index < 0:
             combo.addItem(requested + ' · 등록 없음', requested)

@@ -15,6 +15,10 @@ from .control import command_target
 from .devices import DeviceError
 
 
+class _RefreshBeforeWrite(Exception):
+    """The first read expired before any SDK write."""
+
+
 class Teleoperation:
     max_initial_displacement_rad = 0.35
     max_joint_delta_rad = 0.05
@@ -30,6 +34,8 @@ class Teleoperation:
         self._heartbeat_lock = Lock()
         self._heartbeat_ns = time.monotonic_ns()
         self.last_tick_ns = None
+        self.last_write_ns = None
+        self.check_view = lambda: None
         self.last_raw_goal = None
         self.sequence = 0
         self.last_attempt = None
@@ -135,9 +141,9 @@ class Teleoperation:
             raise ValueError('Follower feedback is outside the safe command range')
         displacement = np.asarray(current['initial_target_rad']) - measured
         if np.any(np.abs(displacement) > self.max_initial_displacement_rad):
-            raise ValueError(
-                f'Initial Leader/Follower displacement exceeds {self.max_initial_displacement_rad:.2f} rad'
-            )
+            axes = ', '.join(f'{name} {delta:+.4f} rad' for name, delta in zip(JOINTS, displacement)
+                             if abs(delta) > self.max_initial_displacement_rad)
+            raise ValueError(f'Initial Leader/Follower displacement · {axes} · limit {self.max_initial_displacement_rad:.2f} rad')
 
     def _activation_goals(self, current, measured, present):
         # Preserve goals on already powered joints. New torque starts at feedback.
@@ -184,6 +190,7 @@ class Teleoperation:
         if self.cancelled() or time.monotonic_ns() - begin > 200_000_000:
             raise ValueError('Activation cancelled or deadline exceeded; torque remains unchanged')
         self.last_activation['effect'] = 'unknown'
+        self.check_view()
         self.follower._enable_supervised_torque(initialize)
         if self.follower.bus.sync_read('Torque_Enable', normalize=False) != dict.fromkeys(JOINTS, 1):
             raise ValueError('Torque activation readback differs')
@@ -203,6 +210,7 @@ class Teleoperation:
                 execution_command_bounds(device.precision_mapper, self.bounds)
             except ValueError as error:
                 raise ValueError(f'{device.role} Teleoperation: {error}') from error
+        self.check_view()
         current = self._start_state()
         self.consumed.add(command_id)
         initialize = [n for n in JOINTS if not current['torque'][n]]
@@ -221,8 +229,16 @@ class Teleoperation:
             begin = time.monotonic_ns()
             if self.cancelled():
                 raise ValueError('Teleoperation stopped before activation')
-            if any(begin - current[k] > 100_000_000 for k in ('feedback_end_ns', 'leader_end_ns')):
-                raise ValueError('Stale activation feedback; no register writes')
+            fields = ('feedback_end_ns', 'leader_end_ns')
+            if any(begin - current[k] > 100_000_000 for k in fields):
+                # No write yet. Discard both samples and re-read the complete activation state once.
+                current = self._start_state()
+                self.last_activation['state'] = current
+                initialize = [n for n in JOINTS if not current['torque'][n]]
+                release = [n for n in JOINTS if current['leader_torque'][n]]
+            now = time.monotonic_ns()
+            if self.cancelled() or now - begin > 200_000_000 or any(not 0 <= now - current[k] <= 100_000_000 for k in fields):
+                raise ValueError('Stale activation feedback (100 ms, preparation 200 ms); no register writes')
             measured = np.asarray(current['measured_model_rad'])
             self._check_start_pose(current, measured)
             self._activation_goals(current, measured, current['raw'])
@@ -251,6 +267,10 @@ class Teleoperation:
             goals, goal_rad = self._activation_goals(current, measured, current['raw'])
             if self.cancelled() or time.monotonic_ns() - begin > 200_000_000:
                 raise ValueError('Initial Goal cancelled or deadline exceeded; no Follower commands')
+            self.check_view()
+            now = time.monotonic_ns()
+            if any(not 0 <= now - current[k] <= 100_000_000 for k in fields):
+                raise ValueError('Stale activation feedback (100 ms); no Follower commands')
             self.follower._begin_supervised_motion()
             if initialize:
                 self._enable_unpowered_joints(current, initialize, goals, goal_rad, begin)
@@ -286,6 +306,12 @@ class Teleoperation:
         )
 
     def tick(self):
+        try:
+            return self._tick(retried=False)
+        except _RefreshBeforeWrite:
+            return self._tick(retried=True)
+
+    def _tick(self, *, retried):
         if not self.active:
             raise DeviceError('teleoperation', 'Teleoperation start command is required', effect='not_applied')
         send_attempted = False
@@ -295,7 +321,7 @@ class Teleoperation:
             heartbeat_age = now - self.last_heartbeat_ns
             attempt = dict(
                 sequence=self.sequence + 1,
-                tick_begin_ns=now,
+                tick_begin_ns=now, retried=retried, last_write_ns=self.last_write_ns,
                 command_sent=False,
                 effect='not_applied',
                 timing_ms={'heartbeat_age': heartbeat_age / 1e6, 'control_gap': (now - self.last_tick_ns) / 1e6},
@@ -303,12 +329,14 @@ class Teleoperation:
             self.last_attempt = attempt
             if heartbeat_age > 1_500_000_000 or now - self.last_tick_ns > 200_000_000:
                 raise ValueError('Stale session heartbeat/control cycle')
+            self.check_view()
             self.leader._check_identity()
             checked = time.monotonic_ns()
             _, feedback, q = self.feedback()
             # Follower.encode_goal verifies the Follower before encoding, after the
             # current feedback read. Keep the check closest to the goal boundary.
             target, command, details, leader_interval = self._target(step_bounds=self._step_bounds(q))
+            self.check_view()
             begin = time.monotonic_ns()
             raw = dict(self.follower.last_encoded_goal_raw)
             duplicate = raw == self.last_raw_goal
@@ -327,17 +355,21 @@ class Teleoperation:
                 leader_age=(begin - leader_interval['end']['monotonic_ns']) / 1e6,
                 preflight=(begin - now) / 1e6,
             )
+            if min(attempt['timing_ms'][key] for key in ('leader_age', 'feedback_age')) < 0:
+                raise ValueError('Future Teleop sample before Goal transmission')
             if (
                 begin - feedback['end']['monotonic_ns'] > 100_000_000
                 or begin - leader_interval['end']['monotonic_ns'] > 100_000_000
             ):
                 timing = attempt['timing_ms']
+                if not retried and not self.cancelled() and begin - self.last_tick_ns < 200_000_000:
+                    raise _RefreshBeforeWrite
                 raise ValueError(
                     f"Stale feedback/Leader command (Follower {timing['feedback_age']:.1f} ms, Leader {timing['leader_age']:.1f} ms; limit 100 ms)"
                 )
             if self.cancelled():
                 raise ValueError('Teleoperation stopped before Goal transmission')
-            if begin - now > 200_000_000:
+            if begin - self.last_heartbeat_ns > 1_500_000_000 or begin - self.last_tick_ns > 200_000_000:
                 raise ValueError('Control deadline exceeded before Goal transmission')
             if not duplicate:
                 # Encoding already ran strict model/motor/Precision/SDK checks.
@@ -354,6 +386,8 @@ class Teleoperation:
             )
             if end - now > 200_000_000:
                 raise ValueError('Control/send deadline exceeded; no further goals')
+            if not duplicate:
+                self.last_write_ns = end
             self.last_tick_ns = end
             self.sequence += 1
             self.last_raw_goal = raw
@@ -373,6 +407,8 @@ class Teleoperation:
                 send_latency_s=(end - begin) / 1e9,
                 follow_error_rad=(q - target).tolist(),
             )
+        except _RefreshBeforeWrite:
+            raise
         except Exception as error:
             if attempt is not None:
                 attempt.update(
@@ -385,6 +421,10 @@ class Teleoperation:
             raise DeviceError(
                 'teleoperation', str(error), effect='unknown' if send_attempted else 'not_applied'
             ) from error
+
+
+class ActivationUnstable(ValueError):
+    """No hold target or torque write has been attempted."""
 
 
 class PolicyFeedbackExpired(TimeoutError):
@@ -418,7 +458,7 @@ class PolicyActuation:
     def send(self, target, measured, guard):
         try:
             return self._send(target, measured, guard)
-        except PolicyFeedbackExpired:
+        except (PolicyFeedbackExpired, ActivationUnstable):
             # Every guard runs before its write. An activation already in
             # progress can only have written and verified the current hold.
             raise
@@ -437,7 +477,9 @@ class PolicyActuation:
         previous = measured if self.previous is None else self.previous
         low, high = self.bounds.T
         if not np.isfinite([target, measured]).all() or np.any((measured < low) | (measured > high)):
-            raise ValueError('Follower feedback or target is invalid or feedback is outside the safe command range')
+            invalid = [f'{name} {measured[i]:.5f} rad [{low[i]:.5f}, {high[i]:.5f}] raw={getattr(follower, "last_raw", {}).get(name)}'
+                       for i, name in enumerate(JOINTS) if not low[i] <= measured[i] <= high[i]]
+            raise ValueError('Follower feedback or target is invalid or feedback is outside the safe command range · ' + ', '.join(invalid))
         tracking = self.max_tracking_error_rad
         if np.any(np.abs(previous - measured) > tracking):
             raise ValueError(f'Follower tracking error exceeds {tracking:.2f} rad')
@@ -479,7 +521,7 @@ class PolicyActuation:
                         if abs(latest[name] - present[name]) > 3}
             if movement:
                 details = ', '.join(f'{name} {delta:+d} raw counts' for name, delta in movement.items())
-                raise ValueError('Follower moved during policy activation · ' + details)
+                raise ActivationUnstable('Follower moved during policy activation · ' + details)
             entries = follower.precision_mapper.profile['joints']
             hold = np.array([joint_angle(entries[name], latest[name]) for name in JOINTS])
             if (any(not bus.calibration[name].range_min <= latest[name] <= bus.calibration[name].range_max

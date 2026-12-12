@@ -177,9 +177,16 @@ class WorkflowPage(QWidget):
         self.manual_controls.setVisible(self.stage=='annotation'and self.execution.get('mode')=='manual')
         if self.stage == 'real_evaluation':
             live = self.execution.get('mode') in ('execute', 'observe_only')
-            self.manual_controls.setVisible(live)
+            base = self.execution.get('strategy') == 'base'
+            self.manual_controls.setVisible(live and not base)
+            from PyQt6.QtGui import QShortcut
+            for shortcut in self.preview_card.findChildren(QShortcut):
+                if shortcut.key().toString() in ('Right','Left'):
+                    shortcut.setEnabled(live and not base)
             mode = '실물 구동' if self.execution.get('mode') == 'execute' else '정책 관측'
             self.start_button.setText(f"회차 1/{self.execution.get('episodes', 1)} 시작 · {mode}" if live else 'Policy 관측 시작')
+            if base:
+                self.start_button.setText(f"Base 시작 · {mode}")
         if self.stage=='annotation':self.mark_event.clear();self.mark_event.addItems(list(data.get('functions',{}).get('signals',{}))or['grasp'])
 
     def show_attempt_progress(self, progress):
@@ -219,6 +226,13 @@ class WorkflowPage(QWidget):
 
     def display_hardware_result(self,data):
         self.log.appendPlainText('최근 Run '+str(data.get('status'))+' · 측정 '+str(data.get('frames',0))+' frame · command_sent='+str(data.get('command_sent',False)))
+        if 'control_ticks' in data:
+            self.log.appendPlainText(
+                f"제어 {data['control_ticks']}틱 · 자세 유지 {data.get('holds', 0)}회 · "
+                f"정책 동작 {data.get('policy_actions', 0)}회 · 추론 지연 {data.get('slow_inferences', 0)}회")
+        for key in ('error', 'failure_diagnostic', 'motion_stop', 'stop_diagnostic', 'native_recording_error'):
+            if data.get(key):
+                self.log.appendPlainText(f'{key} · {data[key]}')
     def show_loss(self):
         if self.stage!='train':return
         if self.handle:
@@ -502,8 +516,14 @@ class WorkflowPage(QWidget):
                 self.policy_approval_pending = False
                 handle = RunHandle(data['run_id'], data['request_id'], Path(data['run_dir']))
                 try:
-                    send_command(handle, {'command_id': uuid.uuid4().hex, 'kind': 'policy_approve',
+                    from ..ipc import touch_session
+                    self._supervised_run = handle.run_id
+                    self._last_heartbeat = time.monotonic_ns()
+                    touch_session(handle, self._last_heartbeat)
+                    receipt = send_command(handle, {'command_id': uuid.uuid4().hex, 'kind': 'policy_approve',
                                           'payload': {'workspace_clear': True, 'emergency_stop_ready': True}})
+                    if receipt.status == 'rejected':
+                        raise ValueError(receipt.reason)
                     self.state.setText('운영자 승인 전달 · 실물 실행 준비 중')
                 except Exception as error:
                     self.cancel_run()
@@ -536,6 +556,16 @@ class WorkflowPage(QWidget):
         if output is None:
             self.dataset_state='같은 이름으로 다른 실행이 시작됨'
             return
+        benchmark = output / 'inference_benchmark.json'
+        if benchmark.is_file() and getattr(self, '_shown_device', None) != self.handle['run_id']:
+            try:
+                summary = json.loads(benchmark.read_text())
+                times = summary['latency_ms']
+                self.log.appendPlainText(f"정책 장치 {summary.get('policy_devices')} · p50 (ms) "
+                    f"새 청크 {times['model_forward']['p50']} · 큐 인출 {times['queued_action']['p50']}")
+                self._shown_device = self.handle['run_id']
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                self.log.appendPlainText('추론 장치·지연 통계 확인 불가')
         if self.stage=='real_evaluation' and (output/'hardware-report.json').is_file():
             operation,command='terminal_hardware','hardware_result'
         elif self.stage_spec.native_mode == 'physics' or (
@@ -561,6 +591,13 @@ class WorkflowPage(QWidget):
             record=json.loads((Path(self.handle['run_dir'])/'run.json').read_text());status=read_status(self.handle['run_dir'])
             if (record.get('run_id'), record.get('request_id')) != (self.handle['run_id'], self.handle['request_id']):
                 raise ValueError('선택한 실행 기록이 교체되었습니다.')
+            if (status.phase != 'terminal' and status.status != 'unknown'
+                    and getattr(self, '_supervised_run', None) == self.handle['run_id']
+                    and time.monotonic_ns() - self._last_heartbeat >= 400_000_000):
+                from ..run import RunHandle, touch_session
+                self._last_heartbeat = time.monotonic_ns()
+                touch_session(RunHandle(record['run_id'], record['request_id'], Path(self.handle['run_dir'])),
+                              self._last_heartbeat)
             self.observed_status=status.status
             if self.loss_chart and self.loss_chart.isVisible():
                 if status.phase=='terminal' and run_result_path(self.handle) is None:self.loss_chart.set_output(None)
@@ -591,7 +628,11 @@ class WorkflowPage(QWidget):
             context = self.frame_context(self.preview_env.value())
             controls_enabled = not self.stop_requested and not outcome['worker_finished'] and status.status!='unknown'
             if self.stage == 'real_evaluation':
-                self.show_round(record.get('progress') or {}, controls_enabled)
+                round_progress = record.get('progress') or {}
+                if self.execution.get('strategy') == 'base':
+                    self.progress_text.setText(f"Base · 관측 {observed_frames or 0} · 현재 자세 유지 {round_progress.get('holds', 0)} · 정책 동작 {round_progress.get('policy_actions', 0)}")
+                else:
+                    self.show_round(round_progress, controls_enabled)
             for kind, button in self.commands.items():
                 enabled = controls_enabled
                 if kind == 'step':

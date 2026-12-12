@@ -286,7 +286,8 @@ def execution_scenes(workspace, *, mode='pose', project_path=None):
             projects = ()
     rows = []
     for project in projects:
-        for record in catalog_rows(project.info, 'execution_packages'):
+        registrations = list(catalog_rows(project.info, 'execution_packages'))
+        for record in registrations:
             try:
                 scene = _registered_scene_path(project, record)
                 if scene is None or not scene.parent.is_dir():
@@ -309,6 +310,7 @@ def execution_scenes(workspace, *, mode='pose', project_path=None):
                 valid, reason, profiles = False, str(error), {}
             row = {
                 'name': project.info['name'], 'revision': record['revision'],
+                'last_registered': registrations[-1].get('revision'),
                 'project': str(project.root), 'project_id': project.info['id'],
                 'scene_id': record['scene_id'], 'scene': str(scene),
                 'engines': sorted(profiles), 'engine_config': profiles,

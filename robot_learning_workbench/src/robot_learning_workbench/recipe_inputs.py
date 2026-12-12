@@ -95,6 +95,12 @@ def resolve_recipe_inputs(doc, scene, catalog):
             path=Path(pinned['path']).resolve() if pinned is not None else _resolve(doc,item)
             if not path.exists():
                 _fail('inputs.'+key, f'필수 입력 경로 누락 · {path}', doc.path, code='INPUT_MISSING')
+            if key in ('policy', 'dataset', 'datasets', 'resume_dataset', 'source_dataset', 'checkpoint', 'artifact'):
+                from .results import verify_result_input
+                try:
+                    verify_result_input(path)
+                except (ValueError, OSError, KeyError, TypeError, RuntimeError) as error:
+                    _fail('inputs.'+key, str(error), doc.path, code='INPUT_CHANGED')
             if key=='project':
                 # Pin Project identity, not its intentionally mutable Evidence.
                 from real2sim_builder.project import Project
@@ -131,9 +137,9 @@ def resolve_recipe_inputs(doc, scene, catalog):
                     folder=policy_model_path(path);config_path=folder/'config.json'
                     config,digest=_json_input(config_path)
                     if entry['files'][config_path.relative_to(path).as_posix()]!=digest:_fail('inputs.policy','changed config',doc.path,code='INPUT_CHANGED')
-                    if (config.get('type')=='simvla' and spec.stage in ('simulation_evaluation','real_evaluation')
+                    if (config.get('type') in ('simvla','smolvla') and spec.stage in ('simulation_evaluation','real_evaluation')
                             and not spec.execution.get('task_instruction')):
-                        _fail('execution.task_instruction','SimVLA requires a task instruction',doc.path)
+                        _fail('execution.task_instruction',('SimVLA' if config['type']=='simvla' else 'SmolVLA') + ' requires a task instruction',doc.path)
                     documents['policy_config']=_freeze(config)
                 if key=='dataset' and stage_spec.dataset_format == 'official' and (not path.is_dir() or not (path/'meta/info.json').is_file()):
                     _fail('inputs.dataset','official Dataset metadata required; legacy inputs need explicit conversion',doc.path)

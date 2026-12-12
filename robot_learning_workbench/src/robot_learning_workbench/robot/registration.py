@@ -111,7 +111,10 @@ def validate_device_configuration(workspace, path):
     inputs = recipe.get('inputs')
     if not isinstance(inputs, dict) or any(not isinstance(value, str) or not value for value in inputs.values()):
         raise ValueError(f'{path}: 입력의 저장 파일 경로를 확인하세요.')
-    required = {'camera_config'}
+    opts = recipe.get('execution', {})
+    direct = (recipe['stage'] == 'capture_session' and opts.get('purpose') == 'manual'
+              and opts.get('direct_sight') is True)
+    required = {'leader_device_profile', 'leader_calibration_profile'} if direct else {'camera_config'}
     if recipe['stage'] == 'capture_session':
         required |= {'device_profile', 'calibration_profile', 'robot_model'}
         if 'leader_device_profile' in inputs:

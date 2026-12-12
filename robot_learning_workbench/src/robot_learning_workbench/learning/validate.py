@@ -41,6 +41,8 @@ def evaluate(plan,*,events,commands):
     opts=plan.effective_settings['execution'];batch_size=opts.get('batch_size',1)
     if batch_size!=1:raise ValueError('Sequential Policy action queue validation requires batch_size=1')
     loader=DataLoader(d,batch_size=1,shuffle=False,num_workers=0);errors=[];latencies=[];last=None;cancelled=False
+    from .benchmark import InferenceBenchmark
+    benchmark = InferenceBenchmark()
     for index,batch in enumerate(loader):
         if index>=opts.get('max_batches',len(d)):break
         for command in commands():
@@ -48,7 +50,11 @@ def evaluate(plan,*,events,commands):
         if cancelled:break
         episode=int(batch['episode_index'][0])
         if episode!=last:policy.reset();last=episode
-        started=time.perf_counter();action=infer(policy,pre,post,batch,contract=contract) if contract is not None else predict(policy,pre,post,batch)
+        started=time.perf_counter()
+        timing = benchmark.frame()
+        action = (infer(policy,pre,post,batch,contract=contract,timing=timing) if contract is not None
+                  else predict(policy,pre,post,batch,timing=timing))
+        timing.finish()
         latencies.append(time.perf_counter()-started);target=batch['action'].numpy()
         if not np.isfinite(target).all():raise DataError('DATA_INVALID','action','Nonfinite Dataset target')
         if action.shape!=target.shape:raise DataError('POLICY_INCOMPATIBLE','action','Policy and Dataset target shape differ')
@@ -60,6 +66,7 @@ def evaluate(plan,*,events,commands):
         metrics['mae']=metrics.pop('mae_rad');metrics['rmse']=metrics.pop('rmse_rad')
     metrics.update(contract_source=source,robot_control_approved=False)
     plan.output_path.mkdir();atomic_json(plan.output_path/'validation.json',metrics)
+    atomic_json(plan.output_path/'inference_benchmark.json', benchmark.summary())
     return StageResult('cancelled' if cancelled else 'completed',(str(plan.output_path/'validation.json'),),0,metrics)
 
 

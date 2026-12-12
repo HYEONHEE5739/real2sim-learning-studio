@@ -572,3 +572,15 @@ def test_deleted_published_segment_is_distinct_from_unfinished_attempt(tmp_path)
     with pytest.raises(n.DataError, match='부분 삭제'):
         n.NativeRun(root, execution(), append=True)
     assert not published.exists()
+
+
+def test_native_close_cannot_publish_into_a_replaced_folder(tmp_path):
+    root = tmp_path/'source'
+    writer = NativeRun(root, dataset_append_execution())
+    root.rename(tmp_path/'moved')
+    root.mkdir()
+    sentinel = root/'run.json'
+    sentinel.write_bytes(b'not ours')
+    with pytest.raises(DataError, match='교체'):
+        writer.close()
+    assert sentinel.read_bytes() == b'not ours' and writer._lock.closed

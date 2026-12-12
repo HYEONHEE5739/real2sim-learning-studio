@@ -36,6 +36,11 @@ class DatasetPicker(QWidget):
         paths = {row['path'] for row in incoming}
         external = [row for row in self.rows if row['path'] == self.last_path and row['path'] not in paths
                     and Path(row['path']).is_dir() and not Path(row['path']).is_relative_to(self.workspace)]
+        previous = self.choices.currentData()
+        if previous and previous.get('identity') and any(
+                r['path'] == previous['path'] and r.get('identity') != previous['identity'] for r in incoming):
+            self.clear_selection()
+            self.cleared.emit()
         self.rows = [*incoming, *external]
         initial = not self.loaded_once
         self.loaded_once = True

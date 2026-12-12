@@ -194,9 +194,9 @@ class SourceSettings(RecipeSettingsPanel):
     def select_scene(self,*_):
         if self.syncing:return
         path=self.scene.currentData()
-        revisions = [row['revision'] for row in self.revision_rows if row['project'] == path]
+        revisions = [row for row in self.revision_rows if row['project'] == path]
         self.update_choice('scene',path or'')
-        self.update_choice('scene_revision', revisions[-1] if revisions else '')
+        self.update_choice('scene_revision', revisions[-1].get('last_registered', revisions[-1]['revision']) if revisions else '')
 
     def select_revision(self, *_):
         revision = self.revision.currentData()

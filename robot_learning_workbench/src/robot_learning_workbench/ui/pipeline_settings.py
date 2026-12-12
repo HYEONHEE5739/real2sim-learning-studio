@@ -263,8 +263,28 @@ class PipelineSettings(RecipeSettingsPanel):
             field = self.text_input(title)
             field.textEdited.connect(lambda text,s=section,k=key:self.edit_field(s,k,text))
             self.form_fields[section,key] = field
+        self.inference_device = None
+        if 'inference_device' in self.stage_spec.optional_execution:
+            self.inference_device = QComboBox()
+            self.field_heading('추론 장치', self.inference_device)
+            self.inference_device.addItems(['cuda:0', 'cpu', 'cuda', 'mps'])
+            self.inference_device.setToolTip('생략 시 체크포인트의 inference_device를 따르고 없으면 기존 CPU 사용')
+            self.inference_device.activated.connect(lambda _: self.edit_field(
+                'execution', 'inference_device', self.inference_device.currentText().split()[0]))
+            box.addWidget(self.inference_device)
         self.real_mode = None
         if stage == 'real_evaluation':
+            self.strategy = QComboBox()
+            self.strategy.addItem('Base Rollout · 시간 지정', 'base')
+            self.strategy.addItem('Episode Evaluation · 회차 저장', 'episodic')
+            self.field_heading('평가 방식', self.strategy)
+            box.addWidget(self.strategy)
+            self.strategy.activated.connect(self.select_strategy)
+            self.duration = QLineEdit()
+            self.duration.setPlaceholderText('Base 실행 시간 (초)')
+            self.duration.setToolTip('Base 실행 시간 (초)')
+            self.duration.editingFinished.connect(self.set_duration)
+            box.addWidget(self.duration)
             self.real_mode = QComboBox()
             self.field_heading('실행 모드', self.real_mode)
             self.real_mode.addItem('관측 · 추론 미리보기', 'observe_only')
@@ -307,6 +327,34 @@ class PipelineSettings(RecipeSettingsPanel):
     def update(self,fn):
         self.editor.update(fn)
 
+    def select_strategy(self, index):
+        strategy = self.strategy.itemData(index)
+        def change(data):
+            opts = data.setdefault('execution', {})
+            opts['strategy'] = strategy
+            if strategy == 'base':
+                for key in ('episodes','max_frames','timeout_s'):
+                    opts.pop(key, None)
+                opts.setdefault('duration_s', 20.0)
+            else:
+                opts.pop('duration_s', None)
+                opts.setdefault('episodes', 1)
+                opts.setdefault('max_frames', 300)
+        self.update(change)
+
+    def set_duration(self):
+        if self.strategy.currentData() != 'base':
+            return
+        try:
+            import math
+            value = float(self.duration.text())
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError
+            self.edit_field('execution', 'duration_s', value)
+        except ValueError:
+            self.refresh_labels()
+            self.error.emit('Base 실행 시간은 0보다 큰 초 단위로 입력하세요.')
+
     def select_real_mode(self):
         mode = self.real_mode.currentData()
         if mode is not None:
@@ -329,6 +377,24 @@ class PipelineSettings(RecipeSettingsPanel):
         inputs=data.get('inputs',{});inputs=inputs if isinstance(inputs,dict)else{}
         execution = data.get('execution', {})
         execution = execution if isinstance(execution, dict) else {}
+        if self.inference_device is not None:
+            device = execution.get('inference_device')
+            if not isinstance(device, str):
+                device = 'cpu'
+                try:
+                    path = self.base() / inputs['policy']
+                    folder = path / 'pretrained_model' if (path / 'pretrained_model').is_dir() else path
+                    device = json.loads((folder / 'config.json').read_text()).get('inference_device', 'cpu')
+                except (KeyError, OSError, ValueError, AttributeError, TypeError):
+                    device = '미확인'
+                device = f'{device} · 기존 설정'
+            while self.inference_device.count() > 4:
+                self.inference_device.removeItem(4)
+            if self.inference_device.findText(device) < 0:
+                self.inference_device.addItem(device)
+                if ' · ' in device:
+                    self.inference_device.model().item(4).setEnabled(False)
+            self.inference_device.setCurrentText(device)
         required = set(self.stage_spec.required_inputs)
         if self.stage == 'train':
             if execution.get('mode') == 'resume':
@@ -353,6 +419,10 @@ class PipelineSettings(RecipeSettingsPanel):
             self.field_state(field, 'ready' if present else 'missing' if key in required or explicit_task else 'optional')
             field.setToolTip(value if isinstance(value, str) else '')
         if self.real_mode is not None:
+            strategy = execution.get('strategy', 'episodic')
+            self.strategy.setCurrentIndex(self.strategy.findData(strategy))
+            self.duration.setVisible(strategy == 'base')
+            self.duration.setText(str(execution.get('duration_s', '')))
             mode = execution.get('mode', 'observe_only')
             blocked = self.real_mode.blockSignals(True)
             try:
@@ -436,7 +506,19 @@ class PipelineSettings(RecipeSettingsPanel):
         if self.syncing or not self.scene.currentData():return
         rows = [row for row in self.scene_rows if row['project'] == self.scene.currentData()]
         if rows:
-            self.use_revision(rows[-1])
+            self.default_revision(rows[-1])
+
+    def default_revision(self, row):
+        latest = row.get('last_registered', row['revision'])
+        if latest == row['revision']:
+            self.use_revision(row)
+            return
+        def edit(data):
+            inputs = data.setdefault('inputs', {})
+            inputs.update(scene=row['project'], scene_revision=latest)
+            inputs.pop('engine_config', None)
+        self.update(edit)
+        self.error.emit('최신 등록 Scene이 누락되었습니다. 사용할 버전을 직접 선택하세요.')
 
     def selected_revision(self):
         return next((row for row in self.scene_rows if row['project'] == self.scene.currentData()
@@ -524,7 +606,7 @@ class PipelineSettings(RecipeSettingsPanel):
         self.load_scene_options()
         if select and version == self.version and self.isEnabled():
             if rows:
-                self.use_revision(rows[-1])
+                self.default_revision(rows[-1])
             else:
                 self.error.emit('등록된 실행 Scene을 찾지 못했습니다.')
 
@@ -679,7 +761,10 @@ class PipelineSettings(RecipeSettingsPanel):
                 inputs['scene_revision'] = row['revision']
                 if str((self.base()/inputs['scene']).resolve()) == row['project']:
                     self.set_engine_config(inputs, row, data.get('engine'))
-            if path.parent != self.base() or pin:
+            opts = data.get('execution', {})
+            if self.stage in ('simulation_evaluation', 'real_evaluation') and isinstance(opts.get('task_instruction'), str) and not opts['task_instruction'].strip():
+                opts.pop('task_instruction')
+            if path.parent != self.base() or pin or data != self.editor.data():
                 rebased = rebase_paths(data, self.base())
                 if rebased != self.editor.data():
                     self.editor.set_data(rebased)

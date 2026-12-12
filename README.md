@@ -49,6 +49,31 @@ defaults when the environment variables are omitted. [Run launcher](run_workbenc
    Dataset export. Train an installed policy and load the resulting checkpoint
    in Sim Eval with the matching Scene and Recipe.
 
+**Scene Prepare → Teleop** uses the saved Leader and Follower configuration.
+Choose **일반 Teleop · 직접 시야** only when you can see the arm and workspace
+directly. Confirm the prompt each time. **일반 Teleop · 카메라** requires live
+views. Neither option records a dataset or needs a Scene. The corresponding
+`capture_session` settings are `purpose: manual`, `record_control: false` and
+`direct_sight: true` only for direct supervision. **Capture · 제어 기록** keeps
+the default control recording. **Capture · 촬영만 저장** saves synchronized
+captures without a control recording. Use **Real / Sim** for a rendered comparison.
+
+**Data Curation → 결과 관리** lists worker history separately from available
+outputs. Select a run, then **참조 확인** to see dependencies. For eligible
+closed results use **휴지통 이동** and **원위치 복원**. Both require a verified
+owner and content fingerprint. **다시 연결** returns a manually moved original
+directory inside the workspace to its empty former location. It cannot recover
+deleted bytes. Use a new run name while the original occupies the trash.
+Unverified older runs, shared assets, captures and registered
+Scenes remain protected. Removing a result externally does not erase its history.
+
+New training configurations request `policy.device: cuda`. New Sim Eval,
+Offline Validation and Real Evaluation drafts request `execution.inference_device:
+cuda:0`. Use **추론 장치** to select CPU explicitly. Older recipes with no device
+override use the checkpoint's inference preference or the previous CPU fallback.
+Check the training log and `inference_benchmark.json` for actual model and
+input devices. The renderer can use a different device.
+
 See the [Scene Prepare and Refit guide](real2sim_builder/AUTO_SCENE_FITTING.md),
 [Scene authoring contract](real2sim_builder/SCENE_AUTHORING.md),
 [Curation guide](docs/data-curation-playback.md), and
@@ -92,6 +117,28 @@ speed at dispatch. Run in observation mode when checking a new setup and use
 execute only after verifying the workspace, device mapping and stop controls.
 [Recipe checks](robot_learning_workbench/src/robot_learning_workbench/recipe.py#L321) ·
 [Execution approval and control](robot_learning_workbench/src/robot_learning_workbench/robot/live.py#L140)
+
+In **Real Evaluation → 평가 방식**, **Base Rollout** runs for a duration and
+keeps diagnostics only. New drafts start with motion disabled. For example,
+use this execution block with your existing validated inputs and a new output.
+
+```yaml
+execution:
+  strategy: base
+  duration_s: 20
+  mode: observe_only
+  enable_motion: false
+  inference_device: cuda:0
+```
+
+Keep the task instruction for language policies. **Episode Evaluation**
+uses `strategy: episodic`, `episodes` and optional `max_frames` / `timeout_s`
+instead of `duration_s`. Existing recipes without `strategy` retain this
+behavior. Save with →, discard with ← and end with Esc. Wait for confirmed
+stop before rearranging the scene. Motion requires fresh approval for each
+episode. In execute mode `inference_timeout_s` is the maximum usable inference
+time (default 0.1 s, maximum 0.2 s). A 100 ms performance warning never
+extends the deadline. Expired actions are discarded, and recovery is bounded.
 
 ## Code and verification
 

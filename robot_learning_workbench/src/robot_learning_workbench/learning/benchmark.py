@@ -12,10 +12,12 @@ class InferenceBenchmark:
     _stages = ('preprocessing', 'model_forward', 'queued_action',
                'action_selection_unknown', 'postprocessing', 'command_delivery')
 
-    def __init__(self):
-        self._samples = []
+    def __init__(self, *, window=None):
+        from collections import deque
+        self.policy_devices = None
+        self._samples = deque(maxlen=window)
         self._cuda_devices = set()
-        self._command_gaps_ms = []
+        self._command_gaps_ms = deque(maxlen=window)
         self._last_command_ns = None
         self._lock = Lock()
 
@@ -54,7 +56,7 @@ class InferenceBenchmark:
             import torch
 
             peak = {str(index): torch.cuda.max_memory_allocated(index) / 1e6 for index in devices}
-        return dict(schema_version=1, control_hz=30, control_deadline_ms=deadline_ms,
+        return dict(schema_version=1, policy_devices=self.policy_devices, sample_window=self._samples.maxlen, control_hz=30, control_deadline_ms=deadline_ms,
                     control_cycles=len(cycle_ms), control_deadline_misses=sum(v > deadline_ms for v in cycle_ms),
                     command_period_ms=_summary(gaps), command_period_misses=sum(v > deadline_ms for v in gaps),
                     cycle_scope='active camera/observation through command or inference return',

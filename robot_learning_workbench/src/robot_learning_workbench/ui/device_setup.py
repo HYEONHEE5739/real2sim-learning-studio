@@ -145,7 +145,11 @@ class DeviceSetup(QDialog):
         for k,v in data['inputs'].items():data['inputs'][k]=str((path.parent/v).resolve())
         specs={key:yaml.safe_load(Path(data['inputs'][key]).read_text())
                for key in ('leader_device_profile','device_profile') if key in data['inputs']}
-        cameras=yaml.safe_load(Path(data['inputs']['camera_config']).read_text())['cameras']
+        cameras = {}
+        if 'camera_config' in data['inputs']:
+            cameras = yaml.safe_load(Path(data['inputs']['camera_config']).read_text())['cameras']
+        elif data['execution'].get('purpose') != 'manual' or data['execution'].get('direct_sight') is not True:
+            raise ValueError('촬영에는 Side/Wrist 카메라 구성이 필요합니다')
         self.advanced.text.setPlainText(yaml.safe_dump(data,sort_keys=False,allow_unicode=True));self.saved_recipe=path
         self.name.setText(path.parent.name if path.name=='capture.yaml' else path.stem)
         for key,spec_key in(('leader','leader_device_profile'),('follower','device_profile')):
@@ -156,7 +160,7 @@ class DeviceSetup(QDialog):
             combo.blockSignals(False)
         self.robot.setCurrentIndex(0 if 'device_profile'in data['inputs']else 1)
         for name in('side','wrist'):
-            combo=getattr(self,name);combo.blockSignals(True);combo.clear();p=cameras[name]['index_or_path'];combo.addItem(str(p),p);combo.blockSignals(False)
+            combo=getattr(self,name);combo.blockSignals(True);combo.clear();p=cameras.get(name,{}).get('index_or_path');combo.addItem(str(p) if p is not None else '직접 시야',p);combo.blockSignals(False)
         self.status.setText('저장 구성 복원 · '+('Precision/model rad 측정 가능 · 로봇 연결 · Teleop 버튼으로 연결 후 구동'if data['stage']!='scene_capture'else'SDK native / Camera 관측 · model rad 및 제어 권한 없음'))
         self.dirty=False;self.advanced.dirty=False;self.refresh_configurations()
     def save_advanced(self):

@@ -23,7 +23,7 @@ def discover_datasets(workspace):
     rows=[]
     for category,directory in (('source','source'),('annotation','annotation'),('datagen','datagen'),('lerobot','dataset'),('evaluation','evaluation')):
         base=Path(workspace).resolve()/directory
-        if not base.is_dir():continue
+        if base.is_symlink() or not base.is_dir():continue
         for current,children,_ in os.walk(base,followlinks=False):
             root=Path(current);info=root/'meta/info.json';record=root/'run.json'
             if root.name.endswith('.staging'):children[:]=[];continue
@@ -36,7 +36,7 @@ def discover_datasets(workspace):
                 row['modified_ns']=(info if info.is_file()else record).stat().st_mtime_ns
                 if info.is_file()and publication_pending(root):continue
                 catalog=load_catalog(root);stage=catalog.execution.get('stage')
-                row.update(kind=catalog.kind,category='lerobot'if catalog.kind=='lerobot'else stage or category,
+                row.update(identity=asdict(catalog.identity),kind=catalog.kind,category='lerobot'if catalog.kind=='lerobot'else stage or category,
                            episodes=len(catalog.episodes),frames=sum((e.num_frames if e.stop is None else e.stop)-e.start for e in catalog.episodes),readable=True)
             except FileNotFoundError:
                 continue

@@ -29,7 +29,7 @@ def make_policy_config(name, *, variant=None):
         cache = Path.home()/'.cache/lerobot-policy-simvla'
         backbone = cache/('siglip2' if variant=='v2' else 'smolvlm')
         tokenizer = cache/'bert'
-        return config(variant=variant,
+        return config(variant=variant, inference_device="cuda",
                       backbone_path=str(backbone) if (backbone/'config.json').is_file() else '',
                       tokenizer_path=str(tokenizer) if variant=='v2' and (tokenizer/'tokenizer_config.json').is_file() else '')
     from lerobot.policies.factory import make_policy_config as official_config
@@ -270,7 +270,40 @@ def policy_catalog() -> list[dict]:
     return rows
 
 
-def load_policy(path: Path|str,*,expected: str|None=None,device: str='cpu'):
+def check_device(device, config, *, training=False):
+    import os
+    import torch
+    requested = torch.device(device)
+    if requested.type == 'cuda':
+        if training and os.environ.get('ACCELERATE_USE_CPU', '').lower() in ('1','true','yes','on'):
+            raise ValueError('GPU 학습 요청과 ACCELERATE_USE_CPU 충돌 · CPU 강제 설정을 해제하세요')
+        if not torch.cuda.is_available() or (requested.index or 0) >= torch.cuda.device_count():
+            raise ValueError(f'CUDA 장치 {device} 사용 불가 · GPU 번호와 드라이버를 확인하거나 CPU를 명시하세요')
+        if config.get('precision') == 'bf16' or (training and os.getenv('ACCELERATE_MIXED_PRECISION') == 'bf16'):
+            with torch.cuda.device(requested.index or 0):
+                if not torch.cuda.is_bf16_supported():
+                    raise ValueError(f'{device} BF16 미지원 · float32를 선택하세요')
+    elif requested.type == 'mps' and not torch.backends.mps.is_available():
+        raise ValueError('Requested MPS device is unavailable')
+    return requested
+
+
+def device_report(requested, model, batch):
+    """Check actual policy tensors after preprocessing, independent of the renderer."""
+    import torch
+    expected = torch.device(requested)
+    if expected.type == 'cuda' and expected.index is None:
+        expected = torch.device('cuda', torch.cuda.current_device())
+    devices = {p.device for p in model.parameters()}
+    inputs = {value.device for key, value in batch.items()
+              if key.startswith('observation.') and torch.is_tensor(value)}
+    if devices != {expected} or inputs != {expected}:
+        raise ValueError(f'정책 장치 불일치 · 요청 {expected} · 모델 {devices} · 입력 {inputs}')
+    return dict(requested=str(requested), model=str(expected), inputs=str(expected),
+                gpu=torch.cuda.get_device_name(expected) if expected.type == 'cuda' else None)
+
+
+def load_policy(path: Path|str,*,expected: str|None=None,device: str|None=None):
     from ..recipe import policy_model_path
     _pinned();folder=policy_model_path(path);root=folder.parent if folder.name=='pretrained_model' and (folder.parent/'workbench-checkpoint.json').is_file() else folder
     if (root/'workbench-checkpoint.json').is_file():
@@ -290,12 +323,8 @@ def load_policy(path: Path|str,*,expected: str|None=None,device: str='cpu'):
     from lerobot.configs.policies import PreTrainedConfig
     from lerobot.policies.factory import make_pre_post_processors,get_policy_class
     cfg=PreTrainedConfig.from_pretrained(folder,local_files_only=True)
-    import torch
-    requested=torch.device(device)
-    if requested.type=='cuda'and(not torch.cuda.is_available()or requested.index is not None and requested.index>=torch.cuda.device_count()):
-        raise ValueError('Requested CUDA device is unavailable: '+str(requested))
-    if requested.type=='mps'and not torch.backends.mps.is_available():raise ValueError('Requested MPS device is unavailable')
-    device=str(requested)
+    # Omitted in an existing file means the historical inference preference.
+    device = str(check_device(device or config.get('inference_device', 'cpu'), config))
     cfg.device=device
     # Official config argument avoids redundant backbone downloads; all trained
     # parameters are then restored from the local model.safetensors.
@@ -310,6 +339,7 @@ def load_policy(path: Path|str,*,expected: str|None=None,device: str='cpu'):
     else:
         policy=get_policy_class(config['type']).from_pretrained(folder,config=cfg,local_files_only=True)
     policy.to(device).eval();policy.reset()
+    policy._workbench_device = device
     contract=record.get('control_contract')
     if contract:
         expected_features={'observation.state':(6,)}
@@ -324,12 +354,19 @@ def predict(policy,pre,post,batch: dict,*,timing=None):
     import torch
     with torch.inference_mode():
         if timing is None:
-            action=post(policy.select_action(pre(batch)))
+            inputs = pre(batch)
+        else:
+            with timing.measure('preprocessing'):
+                inputs = pre(batch)
+        requested = getattr(policy, '_workbench_device', None)
+        if requested and not getattr(policy, '_workbench_devices', None):
+            policy._workbench_devices = device_report(requested, policy, inputs)
+        if timing is None:
+            action=post(policy.select_action(inputs))
             result=action.detach().cpu().numpy()
         else:
             index = timing.benchmark.watch_cuda(getattr(getattr(policy, 'config', None), 'device', None))
-            with timing.measure('preprocessing'):
-                inputs = pre(batch)
+            timing.benchmark.policy_devices = getattr(policy, '_workbench_devices', None)
             depth = action_queue_depth(policy)
             stage = 'action_selection_unknown' if depth is None else 'queued_action' if depth else 'model_forward'
             completed = torch.cuda.Event() if index is not None and stage == 'model_forward' else None
@@ -383,7 +420,10 @@ def policy_inputs(plan,urdf_sha256):
         comparison={k:v for k,v in expected.items()if k not in('scene_identity','calibration_sha256')}
     differing=[k for k,v in comparison.items()if not contract or contract.get(k)!=v]
     if differing:
-        raise DataError('POLICY_INCOMPATIBLE','policy','Policy/live input contracts differ in: '+', '.join(differing)+'. Select a matching Scene/Policy or provide an explicit policy_contract; action units are never inferred.')
+        detail = ''
+        if 'scene_identity' in differing:
+            detail = f" · 정책 Scene {(contract or {}).get('scene_identity')} · 선택 Scene {expected['scene_identity']} · P2와 카메라 동등성을 확인할 수 없습니다"
+        raise DataError('POLICY_INCOMPATIBLE','policy','Policy/live input contracts differ in: '+', '.join(differing)+'. Select a matching Scene/Policy or provide an explicit policy_contract; action units are never inferred.' + detail)
     if any(getattr(policy.config,k,False) for k in ('adapt_to_pi_aloha','use_delta_joint_actions_aloha')):raise DataError('POLICY_INCOMPATIBLE','policy.action','Absolute model-radian targets required; Aloha/delta remapping is incompatible')
     features={'observation.state':(6,),**{'observation.images.'+n:(3,480,640) for n in expected['cameras']}}
     if {k:tuple(v.shape) for k,v in policy.config.input_features.items()}!=features or tuple(policy.config.output_features['action'].shape)!=(6,):raise DataError('POLICY_INCOMPATIBLE','features','Policy features differ from actual live inputs')

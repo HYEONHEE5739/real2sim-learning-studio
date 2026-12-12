@@ -700,3 +700,43 @@ QFileDialog.getOpenFileName = lambda *args: ('', '')
 page.choose_revision()
 assert not (root/'curation').exists()
 ''', tmp_path)
+
+
+def test_result_actions_require_current_preview_and_dataset_identity(tmp_path):
+    from test_qt_shell import qt
+
+    qt('''
+from pathlib import Path
+import sys
+from PyQt6.QtWidgets import QApplication
+from robot_learning_workbench.ui.curation import CurationPage, _ResultDialog
+from robot_learning_workbench.ui.jobs import BackendJob
+app = QApplication([])
+root = Path(sys.argv[1])
+source = root/'source'/'first'
+source.mkdir(parents=True)
+BackendJob.start = lambda *args, **kwargs: None
+page = CurationPage('/no/worker', root)
+picker = page.datasets
+picker.blockSignals(True)
+def refresh(key):
+    row = dict(name='first', path=str(source), category='source', readable=True,
+               error='', episodes=1, frames=3, identity={'dataset_id': key})
+    picker.finished({'ok':True, 'result':{'datasets':[row]}})
+refresh('original')
+assert picker.choices.currentIndex() == 0
+refresh('replaced')
+assert picker.choices.currentIndex() == -1
+dialog = _ResultDialog(page.job.python, root, page)
+row = dict(path=str(source), state='종료', run_id='original')
+dialog.finished_job({'ok':True, 'result':{'items':[row]}})
+dialog.items.setCurrentIndex(1)
+dialog.inspect()
+assert not any(b.isEnabled() for b in dialog.actions.values())
+dialog.finished_job({'ok':True, 'result':dict(row, references=[], can_trash=True,
+                    can_restore=False, can_reconnect=False, token='review')})
+assert dialog.actions['trash'].isEnabled()
+dialog.items.setCurrentIndex(0)
+assert not any(b.isEnabled() for b in dialog.actions.values())
+assert not (root/'.workbench-trash').exists()
+''', tmp_path)

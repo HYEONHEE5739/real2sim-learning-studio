@@ -293,7 +293,8 @@ def test_other_prepared_modes_and_missing_command_capability_keep_approval_block
 
 # Live robot stage
 
-def test_observe_runner_uses_measured_state_and_never_activates_or_sends(tmp_path,monkeypatch):
+@pytest.mark.parametrize('stage', ['capture', 'teleoperation'])
+def test_observe_runner_uses_measured_state_and_never_activates_or_sends(tmp_path,monkeypatch,stage):
     device,_,trace=make(tmp_path);device.read_only=True
     class Camera:
         metadata={'device':'fake','requested_size':[640,480]}
@@ -306,7 +307,7 @@ def test_observe_runner_uses_measured_state_and_never_activates_or_sends(tmp_pat
     from robot_learning_workbench import recipe
     monkeypatch.setattr(recipe,'verify_prepared_inputs',lambda _:None)
     monkeypatch.setattr(live,'open_inputs',lambda p:(device,{'side':Camera(),'wrist':Camera()}))
-    p=NS(stage='capture',effective_settings={'execution':{'mode':'observe_only','max_frames':3}},input_documents={},resolved_inputs={},scene=None,output_path=tmp_path/'out')
+    p=NS(stage=stage,effective_settings={'execution':{'mode':'observe_only','max_frames':3}},input_documents={},resolved_inputs={},scene=None,output_path=tmp_path/'out')
     events=[]
     out=live.run(p,events=events.append,commands=lambda:())
     record=json.loads((p.output_path/'hardware-report.json').read_text())
@@ -504,14 +505,15 @@ def test_real_observation_reports_actual_count_on_timeout(tmp_path,monkeypatch):
     assert report['status']=='FAILED' and 0<report['frames']<100
     assert 'send' not in trace
 
-@pytest.mark.parametrize('outcome', ['execute', 'nonfinite', 'cancel', 'timeout', 'active_cancel', 'stale',
+@pytest.mark.parametrize('outcome', ['base_observe', 'base_execute', 'execute', 'nonfinite', 'cancel', 'timeout', 'active_cancel', 'stale',
                                     'no_approval', 'rejected_approval', 'missing_p2', 'unsafe_feedback',
                                     'cancel_after_send', 'activation_ack_lost', 'hold_readback_lost',
                                     'cadence', 'expired_after_send', 'feedback_after_pacing',
                                     'queued_frame_after_pacing', 'hung_inference', 'failure_unknown_stop', 'rounds',
                                     'cancel_between_rounds', 'cold_warm', 'warm_timeout', 'camera_recover',
                                     'camera_limit', 'feedback_recover', 'feedback_limit',
-                                    'camera_future', 'camera_invalid', 'camera_error', 'preprocess_timeout'])
+                                    'camera_future', 'camera_invalid', 'camera_error', 'preprocess_timeout',
+                                    'base_late', 'base_warm', 'base_unstable'])
 def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path, monkeypatch, outcome):
     from threading import Event, current_thread
     import time
@@ -636,11 +638,15 @@ def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path,
             warmup_batches.append(_a[3])
             assert not packets and device.torque_commands == 0
             if outcome == 'cold_warm':
-                time.sleep(.50 if len(warmup_workers) == 1 else .020)
-            if outcome == 'warm_timeout' and len(warmup_workers) == 2:
+                time.sleep(.832 if len(warmup_workers) == 1 else .020)
+            if (outcome == 'warm_timeout' and len(warmup_workers) >= 2
+                    or outcome == 'base_warm' and len(warmup_workers) == 2):
                 time.sleep(.075)
             return np.full((1, 6), -100.)
         inference_workers.append(current_thread())
+        if outcome == 'base_late' and len(inference_workers) == 1:
+            time.sleep(.075)
+            return np.full((1, 6), -99.)
         if outcome == 'hung_inference':
             inference_started.set()
             release.wait(timeout=3.)  # Finite safety valve on the unfixed baseline.
@@ -717,6 +723,41 @@ def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path,
                                   'inference_timeout_s': .1 if outcome == 'cadence' else .05}},
               resolved_inputs={'device_command_calibration': {'value': 'cmd'},
                                'device_observation_calibration': {'value': 'obs'}}, input_documents={})
+    if outcome.startswith('base_'):
+        opts = plan.effective_settings['execution']
+        opts.pop('max_frames')
+        execute = outcome != 'base_observe'
+        if outcome == 'base_unstable':
+            from robot_learning_workbench.robot.supervised import ActivationUnstable, PolicyActuation
+            send = PolicyActuation._send
+
+            def unsteady(self, *args, **kwargs):
+                if len(inference_workers) == 1:
+                    assert not packets
+                    raise ActivationUnstable('shoulder_pan 4')
+                return send(self, *args, **kwargs)
+            monkeypatch.setattr(PolicyActuation, '_send', unsteady)
+        opts.update(strategy='base', duration_s=.29, mode='execute' if execute else 'observe_only',
+                    enable_motion=execute)
+        monkeypatch.setattr('robot_learning_workbench.data.real_evaluation.RealEvaluationRecording',
+                            lambda *_: pytest.fail('Base opened Native recording'))
+        result = live.run(plan, events=stop_acks.append, commands=commands if execute else lambda: ())
+        assert result.completed_episodes == 0 and result.status == 'completed'
+        report = json.loads((plan.output_path/'hardware-report.json').read_text())
+        assert set(p.name for p in plan.output_path.iterdir()) == {'hardware-report.json','inference_benchmark.json'}
+        assert report['frames'] >= 2 and 'observations' not in report
+        if execute:
+            if outcome == 'base_late':
+                assert report['skipped_ticks']['total'] == 1
+                assert not any(-99 in action for action in inverted)
+            if outcome == 'base_unstable':
+                assert report['activation_retry'] == 'shoulder_pan 4'
+            if outcome == 'base_warm':
+                assert len(warmup_workers) == 3
+            assert report['holds'] == 1 and report['policy_actions'] > 0 and report['stop_verified']
+        else:
+            assert not packets and not report['arm_commands'] and device.torque_commands == 0
+        return
     if outcome == 'cold_warm':
         plan.effective_settings['execution'].update(timeout_s=.35, task_instruction='Pick the red block',
                                                     inference_timeout_s=.12)
@@ -830,7 +871,7 @@ def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path,
             assert 18 <= report['warmup']['warm_chunk_ms'] < 120
             assert len(warmup_workers) == 2 and set(warmup_workers) == set(inference_workers)
             assert all(q == [.25] * 6 for q, _ in warmup_batches)
-            assert len(policy_resets) == 5 and report['arm_commands'] == report['frames'] == 2
+            assert len(policy_resets) == 6 and report['arm_commands'] == report['frames'] == 2
             assert all(row['policy_action_model_rad'] == [10.] * 6 for row in report['observations'])
         elif outcome == 'warm_timeout':
             assert report['warmup']['warm_chunk_ms'] > report['warmup']['deadline_ms']
@@ -886,7 +927,7 @@ def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path,
         ids = [row['episode_id'] for row in choices['episodes']]
         assert ids == ['real-evaluation-1', 'real-evaluation-2']
         assert [row['frame_range'] for row in choices['episodes']] == [(0, 2), (0, 3)]
-        assert len(policy_resets) == 7 and report['stop_verified']
+        assert len(policy_resets) == 10 and report['stop_verified']
         assert result.completed_episodes == 2
         dataset = export_real_eval_episodes(plan.output_path, tmp_path/'learning', episode_ids=ids,
                                             expected_identity=choices['identity'], expected_label_version=0)
@@ -907,7 +948,7 @@ def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path,
         return
     if outcome in ('cancel', 'timeout', 'active_cancel'):
         assert inference_done.is_set() and not inference_workers[-1].is_alive()
-        assert policy_resets == [False] * 4 + [True]
+        assert policy_resets == [False] * (5 if outcome == 'active_cancel' else 4) + [True]
     if outcome in ('execute', 'active_cancel'):
         assert report['arm_commands'] == 2
         assert packets[0] == initial_raw and packets[1] == initial_raw
@@ -1679,3 +1720,31 @@ def test_promotion_queue_overflow_does_not_interrupt_basic_recording(tmp_path, m
     catalog = load_catalog(record.plan.output_path)
     assert set(catalog.episodes[0].media) == {'side', 'wrist'}
     assert real_eval_export_candidates(catalog.root)['episodes'][0]['reason'] == 'Corrected RGB queue full'
+
+
+def test_alternating_camera_and_feedback_skips_share_one_control_deadline(monkeypatch):
+    from robot_learning_workbench.robot import live
+    from robot_learning_workbench.learning import policy
+
+    session = live._LiveSession.__new__(live._LiveSession)
+    session.base = True
+    session.policy = session.pre = session.post = None
+    session.camera_streak = session.expiry_streak = 0
+    session.last_goal_dispatch = 10.
+    session.round_skips, session.skip_counts = {}, {}
+    session.report = {'arm_commands': 1}
+    stopped = []
+    session.stop_actuation = lambda: stopped.append(True)
+    monkeypatch.setattr(policy, 'reset_inference', lambda *_: None)
+    monkeypatch.setattr(live, 'time', NS(monotonic=lambda: now, monotonic_ns=lambda: round(now * 1e9)))
+    error = ValueError('stale')
+    error.diagnostic = dict(reason='stale')
+    for now, stage in [(10.03, 'L03'), (10.09, 'L08'), (10.15, 'L03')]:
+        session._skip(stage, error, now, 1, 3)
+    assert not stopped
+    assert session.resume_after_ns == 10_090_000_000  # Ignore images taken before the rejected command.
+    now = 10.201
+    with pytest.raises(TimeoutError):
+        session._skip('L08', error, now, 1, 3)
+    assert stopped == [True]
+    assert session.report['failure_diagnostic']['control_gap_ms'] > 200

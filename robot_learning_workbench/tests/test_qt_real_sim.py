@@ -277,7 +277,7 @@ assert not calls and terminal==['cancelled']and not client.active()
 client.timer.stop()
 ''',tmp_path)
 
-def test_reopening_studio_skips_a_closed_real_sim_session_with_no_captures(tmp_path):
+def test_reopening_studio_reuses_a_closed_real_sim_session_name_with_no_captures(tmp_path):
     qt('''
 import json
 from pathlib import Path
@@ -314,6 +314,12 @@ def open_page():
         started.append((path, output, handle))
         page.client.handle = {'output_path': str(output)}
 
+    scene = Path(page.template['inputs']['scene'])
+    scene.parent.mkdir(exist_ok=True)
+    scene.touch()
+    page.scene_combo.blockSignals(True)
+    page.scene_combo.addItem('Test Scene', {'scene': str(scene)})
+    page.scene_combo.blockSignals(False)
     page.client.connect_session = start
     return page
 
@@ -339,8 +345,8 @@ with patch.object(run.subprocess, 'Popen', side_effect=spawn):
     second = open_page()
     second.connect_session()
     assert len(started) == 2, second.operation_message.text()
-    assert started[1][1] == output.with_name(output.name.removesuffix('_01') + '_02')
-    assert reservation.read_bytes() == old_record
+    assert started[1][1] == output
+    assert json.loads(reservation.read_bytes())['run_id'] == started[1][2].run_id != handle.run_id
     assert run.read_status(handle.run_dir).status == 'cancelled'
     second.close()
 ''',tmp_path)

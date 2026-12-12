@@ -889,3 +889,23 @@ def test_side_only_policy_binding_is_specific_to_simulation(monkeypatch):
     prepared.stage = 'real_evaluation'
     with pytest.raises(ValueError, match='cameras'):
         policy.policy_inputs(prepared, 'urdf')
+
+
+def test_device_validation_and_evaluation_draft_defaults(monkeypatch, tmp_path):
+    import torch
+    from robot_learning_workbench.learning.policy import check_device, device_report
+    from robot_learning_workbench.ui.pipeline_scripts import recipe_draft
+    for stage in ('simulation_evaluation', 'offline_validation', 'real_evaluation'):
+        assert recipe_draft(stage, tmp_path, 'mujoco')['execution']['inference_device'] == 'cuda:0'
+    monkeypatch.setattr(torch.cuda, 'is_available', lambda: True)
+    monkeypatch.setattr(torch.cuda, 'device_count', lambda: 1)
+    with pytest.raises(ValueError, match='CUDA'):
+        check_device('cuda:2', {})
+    monkeypatch.setenv('ACCELERATE_USE_CPU', '1')
+    with pytest.raises(ValueError, match='ACCELERATE_USE_CPU'):
+        check_device('cuda', {}, training=True)
+    model = NS(parameters=lambda: iter([torch.zeros(1)]))
+    batch = {'observation.state': torch.zeros(1, 6)}
+    assert device_report('cpu', model, batch)['inputs'] == 'cpu'
+    with pytest.raises(ValueError, match='불일치'):
+        device_report('cuda:0', model, batch)

@@ -8,12 +8,20 @@ from .devices import DeviceError
 
 
 class TeleoperationLoop:
-    def __init__(self, control):
+    def __init__(self, control, *, record=True, cameras=None, keep_diagnostics=False):
         self.control = control
         self.lock = threading.RLock()
         self.stopped = threading.Event()
         self.thread = None
-        self.rows = deque()
+        self.record = record
+        self.rows = deque(maxlen=None if record else (300 if keep_diagnostics else 0))
+        if cameras:
+            def check_view():
+                for name, camera in cameras.items():
+                    frame = camera.nearest(copy_rgb=False)
+                    if not frame or not 0 <= time.monotonic_ns() - frame['read_end']['monotonic_ns'] <= 200_000_000:
+                        raise DeviceError('camera_read', f'{name} 시야 미확인 · 200 ms 이내 영상 필요', effect='not_applied')
+            control.check_view = check_view
         self.feedback_history = deque(maxlen=180)
         self.error = None
         self.recording_error = None
@@ -25,6 +33,8 @@ class TeleoperationLoop:
 
     def start(self, command_id):
         with self.lock:
+            if self.stop_error or (self.stop_result or {}).get('state') == 'unknown':
+                raise ValueError('이전 정지 미확인 · 재시작 금지')
             if self.recording_error:
                 raise ValueError('Control recording failed; close this session before reconnecting')
             if self.thread and self.thread.is_alive():
@@ -38,6 +48,9 @@ class TeleoperationLoop:
                 self.control.start(command_id=command_id)
             except BaseException:
                 self.stopped.set()
+                stop = getattr(getattr(self.control, 'follower', None), 'supervised_stop', None)
+                if stop and stop.get('state') == 'unknown':
+                    self.stop_result = stop
                 raise
             try:
                 self.latest = copy.deepcopy(self.control.last_feedback)
@@ -57,7 +70,7 @@ class TeleoperationLoop:
                 with self.lock:
                     if self.stopped.is_set():
                         break
-                    if len(self.rows) >= 300:
+                    if self.record and len(self.rows) >= 300:
                         raise DeviceError(
                             'teleoperation', 'Control record queue full; no further goals', effect='not_applied'
                         )
@@ -164,10 +177,20 @@ class TeleoperationLoop:
         with self.lock:
             thread = self.thread
         if thread is None:
-            return self.control.stop()
+            with self.lock:
+                if self.stop_error is not None:
+                    raise self.stop_error
+                if self.stop_result is None:
+                    try:
+                        self.stop_result = self.control.stop()
+                    except Exception as error:
+                        self.stop_error = error
+                        raise
+                return self.stop_result
         thread.join(timeout=1)
         if thread.is_alive():
-            raise DeviceError('teleop_stop', 'SDK cycle did not stop; command effect unknown', effect='unknown')
+            self.stop_error = DeviceError('teleop_stop', 'SDK cycle did not stop; command effect unknown', effect='unknown')
+            raise self.stop_error
         with self.lock:
             if self.stop_error is not None:
                 raise self.stop_error

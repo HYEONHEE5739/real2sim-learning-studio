@@ -1,4 +1,4 @@
-"""Official Trainer subprocess lifetime only; no custom learning loop or hooks.
+"""Official Trainer subprocess lifetime and a one-shot device check before the first forward pass.
 
 https://github.com/huggingface/lerobot/blob/v0.4.1/src/lerobot/scripts/lerobot_train.py
 """
@@ -207,6 +207,10 @@ def train(plan,*,events,commands):
     from ..recipe import verify_prepared_inputs
     from ..run import StageResult
     verify_prepared_inputs(plan);args,config=training_command(plan)
+    from .policy import check_device
+    requested = config['policy'].get('device')
+    if requested:
+        check_device(requested, config['policy'], training=True)
     if plan.output_path.exists():raise DataError('OUTPUT_EXISTS','output','New training output required')
     dataset = load_catalog(plan.resolved_inputs['dataset']['path'])
     dataset_identity=vars(dataset.identity)
@@ -218,6 +222,8 @@ def train(plan,*,events,commands):
     resolved=_training_config(effective,config_path=config_path,features=True)
     if resolved!=_resolved_request(config,config_path=config_path,features=True):raise DataError('TRAIN_CONFIG_INVALID','config','Frozen checkpoint and requested training semantics differ')
     log=output_auxiliary_path(plan.output_path, '.official.log');intent=output_auxiliary_path(plan.output_path, '.training-intent.json')
+    if requested and args[2:3] == ['-m']:
+        args[3:3] = ['robot_learning_workbench.learning.train', requested]
     atomic_json(intent,{'argv':args,'config':config,'resolved_config':resolved,'recipe_sha256':plan.recipe_sha256,'dataset':dict(plan.resolved_inputs['dataset'])},exclusive=True)
     env=os.environ.copy();env.update(HF_HUB_OFFLINE='1',HF_DATASETS_OFFLINE='1',TRANSFORMERS_OFFLINE='1',WANDB_MODE='disabled',TOKENIZERS_PARALLELISM='false')
     if config['policy'].get('device')=='cpu':env['ACCELERATE_USE_CPU']='true'
@@ -293,3 +299,40 @@ def train(plan,*,events,commands):
     if plan.output_path.exists():
         atomic_json(plan.output_path/'training-result.json',{'cancelled':cancelled,'exit_code':code,'metrics':metrics,'checkpoints':checkpoints,'argv':args,'elapsed_s':time.perf_counter()-started,'child_peak_rss_mib':peak_rss_kib/1024})
     return StageResult('cancelled' if cancelled else 'completed',tuple(c['path'] for c in checkpoints),0,{'metrics':metrics,'checkpoints':checkpoints,'official_exit_code':code})
+
+
+def _checked_launcher():
+    """Check Accelerate and the first prepared batch inside the real Trainer child."""
+    import runpy
+    import torch
+    from accelerate import Accelerator
+    from unittest.mock import patch
+    from .policy import device_report
+
+    requested, module = sys.argv[1:3]
+    sys.argv = [module, *sys.argv[3:]]
+    target = torch.device(requested)
+    if target.type == 'cuda':
+        target = torch.device('cuda', target.index or 0)
+        torch.cuda.set_device(target)
+    prepare = Accelerator.prepare
+
+    def checked(accelerator, *objects, **kwargs):
+        if accelerator.device != target:
+            raise ValueError(f'Accelerate 장치 충돌 · 요청 {target} · 실제 {accelerator.device}')
+        prepared = prepare(accelerator, *objects, **kwargs)
+        if objects and isinstance(objects[0], torch.nn.Module):
+            model = prepared[0] if isinstance(prepared, tuple) else prepared
+            def inspect(policy, inputs):
+                details = device_report(requested, policy, inputs[0])
+                print(f'Accelerate {accelerator.device} · 학습 장치 {details}', flush=True)
+                hook.remove()
+            hook = model.register_forward_pre_hook(inspect)
+        return prepared
+
+    with patch.object(Accelerator, 'prepare', checked):
+        runpy.run_module(module, run_name='__main__')
+
+
+if __name__ == '__main__':
+    _checked_launcher()

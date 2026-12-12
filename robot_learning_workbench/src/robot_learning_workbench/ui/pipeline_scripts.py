@@ -29,8 +29,7 @@ _DRAFT_EXECUTION = {
     'offline_validation': dict(batch_size=1, max_batches=10),
     'hub_download': dict(repo_type='dataset'),
     'hub_upload': dict(repo_type='dataset', parent_commit='', private=True, confirm_upload=False),
-    'real_evaluation': dict(mode='observe_only', episodes=1, max_frames=300,
-                            enable_motion=False, task_instruction=''),
+    'real_evaluation': dict(strategy='base', mode='observe_only', duration_s=20.0, enable_motion=False),
 }
 
 DEFAULT_DECISION_FUNCTIONS = {
@@ -157,7 +156,8 @@ RECIPE_GUIDES = {
 # execute는 명령 매핑 검증과 시작 확인이 필요하며 enable_motion: true와 함께 설정됩니다.
 # 승인 후에는 현재 자세에서 출발해 처음 0.25초 동안 허용 변화량을 높입니다.
 # 활성 관절 보정 프로필을 사용합니다. 앱의 중단 버튼은 새 목표 송신을 끊습니다.
-# episodes는 1, max_frames는 최대 추론 프레임 수입니다. timeout_s는 전체 시간 제한(초)입니다.
+# base는 duration_s 동안 실행하고 요약만 남깁니다. 회차 저장·폐기는 episodic에서 가능합니다.
+# episodic은 episodes, max_frames, 선택적인 회차별 timeout_s를 사용합니다. 기존 파일은 회차 평가입니다.
 # 필요할 때 max_joint_delta_rad(기본 0.05), max_joint_speed_rad_s(기본 0.5),
 # inference_timeout_s(기본 0.1)로 실행 한계를 지정합니다.
 """,
@@ -196,6 +196,8 @@ def recipe_draft(stage, workspace, engine):
         data['engine'] = engine
     data.update(inputs=dict.fromkeys(inputs, ''), execution=dict(_DRAFT_EXECUTION[stage]),
                 output={'directory': str(recipe_output_path(workspace, stage))})
+    if 'inference_device' in spec.optional_execution:
+        data['execution']['inference_device'] = 'cuda:0'
     functions = {}
     if spec.decision_role:
         functions[spec.decision_role] = {

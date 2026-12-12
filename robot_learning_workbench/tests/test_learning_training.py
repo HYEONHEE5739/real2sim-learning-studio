@@ -48,6 +48,7 @@ def training_data(tmp_path):
 def _ui_config(dataset,output):
     cfg=execute({'operation':'training_config','arguments':{
         'policy_type':'act','dataset':str(dataset),'output':str(output)}})['config']
+    assert cfg['policy']['device'] == 'cuda'
     # Preserve the complete UI JSON including null/default fields. Restrict
     # runtime to CPU and tiny steps; neither optimization nor model init runs.
     cfg['policy']['device']='cpu'
@@ -799,3 +800,31 @@ def test_read_only_commands_report_missing_inputs_without_recreating(tmp_path, c
     assert '누락' in error['message'] and str(dataset) in error['message']
     assert not report.exists()
     assert not dataset.exists()
+
+
+def test_trainer_child_checks_actual_accelerator_and_batch_device(monkeypatch, capsys):
+    import accelerate
+    import runpy
+    from robot_learning_workbench.learning.train import _checked_launcher
+
+    class Trainer:
+        device = torch.device('cpu')
+
+        def prepare(self, *objects):
+            return objects
+
+    def train(module, run_name):
+        assert run_name == '__main__' and module == 'local.trainer'
+        model, _ = Trainer().prepare(torch.nn.Linear(6, 6), object())
+        model.register_forward_pre_hook(lambda _, inputs: (inputs[0]['observation.state'],))
+        model({'observation.state': torch.zeros(1, 6)})
+
+    monkeypatch.setattr(accelerate, 'Accelerator', Trainer)
+    monkeypatch.setattr(runpy, 'run_module', train)
+    monkeypatch.setattr(sys, 'argv', ['launcher', 'cpu', 'local.trainer'])
+    _checked_launcher()
+    assert "학습 장치" in capsys.readouterr().out
+    Trainer.device = torch.device('cuda:0')
+    monkeypatch.setattr(sys, 'argv', ['launcher', 'cpu', 'local.trainer'])
+    with pytest.raises(ValueError, match='Accelerate 장치 충돌'):
+        _checked_launcher()

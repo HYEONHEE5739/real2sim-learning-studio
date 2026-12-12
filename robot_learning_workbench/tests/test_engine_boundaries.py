@@ -367,3 +367,16 @@ def test_stage_runner_targets_exist_without_importing_engines(stage):
             assert path.is_file(), label
             tree = ast.parse(path.read_text(encoding='utf-8'), filename=str(path))
             assert any(isinstance(node, ast.FunctionDef) and node.name == function for node in tree.body), label
+
+
+def test_manual_teleop_imports_without_recording_or_render_backends():
+    code = '''import sys
+for name in ('isaaclab', 'h5py', 'av', 'mujoco', 'torch', 'PyQt6'):
+    sys.modules[name] = None
+from robot_learning_workbench import run, recipe_inputs
+from robot_learning_workbench.robot import session, session_devices
+from robot_learning_workbench.data import video
+assert not any(name.endswith('.telemetry') for name in sys.modules)
+'''
+    result = subprocess.run([sys.executable, '-B', '-c', code], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr

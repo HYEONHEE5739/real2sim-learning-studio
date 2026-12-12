@@ -248,8 +248,10 @@ def send_command(handle,command):
 def touch_session(handle,timestamp_ns):
     """Latest UI liveness only. User commands still use durable ACK transactions."""
     root=Path(handle.run_dir);record=_read(root/'run.json')
-    if type(timestamp_ns)is not int or timestamp_ns<=0 or handle.run_id!=root.name or handle.request_id!=record.get('request_id') or record.get('stage')not in('scene_capture','capture_session','paired_session','precision_session'):
+    stage = record.get('stage')
+    if type(timestamp_ns)is not int or timestamp_ns<=0 or handle.run_id!=root.name or handle.request_id!=record.get('request_id') or stage not in('scene_capture','capture_session','paired_session','precision_session','real_evaluation'):
         _fail('PROTOCOL_INVALID','heartbeat','Current session handle and monotonic timestamp required')
+    verify_run_handle(handle)
     _atomic(root/'session-heartbeat.json',{'run_id':handle.run_id,'timestamp_ns':timestamp_ns})
 
 def _poll_commands(root,state,stage,*,plan=None):
@@ -269,7 +271,7 @@ def _poll_commands(root,state,stage,*,plan=None):
     if stage=='sdk_calibration':allowed.add('calibration_response')
     if plan is not None and plan.stage==stage and stage in('teleoperation','real_evaluation'):
         opts=plan.effective_settings['execution'];device=plan.input_documents.get('device_profile',{})
-        if stage == 'real_evaluation' and opts.get('mode') in ('execute', 'observe_only'):
+        if stage == 'real_evaluation' and opts.get('strategy') != 'base' and opts.get('mode') in ('execute', 'observe_only'):
             allowed.update(('save', 'discard', 'resume'))
         if stage == 'real_evaluation' and opts.get('mode') == 'execute' and opts.get('enable_motion') is True:
             allowed.add('policy_approve')
@@ -295,6 +297,16 @@ def _poll_commands(root,state,stage,*,plan=None):
         if reason:_ack(root,state,cid,'rejected',reason=reason);continue
         _ack(root,state,cid,'accepted');out.append(command)
         if command['kind']=='cancel':_append_event(root,state,'status',{'status':'running','phase':'stopping'})
+    # Only Studio sends the heartbeat before issuing its first approval.
+    if 'policy_approve' in allowed and not any(c['kind']=='cancel' for c in out):
+        path = root / 'session-heartbeat.json'
+        if path.exists() or state.get('supervised_ui'):
+            state['supervised_ui'] = True
+            heartbeat = _read(path) if path.is_file() else {}
+            stamp = heartbeat.get('timestamp_ns')
+            if (heartbeat.get('run_id') != root.name or type(stamp) is not int
+                    or not 0 <= time.monotonic_ns() - stamp <= 3_000_000_000):
+                _fail('SUPERVISION_LOST', 'heartbeat', '실물 실행 UI 연결 유실 · 추가 명령 차단')
     if stage in('scene_capture','capture_session','paired_session','precision_session')and(root/'session-heartbeat.json').is_file():
         heartbeat=_read(root/'session-heartbeat.json')
         if heartbeat.get('run_id')!=root.name or type(heartbeat.get('timestamp_ns'))is not int:_fail('PROTOCOL_INVALID','heartbeat','Invalid session liveness')

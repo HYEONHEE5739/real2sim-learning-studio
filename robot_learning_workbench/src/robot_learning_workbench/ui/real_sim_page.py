@@ -282,19 +282,30 @@ class RealSimPage(QWidget):
             self.show_error(response.get('error',{}).get('message','Scene 설정 오류'));self.buttons();return
         result=response['result']
         if 'scenes'in result:
-            selected=self.scene_combo.currentData();selected=selected['scene']if selected else None
+            previous = self.scene_combo.currentData()
+            selected = previous['scene'] if previous else None
             self.scene_combo.blockSignals(True);self.scene_combo.clear()
             for row in result['scenes']:
                 if Path(row['scene']).is_file():
                     self.scene_combo.addItem(row['name']+' · '+row['revision']+' · '+row['project_id']+' / '+', '.join(row['engines']),row)
-            self.scene_combo.setCurrentIndex(0 if not self.catalog_loaded and not selected else -1)
+            first = self.scene_combo.itemData(0)
+            latest_available = first and any(row.get('project_id') == first.get('project_id')
+                                             and row['revision'] == first.get('last_registered', first['revision'])
+                                             and Path(row['scene']).is_file() for row in result['scenes'])
+            self.scene_combo.setCurrentIndex(0 if latest_available and not self.catalog_loaded and not selected else -1)
             self.catalog_loaded = True
             if selected:
                 for i in range(self.scene_combo.count()):
-                    if self.scene_combo.itemData(i)['scene']==selected:self.scene_combo.setCurrentIndex(i);break
+                    current = self.scene_combo.itemData(i)
+                    if current['scene'] == selected and all(current.get(k) == previous.get(k)
+                                                            for k in ('manifest_sha256', 'project_id', 'scene_id')):
+                        self.scene_combo.setCurrentIndex(i)
+                        break
             self.scene_combo.blockSignals(False)
             self.load_selected()
-            if not self.scene_combo.currentData():self.capture_hint.setText('등록된 실행 Scene이 없습니다. Builder에서 Scene Package를 준비하세요.')
+            if not self.scene_combo.currentData():
+                self.capture_hint.setText('Scene이 삭제 또는 교체되었습니다. 버전을 직접 선택하세요.' if self.scene_combo.count()
+                                          else '등록된 실행 Scene이 없습니다. Builder에서 Scene Package를 준비하세요.')
         else:
             pending=self.pending_setup_stamp
             row=self.scene_combo.currentData()

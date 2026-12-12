@@ -53,6 +53,10 @@ def construct(plan):
         initial={n:(max(limits[r][n][0]for r in roles)+min(limits[r][n][1]for r in roles))/2 for n in JOINTS}
     devices={r:device(spec,profile,memory,initial,memory_port=plan.output_path/('memory-'+r))for r,(spec,profile)in bindings.items()}
     if len({Path(d.bus.port).resolve()for d in devices.values()})!=len(devices):raise ValueError('Leader/Follower cannot share a serial port')
+    opts = plan.effective_settings['execution']
+    if (opts.get('purpose') == 'manual' and plan.stage == 'capture_session'
+            and opts.get('direct_sight') is True and 'camera_config' not in plan.input_documents):
+        return devices, {}, bounds
     return devices,construct_cameras(plan),bounds
 
 

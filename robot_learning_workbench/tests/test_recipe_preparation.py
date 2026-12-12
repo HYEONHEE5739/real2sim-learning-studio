@@ -729,3 +729,17 @@ output: {directory: output}
     assert raised.value.issues[0].field == 'inputs.dataset'
     assert str(tmp_path / 'deleted') in str(raised.value)
     assert not (tmp_path / 'output').exists()
+
+
+@pytest.mark.parametrize('invalid', [{}, {'duration_s': 0}, {'duration_s': float('inf')},
+                                     {'duration_s': 5,'episodes': 1}, {'duration_s': 5,'mode':'offline'}])
+def test_base_duration_and_legacy_separation(tmp_path, invalid):
+    path = tmp_path / 'base.yaml'
+    doc = dict(schema_version=1, stage='real_evaluation', inputs=dict(policy='p', device_profile='d'),
+               execution=dict(strategy='base',mode='observe_only',enable_motion=False), output=dict(directory='out'))
+    path.write_text(yaml.safe_dump(doc | {'execution':doc['execution'] | invalid}))
+    with pytest.raises(ValueError):
+        read_recipe(path)
+    doc['execution']['duration_s'] = 1.5
+    path.write_text(yaml.safe_dump(doc))
+    assert read_recipe(path).spec.execution['duration_s'] == 1.5

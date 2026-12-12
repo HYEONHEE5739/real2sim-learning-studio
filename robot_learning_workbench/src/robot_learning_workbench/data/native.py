@@ -13,7 +13,6 @@ import os
 import re
 import shutil
 import uuid
-import h5py
 import numpy as np
 
 from .io_primitives import (
@@ -21,6 +20,14 @@ from .io_primitives import (
     link_or_copy_verified, plain, read_json, sync_directory as _sync,
     write_atomic_bytes,
 )
+
+
+def __getattr__(name):
+    # Keep native.h5py available to tooling without importing it for hardware sessions.
+    if name == 'h5py':
+        import h5py
+        return h5py
+    raise AttributeError(name)
 
 
 def _id(value):
@@ -137,6 +144,7 @@ def _load_native_catalog(root, *, expected=None, on_segment=None):
         meta=read_json(folder/'segment.json.gz');metas.append(meta)
         if meta.get('execution_identity') not in producer_identities:raise DataError('RESUME_INCOMPATIBLE','execution','segment identity mismatch')
         if meta.get('complete') is not True:raise DataError('DATA_INCOMPLETE',str(folder),'unsealed published segment')
+        import h5py
         with h5py.File(folder/'data.hdf5','r') as f:
             names=set(f['data'])
             if names!=set(meta['episodes']):raise DataError('DATA_INCOMPLETE',str(folder),'published header/count mismatch')
@@ -167,6 +175,7 @@ def episode_group(episode):
     if episode.format != 'isaac_hdf5':
         yield None
         return
+    import h5py
     with h5py.File(episode.file, 'r') as file:
         yield file['data/'+episode.key]
 
@@ -331,7 +340,17 @@ class NativeRun:
             self._ordinal=max(ordinals,default=-1)+1;self._episode_ordinal=len(catalog.episodes);self._episode_ids={ep.episode_id for ep in catalog.episodes}
         except BaseException:self._lock.close();raise
 
+    def _check_writer(self):
+        # The held lock belongs to an inode, not the potentially reused path.
+        try:
+            owned = os.path.samestat(os.fstat(self._lock.fileno()), (self.root/'.writer.lock').lstat())
+        except (FileNotFoundError, NotADirectoryError):
+            owned = False
+        if not owned or self.root.is_symlink():
+            raise DataError('DATA_MISSING', str(self.root), '기록 중 출력 폴더가 삭제 또는 교체되었습니다.')
+
     def claim_attempt(self,segment):
+        self._check_writer()
         if segment.owner is not self or segment.closed:raise DataError('DATA_INVALID','attempt','live owned segment required')
         numbers=[int(p.stem) for p in (self.root/'attempts').glob('*.json')]
         number=max(numbers,default=0)+1
@@ -346,6 +365,7 @@ class NativeRun:
         return claim
 
     def segment(self,intent_id,*,request=None):
+        self._check_writer()
         if self._closed:raise DataError('DATA_INVALID','run','closed owner')
         _id(intent_id);request=plain(request or {});claim_path=self.root/'.claims'/(intent_id+'.json')
         if claim_path.exists():
@@ -367,6 +387,7 @@ class NativeRun:
             with ExitStack() as pending:
                 for segment in self._pending:
                     pending.callback(segment.abort)
+            self._check_writer()
             self.record['closed']=True;atomic_json(self.root/'run.json',self.record)
         finally:self._lock.close();self._closed=True
 
@@ -440,7 +461,9 @@ class NativeSegment:
         if self.published:return self.result
         if self.failed or self.closed:raise DataError('DATA_INCOMPLETE','segment','failed/closed segment cannot publish')
         try:
+            self.owner._check_writer()
             self.handler.flush();self.handler.close();self.closed=True
+            import h5py
             with h5py.File(self.folder/'data.hdf5','r') as f:
                 if set(f['data'])!=set(self.rows):raise DataError('DATA_INCOMPLETE','header','unexpected partial Episode')
                 for key,row in self.rows.items():
@@ -452,8 +475,10 @@ class NativeSegment:
                 for info in row['media'].values():
                     with (self.folder/info['path']).open('rb') as f:os.fsync(f.fileno())
             _sync(self.folder)
+            self.owner._check_writer()
             target=_path(self.owner.root,self.claim['target'])
             os.rename(self.folder,target)
+            self.owner._check_writer()
             self.owner.record.setdefault('published_segments', []).append(target.name)
             atomic_json(self.owner.root / 'run.json', self.owner.record)
             _sync(target.parent)
@@ -487,6 +512,7 @@ class NativeSegment:
     def discard_source_attempt(self, claim):
         """Remove a live Source retry before any Episode or outcome is published."""
         owner = self.owner
+        owner._check_writer()
         ordinal = f'{owner._ordinal-1:08d}-{self.claim["intent_id"]}'
         if (owner.execution['stage'] != 'source' or self.closed or self.rows or self.attempts
                 or owner._pending[-1:] != [self] or self.claim['target'] != f'segments/{ordinal}'):
@@ -652,6 +678,7 @@ def import_hdf5(source,output,*,stage,groups=None,segment_episodes=10,execution=
     No Workbench A-format compatibility. Original arrays retain their native names,
     dtype and phase; unsupported Tensor leaves and attrs are provenance only.
     """
+    import h5py
     import torch
     EpisodeData,_=native_api();source=Path(source).resolve()
     if source==Path(output).resolve() or Path(output).resolve().is_relative_to(source.parent):

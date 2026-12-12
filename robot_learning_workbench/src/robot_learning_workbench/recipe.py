@@ -147,6 +147,7 @@ STAGE_SPECS = MappingProxyType({
     'capture_session': StageSpec(
         'robot.session.run', {'project', 'device_profile', 'calibration_profile', 'camera_config', 'robot_model'},
         {'device_source'}, optional_inputs={'source_robot_model', 'leader_device_profile', 'leader_calibration_profile'},
+        optional_execution={'purpose', 'direct_sight', 'record_control'},
         sdk_calibration='session',
     ),
     'paired_session': StageSpec(
@@ -196,9 +197,9 @@ STAGE_SPECS = MappingProxyType({
         allows_objects=True, scene_binding='registered', native_mode='physics', vector_pause=True,
     ),
     'real_evaluation': StageSpec(
-        'robot.live.run', {'policy', 'device_profile'}, {'episodes'},
+        'robot.live.run', {'policy', 'device_profile'},
         optional_inputs={'scene', 'camera_config', 'calibration_profile', 'capture_session', 'policy_contract'},
-        optional_execution={'timeout_s', 'enable_motion', 'mode', 'task_instruction', 'max_frames',
+        optional_execution={'strategy', 'duration_s', 'episodes', 'timeout_s', 'enable_motion', 'mode', 'task_instruction', 'max_frames',
                             'max_gripper_delta_raw', 'device_effective_enabled', 'max_joint_delta_rad',
                             'max_joint_speed_rad_s', 'inference_timeout_s', 'inference_device'},
         modes=('offline', 'observe_only', 'execute', 'gripper_once', 'fake_all'), mode_runners=_LIVE_MODE_RUNNERS,
@@ -275,7 +276,22 @@ def _validate(data,path):
     input_keys = stage_spec.optional_inputs.union(stage_spec.required_inputs)
     if stage_spec.scene_binding:
         input_keys |= {'scene_revision'}
-    _mapping(data['inputs'], input_keys, stage_spec.required_inputs, 'inputs', path)
+    required = stage_spec.required_inputs
+    if stage == 'capture_session' and isinstance(data.get('execution'), dict):
+        opts = data['execution']
+        if opts.get('purpose', 'capture') not in ('capture', 'manual'):
+            _fail('execution.purpose', 'capture 또는 manual을 선택하세요', path)
+        if opts.get('purpose') == 'manual':
+            required = (set(required) - {'project'}) | {'leader_device_profile', 'leader_calibration_profile'}
+            if opts.get('direct_sight') is True:
+                required = required - {'camera_config'}
+            elif isinstance(data.get('inputs'), dict) and 'camera_config' not in data['inputs']:
+                _fail('execution.direct_sight', '카메라 없는 수동 조작에는 직접 시야 확인이 필요합니다', path)
+            if opts.get('record_control'):
+                _fail('execution.record_control', '제어 기록은 Capture에서 선택하세요', path)
+        elif 'direct_sight' in opts:
+            _fail('execution.direct_sight', '직접 시야 설정은 일반 Teleop 전용입니다', path)
+    _mapping(data['inputs'], input_keys, required, 'inputs', path)
     if stage=='paired_session'and('leader_device_profile'in data['inputs'])!=('leader_calibration_profile'in data['inputs']):_fail('inputs','Leader device and Precision profile must be selected together',path)
     for key,value in data['inputs'].items():
         if key=='scene_revision' and value in ('', None):continue
@@ -285,7 +301,9 @@ def _validate(data,path):
              stage_spec.required_execution, 'execution', path)
     for key,value in data['execution'].items():
         where='execution.'+key
-        if key=='device_source':
+        if key in ('direct_sight', 'record_control'):
+            if type(value) is not bool:_fail(where,'true or false required',path)
+        elif key=='device_source':
             if value not in('hardware','memory'):_fail(where,'explicit hardware or memory required',path)
         elif key=='role':
             if value not in('leader','follower'):_fail(where,'explicit Leader/Follower role required',path)
@@ -318,6 +336,21 @@ def _validate(data,path):
             if value not in ('effective_joint','ee_ik'):_fail(where,'effective_joint or ee_ik required',path)
         elif key=='mode':
             if value not in stage_spec.modes:_fail(where,'unsupported stage mode',path)
+    if stage == 'real_evaluation':
+        opts = data['execution']
+        strategy = opts.get('strategy', 'episodic')
+        if strategy not in ('base', 'episodic'):
+            _fail('execution.strategy', 'base 또는 episodic을 선택하세요', path)
+        if strategy == 'base':
+            if opts.get('mode') not in ('execute', 'observe_only'):
+                _fail('execution.mode', 'Base는 observe_only 또는 execute 전용입니다', path)
+            duration = opts.get('duration_s')
+            if type(duration) not in (int, float) or not math.isfinite(duration) or duration <= 0:
+                _fail('execution.duration_s', 'Base 실행 시간은 양의 유한한 초 단위입니다', path)
+            if {'episodes', 'max_frames', 'timeout_s'} & opts.keys():
+                _fail('execution', 'Base는 회차·프레임·timeout_s 대신 duration_s를 사용합니다', path)
+        elif 'episodes' not in opts or 'duration_s' in opts:
+            _fail('execution.episodes', '회차 평가에는 episodes가 필요하며 duration_s는 사용할 수 없습니다', path)
     if stage=='real_evaluation' and data['execution'].get('mode') in ('observe_only', 'execute'):
         execute = data['execution']['mode'] == 'execute'
         if data['execution'].get('enable_motion', False) != execute:
@@ -612,6 +645,10 @@ def prepare_recipe(doc,*,scene=None,tasks=None,inputs=None):
         resolved['append_dataset']=_freeze({'kind':'native_dataset','path':str(output),'identity':_plain(previous.identity)})
     elif output.exists():
         reason=f'출력 폴더가 이미 존재합니다: {output}. 새 경로를 선택하거나, 이전 실행이 끝난 뒤 결과 폴더를 이동·삭제하면 같은 이름으로 다시 실행할 수 있습니다.'
+        index = 1
+        while (candidate := output.with_name(f'{output.name}_{index:03d}')).exists() or candidate.is_symlink():
+            index += 1
+        reason += f' 새 이름 제안 · {candidate.name}'
         if spec.stage in ('source','datagen'):reason+=' resume: true는 동일 계약의 기존 Dataset에 추가 수집할 때만 사용합니다.'
         elif spec.stage=='train':reason+=' 공식 Trainer Resume에는 별도로 검증된 출력 정책이 필요합니다.'
         _fail('output.directory',reason,doc.path,code='OUTPUT_EXISTS')
@@ -656,7 +693,9 @@ def prepare_recipe(doc,*,scene=None,tasks=None,inputs=None):
     if spec.stage=='paired_session':code_names+=['robot/real_sim.py','robot/scene_render.py','robot/render_transport.py','robot/render_worker.py','robot/session_devices.py','robot/configuration.py','robot/calibration.py','robot/devices.py','robot/registration.py','robot/capture.py','robot/snapshots.py','robot/pairs.py','robot/supervised.py','robot/control.py','robot/telemetry.py','engines/mujoco/model.py','engines/mujoco/state.py','engines/isaac/env_cfg.py','engines/isaac/state.py','engines/isaac/mdp.py','data/video.py']
     if stage_spec.scene_binding:code_names+=['scene_preparation.py']
     if spec.stage=='source':code_names+=['robot/registration.py','robot/capture.py']
-    if spec.stage=='real_evaluation':code_names.extend(('data/recording.py','data/real_evaluation.py','data/native.py','data/video.py'))
+    if spec.stage=='real_evaluation':
+        code_names.extend(('robot/supervised.py', 'robot/session_loop.py', 'data/recording.py',
+                           'data/real_evaluation.py', 'data/native.py', 'data/video.py'))
     if 'device_effective_calibration' in resolved and spec.stage in ('source', 'real_evaluation'):
         code_names.append('robot/effective_profile.py')
     if spec.stage=='paired_session':code_names+=['engines/mujoco/rendering.py','robot/pose_render.py']
@@ -717,7 +756,7 @@ def prepare_recipe(doc,*,scene=None,tasks=None,inputs=None):
         from scene_contract import container_geometry
         p = Path(container_geometry.__file__)
         code_files[str(p)] = _sha(p.read_bytes())
-    if spec.stage in ('capture','real_sim','real_evaluation','scene_capture','capture_session','paired_session'):
+    if spec.stage in ('capture','real_sim','real_evaluation','scene_capture','capture_session','paired_session') and spec.execution.get('purpose') != 'manual':
         from .robot.offline import capture_reader
         capture=capture_reader()
         builder_names=('capture.py','files.py','scene.py','project.py','candidate.py','evidence.py','rendering.py','mujoco_renderer.py','blender_worker.py','validation.py','calibration/geometry.py','exporters/usd.py','exporters/mjcf.py')

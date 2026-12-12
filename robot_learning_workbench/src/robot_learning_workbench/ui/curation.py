@@ -5,7 +5,7 @@ from tempfile import gettempdir
 import uuid
 from PyQt6.QtCore import Qt,QTimer,QElapsedTimer
 from PyQt6.QtGui import QPixmap,QColor
-from PyQt6.QtWidgets import QWidget,QVBoxLayout,QHBoxLayout,QPushButton,QLabel,QFileDialog,QTableWidget,QTableWidgetItem,QAbstractItemView,QSpinBox,QComboBox,QScrollArea,QSplitter,QGridLayout,QListWidget,QListWidgetItem,QTabWidget,QDoubleSpinBox,QInputDialog,QHeaderView,QDialog,QPlainTextEdit,QLineEdit,QFormLayout,QDialogButtonBox
+from PyQt6.QtWidgets import QMessageBox,QWidget,QVBoxLayout,QHBoxLayout,QPushButton,QLabel,QFileDialog,QTableWidget,QTableWidgetItem,QAbstractItemView,QSpinBox,QComboBox,QScrollArea,QSplitter,QGridLayout,QListWidget,QListWidgetItem,QTabWidget,QDoubleSpinBox,QInputDialog,QHeaderView,QDialog,QPlainTextEdit,QLineEdit,QFormLayout,QDialogButtonBox
 from .view import ppm_image
 from .jobs import BackendJob
 from .dataset_picker import DatasetPicker, EVAL_LABELS
@@ -34,6 +34,10 @@ class CurationPage(QWidget):
         header.addWidget(self.quality_button)
         for text,fn in [('데이터 열기',self.choose_source),('Revision 열기',self.choose_revision)]:
             button=QPushButton(text);button.clicked.connect(fn);header.addWidget(button)
+        if not source_only:
+            self.manage_results = QPushButton('결과 관리')
+            self.manage_results.clicked.connect(self.open_results)
+            header.addWidget(self.manage_results)
         self.datasets=DatasetPicker(python,self.workspace,self);layout.addWidget(self.datasets)
         self.datasets.selected.connect(self.load_source);self.datasets.cleared.connect(lambda:self.load_source(''))
         self.revisions=RevisionPicker(self);layout.addWidget(self.revisions);self.revisions.selected.connect(self.load_source)
@@ -518,6 +522,19 @@ class CurationPage(QWidget):
             if raw is not None:label.setPixmap(QPixmap.fromImage(ppm_image(raw)))
             else:label.clear();label.setText(camera+' · 기록된 영상 없음')
 
+    def open_results(self):
+        if self.busy or self.dirty:
+            self.state.setText('편집을 저장하고 진행 중인 작업을 끝낸 뒤 결과 관리를 여세요.')
+            return
+        self.close_review()
+        dialog = _ResultDialog(self.job.python, self.workspace, self)
+        dialog.exec()
+        dialog.deleteLater()
+        self.check_source()
+        if self.source and self.rows:
+            self.request_plot()
+        self.datasets.refresh()
+
     def perform(self,operation,**arguments):
         if self.busy:self.state.setText('현재 작업이 끝난 뒤 실행하세요');return
         self.busy=True;self.datasets.setEnabled(operation=='curation_editor');self.revisions.setEnabled(False);self.splitter.setEnabled(False);self.quality_button.setEnabled(False);self.operation=operation;self.state.setText('Dataset 불러오는 중…'if operation=='curation_editor'else '품질 검사 중…'if operation=='quality_report'else operation+' 처리 중…');self.job.start(operation,**arguments)
@@ -726,3 +743,111 @@ class CurationPage(QWidget):
             dialog.deleteLater()
         parent=QFileDialog.getExistingDirectory(self,'새 Dataset Merge 출력 상위 폴더',str(self.workspace/'dataset'))
         if parent:self.perform('merge',sources=sources,output=str(Path(parent)/numbered_path(parent,'merged').name))
+
+
+class _ResultDialog(QDialog):
+    """One backend job at a time. Never abandon a rename or act on an earlier preview."""
+
+    def __init__(self, python, workspace, parent):
+        super().__init__(parent)
+        self.setWindowTitle('결과 관리 · 원본과 실행 이력 보호')
+        self.resize(760, 420)
+        self.workspace = str(workspace)
+        self.job = BackendJob(python, self)
+        self.job.finished.connect(self.finished_job)
+        self.pending = self.preview = None
+        layout = QVBoxLayout(self)
+        self.items = QComboBox()
+        self.items.currentIndexChanged.connect(self.invalidate)
+        layout.addWidget(self.items)
+        bar = QHBoxLayout()
+        layout.addLayout(bar)
+        self.choose = QPushButton('폴더 지정…')
+        self.choose.clicked.connect(self.select_folder)
+        self.check = QPushButton('참조 확인')
+        self.check.clicked.connect(self.inspect)
+        bar.addWidget(self.choose)
+        bar.addWidget(self.check)
+        self.details = QPlainTextEdit()
+        self.details.setReadOnly(True)
+        layout.addWidget(self.details)
+        row = QHBoxLayout()
+        layout.addLayout(row)
+        self.actions = {}
+        for key, title in [('trash','휴지통 이동'), ('restore','원위치 복원'), ('reconnect','다시 연결…')]:
+            button = self.actions[key] = QPushButton(title)
+            button.clicked.connect(lambda _, action=key: self.confirm(action))
+            row.addWidget(button)
+        self.start('result_history')
+
+    def reject(self):
+        if self.pending is None:
+            super().reject()
+
+    def invalidate(self):
+        self.preview = None
+        self.details.setPlainText('결과를 선택하고 참조를 확인하세요. 파일 탐색기에서 지운 원본은 복원할 수 없습니다.')
+        for button in self.actions.values():
+            button.setEnabled(False)
+
+    def select_folder(self):
+        path = QFileDialog.getExistingDirectory(self, '참조를 확인할 결과 또는 Scene 폴더', self.workspace)
+        if path:
+            self.items.addItem(path, dict(path=path, run_id=None))
+            self.items.setCurrentIndex(self.items.count()-1)
+            self.inspect()
+
+    def start(self, op, **args):
+        if self.pending:
+            return
+        self.pending = op
+        self.invalidate()
+        self.details.setPlainText('확인 중…')
+        for widget in (self.items, self.choose, self.check):
+            widget.setEnabled(False)
+        self.job.start(op, workspace=self.workspace, **args)
+
+    def inspect(self):
+        row = self.items.currentData()
+        if row:
+            self.start('inspect_result', path=row['path'], run_id=row['run_id'])
+
+    def finished_job(self, response):
+        op, self.pending = self.pending, None
+        for widget in (self.items, self.choose, self.check):
+            widget.setEnabled(True)
+        if not response.get('ok'):
+            self.details.setPlainText(response.get('error', {}).get('message', '참조 확인 실패'))
+            return
+        result = response['result']
+        if op == 'result_history':
+            self.items.clear()
+            self.items.addItem('실행 이력 선택')
+            for row in result['items']:
+                name = str(Path(row['path']).relative_to(self.workspace))
+                self.items.addItem(f"{name} · {row['state']} · {(row['run_id'] or '')[:8]}", row)
+        elif op == 'inspect_result':
+            self.preview = result
+            lines = [result['path'], result['state'], result.get('reason','')]
+            for edge in result['references']:
+                lines.append(('필수' if edge['required'] else '이력') + f" · {edge['path']} · {edge['reason']}")
+            self.details.setPlainText('\n'.join(lines + ([] if result['references'] else ['확인된 참조 없음'])))
+            for key, button in self.actions.items():
+                button.setEnabled(result['can_'+key])
+        else:
+            QMessageBox.information(self, '결과 관리', result['state'] + '\n' + result['path'])
+            self.start('result_history')
+
+    def confirm(self, action):
+        view = self.preview
+        if not view or not view['can_'+action]:
+            return
+        source = None
+        if action == 'reconnect':
+            source = QFileDialog.getExistingDirectory(self, '원래 위치로 되돌릴 동일 원본 폴더', self.workspace)
+            if not source:
+                return
+        message = self.actions[action].text() + '\n' + ((source + ' → ') if source else '') + view['path']
+        if QMessageBox.question(self, '대상 확인', message, QMessageBox.StandardButton.Yes |
+                                QMessageBox.StandardButton.No, QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes:
+            self.start('change_result', path=view['path'], expected=view['token'], action=action, source=source)

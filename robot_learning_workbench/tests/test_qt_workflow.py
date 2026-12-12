@@ -121,6 +121,14 @@ from PyQt6.QtWidgets import QApplication, QMessageBox
 from robot_learning_workbench.ui.workflow import WorkflowPage
 app=QApplication([])
 p=WorkflowPage('real_evaluation','/no/worker','modules')
+assert p.editor.data()['execution']['strategy'] == 'base'
+assert p.editor.data()['execution']['inference_device'] == 'cuda:0'
+assert p.manual_controls.isHidden()
+p.settings.select_strategy(1)
+assert 'duration_s' not in p.editor.data()['execution']
+assert p.editor.data()['execution']['episodes'] == 1
+p.settings.select_strategy(0)
+assert 'episodes' not in p.editor.data()['execution']
 mode=p.settings.real_mode
 assert mode.currentData()=='observe_only'
 mode.setCurrentIndex(mode.findData('execute'))
@@ -138,11 +146,17 @@ QMessageBox.question=lambda *args: QMessageBox.StandardButton.Yes
 p.start_run()
 assert requests[0][0]==('start',)
 run=Path(sys.argv[1])/'run1';run.mkdir();(run/'commands').mkdir()
-(run/'run.json').write_text(json.dumps(dict(run_id='run1',request_id='request1',status='running',phase='running')))
+(run/'run.json').write_text(json.dumps(dict(run_id='run1',request_id='request1',stage='real_evaluation',status='running',phase='running')))
 p.job_finished({'ok':True,'result':dict(run_id='run1',request_id='request1',run_dir=str(run),output_path=str(run/'out'))})
 command=json.loads(next((run/'commands').glob('*.json')).read_text())['payload']
 assert command['kind']=='policy_approve'
 assert command['payload']==dict(workspace_clear=True,emergency_stop_ready=True)
+heartbeat = run/'session-heartbeat.json'
+before = json.loads(heartbeat.read_text())['timestamp_ns']
+p._last_heartbeat -= 500_000_000
+p.poll()
+assert json.loads(heartbeat.read_text())['timestamp_ns'] > before
+assert len(list((run/'commands').glob('*.json'))) == 1
 p.timer.stop();p.close()
 ''',tmp_path)
 
@@ -1093,6 +1107,10 @@ combo, note = QComboBox(), QLabel()
 other = dict(revision='other', scene=str(root/'scene.json'), engines=['mujoco'])
 assert update_scene_revisions(combo, note, [other], None, previous='deleted') is None
 assert combo.currentData() == 'deleted'
+assert update_scene_revisions(combo, note, [dict(other,last_registered='deleted')], None) is None
+assert combo.currentData() == 'deleted'
+assert update_scene_revisions(combo, note, [dict(other,last_registered='deleted')], 'other')['revision'] == 'other'
+assert update_scene_revisions(combo, note, [other], None, previous='deleted') is None
 assert not combo.model().item(combo.currentIndex()).isEnabled()
 parent = QWidget(); parent.workspace = root
 page = WorkflowPage('datagen','/no/worker','modules',parent)

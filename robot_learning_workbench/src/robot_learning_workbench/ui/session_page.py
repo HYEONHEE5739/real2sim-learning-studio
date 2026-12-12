@@ -73,6 +73,13 @@ class CapturePage(QWidget):
         self.snapshot_table.itemSelectionChanged.connect(self.capture_history_actions)
         self.session_layout.set_history(self.history_toggle,self.history_panel,self.snapshot_table)
         self.history_toggle.clicked.connect(self.refresh_capture_history)
+        self.purpose = QComboBox()
+        self.purpose.addItem('Capture · 제어 기록', 'capture')
+        self.purpose.addItem('Capture · 촬영만 저장', 'no_record')
+        self.purpose.addItem('일반 Teleop · 직접 시야', 'manual')
+        self.purpose.addItem('일반 Teleop · 카메라', 'monitored')
+        project_row.addWidget(self.purpose)
+        self.purpose.currentIndexChanged.connect(lambda: self.buttons(self.client.running))
         self.settings_button=QPushButton('장치 설정');self.settings_button.clicked.connect(self.edit_settings);project_row.addWidget(self.settings_button)
         self.device_state=QLabel('저장 구성 선택 · 자동 연결 없음');self.device_state.setWordWrap(True);left.insertWidget(0,self.device_state)
         self.materials=SceneInputs(workspace,self);right.addWidget(self.materials,1);self.materials.saveRequested.connect(self.store_materials)
@@ -99,13 +106,15 @@ class CapturePage(QWidget):
         starting=self.request_control or self.start_pending
         restart=not starting and connected and progress.get('session_state')=='OBSERVING'and progress.get('teleoperation_available',False)and not progress.get('teleop_active',False)
         inputs_saved=not self.materials.has_unsaved_materials()
-        self.connect_button.setEnabled(idle and self.project is not None and inputs_saved and self.settings.saved_recipe is not None or restart)
+        self.purpose.setEnabled(idle)
+        manual = self.purpose.currentData() in ('manual', 'monitored')
+        self.connect_button.setEnabled(idle and (manual or self.project is not None) and inputs_saved and self.settings.saved_recipe is not None or restart)
         self.connect_button.setText('Teleop 활성'if connected and progress.get('teleop_active')else'Teleop 시작 중…'if connected and starting else'Teleop 다시 시작'if restart else'연결됨'if connected else'연결 중…'if self.active()else'로봇 연결 · Teleop')
         reason=''
         if self.finishing:reason='현재 연결 종료를 기다리세요.'
         elif self.active():reason='현재 Session이 연결 중이거나 실행 중입니다.'
         elif not idle:reason='Project·장치 구성 불러오기를 기다리세요.'
-        elif self.project is None:reason='위에서 Project를 선택하거나 새 프로젝트를 만드세요.'
+        elif self.project is None and not manual:reason='위에서 Project를 선택하거나 새 프로젝트를 만드세요.'
         elif not inputs_saved:reason='Scene 입력 자동 저장을 기다리세요.'
         elif self.settings.saved_recipe is None:reason='장치 설정에서 저장된 로봇·카메라 구성을 선택하고 적용하세요.'
         self.connect_button.setToolTip((progress.get('teleoperation_reason')or reason)if connected else(reason or'연결 준비 후 Leader → Follower Teleop을 시작합니다.'));self.connection_hint.setText(reason)
@@ -417,14 +426,41 @@ class CapturePage(QWidget):
                 return
             if self.active()or self.finishing:return
             if any(p is not self and p.active()for p in getattr(self.window(),'sessions',{}).values())or any(p.active()for p in getattr(self.window(),'workflows',{}).values()):raise ValueError('다른 Worker를 먼저 종료하세요')
-            data=self.settings.recipe();data['stage']='scene_capture'if data['stage']=='scene_capture'else'capture_session';data['inputs']['project']=self.project['project'];data.pop('engine',None)
+            data = self.settings.recipe()
+            data.pop('engine', None)
+            purpose = self.purpose.currentData()
+            manual = purpose in ('manual', 'monitored')
+            opts = data['execution']
+            if manual:
+                if data['stage'] != 'capture_session':
+                    raise ValueError('일반 Teleop은 Leader/Follower Precision 구성이 필요합니다')
+                data['inputs'].pop('project', None)
+                opts.update(purpose='manual', record_control=False, direct_sight=purpose == 'manual')
+                if opts['direct_sight']:
+                    if QMessageBox.question(self, '직접 시야 확인', '로봇과 주변을 직접 볼 수 있습니까? 카메라와 촬영 없이 조작합니다.',
+                                            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                            QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+                        return
+                    data['inputs'].pop('camera_config', None)
+            else:
+                data['inputs']['project'] = self.project['project']
+                if data['stage'] == 'capture_session':
+                    opts.pop('direct_sight', None)
+                    opts.update(purpose='capture', record_control=purpose == 'capture')
+
             self.last_progress={};self.operation_message.clear();self.operation_message.hide();self.teleop_hint.hide()
             path = save_session_recipe(self.workspace / 'capture', 'session', data)
             # This click authorizes exactly one start after connection readiness.
             self.request_control=data['stage']=='capture_session'and 'leader_device_profile'in data['inputs']
             self.client.connect_session(path)
-            group='observations'if data['stage']=='scene_capture'else'captures';folder=Path(self.project['project'])/'input'/group/path.stem
-            self.session_label.setText('이번 실행 저장 폴더\n'+str(folder));self.session_label.setToolTip(str(folder))
+            if manual:
+                self.session_label.setText('일반 Teleop · 촬영/제어 기록 꺼짐')
+                self.session_label.setToolTip('')
+            else:
+                group = 'observations' if data['stage'] == 'scene_capture' else 'captures'
+                folder = Path(self.project['project'])/'input'/group/path.stem
+                self.session_label.setText('이번 실행 저장 폴더\n'+str(folder))
+                self.session_label.setToolTip(str(folder))
             self.buttons(False);self.state.setText('입력 검사 / CONNECTING')
         except Exception as error:self.request_control=False;self.show_error(str(error))
     def send(self,kind,payload=None):

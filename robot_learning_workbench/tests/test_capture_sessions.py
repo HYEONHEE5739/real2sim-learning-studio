@@ -1624,3 +1624,96 @@ def test_observation_loop_checks_commands_and_heartbeat_before_sampling(monkeypa
 
 # Names used by fixtures imported from the original sections.
 capture_evidence_batch_active_session = active_session
+
+
+@pytest.mark.parametrize("paired", [False, True])
+def test_shutdown_stops_locally_before_broken_event_channel(paired):
+    from types import SimpleNamespace
+    from robot_learning_workbench.robot.real_sim import RealSimSession
+    from robot_learning_workbench.robot.session import HardwareSession
+    cls = RealSimSession if paired else HardwareSession
+    session = cls.__new__(cls)
+    trace = []
+    session.terminal = False
+    session.devices = session.cameras = {}
+    session.control = SimpleNamespace(request_stop=lambda: trace.append("signal"),
+        stop=lambda: trace.append("stop"), thread=None, recording_error=None)
+    session.record_control = session.collect_control = lambda: None
+    session.renderer = SimpleNamespace(close=lambda: trace.append("renderer"))
+    session.capture_queue = SimpleNamespace(close=lambda: trace.append("queue"))
+    session.writer = SimpleNamespace(shutdown=lambda **_: trace.append("writer"))
+    def broken(**kwargs):
+        trace.append("emit")
+        raise OSError("journal deleted")
+    session.emit = broken
+    with pytest.raises(Exception, match="journal deleted"):
+        session.close()
+    session.close()
+    assert trace[:2] == ["signal", "stop"]
+    assert "writer" in trace and "queue" in trace and session.state == "FAILED"
+    assert ("renderer" in trace) == paired
+
+
+def test_session_report_refuses_replaced_directory(tmp_path):
+    from types import SimpleNamespace
+    from robot_learning_workbench.robot.session_loop import session_output
+    path = tmp_path / "output"
+    with session_output(SimpleNamespace(output_path=path), lambda _: None) as destination:
+        path.rmdir()
+        path.mkdir()
+        with pytest.raises(RuntimeError, match="교체"):
+            destination()
+    assert not list(path.iterdir())
+
+
+@pytest.mark.parametrize('purpose', ['manual', 'capture'])
+def test_unrecorded_session_has_no_dataset_queue(tmp_path, monkeypatch, purpose):
+    import yaml
+    from robot_learning_workbench.robot import session, session_devices
+    from test_calibration_contract import OLD
+
+    path, _, spec = session_recipe(tmp_path)
+    spec['inputs']['source_robot_model'] = str(OLD)
+    spec['execution'].update(purpose=purpose, record_control=False)
+    if purpose == 'manual':
+        for name in ('project', 'camera_config'):
+            del spec['inputs'][name]
+        path.write_text(yaml.safe_dump(spec))
+        with pytest.raises(ValueError, match='direct_sight'):
+            read_recipe(path)
+        spec['execution']['direct_sight'] = True
+        monkeypatch.setattr(session, 'SnapshotStore', lambda *a, **kw: pytest.fail('SnapshotStore opened'))
+    path.write_text(yaml.safe_dump(spec))
+    plan = prepare_recipe(read_recipe(path))
+    devices, cameras, bounds = session_devices.construct(plan)
+    events = []
+    worker = session.HardwareSession(plan, devices, cameras, bounds, events=events.append)
+    try:
+        worker.connect()
+        worker.command(dict(kind='teleop_start', command_id='one', payload={}))
+        time.sleep(.09)
+        worker.observe()
+        assert worker.teleop_active and worker.control.latest
+        assert not worker.control.rows and not hasattr(worker, 'recorder')
+        if purpose == 'manual':
+            assert not cameras and not worker.capture_ready()
+            worker.command(dict(kind='session_snapshot', command_id='invalid', payload={}))
+            assert any(e['payload'].get('status') == 'rejected' for e in events)
+    finally:
+        worker.close()
+    assert not (plan.output_path/'teleoperation').exists()
+
+
+def test_control_timeout_never_reuses_busy_device():
+    from types import SimpleNamespace
+    from robot_learning_workbench.robot.teleop_loop import TeleoperationLoop
+    from robot_learning_workbench.robot.session_loop import stop_session
+
+    trace = []
+    loop = TeleoperationLoop(SimpleNamespace(stop=lambda: trace.append('concurrent write')))
+    loop.thread = SimpleNamespace(join=lambda timeout: trace.append(timeout), is_alive=lambda: True)
+    stopped, errors = stop_session(SimpleNamespace(control=loop, emit=lambda: None))
+    assert not stopped and trace == [1] and loop.stopped.is_set()
+    assert any('정지 미확인' in message for message in errors)
+    with pytest.raises(ValueError, match='정지 미확인'):
+        loop.start('retry')

@@ -9,7 +9,7 @@ _READ_ONLY = {
     'episode_plot', 'eval_grid', 'frame', 'hardware_result', 'pipeline_dataset', 'pipeline_scenes',
     'policy_catalog', 'positions', 'precision_profile', 'quality_report', 'refit_captures',
     'device_configurations', 'session_devices', 'session_execution_scenes', 'session_project', 'session_real_setup',
-    'source_scenes', 'real_export_candidates',
+    'source_scenes', 'real_export_candidates', 'result_history', 'inspect_result',
 }
 
 def read_only_operation(operation, arguments):
@@ -197,6 +197,11 @@ def _evaluation_scene(workspace, catalog):
 def execute(request: dict) -> dict:
     """Explicit existing function calls, not an extensible operation registry."""
     op=request['operation'];args=request.get('arguments',{})
+    if op in ('result_history', 'inspect_result', 'change_result'):
+        from ..results import result_history, inspect_result, change_result
+        if op == 'result_history':
+            return {'items': result_history(**args)}
+        return (inspect_result if op == 'inspect_result' else change_result)(**args)
     if op=='object_library':
         from .builder_facade import library_operation
         arguments=dict(args);project_path=arguments.pop('project');action=arguments.pop('action')
@@ -220,6 +225,7 @@ def execute(request: dict) -> dict:
         from lerobot.configs.train import TrainPipelineConfig
         from lerobot.configs.default import DatasetConfig
         cfg=TrainPipelineConfig(dataset=DatasetConfig(repo_id='local/dataset',root=Path(args['dataset'])),policy=make_policy_config(args['policy_type'],variant=args.get('variant')),output_dir=Path(args['output']),eval_freq=0)
+        cfg.policy.device = 'cuda'
         cfg.policy.push_to_hub=False
         if hasattr(cfg.policy,'pretrained_backbone_weights'):cfg.policy.pretrained_backbone_weights=None
         return {'config':cfg.to_dict()}
@@ -235,7 +241,7 @@ def execute(request: dict) -> dict:
     if op=='hardware_result':
         root=Path(args['path']);file=root/'hardware-report.json'if(root/'hardware-report.json').is_file()else root/'gripper-report.json'
         result=json.loads(file.read_text())
-        small={k:result[k]for k in ('status','frames','command_sent','physical_verified','snapshot_quality','policy','precision','real_sim','motion','arm_commands','torque_commands','effect','error','proposal')if k in result}
+        small={k:result[k]for k in ('status','frames','command_sent','physical_verified','snapshot_quality','policy','precision','real_sim','motion','arm_commands','control_ticks','holds','policy_actions','slow_inferences','measured_hz','torque_commands','effect','error','proposal','failure_diagnostic','motion_stop','stop_diagnostic','native_recording_error')if k in result}
         observations=result.get('observations',[])
         if observations:
             row=observations[-1];small['last_observation']={k:row[k]for k in ('timestamp_ns','q_measured','raw','native')if k in row};small['last_observation']['joint_order']=result.get('mapping',{}).get('joint_order',[])
