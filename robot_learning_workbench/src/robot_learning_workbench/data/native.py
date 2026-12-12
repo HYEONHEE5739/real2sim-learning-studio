@@ -140,7 +140,9 @@ def _check_published_segments(root, record):
 
 
 def _record_identity(record):
-    return {key: value for key, value in record.items() if key not in ('closed', 'published_segments')}
+    # Finalization and explicit recovery must not invalidate an episode or its labels.
+    mutable = ('closed', 'published_segments', 'attempt_ledger_version', 'attempt_ledger', 'pending_ledger')
+    return {key: value for key, value in record.items() if key not in mutable}
 
 
 def _load_native_catalog(root, *, expected=None, on_segment=None):
@@ -318,11 +320,59 @@ def _last_attempt(db):
     return db.execute('SELECT COALESCE(MAX(attempt), 0) FROM attempts').fetchone()[0]
 
 
+def _intent_ordinal(claim):
+    return int(Path(claim['target']).name.split('-')[0])
+
+
+def _ledger_seal(db, *, prefix=None):
+    """Hash canonical claim records in key order, independent of SQLite page layout."""
+    fingerprint = hashlib.sha256()
+    # Intent IDs sort lexically, but only the segment ordinal is monotonic across runs.
+    last_ordinal = -1
+    for key, raw in db.execute('SELECT intent_id, record FROM intents ORDER BY intent_id'):
+        claim = decode_json(raw)
+        ordinal = _intent_ordinal(claim)
+        if prefix is not None and ordinal > prefix['last_ordinal']:
+            continue
+        fingerprint.update(encoded((key, claim)))
+        last_ordinal = max(last_ordinal, ordinal)
+    count = last = 0
+    for number, raw in db.execute('SELECT attempt, record FROM attempts ORDER BY attempt'):
+        if prefix is not None and number > prefix['last_attempt']:
+            break
+        fingerprint.update(encoded((number, decode_json(raw))))
+        last = number
+        count += 1
+    return {'count': count, 'last_attempt': last, 'last_ordinal': last_ordinal, 'sha256': fingerprint.hexdigest()}
+
+
+def _requires_ledger_seal(record):
+    # Legacy runs still undergo segment and attempt reconciliation.
+    return record is not None and ('attempt_ledger' in record or 'pending_ledger' in record
+                                   or ('attempt_ledger_version' in record and record.get('closed')))
+
+
+def _verify_ledger(record, db, *, recovering=False):
+    expected = [record.get('attempt_ledger')]
+    prefix = None
+    if 'pending_ledger' in record:
+        if not recovering:
+            raise DataError('NATIVE_STATE_UNKNOWN', 'collection.sqlite3', '평가 원장 복구가 완료되지 않았습니다')
+        expected.append(record['pending_ledger'])
+    elif not record.get('closed'):
+        # A continuation may add new entries but cannot change the previous close.
+        prefix = expected[0]
+        if not isinstance(prefix, dict) or any(type(prefix.get(k)) is not int for k in ('last_ordinal', 'last_attempt')):
+            raise DataError('NATIVE_STATE_UNKNOWN', 'collection.sqlite3', '이전 평가 원장의 검증 범위가 잘못되었습니다')
+    if record.get('attempt_ledger_version') != 1 or _ledger_seal(db, prefix=prefix) not in expected:
+        raise DataError('NATIVE_STATE_UNKNOWN', 'collection.sqlite3', '종료 시 기록한 평가 시도 원장과 일치하지 않습니다')
+
+
 def _next_segment_ordinal(root):
     ordinals = [int(p.name.split('-')[0]) for p in (root / 'segments').iterdir()]
     with _ledger(root) as db:
         for (raw,) in db.execute('SELECT record FROM intents'):
-            ordinals.append(int(Path(decode_json(raw)['target']).name.split('-')[0]))
+            ordinals.append(_intent_ordinal(decode_json(raw)))
     return max(ordinals, default=-1) + 1
 
 
@@ -330,6 +380,7 @@ class NativeRun:
     """Own the lifetime of immutable official files, not an Episode serialization API."""
     def __init__(self,output,execution,*,metadata=None,append=False):
         import fcntl
+        from .curation import EVALUATION_STAGES
         self.root=Path(output).resolve();self.execution=read_execution=plain(execution)
         self._publications = None
         if execution.get('stage') not in ('source','annotation','datagen','simulation_evaluation','real_evaluation','teleoperation'):raise DataError('DATA_INVALID','execution.stage','recording stage required')
@@ -349,6 +400,8 @@ class NativeRun:
             atomic_json(self.root / 'provenance.json.gz', self.metadata, exclusive=True)
             self.record = {'kind': 'native_run', 'schema_version': 1, 'dataset_id': uuid.uuid4().hex,
                            'execution': read_execution, 'closed': False, 'metadata_file': 'provenance.json.gz'}
+            if execution['stage'] in EVALUATION_STAGES:
+                self.record['attempt_ledger_version'] = 1
             atomic_json(self.root / 'run.json', self.record, exclusive=True)
         except BaseException:
             self._lock.close()
@@ -381,6 +434,11 @@ class NativeRun:
             if semantic_identity(self.record['execution'])!=semantic_identity(self.execution):
                 self.record.setdefault('execution_history',[]).append(self.record['execution'])
             self.record['execution']=self.execution;self.record['closed']=False
+            if self.execution['stage'] == 'simulation_evaluation':
+                self.record['attempt_ledger_version'] = 1
+                if 'attempt_ledger' not in self.record:
+                    with _ledger(self.root) as db:
+                        self.record['attempt_ledger'] = _ledger_seal(db)
             atomic_json(self.root/'run.json',self.record)
             self._pending=[];self._closed=False
             self._ordinal=_next_segment_ordinal(self.root);self._episode_ordinal=len(catalog.episodes);self._episode_ids={ep.episode_id for ep in catalog.episodes}
@@ -442,6 +500,13 @@ class NativeRun:
                 for segment in self._pending:
                     pending.callback(segment.abort)
             self._check_writer()
+            if 'attempt_ledger_version' in self.record:
+                with _ledger(self.root) as db:
+                    db.execute('BEGIN')
+                    if _requires_ledger_seal(self.record):
+                        _verify_ledger(self.record, db)
+                    self.record['attempt_ledger'] = _ledger_seal(db)
+                self._check_writer()
             self.record['closed']=True;atomic_json(self.root/'run.json',self.record)
         finally:self._lock.close();self._closed=True
 
@@ -603,22 +668,27 @@ def _inactive(root):
 
 
 def history(root, *, require_final=False):
-    root=Path(root);rows=[]
+    root=Path(root)
     if not require_final and not root.exists():
-        return rows  # Progress can be queried before collection starts.
+        return []  # Progress can be queried before collection starts.
     record = read_json(root / 'run.json')
+    return _history(root, record, require_final=require_final)
+
+
+def _history(root, record, *, require_final=False, recovering=False):
+    rows = []
     if require_final and record.get('closed') is not True:
         raise DataError('RUN_ACTIVE', str(root), '평가 기록이 아직 종료되지 않았습니다')
     _check_published_segments(root, record)
     for path in sorted((root/'segments').glob('*/segment.json.gz')):rows.extend(read_json(path)['attempts'])
     published = {row['attempt']:row['intent_id'] for row in rows} if require_final else None
-    rows.extend(_interrupted_attempts(root, published=published))
+    rows.extend(_interrupted_attempts(root, published=published, record=record, recovering=recovering))
     numbers=[row['attempt'] for row in rows]
     if len(set(numbers))!=len(numbers):raise DataError('DATA_INVALID','attempts','duplicate attempt history')
     return sorted(rows,key=lambda row:row['attempt'])
 
 
-def _interrupted_attempts(root, *, published=None):
+def _interrupted_attempts(root, *, published=None, record=None, recovering=False):
     """For final comparisons, reconcile published attempts with the allocation ledger."""
     def interrupted(claims, attempts):
         if published is not None:
@@ -635,28 +705,50 @@ def _interrupted_attempts(root, *, published=None):
 
     if not (root / 'collection.sqlite3').is_file():
         # Both directories were created at run initialization by the JSON writer.
-        if published is not None and not all((root / name).is_dir() for name in ('.claims', 'attempts')):
+        legacy = all((root / name).is_dir() for name in ('.claims', 'attempts'))
+        if _requires_ledger_seal(record) or (published is not None and not legacy):
             raise DataError('DATA_PARTIAL', str(root), '평가 시도 원장 collection.sqlite3 누락')
         yield from interrupted((read_json(p) for p in (root/'.claims').glob('*.json')),
                                (read_json(p) for p in sorted((root/'attempts').glob('*.json'))))
         return
     with _ledger(root) as db:
+        if _requires_ledger_seal(record):
+            db.execute('BEGIN')
+            _verify_ledger(record, db, recovering=recovering)
         claims = (decode_json(raw) for (raw,) in db.execute('SELECT record FROM intents')) if published is not None else ()
         yield from interrupted(claims, (decode_json(raw) for (raw,) in db.execute('SELECT record FROM attempts ORDER BY attempt')))
 
 
 def _unresolved_claims(root, *, acknowledge=False):
-    completed = {row['attempt'] for row in history(root)}
+    from .curation import EVALUATION_STAGES
+
+    record = read_json(root/'run.json')
+    completed = {row['attempt'] for row in _history(root, record, recovering=acknowledge)}
+    finalize = False
     with _ledger(root, mode='rw' if acknowledge else 'ro') as db:
         intents = [row for (raw,) in db.execute('SELECT record FROM intents ORDER BY intent_id')
                    if (row := decode_json(raw))['state']=='claimed' and not _path(root,row['target']).is_dir()]
         attempts = [row for (raw,) in db.execute('SELECT record FROM attempts ORDER BY attempt')
                     if (row := decode_json(raw))['attempt'] not in completed]
         if acknowledge:
+            finalize = (record['execution']['stage'] in EVALUATION_STAGES
+                        and (bool(intents or attempts) or not record.get('closed')))
+            if finalize:
+                if _requires_ledger_seal(record):
+                    _verify_ledger(record, db, recovering=True)
+                record.update(closed=False, attempt_ledger_version=1, attempt_ledger=_ledger_seal(db))
             db.executemany('UPDATE intents SET record=? WHERE intent_id=?',
                            [(encoded({**r,'state':'interrupted_unknown'}),r['intent_id']) for r in intents])
             db.executemany('UPDATE attempts SET record=? WHERE attempt=?',
                            [(encoded({**r,'state':'interrupted_unknown'}),r['attempt']) for r in attempts])
+            if finalize:
+                # Publish both possible transaction states before SQLite commits.
+                # Only an explicit recovery may finish an interrupted publication.
+                record['pending_ledger'] = _ledger_seal(db)
+                atomic_json(root/'run.json', record)
+    if finalize:
+        record.update(closed=True, attempt_ledger=record.pop('pending_ledger'))
+        atomic_json(root/'run.json', record)
     return intents, attempts
 
 
@@ -721,15 +813,23 @@ def resume_to(previous,output,execution,*,independent=False):
         if recover_unlocked(previous):raise DataError('NATIVE_STATE_UNKNOWN','resume','unresolved execution intent/attempt; explicit recovery acknowledgement required')
         run=NativeRun(output,execution,metadata=catalog.metadata)
         try:
-            producer_history=list(read_json(previous/'run.json').get('execution_history', []))
+            prior_record = read_json(previous/'run.json')
+            producer_history=list(prior_record.get('execution_history', []))
             # A recognized source move changes the current producer hash.
             # Linked segment headers still identify the original producer.
             old_identity=semantic_identity(old)
             if (old_identity!=semantic_identity(execution)
                     and not any(semantic_identity(item)==old_identity for item in producer_history)):
                 producer_history.append(old)
+            if execution['stage'] == 'simulation_evaluation':
+                with _ledger(previous) as db:
+                    db.execute('BEGIN')
+                    if _requires_ledger_seal(prior_record):
+                        _verify_ledger(prior_record, db)
+                    run.record['attempt_ledger'] = _ledger_seal(db)
             if producer_history:
                 run.record['execution_history']=producer_history
+            if producer_history or 'attempt_ledger' in run.record:
                 atomic_json(run.root/'run.json',run.record)
             for folder in (previous/'segments').iterdir():
                 if not folder.is_dir():continue

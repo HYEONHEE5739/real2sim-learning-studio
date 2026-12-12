@@ -427,6 +427,139 @@ def test_final_comparison_never_drops_an_interrupted_evaluation(tmp_path):
     assert not ledger.exists()
 
 
+def test_recovered_evaluation_rejects_ledger_rollback_without_changing_identity(tmp_path):
+    import shutil
+    from robot_learning_workbench.learning.experiment import read_comparison_run
+
+    root = tmp_path/'eval'
+    settings = dict(execution('simulation_evaluation'), policy_identity='policy', evaluation_contract='task')
+    saved = tmp_path/'first.sqlite3'
+    with NativeRun(root, settings) as run:
+        add(run)
+        identity = run.publication_index().identity
+        shutil.copyfile(root/'collection.sqlite3', saved)
+        run.claim_attempt(run.segment('not-published'))
+    assert read_comparison_run(root)['outcomes'] is None
+    assert n.recover(root, acknowledge_interrupted=True)['interrupted_attempts'] == [2]
+    assert load_catalog(root).identity == identity
+    assert read_comparison_run(root)['outcomes']['success_rate'] == .5
+    broken = shutil.copytree(root, tmp_path/'broken')
+    with n.resume_to(root, tmp_path/'resumed', settings) as resumed:
+        add(resumed)
+    assert read_comparison_run(resumed.root)['outcomes']['success_rate'] == pytest.approx(2/3)
+    with NativeRun(root, settings, append=True) as resumed:
+        add(resumed)
+    assert read_comparison_run(root)['outcomes']['success_rate'] == pytest.approx(2/3)
+
+    shutil.copyfile(saved, broken/'collection.sqlite3')
+    before = (broken/'run.json').read_bytes()
+    assert read_comparison_run(broken)['outcomes'] is None
+    for check in (lambda: n.recover(broken, acknowledge_interrupted=True),
+                  lambda: n.resume_to(broken, tmp_path/'blocked', settings),
+                  lambda: NativeRun(broken, settings, append=True)):
+        with pytest.raises(DataError, match='원장'):
+            check()
+    assert not (tmp_path/'blocked').exists()
+    assert (broken/'run.json').read_bytes() == before
+    assert (broken/'collection.sqlite3').read_bytes() == saved.read_bytes()
+
+
+@pytest.mark.parametrize('continuation', ['append', 'resume_to'])
+def test_evaluation_continuation_retains_sealed_prefix_after_crash(tmp_path, continuation):
+    import shutil
+
+    root = tmp_path/'evaluation'
+    settings = dict(execution('simulation_evaluation'), policy_identity='policy', evaluation_contract='task')
+    saved = tmp_path/'first.sqlite3'
+    with NativeRun(root, settings) as owner:
+        add(owner)
+        shutil.copyfile(root/'collection.sqlite3', saved)
+        owner.claim_attempt(owner.segment('unknown'))
+    n.recover(root, acknowledge_interrupted=True)
+    run = (NativeRun(root, settings, append=True) if continuation == 'append'
+           else n.resume_to(root, tmp_path/'continued', settings))
+    # An active writer can add attempts whose IDs sort before the sealed ones.
+    pending = run.segment('a-next')
+    assert run.claim_attempt(pending)['attempt'] == 3
+    pending.abort()
+    assert len(history(run.root)) == 2
+    crashed = shutil.copytree(run.root, tmp_path/'crashed')
+    rollback = shutil.copytree(crashed, tmp_path/'rollback')
+    assert n.recover(crashed, acknowledge_interrupted=True)['interrupted_attempts'] == [3]
+    assert [r['attempt'] for r in history(crashed, require_final=True)] == [1, 2, 3]
+    shutil.copyfile(saved, rollback/'collection.sqlite3')
+    before = (rollback/'run.json').read_bytes()
+    with pytest.raises(DataError, match='원장'):
+        n.recover(rollback, acknowledge_interrupted=True)
+    assert (rollback/'run.json').read_bytes() == before
+    shutil.copyfile(saved, run.root/'collection.sqlite3')
+    with pytest.raises(DataError, match='원장'):
+        run.close()
+    with pytest.raises(DataError):
+        history(run.root, require_final=True)
+
+
+def test_evaluation_ledger_seal_and_legacy_reader_are_read_only(tmp_path):
+    root = tmp_path/'eval'
+    with NativeRun(root, execution('simulation_evaluation')) as run:
+        add(run)
+    meta = root/'run.json'
+    record = n.read_json(meta)
+    identity = load_catalog(root).identity
+    record.pop('attempt_ledger', None)
+    n.atomic_json(meta, record)
+    with pytest.raises(DataError, match='원장'):
+        history(root, require_final=True)
+    record.pop('attempt_ledger_version')
+    n.atomic_json(meta, record)
+    before = meta.read_bytes()
+    assert history(root, require_final=True)[0]['status'] == 'success'
+    assert load_catalog(root).identity == identity
+    assert meta.read_bytes() == before
+
+
+def test_same_count_ledger_with_different_claims_is_not_the_same_evaluation(tmp_path):
+    root = tmp_path/'real'
+    with NativeRun(root, execution('real_evaluation')) as run:
+        segment = run.segment('discarded')
+        claim = run.claim_attempt(segment)
+        segment.record_attempt(claim, status='cancelled', diagnostics={'discarded': True})
+        segment.commit()
+    assert history(root, require_final=True)[0]['status'] == 'cancelled'
+    with n._ledger(root, mode='rw') as db:
+        db.execute('UPDATE intents SET record=? WHERE intent_id=?',
+                   (n.encoded({**segment.claim, 'request_sha256': '0'*64}), 'discarded'))
+    with pytest.raises(DataError, match='원장'):
+        history(root, require_final=True)
+
+
+@pytest.mark.parametrize('before_commit', [True, False])
+def test_interrupted_recovery_needs_explicit_completion(tmp_path, monkeypatch, before_commit):
+    root = tmp_path/'eval'
+    with NativeRun(root, execution('simulation_evaluation')) as run:
+        add(run)
+        run.claim_attempt(run.segment('pending'))
+    original = n.atomic_json
+
+    def interrupt(path, record, **kw):
+        if path == root/'run.json':
+            if before_commit and 'pending_ledger' in record:
+                original(path, record, **kw)
+                raise OSError('pre-commit recovery write interrupted')
+            if not before_commit and record.get('closed'):
+                raise OSError('final recovery write interrupted')
+        return original(path, record, **kw)
+
+    with monkeypatch.context() as m:
+        m.setattr(n, 'atomic_json', interrupt)
+        with pytest.raises(OSError, match='recovery write interrupted'):
+            n.recover(root, acknowledge_interrupted=True)
+    with pytest.raises(DataError):
+        history(root, require_final=True)
+    n.recover(root, acknowledge_interrupted=True)
+    assert [r['status'] for r in history(root, require_final=True)] == ['success', 'interrupted_unknown']
+
+
 def test_interrupted_attempt_requires_explicit_recovery_and_never_repeats_seed(tmp_path):
     run=n.NativeRun(tmp_path/'data',execution());seg=run.segment('pending');claim=run.claim_attempt(seg);run.close()
     with pytest.raises(n.DataError):n.resume_to(run.root,tmp_path/'blocked',execution())
