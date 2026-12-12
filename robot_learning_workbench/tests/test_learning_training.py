@@ -1062,3 +1062,118 @@ def test_training_rejects_unavailable_cuda_before_launch(monkeypatch, available,
     monkeypatch.setattr(torch.cuda, 'device_count', lambda: 1)
     with pytest.raises(ValueError, match='CUDA 장치 .* 사용 불가'):
         check_device(device, {}, training=True)
+
+
+def test_finetune_feedback_survives_detached_checkpoint_and_blocks_only_related_pairs(tmp_path, training_data, monkeypatch):
+    from robot_learning_workbench.learning.experiment import (
+        compare_experiments, read_experiment_run, write_experiment_manifest,
+    )
+
+    seen = {'dataset_id': 'A', 'metadata_sha256': 'a' * 64}
+    shared = {'dataset_id': 'X', 'metadata_sha256': 'b' * 64}
+    fresh = {'dataset_id': 'Y', 'metadata_sha256': 'c' * 64}
+    metadata = training_data / 'workbench.json'
+    base = native.read_json(metadata)
+
+    def publish(name, feedback, parent=None):
+        mix = {'feedback_evaluations': feedback}
+        metadata.write_text(json.dumps(dict(base, mix={'plan': mix, 'plan_sha256': native.digest(mix)})))
+        root = tmp_path / name
+        config = _ui_config(training_data, root)
+        if parent:
+            config['policy']['pretrained_path'] = str(parent / 'pretrained_model')
+        plan = _plan(tmp_path, config, mode='finetune' if parent else 'scratch', policy=parent)
+        _, requested = training_command(plan)
+        parsed = _official_validate(requested, tmp_path / 'input' / name / 'train_config.json', monkeypatch)
+        checkpoints = []
+        for step in (1, 2):
+            folder = _tiny_checkpoint(root / 'checkpoints' / f'{step:06}', parsed, step)
+            seal_checkpoint(folder, dataset=training_data, config=requested, recipe_sha256=plan.recipe_sha256)
+            checkpoints.append({'path': str(folder), 'step': step})
+        manifest = write_experiment_manifest(plan, dataset=load_catalog(training_data),
+                                             training_config=requested, checkpoints=checkpoints)
+        return folder, manifest
+
+    parent, _ = publish('parent', [seen, shared])
+    parent_sha = native.digest(checkpoint_record(parent))
+    child, manifest = publish('child', [shared, fresh], parent)
+    detached = child.rename(tmp_path / 'detached')
+    record = checkpoint_record(detached)
+    rows = []
+    for name, successes in [('A', 1), ('B', 2), ('independent', 2)]:
+        path = tmp_path / name
+        path.mkdir()
+        plan = SimpleNamespace(stage='simulation_evaluation', engine='mujoco', output_path=path,
+                               resolved_inputs={'policy': {'path': str(detached)}} if name == 'B' else {},
+                               input_documents={}, scene_identity={'revision': 'scene'},
+                               effective_settings={'execution': {'seed': 1, 'timeout_s': 10, 'task_instruction': 'pick'}},
+                               function_bindings={'success': {'name': 'placed'}})
+        write_experiment_manifest(plan, policy_record=record if name == 'B' else {})
+        (path / 'evaluation-summary.json').write_text(json.dumps(
+            {'attempts': 2, 'successes': successes, 'failures': 2 - successes}))
+        row = read_experiment_run(path)
+        row['conditions']['evaluation_identity'] = dict(seen, dataset_id=name)
+        rows.append(row)
+    for baseline, candidate in ((0, 1), (1, 0)):
+        report = compare_experiments(rows, baseline=rows[baseline]['path'])
+        pair = next(diff for diff in report['comparisons'] if diff['run'] == rows[candidate]['path'])
+        assert pair['success_rate_delta_pp'] is None, pair
+        assert pair['incomparable_conditions'] == ['feedback_retest']
+        assert report['comparisons'][1]['success_rate_delta_pp'] == (50. if baseline == 0 else 0.)
+    assert manifest['previous_checkpoint'] == str(child.parent / '000001')
+    assert manifest['input_checkpoint_sha256'] == parent_sha
+    assert manifest['checkpoint_sha256'] == native.digest(record)
+    assert manifest['dataset_mix']['feedback_evaluations'] == [seen, shared, fresh]
+    assert record['training_lineage']['feedback_evaluations'] == [seen, shared, fresh]
+    assert rows[1]['conditions']['mix']['feedback_evaluations'] == [seen, shared, fresh]
+
+
+def test_same_path_manifest_cannot_lend_feedback_to_unverified_checkpoint(tmp_path):
+    from robot_learning_workbench.learning.experiment import write_experiment_manifest
+
+    root = tmp_path / 'train'
+    folder = root / 'checkpoints/000001'
+    folder.mkdir(parents=True)
+    old = {'step': 1, 'dataset_identity': {'dataset_id': 'train', 'metadata_sha256': 'c'*64},
+           'recipe_sha256': 'b'*64, 'files': {'model': 'd'*64}}
+    stale = dict(stage='train', checkpoint_path=str(folder), dataset_metadata_sha256='c'*64,
+                 recipe_sha256='b'*64, checkpoint_sha256=native.digest(dict(old, files={'model': 'a'*64})),
+                 dataset_mix={'feedback_evaluations': [{'dataset_id': 'seen', 'metadata_sha256': 'e'*64}]})
+    (root / 'experiment_manifest.json').write_text(json.dumps(stale))
+    plan = SimpleNamespace(stage='offline_validation', output_path=tmp_path,
+                           resolved_inputs={'policy': {'path': str(folder)}}, input_documents={},
+                           effective_settings={'execution': {}})
+    result = write_experiment_manifest(plan, policy_record=old)
+    assert not result.get('dataset_mix')
+    assert result['feedback_history_status'] == 'unknown'
+    stale.update(checkpoint_sha256=native.digest(old), dataset_id='another-dataset')
+    (root / 'experiment_manifest.json').write_text(json.dumps(stale))
+    assert not write_experiment_manifest(plan, policy_record=old).get('dataset_mix')
+
+
+def test_training_lineage_pins_prepared_parent_across_resume_and_legacy(tmp_path):
+    from robot_learning_workbench.learning.experiment import training_lineage
+
+    def catalog(name):
+        identity = {'dataset_id': name, 'metadata_sha256': native.digest(name)}
+        return SimpleNamespace(metadata={'mix': {'plan': {'feedback_evaluations': [identity]}}}, execution={})
+
+    external = SimpleNamespace(metadata={'fps': 30}, execution={})
+    assert training_lineage(external)['feedback_history_status'] == 'unknown'
+    seal = tmp_path / 'workbench-checkpoint.json'
+    source = training_lineage(catalog('A'))
+    assert source['feedback_history_status'] == 'recorded'
+    # Model files were verified before the training worker snapshots this seal.
+    parent = {'training_lineage': source}
+    seal.write_text(json.dumps(parent))
+    files = {seal.name: native.file_sha256(seal)}
+    child = training_lineage(catalog('B'), parent=tmp_path, resume=True, prepared_files=files)
+    assert [row['dataset_id'] for row in child['feedback_evaluations']] == ['A', 'B']
+    assert child['input_checkpoint_sha256'] == native.digest(parent)
+    seal.write_text('{}')
+    with pytest.raises(ValueError, match='checkpoint changed'):
+        training_lineage(catalog('B'), parent=tmp_path, prepared_files=files)
+    for legacy_files in ({seal.name: native.file_sha256(seal)}, {}):
+        partial = training_lineage(catalog('B'), parent=tmp_path, prepared_files=legacy_files)
+        assert partial['feedback_history_status'] == 'unknown'
+        assert [row['dataset_id'] for row in partial['feedback_evaluations']] == ['B']

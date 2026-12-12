@@ -29,12 +29,20 @@ def _training_origin(checkpoint_path, record):
     dataset_identity = record.get('dataset_identity') or {}
     if (not isinstance(metadata, dict) or metadata.get('stage') != 'train'
             or not dataset_identity.get('metadata_sha256')
+            or metadata.get('dataset_id') not in (None, dataset_identity.get('dataset_id'))
             or metadata.get('dataset_metadata_sha256') != dataset_identity['metadata_sha256']):
         return {}
-    if metadata.get('checkpoint_path') == str(path):
+    if metadata.get('dataset_id') and metadata.get('checkpoint_sha256') == digest(record):
         return metadata
+    if metadata.get('checkpoint_sha256') and metadata.get('checkpoint_path') == str(path):
+        return {}
+    # A legacy path or a sibling step supplies display hints only. It cannot
+    # prove this model saw the feedback recorded in another manifest.
+    hints = {key: metadata.get(key) for key in ('dataset_version', 'dataset_sha256')}
+    if metadata.get('checkpoint_path') == str(path):
+        return {**hints, 'previous_checkpoint': metadata.get('previous_checkpoint')}
     if record.get('recipe_sha256') and record['recipe_sha256'] == metadata.get('recipe_sha256'):
-        return {**metadata, 'previous_checkpoint': None}
+        return hints
     return {}
 
 
@@ -62,17 +70,59 @@ def _earlier_sealed_checkpoint(checkpoint_path, record):
     return None
 
 
-def _recorded_dataset_version(record):
+def _recorded_dataset(record):
+    from ..data.lerobot import _feedback_ids
     from ..data.native import DatasetIdentity, load_catalog
 
-    if not record.get('dataset_path') or not record.get('dataset_identity'):
-        return None
-    try:
-        dataset = load_catalog(record['dataset_path'], expected=DatasetIdentity(**record['dataset_identity']))
-        if dataset.kind == 'lerobot':
-            return read_json(dataset.root / 'meta/info.json').get('codebase_version')
-    except (OSError, ValueError, TypeError):
-        return None
+    if record.get('dataset_path') and record.get('dataset_identity'):
+        try:
+            dataset = load_catalog(record['dataset_path'], expected=DatasetIdentity(**record['dataset_identity']))
+            if dataset.kind == 'lerobot':
+                return read_json(dataset.root / 'meta/info.json').get('codebase_version'), _feedback_ids([dataset])
+        except (OSError, ValueError, TypeError, KeyError):
+            pass  # The original Dataset can be unavailable for a detached checkpoint.
+    return None, []
+
+
+def training_lineage(dataset, *, parent=None, resume=False, prepared_files=None):
+    """Freeze feedback once, while the initial model is still the verified input."""
+    from ..data.lerobot import _feedback_ids
+    from .policy import checkpoint_record
+
+    metadata = getattr(dataset, 'metadata', None) or {}
+    # Even external LeRobot catalogs have an fps entry without any provenance.
+    sources = [dataset] if metadata else []
+    known = bool(metadata.get('dataset_id') or metadata.get('mix'))
+    inherited = []
+    status = 'recorded' if known and not (parent or resume) else 'unknown'
+    parent_sha = None
+    if parent:
+        root = Path(parent).resolve()
+        if root.name == 'pretrained_model':
+            root = root.parent
+        seal = root / 'workbench-checkpoint.json'
+        if prepared_files is not None and 'workbench-checkpoint.json' in prepared_files:
+            # training_command verified all checkpoint files. Bind the same
+            # seal here without rehashing the weights on every saved step.
+            raw = seal.read_bytes()
+            if sha256(raw).hexdigest() != prepared_files[seal.name]:
+                raise ValueError('Input checkpoint changed after preparation')
+            record = decode_json(raw)
+        elif prepared_files is None and seal.is_file():
+            record = checkpoint_record(root)
+        else:
+            record = None
+        if record:
+            parent_sha = digest(record)
+            lineage = record.get('training_lineage')
+            if lineage:
+                inherited = lineage['feedback_evaluations']
+                if known:
+                    status = lineage['feedback_history_status']
+            else:
+                _, inherited = _recorded_dataset(record)
+    return dict(input_checkpoint_sha256=parent_sha, feedback_history_status=status,
+                feedback_evaluations=_feedback_ids(sources, inherited))
 
 
 def _scene_profile(scene):
@@ -120,7 +170,7 @@ def _dataset_scene_profile(dataset, identity):
 
 
 def write_experiment_manifest(plan, *, dataset=None, training_config=None, checkpoints=(),
-                              policy_record=None, correction=None):
+                              policy_record=None, correction=None, lineage=None):
     from ..recipe import _plain
 
     inputs = plan.resolved_inputs
@@ -139,6 +189,9 @@ def write_experiment_manifest(plan, *, dataset=None, training_config=None, check
         parent = inputs.get('checkpoint', inputs.get('policy', {})).get('path')
         checkpoint_path = checkpoints[-1]['path'] if checkpoints else None
         previous_checkpoint = checkpoints[-2]['path'] if len(checkpoints) > 1 else parent
+        if lineage is None:
+            lineage = training_lineage(dataset, parent=parent, resume=training_config.get('resume'))
+        dataset_mix = (getattr(dataset, 'metadata', None) or {}).get('mix')
         policy_config = training_config['policy']
         config = training_config
         seed = training_config.get('seed')
@@ -159,7 +212,15 @@ def write_experiment_manifest(plan, *, dataset=None, training_config=None, check
                   'engine': documents.get('engine_config'), 'functions': getattr(plan, 'function_bindings', {})}
         seed = execution.get('seed')
         origin = _training_origin(checkpoint_path, policy_record)
-        dataset_version = origin.get('dataset_version') or _recorded_dataset_version(policy_record)
+        dataset_version = origin.get('dataset_version')
+        dataset_mix = origin.get('dataset_mix')
+        lineage = policy_record.get('training_lineage')
+        if not dataset_version or lineage is None:
+            version, feedback = _recorded_dataset(policy_record)
+            dataset_version = dataset_version or version
+            if lineage is None:
+                lineage = dict(feedback_evaluations=(dataset_mix or {}).get('feedback_evaluations') or feedback,
+                               feedback_history_status='unknown')
         dataset_sha = origin.get('dataset_sha256')
         previous_checkpoint = origin.get('previous_checkpoint')
         if not previous_checkpoint or not Path(previous_checkpoint).is_dir():
@@ -184,18 +245,22 @@ def write_experiment_manifest(plan, *, dataset=None, training_config=None, check
                     calibration_profile=calibration, scene_calibration_sha256=contract.get('calibration_sha256'),
                     policy_type=policy_config.get('type'), config_hash=digest(_plain(config)), seed=seed,
                     checkpoint_path=checkpoint_path, previous_checkpoint=previous_checkpoint)
-    # An offline validation set has independent provenance from the checkpoint's training inputs.
-    dataset_mix = ((getattr(dataset, 'metadata', None) or {}).get('mix') if plan.stage == 'train'
-                   else origin.get('dataset_mix'))
-    if plan.stage == 'train' and getattr(dataset, 'metadata', None):
-        from ..data.lerobot import _feedback_ids
-        feedback = _feedback_ids([dataset])
-        if feedback:
-            dataset_mix = {**(dataset_mix or {}), 'plan': {'feedback_evaluations': feedback}}
-    if dataset_mix:
-        manifest['dataset_mix'] = {'plan_sha256': dataset_mix.get('plan_sha256'),
-                                   'recipe': dataset_mix.get('recipe'),
-                                   'feedback_evaluations': (dataset_mix.get('plan') or dataset_mix).get('feedback_evaluations', [])}
+    # The original model input is distinct from the previous step in this run.
+    if plan.stage == 'train':
+        manifest['input_checkpoint'] = parent
+        if checkpoints and checkpoints[-1].get('sha256'):
+            manifest['checkpoint_sha256'] = checkpoints[-1]['sha256']
+        elif checkpoint_path and (seal := Path(checkpoint_path) / 'workbench-checkpoint.json').is_file():
+            record = read_json(seal)
+            if (record.get('step') == checkpoints[-1]['step'] and record.get('dataset_identity') == dataset_identity
+                    and record.get('recipe_sha256') == manifest['recipe_sha256']):
+                manifest['checkpoint_sha256'] = digest(record)
+    manifest['input_checkpoint_sha256'] = lineage.get('input_checkpoint_sha256')
+    manifest['feedback_history_status'] = lineage['feedback_history_status']
+    if dataset_mix or lineage['feedback_evaluations']:
+        manifest['dataset_mix'] = {'plan_sha256': (dataset_mix or {}).get('plan_sha256'),
+                                   'recipe': (dataset_mix or {}).get('recipe'),
+                                   'feedback_evaluations': lineage['feedback_evaluations']}
     if policy_record:
         manifest['checkpoint_sha256'] = digest(policy_record)
     if contract.get('cameras'):

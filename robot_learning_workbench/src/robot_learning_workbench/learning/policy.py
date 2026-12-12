@@ -207,7 +207,7 @@ def checkpoint_record(path: Path|str,*,expected: str|None=None) -> dict:
     return record
 
 
-def seal_checkpoint(path: Path|str,*,dataset,config: dict,recipe_sha256: str,expected_dataset: dict|None=None,resolved_config: dict|None=None) -> dict:
+def seal_checkpoint(path: Path|str,*,dataset,config: dict,recipe_sha256: str,expected_dataset: dict|None=None,resolved_config: dict|None=None,lineage=None) -> dict:
     """Called only after official child closes; never append to source checkpoints."""
     root=Path(path);policy=root/'pretrained_model';state=root/'training_state'
     required=[policy/'model.safetensors',policy/'config.json',policy/'train_config.json',policy/'policy_preprocessor.json',policy/'policy_postprocessor.json',state/'training_step.json',state/'optimizer_state.safetensors',state/'optimizer_param_groups.json',state/'rng_state.safetensors']
@@ -245,6 +245,14 @@ def seal_checkpoint(path: Path|str,*,dataset,config: dict,recipe_sha256: str,exp
     catalog=load_catalog(dataset,expected=DatasetIdentity(**expected_dataset) if expected_dataset else None)
     if Path(resolved['dataset']['root']).resolve()!=catalog.root:raise DataError('CHECKPOINT_INCOMPLETE','dataset','Resolved training Dataset and checkpoint identity differ')
     record={'schema_version':1,'complete':True,'step':step,'files':files,'dataset_identity':vars(catalog.identity),'dataset_path':str(catalog.root),'control_contract':control_contract(catalog),'config':config,'resolved_config':resolved,'recipe_sha256':recipe_sha256}
+    if lineage is None:
+        from .experiment import training_lineage
+
+        # For direct sealing a resumed config can still name an earlier
+        # fine-tune base, not the checkpoint that supplied optimizer state.
+        parent = None if config.get('resume') else config['policy'].get('pretrained_path')
+        lineage = training_lineage(catalog, parent=parent, resume=config.get('resume'))
+    record['training_lineage'] = lineage
     if config.get('policy',{}).get('type')=='smolvla':
         from .smol_compat import identity
         record['smol_compatibility']=identity()

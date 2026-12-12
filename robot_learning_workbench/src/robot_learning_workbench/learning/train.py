@@ -5,10 +5,10 @@ https://github.com/huggingface/lerobot/blob/v0.4.1/src/lerobot/scripts/lerobot_t
 import math,os,sys,re,time,subprocess,signal
 from decimal import Decimal
 from pathlib import Path
-from ..data.native import DataError,atomic_json,load_catalog,DatasetIdentity,read_json
+from ..data.native import DataError,atomic_json,load_catalog,DatasetIdentity,read_json,digest
 from ..data.lerobot import _pinned,control_contract
 from ..run import output_auxiliary_path
-from .experiment import write_experiment_manifest
+from .experiment import training_lineage, write_experiment_manifest
 from .policy import checkpoint_record,seal_checkpoint,_training_config,_resolved_request,_resume_config_matches,register_policy_type
 
 
@@ -255,6 +255,9 @@ def train(plan,*,events,commands):
     if plan.output_path.exists():raise DataError('OUTPUT_EXISTS','output','New training output required')
     dataset = load_catalog(plan.resolved_inputs['dataset']['path'])
     dataset_identity=vars(dataset.identity)
+    parent = plan.resolved_inputs.get('checkpoint') or plan.resolved_inputs.get('policy') or {}
+    lineage = training_lineage(dataset, parent=parent.get('path'), resume=config.get('resume'),
+                               prepared_files=parent.get('files'))
     args=freeze_inputs(plan,args,config)
     # Validate through official parser before starting any optimization process.
     config_path=Path(next(a.split('=',1)[1] for a in args if a.startswith('--config_path=')))
@@ -281,12 +284,17 @@ def train(plan,*,events,commands):
     def completed_checkpoint():
         return last.resolve() if last.is_symlink() else None
 
+    def publish_checkpoint(folder):
+        record = seal_checkpoint(folder, dataset=plan.resolved_inputs['dataset']['path'], config=config,
+                                 recipe_sha256=plan.recipe_sha256, expected_dataset=dataset_identity,
+                                 resolved_config=resolved, lineage=lineage)
+        checkpoints.append({'path': str(folder), 'step': record['step'], 'sha256': digest(record)})
+
     def seal_finished(cutoff,maximum=None):
         if cutoff is None or not device_ready:return
         for folder in sorted(folders.glob('[0-9]*')):
             if folder.name>cutoff.name or (maximum is not None and int(folder.name)>maximum) or (folder/'workbench-checkpoint.json').exists():continue
-            record=seal_checkpoint(folder,dataset=plan.resolved_inputs['dataset']['path'],config=config,recipe_sha256=plan.recipe_sha256,expected_dataset=dataset_identity,resolved_config=resolved)
-            checkpoints.append({'path':str(folder),'step':record['step']})
+            publish_checkpoint(folder)
     with log.open('xb',buffering=0) as stream:
         process=subprocess.Popen(args,stdout=stream,stderr=subprocess.STDOUT,env=env,start_new_session=True)
         try:
@@ -327,7 +335,7 @@ def train(plan,*,events,commands):
         bad=nonfinite_step(text,log_freq=resolved['log_freq'],initial_step=initial_step,conservative=True)
         if bad is not None:seal_finished(completed_checkpoint(),maximum=bad-1)
         if plan.output_path.exists():
-            write_experiment_manifest(plan, dataset=dataset, training_config=resolved, checkpoints=checkpoints)
+            write_experiment_manifest(plan, dataset=dataset, training_config=resolved, checkpoints=checkpoints, lineage=lineage)
         raise DataError('TRAIN_NONFINITE','loss','Nonfinite official metric; previously sealed finite checkpoints preserved',effect='unknown')
     if not device_ready and not cancelled and not code:
         raise DataError('TRAIN_DEVICE_UNVERIFIED', 'policy.device', f'첫 배치 장치 검사를 확인할 수 없습니다 · {log}')
@@ -337,13 +345,12 @@ def train(plan,*,events,commands):
     for folder in finished:
         if folder.is_dir():
             if (folder/'workbench-checkpoint.json').exists():continue
-            try:record=seal_checkpoint(folder,dataset=plan.resolved_inputs['dataset']['path'],config=config,recipe_sha256=plan.recipe_sha256,expected_dataset=dataset_identity,resolved_config=resolved)
+            try:publish_checkpoint(folder)
             except (OSError,ValueError):
                 if code==0 and not cancelled:raise
                 continue
-            checkpoints.append({'path':str(folder),'step':record['step']})
     if plan.output_path.exists():
-        write_experiment_manifest(plan, dataset=dataset, training_config=resolved, checkpoints=checkpoints)
+        write_experiment_manifest(plan, dataset=dataset, training_config=resolved, checkpoints=checkpoints, lineage=lineage)
     if not cancelled and code:raise DataError('TRAIN_PROCESS_FAILED','official_trainer',f'Exit {code}; see {log}',effect='unknown')
     if not cancelled and (not checkpoints or checkpoints[-1]['step']!=config['steps']):raise DataError('CHECKPOINT_INCOMPLETE','training','Final closed checkpoint missing')
     if plan.output_path.exists():
