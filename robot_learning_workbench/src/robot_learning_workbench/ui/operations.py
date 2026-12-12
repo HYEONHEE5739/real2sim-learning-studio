@@ -10,6 +10,7 @@ _READ_ONLY = {
     'policy_catalog', 'positions', 'precision_profile', 'quality_report', 'refit_captures',
     'device_configurations', 'session_devices', 'session_execution_scenes', 'session_project', 'session_real_setup',
     'source_scenes', 'real_export_candidates', 'result_history', 'inspect_result',
+    'comparison_choices', 'compare_runs',
 }
 
 def read_only_operation(operation, arguments):
@@ -202,6 +203,13 @@ def _evaluation_scene(workspace, catalog):
 def execute(request: dict) -> dict:
     """Explicit existing function calls, not an extensible operation registry."""
     op=request['operation'];args=request.get('arguments',{})
+    if op == 'comparison_choices':
+        from ..results import comparison_choices
+        return {'items': comparison_choices(**args)}
+    if op == 'compare_runs':
+        from ..learning.experiment import compare_saved_runs
+        selected = {item['path']: item for item in args['items']}
+        return compare_saved_runs(selected, baseline=args['baseline'], selections=selected)
     if op in ('result_history', 'inspect_result', 'change_result'):
         from ..results import result_history, inspect_result, change_result
         if op == 'result_history':

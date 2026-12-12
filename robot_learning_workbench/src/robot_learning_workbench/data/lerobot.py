@@ -17,7 +17,7 @@ import os
 import av
 import numpy as np
 from .native import (Catalog,DatasetIdentity,NativeEpisode,DataError,load_catalog,read_array,episode_group,
-                     atomic_json,read_json,share_file,digest,_sync,task_object_ids)
+                     atomic_json,read_json,share_file,digest,_sync,task_object_ids,evaluation_sources)
 from .control_contract import control_contract
 from .curation import EVALUATION_STAGES, select_split
 from .lineage import (
@@ -681,9 +681,16 @@ def _feedback_ids(catalogs, additional=()):
     return [unique[key] for key in sorted(unique)]
 
 
-def _feedback_record(ids):
-    plan = {'feedback_evaluations': ids}
-    return {'mix': {'plan': plan, 'plan_sha256': digest(plan)}} if ids else {}
+def _feedback_plan(catalogs, additional=(), *, partial=False):
+    plan = {'feedback_evaluations': _feedback_ids(catalogs, additional)}
+    if partial or any(((cat.metadata or {}).get('mix') or {}).get('plan', {}).get('feedback_history_status') == 'unknown'
+                      for cat in catalogs):
+        plan['feedback_history_status'] = 'unknown'
+    return plan
+
+
+def _feedback_record(plan):
+    return {'mix': {'plan': plan, 'plan_sha256': digest(plan)}} if plan['feedback_evaluations'] else {}
 
 
 def materialize_mix(recipe, *, output=None, base_dir=None, dry_run=False):
@@ -710,22 +717,25 @@ def materialize_mix(recipe, *, output=None, base_dir=None, dry_run=False):
     if not isinstance(feedback, list) or any(not isinstance(path, str) or not path.strip() for path in feedback):
         raise DataError('MIX_INVALID', 'feedback_evaluations', 'Expected a list of evaluation run folders')
     exposures = []
+    partial = False
     for path in feedback:
         evaluation = load_catalog(base / path)
         if evaluation.kind != 'native' or evaluation.execution.get('stage') not in EVALUATION_STAGES:
             raise DataError('MIX_INVALID', 'feedback_evaluations', 'Feedback must identify original evaluation runs')
-        exposures.append(asdict(evaluation.identity))
-    feedback_ids = _feedback_ids(catalogs, exposures)
+        origins, incomplete = evaluation_sources(evaluation)
+        exposures.extend(origins)
+        partial |= incomplete
+    feedback_plan = _feedback_plan(catalogs, exposures, partial=partial)
     if not dry_run:
-        return materialize(catalogs, output if output is not None else base / directory['directory'], _mix=(spec, feedback_ids))
+        return materialize(catalogs, output if output is not None else base / directory['directory'], _mix=(spec, feedback_plan))
     pairs, _, origins, verified = _publication_inputs(catalogs, None, mix=spec)
-    plan, selected = _plan_materialization(spec, catalogs, pairs, origins, feedback_ids, verified)
+    plan, selected = _plan_materialization(spec, catalogs, pairs, origins, feedback_plan, verified)
     for cat, ep in selected:
         _task_text(cat, ep, None, True)
     return {**plan, 'output': str(Path(output if output is not None else base / directory['directory']).resolve())}
 
 
-def _plan_materialization(spec, catalogs, pairs, origins, feedback_ids, verified):
+def _plan_materialization(spec, catalogs, pairs, origins, feedback_plan, verified):
     if not pairs:
         raise DataError('MIX_INVALID', 'sources', 'Nonempty datasets required')
     plan = plan_mix(spec, _mix_candidates(pairs, catalogs, spec, origins, verified))
@@ -739,7 +749,7 @@ def _plan_materialization(spec, catalogs, pairs, origins, feedback_ids, verified
     for cat, ep in selected:
         split_counts[_split_name(cat, ep) or 'unassigned'] += 1
     return {**plan, 'split_counts': split_counts, 'source_identities': {row['id']: asdict(cat.identity) for row, cat in zip(spec['sources'], catalogs)},
-            'recipe_sha256': digest(spec), 'feedback_evaluations': feedback_ids}, selected
+            'recipe_sha256': digest(spec), **feedback_plan}, selected
 
 
 def materialize(source: Catalog|Path|str|Sequence[Catalog|Path|str],output: Path|str,*,split: str|None=None,feature_map: dict[str,str]|None=None,independent: bool=False,task: str|None=None,checkpoint: Callable[[],None]|None=None,_mix=None) -> Path:
@@ -748,12 +758,12 @@ def materialize(source: Catalog|Path|str|Sequence[Catalog|Path|str],output: Path
     catalogs=[s if isinstance(s,Catalog) else load_catalog(s) for s in catalogs]
     if checkpoint:
         checkpoint()
-    _mix, feedback_ids = _mix if _mix is not None else (None, [])
+    _mix, feedback_plan = _mix if _mix is not None else (None, None)
     pairs, contract, origins, verified = _publication_inputs(catalogs, split, mix=_mix)
     catalog, merged = catalogs[0], len(catalogs) > 1
     mix_plan = None
     if _mix is not None:
-        mix_plan, pairs = _plan_materialization(_mix, catalogs, pairs, origins, feedback_ids, verified)
+        mix_plan, pairs = _plan_materialization(_mix, catalogs, pairs, origins, feedback_plan, verified)
     chosen = [ep for _, ep in pairs]
     output=Path(output).resolve()
     if any(output.is_relative_to(ep.source_root) or ep.source_root.is_relative_to(output) for ep in chosen):raise DataError('OUTPUT_CONFLICT','output','separate materialization space required')
@@ -907,7 +917,7 @@ def materialize(source: Catalog|Path|str|Sequence[Catalog|Path|str],output: Path
             'execution':catalog.execution if not merged else {'stage':'learning_dataset','domains':[cat.execution.get('engine','unknown') for cat in catalogs],
                 'task_objects':list(dict.fromkeys(name for cat in catalogs for name in task_object_ids(cat.execution)))},'feature_map':mapping,'control_contract':contract,
             'source_identities':[asdict(cat.identity) for cat in catalogs],'merged':merged,
-            **({'mix': {'recipe': _mix, 'plan': mix_plan, 'plan_sha256': digest(mix_plan)}} if _mix is not None else _feedback_record(_feedback_ids(catalogs))),
+            **({'mix': {'recipe': _mix, 'plan': mix_plan, 'plan_sha256': digest(mix_plan)}} if _mix is not None else _feedback_record(_feedback_plan(catalogs))),
             'source_locations':[{'identity':asdict(cat.identity),'path':os.path.relpath(cat.root,ds.root)} for cat in catalogs],
             'semantics':{'observation':'recorded measured model rad' if contract else 'unverified explicit projection','action':'recorded joint target, not separately measured applied telemetry' if contract else 'unverified explicit projection','timestamp':'official relative clock; original in source.timestamp'},'independent':independent})
         return publish(ds,output,checkpoint=checkpoint)
@@ -1366,7 +1376,7 @@ def _publish_execute_dataset(catalog, output, selected, label_version):
         atomic_json(ds.root / 'workbench.json', dict(schema_version=1, dataset_id=uuid.uuid4().hex,
                     execution=dict(stage='learning_dataset', engine='real'), control_contract=contract,
                     source_identity=identity, source_identities=[identity], source_lineage=selections,
-                    **_feedback_record([identity]),
+                    **_feedback_record(_feedback_plan([], [identity])),
                     manual_label_version=label_version, source_locations=[dict(identity=identity, path=os.path.relpath(catalog.root, output))],
                     semantics=dict(observation='policy_observation_rad', action='real_to_sim(encoded_follower_target_rad)',
                                    command_kind='policy',

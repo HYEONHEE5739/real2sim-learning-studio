@@ -734,6 +734,95 @@ def test_abort_and_invalid_rgb_never_appear_as_closed_media(tmp_path):
 
 # Simulation evaluation
 
+def test_empty_evaluation_and_non_eval_resume_do_not_add_feedback(tmp_path):
+    cfg = dict(execution('simulation_evaluation'), policy_identity='same', evaluation_contract='same')
+    with NativeRun(tmp_path/'empty', cfg):
+        pass
+    with n.resume_to(tmp_path/'empty', tmp_path/'next', cfg) as run:
+        add(run)
+    catalog = load_catalog(run.root)
+    assert n.read_json(run.root/'run.json')['parent'] == vars(load_catalog(tmp_path/'empty').identity)
+    assert n.evaluation_sources(catalog) == ([vars(catalog.identity)], False)
+    for stage in ('source', 'datagen'):
+        with NativeRun(tmp_path/stage, dataset_append_execution() if stage == 'source' else execution(stage)) as original:
+            add(original)
+        with n.resume_to(original.root, tmp_path/(stage+'-next'), original.execution) as child:
+            assert 'evaluation_ancestry' not in child.record
+        assert n.evaluation_sources(load_catalog(child.root)) == ([], False)
+
+
+def test_parent_only_sim_history_remains_read_only_and_marks_unknown_depth(tmp_path):
+    from robot_learning_workbench.learning.experiment import read_experiment_run, compare_experiments
+
+    cfg = dict(execution('simulation_evaluation'), policy_identity='same', evaluation_contract='same',
+               source_functions={'success': {'name': 'placed'}})
+    with NativeRun(tmp_path/'a', cfg) as owner:
+        add(owner)
+    with n.resume_to(owner.root, tmp_path/'b', cfg) as child:
+        pass
+    file = child.root/'run.json'
+    old = n.read_json(file)
+    old.pop('evaluation_ancestry', None)
+    n.atomic_json(file, old)
+    before = n.file_sha256(file)
+    legacy = read_experiment_run(child.root)
+    parent = vars(load_catalog(owner.root).identity)
+    assert legacy['conditions']['evaluation_ancestors'] == [parent]
+    assert any('직전' in warning for warning in legacy['warnings'])
+    with n.resume_to(child.root, tmp_path/'c', cfg) as grandchild:
+        pass
+    nested = read_experiment_run(grandchild.root)
+    assert nested['conditions']['evaluation_ancestors'] == [vars(load_catalog(child.root).identity), parent]
+    assert nested['warnings']
+    with NativeRun(tmp_path/'independent', cfg) as other:
+        add(other)
+    control = read_experiment_run(other.root)
+    control['conditions']['mix'] = {'feedback_evaluations': [parent]}
+    for row in (legacy, nested):
+        result, = compare_experiments([row, control], baseline=row['path'])['comparisons']
+        assert 'feedback_retest' in result['incomparable_conditions']
+    assert n.file_sha256(file) == before
+
+
+@pytest.mark.parametrize('fault', ['self', 'sha', 'conflict', 'invalid_id', 'missing_parent', 'erased', 'excess'])
+def test_corrupt_evaluation_ancestry_keeps_scores_but_not_deltas(tmp_path, fault):
+    from robot_learning_workbench.learning.experiment import read_comparison_run, compare_experiments
+
+    cfg = dict(execution('simulation_evaluation'), policy_identity='same', evaluation_contract='same',
+               source_functions={'success': {'name': 'placed'}})
+    with NativeRun(tmp_path/'a', cfg) as owner:
+        add(owner)
+    with n.resume_to(owner.root, tmp_path/'b', cfg) as child:
+        pass
+    file = child.root/'run.json'
+    record = n.read_json(file)
+    parent = record['parent']
+    sources = [parent]
+    if fault == 'self':
+        sources.append(vars(load_catalog(child.root).identity))
+    elif fault == 'conflict':
+        sources.append(dict(parent, metadata_sha256='1'*64))
+    elif fault == 'missing_parent':
+        del record['parent']
+    elif fault == 'erased':
+        sources.clear()
+    elif fault == 'sha':
+        parent['metadata_sha256'] = 'xyz'
+    elif fault == 'invalid_id':
+        parent['dataset_id'] = '../bad'
+    record['evaluation_ancestry'] = {'ancestors': sources, 'partial': False,
+                                     'inherited_attempts': 2 if fault == 'excess' else 1}
+    n.atomic_json(file, record)
+    broken, control = map(read_comparison_run, (child.root, owner.root))
+    assert broken['outcomes']['success_rate'] == 1.
+    pair, = compare_experiments([broken, control], baseline=control['path'])['comparisons']
+    assert 'evaluation_lineage_invalid' in pair['incomparable_conditions']
+    assert pair['success_rate_delta_pp'] is None and broken['warnings']
+    with pytest.raises(DataError, match='evaluation_ancestry'):
+        n.resume_to(child.root, tmp_path/'rejected', cfg)
+    assert not (tmp_path/'rejected').exists()
+
+
 def test_completed_failure_episode_resumes_but_unknown_and_changed_policy_do_not(tmp_path):
     import torch
     from robot_learning_workbench.data.native import NativeRun,native_api,resume_to,load_catalog,history

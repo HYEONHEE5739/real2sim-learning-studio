@@ -1402,6 +1402,77 @@ def _managed_result(tmp_path, monkeypatch):
     return root, handle
 
 
+def test_comparison_choices_pin_current_owner_without_writes(tmp_path, monkeypatch):
+    from robot_learning_workbench import results
+
+    root, first = _managed_result(tmp_path, monkeypatch)
+    def snapshot():
+        return {file: file.read_bytes() for file in tmp_path.rglob('*') if file.is_file()}
+
+    before = snapshot()
+    original, = results.comparison_choices(tmp_path, [root])
+    assert original['run_id'] == first.run_id and original['stage'] == 'train'
+    results.verify_comparison_choice(root, json.loads(json.dumps(original)))
+    assert snapshot() == before
+
+    root.rename(tmp_path / 'saved')
+    with pytest.raises(FileNotFoundError):
+        results.verify_comparison_choice(root, original)
+    second = w.start(request(tmp_path/'policy', request_id='retry'))
+    (tmp_path / 'saved').rename(root)  # Same path, same inode and content, different worker.
+    assert results.comparison_choices(tmp_path, [root]) == []
+    w._status(second.run_dir, 'completed', 'terminal', attempt_summary={'saved': False})
+    assert results.comparison_choices(tmp_path, [root]) == []
+    w._status(second.run_dir, 'completed', 'terminal', attempt_summary={'saved': True},
+              output_file_identity=w._path_identity(root), result_seal=results.seal_result(root))
+    current, = results.comparison_choices(tmp_path)
+    assert current['run_id'] == second.run_id
+    with pytest.raises(ValueError, match='다시 선택'):
+        results.verify_comparison_choice(root, original)
+    (root/'training-result.json').write_text('{}')
+    with pytest.raises(ValueError, match='다시 선택'):
+        results.verify_comparison_choice(root, current)
+    assert results.comparison_choices(tmp_path, [root]) == []
+    w.output_reservation_path(root).unlink()
+    with pytest.raises(ValueError, match='다시 선택'):
+        results.verify_comparison_choice(root, current)
+    assert results.comparison_choices(tmp_path, [root]) == []
+
+
+def test_comparison_choices_deduplicate_external_paths_and_ignore_trash(tmp_path, monkeypatch):
+    from robot_learning_workbench import results
+
+    monkeypatch.chdir(tmp_path)
+    saved = tmp_path/'evaluation'/'same-name'
+    external = tmp_path/'elsewhere'/'same-name'
+    trash = tmp_path/'.workbench-trash'/'past'/'result'
+    active = tmp_path/'evaluation'/'recording'
+    for folder in (saved, external, trash, active):
+        folder.mkdir(parents=True)
+    for folder in (saved, trash, active):
+        (folder/'evaluation-summary.json').write_text('{}')
+    (external/'experiment_manifest.json').write_text('{broken')
+    (external/'evaluation-summary.json').write_text('{}')
+    (active/'run.json').write_text('{"execution":{"stage":"simulation_evaluation"},"closed":false}')
+    (tmp_path/'alias').symlink_to(saved)
+    choices = results.comparison_choices(tmp_path, ['alias', 'evaluation/same-name', external, saved, trash, active])
+    assert len(choices) == 2
+    by_path = {row['path']: row for row in choices}
+    assert by_path[str(saved)]['stage'] == 'simulation_evaluation'
+    assert by_path[str(external)]['stage'] is None
+    assert all(row['run_id'] is None for row in choices)
+    results.verify_comparison_choice(external, by_path[str(external)])
+    replacement = tmp_path/'new-summary'
+    replacement.write_text('{}')
+    replacement.replace(external/'evaluation-summary.json')
+    with pytest.raises(ValueError, match='다시 선택'):
+        results.verify_comparison_choice(external, by_path[str(external)])
+    saved.rename(tmp_path/'old')
+    saved.mkdir()
+    with pytest.raises(ValueError, match='다시 선택'):
+        results.verify_comparison_choice(saved, by_path[str(saved)])
+
+
 def _reuse_fixture(tmp_path, monkeypatch, key):
     monkeypatch.setattr(w.subprocess, 'Popen', lambda *a, **kw: None)
     dataset = tmp_path / 'dataset' / 'demo'

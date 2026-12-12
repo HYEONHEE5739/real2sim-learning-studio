@@ -907,7 +907,7 @@ def test_trainer_stops_when_nonfinite_metric_spans_reads(tmp_path,monkeypatch):
 
 
 def _evaluation_run(root, *, task='pick red', real=False, outcomes=('success',),
-                    max_frames=60, timeout_s=10, profile='a', device='cpu'):
+                    max_frames=60, timeout_s=10, profile='a', device='cpu', policy_sha='1' * 64):
     from robot_learning_workbench.data.real_evaluation import save_manual_label
     from robot_learning_workbench.learning.experiment import write_experiment_manifest
     from test_native_dataset import episode, execution
@@ -926,7 +926,8 @@ def _evaluation_run(root, *, task='pick red', real=False, outcomes=('success',),
         bindings['success'] = {'name': 'pick_place.success'}
         options.update(seed=cfg['seed'])
         cfg.update(source_functions=bindings, placements={}, max_steps=timeout_s * 30,
-                   policy_identity='1' * 64, policy_training_dataset={'dataset_id': 'training', 'metadata_sha256': '2' * 64})
+                   evaluation_contract='sim', policy_identity=policy_sha,
+                   policy_training_dataset={'dataset_id': 'training', 'metadata_sha256': '2' * 64})
     with native.NativeRun(root, cfg) as owner:
         segment = owner.segment('batch')
         for i, outcome in enumerate(outcomes):
@@ -950,6 +951,50 @@ def _evaluation_run(root, *, task='pick red', real=False, outcomes=('success',),
                            effective_settings={'execution': options}, function_bindings=bindings)
     write_experiment_manifest(plan, correction=correction)
     return root
+
+
+def _resume_evaluation(previous, root):
+    from test_native_dataset import episode
+
+    with native.resume_to(previous, root, load_catalog(previous).execution) as owner:
+        segment = owner.segment('continuation-' + root.name)
+        claim = owner.claim_attempt(segment)
+        segment.write_episode(episode(), episode_id=root.name)
+        segment.record_attempt(claim, status='success', episode_id=root.name, diagnostics={'task_instruction': 'pick red'})
+        segment.commit()
+    (root / 'experiment_manifest.json').write_bytes((previous / 'experiment_manifest.json').read_bytes())
+    return root
+
+
+def test_resumed_sim_feedback_pairs_and_independent_controls(tmp_path):
+    from robot_learning_workbench.learning.experiment import compare_experiments, read_experiment_run
+
+    a = _evaluation_run(tmp_path/'A', outcomes=('failure',))
+    a1 = _resume_evaluation(a, tmp_path/'A1')
+    a2 = _resume_evaluation(a1, tmp_path/'A2')
+    b = _evaluation_run(tmp_path/'B', outcomes=('success', 'success'), policy_sha='b'*64)
+    c = _evaluation_run(tmp_path/'C', outcomes=('failure', 'success'))
+    manifest = b/'experiment_manifest.json'
+    seen = vars(load_catalog(a).identity)
+    assert native.read_json(a1/'run.json')['parent'] == seen
+    assert native.read_json(a2/'run.json')['parent'] == vars(load_catalog(a1).identity)
+    native.atomic_json(manifest, dict(native.read_json(manifest), dataset_mix={'feedback_evaluations': [seen]}))
+    runs = {p.name: read_experiment_run(p) for p in (a, a1, a2, b, c)}
+    assert [(r['outcomes']['successes'], r['outcomes']['attempts']) for r in runs.values()] == [
+        (0, 1), (1, 2), (2, 3), (2, 2), (1, 2)]
+
+    def compare(left, right, *others):
+        report = compare_experiments([runs[name] for name in (left, right, *others)], baseline=runs[left]['path'])
+        return report['comparisons'][0]
+
+    assert compare('A1', 'C')['success_rate_delta_pp'] == 0
+    assert compare('A1', 'A2')['success_rate_delta_pp'] == pytest.approx(100/6)
+    assert compare('C', 'B', 'A', 'A1')['success_rate_delta_pp'] == 50
+    assert compare('B', 'C', 'A1')['success_rate_delta_pp'] == -50
+    pairs = [compare(*pair) for name in ('A', 'A1', 'A2') for pair in ((name, 'B'), ('B', name))]
+    deltas = [row['success_rate_delta_pp'] for row in pairs]
+    assert deltas == [None] * 6, deltas
+    assert all(not row['outcome_comparable'] and row['incomparable_conditions'] == ['feedback_retest'] for row in pairs)
 
 
 def test_sim_comparison_preserves_task_instruction(tmp_path):
@@ -983,6 +1028,59 @@ def test_sim_comparison_preserves_task_instruction(tmp_path):
     assert read_experiment_run(candidate)['conditions']['protocol']['task'] == 'pick blue'
     language_free = [read_experiment_run(_evaluation_run(tmp_path / tag, task=None)) for tag in ('x', 'y')]
     assert compare_experiments(language_free, baseline=str(tmp_path / 'x'))['comparisons'][0]['outcome_comparable']
+
+
+def test_cli_and_studio_share_scores_and_recognize_only_explicit_real_base(tmp_path, capsys):
+    from robot_learning_workbench.cli import main
+    from robot_learning_workbench.ui.operations import read_only_operation
+
+    def operation(name, **args):
+        assert read_only_operation(name, args)
+        return execute(dict(operation=name, arguments=args))
+
+    a, b = [_comparison_fixture(tmp_path/key, n) for n, key in enumerate(('a', 'b'), 1)]
+    base = tmp_path/'base'
+    base.mkdir()
+    native.atomic_json(base/'hardware-report.json', dict(strategy='base', mode='execute', frames=25))
+    native.atomic_json(base/'inference_benchmark.json', dict(latency_ms={'model_forward': {'p50': -1, 'p95': 0}}))
+    other = tmp_path/'capture'
+    other.mkdir()
+    native.atomic_json(other/'hardware-report.json', dict(frames=1))
+    alias = tmp_path/'alias'
+    alias.symlink_to(b)
+    paths = [str(p) for p in (a, b, alias, base, other)]
+    before = {p: native.file_sha256(p) for p in tmp_path.rglob('*') if p.is_file()}
+    items = operation('comparison_choices', workspace=str(tmp_path), extra_paths=paths)['items']
+    assert len(items) == 4
+    selected = {row['path']: row for row in items}
+    assert main(['compare-runs', *paths, '--baseline', str(alias)]) == 0
+    cli = json.loads(capsys.readouterr().out)
+    report = operation('compare_runs', items=list(selected.values()), baseline=str(b))
+    for key, field in [('runs', 'path'), ('comparisons', 'run')]:
+        assert {r[field]: r for r in cli[key]} == {r[field]: r for r in report[key]}
+    assert report['baseline'] == cli['baseline'] == str(b)
+    runs = {r['path']:r for r in report['runs']}
+    assert runs[str(a)]['outcomes']['success_rate'] == .25
+    assert runs[str(other)]['availability'] == 'unreadable'
+    real = runs[str(base)]
+    assert real['stage'] == 'real_evaluation' and real['conditions']['protocol']['strategy'] == 'base'
+    assert real['outcomes'] is None and real['warnings']
+    assert real['performance']['model_forward_ms'] == {'p50': None, 'p95': 0, 'samples': None}
+    assert before == {p: native.file_sha256(p) for p in tmp_path.rglob('*') if p.is_file()}
+    loop = tmp_path/'loop'
+    loop.symlink_to(loop)
+    assert main(['compare-runs', str(a), str(loop), '--baseline', str(a)]) == 0
+    isolated = json.loads(capsys.readouterr().out)
+    assert isolated['runs'][0]['outcomes'] == runs[str(a)]['outcomes']
+    assert isolated['runs'][1]['availability'] in ('missing', 'unreadable')
+    b.rename(tmp_path/'gone')
+    missing = operation('compare_runs', items=items, baseline=str(b))
+    assert all(row['incomparable_conditions'] == ['baseline_unavailable'] for row in missing['comparisons'])
+    assert not b.exists()
+    b.symlink_to(a)
+    replaced = operation('compare_runs', items=items, baseline=str(b))
+    assert next(row for row in replaced['runs'] if row['path']==str(b))['outcomes'] is None
+    assert replaced['baseline'] == str(b)
 
 
 @pytest.mark.parametrize('field,changed', [

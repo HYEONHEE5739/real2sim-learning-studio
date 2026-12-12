@@ -449,6 +449,18 @@ DataGen의 IK 진단에는 고정 알고리즘/정책 identity, 파라미터, �
 
 ### 평가 데이터의 학습 사용 이력
 
+**Sim 평가 재개와 모델 학습 재개는 서로 다른 이력이다.** [Native 재개](../robot_learning_workbench/src/robot_learning_workbench/data/native.py)의 `resume_to`는 새 폴더에 별도 평가 ID를 발급한다. 기존 `run.json.parent`는 직전 실행을 가리킨다. 새 Sim 재개 기록은 최초 게시할 때 다음 값도 같은 파일의 `evaluation_ancestry`에 넣는다.
+
+| 필드 | 의미 |
+|---|---|
+| `ancestors` | 시도를 실제로 물려받은 평가의 `dataset_id`·`metadata_sha256` 쌍. 직전 평가부터 중복 없이 기록한다. |
+| `inherited_attempts` | 직전 평가에서 가져온 전체 시도 수. 성공 영상이 없는 실패 시도도 포함한다. 시도가 없으면 0이고 출처 목록도 비어 있다. |
+| `partial` | 구형 기록이 중간에 있어 전체 이력을 확인할 수 없으면 `true`다. |
+
+예를 들어 A의 실패 1회에 A1에서 성공 1회를 추가하고 A2에서 다시 성공하면, A2의 절대 점수는 2/3이고 출처 목록은 A1, A다. 조회할 때 이전 폴더를 찾거나 원장을 고쳐 쓰지 않는다. 구형 `parent`만 있는 비어 있지 않은 실행은 직전 부모까지 보수적으로 반영하고 경고한다. 구형 기록만으로는 부모에서 실제 몇 건을 이어받았는지, 그 위에 다른 평가가 있었는지 확정할 수 없다. ID·SHA 형식 오류, 자기 참조, 같은 ID의 SHA 충돌 등은 재개·피드백 등록을 막는다. 비교에서는 원장이 유효하면 점수를 남기고 `evaluation_lineage_invalid`로 차이를 보류한다.
+
+[믹서](../robot_learning_workbench/src/robot_learning_workbench/data/lerobot.py)는 `feedback_evaluations`에 A1을 명시하면 A1과 A를 함께 기록한다. 미리보기와 발행이 같은 출처 목록을 쓰며, 일부만 확인된 이력은 `mix.plan.feedback_history_status=unknown`으로 이어진다. 이 목록은 학습에 참고한 평가를 추적한다. 일반 학습 입력에 평가 에피소드를 섞는 것은 계속 차단한다. Source·Datagen 부모는 평가 출처에 넣지 않는다.
+
 [학습 실행기](../robot_learning_workbench/src/robot_learning_workbench/learning/train.py)는 학습을 시작할 때 확인한 입력 체크포인트와 현재 Dataset의 평가 사용 이력을 합친다. 같은 평가의 `dataset_id`와 `metadata_sha256` 쌍은 한 번만 기록한다. 각 `workbench-checkpoint.json`의 `training_lineage`에 입력 체크포인트 지문, `feedback_evaluations`, `feedback_history_status`를 넣어 학습 폴더와 분리된 모델도 이력을 전달한다.
 
 `experiment_manifest.json`의 `input_checkpoint`는 학습을 시작할 때 사용한 모델이다. `previous_checkpoint`는 같은 학습의 직전 저장 단계이며, 첫 저장에서는 입력 모델을 가리킬 수 있다. `training-result.json`의 단계별 `sha256`과 평가의 `checkpoint_sha256`은 체크포인트 기록의 지문이다. [비교 로더](../robot_learning_workbench/src/robot_learning_workbench/learning/experiment.py)는 이 지문과 학습 Dataset 식별자가 일치할 때 학습 결과를 연결한다. 구형 또는 외부 모델에서 확인하지 못한 이력은 `unknown`으로 표시하고, 확인된 사용 내역은 그대로 보존한다.

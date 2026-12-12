@@ -123,13 +123,12 @@ def main(argv=None):
             print(json.dumps(result if args.dry_run else {'output': str(result)}, ensure_ascii=False))
             return 0
         if args.command == 'compare-runs':
-            from .learning.experiment import compare_experiments, read_comparison_run, render_comparison_markdown
+            from .learning.experiment import compare_saved_runs, render_comparison_markdown
 
             from .data.io_primitives import inspection_output, write_atomic_bytes
 
             destination = inspection_output(args.out, *args.runs) if args.out else None
-            runs = [read_comparison_run(path) for path in args.runs]
-            report = compare_experiments(runs, baseline=str(Path(args.baseline).resolve()))
+            report = compare_saved_runs(args.runs, baseline=args.baseline)
             rendered = (json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + '\n'
                         if args.format == 'json' else render_comparison_markdown(report))
             if destination:

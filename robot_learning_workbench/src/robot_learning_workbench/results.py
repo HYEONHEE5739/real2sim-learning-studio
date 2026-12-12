@@ -138,40 +138,47 @@ def _jobs(workspace):
                 continue
 
 
+def _history_row(workspace, journal, root):
+    row = dict(path=str(root), run_id=journal.name, state='상태 불명')
+    try:
+        data = _document(journal/'run.json')
+        marker = _document(output_reservation_path(root))
+        if marker['run_id'] != journal.name:
+            row['state'] = '과거 실행' if root.exists() else '누락'
+        elif data.get('attempt_summary', {}).get('saved') is False:
+            row['state'] = '미저장'
+        elif data['phase'] != 'terminal':
+            row['state'] = '상태 불명' if read_status(journal).status == 'unknown' else '진행 중'
+        elif not root.exists():
+            if (workspace/'.workbench-trash'/journal.name/'result').is_dir():
+                row['state'] = '휴지통'
+            else:
+                row['state'] = '누락'
+        elif data.get('output_file_identity') and tuple(data['output_file_identity']) != _path_identity(root):
+            row['state'] = '교체'
+        else:
+            seal = data.get('result_seal')
+            if seal and not anchor_matches(root, seal):
+                row['state'] = '손상 또는 교체'
+            elif data['status'] == 'failed':
+                row['state'] = '실패 · 참조 확인 필요' if data.get('failure_cleanup_confirmed') else '실패 · 소유권 미확인'
+            else:
+                row['state'] = '종료 · 참조 확인 필요'
+                if (data['status'] in ('completed', 'cancelled') and data.get('run_id') == journal.name
+                        and marker.get('run_dir') == str(journal)):
+                    row['published_stage'] = data.get('stage')
+    except _ERRORS:
+        pass
+    return row
+
+
 def result_history(workspace):
     """List missing journals' outputs and orphans separately. No database or index writes."""
     workspace = Path(workspace).resolve()
     rows, seen = [], set()
     for journal, root in _jobs(workspace):
         seen.add(root)
-        row = dict(path=str(root), run_id=journal.name, state='상태 불명')
-        try:
-            data = _document(journal/'run.json')
-            marker = _document(output_reservation_path(root))
-            if marker['run_id'] != journal.name:
-                row['state'] = '과거 실행' if root.exists() else '누락'
-            elif data.get('attempt_summary', {}).get('saved') is False:
-                row['state'] = '미저장'
-            elif data['phase'] != 'terminal':
-                row['state'] = '상태 불명' if read_status(journal).status == 'unknown' else '진행 중'
-            elif not root.exists():
-                if (workspace/'.workbench-trash'/journal.name/'result').is_dir():
-                    row['state'] = '휴지통'
-                else:
-                    row['state'] = '누락'
-            elif data.get('output_file_identity') and tuple(data['output_file_identity']) != _path_identity(root):
-                row['state'] = '교체'
-            else:
-                seal = data.get('result_seal')
-                if seal and not anchor_matches(root, seal):
-                    row['state'] = '손상 또는 교체'
-                elif data['status'] == 'failed':
-                    row['state'] = '실패 · 참조 확인 필요' if data.get('failure_cleanup_confirmed') else '실패 · 소유권 미확인'
-                else:
-                    row['state'] = '종료 · 참조 확인 필요'
-        except _ERRORS:
-            pass
-        rows.append(row)
+        rows.append(_history_row(workspace, journal, root))
     for group in sorted(_GROUPS):
         parent = workspace/group
         if not parent.is_dir() or parent.is_symlink():
@@ -180,6 +187,89 @@ def result_history(workspace):
             if root not in seen and not root.name.startswith('.') and not root.is_symlink() and root.is_dir():
                 rows.append(dict(path=str(root), run_id=None, state='별도 발행 또는 소유자 불명'))
     return sorted(rows, key=lambda row: (row['path'], row['run_id'] or ''))
+
+
+_EXPERIMENT_FILES = {'training-result.json': 'train', 'validation.json': 'offline_validation',
+                     'evaluation-summary.json': 'simulation_evaluation', 'hardware-report.json': 'real_evaluation'}
+
+
+def _comparison_token(root, run_id):
+    """Pin the directory and result metadata without reading media or model weights."""
+    if (not root.is_dir() or root.resolve() != root or '.workbench-trash' in root.parts
+            or '.workbench-runs' in root.parts):
+        return None
+    if not run_id and os.path.lexists(output_reservation_path(root)):
+        return None  # An unavailable journal cannot be bypassed by adding its path directly.
+    stamp = [_path_identity(root), run_id]
+    for name in ('run.json', 'experiment_manifest.json', 'inference_benchmark.json',
+                 'manual-labels.json', *_EXPERIMENT_FILES):
+        file = root/name
+        if file.is_file():
+            info = file.stat()
+            stamp.extend((name, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns))
+    return _digest(stamp)
+
+
+def comparison_choices(workspace, extra_paths=()):
+    """Offer only current experiment results and explicitly selected external directories."""
+    rows = result_history(workspace)
+    known = {row['path'] for row in rows}
+    extras = set()
+    for path in extra_paths:
+        try:
+            extras.add(str(Path(path).resolve(strict=True)))
+        except _ERRORS:
+            continue
+    rows.extend(dict(path=path, run_id=None, state='외부 폴더') for path in extras - known)
+    choices = []
+    for row in rows:
+        root, run_id = Path(row['path']), row['run_id']
+        stage = row.get('published_stage')
+        if run_id is not None and stage not in _EXPERIMENT_FILES.values():
+            continue
+        try:
+            token = _comparison_token(root, run_id)
+        except _ERRORS:
+            continue
+        if not token:
+            continue
+        if run_id is None:
+            try:
+                if (root/'run.json').is_file():
+                    record = _document(root/'run.json')
+                    if record.get('closed') is False:
+                        continue
+                    stage = record.get('execution', {}).get('stage')
+                elif (root/'experiment_manifest.json').is_file():
+                    stage = _document(root/'experiment_manifest.json').get('stage')
+                else:
+                    stage = next((kind for file, kind in _EXPERIMENT_FILES.items() if (root/file).is_file()), None)
+            except _ERRORS:
+                stage = None  # Let the comparison reader explain corrupt explicitly added folders.
+            if stage not in _EXPERIMENT_FILES.values():
+                if str(root) not in extras:
+                    continue
+                stage = None
+        choices.append(dict(path=str(root), run_id=run_id, state=row['state'], stage=stage, token=token))
+    return sorted(choices, key=lambda row: row['path'])
+
+
+def verify_comparison_choice(path, expected):
+    """Check the selected owner before and after reading one comparison row."""
+    root = Path(path)
+    if not root.exists():
+        raise FileNotFoundError(f'실행 결과 누락 · {root}')
+    run_id = expected['run_id']
+    token = _comparison_token(root, run_id)
+    if token and token == expected['token'] and str(root) == expected['path']:
+        if run_id is None:
+            return
+        journal = root.parent/'.workbench-runs'/run_id
+        state = _history_row(root.parent.parent, journal, root)
+        if (state.get('published_stage') and state['published_stage'] == expected['stage']
+                and (journal/'worker_request.json').is_file()):
+            return
+    raise ValueError(f'실행 결과나 소유자가 변경되었습니다. 새로고침 후 다시 선택하세요 · {root}')
 
 
 def _references(workspace, root, *, generation=None):

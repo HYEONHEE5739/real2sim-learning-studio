@@ -1622,6 +1622,63 @@ def test_mix_projects_requested_cameras_without_relaxing_merge_or_calibration(tm
         l.materialize_mix({**spec, 'sources': [paired, other]}, dry_run=True)
 
 
+def test_mix_preserves_resumed_feedback_on_both_sides_of_comparison(tmp_path):
+    from robot_learning_workbench.learning.experiment import (
+        compare_experiments, read_experiment_run, training_lineage,
+    )
+    from test_learning_training import _evaluation_run, _resume_evaluation
+
+    original = _evaluation_run(tmp_path / 'A', outcomes=('failure',))
+    resumed = _resume_evaluation(original, tmp_path / 'A1')
+    video = tmp_path / 'side.mp4'
+    writer = AsyncVideoWriter(video, width=64, height=48)
+    for value in (20, 55, 90):
+        writer.write(np.full((48, 64, 3), value, np.uint8))
+    writer.close()
+    with NativeRun(tmp_path / 'source', labelled_execution('pick red')) as run:
+        segment = run.segment('one')
+        segment.write_episode(episode(), episode_id='demo', media={'side': video})
+        segment.commit()
+    spec = dict(schema_version=1, kind='lerobot_mix', seed=42, sampling={'unit': 'source_episode'},
+                sources=[dict(id='source', dataset=str(run.root), count=1)], cameras=['side'],
+                feedback_evaluations=[str(resumed), str(resumed)], output={'directory': str(tmp_path / 'mix')})
+    with pytest.raises(native.DataError, match='Evaluation recordings'):
+        lerobot.materialize_mix({**spec, 'sources': [dict(id='eval', dataset=str(resumed), count=1)]}, dry_run=True)
+    plan = lerobot.materialize_mix(spec, dry_run=True)
+    published = native.load_catalog(lerobot.materialize_mix(spec))
+    lineage = training_lineage(published)
+    assert plan['feedback_evaluations'] == published.metadata['mix']['plan']['feedback_evaluations']
+    assert plan['feedback_evaluations'] == lineage['feedback_evaluations']
+
+    # D's synthetic model inherited the mix. A1 is intentionally absent from the comparison.
+    candidate = _evaluation_run(tmp_path / 'D', outcomes=('success', 'success'), policy_sha='3' * 64)
+    path = candidate / 'experiment_manifest.json'
+    manifest = native.read_json(path)
+    manifest['dataset_mix'] = {'feedback_evaluations': lineage['feedback_evaluations']}
+    path.write_text(json.dumps(manifest))
+    rows = [read_experiment_run(root) for root in (original, candidate)]
+    assert [row['outcomes']['success_rate'] for row in rows] == [0., 1.]
+    pairs = [compare_experiments(rows, baseline=baseline['path'])['comparisons'][0] for baseline in rows]
+    assert [pair['success_rate_delta_pp'] for pair in pairs] == [None, None]
+    assert all(not pair['outcome_comparable'] and pair['incomparable_conditions'] == ['feedback_retest']
+               for pair in pairs)
+    assert lineage['feedback_evaluations'] == sorted(
+        [vars(native.load_catalog(root).identity) for root in (original, resumed)], key=lambda item: item['dataset_id'])
+    assert lineage['feedback_history_status'] == 'recorded'
+
+    # The old A2 has lost the link to A. Keep the direct edge without inventing full history.
+    legacy = _resume_evaluation(resumed, tmp_path / 'legacy')
+    record = native.read_json(legacy / 'run.json')
+    record.pop('evaluation_ancestry')
+    native.atomic_json(legacy / 'run.json', record)
+    partial = dict(spec, feedback_evaluations=[str(legacy)], output={'directory': str(tmp_path / 'partial')})
+    dry = lerobot.materialize_mix(partial, dry_run=True)
+    actual = training_lineage(native.load_catalog(lerobot.materialize_mix(partial)))
+    assert dry['feedback_history_status'] == actual['feedback_history_status'] == 'unknown'
+    assert dry['feedback_evaluations'] == actual['feedback_evaluations'] == sorted(
+        [vars(native.load_catalog(root).identity) for root in (resumed, legacy)], key=lambda item: item['dataset_id'])
+
+
 def test_mix_materializes_side_video_with_aligned_saturation_fragments(tmp_path):
     import torch
 

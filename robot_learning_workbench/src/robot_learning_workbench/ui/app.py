@@ -45,6 +45,10 @@ class Window(QMainWindow):
         self.section=QComboBox();self.section.addItems(['Sim 작업 파이프라인','Real']);nav.addWidget(self.section)
         self.navigation=QListWidget();self.navigation.setObjectName('stageNavigation');nav.addWidget(self.navigation,1)
         self.curation_shortcut=QPushButton('Data Curation');self.curation_shortcut.clicked.connect(lambda:self.navigation.setCurrentRow(self.page_rows['Data Curation']));nav.addWidget(self.curation_shortcut)
+        self.comparison_dialog = None
+        self.compare_shortcut = QPushButton('실험 비교')
+        self.compare_shortcut.clicked.connect(lambda: self.open_comparison(backend_python))
+        nav.addWidget(self.compare_shortcut)
         hint=QLabel('단계를 선택하고\n입력을 확인한 뒤 실행하세요.');hint.setObjectName('mutedLabel');hint.setWordWrap(True);nav.addWidget(hint);body.addWidget(self.navigation_panel)
         self.stack=QStackedWidget();body.addWidget(self.stack,1)
         self.pages=[('Source Demo',self.source),('Annotation',self.workflows['annotation']),('Mimic / Datagen',self.workflows['datagen']),('Data Curation',self.curation),('모델 학습',self.workflows['train']),('Sim 평가',self.workflows['simulation_evaluation']),('Offline Validation',self.workflows['offline_validation']),('Hub 다운로드',self.workflows['hub_download']),('Hub 업로드',self.workflows['hub_upload']),('Real Evaluation',self.workflows['real_evaluation'])]
@@ -80,6 +84,24 @@ class Window(QMainWindow):
             capture.buttons(False)
         self.statusBar().showMessage('Precision 저장·자동 적용 완료 · 다음 연결부터 새 보정을 사용합니다.')
 
+    def open_comparison(self, backend_python):
+        if self.comparison_dialog is None:
+            from .experiment_comparison import ExperimentComparisonDialog
+
+            dialog = ExperimentComparisonDialog(backend_python, self.workspace, self)
+            self.comparison_dialog = dialog
+            dialog.finished.connect(lambda: setattr(self, 'comparison_dialog', None))
+            stop = self.stack.currentWidget().cancel_button
+            top = stop.mapToGlobal(stop.rect().bottomLeft()).y() + 10
+            dialog.resize(dialog.width(), max(440, self.geometry().bottom() - top - 45))
+            dialog.move(self.geometry().center().x() - dialog.width() // 2, top)
+            dialog.show()
+            dialog.refresh()
+        if self.comparison_dialog.isMinimized():
+            self.comparison_dialog.showNormal()
+        self.comparison_dialog.raise_()
+        self.comparison_dialog.activateWindow()
+
     def change_section(self,index):
         self.curation_shortcut.setVisible(index==0)
         names=('Source Demo','Annotation','Mimic / Datagen','모델 학습','Sim 평가','Offline Validation','Hub 다운로드','Hub 업로드')if index==0 else('Real Evaluation',)
@@ -111,6 +133,8 @@ class Window(QMainWindow):
             self.close_started=time.monotonic()
             self.centralWidget().setEnabled(False)
             self.sessions['real_sim'].catalog_timer.stop()
+            if self.comparison_dialog is not None:
+                self.comparison_dialog.close()
             self.curation.close_review()
             capture.after_materials_save=None
             for page in pages:

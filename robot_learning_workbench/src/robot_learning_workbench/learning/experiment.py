@@ -94,7 +94,8 @@ def training_lineage(dataset, *, parent=None, resume=False, prepared_files=None)
     metadata = getattr(dataset, 'metadata', None) or {}
     # Even external LeRobot catalogs have an fps entry without any provenance.
     sources = [dataset] if metadata else []
-    known = bool(metadata.get('dataset_id') or metadata.get('mix'))
+    plan = (metadata.get('mix') or {}).get('plan', {})
+    known = bool(metadata.get('dataset_id') or metadata.get('mix')) and plan.get('feedback_history_status') != 'unknown'
     inherited = []
     status = 'recorded' if known and not (parent or resume) else 'unknown'
     parent_sha = None
@@ -484,7 +485,7 @@ def _sealed_checkpoints(root, training, manifest, dataset_identity):
 def read_experiment_run(path):
     """Collect saved evidence, with the Native attempt ledger as the outcome authority."""
     from ..data.curation import EVALUATION_STAGES, evaluation_summary
-    from ..data.native import history, load_catalog
+    from ..data.native import DataError, evaluation_sources, history, load_catalog
 
     root = Path(path).resolve(strict=True)
     if not root.is_dir():
@@ -530,6 +531,8 @@ def read_experiment_run(path):
     attempts = []
     ledger = None
     evaluation_identity = None
+    ancestors = []
+    lineage_invalid = False
     outcomes = None
     record = read('run.json')
     if 'run.json' in files:
@@ -548,6 +551,14 @@ def read_experiment_run(path):
                     files['manual-labels.json'] = str(root / 'manual-labels.json')
             attempts = history(root, require_final=True)
             outcomes = evaluation_summary(execution, attempts, labels=labels, catalog=catalog)
+            try:
+                sources, partial = evaluation_sources(catalog, record=record)
+                ancestors = sources[1:]
+                if partial:
+                    warnings.append('구형 재개 기록 · 직전 부모까지만 남은 구간이 있어 이전 시도 승계 범위를 모두 확인할 수 없습니다.')
+            except DataError as error:
+                lineage_invalid = True
+                warnings.append(str(error))
             ledger = 'verified' if record.get('attempt_ledger_version') == 1 else 'legacy_unsealed'
             if ledger == 'legacy_unsealed':
                 warnings.append('구형 평가 원장 · 게시 기록은 확인했으나 종료 시점의 원장 지문은 없습니다.')
@@ -556,6 +567,13 @@ def read_experiment_run(path):
     # A cached summary cannot override a ledger or resurrect a broken Native run.
     rollouts = read('evaluation-summary.json') if outcomes is None else {}
     stage = manifest.get('stage') or execution.get('stage')
+    if not execution and not rollouts and stage in (None, 'real_evaluation') and (root/'hardware-report.json').is_file():
+        hardware = read('hardware-report.json')
+        if hardware.get('strategy') == 'base':
+            stage = 'real_evaluation'
+            execution = {k: hardware[k] for k in ('mode', 'strategy', 'duration_s') if k in hardware}
+            execution['engine'] = 'real'
+            warnings.append('Base · 회차 채점 없음')
     stage = stage or ('simulation_evaluation' if rollouts else 'offline_validation' if validation else 'train' if training else None)
     if stage is None or (manifest.get('stage') and execution.get('stage') and stage != execution['stage']):
         raise ValueError(f'No consistent saved experiment evidence in {root}')
@@ -563,6 +581,8 @@ def read_experiment_run(path):
         # Legacy runs may retain the last attempt's diagnostics only in the summary.
         attempts = [{'diagnostics': rollouts['latest']}]
     protocol, issues = evaluation_protocol(stage, manifest, execution, attempts)
+    if lineage_invalid:
+        issues.append('evaluation_lineage_invalid')
 
     def reconcile(key, recorded, declared):
         if recorded is not None and declared is not None and recorded != declared:
@@ -630,21 +650,46 @@ def read_experiment_run(path):
         input_checkpoint_sha256=manifest.get('input_checkpoint_sha256'),
         recipe_sha256=manifest.get('recipe_sha256'), config_hash=manifest.get('config_hash'),
         seed=manifest.get('seed', execution.get('seed')), protocol=protocol,
-        evaluation_identity=evaluation_identity),
+        evaluation_identity=evaluation_identity, evaluation_ancestors=ancestors),
         outcomes=outcomes, performance=_comparison_performance(benchmark, warnings),
         offline_validation=validation or None, training=training or None)
 
 
-def read_comparison_run(path):
+def read_comparison_run(path, *, expected=None):
     """Expose a missing or unreadable run without dropping other comparison rows."""
-    root = Path(path).resolve()
+    root = Path(path)
     try:
-        return read_experiment_run(root)
-    except (OSError, ValueError, KeyError, TypeError, AttributeError, EOFError, zlib.error) as error:
+        if expected is None:
+            root = root.resolve()
+        else:
+            from ..results import verify_comparison_choice
+            verify_comparison_choice(root, expected)
+        row = read_experiment_run(root)
+        if expected is not None:
+            verify_comparison_choice(root, expected)
+        return row
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, EOFError, zlib.error, RuntimeError) as error:
         status = 'missing' if isinstance(error, FileNotFoundError) or getattr(error, 'code', None) == 'DATA_MISSING' else 'unreadable'
         return dict(path=str(root), availability=status,
                     error=f'run · {"실행 결과 누락" if status == "missing" else "실행 결과 읽기 불가"} · {root} · {error}',
                     stage=None, evidence={}, conditions=None, outcomes=None, performance=None)
+
+
+def compare_saved_runs(paths, *, baseline, selections=None):
+    """CLI paths are resolved here. Studio paths already identify a pinned selection."""
+    if selections is None:
+        def canonical(path):
+            try:
+                return str(Path(path).resolve())
+            except (RuntimeError, OSError):
+                # Isolate a broken symlink as one unreadable row in read_comparison_run.
+                return str(Path(path).absolute())
+
+        paths = dict.fromkeys(map(canonical, paths))
+        baseline = canonical(baseline)
+    rows = [read_comparison_run(path, expected=selections[path] if selections is not None else None)
+            for path in paths]
+    return compare_experiments(rows, baseline=baseline)
 
 
 def compare_experiments(runs, *, baseline):
@@ -732,6 +777,7 @@ def compare_experiments(runs, *, baseline):
         conditions = row['conditions'] or {}
         evaluation = (conditions.get('evaluation_identity') or {}).get('dataset_id')
         evaluations[path] = {evaluation} if evaluation else set()
+        evaluations[path].update(origin['dataset_id'] for origin in conditions.get('evaluation_ancestors', ()))
         related = [indexed[train]['conditions'].get('mix') for train in row['training_runs']]
         feedback[path] = {identity['dataset_id'] for mix in [conditions.get('mix'), *related] if mix
                           for identity in mix.get('feedback_evaluations', [])}

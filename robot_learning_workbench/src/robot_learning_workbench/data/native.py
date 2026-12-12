@@ -145,6 +145,67 @@ def _record_identity(record):
     return {key: value for key, value in record.items() if key not in mutable}
 
 
+def evaluation_sources(catalog, *, record=None):
+    """Return current evaluation first, inherited attempts' origins, and whether depth is uncertain."""
+    from .curation import EVALUATION_STAGES
+
+    stage = catalog.execution.get('stage')
+    if catalog.kind != 'native' or stage not in EVALUATION_STAGES:
+        return [], False
+    if record is None:
+        record = read_json(catalog.root / 'run.json')
+
+    def invalid(reason):
+        raise DataError('DATA_INVALID', 'evaluation_ancestry', reason)
+
+    def identity(value):
+        if not isinstance(value, dict):
+            invalid('평가 식별자 누락')
+        try:
+            key = _id(value.get('dataset_id'))
+        except DataError:
+            invalid('잘못된 평가 ID')
+        sha = value.get('metadata_sha256')
+        if not isinstance(sha, str) or not re.fullmatch('[0-9a-f]{64}', sha):
+            invalid('잘못된 평가 SHA-256')
+        return dict(dataset_id=key, metadata_sha256=sha)
+
+    current = identity(vars(catalog.identity))
+    if record.get('dataset_id') != current['dataset_id']:
+        invalid('조회 중 평가 ID가 바뀌었습니다')
+    if stage != 'simulation_evaluation' or not ('parent' in record or 'evaluation_ancestry' in record):
+        return [current], False
+    parent = identity(record.get('parent'))
+    if parent['dataset_id'] == current['dataset_id']:
+        invalid('자기 자신을 참조하는 평가')
+    if 'evaluation_ancestry' in record:
+        source = record['evaluation_ancestry']
+        if (not isinstance(source, dict) or not isinstance(source.get('ancestors'), list)
+                or type(source.get('partial')) is not bool):
+            invalid('재개 출처 형식 오류')
+        ancestors, partial = source['ancestors'], source['partial']
+        count = source.get('inherited_attempts')
+        if type(count) is not int or count < 0 or bool(ancestors) != bool(count):
+            invalid('승계한 시도 수와 재개 출처 불일치')
+        ledger = record.get('attempt_ledger')
+        if isinstance(ledger, dict) and type(ledger.get('count')) is int and count > ledger['count']:
+            invalid('승계한 시도 수가 기록된 평가 시도 수보다 많습니다')
+        if ancestors and identity(ancestors[0]) != parent:
+            invalid('직전 평가와 재개 출처 불일치')
+    else:
+        # Old runs retained just the immediate parent. Never search the old path.
+        ancestors = [parent] if catalog.episodes or history(catalog.root) else []
+        partial = True
+    sources = {current['dataset_id']: current}
+    for item in ancestors:
+        origin = identity(item)
+        key = origin['dataset_id']
+        if key == current['dataset_id'] or (key in sources and sources[key] != origin):
+            invalid('자기 참조 또는 동일 평가 ID의 SHA-256 충돌')
+        sources[key] = origin
+    return list(sources.values()), partial
+
+
 def _load_native_catalog(root, *, expected=None, on_segment=None):
     if not (root/'run.json').is_file():
         raise DataError('DATA_MISSING', 'dataset', f'실행 메타데이터 누락 · {root / "run.json"}')
@@ -378,7 +439,7 @@ def _next_segment_ordinal(root):
 
 class NativeRun:
     """Own the lifetime of immutable official files, not an Episode serialization API."""
-    def __init__(self,output,execution,*,metadata=None,append=False):
+    def __init__(self,output,execution,*,metadata=None,append=False, parent=None, evaluation_ancestry=None):
         import fcntl
         from .curation import EVALUATION_STAGES
         self.root=Path(output).resolve();self.execution=read_execution=plain(execution)
@@ -402,6 +463,10 @@ class NativeRun:
                            'execution': read_execution, 'closed': False, 'metadata_file': 'provenance.json.gz'}
             if execution['stage'] in EVALUATION_STAGES:
                 self.record['attempt_ledger_version'] = 1
+            if parent is not None:
+                self.record['parent'] = parent
+            if evaluation_ancestry is not None:
+                self.record['evaluation_ancestry'] = evaluation_ancestry
             atomic_json(self.root / 'run.json', self.record, exclusive=True)
         except BaseException:
             self._lock.close()
@@ -802,6 +867,7 @@ def _validate_continuation(catalog,execution,*,allow_producer_update=False):
     if set(success_ids)!={ep.episode_id for ep in catalog.episodes} or len(success_ids)!=len(catalog.episodes):raise DataError('RESUME_INCOMPATIBLE','history','accepted attempts and completed Episodes disagree or history is missing')
     if execution.get('max_attempts',10**18)<max((row['attempt'] for row in attempts),default=0):raise DataError('RESUME_INCOMPATIBLE','max_attempts','budget below consumed global attempts')
     if execution.get('target_successes',execution.get('episodes',10**18))<len(catalog.episodes):raise DataError('RESUME_INCOMPATIBLE','target','cumulative target below completed Episodes')
+    return attempts
 
 
 def resume_to(previous,output,execution,*,independent=False):
@@ -809,11 +875,17 @@ def resume_to(previous,output,execution,*,independent=False):
     previous=Path(previous).resolve();lock=_inactive(previous)
     try:
         catalog=load_catalog(previous);old=catalog.execution
-        _validate_continuation(catalog,execution)
+        attempts = _validate_continuation(catalog,execution)
         if recover_unlocked(previous):raise DataError('NATIVE_STATE_UNKNOWN','resume','unresolved execution intent/attempt; explicit recovery acknowledgement required')
-        run=NativeRun(output,execution,metadata=catalog.metadata)
+        prior_record = read_json(previous/'run.json')
+        ancestry = None
+        if old['stage'] == 'simulation_evaluation':
+            origins, partial = evaluation_sources(catalog, record=prior_record)
+            ancestry = dict(ancestors=origins if attempts else [], inherited_attempts=len(attempts),
+                            partial=bool(attempts) and partial)
+        run = NativeRun(output, execution, metadata=catalog.metadata, parent=vars(catalog.identity),
+                        evaluation_ancestry=ancestry)
         try:
-            prior_record = read_json(previous/'run.json')
             producer_history=list(prior_record.get('execution_history', []))
             # A recognized source move changes the current producer hash.
             # Linked segment headers still identify the original producer.
@@ -843,7 +915,6 @@ def resume_to(previous,output,execution,*,independent=False):
             run._episode_ordinal=len(catalog.episodes)
             run._episode_ids={ep.episode_id for ep in catalog.episodes}
             run.record['published_segments'] = sorted(folder.name for folder in (run.root/'segments').iterdir() if folder.is_dir())
-            run.record['parent']={'dataset_id':catalog.identity.dataset_id,'metadata_sha256':catalog.identity.metadata_sha256}
             atomic_json(run.root/'run.json',run.record)
             return run
         except BaseException:run.close();raise

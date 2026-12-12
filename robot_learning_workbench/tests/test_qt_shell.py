@@ -27,7 +27,11 @@ from robot_learning_workbench.ui.theme import COLORS
 app=QApplication([]);root=Path(sys.argv[1]);BackendJob.start=lambda *a,**k:None
 w=Window('/no/worker',root/'modules',root/'workspace');w.show()
 for page in w.sessions.values():page.stop_timers()
-assert COLORS['accent']=='#00d9c0'
+assert COLORS['accent']=='#0a84ff'
+w.compare_shortcut.click()
+assert w.comparison_dialog.palette().color(QPalette.ColorRole.Highlight)==w.palette().color(QPalette.ColorRole.Highlight)
+assert w.comparison_dialog.choices.palette().color(QPalette.ColorRole.Base).lightness()<65
+w.comparison_dialog.close()
 editors=[w.sessions['capture'].notes,*[p.editor.text for p in w.workflows.values()]]
 for editor in editors:
  editor.ensurePolished()
@@ -146,15 +150,24 @@ assert not settings.invalid_selection
 
 parent=QWidget();parent.workspace=root
 page=WorkflowPage('simulation_evaluation',sys.executable,'modules',parent)
-run=root/'eval/run';write(run/'run.json',{'status':'completed','phase':'done'})
-page.handle={'run_dir':str(run),'output_path':str(run/'results')}
+run=root/'eval/run';write(run/'run.json',{'status':'completed','phase':'terminal'})
+output=root/'results'
+output.mkdir()
+page.handle={'run_dir':str(run),'output_path':str(output)}
 assert not page.active()
+rmtree(output)
+page.open_result()
+assert '결과 경로가 누락' in page.state.text()
+assert page.handle and (run/'run.json').exists() and not output.exists()
 rmtree(run)
 assert not page.active()
 page.poll()
-assert '조회 실패' in page.state.text()
+message=page.state.text()
+assert message.startswith('실행 기록 확인 불가 · ')
+assert page.handle is None and page.ready is None and page.outcome is None
+assert not page.timer.isActive()
 page.open_result()
-assert '결과 경로가 누락' in page.state.text()
+assert page.state.text()==message
 page.timer.stop();page.close();settings.close()
 ''',tmp_path)
 
@@ -285,3 +298,241 @@ p.timer.stop()
 # Names used by fixtures imported from the original sections.
 PIPELINE_SCRIPTS_UI = UI
 studio_theme_qt = ui_restoration_qt
+
+
+def test_studio_comparison_matches_cli_and_preserves_pipeline(tmp_path, monkeypatch, capsys):
+    import json
+    import sys
+    from robot_learning_workbench.cli import main
+
+    evaluation = tmp_path / 'workspace' / 'evaluation'
+    paths = []
+    for n, successes in enumerate((0, 1, 2, 2, 3, 4), 1):
+        root = evaluation / f'sim-{n:02}'
+        root.mkdir(parents=True)
+        paths.append(str(root))
+        protocol = dict(task='pick blue' if n == 6 else 'pick red', success={'name': 'placed'})
+        manifest = dict(stage='simulation_evaluation', engine='mujoco', scene_revision='scene',
+                        evaluation_protocol=protocol)
+        (root / 'experiment_manifest.json').write_text(json.dumps(manifest))
+        cancelled = int(n == 3)
+        summary = dict(attempts=4, successes=successes, failures=4 - successes - cancelled, cancelled=cancelled)
+        (root / 'evaluation-summary.json').write_text(json.dumps(summary))
+        if n != 1:
+            timing = dict(latency_ms=dict(model_forward=dict(p50=10, p95=12.5, samples=4)))
+            (root / 'inference_benchmark.json').write_text(json.dumps(timing))
+
+    def snapshot():
+        return {p.relative_to(evaluation): p.read_bytes() for p in evaluation.rglob('*') if p.is_file()}
+
+    before = snapshot()
+    assert main(['compare-runs', *paths, '--baseline', paths[2], '--format', 'json']) == 0
+    (tmp_path / 'expected.json').write_text(capsys.readouterr().out)
+    monkeypatch.setenv('BACKEND_PYTHON', sys.executable)
+    qt(r'''
+import json, os, sys
+from pathlib import Path
+from PyQt6.QtCore import Qt
+from PyQt6.QtTest import QTest
+from PyQt6.QtWidgets import QApplication
+from robot_learning_workbench.ui.app import Window
+
+app = QApplication([])
+root = Path(sys.argv[1])
+expected = json.loads((root / 'expected.json').read_text())
+paths = [row['path'] for row in expected['runs']]
+window = Window(os.environ['BACKEND_PYTHON'], root / 'modules.yaml', root / 'workspace')
+window.tabs.setCurrentIndex(2)
+window.show()
+editor = window.source.editor
+editor.text.setPlainText('stage: source\n# unsaved')
+window.compare_shortcut.click()
+dialog = window.comparison_dialog
+window.compare_shortcut.click()
+assert window.comparison_dialog is dialog and dialog.isVisible()
+assert not dialog.isModal()
+stop = window.source.cancel_button
+assert dialog.frameGeometry().top() > stop.mapToGlobal(stop.rect().bottomLeft()).y()
+
+def settle():
+    for _ in range(800):
+        QTest.qWait(10)
+        if dialog.job is None:
+            return
+    raise AssertionError('Studio comparison backend did not finish')
+
+def row_for(path):
+    return next(i for i in range(dialog.table.rowCount())
+                if dialog.table.item(i, 0).data(Qt.ItemDataRole.UserRole) == path)
+
+settle()
+items = [dialog.choices.item(i) for i in range(dialog.choices.count())]
+assert {item.data(Qt.ItemDataRole.UserRole) for item in items} == set(paths)
+for item in items:
+    item.setCheckState(Qt.CheckState.Checked)
+assert dialog.baseline.currentData() is None and not dialog.compare_button.isEnabled()
+dialog.baseline.setCurrentIndex(dialog.baseline.findData(paths[2]))
+dialog.search.setText('sim-04')
+assert sum(not item.isHidden() for item in items) == 1
+assert dialog.baseline.currentData() == paths[2] and dialog.compare_button.isEnabled()
+dialog.compare_button.click()
+settle()
+assert dialog.report == expected
+assert dialog.table.rowCount() == 5
+assert dialog.grab().save(str(root / 'comparison-initial.png'))
+assert any(dialog.details.item(i, 1).text() == '4 / 1 / 1' for i in range(dialog.details.rowCount()))
+dialog.table.sortItems(0, Qt.SortOrder.DescendingOrder)
+for path, delta in zip(paths, ('-50.0%p', '-25.0%p', None, '0.0%p', '+25.0%p', '—')):
+    if delta is not None:
+        assert dialog.table.item(row_for(path), 4).text() == delta
+assert dialog.table.item(row_for(paths[0]), 3).text() == '0%'
+assert dialog.table.item(row_for(paths[0]), 5).text() == '—'
+row = row_for(paths[5])
+assert '12.5' in dialog.table.item(row, 5).text()
+assert '작업' in dialog.table.item(row, 6).text()
+dialog.table.setCurrentCell(row, 0)
+assert any('pick red' in dialog.details.item(i, 1).text() and 'pick blue' in dialog.details.item(i, 2).text()
+           for i in range(dialog.details.rowCount()))
+for width, height in ((1320, 900), (1920, 1080)):
+    window.resize(width, height)
+    dialog.resize(width - 120, height - 120)
+    app.processEvents()
+    assert window.width() == width and window.height() == height
+    assert dialog.width() <= width and dialog.height() <= height
+    assert dialog.grab().save(str(root / f'comparison-{width}.png'))
+
+dialog.baseline.setCurrentIndex(dialog.baseline.findData(paths[1]))
+settle()
+assert dialog.report['baseline'] == paths[1]
+assert dialog.table.item(row_for(paths[2]), 4).text() == '+25.0%p'
+missing = Path(paths[2]).rename(root / 'removed')
+dialog.baseline.setCurrentIndex(dialog.baseline.findData(paths[2]))
+settle()
+assert dialog.report['baseline'] == paths[2] and not Path(paths[2]).exists()
+assert all(pair['incomparable_conditions'] == ['baseline_unavailable'] for pair in dialog.report['comparisons'])
+assert dialog.table.item(row_for(paths[4]), 1).text() == '3 / 4'
+assert dialog.table.item(row_for(paths[4]), 4).text() == '—'
+missing.rename(paths[2])
+
+dialog.close()
+assert window.stack.currentWidget() is window.source and editor.dirty
+assert editor.text.toPlainText() == 'stage: source\n# unsaved'
+window.section.setCurrentIndex(1)
+assert window.compare_shortcut.isVisible()
+window.compare_shortcut.click()
+assert window.comparison_dialog.isVisible() and window.comparison_dialog is not dialog
+assert window.stack.currentWidget() is window.workflows['real_evaluation']
+window.close()
+for _ in range(500):
+    QTest.qWait(10)
+    if not window.isVisible():
+        break
+assert not window.isVisible()
+assert not {'torch', 'lerobot', 'isaaclab', 'mujoco', 'serial'} & set(sys.modules)
+''', tmp_path)
+    assert snapshot() == before
+
+
+def test_comparison_manual_denominators_and_stale_replies(tmp_path):
+    import json
+    from robot_learning_workbench.learning.experiment import compare_saved_runs
+    from test_learning_training import _evaluation_run
+
+    roots = [
+        _evaluation_run(tmp_path/'zero'/'run', real=True, outcomes=('grasp_failure',) * 5),
+        _evaluation_run(tmp_path/'ref'/'run', real=True, outcomes=('success',)*3 + ('drop_failure', 'other', None)),
+        _evaluation_run(tmp_path/'unscored', real=True, outcomes=(None,)),
+        _evaluation_run(tmp_path/'changed', real=True, profile='b'),
+    ]
+    report = compare_saved_runs(roots, baseline=roots[1])
+    report['comparisons'].reverse()
+    (tmp_path/'real.json').write_text(json.dumps(report))
+    qt(r'''
+import json, sys
+from pathlib import Path
+from PyQt6.QtCore import QObject, Qt, pyqtSignal
+from PyQt6.QtTest import QTest
+from PyQt6.QtWidgets import QApplication, QWidget
+from robot_learning_workbench.ui import experiment_comparison as ui
+
+class Job(QObject):
+    finished = pyqtSignal(object)
+    retired = False
+    def __init__(self, python, owner):
+        super().__init__(owner)
+    def start(self, operation, **args):
+        self.operation = operation
+    def retire(self):
+        self.retired = True
+    def deliver(self, data):
+        self.finished.emit(dict(ok=True, result=data))
+
+app = QApplication([])
+root = Path(sys.argv[1])
+owner = QWidget()
+owner.resize(1320, 900)
+ui.BackendJob = Job
+d = ui.ExperimentComparisonDialog('fake', root, owner)
+d.show()
+d.refresh()
+d.job.deliver(dict(items=[]))
+assert '폴더 추가' in d.status.text() and not d.compare_button.isEnabled()
+report = json.loads((root/'real.json').read_text())
+items = [dict(path=r['path'], token=r['path'], stage=r['stage']) for r in report['runs']]
+d.refresh()
+d.job.deliver(dict(items=items))
+d.choices.setCurrentRow(0)
+QTest.keyClick(d.choices, Qt.Key.Key_Space)
+assert len(d.selected) == 1 and not d.compare_button.isEnabled()
+for i in range(1, len(items)):
+    d.choices.item(i).setCheckState(Qt.CheckState.Checked)
+d.baseline.setCurrentIndex(2)
+d.refresh()
+assert not d.baseline.isEnabled() and not d.choices.isEnabled()
+d.job.finished.emit({'ok':False,'error':{'message':'bad input'}})
+assert d.baseline.isEnabled() and d.choices.isEnabled() and 'bad input' in d.status.text()
+d.compare_button.click()
+d.job.finished.emit({'ok':True, 'result':{}})
+assert '조회 실패' in d.status.text() and d.compare_button.isEnabled() and d.report is None
+d.compare_button.click()
+old = d.job
+d.compare_button.click()
+assert d.job is old
+d.baseline.setCurrentIndex(1)
+assert old.retired and d.report is None
+d.baseline.setCurrentIndex(2)
+d.job.deliver(report)
+old.deliver({})
+assert d.report == report
+def cells(table, row):
+    return [table.item(row, i).text() for i in range(table.columnCount())]
+assert cells(d.pinned, 0)[1:4] == ['3 / 5', '1', '60%']
+assert cells(d.table, 2)[1:5] == ['0 / 5', '0', '0%', '-60.0%p']
+assert cells(d.table, 2)[0] != cells(d.pinned, 0)[0]
+assert cells(d.table, 1)[1:5] == ['—', '1', '—', '—']
+d.table.setCurrentCell(1, 0)
+assert 'no_scored_episodes' in d.reason_codes.text()
+d.table.setCurrentCell(0, 0)
+assert 'calibration' in d.reason_codes.text()
+assert any(cells(d.details,i) == ['보정', 'a'*64, 'b'*64] for i in range(d.details.rowCount()))
+pair = report['comparisons'][0]
+pair['incomparable_conditions'] += ['feedback_retest', 'new_issue']
+d.compare_button.click()
+d.job.deliver(report)
+assert '학습에 재사용' in d.reason.text() and 'new_issue' in d.reason_codes.text()
+d.selection_button.click()
+d.choices.item(1).setCheckState(Qt.CheckState.Unchecked)
+assert d.baseline.currentData() is None and not d.compare_button.isEnabled() and not d.report
+d.refresh()
+items[0] = dict(items[0], token='replacement')
+d.job.deliver(dict(items=items))
+assert '교체' in d.status.text()
+d.choices.item(0).setCheckState(Qt.CheckState.Unchecked)
+assert items[0]['path'] not in d.selected
+d.refresh()
+late = d.job
+QTest.keyClick(d, Qt.Key.Key_Escape)
+assert late.retired and not d.isVisible()
+late.deliver({})
+assert not d.report
+''', tmp_path)
