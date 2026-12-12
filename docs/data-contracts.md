@@ -7,7 +7,7 @@
 
 이 자료를 읽고 기록하는 함수의 입력·출력·오류·commit/Resume·UI 메시지 계약은 [API·Interface 명세](interfaces.md)에 구체화한다. 아래 예시는 저장 의미를 설명하며, 검증된 Schema 구현이나 실행 결과를 뜻하지 않는다.
 
-2026-10-25: S01 Scene 파일 계약 (`git show f37be8a:docs/s01-scene-package.md`)과 S02 Frame/보정 관계 (`git show f37be8a:docs/s02-frames-calibration.md`)를 구현했다. 현재 reference Frame Graph와 Calibration 선언/fit binding을 검증한다. T01 (`git show f37be8a:docs/t01-task-registry.md`)에서 명시 Task 목록·선언·dataclass 파라미터/Scene ID 참조 검증을 구현했다. T02 (`git show f37be8a:docs/t02-pick-place.md`)의 v8 순수 판정/상태·입력 필드/등록과 B01 phase 대조도 구현했다. T03 (`git show f37be8a:docs/t03-placement-reset.md`)의 v8 bbox Fixed/Random·RNG/검사도 구현했다. T04 (`git show f37be8a:docs/t04-collision-contact.md`)의 지원 다면체/평면 접촉 배치도 구현했다. D01~D04 (`git show f37be8a:docs/episode-data-bundle.md`)에서 Episode 저장/영상·변환·Resume/참조 계약의 파일 범위를 구현했다. R01~R03 (`git show f37be8a:docs/recipe-execution-bundle.md`)의 저장 Recipe/준비·로컬 worker/IPC 기반도 구현했다. 실제 v8 Scene 패키지 변환·엔진/학습/장치 stage 실행은 미구현이다.
+2026-10-25 당시 구현 기록 — S01 Scene 파일 계약 (`git show f37be8a:docs/s01-scene-package.md`)과 S02 Frame/보정 관계 (`git show f37be8a:docs/s02-frames-calibration.md`)를 구현했다. 현재 reference Frame Graph와 Calibration 선언/fit binding을 검증한다. T01 (`git show f37be8a:docs/t01-task-registry.md`)에서 명시 Task 목록·선언·dataclass 파라미터/Scene ID 참조 검증을 구현했다. T02 (`git show f37be8a:docs/t02-pick-place.md`)의 v8 순수 판정/상태·입력 필드/등록과 B01 phase 대조도 구현했다. T03 (`git show f37be8a:docs/t03-placement-reset.md`)의 v8 bbox Fixed/Random·RNG/검사도 구현했다. T04 (`git show f37be8a:docs/t04-collision-contact.md`)의 지원 다면체/평면 접촉 배치도 구현했다. D01~D04 (`git show f37be8a:docs/episode-data-bundle.md`)에서 Episode 저장/영상·변환·Resume/참조 계약의 파일 범위를 구현했다. R01~R03 (`git show f37be8a:docs/recipe-execution-bundle.md`)의 저장 Recipe/준비·로컬 worker/IPC 기반도 구현했다. 당시에는 v8 변환과 실행 단계가 미구현이었다. 현행 실행 계약은 아래 5~7절과 [Stage 정의](../robot_learning_workbench/src/robot_learning_workbench/recipe.py)를 따른다.
 
 작성일: 2026-10-25. [통합 아키텍처](architecture.md)의 구현 전 상세 설계다. 예시의 파일·함수 이름은 새 계약 제안이며 아직 실행할 수 있는 파일을 생성하지 않았다. 예시용 Scene 경로는 실제 변환된 패키지 경로가 아니다.
 
@@ -391,26 +391,36 @@ Native 예약 기록은 실행당 SQLite 파일 하나에 누적된다. 캡처·
 | 구간 | 관측과 명령 |
 |---|---|
 | Scene Prepare · Real/Sim | `q_measured`는 Follower의 모델 rad 6개다. 원본 관측은 리미트 밖에서도 보존한다. Leader 수치는 별도 Precision 매핑으로 변환한다. |
-| Source Demo | Leader 모델 rad에 B-10을 적용해 Sim 목표를 계산한다. 두 엔진 모두 실행 URDF 리미트를 적용하고, 원 Leader·요청·적용 목표를 각각 기록한다. `collection/state`, `collection/action`의 마지막 칸은 레거시 표시용 `[0,1]` 값이다. |
+| Source Demo | 장치 보정을 사용할 때 Leader 모델 rad에 선택한 프로필의 보정을 적용해 Sim 목표를 계산한다. 두 엔진 모두 실행 URDF 리미트를 적용하고, 원 Leader·요청·적용 목표를 각각 기록한다. `collection/state`, `collection/action`의 마지막 칸은 레거시 표시용 `[0,1]` 값이다. |
 | Mimic/DataGen · LeRobot | Mimic의 7열 `actions` 끝은 절대 그리퍼 rad이며, 함께 저장된 6열 `joint_targets`의 그리퍼와 대조한다. `observation.state`는 pre-step `obs/policy/joint_pos`, `action`은 적용한 `joint_targets`이다. 둘 다 6축 모델 rad이며 공식 Dataset의 feature 이름·순서를 검증한다. |
 | 학습 · Sim 평가 | 정책의 전·후처리기가 정규화와 역정규화를 수행한다. 시뮬레이터는 역정규화된 절대 모델 rad를 받으며 URDF 리미트를 검사한다. |
-| Real Evaluation | B-10으로 Follower 측정값을 정책의 모델 rad로 변환하고, 정책 후처리 출력에 B-10 역변환을 적용한다. 출력을 URDF와 모터 범위의 교집합으로 제한한다. Workspace에는 관측과 명령 미리보기를 기록한다. CLI 단발 시험은 B-10이 건드리지 않는 그리퍼 축만 기존 승인·인코더 검사를 거쳐 전송할 수 있다. |
+| Real Evaluation | 장치 보정이 적용될 때 Follower 측정값을 `real_to_sim`으로 정책 좌표계에 맞추고 정책 출력을 `sim_to_real`로 변환한다. `observe_only`는 미리보기만 제공한다. `execute`는 현장 승인 뒤 범위·추종 오차·변화량을 검사한다. 제안 목표와 실제 전송 목표를 구분한다. |
 
 Annotation은 원본 Dataset을 수정하지 않고 새 결과를 만든다. 실제 재시뮬레이션에서 새 관측/영상이 만들어졌다면 원본과 동일하다고 참조하지 않는다. Curation의 순수 subset/annotation-only 부가 결과는 불변 input Episode를 ID/hash로 참조하여 큰 배열/영상을 복사하지 않을 수 있다. 공유용 독립 export 시 필요한 참조를 materialize하고 누락을 검사한다.
 
-Resume는 이전 자료를 읽기 전용 입력으로 두고 새 run/segment를 만든다. Scene/Calibration/active objects/Task 함수·기록 의미·입력 Dataset identity를 비교한다. 기존 완료 Native segment는 새 출력에 hardlink하며 이전 파일을 재작성하지 않는다. Source partition 잠금, DataGen 동일 annotated input 요구 등 기존 규칙은 유지한다. RNG state/seed stream·completed budget 등 기존 재개에 필요한 값을 보존한다. 이는 Episode 경계 재개이며 실행 중 물리 상태의 임의 tick 재개를 새로 약속하지 않는다.
+Source·Datagen은 완료된 에피소드 경계에서 이어 간다. Scene·보정·물체·함수·입력·기록 계약을 검사하고, 실행 중간의 물리 상태는 복원하지 않는다.
+
+| Recipe 설정 | 출력 위치 | 수량 계산 |
+|---|---|---|
+| `execution.resume: true` | 같은 Native 출력에 추가. `inputs.resume_dataset` 동시 지정 금지 | `num_episodes`만 허용한다. 기존 3개에 5개를 요청하면 완료 목표는 8개다. |
+| `inputs.resume_dataset` | 단계·엔진이 같은 Native 원본의 완료 기록을 새 출력으로 이어 간다. 원본은 변경하지 않는다. | `num_episodes`는 추가 수량이다. 기존 `episodes`(Source)·`target_successes`(Datagen)는 누적 목표로 유지하며 추가 수량과 혼용하지 않는다. |
+
+Datagen에서 추가 수량을 지정하면 기존에 할당된 마지막 시도 번호에 이번 `max_attempts`를 더한다. 도중에 중단된 시도 번호도 다시 쓰지 않는다. 누적 목표 방식에서는 시도 예산도 누적값이다. [공통 수집 경로](../robot_learning_workbench/src/robot_learning_workbench/engines/common.py#L17) · [목표 계산](../robot_learning_workbench/src/robot_learning_workbench/data/native.py#L850)
 
 DataGen Resume에는 실제 IK 알고리즘·Best Effort 적용 의미·고정 파라미터·안전 조건·계산 코드 identity도 포함한다. 과거 SciPy/Strict/Hold run 또는 필수 IK identity가 확인되지 않은 run은 새 정책으로 이어 생성하지 않고 `RESUME_INCOMPATIBLE`로 거부한다. 과거 Episode 열람·변환·학습 사용이나 적합한 annotated 입력에서 시작하는 새 DataGen run까지 막는 규칙은 아니다. 과거 기록의 solver/policy 명칭·수치·실패를 새 값으로 다시 쓰지 않는다.
 
 옛 시연 파일을 대조하면서 `scipy_ls + best_effort` 생성 자료도 확인했다. 정책 이름이 Best Effort라고 신규 Pinocchio DLS와 같게 취급하지 않는다. 옛 `_resume`의 IK 누락→SciPy/Strict 기본값 대체 및 코드 identity 미검사는 이관하지 않는다. resume_to는 identity·완료/attempt history·호환 검사를 기존 Episode 복사나 새 commit **전에** 끝낸다. 역사적인 Scene/코드 hash가 없으면 현재 hash를 당시 기록으로 소급 기재하지 않는다.
 
-Source의 기존 seed 규칙은 base seed+attempt이고 Resume에서 attempt는 완료 Episode 수로 다시 시작한다. 미저장/discard 시도와 RNG state 전체의 정확한 복원을 보장하지 않는다. DataGen은 완료 성공 수와 별개로 `max(history.attempt)`·성공/실패/중단·전역 attempt budget을 보존한다. source pool의 실제 HDF5 key 순서와 화면용 numeric Episode 순서도 분리한다. 동일 seed만으로 병렬 schedule·Reset RNG·Policy/영상 결정성을 주장하지 않는다.
+Datagen은 성공 수와 별도로 실패·중단 이력을 보존한다. 재개 시 이력과 할당 장부를 함께 확인한다. 같은 seed만으로 병렬 실행 순서나 영상의 바이트 단위 동일성을 보장하지 않는다.
 
-기존 Native Annotation과 workflow Evaluation에는 이번에 확인한 Source/DataGen식 continuation 경로가 없다. 선택 데이터의 독립 replay/재실행과 Resume를 구분하고, 없는 기능을 이미 검증된 것으로 표시하지 않는다. 실패 attempt만 있고 완료 Dataset이 publish되지 않은 경우도 필요한 Native 완료/identity/history 없이 재개 가능 Dataset으로 꾸미지 않는다.
+Annotation의 독립 재생과 Sim Eval의 이어 실행을 구분한다. Sim Eval은 별도 평가 계약을 검사한 뒤 새 출력에서 누적 시도 목표를 사용한다. 아래 시뮬레이션 평가 절을 참고한다.
 
 공식 학습 Resume는 공식 optimizer/checkpoint 상태를 사용한다. Scene을 사용하지 않은 학습 run에 Scene Revision을 억지로 요구하지 않는다.
 
 ## 6. 실행 기록과 오류 계약
+
+- [명령 저장소](../robot_learning_workbench/src/robot_learning_workbench/ipc.py#L180)는 실행 기록의 `command_store`와 `control.sqlite3`의 소유 정보 및 커밋 순번을 대조한다. 연결된 저장소가 삭제·교체되거나 순번이 어긋나면 `RUN_STATE_UNKNOWN`으로 차단한다. 이 상태에서 과거 명령을 다시 보내거나 실물 정지를 확정할 수 없다.
+- [실물 구동 승인](../robot_learning_workbench/src/robot_learning_workbench/robot/live.py#L275)은 연결·워밍업과 입력 재검사 뒤 워커가 발급하는 일회성 대상에 묶인다. 첫 대상은 `progress.policy_approval_target`, 후속 시도는 승인 대기 상태의 `progress.target`이다. `resume`은 다음 시도를 준비하며, 해당 대상을 명시한 새 `policy_approve`가 필요하다.
 
 `run.json`: run ID, stage, 상태, 사용한 Recipe SHA/정규화 config, 입력 자료 ID/hash/위치, Scene/Revision/manifest SHA(사용 시), Calibration identity, 엔진·라이브러리·Task 코드 identity, 출력, 시작/종료, 완료/실패/배치 시도 통계. 저장 Dataset의 run.json/provenance/공식 파일이 데이터 identity를 소유하며 worker 실행 기록은 그 identity를 참조한다. 별도 수동 Recipe 사본 관리가 필요하지 않다.
 
@@ -423,6 +433,10 @@ DataGen의 IK 진단에는 고정 알고리즘/정책 identity, 파라미터, �
 무결성 확인은 수치/물리 동등성 증명이 아니다. Scene 검증 상태, 원본 증거 접근 가능성, 현재 실행 결과는 다른 필드로 유지한다. UNVALIDATED v8을 패키지화했다는 이유로 VERIFIED로 바꾸지 않는다.
 
 ## 7. 공식 Dataset / Policy 계약
+
+- 학습 모드는 `scratch`(모델 경로 없음), `finetune`(`inputs.policy`), `resume`(`inputs.checkpoint`) 중 하나다. 비활성 경로는 준비 시 제외한다. 재개할 때는 저장된 학습 설정·상태와 입력을 대조한다.
+- `offline_validation`은 정책의 액션 큐를 순서대로 소비하므로 `batch_size`를 지정한다면 1만 허용한다. 학습 DataLoader 검사와 별개다.
+- Hub 다운로드는 조회한 40자리 소문자 커밋 SHA를 `inputs.revision`에 고정한다. Dataset 업로드는 스테이징 사본에서 선택 프레임만 다시 인코딩하고 메타데이터를 재작성한다. 원본 공유 영상은 변경하지 않는다.
 
 ### 학습 로그와 시각화 계약
 

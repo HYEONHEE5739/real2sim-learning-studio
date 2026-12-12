@@ -41,6 +41,9 @@ defaults when the environment variables are omitted. [Run launcher](run_workbenc
 2. In **Real / Sim**, select the registered Revision and engine. Native Pose
    reproduces the measured robot pose against the stored object layout.
    **촬영 · 정밀 정합** selects paired evidence and starts a Refit when needed.
+   The first catalog load uses the first project's last registered Revision
+   when available. Refresh keeps the same Scene and manifest. If either
+   disappears or changes, select the Revision again.
 3. In **Workspace Pipeline**, select the Scene and **Scene 버전 (Revision)**.
    Source Demo reads the Leader and records the simulated robot in Native
    Physics. Set `execution.single_task` to describe the demonstration. Annotation
@@ -48,6 +51,18 @@ defaults when the environment variables are omitted. [Run launcher](run_workbenc
    episodes. Data Curation supports selection, independent splits and LeRobot
    Dataset export. Train an installed policy and load the resulting checkpoint
    in Sim Eval with the matching Scene and Recipe.
+
+For Source and Datagen, `num_episodes` counts **additional** episodes.
+Use `execution.resume: true` to append to the existing output, or
+`inputs.resume_dataset` to continue a compatible Native run in a new folder.
+Choose one continuation method. Legacy `episodes` and `target_successes`
+remain cumulative.
+
+In **05 모델 학습**, `scratch` starts without a Workbench checkpoint.
+`finetune` loads weights from `inputs.policy` for a new training run.
+`resume` restores training state from `inputs.checkpoint`. Only the selected
+mode's model input is used. If the Recipe changes on disk after preparation,
+reload and apply it again before starting.
 
 **Scene Prepare → Teleop** uses the saved Leader and Follower configuration.
 Choose **일반 Teleop · 직접 시야** only when you can see the arm and workspace
@@ -66,6 +81,11 @@ directory inside the workspace to its empty former location. It cannot recover
 deleted bytes. Use a new run name while the original occupies the trash.
 Unverified older runs, shared assets, captures and registered
 Scenes remain protected. Removing a result externally does not erase its history.
+
+Before a Hub download, resolve the revision to a full commit SHA. Review
+the file list before approving an upload. The Dataset uploader rebuilds
+videos for the selected frame ranges in a temporary copy, so sharing a
+local video with an excluded episode does not publish that episode.
 
 New training configurations request `policy.device: cuda`. New Sim Eval,
 Offline Validation and Real Evaluation drafts request `execution.inference_device:
@@ -108,15 +128,15 @@ fallback when the package has no snapshot. The Recipe option
 | Real Evaluation mode | Behavior |
 |---|---|
 | `observe_only` | Reads Follower feedback and cameras, runs policy inference, and displays command previews. |
-| `execute` | Requires `enable_motion: true`, a matching Scene and Precision command mapping, and explicit on-site workspace and emergency-stop confirmation for the run. Requires valid observations and bounded policy targets. A stop request or timeout interrupts command delivery. |
+| `execute` | Requires `enable_motion: true`, a matching Scene and Precision command mapping, and explicit on-site workspace and emergency-stop confirmation for each attempt. Requires valid observations and bounded policy targets. A stop request or timeout interrupts command delivery. |
 
 Real Evaluation uses the undistorted Side/Wrist image grid, applies forward
 correction to the measured state, and applies the inverse and approved joint
 limits to policy targets. Execute further checks tracking, per-step change and
 speed at dispatch. Run in observation mode when checking a new setup and use
 execute only after verifying the workspace, device mapping and stop controls.
-[Recipe checks](robot_learning_workbench/src/robot_learning_workbench/recipe.py#L321) ·
-[Execution approval and control](robot_learning_workbench/src/robot_learning_workbench/robot/live.py#L140)
+[Recipe checks](robot_learning_workbench/src/robot_learning_workbench/recipe.py#L327) ·
+[Execution approval and control](robot_learning_workbench/src/robot_learning_workbench/robot/live.py#L275)
 
 In **Real Evaluation → 평가 방식**, **Base Rollout** runs for a duration and
 keeps diagnostics only. New drafts start with motion disabled. For example,
@@ -139,6 +159,11 @@ stop before rearranging the scene. Motion requires fresh approval for each
 episode. In execute mode `inference_timeout_s` is the maximum usable inference
 time (default 0.1 s, maximum 0.2 s). A 100 ms performance warning never
 extends the deadline. Expired actions are discarded, and recovery is bounded.
+
+The first approval prompt follows device connection, policy warmup and input
+revalidation. Starting another attempt requests preparation. Confirm only
+the fresh prompt for that attempt. If the command journal is lost, check the
+physical stop state on site. Run history alone cannot confirm a stop.
 
 ## Code and verification
 

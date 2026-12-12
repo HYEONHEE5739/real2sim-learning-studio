@@ -16,7 +16,7 @@ Studio의 **Workspace Pipeline → Data Curation**에서 저장한 에피소드�
 | 05 모델 학습 | Curation에서는 **학습에 넣은 LeRobot Dataset**을 다시 연다 | 입력 영상과 관절 목표를 점검한다. 학습 Loss와 체크포인트는 모델 학습 화면 및 `policy/<학습 실행>/`에서 확인한다. | 선택한 정책 체크포인트를 Sim Eval 또는 Real Evaluation의 입력으로 쓴다. |
 | 06 Sim Eval | **Sim Eval** → `evaluation/<평가 실행>/`. 실행 화면의 **결과 상세**로도 연다. | 전체 시도 수, 성공·실패·취소, 실패 사유별 건수, 정책 정보, 재생 가능한 시도의 영상·신호 | 정책 성능과 실패 동작을 검토한다. 평가 기록의 학습용 분할·변환은 차단된다. |
 | 07 Offline Validation | 평가에 사용한 **LeRobot Dataset**의 val 데이터를 연다 | 정답 관절 목표가 담긴 프레임을 볼 수 있다. 예측 오차(MAE/RMSE, rad)와 지연 수치는 해당 실행의 `validation.json`에서 확인한다. | 저장 데이터에 대한 예측 오차 보고서가 생성된다. 새 로봇 동작 영상이나 컵 투입 성공률을 생성하는 단계는 아니다. |
-| Real Evaluation | **Real Eval** → `evaluation/<실물 평가 실행>/`의 Native 기록. **결과 상세**에서도 연다. | 실물 Side/Wrist, 측정 관절, 정책 출력, 프레임별 명령 송신 여부, 종료·오류 사유를 대조한다. | 실물 동작을 검토하는 기록으로 보관한다. 현재 기록기는 컵 투입 성공을 자동 채점하지 않는다. |
+| Real Evaluation | **Real Eval** → `evaluation/<실물 평가 실행>/`의 Native 기록. **결과 상세**에서도 연다. | 실물 Side/Wrist, 측정 관절, 정책 출력, 프레임별 명령 송신 여부, 종료·오류 사유를 대조한다. | 작업 성공은 직접 판정한다. 학습용 회차는 별도로 선택해 내보낸다. |
 | Hub 다운로드 · 업로드 | 내려받은 **공식 LeRobot Dataset**은 **데이터 열기**로 연다 | 외부 데이터에 실제로 들어 있는 카메라·프레임·상태를 확인한다. | Hub의 모델 폴더·업로드 영수증은 각 단계에서 확인한다. |
 
 목록은 `source/`, `annotation/`, `datagen/`, `dataset/`, `evaluation/`을 검색하고 Native의 `run.json` 또는 LeRobot의 `meta/info.json`이 있는 폴더에서 멈춘다. **데이터 열기**는 외부 데이터셋 폴더를, **Revision 열기**는 선별 JSON을 고르는 버튼이다. 평가 유형은 폴더 이름 대신 실행 메타데이터의 `stage`로 구분한다. [데이터셋 검색](../robot_learning_workbench/src/robot_learning_workbench/data/curation.py) · [화면 목록](../robot_learning_workbench/src/robot_learning_workbench/ui/dataset_picker.py) · [평가 결과 열기](../robot_learning_workbench/src/robot_learning_workbench/ui/workflow.py)
@@ -78,9 +78,11 @@ Studio의 **Workspace Pipeline → Data Curation**에서 저장한 에피소드�
 
 **물리 재생에 넘길 때.** Annotation과 Datagen의 물리 재생은 원본 초기 상태와 **전체 프레임 범위**가 있는 에피소드를 요구한다. 앞부분만 남기거나 뒷부분만 잘라도 `REPLAY_INITIAL_UNAVAILABLE`로 거부된다. 다음 단계가 Annotation/Datagen이라면 에피소드 단위로 선별하고, 학습용으로 자를 때는 LeRobot Export를 사용한다. [Recipe 재생 조건](../robot_learning_workbench/src/robot_learning_workbench/recipe.py)
 
-**분할이 안 될 때.** 예를 들어 시연 A에서 파생된 두 궤적을 서로 다른 역할에 넣으면 검증 데이터에 학습에 쓰인 동작이 다시 들어간다. 자동 분할은 공통 조상으로 연결된 궤적을 통째로 배정한다. 독립 그룹이 하나뿐이면 Seed를 바꿔도 두 세트를 만들 수 없다. [분할 알고리즘](../robot_learning_workbench/src/robot_learning_workbench/data/curation.py) · [계보 판정](../robot_learning_workbench/src/robot_learning_workbench/data/lineage.py)
+**분할이 안 될 때.** 예를 들어 시연 A에서 파생된 두 궤적을 서로 다른 역할에 넣으면 검증 데이터에 학습에 쓰인 동작이 다시 들어간다. 자동 분할은 공통 조상으로 연결된 궤적을 통째로 배정한다. 독립 그룹이 하나뿐이면 Seed를 바꿔도 두 세트를 만들 수 없다. [분할 알고리즘](../robot_learning_workbench/src/robot_learning_workbench/data/curation.py) · [계보 판정](../robot_learning_workbench/src/robot_learning_workbench/data/lineage.py) 하위 선별에서도 상위 Train/Val 배정은 유지된다. 검증용 에피소드를 다시 골라 역할을 지우거나 학습용으로 바꿀 수 없다.
 
 **무엇이 디스크에 생기나.** 분할 없는 선별은 `curation/<종류>/<원본 이름>/<선별 이름>_r001.json` 하나, 분할한 경우 같은 자리의 `<선별 이름>_r001/train.json`·`val.json`에 구성된 역할만 저장한다. 이 JSON은 원본 ID·무결성 정보, 포함한 에피소드·프레임 범위·역할을 참조한다. 영상과 관절 데이터를 복사하지 않으므로 **원본은 보관해야 한다**. 새 버전은 원본을 직접 참조하므로 이전 선별 JSON을 차례로 열 필요는 없다. 반면 Export/Merge 결과에는 `meta/info.json`, Parquet 데이터, 영상이 생긴다. 공유 가능한 영상은 재사용하며 Workbench 변환본은 원본 에피소드·프레임 출처도 보존한다. [Revision 저장](../robot_learning_workbench/src/robot_learning_workbench/data/revisions.py) · [LeRobot 발행](../robot_learning_workbench/src/robot_learning_workbench/data/lerobot.py) · [Split·Merge 상세 계약](curation-split-datasets.md)
+
+**카메라와 작업 문장.** `dataset-mix`로 카메라 일부만 선택해도 해당 카메라의 보정과 원본 계보를 검사한다. 일반 병합은 입력끼리 카메라 계약이 같아야 한다. 에피소드별로 기록된 작업 문장을 보존하며 서로 다른 문장을 하나로 덮어쓰지 않는다. Hub에 공유할 때는 선택 구간만 임시로 다시 인코딩한다. 로컬에서 공유하는 MP4 전체를 그대로 올리지 않는다.
 
 ## 6. 평가 데이터를 읽는 법 — 실물과 시뮬레이션
 
@@ -99,8 +101,10 @@ Studio의 **Workspace Pipeline → Data Curation**에서 저장한 에피소드�
 
 - **관측·추론 미리보기(`observe_only`)**에서는 측정한 6축 관절과 카메라 영상으로 정책을 실행한다. 프레임에서 정책 목표가 변하는지, **명령 송신** 신호가 꺼져 있는지 확인한다.
 - **실물 구동(`execute`)**에서는 같은 타임라인에서 정책 출력·실측 상태와 **명령 송신** 신호를 대조한다. Native 기록에는 가용할 때 실물 좌표로 환산한 명령 미리보기와 인코딩 목표도 들어간다. ‘명령 송신’은 해당 프레임에 명령을 보냈다는 증거이며 컵에 블록이 들어갔다는 판정과 구분한다.
-- **판정 미기록(`unscored`)**은 실행은 기록됐지만 실물 작업 성공을 계측하지 않았다는 뜻이다. 실행 오류와 취소는 별도로 집계한다. 정상 종료만으로 성공률을 계산하거나 영상을 보고 성공 라벨을 다시 쓰는 기능은 현재 Curation에 없다. 저장 프레임이 없으면 시도 이력만 남을 수 있으며, 상세 오류는 해당 실행의 `hardware-report.json`에서 확인한다.
-- **Sim Eval과 Real Eval**은 검토용이다. 화면에서 Train/Val 자동 분할과 LeRobot Export가 비활성화되고, 변환·병합 경로에서도 평가 입력을 거부한다. 실물 평가를 돌리는 설정과 승인 절차는 **Real Evaluation → 실행 설정**에 있다. Curation에서는 저장 결과를 읽는다.
+- **실물 수동 판정**은 종료한 실행에서 회차를 선택해 성공·잡기 실패·이동 중 낙하·배치 실패·기타와 메모를 기록하거나 해제한다. 결과는 별도 `manual-labels.json`에 저장한다. 원본이 바뀌거나 다른 창이 먼저 저장했다면 다시 열어야 한다.
+- **수동 성공률**은 채점 대상 중 성공 수를 채점한 회차 수로 나눈다. 아무도 채점하지 않았다면 값은 미정이다. `execute`의 정상 완료 기록(`unscored`) 가운데 저장된 회차를 대상으로 하며, `observe_only`, 오류·취소, 실제 정책 명령이 0건으로 확인된 회차는 제외한다. 구형 기록은 프레임별 전송 종류로 횟수를 복원하고, 근거 부족을 0건으로 간주하지 않는다. 실행 통계와 수동 판정은 따로 표시한다.
+- **학습용 회차 내보내기**에서 종료된 `execute` 원본의 원하는 회차와 새 출력 폴더를 선택한다. 명령 종류, 무손실 정책 입력 영상과 연속 전송 구간이 확인돼야 한다. 초기 자세 유지 명령과 앞뒤 미전송 구간은 제외하며, 중간 공백이 있으면 그 회차를 내보낼 수 없다. 성공으로 채점해도 이 검사를 건너뛰지 않는다. 일반 변환·병합·믹서는 평가 원본을 계속 거부한다.
+- **실패 위치와 재생성**은 초기 위치 근거가 있는 결과를 사용한다. 격자를 연 뒤 원본이나 판정이 바뀌면 새로 열고 다시 확인한다. 타깃 Datagen 초안에는 해당 단계의 활성 입력만 남기며, 초안 저장으로 실행을 시작하지 않는다.
 
 [실물 기록과 미채점 처리](../robot_learning_workbench/src/robot_learning_workbench/data/real_evaluation.py) · [실물 실행 설정](../robot_learning_workbench/src/robot_learning_workbench/ui/pipeline_settings.py) · [평가 결과 표시](../robot_learning_workbench/src/robot_learning_workbench/ui/curation.py)
 

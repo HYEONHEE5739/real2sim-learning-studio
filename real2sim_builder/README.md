@@ -10,7 +10,11 @@ GLB/glTF 입력·Scan 모듈/CLI/UI는 제거했습니다. 과거 의존 자산�
 
 과거 SimFoundry Stage·Runtime·Solver 실행은 구현 이력에서 확인할 수 있습니다. [Reconstruction 기록](../docs/automated-reconstruction.md)
 
-See the [current Builder workflow and verification guide](AUTO_SCENE_FITTING.md).
+### CLI로 사진을 등록할 때
+
+`python -m real2sim_builder.cli add PROJECT PHOTO --kind image`는 Scene 사진을 등록합니다. 물체의 형태만 참고할 사진은 `--kind reference`로 등록합니다. 같은 카메라에 같은 사진을 같은 역할로 다시 넣으면 기존 항목을 사용합니다. 역할이 다르면 오류로 알리고 기존 역할은 보존합니다.
+
+출력의 `candidate_images`는 이번 요청에서 사용할 수 있는 고유 Scene 사진 수입니다. 참고 사진은 제외합니다. `automatic_alignment: false`는 사진 등록만으로 정합을 시작하지 않는다는 뜻입니다. 측정 자세가 없는 사진도 외형 초안에 쓸 수 있습니다. 자세를 대조할 때는 동기화된 Capture를 개별 검사하므로, 같은 묶음에서 일부 관측이 손상돼도 유효한 쌍은 남습니다.
 
 Use `python -m real2sim_builder.cli --help`. Existing unmarked projects open read-only. `clone SOURCE NEW_DESTINATION` creates a separate editable project. Agent authoring and alignment can publish an unapproved Review Package while keeping the Candidate open. Manual `export PROJECT --destination NEW_PACKAGE` requires a fresh successful review unless `--allow-unvalidated` is specified. `verify NEW_PACKAGE` verifies the Scene and native file closure.
 
