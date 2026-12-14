@@ -12,11 +12,40 @@ from .calibration import JOINTS, joint_angle
 from .capture import observed_positions
 from .configuration import execution_command_bounds
 from .control import command_target
-from .devices import DeviceError
+from .devices import DeviceError, describe_motor_margin, motor_margin
 
 
 class _RefreshBeforeWrite(Exception):
     """The first read expired before any SDK write."""
+
+
+def _check_feedback(follower, raw, measured, bounds, step_limit):
+    """Check the unmodified encoder packet and mapped pose independently."""
+    if set(raw) != set(JOINTS) or np.shape(measured) != (len(JOINTS),) or not np.isfinite(measured).all():
+        raise ValueError('Invalid six-axis Follower feedback')
+    if np.shape(bounds) != (len(JOINTS), 2) or not np.isfinite(bounds).all():
+        raise ValueError('Invalid six-axis command limits')
+    joints = {}
+    invalid, near = [], []
+    for name, angle, limits in zip(JOINTS, measured, bounds):
+        detail = motor_margin(follower.bus.calibration[name], raw[name])
+        low, high = map(float, limits)
+        angle = float(angle)
+        margin = min(angle - low, high - angle)
+        detail.update(real_model_rad=angle, bounds_rad=[low, high], margin_rad=margin)
+        joints[name] = detail
+        if margin < 0 or detail['margin_raw'] < 0:
+            invalid.append(describe_motor_margin(name, detail) +
+                           f' · {angle:.6f} rad [{low:.6f}, {high:.6f}] margin={margin:+.6f} rad')
+        elif margin <= step_limit:
+            # One configured step is a warning band only. It does not change either limit.
+            near.append(name)
+    diagnostic = dict(joints=joints, near_limit=near, warning_margin_rad=step_limit)
+    if invalid:
+        error = ValueError('Follower feedback is outside the safe command range · ' + ', '.join(invalid))
+        error.feedback_failure = diagnostic
+        raise error
+    return diagnostic
 
 
 class Teleoperation:
@@ -146,9 +175,8 @@ class Teleoperation:
         return q
 
     def _check_start_pose(self, current, measured):
-        low, high = np.asarray(current['bounds_rad']).T
-        if np.any((measured < low) | (measured > high)):
-            raise ValueError('Follower feedback is outside the safe command range')
+        current['feedback_limits'] = _check_feedback(
+            self.follower, self.follower.last_raw, measured, current['bounds_rad'], self.max_joint_delta_rad)
         displacement = np.asarray(current['initial_target_rad']) - measured
         if np.any(np.abs(displacement) > self.max_initial_displacement_rad):
             axes = ', '.join(f'{name} {delta:+.4f} rad' for name, delta in zip(JOINTS, displacement)
@@ -348,6 +376,8 @@ class Teleoperation:
             self.leader._check_identity()
             checked = time.monotonic_ns()
             _, feedback, q = self.feedback()
+            _check_feedback(self.follower, self.follower.last_raw, q,
+                            self.last_activation['state']['bounds_rad'], self.max_joint_delta_rad)
             # Follower.encode_goal verifies the Follower before encoding, after the
             # current feedback read. Keep the check closest to the goal boundary.
             target, command, details, leader_interval = self._target(step_bounds=self._step_bounds(q))
@@ -467,6 +497,19 @@ class PolicyActuation:
         self.active = False
         self.stopped = False
 
+    def check_feedback(self, measured, *, raw=None):
+        return _check_feedback(self.follower, self.follower.last_raw if raw is None else raw,
+                               measured, self.bounds, self.step_limit)
+
+    def _activation_position(self):
+        raw = self.follower.bus.sync_read('Present_Position', normalize=False)
+        if set(raw) != set(JOINTS) or any(type(raw[name]) is not int for name in JOINTS):
+            raise ValueError('Invalid six-axis Present_Position during policy activation')
+        entries = self.follower.precision_mapper.profile['joints']
+        angles = np.array([joint_angle(entries[name], raw[name]) for name in JOINTS])
+        self.check_feedback(angles, raw=raw)
+        return raw, angles
+
     def stop(self):
         self.stopped = True
         self.active = False
@@ -493,10 +536,9 @@ class PolicyActuation:
         target = np.asarray(target, dtype=float)
         previous = measured if self.previous is None else self.previous
         low, high = self.bounds.T
-        if not np.isfinite([target, measured]).all() or np.any((measured < low) | (measured > high)):
-            invalid = [f'{name} {measured[i]:.5f} rad [{low[i]:.5f}, {high[i]:.5f}] raw={getattr(follower, "last_raw", {}).get(name)}'
-                       for i, name in enumerate(JOINTS) if not low[i] <= measured[i] <= high[i]]
-            raise ValueError('Follower feedback or target is invalid or feedback is outside the safe command range · ' + ', '.join(invalid))
+        self.check_feedback(measured)
+        if target.shape != measured.shape or not np.isfinite(target).all():
+            raise ValueError('Invalid six-axis policy target')
         tracking = self.max_tracking_error_rad
         if np.any(np.abs(previous - measured) > tracking):
             raise ValueError(f'Follower tracking error exceeds {tracking:.2f} rad')
@@ -530,21 +572,13 @@ class PolicyActuation:
             ):
                 raise ValueError('Policy needs known torque state and position mode on every motor')
             present = dict(follower.last_raw)
-            latest = bus.sync_read('Present_Position', normalize=False)
-            if set(latest) != set(JOINTS) or set(present) != set(JOINTS) or any(
-                    type(latest[name]) is not int or type(present[name]) is not int for name in JOINTS):
-                raise ValueError('Invalid six-axis Present_Position during policy activation')
+            latest, hold = self._activation_position()
             movement = {name: latest[name] - present[name] for name in JOINTS
                         if abs(latest[name] - present[name]) > 3}
             if movement:
                 details = ', '.join(f'{name} {delta:+d} raw counts' for name, delta in movement.items())
                 raise ActivationUnstable('Follower moved during policy activation · ' + details)
-            entries = follower.precision_mapper.profile['joints']
-            hold = np.array([joint_angle(entries[name], latest[name]) for name in JOINTS])
-            if (any(not bus.calibration[name].range_min <= latest[name] <= bus.calibration[name].range_max
-                    for name in JOINTS)
-                    or not np.isfinite(hold).all()
-                    or np.any((hold < low) | (hold > high) | (np.abs(hold - measured) > tracking))):
+            if np.any(np.abs(hold - measured) > tracking):
                 raise ValueError('Latest Follower hold is outside the safe command range')
             guard()
             follower._begin_supervised_motion()
@@ -556,6 +590,14 @@ class PolicyActuation:
             self.activation_hold = (hold_started, hold)
             initialize = [n for n in JOINTS if not torque[n]]
             if initialize:
+                # The hold was written while these joints were unpowered. A
+                # change after readback must never trigger an activation retry.
+                if (bus.sync_read('Operating_Mode', normalize=False) != mode or
+                        bus.sync_read('Torque_Enable', normalize=False) != torque):
+                    raise ValueError('Follower position mode or torque changed before policy torque activation')
+                fresh, _ = self._activation_position()
+                if any(abs(fresh[name] - latest[name]) > 3 for name in JOINTS):
+                    raise ValueError('Follower moved after hold readback; torque activation blocked')
                 guard()
                 follower._enable_supervised_torque(initialize)
                 if bus.sync_read('Torque_Enable', normalize=False) != dict.fromkeys(JOINTS, 1):

@@ -40,6 +40,19 @@ def stamp(): return {'monotonic_ns':time.monotonic_ns(), 'unix_ns':time.time_ns(
 def _record(value): return asdict(value) if is_dataclass(value) else dict(value)
 
 
+def motor_margin(calibration, raw):
+    """Signed distance to the closer SDK register limit, without clamping."""
+    low, high = calibration.range_min, calibration.range_max
+    if type(raw) is not int:
+        raise ValueError(f'Expected integer Present_Position, received {raw!r}')
+    return dict(raw=raw, range_min=low, range_max=high, margin_raw=min(raw-low, high-raw))
+
+
+def describe_motor_margin(name, detail):
+    return (f"{name} raw={detail['raw']} [{detail['range_min']}, {detail['range_max']}] "
+            f"margin={detail['margin_raw']:+d} counts")
+
+
 def _file_stamp(path):
     info = path.stat()
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
@@ -101,7 +114,8 @@ def stereo_camera_configs(configs, *, names_error, resolution_error, distinct_er
     checked = {}
     paths = set()
     for name, settings in configs.items():
-        config = OpenCVCameraConfig(**settings)
+        # Lens metadata belongs to the Scene raster check, not the OpenCV device constructor.
+        config = OpenCVCameraConfig(**{k:v for k,v in settings.items() if k not in ('K','distortion')})
         if (config.width, config.height, config.fps) != (640, 480, 30):
             raise ValueError(resolution_error)
         paths.add(camera_device_path(config.index_or_path))
@@ -217,6 +231,11 @@ class Follower:
         try:
             if self.read_only:
                 self._port_lock=serial_lease(self.bus.port)
+                if getattr(self, 'usb_identity', None):
+                    from .sdk_calibration import require_recovered
+
+                    require_recovered(None, dict(usb_identity=self.usb_identity,
+                                                 calibration_path=str(self.calibration_path)))
             self.bus.connect()  # Official device.connect would configure/calibrate.
             if self._sdk_bus:
                 set_serial_exclusive(self.bus,True)
@@ -305,6 +324,7 @@ class Follower:
         held = []
         released = []
         errors = []
+        invalid = {}
         try:
             if not self.bus.is_connected:
                 raise ValueError('Follower disconnected before stop hold')
@@ -316,10 +336,15 @@ class Follower:
                 mode = self.bus.sync_read('Operating_Mode', normalize=False)
                 present = self.bus.sync_read('Present_Position', normalize=False)
                 goal = {n: present[n] for n in JOINTS if n in powered}
-                if any(mode.get(n) != 0 or type(raw) is not int or
-                       not self.bus.calibration[n].range_min <= raw <= self.bus.calibration[n].range_max
-                       for n, raw in goal.items()):
-                    raise ValueError('Invalid position mode or raw Follower feedback at stop')
+                for name, raw in goal.items():
+                    detail = motor_margin(self.bus.calibration[name], raw)
+                    if detail['margin_raw'] < 0:
+                        invalid[name] = detail
+                if invalid:
+                    raise ValueError('Invalid raw Follower feedback at stop · ' + ', '.join(
+                        describe_motor_margin(name, detail) for name, detail in invalid.items()))
+                if any(mode.get(name) != 0 for name in goal):
+                    raise ValueError('Invalid Follower position mode at stop')
                 self.bus.sync_write('Goal_Position', goal, normalize=False, num_retry=0)
                 readback = self.bus.sync_read('Goal_Position', normalize=False)
                 if any(readback.get(n) != raw for n, raw in goal.items()):
@@ -335,6 +360,8 @@ class Follower:
             state = 'released' if powered.issubset(released) else 'unknown'
         self.supervised_stop = {'state': state, 'held_joints': held,
                                 'released_joints': released, 'errors': errors}
+        if invalid:
+            self.supervised_stop['invalid_feedback'] = invalid
         return self.supervised_stop
 
     def encode_goal(self,target):

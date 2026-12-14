@@ -57,6 +57,17 @@ def create_observer(spec: dict, profile: dict) -> 'Follower':
     return device
 
 
+def gripper_command_id(plan):
+    """Use the prepared binding or an explicit legacy command ID, never an observation fallback."""
+    declared = plan.input_documents['device_profile'].get('command_calibration_id')
+    prepared = getattr(plan, 'resolved_inputs', {}).get('device_command_calibration', {}).get('value')
+    if declared and prepared and declared != prepared:
+        raise ValueError('Prepared and explicit gripper command Calibration IDs differ')
+    if plan.scene is None or not (prepared or declared):
+        raise ValueError('Explicit Scene command Calibration required; no observation binding fallback')
+    return prepared or declared
+
+
 def bind_gripper_command(device: 'Follower', scene: 'ScenePackage', calibration_id: str) -> dict:
     """Explicit command-phase evidence only; this grants no motion approval."""
     from .calibration import mapper_from_scene
@@ -78,7 +89,7 @@ def create_leader(plan: 'PreparedRun') -> 'Leader':
     if role!='leader':raise ValueError('Source device_profile must select a Leader, never a Follower')
     spec['role']='leader'
     calibration_id=spec.get('calibration_id')
-    if not calibration_id and (entry:=plan.resolved_inputs.get('leader_calibration_profile')):
+    if entry:=plan.resolved_inputs.get('leader_calibration_profile'):
         path=Path(entry['path'])
         profile=load_profile(path,expected_sha256=entry['files'][path.name],role='leader')
         if tuple(plan.scene.scene['robot']['joint_order'])!=JOINTS:
@@ -92,6 +103,12 @@ def create_leader(plan: 'PreparedRun') -> 'Leader':
             source=next((plan.scene.root/file.path for file in plan.scene.files
                          if file.sha256==profile['urdf_sha256']),None)
         effective=profile_for_observation_model(profile,execution_urdf(plan.scene),source)
+        if calibration_id:
+            from .calibration import PrecisionMapper
+            from .registration import mapping_coordinates_equal
+            declared = mapper_from_scene(plan.scene, calibration_id, role='leader', phase='device_observation')
+            if not mapping_coordinates_equal(declared.metadata(), PrecisionMapper(effective).metadata()):
+                raise ValueError('Leader calibration_id와 선택한 Precision이 다릅니다. 장치 설정을 다시 연결하세요.')
         return create_observer(spec,effective)
     if not calibration_id:
         matches=[]

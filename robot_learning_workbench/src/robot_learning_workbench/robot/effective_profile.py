@@ -39,12 +39,43 @@ def __getattr__(name):
     raise AttributeError(name)
 
 
-def pipeline_profile(package, device_path, *, configuration=None):
-    """Resolve a manifest-bound snapshot, then an available workspace device profile."""
-    packaged = next((item for item in package.files if item.path == FILENAME), None)
-    if packaged is not None:
-        return package.root / FILENAME, 'scene', packaged.sha256
+def resolve_scene_profile(root, bound, profile_sha256, *, configuration=None, source=False):
+    """Choose from the registered metadata in Studio or the verified package at Prepare."""
+    from scene_contract.calibration_set import read_set, reference
 
+    selected = read_set(configuration) if configuration and Path(configuration).is_file() else None
+    packaged = (root / FILENAME, 'scene', profile_sha256) if profile_sha256 else None
+    if source and selected and set(selected['roles']) == {'leader'}:
+        # A Leader-only Source has no local Follower. Resolve F from the
+        # registered Scene only, never from a nearby device or old project.
+        return packaged
+    if selected is not None or bound is not None:
+        if not selected or bound != reference(selected):
+            raise ValueError('Scene과 선택한 장치 보정본이 다릅니다. 일치하는 Revision을 선택하거나 새로 발행하세요.')
+        if bool(packaged) != bool(selected['effective']) or (packaged and profile_sha256 != selected['effective_sha256']):
+            raise ValueError('Scene의 Sim / Real 오차 보정과 승인된 보정본이 다릅니다.')
+    if packaged or selected:
+        return packaged
+    if configuration and Path(configuration).is_file():
+        # Legacy approvals belong to this explicitly bound configuration only.
+        local = device_profile_path(configuration)
+        if local.is_file():
+            from real2sim_builder.device_calibration import load_device_profile
+            record = load_device_profile(local)
+            if record['device_id'] != Path(configuration).parent.name:
+                raise ValueError('다른 장치에 승인된 Sim / Real 오차 보정입니다.')
+            return local, 'device', file_sha256(local)
+    return None
+
+
+def pipeline_profile(package, device_path, *, configuration=None, archived=False, source=False):
+    """All live stages use the sealed snapshot. Never guess a device from a folder name."""
+    bound = getattr(package, 'scene', {}).get('validation', {}).get('calibration_set')
+    profile_sha256 = next((item.sha256 for item in package.files if item.path == FILENAME), None)
+    result = resolve_scene_profile(package.root, bound, profile_sha256, configuration=configuration, source=source)
+    if result or not archived or bound is not None:
+        return result
+    # Historical inventory only. Never used for a live device or new execution.
     for anchor in (configuration, device_path):
         if anchor is not None and (local := device_profile_path(anchor)).is_file():
             return local, 'device', None
@@ -117,7 +148,7 @@ def pipeline_policy_adapter(plan, precision_mapper):
 
 def approve_device_profile(configuration, source, urdf, *, profile_name,
                            source_candidate=None, fit_mean_px=None, loo_mean_px=None,
-                           side_camera=None):
+                           side_camera=None, publish=True):
     """Publish a user-approved fit beside the existing capture.yaml atomically."""
     from dataclasses import replace
     from real2sim_builder.device_calibration import (
@@ -125,6 +156,10 @@ def approve_device_profile(configuration, source, urdf, *, profile_name,
     )
 
     configuration = Path(configuration).resolve()
+    from scene_contract.calibration_set import read_set
+    selected = read_set(configuration)
+    if selected and publish:
+        raise ValueError('통합 보정본은 기존 Sim / Real 오차 보정을 덮어쓸 수 없습니다. 영상 검토 후 새 버전을 발행하세요.')
     mapping = configuration_mapping(configuration)
     source_digest = file_sha256(source)
     profile = EffectiveJointCalibration.load(source)
@@ -140,7 +175,7 @@ def approve_device_profile(configuration, source, urdf, *, profile_name,
     portable = replace(profile, base_delta=(0.,)*6, side_delta=(0.,)*6,
                        mount_translation_m=(0.,)*3, mount_rotation_rad=(0.,)*3,
                        scene_binding_sha256='')
-    record = dict(schema=SCHEMA, device_id=configuration.parent.name,
+    record = dict(schema=SCHEMA, device_id=selected['roles']['follower']['device']['id'] if selected else configuration.parent.name,
                   profile_name=profile_name, source_candidate=source_candidate,
                   fit_mean_px=fit_mean_px, loo_mean_px=loo_mean_px,
                   promoted_at=datetime.now(timezone.utc).isoformat(),
@@ -151,7 +186,7 @@ def approve_device_profile(configuration, source, urdf, *, profile_name,
     path = device_profile_path(configuration)
     if not any(portable.sag_rad_per_nm):
         record['kinematics_identity'] = _kinematics_identity(gravity)
-    if side_camera is None and path.is_file():
+    if side_camera is None and not selected and path.is_file():
         side_camera = load_device_profile(path).get('side_camera')
     if side_camera is not None:
         from real2sim_builder.files import read
@@ -160,6 +195,8 @@ def approve_device_profile(configuration, source, urdf, *, profile_name,
         record['side_camera'] = side_camera
         device_side_projection(record, settings)
     joint_profile(record)
+    if not publish:
+        return json.loads(json.dumps(record))
     atomic_json(path, record)
     return path
 

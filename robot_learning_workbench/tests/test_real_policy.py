@@ -70,7 +70,7 @@ def test_actual_sdk_needs_explicit_command_phase_binding(tmp_path):
         devices.gripper_proposal(f,0.,model_bounds={n:e['limits']for n,e in f.profile['joints'].items()},max_delta_raw=1)
     f.close()
 
-@pytest.mark.parametrize('cancel_position',[None,'first','last','duplicate','send_timeout'])
+@pytest.mark.parametrize('cancel_position',[None,'first','last','duplicate','send_timeout','resolved','conflict','changed'])
 def test_worker_waits_for_exact_proposal_and_supervised_one_shot_approval(tmp_path,monkeypatch,cancel_position):
     from types import SimpleNamespace as NS
     from robot_learning_workbench.robot import live,configuration
@@ -86,6 +86,15 @@ def test_worker_waits_for_exact_proposal_and_supervised_one_shot_approval(tmp_pa
     model.write_text('<robot>'+''.join('<joint name="'+n+'" type="revolute"><origin xyz="0 0 0"/><parent link="p"/><child link="c"/><axis xyz="0 0 1"/><limit lower="'+str(e['limits'][0])+'" upper="'+str(e['limits'][1])+'"/></joint>'for n,e in f.profile['joints'].items())+'</robot>')
     p=NS(stage='teleoperation',scene=NS(files=[NS(path=model.name,sha256=f.profile['urdf_sha256'])],root=tmp_path),
         input_documents={'device_profile':{'command_calibration_id':'explicit_command'}},output_path=tmp_path/'result',effective_settings={'execution':{'mode':'gripper_once','gripper_target_rad':target,'max_gripper_delta_raw':1}})
+    if cancel_position in ('resolved', 'conflict'):
+        p.resolved_inputs = {'device_command_calibration': {'value': 'prepared_command'}}
+        if cancel_position == 'resolved':
+            p.input_documents['device_profile'].clear()
+    if cancel_position == 'changed':
+        def recheck(_):
+            if proposal:
+                raise ValueError('Calibration changed before send')
+        monkeypatch.setattr(recipe, 'verify_prepared_inputs', recheck)
     def events(event):
         if 'gripper_proposal'in event.get('payload',{}).get('progress',{}):proposal.append(event['payload']['progress']['gripper_proposal'])
     def commands():
@@ -94,6 +103,12 @@ def test_worker_waits_for_exact_proposal_and_supervised_one_shot_approval(tmp_pa
         approve={'kind':'gripper_approve','command_id':'approved','payload':{'proposal_sha256':fingerprint(proposal[0]),'target_raw':proposal[0]['target_raw'],'supervised':True,'clear':True,'stop_ready':True}}
         cancel={'kind':'cancel','command_id':'cancel'}
         return (cancel,approve)if cancel_position=='first'else(approve,cancel)if cancel_position=='last'else(approve,{**approve,'command_id':'second'})if cancel_position=='duplicate'else(approve,)
+    if cancel_position in ('conflict', 'changed'):
+        with pytest.raises(ValueError, match='Calibration'):
+            live.run(p, events=events, commands=commands)
+        assert bool(proposal) == (cancel_position == 'changed')
+        assert not any(isinstance(row, tuple) and row[0] == 'write_one' for row in trace)
+        return
     if cancel_position=='send_timeout':
         def timeout(*a,**kw):raise TimeoutError('Goal delivery unknown')
         sdk.bus.write=timeout
@@ -569,6 +584,7 @@ def test_later_execute_round_rechecks_inputs_before_fresh_consent(tmp_path, chan
     session.execute, session.stopped = True, False
     session.report = {}
     session.actuation = NS(active=False)
+    session._initial_feedback = lambda: session.report.update(initial_feedback={'checked': True})
     session.started = None
     events, pending = [], []
 
@@ -594,6 +610,7 @@ def test_later_execute_round_rechecks_inputs_before_fresh_consent(tmp_path, chan
         assert session.round_state == 'waiting' and 'operator_approval' not in session.report
     else:
         assert session._await_next_round()
+        assert session.report['initial_feedback']['checked']
         assert session.report['operator_approval']['command_id'] == 'approval'
         assert any(e['payload'].get('command_id') == 'waiting' and e['payload']['status'] == 'rejected'
                    for e in events)
@@ -609,7 +626,8 @@ def test_later_execute_round_rechecks_inputs_before_fresh_consent(tmp_path, chan
                                     'camera_future', 'camera_invalid', 'camera_error', 'preprocess_timeout',
                                     'base_late', 'base_warm', 'base_unstable', 'activation_gap', 'pre_torque_gap',
                                     'base_before_hold', 'base_after_hold', 'base_cancel_hold', 'base_ui_loss_hold',
-                                    'base_observe_cancel', 'base_observe_duration', 'base_slow_valid', 'hold_only'])
+                                    'base_observe_cancel', 'base_observe_duration', 'base_slow_valid', 'hold_only',
+                                    'elbow_before_approval', 'elbow_before_torque', 'elbow_after_hold'])
 def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path, monkeypatch, outcome):
     from threading import Event, current_thread
     import time
@@ -653,6 +671,8 @@ def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path,
     clock_offset_ns = 0
     read, write = bus.sync_read, bus.sync_write
     def read_register(name, **opts):
+        if name == 'Present_Position' and len(packets) == {'elbow_after_hold': 2, 'elbow_before_torque': 1}.get(outcome):
+            bus.present['elbow_flex'] = 3058
         if outcome == 'base_before_hold' and name == 'Operating_Mode' and inverted:
             now[0] += .30
         if outcome == 'base_after_hold' and name == 'Goal_Position' and len(packets) == 1:
@@ -683,12 +703,17 @@ def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path,
                 bus.present['shoulder_pan'] += 5
                 raise TimeoutError('Torque enable acknowledgement lost')
     bus.sync_write = write_register
-    bus.torque = int(outcome in ('hold_readback_lost', 'failure_unknown_stop'))
+    bus.torque = int(outcome in ('hold_readback_lost', 'failure_unknown_stop', 'elbow_after_hold'))
+    if outcome.startswith('elbow_'):
+        assert bus.calibration['elbow_flex'].range_max == 3053
+        bus.present['elbow_flex'] = 3058 if outcome == 'elbow_before_approval' else 3052
     initial_raw = dict(bus.present)
     measured = device.precision_mapper.calibrated_to_observation(
         {name: bus._normalize({motor.id: initial_raw[name]})[motor.id] for name, motor in bus.motors.items()},
         raw=initial_raw)
     limit = np.array(list(measured.values())) + .01
+    if outcome.startswith('elbow_'):
+        limit[2] = calibration.joint_angle(device.profile['joints']['elbow_flex'], 3053)
     inverted = []
     release = Event()
     inference_started = Event()
@@ -792,6 +817,7 @@ def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path,
     def operator_events(event):
         target = event['payload'].get('progress', {}).get('policy_approval_target')
         if target:
+            assert outcome != 'elbow_before_approval'
             assert len(warmup_workers) >= 2 and 'connect' in trace and not packets
             if outcome == 'cancel_ready':
                 queued.append(dict(kind='cancel', command_id='cancel_ready'))
@@ -849,7 +875,7 @@ def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path,
         return []
     plan = NS(stage='real_evaluation', scene=NS(), output_path=tmp_path/'out',
               effective_settings={'execution': {'mode': 'execute', 'enable_motion': True,
-                                  'max_frames': {'active_cancel': 3, 'execute': 2, 'cadence': 8,
+                                  'max_frames': {'active_cancel': 3, 'execute': 2, 'cadence': 8, 'elbow_after_hold': 2,
                                                  'feedback_after_pacing': 2, 'queued_frame_after_pacing': 2,
                                                  'failure_unknown_stop': 2, 'cold_warm': 2, 'camera_recover': 4,
                                                  'camera_limit': 7, 'feedback_recover': 4, 'feedback_limit': 5,
@@ -992,7 +1018,8 @@ def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path,
             nonlocal feedback_reads
             feedback_reads += 1
             values, interval = ordinary_read()
-            bad_reads = (4, 6) if outcome == 'feedback_recover' else (4, 6, 8)
+            # Skip the read-only pre-approval sample, then delay the same command samples.
+            bad_reads = (5, 7) if outcome == 'feedback_recover' else (5, 7, 9)
             if feedback_reads in bad_reads:
                 interval['end']['monotonic_ns'] -= 105_000_000
             return values, interval
@@ -1026,6 +1053,30 @@ def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path,
         plan.effective_settings['execution'].update(episodes=2, max_frames=3,
                                                     task_instruction='Pick the red block')
     try:
+        if outcome.startswith('elbow_'):
+            with pytest.raises(ValueError, match=r'elbow_flex.*3058.*3053'):
+                live.run(plan, events=operator_events, commands=commands)
+            report = json.loads((plan.output_path/'hardware-report.json').read_text())
+            assert report['status'] == 'FAILED' and not report.get('stop_verified')
+            assert report['torque_commands'] == 0 and report['policy_actions'] == 0
+            fault = report['feedback_failure']['joints']['elbow_flex']
+            assert fault['raw'] == 3058 and fault['range_max'] == 3053 and fault['margin_raw'] == -5
+            assert fault['real_model_rad'] > fault['bounds_rad'][1] and fault['margin_rad'] < 0
+            if outcome == 'elbow_before_approval':
+                assert not packets and not inference_workers and 'operator_approval' not in report
+                assert not report['command_sent'] and not report['arm_commands']
+            elif outcome == 'elbow_before_torque':
+                assert packets == [initial_raw] and bus.torque == 0
+                assert report['activation_hold_readback_rad'][2] == measured['elbow_flex']
+                assert report['motion_stop']['state'] == 'unpowered'
+            else:
+                assert packets == [initial_raw, initial_raw]
+                assert report['initial_feedback']['joints']['elbow_flex']['margin_raw'] == 1
+                assert 'elbow_flex' in report['initial_feedback']['near_limit']
+                assert report['motion_stop']['state'] == report['command_effect'] == 'unknown'
+                assert report['arm_commands'] == 1 and bus.torque == 1
+                assert report['stop_diagnostic']['error'] and '3058' in str(report['motion_stop']['errors'])
+            return
         if outcome == 'stale':
             original = Camera.nearest
             def stale(camera, *args):
@@ -1321,6 +1372,8 @@ def test_offline_policy_saturates_and_checks_official_integer_encoding(tmp_path,
     assert offline.run(p,events=lambda _:None,commands=lambda:()).status=='completed'
     report=json.loads((p.output_path/'offline-inspection.json').read_text());command=report['policy']['command_preflight']
     assert command['encoding_possible'] is True and all(command['saturation']['saturation_mask'])
+    assert report['policy']['real_control_blockers'] == ['unverified_control_contract']
+    assert report['policy']['motion_approved'] is False
     assert report['policy']['action_model_rad']==[value]*6 and report['policy']['command_sent'] is False
     assert all(command['bounds_rad'][i][0]<=command['encoded_model_rad'][n]<=command['bounds_rad'][i][1]for i,n in enumerate(JOINTS))
     raw_goals = report['policy']['sdk_goal_raw']
@@ -1642,6 +1695,44 @@ def test_capture_coordinates_require_explicit_model_mapping_and_radians():
     assert capture_binding({'joint_names':list(JOINTS),'joint_units':['m']*6},None,None)
     assert capture_binding({'joint_names':list(JOINTS),'joint_units':['rad']*6},None,None)
 
+
+def test_offline_capture_binding_allows_only_port_change_with_verified_mapping(monkeypatch):
+    from robot_learning_workbench.data.native import digest
+
+    _, mapper = bound('follower')
+    local = copy.deepcopy(mapper.profile)
+    local['identity']['port'] = '/memory/moved-port'
+    selected = PrecisionMapper(local)
+    monkeypatch.setattr(offline, 'mapper_from_scene', lambda *a, **kw: selected)
+    scene = NS(identity={'revision': 'source'}, calibration={'records': {}})
+    manifest = dict(joint_names=list(JOINTS), joint_units=['rad']*6,
+                    scene_identity=scene.identity, calibration_sha256=digest(scene.calibration),
+                    source_robot_sha256=mapper.profile['urdf_sha256'], joint_mapping=mapper.metadata())
+    assert manifest['joint_mapping']['sha256'] != selected.metadata()['sha256']
+    assert offline.capture_binding(manifest, scene, 'observation') == []
+    for key in ('calibration_sha256', 'source_robot_sha256', 'scene_identity'):
+        assert offline.capture_binding(dict(manifest, **{key: 'changed'}), scene, 'observation')
+    local['identity']['id'] = 'different'
+    assert offline.capture_binding(dict(manifest, joint_mapping=PrecisionMapper(local).metadata()), scene, 'observation')
+    manifest['joint_mapping']['profile']['identity']['port'] = '/memory/unhashed'
+    with pytest.raises(ValueError, match='hash mismatch'):
+        offline.capture_binding(manifest, scene, 'observation')
+
+
+def test_pending_calibration_recovery_prevents_connection_after_serial_lock(tmp_path):
+    from robot_learning_workbench.robot.sdk_calibration import _journal_path
+
+    folder = tmp_path/'calibration'/'set'/'revision'
+    folder.mkdir(parents=True)
+    device, _, trace = make(folder)
+    device.read_only = True
+    device.usb_identity = {'serial': 'fixture'}
+    _journal_path(tmp_path, {'usb_identity': device.usb_identity}).write_text('{}')
+    with pytest.raises(devices.DeviceError, match='복구 미확인'):
+        device.connect()
+    assert not trace and device._port_lock is None
+
+
 def test_device_profile_identity_mismatch_is_not_approved(tmp_path):
     from robot_learning_workbench.robot.offline import run
     p=plan(tmp_path,'precision_calibration');device=tmp_path/'device.json';data=json.loads(device.read_text());data['sdk']['id']='different';device.write_text(json.dumps(data))
@@ -1729,6 +1820,9 @@ def test_follower_scene_observation_survives_port_change_without_relaxing_identi
     assert applied['joints'] == mapper.profile['joints']
     assert set(cameras) == {'side', 'wrist'}
     assert mapper.profile['identity'] == original['identity']
+    spec['calibration_id'] = 'stale'
+    with pytest.raises(ValueError, match='observation Calibration IDs differ'):
+        live.open_inputs(live_plan)
 
 def test_offline_command_encoding_does_not_require_historical_serial_endpoint(tmp_path, monkeypatch):
     from lerobot.motors.feetech.feetech import FeetechMotorsBus

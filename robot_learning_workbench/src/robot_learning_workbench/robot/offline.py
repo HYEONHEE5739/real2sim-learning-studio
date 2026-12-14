@@ -50,7 +50,15 @@ def capture_binding(manifest,scene,calibration_id):
     if manifest.get('scene_identity')!=_plain(scene.identity) or manifest.get('calibration_sha256')!=digest(_plain(scene.calibration)):
         reasons.append('Capture camera/Scene Calibration identity is not explicitly bound')
     mapper=mapper_from_scene(scene,calibration_id,role='follower',phase='device_observation')
-    if manifest.get('source_robot_sha256')!=mapper.profile['urdf_sha256'] or manifest.get('joint_mapping',{}).get('sha256')!=mapper.metadata()['sha256']:
+    captured, selected = manifest.get('joint_mapping', {}), mapper.metadata()
+    matches = captured.get('sha256') == selected['sha256']
+    if not matches and captured.get('schema') == selected.get('schema') and 'profile' in captured:
+        from .registration import mapping_coordinates_equal
+
+        # New portable Scene exports omit the local port. Validate both full
+        # mappings before disregarding that connection detail alone.
+        matches = mapping_coordinates_equal(captured, selected)
+    if manifest.get('source_robot_sha256')!=mapper.profile['urdf_sha256'] or not matches:
         reasons.append('Historical Capture model/mapping differs; approved rebinding/equivalence evidence required')
     return reasons
 
@@ -150,7 +158,7 @@ def run(plan,*,events,commands):
         elif plan.stage=='real_evaluation':
             if plan.scene is None:raise ValueError('Explicit Scene required for offline Policy binding')
             from ..learning.benchmark import InferenceBenchmark
-            from ..learning.policy import policy_inputs,observation_batch,infer
+            from ..learning.policy import policy_inputs,observation_batch,infer,real_control_blockers
             from .effective_profile import pipeline_policy_adapter, log_pipeline_correction
             from .live import policy_camera_grids, require_policy_camera_time
             from ..data.native import digest
@@ -190,6 +198,7 @@ def run(plan,*,events,commands):
             report['mapping'] = observation_mapper.metadata()
             report['camera_metadata'] = manifest['cameras']
             report['policy']={'step':record['step'],'action_model_rad':action.tolist(),'command_sent':False,'control_contract':contract,
+                              'real_control_blockers':real_control_blockers(record),'motion_approved':False,
                               'q_measured':measured.tolist(),'policy_observation_model_rad':observation.tolist()}
             with timing.measure('postprocessing'):
                 real_target = adapter.sim_to_real(action) if adapter else action

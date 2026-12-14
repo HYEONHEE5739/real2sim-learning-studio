@@ -13,11 +13,13 @@ class SDKObservation:
         self.calibration_sha256=file_sha256(self.calibration)if self.calibration.is_file()else None
     def connect(self):
         from .registration import resolve_serial
+        from .sdk_calibration import require_recovered
         if not self.calibration_sha256:raise ValueError('SDK Calibration required: use the supervised calibration procedure first')
         if file_sha256(self.calibration)!=self.calibration_sha256:raise ValueError('SDK Calibration changed')
         if resolve_serial(self.spec['usb_identity'])!=self.bus.port:raise ValueError('USB identity changed')
         self.lease=serial_lease(self.bus.port)
         try:
+            require_recovered(None, self.spec)
             self.bus.connect()  # Never official device.connect/configure: they may enable torque.
             if not self.device.is_calibrated:raise ValueError('SDK calibration/register mismatch; no automatic writes')
             if set(self.bus.motors)!=set(JOINTS):raise ValueError('SO101 joint mapping mismatch')

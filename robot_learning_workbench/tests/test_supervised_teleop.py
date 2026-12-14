@@ -165,14 +165,17 @@ def test_powered_tracking_gap_does_not_block_read_only_proposal(tmp_path,monkeyp
         assert not c.active and not any(item.startswith('write_')or item=='send'for item in trace)
     finally:leader.close();follower.close()
 
-def test_started_leader_motion_reaches_follower_and_native_sim_then_four_image_capture(tmp_path):
+@pytest.mark.parametrize('corrected', [False, True])
+def test_started_leader_motion_reaches_follower_and_native_sim_then_four_image_capture(tmp_path, corrected):
     import time,numpy as np
     from robot_learning_workbench.robot.real_sim import RealSimSession
     from robot_learning_workbench.robot.session_devices import construct
     from robot_learning_workbench.robot.calibration import JOINTS,raw_from_native
     path,project,data,config=configured_scene(tmp_path)
     for name in('leader_device_profile','leader_calibration_profile'):data['inputs'][name]=config['inputs'][name]
-    data['execution']=copy.deepcopy(config['execution']);path.write_text(yaml.safe_dump(data));plan=prepare_recipe(read_recipe(path));devices,cameras,bounds=construct(plan);plan.output_path.mkdir();events=[]
+    data['execution'] = dict(config['execution'], device_effective_enabled=corrected)
+    path.write_text(yaml.safe_dump(data))
+    plan=prepare_recipe(read_recipe(path));devices,cameras,bounds=construct(plan);plan.output_path.mkdir();events=[]
     s=RealSimSession(plan,devices,cameras,events=events.append)
     def until(predicate):
         deadline=time.monotonic()+20
@@ -193,7 +196,17 @@ def test_started_leader_motion_reaches_follower_and_native_sim_then_four_image_c
         assert set(s.snapshots[0]['images'])=={'side','wrist','sim_side','sim_wrist'}
         shot=Path(s.snapshots[0]['path']);pair=json.loads((shot/'pair.json').read_text());state=json.loads((shot/'state.json').read_text())
         np.testing.assert_array_equal(pair['measured_q_rad'],state['q_measured'])
-        assert pair['physics_steps'] == 0 and pair['state_application'] == 'native_measured_joint_state'
+        assert pair['physics_steps'] == 0
+        if corrected:
+            assert pair['state_application'] == 'native_effective_kinematic_state'
+            profile = plan.resolved_inputs['device_effective_calibration']
+            assert pair['effective_calibration_sha256'] == profile['files'][Path(profile['path']).name]
+            np.testing.assert_array_equal(pair['effective_joint_rad'], pair['applied_sim_joint_rad'])
+            assert pair['effective_joint_rad'][:5] != pair['measured_q_rad'][:5]
+            assert pair['effective_joint_rad'][5] == pair['measured_q_rad'][5]
+        else:
+            assert pair['state_application'] == 'native_measured_joint_state'
+            np.testing.assert_array_equal(pair['measured_q_rad'], pair['applied_sim_joint_rad'])
         s.dispatch([{'kind':'teleop_start','command_id':'late','payload':{}},{'kind':'cancel','command_id':'stop','payload':{}}]);assert s.terminal and not s.teleoperation.active
     finally:s.close()
 
@@ -677,6 +690,29 @@ def test_teleoperation_failed_hold_releases_only_owned_torque(tmp_path, monkeypa
     finally:
         leader.close()
         follower.close()
+
+def test_stop_keeps_out_of_range_feedback_and_preexisting_torque(tmp_path):
+    control, leader, follower, _, trace, registers = supervised_session_controller(tmp_path)
+    registers['Torque_Enable'].update(dict.fromkeys(JOINTS, 1))
+    try:
+        control.start(command_id='start')
+        start = len(trace)
+        follower.bus.present['elbow_flex'] = 3058
+        stop = control.stop()
+        assert stop['state'] == 'unknown' and stop['released_joints'] == []
+        assert not any(item.startswith('write_') for item in trace[start:])
+        assert registers['Torque_Enable'] == dict.fromkeys(JOINTS, 1)
+        assert 'elbow_flex' in stop['errors'][0] and '3058' in stop['errors'][0] and '3053' in stop['errors'][0]
+        assert stop['invalid_feedback']['elbow_flex']['margin_raw'] == -5
+        with pytest.raises(DeviceError, match='elbow_flex'):
+            follower.close()
+        assert follower.cleanup.port_closed and follower.cleanup.torque_state == 'unknown'
+    finally:
+        leader.close()
+        if not follower._closed:
+            with pytest.raises(DeviceError):
+                follower.close()
+
 
 def policy_measure(follower, pan_rad=None):
     if pan_rad is not None:

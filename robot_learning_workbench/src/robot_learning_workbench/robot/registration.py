@@ -108,6 +108,8 @@ def validate_device_configuration(workspace, path):
     recipe = read(path)
     if not isinstance(recipe, dict) or recipe.get('stage') not in ('scene_capture', 'capture_session'):
         raise ValueError(f'{path}: Scene Prepare 장치 구성이 필요합니다.')
+    from scene_contract.calibration_set import read_set, device_spec
+    selected = read_set(path)
     inputs = recipe.get('inputs')
     if not isinstance(inputs, dict) or any(not isinstance(value, str) or not value for value in inputs.values()):
         raise ValueError(f'{path}: 입력의 저장 파일 경로를 확인하세요.')
@@ -119,6 +121,11 @@ def validate_device_configuration(workspace, path):
         required |= {'device_profile', 'calibration_profile', 'robot_model'}
         if 'leader_device_profile' in inputs:
             required.add('leader_calibration_profile')
+    if selected and not direct:
+        if 'leader' not in selected['roles']:
+            required.discard('leader_calibration_profile')
+        if 'follower' not in selected['roles'] and not inputs.get('camera_config'):
+            required.discard('camera_config')
     if missing := required - inputs.keys():
         raise ValueError('장치 구성 필수 입력 누락: ' + ', '.join(sorted(missing)))
     for key, value in inputs.items():
@@ -138,7 +145,9 @@ def validate_device_configuration(workspace, path):
                 raise ValueError(f'{dependency}: 서로 다른 Side/Wrist 카메라가 필요합니다.')
         role = {'device_profile':'follower', 'leader_device_profile':'leader'}.get(key)
         if role:
-            spec = read(dependency)
+            if selected and role not in selected['roles']:
+                continue  # Unmeasured role is selectable for setup, not for execution.
+            spec = device_spec(dependency, read(dependency))
             calibration = Path(spec['calibration_path'])
             sdk = spec['sdk']
             if (spec['role'] != role or not calibration.is_absolute()
@@ -202,17 +211,22 @@ def configure_selected(workspace,name,choices,*,existing=None):
     root = devices / slug
     existing = Path(existing).resolve() if existing else None
     previous=read(existing)if existing else None;unchanged={}
+    selected_roles = [role for role in ('leader','follower') if choices.get(role)]
     if choices['robot']=='so101':
+        if not selected_roles or direct and len(selected_roles)!=2:
+            raise ValueError('사용할 로봇을 선택하세요. 직접 시야 Teleop에는 두 역할이 모두 필요합니다.')
         serials=[]
         for role,key in(('follower','device_profile'),('leader','leader_device_profile')):
+            if role not in selected_roles:continue
             selected=choices.get(role)
             if not selected or not selected.get('serial'):raise ValueError(role+': choose a device with stable USB identity')
             serials.append(selected['serial'])
             if previous and key in previous['inputs']:
                 source=(existing.parent/previous['inputs'][key]).resolve();spec=read(source);identity=spec.get('usb_identity',{})
                 if spec.get('role')==role and identity.get('serial')==selected['serial']and all(identity.get(k)is None or selected.get(k)==identity[k]for k in('vid','pid')):unchanged[key]=str(source)
-        if len(set(serials))!=2:raise ValueError('Leader and Follower must be different USB devices')
-    same_pair = len(unchanged) == 2
+        if len(set(serials))!=len(serials):raise ValueError('Leader and Follower must be different USB devices')
+    same_pair = bool(unchanged) and len(unchanged)==len(selected_roles)==sum(
+        k in previous['inputs'] for k in ('device_profile','leader_device_profile'))
     same_cameras_only = (previous is not None and choices['robot'] == 'cameras'
                          and not {'device_profile', 'leader_device_profile'} & previous['inputs'].keys())
     same_devices = same_pair or same_cameras_only
@@ -243,7 +257,7 @@ def configure_selected(workspace,name,choices,*,existing=None):
         old_camera = previous['inputs'].get('camera_config') if same_devices else None
         source = (existing.parent / old_camera).resolve() if old_camera else None
         destination = source if updating and source else root / 'cameras.json'
-        if updating and not destination.resolve().is_relative_to(root):
+        if updating and not previous.get('calibration_set') and not destination.resolve().is_relative_to(root):
             raise ValueError('공유 카메라 설정을 분리하려면 새 이름으로 저장하세요.')
         if updating and not source:
             source = destination
@@ -255,6 +269,17 @@ def configure_selected(workspace,name,choices,*,existing=None):
             recipe['inputs']['camera_config'] = str(destination)
         if recipe['execution'].get('direct_sight') is True:
             recipe['execution']['direct_sight'] = False
+    if choices.get('robot_model'):
+        model = Path(choices['robot_model']).resolve()
+        if not model.is_relative_to(devices.parent) or not model.is_file():
+            raise ValueError('작업공간의 로봇 URDF를 선택하세요.')
+        if not updating or not previous.get('calibration_set') or (
+                existing.parent/previous['inputs']['robot_model']).resolve()!=model:
+            recipe['inputs']['robot_model'] = str(model)
+    if previous and previous.get('calibration_set') and (same_devices or updating):
+        if not updating or recipe!=previous or not direct and cameras!=read(destination):
+            raise ValueError('발행된 보정본의 모델·카메라는 고정됩니다. 새 장치 설정으로 등록하세요.')
+        return existing
     if not updating:
         try:
             root.mkdir(parents=True, exist_ok=False)
@@ -264,6 +289,7 @@ def configure_selected(workspace,name,choices,*,existing=None):
         write(destination, cameras)
     if not updating and choices['robot']=='so101':
         for role,key in(('follower','device_profile'),('leader','leader_device_profile')):
+            if role not in selected_roles:continue
             if key in unchanged:recipe['inputs'][key]=unchanged[key];continue
             selected=choices[role];identifier='so101_'+role+'_'+re.sub('[^a-zA-Z0-9_-]','_',selected['serial'])
             calibration=root/'calibration'/role/(identifier+'.json');calibration.parent.mkdir(parents=True)
@@ -274,3 +300,134 @@ def configure_selected(workspace,name,choices,*,existing=None):
     if not updating or recipe != previous:
         write(path, recipe)
     return path
+
+
+def publish_calibration(workspace, source, destination, data, *, evidence=(), effective=None, before_publish=None):
+    """Publish one new snapshot. No active device or Project pointer is changed here."""
+    import os
+    from tempfile import TemporaryDirectory
+    from datetime import datetime, timezone
+    from real2sim_builder.files import read
+    from scene_contract.calibration_set import SCHEMA, device_spec, read_set, reference
+    from scene_contract.effective_calibration import FILENAME
+    from scene_contract.so101 import JOINTS
+    from scene_contract.atomic import sync_directory, write_atomic_bytes
+    from ..data.io_primitives import atomic_json, digest, link_or_copy_verified
+    from .sdk_calibration import _measured
+
+    workspace, source, destination = (Path(p).resolve() for p in (workspace, source, destination))
+    base = destination.parent
+    if (base.parent != workspace/'devices' or destination.name != 'capture.yaml' or destination.exists()
+            or source.parent.parent != workspace/'devices' or source == destination):
+        raise ValueError('새 장치 구성에만 보정본을 발행할 수 있습니다.')
+    parent = read_set(source)
+    set_id = parent['set_id'] if parent else 'so101-'+uuid.uuid4().hex
+    family = workspace/'calibration'/set_id
+    family.mkdir(parents=True, exist_ok=True)
+    if family.resolve().parent != workspace/'calibration':
+        raise ValueError('보정본 발행 경로를 확인하세요.')
+    number = max((int(p.name[1:]) for p in family.glob('r*') if p.name[1:].isdigit()), default=0)+1
+    revision = f'r{number:03d}'
+    root = family/revision
+    config = copy.deepcopy(data)
+    inputs = {k:str((source.parent/v).resolve()) for k,v in config['inputs'].items()}
+    # A legacy source_robot_model only describes the pre-measurement profile.
+    # _measured binds both new roles to robot_model, which Source also resolves.
+    for key in ('candidate','project','source_robot_model'):
+        inputs.pop(key, None)
+    hashes = {k:file_sha256(inputs[k]) for k in ('robot_model','camera_config') if k in inputs}
+    roles, specs = {}, {}
+    proof = dict(parent['evidence']) if parent else {}
+    for path in ([evidence] if isinstance(evidence,(str,Path)) else evidence):
+        path = Path(path).resolve()
+        proof[path.relative_to(workspace).as_posix()] = file_sha256(path)
+    with TemporaryDirectory(dir=family, prefix='.publishing-') as tmp:
+        pending = Path(tmp)
+        if 'camera_config' in inputs:
+            # The original device setup is editable. Only a previous revision's
+            # sealed snapshot may share storage with the new one.
+            camera = Path(inputs['camera_config'])
+            snapshot = 'cameras' + camera.suffix
+            if parent and camera == Path(parent['path']).parent/snapshot:
+                link_or_copy_verified(camera, pending/snapshot, hashes['camera_config'])
+            else:
+                write_atomic_bytes(pending/snapshot, camera.read_bytes(), exclusive=True)
+                if file_sha256(pending/snapshot) != hashes['camera_config']:
+                    raise ValueError('보정 발행 중 카메라 설정이 바뀌었습니다.')
+            inputs['camera_config'] = str(root/snapshot)
+        for role, prefix in (('follower',''),('leader','leader_')):
+            key = prefix+'device_profile'
+            if key not in inputs or prefix+'calibration_profile' not in inputs:
+                continue
+            if not _measured(inputs, prefix):
+                raise ValueError(role+' · 영점·범위·그리퍼 검증을 완료한 보정만 발행할 수 있습니다.')
+            spec = device_spec(inputs[key],read(inputs[key]))
+            ident = spec['sdk']['id']
+            if not re.fullmatch(r'[A-Za-z0-9_-]+',ident) or not spec['usb_identity'].get('serial'):
+                raise ValueError('SDK ID와 USB 식별 정보를 확인하세요.')
+            sdk = Path(spec['calibration_path'])
+            profile_path = Path(inputs[prefix+'calibration_profile'])
+            profile = read(profile_path)
+            if profile.get('usb_identity_sha256', digest(spec['usb_identity'])) != digest(spec['usb_identity']):
+                raise ValueError('USB 장치와 Precision 보정의 식별 정보가 다릅니다.')
+            row = roles[role] = dict(profile=profile, sdk=read(sdk), sdk_sha256=file_sha256(sdk),
+                                     profile_sha256=file_sha256(profile_path),
+                                     device=dict(id=ident, usb_identity=spec['usb_identity']))
+            sdk_rel = Path('sdk')/role/sdk.name
+            precision_rel = Path('precision')/(role+'.json')
+            for path, relative, sha in ((sdk,sdk_rel,row['sdk_sha256']),
+                                        (profile_path,precision_rel,row['profile_sha256'])):
+                (pending/relative).parent.mkdir(parents=True, exist_ok=True)
+                link_or_copy_verified(path,pending/relative,sha)
+            inputs[prefix+'calibration_profile'] = str(root/precision_rel)
+            inputs[key] = str(base/(role+'.json'))
+            for old in ('calibration_id','command_calibration_id'):
+                spec.pop(old,None)
+            spec['calibration_path'] = os.path.relpath(root/sdk_rel,base)
+            spec['sdk']['calibration_dir'] = os.path.dirname(spec['calibration_path'])
+            specs[role] = spec
+        if not roles:
+            raise ValueError('저장할 관절 보정이 없습니다.')
+        if parent and effective is None and 'follower' in roles and (
+                parent['roles'].get('follower') == roles['follower'] and parent['input_sha256'] == hashes):
+            effective = parent['effective']
+        if effective is not None:
+            atomic_json(pending/FILENAME,effective)
+        record = dict(schema=SCHEMA, set_id=set_id, revision=revision, parent=reference(parent) if parent else None,
+                      created_at=datetime.now(timezone.utc).isoformat(), joint_order=list(JOINTS), units='rad',
+                      coordinates='real_model_rad', command='absolute_position', physical_verified=False,
+                      roles=roles, input_sha256=hashes, evidence=proof, effective=effective,
+                      effective_sha256=file_sha256(pending/FILENAME) if effective else None)
+        atomic_json(pending/'calibration.json',record)
+        ref = dict(set_id=set_id,revision=revision,sha256=file_sha256(pending/'calibration.json'),
+                   path=os.path.relpath(root/'calibration.json',base))
+        config['calibration_set'] = ref
+        config['inputs'] = {k:os.path.relpath(v,base) for k,v in inputs.items()}
+        config['output'] = {'directory':'../../capture/new-session'}
+        for role, spec in specs.items():
+            atomic_json(base/(role+'.json'),dict(spec,calibration_set=ref))
+        pending.rename(root)
+        sync_directory(family)
+    # A private name keeps incomplete configurations out of the UI catalog.
+    draft = base/('.'+uuid.uuid4().hex+'.yaml')
+    try:
+        atomic_json(draft,config,exclusive=True)
+        read_set(draft)
+        if before_publish is not None:
+            before_publish(draft)
+        os.link(draft,destination)
+        try:
+            sync_directory(base)
+        except OSError:
+            # A failed publication must not look usable after motor rollback.
+            # Only withdraw the linked draft, never a different writer's file.
+            try:
+                if os.path.samestat(draft.lstat(), destination.lstat()):
+                    destination.unlink()
+                    sync_directory(base)
+            except FileNotFoundError:
+                pass
+            raise
+    finally:
+        draft.unlink(missing_ok=True)
+    return destination

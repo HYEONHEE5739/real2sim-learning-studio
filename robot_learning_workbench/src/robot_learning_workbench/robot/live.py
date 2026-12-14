@@ -49,6 +49,8 @@ def open_inputs(plan: 'PreparedRun') -> tuple['Follower', dict[str, CameraReader
     profile = load_profile(path, expected_sha256=selected['files'][path.name], role=spec['role'])
     if plan.scene is not None:
         if binding := plan.resolved_inputs.get('device_observation_calibration'):
+            if spec.get('calibration_id') and spec['calibration_id'] != binding['value']:
+                raise ValueError('Prepared and explicit observation Calibration IDs differ')
             _, mapper = follower_observation(plan.scene, profile, binding['value'])
             policy_camera_grids(plan.scene)
             if 'camera_config' not in plan.input_documents:
@@ -283,6 +285,7 @@ def run(
             approval = _await_policy_approval(events, commands, target)
             if approval is None:
                 return StageResult('cancelled', (), 0, {'frames': 0, 'arm_commands': 0, 'command_sent': False})
+            verify_prepared_inputs(plan)
             session.report['operator_approval'] = approval
             session.phase = 'policy_ready'
         if plan.stage == 'real_evaluation':
@@ -399,6 +402,25 @@ class _LiveSession:
             time.sleep(0.01)
         if self.execute:
             self._warm_policy()
+            self._initial_feedback()
+
+    def _initial_feedback(self):
+        """Take a read-only, pre-approval sample, separate from the later dispatch read."""
+        self.phase = 'initial_feedback'
+        native, interval = self.device.read()
+        self.report['initial_feedback'] = dict(interval=interval, raw=dict(self.device.last_raw))
+        positions = observed_positions(self.device.precision_mapper, native, raw=self.device.last_raw,
+                                       motor_specs=self.device.motor_specs)
+        feedback = self.actuation.check_feedback([positions[name] for name in JOINTS])
+        self.report['initial_feedback'] = dict(feedback, interval=interval)
+        if feedback['near_limit']:
+            from .devices import describe_motor_margin
+
+            warning = ', '.join(describe_motor_margin(name, feedback['joints'][name]) +
+                                f" · 명령 여유 {feedback['joints'][name]['margin_rad']:.6f} rad"
+                                for name in feedback['near_limit'])
+            self.events({'kind': 'log', 'payload': {'level': 'warning', 'message':
+                '승인 전 관절 한계 확인 · 한 제어 주기 이동량 이내 · ' + warning}})
 
     def _warm_policy(self):
         from ..learning.policy import infer, reset_inference
@@ -626,11 +648,13 @@ class _LiveSession:
                     self.phase = 'round_approval'
                     self.report.pop('operator_approval', None)
                     verify_prepared_inputs(self.plan)
+                    self._initial_feedback()
                     self.check_deadline()
                     target = self._round_status('approval')
                     approval = _await_policy_approval(self.events, self.commands, target)
                     if approval is None:
                         return False
+                    verify_prepared_inputs(self.plan)
                     self.report['operator_approval'] = approval
                     self.phase = 'policy_ready'
                 return True
@@ -690,6 +714,7 @@ class _LiveSession:
                                            arm_commands=self.report['arm_commands'],
                                            policy_actions=self.policy_actions - self.round_start_actions,
                                            execution_outcome=self.report.pop('execution_outcome', None),
+                                           initial_feedback=self.report.pop('initial_feedback', None),
                                            stop_diagnostic=self.report.get('stop_diagnostic'),
                                            inference_benchmark=self._benchmark_summary()))
             self.recording.close_media()
@@ -733,8 +758,11 @@ class _LiveSession:
         self.report['torque_commands'] = self.device.torque_commands
         if result is not None:
             self.report['motion_stop'] = result
-            if result['state'] == 'unknown':
+            if result['state'] not in ('held', 'unpowered'):
                 self.report['command_effect'] = 'unknown'
+                self.report.pop('stop_verified', None)
+                self.report.setdefault('stop_diagnostic', self._diagnostic(
+                    'S03', samples=0, error='정지 미확인 · ' + ', '.join(result['errors'])))
         return result
 
     def poll_stop(self):
@@ -1326,6 +1354,11 @@ class _LiveSession:
 
     def record_failure(self, error):
         self.stop_actuation()
+        if hasattr(error, 'feedback_failure'):
+            self.report['feedback_failure'] = dict(error.feedback_failure, phase=self.phase,
+                                                   reported_monotonic_ns=time.monotonic_ns())
+        if getattr(self.actuation, 'activation_pending', False) and self.actuation.activation_hold:
+            self.report['activation_hold_readback_rad'] = self.actuation.activation_hold[1].tolist()
         if getattr(error, 'effect', None) == 'unknown' or getattr(self.actuation, 'activation_pending', False):
             self.report['command_effect'] = 'unknown'
         self.report.update(
@@ -1443,9 +1476,9 @@ def gripper_trial(
     plan: 'PreparedRun', *, events: Callable[[dict], None], commands: Callable[[], Iterable[dict]]
 ) -> 'StageResult':
     """R03 one-shot preflight, supervised approval, exactly one motor6 goal."""
-    from ..recipe import verify_prepared_inputs, _plain
+    from ..recipe import verify_prepared_inputs
     from ..run import StageResult
-    from .configuration import bind_gripper_command
+    from .configuration import bind_gripper_command, gripper_command_id
     from .devices import gripper_proposal, send_gripper_once
     from .calibration import joint_specs, fingerprint
 
@@ -1463,10 +1496,10 @@ def gripper_trial(
 
     recording = RealEvaluationRecording(plan) if plan.stage == 'real_evaluation' else None
     try:
-        spec = _plain(plan.input_documents['device_profile'])
-        if plan.scene is None or not spec.get('command_calibration_id'):
-            raise ValueError('Explicit Scene command Calibration required; no observation binding fallback')
-        bind_gripper_command(device, plan.scene, spec['command_calibration_id'])
+        command_id = gripper_command_id(plan)
+        bind_gripper_command(device, plan.scene, command_id)
+        if plan.stage == 'real_evaluation':
+            policy, pre, post, record, contract = policy_bundle(plan)
         if not device._connected:
             device.connect()
         models = [
@@ -1487,7 +1520,6 @@ def gripper_trial(
             joint_adapter, correction = pipeline_joint_adapter(plan, precision_mapper=device.precision_mapper)
             report['joint_correction'] = correction
             log_pipeline_correction(events, correction)
-            policy, pre, post, record, contract = policy_bundle(plan)
             policy.reset()
             if set(cameras) != {'side', 'wrist'}:
                 raise ValueError('Real Policy needs both physical cameras')
@@ -1605,6 +1637,7 @@ def gripper_trial(
                         and all(payload.get(k) is True for k in ('supervised', 'clear', 'stop_ready'))
                     )
                     if ok:
+                        verify_prepared_inputs(plan)
                         if recording is not None:
                             delivery = benchmark.frame()
                             with delivery.measure('command_delivery'):
