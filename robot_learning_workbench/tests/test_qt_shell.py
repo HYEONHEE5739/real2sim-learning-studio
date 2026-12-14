@@ -87,7 +87,7 @@ import sys
 from PyQt6.QtWidgets import QApplication
 from robot_learning_workbench.ui.app import Window
 app=QApplication([]);root=Path(sys.argv[1]);window=Window('/no/worker',root/'modules.yaml',root/'workspace')
-assert [window.tabs.tabText(i)for i in range(window.tabs.count())]==['1 · Scene Prepare','2 · Real / Sim','3 · Workspace Pipeline','4 · Precision Calibration']
+assert [window.tabs.tabText(i)for i in range(window.tabs.count())]==['1 · Scene Prepare','2 · Real / Sim','3 · Workspace Pipeline','4 · Calibration']
 assert window.navigation_panel.width()==220 and window.navigation.objectName()=='stageNavigation'
 p=window.workflows['source'];recipe=root/'source.yaml'
 recipe.write_text('schema_version: 1\\nstage: source\\nengine: mujoco\\ninputs: {}\\nexecution: {num_episodes: 1}\\noutput: {directory: source}\\n')
@@ -700,3 +700,37 @@ assert late.retired and not d.isVisible()
 late.deliver({})
 assert not d.report
 ''', tmp_path)
+
+
+def test_calibration_previews_only_pair_same_session_tick_and_time(tmp_path):
+    qt("""
+import sys
+from pathlib import Path
+import numpy as np
+from PyQt6.QtWidgets import QApplication
+from robot_learning_workbench.preview import preview_session
+from robot_learning_workbench.data import video
+from robot_learning_workbench.ui.session_client import SessionClient
+
+app = QApplication([])
+root = Path(sys.argv[1])
+client = SessionClient(sys.executable, 'modules')
+client.stage = 'paired_session'
+client.handle = {'run_dir': str(root), 'run_id': root.name}
+seen = []
+client.frame_pair.connect(lambda *pair: seen.append(pair))
+with preview_session(root, lambda _:None, interval_s=0):
+    def send(name, tick, stamp, value):
+        video._preview_sink(name, np.full((480,640,3),value,np.uint8), tick, stamp, 0)
+        client.read_previews()
+    send('side',0,0.,1)
+    send('sim_side',1,0.,2)
+    send('side',1,.1,3)
+    assert not seen
+    send('sim_side',1,.1,4)
+    send('side',2,.2,5)
+    send('sim_side',2,.2,6)
+    client.read_previews()
+    assert [(run,i,a[-1],b[-1]) for run,i,a,b in seen] == [(root.name,1,3,4), (root.name,2,5,6)]
+assert not (root/'preview').exists()
+""",tmp_path)

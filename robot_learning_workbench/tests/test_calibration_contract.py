@@ -25,7 +25,6 @@ from robot_learning_workbench.robot.calibration import (
     validate_joint,
 )
 from robot_learning_workbench.robot.control import checked_target, TargetRejected
-from robot_learning_workbench.robot.precision import PrecisionSession
 from robot_learning_workbench.robot.snapshots import SnapshotStore
 
 
@@ -471,16 +470,15 @@ def test_fit_review_validation_are_separate_and_coefficients_checked(slope_sign)
     meta=copy.deepcopy(meta);meta['joints']['shoulder_pan']['anchor_raw']+=1
     with pytest.raises(ValueError):c.PrecisionMapper(meta)
 
-def test_review_revision_preserves_original_and_never_claims_physical_accuracy(tmp_path):
-    profile=Path(INV['roles']['follower']['profile_path']);original=profile.read_bytes()
-    target=tmp_path/'reviewed.json'
-    result=c.review_revision(profile,target)
-    saved=c.load_profile(target)
-    assert result['physical_verified'] is False and saved['physical_verified'] is False
-    assert saved['parent_sha256']==hashlib.sha256(original).hexdigest()
-    assert profile.read_bytes()==original and all(e['status']=='REVIEWED_MANUAL'for e in saved['joints'].values())
-    assert result['new_independent_reference'] is False
-    with pytest.raises(FileExistsError):c.review_revision(profile,target)
+def test_legacy_profile_load_preserves_original_without_editor_write_entrypoint(tmp_path):
+    from importlib.util import find_spec
+    from robot_learning_workbench.recipe import STAGE_SPECS
+    assert find_spec('robot_learning_workbench.robot.precision') is None
+    assert not hasattr(c, 'review_revision') and 'precision_session' not in STAGE_SPECS
+    profile = Path(INV['roles']['follower']['profile_path'])
+    original = profile.read_bytes()
+    c.load_profile(profile, expected_sha256=hashlib.sha256(original).hexdigest())
+    assert original == profile.read_bytes() and not list(tmp_path.iterdir())
 
 
 # Precision capture contract
@@ -534,7 +532,6 @@ def saved_precision(tmp_path, status='CALIBRATED_MANUAL'):
     configuration.write_text(yaml.safe_dump({'schema_version': 1, 'stage': 'scene_capture', 'inputs': {'robot_model': str(model)}}))
     device = CalculationDevice(directory)
     inputs = {p: p.read_bytes() for p in (model, configuration, device.calibration_path)}
-    session = PrecisionSession(workspace, configuration, 'follower', model, device, events=lambda event: None)
     references = [
         {'joint': 'shoulder_pan', 'raw': raw, 'angle_rad': angle, 'split': split,
          'calibration_hash': device.identity['calibration_sha256']}
@@ -542,17 +539,19 @@ def saved_precision(tmp_path, status='CALIBRATED_MANUAL'):
     ]
     if status == 'VALIDATED_MANUAL':
         references.append({**references[0], 'raw': 2000, 'angle_rad': math.pi / 4, 'split': 'validation'})
-    candidate = session.calculate('shoulder_pan', references)
+    # Historical files are read-only compatibility fixtures, not a live editor session.
+    candidate = dict(c.fit_joint(references, device.motor_spec('shoulder_pan'), 'shoulder_pan', [-2.,2.]),
+                     status='CALIBRATED_MANUAL')
     assert candidate['status'] == 'CALIBRATED_MANUAL' and candidate['physical_verified'] is False
     if status == 'REVIEWED_MANUAL':
         candidate = review_joint(candidate)
     elif status == 'VALIDATED_MANUAL':
         candidate = validate_joint(candidate)
-    session.candidates['shoulder_pan'] = candidate
     path = workspace / 'calibration' / 'manual.json'
-    result = session.save(str(path), False)
-    profile = load_profile(path, expected_sha256=result['sha256'], role='follower', identity=device.identity)
-    assert result['automatically_applied'] and result['physical_verified'] is False
+    write(path, dict(schema=c.SCHEMA, id='historical', role='follower', identity=device.identity,
+                     urdf_sha256=file_sha256(model), physical_verified=False,
+                     joints={'shoulder_pan':candidate}), json_format=True)
+    profile = load_profile(path, expected_sha256=file_sha256(path), role='follower', identity=device.identity)
     assert profile['physical_verified'] is False
     assert profile['joints']['shoulder_pan']['status'] == status
     assert profile['joints']['shoulder_pan']['physical_verified'] is False
@@ -822,3 +821,957 @@ def test_precision_presentation_is_a_read_only_projection_of_existing_profile(tm
     assert result['physical_verified'] is False and result['source_sha256']==before
     assert result['references'] and all('joint'in row and 'raw'in row for row in result['references'])
     assert file_sha256(path)==before
+
+
+@pytest.mark.parametrize('roles',[('follower','leader'), ('leader','follower')])
+def test_per_axis_zero_before_range_is_independent_of_previous_sdk(tmp_path, monkeypatch, roles):
+    from scene_contract.calibration_set import read_set
+    from robot_learning_workbench.robot import registration
+    root = tmp_path/'workspace'
+    cfg = measured_pair(root, monkeypatch, roles)
+    original = read_set(cfg)
+    assert original['revision']=='r003' and set(original['roles'])==set(roles)
+    assert original['parent']['revision']=='r002' and len(original['evidence'])==3
+    moved = tmp_path/'relocated'
+    root.rename(moved)
+    cfg = moved/cfg.relative_to(root)
+    assert registration.validate_device_configuration(moved,cfg)==cfg
+    assert read_set(cfg)['sha256']==original['sha256']
+    for key, value in (('direction',-1), ('physical_verified',True), ('status','CALIBRATED_MANUAL')):
+        altered = copy.deepcopy(original['roles']['follower']['profile'])
+        altered['joints']['gripper'][key] = value
+        with pytest.raises(ValueError):
+            PrecisionMapper(altered)
+    spec_file = cfg.parent/read(cfg)['inputs']['device_profile']
+    sdk = spec_file.parent/read(spec_file)['calibration_path']
+    prior = sdk.read_bytes()
+    try:
+        sdk.write_bytes(b'{}')
+        with pytest.raises(ValueError):
+            read_set(cfg)
+    finally:
+        sdk.write_bytes(prior)
+    assert read_set(cfg)['sha256']==original['sha256']
+
+
+@pytest.mark.parametrize('key,value', [('coordinates','sim_model_rad'), ('command','delta_position'),
+                                       ('physical_verified',True)])
+def test_calibration_set_rejects_wrong_semantics_with_consistent_hashes(tmp_path, monkeypatch, key, value):
+    from scene_contract.calibration_set import read_set
+
+    cfg = measured_pair(tmp_path, monkeypatch)
+    data = read(cfg)
+    master = Path(read_set(cfg)['path'])
+    write(master, {**read(master), key: value})
+    data['calibration_set']['sha256'] = file_sha256(master)
+    for name in ('device_profile', 'leader_device_profile'):
+        device = cfg.parent/data['inputs'][name]
+        write(device, dict(read(device), calibration_set=data['calibration_set']))
+    write(cfg, data)
+    with pytest.raises(ValueError, match='관절 계약'):
+        read_set(cfg)
+
+
+def measured_pair(tmp_path, monkeypatch, roles=('follower','leader'), *, model=None):
+    from dataclasses import dataclass
+    from types import SimpleNamespace
+    from robot_learning_workbench.recipe import read_recipe, prepare_recipe
+    from robot_learning_workbench.robot import devices, registration, sdk_calibration as sdk
+
+    @dataclass
+    class MotorRecord:
+        id: int
+        drive_mode: int = 0
+        homing_offset: int = 100
+        range_min: int = 964
+        range_max: int = 3053
+
+    class Bus:
+        port = '/fake'
+        model_resolution_table = {'sts3215':4096}
+        is_connected = False
+        apply_drive_mode = False
+
+        def __init__(self):
+            self.motors = {n:SimpleNamespace(id=i,model='sts3215',norm_mode=SimpleNamespace(
+                name='RANGE_0_100' if n=='gripper' else 'DEGREES')) for i,n in enumerate(JOINTS,1)}
+            self.saved = {n:MotorRecord(m.id) for n,m in self.motors.items()}
+            self.positions = {n:iter([2000,2047]) for n in JOINTS}
+            self.live = dict.fromkeys(JOINTS,2000)
+            self.writes = 0
+            self.written = []
+            self.locks = dict.fromkeys(JOINTS,1)
+            self.locks['gripper'] = 0
+            self.original_locks = dict(self.locks)
+            self.lock_changes = []
+            self.torque = dict.fromkeys(JOINTS,1)
+            self.exclusive = []
+
+        def read(self, reg, name, normalize):
+            assert not normalize
+            return next(self.positions[name]) if reg=='Present_Position' else 0
+
+        def sync_read(self, reg, normalize):
+            assert not normalize
+            if reg == 'Present_Position':
+                return dict(self.live)
+            return {'Torque_Enable':self.torque, 'Lock':self.locks,
+                    'Operating_Mode':dict.fromkeys(JOINTS,0)}[reg]
+
+        def write(self, reg, name, value, normalize):
+            assert not normalize
+            if reg=='Lock':
+                self.lock_changes.append((name,value))
+                self.locks[name] = value
+            else:
+                assert reg=='Torque_Enable' and value==0
+                self.torque[name] = value
+
+        def read_calibration(self):
+            return self.saved
+
+        def write_calibration(self, data):
+            assert not any(self.locks[n] for n in data)
+            self.writes += 1
+            self.written.append(set(data))
+            self.saved.update(data)
+
+        def connect(self):
+            self.is_connected = True
+
+        def disconnect(self, disable_torque):
+            assert not disable_torque and self.exclusive[-2:]==[True,False]
+            assert self.locks==self.original_locks
+            self.is_connected = False
+
+    monkeypatch.setattr(devices,'set_serial_exclusive',lambda bus, flag:bus.exclusive.append(flag))
+    monkeypatch.setattr(registration,'verify_serial',lambda *_:None)
+    cfg = registration.configure_selected(tmp_path,'pair',{'robot':'so101','side':'side','wrist':'wrist',
+        'follower':dict(path='/fake',serial='F'),'leader':dict(path='/leader',serial='L')})
+    if model is None:
+        model = tmp_path/'model.urdf'
+        model.write_text('<robot>'+''.join(f'<joint name="{n}" type="revolute"><parent link="a"/>'
+            '<child link="b"/><origin/><axis xyz="1 0 0"/><limit lower="-2" upper="2"/></joint>' for n in JOINTS)+'</robot>')
+    for role in roles:
+        prior = cfg.read_bytes()
+        device = (cfg.parent / read(cfg)['inputs']['leader_device_profile' if role=='leader' else 'device_profile']).resolve()
+        old = (device.parent / read(device)['calibration_path']).resolve()
+        assert not old.exists()
+        if role=='leader':
+            old.write_text('deliberately invalid legacy content')
+        path = tmp_path/(role+'.yaml')
+        write(path,dict(schema_version=1,stage='sdk_calibration',execution=dict(confirm_on_site=True),
+             inputs=dict(configuration=str(cfg),device_profile=str(device),robot_model=str(model)),
+             output=dict(directory=str(tmp_path/role))))
+        plan = prepare_recipe(read_recipe(path),inputs={})
+        plan.output_path.mkdir()
+        for approve in (False, True):
+            spec = sdk.validate(plan)
+            root = tmp_path/'devices'/('precision-'+role+str(approve))
+            cal = root/'calibration'/role/(spec['sdk']['id']+'.json')
+            cal.parent.mkdir(parents=True)
+            spec['sdk']['calibration_dir'] = str(cal.parent)
+            spec['calibration_path'] = str(cal)
+            bus = Bus()
+            order = []
+            def prompt(text, **details):
+                if details.get('step')=='start':
+                    return json.dumps(dict(selected=list(JOINTS)))
+                return 'APPLY' if approve else 'no'
+            def drive(axes,zero,lo,hi):
+                for name in reversed(axes):
+                    order.append(('zero',name))
+                    yield dict(action='zero',joint=name)
+                    for value in (lo,zero,hi):
+                        bus.live[name] = value
+                        yield None
+                    if name=='gripper':
+                        for split,value,degrees in [('train',2600,48.),('validation',2300,24.)]:
+                            bus.live[name] = value
+                            yield None
+                            yield dict(action=split,joint=name,degrees=degrees)
+                    order.append(('range',name))
+                    bus.live[name] = zero-100
+                    yield None
+                    yield dict(action='save',joint=name)
+                    bus.live[name] = zero
+                yield dict(action='finish')
+            seq = drive(JOINTS,2000,1200,3011)
+            def poll(text, **details):
+                if details.get('notify_only'):
+                    row = details['rows'][details['active']]
+                    assert row['min_raw']==row['max_raw']==row['current_raw']==row['zero_raw']
+                    return
+                cmd = next(seq)
+                return json.dumps(cmd) if cmd else None
+            def collect():
+                return sdk._fresh(plan,bus,spec,root,cfg,prompt,poll)
+            if not approve:
+                with pytest.raises(InterruptedError):
+                    collect()
+                assert bus.writes==0 and not cal.exists() and not (root/'capture.yaml').exists()
+                assert bus.lock_changes==[] and not bus.is_connected
+                continue
+            result = collect()
+            assert order==[(step,n) for n in reversed(JOINTS) for step in ('zero','range')]
+            assert not bus.is_connected and bus.writes==1
+            assert cfg.read_bytes()==prior
+            assert read(cal)['elbow_flex']==dict(id=3,drive_mode=0,homing_offset=53,range_min=1247,range_max=3058)
+            profile = load_profile(result['path'],role=role)
+            assert profile['identity']['calibration_sha256']==file_sha256(cal)
+            mapper = PrecisionMapper(profile)
+            assert mapper.raw_to_urdf(dict.fromkeys(JOINTS,2047),dict.fromkeys(JOINTS,0.))==dict.fromkeys(JOINTS,0.)
+            assert native_from_raw(2047,profile['joints']['elbow_flex']['motor'])!=0
+            grip=profile['joints']['gripper']
+            assert grip['status']=='VALIDATED_MANUAL'
+            assert math.degrees(grip['rad_per_count'])==pytest.approx(.08)
+            assert grip['motor']['mode']=='RANGE_0_100'
+            assert [r['raw'] for r in grip['references']]==[2047,2647,2347]
+            assert profile['physical_verified'] is False
+            cfg = Path(result['configuration_path'])
+            if role == 'leader':
+                leader_bus = bus
+                leader_profile = profile
+        if role=='leader':
+            assert old.read_text()=='deliberately invalid legacy content'
+    profile, bus = leader_profile, leader_bus
+    assert read(cfg)['stage']=='capture_session' and result['active']
+    project = Project.create(tmp_path/'scenes','demo')
+    assert sdk.bind_project(tmp_path,cfg,project.root,file_sha256(cfg))==cfg
+    assert registration.bound_configuration(project.root,tmp_path)==cfg
+    with pytest.raises(ValueError):
+        sdk.bind_project(tmp_path,cfg,project.root,'0'*64)
+
+    # A repeat of one axis never synthesizes new reference IDs for the others
+    # and must not rewrite their registers, even when the SDK digest changes.
+    parent = cfg.read_bytes()
+    device = (cfg.parent/read(cfg)['inputs']['leader_device_profile']).resolve()
+    path = tmp_path/'repeat.yaml'
+    write(path,dict(schema_version=1,stage='sdk_calibration',execution=dict(confirm_on_site=True),
+        inputs=dict(configuration=str(cfg),device_profile=str(device),robot_model=str(model)),
+        output=dict(directory=str(tmp_path/'repeat'))))
+    plan = prepare_recipe(read_recipe(path),inputs={})
+    plan.output_path.mkdir()
+    spec = sdk.validate(plan)
+    root = tmp_path/'devices'/'repeat'
+    cal = root/'calibration'/'leader'/(spec['sdk']['id']+'.json')
+    cal.parent.mkdir(parents=True)
+    spec['sdk']['calibration_dir'] = str(cal.parent)
+    spec['calibration_path'] = str(cal)
+    bus.positions = {name:iter([2047,2047]) for name in JOINTS}
+    bus.positions['elbow_flex'] = iter([2050,2047])
+    bus.live = dict.fromkeys(JOINTS,2047)
+    bus.live['elbow_flex'] = 2050
+    bus.lock_changes.clear()
+    seq = drive(('elbow_flex',),2050,1400,3000)
+    order = []
+    def repeat(text, **details):
+        if details.get('step')=='start':
+            return json.dumps(dict(selected=['elbow_flex']))
+        if text.startswith('APPLY'):
+            assert 'elbow_flex' in text and '53' in text and '56' in text
+            assert len(details['rows'])==6
+        return prompt(text,**details)
+    activate = registration.activate_device_configuration
+    def after_disconnect(*args,**kwargs):
+        assert not bus.is_connected
+        return activate(*args,**kwargs)
+    monkeypatch.setattr(registration,'activate_device_configuration',after_disconnect)
+    result = sdk._fresh(plan,bus,spec,root,cfg,repeat,poll)
+    assert order==[('zero','elbow_flex'),('range','elbow_flex')]
+    assert bus.written[-1]=={'elbow_flex'} and cfg.read_bytes()==parent
+    assert bus.lock_changes==[('elbow_flex',0),('elbow_flex',1)]
+    assert registration.bound_configuration(project.root,tmp_path)==cfg
+    child = load_profile(result['path'],role='leader')
+    assert child['joints']['elbow_flex']['motor']['calibration']['homing_offset']==56
+    for name in set(JOINTS)-{'elbow_flex'}:
+        old_entry = profile['joints'][name]
+        new_entry = child['joints'][name]
+        assert new_entry['motor']['calibration']==old_entry['motor']['calibration']
+        assert new_entry['rad_per_count']==old_entry['rad_per_count']
+        assert [r['reference_id'] for r in new_entry['references']]==[r['reference_id'] for r in old_entry['references']]
+    evidence = read(plan.output_path/'measurement.json')
+    assert evidence['changed']==['elbow_flex'] and evidence['before']!=evidence['readback']
+    assert evidence['samples']['elbow_flex']['zero_raw']==2050
+    assert evidence['physical_verified'] is False
+    sdk.require_recovered(tmp_path,spec)
+    return Path(result['configuration_path'])
+
+
+@pytest.mark.parametrize('replacement', [False, True])
+def test_reconcile_interrupted_publication_hides_only_the_owned_configuration(tmp_path, monkeypatch, replacement):
+    from robot_learning_workbench.robot import sdk_calibration as sdk
+
+    transaction = {}
+    write_verified = sdk._write_verified
+    def remember(bus, previous, target, publish, **kwargs):
+        path, spec = kwargs['journal']
+        transaction.update(bus=bus, previous=previous, path=path, spec=spec)
+        return write_verified(bus, previous, target, publish, **kwargs)
+
+    with monkeypatch.context() as failure:
+        failure.setattr(sdk, '_write_verified', remember)
+        failure.setattr(sdk, '_clear_journal', lambda _: (_ for _ in ()).throw(OSError('power loss')))
+        with pytest.raises(OSError, match='power loss'):
+            measured_pair(tmp_path, failure)
+    bus, spec = transaction['bus'], transaction['spec']
+    path = transaction['path']
+    published = tmp_path/'devices'/'precision-followerTrue'/'capture.yaml'
+    assert published.is_file() and path.is_file()
+    if replacement:
+        published.unlink()
+        published.write_bytes(b'other configuration')
+    with pytest.raises(InterruptedError, match='대조 완료'):
+        sdk._reconcile(bus, spec, dict(bus.saved), path, lambda *a, **k:'RESTORE', lambda:None)
+    assert not path.exists() and bus.saved==transaction['previous']
+    assert (tmp_path/'devices'/'pair'/'capture.yaml').is_file()
+    if replacement:
+        assert published.read_bytes()==b'other configuration'
+    else:
+        assert not published.exists()
+
+
+def test_per_axis_restore_failed_write_and_reject_changed_mode():
+    from robot_learning_workbench.robot.sdk_calibration import _write_verified
+    previous = dict.fromkeys(JOINTS,'before')
+    target = dict.fromkeys(JOINTS,'new')
+    class Bus:
+        value = previous
+        torque = 0
+        missing_lock = True
+        def sync_read(self, register, normalize):
+            if register=='Lock' and self.missing_lock:
+                return {}
+            return dict.fromkeys(JOINTS,self.torque)
+        def read_calibration(self):
+            return self.value
+        def write_calibration(self,value):
+            self.value = value
+            if 'bad' in value.values():
+                raise OSError('partial write')
+    bus = Bus()
+    with pytest.raises(ValueError,match='Lock'):
+        _write_verified(bus,previous,target,lambda:pytest.fail('invalid publish'))
+    assert bus.value==previous
+    bus.missing_lock = False
+    with pytest.raises(OSError,match='partial write'):
+        _write_verified(bus,previous,dict.fromkeys(JOINTS,'bad'),lambda:pytest.fail('invalid publish'))
+    assert bus.value==previous
+    with pytest.raises(RuntimeError,match='disk'):
+        _write_verified(bus,previous,target,lambda:(_ for _ in ()).throw(RuntimeError('disk')))
+    assert bus.value==previous
+    bus.torque = 1
+    with pytest.raises(ValueError,match='Torque'):
+        _write_verified(bus,previous,target,lambda:pytest.fail('invalid publish'))
+    assert bus.value==previous
+
+
+def test_per_axis_journal_blocks_motion_until_hardware_is_reconciled(tmp_path):
+    from dataclasses import replace
+    from lerobot.motors import Motor, MotorCalibration, MotorNormMode
+    from robot_learning_workbench.robot import sdk_calibration as sdk
+
+    class Bus:
+        model_resolution_table = {'sts3215':4096}
+        motors = {name:Motor(i, 'sts3215', MotorNormMode.RANGE_0_100 if name=='gripper' else MotorNormMode.DEGREES)
+                  for i,name in enumerate(JOINTS,1)}
+        registers = {name:MotorCalibration(i,0,100,900,3100) for i,name in enumerate(JOINTS,1)}
+        writes = 0
+        fail = True
+        locks = dict.fromkeys(JOINTS,1)
+        def sync_read(self, reg, normalize):
+            if reg=='Lock':
+                return dict(self.locks)
+            return dict.fromkeys(JOINTS,0)
+        def write(self, reg, name, value, normalize):
+            assert reg=='Lock' and name=='wrist_roll' and not normalize
+            self.locks[name] = value
+        def read_calibration(self):
+            return dict(self.registers)
+        def write_calibration(self, items):
+            assert self.locks['wrist_roll']==0
+            self.writes += 1
+            assert set(items)=={'wrist_roll'}
+            if self.fail:
+                if self.writes==1:
+                    self.registers.update(items)
+                raise OSError('simulated outage')
+            self.registers.update(items)
+
+    bus = Bus()
+    previous = bus.read_calibration()
+    target = dict(previous,wrist_roll=replace(previous['wrist_roll'],homing_offset=-55))
+    spec = dict(role='leader', sdk={'id':'SO_L'}, usb_identity={'serial':'stable'},
+                calibration_path=str(tmp_path/'calibration'/'family'/'r001'/'sdk'/'leader'/'SO_L.json'))
+    pending = sdk._journal_path(tmp_path,spec)
+    with pytest.raises(RuntimeError,match='복구 미확인'):
+        sdk._write_verified(bus,previous,target,lambda:pytest.fail('unverified publish'),
+                            changed=['wrist_roll'],journal=(pending,spec))
+    assert pending.is_file() and bus.read_calibration()==target
+    assert bus.locks==dict.fromkeys(JOINTS,1)
+    with pytest.raises(ValueError,match='구동 금지'):
+        sdk.require_recovered(None,spec)
+    sdk.require_recovered(tmp_path,dict(spec,usb_identity={'serial':'other'}))
+    def restart(device=spec, approval='RESTORE'):
+        sdk._reconcile(bus,device,bus.read_calibration(),pending,lambda *a,**k:approval,lambda:None)
+    with pytest.raises(ValueError,match='ID'):
+        restart(dict(spec,sdk={'id':'wrong'}))
+    with pytest.raises(InterruptedError,match='구동 금지'):
+        restart(approval='no')
+    assert bus.writes==2 and pending.exists()
+    with pytest.raises(OSError,match='outage'):
+        restart()
+    assert bus.writes==3 and pending.exists()
+    bus.fail = False
+    with pytest.raises(InterruptedError,match='대조 완료'):
+        restart()
+    assert not pending.exists() and bus.read_calibration()==previous
+    sdk.require_recovered(None,spec)
+    bus.registers['gripper'] = replace(previous['gripper'],drive_mode=1)
+    with pytest.raises(ValueError,match='gripper'):
+        sdk._check_table(bus, bus.read_calibration())
+    bus.registers['gripper'] = replace(previous['gripper'],id=1)
+    with pytest.raises(ValueError,match='gripper'):
+        sdk._check_table(bus, bus.read_calibration())
+    bus.registers = dict(previous)
+    # A mismatching readback must prevent publication and restore raw values.
+    def interfere():
+        if bus.writes==5:
+            bus.registers['wrist_roll'] = replace(previous['wrist_roll'],homing_offset=-54)
+    with pytest.raises(ValueError,match='readback mismatch'):
+        sdk._write_verified(bus,previous,target,lambda:pytest.fail('unverified publish'),
+                            changed=['wrist_roll'],verify=interfere,journal=(pending,spec))
+    assert bus.read_calibration()==previous and not pending.exists()
+
+    # A power loss after EEPROM unlock or after Min changed but before Max.
+    target = dict(previous,wrist_roll=replace(previous['wrist_roll'],range_min=3200,range_max=3800))
+    for mixed in (False, True):
+        bus.fail = True
+        with pytest.raises(RuntimeError,match='복구 미확인'):
+            sdk._write_verified(bus,previous,target,lambda:pytest.fail('invalid publish'),
+                                changed=['wrist_roll'],journal=(pending,spec))
+        bus.fail = False
+        bus.locks['wrist_roll'] = 0
+        if mixed:
+            bus.registers['wrist_roll'] = replace(previous['wrist_roll'],range_min=3200)
+            with pytest.raises(ValueError,match='wrist_roll'):
+                sdk._check_table(bus,bus.read_calibration())
+            sdk._check_table(bus,bus.read_calibration(),interrupted=True)
+        writes = bus.writes
+        with pytest.raises(InterruptedError,match='대조 완료'):
+            restart()
+        assert bus.writes==writes+int(mixed)
+        assert bus.locks==dict.fromkeys(JOINTS,1)
+        assert bus.read_calibration()==previous and not pending.exists()
+
+
+def test_actual_lerobot_041_normalization_with_asymmetric_ranges_and_partial_gripper():
+    from importlib.metadata import version
+    from lerobot.motors import Motor, MotorCalibration, MotorNormMode
+    from lerobot.motors.motors_bus import MotorsBus
+    from lerobot.motors.feetech.feetech import FeetechMotorsBus
+    assert version('lerobot')=='0.4.1'
+    motors = {n:Motor(i,'sts3215',MotorNormMode.RANGE_0_100 if n=='gripper' else MotorNormMode.DEGREES)
+              for i,n in enumerate(JOINTS,1)}
+    table = {n:MotorCalibration(i, 0, -50+i, 1000+10*i, 3060+8*i) for i,n in enumerate(JOINTS,1)}
+    # Only the base table initializer is used. No serial constructor or I/O.
+    bus = object.__new__(FeetechMotorsBus)
+    MotorsBus.__init__(bus,'/fixture',motors,table)
+    for reverse in (False,True):
+        bus.apply_drive_mode = True
+        table['gripper'].drive_mode = int(reverse)
+        for name, cal in table.items():
+            spec = dict(calibration=vars(cal), resolution=4096, apply_drive_mode=True,
+                        mode=motors[name].norm_mode.name)
+            for raw in (cal.range_min, 1800, 2047, 2200, cal.range_max):
+                native = bus._normalize({cal.id:raw})[cal.id]
+                assert native==pytest.approx(c.native_from_raw(raw,spec))
+                assert c.raw_from_native(native,spec)==pytest.approx(raw)
+                assert bus._unnormalize({cal.id:native})[cal.id] in (raw-1,raw)
+                if raw==2047:
+                    assert native!=0
+        assert bus._unnormalize({6:.5}) != bus._unnormalize({6:50.})
+    assert math.radians(30)==pytest.approx(math.pi/6)
+    assert math.radians(.5) != pytest.approx(.5)
+
+
+@pytest.mark.parametrize('direction', [1,-1])
+@pytest.mark.parametrize('positive_first', [False,True])
+def test_measured_extrema_are_signed_samples_not_last_pose(direction, positive_first):
+    from robot_learning_workbench.robot.sdk_calibration import _Sweep
+    sweep = _Sweep(2000, 0, 4096, direction * math.tau / 4095)
+    raw = [1033,988,2000,3024,1636]
+    if positive_first:
+        raw = [3024,2000,1033,988,1636]
+    observed = [2000]
+    for i, value in enumerate([2000,*raw]):
+        if i:
+            sweep.observe(value, i)
+            observed.append(value)
+        row = sweep.row(value)
+        assert row['zero_raw'] == 2000
+        lo, hi = min(observed,key=lambda r:direction*r), max(observed,key=lambda r:direction*r)
+        assert [row['min_raw'],row['max_raw']] == [lo,hi]
+        assert row['current_rad'] == pytest.approx((value-2000)*direction*math.tau/4095)
+    assert sorted(sweep.bounds()) == [1035,3071]
+    assert abs(math.degrees(row['current_rad'])) == pytest.approx(32., abs=.01)
+    assert sweep.row(2000)['current_rad'] == 0.
+    assert sweep.row(3030)['max_raw'] == hi
+
+
+def test_per_axis_rejects_wrap_and_incomplete_sweeps():
+    from robot_learning_workbench.robot.sdk_calibration import _position, _Sweep
+    assert _position(50,-100)==4046
+    with pytest.raises(ValueError):
+        _position(4096,0)
+    for readings in ([4050,1],[2047,2100],[2047,2047],[1800,2300]):
+        sweep = _Sweep(2047,0,4096,math.tau / 4095)
+        with pytest.raises(ValueError):
+            for i,v in enumerate(readings,1):
+                sweep.observe(v,i)
+            sweep.bounds()
+    sweep = _Sweep(50,0,4096,math.tau / 4095)
+    sweep.observe(4090,1)
+    assert sweep.row(4090)['min_raw'] == 4090
+    for invalid,ns in [(4096,2),(None,2),(50,1),(2098,2)]:
+        with pytest.raises(ValueError):
+            sweep.observe(invalid,ns)
+    assert sweep.row(50)['min_raw'] == 4090 and sweep.row(50)['max_raw'] == 50
+
+
+def test_p2_distinguishes_stationary_frames_and_motion_explained_by_time_skew():
+    from robot_learning_workbench.robot import p2_video as video
+    q = np.zeros((4,6))
+    q[2:,0] = .10
+    rows = [dict(position_ns=i*100_000_000,camera_ns=i*100_000_000-20_000_000) for i in range(4)]
+    rgb = {i:np.zeros((32,32,3),np.uint8) for i in range(4)}
+    rgb[1][:16] = 255
+    def projection(x):
+        return np.array([[120+200*x[0],50.]]*6)
+    quality = video._sampling_quality(rows,q,rgb,projection)
+    assert quality[1]['stationary'] and not quality[2]['stationary']
+    assert quality[2]['timing_px']==pytest.approx(4.)
+    assert quality[2]['skew_ms']==20. and quality[1]['sharpness']>quality[2]['sharpness']
+    assert not video._improves(dict(fit_before=10,fit_after=6,test_before=8,test_after=5,timing_px=4.))
+
+
+def test_p2_video_fit_withholds_later_frames_and_measures_real_pixel_edges():
+    from robot_learning_workbench.robot import p2_video as video
+    class Renderer:
+        joint_limits = np.array([[-2.,2.]]*6)
+        def render(self,pose):
+            rgb = np.zeros((120,160,3),dtype=np.uint8)
+            x = round(30+pose[0]*100)
+            rgb[10:100,x:x+27] = 218
+            return {'images':{'side':rgb}}
+    rows = [dict(frame=i,sequence=i+1,camera_ns=i,position_ns=i+1,q=[i*.03]+[0.]*5) for i in range(24)]
+    fit,holdout = video._samples(rows)
+    assert max(fit)<min(holdout)
+    q = np.array([r['q'] for r in rows])
+    before = {i:Renderer().render(row)['images']['side'] for i,row in enumerate(q)}
+    real = {i:Renderer().render(row+np.array([.06]+[0]*5))['images']['side'] for i,row in enumerate(q)}
+    best,images,scores = video._fit(Renderer(),q,q*0,real,before,fit,holdout,[.06,0,0,0,0])
+    assert best[0]==.06 and set(images)==set(holdout) and video._improves(scores)
+    assert not video._improves({**scores,'test_after':scores['test_before']})
+    rows[-1]['position_ns']+=60_000_000
+    with pytest.raises(ValueError,match='시간'):
+        video._samples(rows)
+
+
+def test_p2_recording_excludes_teleoperation_and_preexisting_correction(tmp_path):
+    from robot_learning_workbench.recipe import read_recipe, RecipeError
+    file = tmp_path/'p2.yaml'
+    inputs = {k:k for k in ('project','scene','configuration','device_profile','calibration_profile',
+                             'engine_config','robot_model','camera_config')}
+    data = dict(schema_version=1,stage='paired_session',engine='mujoco',inputs=inputs,
+                execution={'device_source':'hardware'},output={'directory':'out'})
+    write(file,data)
+    assert read_recipe(file).spec.stage=='paired_session'
+    for extra in ({'leader_device_profile':'leader','leader_calibration_profile':'lp'},
+                  {'device_effective_calibration':'existing.json'}):
+        write(file,{**data,'inputs':{**inputs,**extra}})
+        with pytest.raises(RecipeError,match='Sim / Real 오차 보정'):
+            read_recipe(file)
+
+
+def test_p2_astra_only_and_joint_pixel_fit_ignore_occlusion(monkeypatch,tmp_path):
+    from contextlib import nullcontext
+    from real2sim_builder import codex_cli
+    from robot_learning_workbench.robot import p2_video as video
+    rows = [dict(model='generic',inputModalities=['image']),
+            dict(model='astra-text',inputModalities=['text']),
+            dict(model='demo-vision',displayName='Astra demo',inputModalities=['image'],
+                 supportedReasoningEfforts=[dict(reasoningEffort='high')])]
+    monkeypatch.setattr(codex_cli,'snapshot',lambda:dict(logged_in=True,models=rows))
+    monkeypatch.setattr(codex_cli,'executable',lambda:'fake')
+    monkeypatch.setattr(codex_cli,'auth_lock',nullcontext)
+    monkeypatch.setattr(codex_cli,'sandbox_args',lambda *a,**kw:[])
+    assert codex_cli.image_supported('demo-vision',rows)
+    assert not codex_cli.image_supported('astra-text',rows)
+    fit = list(range(6))
+    q = np.array([[i*.1,0,0,0,0,0] for i in fit])
+    def project(pose):
+        return np.array([[60+60*j+100*pose[0],100+j*25+100*pose[1]] for j in range(6)])
+    marks = {i:project(q[i]).tolist() for i in fit}
+    detected = [(project(row+np.array([.05,-.03,0,0,0,0]))/[.64,.48]).tolist() for row in q]
+    detected[0] = [None]*6
+    calls = []
+    def fake(cmd,*a):
+        calls.append(cmd[cmd.index('--model')+1])
+        Path(cmd[cmd.index('--output-last-message')+1]).write_text(
+            json.dumps(dict(usable=True,reason='fixture',proposal='check',alignment='consistent',
+                            frames=[dict(frame=i,joints=row,confidence=[1.]*6) for i,row in enumerate(detected)])))
+        if calls[-1]=='demo-vision':
+            assert 'model_reasoning_effort="high"' in cmd
+        assert cmd.count('--image')==1 and '--ephemeral' in cmd
+    monkeypatch.setattr(codex_cli,'execute',fake)
+    sheet = tmp_path/'fit.png'
+    sheet.write_bytes(b'demo')
+    with pytest.raises(ValueError,match='Astra'):
+        video._codex(sheet,'astra-text',authorized_sha256=video.file_sha256(sheet),fit=fit)
+    with pytest.raises(ValueError,match='Astra'):
+        video._codex(sheet,'missing',authorized_sha256=video.file_sha256(sheet),fit=fit)
+    result = video._codex(sheet,'demo-vision',authorized_sha256=video.file_sha256(sheet),fit=fit,effort='high')
+    assert calls==['demo-vision']
+    video._codex(sheet,'generic',authorized_sha256=video.file_sha256(sheet),fit=fit)
+    assert calls==['demo-vision','generic']  # Explicit choice, never an automatic fallback.
+    obs = video._observations(result['joints'],marks,fit)
+    assert list(obs)==[1,2,3,4,5]
+    offset = video._proposal(project,q,obs)
+    assert np.allclose(offset,[.05,-.03,0,0,0],atol=.001)
+    report = video._joint_report(project,q,q*0,obs,np.r_[offset,np.zeros(5)])
+    assert len(report)==30 and all(row['after']<row['before'] for row in report)
+    scores = dict(fit_before=2.,fit_after=1.,test_before=2.,test_after=1.,joint_before=1.,joint_after=2.)
+    assert not video._improves(scores)
+
+
+@pytest.mark.parametrize('direction',[1,-1])
+def test_degree_gripper_uses_known_poses_independent_of_sdk_endpoints(direction):
+    from robot_learning_workbench.robot.sdk_calibration import _gripper_joint
+    from scene_contract.so101 import joint_angle
+    zero=dict(joint='gripper', raw=2047, angle_rad=0., split='train', calibration_hash='fixture')
+    rows=[dict(raw=2047+direction*600,angle_rad=math.radians(48),split='train'),
+          dict(raw=2047+direction*300,angle_rad=math.radians(24),split='validation')]
+    for low,high in [(1300,2700),(1100,3100)]:
+        motor=dict(mode='RANGE_0_100',calibration_hash='fixture',apply_drive_mode=False,
+                   resolution=4096,calibration=dict(range_min=low,range_max=high,drive_mode=0))
+        grip=_gripper_joint(zero,rows,motor,[-.1,1.6])
+        assert joint_angle(grip,2047)==0.
+        assert math.degrees(joint_angle(grip,2047+direction*250))==pytest.approx(20)
+        with pytest.raises(ValueError):
+            _gripper_joint(zero,[rows[0],dict(rows[1],angle_rad=math.radians(36))],motor,[-.1,1.6])
+        with pytest.raises(ValueError):
+            _gripper_joint(zero,[],motor,[-.1,1.6])
+
+
+def test_p2_distinct_packets_require_increasing_camera_times():
+    from robot_learning_workbench.robot import p2_video as video
+    rows = [dict(frame=i,sequence=i+1,camera_ns=i,position_ns=i+1,q=[i*.03]+[0.]*5) for i in range(24)]
+    rows[3]['camera_ns'] = rows[2]['camera_ns']
+    with pytest.raises(ValueError, match='시간'):
+        video._samples(rows)
+
+
+@pytest.mark.parametrize('point', [[True, 120], [1000, 120], [120, 1000]])
+def test_p2_rejects_invalid_normalized_coordinates(point):
+    from robot_learning_workbench.robot import p2_video as video
+    with pytest.raises(ValueError, match='Astra'):
+        video._observations([[point]+[None]*5], {0:[[600.,100.]]*6}, [0])
+
+
+def test_p2_rejects_corrected_projection_outside_frame():
+    from robot_learning_workbench.robot import p2_video as video
+    def project(q):
+        return np.array([[639.+100*q[0], 80.]])
+    q = np.zeros((1,6))
+    with pytest.raises(ValueError, match='카메라'):
+        video._joint_report(project, q, q, {0:{0:np.array([639.,80.])}}, np.r_[.02,np.zeros(9)])
+
+
+def test_p2_rejects_mismatched_video_grid(tmp_path):
+    import av
+    from robot_learning_workbench.robot import p2_video as video
+    path = tmp_path/'side.mp4'
+    with av.open(str(path), 'w') as out:
+        stream = out.add_stream('mpeg4', rate=10)
+        stream.width,stream.height = 320,240
+        frame = av.VideoFrame.from_ndarray(np.zeros((240,320,3),np.uint8), format='rgb24')
+        for packet in (*stream.encode(frame), *stream.encode()):
+            out.mux(packet)
+    with pytest.raises(ValueError, match='640'):
+        video._decode(path, [0], 1)
+
+
+def test_p2_observability_holds_unseen_and_coupled_joints():
+    from robot_learning_workbench.robot import p2_video as video
+    q = np.zeros((6,6))
+    def projection(pose):
+        return np.tile([100*pose[0], 100*(pose[1]+pose[2])],(6,1))
+    observations = {i:{j:np.zeros(2) for j in range(6)} for i in range(6)}
+    assert video._observable(projection,q,observations).tolist() == [True,False,False,False,False]
+
+
+def test_p2_camera_grid_is_not_a_joint_offset():
+    from robot_learning_workbench.robot import p2_video as video
+    settings = dict(width=640,height=480,fps=30)
+    grid = dict(resolution=[640,480],K=np.eye(3).tolist(),distortion=[0.]*5)
+    video._check_camera(settings,grid)
+    for change in ({'width':1280},{'distortion':[.1]*5},{'K':(2*np.eye(3)).tolist()}):
+        with pytest.raises(ValueError,match='카메라'):
+            video._check_camera({**settings,**change},grid)
+
+
+def test_p2_preview_must_match_authorized_sheet(tmp_path,monkeypatch):
+    from robot_learning_workbench.robot import p2_video as video
+    from robot_learning_workbench.data.native import file_sha256
+    from real2sim_builder import codex_cli
+    monkeypatch.setattr(codex_cli,'execute',lambda *a:pytest.fail('no external call'))
+    sheet = tmp_path/'fit.png'
+    sheet.write_bytes(b'approved')
+    approved = file_sha256(sheet)
+    sheet.write_bytes(b'replaced')
+    with pytest.raises(ValueError,match='전송'):
+        video._codex(sheet,'astra',authorized_sha256=approved)
+
+
+def test_calibration_revision_owns_its_camera_snapshot(tmp_path, monkeypatch):
+    from robot_learning_workbench.robot.registration import configure_selected
+    from scene_contract.calibration_set import read_set
+
+    config = measured_pair(tmp_path, monkeypatch)
+    expected = read_set(config)
+    draft = tmp_path/'devices/pair/capture.yaml'
+    configure_selected(tmp_path, 'pair', dict(robot='so101', side='side-edited', wrist='wrist',
+                       follower=dict(path='/fake', serial='F'), leader=dict(path='/leader', serial='L')),
+                       existing=draft)
+    assert read(read(draft)['inputs']['camera_config'])['cameras']['side']['index_or_path']=='side-edited'
+    assert read_set(config)==expected
+    snapshot = (config.parent/read(config)['inputs']['camera_config']).resolve()
+    assert snapshot.parent == Path(expected['path']).parent
+    assert read(snapshot)['cameras']['side']['index_or_path']=='side'
+    snapshot.write_bytes(b'{}')
+    with pytest.raises(ValueError, match='지문 불일치'):
+        read_set(config)
+
+
+@pytest.mark.parametrize('replacement', [False, True])
+def test_calibration_sync_failure_withdraws_only_owned_configuration(tmp_path, monkeypatch, replacement):
+    import scene_contract.atomic as atomic
+    from robot_learning_workbench.robot.registration import publish_calibration
+
+    config = measured_pair(tmp_path, monkeypatch)
+    target = tmp_path/'devices/retry/capture.yaml'
+    target.parent.mkdir()
+    sync = atomic.sync_directory
+
+    def fail_after_link(directory):
+        if directory == target.parent and target.is_file():
+            if replacement:
+                target.unlink()
+                target.write_bytes(b'other writer')
+            raise OSError('injected directory sync failure')
+        sync(directory)
+
+    monkeypatch.setattr(atomic, 'sync_directory', fail_after_link)
+    with pytest.raises(OSError, match='injected directory sync failure'):
+        publish_calibration(tmp_path, config, target, read(config))
+    if replacement:
+        assert target.read_bytes()==b'other writer'
+    else:
+        assert not target.exists()
+    assert not list(target.parent.glob('.*.yaml'))
+
+
+def test_fresh_leader_pins_measured_model_instead_of_legacy_source(tmp_path, monkeypatch):
+    from robot_learning_workbench import scene_preparation
+    from robot_learning_workbench.robot import registration
+    from scene_contract.calibration_set import read_set
+
+    original = tmp_path/'legacy.urdf'
+    original.write_text('<robot name="earlier"/>')
+    configure = registration.configure_selected
+
+    def legacy_configuration(*args, **kwargs):
+        path = configure(*args, **kwargs)
+        settings = read(path)
+        settings['inputs']['source_robot_model'] = str(original)
+        write(path, settings)
+        return path
+
+    monkeypatch.setattr(registration, 'configure_selected', legacy_configuration)
+    config = measured_pair(tmp_path, monkeypatch)
+    assert read(tmp_path/'devices/pair/capture.yaml')['inputs']['source_robot_model'] == str(original)
+    monkeypatch.setattr(scene_preparation, 'registered_scene', lambda *a, **kw: (None, {}))
+    project = Project.create(tmp_path/'scenes', 'leader-source')
+    registration.bind_configuration(project.root, config, tmp_path)
+    inputs = scene_preparation.source_inputs(project, 'mujoco')['inputs']
+    profile = read_set(config)['roles']['leader']['profile']
+    assert file_sha256(inputs['source_robot_model']) == profile['urdf_sha256']
+    original.unlink()
+    assert registration.validate_device_configuration(tmp_path, config) == config
+
+
+def test_worker_measurement_reselect_rezero_freeze_and_partial_keep(monkeypatch):
+    from dataclasses import dataclass
+    from types import SimpleNamespace
+    from robot_learning_workbench.robot import sdk_calibration as sdk
+
+    @dataclass
+    class Record:
+        homing_offset: int = 0
+        range_min: int = 800
+        range_max: int = 3300
+
+    a,b,c = JOINTS[:3]
+    entry = dict(anchor_raw=2047,rad_per_count=math.tau/4095,motor=dict(
+                 resolution=4096,calibration=dict(range_min=800,range_max=3300)))
+    baseline = dict.fromkeys(JOINTS,entry)
+    before = {n:Record() for n in JOINTS}
+    live = dict.fromkeys(JOINTS,2047)
+
+    def sync_read(key, normalize):
+        assert not normalize
+        return dict(live) if key=='Present_Position' else dict.fromkeys(JOINTS,0)
+    bus = SimpleNamespace(motors={n:SimpleNamespace(model='sts3215') for n in JOINTS},
+                          sync_read=sync_read,model_resolution_table={'sts3215':4096})
+    def drive():
+        yield dict(action='zero',joint=a)
+        live[a] = 1400
+        live[b] = 1300
+        yield None
+        yield dict(action='save',joint=a)  # insufficient measurements
+        live[a] = 2047
+        yield None
+        yield dict(action='zero',joint=a)
+        for name in (a,b,c):
+            if name!=a:
+                live[name] = 2047
+                yield None
+                yield dict(action='zero',joint=name)
+            for value in (2400,1500,2001):
+                live[name] = value
+                yield None
+            yield dict(action='save',joint=name)
+            live[name] = 2500
+        yield dict(action='select',selected=[a,c])
+        yield dict(action='finish')
+
+    commands = drive()
+    snapshots = []
+    def poll(text,**details):
+        snapshots.append(details['rows'])
+        if not details.get('notify_only'):
+            command = next(commands)
+            if command:
+                return json.dumps(command)
+
+    monkeypatch.setattr(sdk.time,'sleep',lambda duration:None)
+    replies = []
+    saved,evidence,_ = sdk._measure(bus,before,baseline,{a,b,c},[-1,1],poll,
+                                   lambda reason=None:replies.append(reason))
+    assert len([r for r in replies if r])==1
+    assert set(saved)==set(evidence)=={a,c}
+    for name in saved:
+        assert evidence[name]['min_raw']==1500 and evidence[name]['max_raw']==2400
+        assert snapshots[-1][name]['current_raw']==2500 and snapshots[-1][name]['saved']
+    assert not snapshots[-1][b]['selected'] and snapshots[-1][b]['min_raw']==800
+    assert not any('zero_raw' in row[b] for row in snapshots if row[b]['current_raw']==1300)
+
+
+def test_measurement_stale_read_and_cleanup_preserve_first_error(monkeypatch):
+    from types import SimpleNamespace
+    from robot_learning_workbench.robot import sdk_calibration as sdk
+    stamps = iter([10,200_000_011])
+    monkeypatch.setattr(sdk.time,'monotonic_ns',lambda:next(stamps))
+    bus = SimpleNamespace(sync_read=lambda *a,**kw:dict.fromkeys(JOINTS,0))
+    with pytest.raises(ValueError,match='200ms') as err:
+        try:
+            sdk._measure(bus,{}, {},set(JOINTS),[-1,1],None,None)
+        finally:
+            with sdk._cleanup():
+                raise RuntimeError('disconnect')
+    assert 'disconnect' in err.value.__notes__[0]
+
+
+@pytest.mark.parametrize('disconnected', [True, False])
+def test_register_write_failure_retains_primary_error_and_lock_failure(disconnected):
+    from robot_learning_workbench.robot import sdk_calibration as sdk
+
+    class Bus:
+        writes = []
+
+        def sync_read(self, *args, **kwargs):
+            return dict.fromkeys(JOINTS, 0)
+
+        def write(self, register, axis, value, **kwargs):
+            self.writes.append((register, axis, value))
+            raise OSError('cannot restore lock')
+
+        def write_calibration(self, rows):
+            raise ValueError('original EEPROM failure')
+
+    def verify():
+        if disconnected:
+            raise OSError('ownership lost')
+
+    bus = Bus()
+    axis = JOINTS[0]
+    locks = {**dict.fromkeys(JOINTS, 0), axis:1}
+    with pytest.raises(ValueError, match='original EEPROM failure') as error:
+        sdk._write_registers(bus, {axis: object()}, locks, (axis,), verify)
+    assert ('ownership lost' if disconnected else 'cannot restore lock') in error.value.__notes__[0]
+    assert bus.writes == ([] if disconnected else [('Lock', axis, 1)])
+    with pytest.raises(OSError, match='ownership lost|cannot restore lock'):
+        sdk._write_registers(bus, {}, locks, (axis,), verify)
+
+
+def test_measurement_worker_acknowledges_applied_actions_and_rejects_stale_prompts(tmp_path, monkeypatch):
+    import sys
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from robot_learning_workbench import recipe
+    from robot_learning_workbench.robot import registration, sdk_calibration as sdk, offline
+
+    source = tmp_path/'devices'/'test'/'capture.yaml'
+    source.parent.mkdir(parents=True)
+    plan = SimpleNamespace(resolved_inputs={'configuration':{'path':str(source)}},
+                           output_path=tmp_path/'result',effective_settings={'execution':{}})
+    spec = dict(role='follower',usb_identity={'serial':'fixture'},sdk={'id':'mock'})
+    monkeypatch.setattr(recipe,'verify_prepared_inputs',lambda _:None)
+    monkeypatch.setattr(sdk,'validate',lambda _:spec)
+    monkeypatch.setattr(registration,'resolve_serial',lambda _:'memory')
+    monkeypatch.setattr(offline,'sdk_configuration',lambda _:SimpleNamespace(port='memory'))
+    monkeypatch.setattr(sdk,'serial_lease',lambda _:nullcontext())
+    monkeypatch.setitem(sys.modules,'lerobot.robots.so101_follower.so101_follower',
+                        SimpleNamespace(SO101Follower=lambda _: SimpleNamespace(bus=object())))
+    prompts, acknowledgements, batch = [], [], []
+    def events(event):
+        payload = event['payload']
+        if event['kind']=='command_ack':
+            acknowledgements.append((payload['command_id'],payload['status']))
+        elif 'calibration_prompt' in payload['progress']:
+            prompts.append(payload['progress']['calibration_prompt']['id'])
+    def command(key,identity):
+        return dict(kind='calibration_response',command_id=key,payload=dict(prompt_id=identity,response='ok'))
+    def commands():
+        queued = batch[:]
+        batch.clear()
+        return queued
+    def measure(plan,bus,spec,root,source,prompt,poll,*,checkpoint,reply):
+        poll('live',step='measure',notify_only=True)
+        batch.extend([command('wrong','stale'),command('first',prompts[-1]),command('double',prompts[-1])])
+        assert poll('live',step='measure')=='ok'
+        assert acknowledgements==[('wrong','rejected'),('double','rejected')]
+        reply('양쪽 범위 미측정')
+        assert acknowledgements[-1]==('first','rejected')
+        batch.append(command('late',prompts[-1]))
+        assert poll('live',step='measure') is None
+        assert acknowledgements[-1]==('late','rejected') and len(set(prompts))==2
+        batch.append(command('retry',prompts[-1]))
+        assert poll('live',step='measure')=='ok'
+        reply()
+        assert acknowledgements[-1]==('retry','completed')
+        Path(spec['calibration_path']).write_text('{}')
+        return {}
+    monkeypatch.setattr(sdk,'_fresh',measure)
+    sdk.run(plan,events=events,commands=commands)

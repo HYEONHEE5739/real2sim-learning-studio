@@ -234,6 +234,70 @@ assert page.project['name'] == 'Next project' and page.settings.saved_recipe == 
 page.close()
 ''', tmp_path)
 
+def test_joint_save_preserves_project_selection_until_explicit_binding(tmp_path, monkeypatch):
+    from test_calibration_contract import measured_pair
+
+    measured_pair(tmp_path, monkeypatch)
+    qt('''
+from pathlib import Path
+import sys
+from PyQt6.QtWidgets import QApplication
+from robot_learning_workbench.robot.registration import bound_configuration
+from robot_learning_workbench.ui.app import Window
+from robot_learning_workbench.ui.jobs import BackendJob
+app=QApplication([])
+root=Path(sys.argv[1])
+BackendJob.start=lambda *a,**k:None
+w=Window('/no/worker',root/'modules',root)
+capture=w.sessions['capture']
+project=root/'scenes/demo'
+previous=bound_configuration(project,root)
+new=root/'devices/repeat/capture.yaml'
+capture.project=dict(project=str(project),configuration_path=str(previous))
+capture.settings.load_recipe(previous)
+saved=dict(source_configuration_path=str(previous),configuration_path=str(new))
+w.sessions['precision'].profile_saved.emit(saved)
+assert capture.settings.saved_recipe==previous
+assert capture.project['configuration_path']==str(previous)
+assert '프로젝트' in w.statusBar().currentMessage()
+w.sessions['precision'].bound(dict(ok=True,result=dict(project=str(project),path=str(new))))
+assert capture.settings.saved_recipe==new and capture.project['configuration_path']==str(new)
+assert new.parent.name in capture.device_state.text()
+capture.project=None
+capture.settings.load_recipe(previous)
+w.sessions['precision'].profile_saved.emit(saved)
+assert capture.settings.saved_recipe==new
+w.close()
+''', tmp_path)
+
+
+def test_advanced_save_preserves_published_calibration_binding_and_legacy_copy(tmp_path, monkeypatch):
+    from test_calibration_contract import measured_pair
+
+    measured_pair(tmp_path, monkeypatch)
+    qt('''
+from pathlib import Path
+import sys
+from PyQt6.QtWidgets import QApplication
+from robot_learning_workbench.ui.device_setup import DeviceSetup
+app=QApplication([])
+root=Path(sys.argv[1])
+setup=DeviceSetup(root,'/no/worker','modules')
+requests=[]
+setup.request=lambda op,**args:requests.append((op,args))
+sealed=root/'devices/repeat/capture.yaml'
+setup.load_recipe(sealed)
+setup.save_advanced()
+assert not requests and '보정본' in setup.status.text()
+assert setup.saved_recipe==sealed and setup.recipe()['inputs']['calibration_profile']
+setup.load_recipe(root/'devices/pair/capture.yaml')
+setup.save_advanced()
+assert len(requests)==1 and requests[0][0]=='session_device_save'
+assert requests[0][1]['recipe']==setup.advanced.data()
+setup.close()
+''', tmp_path)
+
+
 def test_device_and_precision_selectors_isolate_removed_or_broken_inputs(tmp_path):
     from shutil import rmtree
     from real2sim_builder.files import read, write
@@ -304,57 +368,51 @@ p.client.running=False;w.close();app.processEvents()
 
 # Precision ui
 
-def test_precision_tab_records_calculates_and_saves_without_separate_activation(tmp_path):
+def test_calibration_has_no_reference_editor_or_implicit_workspace_writes(tmp_path):
+    qt('''
+from pathlib import Path
+import sys
+from PyQt6.QtWidgets import QApplication,QPushButton
+from robot_learning_workbench.ui.precision_page import PrecisionPage
+app=QApplication([])
+root=Path(sys.argv[1])
+p=PrecisionPage('/unused',root/'modules',root)
+p.refresh()
+assert not any(hasattr(p,k) for k in ('references','save_as_button','legacy_toggle','profile_file'))
+assert not any('기준점' in b.text() for b in p.findChildren(QPushButton))
+assert not any(root.glob('**/*.sqlite3')) and not (root/'calibration').exists()
+assert not p.fresh.isEnabled() and len(p.checks)==6
+p.close()
+''',tmp_path)
+
+
+def test_calibration_error_retains_first_failure_and_log(tmp_path):
     qt('''
 from pathlib import Path
 import sys
 from PyQt6.QtWidgets import QApplication
-from robot_learning_workbench.ui.app import Window
-from robot_learning_workbench.ui.precision_page import PrecisionPage
-app=QApplication([]);w=Window('/no/worker',Path(sys.argv[1])/'modules',Path(sys.argv[1])/'workspace');p=w.sessions['precision'];assert isinstance(p,PrecisionPage)
-assert w.tabs.widget(3)is p and 'precision_calibration'not in w.workflows
-p.client.running=True;sent=[]
-def send(kind,payload=None):
-    sent.append((kind,payload));return str(len(sent))
-p.client.send=send;p.latest={'torque':0};p.buttons()
-p.angle.setValue(0);p.record.click();assert sent[-1]==('precision_record',{'joint':'shoulder_pan','angle_rad':0.})
-p.pending.clear()
-reference={'reference_id':'one','raw':1500,'angle_rad':0,'split':'train','before_model_rad':0.1}
-projection={'kind':'precision_record','result':{},'joint':'shoulder_pan','candidate':{'status':'CALIBRATED_MANUAL','errors_rad':[.001]},'references':[reference]}
-p.update_progress({'precision_result':projection});assert p.references.rowCount()==1 and p.save_as_button.isEnabled()
-p.joint.setCurrentIndex(2);assert p.references.rowCount()==0
-p.pending.clear();p.joint.setCurrentIndex(0);p.pending.clear();assert p.references.item(0,5).text()!='—'
-received=[];p.profile_saved.connect(received.append)
-saved={'path':'/saved/profile.json','sha256':'a'*64,'configuration_path':'/new/config.yaml','source_configuration_path':'/old/config.yaml'}
-p.update_progress({'precision_result':{**projection,'kind':'precision_save','result':saved}})
-assert received==[saved]and p.profile_file.text()=='/saved/profile.json'
-p.client.running=False;w.close();app.processEvents()
-''',tmp_path)
-
-def test_precision_connections_do_not_create_workspace_session_recipes(tmp_path):
-    qt('''
-import sys, yaml
-from pathlib import Path
-from PyQt6.QtWidgets import QApplication
 from robot_learning_workbench.ui.precision_page import PrecisionPage
 app=QApplication([])
-root=Path(sys.argv[1])
-cfg=root/'capture.yaml'
-cfg.write_text(yaml.safe_dump({'inputs': {'device_profile':'follower.json','robot_model':'robot.urdf'},
-                              'execution': {'device_source':'memory'}}))
-p=PrecisionPage('/unused',root/'modules',root)
-p.configuration.addItem('fixture',str(cfg))
-p.model.setText(str(root/'robot.urdf'))
-paths=[]
-p.client.connect_session=paths.append
-p.connect_session()
-p.connect_session()
-assert len(paths)==2 and paths[0]!=paths[1]
-for path in paths:
- data=yaml.safe_load(path.read_text())
- assert data['stage']=='precision_session' and not path.is_relative_to(root)
- assert not Path(data['output']['directory']).is_relative_to(root)
-assert not (root/'calibration').exists()
+p=PrecisionPage('/unused','modules',Path(sys.argv[1]))
+p.client.handle={'run_id':'expected','run_dir':'/logs/worker'}
+p.prompt={'step':'measure','active':'shoulder_pan'}
+p.update_progress({'calibration_notice':'encoder fault'})
+p.ended('failed')
+p.error('worker process exited with 1')
+for text in ('encoder fault','shoulder_pan','measure','Follower','/logs/worker'):
+ assert text in p.state.text()
+p.failure=''
+p.client.running=True
+p.client.send=lambda *args:'reply'
+p.selected={'elbow_flex'}
+p.prompt={'step':'apply','id':'current'}
+p.send(p.prompt,'APPLY')
+assert p.prompt is None
+p.client.running=False
+p.update_progress({'calibration_notice':'EEPROM fault'})
+p.ended('failed')
+for text in ('EEPROM fault','elbow_flex','승인','/logs/worker'):
+ assert text in p.state.text(),p.state.text()
 p.close()
 ''',tmp_path)
 
@@ -366,12 +424,18 @@ from PyQt6.QtWidgets import QApplication
 from robot_learning_workbench.ui.real_sim_page import RealSimPage
 app=QApplication([]);root=Path(sys.argv[1]);p=RealSimPage('/no/worker','modules',root);calls=[];p.job.start=lambda op,**args:calls.append((op,args))
 row={'name':'Authored','revision':'r1','project_id':'project-one','scene_id':'scene-one','project':str(root/'scenes/one'),'scene':str(root/'scenes/one/exports/r1/scene.json'),'engines':['mujoco']}
+scene=Path(row['scene'])
+scene.parent.mkdir(parents=True)
+scene.write_text('{}')
 p.loaded({'ok':True,'result':{'scenes':[row]}});assert p.scene_combo.currentData()['revision']=='r1'
 assert not p.engine.model().item(1).isEnabled()and 'project-one'in p.scene_combo.currentText()
-(root/'scenes/one').mkdir(parents=True);(root/'scenes/one/project.yaml').write_text('owned')
+(root/'scenes/one/project.yaml').write_text('owned')
 p.refresh_scenes(force=True);assert calls[-1][0]=='session_execution_scenes'and not p.client.active()
 p.client.running=True;n=len(calls);p.refresh_scenes(force=True);assert len(calls)==n
 p.client.running=False;p.template={'ready':True};p.project={'project':'old'};p.loaded({'ok':True,'result':{'scenes':[]}});p.buttons();assert p.template is None and p.project is None and not p.connect_button.isEnabled()
+scene.unlink()
+p.loaded({'ok':True,'result':{'scenes':[row]}})
+assert p.scene_combo.count()==0 and not p.connect_button.isEnabled()
 p.stop_timers();p.close()
 ''',tmp_path)
 
@@ -412,7 +476,7 @@ p.client.running=False;w.close();app.processEvents()
 # Ui restoration
 
 def ui_restoration_qt(script,tmp_path):
-    result=subprocess.run([UI,'-B','-c',script,str(tmp_path)],env=dict(os.environ,QT_QPA_PLATFORM='offscreen'),capture_output=True,text=True)
+    result=subprocess.run([UI,'-B','-c',script,str(tmp_path)],env=dict(os.environ,QT_QPA_PLATFORM='offscreen'),capture_output=True,text=True,timeout=40)
     assert result.returncode==0,result.stdout+result.stderr
 
 def test_dedicated_hardware_tabs_preserve_precision_and_require_explicit_motion_approval(tmp_path):
@@ -426,7 +490,8 @@ c=w.sessions['capture'];r=w.sessions['real_sim'];p=w.sessions['precision']
 assert hasattr(c,'snapshot_table')and hasattr(c,'client')
 assert set(r.previews)=={'side','wrist','sim_side','sim_wrist'}
 assert not c.connect_button.isEnabled()and not hasattr(c,'start_teleop_button')and not hasattr(r,'start_teleop_button')
-assert p.references.columnCount()==6 and not p.record.isEnabled()and not p.save_as_button.isEnabled()
+assert p.tabs.count()==2 and p.tabs.tabText(0)=='관절 보정' and p.tabs.tabText(1)=='Sim / Real 오차 보정'
+assert len(p.zero)==6 and not any(b.isEnabled() for b in p.zero.values()) and not p.finish.isEnabled()
 for page in (w.workflows['real_evaluation'],):
     assert not any(b.isEnabled() and any(word in b.text()for word in ('힘 풀기','Home','Start Teleop','Torque Enable'))for b in page.findChildren(QPushButton))
 assert w.navigation.item(w.page_rows['Data Curation']).isHidden()
@@ -436,3 +501,181 @@ w.curation_dialog.close();w.close();app.processEvents()
 
 # Names used by fixtures imported from the original sections.
 qt = ui_restoration_qt
+
+
+def test_precision_fresh_zero_and_p2_share_tab_without_teleop(tmp_path):
+    qt('''
+from pathlib import Path
+import sys,yaml,json
+from PyQt6.QtWidgets import QApplication,QMessageBox,QInputDialog
+from robot_learning_workbench.ui.precision_page import PrecisionPage
+app=QApplication([])
+root=Path(sys.argv[1])
+cfg=root/'devices'/'new'/'capture.yaml'
+cfg.parent.mkdir(parents=True)
+cfg.write_text(yaml.safe_dump({'stage':'scene_capture','execution':{'device_source':'hardware'},
+ 'inputs':dict(device_profile='follower.json',leader_device_profile='leader.json',robot_model='arm.urdf',
+               calibration_profile='profile.json',camera_config='cameras.json')}))
+p=PrecisionPage(sys.executable,root/'modules',root)
+calls=[]
+p.client.connect_session=lambda path:calls.append(yaml.safe_load(Path(path).read_text()))
+QMessageBox.warning=lambda *a:QMessageBox.StandardButton.Yes
+p.role.setCurrentIndex(1)
+p.fresh.click()
+assert set(calls[-1]['inputs'])=={'configuration','device_profile','robot_model'}
+assert calls[-1]['inputs']['device_profile'].endswith('leader.json')
+assert calls[-1]['stage']=='sdk_calibration'
+p.client.running=True
+p.client.handle={'run_id':'test'}
+sent=[]
+p.client.send=lambda kind,payload:sent.append((kind,payload)) or str(len(sent))
+rows={name:dict(selected=True,current_raw=2000) for name in p.checks}
+def update(identity,active=None):
+ p.update_progress({'calibration_prompt':dict(id=identity,role='leader',step='measure',
+                   active=active,rows=rows,text='test',limits_deg=[0.,90.])})
+update('a')
+assert not p.tabs.isTabEnabled(1) and not p.select_all.isEnabled()
+p.zero['wrist_flex'].click()
+assert sent[-1][0]=='calibration_response' and sent[-1][1]['prompt_id']=='a'
+assert json.loads(sent[-1][1]['response'])=={'action':'zero','joint':'wrist_flex'}
+update('a')
+p.zero['wrist_flex'].click()
+assert len(sent)==1 and not p.save['wrist_flex'].isEnabled()
+p.received(dict(kind='command_ack',payload=dict(status='completed',command_id='1')))
+rows['wrist_flex'].update(current_rad=0.,zero_raw=2000,min_raw=2000,min_rad=0.,max_raw=2000,max_rad=0.)
+update('b','wrist_flex')
+assert p.values['wrist_flex']['zero'].text()=='2000' and p.gauge.row['max_raw']==2000
+p.save['wrist_flex'].click()
+assert json.loads(sent[-1][1]['response'])=={'action':'save','joint':'wrist_flex'}
+p.received(dict(kind='command_ack',payload=dict(status='rejected',command_id='2',reason='측정 부족')))
+assert '측정 부족' in p.state.text() and not p.finish.isEnabled()
+update('c','gripper')
+QInputDialog.getDouble=lambda *a:(37.25,True)
+p.train.click()
+assert json.loads(sent[-1][1]['response'])==dict(action='train',joint='gripper',degrees=37.25)
+p.client.running=False
+p.ended('cancelled')
+assert p.tabs.isTabEnabled(1) and len(calls)==1
+p.close()
+''',tmp_path)
+
+
+def test_precision_reopens_published_set_and_confirms_only_selected_axis(tmp_path, monkeypatch):
+    from test_calibration_contract import measured_pair
+    saved = measured_pair(tmp_path, monkeypatch)
+    assert saved.is_file()
+    qt('''
+from pathlib import Path
+import sys,json
+from PyQt6.QtWidgets import QApplication,QMessageBox,QInputDialog
+from robot_learning_workbench.ui.precision_page import PrecisionPage
+app=QApplication([])
+p=PrecisionPage(sys.executable,Path(sys.argv[1])/'modules',Path(sys.argv[1]))
+assert 'r003' in p.axis_version.text() and 'so101-' in p.axis_version.text()
+assert len(p.baseline)==6 and p.checks['gripper'].isEnabled()
+assert p.values['gripper']['zero'].text()=='2047' and '°' in p.values['gripper']['max'].text()
+active=p.correction.active
+existing=p.configuration.currentIndex()
+p.correction.active=lambda:True
+p.configuration.setCurrentIndex(-1)
+assert not p.baseline and not p.fresh.isEnabled()
+assert p.configuration.isEnabled() and p.role.isEnabled()
+p.correction.active=active
+p.configuration.setCurrentIndex(existing)
+assert p.fresh.isEnabled() and len(p.baseline)==6
+calls=[]
+p.client.connect_session=lambda path:calls.append(path)
+QMessageBox.warning=lambda *a:QMessageBox.StandardButton.Yes
+QMessageBox.question=lambda *a:QMessageBox.StandardButton.Ok
+p.select_all.click()
+assert not p.selected and not p.fresh.isEnabled()
+p.checks['elbow_flex'].click()
+p.row_headers['wrist_roll'].click()
+assert p.selected=={'elbow_flex'} and p.detail_joint=='wrist_roll'
+p.fresh.click()
+assert calls
+p.client.running=True
+p.client.handle={'run_id':'test'}
+sent=[]
+p.client.send=lambda kind,payload:sent.append((kind,payload)) or str(len(sent))
+p.client.cancel=lambda:sent.append('cancel')
+p.update_progress({'calibration_prompt':dict(id='start',role='follower',step='start',text='test')})
+app.processEvents()
+assert json.loads(sent[-1][1]['response'])['selected']==['elbow_flex']
+p.received(dict(kind='command_ack',payload=dict(status='completed',command_id='1')))
+rows={n:dict(row,selected=n=='elbow_flex',saved=n=='elbow_flex') for n,row in p.baseline.items()}
+p.update_progress({'calibration_prompt':dict(id='measure',role='follower',step='measure',partial=True,rows=rows,text='ready')})
+assert p.finish.isEnabled() and '저장됨' in p.states['elbow_flex'].text()
+QMessageBox.question=lambda *a:QMessageBox.StandardButton.Cancel
+p.checks['elbow_flex'].click()
+assert p.checks['elbow_flex'].isChecked() and len(sent)==1
+p.finish.click()
+assert json.loads(sent[-1][1]['response'])['action']=='finish'
+p.received(dict(kind='command_ack',payload=dict(status='completed',command_id='2')))
+QInputDialog.getText=lambda *a:('APPLY',False)
+p.update_progress({'calibration_prompt':dict(id='apply',role='follower',step='apply',text='APPLY',rows=rows)})
+app.processEvents()
+assert sent[-1]=='cancel' and len(sent)==3
+p.client.running=False
+p.ended('cancelled')
+assert 'r003' in p.axis_version.text()
+signals=[]
+p.profile_saved.connect(signals.append)
+p.bound(dict(ok=True,result=dict(project='/project',path='/devices/new/capture.yaml')))
+assert len(signals)==1 and signals[0]['configuration_path']=='/devices/new/capture.yaml'
+assert signals[0]['project']=='/project'
+assert not any(m in sys.modules for m in ('serial','lerobot','torch','mujoco'))
+p.close()
+''',tmp_path)
+
+
+def test_six_visible_rows_and_fixed_gauge_follow_verified_worker_samples(tmp_path, monkeypatch):
+    from test_calibration_contract import measured_pair
+    measured_pair(tmp_path,monkeypatch)
+    qt('''
+from pathlib import Path
+import math,sys
+from PyQt6.QtWidgets import QApplication
+from robot_learning_workbench.ui.app import Window
+from robot_learning_workbench.ui.jobs import BackendJob
+from robot_learning_workbench.robot.sdk_calibration import _Sweep
+app=QApplication([])
+root=Path(sys.argv[1])
+BackendJob.start=lambda *a,**k:None
+w=Window(sys.executable,root/'modules',root)
+p=w.sessions['precision']
+w.tabs.setCurrentWidget(p)
+w.show()
+app.processEvents()
+p.role.setCurrentIndex(0)
+p.client.handle={'run_id':'mock'}
+p.client.running=True
+p.inspect('elbow_flex')
+rows={name:dict(p.baseline[name],current_raw=2047,current_rad=0.,selected=i<4,saved=i<2)
+      for i,name in enumerate(p.checks)}
+rows['wrist_flex']=dict(current_raw=2053,selected=True,saved=False)
+sweep=_Sweep(2000,0,4096,math.tau/4095)
+samples=(2000,1033,988,2000,3024,1636,1636,2150)
+for i,raw in enumerate(samples):
+ if i and i<6:
+  sweep.observe(raw,i)
+ row=rows['elbow_flex']=dict(sweep.row(raw),selected=True,saved=i>=6,incomplete=sweep.incomplete(False))
+ p.update_progress({'calibration_prompt':dict(id=str(i),step='measure',role='follower',
+    text='엘보 관절 · 범위 저장 완료' if i>=6 else '영점 확정 · 무리 없이 양쪽 방향으로 이동하세요.',
+    active=None if i>=6 else 'elbow_flex',rows=rows,partial=True)})
+ assert p.gauge.row==row and p.gauges['elbow_flex'].row==row
+ if i>=5:
+  assert row['min_raw']==988 and row['max_raw']==3024
+ assert ('저장됨' in p.states['elbow_flex'].text())==(i>=6)
+ for width,height in ((1320,900),(1920,1080)):
+  w.resize(width,height)
+  app.processEvents()
+  scroll=p.tabs.widget(0)
+  assert not scroll.horizontalScrollBar().maximum() and not scroll.verticalScrollBar().maximum()
+  for button in [*p.zero.values(),*p.save.values(),p.finish]:
+   assert button.isVisible() and button.width()>=button.sizeHint().width()
+  assert w.grab().save(str(root/f'joint-{i}-{width}.png'))
+p.client.running=False
+w.close()
+app.processEvents()
+''',tmp_path)

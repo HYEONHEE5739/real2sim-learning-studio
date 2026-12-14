@@ -231,13 +231,14 @@ def _read_registered_scene_metadata(scene, record):
     manifest = scene.parent / 'manifest.json'
     if sha(manifest) != record['manifest_sha256']:
         raise ValueError('Registered Manifest hash changed')
-    scene_files = [row for row in read(manifest)['files'] if row['path'] == 'scene.json']
+    files = read(manifest)['files']
+    scene_files = [row for row in files if row['path'] == 'scene.json']
     if len(scene_files) != 1 or sha(scene) != scene_files[0]['sha256']:
         raise ValueError('Registered scene.json hash changed or is missing from Manifest')
     metadata = read(scene)
     if any(metadata[key] != record[key] for key in ('scene_id', 'revision')):
         raise ValueError('Registered Scene identity changed')
-    return metadata
+    return metadata, files
 
 
 def _catalog_engine_profiles(project, record, engines, mode):
@@ -302,7 +303,7 @@ def execution_scenes(workspace, *, mode='pose', project_path=None):
 
             valid = True
             try:
-                metadata = _read_registered_scene_metadata(scene, record)
+                metadata, _ = _read_registered_scene_metadata(scene, record)
                 profiles, reason = _catalog_engine_profiles(project, record, metadata['engines'], mode)
             except FileNotFoundError:
                 continue
@@ -318,6 +319,13 @@ def execution_scenes(workspace, *, mode='pose', project_path=None):
                 'readiness': record.get('execution_readiness', {}),
                 'asset_integrity': 'CHECKED_AT_PREPARE',
             }
+            if valid and (ref := metadata.get('validation',{}).get('calibration_set')):
+                row['calibration_set'] = ref
+                try:
+                    row['calibration_inputs'] = evaluation_device_inputs(project, ref)
+                except (*CATALOG_ERRORS,RuntimeError) as exc:
+                    # Keep old revisions usable for independent, simulation-only work.
+                    row['calibration_error'] = str(exc)
             former = record.get('previous_path')
             if isinstance(former, str) and former:
                 row['previous_scene'] = str(project.root / former / 'scene.json')
@@ -325,7 +333,7 @@ def execution_scenes(workspace, *, mode='pose', project_path=None):
     return {'scenes': rows, 'catalog_ms': (time.monotonic_ns() - begin) / 1e6}
 
 
-def resolve_registered_pose(project, scene, engine):
+def resolve_registered_pose(project, scene, engine, *, with_calibration=False):
     """Bind a chosen package to its registered Pose profile before device setup."""
     from real2sim_builder.files import relocated_export_path
 
@@ -337,13 +345,17 @@ def resolve_registered_pose(project, scene, engine):
     if len(matches) != 1:
         raise ValueError('Choose a registered executable Scene Package')
     record = matches[0]
-    _read_registered_scene_metadata(scene, record)
+    metadata, files = _read_registered_scene_metadata(scene, record)
     engine_key = 'isaac' if engine == 'isaaclab' else engine
     settings_path = record.get('engine_profiles', {}).get(engine_key, {}).get('pose')
     if engine_key not in ('isaac', 'mujoco') or not settings_path:
         needs = record.get('execution_readiness', {}).get(engine_key, {}).get('needs', [])
         raise ValueError(f'Native Pose is unavailable for {engine_key}: ' +
                          '; '.join(needs or ['No registered Native Pose profile']))
+    if with_calibration:
+        from scene_contract.effective_calibration import FILENAME
+        profile = next((row['sha256'] for row in files if row['path'] == FILENAME), None)
+        return scene, settings_path, metadata.get('validation', {}).get('calibration_set'), profile
     return scene, settings_path
 
 
@@ -391,6 +403,19 @@ def registered_scene(project, revision=None, *, engine=None):
     return package, {'scene': str(scene), 'engine_config': str(settings)}
 
 
+def evaluation_device_inputs(project, ref):
+    """Catalog projection only. Prepare still checks all selected bytes."""
+    from .robot.registration import bound_configuration
+    cfg = bound_configuration(project.root, project.root.parent.parent)
+    if not cfg:
+        raise ValueError('프로젝트에 장치 보정본을 연결하세요.')
+    data = read(cfg)
+    if any(data.get('calibration_set',{}).get(k)!=ref[k] for k in ('sha256','revision','set_id')):
+        raise ValueError('프로젝트의 보정 버전과 다릅니다.')
+    return {key:str((cfg.parent/data['inputs'][key]).resolve())
+            for key in ('device_profile','calibration_profile','camera_config')}
+
+
 def source_inputs(path,engine,revision=None):
     """Resolve the registered Physics Package and the Project's Leader settings."""
     from .robot.registration import bound_configuration
@@ -399,7 +424,10 @@ def source_inputs(path,engine,revision=None):
     _, inputs = registered_scene(project, revision, engine=engine)
     workspace=project.root.parent.parent;configuration=bound_configuration(project.root,workspace)
     if configuration is None:raise ValueError('이 Scene에 장치 설정이 없습니다. Scene Prepare에서 Leader 장치 구성을 저장하세요.')
-    selected=read(configuration).get('inputs',{})
+    config = read(configuration)
+    selected = config.get('inputs',{})
+    if config.get('calibration_set') and not selected.get('leader_calibration_profile'):
+        raise ValueError('Source 입력에는 Leader 관절 보정이 필요합니다.')
     device=selected.get('leader_device_profile')
     if not device:raise ValueError('이 Scene의 장치 설정에 Leader가 없습니다.')
     leader=(configuration.parent/device).resolve()
@@ -407,7 +435,7 @@ def source_inputs(path,engine,revision=None):
     inputs['device_profile'] = str(leader)
     if profile := selected.get('leader_calibration_profile'):
         inputs['leader_calibration_profile']=str((configuration.parent/profile).resolve())
-        if source := selected.get('source_robot_model'):
+        if source := selected.get('source_robot_model') or (config.get('calibration_set') and selected.get('robot_model')):
             inputs['source_robot_model']=str((configuration.parent/source).resolve())
     return {'name':project.info['name'],'project':str(project.root),'configuration':str(configuration),
             'inputs':inputs}

@@ -228,6 +228,35 @@ def rebase_paths(data,base):
     return data
 
 
+def calibration_note(ref, stage, inputs, execution, *, prepared=False):
+    """Explain the coordinate boundary of the selected stage and mode."""
+    if not isinstance(ref, dict) or not isinstance(ref.get('set_id'), str) or not ref.get('revision'):
+        return '보정본 식별 정보 확인 필요'
+    version = f"보정 {ref['set_id'][-8:]}/{ref['revision']}"
+    if stage == 'paired_session':
+        return version + ' · Sim 표시용 · Teleop 명령 미적용'
+    if stage == 'source' and inputs.get('source_dataset'):
+        return version + ' · 기록 재생 · 추가 변환 없음'
+    if stage not in ('source', 'real_evaluation'):
+        return version + ' · Sim 절대 rad · 추가 변환 없음'
+    if not execution.get('device_effective_enabled', True):
+        version += ' · Sim / Real 오차 보정 꺼짐'
+    elif prepared and 'device_effective_calibration' not in inputs:
+        version += ' · Sim / Real 오차 보정 미적용'
+    elif stage == 'source':
+        version += ' · Sim / Real 오차 보정 1회' if prepared else ' · Sim / Real 오차 보정 사용 시 1회'
+    if stage == 'source':
+        return version + ' · Leader → Sim 목표'
+    usage = {
+        'execute': '측정 → Sim · 구동 승인 후 역변환',
+        'observe_only': '측정 → Sim · 관측 전용 · 전송 없음',
+        'offline': '오프라인 좌표 검사 · 전송 없음',
+        'gripper_once': '측정 → Sim · 승인 후 그리퍼만 1회',
+        'fake_all': '가상 장치 · 실물 전송 없음',
+    }.get(execution.get('mode','observe_only'), '실행 방식 확인 필요')
+    return version + ' · ' + usage
+
+
 def prepared_scene_log(plan):
     inputs = plan.get('resolved_inputs', {})
     scene = inputs.get('scene')
@@ -235,4 +264,8 @@ def prepared_scene_log(plan):
         return None
     project = inputs.get('source_project_binding') or inputs.get('scene_project_binding') or {}
     title = ' / '.join(part for part in (project.get('name'), scene.get('identity', {}).get('revision')) if part)
-    return '실행 Scene · ' + (title + ' · ' if title else '') + scene['path']
+    message = '실행 Scene · ' + (title + ' · ' if title else '') + scene['path']
+    if ref := inputs.get('calibration_set'):
+        execution = plan.get('effective_settings', {}).get('execution', {})
+        message += ' · ' + calibration_note(ref, plan['stage'], inputs, execution, prepared=True)
+    return message

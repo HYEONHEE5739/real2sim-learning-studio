@@ -173,7 +173,8 @@ assert 'catalog diagnostic' in page.log.toPlainText()
 client = page.client
 client.running = True
 client.stage = 'paired_session'
-client.handle = {'run_dir': str(root), 'run_id': 'r', 'request_id': 'i'}
+client.handle = {'run_dir': str(root), 'run_id': root.name, 'request_id': 'i'}
+(root/'run.json').write_text('{"request_id":"i"}')
 client.send = lambda kind: sent.append(kind)
 sent = []
 event = {'kind': 'status', 'payload': {'progress': {
@@ -181,7 +182,7 @@ event = {'kind': 'status', 'payload': {'progress': {
 page.show()
 page.request_control = True
 with patch.object(run, 'read_status', return_value=SimpleNamespace(
-    status='completed', exit_code=0, process_error=None)), patch.object(
+    status='completed', phase='terminal', exit_code=0, process_error=None)), patch.object(
     run, 'read_events', side_effect=[SimpleNamespace(items=[event], next_seq=1),
                                      SimpleNamespace(items=[], next_seq=1)]):
     client.poll()
@@ -358,9 +359,12 @@ from robot_learning_workbench import run
 from robot_learning_workbench.ui.workflow import WorkflowPage
 page = WorkflowPage('real_evaluation', backend, root/'modules')
 page.timer.stop()
-page.handle = {{'run_dir': str(root), 'output_path': str(root), 'run_id': 'run'}}
-(root/'run.json').write_text('{{"status":"completed"}}')
-(root/'hardware-report.json').write_text('{{}}')
+output = root/'result'
+output.mkdir()
+page.handle = {{'run_dir': str(root), 'output_path': str(output), 'run_id': root.name, 'request_id':'req'}}
+(root/'run.json').write_text(json.dumps(dict(status='completed',phase='terminal',run_id=root.name,request_id='req')))
+run.output_reservation_path(output).write_text(json.dumps(dict(run_id=root.name,output_generation=root.name)))
+(output/'hardware-report.json').write_text('{{}}')
 called = []
 def start(operation, **kwargs):
     called.append(operation)
@@ -368,7 +372,7 @@ def start(operation, **kwargs):
         raise OSError('launch failed')
 page.job.start = start
 with patch.object(run, 'read_status', return_value=SimpleNamespace(
-    status='completed', exit_code=0, process_error=None)), patch.object(
+    status='completed', phase='terminal', exit_code=0, process_error=None)), patch.object(
     run, 'read_events', return_value=SimpleNamespace(items=[], next_seq=1)):
     page.poll()
 assert called == ['hardware_result']
@@ -393,6 +397,7 @@ from robot_learning_workbench.ui.curation import CurationPage
 with patch.object(BackendJob, 'start'):
     page = CurationPage(backend, root)
 page.source = str(root)
+page.source_identity = page.file_identity(root)
 page.loading = True
 page.rows = [{'selection_id': 'episode', 'selection_range': [0, 10]}]
 page.table.setRowCount(1)
@@ -557,8 +562,9 @@ class Library(QDialog):
         super().__init__(parent)
         opened.append(self)
         QTimer.singleShot(0, self.reject)
+from real2sim_builder.project import Project
 inputs = SceneInputs(root)
-inputs.project_path = root
+inputs.project_path = Project.create(root/'scenes','Example').root
 inputs.backend_python = backend
 with patch.object(object_library, 'ObjectLibraryDialog', Library):
     inputs.open_library()
@@ -610,11 +616,11 @@ def test_only_running_session_is_polled(app, monkeypatch, tmp_path):
     client = SessionClient(sys.executable, tmp_path / 'modules.yaml')
     assert not page.timer.isActive()
     assert not client.timer.isActive()
-    handle = {'run_id': 'fixture', 'run_dir': str(tmp_path), 'output_path': str(tmp_path / 'output')}
+    handle = {'run_id': tmp_path.name, 'request_id':'req', 'run_dir': str(tmp_path), 'output_path': str(tmp_path / 'output')}
     client.phase = 'start'
     client.done({'ok': True, 'result': handle})
     assert client.timer.isActive()
-    (tmp_path / 'run.json').write_text(json.dumps({'status': 'completed', 'phase': 'terminal'}))
+    (tmp_path / 'run.json').write_text(json.dumps(dict(status='completed', phase='terminal', run_id=tmp_path.name, request_id='req')))
     (tmp_path / 'process_exit.json').write_text('{"exit_code": 0}')
     monkeypatch.setattr(client, 'read_events', lambda: 0)
     client.poll()
@@ -741,9 +747,11 @@ def test_terminal_workflow_drains_journal_and_picks_up_late_exit(app, tmp_path, 
     from robot_learning_workbench.ui.workflow import WorkflowPage
 
     page = WorkflowPage('annotation', sys.executable, tmp_path / 'modules.yaml')
-    page.handle = {'run_id': 'r', 'run_dir': str(tmp_path), 'output_path': str(tmp_path / 'output')}
+    import json
+    page.handle = {'run_id': tmp_path.name, 'request_id':'req', 'run_dir': str(tmp_path), 'output_path': str(tmp_path / 'output')}
     monkeypatch.setattr(page, 'verify_terminal_output', lambda: None)
-    (tmp_path / 'run.json').write_text('{"status":"completed","phase":"terminal","last_event_seq":201}')
+    (tmp_path / 'run.json').write_text(json.dumps(dict(status='completed', phase='terminal',
+        last_event_seq=201, run_id=tmp_path.name, request_id='req')))
     (tmp_path / 'spawn.json').write_text('{"exit_monitored":true}')
     acks = iter([{'kind': 'command_ack', 'payload': {'command_id': str(i)}} for i in range(201)])
 

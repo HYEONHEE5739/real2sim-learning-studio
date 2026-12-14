@@ -279,9 +279,8 @@ _COMMANDS={'gripper_approve':{'proposal_sha256','target_raw','supervised','clear
 _SESSION_COMMANDS={'session_snapshot':{'requested_ns','policy'},'session_disconnect':set(),'session_finish':set(),'teleop_stop':set(),
                    'teleop_start':set(),'session_import':{'snapshot_id'},'sim_joint_correction':{'enabled'}}
 _COMMANDS.update(_SESSION_COMMANDS)
+_COMMANDS['session_record_start'] = set()
 _COMMANDS['policy_approve'] = {'workspace_clear', 'emergency_stop_ready'}
-_PRECISION_COMMANDS={'precision_select':{'joint'},'precision_record':{'joint','angle_rad'},'precision_save':{'path','overwrite'},'precision_remove':{'reference_id'}}
-_COMMANDS.update(_PRECISION_COMMANDS)
 _COMMANDS['calibration_response']={'prompt_id','response'}
 
 _FRAME_PROGRESS_INTERVAL_S = .25
@@ -299,14 +298,6 @@ def _command(command):
     if kind=='session_import':_identifier(payload['snapshot_id'])
     if kind=='sim_joint_correction' and type(payload['enabled']) is not bool:
         _fail('PROTOCOL_INVALID',kind,'boolean enabled flag required')
-    if kind in _PRECISION_COMMANDS:
-        import math
-        from .robot.calibration import JOINTS
-        if set(payload)!=_PRECISION_COMMANDS[kind]:_fail('PROTOCOL_INVALID',kind,'exact Precision command fields required')
-        if 'joint'in payload and payload['joint']not in JOINTS:_fail('PROTOCOL_INVALID',kind,'named joint required')
-        if 'angle_rad'in payload and(type(payload['angle_rad'])not in(int,float)or not math.isfinite(payload['angle_rad'])):_fail('PROTOCOL_INVALID',kind,'finite reference angle required')
-        if kind=='precision_save'and(not isinstance(payload['path'],str)or not payload['path'].strip()or type(payload['overwrite'])is not bool):_fail('PROTOCOL_INVALID',kind,'Precision file path and explicit overwrite flag required')
-        if kind=='precision_remove':_identifier(payload['reference_id'])
     if kind=='gripper_approve' and (set(payload)!=_COMMANDS[kind] or not isinstance(payload.get('proposal_sha256'),str) or len(payload['proposal_sha256'])!=64 or type(payload.get('target_raw'))is not int or any(type(payload.get(k))is not bool for k in ('supervised','clear','stop_ready'))):_fail('PROTOCOL_INVALID','gripper_approve','Exact SHA/target and explicit safety confirmations required')
     if kind == 'policy_approve' and (set(payload) != _COMMANDS[kind] or any(type(value) is not bool for value in payload.values())):
         _fail('PROTOCOL_INVALID', kind, 'Explicit workspace and emergency-stop confirmations required')
@@ -363,7 +354,7 @@ def touch_session(handle,timestamp_ns):
     """Latest UI liveness only. User commands still use durable ACK transactions."""
     root=Path(handle.run_dir);record=_read(root/'run.json')
     stage = record.get('stage')
-    if type(timestamp_ns)is not int or timestamp_ns<=0 or handle.run_id!=root.name or handle.request_id!=record.get('request_id') or stage not in('scene_capture','capture_session','paired_session','precision_session','real_evaluation'):
+    if type(timestamp_ns)is not int or timestamp_ns<=0 or handle.run_id!=root.name or handle.request_id!=record.get('request_id') or stage not in('scene_capture','capture_session','paired_session','real_evaluation'):
         _fail('PROTOCOL_INVALID','heartbeat','Current session handle and monotonic timestamp required')
     verify_run_handle(handle)
     _atomic(root/'session-heartbeat.json',{'run_id':handle.run_id,'timestamp_ns':timestamp_ns})
@@ -374,8 +365,12 @@ def _poll_commands(root,state,stage,*,plan=None):
     out = []
     allowed={'cancel'}|({'pause','resume','step'} if stage in ('source','annotation','datagen','simulation_evaluation','real_sim') else set())|({'mark','skip'} if stage=='annotation' else set())|({'save','discard'} if stage=='source' else set())
     if stage in('scene_capture','capture_session','paired_session'):allowed|=set(_SESSION_COMMANDS)
-    if stage!='paired_session':allowed.discard('sim_joint_correction')
-    if stage=='precision_session':allowed|=set(_PRECISION_COMMANDS)|{'session_disconnect','session_finish'}
+    if stage != 'paired_session':
+        allowed.discard('sim_joint_correction')
+    elif 'configuration' in getattr(plan, 'resolved_inputs', {}):
+        # The calibration recorder observes the Follower. It cannot arm Teleop,
+        # import captures or toggle a correction on its reference render.
+        allowed = {'cancel', 'session_record_start', 'session_finish', 'session_disconnect', 'teleop_stop'}
     if stage=='sdk_calibration':allowed.add('calibration_response')
     if plan is not None and plan.stage==stage and stage in('teleoperation','real_evaluation'):
         opts=plan.effective_settings['execution'];device=plan.input_documents.get('device_profile',{})
@@ -420,7 +415,7 @@ def _poll_commands(root,state,stage,*,plan=None):
             if (heartbeat.get('run_id') != root.name or type(stamp) is not int
                     or not 0 <= time.monotonic_ns() - stamp <= 3_000_000_000):
                 _fail('SUPERVISION_LOST', 'heartbeat', '실물 실행 UI 연결 유실 · 추가 명령 차단')
-    if stage in('scene_capture','capture_session','paired_session','precision_session')and(root/'session-heartbeat.json').is_file():
+    if stage in('scene_capture','capture_session','paired_session')and(root/'session-heartbeat.json').is_file():
         heartbeat=_read(root/'session-heartbeat.json')
         if heartbeat.get('run_id')!=root.name or type(heartbeat.get('timestamp_ns'))is not int:_fail('PROTOCOL_INVALID','heartbeat','Invalid session liveness')
         out.append({'kind':'session_heartbeat','command_id':'liveness','payload':{'timestamp_ns':heartbeat['timestamp_ns']}})

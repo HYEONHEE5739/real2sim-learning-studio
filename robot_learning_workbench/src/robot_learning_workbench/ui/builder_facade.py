@@ -35,3 +35,9 @@ def reconstruction_dialog(project_path, python, parent, **options):
     from real2sim_builder.ui_reconstruction import ReconstructionDialog
 
     return ReconstructionDialog(project_path, python, parent, **options)
+
+
+def image_account_panel(parent):
+    from real2sim_builder.ui_reconstruction import ImageAccountPanel
+
+    return ImageAccountPanel(parent)

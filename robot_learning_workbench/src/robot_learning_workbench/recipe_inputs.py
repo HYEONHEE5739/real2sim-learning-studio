@@ -229,7 +229,9 @@ def resolve_recipe_inputs(doc, scene, catalog):
                         or not isinstance(pinned.get('path'),str) or not Path(pinned['path']).is_absolute()):
                     _fail('inputs.'+key,'official resolver must supply a pinned local snapshot; no implicit network/cache write',doc.path,code='INPUT_UNRESOLVED')
             path=Path(pinned['path']).resolve() if pinned is not None else _resolve(doc,item)
-            if not path.exists():
+            # An explicit Scene entry has its own missing-revision error and
+            # identity checks in load_scene, also used by the Studio catalog.
+            if key != 'scene' and not path.exists():
                 _fail('inputs.'+key, f'필수 입력 경로 누락 · {path}', doc.path, code='INPUT_MISSING')
             if key == 'resume_dataset' and not (path / 'run.json').is_file():
                 _fail('inputs.resume_dataset', '이어갈 Native 원본 실행 폴더를 선택하세요.', doc.path,
@@ -279,6 +281,9 @@ def resolve_recipe_inputs(doc, scene, catalog):
                 if path.is_file() and path.suffix=='.json':
                     data,digest=_json_input(path)
                     if entry['files'][path.name]!=digest:_fail('inputs.'+key,'changed during read',doc.path,code='INPUT_CHANGED')
+                    if key in ('device_profile','leader_device_profile'):
+                        from scene_contract.calibration_set import device_spec
+                        data = device_spec(path, data)
                     documents[key]=_freeze(data)
                 if key=='policy':
                     folder=policy_model_path(path);config_path=folder/'config.json'
@@ -299,6 +304,10 @@ def resolve_recipe_inputs(doc, scene, catalog):
                 if identity!=entry['identity']:_fail('inputs.'+key,'catalog identity differs from saved input',doc.path,code='INPUT_CHANGED')
             items.append(_freeze(entry))
         resolved[key]=tuple(items) if key=='datasets' else items[0]
+    try:
+        configuration, selected = _pin_devices(spec, resolved, documents, scene)
+    except (ValueError, OSError, KeyError, TypeError) as exc:
+        _fail('inputs.calibration_profile', str(exc), doc.path)
     if stage_spec.sdk_calibration == 'motor' and (calibration:=documents.get('device_profile',{}).get('calibration_path')):
         path=Path(calibration)
         if not path.is_absolute():_fail('inputs.device_profile.calibration_path','explicit absolute SDK calibration path required',doc.path)
@@ -310,6 +319,34 @@ def resolve_recipe_inputs(doc, scene, catalog):
             if not path.is_absolute():_fail('inputs.'+name,'explicit SDK calibration path required',doc.path)
             resolved[name+'_sdk_calibration']=_freeze(_artifact(path.resolve()))
     if spec.stage=='paired_session':
+        if selected and 'effective_calibration' in resolved:
+            _fail('inputs.effective_calibration','통합 보정본과 다른 보정을 중복 적용할 수 없습니다.',doc.path)
+        # Standalone memory replays predate project bindings. Preserve their
+        # explicit correction (including none). Never infer one while recording P2.
+        standalone = configuration is None and spec.execution['device_source'] == 'memory'
+        if not standalone and 'configuration' not in resolved and 'effective_calibration' not in resolved:
+            from .robot.effective_profile import pipeline_profile, load_device_profile
+            requested = resolved.get('device_effective_calibration')
+            try:
+                selection = pipeline_profile(scene, resolved['device_profile']['path'], configuration=configuration)
+                if selection:
+                    path, _, expected = selection
+                    entry = _artifact(path)
+                    if entry['files'][path.name] != expected:
+                        raise ValueError('선택한 Sim / Real 오차 보정 파일의 지문이 변경되었습니다.')
+                    if requested:
+                        supplied = Path(requested['path'])
+                        digest = requested['files'].get(supplied.name)
+                        # Older exports reserialized the same approved JSON.
+                        if digest != expected and (selected or
+                                load_device_profile(supplied, expected_sha256=digest) !=
+                                load_device_profile(path, expected_sha256=expected)):
+                            raise ValueError('명시한 Sim / Real 오차 보정과 Scene 보정본이 다릅니다.')
+                    resolved['device_effective_calibration'] = _freeze(entry)
+                elif selected and requested:
+                    raise ValueError('승인된 Sim / Real 오차 보정이 없는 보정본입니다.')
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                _fail('inputs.device_effective_calibration', str(error), doc.path)
         from real2sim_builder.project import Project
         project=Project(resolved['project']['root'],read_only=True)
         rows=[r for r in project.info.get('execution_packages',[])if(project.root/r['path']/'scene.json').resolve()==scene.root/'scene.json']
@@ -346,7 +383,8 @@ def resolve_recipe_inputs(doc, scene, catalog):
     if scene is not None and 'scene' not in resolved:
         scene=load_scene(scene.root/'scene.json',expected=scene.identity,check_evidence=False)
         resolved['scene']=_freeze({'kind':'scene','path':str(scene.root/'scene.json'),'identity':_plain(scene.identity)})
-    if (spec.stage=='real_evaluation' and spec.execution.get('mode') in ('observe_only', 'execute')
+    if ((spec.stage=='real_evaluation' and spec.execution.get('mode') in ('observe_only', 'execute')
+         or selected and spec.execution.get('mode') in ('gripper_once','offline'))
             and scene is not None and 'calibration_profile' in resolved):
         from .robot.calibration import load_profile
         from .robot.configuration import follower_command, follower_observation
@@ -358,18 +396,29 @@ def resolve_recipe_inputs(doc, scene, catalog):
             if device.get('role')!='follower':
                 raise ValueError('Real Evaluation requires a Follower observation device')
             observation_id, observation = follower_observation(scene,profile,device.get('calibration_id'))
-            if spec.execution['mode'] == 'execute':
+            if spec.execution['mode'] in ('execute','gripper_once','offline'):
                 command_id, _ = follower_command(scene, observation, device.get('command_calibration_id'))
                 resolved['device_command_calibration'] = _freeze({'kind':'identifier','value':command_id})
+                if spec.execution['mode']=='offline':
+                    documents['device_profile'] = _freeze(dict(device,calibration_id=observation_id,
+                                                               command_calibration_id=command_id))
         except (OSError,ValueError,KeyError,TypeError) as error:
             _fail('inputs.calibration_profile',str(error),doc.path)
         resolved['device_observation_calibration']=_freeze({'kind':'identifier','value':observation_id})
+    if selected and spec.stage=='real_evaluation' and spec.execution.get('mode') in ('execute','gripper_once'):
+        if not selected['effective'] or not spec.execution.get('device_effective_enabled',True):
+            _fail('inputs.device_effective_calibration','실물 실행에는 승인된 보정본을 적용하세요.',doc.path)
+        if selected['effective'].get('inverse_approved') is not True:
+            _fail('inputs.device_effective_calibration','영상 검토 전용 보정입니다. 실물 역변환 승인이 필요합니다.',doc.path)
     if (scene is not None and spec.execution.get('device_effective_enabled', True)
             and (spec.stage == 'source' and 'source_dataset' not in resolved
                  or spec.stage == 'real_evaluation' and spec.execution.get('mode') in ('observe_only', 'execute', 'offline', 'gripper_once'))):
         from .robot.effective_profile import pipeline_profile, load_device_profile
-        selection = pipeline_profile(scene, resolved['device_profile']['path'],
-                                     configuration=resolved.get('source_device_configuration', {}).get('path'))
+        try:
+            selection = pipeline_profile(scene, resolved['device_profile']['path'], configuration=configuration,
+                                         source=spec.stage=='source')
+        except (ValueError,OSError,KeyError,TypeError) as error:
+            _fail('inputs.device_effective_calibration', str(error), doc.path)
         if selection:
             path, origin, expected = selection
             try:
@@ -382,3 +431,72 @@ def resolve_recipe_inputs(doc, scene, catalog):
                 _fail('inputs.device_effective_calibration', str(error), doc.path)
             resolved['device_effective_calibration'] = _freeze({**entry, 'source': origin})
     return spec, scene, dataset, resolved, documents
+
+
+def _pin_devices(spec, resolved, documents, scene):
+    """Join the explicit hardware inputs to one Project/Revision before any device I/O."""
+    from scene_contract.calibration_set import read_set, reference
+    from .robot.registration import bound_configuration
+    from .robot.effective_profile import pipeline_profile
+
+    devices = [k for k in ('device_profile','leader_device_profile') if k in documents]
+    if not devices or spec.stage == 'sdk_calibration':
+        return None, None
+    from .robot.sdk_calibration import require_recovered
+    project = resolved.get('project') or resolved.get('scene_project_binding')
+    recording = spec.stage=='paired_session' and 'configuration' in resolved
+    configs = set()
+    if project and not recording and spec.execution.get('mode') != 'offline':
+        root = Path(project['root'])
+        bound = bound_configuration(root,root.parent.parent)
+        if bound:
+            configs.add(bound)
+            if project.get('kind') == 'scene_project_registration':
+                from real2sim_builder.project import Project
+                resolved['scene_project_binding'] = _freeze(_scene_project_binding(
+                    Project(root,read_only=True),project['revision'],source=True))
+    for key in ('configuration','source_device_configuration'):
+        if key in resolved:
+            configs.add(Path(resolved[key]['path']))
+    for key in devices:
+        spec_data = documents[key]
+        if spec.execution.get('mode') not in ('offline','fake_all') and spec.execution.get('device_source')!='memory':
+            require_recovered(None,spec_data)
+        if 'calibration_set' in spec_data:
+            configs.add(Path(resolved[key]['path']).parent/'capture.yaml')
+    if len(configs)>1:
+        raise ValueError('프로젝트와 Recipe 장치 구성이 다릅니다. Scene 버전과 장치를 다시 선택하세요.')
+    config = next(iter(configs),None)
+    selected = read_set(config) if config else None
+    if config and 'source_device_configuration' not in resolved and 'configuration' not in resolved:
+        resolved['device_configuration'] = _freeze(_artifact(config))
+    if scene and not recording and (selected or scene.scene.get('validation',{}).get('calibration_set')):
+        pipeline_profile(scene, resolved[devices[0]]['path'], configuration=config, source=spec.stage=='source')
+    if not selected:
+        if any('calibration_set' in documents[key] for key in devices):
+            raise ValueError('장치의 통합 보정본 연결이 사라졌습니다.')
+        return config, None
+
+    for key in devices:
+        device = documents[key]
+        role = device['role']
+        row = selected['roles'].get(role)
+        if (not row or device.get('calibration_set',{}).get('sha256') != selected['sha256']
+                or device['sdk']['id'] != row['device']['id'] or device['usb_identity'] != row['device']['usb_identity']):
+            raise ValueError(f'{role} 장치와 선택된 보정본이 다릅니다. Scene의 장치 설정을 다시 연결하세요.')
+        profile_key = 'leader_calibration_profile' if role=='leader' and spec.stage!='precision_calibration' else 'calibration_profile'
+        if profile_key in resolved:
+            entry = resolved[profile_key]
+            if entry['files'][Path(entry['path']).name] != row['profile_sha256']:
+                raise ValueError(f'{role} · 기존 YAML의 Precision과 선택한 보정본이 다릅니다.')
+        elif spec.stage not in ('precision_calibration','scene_capture'):
+            raise ValueError(f'{role} · 통합 보정본의 Precision을 선택하세요.')
+        sdk = Path(device['calibration_path'])
+        if _artifact(sdk)['files'][sdk.name] != row['sdk_sha256']:
+            raise ValueError(f'{role} · SDK 파일 지문이 보정본과 다릅니다.')
+    for name, expected in selected['input_sha256'].items():
+        if name in resolved and resolved[name]['files'][Path(resolved[name]['path']).name] != expected:
+            raise ValueError(f'{name} · 보정 때 사용한 파일과 다릅니다.')
+    resolved['calibration_set'] = _freeze({**_artifact(Path(selected['path'])), **reference(selected),
+                                          'configuration':str(config)})
+    return config, selected

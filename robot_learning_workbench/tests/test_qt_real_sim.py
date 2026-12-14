@@ -17,12 +17,18 @@ from robot_learning_workbench.ui.real_sim_page import RealSimPage
 app=QApplication([])
 page=RealSimPage('/no/worker','modules',Path(sys.argv[1]))
 sent=[]
+page.template={'stage':'paired_session'}
+page.selected_correction={'available':False, 'calibration_set':dict(set_id='abcdefgh', revision='r07')}
+page.buttons()
+assert 'abcdefgh/r07' in page.correction_status.text()
 page.client.running=True
 page.client.send=lambda kind,payload=None:sent.append((kind,payload))
 page.update_progress({'session_state':'TELEOP_ACTIVE','teleop_active':True,
                       'joint_correction':{'available':True,'enabled':True,'name':'P2'}})
 assert page.correction_toggle.isEnabled() and page.correction_toggle.isChecked()
 assert 'P2' in page.correction_status.text()
+assert 'abcdefgh/r07' in page.correction_status.text()
+assert 'Teleop 명령 미적용' in page.correction_status.text()
 page.correction_toggle.click()
 assert sent==[('sim_joint_correction',{'enabled':False})]
 page.update_progress({'joint_correction':{'available':True,'enabled':False,'name':'P2'}})
@@ -478,3 +484,301 @@ assert page.session_layout.history_dialog.isVisible()
 assert page.session_layout.history_dialog.windowTitle()=='촬영 · 정밀 정합'
 page.stop_timers();page.close()
 ''',tmp_path)
+
+
+def test_calibration_account_filters_unverified_models_and_requires_explicit_fallback(tmp_path):
+    qt("""
+import sys
+from pathlib import Path
+from PyQt6.QtWidgets import QApplication
+from robot_learning_workbench.ui.calibration_review import CalibrationReviewPage
+from robot_learning_workbench.ui.jobs import BackendJob
+app=QApplication([])
+calls=[]
+BackendJob.start=lambda self,operation,**kwargs:calls.append((self,operation,kwargs))
+page=CalibrationReviewPage('/no/worker','modules',Path(sys.argv[1]))
+assert not calls
+page.show()
+app.processEvents()
+assert [row[1] for row in calls]==['session_execution_scenes','session_p2_history']
+account=page.account
+assert not account.busy() and not account.model.count()
+def model(name,images=True):
+    return dict(model=name,inputModalities=['image','text'] if images else ['text'],
+                supportedReasoningEfforts=[dict(reasoningEffort='medium')],defaultReasoningEffort='medium')
+def query(rows,generation=0):
+    account.account_result(dict(snapshot=dict(version='test',logged_in=True,account={},models=rows,usage=[])),generation)
+query([model('astra-no-images',False),model('explicit-choice')])
+assert account.model.count()==1 and account.model.currentIndex()==-1
+assert '직접' in account.notice.text()
+query([model('alternative'),model('astra-fixture')])
+assert account.model.currentText()=='astra-fixture' and account.effort.currentData()=='medium'
+query([],5)
+assert account.model.currentText()=='astra-fixture'
+query([])
+assert not account.model.currentText() and not page.analyze.isEnabled()
+page.refresh()
+assert len(calls)==4
+calls[1][0].finished.emit(dict(ok=True,result={'recordings':[dict(folder='old')]}))
+assert not page.history.count()
+page.stop_timers()
+page.close()
+""", tmp_path)
+
+
+def test_correction_recorder_pairs_are_live_before_and_during_explicit_recording(tmp_path):
+    qt("""
+import json, sys, yaml
+from pathlib import Path
+from PyQt6.QtWidgets import QApplication,QMessageBox
+from robot_learning_workbench.ui.calibration_review import CalibrationReviewPage
+from robot_learning_workbench.ui.jobs import BackendJob
+app=QApplication([])
+root=Path(sys.argv[1])
+cfg=root/'devices/unit/capture.yaml'
+cfg.parent.mkdir(parents=True)
+cfg.write_text(yaml.safe_dump(dict(stage='scene_capture',calibration_set=dict(set_id='example',revision='r009'),
+    inputs=dict(device_profile='follower.json',leader_device_profile='leader.json',
+                calibration_profile='follower-map.json',camera_config='cameras.json',robot_model='arm.urdf'))))
+scene=dict(valid=True,project=str(root/'scenes/p'),scene=str(root/'scenes/p/exports/r/scene.json'),
+           name='example',revision='r',engines=['mujoco'],engine_config={'mujoco':'pose.json'})
+records=[]
+def backend(self,operation,**kwargs):
+    assert operation in ['session_execution_scenes','session_p2_history']
+    self.finished.emit({'ok':True,'result':dict(scenes=[scene],recordings=records)})
+BackendJob.start=backend
+page=CalibrationReviewPage('/no/worker','modules',root)
+page.show()
+page.video.click()
+dialog=page.recorder
+assert dialog and dialog.isVisible()
+dialog.scene.setCurrentIndex(0)
+dialog.configuration.setCurrentIndex(0)
+assert 'r009' in dialog.detail.text() and 'cameras.json' in dialog.detail.text()
+connections=[]
+client=dialog.client
+commands=[]
+client.send=lambda kind,*_:commands.append(kind) or 'ack_1'
+def start(path):
+    connections.append(yaml.safe_load(path.read_text()))
+    client.handle=dict(run_id='new')
+    client.running=True
+client.connect_session=start
+QMessageBox.question=lambda *a:QMessageBox.StandardButton.Cancel
+dialog.connect_button.click()
+assert not connections and not (root/'calibration').exists()
+QMessageBox.question=lambda *a:QMessageBox.StandardButton.Yes
+dialog.connect_button.click()
+recipe=connections[-1]
+assert recipe['stage']=='paired_session' and recipe['inputs']['configuration']==str(cfg)
+assert not any('leader' in key or 'effective' in key for key in recipe['inputs'])
+assert not commands and not dialog.start_button.isEnabled() and not page.approve.isEnabled()
+def ppm(value):
+    return b'P6\\n640 480\\n255\\n'+bytes([value,0,0])*(640*480)
+client.frame_pair.emit('old',4,ppm(1),ppm(2))
+client.frame_pair.emit('new',5,ppm(1),b'broken')
+assert not dialog.start_button.isEnabled()
+client.frame_pair.emit('new',6,ppm(1),ppm(2))
+assert dialog.start_button.isEnabled() and not dialog.finish_button.isEnabled()
+def colors():
+    return [view.pixmap().toImage().pixelColor(0,0).red() for view in dialog.views]
+assert colors()==[1,2]
+dialog.start_button.click()
+dialog.start_button.click()
+assert commands==['session_record_start']
+client.progress.emit(dict(session_id='old',recording=True))
+assert not dialog.finish_button.isEnabled()
+folder=Path(recipe['output']['directory'])
+client.progress.emit(dict(session_id=folder.name,recording=True,p2_frames=1,elapsed_s=.1,
+                          fps=10,skew_ms=5,dropped=0,q=[.1]*6))
+client.frame_pair.emit('new',7,ppm(3),ppm(4))
+client.frame_pair.emit('new',6,ppm(5),ppm(6))
+assert colors()==[3,4] and '저장 1쌍' in dialog.summary.text() and dialog.finish_button.isEnabled()
+assert '녹화 중' in dialog.status.text() and not dialog.start_button.isEnabled()
+dialog.frozen()
+assert all('정지' in v.hud.text() for v in dialog.views)
+dialog.finish_button.click()
+assert commands==['session_record_start','session_finish'] and not page.recording
+folder.mkdir()
+from hashlib import sha256
+saved=json.dumps(dict(session_id=folder.name,status='completed',schema='p2-video/1')).encode()
+(folder/'session-report.json').write_bytes(saved)
+records.append(dict(folder=str(folder),report_sha256=sha256(saved).hexdigest(),project=scene['project'],scene=scene['scene'],calibration='r009',
+                    frame_count=1,seconds=.1,configuration=str(cfg),status='complete',analyses=[]))
+client.running=False
+client.terminal.emit('completed')
+assert page.recorder is None and page.recording['folder']==str(folder)
+page.video.click()
+assert page.recorder and page.recorder is not dialog and page.recorder.last_frame==-1
+second=page.recorder
+second.client.connect_session=lambda _:second.client.error.emit('Camera identity changed')
+second.configuration.setCurrentIndex(0)
+second.connect_button.click()
+assert 'Camera identity changed' in second.status.text()
+second.client.running=True
+second.client.send=lambda kind,*_:commands.append(kind)
+second.close()
+assert commands==['session_record_start','session_finish','cancel'] and page.recorder is second
+second.client.running=False
+second.client.terminal.emit('cancelled')
+assert not page.active() and page.recorder is None
+page.stop_timers()
+page.close()
+""", tmp_path)
+
+
+def test_correction_attempt_consent_resume_cancel_and_publish_are_separate(tmp_path):
+    qt("""
+import sys
+from hashlib import sha256
+from pathlib import Path
+from PyQt6.QtWidgets import QApplication,QDialog,QCheckBox
+from PyQt6.QtGui import QDesktopServices,QPixmap
+from robot_learning_workbench.ui.calibration_review import CalibrationReviewPage
+from robot_learning_workbench.ui.jobs import BackendJob
+app=QApplication([])
+root=Path(sys.argv[1])
+folder=root/'calibration/p2_fixture'
+output=folder/'analyses/attempt_1'
+output.mkdir(parents=True)
+sheet=output/'fit.png'
+image=QPixmap(32,32)
+image.fill()
+assert image.save(str(sheet))
+model=dict(model='astra-test',inputModalities=['image'],defaultReasoningEffort='high',
+           supportedReasoningEfforts=[dict(reasoningEffort='high')])
+record=dict(folder=str(folder),configuration=str(root/'devices/one/capture.yaml'),project='project',
+            seconds=3.1,frame_count=31,revision='r001',calibration='set/r001',date='2026-12-01',
+            report_sha256='d'*64,status='complete',analyses=[])
+calls=[]
+attempt=dict(output=str(output),sheet_sha256=sha256(sheet.read_bytes()).hexdigest(),sha256='1'*64,
+             report_sha256=record['report_sha256'],fit=[1,3],holdout=[8],status='preview',
+             can_resume=True,can_approve=False,stage='이미지 전송 승인 대기')
+opened=[]
+QDesktopServices.openUrl=lambda url: opened.append(url.toLocalFile()) or True
+html=output/'index.html'
+html.write_bytes(b'original')
+def backend(self,operation,**data):
+    calls.append((operation,data))
+    if operation=='session_execution_scenes':
+        self.finished.emit(dict(ok=True,result={'scenes':[]}))
+    elif operation=='session_p2_history':
+        self.finished.emit(dict(ok=True,result={'recordings':[record]}))
+    elif operation=='session_p2_preview':
+        assert data['folder']==str(folder) and data['report_sha256']==record['report_sha256']
+        record['analyses']=[attempt]
+        self.finished.emit(dict(ok=True,result=attempt))
+    elif operation=='session_p2_cancel':
+        self.finished.emit(dict(ok=True,result={'cancelled':True}))
+    elif operation=='session_p2_rebuild':
+        assert data['sha256']==attempt['sha256']
+        self.finished.emit(dict(ok=True,result=dict(path=str(html),html_sha256=sha256(b'original').hexdigest())))
+BackendJob.start=backend
+page=CalibrationReviewPage('/no/worker','modules',root)
+page.show()
+app.processEvents()
+assert not page.analyze.isEnabled() and not page.approve.isEnabled()
+page.account.account_result(dict(snapshot=dict(version='mock',logged_in=True,account={},models=[model],usage=[])),0)
+QDialog.exec=lambda dialog:QDialog.DialogCode.Rejected
+page.analyze.click()
+assert calls[2][0]=='session_p2_preview' and calls[2][1]['output'] is None
+assert not any(op=='session_p2_analyze' for op,_ in calls)
+assert page.resume.isEnabled()
+assert page.image.isEnabled()
+preview = output/'check.png'
+preview.symlink_to(sheet)
+page.select_attempt()
+assert not page.image.isEnabled() and page.preview.pixmap().isNull()
+preview.unlink()
+page.select_attempt()
+assert page.image.isEnabled()
+page.html.click()
+assert calls[-3][0]=='session_p2_rebuild' and opened==[str(html)]
+html.write_bytes(b'tampered after backend check')
+page.html.click()
+assert opened==[str(html)] and '변경' in page.status.text()
+original=sheet.read_bytes()
+sheet.write_bytes(b'tamper')
+QDialog.exec=lambda dialog:QDialog.DialogCode.Accepted
+page.resume.click()
+assert not any(op=='session_p2_analyze' for op,_ in calls)
+assert '이미지' in page.status.text()
+sheet.write_bytes(original)
+page.resume.click()
+assert calls[-2][0]=='session_p2_preview' and calls[-2][1]['output']==str(output)
+assert calls[-1][0]=='session_p2_analyze' and calls[-1][1]['effort']=='high'
+assert calls[-1][1]['model']=='astra-test' and calls[-1][1]['sheet_sha256']==attempt['sheet_sha256']
+assert not page.video.isEnabled() and not page.approve.isEnabled() and page.stop.isEnabled()
+page.stop.click()
+assert calls[-1][0]=='session_p2_cancel'
+(output/'review.json').write_text('{"status":"running"}')
+page.update_progress()
+assert sum(op=='session_p2_cancel' for op,_ in calls)==1
+attempt.update(status='cancelled',has_response=True,effort='high',model='astra-test',sha256='2'*64)
+page.job.finished.emit(dict(ok=False,error={'message':'cancelled'}))
+page.account.account_result({'error':'offline'},0)
+assert page.resume.isEnabled() and not page.analyze.isEnabled()
+QDialog.exec=lambda dialog:(_ for _ in ()).throw(AssertionError('stored response must not ask to resend'))
+page.resume.click()
+assert calls[-1][0]=='session_p2_analyze' and calls[-1][1]['model']=='astra-test'
+assert calls[-1][1]['sha256']==attempt['sha256']
+(output/'check.png').write_bytes(original)
+attempt.update(status='completed',can_resume=False,can_approve=True,offsets=[0]*5,
+               image_sha256=attempt['sheet_sha256'],sha256='a'*64,scores=dict(test_before=8.,test_after=3.))
+page.job.finished.emit(dict(ok=True,result=attempt))
+assert page.approve.isEnabled() and '8.00 → 3.00' in page.result.text()
+def approve(dialog):
+    assert not dialog.findChild(QCheckBox).isChecked()
+    return QDialog.DialogCode.Accepted
+QDialog.exec=approve
+page.approve.click()
+assert calls[-1][0]=='session_p2_approve' and calls[-1][1]['approve_inverse'] is False
+page.job.finished.emit(dict(ok=False,error={'message':'project changed'}))
+assert 'project changed' in page.status.text()
+def approve_inverse(dialog):
+    dialog.findChild(QCheckBox).setChecked(True)
+    return QDialog.DialogCode.Accepted
+QDialog.exec=approve_inverse
+saved=[]
+page.profile_saved.connect(saved.append)
+page.approve.click()
+assert calls[-1][0]=='session_p2_approve' and calls[-1][1]['approve_inverse'] is True
+attempt.update(status='published',approved=True,can_approve=False)
+page.job.finished.emit(dict(ok=True,result=dict(path='new',project='project',revision='new-scene',
+    previous=dict(revision='r001'),calibration=dict(revision='r002'),inverse_approved=True)))
+assert len(saved)==1 and saved[0]['configuration_path']=='new' and not page.approve.isEnabled()
+assert 'new-scene' in page.status.text()
+record['analyses'].insert(0,dict(attempt,output=str(output.with_name('another')),status='preview'))
+page.refresh()
+assert page.attempt.currentIndex()==1 and page.review['output']==str(output)
+page.stop_timers()
+page.close()
+""", tmp_path)
+
+
+def test_calibration_app_close_waits_for_read_only_recorder(tmp_path):
+    qt("""
+from pathlib import Path
+import sys
+from PyQt6.QtWidgets import QApplication
+from robot_learning_workbench.ui.app import Window
+from robot_learning_workbench.ui.jobs import BackendJob
+app=QApplication([])
+BackendJob.start=lambda *a,**k:None
+window=Window('/no/worker','modules',Path(sys.argv[1]))
+window.show()
+precision=window.sessions['precision']
+window.tabs.setCurrentWidget(precision)
+page=precision.correction
+precision.tabs.setCurrentWidget(page)
+page.video.click()
+client=page.recorder.client
+commands=[]
+client.send=commands.append
+client.running=True
+assert not window.close() and commands==['cancel'] and precision.active()
+client.running=False
+client.terminal.emit('cancelled')
+assert page.recorder is None and not precision.active()
+assert window.close()
+""", tmp_path)

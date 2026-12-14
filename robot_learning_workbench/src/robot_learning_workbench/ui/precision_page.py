@@ -1,278 +1,641 @@
-"""Guided reference-angle calibration; R03 owns Torque release and manual reference collection."""
+"""Studio calibration. The worker owns all measurements, validation and writes."""
+import json
+import math
 from pathlib import Path
-import math,yaml
-from tempfile import TemporaryDirectory
-from PyQt6.QtCore import Qt,pyqtSignal
-from PyQt6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QFormLayout,QLabel,
-    QComboBox,QPushButton,QLineEdit,QFileDialog,QDoubleSpinBox,QTableWidget,
-    QTableWidgetItem,QPlainTextEdit,QScrollArea,QGroupBox,QHeaderView)
-from .session_client import SessionClient
+
+import yaml
+from PyQt6.QtCore import QPointF, QSignalBlocker, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QColor, QPainter, QPen
+from PyQt6.QtWidgets import (QCheckBox, QComboBox, QFileDialog, QGridLayout, QHBoxLayout, QInputDialog,
+                             QLabel, QMessageBox, QPushButton, QScrollArea, QSizePolicy, QStyle, QStyleOptionButton, QTabWidget,
+                             QVBoxLayout, QWidget)
+from scene_contract.so101 import JOINTS
+
 from .jobs import BackendJob
 from .paths import save_session_recipe
+from .session_client import SessionClient
+
+
+_BLUE, _GREEN, _MUTED = '#6bbaff', '#42dbab', '#9baabc'
+
+
+def _pair(label, row, key, color):
+    value = row.get(key+'_rad')
+    angle = '—' if value is None else (f'{math.degrees(value):+.1f}°' if value else '0.0°')
+    raw = row.get(key+'_raw')
+    label.setText(f'<span style="color:{color};font-weight:600">{angle}</span><br>'
+                  f'<span style="color:{_MUTED};font-size:11px">RAW {raw if raw is not None else "—"}</span>')
+
+
+class _AxisCheck(QCheckBox):
+    """Keep the theme's indicator, adding a visible mark even in the mixed state."""
+
+    def paintEvent(self,event):
+        super().paintEvent(event)
+        if self.checkState() == Qt.CheckState.Unchecked:
+            return
+        option = QStyleOptionButton()
+        self.initStyleOption(option)
+        box = self.style().subElementRect(QStyle.SubElement.SE_CheckBoxIndicator, option, self)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(QPen(QColor('white'),2))
+        p.translate(box.center())
+        if self.checkState()==Qt.CheckState.PartiallyChecked:
+            p.drawLine(-4,0,4,0)
+        else:
+            p.drawLine(-4,0,-1,3)
+            p.drawLine(-1,3,4,-3)
+
+
+class _Gauge(QWidget):
+    """Render a fixed signed scale. The white marker is independent of the saved ends."""
+
+    def __init__(self, detailed=False):
+        super().__init__()
+        self.detailed = detailed
+        self.row = {}
+        self.setMinimumSize(160 if detailed else 100, 72 if detailed else 28)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding,QSizePolicy.Policy.Expanding)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+
+    def display(self, row, color):
+        self.row, self.color = row, color
+        self.update()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        row = self.row
+        big = self.detailed
+        middle, y = self.width()/2, self.height()/2
+        half = middle - (22 if big else 8)
+        width = 6 if big else 4
+        def line(x1,y1,x2,y2,color,w):
+            p.setPen(QPen(QColor(color),w))
+            p.drawLine(QPointF(x1,y1),QPointF(x2,y2))
+        line(middle-half,y,middle+half,y,'#3c495c',width)
+        span = row.get('span_rad')
+        if big:
+            for i in range(-20,21):
+                x = middle+i*half/20
+                line(x,y+9,x,y+(18 if i%5==0 else 13),'#667689',1)
+            if span:
+                for i in (-1,0,1):
+                    p.drawText(int(middle+i*half)-24,int(y+18),48,17,
+                               Qt.AlignmentFlag.AlignCenter,f'{math.degrees(span)*i:.0f}°')
+        if row.get('zero_raw') is None:
+            return
+        def x_for(key):
+            angle = row.get(key+'_rad')
+            if angle is None or not span:
+                return None
+            return middle + half * max(-1.,min(1.,angle/span))
+        lo, hi, x = map(x_for,('min','max','current'))
+        if lo is not None and hi is not None and hi > lo:
+            line(lo,y,hi,y,self.color,width)
+            for edge in (lo,hi):
+                line(edge,y-7,edge,y+7,self.color,2)
+        line(middle,y-9,middle,y+9,'#e8eff8',2)
+        if x is not None or row.get('current_raw') == row['zero_raw']:
+            x = middle if x is None else x
+            p.setPen(QPen(QColor(self.color if big else '#141920'),3 if big else 2))
+            p.setBrush(QColor('white'))
+            radius = 7 if big else 5
+            p.drawEllipse(QPointF(x,y),radius,radius)
+            if big:
+                p.setPen(QColor('#dceeff'))
+                p.drawText(max(0,min(int(x)-42,self.width()-84)),int(y-32),84,18,
+                           Qt.AlignmentFlag.AlignCenter, f"RAW {row['current_raw']}")
 
 
 class PrecisionPage(QWidget):
-    profile_saved=pyqtSignal(object)
+    profile_saved = pyqtSignal(object)
 
-    def __init__(self,python,modules,workspace,parent=None):
+    def __init__(self, python, modules, workspace, parent=None):
         super().__init__(parent)
-        self.workspace=Path(workspace);self.results={};self.pending={};self.latest={};self.selection_sent=False
-        self._session_files = None
-        self.client=SessionClient(python,modules,self)
-        self.approval_job = BackendJob(python, self)
-        self.approval_job.finished.connect(self.effective_profile_saved)
-        self.client.progress.connect(self.update_progress);self.client.error.connect(self.error)
-        self.client.received.connect(self.received);self.client.terminal.connect(self.ended)
-        layout=QVBoxLayout(self)
-        title=QLabel('4. Precision Calibration');title.setObjectName('dashboardTitle');layout.addWidget(title)
-        self.state=QLabel('연결하면 선택한 로봇의 전체 토크가 풀립니다. 로봇을 지지한 상태에서 연결하세요.');self.state.setWordWrap(True);layout.addWidget(self.state)
-        scroll=QScrollArea();scroll.setWidgetResizable(True);layout.addWidget(scroll)
-        content=QWidget();page=QVBoxLayout(content);scroll.setWidget(content)
-        page.setContentsMargins(0,0,0,0)
-        selection=QFormLayout();page.addLayout(selection)
-        configuration=QHBoxLayout();self.configuration=QComboBox();configuration.addWidget(self.configuration,1)
-        self.refresh_button=QPushButton('새로고침');configuration.addWidget(self.refresh_button)
-        selection.addRow('장치 설정',configuration)
-        cards = QHBoxLayout();page.addLayout(cards,1)
-        hardware = QGroupBox('① 하드웨어 엔코더 보정')
-        cards.addWidget(hardware,1,Qt.AlignmentFlag.AlignTop)
-        body = QVBoxLayout(hardware)
-        selection=QFormLayout();body.addLayout(selection)
-        self.role=QComboBox();self.role.addItem('Follower','follower');self.role.addItem('Leader','leader');selection.addRow('보정할 로봇',self.role)
-        self.joint=QComboBox()
-        for name,label in [('shoulder_pan','Shoulder Pan'),('shoulder_lift','Shoulder Lift'),('elbow_flex','Elbow Flex'),('wrist_flex','Wrist Flex'),('wrist_roll','Wrist Roll'),('gripper','Gripper')]:self.joint.addItem(label,name)
-        selection.addRow('보정할 관절',self.joint)
-        profile_row=QHBoxLayout();self.profile_file=QLineEdit();self.profile_file.setReadOnly(True);self.profile_file.setPlaceholderText('저장된 Precision 파일 또는 새 보정');profile_row.addWidget(self.profile_file,1)
-        self.profile_button=QPushButton('Precision 파일 선택');profile_row.addWidget(self.profile_button);selection.addRow('Precision 파일',profile_row)
-        connection=QHBoxLayout();body.addLayout(connection)
-        self.connect_button=QPushButton('1. 연결 · 토크 해제');self.connect_button.setObjectName('primaryAction')
-        self.disconnect=QPushButton('보정 작업 종료');self.disconnect.setObjectName('stopAction')
-        connection.addWidget(self.connect_button);connection.addWidget(self.disconnect)
-        self.current_angle=QLabel('현재 적용 각도 · —');self.current_angle.setStyleSheet('font-size: 24px; font-weight: bold; padding: 8px;');body.addWidget(self.current_angle)
-        self.candidate_angle=QLabel('새 보정 각도 · 아직 계산하지 않았습니다.');self.candidate_angle.setStyleSheet('font-size: 20px; padding: 8px;');body.addWidget(self.candidate_angle)
-        self.difference=QLabel('현재각과 새 보정각은 모터값을 변환한 값입니다. 실제 기준각은 직접 맞춰 입력하세요.');self.difference.setWordWrap(True);body.addWidget(self.difference)
-        self.torque_label=QLabel();body.addWidget(self.torque_label)
-        record_box=QGroupBox('2. 손으로 기준 자세에 맞추고 기록 · 자동 계산');body.addWidget(record_box);record_layout=QVBoxLayout(record_box)
-        help_text=QLabel('로봇을 지지하고 관절을 기준 자세에 맞추세요. 아래에 실제 기준각을 입력하고 기록하면 바로 계산합니다.\n0°로 맞출 자세라면 0°를 입력하세요. 다른 자세에서도 추가로 기록할 수 있습니다.')
-        help_text.setWordWrap(True);record_layout.addWidget(help_text)
-        record_row=QHBoxLayout();record_layout.addLayout(record_row);record_row.addWidget(QLabel('손으로 맞춘 실제 기준각'))
-        self.angle=QDoubleSpinBox();self.angle.setRange(-360,360);self.angle.setDecimals(3);self.angle.setSuffix(' °');record_row.addWidget(self.angle)
-        self.record=QPushButton('지금 자세 기록');record_row.addWidget(self.record)
-        self.references=QTableWidget(0,6);self.references.setHorizontalHeaderLabels(['입력 기준각 °','모터 숫자','보정 전 각도 °','보정 전 − 기준 °','보정 후 각도 °','보정 후 − 기준 °'])
-        self.references.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        self.references.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers);self.references.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
-        self.references.setSelectionMode(QTableWidget.SelectionMode.SingleSelection);self.references.setMinimumHeight(150);self.references.setMaximumHeight(230);record_layout.addWidget(self.references)
-        self.remove=QPushButton('선택 자세 삭제');record_layout.addWidget(self.remove)
-        self.fit_result=QLabel('기록한 자세가 없습니다.');self.fit_result.setWordWrap(True);body.addWidget(self.fit_result)
-        self.next_step=QLabel();self.next_step.setWordWrap(True);body.addWidget(self.next_step)
-        saved=QHBoxLayout();body.addLayout(saved);self.save_button=QPushButton('3. 저장 · 자동 적용');self.save_as_button=QPushButton('다른 이름으로 저장 · 자동 적용');saved.addWidget(self.save_button);saved.addWidget(self.save_as_button)
-        self.saved_status=QLabel();self.saved_status.setWordWrap(True);body.addWidget(self.saved_status)
-        self.advanced=QGroupBox('상세 정보');self.advanced.setCheckable(True);self.advanced.setChecked(False);body.addWidget(self.advanced)
-        advanced_content=QWidget();QVBoxLayout(self.advanced).addWidget(advanced_content);advanced=QVBoxLayout(advanced_content)
-        self.advanced.toggled.connect(advanced_content.setVisible);advanced_content.hide()
-        details=QFormLayout();advanced.addLayout(details)
-        model_row=QHBoxLayout();self.model=QLineEdit();self.model_button=QPushButton('선택');model_row.addWidget(self.model,1);model_row.addWidget(self.model_button);details.addRow('기준 Robot Model (URDF)',model_row)
-        self.measurement=QLabel('Raw / SDK Native · —');self.measurement.setWordWrap(True);advanced.addWidget(self.measurement)
-        self.log=QPlainTextEdit();self.log.setReadOnly(True);self.log.setMaximumHeight(120);self.log.setMaximumBlockCount(200);advanced.addWidget(self.log)
-        simulation = QGroupBox('② Sim 관절 보정')
-        simulation.setFixedWidth(300)
-        cards.addWidget(simulation,0,Qt.AlignmentFlag.AlignTop)
-        sim_layout = QVBoxLayout(simulation)
-        hint = QLabel('검토한 관절 보정 프로필을 선택한 장치의 Sim 기본값으로 저장합니다.')
-        hint.setWordWrap(True)
-        sim_layout.addWidget(hint)
-        self.approve_effective = QPushButton('Sim 관절 보정 JSON 승인')
-        self.approve_effective.setObjectName('primaryAction')
-        self.approve_effective.clicked.connect(self.approve_effective_profile)
-        sim_layout.addWidget(self.approve_effective)
-        self.effective_saved_status = QLabel()
-        self.effective_saved_status.setWordWrap(True)
-        self.effective_saved_status.setObjectName('mutedLabel')
-        sim_layout.addWidget(self.effective_saved_status)
-        self.refresh_button.clicked.connect(self.refresh);self.configuration.currentIndexChanged.connect(self.select_configuration);self.role.currentIndexChanged.connect(self.select_configuration);self.profile_button.clicked.connect(self.choose_profile)
-        self.model_button.clicked.connect(self.choose_model);self.connect_button.clicked.connect(self.connect_session);self.disconnect.clicked.connect(self.cancel_run)
-        self.joint.currentIndexChanged.connect(self.select_joint);self.angle.valueChanged.connect(self.show_measurement)
-        self.record.clicked.connect(lambda:self.send('precision_record',joint=self.joint.currentData(),angle_rad=math.radians(self.angle.value())))
-        self.remove.clicked.connect(self.remove_reference);self.references.itemSelectionChanged.connect(self.buttons)
-        self.save_button.clicked.connect(lambda:self.save_profile(True));self.save_as_button.clicked.connect(lambda:self.save_profile(False))
-        self.refresh();self.buttons()
+        from .calibration_review import CalibrationReviewPage
 
-    def active(self):return self.client.active()
-    def stop_timers(self):self.client.timer.stop()
+        self.workspace = Path(workspace).resolve()
+        self.client = SessionClient(python,modules,self)
+        self.client.progress.connect(self.update_progress)
+        self.client.error.connect(self.error)
+        self.client.received.connect(self.received)
+        self.client.terminal.connect(self.ended)
+        self.binding = BackendJob(python,self)
+        self.binding.finished.connect(self.bound)
+        self.binding_pending = False
+        self.prompt = self.pending = self.fresh_result = self.last_response = None
+        self.failure = ''
+        self.consumed = set()
+        self.detail_joint = JOINTS[0]
+        self.baseline = self.rows = {}
+        self.selected = set(JOINTS)
+        self.tabs = QTabWidget()
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0,0,0,0)
+        layout.addWidget(self.tabs)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        self.tabs.addTab(scroll,'관절 보정')
+        panel = QWidget()
+        page = QVBoxLayout(panel)
+        page.setContentsMargins(12,8,12,8)
+        page.setSpacing(8)
+        scroll.setWidget(panel)
+
+        top = QHBoxLayout()
+        page.addLayout(top)
+        title = QLabel('관절 영점 · 범위 보정')
+        title.setObjectName('dashboardTitle')
+        top.addWidget(title)
+        self.axis_version = QLabel()
+        self.axis_version.setObjectName('mutedLabel')
+        self.axis_version.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        top.addWidget(self.axis_version,1)
+        self.role = QComboBox()
+        self.role.addItem('Follower','follower')
+        self.role.addItem('Leader','leader')
+        top.addWidget(self.role)
+        self.fresh = QPushButton('＋ 새 보정 시작')
+        self.fresh.clicked.connect(self.fresh_start)
+        top.addWidget(self.fresh)
+        selectors = QHBoxLayout()
+        page.addLayout(selectors)
+        self.configuration, self.project = QComboBox(), QComboBox()
+        for title,widget in (('장치 설정',self.configuration),('프로젝트',self.project)):
+            selectors.addWidget(QLabel(title))
+            widget.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            widget.setMinimumContentsLength(14)
+            selectors.addWidget(widget,1)
+        self.refresh_button = QPushButton('새로고침')
+        self.refresh_button.clicked.connect(self.refresh)
+        self.apply_button = QPushButton('프로젝트에 적용')
+        self.apply_button.clicked.connect(self.apply_project)
+        selectors.addWidget(self.refresh_button)
+        selectors.addWidget(self.apply_button)
+        self.state = QLabel()
+        self.state.setTextFormat(Qt.TextFormat.PlainText)
+        self.state.setWordWrap(True)
+        self.state.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.state.setObjectName('taskBadge')
+        page.addWidget(self.state)
+
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(1)
+        grid.setColumnStretch(5,2)
+        page.addLayout(grid,4)
+        def add(widget,r,col):
+            grid.addWidget(widget,r,col)
+            return widget
+        def label(text,r,col):
+            widget = add(QLabel(text),r,col)
+            widget.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            widget.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+            return widget
+        self.select_all = add(_AxisCheck(),0,0)
+        self.select_all.setStyleSheet('padding-left:8px')
+        self.select_all.setAccessibleName('관절 전체 선택')
+        self.select_all.clicked.connect(lambda:self.change_selection(
+            set() if len(self.selected)==len(JOINTS) else set(JOINTS)))
+        self.header = label('관절',0,1)
+        for col,text in ((2,'현재 각도 / RAW'),(3,'영점 RAW'),(4,'최소'),(5,'측정 범위'),(6,'최대'),
+                         (7,'영점 설정'),(8,'범위 확정'),(9,'상태')):
+            label(text,0,col).setObjectName('mutedLabel')
+        self.checks, self.zero, self.save, self.gauges = {}, {}, {}, {}
+        self.row_headers, self.values, self.states = {}, {}, {}
+        for r,name in enumerate(JOINTS,1):
+            grid.setRowMinimumHeight(r,52)
+            grid.setRowStretch(r,1)
+            header = self.row_headers[name] = QPushButton()
+            header.setAccessibleName(name+' 상세 보기')
+            header.setCheckable(True)
+            header.setSizePolicy(QSizePolicy.Policy.Expanding,QSizePolicy.Policy.Expanding)
+            header.clicked.connect(lambda _,n=name:self.inspect(n))
+            grid.addWidget(header,r,0,1,10)
+            check = self.checks[name] = add(_AxisCheck(),r,0)
+            check.setStyleSheet('padding-left:8px')
+            check.setAccessibleName(name+' 보정 선택')
+            check.clicked.connect(lambda _,n=name:self.change_selection(self.selected ^ {n}))
+            label(name.replace('_',' ').title(),r,1).setStyleSheet('font-weight:600;')
+            self.values[name] = {key:label('',r,col) for key,col in [('current',2),('zero',3),('min',4),('max',6)]}
+            self.gauges[name] = add(_Gauge(),r,5)
+            self.zero[name] = add(QPushButton('현재 위치 0° 저장'),r,7)
+            self.zero[name].clicked.connect(lambda _,n=name:self.row_action('zero',n))
+            self.save[name] = add(QPushButton('범위 저장'),r,8)
+            self.save[name].clicked.connect(lambda _,n=name:self.row_action('save',n))
+            self.states[name] = label('',r,9)
+            self.states[name].setMinimumWidth(90)
+        self.train = QPushButton('기준각 (°)')
+        self.validation = QPushButton('검증각 (°)')
+        self.train.clicked.connect(lambda:self.angle('train'))
+        self.validation.clicked.connect(lambda:self.angle('validation'))
+        grid.addWidget(self.train,7,7)
+        grid.addWidget(self.validation,7,8)
+        self.gripper_hint = QLabel('그리퍼는 영점과 실제 기준각, 별도 검증각을 확인합니다. 열림 비율을 입력하지 마세요.')
+        self.gripper_hint.setObjectName('mutedLabel')
+        grid.addWidget(self.gripper_hint,7,1,1,6)
+        detail = QWidget()
+        detail.setObjectName('settingCard')
+        detail_layout = QGridLayout(detail)
+        self.detail = QLabel()
+        self.detail.setWordWrap(True)
+        detail_layout.addWidget(self.detail,0,0,1,5)
+        self.detail_values = {}
+        for col,(key,title) in enumerate((('min','최소'),('current','현재'),('zero','영점'),('max','최대'))):
+            text = QLabel(title)
+            text.setObjectName('mutedLabel')
+            detail_layout.addWidget(text,1,col,Qt.AlignmentFlag.AlignCenter)
+            number = self.detail_values[key] = QLabel()
+            number.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            number.setMinimumWidth(88)
+            number.setObjectName('sectionTitle')
+            detail_layout.addWidget(number,2,col)
+        self.gauge = _Gauge(True)
+        detail_layout.addWidget(self.gauge,1,4,2,1)
+        detail_layout.setColumnStretch(4,1)
+        page.addWidget(detail,1)
+
+        bottom = QHBoxLayout()
+        self.summary = QLabel()
+        self.cancel = QPushButton('취소')
+        self.finish = QPushButton('보정 완료')
+        self.finish.setObjectName('primaryAction')
+        self.cancel.clicked.connect(self.cancel_run)
+        self.finish.clicked.connect(lambda:self.row_action('finish',None))
+        bottom.addWidget(self.summary,1)
+        bottom.addWidget(self.cancel)
+        bottom.addWidget(self.finish)
+        page.addLayout(bottom)
+        self.configuration.currentIndexChanged.connect(self.select_configuration)
+        self.role.currentIndexChanged.connect(self.select_configuration)
+        self.project.currentIndexChanged.connect(self.buttons)
+        self.correction = CalibrationReviewPage(python,modules,workspace,self)
+        self.tabs.addTab(self.correction,'Sim / Real 오차 보정')
+        self.correction.profile_saved.connect(self.saved)
+        self.refresh()
+
+    def _joint_busy(self):
+        return self.client.active() or self.binding_pending
+
+    def active(self):
+        return self._joint_busy() or self.correction.active()
+
+    def stop_timers(self):
+        self.client.timer.stop()
+        self.correction.stop_timers()
+
+    def cancel_run(self):
+        if self.client.active():
+            self.client.cancel()
+        if self.correction.active():
+            self.correction.cancel_run()
+        self.buttons()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.refresh()
 
     def refresh(self):
-        if self.active():return
-        from ..robot.registration import catalog_configurations
-        selected=self.configuration.currentData();self.configuration.blockSignals(True);self.configuration.clear()
-        for path,error in catalog_configurations(self.workspace):
-            self.configuration.addItem(path.parent.name+(' · 설정 오류' if error else ''),str(path))
-            if error:self.configuration.setItemData(self.configuration.count()-1,error,Qt.ItemDataRole.ToolTipRole)
-        index=self.configuration.findData(selected);self.configuration.setCurrentIndex(max(0,index));self.configuration.blockSignals(False);self.select_configuration();self.buttons()
-
-    def select_configuration(self,*_):
-        if self.active():return
-        try:
-            path=self.configuration.currentData();data=yaml.safe_load(Path(path).read_text())if path else{};model=data.get('inputs',{}).get('robot_model')
-            self.model.setText(str((Path(path).parent/model).resolve())if model else'')
-            key='calibration_profile'if self.role.currentData()=='follower'else'leader_calibration_profile';profile=data.get('inputs',{}).get(key)
-            self.profile_file.setText(str((Path(path).parent/profile).resolve())if profile else'')
-            self.results.clear();self.saved_status.clear();self.show_references()
-            self.effective_saved_status.clear()
-        except Exception as error:self.error(str(error));self.model.clear()
-
-    def choose_model(self):
-        path,_=QFileDialog.getOpenFileName(self,'Workspace 소유 URDF 선택',str(self.workspace),'URDF (*.urdf)')
-        if path:self.model.setText(path)
-
-    def choose_profile(self):
-        path,_=QFileDialog.getOpenFileName(self,'Precision 보정 파일 선택',str(self.workspace/'calibration'),'Precision JSON (*.json)')
-        if path:self.profile_file.setText(path);self.results.clear();self.saved_status.clear();self.show_references()
-
-    def approve_effective_profile(self):
-        from PyQt6.QtWidgets import QMessageBox
-        configuration = self.configuration.currentData()
-        if not configuration or self.active():
+        if self._joint_busy():
             return
-        source, _ = QFileDialog.getOpenFileName(self, '검토한 Sim 관절 보정 JSON', str(self.workspace), 'JSON (*.json)')
-        if not source:
-            return
-        urdf, _ = QFileDialog.getOpenFileName(self, '피팅에 사용한 URDF', self.model.text(), 'URDF (*.urdf)')
-        if not urdf:
-            return
-        if QMessageBox.question(self, 'Sim 관절 보정 승인',
-                Path(configuration).parent.name+'의 기본 Sim 관절 보정을 이 파일로 저장하시겠습니까?') != QMessageBox.StandardButton.Yes:
-            return
-        self.approve_effective.setEnabled(False)
-        self.approval_job.start('session_effective_profile_approve', workspace=str(self.workspace),
-                                configuration=configuration, profile=source, urdf=urdf,
-                                name=Path(source).parent.name)
+        from ..robot.registration import catalog_configurations, recent_device_configuration
+        selected = self.configuration.currentData() or str(recent_device_configuration(self.workspace) or '')
+        capture = getattr(self.window(),'sessions',{}).get('capture')
+        project = self.project.currentData() or (getattr(capture,'project',None) or {}).get('project')
+        with QSignalBlocker(self.configuration), QSignalBlocker(self.project):
+            self.configuration.clear()
+            for path,error in catalog_configurations(self.workspace):
+                self.configuration.addItem(path.parent.name+(' · 설정 오류' if error else ''),str(path))
+                if error:
+                    self.configuration.setItemData(self.configuration.count()-1,error,Qt.ItemDataRole.ToolTipRole)
+            self.configuration.setCurrentIndex(self.configuration.findData(selected) if selected else
+                                               (0 if self.configuration.count()==1 else -1))
+            self.project.clear()
+            self.project.addItem('선택 안 함 · 나중에 적용',None)
+            for path in sorted((self.workspace/'scenes').glob('*/project.yaml')):
+                if path.is_file() and not path.parent.is_symlink():
+                    self.project.addItem(path.parent.name,str(path.parent))
+            self.project.setCurrentIndex(max(0,self.project.findData(str(project))))
+        self.select_configuration()
 
-    def effective_profile_saved(self, response):
-        self.buttons()
-        if response.get('ok'):
-            self.effective_saved_status.setText('장치 기본 Sim 관절 보정 저장 완료')
-        else:
-            self.error(response.get('error', {}).get('message', 'Sim 관절 보정 저장 실패'))
-
-    def save_profile(self,overwrite):
-        path=self.profile_file.text()
-        if not overwrite:
-            initial=Path(path)if path else self.workspace/'calibration'/(self.role.currentData()+'-precision.json')
-            initial=initial.with_name(initial.stem+'-new.json')
-            path,_=QFileDialog.getSaveFileName(self,'새 이름으로 Precision 저장',str(initial),'Precision JSON (*.json)')
+    def select_configuration(self):
+        if self._joint_busy():
+            return
+        self.axis_version.setText('기준 보정본 없음')
+        self.baseline, self.rows = {}, {}
+        self.selected = set(JOINTS)
+        self.state.setText('선택한 관절만 재측정합니다. 기준 보정본이 없으면 6축 모두 측정하세요.')
+        path = self.configuration.currentData()
+        self.valid = False
         if path:
-            target=Path(path)
-            if not target.suffix:target=target.with_suffix('.json')
-            self.send('precision_save',path=str(target.resolve()),overwrite=overwrite)
+            try:
+                from scene_contract.calibration_set import read_set
+                from ..robot.sdk_calibration import baseline_row
+                data = yaml.safe_load(Path(path).read_text())
+                key = 'leader_device_profile' if self.role.currentData()=='leader' else 'device_profile'
+                record = read_set(path)
+                if record:
+                    self.axis_version.setText(f"기준 {record['set_id']} · {record['revision']} · " +
+                        ('Sim / Real 오차 보정 승인됨' if record['effective'] else '오차 보정 미적용'))
+                    role = record['roles'].get(self.role.currentData())
+                    if role:
+                        self.baseline = {n:baseline_row(joint) for n,joint in role['profile']['joints'].items()}
+                        self.state.setText('저장된 호밍 후 RAW 기준입니다. 부분 보정은 변경할 관절만 체크하세요.')
+                self.valid = key in data['inputs'] and data['execution']['device_source']=='hardware'
+                if not self.valid:
+                    self.state.setText('선택한 역할의 장치를 먼저 등록하세요.')
+            except Exception as exc:
+                self.state.setText('장치 설정을 확인하세요 · '+str(exc))
+        self.render()
 
-    def connect_session(self):
-        try:
-            if any(p is not self and p.active()for p in getattr(self.window(),'sessions',{}).values())or any(p.active()for p in getattr(self.window(),'workflows',{}).values()):raise ValueError('다른 장치/실행을 먼저 종료하세요.')
-            if not self.configuration.currentData():raise ValueError('먼저 장치 설정을 저장하세요.')
-            if not self.model.text().strip():raise ValueError('장치 설정에 기준 Robot Model이 없습니다. 상세 정보에서 URDF를 선택하세요.')
-            path=Path(self.configuration.currentData());data=yaml.safe_load(path.read_text());role=self.role.currentData();dk='device_profile'if role=='follower'else'leader_device_profile'
-            if dk not in data['inputs']:raise ValueError('선택한 로봇이 이 장치 설정에 없습니다.')
-            inputs={'configuration':str(path),'device_profile':str((path.parent/data['inputs'][dk]).resolve()),'robot_model':str(Path(self.model.text()).resolve())}
-            if self.profile_file.text():inputs['calibration_profile']=str(Path(self.profile_file.text()).resolve())
-            if 'source_robot_model'in data['inputs']:inputs['source_robot_model']=str((path.parent/data['inputs']['source_robot_model']).resolve())
-            recipe={'schema_version':1,'stage':'precision_session','inputs':inputs,'execution':{'role':role,'device_source':data['execution']['device_source']}}
-            if self._session_files is None:
-                self._session_files = TemporaryDirectory(prefix='workbench-precision-')
-            target = save_session_recipe(self._session_files.name, 'precision', recipe)
-            self.saved_status.clear();self.results.clear();self.pending.clear();self.latest={};self.selection_sent=False;self.show_references()
-            self.client.connect_session(target);self.state.setText('연결 중 · 선택 로봇의 토크를 해제합니다.');self.buttons()
-        except Exception as error:self.error(str(error))
+    def inspect(self,name):
+        self.detail_joint = name
+        self.render()
 
-    def send(self,kind,**payload):
-        try:
-            if kind in('precision_record','precision_remove'):self.saved_status.clear()
-            key=self.client.send(kind,payload);self.pending[key]=kind;self.buttons()
-        except Exception as error:self.error(str(error))
-
-    def select_joint(self,*_):
-        self.latest={};self.show_measurement();self.show_references()
-        if self.client.running and not self.client.cancel_requested:self.send('precision_select',joint=self.joint.currentData())
-
-    def remove_reference(self):
-        item=self.references.item(self.references.currentRow(),0)
-        if item:self.send('precision_remove',reference_id=item.data(Qt.ItemDataRole.UserRole))
-
-    def show_measurement(self,*_):
-        m=self.latest
-        if not m:
-            self.current_angle.setText('현재 적용 각도 · —');self.candidate_angle.setText('새 보정 각도 · —');self.torque_label.clear();self.difference.setText('입력 기준 자세에 맞췄을 때 보정 전·후 각도를 비교하세요.');self.measurement.setText('Raw / SDK Native · —');return
-        before=m.get('before_model_rad');after=m.get('after_model_rad');reference=self.angle.value()
-        self.current_angle.setText('현재 적용 각도 · '+(f'{math.degrees(before):.3f}°'if before is not None else'미결합'))
-        self.candidate_angle.setText('새 보정 각도 · '+(f'{math.degrees(after):.3f}°'if after is not None else'아직 계산하지 않았습니다.'))
-        delta=[]
-        if before is not None:delta.append(f'보정 전 − 입력 기준각: {math.degrees(before)-reference:+.3f}°')
-        if after is not None:delta.append(f'보정 후 − 입력 기준각: {math.degrees(after)-reference:+.3f}°')
-        self.difference.setText(' / '.join(delta)+' · 입력 기준 자세에 맞췄을 때 비교하세요.')
-        self.torque_label.setText('Torque 꺼짐 · 지지한 상태에서 손으로 자세를 맞추세요.'if m['torque']==0 else'Torque가 다시 켜졌습니다. 보정 작업을 종료한 뒤 재연결하세요.')
-        self.measurement.setText(f"Raw {m['raw']} / SDK Native {m['legacy_position']:.4f}")
-
-    def show_references(self):
-        result=self.results.get(self.joint.currentData(),{});rows=result.get('references',[]);candidate=result.get('candidate')
-        self.references.setRowCount(len(rows))
-        for i,row in enumerate(rows):
-            before=row.get('before_model_rad');error=candidate['errors_rad'][i]if candidate and i<len(candidate.get('errors_rad',[]))else None
-            after=row['angle_rad']+error if error is not None else None
-            values=(math.degrees(row['angle_rad']),row['raw'],math.degrees(before)if before is not None else None,math.degrees(before-row['angle_rad'])if before is not None else None,math.degrees(after)if after is not None else None,math.degrees(error)if error is not None else None)
-            for col,value in enumerate(values):
-                item=QTableWidgetItem('—'if value is None else str(value)if col==1 else f'{value:.3f}')
-                item.setToolTip('별도 검증 자세'if row['split']=='validation'else'보정 계산용 자세')
-                if col==0:item.setData(Qt.ItemDataRole.UserRole,row['reference_id'])
-                self.references.setItem(i,col,item)
-        if not rows:self.fit_result.setText('기록한 자세가 없습니다.');self.next_step.setText('기준 자세에 맞추고 지금 자세 기록을 누르세요.')
-        elif not candidate:self.fit_result.setText('기준 자세를 기록하세요.');self.next_step.setText('기록하면 바로 계산됩니다.')
-        else:
-            self.fit_result.setText(f'{len(rows)}개 자세로 계산됨 · '+('한 자세의 기준각 보정'if len(rows)==1 else'여러 자세의 각도 변환 보정'))
-            self.next_step.setText('저장하면 선택 파일과 사용 장치 구성에 바로 반영됩니다.')
-        self.buttons()
-
-    def update_progress(self,progress):
-        if progress.get('error'):self.error(progress['error'])
-        measurement=progress.get('current_measurement')
-        if measurement and not self.selection_sent:
-            self.selection_sent=True
-            if measurement.get('joint')!=self.joint.currentData():self.send('precision_select',joint=self.joint.currentData())
-        if measurement and measurement.get('joint')==self.joint.currentData():
-            self.latest=measurement;self.state.setText('연결됨 · '+self.role.currentText()+' / '+self.joint.currentText());self.show_measurement()
-        result=progress.get('precision_result')
-        if result:
-            self.results[result['joint']]=result
-            if result['joint']==self.joint.currentData():self.show_references()
-            if result['kind']=='precision_save':
-                saved=result['result'];self.profile_file.setText(saved['path']);self.saved_status.setText('저장·자동 적용됨 · '+saved['path'])
-                self.configuration.blockSignals(True);index=self.configuration.findData(saved['configuration_path'])
-                if index<0:self.configuration.addItem(Path(saved['configuration_path']).parent.name,saved['configuration_path']);index=self.configuration.count()-1
-                self.configuration.setCurrentIndex(index);self.configuration.blockSignals(False);self.profile_saved.emit(saved)
+    def render(self):
+        count = len(self.selected)
+        self.select_all.setCheckState(Qt.CheckState.Checked if count==6 else
+                                     Qt.CheckState.PartiallyChecked if count else Qt.CheckState.Unchecked)
+        self.header.setText('전체 선택' if count==6 else '일부 선택' if count else '전체 해제')
+        for name in JOINTS:
+            row = self.rows.get(name,self.baseline.get(name,{}))
+            selected = name in self.selected
+            self.checks[name].setChecked(selected)
+            self.row_headers[name].setChecked(name==self.detail_joint)
+            if not selected:
+                state,color = '○ 기존 유지',_MUTED
+            elif row.get('saved'):
+                state,color = '✓ 저장됨',_GREEN
+            elif not self.rows and name in self.baseline:
+                state,color = '✓ 기준본',_GREEN
+            elif row.get('zero_raw') is None:
+                state,color = '○ 영점 대기','#ff8585'
+            else:
+                state,color = ('● 검증 전' if name=='gripper' else '● 측정 중'),_BLUE
+            self.states[name].setText(f'<span style="color:{color}">{state}</span>')
+            for key,widget in self.values[name].items():
+                if key == 'zero':
+                    widget.setText(str(row.get('zero_raw','—')))
+                else:
+                    _pair(widget,row,key,color if key=='current' else '#e1e7f1')
+            self.gauges[name].display(row,color)
+            if name==self.detail_joint:
+                title = name.replace('_',' ').title() + '  ·  ' + state
+                if self.rows and name in self.baseline:
+                    old = self.baseline[name]
+                    title += f"    기준본 RAW (호밍 후)  {old['min_raw']} ↔ {old['max_raw']}  ·  영점 {old['zero_raw']}"
+                self.detail.setText(title)
+                for key,widget in self.detail_values.items():
+                    if key=='zero' and 'zero_raw' in row:
+                        widget.setText(f"0.0°<br>RAW {row['zero_raw']}")
+                    else:
+                        _pair(widget,row,key,color if key=='current' else '#f2f2f4')
+                self.gauge.display(row,color)
+        saved = sum(bool(r.get('saved')) for r in self.rows.values())
+        self.summary.setText(f'선택 {count}개  ·  범위 저장 {saved}개  ·  기존 유지 {6-count}개')
         self.buttons()
 
     def buttons(self):
-        from PyQt6.QtCore import QProcess
-        self.approve_effective.setEnabled(bool(self.configuration.currentData()) and not self.active()
-            and self.approval_job.process.state()==QProcess.ProcessState.NotRunning)
-        active=self.active();ready=self.client.running and not self.client.cancel_requested and not self.pending
-        for widget in(self.configuration,self.role,self.model,self.model_button,self.refresh_button,self.profile_button):widget.setEnabled(not active)
-        self.connect_button.setEnabled(not active and self.configuration.currentData()is not None)
-        for widget in(self.joint,self.angle):widget.setEnabled(ready or not active)
-        self.record.setEnabled(ready and self.latest.get('torque')==0);self.remove.setEnabled(ready and self.references.currentRow()>=0)
-        calculated=any(result.get('candidate')for result in self.results.values())
-        self.save_button.setEnabled(ready and calculated and bool(self.profile_file.text()));self.save_as_button.setEnabled(ready and calculated);self.disconnect.setEnabled(active)
+        # A review job cannot own the joint selectors. Fresh calibration and
+        # project binding still check both tabs before starting any work.
+        busy = self._joint_busy()
+        for widget in (self.configuration,self.project,self.refresh_button,self.role):
+            widget.setEnabled(not busy)
+        self.fresh.setEnabled(not busy and self.valid and bool(self.selected))
+        self.apply_button.setEnabled(not busy and bool(self.baseline and self.project.currentData()))
+        self.cancel.setEnabled(self.client.active() and not self.client.cancel_requested)
+        self.tabs.setTabEnabled(1,not busy)
+        prompt = self.prompt or {}
+        editing = (self.client.running and not self.client.cancel_requested and not self.pending
+                   and prompt.get('step')=='measure')
+        partial = bool(self.baseline and (not busy or editing and prompt.get('partial')))
+        self.select_all.setEnabled(partial)
+        active = prompt.get('active')
+        angles = prompt.get('gripper_samples',0)
+        for name in JOINTS:
+            self.checks[name].setEnabled(partial)
+            self.zero[name].setEnabled(editing and name in self.selected and active in (None,name))
+            reason = self.rows.get(name,{}).get('incomplete')
+            self.save[name].setEnabled(editing and active==name and not reason and (name!='gripper' or angles==2))
+            self.save[name].setToolTip(reason or '')
+        measured = self.rows.get('gripper',{}).get('angles',[])
+        for i,(button,title) in enumerate(((self.train,'기준각'),(self.validation,'검증각'))):
+            button.setText(title+(f' {math.degrees(measured[i]):.2f}°' if i<len(measured) else ' (°)'))
+        self.train.setEnabled(editing and active=='gripper')
+        self.validation.setEnabled(self.train.isEnabled() and angles>=1)
+        self.finish.setEnabled(editing and bool(self.selected) and all(
+            self.rows.get(n,{}).get('saved') for n in self.selected))
+
+    def change_selection(self,names):
+        dropped = [n for n in self.selected-names if 'zero_raw' in self.rows.get(n,{})]
+        if dropped and QMessageBox.question(self,'선택 해제',
+                ', '.join(dropped)+'의 새 영점과 누적 범위를 버리고 기준본을 유지할까요?',
+                QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel)!=QMessageBox.StandardButton.Yes:
+            self.render()
+            return
+        if self.client.running:
+            self.send_action(dict(action='select',selected=sorted(names)))
+        else:
+            self.selected = names
+        self.render()
+
+    def angle(self,split):
+        prompt = self.prompt
+        if not prompt:
+            return
+        lo,hi = prompt['limits_deg']
+        label = '기준각' if split=='train' else '독립 검증각'
+        value,ok = QInputDialog.getDouble(self,'그리퍼 '+label,
+            '측정 자세를 유지한 채 실제 URDF 각도(°)를 입력하세요. 영점·다른 측정각과 구분되어야 합니다.',0.,lo,hi,4)
+        if ok and self.prompt and self.prompt['id']==prompt['id']:
+            self.send_action(dict(action=split,joint='gripper',degrees=value))
+
+    def row_action(self,action,name):
+        if name:
+            self.inspect(name)
+        self.send_action(dict(action=action,joint=name))
+
+    def send_action(self,payload):
+        if self.prompt and self.prompt['step']=='measure':
+            self.send(self.prompt,json.dumps(payload))
+
+    def send(self,prompt,value):
+        if (not self.client.running or self.client.cancel_requested or self.pending or
+                self.prompt is None or self.prompt['id']!=prompt['id'] or prompt['id'] in self.consumed):
+            return
+        try:
+            self.pending = self.client.send('calibration_response',dict(prompt_id=prompt['id'],response=value))
+            self.consumed.add(prompt['id'])
+            self.last_response = prompt
+            self.prompt = None
+        except Exception as exc:
+            self.error(str(exc))
+        self.buttons()
+
+    def fresh_start(self):
+        try:
+            if self.active() or any(p is not self and p.active() for p in
+                    (*getattr(self.window(),'sessions',{}).values(),*getattr(self.window(),'workflows',{}).values())):
+                raise ValueError('다른 작업을 먼저 종료하세요.')
+            path = Path(self.configuration.currentData())
+            data = yaml.safe_load(path.read_text())
+            key = 'leader_device_profile' if self.role.currentData()=='leader' else 'device_profile'
+            model = data['inputs'].get('robot_model')
+            if not model:
+                model = QFileDialog.getOpenFileName(self,'작업공간 URDF 선택',str(self.workspace),'URDF (*.urdf)')[0]
+                if not model:
+                    return
+            project = self.project.currentData()
+            from ..data.native import file_sha256
+            self.start_request = dict(selected=sorted(self.selected),project=project,source_sha256=file_sha256(path),
+                project_sha256=file_sha256(Path(project)/'project.yaml') if project else None)
+            inputs = dict(configuration=str(path),device_profile=str((path.parent/data['inputs'][key]).resolve()),
+                          robot_model=str((path.parent/model).resolve()))
+            recipe = dict(schema_version=1,stage='sdk_calibration',inputs=inputs,
+                          execution=dict(confirm_on_site=True,timeout_s=900))
+            if QMessageBox.warning(self,'새 관절 보정',self.role.currentText()+' · '+', '.join(sorted(self.selected))+
+                    '\n팔을 지지하고 안전 정지를 확인하세요. 선택한 관절의 토크를 해제합니다. '
+                    '최종 승인 후에만 새 보정을 모터에 기록합니다.',
+                    QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.Cancel,
+                    QMessageBox.StandardButton.Cancel)!=QMessageBox.StandardButton.Yes:
+                return
+            target = save_session_recipe(self.workspace/'calibration','fresh',recipe)
+            self.failure = ''
+            self.consumed.clear()
+            self.prompt = self.pending = self.fresh_result = self.last_response = None
+            self.rows = {}
+            self.state.setText('새 보정 준비 중')
+            self.client.connect_session(target)
+            self.buttons()
+        except Exception as exc:
+            self.error(str(exc))
+
+    def confirm(self,run,prompt):
+        def current():
+            return (self.client.running and self.client.handle['run_id']==run and self.prompt and
+                    self.prompt['id']==prompt['id'] and not self.client.cancel_requested)
+        if not current():
+            return
+        if prompt['step']=='start':
+            value = json.dumps(self.start_request)
+            ok = QMessageBox.question(self,'관절별 보정 · '+prompt['role'],prompt['text'],
+                QMessageBox.StandardButton.Ok|QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel)==QMessageBox.StandardButton.Ok
+        else:
+            token = 'RESTORE' if prompt['step']=='restore' else 'APPLY'
+            value,ok = QInputDialog.getText(self,'모터 기록 최종 승인',prompt['text']+f'\n적용하려면 {token} 입력')
+            ok = ok and value==token
+        if current():
+            if ok:
+                self.send(prompt,value)
+            else:
+                self.cancel_run()
+
+    def update_progress(self,progress):
+        if 'fresh_saved' in progress:
+            self.fresh_result = progress['fresh_saved']
+        if 'calibration_notice' in progress:
+            self.error(progress['calibration_notice'])
+        prompt = progress.get('calibration_prompt')
+        if not prompt or not self.client.running or prompt['id'] in self.consumed:
+            return
+        if prompt['role']!=self.role.currentData():
+            self.cancel_run()
+            self.error('로봇 역할이 달라 연결을 취소했습니다.')
+            return
+        self.prompt = prompt
+        self.state.setText(prompt['text'] if prompt['step']=='measure' else '현장에서 안내를 확인하세요.')
+        if prompt['step']=='measure':
+            self.rows = prompt['rows']
+            self.selected = {n for n,r in self.rows.items() if r['selected']}
+            self.render()
+        else:
+            self.buttons()
+            run = self.client.handle['run_id']
+            QTimer.singleShot(0,lambda:self.confirm(run,prompt))
 
     def received(self,event):
-        if event['kind']!='command_ack':return
-        payload=event['payload']
-        if payload.get('status')in('completed','rejected'):
-            self.pending.pop(payload['command_id'],None)
-            if payload['status']=='rejected':self.error(payload.get('reason','명령 거부'))
-            self.buttons()
+        if event.get('run_id') and event['run_id']!=(self.client.handle or {}).get('run_id'):
+            return
+        payload = event['payload']
+        if event['kind']=='command_ack' and payload['command_id']==self.pending:
+            if payload['status'] in ('completed','rejected'):
+                self.pending = None
+                if payload['status']=='rejected':
+                    self.state.setText(payload.get('reason','보정 명령 거부'))
+                self.buttons()
+        elif event['kind']=='error':
+            self.error(payload.get('message',str(payload)))
 
     def error(self,message):
-        explanations={'Torque was enabled again; end calibration before reconnecting':'Torque가 다시 켜졌습니다. 보정 작업을 종료한 뒤 재연결하세요.','References are not distinct enough':'기준 자세가 너무 가깝습니다. 다른 각도에서 기록하세요.','Finite reference angle inside URDF limits required':'입력한 기준각이 이 관절의 모델 허용 범위를 벗어났습니다.'}
-        text=explanations.get(message,message);self.log.appendPlainText(message);self.next_step.setText(text)
+        if not self.failure:
+            context = self.prompt or self.last_response or {}
+            step = context.get('step','준비 / 연결')
+            phase = {'measure':'measure · 관절 측정','start':'연결','restore':'복구',
+                     'apply':'최종 승인 · 모터 기록'}.get(step,step)
+            axis = context.get('active') or '6축'
+            if step == 'apply' and 0 < len(self.selected) < len(JOINTS):
+                axis = ', '.join(n for n in JOINTS if n in self.selected)
+            folder = (self.client.handle or {}).get('run_dir')
+            self.failure = (f'{self.role.currentText()} · {phase} · {axis} · {message}\n'
+                            '장치 연결과 정지 상태, 측정 범위를 확인하세요.'+
+                            (f'  상세 기록  {folder}' if folder else ''))
+        self.state.setText(self.failure)
 
-    def cancel_run(self):self.client.finish();self.buttons()
     def ended(self,status):
-        self.pending.clear();self.latest={};self.show_measurement();self.state.setText('보정 작업 종료 · '+status);self.buttons()
+        result = self.fresh_result
+        if status!='cancelled' and not (status=='completed' and result):
+            self.error('보정 작업 종료 · '+status)
+        self.pending = self.prompt = self.fresh_result = None
+        self.last_response = None
+        self.select_configuration()
+        if status=='completed' and result:
+            self.saved(result)
+            self.state.setText('보정본 저장 완료 · ' + ('프로젝트에 별도로 적용하세요.' if result.get('active')
+                               else '장치 설정 선택 실패 · '+str(result.get('activation_error'))))
+        elif self.failure:
+            self.state.setText(self.failure)
+        else:
+            self.state.setText('관절 보정을 취소했습니다.')
+
+    def saved(self,result):
+        self.refresh()
+        self.configuration.setCurrentIndex(self.configuration.findData(result['configuration_path']))
+        if result.get('active',True):
+            self.profile_saved.emit(result)
+
+    def apply_project(self):
+        from ..data.native import file_sha256
+        try:
+            if self.active() or any(p.active() for p in
+                    (*getattr(self.window(),'sessions',{}).values(),*getattr(self.window(),'workflows',{}).values())):
+                raise ValueError('진행 중인 작업을 먼저 종료하세요.')
+            path,project = Path(self.configuration.currentData()),Path(self.project.currentData())
+            digest = file_sha256(path)
+            if QMessageBox.question(self,'프로젝트 장치 설정 변경',
+                    f'{project.name}에 {path.parent.name} 보정을 적용할까요? 기존 Scene 버전과 학습 자료는 유지됩니다.',
+                    QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.Cancel,
+                    QMessageBox.StandardButton.Cancel)==QMessageBox.StandardButton.Yes:
+                self.binding_pending = True
+                self.buttons()
+                self.binding.start('session_precision_bind',workspace=str(self.workspace),configuration=str(path),
+                                   project=str(project),expected_sha256=digest)
+        except Exception as exc:
+            self.binding_pending = False
+            self.error(str(exc))
+            self.buttons()
+
+    def bound(self,response):
+        self.binding_pending = False
+        self.buttons()
+        try:
+            if not response.get('ok'):
+                raise ValueError(response['error']['message'])
+            result = response['result']
+            self.profile_saved.emit(dict(result,configuration_path=result['path']))
+            self.state.setText('프로젝트에 새 보정 적용 완료 · '+result['project'])
+        except Exception as exc:
+            self.error(str(exc))

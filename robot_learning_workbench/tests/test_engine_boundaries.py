@@ -42,7 +42,8 @@ from robot_learning_workbench.learning import validate
 from robot_learning_workbench.learning.policy import reset_inference
 from robot_learning_workbench.robot import live, supervised
 from robot_learning_workbench.recipe import STAGE_SPECS
-assert len(STAGE_SPECS) == 20
+assert len(STAGE_SPECS) == 19
+assert 'precision_session' not in STAGE_SPECS and 'precision_calibration' in STAGE_SPECS
 from robot_learning_workbench.tasks.evaluation import evaluation_result
 from robot_learning_workbench.cli import main
 try:
@@ -323,7 +324,6 @@ def test_recipe_text_edits_preserve_comments_and_other_sections():
     ('scene_capture', None, None, 'robot.scene_observation.run'),
     ('sdk_calibration', None, None, 'robot.sdk_calibration.run'),
     ('capture_session', None, None, 'robot.session.run'),
-    ('precision_session', None, None, 'robot.precision.run'),
     ('capture', None, 'live_capture', 'robot.live.run'),
     ('precision_calibration', None, 'offline', 'robot.offline.run'),
     ('real_evaluation', None, 'fake_all', 'robot.teleoperation.run'),

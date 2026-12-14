@@ -9,7 +9,7 @@ from PyQt6.QtWidgets import (
     QFileDialog, QComboBox, QDialog, QFrame, QSizePolicy, QStyle, QStyleOptionFrame, QStylePainter,
 )
 from .recipe_editor import RecipeEditorDialog
-from .pipeline_scripts import DEFAULT_DECISION_FUNCTIONS, default_script, rebase_paths, with_recipe_guide
+from .pipeline_scripts import DEFAULT_DECISION_FUNCTIONS, calibration_note, default_script, rebase_paths, with_recipe_guide
 from .jobs import BackendJob
 from .view import update_scene_revisions
 from .theme import RECIPE_PANEL_STYLE
@@ -255,7 +255,7 @@ class RecipeSettingsPanel(QWidget):
         self.revision_note.setWordWrap(True)
         self.inputs_box.addWidget(self.revision_note)
 
-    def scene_states(self, path, row, *, required, requested, engine):
+    def scene_states(self, path, row, *, required, requested, engine, inputs, execution):
         exists = bool(path and (Path(path).is_file() or (Path(path) / 'project.yaml').is_file()))
         self.field_state(self.scene, 'ready' if exists else 'missing' if path or required else 'optional',
                          '● 경로 확인' if path and not exists else None)
@@ -268,6 +268,15 @@ class RecipeSettingsPanel(QWidget):
             self.field_state(self.revision, 'optional')
         self.scene.setToolTip(path or 'Scene 선택')
         self.revision.setToolTip(self.revision.currentText())
+        if row and (ref:=row.get('calibration_set')):
+            stage = getattr(self,'stage','source')
+            action = calibration_note(ref, stage, inputs, execution)
+            if stage == 'real_evaluation' and row.get('calibration_error'):
+                action += ' · ' + row['calibration_error']
+            if stage == 'source':
+                action = 'Scene ' + action
+            self.revision_note.setText(' · '.join(filter(None, [self.revision_note.text(), action])))
+            self.revision_note.show()
 
 
 class PipelineSettings(RecipeSettingsPanel):
@@ -591,7 +600,8 @@ class PipelineSettings(RecipeSettingsPanel):
             requested if isinstance(requested, str) else None, engine,
             previous=old_revision if old_project == project else None)
         self.scene_pin = (project, self.revision.currentData())
-        self.scene_states(path, row, required='scene' in required, requested=requested, engine=engine)
+        self.scene_states(path, row, required='scene' in required, requested=requested, engine=engine,
+                          inputs=inputs, execution=execution)
 
     def set_busy(self,busy):
         self.setEnabled(not busy);self.engine.setEnabled(not busy)
@@ -676,6 +686,8 @@ class PipelineSettings(RecipeSettingsPanel):
         def edit(data):
             inputs = data.setdefault('inputs', {})
             inputs.update(scene=row['project'], scene_revision=row['revision'])
+            if self.stage == 'real_evaluation' and row.get('calibration_inputs'):
+                inputs.update(row['calibration_inputs'])
             self.set_engine_config(inputs, row, data.get('engine'))
         try:self.update(edit);self.request_task()
         except Exception as error:self.error.emit('YAML을 먼저 수정하세요: '+str(error))

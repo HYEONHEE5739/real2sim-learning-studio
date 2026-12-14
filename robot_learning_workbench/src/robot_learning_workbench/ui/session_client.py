@@ -10,22 +10,29 @@ class SessionClient(QObject):
     progress=pyqtSignal(object)
     received=pyqtSignal(object)
     preview=pyqtSignal(str,bytes)
+    frame_pair=pyqtSignal(str,int,bytes,bytes)
     terminal=pyqtSignal(str)
     error=pyqtSignal(str)
     log=pyqtSignal(str)
     def __init__(self,python,modules,parent=None):
         super().__init__(parent);self.modules=str(modules);self.handle=None;self.busy=False;self.running=False;self.phase=None;self.cursor=0;self.generations={};self.heartbeat=0;self.cancel_requested=False
         self.exit_pending=None
+        self.pair_frames = {}
         self.exit_deadline=0
         self.stop_kind=None
         self.startup_times_ns={}
         self.job=BackendJob(python,self);self.job.finished.connect(self.done);self.job.log.connect(self.log)
         self.timer=QTimer(self);self.timer.setInterval(80);self.timer.timeout.connect(self.poll)
     def active(self):return self.busy or self.running
-    def connect_session(self,path):
+    def _begin_connection(self):
         if self.active():raise ValueError('기존 연결 종료를 기다리세요')
         self.exit_pending = None
         self.timer.stop()
+        self.handle = None
+        self.pair_frames.clear()
+
+    def connect_session(self,path):
+        self._begin_connection()
         import yaml
         self.stage=yaml.safe_load(Path(path).read_text())['stage']
         self.startup_times_ns={'prepare_started':time.monotonic_ns()};self.progress.emit({'connection_phase':'scene_check','session_state':'CONNECTING'})
@@ -61,9 +68,7 @@ class SessionClient(QObject):
                 self.cancel_requested=False
                 self.request_stop(kind)
     def start_prepared(self,path,prepared):
-        if self.active():raise ValueError('기존 실행 종료를 기다리세요')
-        self.exit_pending = None
-        self.timer.stop()
+        self._begin_connection()
         from .view import missing_prepared_input
         if missing := missing_prepared_input(prepared):
             raise ValueError(missing)
@@ -129,13 +134,11 @@ class SessionClient(QObject):
                 if observed.process_error:self.error.emit('작업 '+status+' · '+observed.process_error['message'])
                 return
             now=time.monotonic_ns()
-            if self.stage in('scene_capture','capture_session','paired_session','precision_session')and now-self.heartbeat>400_000_000:
+            if self.stage in('scene_capture','capture_session','paired_session')and now-self.heartbeat>400_000_000:
                 from ..run import RunHandle,touch_session
                 h=self.handle;touch_session(RunHandle(h['run_id'],h['request_id'],Path(h['run_dir'])),now);self.heartbeat=now
             self.read_events()
-            cameras = ('side', 'wrist', 'sim_side', 'sim_wrist')
-            for camera, _, raw in fresh_preview_frames(self.handle['run_dir'], cameras, self.generations):
-                self.preview.emit(camera,raw)
+            self.read_previews()
         except Exception as error:
             if not self.running:
                 self.exit_pending=None
@@ -144,6 +147,23 @@ class SessionClient(QObject):
             if self.running:
                 self.progress.emit({'session_state':'UNKNOWN', 'command_effect':'unknown',
                                     'reason':'실행 기록 확인 불가 · 장치 정지 미확인'})
+    def read_previews(self):
+        paired = self.stage == 'paired_session' and self.receivers(self.frame_pair)
+        cameras = ('side', 'sim_side') if paired else ('side', 'wrist', 'sim_side', 'sim_wrist')
+        for camera, meta, raw in fresh_preview_frames(self.handle['run_dir'], cameras, self.generations):
+            if not paired:
+                self.preview.emit(camera, raw)
+                continue
+            # The two mmap slots may advance on either side of a Qt poll.
+            # Only hand off samples with a common worker, tick and pose time.
+            if meta['run_id'] == self.handle['run_id']:
+                self.pair_frames[camera] = ((meta['frame_index'], meta['time_s']), raw)
+        if paired and len(self.pair_frames) == 2:
+            (left, real), (right, sim) = (self.pair_frames[name] for name in cameras)
+            if left == right:
+                self.pair_frames.clear()
+                self.frame_pair.emit(self.handle['run_id'], left[0], real, sim)
+
     def read_events(self):
         from ..run import read_events
         page=read_events(self.handle['run_dir'],self.cursor,200);self.cursor=page.next_seq

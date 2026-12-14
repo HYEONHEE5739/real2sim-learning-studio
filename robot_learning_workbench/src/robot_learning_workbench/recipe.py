@@ -137,10 +137,6 @@ _LIVE_MODE_RUNNERS = (('offline', 'robot.offline.run'), ('fake_all', 'robot.tele
 _PHYSICS_OPTIONS = frozenset({'env_num', 'num_envs', 'headless'})
 
 STAGE_SPECS = MappingProxyType({
-    'precision_session': StageSpec(
-        'robot.precision.run', {'configuration', 'device_profile', 'robot_model'}, {'device_source', 'role'},
-        optional_inputs={'calibration_profile', 'source_robot_model'}, sdk_calibration='session',
-    ),
     'scene_capture': StageSpec(
         'robot.scene_observation.run', {'project', 'camera_config'}, {'device_source'},
         optional_inputs={'device_profile', 'leader_device_profile', 'calibration_profile',
@@ -149,6 +145,7 @@ STAGE_SPECS = MappingProxyType({
     ),
     'sdk_calibration': StageSpec(
         'robot.sdk_calibration.run', {'device_profile'}, {'confirm_on_site'}, optional_execution={'timeout_s'},
+        optional_inputs={'configuration', 'robot_model'},
     ),
     'capture_session': StageSpec(
         'robot.session.run', {'project', 'device_profile', 'calibration_profile', 'camera_config', 'robot_model'},
@@ -161,7 +158,7 @@ STAGE_SPECS = MappingProxyType({
         {'project', 'scene', 'engine_config', 'device_profile', 'calibration_profile', 'camera_config', 'robot_model'},
         {'device_source'},
         optional_inputs={'source_robot_model', 'leader_device_profile', 'leader_calibration_profile',
-                         'effective_calibration', 'device_effective_calibration'},
+                         'effective_calibration', 'device_effective_calibration', 'configuration'},
         optional_execution={'sync_mode', 'device_effective_enabled'}, native_mode='pose', sdk_calibration='session',
     ),
     'teleoperation': StageSpec(
@@ -373,8 +370,6 @@ def _validate(data,path):
             if type(value) is not bool:_fail(where,'true or false required',path)
         elif key=='device_source':
             if value not in('hardware','memory'):_fail(where,'explicit hardware or memory required',path)
-        elif key=='role':
-            if value not in('leader','follower'):_fail(where,'explicit Leader/Follower role required',path)
         elif key=='inference_device':
             if not isinstance(value,str) or not re.fullmatch(r'cpu|mps|cuda(?::(?:0|[1-9][0-9]*))?',value):
                 _fail(where,'expected cpu, mps, cuda or cuda:<index>',path)
@@ -430,6 +425,13 @@ def _validate(data,path):
         if execute and not {'scene', 'calibration_profile', 'camera_config'} <= data['inputs'].keys():
             _fail('inputs','Real execution requires Scene, Follower Precision and both cameras',path)
     if stage=='scene_capture'and data['execution']['device_source']!='hardware':_fail('execution.device_source','Scene materials use real observations; use capture_session for mapped memory tests',path)
+    if stage=='sdk_calibration' and ('configuration' in data['inputs']) != ('robot_model' in data['inputs']):
+        _fail('inputs','Per-joint zeroing requires both configuration and robot_model',path)
+    if stage=='paired_session' and 'configuration' in data['inputs']:
+        if (data.get('engine')!='mujoco' or data['execution'].get('device_source')!='hardware'
+                or set(data['inputs']) & {'leader_device_profile','effective_calibration','device_effective_calibration'}
+                or set(data['execution']) != {'device_source'}):
+            _fail('inputs','Sim / Real 오차 보정에는 보정 전 관측 전용 MuJoCo Follower가 필요합니다.',path)
     if stage=='sdk_calibration'and data['execution']['confirm_on_site']is not True:_fail('execution.confirm_on_site','Explicit on-site calibration approval required',path)
     if count := stage_spec.append_counter:
         opts = data['execution']
@@ -763,7 +765,7 @@ def prepare_recipe(doc,*,scene=None,tasks=None,inputs=None):
         used.update(Path(inspect.getsourcefile(tasks.functions[b.name].params_type)).resolve()for b in bindings.values())
         source_files={name:digest for name,digest in tasks.source_sha256.items()if Path(name).resolve()in used}
     code_names=['recipe.py','recipe_inputs.py','results.py','run.py','ipc.py','preview.py','cli.py']
-    if spec.stage=='precision_session':code_names+=['robot/precision.py','robot/precision_storage.py','robot/calibration.py','robot/devices.py','robot/registration.py','robot/configuration.py','robot/teleoperation.py','robot/offline.py']
+
     if engine in ('mujoco','isaac') and stage_spec.native_mode == 'physics':
         code_names.extend(('engines/common.py', 'data/workflow_migration.py', 'data/_legacy_workflow_pins.py'))
         runner_file = stage_spec.runner.split('.')[-2]
@@ -792,6 +794,14 @@ def prepare_recipe(doc,*,scene=None,tasks=None,inputs=None):
                            'data/real_evaluation.py', 'data/native.py', 'data/video.py'))
     if 'device_effective_calibration' in resolved and spec.stage in ('source', 'real_evaluation'):
         code_names.append('robot/effective_profile.py')
+    measuring = spec.stage == 'sdk_calibration' and 'configuration' in spec.inputs
+    if measuring:
+        code_names+=['robot/calibration.py','data/native.py']
+    recording_calibration = spec.stage == 'paired_session' and 'configuration' in spec.inputs
+    if recording_calibration:
+        code_names.append('robot/p2_video.py')
+    if recording_calibration or 'calibration_set' in resolved:
+        code_names.extend(('robot/sdk_calibration.py', 'robot/registration.py'))
     if spec.stage=='paired_session':code_names+=['engines/mujoco/rendering.py','robot/pose_render.py']
     if stage_spec.decision_role:
         code_names.append('attempt_progress.py')
@@ -807,11 +817,15 @@ def prepare_recipe(doc,*,scene=None,tasks=None,inputs=None):
         code_names.extend(('data/episode_arrays.py', 'data/video_io.py'))
     if spec.stage == 'datagen':
         code_names.append('data/lineage.py')
-    code_files={str(p):_sha(p.read_bytes()) for name in code_names if (p:=code_root/name).is_file()}
+    code_files={str(p):_sha(p.read_bytes()) for name in dict.fromkeys(code_names) if (p:=code_root/name).is_file()}
     # Pin the implementations behind the compatibility imports as well.
     from scene_contract import atomic
     contract_root = Path(atomic.__file__).parent
     shared_names = ['atomic.py']
+    if measuring:
+        shared_names.append('naming.py')
+    if measuring or recording_calibration or 'calibration_set' in resolved:
+        shared_names.extend(('calibration_set.py', 'so101.py', 'effective_calibration.py'))
     if 'robot/calibration.py' in code_names:
         shared_names.append('so101.py')
     if 'robot/control.py' in code_names:
@@ -822,6 +836,8 @@ def prepare_recipe(doc,*,scene=None,tasks=None,inputs=None):
         p = contract_root / name
         code_files[str(p)] = _sha(p.read_bytes())
     builder_names = []
+    if measuring:
+        builder_names.append('files.py')
     if engine == 'mujoco' and spec.stage == 'annotation':
         builder_names.append('native_mujoco/replay.py')
     if 'engines/mujoco/model.py' in code_names:
@@ -890,6 +906,11 @@ def verify_prepared_inputs(prepared):
             if not Path(entry['path']).exists():
                 _fail('inputs.'+field, f'준비 이후 입력 경로 누락 · {entry["path"]}', code='INPUT_MISSING')
             try:
+                if field == 'calibration_set':
+                    from scene_contract.calibration_set import read_set
+                    current = read_set(entry['configuration'])
+                    if not current or current['sha256'] != entry['sha256']:
+                        raise ValueError('준비 이후 보정본이 변경되었습니다.')
                 if field in RESULT_INPUTS:
                     from .results import verify_result_input
                     generation = verify_result_input(entry['path'], allow_reused='output_generation' in entry)

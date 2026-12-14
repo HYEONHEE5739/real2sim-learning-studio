@@ -65,7 +65,7 @@ class Window(QMainWindow):
             engine=page.engine if isinstance(page,(WorkflowPage,SourcePage))else QWidget()
             self.engine_stack.addWidget(engine)
         self.curation_dialog=QDialog(self);self.curation_dialog.setWindowTitle('Data Curation · Episode 검토');self.curation_dialog.resize(1400,920);self.curation_dialog.setWindowModality(Qt.WindowModality.WindowModal);QVBoxLayout(self.curation_dialog).addWidget(self.curation)
-        self.tabs.addTab(self.sessions['capture'],'1 · Scene Prepare');self.tabs.addTab(self.sessions['real_sim'],'2 · Real / Sim');self.tabs.addTab(self.pipeline,'3 · Workspace Pipeline');self.tabs.addTab(self.sessions['precision'],'4 · Precision Calibration')
+        self.tabs.addTab(self.sessions['capture'],'1 · Scene Prepare');self.tabs.addTab(self.sessions['real_sim'],'2 · Real / Sim');self.tabs.addTab(self.pipeline,'3 · Workspace Pipeline');self.tabs.addTab(self.sessions['precision'],'4 · Calibration')
         self.navigation.currentRowChanged.connect(self.select_stage);self.section.currentIndexChanged.connect(self.change_section);self.change_section(0);self.navigation.setCurrentRow(self.page_rows['Source Demo'])
         self.tabs.currentChanged.connect(self.update_banner)
         self.tabs.setCurrentIndex(0)
@@ -73,22 +73,33 @@ class Window(QMainWindow):
 
     def update_banner(self,index):
         if index not in(0,1,2,3):return
-        text={0:'로봇 연결 · Teleop 버튼으로 연결 후 Leader → Follower 제어 시작 · 종료하면 새 목표 전송 중단',1:'Real/Sim: Leader → 실제 Follower 제어 · Follower 측정 자세를 Sim에 반영',3:'Precision: 연결 버튼으로 선택 로봇의 토크 해제 · 기준 자세 기록과 보정 저장'}
+        text={0:'로봇 연결 · Teleop 버튼으로 연결 후 Leader → Follower 제어 시작 · 종료하면 새 목표 전송 중단',1:'Real/Sim: Leader → 실제 Follower 제어 · Follower 측정 자세를 Sim에 반영',3:'Calibration · 관절 보정은 현장 승인 후 토크 해제 · Sim / Real 오차 보정은 Follower 무명령 관측'}
         if index==2:text[index]='Source Demo: Leader → Simulation 로봇 · 실제 Follower 명령 없음'if self.pages[self._last_pipeline_row][1]is self.source else'Workspace Pipeline · 선택 단계의 Script와 입력으로 실행'
         self.safety.setText(text[index])
 
     def precision_saved(self,result):
         capture=self.sessions['capture']
-        if not capture.active()and str(capture.settings.saved_recipe)==result['source_configuration_path']:
+        project = result.get('project')
+        if capture.project and not project:
+            self.statusBar().showMessage('보정본 저장 완료 · 열린 프로젝트에 사용하려면 Calibration에서 별도로 적용하세요.')
+            return
+        matches = (capture.project and capture.project['project'] == project if project
+                   else str(capture.settings.saved_recipe) == result['source_configuration_path'])
+        if not capture.active() and matches:
             from .builder_facade import CATALOG_ERRORS
             try:
                 capture.settings.load_recipe(result['configuration_path'])
+                if project:
+                    capture.project['configuration_path'] = result['configuration_path']
+                    capture.device_state.setText('장치 구성 적용 · '+Path(result['configuration_path']).parent.name)
             except (*CATALOG_ERRORS,RuntimeError) as error:
                 capture.settings.saved_recipe=None;capture.buttons(False)
                 self.statusBar().showMessage('저장된 Precision 장치 구성을 읽을 수 없습니다 · '+str(error))
                 return
             capture.buttons(False)
-        self.statusBar().showMessage('Precision 저장·자동 적용 완료 · 다음 연결부터 새 보정을 사용합니다.')
+            self.statusBar().showMessage('보정 저장 · 다음 연결부터 선택한 장치의 새 보정을 사용합니다.')
+        else:
+            self.statusBar().showMessage('보정본 저장 완료 · 현재 장치 선택은 유지됩니다.')
 
     def use_training_dataset(self, path):
         from PyQt6.QtWidgets import QMessageBox

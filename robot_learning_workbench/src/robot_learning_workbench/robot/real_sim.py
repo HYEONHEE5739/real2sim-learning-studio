@@ -256,7 +256,11 @@ def run(plan,*,events,commands):
     from ..recipe import verify_prepared_inputs
     from ..run import StageResult
     from .session_devices import construct
-    verify_prepared_inputs(plan);devices,cameras,_=construct(plan);session=None;error=None; saved=False
+    verify_prepared_inputs(plan);devices,cameras,_=construct(plan)
+    if 'configuration' in plan.resolved_inputs:
+        from .p2_video import record
+        return record(plan,devices,cameras,events,commands)
+    session=None;error=None; saved=False
     try:
         session=RealSimSession(plan,devices,cameras,events=events);session.connect()
         run_observation_loop(

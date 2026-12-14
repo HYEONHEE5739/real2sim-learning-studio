@@ -100,7 +100,7 @@ class SourceSettings(RecipeSettingsPanel):
         self.task_text.setPlaceholderText('single_task')
         self.task_text.textEdited.connect(lambda text:self.update_choice('single_task',text))
         self.joint_correction=QCheckBox('Sim 관절 보정 사용')
-        self.joint_correction.setToolTip('Scene 또는 장치의 보정 프로필이 있을 때 적용합니다.')
+        self.joint_correction.setToolTip('실시간 Leader 입력에 선택한 Scene의 Follower 보정을 한 번 적용합니다. 기록 재생에는 다시 적용하지 않습니다.')
         self.joint_correction.setChecked(True);self.inputs_box.addWidget(self.joint_correction)
         self.joint_correction.toggled.connect(lambda enabled:self.update_choice('device_effective_enabled',enabled))
         from .placement_editor import open_placement
@@ -259,7 +259,9 @@ class SourceSettings(RecipeSettingsPanel):
             row = update_scene_revisions(self.revision, self.revision_note, rows,
                                    requested if isinstance(requested, str) else None, self.engine.currentText(), previous=previous)
             self.scene_pin = (path, self.revision.currentData())
-            self.scene_states(declared, row, required=True, requested=requested, engine=engine)
+            execution = data.get('execution')
+            self.scene_states(declared, row, required=True, requested=requested, engine=engine,
+                              inputs=inputs, execution=execution if isinstance(execution,dict) else {})
         finally:self.syncing=False
 
     def sync_script(self,data):

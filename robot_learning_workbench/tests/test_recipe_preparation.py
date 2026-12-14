@@ -880,3 +880,26 @@ def test_base_duration_and_legacy_separation(tmp_path, invalid):
     doc['execution']['duration_s'] = 1.5
     path.write_text(yaml.safe_dump(doc))
     assert read_recipe(path).spec.execution['duration_s'] == 1.5
+
+
+def test_unbound_pipeline_cannot_borrow_another_devices_default_p2(tmp_path):
+    from types import SimpleNamespace
+    from robot_learning_workbench.robot.effective_profile import pipeline_profile
+    wrong = tmp_path/'devices/so-101-device/effective_calibration.json'
+    wrong.parent.mkdir(parents=True)
+    wrong.write_text('{}')
+    package = SimpleNamespace(root=tmp_path/'scenes/old/exports/initial', files=[])
+    assert pipeline_profile(package, tmp_path/'devices/current/follower.json') is None
+
+
+def test_missing_calibration_set_never_falls_back_to_a_neighbour(tmp_path):
+    from types import SimpleNamespace
+    from robot_learning_workbench.robot.effective_profile import pipeline_profile
+    folder = tmp_path/'devices/hand'
+    folder.mkdir(parents=True)
+    config = folder/'capture.yaml'
+    config.write_text(yaml.safe_dump({'calibration_set':dict(path='../../calibration/arm/r001/calibration.json',
+                                                              set_id='arm', revision='r001', sha256='0'*64)}))
+    (folder/'effective_calibration.json').write_text('{}')
+    with pytest.raises(ValueError, match='보정'):
+        pipeline_profile(SimpleNamespace(root=tmp_path, files=[]), folder/'leader.json', configuration=config)

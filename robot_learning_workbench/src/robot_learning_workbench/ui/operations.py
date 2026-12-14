@@ -10,7 +10,7 @@ _READ_ONLY = {
     'policy_catalog', 'positions', 'precision_profile', 'quality_report', 'refit_captures',
     'device_configurations', 'session_devices', 'session_execution_scenes', 'session_project', 'session_real_setup',
     'source_scenes', 'real_export_candidates', 'result_history', 'inspect_result',
-    'comparison_choices', 'compare_runs', 'mix_preview', 'auto_compare_evaluation',
+    'session_p2_history', 'comparison_choices', 'compare_runs', 'mix_preview', 'auto_compare_evaluation',
 }
 
 def read_only_operation(operation, arguments):
@@ -34,7 +34,6 @@ def object_library_environment(project_path, environment):
 
 
 def stage_support(stage: str) -> dict:
-    if stage=='precision_session':return {'runnable':True,'reason':'수동 기준 자세 Raw 측정·Fit·Review·새 Profile 저장/명시 적용. 모터 Goal/Torque 없음.'}
     if stage in ('scene_capture','sdk_calibration','capture_session','paired_session','teleoperation','annotation','datagen','simulation_evaluation','train','offline_validation','hub_download','hub_upload'):
         return {'runnable':True,'reason':'지원 입력 검증 후 실행; 엔진 초기화는 실행 시 확인'}
     if stage=='real_evaluation':return {'runnable':True,'reason':'실물 관측과 정책 추론 · execute 모드는 명령 매핑과 명시 시작이 필요합니다'}
@@ -60,10 +59,6 @@ def prepared(path: str,modules: str) -> dict:
     from ..cli import prepare
     plan=prepare(path,task_modules=modules);support=stage_support(plan.stage)
     if not support['runnable']:return {**support,'state':'prepared','plan':plan.summary()}
-    if plan.stage=='precision_session':
-        from ..robot.precision import construct
-        construct(plan,events=lambda e:None)
-        return {**support,'state':'runtime_ready','plan':plan.summary(),'prepared_sha256':plan.sha256,'recipe_sha256':plan.recipe_sha256}
     if plan.stage=='scene_capture':
         from ..robot.scene_observation import construct
         construct(plan)  # Identity resolution and constructors only, never connect.
@@ -76,6 +71,11 @@ def prepared(path: str,modules: str) -> dict:
         from ..robot.session_devices import construct
         from ..robot.scene_render import SceneView
         devices,cameras,_=construct(plan)
+        if 'configuration' in plan.resolved_inputs:
+            from ..robot.p2_video import preview_view
+            preview_view(plan,devices['follower'].precision_mapper.metadata())
+            return {**support,'state':'runtime_ready','reason':'Sim / Real 오차 보정 · 관측 전용 · 모터 명령 없음',
+                    'plan':plan.summary(),'prepared_sha256':plan.sha256,'recipe_sha256':plan.recipe_sha256}
         SceneView(plan.resolved_inputs['scene']['path'],plan.engine,plan.resolved_inputs['engine_config']['path'],devices['follower'].precision_mapper.metadata())
         return {**support,'state':'runtime_ready','reason':'Leader/Follower·Camera·Scene 준비 · Real/Sim 연결 동작으로 Teleoperation 시작, 측정 자세를 Sim에 반영','plan':plan.summary(),'prepared_sha256':plan.sha256,'recipe_sha256':plan.recipe_sha256}
     if plan.stage=='capture_session':
@@ -84,12 +84,11 @@ def prepared(path: str,modules: str) -> dict:
         return {**support,'state':'runtime_ready','reason':'지속 관측 준비 · Teleoperation 시작 버튼으로 실물 Leader 추종','plan':plan.summary(),'prepared_sha256':plan.sha256,'recipe_sha256':plan.recipe_sha256}
     if plan.stage in ('teleoperation','real_evaluation') and plan.effective_settings['execution'].get('mode')=='gripper_once':
         from ..robot.live import open_inputs
-        from ..robot.configuration import bind_gripper_command
-        from ..recipe import _plain
-        opts=plan.effective_settings['execution'];spec=_plain(plan.input_documents['device_profile'])
+        from ..robot.configuration import bind_gripper_command, gripper_command_id
+        opts=plan.effective_settings['execution']
         if 'max_gripper_delta_raw'not in opts or plan.stage=='teleoperation' and 'gripper_target_rad'not in opts:raise ValueError('명시 Target/작은 raw 변위 예산이 필요합니다. 기본 동작은 없습니다.')
-        if plan.scene is None or not spec.get('command_calibration_id'):raise ValueError('승인된 command Calibration이 없어 그리퍼 구동은 차단됩니다.')
-        device,_=open_inputs(plan);bind_gripper_command(device,plan.scene,spec['command_calibration_id'])
+        command_id = gripper_command_id(plan)
+        device,_=open_inputs(plan);bind_gripper_command(device,plan.scene,command_id)
         return {**support,'state':'runtime_ready','reason':'그리퍼 전용 사전검사 → 별도 현장 승인 후 Goal 1회. 팔 5축/모든 Torque 쓰기 금지.','plan':plan.summary(),'prepared_sha256':plan.sha256,'recipe_sha256':plan.recipe_sha256}
     if plan.stage=='real_evaluation' and plan.effective_settings['execution'].get('mode')=='fake_all':
         from ..robot.teleoperation import fake_device
@@ -300,9 +299,6 @@ def execute(request: dict) -> dict:
             manifest,samples,_=load_session(root);small['verified_capture_frames']=len(samples)
         small['images']={kind:{n:str(root/(kind+'-'+n+'.png'))for n in ('side','wrist')if(root/(kind+'-'+n+'.png')).is_file()}for kind in ('real','sim')}
         return small
-    if op=='precision_revision':
-        from ..robot.calibration import review_revision
-        return review_revision(**args)
     if op=='hub_create':
         from ..learning.hub import create_repository
         return create_repository(**args)
@@ -486,10 +482,12 @@ def main():
             environment = object_library_environment(request['arguments']['project'], os.environ)
             if environment is not None:
                 _exec_runtime(raw, environment)
-        if request.get('operation') in ('prepare', 'start', 'pipeline_task') and importlib.util.find_spec('pxr') is None:
+        if request.get('operation') in ('prepare', 'start', 'pipeline_task', 'session_p2_approve') and importlib.util.find_spec('pxr') is None:
             op = request['operation']
             arguments = request['arguments']
-            if op == 'pipeline_task':
+            if op == 'session_p2_approve':
+                isaac = True  # Builder verifies the USD dependency closure before publishing.
+            elif op == 'pipeline_task':
                 isaac = arguments['engine'] == 'isaaclab'
             else:
                 from ..recipe import STAGE_SPECS, read_recipe

@@ -39,7 +39,220 @@ def saved_configuration(project,candidate):
     return result
 
 
-class ReconstructionDialog(QDialog):
+class CodexAccountControls:
+    """One official login, usage, model and reasoning selector for Studio's Qt tools."""
+
+    def build_account(self, inputs_layout, log_title):
+        self.auth_process = QProcess(self)
+        self.query = self.account = self.auth_guard = None
+        self.pending_start = self.pending_close = False
+        self.generation = 0
+        self.preferences = QSettings('Real2Sim', 'BuilderCodex')
+        cli=QGroupBox('Codex CLI');form=QVBoxLayout(cli);inputs_layout.addWidget(cli)
+        account_row = QHBoxLayout();form.addLayout(account_row)
+        self.login_status=QLabel('로그인 상태 확인 중…');account_row.addWidget(self.login_status,1)
+        self.version=QLabel();account_row.addWidget(self.version)
+        models=QHBoxLayout();form.addLayout(models)
+        self.model=QComboBox();self.model.setEditable(True);self.model.setMinimumWidth(270)
+        self.effort=QComboBox()
+        models.addWidget(QLabel('모델'));models.addWidget(self.model,1);models.addWidget(QLabel('추론 강도'));models.addWidget(self.effort,1)
+        self.model.currentTextChanged.connect(self.model_changed)
+        self.usage_box=QVBoxLayout();form.addLayout(self.usage_box)
+        self.usage_title=QLabel('Usage & Limits');self.usage_title.setStyleSheet('font-weight:600');self.usage_box.addWidget(self.usage_title)
+        self.usage_rows=QVBoxLayout();self.usage_box.addLayout(self.usage_rows)
+        row=QHBoxLayout();form.addLayout(row)
+        self.refresh=QPushButton('사용량 새로고침');self.refresh.clicked.connect(lambda:self.refresh_account());row.addWidget(self.refresh)
+        self.login=QPushButton('로그인');self.login.clicked.connect(self.authenticate);row.addWidget(self.login)
+        self.login.setToolTip('공식 로그인으로 계정을 전환합니다. 이어서 실행하면 저장된 대화가 현재 로그인으로 재개됩니다.')
+        self.logout = QPushButton('로그아웃')
+        self.logout.clicked.connect(lambda: self.authenticate(logout=True))
+        self.logout.hide()
+        row.addWidget(self.logout)
+        self.log_dialog = QDialog(self)
+        self.log_dialog.setWindowTitle(log_title)
+        self.log_dialog.resize(960, 620)
+        log_layout = QVBoxLayout(self.log_dialog)
+        self.summary = QPlainTextEdit(self.log_dialog)
+        self.summary.setReadOnly(True)
+        self.summary.setPlaceholderText('아직 표시할 로그가 없습니다.')
+        log_layout.addWidget(self.summary, 1)
+        close_buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close, self.log_dialog)
+        close_buttons.button(QDialogButtonBox.StandardButton.Close).setText('닫기')
+        close_buttons.rejected.connect(self.log_dialog.close)
+        log_layout.addWidget(close_buttons)
+        self.auth_process.readyReadStandardOutput.connect(self.auth_output);self.auth_process.readyReadStandardError.connect(self.auth_output)
+        self.auth_process.finished.connect(self.auth_finished);self.auth_process.errorOccurred.connect(self.auth_error)
+
+    def clear_account(self):
+        self.account=None;self.login_status.setText('로그인 상태 · 조회 불가');self.render_usage([])
+        self.logout.hide()
+
+    def render_usage(self,rows):
+        while self.usage_rows.count():
+            widget=self.usage_rows.takeAt(0).widget()
+            if widget:widget.hide();widget.deleteLater()
+        if not rows:self.usage_rows.addWidget(QLabel('사용량 · 조회 불가'));return
+        for row in rows:
+            minutes=row['minutes'];period='5시간'if minutes==300 else'주간'if minutes==10080 else str(minutes)+'분'if minutes else'기간 미제공'
+            scope=row.get('model')or'적용 모델 미확인'
+            reset=row.get('resets_at')
+            if isinstance(reset,(float,int)):
+                remaining=max(0,int(reset-time.time()));days,remain=divmod(remaining,86400);hours,remain=divmod(remain,3600)
+                text=f'초기화까지 {days}일 {hours}시간 {remain//60}분 · '+time.strftime('%m/%d %H:%M',time.localtime(reset))
+            else:text='초기화 시각 · 조회 불가'
+            line = QWidget()
+            labels = QHBoxLayout(line)
+            labels.setContentsMargins(0,0,0,0)
+            labels.addWidget(QLabel(f"{row['name']} · {scope} · {period} 한도     {row['remaining']:g}% 남음"), 1)
+            labels.addWidget(QLabel(text))
+            self.usage_rows.addWidget(line)
+            bar=QProgressBar();bar.setRange(0,100);bar.setValue(round(row['remaining']));bar.setTextVisible(False)
+            bar.setStyleSheet('QProgressBar { min-height: 8px; max-height: 8px; }')
+            bar.setFixedHeight(8)
+            self.usage_rows.addWidget(bar)
+
+    def refresh_account(self):
+        if self.query is not None or self.auth_process.state()!=QProcess.ProcessState.NotRunning:return
+        generation=self.generation;self.query=AccountQuery(self)
+        self.query.result.connect(lambda result:self.account_result(result,generation))
+        self.query.finished.connect(self.query_finished);self.query.start();self.controls()
+
+    def query_finished(self):
+        self.query.deleteLater();self.query=None;self.controls()
+        if self.pending_close and not self.busy():self.close()
+
+    def show_account(self, snapshot):
+        self.account=snapshot;self.version.setText(self.account['version'])
+        logged=self.account['logged_in'];identity=self.account.get('account')or{}
+        self.login_status.setText(('로그인됨'if logged else'로그인 필요')+' · '+' · '.join(str(identity[k])for k in ('email','planType')if identity.get(k)))
+        self.login.setText('계정 전환'if logged else'로그인')
+        self.logout.setVisible(logged)
+        self.render_usage(self.account.get('usage',[]))
+
+    def model_changed(self,*_):
+        selected=self.effort.currentData()or self.preferences.value('effort','')
+        self.effort.clear()
+        row=next((m for m in (self.account or{}).get('models',[])if m['model']==self.model.currentText()),None)
+        if row:
+            for effort in row.get('supportedReasoningEfforts', []):self.effort.addItem(effort['reasoningEffort'],effort['reasoningEffort'])
+            index=self.effort.findData(selected or row.get('defaultReasoningEffort'))
+            if index<0:index=self.effort.findData(row.get('defaultReasoningEffort'))
+            if index>=0:self.effort.setCurrentIndex(index)
+        else:self.effort.addItem('CLI 기본값 · 지원 여부 미확인',None)
+
+    def authenticate(self, *, logout=False):
+        if self.busy()or self.pending_start or self.query is not None:return
+        try:
+            program=codex_cli.executable();codex_cli.capabilities(program)
+            guard=codex_cli.auth_lock(exclusive=True);guard.__enter__();self.auth_guard=guard
+            switch=bool(self.account and self.account['logged_in'])
+            self.generation+=1;self.clear_account();self.model.clear();self.effort.clear()
+            self.auth_action='logout' if switch or logout else 'login'
+            self.auth_relogin = switch and not logout
+            self.auth_process.setProcessEnvironment(self.cli_environment())
+            self.auth_process.start(program,[self.auth_action]);self.controls()
+            self.summary.setPlainText('공식 Codex 인증 절차를 진행하세요. 인증 정보는 이 Project에 저장하지 않습니다.')
+        except Exception as error:
+            self.release_auth();self.summary.setPlainText(str(error))
+        self.open_log()
+
+    def cli_environment(self):
+        env=QProcessEnvironment()
+        for key,value in codex_cli.environment().items():env.insert(key,value)
+        return env
+
+    def auth_output(self):
+        # Official browser/device instructions are transient UI text, never a file.
+        data=bytes(self.auth_process.readAllStandardOutput())+bytes(self.auth_process.readAllStandardError())
+        self.summary.appendPlainText(data.decode(errors='replace')[-4000:])
+
+    def auth_finished(self,code,*_):
+        if self.auth_action=='logout' and self.auth_relogin and code==0 and not self.pending_close:
+            self.auth_action='login';self.auth_process.start(codex_cli.executable(),['login']);return
+        self.release_auth();self.controls()
+        if not self.pending_close:self.refresh_account()
+
+    def release_auth(self):
+        if self.auth_guard:self.auth_guard.__exit__(None,None,None);self.auth_guard=None
+
+    def auth_error(self,*_):
+        self.release_auth();self.clear_account();self.summary.setPlainText('Codex 인증 프로세스를 실행하지 못했습니다.');self.controls()
+
+    def open_log(self):
+        if not self.log_dialog.isVisible():
+            self.log_dialog.show()
+            scrollbar = self.summary.verticalScrollBar()
+            scrollbar.setValue(scrollbar.minimum())
+        self.log_dialog.raise_()
+        self.log_dialog.activateWindow()
+
+class ImageAccountPanel(QWidget, CodexAccountControls):
+    """Show only verified image-capable models. The user chooses any fallback."""
+    changed = pyqtSignal()
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.build_account(layout, 'Codex CLI · 계정 및 사용량')
+        self.model.setEditable(False)
+        self.model.setPlaceholderText('사용량 새로고침으로 모델 조회')
+        self.notice = QLabel()
+        self.notice.setWordWrap(True)
+        layout.addWidget(self.notice)
+        self.clear_account()
+        self.login_status.setText('계정 조회 전 · 녹화에는 로그인이 필요 없습니다.')
+        self.model.currentTextChanged.connect(self.changed)
+        self.login.setToolTip('공식 Codex 인증 절차로 계정을 전환합니다.')
+        self.controls()
+
+    def busy(self):
+        return self.query is not None or self.auth_process.state() != QProcess.ProcessState.NotRunning
+
+    def controls(self):
+        for widget in (self.login, self.refresh, self.logout, self.model, self.effort):
+            widget.setEnabled(not self.busy())
+        self.changed.emit()
+
+    def account_result(self, result, generation):
+        if generation != self.generation or self.pending_close:
+            return
+        selected = self.model.currentText()
+        self.model.clear()
+        self.effort.clear()
+        if 'error' in result:
+            self.clear_account()
+            self.notice.setText(result['error'])
+            self.controls()
+            return
+        snapshot = result['snapshot']
+        self.show_account(snapshot)
+        models = snapshot.get('models', [])
+        preferred = []
+        for row in models:
+            name = row.get('model')
+            if not name or not codex_cli.image_supported(name, models):
+                continue
+            self.model.addItem(name)
+            if 'astra' in (name + ' ' + str(row.get('displayName', ''))).casefold():
+                preferred.append(name)
+        if not snapshot['logged_in']:
+            message = '분석을 실행하려면 먼저 로그인하세요.'
+        elif not self.model.count():
+            message = snapshot.get('models_error') or '이 계정에서 이미지 입력 지원이 확인된 모델이 없습니다.'
+        elif not preferred:
+            message = 'Astra 이미지 모델이 없습니다. 다른 이미지 모델을 직접 선택하세요.'
+        else:
+            message = ''
+        self.notice.setText(message)
+        self.model.setPlaceholderText('이미지 분석 모델 선택')
+        choice = selected if self.model.findText(selected) >= 0 else next(iter(preferred), '')
+        self.model.setCurrentIndex(self.model.findText(choice))
+        self.model_changed()
+        self.controls()
+
+
+class ReconstructionDialog(QDialog, CodexAccountControls):
     def __init__(self,project,python,parent=None,*,refit=False,source_scene=None,capture_ids=None,engine=None,
                  initial_candidate=None,validation_capture_ids=None,independent_capture_ids=None,
                  refit_request=None):
@@ -61,12 +274,10 @@ class ReconstructionDialog(QDialog):
         elif refit:
             self.source_identity = self._refit_selection()['source_identity']
         if Path(codex_cli.environment()['CODEX_HOME']).is_relative_to(self.project.root):raise ValueError('Codex 인증 폴더는 Project 밖에 있어야 합니다.')
-        self.process=QProcess(self);self.auth_process=QProcess(self)
-        self.query=None;self.account=None;self.pending_start=False;self.pending_close=False
+        self.process=QProcess(self)
         self.started_at=None;self.stage_seen=None;self.stage_since=None
-        self.auth_guard=None;self.temporary=None;self.generation=0;self.report_started=False
+        self.temporary=None;self.report_started=False
         self.displayed_report = None
-        self.preferences=QSettings('Real2Sim','BuilderCodex')
         saved=catalog_mapping(self.project.root/'input/reconstruction.yaml')
         state=catalog_mapping(self.project.root/'working/state.json')
         name=numbered_path(self.project.root/'scratch/agent','auto').name
@@ -102,26 +313,7 @@ class ReconstructionDialog(QDialog):
         inputs_layout.setSpacing(8)
         self.inputs_scroll.setWidget(content)
         layout.addWidget(self.inputs_scroll, 1)
-        cli=QGroupBox('Codex CLI');form=QVBoxLayout(cli);inputs_layout.addWidget(cli)
-        account_row = QHBoxLayout();form.addLayout(account_row)
-        self.login_status=QLabel('로그인 상태 확인 중…');account_row.addWidget(self.login_status,1)
-        self.version=QLabel();account_row.addWidget(self.version)
-        models=QHBoxLayout();form.addLayout(models)
-        self.model=QComboBox();self.model.setEditable(True);self.model.setMinimumWidth(270)
-        self.effort=QComboBox()
-        models.addWidget(QLabel('모델'));models.addWidget(self.model,1);models.addWidget(QLabel('추론 강도'));models.addWidget(self.effort,1)
-        self.model.currentTextChanged.connect(self.model_changed)
-        self.usage_box=QVBoxLayout();form.addLayout(self.usage_box)
-        self.usage_title=QLabel('Usage & Limits');self.usage_title.setStyleSheet('font-weight:600');self.usage_box.addWidget(self.usage_title)
-        self.usage_rows=QVBoxLayout();self.usage_box.addLayout(self.usage_rows)
-        row=QHBoxLayout();form.addLayout(row)
-        self.refresh=QPushButton('사용량 새로고침');self.refresh.clicked.connect(lambda:self.refresh_account());row.addWidget(self.refresh)
-        self.login=QPushButton('로그인');self.login.clicked.connect(self.authenticate);row.addWidget(self.login)
-        self.login.setToolTip('공식 로그인으로 계정을 전환합니다. 이어서 실행하면 저장된 대화가 현재 로그인으로 재개됩니다.')
-        self.logout = QPushButton('로그아웃')
-        self.logout.clicked.connect(lambda: self.authenticate(logout=True))
-        self.logout.hide()
-        row.addWidget(self.logout)
+        self.build_account(inputs_layout, 'Scene 제작 로그 · 검토 사항')
         scene=QGroupBox('Scene');scene_layout=QVBoxLayout(scene);inputs_layout.addWidget(scene)
         work_row = QHBoxLayout();scene_layout.addLayout(work_row)
         work_row.addWidget(QLabel(self.project.info['name']))
@@ -167,23 +359,9 @@ class ReconstructionDialog(QDialog):
         self.log_button.clicked.connect(self.open_log)
         review_actions.addWidget(self.log_button, 1)
 
-        self.log_dialog = QDialog(self)
-        self.log_dialog.setWindowTitle('Scene 제작 로그 · 검토 사항')
-        self.log_dialog.resize(960, 620)
-        log_layout = QVBoxLayout(self.log_dialog)
-        self.summary = QPlainTextEdit(self.log_dialog)
-        self.summary.setReadOnly(True)
-        self.summary.setPlaceholderText('아직 표시할 로그가 없습니다.')
-        log_layout.addWidget(self.summary, 1)
-        close_buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close, self.log_dialog)
-        close_buttons.button(QDialogButtonBox.StandardButton.Close).setText('닫기')
-        close_buttons.rejected.connect(self.log_dialog.close)
-        log_layout.addWidget(close_buttons)
         self.process.readyReadStandardOutput.connect(self.discard_output);self.process.readyReadStandardError.connect(self.discard_output)
         self.process.finished.connect(self.finished);self.process.errorOccurred.connect(self.process_error)
         self.process.stateChanged.connect(lambda _:self.controls())
-        self.auth_process.readyReadStandardOutput.connect(self.auth_output);self.auth_process.readyReadStandardError.connect(self.auth_output)
-        self.auth_process.finished.connect(self.auth_finished);self.auth_process.errorOccurred.connect(self.auth_error)
         self.timer=QTimer(self);self.timer.setInterval(1000);self.timer.timeout.connect(self.update_progress);self.timer.start()
 
         self.candidate.currentIndexChanged.connect(self.run_selected)
@@ -389,44 +567,6 @@ class ReconstructionDialog(QDialog):
         self.logout.setEnabled(not locked and not query)
         self.stop.setEnabled(self.busy())
 
-    def clear_account(self):
-        self.account=None;self.login_status.setText('로그인 상태 · 조회 불가');self.render_usage([])
-        self.logout.hide()
-
-    def render_usage(self,rows):
-        while self.usage_rows.count():
-            widget=self.usage_rows.takeAt(0).widget()
-            if widget:widget.hide();widget.deleteLater()
-        if not rows:self.usage_rows.addWidget(QLabel('사용량 · 조회 불가'));return
-        for row in rows:
-            minutes=row['minutes'];period='5시간'if minutes==300 else'주간'if minutes==10080 else str(minutes)+'분'if minutes else'기간 미제공'
-            scope=row.get('model')or'적용 모델 미확인'
-            reset=row.get('resets_at')
-            if isinstance(reset,(float,int)):
-                remaining=max(0,int(reset-time.time()));days,remain=divmod(remaining,86400);hours,remain=divmod(remain,3600)
-                text=f'초기화까지 {days}일 {hours}시간 {remain//60}분 · '+time.strftime('%m/%d %H:%M',time.localtime(reset))
-            else:text='초기화 시각 · 조회 불가'
-            line = QWidget()
-            labels = QHBoxLayout(line)
-            labels.setContentsMargins(0,0,0,0)
-            labels.addWidget(QLabel(f"{row['name']} · {scope} · {period} 한도     {row['remaining']:g}% 남음"), 1)
-            labels.addWidget(QLabel(text))
-            self.usage_rows.addWidget(line)
-            bar=QProgressBar();bar.setRange(0,100);bar.setValue(round(row['remaining']));bar.setTextVisible(False)
-            bar.setStyleSheet('QProgressBar { min-height: 8px; max-height: 8px; }')
-            bar.setFixedHeight(8)
-            self.usage_rows.addWidget(bar)
-
-    def refresh_account(self):
-        if self.query is not None or self.auth_process.state()!=QProcess.ProcessState.NotRunning:return
-        generation=self.generation;self.query=AccountQuery(self)
-        self.query.result.connect(lambda result:self.account_result(result,generation))
-        self.query.finished.connect(self.query_finished);self.query.start();self.controls()
-
-    def query_finished(self):
-        self.query.deleteLater();self.query=None;self.controls()
-        if self.pending_close and not self.busy():self.close()
-
     def account_result(self,result,generation):
         if generation!=self.generation:return
         if 'error'in result:
@@ -434,12 +574,7 @@ class ReconstructionDialog(QDialog):
             self.summary.setPlainText(result['error'])
             self.pending_start=False
             self.controls();return
-        self.account=result['snapshot'];self.version.setText(self.account['version'])
-        logged=self.account['logged_in'];identity=self.account.get('account')or{}
-        self.login_status.setText(('로그인됨'if logged else'로그인 필요')+' · '+' · '.join(str(identity[k])for k in ('email','planType')if identity.get(k)))
-        self.login.setText('계정 전환'if logged else'로그인')
-        self.logout.setVisible(logged)
-        self.render_usage(self.account.get('usage',[]))
+        self.show_account(result['snapshot'])
         QTimer.singleShot(0, self._fit_account_panel)
         selected=self.model.currentText()or str(self.preferences.value('model',''))
         self.model.blockSignals(True);self.model.clear()
@@ -451,61 +586,13 @@ class ReconstructionDialog(QDialog):
         self.model.setPlaceholderText('지원 모델 ID 직접 입력'if not self.account['models']else'모델 선택')
         if self.pending_start:
             self.pending_start=False
-            if not logged:self.summary.setPlainText('Builder Codex 로그인 후 이어서 실행하세요.')
+            if not self.account['logged_in']:self.summary.setPlainText('Builder Codex 로그인 후 이어서 실행하세요.')
             else:
                 try:self.launch()
                 except Exception as error:
                     self.summary.setPlainText(str(error))
                     self.open_log()
         self.controls()
-
-    def model_changed(self,*_):
-        selected=self.effort.currentData()or self.preferences.value('effort','')
-        self.effort.clear()
-        row=next((m for m in (self.account or{}).get('models',[])if m['model']==self.model.currentText()),None)
-        if row:
-            for effort in row['supportedReasoningEfforts']:self.effort.addItem(effort['reasoningEffort'],effort['reasoningEffort'])
-            index=self.effort.findData(selected or row.get('defaultReasoningEffort'))
-            if index<0:index=self.effort.findData(row.get('defaultReasoningEffort'))
-            if index>=0:self.effort.setCurrentIndex(index)
-        else:self.effort.addItem('CLI 기본값 · 지원 여부 미확인',None)
-
-    def authenticate(self, *, logout=False):
-        if self.busy()or self.pending_start or self.query is not None:return
-        try:
-            program=codex_cli.executable();codex_cli.capabilities(program)
-            guard=codex_cli.auth_lock(exclusive=True);guard.__enter__();self.auth_guard=guard
-            switch=bool(self.account and self.account['logged_in'])
-            self.generation+=1;self.clear_account();self.model.clear();self.effort.clear()
-            self.auth_action='logout' if switch or logout else 'login'
-            self.auth_relogin = switch and not logout
-            self.auth_process.setProcessEnvironment(self.cli_environment())
-            self.auth_process.start(program,[self.auth_action]);self.controls()
-            self.summary.setPlainText('공식 Codex 인증 절차를 진행하세요. 인증 정보는 이 Project에 저장하지 않습니다.')
-        except Exception as error:
-            self.release_auth();self.summary.setPlainText(str(error))
-        self.open_log()
-
-    def cli_environment(self):
-        env=QProcessEnvironment()
-        for key,value in codex_cli.environment().items():env.insert(key,value)
-        return env
-
-    def auth_output(self):
-        # Official browser/device instructions are transient UI text, never a file.
-        data=bytes(self.auth_process.readAllStandardOutput())+bytes(self.auth_process.readAllStandardError())
-        self.summary.appendPlainText(data.decode(errors='replace')[-4000:])
-
-    def auth_finished(self,code,*_):
-        if self.auth_action=='logout' and self.auth_relogin and code==0 and not self.pending_close:
-            self.auth_action='login';self.auth_process.start(codex_cli.executable(),['login']);return
-        self.release_auth();self.controls();self.refresh_account()
-
-    def release_auth(self):
-        if self.auth_guard:self.auth_guard.__exit__(None,None,None);self.auth_guard=None
-
-    def auth_error(self,*_):
-        self.release_auth();self.clear_account();self.summary.setPlainText('Codex 인증 프로세스를 실행하지 못했습니다.');self.controls()
 
     def run(self,*,fresh=False,recover_from_files=False):
         if self.busy()or self.query is not None or self.pending_start:return
@@ -653,14 +740,6 @@ class ReconstructionDialog(QDialog):
                     self.candidate.setItemText(self.candidate.currentIndex(),caption)
         except CATALOG_ERRORS:
             self.current.setText('현재 작업 기록을 읽을 수 없습니다.')
-
-    def open_log(self):
-        if not self.log_dialog.isVisible():
-            self.log_dialog.show()
-            scrollbar = self.summary.verticalScrollBar()
-            scrollbar.setValue(scrollbar.minimum())
-        self.log_dialog.raise_()
-        self.log_dialog.activateWindow()
 
     def open_evidence(self):
         path=self.project.root/'scratch/agent'/self.candidate_name/'evidence/index.html'

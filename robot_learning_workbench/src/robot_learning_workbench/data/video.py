@@ -44,7 +44,7 @@ class AsyncVideoWriter:
         self._thread=threading.Thread(target=self._worker,name='video-'+self.video_path.stem,daemon=True)
         self._thread.start()
 
-    def write(self,image):
+    def write(self,image, *, preview=True):
         self._raise_if_failed()
         if self._closed:raise RuntimeError('Video writer is closed: '+str(self.video_path))
         if image.dtype!=np.uint8 or image.shape!=(self.height,self.width,3):
@@ -55,7 +55,7 @@ class AsyncVideoWriter:
             self._raise_if_failed()
             try:
                 self._queue.put(image,timeout=.05);self.frames+=1
-                if _preview_sink is not None:_preview_sink(self.video_path.stem,image,self.frames-1,float((self.frames-1)/self.fps),self.env_index)
+                if preview and _preview_sink is not None:_preview_sink(self.video_path.stem,image,self.frames-1,float((self.frames-1)/self.fps),self.env_index)
                 return
             except queue.Full:continue
 

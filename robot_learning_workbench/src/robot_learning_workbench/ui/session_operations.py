@@ -139,7 +139,7 @@ def real_sim_setup(workspace,project,scene,engine):
     from real2sim_builder.files import read
     from ..robot.registration import bound_configuration
     project = Project(project, read_only=True)
-    scene, settings_path = resolve_registered_pose(project, scene, engine)
+    scene, settings_path, bound, profile_sha = resolve_registered_pose(project, scene, engine, with_calibration=True)
     config=bound_configuration(project.root,workspace)
     if config is None:raise ValueError('장치 구성이 없습니다. Scene Prepare의 장치 설정을 먼저 저장하세요.')
     data=read(config);keys=('device_profile','calibration_profile','leader_device_profile','leader_calibration_profile','camera_config','robot_model','source_robot_model');inputs={k:str((config.parent/v).resolve())for k,v in data['inputs'].items()if k in keys}
@@ -152,38 +152,57 @@ def real_sim_setup(workspace,project,scene,engine):
     if values.get('render_type')!='native'or values.get('simulation_mode')!='pose':raise ValueError('Real/Sim requires Native Pose settings')
     inputs.update(project=str(project.root),scene=str(scene),engine_config=str(settings))
     recipe={'schema_version':1,'stage':'paired_session','engine':engine,'inputs':inputs,'execution':{'device_source':data['execution']['device_source']},'output':{'directory':'new-real-sim'}}
-    from ..robot.effective_profile import FILENAME, device_profile_path, load_device_profile
-    profile_path = device_profile_path(config)
-    package_hash = None
-    if not profile_path.is_file():
-        profile_path = scene.parent / FILENAME
-        package_hash = next((row['sha256'] for row in read(scene.parent/'manifest.json')['files']
-                             if row['path'] == FILENAME), None)
+    from ..robot.effective_profile import resolve_scene_profile, load_device_profile
+    if data.get('calibration_set') and 'leader_calibration_profile' not in inputs:
+        inputs.pop('leader_device_profile',None)
+    selection = resolve_scene_profile(scene.parent, bound, profile_sha, configuration=config)
     correction = {'available': False}
-    if profile_path.is_file() and (profile_path.parent == config.parent or package_hash):
-        try:
-            profile = load_device_profile(profile_path, expected_sha256=package_hash)
-            if profile['device_id'] != config.parent.name:
-                raise ValueError('다른 장치의 Sim 관절 보정입니다.')
-            inputs['device_effective_calibration'] = str(profile_path)
-            correction = {'available': True, 'enabled': True, 'name': profile['profile_name']}
-        except (OSError, ValueError, KeyError, TypeError) as error:
-            correction['reason'] = str(error)
+    if selection:
+        profile_path, _, expected = selection
+        profile = load_device_profile(profile_path,expected_sha256=expected)
+        inputs['device_effective_calibration'] = str(profile_path)
+        correction = {'available': True, 'enabled': True, 'name': profile['profile_name']}
+    if ref := data.get('calibration_set'):
+        correction['calibration_set'] = ref
     return {'project':str(project.root),'name':project.info['name'],'recipe':recipe,'configuration':str(config),
         'joint_correction':correction,'setup_ms':(time.monotonic_ns()-begin)/1e6,'asset_integrity':'CHECKED_AT_PREPARE'}
 
 
 def execute(operation,arguments):
+    if operation=='session_precision_bind':
+        from ..robot.sdk_calibration import bind_project
+        return {'path':str(bind_project(**arguments)), 'project':arguments['project']}
+    if operation=='session_p2_history':
+        from ..robot.p2_video import recording_history
+        return {'recordings':recording_history(Path(arguments['workspace']).resolve(), arguments.get('project'))}
+    if operation in ('session_p2_preview','session_p2_analyze','session_p2_cancel','session_p2_rebuild','session_p2_approve'):
+        from ..robot.p2_video import analyze, approve, preview_analysis, cancel_analysis, restore_report
+        workspace = Path(arguments['workspace']).resolve()
+        configuration = Path(arguments['configuration']).resolve()
+        folder = Path(arguments['folder']).resolve()
+        if (configuration.parent.parent != workspace/'devices' or configuration.name != 'capture.yaml'
+                or folder.parent != workspace/'calibration' or not folder.name.startswith('p2_')
+                or folder != Path(arguments['folder']).absolute()):
+            raise ValueError('현재 작업공간의 오차 보정 녹화와 장치를 선택하세요.')
+        output = Path(arguments['output']).absolute() if arguments.get('output') else None
+        if output and (output.parent != folder/'analyses' or output.resolve()!=output or not output.is_dir()):
+            raise ValueError('선택한 녹화에 속한 분석 시도를 확인하세요.')
+        if operation=='session_p2_preview':
+            return preview_analysis(folder,configuration,output,report_sha256=arguments.get('report_sha256'))
+        if not output:
+            raise ValueError('분석 시도를 선택하세요.')
+        if operation=='session_p2_rebuild':
+            return restore_report(output,arguments['report_sha256'],expected_review_sha256=arguments.get('sha256'))
+        if operation=='session_p2_cancel':
+            return cancel_analysis(output, arguments['report_sha256'])
+        if operation=='session_p2_analyze':
+            return analyze(folder,configuration,output,arguments['model'],effort=arguments.get('effort'),
+                           expected_review_sha256=arguments['sha256'],
+                           sheet_sha256=arguments['sheet_sha256'],report_sha256=arguments['report_sha256'])
+        return approve(output,configuration,folder,arguments['sha256'],
+                       approve_inverse=arguments.get('approve_inverse',False))
     if operation=='session_execution_scenes':return execution_scenes(arguments['workspace'])
     if operation=='session_real_setup':return real_sim_setup(**arguments)
-    if operation=='session_effective_profile_approve':
-        from ..robot.effective_profile import approve_device_profile
-        configuration = Path(arguments['configuration']).resolve()
-        devices = Path(arguments['workspace']).resolve() / 'devices'
-        if not configuration.is_relative_to(devices) or configuration.name != 'capture.yaml':
-            raise ValueError('워크스페이스의 장치 설정을 선택하세요.')
-        return {'effective_profile': str(approve_device_profile(
-            configuration, arguments['profile'], arguments['urdf'], profile_name=arguments['name']))}
     if operation=='session_project':return catalog(arguments['path'],arguments.get('workspace'))
     if operation=='session_remove_captures':
         from real2sim_builder.capture_archive import remove_captures

@@ -508,6 +508,7 @@ rows=[dict(project=project,name='Work Bench',revision=rev,scene=str(root/path/'s
            engines=engines,engine_config={key:str(root/(rev+'-'+key+'.json')) for key in engines})
       for rev,path,engines in [('old','scratch/agent/a/exports/old',['mujoco']),
                                ('new','exports/new',['mujoco','isaac'])]]
+rows[1]['calibration_set'] = dict(set_id='abcdef12345678', revision='v07', sha256='a'*64)
 for row in rows:
  target=Path(row['scene']);target.parent.mkdir(parents=True,exist_ok=True);target.write_text('{}')
 (root/'project.yaml').write_text('schema: real2sim.project/1')
@@ -522,6 +523,17 @@ for stage in ('source','datagen','real_evaluation'):
  settings.scene.setCurrentIndex(1)
  assert settings.revision.currentData()=='new'
  assert settings.revision.currentText()=='new · MuJoCo / Isaac'
+ note = settings.revision_note.text()
+ assert '12345678/v07' in note
+ if stage=='source':
+    assert 'Leader' in note
+    settings.joint_correction.click()
+    assert 'Sim / Real 오차 보정 꺼짐' in settings.revision_note.text()
+    settings.joint_correction.click()
+ elif stage=='datagen':
+    assert '추가 변환 없음' in note
+ else:
+    assert '관측' in note and '전송 없음' in note
  settings.revision.setCurrentIndex(1)
  assert settings.revision.currentData()=='old'
  if stage!='real_evaluation':
@@ -535,6 +547,27 @@ for stage in ('source','datagen','real_evaluation'):
  assert calls==[target] and data['inputs']['scene']==project and data['inputs']['scene_revision']=='old'
  settings.close()
 ''',tmp_path)
+
+
+def test_prepared_scene_calibration_note_describes_the_selected_mode():
+    from robot_learning_workbench.ui.pipeline_scripts import prepared_scene_log
+
+    inputs = {'scene': {'path':'scene.json'}, 'device_effective_calibration': {'path':'p2.json'},
+              'calibration_set': dict(set_id='abcdefgh', revision='r12')}
+    plan = dict(stage='real_evaluation', resolved_inputs=inputs)
+    for mode, meaning in [('execute','역변환'), ('observe_only','전송 없음'), ('offline','오프라인'),
+                          ('gripper_once','그리퍼만')]:
+        plan['effective_settings'] = {'execution': {'mode': mode}}
+        label = prepared_scene_log(plan)
+        assert 'abcdefgh/r12' in label and meaning in label
+    inputs.pop('device_effective_calibration')
+    plan['effective_settings'] = {'execution': {'mode': 'observe_only'}}
+    assert 'Sim / Real 오차 보정 미적용' in prepared_scene_log(plan) and '전송 없음' in prepared_scene_log(plan)
+    plan['effective_settings']['execution']['device_effective_enabled'] = False
+    assert 'Sim / Real 오차 보정 꺼짐' in prepared_scene_log(plan) and '전송 없음' in prepared_scene_log(plan)
+    inputs['source_dataset'] = {'path':'recorded'}
+    assert '기록 재생' in prepared_scene_log(dict(plan, stage='source'))
+
 
 @pytest.mark.parametrize('stage',['annotation','datagen','simulation_evaluation'])
 def test_yaml_engine_edit_then_scene_selection_uses_the_edited_engine(tmp_path,stage):
@@ -1403,6 +1436,7 @@ owner.setCentralWidget(QWidget())
 owner.workflows = {'validation': p}
 owner.sessions = {'capture': capture, 'real_sim': SimpleNamespace(active=lambda: False, catalog_timer=Mock())}
 owner.curation = SimpleNamespace(close_review=Mock())
+owner.comparison_dialog = None
 owner.closing = False
 owner.close_timeout_s = Window.close_timeout_s
 owner.close_timer = Mock()
@@ -1642,8 +1676,10 @@ def publish(name):
                                                    output_reused=name=='B'))
 publish('A')
 panel = PipelineSettings('offline_validation', sys.executable, root, QComboBox())
+errors = []
+panel.error.connect(errors.append)
 panel.load_script(source)
-assert panel.save_and_apply() and source.read_bytes() == old
+assert panel.save_and_apply() and source.read_bytes() == old, errors
 pins = yaml.safe_load(target.read_bytes())['input_identities']
 assert pins['dataset']['generation'] == 'A' and pins['dataset']['dataset_id'] == 'first'
 assert len(pins['policy']['sha256']) == 64

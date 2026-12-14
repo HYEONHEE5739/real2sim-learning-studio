@@ -40,6 +40,7 @@ class RealSimPage(QWidget):
         self.correction_toggle = ToggleSwitch('Sim 관절 보정')
         self.correction_toggle.setObjectName('jointCorrectionSwitch')
         self.correction_status = QLabel()
+        self.correction_status.setWordWrap(True)
         correction_row.addWidget(self.correction_toggle)
         correction_row.addWidget(self.correction_status, 1)
         box.addLayout(correction_row)
@@ -231,9 +232,13 @@ class RealSimPage(QWidget):
         if available:
             label = status['name']
             suffix = (' · 적용 중' if status.get('enabled') else ' · 꺼짐') if active else ' · 연결 시 적용'
-            self.correction_status.setText(label + suffix)
+            message = label + suffix
         else:
-            self.correction_status.setText(status.get('reason') or '장치 공용 프로필 없음')
+            message = status.get('reason') or '장치 공용 프로필 없음'
+        if self.template and (ref := self.selected_correction.get('calibration_set')):
+            from .pipeline_scripts import calibration_note
+            message = calibration_note(ref, 'paired_session', {}, {}) + ' · ' + message
+        self.correction_status.setText(message)
 
     def correction_stamp(self):
         from ..robot.effective_profile import FILENAME

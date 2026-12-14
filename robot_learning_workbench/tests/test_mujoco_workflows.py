@@ -309,10 +309,11 @@ def pipeline_scene(tmp_path):
     write(selected_device / 'leader.json', {'role': 'leader'}, json_format=True)
     write(selected_device / 'capture.yaml', {'inputs': {'leader_device_profile': 'leader.json'}})
     bind_configuration(project.root, selected_device / 'capture.yaml', workspace)
-    default_device = workspace / 'devices/so-101-device'
-    default_device.mkdir()
+    default_device = selected_device
     write(default_device / 'capture.yaml',
-          {'inputs': {'robot_model': str(robot), 'calibration_profile': 'precision.json'}})
+          {'inputs': {'robot_model': str(robot), 'calibration_profile': 'precision.json',
+                      'leader_device_profile': 'leader.json'}})
+    bind_configuration(project.root, selected_device / 'capture.yaml', workspace)
     write(default_device / 'precision.json', mapping['profile'], json_format=True)
 
     def approve(offset, name):
@@ -346,6 +347,7 @@ def test_source_demo_native_targets_prefer_pinned_profile_and_preserve_leader(tm
     project, _, approve, export = pipeline_scene
     export('without-profile')
     leader_q = [.1, .05, -.06, .04, .1, -.12]
+    trajectories = {}
 
     class LeaderFixture:
         last_raw = {}
@@ -426,6 +428,9 @@ def test_source_demo_native_targets_prefer_pinned_profile_and_preserve_leader(tm
         expected[:, 0] += offset
         np.testing.assert_allclose(command, expected, atol=1e-12, rtol=0)
         np.testing.assert_allclose(read_array(episode, 'joint_targets'), expected, atol=1e-7, rtol=0)
+        measured = read_array(episode, 'obs/policy/joint_pos')
+        assert measured.shape == expected.shape and np.isfinite(measured).all()
+        trajectories[label] = measured
         assert leader_q == [.1, .05, -.06, .04, .1, -.12]
         return plan
 
@@ -438,6 +443,9 @@ def test_source_demo_native_targets_prefer_pinned_profile_and_preserve_leader(tm
         verify_prepared_inputs(pinned_device)
     run('packaged', 'scene', .04, scene_entry.parent / device_profile.name)
     run('disabled', 'disabled', enabled=False)
+    np.testing.assert_array_equal(trajectories['disabled'],trajectories['missing'])
+    np.testing.assert_array_equal(trajectories['packaged'],trajectories['device'])
+    assert not np.allclose(trajectories['packaged'][:,0],trajectories['disabled'][:,0])
     assert (scene_entry.parent / device_profile.name).is_file()
 
 

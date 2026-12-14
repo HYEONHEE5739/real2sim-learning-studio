@@ -212,13 +212,17 @@ def test_direct_official_device_cannot_enable_full_arm_motion(tmp_path):
     assert same.read_only is True
     with pytest.raises(DeviceError,match='ARM_MOTION_NOT_APPROVED'):same.activate()
 
-def test_reference_collection_cannot_release_any_arm_joint(tmp_path):
-    from robot_learning_workbench.robot.devices import CalibrationDevice
-    f,sdk,trace=make(tmp_path);cal=CalibrationDevice(sdk,role='follower',identity=f.identity,calibration_path=f.calibration_path)
-    cal.exclusive=True
-    for n in ('shoulder_pan','shoulder_lift','elbow_flex','wrist_flex','wrist_roll'):
-        with pytest.raises(DeviceError):cal.release(n,approved=True)
-    assert 'disable'not in trace
+def test_calibration_observation_rejects_powered_motor_without_releasing_it(tmp_path):
+    from robot_learning_workbench.robot.sdk_calibration import _check_idle
+    trace = []
+    def read(register, normalize):
+        trace.append(register)
+        return dict.fromkeys(JOINTS, int(register == 'Torque_Enable'))
+    with pytest.raises(ValueError, match='Torque_Enable'):
+        _check_idle(NS(sync_read=read))
+    assert trace == ['Torque_Enable']
+    assert not hasattr(d, 'CalibrationDevice')
+
 
 def test_second_observer_cannot_share_an_active_serial_identity(tmp_path):
     port=tmp_path/'shared-memory-follower';one,_,_=make(tmp_path,port=port)
@@ -273,161 +277,51 @@ def test_sdk_follower_holds_kernel_exclusivity_on_a_pseudoterminal(tmp_path):
         os.close(master)
 
 
-# Precision session
+# Calibration entry points
 
-class MemoryCalibrationDevice:
-    """The existing CalibrationDevice sample/identity boundary, without a serial bus."""
-    def __init__(self,spec,profile):
-        self.role=spec['role'];self.identity=copy.deepcopy(profile['identity']);self.calibration_path=Path(spec['calibration_path'])
-        self.profile=profile;self.raw=dict.fromkeys(JOINTS,1500);self.torque=0;self.connected=False;self.exclusive=False;self.trace=[]
-        self.original_identity=copy.deepcopy(self.identity);self.calibration_release=None
-    def connect(self):self.trace.append('connect');self.connected=True;self.exclusive=True
-    def release_for_calibration(self,*,cancelled=None):self.trace.append('release');self.torque=0;self.calibration_release={'joints':list(JOINTS),'effect':'applied'}
-    def close(self):self.trace.append('close');self.connected=False;self.exclusive=False
-    def unchanged(self):
-        return self.identity==self.original_identity and hashlib.sha256(self.calibration_path.read_bytes()).hexdigest()==self.identity['calibration_sha256']
-    def motor_spec(self,joint):return copy.deepcopy(self.profile['joints'][joint]['motor'])
-    def sample(self,joint,live=False):
-        assert self.connected and self.unchanged(),'Selected device/calibration changed'
-        self.trace.append('sample');now=time.monotonic_ns();spec=self.motor_spec(joint)
-        return {'joint':joint,'raw':self.raw[joint],'legacy_position':native_from_raw(self.raw[joint],spec),'torque':self.torque,
-                'timestamp_ns':now,'read_start_ns':now,'raw_timestamp_ns':now,'native_timestamp_ns':now,
-                'native_source':'normalized_same_raw_packet','clock':'host_monotonic_ns; not hardware synchronized',
-                'device_identity':copy.deepcopy(self.identity),'calibration_hash':self.identity['calibration_sha256'],'motor':spec}
+def test_retired_reference_editor_has_no_runner_or_profile_writer(tmp_path):
+    from importlib.util import find_spec
+    from robot_learning_workbench import recipe
+    from robot_learning_workbench.ui import operations
+    path = tmp_path / 'old.yaml'
+    path.write_text(yaml.safe_dump(dict(schema_version=1, stage='precision_session',
+        inputs=dict(configuration='capture.yaml', device_profile='device.json', robot_model='rig.urdf'),
+        execution=dict(device_source='memory', role='follower'), output=dict(directory='calibration/old'))))
+    with pytest.raises(recipe.RecipeError, match='unknown stage'):
+        recipe.read_recipe(path)
+    assert not operations.stage_support('precision_session')['runnable']
+    with pytest.raises(ValueError, match='지원하지 않는'):
+        operations.execute(dict(operation='precision_revision', arguments={}))
+    for name in ('precision', 'precision_storage'):
+        assert find_spec('robot_learning_workbench.robot.' + name) is None
+    assert not (tmp_path / 'calibration').exists()
+    assert operations.stage_support('precision_calibration')['runnable']
 
-def precision_fixture(tmp_path):
-    """Own the small SDK/Profile/URDF inputs; don't depend on deleted USD/weights."""
-    from robot_learning_workbench.robot.precision import PrecisionSession
-    from authoring_fixture import saved_device_recipe
-    source_data=saved_device_recipe()
-    workspace=tmp_path/'workspace';directory=workspace/'devices/original';directory.mkdir(parents=True)
-    data=copy.deepcopy(source_data);data['inputs']={};data['execution']={'device_source':'memory'};data['output']={'directory':'unused'}
-    model=directory/'source-model.urdf';model.write_bytes(Path(source_data['inputs']['source_robot_model']).read_bytes());data['inputs']['robot_model']=str(model)
-    specs={};profiles={}
-    for role,dk,pk in(('follower','device_profile','calibration_profile'),('leader','leader_device_profile','leader_calibration_profile')):
-        spec=json.loads(Path(source_data['inputs'][dk]).read_text());profile=json.loads(Path(source_data['inputs'][pk]).read_text())
-        sdk_path=directory/'sdk'/role/Path(spec['calibration_path']).name;sdk_path.parent.mkdir(parents=True);sdk_path.write_bytes(Path(spec['calibration_path']).read_bytes())
-        spec['calibration_path']=str(sdk_path);spec['sdk']['calibration_dir']=str(sdk_path.parent);spec['sdk']['port']=str(directory/('memory-'+role));profile['identity']['port']=spec['sdk']['port']
-        assert hashlib.sha256(model.read_bytes()).hexdigest()==profile['urdf_sha256']
-        device_path=directory/(role+'-device.json');device_path.write_text(json.dumps(spec));profile_path=directory/(role+'-profile.json');profile_path.write_text(json.dumps(profile))
-        data['inputs'].update({dk:str(device_path),pk:str(profile_path)});specs[role]=spec;profiles[role]=profile
-    camera=directory/'cameras.json';camera.write_bytes(Path(source_data['inputs']['camera_config']).read_bytes());data['inputs']['camera_config']=str(camera)
-    configuration=directory/'capture.yaml';configuration.write_text(yaml.safe_dump(data));device=MemoryCalibrationDevice(specs['follower'],profiles['follower']);events=[]
-    session=PrecisionSession(workspace,configuration,'follower',model,device,events=events.append)
-    return session,device,workspace,configuration,Path(data['inputs']['calibration_profile']),events
 
-def recorded_candidate(session,device):
-    for raw,angle in((1500,0.),(2500,math.pi/2),(2000,math.pi/4)):
-        device.raw['shoulder_pan']=raw
-        session.command('precision_record',{'joint':'shoulder_pan','angle_rad':angle})
-    return session.candidates['shoulder_pan']
+@pytest.mark.parametrize('kind,payload', [
+    ('precision_select', {'joint': 'shoulder_pan'}),
+    ('precision_record', {'joint': 'shoulder_pan', 'angle_rad': 0.}),
+    ('precision_save', {'path': 'profile.json', 'overwrite': True}),
+    ('precision_remove', {'reference_id': 'old'}),
+])
+def test_retired_editor_commands_cannot_reach_worker(kind, payload):
+    from robot_learning_workbench.ipc import _command, RunError
+    with pytest.raises(RunError, match='unsupported kind'):
+        _command(dict(kind=kind, command_id='old', payload=payload))
 
-def test_zero_reference_calculates_and_save_as_applies_selected_profile(tmp_path):
-    session,device,workspace,configuration,old_profile,_=precision_fixture(tmp_path);original_config=configuration.read_bytes();original_profile=old_profile.read_bytes()
-    try:
-        session.connect();candidate=recorded_candidate(session,device)
-        assert device.torque==0 and 'release'in device.trace and candidate['status']=='CALIBRATED_MANUAL'
-        path=workspace/'calibration/new-profile.json'
-        saved=session.command('precision_save',{'path':str(path),'overwrite':False})
-        profile=load_profile(path);assert profile['identity']==device.identity and profile['urdf_sha256']==hashlib.sha256((configuration.parent/'source-model.urdf').read_bytes()).hexdigest()
-        assert profile['physical_verified']is False and abs(profile['joints']['shoulder_pan']['reference_angle_rad'])<1e-12
-        new_config=Path(saved['configuration_path']);updated=yaml.safe_load(new_config.read_text())
-        assert new_config!=configuration and Path(updated['inputs']['calibration_profile']).resolve()==path.resolve()
-        assert saved['automatically_applied']and saved['source_configuration_path']==str(configuration)
-        assert configuration.read_bytes()==original_config and old_profile.read_bytes()==original_profile
-        published = path.read_bytes()
-        history = sorted((workspace/'calibration/history').iterdir())
-        session.command('precision_save',{'path':str(path),'overwrite':True})
-        assert path.read_bytes() == published and sorted((workspace/'calibration/history').iterdir()) == history
-        assert session.source_profile==path and set(device.trace)<={'connect','release','sample'}
-    finally:session.close()
-    assert not device.connected and device.torque==0
 
-def test_reference_capture_requires_supported_unpowered_pose_and_model_range(tmp_path):
-    session,device,_,configuration,old_profile,_=precision_fixture(tmp_path);before=(configuration.read_bytes(),old_profile.read_bytes())
-    try:
-        session.connect();device.torque=1
-        with pytest.raises((ValueError,RuntimeError),match='[Tt]orque|토크'):session.command('precision_record',{'joint':'shoulder_pan','angle_rad':0.})
-        device.torque=0
-        with pytest.raises(ValueError,match='limit|range|범위'):session.command('precision_record',{'joint':'shoulder_pan','angle_rad':100.})
-        with pytest.raises(ValueError):session.command('precision_record',{'joint':'shoulder_pan','angle_rad':float('nan')})
-        assert (configuration.read_bytes(),old_profile.read_bytes())==before
-        assert set(device.trace)<={'connect','release','sample'}
-    finally:session.close()
-
-def test_changed_sdk_identity_cannot_save_a_profile(tmp_path):
-    session,device,_,configuration,old_profile,_=precision_fixture(tmp_path);before=(configuration.read_bytes(),old_profile.read_bytes())
-    try:
-        session.connect();recorded_candidate(session,device);device.identity['id']='different-follower'
-        with pytest.raises((ValueError,AssertionError,RuntimeError),match='identity|Identity|changed|calibration|device'):
-            session.command('precision_save',{'path':str(old_profile),'overwrite':True})
-        assert (configuration.read_bytes(),old_profile.read_bytes())==before
-    finally:session.close()
-
-def test_precision_recipe_and_worker_commands_pin_owned_inputs_without_connecting(tmp_path):
-    from robot_learning_workbench.recipe import read_recipe,prepare_recipe
-    from robot_learning_workbench.run import _command
-    from robot_learning_workbench.robot.precision import construct
-    session,_,workspace,configuration,_,_=precision_fixture(tmp_path);data=yaml.safe_load(configuration.read_text())
-    path=workspace/'precision.yaml';path.write_text(yaml.safe_dump({'schema_version':1,'stage':'precision_session','inputs':{'configuration':str(configuration),'device_profile':data['inputs']['device_profile'],'calibration_profile':data['inputs']['calibration_profile'],'robot_model':data['inputs']['robot_model']},'execution':{'device_source':'memory','role':'follower'},'output':{'directory':str(workspace/'precision-output')}}))
-    plan=prepare_recipe(read_recipe(path));prepared=construct(plan,events=lambda e:None)
-    assert not prepared.connected
-    spec_path=Path(data['inputs']['device_profile']);spec=json.loads(spec_path.read_text());outside=tmp_path/'unexpected-sdk-cache';spec['sdk']['calibration_dir']=str(outside);spec_path.write_text(json.dumps(spec))
-    with pytest.raises(ValueError,match='[Cc]alibration|SDK config'):construct(prepare_recipe(read_recipe(path)),events=lambda e:None)
-    assert not outside.exists()
-    assert _command({'command_id':'zero','kind':'precision_record','payload':{'joint':'shoulder_pan','angle_rad':0.}})['kind']=='precision_record'
-    with pytest.raises(Exception):_command({'command_id':'bad','kind':'precision_record','payload':{'joint':'shoulder_pan','angle_rad':float('nan')}})
-
-def test_precision_sessions_reserve_distinct_execution_paths(tmp_path):
+def test_calibration_sessions_reserve_distinct_execution_paths(tmp_path):
     from robot_learning_workbench.ui.paths import save_session_recipe
 
-    recipe = {'stage': 'precision_session'}
-    first = save_session_recipe(tmp_path, 'precision', recipe)
+    recipe = {'stage': 'sdk_calibration'}
+    first = save_session_recipe(tmp_path, 'fresh', recipe)
     output = Path(yaml.safe_load(first.read_text())['output']['directory'])
     assert output == first.with_suffix('')
     assert not output.exists()
-    second = save_session_recipe(tmp_path, 'precision', recipe)
+    second = save_session_recipe(tmp_path, 'fresh', recipe)
     assert second != first and Path(yaml.safe_load(second.read_text())['output']['directory']) != output
     capture = save_session_recipe(tmp_path, 'session', {'stage': 'capture_session'})
     assert Path(yaml.safe_load(capture.read_text())['output']['directory']) == capture.with_suffix('')
-
-
-def test_production_precision_runner_reads_memory_sdk_and_closes_without_motion(tmp_path):
-    from robot_learning_workbench.recipe import read_recipe,prepare_recipe
-    from robot_learning_workbench.robot.precision import run
-    _,_,workspace,configuration,_,_=precision_fixture(tmp_path);data=yaml.safe_load(configuration.read_text())
-    path=workspace/'precision-run.yaml';path.write_text(yaml.safe_dump({'schema_version':1,'stage':'precision_session','inputs':{'configuration':str(configuration),'device_profile':data['inputs']['device_profile'],'calibration_profile':data['inputs']['calibration_profile'],'robot_model':data['inputs']['robot_model']},'execution':{'device_source':'memory','role':'follower'},'output':{'directory':str(workspace/'run-output')}}))
-    from robot_learning_workbench import run as worker
-    doc=read_recipe(path);plan=prepare_recipe(doc)
-    handle=worker.start(worker.StartRequest('precision-smoke',path,doc.sha256,'precision_session',plan.output_path,expected_prepared_sha256=plan.sha256))
-    deadline=time.monotonic()+12;recorded=False;finished=False
-    try:
-        while time.monotonic()<deadline:
-            status=worker.read_status(handle.run_dir).status
-            if status in('completed','failed','cancelled','unknown'):break
-            worker.touch_session(handle,time.monotonic_ns())
-            events=worker.read_events(handle.run_dir,limit=200).items
-            if not recorded and any(e['kind']=='status'and e['payload'].get('progress',{}).get('current_measurement')for e in events):
-                worker.send_command(handle,{'command_id':'zero','kind':'precision_record','payload':{'joint':'shoulder_pan','angle_rad':0.}});recorded=True
-            if recorded and not finished and any(e['kind']=='command_ack' and e['payload']['command_id']=='zero' and e['payload']['status']=='completed' for e in events):
-                worker.send_command(handle,{'command_id':'end','kind':'session_finish','payload':{}});finished=True
-            time.sleep(.03)
-        assert worker.read_status(handle.run_dir).status=='completed',json.loads((handle.run_dir/'run.json').read_text())
-        import sqlite3
-        from contextlib import closing
-        assert not plan.output_path.exists()
-        assert json.loads((handle.run_dir/'run.json').read_text())['output_refs']==[]
-        assert not (handle.run_dir/'result.json').exists()
-        with closing(sqlite3.connect(workspace/'calibration/precision-history.sqlite3')) as db:
-            [(raw,)] = db.execute('SELECT report FROM sessions').fetchall()
-        report=json.loads(raw)
-        assert report['goal_commands']==0 and report['torque_commands']==6 and len(report['references']['shoulder_pan'])==1
-        assert report['saved_profiles']=={} and report['state']=='DISCONNECTED'
-    finally:
-        if worker.read_status(handle.run_dir).status not in('completed','failed','cancelled','unknown'):
-            worker.send_command(handle,{'command_id':'cancel-test','kind':'cancel','payload':{}})
-            end=time.monotonic()+5
-            while time.monotonic()<end and worker.read_status(handle.run_dir).status not in('completed','failed','cancelled','unknown'):time.sleep(.05)
 
 
 # Robot lifecycle
@@ -579,21 +473,21 @@ def test_leader_activation_only_releases_torque_and_has_no_send(tmp_path):
     assert t[start:]==['disable'] and 'configure' not in t
     with pytest.raises(d.DeviceError):f.send(dict.fromkeys(JOINTS,0))
 
-def test_readonly_calibration_exclusive_release_and_close_preserve_torque(tmp_path,monkeypatch):
+def test_readonly_calibration_exclusive_lease_and_close_preserve_torque(tmp_path,monkeypatch):
     import fcntl
     f,sdk,t=robot_lifecycle_make(tmp_path);sdk.bus.port_handler.ser=NS(fileno=lambda:999999)
     locks=[];monkeypatch.setattr(fcntl,'ioctl',lambda fd,op:locks.append(op))
-    sdk.bus.read=lambda register,joint,normalize=False:(sdk.bus.torque if register=='Torque_Enable' else (native_from_raw(sdk.bus.present[joint],sdk.bus.specs[joint]) if normalize else sdk.bus.present[joint]))
-    def release(names):t.append(('release',names));sdk.bus.torque=0
-    sdk.bus.disable_torque=release
-    calibration=d.CalibrationDevice(sdk,role='follower',identity=f.identity,calibration_path=f.calibration_path)
-    calibration.connect();sample=calibration.sample('gripper',live=True)
-    assert sample['native_source']=='normalized_same_raw_packet' and sample['torque']==1
-    with pytest.raises(d.DeviceError):calibration.release('gripper',approved=False)
-    assert sdk.bus.torque==1
-    calibration.release('gripper',approved=True);assert sdk.bus.torque==0
-    calibration.close();assert ('disconnect',False) in t and len(locks)==2
-    assert calibration.cleanup.torque_state=='preserved'
+    f._sdk_bus = f.read_only = True
+    f.connect()
+    f.read()
+    assert set(f.last_raw) == set(JOINTS)
+    with pytest.raises(d.DeviceError, match='ARM_MOTION_NOT_APPROVED'):
+        f.activate()
+    f.close()
+    assert ('disconnect',False) in t and len(locks)==2
+    assert not any(x in t for x in ('enable', 'disable', 'configure', 'send', 'write_Goal_Position'))
+    assert sdk.bus.torque==1 and f.cleanup.torque_state=='preserved'
+
 
 def test_calibration_unlock_failure_still_closes_port_without_torque_write(tmp_path,monkeypatch):
     import fcntl
@@ -601,8 +495,9 @@ def test_calibration_unlock_failure_still_closes_port_without_torque_write(tmp_p
     def ioctl(fd,op):
         if op==__import__('termios').TIOCNXCL:raise OSError('unlock failed')
     monkeypatch.setattr(fcntl,'ioctl',ioctl)
-    obj=d.CalibrationDevice(sdk,role='follower',identity=f.identity,calibration_path=f.calibration_path);obj.connect()
-    with pytest.raises(d.DeviceError) as e:obj.close()
+    f._sdk_bus = f.read_only = True
+    f.connect()
+    with pytest.raises(d.DeviceError, match='unlock failed') as e:f.close()
     assert ('disconnect',False) in t and not sdk.bus.is_connected and 'disable' not in t
     assert e.value.effect=='unknown'
 
