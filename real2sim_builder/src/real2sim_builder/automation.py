@@ -156,21 +156,15 @@ def agent_export_inputs(project,scene):
     binding=source.get('capture_kinematics')
     if not binding:
         return native,()
-    from scene_contract.so101 import PrecisionMapper,mapper_from_metadata
+    from .device_calibration import fixed_camera_mapping
     folder=local_path(project.root,image['capture_manifest']).parent
     manifest,_,_=load_snapshots(folder,scene_state=image['scene_state_id'],snapshot_ids={image['snapshot_id']})
     original=folder/manifest['robot']['path']
     if sha(original)!=binding['source_model_sha256'] or source['model_sha256']!=binding['target_model_sha256']:
         raise ValueError('Verified fixed Camera derivative changed before Export')
-    profile=copy.deepcopy(mapper_from_metadata(source['mapping']).profile)
-    if profile['urdf_sha256']!=binding['source_model_sha256']:
+    if source['mapping']['profile']['urdf_sha256']!=binding['source_model_sha256']:
         raise ValueError('Encoder profile does not match the sealed Capture URDF')
-    capture_binding=profile.get('runtime_model_binding')
-    profile['runtime_model_binding']={'saved_urdf_sha256':profile['urdf_sha256'],
-        'change':'verified_fixed_camera_links_only','persisted':False,
-        'capture_runtime_model_binding':capture_binding}
-    profile['urdf_sha256']=source['model_sha256']
-    native['mapping']=PrecisionMapper(profile).metadata()
+    native['mapping']=fixed_camera_mapping(source['mapping'], source['model_sha256'])
     return native,[{'source':str(original),'usage':'identity_evidence'}]
 
 
@@ -732,7 +726,7 @@ def refit_pairs(project, *, candidate, scene_state, dataset=None, config=None,
             scene=selected.scene
             source_state = source.get('reconstruction_state', {})
             scene['reconstruction_state'] = {key: copy.deepcopy(source_state[key])
-                for key in ('alignment_locks', 'device_joint_calibration') if key in source_state}
+                for key in ('alignment_locks', 'device_joint_calibration', 'calibration_set') if key in source_state}
             scene['reconstruction_state'].update(id=scene_state, static_layout_verified=False)
             selected.save(scene)
         config=copy.deepcopy(read(project.root/'input/reconstruction.yaml')if config is None and(project.root/'input/reconstruction.yaml').is_file()else config or{})

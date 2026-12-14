@@ -631,7 +631,8 @@ def _setup(candidate, config, scene_state, refit):
 
 def bind_device_joint_calibration(project, seed):
     """Pin the selected device's correction and optional Side lens when creating a Scene."""
-    from scene_contract.effective_calibration import DeviceJointAdapter
+    from scene_contract.calibration_set import read_set, reference
+    from scene_contract.effective_calibration import DeviceJointAdapter, _mapping_identity
 
     from .device_calibration import (
         configuration_mapping, device_profile_path, device_side_projection, load_device_profile,
@@ -643,11 +644,28 @@ def bind_device_joint_calibration(project, seed):
     model = seed.get('robot_model') or {}
     try:
         configuration = bound_configuration(project.root, project.workspace)
-        if not configuration or not device_profile_path(configuration).is_file():
+        if not configuration:
             return None
-        record = load_device_profile(device_profile_path(configuration))
-        if record['device_id'] != configuration.parent.name:
-            raise ValueError('Device effective calibration belongs to a different device')
+        selected = read_set(configuration)
+        if selected is not None:
+            state.pop('device_joint_calibration', None)
+            state.pop('calibration_set', None)
+            if 'follower' not in selected['roles']:
+                return None
+            configured = configuration_mapping(configuration)
+            if model.get('mapping') and _mapping_identity(model['mapping']) != _mapping_identity(configured):
+                raise ValueError('Capture and selected Follower coordinates differ')
+            record = selected.get('effective')
+            if record is None:
+                if model.get('mapping'):
+                    state['calibration_set'] = reference(selected)
+                return None
+        else:
+            if not device_profile_path(configuration).is_file():
+                return None
+            record = load_device_profile(device_profile_path(configuration))
+            if record['device_id'] != configuration.parent.name:
+                raise ValueError('Device effective calibration belongs to a different device')
         urdf = (local_path(project.root, model['path']) if model
                 else configuration.parent / read(configuration)['inputs']['robot_model'])
         mapping = model.get('mapping') or configuration_mapping(configuration)
@@ -657,6 +675,8 @@ def bind_device_joint_calibration(project, seed):
             device_side_projection(record, read(camera_config)['cameras']['side'])
     except (ImportError, OSError, ValueError, KeyError, TypeError) as error:
         return str(error)
+    if selected is not None and model.get('mapping'):
+        state['calibration_set'] = reference(selected)
     state['device_joint_calibration'] = record
     if seed.get('cameras'):
         apply_device_side_intrinsics(seed)

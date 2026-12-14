@@ -92,13 +92,19 @@ def native_profiles(package, options, image_records):
     return profiles,readiness
 
 
-def register_export(project,package_path,*,source_project_id=None):
+def register_export(project,package_path,*,source_project_id=None,project_update=None):
     project.require_writable();root=Path(package_path).resolve();package=verify_package(root)
     with exclusive(project):
         info=read(project.root/'project.yaml');original=info.get('execution_packages',[])
+        if project_update is not None:
+            if info.get('device_configuration') != project.info.get('device_configuration'):
+                raise ValueError('Project device selection changed while publishing')
+            from .export import _verify_calibration_selection
+            _verify_calibration_selection(project, project_update, package)
+            info.update(project_update)
         rows=project.existing_package_records(original)
         existing=None
-        for entry in original:
+        for entry in rows:
             same_path=(project.root/entry['path']).resolve()==root
             same_revision=(entry['scene_id'],entry['revision'])==(package.identity.scene_id,package.identity.revision)
             if same_path or same_revision:
@@ -127,13 +133,14 @@ def register_export(project,package_path,*,source_project_id=None):
             if existing is not None and 'previous_path' in existing:
                 row['previous_path'] = existing['previous_path']
             if existing is None:
-                write(project.root/'project.yaml',{**info,'execution_packages':[*rows,row]})
+                rows.append(row)
             elif existing!=row:
                 raise ValueError('Registered native profile differs from verified package')
-            elif rows!=original:
-                write(project.root/'project.yaml',{**info,'execution_packages':rows})
+            if rows!=original or project_update is not None:
+                info['execution_packages'] = rows
+                write(project.root/'project.yaml',info)
         except BaseException:
             for path in created:path.unlink(missing_ok=True)
             raise
-        project.info=read(project.root/'project.yaml')
+        project.info=info
     return row

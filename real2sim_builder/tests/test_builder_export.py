@@ -1,5 +1,5 @@
 """Official native representations; immutable package publication and closure."""
-import copy,json,shutil
+import copy,json,os,shutil
 from pathlib import Path
 import numpy as np,pytest
 from scene_contract.package import load_scene,SceneError
@@ -139,6 +139,138 @@ def project_fixture(tmp_path):
     p=Project.create(tmp_path/'projects','workspace');p.save_scene(legacy_scene())
     write(p.root/'working/validation/report.json',{'passed':False,'input_signature':p.signature(),'scope':'synthetic unvalidated review'})
     return p
+
+
+def _calibration_parent(tmp_path):
+    """One sealed package, no Capture, no device access or physical approval."""
+    from real2sim_builder.export import export_revision
+    from real2sim_builder.files import write
+    from real2sim_builder.project import Project
+    from scene_contract.so101 import JOINTS, PrecisionMapper, SCHEMA, fit_joint, review_joint
+    from test_effective_joint_calibration import _rig
+
+    project = Project.create(tmp_path / 'scenes', 'test')
+    scene = _rig(project.root)
+    for camera in scene['cameras']:
+        camera['camera_type'] = camera['id']
+    joints = {}
+    for name in JOINTS:
+        motor = dict(calibration_hash='a'*64, resolution=4096, apply_drive_mode=False,
+                     calibration=dict(range_min=1000, range_max=3000, drive_mode=0),
+                     mode='RANGE_0_100' if name == 'gripper' else 'DEGREES')
+        zero = dict(raw=2047, angle_rad=0., joint=name, split='train', calibration_hash='a'*64)
+        refs = [zero, dict(zero, raw=2347, angle_rad=.5)]
+        joints[name] = review_joint(fit_joint(refs, motor, name, [-2., 2.],
+                                               'gripper_zero_angle' if name == 'gripper' else 'angle'))
+    profile = dict(schema=SCHEMA, id='old', role='follower', identity={'id':'test','port':'/dev/example'},
+                   joints=joints, urdf_sha256=scene['robot_model']['model_sha256'])
+    scene['robot_model']['mapping'] = PrecisionMapper(profile).metadata()
+    project.save_scene(scene)
+    write(project.root/'working/validation/report.json', {'passed':False,'input_signature':project.signature()})
+    parent = project.root/'exports'/'original'
+    robot = project.root/'robot.usda'
+    robot.write_text('#usda 1.0\n( defaultPrim = "Robot" )\n'
+                     'def Xform "Robot" ( prepend apiSchemas = ["PhysicsArticulationRootAPI"] ) {}\n')
+    export_revision(project, destination=parent, allow_unvalidated=True,
+                    isaac_robot_asset=robot, native_options={'initial_joint_rad':[0.]*6})
+    return project, parent
+
+
+def _calibration_inputs(parent):
+    from dataclasses import asdict
+    from real2sim_builder.export import verify_package
+    from real2sim_builder.files import read
+    from scene_contract.effective_calibration import SCHEMA, _gravity_identity, _kinematics_identity, _mapping_identity
+    from scene_contract.so101 import EffectiveJointCalibration, GravityTorques, PrecisionMapper
+
+    identity = asdict(verify_package(parent).identity)
+    authored = read(parent/'authored_scene.json')
+    model = authored['robot_model']
+    profile = model['mapping']['profile']
+    profile['id'] = 'new'
+    profile['identity'].pop('port', None)
+    for entry in profile['joints'].values():
+        for ref in entry['references']:
+            ref.get('device_identity', {}).pop('port', None)
+    mapping = PrecisionMapper(profile).metadata()
+    gravity = GravityTorques(parent/model['path'])
+    fit = EffectiveJointCalibration(offset_rad=(.015,0,0,0,0), review_ready=True,
+                                    urdf_sha256=profile['urdf_sha256'], mapping_sha256=mapping['sha256'])
+    effective = dict(schema=SCHEMA, device_id=profile['identity']['id'], profile_name='approved', profile=asdict(fit),
+                     mapping_identity=_mapping_identity(mapping), gravity_identity=_gravity_identity(gravity),
+                     kinematics_identity=_kinematics_identity(gravity), source_scene=identity)
+    return dict(source_identity=identity, mapping=mapping, effective=effective,
+                calibration_ref=dict(set_id='test', revision='r002', sha256='b'*64))
+
+
+@pytest.mark.parametrize('saved_scene', [None] + ([os.environ['R2S_VERIFIED_PARENT']]
+                                                if os.environ.get('R2S_VERIFIED_PARENT') else []))
+def test_calibration_revision_is_portable_and_reverified_without_capture(tmp_path, saved_scene):
+    from real2sim_builder.export import publish_calibration_revision, verify_package
+    from real2sim_builder.files import read, sha
+    from scene_contract.so101 import mapper_from_scene
+    if saved_scene is None:
+        project, parent = _calibration_parent(tmp_path)
+    else:
+        from real2sim_builder.project import Project
+        project = Project.create(tmp_path/'scenes', 'isolated')
+        parent = shutil.copytree(saved_scene, project.root/'exports'/'original')
+    before = {p:sha(p) for p in parent.rglob('*') if p.is_file()}
+    args = _calibration_inputs(parent)
+    dest = project.root/'exports'/'calibrated'
+    identity = publish_calibration_revision(project, parent, destination=dest, **args)
+    package = verify_package(dest)
+    assert package.identity == identity and package.identity.revision == dest.name
+    assert package.scene['validation']['calibration_set'] == args['calibration_ref']
+    assert package.scene['objects'] == verify_package(parent).scene['objects']
+    assert read(dest/'effective_calibration.json') == json.loads(json.dumps(args['effective']))
+    assert project.info['execution_packages'][-1]['manifest_sha256'] == identity.manifest_sha256
+    for name, phase in [('follower_mapping','device_observation'), ('follower_command','device_command')]:
+        mapper = mapper_from_scene(package, name, role='follower', phase=phase)
+        assert mapper.profile['id'] == 'new'
+    if saved_scene is None:
+        from real2sim_builder.device_calibration import capture_fk_evidence
+        mapping = args['mapping']
+        image = dict(id='measured', joint_names=mapping['joint_order'], joint_units=['rad']*6,
+                     mapping_sha256=mapping['sha256'], q_measured=[0.]*6,
+                     robot_model_sha256=mapping['profile']['urdf_sha256'])
+        recalculated, held = capture_fk_evidence([image, dict(image, mapping_sha256='0'*64)],
+                                                 mapping, read(dest/'authored_scene.json'), dest)
+        assert recalculated['status'] == 'RECOMPUTED' and held['status'] == 'HELD'
+        assert image['q_measured'] == [0.]*6
+    assert all('/dev/' not in p.read_text() and '/home/' not in p.read_text() for p in dest.glob('*.json'))
+    assert before == {p:sha(p) for p in parent.rglob('*') if p.is_file()}
+    with pytest.raises(ValueError):
+        publish_calibration_revision(project, parent, destination=dest, **args)
+    assert verify_package(dest).identity == identity
+
+
+def test_calibration_revision_rejects_mismatch_and_preserves_selection(tmp_path, monkeypatch):
+    from real2sim_builder import export, registration
+    project, parent = _calibration_parent(tmp_path)
+    args = _calibration_inputs(parent)
+    index = project.root/'project.yaml'
+    original = index.read_bytes()
+    dest = project.root/'exports'/'candidate'
+    with pytest.raises(ValueError, match='Project changed'):
+        export.publish_calibration_revision(project, parent, destination=dest,
+                                            expected_project_sha256='0'*64, **args)
+    for key, bad in [('source_scene', {}), ('mapping_identity', '0'*64), ('kinematics_identity','0'*64),
+                     ('side_camera', {'resolution':[1,2]})]:
+        changed = dict(args, effective={**args['effective'], key:bad})
+        with pytest.raises(ValueError):
+            export.publish_calibration_revision(project, parent, destination=dest, **changed)
+        assert index.read_bytes() == original and not dest.exists()
+    invalid = dict(args['effective'], gravity_identity='0'*64)
+    del invalid['kinematics_identity']
+    with pytest.raises(ValueError, match='dynamics'):
+        export.publish_calibration_revision(project, parent, destination=dest, **dict(args, effective=invalid))
+    def fail(*args, **kwargs):
+        raise OSError('disk full')
+    monkeypatch.setattr(registration, 'write', fail)
+    with pytest.raises(OSError, match='disk full'):
+        export.publish_calibration_revision(project, parent, destination=dest, **args)
+    assert index.read_bytes() == original and not dest.exists()
 
 
 def test_revision_publish_move_and_hash_closure(tmp_path):

@@ -23,6 +23,64 @@ def test_effective_joint_model_roundtrip_keeps_encoder_and_gripper(tmp_path):
         EffectiveJointCalibration(offset_rad=(.2,0.,0.,0.,0.))
 
 
+@pytest.mark.parametrize('approved', [False, True])
+def test_calibration_selection_survives_scene_prepare_export_and_registration(tmp_path, monkeypatch, approved):
+    import json
+    import os
+    from real2sim_builder.device_calibration import configuration_mapping
+    from real2sim_builder.export import export_revision, publish_calibration_revision, verify_package
+    from real2sim_builder.files import read, sha, write
+    from real2sim_builder.workspace_inputs import bind_device_joint_calibration
+    from scene_contract import calibration_set
+    from scene_contract.effective_calibration import FILENAME
+    from test_builder_export import _calibration_parent, _calibration_inputs
+
+    project, parent = _calibration_parent(tmp_path)
+    args = json.loads(json.dumps(_calibration_inputs(parent)))
+    if not approved:
+        args['effective'] = None
+    # The application reader is doubled. Both exports, the native loaders and the
+    # Project index use real files, including a stale legacy file beside capture.yaml.
+    config = project.workspace/'devices'/'last-leader'/'capture.yaml'
+    write(config, {'inputs':{'robot_model':os.path.relpath(project.root/'arm.urdf', config.parent)}})
+    write(config.parent/FILENAME, {'stale':True})
+    master = project.workspace/'calibration'/'test'/'r002'/'calibration.json'
+    selected = dict(args['calibration_ref'], path=str(master), effective=args['effective'],
+                    roles={'follower':{'profile':args['mapping']['profile']}})
+    if approved:
+        write(master.parent/FILENAME, args['effective'], json_format=True)
+        selected['effective_sha256'] = sha(master.parent/FILENAME)
+    def read_set(path):
+        assert path == config
+        return selected
+    monkeypatch.setattr(calibration_set, 'read_set', read_set)
+    assert configuration_mapping(config) == args['mapping']
+    update = {'device_configuration':{'path':os.path.relpath(config, project.root), 'sha256':sha(config),
+                                      'automatic_connect':False}}
+    dest = project.root/'exports'/'calibrated'
+    publish_calibration_revision(project, parent, destination=dest, project_update=update, **args)
+    assert read(project.root/'project.yaml')['device_configuration'] == update['device_configuration']
+    scene = project.scene
+    scene['robot_model']['mapping'] = args['mapping']
+    scene['reconstruction_state'] = {'device_joint_calibration':{'stale':True}}
+    assert bind_device_joint_calibration(project, scene) is None
+    assert scene['reconstruction_state'].get('device_joint_calibration') == args['effective']
+    project.save_scene(scene)
+    write(project.root/'working/validation/report.json', {'passed':False,'input_signature':project.signature()})
+    normal = project.root/'exports'/'prepared'
+    export_revision(project, destination=normal, allow_unvalidated=True,
+                    isaac_robot_asset=project.root/'robot.usda', native_options={'initial_joint_rad':[0.]*6})
+    for folder in (normal, dest):
+        package = verify_package(folder)
+        assert package.scene['validation']['calibration_set'] == args['calibration_ref']
+        assert (folder/FILENAME).is_file() is approved
+        if approved:
+            assert sha(folder/FILENAME) == selected['effective_sha256']
+    selected['sha256'] = '0'*64
+    with pytest.raises(ValueError, match='changed'):
+        export_revision(project, destination=project.root/'exports'/'stale', allow_unvalidated=True)
+
+
 def _rig(tmp_path):
     from real2sim_builder.files import sha
     from real2sim_builder.scene import empty, value

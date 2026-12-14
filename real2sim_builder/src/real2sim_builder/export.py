@@ -451,6 +451,280 @@ def resolve_isaac_robot_asset(project, scene, source_revision=None):
     return asset
 
 
+def _follower_records(calibration, spec, urdf, mapping):
+    """Make both runtime declarations from the same checked Precision profile."""
+    from scene_contract.so101 import JOINTS, mapper_from_metadata
+    mapper = mapper_from_metadata(mapping)
+    profile = mapper.profile
+    source = profile.get('runtime_model_binding', {}).get('saved_urdf_sha256', profile['urdf_sha256'])
+    if set(spec['robot']['joint_order'])!=set(JOINTS) or len(spec['robot']['joint_order'])!=len(JOINTS):
+        raise ExportError('CALIBRATION_CONFLICT','robot','Encoder and URDF joint names differ')
+    # The Native profile consumes encoder order. Authored Scene
+    # FK can keep the URDF's traversal order and name-keyed q.
+    spec['robot']['joint_order']=list(JOINTS)
+    observed={'kind':'encoder_mapping','target':'robot','algorithm_id':'so101_precision_v1',
+        'joint_order':list(JOINTS),'source_model_sha256':source,'execution_model_sha256':profile['urdf_sha256'],'parameters':mapping,
+        'application':{'mode':'runtime','phase':'device_observation','input_space':'follower_homed_count','output_space':'model_rad','order_index':0},
+        'validation':{'physical_verified':False},'evidence_ids':[]}
+    calibration['records']['follower_mapping'] = observed
+    from scene_contract.so101 import joint_specs
+    from scene_contract.so101 import execution_command_bounds
+    bounds = {name: joint['limits'] for name, joint in joint_specs(urdf).items()}
+    try:
+        execution_command_bounds(mapper, bounds)
+    except ValueError:
+        pass  # Partial observation calibration remains useful.
+    else:
+        command = copy.deepcopy(observed)
+        command['application'].update(phase='device_command', input_space='model_rad',
+            output_space='follower_homed_count', input_calibration_ids=['follower_mapping'])
+        calibration['records']['follower_command'] = command
+
+
+def _manifest(staging):
+    entries = [{'path': file.relative_to(staging).as_posix(), 'size_bytes': file.stat().st_size,
+                'sha256': sha(file)} for file in sorted(staging.rglob('*'))
+               if file.is_file() and file != staging/'manifest.json']
+    write(staging/'manifest.json', {'schema_version':1, 'files':entries})
+
+
+def _verify_native_profiles(staging, spec, native_options, image_records):
+    from scene_contract.package import load_scene
+    # Parser loading is separate from PhysX/sensors/engine workflow validation.
+    import mujoco
+    m=mujoco.MjModel.from_xml_path(str(staging/spec['engines']['mujoco']['asset_path']))
+    from pxr import Usd
+    stage=Usd.Stage.Open(str(staging/spec['engines']['isaac']['asset_path']))
+    if stage is None or not stage.GetDefaultPrim():raise ExportError('ASSET_INVALID','isaac','USD stage/default prim missing')
+    spec['engines']['mujoco']['loader_validation']={'status':'PARSED','ngeom':m.ngeom}
+    spec['engines']['isaac']['loader_validation']={'status':'PARSED','runtime':'NOT_TESTED'}
+    write(staging/'scene.json',spec);_manifest(staging);package=load_scene(staging/'scene.json')
+    from .registration import native_profiles
+    profiles,readiness=native_profiles(package,native_options,image_records)
+    write(staging/'execution_profiles.json',profiles)
+    spec['validation']['native_readiness']=readiness
+    if profiles:spec['robot']['reference_snapshot_only']=False
+    write(staging/'scene.json',spec);_manifest(staging);package=verify_package(staging)
+    return package
+
+
+def _seal_revision(staging, destination):
+    for p in staging.rglob('*'):
+        if p.is_file():
+            with p.open('rb') as stream:os.fsync(stream.fileno())
+    if destination.exists():raise ExportError('OUTPUT_EXISTS',str(destination),'destination appeared during export')
+    os.rename(staging,destination)
+    try:
+        directory=os.open(destination.parent,os.O_RDONLY)
+        try:os.fsync(directory)
+        finally:os.close(directory)
+    except OSError as error:
+        raise ExportError('EXPORT_STATE_UNKNOWN',str(destination),'published package exists; directory durability was not confirmed; inspect this destination before retrying',effect='unknown') from error
+
+
+def _selection(project, update):
+    """Validate the proposed binding without changing the active Project."""
+    from scene_contract.calibration_set import read_set
+
+    if set(update) != {'device_configuration'}:
+        raise ValueError('Only the selected device configuration may change during calibration')
+    binding = update['device_configuration']
+    config = (project.root/binding['path']).resolve()
+    if (set(binding) != {'path', 'sha256', 'automatic_connect'} or binding['automatic_connect'] is not False
+            or not config.is_relative_to(project.workspace/'devices') or sha(config) != binding['sha256']):
+        raise ValueError('Device configuration missing or changed during calibration')
+    selected = read_set(config)
+    if not selected or 'follower' not in selected['roles']:
+        raise ValueError('Select an immutable Follower calibration')
+    return selected
+
+
+def _verify_calibration_selection(project, update, package):
+    from scene_contract.calibration_set import reference
+    from scene_contract.effective_calibration import FILENAME
+    from scene_contract.so101 import PrecisionMapper, capture_coordinate_profile, mapper_from_scene
+    from .device_calibration import portable_mapping
+
+    selected = _selection(project, update)
+    mapping = portable_mapping(PrecisionMapper(selected['roles']['follower']['profile']).metadata())
+    observed = mapper_from_scene(package, 'follower_mapping', role='follower', phase='device_observation')
+    effective_sha = next((file.sha256 for file in package.files if file.path == FILENAME), None)
+    if (package.scene['validation'].get('calibration_set') != reference(selected)
+            or capture_coordinate_profile(observed.profile) != mapping['profile']
+            or selected.get('effective_sha256') != effective_sha):
+        raise ValueError('Published Scene differs from the selected Follower or P2 revision')
+    if 'follower_command' in package.calibration['records']:
+        inverse = mapper_from_scene(package, 'follower_command', role='follower', phase='device_command')
+        if inverse.profile != observed.profile:
+            raise ValueError('Follower observation and command must use identical Precision coordinates')
+
+
+def _write_effective(staging, record, selected):
+    from scene_contract.effective_calibration import FILENAME, joint_profile
+
+    joint_profile(record)
+    if selected is None:
+        write(staging/FILENAME, record)
+    else:
+        if selected['effective'] != record:
+            raise ValueError('P2 differs from the approved calibration')
+        os.link(Path(selected['path']).parent/FILENAME, staging/FILENAME)
+
+
+def _portable_authored_scene(scene):
+    """Use package-local model provenance and keep device locators out of new exports."""
+    from .device_calibration import portable_mapping
+
+    for asset in scene.get('assets', {}).values():
+        if Path(str(asset.get('source',''))).is_absolute():
+            asset.pop('source')
+    model = scene['robot_model']
+    model['mapping'] = portable_mapping(model['mapping'])
+    if binding := model.get('capture_kinematics'):
+        binding['mapping_sha256'] = model['mapping']['sha256']
+    for obj in scene['objects']:
+        if obj['role'] == 'reference_robot':
+            for key in ('pose','dimensions'):
+                evidence = obj[key].get('evidence')
+                if isinstance(evidence, list):
+                    obj[key]['evidence'] = [model['path'] if isinstance(item, str) and item.endswith('/'+model['path'])
+                                            else item for item in evidence]
+    if re.search(r'"/dev/|"port"\s*:', json.dumps(scene)):
+        raise ValueError('Portable Scene cannot include local device paths')
+
+
+def _stage_calibration(project, source, staging, revision, mapping, effective, calibration_ref, update):
+    from dataclasses import asdict
+    from scene_contract.calibration_set import reference
+    from scene_contract.package import read_verified_file
+    from scene_contract.so101 import mapper_from_scene
+    from .device_calibration import capture_fk_evidence, revision_mapping
+
+    parent = asdict(source.identity)
+    if effective is not None and effective.get('source_scene') != parent:
+        raise ValueError('P2 was approved for a different parent Scene')
+    if (set(calibration_ref) != {'set_id','revision','sha256'}
+            or not all(re.fullmatch(r'[A-Za-z0-9_-]+', calibration_ref[key]) for key in ('set_id','revision'))
+            or not re.fullmatch('[a-f0-9]{64}', calibration_ref['sha256'])):
+        raise ValueError('Invalid calibration revision reference')
+    selected = _selection(project, update) if update is not None else None
+    if selected and (reference(selected) != calibration_ref or selected['effective'] != effective):
+        raise ValueError('Calibration revision differs from proposed Project binding')
+    spec = json.loads(read_verified_file(source, 'scene.json'))
+    authored = json.loads(read_verified_file(source, 'authored_scene.json'))
+    validate(authored, source.root, complete=True)
+    original_mapping = authored.get('robot_model', {}).get('mapping')
+    runtime = revision_mapping(source, authored, mapping, effective)
+    # A portable package seals model radians, but does not retain the original
+    # pre-homing samples. Never reinterpret those angles as new measurements.
+    for key in ('derived_observations', 'reconstruction_observations', 'view_registrations',
+                'camera_predictions', 'reconstruction_configuration'):
+        authored.pop(key, None)
+    state = authored['reconstruction_state'] = {'calibration_set':calibration_ref}
+    if effective is not None:
+        state['device_joint_calibration'] = effective
+    _portable_authored_scene(authored)
+    old_profiles = json.loads(read_verified_file(source, 'execution_profiles.json'))
+    initials = [settings['initial_joint_rad'] for modes in old_profiles.values() for settings in modes.values()]
+    if not initials or any(q != initials[0] for q in initials):
+        raise ValueError('A single sealed Sim initialization is required')
+    old_records = source.calibration['records']
+    if any(row['kind'] != 'encoder_mapping' or row['target'] != 'robot' for row in old_records.values()):
+        raise ValueError('Additional Scene calibration needs explicit dependency review')
+    spec.update(revision=revision, validation={'execution':'NOT_TESTED', 'geometry':'UNVALIDATED',
+                'physics':'UNVALIDATED', 'calibration_set':calibration_ref, 'source_scene':parent})
+    calibration = {'schema_version':1, 'records':{}, 'evidence':{}}
+    _follower_records(calibration, spec, source.root/authored['robot_model']['path'], runtime)
+    # Link only manifest-owned native inputs. Personal recordings, Project
+    # configuration, source provenance and fitting evidence stay with the parent.
+    for item in source.files:
+        path = Path(item.path)
+        if (path.parts[0] not in ('assets','objects') and item.path != 'camera_projection.json'
+                and not (path.parts[0] == 'evidence' and path.suffix == '.source')
+                and path.suffix not in ('.usda', '.usdc', '.usd', '.xml', '.mjcf', '.urdf')):
+            continue
+        if path.suffix.lower() in {'.mp4', '.avi', '.mkv', '.mov', '.webm'}:
+            continue
+        target = staging/path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        os.link(local_path(source.root, item.path), target)
+    validate(authored, staging, complete=True)
+    write(staging/'authored_scene.json', authored)
+    write(staging/'calibration.json', calibration)
+    if effective is not None:
+        _write_effective(staging, effective, selected)
+    previous = json.loads(read_verified_file(source, 'provenance.json'))
+    images = previous.get('evidence', {}).get('images', [])
+    write(staging/'provenance.json', {'source_scene':parent, 'calibration_set':calibration_ref,
+          'initial_pose':'parent Sim initialization only',
+          'capture_fk': capture_fk_evidence(images, original_mapping, authored, staging)})
+    package = _verify_native_profiles(staging, spec, {'initial_joint_rad':initials[0]}, [])
+    for engine, modes in old_profiles.items():
+        for mode in modes:
+            readiness = package.scene['validation']['native_readiness'][engine]
+            if readiness[mode] != 'READY':
+                raise ValueError(f'{engine} {mode} profile failed revalidation: {readiness["needs"]}')
+    for name, row in calibration['records'].items():
+        mapper = mapper_from_scene(package, name, role='follower', phase=row['application']['phase'])
+        if mapper.metadata() != runtime:
+            raise ValueError('Reloaded Scene encoder differs from submitted Precision mapping')
+    if update is not None:
+        _verify_calibration_selection(project, update, package)
+    return package.identity
+
+
+def _bound_calibration(project, working, spec):
+    from scene_contract.calibration_set import reference
+
+    state = working.get('reconstruction_state', {})
+    if not (ref := state.get('calibration_set')):
+        return None
+    info = read(project.root/'project.yaml')
+    if info.get('device_configuration') != project.info.get('device_configuration'):
+        raise ValueError('Project device selection changed while exporting')
+    selected = _selection(project, {'device_configuration': info['device_configuration']})
+    if reference(selected) != ref or selected['effective'] != state.get('device_joint_calibration'):
+        raise ValueError('Candidate calibration changed after preparation')
+    _portable_authored_scene(working)
+    spec['validation']['calibration_set'] = ref
+    return selected
+
+
+def publish_calibration_revision(project, source_package, *, destination, source_identity, mapping,
+                                 effective, calibration_ref, project_update=None, expected_project_sha256=None):
+    """Revalidate a sealed Scene and atomically register a new Follower revision."""
+    from dataclasses import asdict
+    from tempfile import TemporaryDirectory
+    from .candidate import exclusive
+    from .registration import register_export
+
+    project.require_writable()
+    source = verify_package(source_package)
+    destination = Path(destination).absolute()
+    if (destination.parent.resolve() != project.root/'exports' or destination.is_symlink()
+            or destination.exists() or destination.is_relative_to(source.root)):
+        raise ValueError('A new Project export directory is required')
+    if source_identity != asdict(source.identity) or destination.name == source.identity.revision:
+        raise ValueError('Parent Scene identity changed or revision already in use')
+    with exclusive(project), TemporaryDirectory(dir=destination.parent, prefix='.building-') as folder:
+        index = project.root/'project.yaml'
+        original = sha(index)
+        if expected_project_sha256 is not None and original != expected_project_sha256:
+            raise ValueError('Project changed since calibration approval')
+        staging = Path(folder)
+        identity = _stage_calibration(project, source, staging, destination.name, mapping, effective,
+                                      calibration_ref, project_update)
+        if verify_package(source.root).identity != source.identity or sha(index) != original:
+            raise ValueError('Project or parent Scene changed during calibration')
+        _seal_revision(staging, destination)
+        try:
+            register_export(project, destination, project_update=project_update)
+        except BaseException:
+            os.rename(destination, staging)
+            raise
+        return identity
+
+
 def export_revision(project,*,destination,candidate=None,calibration=None,required_files=(),engine_sources=None,
                     scene_id=None,revision=None,allow_unvalidated=False,isaac_robot_asset=None,mujoco_robot_asset=None,asset_resolutions=None,
                     native_options=None, structural_draft=False):
@@ -460,7 +734,6 @@ def export_revision(project,*,destination,candidate=None,calibration=None,requir
     is S02 declaration data: no fitter, encoder, residual or hardware command runs.
     """
     from .project import Candidate
-    from scene_contract.package import load_scene
     destination=Path(destination).resolve();scene_id=scene_id or project.info['id'];revision=revision or destination.name
     native_options=dict(native_options or{})
     if set(native_options)-{'mapping','initial_joint_rad'}:raise ValueError('Unknown native execution option')
@@ -570,6 +843,7 @@ def export_revision(project,*,destination,candidate=None,calibration=None,requir
             target=staging/('scene'+suffix);mapping[engine]=module.export(execution,staging,target)
             engines[engine]={'asset_path':target.relative_to(staging).as_posix(),'loader_validation':'NOT_TESTED','required_files':required}
         spec=_scene_spec(execution,scene_id,revision,mapping,model_path,required);spec['engines']=engines
+        selected_calibration = _bound_calibration(project, working, spec)
         from scene_contract.container_geometry import UnsupportedContainer, infer_container_geometry
 
         for obj in working['objects']:
@@ -642,34 +916,16 @@ def export_revision(project,*,destination,candidate=None,calibration=None,requir
         if not any(r['kind']=='encoder_mapping'for r in calibration['records'].values()):
             mapping=native_options.get('mapping',working.get('robot_model',{}).get('mapping'))
             if mapping:
-                from scene_contract.so101 import mapper_from_metadata,JOINTS
+                from scene_contract.so101 import mapper_from_metadata
+                if selected_calibration:
+                    from .device_calibration import portable_mapping
+                    mapping = portable_mapping(mapping)
                 mapper=mapper_from_metadata(mapping);profile=mapper.profile
                 source=profile.get('runtime_model_binding',{}).get('saved_urdf_sha256',profile['urdf_sha256'])
                 # A converted mapping's historical source must remain manifest-bound.
                 hashes={sha(target)for target in copied.values()}
                 if source in hashes and profile['urdf_sha256']==working.get('robot_model',{}).get('model_sha256'):
-                    if set(spec['robot']['joint_order'])!=set(JOINTS) or len(spec['robot']['joint_order'])!=len(JOINTS):
-                        raise ExportError('CALIBRATION_CONFLICT','robot','Encoder and URDF joint names differ')
-                    # The Native profile consumes encoder order. Authored Scene
-                    # FK can keep the URDF's traversal order and name-keyed q.
-                    spec['robot']['joint_order']=list(JOINTS)
-                    observed={'kind':'encoder_mapping','target':'robot','algorithm_id':'so101_precision_v1',
-                        'joint_order':list(JOINTS),'source_model_sha256':source,'execution_model_sha256':profile['urdf_sha256'],'parameters':mapping,
-                        'application':{'mode':'runtime','phase':'device_observation','input_space':'follower_homed_count','output_space':'model_rad','order_index':0},
-                        'validation':{'physical_verified':False},'evidence_ids':[]}
-                    calibration['records']['follower_mapping'] = observed
-                    from scene_contract.so101 import joint_specs
-                    from scene_contract.so101 import execution_command_bounds
-                    bounds = {name: joint['limits'] for name, joint in joint_specs(staging / model_path).items()}
-                    try:
-                        execution_command_bounds(mapper, bounds)
-                    except ValueError:
-                        pass  # Partial observation calibration remains useful.
-                    else:
-                        command = copy.deepcopy(observed)
-                        command['application'].update(phase='device_command', input_space='model_rad',
-                            output_space='follower_homed_count', input_calibration_ids=['follower_mapping'])
-                        calibration['records']['follower_command'] = command
+                    _follower_records(calibration, spec, staging / model_path, mapping)
         # Paths in explicit calibration records refer to this package. Missing model
         # bytes/parameters or baked-runtime duplicate declarations are rejected by S02.
         for name,record in calibration['records'].items():
@@ -689,20 +945,23 @@ def export_revision(project,*,destination,candidate=None,calibration=None,requir
         write(staging/'scene.json',spec)
         write(staging/'authored_scene.json',working)
         if joint_profile := working.get('reconstruction_state', {}).get('device_joint_calibration'):
-            from scene_contract.effective_calibration import FILENAME, joint_profile as verify_joint_profile
-            verify_joint_profile(joint_profile)
-            write(staging/FILENAME, joint_profile)
+            _write_effective(staging, joint_profile, selected_calibration)
         from .evidence import scene_memo
         memo=scene_memo(project)
         if memo['sha256']!=signature['scene_memo_sha256']:raise ExportError('INPUT_CHANGED','scene_memo','Scene memo changed while exporting')
         (staging/'scene_memo.txt').write_bytes(memo['text'].encode('utf-8'))
         memo_record={'path':'scene_memo.txt','sha256':memo['sha256'],'saved':memo['saved']}
-        write(staging/'provenance.json',{'scene_memo':memo_record,'project':copy.deepcopy(project.info),'candidate':candidate,'input_signature':signature,'validation':report,
-              'original_scene':scene,'evidence':project.scene_evidence(scene),'native_assets':derivations,'calibration_execution':'declarations_only; no parameter application',
-              **({'fingertip_urdf_sha256':sha(fingertip_model)} if fingertip_model is not None else {})})
-        def manifest():
-            write(staging/'manifest.json',{'schema_version':1,'files':[{'path':p.relative_to(staging).as_posix(),'size_bytes':p.stat().st_size,'sha256':sha(p)} for p in sorted(staging.rglob('*')) if p.is_file() and p!=staging/'manifest.json']})
-        manifest();package=verify_package(staging)
+        provenance = {'scene_memo':memo_record,'candidate':candidate,'input_signature':signature,'validation':report,
+                      'calibration_execution':'declarations_only; no parameter application'}
+        if selected_calibration:
+            provenance.update(calibration_set=spec['validation']['calibration_set'], project_id=project.info['id'])
+        else:
+            provenance.update(project=copy.deepcopy(project.info), original_scene=scene,
+                              evidence=project.scene_evidence(scene), native_assets=derivations)
+        if fingertip_model is not None:
+            provenance['fingertip_urdf_sha256'] = sha(fingertip_model)
+        write(staging/'provenance.json', provenance)
+        _manifest(staging);package=verify_package(staging)
         if spec['robot'] and mujoco_robot_asset is None:
             try:
                 baked = mjcf.export_articulation(package)
@@ -712,34 +971,12 @@ def export_revision(project,*,destination,candidate=None,calibration=None,requir
                 spec['engines']['mujoco']['articulation_bake_error'] = str(error)
             else:
                 spec['robot'].setdefault('bindings', {})['mujoco'] = baked
-            write(staging/'scene.json',spec);manifest()
-        # Parser loading is separate from PhysX/sensors/engine workflow validation.
-        import mujoco
-        m=mujoco.MjModel.from_xml_path(str(staging/spec['engines']['mujoco']['asset_path']))
-        from pxr import Usd
-        stage=Usd.Stage.Open(str(staging/spec['engines']['isaac']['asset_path']))
-        if stage is None or not stage.GetDefaultPrim():raise ExportError('ASSET_INVALID','isaac','USD stage/default prim missing')
-        spec['engines']['mujoco']['loader_validation']={'status':'PARSED','ngeom':m.ngeom}
-        spec['engines']['isaac']['loader_validation']={'status':'PARSED','runtime':'NOT_TESTED'}
-        write(staging/'scene.json',spec);manifest();package=load_scene(staging/'scene.json')
-        from .registration import native_profiles
-        profiles,readiness=native_profiles(package,native_options,project.scene_evidence(scene)['images'])
-        write(staging/'execution_profiles.json',profiles)
-        spec['validation']['native_readiness']=readiness
-        if profiles:spec['robot']['reference_snapshot_only']=False
-        write(staging/'scene.json',spec);manifest();package=verify_package(staging)
+            write(staging/'scene.json',spec);_manifest(staging)
+        package = _verify_native_profiles(staging, spec, native_options, project.scene_evidence(scene)['images'])
+        if selected_calibration:
+            _verify_calibration_selection(project, {'device_configuration':project.info['device_configuration']}, package)
         if project.signature(scene)!=signature:raise ExportError('INPUT_CHANGED','project','input changed while exporting')
-        for p in staging.rglob('*'):
-            if p.is_file():
-                with p.open('rb') as stream:os.fsync(stream.fileno())
-        if destination.exists():raise ExportError('OUTPUT_EXISTS',str(destination),'destination appeared during export')
-        os.rename(staging,destination)
-        try:
-            directory=os.open(destination.parent,os.O_RDONLY)
-            try:os.fsync(directory)
-            finally:os.close(directory)
-        except OSError as error:
-            raise ExportError('EXPORT_STATE_UNKNOWN',str(destination),'published package exists; directory durability was not confirmed; inspect this destination before retrying',effect='unknown') from error
+        _seal_revision(staging, destination)
         if not project.read_only:
             from .registration import register_export
             register_export(project,destination)

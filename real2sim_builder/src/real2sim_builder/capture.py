@@ -245,9 +245,8 @@ def mapping_contract(manifest):
     if not profile.get('joints'):
         raise ValueError('Precision profile requires joint evidence')
     for name, entry in profile.get('joints', {}).items():
-        # This is the portable observation contract used by both Capture and
-        # Snapshot readers, including current PrecisionSession calculations.
-        # All three states remain manual, never independent physical approval.
+        # Capture and Snapshot accept all three manual review states.
+        # None grants independent physical approval.
         if name not in manifest['joint_names'] or entry.get('status') not in ('CALIBRATED_MANUAL', 'REVIEWED_MANUAL', 'VALIDATED_MANUAL'):
             raise ValueError('Unsupported precision joint review state')
         if entry.get('physical_verified', False) is not False:
