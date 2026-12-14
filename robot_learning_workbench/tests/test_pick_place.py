@@ -327,3 +327,34 @@ def test_bound_geometry_parameters_cannot_change_object_after_validation(task_sc
     from dataclasses import FrozenInstanceError
     r=load_registry(('robot_learning_workbench.tasks.pick_place',));_,params=prepared(r,task_scene)
     with pytest.raises(FrozenInstanceError):params.object='blue'
+
+
+@pytest.mark.parametrize('angle_deg',[10,45,80])
+@pytest.mark.parametrize('both',[True,False])
+def test_gripper_angle_does_not_replace_physical_contact(task_scene,angle_deg,both):
+    registry=load_registry(('robot_learning_workbench.tasks.pick_place',))
+    tracker=create_stable_grasp(params=GraspParams('red'),episode=dict(episode_id='episode',env_index=0,control_dt_s=.05))
+    q=np.array([0.]*5+[np.deg2rad(angle_deg)])
+    for tick in range(5):
+        row=sample(tick)
+        row['contacts']['right']=both
+        signal=tracker.update(dict(row,joint_positions=q))
+    assert signal.value is both
+    final=dict(final_sample(),joint_positions=q,signals={'grasp':signal})
+    for name,stage in [('pick_place.annotation','annotation'),('pick_place.v8_datagen','datagen')]:
+        spec,p=prepared(registry,task_scene,name,stage)
+        assert spec.callable(final,params=p) is both
+    spec,p=prepared(registry,task_scene,'pick_place.v8_evaluation','simulation_evaluation')
+    assert spec.callable(dict(final,phase='post_step'),params=p) is True
+
+
+def test_release_delta_uses_radians_and_does_not_clear_grasp():
+    tracker=StableGrasp(.05,None)
+    for i in range(5):
+        feed(tracker,i)
+    base=[0.]*5+[np.deg2rad(30.)]
+    args=(tracker,[0,0,0],[True,True])
+    state=release_evidence(*args,base,4,20,None,None,False,0,None)
+    for delta,expected in [(0.,False),(5e-5,False),(2e-4,True)]:
+        actual=release_evidence(*args,[0.]*5+[base[5]+delta],5,20,*state)
+        assert actual[2] is expected and tracker.completed

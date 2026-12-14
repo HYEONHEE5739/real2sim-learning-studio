@@ -16,7 +16,7 @@ else:
     from contract import CAMERAS, JOINTS, SCHEMA, new_output, recorded_times, transform_digest
 from real2sim_builder.calibration.geometry import compile_link_transforms
 from real2sim_builder.cameras import package_rectification
-from robot_learning_workbench.data.native import file_sha256
+from robot_learning_workbench.data.native import file_sha256, recorded_joint_correction
 from robot_learning_workbench.data.review import EpisodeReview
 from robot_learning_workbench.robot.calibration import execution_urdf, package_asset
 from scene_contract.package import SceneIdentity, load_scene
@@ -127,8 +127,8 @@ def _export(review, package, folder, limit):
     stamps = recorded_times(review.timestamps[:count], camera_timestamps(review, count, real=real))
     measured_field = review.fields[0]
     policy_field = 'obs/evaluation/policy_observation_rad'
-    correction = review.episode.metadata.get('joint_correction') or {}
-    corrected = real and correction.get('enabled') is True
+    correction = recorded_joint_correction(review.catalog, review.episode)
+    corrected = real and correction is not None and correction.get('enabled') is True
     joint_field = policy_field if corrected else measured_field
     if corrected and policy_field not in review.group:
         raise ValueError('Real episode declares joint correction but lacks corrected policy observations')
@@ -175,11 +175,13 @@ def _export(review, package, folder, limit):
 
     profile = next((file for file in package.files if file.path == 'effective_calibration.json'), None)
     profile_meta = None
-    if profile is not None and not real:
+    if correction is not None and correction.get('enabled') is True:
+        profile_meta = {'name': correction.get('profile_name'), 'sha256': correction.get('sha256')}
+    elif correction is None and profile is not None and not real:
+        # Historical Sim packages only identify the available profile. Leave
+        # joint_correction unknown, even when this legacy reference is present.
         record = json.loads(package_asset(package, profile.path).read_text())
         profile_meta = {'name': record.get('profile_name'), 'sha256': profile.sha256}
-    if corrected:
-        profile_meta = {'name': correction.get('profile_name'), 'sha256': correction.get('sha256')}
     header = dict(schema=SCHEMA, joint_units='rad', joint_order=JOINTS, joint_space=joint_space,
                   joint_source=joint_field, cameras=cameras, static_tf=static,
                   robot_description_sha256=sha256(description_raw).hexdigest(),
@@ -187,7 +189,8 @@ def _export(review, package, folder, limit):
                   dynamic_edges=[[edge['parent'], edge['child']] for edge in transforms], rows=stamps,
                   source={'dataset': asdict(review.catalog.identity), 'scene': asdict(package.identity),
                           'episode': review.episode.selection_id or review.episode.episode_id,
-                          'urdf_sha256': execution['urdf_sha256'], 'calibration_profile': profile_meta},
+                          'urdf_sha256': execution['urdf_sha256'], 'calibration_profile': profile_meta,
+                          'joint_correction': correction},
                   clock={'ros_epoch': 'episode_relative_rebased', 'source': 'host_monotonic_relative' if real else
                          'recorded_simulation_control_time',
                          'camera_fallback': 'row_joint_stamp_for_unavailable_source_stamp',

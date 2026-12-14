@@ -350,6 +350,11 @@ def test_preflight_compares_official_shapes_cameras_and_time_before_freezing(tmp
 def test_preflight_external_provenance_unknown_and_declared_conflicts(tmp_path, training_data, monkeypatch):
     from robot_learning_workbench.learning import train
     cfg = _ui_config(training_data, tmp_path/'new')
+    source = native.read_json(training_data/'workbench.json')['control_contract']
+    report = train.training_preflight(_plan(tmp_path, cfg))
+    row, = [row for row in report['checks'] if row['name'] == '학습 데이터 보정']
+    assert source['scene_identity']['revision'] in row['actual']
+    assert source['calibration_sha256'] in row['actual'] and '추가 변환 없음' in row['actual']
     (training_data/'workbench.json').unlink()
     report = train.training_preflight(_plan(tmp_path, cfg))
     assert report['status'] == 'warning'

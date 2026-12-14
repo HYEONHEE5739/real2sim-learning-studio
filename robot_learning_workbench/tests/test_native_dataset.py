@@ -329,6 +329,18 @@ def test_episode_media_location_preserves_catalog_and_publication_identity(tmp_p
         run_fields = {k:v for k,v in owner.record.items() if k not in ('closed', 'published_segments')}
         assert catalog.identity.metadata_sha256 == n.digest(
             {'run': run_fields, 'segments': [manifest], 'metadata': owner.metadata})
+        # A historical segment physically used media/<episode>/<view>.mp4.
+        (published.path/'media').mkdir()
+        for ep in catalog.episodes:
+            (published.path/ep.key).rename(published.path/'media'/ep.key)
+        n.atomic_json(header,manifest)
+        restored = load_catalog(owner.root)
+        assert restored.identity == catalog.identity
+        assert all(Path(ep.media['side']['path']).samefile(path) for ep in restored.episodes)
+        manifest['episodes']['demo_0']['media']['side']['path'] = 'media/demo_1/side.mp4'
+        n.atomic_json(header,manifest)
+        with pytest.raises(DataError, match='media.path'):
+            load_catalog(owner.root)
         manifest['episodes']['demo_0']['media']['side']['path'] = 'demo_1/side.mp4'
         n.atomic_json(header, manifest)
         with pytest.raises(DataError, match='media.path'):

@@ -869,6 +869,156 @@ def test_policy_inference_projects_side_only_from_a_full_sim_observation(monkeyp
     assert received[1] is batch
 
 
+def _live_policy_contract():
+    from robot_learning_workbench.data.recording import policy_joint_contract
+
+    return dict(schema_version=1, scene_identity={'scene_id': 'fixture', 'revision': 'r1', 'manifest_sha256': 'a'*64},
+                calibration_sha256=native.digest({}), robot_model_sha256='b'*64,
+                pose_frame='robot_base', control_hz=30, policy_tensor_dtype='float32',
+                cameras={name: dict(color='rgb', fps=30., shape=[480, 640, 3]) for name in ('side', 'wrist')},
+                **policy_joint_contract())
+
+
+@pytest.mark.parametrize('feature, bad', [
+    ('action', {'units': ['rad']*5 + ['%']}),
+    ('observation.state', {'unit': 'DEGREES'}),
+    ('action', {'names': list(JOINTS[:-1])}),
+    ('action', {'names': list(JOINTS[:-1]) + ['velocity']}),
+    ('observation.state', {'phase': 'post_step'}),
+    ('action', {'phase': 'unknown'}),
+    ('action', {'meaning': 'delta'}),
+])
+def test_training_rejects_conflicting_feature_semantics_before_loading(tmp_path, monkeypatch, feature, bad):
+    catalog = NS(root=tmp_path, episodes=[{}], splits={})
+    (tmp_path/'meta').mkdir()
+    features = {key: dict(dtype='float32', shape=[6], names=list(JOINTS)) for key in ('observation.state', 'action')}
+    features[feature].update(bad)
+    native.atomic_json(tmp_path/'meta/info.json', dict(features=features, fps=30))
+    monkeypatch.setattr(train, 'control_contract', lambda _: None)
+    monkeypatch.setattr(train, '_training_config', lambda *a, **kw: pytest.fail('Training config parsed too early'))
+    with pytest.raises(native.DataError, match=feature):
+        train._training_checks({}, catalog, 'scratch', None)
+
+
+def test_calibration_policy_review_is_read_only_and_isolates_bad_steps(tmp_path):
+    contract = _live_policy_contract()
+    checkpoints = tmp_path/'policy'/'experiment'/'checkpoints'
+    config = dict(input_features={'observation.state': {'shape': [6]}, **{
+                      'observation.images.'+name: {'shape': [3, 480, 640]} for name in ('side', 'wrist')}},
+                  output_features={'action': {'shape': [6]}})
+    for step in (10000, 20000, 30000, 40000):
+        root = checkpoints / f'{step:06}'
+        model = root/'pretrained_model'
+        state = root/'training_state'
+        model.mkdir(parents=True)
+        state.mkdir()
+        native.atomic_json(model/'config.json', config)
+        native.atomic_json(state/'training_step.json', {'step': step})
+        for path in (model/'train_config.json', model/'model.safetensors', model/'policy_preprocessor.json',
+                     model/'policy_postprocessor.json', state/'optimizer_state.safetensors',
+                     state/'optimizer_param_groups.json', state/'rng_state.safetensors'):
+            path.write_bytes(b'{}')
+        files = {path.relative_to(root).as_posix(): file_sha256(path) for path in root.rglob('*') if path.is_file()}
+        native.atomic_json(root/'workbench-checkpoint.json', dict(schema_version=1, complete=True,
+                           step=step, files=files, control_contract=contract))
+    (checkpoints/'last').symlink_to('040000')
+    (checkpoints/'030000/pretrained_model/policy_postprocessor.json').write_bytes(b'changed')
+    before = {p: file_sha256(p) for p in tmp_path.rglob('*') if p.is_file()}
+    current = {k: contract[k] for k in ('scene_identity', 'calibration_sha256', 'robot_model_sha256')}
+    rows = policy.calibration_policy_review(tmp_path, **current)
+    assert [row['step'] for row in rows] == [10000, 20000, None, 40000]
+    assert rows[2]['differences'] == ['checkpoint_integrity']
+    assert rows[0]['real_status'] == 'contract_match' and rows[0]['processor_sha256'] == rows[3]['processor_sha256']
+    changed = policy.calibration_policy_review(tmp_path, **dict(current, scene_identity=None, calibration_sha256='f'*64))
+    assert all(row['real_status'] == 'blocked' for row in changed)
+    assert set(changed[3]['differences']) == {'scene_identity', 'calibration_sha256'}
+    assert '영점' in changed[0]['summary'] and '카메라' in changed[0]['summary']
+    assert before == {p: file_sha256(p) for p in tmp_path.rglob('*') if p.is_file()}
+
+
+def test_real_control_evidence_preserves_unverified_parent_and_calibration_changes():
+    contract = _live_policy_contract()
+    old = dict(contract, calibration_sha256='f'*64)
+    missing = policy.training_control_evidence(contract, inherited=True)
+    assert not missing['verified'] and 'parent_contract' in missing['reasons']
+    inherited = policy.training_control_evidence(contract, inherited=True,
+                    parent=dict(control_contract=contract, real_control_evidence=missing))
+    assert not inherited['verified']
+    changed = policy.training_control_evidence(contract, inherited=True, parent=dict(control_contract=old))
+    assert changed['reasons'] == ['parent.calibration_sha256']
+    assert changed['parent_calibration_sha256'] == old['calibration_sha256']
+    assert policy.training_control_evidence(contract, inherited=True, parent=dict(control_contract=contract))['verified']
+    assert not policy.training_control_evidence(None, inherited=False)['verified']
+
+
+@pytest.mark.parametrize('previous,current,verified', [
+    ('real_model_rad', None, False), (None, 'real_model_rad', False),
+    (None, 'sim_model_rad', True), ('sim_model_rad', None, True),
+])
+def test_inherited_coordinate_space_matches_legacy_policy_semantics(previous, current, verified):
+    parent, child = _live_policy_contract(), _live_policy_contract()
+    if previous:
+        parent['coordinate_space'] = previous
+    if current:
+        child['coordinate_space'] = current
+    evidence = policy.training_control_evidence(child, inherited=True, parent=dict(control_contract=parent))
+    assert evidence['verified'] is verified
+    assert policy.training_control_evidence(child, inherited=False)['verified'] is (current != 'real_model_rad')
+
+
+def test_training_preserves_only_the_pinned_parent_contract(tmp_path):
+    record = {'control_contract': _live_policy_contract()}
+    lineage = {'input_checkpoint_sha256': native.digest(record)}
+    native.atomic_json(tmp_path/'workbench-checkpoint.json', record)
+    assert policy.verified_parent_record(tmp_path/'pretrained_model', lineage) == record
+    assert policy.verified_parent_record(tmp_path, {}) is None
+    native.atomic_json(tmp_path/'workbench-checkpoint.json', {'control_contract': None})
+    with pytest.raises(native.DataError, match='changed'):
+        policy.verified_parent_record(tmp_path, lineage)
+
+
+@pytest.mark.parametrize('case', ['sealed', 'external', 'unproven_parent', 'override', 'degrees',
+                                  'post_step', 'delta', 'missing_joint', 'wrong_order', 'no_action_time'])
+def test_real_policy_requires_sealed_absolute_six_axis_timing(monkeypatch, case):
+    contract = _live_policy_contract()
+    inputs = {'observation.state': NS(shape=(6,)), **{
+        'observation.images.'+name: NS(shape=(3, 480, 640)) for name in ('side', 'wrist')}}
+    model = NS(config=NS(input_features=inputs, output_features={'action': NS(shape=(6,))}))
+    record = {'control_contract': contract}
+    docs = {}
+    if case == 'external':
+        record = {'external_official': True, 'control_contract': None}
+        docs['policy_contract'] = contract
+    elif case == 'unproven_parent':
+        record['real_control_evidence'] = {'verified': False, 'reasons': ['parent_contract']}
+    elif case == 'override':
+        docs['policy_contract'] = dict(contract, control_hz=10)
+    elif case == 'degrees':
+        contract['action']['units'][-1] = 'degree'
+    elif case == 'post_step':
+        contract['observation']['phase'] = 'post_step'
+    elif case == 'delta':
+        contract['action']['meaning'] = 'delta'
+    elif case == 'missing_joint':
+        contract['joint_order'].pop()
+    elif case == 'wrong_order':
+        contract['joint_order'].reverse()
+    elif case == 'no_action_time':
+        contract['action'].pop('phase')
+    monkeypatch.setattr(policy, 'load_policy', lambda *a, **kw: (model, None, None, record))
+    plan = NS(stage='real_evaluation', scene=NS(calibration={}), scene_identity=contract['scene_identity'],
+              effective_settings={'execution': {'mode': 'execute'}}, resolved_inputs={'policy': {'path': 'memory'}},
+              input_documents=docs)
+    if case == 'sealed':
+        assert policy.policy_inputs(plan, 'b'*64)[-1] == contract
+    else:
+        with pytest.raises(native.DataError):
+            policy.policy_inputs(plan, 'b'*64)
+    if case == 'external':
+        plan.stage = 'simulation_evaluation'
+        assert policy.policy_inputs(plan, 'b'*64)[-1] == contract
+
+
 def test_side_only_policy_binding_is_specific_to_simulation(monkeypatch):
     from robot_learning_workbench.data.io_primitives import digest
     from robot_learning_workbench.data.recording import policy_joint_contract

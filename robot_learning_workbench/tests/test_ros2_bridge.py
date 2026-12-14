@@ -111,11 +111,9 @@ def test_ros_export_rejects_lerobot_before_reading_scene(contract, monkeypatch, 
     assert not loaded and not output.exists()
 
 
-@pytest.mark.parametrize(('enabled', 'has_policy'), [(True, True), (False, True), (None, True), (True, False)])
-def test_real_ros_export_uses_declared_joint_space_for_joints_and_tf(contract, monkeypatch, tmp_path, enabled, has_policy):
+def _ros_episode(contract, monkeypatch, tmp_path, *, enabled, has_policy):
     import h5py
     import export_episode
-    from real2sim_builder.calibration.geometry import link_transforms
     from robot_learning_workbench.data import review
     from robot_learning_workbench.data.native import DatasetIdentity, NativeEpisode
     from scene_contract.package import SceneIdentity
@@ -178,6 +176,47 @@ def test_real_ros_export_uses_declared_joint_space_for_joints_and_tf(contract, m
         (index, times[index], np.zeros((1, 1, 3), dtype=np.uint8)) for index in range(start, stop)))
     monkeypatch.setattr(export_episode, 'load_scene', lambda *_a, **_kw: package)
     monkeypatch.setattr(export_episode, 'package_rectification', lambda _: {})
+    return catalog, root, profile_hash, measured, corrected, state_key
+
+
+@pytest.mark.parametrize('trace', ['disabled', 'device', 'execution', 'unknown'])
+def test_sim_ros_export_preserves_recorded_correction_without_reapplication(contract, monkeypatch, tmp_path, trace):
+    import export_episode
+
+    catalog, root, packaged_sha, measured, _, state_key = _ros_episode(
+        contract, monkeypatch, tmp_path, enabled=None, has_policy=False)
+    ep, = catalog.episodes
+    catalog.execution.update(engine='mujoco', stage='source')
+    expected = None
+    if trace == 'device':
+        ep.metadata['joint_correction'] = dict(enabled=True, source='device', sha256='a' * 64, profile_name='external')
+        expected = dict(name='external', sha256='a' * 64)
+    elif trace == 'disabled':
+        ep.metadata['joint_correction'] = dict(enabled=False, reason='disabled')
+    elif trace == 'execution':
+        catalog.execution['effective_joint_profile_sha256'] = 'b' * 64
+        expected = dict(name=None, sha256='b' * 64)
+    else:
+        expected = dict(name='P2', sha256=packaged_sha)
+    output = tmp_path / 'ros2'
+    export_episode.export_episode(ep.source_root, ep.episode_id, root / 'scene.json', output)
+    header = json.loads((output / 'episode.json').read_text())
+    assert header['joint_space'] == 'sim_model_rad' and header['joint_source'] == state_key
+    assert header['source']['calibration_profile'] == expected
+    if trace != 'execution':
+        assert header['source']['joint_correction'] == ep.metadata.get('joint_correction')
+    np.testing.assert_allclose([row['q_rad'] for row in header['rows']], measured)
+
+
+@pytest.mark.parametrize(('enabled', 'has_policy'), [(True, True), (False, True), (None, True), (True, False)])
+def test_real_ros_export_uses_declared_joint_space_for_joints_and_tf(contract, monkeypatch, tmp_path, enabled, has_policy):
+    import export_episode
+    from real2sim_builder.calibration.geometry import link_transforms
+
+    catalog, root, profile_hash, measured, corrected, state_key = _ros_episode(
+        contract, monkeypatch, tmp_path, enabled=enabled, has_policy=has_policy)
+    ep, = catalog.episodes
+    dataset, urdf = ep.source_root, root / 'robot.urdf'
 
     output = tmp_path / 'ros2'
     if enabled and not has_policy:
@@ -191,6 +230,7 @@ def test_real_ros_export_uses_declared_joint_space_for_joints_and_tf(contract, m
     assert header['joint_space'] == ('sim_model_rad' if enabled else 'real_model_rad')
     assert header['joint_source'] == ('obs/evaluation/policy_observation_rad' if enabled else state_key)
     assert header['source']['calibration_profile'] == ({'name': 'P2', 'sha256': profile_hash} if enabled else None)
+    assert header['source']['joint_correction'] == ep.metadata.get('joint_correction')
     for frame, row, raw, q in zip(frames, header['rows'], measured, corrected if enabled else measured, strict=True):
         assert row['q_rad'] == pytest.approx(q)
         if enabled:

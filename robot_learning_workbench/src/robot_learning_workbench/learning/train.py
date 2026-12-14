@@ -148,6 +148,7 @@ def _training_checks(config, catalog, mode, record, *, processor_folder=None):
     """Mirror the local trainer's feature inference without building a model or dataset."""
     from lerobot.datasets.utils import dataset_to_policy_features
     from ..data.recording import policy_joint_contract
+    from .policy import training_control_evidence
 
     rows = []
 
@@ -175,21 +176,34 @@ def _training_checks(config, catalog, mode, record, *, processor_folder=None):
         if feature.get('shape') != [6]:
             mismatch(key, '[6]', feature.get('shape'), 'SO-101의 상태와 명령 6축을 확인하세요.')
         names = feature.get('names')
-        if (isinstance(names, list) and names != joints['joint_order']
-                and sorted(map(str, names)) == sorted(joints['joint_order'])):
-            mismatch(key, joints['joint_order'], names, '관절 순서를 맞춰 다시 발행하세요.')
-        units = feature.get('units') or feature.get('unit')
-        if isinstance(units, str):
-            units = [units]
-        if units and any(str(unit).lower() in ('deg', 'degree', 'degrees', '°') for unit in units):
-            mismatch(key, 'model rad', units, '관절 단위를 변환하세요.')
+        if names is not None and names != joints['joint_order']:
+            mismatch(key, joints['joint_order'], names, '관절 이름과 순서를 맞춰 다시 발행하세요.')
+        for field in ('unit', 'units'):
+            if field in feature:
+                units = feature[field]
+                units = [units]*6 if isinstance(units, str) else units
+                if (not isinstance(units, list) or len(units) != 6 or
+                        any(str(unit).strip().lower() not in ('rad', 'radian', 'radians', 'model_rad', 'sim_model_rad')
+                            for unit in units)):
+                    mismatch(key, 'model rad', units, '6축의 관절 단위를 변환하세요.')
+        meaning = joints['action' if key == 'action' else 'observation']
+        for field in ('phase', 'meaning'):
+            if field in feature and feature[field] != meaning[field]:
+                mismatch(key+'.'+field, meaning[field], feature[field], '명령 전 상태와 같은 시점의 절대 위치 목표를 확인하세요.')
     if contract:
         for key in (*joints, 'robot_model_sha256', 'pose_frame'):
             if key in previous and previous[key] != contract[key]:
                 mismatch(key, previous[key], contract[key], '같은 로봇과 관절 의미의 데이터를 선택하세요.')
+        revision = contract['scene_identity'].get('revision') or '미기록'
+        report('학습 데이터 보정', '기록된 Sim 절대 rad · 추가 변환 없음',
+               f"Scene {revision} · 보정 SHA-256 {contract['calibration_sha256']} · 추가 변환 없음")
     report('관절 순서 · 단위', 'SO-101 · 절대 model rad',
            ', '.join(joints['joint_order']) + ' · rad' if contract else '제어 출처 미기록',
            '' if contract else '원본의 관절 순서와 절대 위치 단위를 확인하세요.')
+    evidence = training_control_evidence(contract, inherited=mode != 'scratch', parent=record)
+    report('실물 적용 근거', '명령 전 측정 및 같은 시점의 절대 위치 목표 · 보정 계보',
+           '학습 계약 확인 · 구동 승인 별도' if evidence['verified'] else ', '.join(evidence['reasons']),
+           '' if evidence['verified'] else '실물 적용 보류 · 데이터와 이전 모델의 단위, 제어 시점과 보정본을 확인하세요.')
 
     # The model infers features from raw metadata before the batch is renamed.
     raw_features = dataset_to_policy_features(features)
@@ -451,7 +465,7 @@ def train(plan,*,events,commands):
     from ..recipe import verify_prepared_inputs
     from ..run import StageResult
     verify_prepared_inputs(plan);args,config=training_command(plan)
-    from .policy import check_device
+    from .policy import check_device, verified_parent_record
     requested = config['policy'].get('device')
     if requested:
         check_device(requested, config['policy'], training=True)
@@ -461,6 +475,7 @@ def train(plan,*,events,commands):
     parent = plan.resolved_inputs.get('checkpoint') or plan.resolved_inputs.get('policy') or {}
     lineage = training_lineage(dataset, parent=parent.get('path'), resume=config.get('resume'),
                                prepared_files=parent.get('files'))
+    parent_record = verified_parent_record(parent.get('path'), lineage)
     args=freeze_inputs(plan,args,config)
     # Validate through official parser before starting any optimization process.
     config_path=Path(next(a.split('=',1)[1] for a in args if a.startswith('--config_path=')))
@@ -490,7 +505,7 @@ def train(plan,*,events,commands):
     def publish_checkpoint(folder):
         record = seal_checkpoint(folder, dataset=plan.resolved_inputs['dataset']['path'], config=config,
                                  recipe_sha256=plan.recipe_sha256, expected_dataset=dataset_identity,
-                                 resolved_config=resolved, lineage=lineage)
+                                 resolved_config=resolved, lineage=lineage, parent_record=parent_record)
         checkpoints.append({'path': str(folder), 'step': record['step'], 'sha256': digest(record)})
 
     def seal_finished(cutoff,maximum=None):

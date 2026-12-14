@@ -1898,13 +1898,17 @@ def test_mix_projects_requested_cameras_without_relaxing_merge_or_calibration(tm
         writer.write(np.full((48, 64, 3), value, np.uint8))
     writer.close()
 
+    corrections = {'paired': dict(enabled=True, source='device', profile_name='P2', sha256='a' * 64),
+                   'single': dict(enabled=False, reason='disabled')}
+
     def source(name, cameras, *, changed_calibration=False):
         settings = labelled_execution(TASK)
         if changed_calibration:
             settings['calibration']['revision'] = 'other'
         with NativeRun(tmp_path / name, settings) as run:
             segment = run.segment('one')
-            segment.write_episode(episode(4), episode_id='demo', media={key: video for key in cameras})
+            segment.write_episode(episode(4), episode_id='demo', media={key: video for key in cameras},
+                                  metadata={'joint_correction': corrections.get(name)})
             segment.commit()
         return dict(id=name, dataset=str(run.root), count=1)
 
@@ -1916,6 +1920,11 @@ def test_mix_projects_requested_cameras_without_relaxing_merge_or_calibration(tm
     mixed = n.load_catalog(l.materialize_mix(spec))
     assert len(mixed.episodes) == 2
     assert all(set(ep.media) == {'side'} for ep in mixed.episodes)
+    trace = [ep.metadata['joint_correction'] for ep in mixed.episodes]
+    assert sorted(trace, key=lambda row: row['enabled']) == [corrections['single'], corrections['paired']]
+    curated = c.save_curation(tmp_path / 'curated.json', mixed)
+    rematerialized = n.load_catalog(l.materialize(curated, tmp_path / 'published'))
+    assert [ep.metadata['joint_correction'] for ep in rematerialized.episodes] == trace
     assert l.control_contract(mixed) == l.control_contract(single['dataset'])
     assert set(l.control_contract(paired['dataset'])['cameras']) == {'side', 'wrist'}
 
@@ -2292,6 +2301,7 @@ def test_execute_promotes_only_contiguous_policy_frames(tmp_path, kinds, expecte
     assert all(contract[key] == value for key, value in policy_joint_contract().items())
     record = RealEvaluationRecording(SimpleNamespace(output_path=source,
         effective_settings={'execution': {'task_instruction': 'Pick up the cube'}}))
+    correction = dict(enabled=True, source='scene', profile_name='P2', sha256='b' * 64)
     record.real_to_sim = lambda q: q + .25
     try:
         for i, kind in enumerate(kinds):
@@ -2302,7 +2312,7 @@ def test_execute_promotes_only_contiguous_policy_frames(tmp_path, kinds, expecte
                             policy_action_model_rad=[9.] * 6, policy_observation_model_rad=[i + .5] * 6,
                             command_sent=sent, command_kind=kind,
                             encoded_follower_target_rad=[i + .125] * 6 if sent else None), {})
-        record.save(dict(mode='execute', status='EXECUTION_COMPLETED', command_sent=True,
+        record.save(dict(mode='execute', status='EXECUTION_COMPLETED', command_sent=True, joint_correction=correction,
                          policy={'control_contract': contract}))
     finally:
         record.close()
@@ -2345,6 +2355,8 @@ def test_execute_promotes_only_contiguous_policy_frames(tmp_path, kinds, expecte
             assert (image.mul(255).round() == 40 * original + offset).all()
 
     converted = l.materialize(output, tmp_path / 'converted')
+    assert n.load_catalog(output).episodes[0].metadata['joint_correction'] == correction
+    assert n.load_catalog(converted).episodes[0].metadata['joint_correction'] == correction
     remixed = LeRobotDataset('workbench/native', root=converted, video_backend='pyav')
     assert n.load_catalog(converted).metadata['mix']['plan']['feedback_evaluations'] == [choices['identity']]
     for frame in range(len(dataset)):

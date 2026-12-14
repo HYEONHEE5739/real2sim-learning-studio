@@ -67,15 +67,15 @@ def test_append_only_exempts_known_producer_paths(tmp_path):
         NativeRun(root, {**cfg, 'workflow_code': {producer: 'new', task: 'changed'}}, append=True)
 
 def test_data_module_move_keeps_old_source_resume_and_pins_new_helper(tmp_path):
-    from robot_learning_workbench.data import io_primitives
     from robot_learning_workbench.data.native import file_sha256, resume_to
 
     recipe = 'robot_learning_workbench/recipe.py'
     helper = 'robot_learning_workbench/data/io_primitives.py'
     prior = {recipe: 'b742a0a93a2ac38116b57fec2f881b4d36b1853ba5da64fc6179eacaa9ee8249'}
-    # Both producers in this legacy-to-legacy migration predate semantic versions.
+    # Both digests come from f3caf6c. Pairing that recipe with a later helper
+    # would describe a producer that never shipped, not the original move.
     updated = {recipe: '853ebe75b528d3450c668c92e7fbe94a5bd6d4cf0113c064314505f0e49915b2',
-               helper: file_sha256(io_primitives.__file__)}
+               helper: '8ae5bc613a6f3950646c610382a4552ba24e9e0c55196e6f962ab12c97178dcb'}
     source = tmp_path / 'old'
     initial = {**execution(), 'workflow_code': prior}
     with NativeRun(source, initial) as owner:
@@ -88,6 +88,12 @@ def test_data_module_move_keeps_old_source_resume_and_pins_new_helper(tmp_path):
     with pytest.raises(DataError, match='workflow_code'):
         resume_to(source, tmp_path / 'rejected', {
             **revised, 'workflow_code': {**updated, helper: '0' * 64},
+        })
+    # 3ec0259 added report destination checks after the migration.
+    later = 'e29ebfcea1a3c0dddbe3c828c2ebcd3e5383b0f23f6bc24e96f5642a1bc9666c'
+    with pytest.raises(DataError, match='workflow_code'):
+        resume_to(source, tmp_path / 'mixed', {
+            **revised, 'workflow_code': {**updated, helper: later},
         })
 
 def test_new_output_resume_preserves_validated_mixed_producer_history(tmp_path):

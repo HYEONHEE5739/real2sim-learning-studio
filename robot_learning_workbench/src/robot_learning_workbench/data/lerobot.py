@@ -16,7 +16,7 @@ from importlib.metadata import version
 import os
 import av
 import numpy as np
-from .native import (Catalog,DatasetIdentity,NativeEpisode,DataError,load_catalog,read_array,episode_group,
+from .native import (Catalog,DatasetIdentity,NativeEpisode,DataError,load_catalog,read_array,episode_group,recorded_joint_correction,
                      atomic_json,read_json,share_file,digest,_sync,task_object_ids,evaluation_sources)
 from .control_contract import control_contract
 from .curation import EVALUATION_STAGES, select_split
@@ -88,6 +88,7 @@ def lerobot_catalog(root,*,expected=None):
                   'initial_objects':json.loads(row.get('workbench/initial_objects_json','{}')),
                   'task_objects':json.loads(row.get('workbench/task_objects_json','[]')),
                   'source_lineage':json.loads(row.get('workbench/source_lineage_json') or 'null'),
+                  'joint_correction':json.loads(row.get('workbench/joint_correction_json') or 'null'),
                   'lineage_stage':row.get('workbench/lineage_stage'),
                   'source_session_id':row.get('workbench/source_session_id'),
                   'saturation':json.loads(row.get('workbench/saturation_json') or 'null')}
@@ -1100,6 +1101,7 @@ def _write_materialization(catalogs, output, pairs, contract, origins, *, verifi
             ep_meta['workbench/initial_objects_json']=json.dumps(initial_objects,allow_nan=False)
             ep_meta['workbench/task_objects_json']=json.dumps(ep.metadata.get('task_objects',task_object_ids(source_catalog.execution)))
             ep_meta['workbench/source_lineage_json'] = json.dumps(ep.metadata.get('source_lineage'), allow_nan=False)
+            ep_meta['workbench/joint_correction_json'] = json.dumps(recorded_joint_correction(source_catalog, ep), allow_nan=False)
             ep_meta['workbench/lineage_stage'] = ep.metadata.get('lineage_stage') or source_catalog.execution.get('stage') or ''
             ep_meta['workbench/source_session_id'] = ep.metadata.get('source_session_id') or ep.metadata.get('session_id') or ''
             ep_meta['workbench/saturation_json'] = json.dumps(saturation, allow_nan=False)
@@ -1558,6 +1560,7 @@ def _publish_execute_dataset(catalog, output, selected, label_version):
                              'workbench/source_dataset_id': identity['dataset_id'], 'workbench/source_engine': 'real',
                              'workbench/source_parent_dataset_id': '', 'workbench/source_episode_uid': uid,
                              'workbench/source_start': start, 'workbench/source_stop': stop,
+                             'workbench/joint_correction_json': json.dumps(recorded_joint_correction(catalog, ep), allow_nan=False),
                              'workbench/source_lineage_json': json.dumps(origin), 'workbench/lineage_stage': 'learning_dataset'})
             ds.meta.save_episode(index, frames, [task], stats, metadata)
         # Weighted means in LeRobot 0.4.1 can round outside even a constant

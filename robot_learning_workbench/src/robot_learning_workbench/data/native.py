@@ -85,6 +85,18 @@ class Catalog:
     metadata:dict|None=None
 
 
+def recorded_joint_correction(catalog: Catalog, episode: NativeEpisode) -> dict | None:
+    """Keep explicit disablement and never infer a Real transform from the Scene."""
+    correction = episode.metadata.get('joint_correction')
+    if correction is not None:
+        return correction
+    # Older Sim sources sometimes only recorded the active SHA at run level.
+    sha = catalog.execution.get('effective_joint_profile_sha256')
+    if sha and catalog.execution.get('engine') != 'real':
+        return dict(enabled=True, source='execution', sha256=sha)
+    return None
+
+
 def open_native(episode):
     _,Handler=native_api();handler=Handler();handler.open(str(episode.file),'r');return handler
 
@@ -113,7 +125,8 @@ def _segment_identity_record(metadata):
         media = {}
         for camera, info in row['media'].items():
             relative = f'{_id(key)}/{_id(camera)}.mp4'
-            if info['path'] != relative:
+            # Older sealed runs used the identity prefix on disk as well.
+            if info['path'] not in (relative, 'media/' + relative):
                 raise DataError('DATA_INVALID', 'media.path', f'Expected {relative}')
             media[camera] = {**info, 'path': 'media/' + relative}
         episodes[key] = {**row, 'media': media}
@@ -236,7 +249,13 @@ def _load_native_catalog(root, *, expected=None, on_segment=None):
                 if item['episode_id'] in seen:raise DataError('EPISODE_CONFLICT','episode_id','duplicate completed identity')
                 seen.add(item['episode_id']);count=int(f['data/'+key].attrs['num_samples'])
                 if count!=item['num_frames']:raise DataError('DATA_INCOMPLETE',key,'frame count mismatch')
-                media={camera:{**info,'path':str(_path(folder,info['path']))} for camera,info in item['media'].items()}
+                media = {}
+                for camera, info in item['media'].items():
+                    target = _path(folder,info['path'])
+                    other = folder / (info['path'][6:] if info['path'].startswith('media/') else 'media/'+info['path'])
+                    if target.exists() and other.exists() and not target.samefile(other):
+                        raise DataError('DATA_INVALID','media.path','Conflicting legacy and current episode media')
+                    media[camera] = {**info,'path':str(target)}
                 for info in media.values():
                     p=Path(info['path'])
                     if not p.is_file() or p.stat().st_size!=info['size_bytes']:raise DataError('DATA_PARTIAL' if not p.is_file() else 'DATA_INCOMPLETE', str(p), '부분 삭제 또는 영상 크기 변경')
