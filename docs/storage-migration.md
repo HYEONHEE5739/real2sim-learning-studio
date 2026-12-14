@@ -1,5 +1,7 @@
 # 읽기 쉬운 저장 구조와 기존 데이터 이전
 
+> 현행 관절 보정은 [새 버전과 녹화별 분석](data-contracts.md#관절-보정과-영상-검토)을 사용한다. 연결마다 구형 Precision 이력을 생성하지 않는다.
+>
 > 아래 폴더 예시와 Cache는 저장 구조 이전 당시의 기록입니다. 새 Agent 실행의 저장 경로는 통합 안내를 따릅니다. [Agent Real2Sim 통합 안내](../real2sim_builder/AUTO_SCENE_FITTING.md#저장-위치와-이름)
 
 2026-11-08. 원래 `/home/hyeonhee/imitation_learnig_project`에서 실제 파일을 이전했다. 브랜치 `review/real2sim-multiview-20261106`, HEAD `9384a09e86196d98f107992d1352aaac1dc3a8b8`는 유지했다. Commit/Push/Merge·새 Worktree/Workspace/실제 Scene 생성·장치 구동·SDK Calibration 재실행은 하지 않았다. 아래 결과는 저장 구조 검증이며 실제 사진 복원 품질/물리 인증을 뜻하지 않는다.
@@ -45,7 +47,8 @@ Capture 폴더에는 Side/Wrist PNG·state·metadata·capture_manifest와 완료
 | Scene 생성·내부 ID 분리 | `real2sim_builder/project.py`: `Project.create` |
 | 원본 이름·Evidence 역할 | `evidence.copy_input/add_image`, `observations.register_image/input_images`, Workbench `scene_preparation.save_inputs/scene_details` |
 | 입력 UI/실제 저장 전달 | `ui/scene_inputs.py`: Scene/Model 이미지 다중 선택·기타 자료 버튼·역할 그룹, 기존 `session_materials` 경로 |
-| 장치/Precision | `robot/registration.save_configuration`, `robot/precision_storage.save_profile`, `ui/device_setup.py`, `ui/precision_page.py` |
+| 장치/관절 보정 | `robot/registration.py`의 `save_configuration`과 `publish_calibration`, `scene_contract/calibration_set.py`의 `read_set`, `ui/device_setup.py`, `ui/precision_page.py` |
+| Sim / Real 오차 보정 | `robot/p2_video.py`의 `record`, `recording_history`, `analyze`, `approve`와 [검토·발행 절차](data-contracts.md#관절-보정과-영상-검토) |
 | Capture/재열기 | `robot/snapshots.SnapshotStore`, Builder `capture._capture_destination/load_snapshots`, `ui/session_operations.saved_snapshots` |
 | 자산 버전·재사용·검증 | `object_assets.register_object_asset/asset_manifests/verify_object_asset`, `scene.local_path` |
 | Codex/Blender/정합 | `authoring`, `automation`, `rendering`, `calibration/joint.py`, `hybrid.py`: 순차 Job/Checkpoint·숨긴 Cache |

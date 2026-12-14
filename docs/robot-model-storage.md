@@ -50,7 +50,7 @@ import_robot_rig()는 기존 [export.copy_native_asset()](../real2sim_builder/sr
 | Scene 제작·로봇 가져오기 | 선택 Rig 또는 명시 URDF의 Native 파일을 복사하고 링크별 외형·Frame 구성 | automation.py → evidence.import_robot_rig / import_robot |
 | 사진·Wrist/Side 정합 | Scene의 robot_model.path와 관측별 measured q로 FK. 고정 Mount와 Robot Base를 조합해 링크·Camera 위치 계산 | observations.py / calibration.geometry.link_transforms |
 | Scene 시각 렌더 | Scene과 Package가 지목한 Mesh·링크 Pose·Camera를 Native Renderer에 전달 | rendering.py / isaac_render.py / robot/scene_render.py |
-| Precision Calibration | 명시 inputs.robot_model에서 관절 이름·축·한계를 읽고 Profile의 모델 SHA와 대조. source_robot_model은 기존 Profile의 다른 모델 이력을 검증하는 근거 | robot/precision.py / session_devices.py / calibration.py |
+| 관절 보정 | 명시 inputs.robot_model에서 관절 이름·축·한계를 읽고 Profile의 모델 SHA와 대조. source_robot_model은 기존 Profile의 다른 모델 이력을 검증하는 근거 | robot/sdk_calibration.py / scene_contract/so101.py |
 | 실제 관절 관측·제어 | 모터 Encoder↔모델 rad 변환은 검증된 Precision Mapping 사용. URDF의 관절 한계와 모델 SHA를 검사. URDF가 실제 모터를 직접 움직이는 것은 아님 | robot/devices.py / control.py / teleoperation.py |
 | Capture / Real-Sim 저장 | 실행 Recipe의 inputs.robot_model을 SnapshotStore에 전달. q·RGB·Mapping과 함께 모델 파일 및 SHA를 보존 | robot/session.py / real_sim.py → snapshots.py → capture.share_model |
 | Capture 가져오기·재사용 | 해당 Capture의 robot.path와 Manifest SHA를 읽고 단위·관절·Mapping·모델을 검사. Calibration이 없으면 관측만 등록 | real2sim_builder/capture.py의 load_session / import_snapshots / import_session |

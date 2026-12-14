@@ -364,7 +364,7 @@ B03 (`git show f37be8a:docs/b03-calibration-device.md`)의 원래 함수·수치
 | PrecisionMapper.urdf_to_calibrated(q) | model rad→유일한 유효 정수 encoder를 표현하는 native 목표. 모델/모터 범위·branch 오류는 goal 전 거부 |
 | Leader/Follower.connect/read | 명시 device identity·기존 calibration, 자동 보정 금지. read 반환 native+host interval과 별도 raw 근거를 구분. connect 성공은 activate/도달 성공이 아님 |
 | Follower.activate/encode_goal/send | raw hold readback 후 공식 configure, readonly SDK encoding preflight, 실제 send의 세 효과를 구분. 반환 SDK native와 측정값은 다름 |
-| stop / close / calibration release | last-goal hold / 일반 torque release 요청 / 승인된 선택 joint release를 구분. readonly Calibration.close는 torque 유지 |
+| stop / close / 보정 | 정지 시 홀드와 토크 해제 결과를 구분한다. 관절 보정은 승인된 측정 절차를 사용하고 Sim / Real 오차 보정은 토크가 꺼진 상태만 관측한다. |
 | CameraReader.nearest/close | 복사 RGB+host read interval 또는 missing/error. nearest 자체는 freshness 보장 없음. join timeout을 종료 완료로 해석 금지 |
 
 모든 배열은 JOINTS 순서이며 프로필 JSON의 key 순서와 다를 수 있다. policy observation float32, activation preflight float64·raw 정수, model/Telemetry의 기존 dtype를 임의 통일하지 않는다. raw K/distortion·virtual K·optical mount와 runtime pose, host monotonic/unix와 exposure 미가용을 명시한다. 새 schema는 불명 mapping을 DEFAULT_MAPPER로 자동 대체하지 않는다.
@@ -382,7 +382,9 @@ ROBOT-02 실제 평가는 공식 Policy/processor를 사용하고 Task 성공을
 
 `Follower/Leader(device,*,profile,calibration_path,identity,model_hash,source_model?,execution_model?)`는 구체 공식 SDK 객체/fake를 받는다. from_config의 SDK 생성과 connect는 별도다. raw read packet/activation hold는 원 정수다. read는 추가 하드웨어 calibration 조회 없이 단일 raw packet을 normalize한다. connect/activate에서 hardware identity를 검사하고 encode/send에서 파일·메모리 identity를 재검사한다. Leader id의 과거 파일명 의미와 Follower SDK id를 유지한다. `DeviceError`는 code/phase/issues/effect/cleanup, `CleanupResult`는 port_closed/torque_release_requested/torque_state/errors를 보유한다. `close_devices({name:device})`는 모든 소유 자원을 시도한 뒤 오류를 합친다. 추가 Manager는 없다.
 
-`CalibrationDevice(device,*,role,identity,calibration_path)`의 sample/live와 `release(joint,approved=True)`는 읽기와 선택 joint 쓰기를 구분한다. close는 torque 상태 보존 요청이다. `CameraReader(camera,*,device,resolution)`는 thread/90 frame bounded copy/nearest/close를 소유한다. join timeout은 DEVICE_ERROR/unknown이며 종료 완료가 아니다.
+**v2.2 변경**  관절 보정은 [SDK 측정 Worker](../robot_learning_workbench/src/robot_learning_workbench/robot/sdk_calibration.py)의 `_measure`에서 선택한 행의 영점과 범위를 누적한다. 측정 초안과 장치 쓰기 승인을 구분하며, [publish_calibration](../robot_learning_workbench/src/robot_learning_workbench/robot/registration.py)이 새 버전을 발행한다. [read_set](../scene_contract/src/scene_contract/calibration_set.py)은 장치별 파일과 좌표 계약을 대조한다. 이전 프로필은 계속 읽는다.
+
+`CameraReader(camera,*,device,resolution)`는 thread/90 frame bounded copy/nearest/close를 소유한다. join timeout은 DEVICE_ERROR/unknown이며 종료 완료가 아니다.
 
 capture.py의 align_measured/Stability/assess_pair/prepare_snapshot은 B03 수식·경계를 유지한다. snapshot의 기존 반환 필드에 mapping/model identity·joint_order/units·hardware_synchronized=false를 명시한다. 반환 Metadata는 소유 copy다. 실제 camera acquisition/물리 정지·촬영 동기·현재 engine pose·Snapshot publish/프로필 UI/장치 Recipe runner는 이번 통과 범위에 포함하지 않는다. AC03 실물은 BLOCKED다.
 

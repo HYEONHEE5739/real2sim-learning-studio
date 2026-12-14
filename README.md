@@ -111,18 +111,37 @@ python -B -m robot_learning_workbench.cli prepare /path/to/recipe.yaml \
 
 ## SO-101 calibration and Real Evaluation
 
-SDK motor calibration and Precision encoder mapping establish the six-axis
-`model rad` contract. The approved device's `effective_calibration.json` supplies
-the additional Sim–Real correction. The current `so-101-device` P2 applies five
-arm offsets and keeps the measured gripper value. Its Side `K` and first radial
-distortion coefficient describe the original 640×480 image. The exported
-camera projection records the undistorted execution grid used for simulation
-and policy images. [Joint data contract](docs/data-contracts.md#so-101-joint-data-contract)
+1. Register the device roles and robot URDF in Scene Prepare. Open
+   **4 · Calibration → 관절 보정**. Measure all six axes on the first pass.
+   For the same device and role, select individual axes to recalibrate.
+2. Save the zero, move through the safe range in either order, then save the
+   range. The worker retains both extrema when the joint moves back. Enter
+   independent reference and check angles for the gripper in degrees. The
+   policy uses six absolute joint positions in model radians.
+3. Review the selected axes before approving the change. A successful save
+   publishes `calibration/<set_id>/<revision>/calibration.json` and derives
+   the SDK and Precision files from the same measurements. An open project
+   keeps its current binding until you choose **프로젝트에 적용**. Select a
+   matching Scene revision before connecting.
 
-Real/Sim resolves the active device correction first. Source Demo and Real
-Evaluation prefer the Scene package's manifest-bound correction, with a device
-fallback when the package has no snapshot. The Recipe option
-`execution.device_effective_enabled` controls the correction in those two stages.
+[Calibration and visual review](docs/data-contracts.md#관절-보정과-영상-검토)
+
+Real/Sim, live Source Demo and Real Evaluation check the selected calibration
+against the sealed Scene. In **Sim / Real 오차 보정**, select an existing Scene and open
+**Real / Sim 녹화**. Connect to preview the two Side views. Start recording
+only after checking both images, then finish and save. The Follower is
+observed with torque off. Reopen the recording to analyze a new attempt or
+continue an interrupted one. **HTML 근거** verifies the local report and its
+supporting files. A changed analysis requires a fresh review. Resuming a
+saved response does not authorize another upload.
+
+Reviewing the image sent for analysis, accepting the visual fit and
+approving its inverse for physical commands are separate decisions.
+Publication creates a new Scene revision and keeps the previous package.
+Existing checkpoints keep their original contract.
+For legacy packages the manifest snapshot takes priority. Only an explicitly
+bound device may supply a missing snapshot. Recorded Sim poses are already
+in model radians and receive no further correction.
 [Profile resolution](robot_learning_workbench/src/robot_learning_workbench/robot/effective_profile.py#L42)
 
 | Real Evaluation mode | Behavior |

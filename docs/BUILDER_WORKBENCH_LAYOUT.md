@@ -1,6 +1,6 @@
 # Builder와 Robot Learning Workbench 소스 안내서
 
-2026-12-09 · `feat/agent-real2sim` 기준. Track 1의 단계 선언과 Track 2의 Candidate 증거 저장 구조를 반영했다.
+2026-12-14 · `feat/agent-real2sim` 기준. 단계 선언과 Candidate 증거 저장 구조, v2.2 보정 경로를 반영했다.
 
 **Builder는 실행할 Scene을 만들고 발행한다. Workbench는 발행본과 Recipe를 사용해 실제 장치·시뮬레이터·학습 단계를 실행한다.** 화면에서 찾는 기능이 있으면 아래 표에서 시작하고, 파일을 찾고 있으면 하단 전체 인덱스에서 파일명을 검색하면 된다. 출력 경로를 찾는 데는 [프로젝트 Deep Dive의 workbench_runs 절](PROJECT_DEEP_DIVE.md#workbench_runs를-탐색할-때), 구조와 개선 후보에는 [프로젝트 Deep Dive](PROJECT_DEEP_DIVE.md)를 사용한다.
 
@@ -17,7 +17,7 @@
 | Annotation·Datagen·Sim Eval | [ui/workflow.py · WorkflowPage.start_run](../robot_learning_workbench/src/robot_learning_workbench/ui/workflow.py#L303) · [ui/pipeline_inputs.py · dataset_inputs](../robot_learning_workbench/src/robot_learning_workbench/ui/pipeline_inputs.py#L21) | [run.py · _run_stage](../robot_learning_workbench/src/robot_learning_workbench/run.py#L217)에서 선택한 엔진 폴더의 `annotation.py`·`datagen.py`·`evaluation.py`로 dispatch한다. |
 | Curation에서 비디오·관절·실패 결과 | [ui/curation.py · CurationPage](../robot_learning_workbench/src/robot_learning_workbench/ui/curation.py#L18) | [data/curation.py · evaluation_summary](../robot_learning_workbench/src/robot_learning_workbench/data/curation.py#L241), [data/review.py · EpisodeReview](../robot_learning_workbench/src/robot_learning_workbench/data/review.py#L13), [data/review_scene.py · ReviewScene](../robot_learning_workbench/src/robot_learning_workbench/data/review_scene.py#L75). |
 | Train·정책 로딩·Real Evaluation | [ui/pipeline_settings.py · PipelineSettings](../robot_learning_workbench/src/robot_learning_workbench/ui/pipeline_settings.py#L30) | [learning/train.py · train](../robot_learning_workbench/src/robot_learning_workbench/learning/train.py#L205), [learning/policy.py · load_policy](../robot_learning_workbench/src/robot_learning_workbench/learning/policy.py#L264), [robot/live.py · run](../robot_learning_workbench/src/robot_learning_workbench/robot/live.py#L184). |
-| 4 · Precision Calibration | [ui/precision_page.py · PrecisionPage](../robot_learning_workbench/src/robot_learning_workbench/ui/precision_page.py#L13) | [robot/precision.py · PrecisionSession](../robot_learning_workbench/src/robot_learning_workbench/robot/precision.py#L10)과 [robot/precision_storage.py · save_profile](../robot_learning_workbench/src/robot_learning_workbench/robot/precision_storage.py#L18). |
+| 4 · Calibration | [관절 보정](../robot_learning_workbench/src/robot_learning_workbench/ui/precision_page.py) · [Sim / Real 오차 보정](../robot_learning_workbench/src/robot_learning_workbench/ui/calibration_review.py) | [선택한 관절 측정](../robot_learning_workbench/src/robot_learning_workbench/robot/sdk_calibration.py) · [Side 영상 쌍과 오차 검증](../robot_learning_workbench/src/robot_learning_workbench/robot/p2_video.py) |
 
 ## 2. 저장소 경로를 실제 패키지까지 따라가기
 
@@ -83,7 +83,7 @@ imitation_learnig_project/
 
 | 경계 | 입력과 처리 | 결과가 남는 곳 |
 |---|---|---|
-| **Qt Studio** | `ui/app.py`의 `Window`가 Scene Prepare, Real/Sim, Workspace Pipeline, Precision Calibration을 붙인다. 페이지는 UI 이벤트와 사용자가 선택한 Recipe·파일을 소유한다. | 창 전환, YAML 버퍼, 선택값. 물리 실행과 장치 상태는 아래 Worker에서 읽는다. [ui/app.py · Window](../robot_learning_workbench/src/robot_learning_workbench/ui/app.py#L14) |
+| **Qt Studio** | `ui/app.py`의 `Window`가 Scene Prepare, Real/Sim, Workspace Pipeline, Calibration을 붙인다. 페이지는 UI 이벤트와 사용자가 선택한 Recipe·파일을 소유한다. | 창 전환, YAML 버퍼, 선택값. 물리 실행과 장치 상태는 아래 Worker에서 읽는다. [ui/app.py · Window](../robot_learning_workbench/src/robot_learning_workbench/ui/app.py#L14) |
 | **짧은 BackendJob** | `BackendJob.start()`가 backend Python의 `robot_learning_workbench.ui.operations`를 QProcess로 띄우고 stdin에 `operation`과 `arguments`를 쓴다. `operations.execute()`가 한 요청을 처리한다. | stdout JSON으로 상태·데이터·오류를 UI에 준다. Scene 카탈로그 조회, 입력 저장, Prepare, 실행 요청을 여는 짧은 작업에 사용한다. [ui/jobs.py · BackendJob.start](../robot_learning_workbench/src/robot_learning_workbench/ui/jobs.py#L32) · [ui/operations.py · execute](../robot_learning_workbench/src/robot_learning_workbench/ui/operations.py#L184) |
 | **Recipe Prepare와 실제 Run** | `recipe.py`의 `STAGE_SPECS`는 단계별 입력, 검증, 출력 규칙과 실행기 타깃을 선언한다. `prepare_recipe()`가 선언, Task, 디스크 입력과 Scene identity를 검사한다. `run.start()`는 출력 예약과 Worker 소유권을 잡고 프로세스를 시작한다. 실행 시 `verify_prepared_inputs()`가 입력을 다시 확인하고 `_run_stage()`가 해당 스펙에서 stage/engine 실행기를 지연 로드한다. `ui/paths.py`는 스펙의 디렉터리 규칙을 사용하고 편집용 YAML 템플릿과 화면 표기는 `ui/`가 소유한다. | `.workbench-runs/<run-id>/worker_request.json`, `prepared.json`, `run.json`, `events.jsonl`와 지정 결과 경로. [recipe.py · prepare_recipe](../robot_learning_workbench/src/robot_learning_workbench/recipe.py#L568) · [recipe_inputs.py · resolve_recipe_inputs](../robot_learning_workbench/src/robot_learning_workbench/recipe_inputs.py#L60) · [run.py · start](../robot_learning_workbench/src/robot_learning_workbench/run.py#L145) · [recipe.py · verify_prepared_inputs](../robot_learning_workbench/src/robot_learning_workbench/recipe.py#L747) · [run.py · _run_stage](../robot_learning_workbench/src/robot_learning_workbench/run.py#L217) |
 | **진행 상태와 미리보기** | Qt의 SessionClient나 WorkflowPage가 이벤트·상태를 주기적으로 읽고 명령 요청을 전송한다. Worker가 명령·효과를 ACK한다. `preview.py`의 PPM 슬롯에는 최신 표시용 프레임이 들어간다. | `control.sqlite3`의 명령·응답 행, `events.jsonl`·`events.idx`, 프리뷰. 실제 저장 영상은 Native 데이터의 미디어 경로에 따로 쓴다. [ui/session_client.py · SessionClient](../robot_learning_workbench/src/robot_learning_workbench/ui/session_client.py#L9) · [ui/workflow.py · WorkflowPage.poll](../robot_learning_workbench/src/robot_learning_workbench/ui/workflow.py#L443) · [ipc.py · send_command](../robot_learning_workbench/src/robot_learning_workbench/ipc.py#L202) · [ipc.py · _stage_event](../robot_learning_workbench/src/robot_learning_workbench/ipc.py#L273) · [preview.py · preview_session](../robot_learning_workbench/src/robot_learning_workbench/preview.py#L15) |
@@ -94,7 +94,7 @@ imitation_learnig_project/
 - **Scene Prepare의 촬영.** `CapturePage.connect_session()`에서 준비한 세션 중 `capture_session`은 `robot/session.py`, 보정 매핑 없이 외형 자료를 받는 `scene_capture`는 `robot/scene_observation.py`로 간다. Precision 매핑이 있는 촬영은 `robot/capture.py`의 `Stability`·`align_measured()`·`prepare_snapshot()`에서 측정 관절·시간 조건을 확인한다. `SnapshotStore.prepare()`·`finish()`와 Builder Import를 지나 `input/captures/<session>/capture_NNN/`와 `input/evidence.yaml`에 등록한다. [ui/session_page.py · CapturePage.connect_session](../robot_learning_workbench/src/robot_learning_workbench/ui/session_page.py#L408) · [run.py · _run_stage](../robot_learning_workbench/src/robot_learning_workbench/run.py#L217) · [robot/capture.py · prepare_snapshot](../robot_learning_workbench/src/robot_learning_workbench/robot/capture.py#L213) · [robot/snapshots.py · SnapshotStore.finish](../robot_learning_workbench/src/robot_learning_workbench/robot/snapshots.py#L355) · [capture.py · import_snapshots](../real2sim_builder/src/real2sim_builder/capture.py#L901)
 - **Real/Sim의 실물과 Sim.** `real_sim_setup()`이 선택 Revision에 등록된 Native Pose 설정과 현재 장치를 연결한다. `paired_session`은 `RealSimSession`으로 dispatch된다. 실물 Teleop의 시리얼 I/O는 `TeleoperationLoop`가 소유하고, Sim 렌더는 `RenderProcess`가 별도 자식에게 요청한다. 자식의 `PoseRenderer`는 측정 관절 자세를 반영한다. Scene Prepare와 Real/Sim의 캡처 저장은 세션이 소유하는 spawned writer를 통해 진행한다. [ui/session_operations.py · real_sim_setup](../robot_learning_workbench/src/robot_learning_workbench/ui/session_operations.py#L135) · [robot/real_sim.py · RealSimSession.observe](../robot_learning_workbench/src/robot_learning_workbench/robot/real_sim.py#L187) · [robot/teleop_loop.py · TeleoperationLoop](../robot_learning_workbench/src/robot_learning_workbench/robot/teleop_loop.py#L10) · [robot/render_transport.py · RenderProcess](../robot_learning_workbench/src/robot_learning_workbench/robot/render_transport.py#L37) · [robot/pose_render.py · PoseRenderer.render](../robot_learning_workbench/src/robot_learning_workbench/robot/pose_render.py#L127) · [robot/snapshots.py · snapshot_writer](../robot_learning_workbench/src/robot_learning_workbench/robot/snapshots.py#L10)
 - **Real/Sim Pair를 봉인할 때.** `CaptureQueue`가 이미 고정된 q의 Sim 렌더를 기다린다. `write_pair()`가 q와 기준 Scene identity를 대조하고 Real/Sim 영상·투영·SHA를 연결한다. 이 Pair가 Refit의 촬영 선택에서 출발 관측이 된다. [robot/snapshots.py · CaptureQueue.rendered](../robot_learning_workbench/src/robot_learning_workbench/robot/snapshots.py#L169) · [robot/pairs.py · write_pair](../robot_learning_workbench/src/robot_learning_workbench/robot/pairs.py#L9) · [refit_catalog.py · capture_catalog](../real2sim_builder/src/real2sim_builder/refit_catalog.py#L12)
-- **Precision에서 활성 장치 프로필까지.** `PrecisionSession`은 사용자가 준 기준각을 저장·계산한다. `save_profile()`가 선택 파일을 장치 구성에 연결한다. 정방향·역방향 관절 보정은 `scene_contract`의 계산이며 Workbench의 `effective_profile.py`가 단계별로 어느 사본을 쓸지 정한다. [robot/precision.py · PrecisionSession](../robot_learning_workbench/src/robot_learning_workbench/robot/precision.py#L10) · [robot/precision_storage.py · save_profile](../robot_learning_workbench/src/robot_learning_workbench/robot/precision_storage.py#L18) · [robot/effective_profile.py · pipeline_profile](../robot_learning_workbench/src/robot_learning_workbench/robot/effective_profile.py#L42) · [공유 역변환](../scene_contract/src/scene_contract/effective_calibration.py#L124)
+- **보정의 두 단계.** [관절 보정](../robot_learning_workbench/src/robot_learning_workbench/robot/sdk_calibration.py)에서 역할별 영점과 범위를 검증해 [통합 보정본](../scene_contract/src/scene_contract/calibration_set.py)을 발행한다. [Sim / Real 오차 보정](../robot_learning_workbench/src/robot_learning_workbench/robot/p2_video.py)은 그 버전으로 측정한 Follower 관절과 기존 Scene을 사용한다. 검토·승인 후 새 Revision을 만들며 [pipeline_profile](../robot_learning_workbench/src/robot_learning_workbench/robot/effective_profile.py)이 실행에 쓸 봉인 사본을 확인한다.
 
 ### 한 Episode가 시연에서 정책 평가까지 가는 곳
 
@@ -121,7 +121,7 @@ imitation_learnig_project/
 
 ## 5. 소스 파일 전체 인덱스
 
-경로는 각 패키지의 `src/<패키지명>/` 상대 경로다. 첫 열은 파일, 마지막 열은 파일에서 구현을 찾기 좋은 함수·클래스다. Builder는 **Python 60개**, Workbench는 **Python 150개와 라이선스·출처 파일 4개**를 다룬다. Workbench의 Python 150개에는 `generation/reference/`의 참조 구현 7개가 포함된다.
+경로는 각 패키지의 `src/<패키지명>/` 상대 경로다. 첫 열은 파일, 마지막 열은 파일에서 구현을 찾기 좋은 함수·클래스다. Builder는 **Python 60개**, Workbench는 **Python 152개와 라이선스·출처 파일 4개**를 다룬다. Workbench의 Python 152개에는 `generation/reference/`의 참조 구현 7개가 포함된다.
 
 ### `real2sim_builder/src/real2sim_builder/`
 
@@ -220,7 +220,7 @@ imitation_learnig_project/
 ### `robot_learning_workbench/src/robot_learning_workbench/`
 
 <details>
-<summary>패키지 바로 아래 · Recipe·Worker·Project 실행 경계 · 13개</summary>
+<summary>패키지 바로 아래 · Recipe·Worker·Project 실행 경계 · 14개</summary>
 
 | 파일 | 맡은 역할 | 소스에서 볼 위치 |
 |---|---|---|
@@ -233,6 +233,7 @@ imitation_learnig_project/
 | [recipe.py](../robot_learning_workbench/src/robot_learning_workbench/recipe.py) | `STAGE_SPECS`가 단계 실행·저장 계약을 소유한다. Recipe 키와 Task 선언을 검사하고 입력·함수·실행 설정의 불변 실행 계획을 만든다. | [STAGE_SPECS](../robot_learning_workbench/src/robot_learning_workbench/recipe.py#L133) · [read_recipe](../robot_learning_workbench/src/robot_learning_workbench/recipe.py#L362) · [prepare_recipe](../robot_learning_workbench/src/robot_learning_workbench/recipe.py#L568) · [verify_prepared_inputs](../robot_learning_workbench/src/robot_learning_workbench/recipe.py#L747) |
 | [recipe_editing.py](../robot_learning_workbench/src/robot_learning_workbench/recipe_editing.py) | 사용자 YAML 텍스트의 선택 필드나 objects 블록을 수정하고 다른 내용을 보존한다. | [declared_scene_selection](../robot_learning_workbench/src/robot_learning_workbench/recipe_editing.py#L8) · [replace_recipe_scalar](../robot_learning_workbench/src/robot_learning_workbench/recipe_editing.py#L18) · [with_objects](../robot_learning_workbench/src/robot_learning_workbench/recipe_editing.py#L44) |
 | [recipe_inputs.py](../robot_learning_workbench/src/robot_learning_workbench/recipe_inputs.py) | Scene/Revision, Dataset, 정책, 장치·설정 입력의 실제 경로와 identity를 고정한다. | [resolve_recipe_inputs](../robot_learning_workbench/src/robot_learning_workbench/recipe_inputs.py#L60) |
+| [results.py](../robot_learning_workbench/src/robot_learning_workbench/results.py) | 실행 결과의 소유권, 참조와 복원 가능 여부를 확인한다. | `verify_result_input` · `change_result` |
 | [run.py](../robot_learning_workbench/src/robot_learning_workbench/run.py) | 요청·출력 예약, Worker 프로세스 시작, 준비 결과 재검사, 단계 dispatch와 종료를 관리한다. | [start](../robot_learning_workbench/src/robot_learning_workbench/run.py#L145) · [_run_stage](../robot_learning_workbench/src/robot_learning_workbench/run.py#L217) · [_execute](../robot_learning_workbench/src/robot_learning_workbench/run.py#L257) |
 | [run_view.py](../robot_learning_workbench/src/robot_learning_workbench/run_view.py) | UI가 살아 있는 최신 프리뷰와 워커 종료 결과를 읽을 때 공용으로 쓰는 판단. | [exit_record_pending](../robot_learning_workbench/src/robot_learning_workbench/run_view.py#L6) · [fresh_preview_frames](../robot_learning_workbench/src/robot_learning_workbench/run_view.py#L15) |
 | [scene_migration.py](../robot_learning_workbench/src/robot_learning_workbench/scene_migration.py) | 자산 SHA 파일 풀을 사용해 외부 Project/패키지를 소유 Workspace로 들인다. | [own_file](../robot_learning_workbench/src/robot_learning_workbench/scene_migration.py#L9) · [migrate_authoring](../robot_learning_workbench/src/robot_learning_workbench/scene_migration.py#L27) · [register_package](../robot_learning_workbench/src/robot_learning_workbench/scene_migration.py#L58) |
@@ -336,12 +337,12 @@ imitation_learnig_project/
 </details>
 
 <details>
-<summary>robot/ · 캡처·실물 장치·안전·보정 · 28개</summary>
+<summary>robot/ · 캡처·실물 장치·안전·보정 · 27개</summary>
 
 | 파일 | 맡은 역할 | 소스에서 볼 위치 |
 |---|---|---|
 | [robot/__init__.py](../robot_learning_workbench/src/robot_learning_workbench/robot/__init__.py) | 장치·운용 하위 패키지 표지. | — |
-| [robot/calibration.py](../robot_learning_workbench/src/robot_learning_workbench/robot/calibration.py) | 공용 scene_contract의 SO-101 연산을 기존 경로로 노출하고 Precision 검증을 연결한다. | [review_revision](../robot_learning_workbench/src/robot_learning_workbench/robot/calibration.py#L43) |
+| [robot/calibration.py](../robot_learning_workbench/src/robot_learning_workbench/robot/calibration.py) | 공용 SO-101 변환을 기존 import 경로로 노출한다. | [PrecisionMapper](../scene_contract/src/scene_contract/so101.py) |
 | [robot/capture.py](../robot_learning_workbench/src/robot_learning_workbench/robot/capture.py) | 시간 정합과 안정성, 실측 관절 보간, 캡처 대상과 품질 근거의 순수 계산. | [Stability](../robot_learning_workbench/src/robot_learning_workbench/robot/capture.py#L36) · [align_measured](../robot_learning_workbench/src/robot_learning_workbench/robot/capture.py#L90) · [prepare_snapshot](../robot_learning_workbench/src/robot_learning_workbench/robot/capture.py#L213) |
 | [robot/configuration.py](../robot_learning_workbench/src/robot_learning_workbench/robot/configuration.py) | 선택 Device·리그와 Leader/Follower 관측 및 별도 명령 매핑을 연결한다. | [create_leader](../robot_learning_workbench/src/robot_learning_workbench/robot/configuration.py#L72) · [follower_observation](../robot_learning_workbench/src/robot_learning_workbench/robot/configuration.py#L109) · [follower_command](../robot_learning_workbench/src/robot_learning_workbench/robot/configuration.py#L145) |
 | [robot/control.py](../robot_learning_workbench/src/robot_learning_workbench/robot/control.py) | 안전한 model-rad 목표 검증과 실제 SDK/버스 단위의 인코딩. | [command_target](../robot_learning_workbench/src/robot_learning_workbench/robot/control.py#L12) · [encode_model_target](../robot_learning_workbench/src/robot_learning_workbench/robot/control.py#L23) · [encode_goal](../robot_learning_workbench/src/robot_learning_workbench/robot/control.py#L52) |
@@ -351,15 +352,14 @@ imitation_learnig_project/
 | [robot/offline.py](../robot_learning_workbench/src/robot_learning_workbench/robot/offline.py) | 저장한 Capture·장치·정책 입력을 사용해 물리 장치 없는 검사/추론을 실행한다. | [capture_reader](../robot_learning_workbench/src/robot_learning_workbench/robot/offline.py#L19) · [capture_binding](../robot_learning_workbench/src/robot_learning_workbench/robot/offline.py#L43) · [run](../robot_learning_workbench/src/robot_learning_workbench/robot/offline.py#L100) |
 | [robot/pairs.py](../robot_learning_workbench/src/robot_learning_workbench/robot/pairs.py) | 봉인된 q와 대응하는 Sim 및 무왜곡 Real 이미지를 Pair 메타데이터로 게시한다. | [write_pair](../robot_learning_workbench/src/robot_learning_workbench/robot/pairs.py#L9) · [render_comparisons](../robot_learning_workbench/src/robot_learning_workbench/robot/pairs.py#L69) |
 | [robot/pose_render.py](../robot_learning_workbench/src/robot_learning_workbench/robot/pose_render.py) | 측정된 q를 Native Scene에 적용하고 물리 step 없이 렌더한다. | [PoseRenderer](../robot_learning_workbench/src/robot_learning_workbench/robot/pose_render.py#L6) · [create_pose_renderer](../robot_learning_workbench/src/robot_learning_workbench/robot/pose_render.py#L143) |
-| [robot/precision.py](../robot_learning_workbench/src/robot_learning_workbench/robot/precision.py) | Precision 기준각 수집, 각 축 피팅 및 수동 절차의 상태 머신. | [PrecisionSession](../robot_learning_workbench/src/robot_learning_workbench/robot/precision.py#L10) · [construct](../robot_learning_workbench/src/robot_learning_workbench/robot/precision.py#L93) · [run](../robot_learning_workbench/src/robot_learning_workbench/robot/precision.py#L126) |
-| [robot/precision_storage.py](../robot_learning_workbench/src/robot_learning_workbench/robot/precision_storage.py) | 선택 Precision 파일 저장과 필요한 Device 구성 업데이트. | [save_profile](../robot_learning_workbench/src/robot_learning_workbench/robot/precision_storage.py#L18) |
+| [robot/p2_video.py](../robot_learning_workbench/src/robot_learning_workbench/robot/p2_video.py) | 읽기 전용 영상 쌍 녹화, 정합 분석과 HTML, 승인 및 새 Revision 발행. | `record` · `preview_analysis` · `analyze` · `approve` |
 | [robot/real_sim.py](../robot_learning_workbench/src/robot_learning_workbench/robot/real_sim.py) | Real/Sim 세션의 장치·Teleop, 관측→렌더 요청, Pair 캡처와 종료. | [RealSimSession](../robot_learning_workbench/src/robot_learning_workbench/robot/real_sim.py#L57) · [RealSimSession.observe](../robot_learning_workbench/src/robot_learning_workbench/robot/real_sim.py#L187) · [run](../robot_learning_workbench/src/robot_learning_workbench/robot/real_sim.py#L264) |
 | [robot/registration.py](../robot_learning_workbench/src/robot_learning_workbench/robot/registration.py) | USB·시리얼 identity 해석, 로컬 장치 등록·재선택 및 Project 바인딩. | [bind_configuration](../robot_learning_workbench/src/robot_learning_workbench/robot/registration.py#L57) · [validate_device_configuration](../robot_learning_workbench/src/robot_learning_workbench/robot/registration.py#L100) · [activate_device_configuration](../robot_learning_workbench/src/robot_learning_workbench/robot/registration.py#L170) |
 | [robot/render_transport.py](../robot_learning_workbench/src/robot_learning_workbench/robot/render_transport.py) | Renderer 자식과 최신 렌더/봉인 요청·영상 파일을 교환한다. | [RenderProcess](../robot_learning_workbench/src/robot_learning_workbench/robot/render_transport.py#L37) · [write_live_rgb](../robot_learning_workbench/src/robot_learning_workbench/robot/render_transport.py#L20) |
 | [robot/render_worker.py](../robot_learning_workbench/src/robot_learning_workbench/robot/render_worker.py) | 한 자식 프로세스에서 렌더러를 초기화하고 live·capture 요청을 처리한다. | [run](../robot_learning_workbench/src/robot_learning_workbench/robot/render_worker.py#L9) |
 | [robot/scene_observation.py](../robot_learning_workbench/src/robot_learning_workbench/robot/scene_observation.py) | Precision 연결 전에도 RGB/SDK 상태를 외형 참고자료로 저장하는 별도 세션. | [SDKObservation](../robot_learning_workbench/src/robot_learning_workbench/robot/scene_observation.py#L9) · [save_materials](../robot_learning_workbench/src/robot_learning_workbench/robot/scene_observation.py#L70) · [run](../robot_learning_workbench/src/robot_learning_workbench/robot/scene_observation.py#L161) |
 | [robot/scene_render.py](../robot_learning_workbench/src/robot_learning_workbench/robot/scene_render.py) | ScenePackage로 만든 Native 렌더 환경과 Physics 모드 관절·관측 API. | [SceneView](../robot_learning_workbench/src/robot_learning_workbench/robot/scene_render.py#L12) · [NativeRenderer](../robot_learning_workbench/src/robot_learning_workbench/robot/scene_render.py#L54) · [create_renderer](../robot_learning_workbench/src/robot_learning_workbench/robot/scene_render.py#L219) |
-| [robot/sdk_calibration.py](../robot_learning_workbench/src/robot_learning_workbench/robot/sdk_calibration.py) | SDK 공식 장치 보정 절차와 승인·입출력 검증. | [validate_spec](../robot_learning_workbench/src/robot_learning_workbench/robot/sdk_calibration.py#L7) · [calibrate](../robot_learning_workbench/src/robot_learning_workbench/robot/sdk_calibration.py#L23) · [run](../robot_learning_workbench/src/robot_learning_workbench/robot/sdk_calibration.py#L40) |
+| [robot/sdk_calibration.py](../robot_learning_workbench/src/robot_learning_workbench/robot/sdk_calibration.py) | 6축 관측, 영점·양쪽 극값 측정과 관절별 승인, 장치 쓰기·복구. | `_Sweep` · `_measure` · `_write_verified` · `_fresh` |
 | [robot/session.py](../robot_learning_workbench/src/robot_learning_workbench/robot/session.py) | Scene Prepare의 실물 관측과 지도 Teleoperation 세션을 구성한다. | [HardwareSession](../robot_learning_workbench/src/robot_learning_workbench/robot/session.py#L14) · [HardwareSession.observe](../robot_learning_workbench/src/robot_learning_workbench/robot/session.py#L62) · [run](../robot_learning_workbench/src/robot_learning_workbench/robot/session.py#L181) |
 | [robot/session_devices.py](../robot_learning_workbench/src/robot_learning_workbench/robot/session_devices.py) | 승인된 Scene/장치 바인딩을 실제 또는 모의 Device·Camera 객체로 구성한다. | [construct](../robot_learning_workbench/src/robot_learning_workbench/robot/session_devices.py#L45) · [construct_cameras](../robot_learning_workbench/src/robot_learning_workbench/robot/session_devices.py#L59) |
 | [robot/session_loop.py](../robot_learning_workbench/src/robot_learning_workbench/robot/session_loop.py) | 세션 안에서 명령 처리, 관측·liveness 확인과 종료 정리를 일정한 순서로 호출한다. | [run_observation_loop](../robot_learning_workbench/src/robot_learning_workbench/robot/session_loop.py#L7) · [close_capture_writer](../robot_learning_workbench/src/robot_learning_workbench/robot/session_loop.py#L21) |
@@ -388,7 +388,7 @@ imitation_learnig_project/
 </details>
 
 <details>
-<summary>ui/ · Qt 페이지·편집기·프로세스 연결 · 42개</summary>
+<summary>ui/ · Qt 페이지·편집기·프로세스 연결 · 44개</summary>
 
 | 파일 | 맡은 역할 | 소스에서 볼 위치 |
 |---|---|---|
@@ -404,6 +404,7 @@ imitation_learnig_project/
 | [ui/dataset_merge.py](../robot_learning_workbench/src/robot_learning_workbench/ui/dataset_merge.py) | 공식 Dataset을 여러 개 고르는 Merge UI. 데이터 병합은 backend에 맡긴다. | [DatasetMergeDialog](../robot_learning_workbench/src/robot_learning_workbench/ui/dataset_merge.py#L9) |
 | [ui/dataset_picker.py](../robot_learning_workbench/src/robot_learning_workbench/ui/dataset_picker.py) | Workspace의 선택 가능한 Dataset을 표시한다. | [DatasetPicker](../robot_learning_workbench/src/robot_learning_workbench/ui/dataset_picker.py#L8) |
 | [ui/device_setup.py](../robot_learning_workbench/src/robot_learning_workbench/ui/device_setup.py) | Leader·Follower·카메라 구성과 장치 등록·검사 조작 화면. | [DeviceSetup](../robot_learning_workbench/src/robot_learning_workbench/ui/device_setup.py#L14) |
+| [ui/experiment_comparison.py](../robot_learning_workbench/src/robot_learning_workbench/ui/experiment_comparison.py) | 평가와 학습 조건, 보정 계보와 비교 결과를 표시한다. | `ExperimentComparisonDialog` |
 | [ui/hub.py](../robot_learning_workbench/src/robot_learning_workbench/ui/hub.py) | Hub 관련 사용자의 명시적 조작을 현재 Recipe와 연결한다. | [HubActions](../robot_learning_workbench/src/robot_learning_workbench/ui/hub.py#L7) |
 | [ui/jobs.py](../robot_learning_workbench/src/robot_learning_workbench/ui/jobs.py) | 짧은 Backend 호출을 별도 QProcess로 시작하고 JSON 응답·종료를 다룬다. | [BackendJob](../robot_learning_workbench/src/robot_learning_workbench/ui/jobs.py#L12) · [BackendJob.start](../robot_learning_workbench/src/robot_learning_workbench/ui/jobs.py#L32) |
 | [ui/learning.py](../robot_learning_workbench/src/robot_learning_workbench/ui/learning.py) | 공식 학습 로그에서 가져온 학습 Loss를 차트로 표시한다. | [LossChart](../robot_learning_workbench/src/robot_learning_workbench/ui/learning.py#L10) |
@@ -415,7 +416,8 @@ imitation_learnig_project/
 | [ui/pipeline_settings.py](../robot_learning_workbench/src/robot_learning_workbench/ui/pipeline_settings.py) | Pipeline 우측 실행 설정과 YAML 입력·Revision 선택·저장/적용 담당. | [PipelineSettings](../robot_learning_workbench/src/robot_learning_workbench/ui/pipeline_settings.py#L30) · [PipelineSettings.save_and_apply](../robot_learning_workbench/src/robot_learning_workbench/ui/pipeline_settings.py#L417) |
 | [ui/placement_editor.py](../robot_learning_workbench/src/robot_learning_workbench/ui/placement_editor.py) | 물체 배치 뷰포트와 사용자 마우스/키보드 이벤트를 MuJoCo Preview에 연결한다. | [PlacementViewport](../robot_learning_workbench/src/robot_learning_workbench/ui/placement_editor.py#L22) · [PlacementEditor](../robot_learning_workbench/src/robot_learning_workbench/ui/placement_editor.py#L116) · [open_placement](../robot_learning_workbench/src/robot_learning_workbench/ui/placement_editor.py#L471) |
 | [ui/plots.py](../robot_learning_workbench/src/robot_learning_workbench/ui/plots.py) | 기록된 관절·물체 수치를 Curation의 그래프로 표시한다. | [ReviewPlot](../robot_learning_workbench/src/robot_learning_workbench/ui/plots.py#L14) |
-| [ui/precision_page.py](../robot_learning_workbench/src/robot_learning_workbench/ui/precision_page.py) | 수동 기준각을 사용한 Precision 보정 단계 UI. | [PrecisionPage](../robot_learning_workbench/src/robot_learning_workbench/ui/precision_page.py#L13) |
+| [ui/precision_page.py](../robot_learning_workbench/src/robot_learning_workbench/ui/precision_page.py) | 6축 체크박스와 실시간 게이지, 측정 초안 및 적용 확인. | `PrecisionPage` |
+| [ui/calibration_review.py](../robot_learning_workbench/src/robot_learning_workbench/ui/calibration_review.py) | 두 Side 미리보기, 녹화·재분석·발행 관리. | `RecordingDialog` · `CalibrationReviewPage` |
 | [ui/real_sim_page.py](../robot_learning_workbench/src/robot_learning_workbench/ui/real_sim_page.py) | Scene/엔진 선택, 카메라 4뷰, 실물 연결·캡처와 Refit 진입 화면. | [RealSimPage](../robot_learning_workbench/src/robot_learning_workbench/ui/real_sim_page.py#L16) · [RealSimPage.connect_session](../robot_learning_workbench/src/robot_learning_workbench/ui/real_sim_page.py#L285) · [RealSimPage.open_reconstruction](../robot_learning_workbench/src/robot_learning_workbench/ui/real_sim_page.py#L148) |
 | [ui/recipe_editor.py](../robot_learning_workbench/src/robot_learning_workbench/ui/recipe_editor.py) | Recipe YAML 편집 버퍼·구문 강조 및 전용 다이얼로그. | [RecipeEditor](../robot_learning_workbench/src/robot_learning_workbench/ui/recipe_editor.py#L10) · [RecipeSyntaxHighlighter](../robot_learning_workbench/src/robot_learning_workbench/ui/recipe_editor.py#L69) · [RecipeEditorDialog](../robot_learning_workbench/src/robot_learning_workbench/ui/recipe_editor.py#L94) |
 | [ui/review_client.py](../robot_learning_workbench/src/robot_learning_workbench/ui/review_client.py) | Curation의 장수명 디코더와 선택 프레임 요청을 연결한다. | [ReviewClient](../robot_learning_workbench/src/robot_learning_workbench/ui/review_client.py#L8) |
@@ -456,7 +458,7 @@ imitation_learnig_project/
 
 ## 7. 테스트를 어디서 찾는가
 
-단계 실행기 매핑은 AST로 검사한다. 20개 단계의 32개 타깃에서 모듈과 함수 이름을 확인하므로 Qt 또는 시뮬레이터를 로드할 필요가 없다. 난수 순서, 그립 래치, 컵 경계, IK 전 Mimic 경로는 직접 구성한 입력으로 확인한다. [단계 매핑 검사](../robot_learning_workbench/tests/test_engine_boundaries.py) · [Track 1·2 리팩토링 보고서](audit/REFACTORING_REPORT.md)
+단계 실행기 매핑은 AST로 검사한다. 19개 단계의 31개 타깃에서 모듈과 함수 이름을 확인하므로 Qt 또는 시뮬레이터를 로드할 필요가 없다. 난수 순서, 그립 래치, 컵 경계, IK 전 Mimic 경로는 직접 구성한 입력으로 확인한다. [단계 매핑 검사](../robot_learning_workbench/tests/test_engine_boundaries.py) · [Track 1·2 리팩토링 보고서](audit/REFACTORING_REPORT.md)
 
 아래 표에서 도메인별 테스트와 대표 함수로 이동할 수 있다. Builder 표는 소스의 함수 정의 수를, Workbench 표는 파라미터를 펼친 pytest 수집 케이스 수를 표시한다.
 
@@ -577,7 +579,7 @@ imitation_learnig_project/
 
 ### `robot_learning_workbench/tests/` · 45개 파일
 
-테스트 모듈 40개와 보조 파일 5개를 둔다. Qt 포함 환경에서 1,873개 케이스를 수집한다. 시뮬레이터와 GUI를 기동하지 않는 테스트, 엔진별 테스트, 실물 모의, Qt 오프스크린의 실행 경계를 유지한다.
+테스트 모듈 40개와 보조 파일 5개를 둔다. 표의 수집 건수는 모듈 통합 당시 Qt 포함 환경에서 측정한 기록이다. 이후 관절 보정과 실물 제어, 녹화·검토 회귀 검사가 추가됐다. 시뮬레이터와 GUI를 기동하지 않는 테스트, 엔진별 테스트, 실물 모의, Qt 오프스크린의 실행 경계를 유지한다.
 
 #### Recipe · 실행 계약 · 저장소
 

@@ -12,15 +12,9 @@
 
 ## Precision 사용 순서
 
-`4 · Precision Calibration` → 저장된 장치 구성/Leader 또는 Follower/Workspace 소유 URDF 선택 → 측정 연결 → 관절 선택 → 사용자가 팔을 지지하고 Torque가 이미 꺼진 상태에서 기준 자세로 직접 맞춤 → 기준각(예: 0°) 입력/현재 Raw 기록 → 필요한 자세 추가 → Fit → 보정 전·후 각도/기록별 오차 확인 → Fit 근거 Review 또는 **별도 검토 자세** 검증 → 새 Profile 저장 → 명시 승인 적용.
+**4 · Calibration → 관절 보정**에서 역할별 영점·범위와 그리퍼 각도를 측정하고 새 보정본을 발행한다. 기존 Profile과 Scene에 봉인한 사본은 계속 읽을 수 있다. `precision_calibration`은 오프라인 검사로 유지한다. 이전의 기준점 편집과 임의 프로필 덮어쓰기 절차는 폐기했다.
 
-- SDK Motor Calibration과 다른 절차다. 기준 자세를 자동 구동하거나 Torque를 변경하지 않는다.
-- 기존 `CalibrationDevice`, `fit_joint`, `review_joint`, `validate_joint`, `PrecisionMapper`를 사용한다. Qt는 SDK를 소유하지 않고 R03 `precision_session`이 측정·명령 ACK·heartbeat·종료를 소유한다.
-- 새 Profile은 `workspace/calibration/<role>/`에 새 ID/부모 SHA/장치·SDK 보정·URDF identity로 저장한다. 기존 Profile/config 파일을 덮어쓰지 않는다. 기준/계산/Review가 바뀐 뒤 과거 저장본 적용은 draft SHA로 거부한다.
-- 적용은 새 `workspace/devices/precision-<role>-.../capture.yaml`을 만든다. Capture 화면에서 원 구성을 선택 중이면 새 구성을 선택한다. Project에 영속 Binding하려면 Capture의 장치 설정 저장을 사용한다. 닫힌 Scene의 기존 Calibration을 자동 재승인하지 않는다. Real/Sim은 계속 선택 Scene의 Calibration identity를 검사한다.
-- 관절별 결과는 Backend가 현재 관절/candidate/reference로 반환하며 UI는 선택 관절과 맞는 결과만 표시한다. `physical_verified=false`; 수동 기준 자체의 정확도·실물 Calibration 수집은 별도 현장 검증 대상이다.
-
-구형 Precision의 유한 Live 관측/UI 분기는 삭제했다. 독립적인 `precision_calibration` 오프라인 Profile 검사·재검토 API는 유지하며, 현재 Recipe는 명시 `mode: offline`만 허용한다. 별도 Runtime Joint Offset은 복원하지 않았다.
+**Sim / Real 오차 보정**은 기존 Scene에 대응하는 Follower의 측정 자세와 Side 영상을 별도로 수집하고, 검토·발행 뒤에 새 Revision을 선택한다. [측정과 승인 절차](data-contracts.md#관절-보정과-영상-검토)를 따른다.
 
 ## Builder Export → Real/Sim
 
@@ -40,6 +34,6 @@
 - 실제 Qt 화면을 확인했다. 독립 Spec/Standards 리뷰의 관절별 표시 경합·빈 catalog 잔존·폐기 UI 설정을 RED→GREEN으로 고쳤고 최종 High/Medium 잔여0 확인을 받았다.
 - 기존 Workspace v8 Package/Project/원 장치 구성·Profile **96개 SHA 변화0**, 이전 정리 시 보존한 Runtime/Scene/config **98개 SHA 변화0**을 확인했다. 원본/설치 SDK 전체 binary corpus 전수 hash를 주장하지 않는다. `.gitignore`·자산/Runtime/Evidence 공개 제외 정책을 유지한다.
 
-주요 새 책임은 `robot/precision.py`, `ui/precision_page.py`, Builder `registration.py`, `robot/authored_render.py`다. 기존 제어 계산/Native/Builder 계약을 복제하지 않았다. 실물 수집·실측 정확도·동적 제어 사양·실물 Teleoperation·장시간/장치 단절은 미검증이다. 새로운 Hub 최초 업로드/자율 Policy 등 다른 미완료 기능은 시작하지 않았다.
+현재 장치 측정은 `robot/sdk_calibration.py`, 보정 녹화와 승인 요청은 `robot/p2_video.py`, Scene 발행은 Builder가 담당한다. 위 시험 수치는 당시 검증 범위에만 해당한다.
 
 로컬 근거: `docs/evidence/precision-export-integration/`의 재현/수정 로그, `targeted-tests.xml`, `final-focused-tests.xml`, `isaac-result.json`, `precision-tab.png`, 보존 대조. 이 폴더는 Git 공개 제외다.
