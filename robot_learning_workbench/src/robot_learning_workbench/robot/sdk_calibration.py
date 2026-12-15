@@ -7,7 +7,10 @@ import math
 import json
 import sys
 from contextlib import contextmanager
-from scene_contract.so101 import JOINTS, PrecisionMapper, joint_specs, load_profile, unwrap
+from scene_contract.so101 import (
+    ENCODER_SWEEP, LEGACY_ANGLE_SWEEP, JOINTS, PrecisionMapper, encoder_rad_per_count,
+    joint_specs, load_profile, unwrap,
+)
 from ..data.native import atomic_json, file_sha256, digest, read_json
 from .devices import disconnect_read_only_bus, serial_lease
 
@@ -198,11 +201,11 @@ def _cleanup():
 class _Sweep:
     """Signed displacement from the actual zero, before changing motor homing."""
 
-    def __init__(self, raw, ns, resolution, slope):
+    def __init__(self, raw, ns, resolution, slope=None):
         self.zero = raw
         self.period = resolution
         self.center = (resolution - 1) // 2  # SDK half-turn homing frame only
-        self.slope = slope
+        self.slope = encoder_rad_per_count(resolution) if slope is None else slope
         self.samples = [[ns, raw]]
         self.low = self.high = (0, raw)
 
@@ -224,8 +227,10 @@ class _Sweep:
         if len(self.samples) < 4:
             return '측정 샘플이 부족합니다. 천천히 움직인 뒤 다시 저장하세요.'
         if gripper:
-            if self.high[0] == self.low[0]:
-                return '그리퍼 가동 범위를 측정하세요.'
+            # A closed gripper can have one-sided travel. Require the same
+            # separation from zero as the former reference, using the encoder.
+            if max(self.high[0], -self.low[0])*abs(self.slope) < math.radians(5):
+                return '그리퍼 영점에서 5° 이상 이동한 범위가 필요합니다.'
         elif self.low[0] > -10 or self.high[0] < 10:
             return '영점 양쪽을 모두 측정하세요. 이동 순서와 저장 위치는 자유입니다.'
 
@@ -236,13 +241,11 @@ class _Sweep:
 
     def row(self, raw):
         low, high = self.low, self.high
-        if self.slope is not None and self.slope < 0:
+        if self.slope < 0:
             low, high = high, low
-        def angle(delta):
-            return delta*self.slope if self.slope is not None else (0. if not delta else None)
-        return dict(zero_raw=self.zero, current_raw=raw, current_rad=angle(self.delta(raw)),
-                    min_raw=low[1], min_rad=angle(low[0]), max_raw=high[1], max_rad=angle(high[0]),
-                    span_rad=abs(self.slope)*self.period/2 if self.slope is not None else None)
+        return dict(zero_raw=self.zero, current_raw=raw, current_rad=self.delta(raw)*self.slope,
+                    min_raw=low[1], min_rad=low[0]*self.slope, max_raw=high[1], max_rad=high[0]*self.slope,
+                    span_rad=abs(self.slope)*self.period/2)
 
 
 def baseline_row(entry, raw=None):
@@ -257,10 +260,10 @@ def baseline_row(entry, raw=None):
     return row
 
 
-def _measure(bus, previous, baseline, axes, limits, poll, reply):
+def _measure(bus, previous, baseline, axes, poll, reply):
     """Sample all six registers together. Only one explicitly armed sweep accumulates."""
     selected = set(axes)
-    sweeps, saved, grip = {}, {}, []
+    sweeps, saved = {}, {}
     active = None
     message = '보정할 관절을 0°에 맞춘 후 영점을 저장하세요.'
     while True:
@@ -280,8 +283,6 @@ def _measure(bus, previous, baseline, axes, limits, poll, reply):
                 if name in sweeps:
                     row = sweeps[name].row(value)
                     row['incomplete'] = sweeps[name].incomplete(name=='gripper')
-                    if name=='gripper':
-                        row['angles'] = [r['angle_rad'] for r in grip]
                 elif name not in selected:
                     row = baseline_row(baseline[name],value)
                 else:
@@ -289,8 +290,7 @@ def _measure(bus, previous, baseline, axes, limits, poll, reply):
                 rows[name] = dict(row, selected=name in selected, saved=name in saved)
         except Exception as exc:
             raise ValueError(f'관절 측정 · {active or "6축"} · {exc}') from exc
-        answer = poll(message, step='measure', active=active, rows=rows, gripper_samples=len(grip),
-                      limits_deg=list(map(math.degrees, limits)),partial=bool(baseline))
+        answer = poll(message, step='measure', active=active, rows=rows, partial=bool(baseline))
         if answer is None:
             time.sleep(.015)
             continue
@@ -299,7 +299,7 @@ def _measure(bus, previous, baseline, axes, limits, poll, reply):
             if not isinstance(event,dict):
                 raise ValueError('관절 보정 명령 형식 오류')
             action, name = event.get('action'), event.get('joint')
-            if action in ('zero','train','validation') and time.monotonic_ns()-now > 200_000_000:
+            if action == 'zero' and time.monotonic_ns()-now > 200_000_000:
                 raise ValueError('응답 중 관절 샘플 만료 · 자세를 유지하고 다시 누르세요.')
             message = '영점과 범위를 확인하세요.'
             if action == 'select' and baseline:
@@ -307,8 +307,6 @@ def _measure(bus, previous, baseline, axes, limits, poll, reply):
                 for axis in selected - requested:
                     sweeps.pop(axis,None)
                     saved.pop(axis,None)
-                    if axis == 'gripper':
-                        grip.clear()
                     if axis == active:
                         active = None
                 selected = requested
@@ -322,45 +320,17 @@ def _measure(bus, previous, baseline, axes, limits, poll, reply):
                 offset = _position(raw[name], previous[name].homing_offset) - (period-1)//2
                 if abs(offset) > 2047:
                     raise ValueError('이 자세의 호밍 오프셋을 기록할 수 없습니다.')
-                slope = None if name=='gripper' else math.tau/(period-1)
-                sweeps[name] = _Sweep(raw[name],now,period,slope)
+                sweeps[name] = _Sweep(raw[name], now, period)
                 active = name
                 saved.pop(name,None)
-                if name=='gripper':
-                    grip.clear()
                 message = f'{name} · 영점 확정. 움직일 수 있는 범위를 천천히 측정하세요.'
             elif name != active:
                 raise ValueError('현재 위치에서 영점을 먼저 설정하세요.')
-            elif action in ('train','validation') and name=='gripper':
-                sweep = sweeps[name]
-                angle = math.radians(float(event['degrees']))
-                if not limits[0] <= angle <= limits[1] or not angle:
-                    raise ValueError('0° 이외의 URDF 범위 내 실측 각도가 필요합니다.')
-                delta = sweep.delta(raw[name])
-                row = dict(raw=sweep.center+delta, angle_rad=angle, split=action,
-                           observed_raw=raw[name], monotonic_ns=now)
-                if action == 'train':
-                    if abs(delta)<20 or abs(angle)<math.radians(5):
-                        raise ValueError('영점에서 5° 및 20 RAW 이상 떨어진 기준 자세가 필요합니다.')
-                    grip[:] = [row]
-                    sweep.slope = angle / delta
-                    message = '기준각 기록 · 다른 자세에서 검증각을 측정하세요. 표시 각도는 검증 전입니다.'
-                elif grip:
-                    grip[1:] = [row]
-                    message = '검증각 기록 · 범위 저장 시 두 자세의 일치 여부를 검증합니다.'
-                else:
-                    raise ValueError('기준각을 먼저 기록하세요.')
             elif action == 'save':
                 sweep = sweeps[name]
                 lo, hi = sweep.bounds(gripper=name=='gripper')
                 offset = _position(sweep.zero, previous[name].homing_offset) - sweep.center
-                item = replace(previous[name], homing_offset=offset, range_min=lo, range_max=hi)
-                if name == 'gripper':
-                    motor = dict(calibration_hash='draft',calibration=asdict(item),resolution=sweep.period,
-                                 mode=bus.motors[name].norm_mode.name,apply_drive_mode=bool(bus.apply_drive_mode))
-                    zero = dict(joint=name,raw=sweep.center,angle_rad=0.,split='train',calibration_hash='draft')
-                    sweep.slope = _gripper_joint(zero,grip,motor,limits)['rad_per_count']
-                saved[name] = item
+                saved[name] = replace(previous[name], homing_offset=offset, range_min=lo, range_max=hi)
                 active = None
                 message = name + ' · 범위 저장 완료. 보정 완료 후 승인해야 장치에 기록됩니다.'
             else:
@@ -374,17 +344,14 @@ def _measure(bus, previous, baseline, axes, limits, poll, reply):
             if action == 'zero':
                 rows[name] = dict(sweeps[name].row(raw[name]), selected=True, saved=False,
                                   incomplete=sweeps[name].incomplete(name=='gripper'))
-                poll(message, step='measure', active=name, rows=rows, gripper_samples=len(grip),
-                     limits_deg=list(map(math.degrees, limits)),partial=bool(baseline),notify_only=True)
+                poll(message, step='measure', active=name, rows=rows, partial=bool(baseline), notify_only=True)
 
     samples = {}
     for name,sweep in sweeps.items():
         samples[name] = dict(zero_raw=sweep.zero, zero_ns=sweep.samples[0][0],
                              sweep=sweep.samples, zero_after_homing=sweep.center,
                              min_raw=sweep.row(sweep.zero)['min_raw'],max_raw=sweep.row(sweep.zero)['max_raw'])
-    if grip:
-        samples['gripper']['angles'] = grip
-    return saved, samples, grip
+    return saved, samples
 
 
 def _selection(names):
@@ -393,18 +360,7 @@ def _selection(names):
     return set(names)
 
 
-def _gripper_joint(zero, samples, motor, limits):
-    from scene_contract.so101 import fit_joint, validate_joint
-    if motor['mode'] != 'RANGE_0_100' or [r['split'] for r in samples] != ['train','validation']:
-        raise ValueError('Expected LeRobot gripper and two distinct degree measurements')
-    references = [zero, *[dict(zero, **r, reference_id=uuid.uuid4().hex) for r in samples]]
-    result = validate_joint(fit_joint(references, motor, 'gripper', limits, 'gripper_zero_angle'))
-    if result['status'] != 'VALIDATED_MANUAL':
-        raise ValueError('그리퍼 기준·검증 각도와 영점이 일치하지 않습니다. 측정 자세와 각도를 확인하세요.')
-    return result
-
-
-def _profile(spec, bus, records, model, sdk_hash, gripper_samples, *, retained=None):
+def _profile(spec, bus, records, model, sdk_hash, *, retained=None):
     from scene_contract.so101 import SCHEMA, fit_joint, review_joint
     bounds = joint_specs(model)
     entries = {}
@@ -422,14 +378,17 @@ def _profile(spec, bus, records, model, sdk_hash, gripper_samples, *, retained=N
             for ref in entry['references']:
                 ref['calibration_hash'] = sdk_hash
             entries[name] = entry
-        elif name == 'gripper':
-            entries[name] = _gripper_joint(evidence, gripper_samples, motor_spec, bounds[name]['limits'])
         else:
-            entries[name] = review_joint(fit_joint([evidence], motor_spec, name, bounds[name]['limits']))
+            # The SDK gripper is normalized, so derive its angle directly from
+            # the encoder. Keep the original DEGREES mapping on the arm.
+            mode = 'encoder_zero' if name == 'gripper' else 'angle'
+            entries[name] = review_joint(fit_joint([evidence], motor_spec, name, bounds[name]['limits'], mode))
+    procedure = (LEGACY_ANGLE_SWEEP if entries['gripper']['reference_mode'] == 'gripper_zero_angle'
+                 else ENCODER_SWEEP)
     identity = dict(role=spec['role'], port=str(Path(bus.port).resolve()), calibration_sha256=sdk_hash,
                     id=Path(spec['calibration_path']).name if spec['role']=='leader' else spec['sdk']['id'],
                     motors={k:dict(id=m.id,model=m.model) for k,m in bus.motors.items()})
-    profile = dict(schema=SCHEMA, procedure='manual_zero_sweep/2', id='profile_'+uuid.uuid4().hex, role=spec['role'],
+    profile = dict(schema=SCHEMA, procedure=procedure, id='profile_'+uuid.uuid4().hex, role=spec['role'],
                    identity=identity, usb_identity_sha256=digest(spec['usb_identity']),
                    urdf_sha256=file_sha256(model), joints=entries,
                    physical_verified=False, created_ns=time.time_ns())
@@ -637,14 +596,9 @@ def _measured(inputs,prefix):
     try:
         role = 'leader' if prefix else 'follower'
         profile = load_profile(inputs[prefix+'calibration_profile'],role=role)
-        if profile.get('procedure') != 'manual_zero_sweep/2' or set(profile['joints'])!=set(JOINTS):
-            return False
-        grip = profile['joints']['gripper']
-        if (grip.get('status') != 'VALIDATED_MANUAL' or grip.get('reference_mode') != 'gripper_zero_angle'
-                or grip['motor']['mode'] != 'RANGE_0_100'
-                or [r['split'] for r in grip['references']] != ['train','train','validation']
-                or any(not grip['motor']['calibration']['range_min'] <= r['raw'] <= grip['motor']['calibration']['range_max']
-                       for r in grip['references'])):
+        # load_profile has already verified the six rows and the evidence for
+        # the recorded procedure, including held-out angles on older profiles.
+        if profile.get('procedure') not in (LEGACY_ANGLE_SWEEP, ENCODER_SWEEP):
             return False
         spec = read(inputs[prefix+'device_profile'])
         calibration = (Path(inputs[prefix+'device_profile']).parent/spec['calibration_path']).resolve()
@@ -674,7 +628,7 @@ def bind_project(workspace,configuration,project,expected_sha256):
     inputs = {k:str((config.parent/v).resolve()) for k,v in read(config)['inputs'].items()}
     roles = [p for p in ('','leader_') if p+'calibration_profile' in inputs]
     if not roles or any(not _measured(inputs,p) for p in roles):
-        raise ValueError('사용할 로봇의 영점·범위와 그리퍼 기준·검증 각도(°)를 먼저 저장하세요.')
+        raise ValueError('사용할 로봇의 6축 영점과 범위를 먼저 저장하세요.')
     for prefix in roles:
         require_recovered(workspace, read(inputs[prefix+'device_profile']))
     return activate_device_configuration(workspace,config,project=project)
@@ -781,14 +735,13 @@ def _fresh(plan, bus, spec, root, source, prompt, poll, *, checkpoint=lambda:Non
             if len(axes)!=len(JOINTS):
                 raise ValueError('기존 보정본과 장치 레지스터가 다릅니다. 여섯 축을 다시 측정하세요.')
             baseline = {}
-        saved, samples, gripper_samples = _measure(
-            bus, previous, baseline, axes, joint_specs(model)['gripper']['limits'], poll, reply)
+        saved, samples = _measure(bus, previous, baseline, axes, poll, reply)
         axes = tuple(n for n in JOINTS if n in saved)
         retained = {n:baseline[n] for n in JOINTS if n not in axes}
         target = {**previous, **saved}
         records = _records(target)
         cal = Path(spec['calibration_path'])
-        profile = _profile(spec, bus, records, model, digest(records), gripper_samples, retained=retained)
+        profile = _profile(spec, bus, records, model, digest(records), retained=retained)
         rows = review_rows(profile)
         precision = root/(role+'-precision.json')
         device = root/(role+'.json')
@@ -810,10 +763,9 @@ def _fresh(plan, bus, spec, root, source, prompt, poll, *, checkpoint=lambda:Non
             review += '\nSim / Real 오차 보정 · ' + ('Follower 기준 변경으로 재검토 필요' if role=='follower' else '기존 유지')
         review += '\n' + '\n'.join(_changes(k, previous[k], target[k]) +
             f" · 영점 RAW {samples[k]['zero_raw']} → 호밍 후 {samples[k]['zero_after_homing']}" for k in axes)
-        grip = profile['joints']['gripper']
-        review += '\n그리퍼 URDF 기준 · ' + ', '.join(
-            f"Raw {r['raw']} = {math.degrees(r['angle_rad']):.3f}°" for r in grip['references'])
-        review += f"  · 검증 오차 {grip['validation']['max_error_deg']:.3f}°"
+        if 'gripper' in axes:
+            scale = math.degrees(profile['joints']['gripper']['rad_per_count'])
+            review += f'\n그리퍼 · 엔코더 {scale:.6f}°/RAW · 영점 기준 추정각'
         response = prompt('APPLY · '+role+' · '+spec['usb_identity']['serial']+' · 수동 영점 및 범위 검토\n'+review+
                           '\n승인하면 위 관절의 모터 레지스터에 기록합니다. 기존 장치 구성과 달라질 수 있습니다.',
                           step='apply', rows=rows)

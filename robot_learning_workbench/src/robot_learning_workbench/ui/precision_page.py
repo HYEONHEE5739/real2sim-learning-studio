@@ -9,7 +9,7 @@ from PyQt6.QtGui import QColor, QPainter, QPen
 from PyQt6.QtWidgets import (QCheckBox, QComboBox, QFileDialog, QGridLayout, QHBoxLayout, QInputDialog,
                              QLabel, QMessageBox, QPushButton, QScrollArea, QSizePolicy, QStyle, QStyleOptionButton, QTabWidget,
                              QVBoxLayout, QWidget)
-from scene_contract.so101 import JOINTS
+from scene_contract.so101 import JOINTS, joint_specs
 
 from .jobs import BackendJob
 from .paths import save_session_recipe
@@ -82,15 +82,16 @@ class _Gauge(QWidget):
                 line(x,y+9,x,y+(18 if i%5==0 else 13),'#667689',1)
             if span:
                 for i in (-1,0,1):
+                    tick = f'{math.degrees(span)*i:.0f}°'
                     p.drawText(int(middle+i*half)-24,int(y+18),48,17,
-                               Qt.AlignmentFlag.AlignCenter,f'{math.degrees(span)*i:.0f}°')
+                               Qt.AlignmentFlag.AlignCenter,tick)
         if row.get('zero_raw') is None:
             return
         def x_for(key):
-            angle = row.get(key+'_rad')
-            if angle is None or not span:
+            value = row.get(key+'_rad')
+            if value is None or not span:
                 return None
-            return middle + half * max(-1.,min(1.,angle/span))
+            return middle + half * max(-1.,min(1.,value/span))
         lo, hi, x = map(x_for,('min','max','current'))
         if lo is not None and hi is not None and hi > lo:
             line(lo,y,hi,y,self.color,width)
@@ -204,7 +205,7 @@ class PrecisionPage(QWidget):
                          (7,'영점 설정'),(8,'범위 확정'),(9,'상태')):
             label(text,0,col).setObjectName('mutedLabel')
         self.checks, self.zero, self.save, self.gauges = {}, {}, {}, {}
-        self.row_headers, self.values, self.states = {}, {}, {}
+        self.row_headers, self.values, self.states, self.urdf_labels = {}, {}, {}, {}
         for r,name in enumerate(JOINTS,1):
             grid.setRowMinimumHeight(r,52)
             grid.setRowStretch(r,1)
@@ -220,22 +221,25 @@ class PrecisionPage(QWidget):
             check.clicked.connect(lambda _,n=name:self.change_selection(self.selected ^ {n}))
             label(name.replace('_',' ').title(),r,1).setStyleSheet('font-weight:600;')
             self.values[name] = {key:label('',r,col) for key,col in [('current',2),('zero',3),('min',4),('max',6)]}
-            self.gauges[name] = add(_Gauge(),r,5)
+            track = QVBoxLayout()
+            track.setSpacing(0)
+            self.gauges[name] = _Gauge()
+            track.addWidget(self.gauges[name])
+            limits = self.urdf_labels[name] = QLabel()
+            limits.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            limits.setObjectName('mutedLabel')
+            limits.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+            track.addWidget(limits)
+            grid.addLayout(track,r,5)
             self.zero[name] = add(QPushButton('현재 위치 0° 저장'),r,7)
             self.zero[name].clicked.connect(lambda _,n=name:self.row_action('zero',n))
             self.save[name] = add(QPushButton('범위 저장'),r,8)
             self.save[name].clicked.connect(lambda _,n=name:self.row_action('save',n))
             self.states[name] = label('',r,9)
             self.states[name].setMinimumWidth(90)
-        self.train = QPushButton('기준각 (°)')
-        self.validation = QPushButton('검증각 (°)')
-        self.train.clicked.connect(lambda:self.angle('train'))
-        self.validation.clicked.connect(lambda:self.angle('validation'))
-        grid.addWidget(self.train,7,7)
-        grid.addWidget(self.validation,7,8)
-        self.gripper_hint = QLabel('그리퍼는 영점과 실제 기준각, 별도 검증각을 확인합니다. 열림 비율을 입력하지 마세요.')
-        self.gripper_hint.setObjectName('mutedLabel')
-        grid.addWidget(self.gripper_hint,7,1,1,6)
+        hint = QLabel('6축 공통  ·  현재 위치 0° 저장 → 각도와 RAW 확인 → 범위 저장')
+        hint.setObjectName('mutedLabel')
+        grid.addWidget(hint,7,1,1,9)
         detail = QWidget()
         detail.setObjectName('settingCard')
         detail_layout = QGridLayout(detail)
@@ -320,6 +324,21 @@ class PrecisionPage(QWidget):
             self.project.setCurrentIndex(max(0,self.project.findData(str(project))))
         self.select_configuration()
 
+    def show_urdf_limits(self, model):
+        specs = {}
+        if model and model.is_file():
+            try:
+                specs = joint_specs(model)
+            except (OSError, ValueError, TypeError, AttributeError, SyntaxError):
+                # Prepare reports invalid URDFs. Do not retain another device's limits.
+                pass
+        for name, label in self.urdf_labels.items():
+            text = 'URDF —'
+            if name in specs:
+                lo, hi = (round(math.degrees(v), 2) for v in specs[name]['limits'])
+                text = f'URDF  {lo:g}° ~ {hi:g}°'
+            label.setText(text)
+
     def select_configuration(self):
         if self._joint_busy():
             return
@@ -329,11 +348,14 @@ class PrecisionPage(QWidget):
         self.state.setText('선택한 관절만 재측정합니다. 기준 보정본이 없으면 6축 모두 측정하세요.')
         path = self.configuration.currentData()
         self.valid = False
+        model = None
         if path:
             try:
                 from scene_contract.calibration_set import read_set
                 from ..robot.sdk_calibration import baseline_row
                 data = yaml.safe_load(Path(path).read_text())
+                if data['inputs'].get('robot_model'):
+                    model = Path(path).parent / data['inputs']['robot_model']
                 key = 'leader_device_profile' if self.role.currentData()=='leader' else 'device_profile'
                 record = read_set(path)
                 if record:
@@ -348,6 +370,7 @@ class PrecisionPage(QWidget):
                     self.state.setText('선택한 역할의 장치를 먼저 등록하세요.')
             except Exception as exc:
                 self.state.setText('장치 설정을 확인하세요 · '+str(exc))
+        self.show_urdf_limits(model)
         self.render()
 
     def inspect(self,name):
@@ -373,7 +396,7 @@ class PrecisionPage(QWidget):
             elif row.get('zero_raw') is None:
                 state,color = '○ 영점 대기','#ff8585'
             else:
-                state,color = ('● 검증 전' if name=='gripper' else '● 측정 중'),_BLUE
+                state,color = '● 측정 중',_BLUE
             self.states[name].setText(f'<span style="color:{color}">{state}</span>')
             for key,widget in self.values[name].items():
                 if key == 'zero':
@@ -383,6 +406,7 @@ class PrecisionPage(QWidget):
             self.gauges[name].display(row,color)
             if name==self.detail_joint:
                 title = name.replace('_',' ').title() + '  ·  ' + state
+                title += '  ·  ' + self.urdf_labels[name].text()
                 if self.rows and name in self.baseline:
                     old = self.baseline[name]
                     title += f"    기준본 RAW (호밍 후)  {old['min_raw']} ↔ {old['max_raw']}  ·  영점 {old['zero_raw']}"
@@ -413,18 +437,12 @@ class PrecisionPage(QWidget):
         partial = bool(self.baseline and (not busy or editing and prompt.get('partial')))
         self.select_all.setEnabled(partial)
         active = prompt.get('active')
-        angles = prompt.get('gripper_samples',0)
         for name in JOINTS:
             self.checks[name].setEnabled(partial)
             self.zero[name].setEnabled(editing and name in self.selected and active in (None,name))
             reason = self.rows.get(name,{}).get('incomplete')
-            self.save[name].setEnabled(editing and active==name and not reason and (name!='gripper' or angles==2))
+            self.save[name].setEnabled(editing and active==name and not reason)
             self.save[name].setToolTip(reason or '')
-        measured = self.rows.get('gripper',{}).get('angles',[])
-        for i,(button,title) in enumerate(((self.train,'기준각'),(self.validation,'검증각'))):
-            button.setText(title+(f' {math.degrees(measured[i]):.2f}°' if i<len(measured) else ' (°)'))
-        self.train.setEnabled(editing and active=='gripper')
-        self.validation.setEnabled(self.train.isEnabled() and angles>=1)
         self.finish.setEnabled(editing and bool(self.selected) and all(
             self.rows.get(n,{}).get('saved') for n in self.selected))
 
@@ -441,17 +459,6 @@ class PrecisionPage(QWidget):
         else:
             self.selected = names
         self.render()
-
-    def angle(self,split):
-        prompt = self.prompt
-        if not prompt:
-            return
-        lo,hi = prompt['limits_deg']
-        label = '기준각' if split=='train' else '독립 검증각'
-        value,ok = QInputDialog.getDouble(self,'그리퍼 '+label,
-            '측정 자세를 유지한 채 실제 URDF 각도(°)를 입력하세요. 영점·다른 측정각과 구분되어야 합니다.',0.,lo,hi,4)
-        if ok and self.prompt and self.prompt['id']==prompt['id']:
-            self.send_action(dict(action=split,joint='gripper',degrees=value))
 
     def row_action(self,action,name):
         if name:
@@ -503,6 +510,7 @@ class PrecisionPage(QWidget):
                     QMessageBox.StandardButton.Cancel)!=QMessageBox.StandardButton.Yes:
                 return
             target = save_session_recipe(self.workspace/'calibration','fresh',recipe)
+            self.show_urdf_limits(Path(inputs['robot_model']))
             self.failure = ''
             self.consumed.clear()
             self.prompt = self.pending = self.fresh_result = self.last_response = None

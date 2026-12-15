@@ -1,5 +1,6 @@
 """Owned render child transport, newest live frame and one frozen Pair request."""
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import os,time,json
 import numpy as np
 from PIL import Image
@@ -36,10 +37,12 @@ def write_live_rgb(path, camera, generation, image):
 
 class RenderProcess:
     """Owned simulation child; real serial control remains in Session."""
+    _storage = None
+
     def __init__(self,plan,mapping):
         import subprocess,sys
         self.startup_times_ns={'parent_started':time.monotonic_ns()}
-        self.root=plan.output_path/'renderer';self.root.mkdir();self.engine=plan.engine;self.capture_id=None;self.last_live=None;self.last_request=0;self.number=0;self.ready=None
+        self.engine=plan.engine;self.capture_id=None;self.last_live=None;self.last_request=0;self.number=0;self.ready=None
         # Prepare/connect already verified the plan. The child loads SceneView
         # before declaring ready; the control owner need not build a second view.
         scene=Path(plan.resolved_inputs['scene']['path']);settings=Path(plan.resolved_inputs['engine_config']['path'])
@@ -58,19 +61,27 @@ class RenderProcess:
             path = Path(row['path'])
             config['device_sync'] = dict(path=str(path), digest=row['files'][path.name],
                                          enabled=self.correction_enabled)
-        atomic_json(self.root/'config.json',config)
-        self.startup_times_ns['parent_inputs_checked']=time.monotonic_ns()
         env = None
         if self.engine == 'isaac':
             from real2sim_builder.cameras import isaac_usd_environment
             env = isaac_usd_environment()
-        self.log = (self.root/'stdout.log').open('wb')
+        # Observation-only sessions have no published output directory. Keep
+        # IPC private until both the child and the frozen Pair writer finish.
+        self._storage = TemporaryDirectory(prefix='workbench-render-')
+        self.root = Path(self._storage.name)
         try:
-            self.process = subprocess.Popen(
-                [sys.executable, '-B', '-m', 'robot_learning_workbench.robot.render_worker', str(self.root)],
-                stdout=self.log, stderr=subprocess.STDOUT, start_new_session=True, env=env)
-        except OSError:
-            self.log.close()
+            atomic_json(self.root/'config.json',config)
+            self.startup_times_ns['parent_inputs_checked']=time.monotonic_ns()
+            self.log = (self.root/'stdout.log').open('wb')
+            try:
+                self.process = subprocess.Popen(
+                    [sys.executable, '-B', '-m', 'robot_learning_workbench.robot.render_worker', str(self.root)],
+                    stdout=self.log, stderr=subprocess.STDOUT, start_new_session=True, env=env)
+            except BaseException:
+                self.log.close()
+                raise
+        except BaseException:
+            self._storage.cleanup()
             raise
         self.startup_times_ns['spawned']=time.monotonic_ns()
 
@@ -199,3 +210,5 @@ class RenderProcess:
                 self.process.wait(timeout=5)
         finally:
             self.log.close()
+            if self._storage is not None:
+                self._storage.cleanup()

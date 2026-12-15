@@ -19,6 +19,8 @@ from .atomic import write_atomic_bytes
 JOINTS = ('shoulder_pan','shoulder_lift','elbow_flex','wrist_flex','wrist_roll','gripper')
 SCHEMA = 'so101.precision-calibration/1'
 MAPPING = 'so101.precision-joint-mapping/1'
+LEGACY_ANGLE_SWEEP = 'manual_zero_sweep/2'
+ENCODER_SWEEP = 'manual_zero_sweep/3'
 
 
 @dataclass(frozen=True)
@@ -269,9 +271,13 @@ def joint_angle(entry, raw):
     x = joint_raw_coordinate(entry, raw)
     return entry['rad_per_count']*(x-entry['anchor_raw']) + entry['reference_angle_rad']
 
+def encoder_rad_per_count(resolution):
+    """SO-101 degree scale, independent of the SDK's normalized travel range."""
+    return math.tau / (resolution - 1)
+
 def fit_joint(references, spec, joint, limits, reference_mode='angle'):
     if not references: raise ValueError('Record a reference first')
-    if reference_mode not in ('angle', 'legacy_endpoints', 'gripper_zero_angle'): raise ValueError('Unknown reference mode')
+    if reference_mode not in ('angle', 'legacy_endpoints', 'gripper_zero_angle', 'encoder_zero'): raise ValueError('Unknown reference mode')
     if spec['resolution']<=1 or spec['calibration']['range_max']<=spec['calibration']['range_min']:
         raise ValueError('Invalid encoder resolution/range')
     for ref in references:
@@ -292,7 +298,12 @@ def fit_joint(references, spec, joint, limits, reference_mode='angle'):
     anchor = train[0]['raw']; period = spec['resolution']
     x = np.array([unwrap(r['raw'], anchor, period) for r in train], float)
     y = np.array([r['angle_rad'] for r in train], float)
-    if reference_mode != 'gripper_zero_angle':
+    if reference_mode == 'encoder_zero':
+        cal = spec['calibration']
+        if len(references) != 1 or y[0] != 0 or not cal['range_min'] <= anchor <= cal['range_max']:
+            raise ValueError('Expected one encoder zero within measured travel')
+        slope = encoder_rad_per_count(period)
+    elif reference_mode != 'gripper_zero_angle':
         fallback = math.pi / 180 if joint != 'gripper' else LEGACY_MAPPER.gripper_rad_per_percent
         slope = fallback * (native_from_raw(anchor + 1, spec) - native_from_raw(anchor, spec))
     status = 'OFFSET_ONLY_NEEDS_MORE_DATA'
@@ -365,7 +376,8 @@ class PrecisionMapper:
         self.profile = copy.deepcopy(profile)
         if profile.get('schema') != SCHEMA: raise ValueError('Unknown precision profile')
         if not profile.get('joints'):raise ValueError('Profile must contain a calibrated joint')
-        swept = profile.get('procedure') == 'manual_zero_sweep/2'
+        procedure = profile.get('procedure')
+        swept = procedure in (LEGACY_ANGLE_SWEEP, ENCODER_SWEEP)
         if swept and (set(profile['joints']) != set(JOINTS) or profile.get('physical_verified') is not False):
             raise ValueError('Manual sweeps require all six axes and cannot establish physical verification')
         for joint, entry in profile['joints'].items():
@@ -384,14 +396,18 @@ class PrecisionMapper:
                 motor = entry['motor']
                 cal = motor['calibration']
                 hand = joint == 'gripper'
+                legacy_hand = hand and procedure == LEGACY_ANGLE_SWEEP
+                mode = 'angle'
+                if hand:
+                    mode = 'gripper_zero_angle' if legacy_hand else 'encoder_zero'
                 if (entry.get('physical_verified') is not False or entry['direction'] != checked['direction']
                         or entry['anchor_raw'] != 2047 or entry['reference_angle_rad'] != 0
                         or motor['resolution'] != 4096 or motor['calibration_hash'] != profile['identity']['calibration_sha256']
                         or motor['mode'] != ('RANGE_0_100' if hand else 'DEGREES')
                         or cal['id'] != JOINTS.index(joint)+1 or not 0 <= cal['range_min'] <= 2047 <= cal['range_max'] <= 4095
-                        or entry['status'] != ('VALIDATED_MANUAL' if hand else 'REVIEWED_MANUAL')
-                        or entry['reference_mode'] != ('gripper_zero_angle' if hand else 'angle')
-                        or [r['split'] for r in entry['references']] != (['train','train','validation'] if hand else ['train'])
+                        or entry['status'] != ('VALIDATED_MANUAL' if legacy_hand else 'REVIEWED_MANUAL')
+                        or entry['reference_mode'] != mode
+                        or [r['split'] for r in entry['references']] != (['train','train','validation'] if legacy_hand else ['train'])
                         or entry.get('validation') != checked.get('validation')):
                     raise ValueError(joint + ': manual sweep evidence, direction or verification mismatch')
             for key in ('anchor_raw', 'reference_angle_rad', 'rad_per_count', 'raw_domain'):

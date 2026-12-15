@@ -985,11 +985,6 @@ def measured_pair(tmp_path, monkeypatch, roles=('follower','leader'), *, model=N
                     for value in (lo,zero,hi):
                         bus.live[name] = value
                         yield None
-                    if name=='gripper':
-                        for split,value,degrees in [('train',2600,48.),('validation',2300,24.)]:
-                            bus.live[name] = value
-                            yield None
-                            yield dict(action=split,joint=name,degrees=degrees)
                     order.append(('range',name))
                     bus.live[name] = zero-100
                     yield None
@@ -1023,10 +1018,18 @@ def measured_pair(tmp_path, monkeypatch, roles=('follower','leader'), *, model=N
             assert mapper.raw_to_urdf(dict.fromkeys(JOINTS,2047),dict.fromkeys(JOINTS,0.))==dict.fromkeys(JOINTS,0.)
             assert native_from_raw(2047,profile['joints']['elbow_flex']['motor'])!=0
             grip=profile['joints']['gripper']
-            assert grip['status']=='VALIDATED_MANUAL'
-            assert math.degrees(grip['rad_per_count'])==pytest.approx(.08)
+            assert profile['procedure']=='manual_zero_sweep/3'
+            assert grip['status']=='REVIEWED_MANUAL' and not grip['review']['independent_validation']
+            assert grip['reference_mode']=='encoder_zero'
             assert grip['motor']['mode']=='RANGE_0_100'
-            assert [r['raw'] for r in grip['references']]==[2047,2647,2347]
+            assert [r['raw'] for r in grip['references']]==[2047]
+            assert all(math.degrees(entry['rad_per_count'])==pytest.approx(360/4095)
+                       for entry in profile['joints'].values())
+            target = dict.fromkeys(JOINTS,0.)
+            target['gripper'] = 600*math.tau/4095
+            native = mapper.urdf_to_calibrated(target)
+            assert native['gripper']==pytest.approx(native_from_raw(2647,grip['motor']))
+            assert mapper.calibrated_to_urdf(native)==pytest.approx(target)
             assert profile['physical_verified'] is False
             cfg = Path(result['configuration_path'])
             if role == 'leader':
@@ -1319,6 +1322,45 @@ def test_measured_extrema_are_signed_samples_not_last_pose(direction, positive_f
     assert sweep.row(3030)['max_raw'] == hi
 
 
+def test_gripper_reports_signed_degrees_from_first_motion():
+    from robot_learning_workbench.robot.sdk_calibration import _Sweep
+    sweep = _Sweep(2021, 0, 4096, None)
+    for ns, raw in enumerate((2025, 1990, 2022), 1):
+        sweep.observe(raw, ns)
+        row = sweep.row(raw)
+        assert row['zero_raw'] == 2021 and row['current_raw'] == raw
+        assert row['current_rad'] == pytest.approx((raw-2021)*math.tau/4095)
+    assert row['min_raw'] == 1990 and row['max_raw'] == 2025
+    assert math.degrees(row['min_rad']) == pytest.approx(-31*360/4095)
+    assert math.degrees(row['max_rad']) == pytest.approx(4*360/4095)
+    assert sweep.incomplete(gripper=True)
+    sweep.observe(2600, 4)
+    assert sweep.bounds(gripper=True) == (2047-31,2047+579)
+    wrapped = _Sweep(4094, 0, 4096, None)
+    wrapped.observe(2, 1)
+    assert wrapped.row(2)['current_rad'] == pytest.approx(4*math.tau/4095)
+
+
+def test_gripper_closed_zero_keeps_degrees_when_travel_changes():
+    from robot_learning_workbench.robot.sdk_calibration import _Sweep
+    zero = dict(joint='gripper', raw=2047, angle_rad=0., split='train', calibration_hash='fixture')
+    for travel in (600,900):
+        sweep = _Sweep(2021, 0, 4096)
+        for ns,delta in enumerate((4, 40, travel, 300), 1):
+            sweep.observe(2021+delta, ns)
+        lo,hi = sweep.bounds(gripper=True)
+        assert (lo,hi) == (2047,2047+travel)
+        motor = dict(mode='RANGE_0_100',calibration_hash='fixture',apply_drive_mode=False,
+                     resolution=4096,calibration=dict(range_min=lo,range_max=hi,drive_mode=0))
+        entry = review_joint(c.fit_joint([zero], motor, 'gripper', [-.1,1.6], 'encoder_zero'))
+        native = native_from_raw(2347,motor)
+        assert native == pytest.approx(30000/travel)
+        assert c.joint_angle(entry,c.raw_from_native(native,motor)) == sweep.row(2321)['current_rad']
+        assert math.degrees(sweep.row(2321)['current_rad']) == pytest.approx(300*360/4095)
+        with pytest.raises(ValueError,match='one encoder zero'):
+            c.fit_joint([zero,zero], motor, 'gripper', [-.1,1.6], 'encoder_zero')
+
+
 def test_per_axis_rejects_wrap_and_incomplete_sweeps():
     from robot_learning_workbench.robot.sdk_calibration import _position, _Sweep
     assert _position(50,-100)==4046
@@ -1447,21 +1489,66 @@ def test_p2_astra_only_and_joint_pixel_fit_ignore_occlusion(monkeypatch,tmp_path
 
 @pytest.mark.parametrize('direction',[1,-1])
 def test_degree_gripper_uses_known_poses_independent_of_sdk_endpoints(direction):
-    from robot_learning_workbench.robot.sdk_calibration import _gripper_joint
-    from scene_contract.so101 import joint_angle
+    from scene_contract.so101 import fit_joint, joint_angle
     zero=dict(joint='gripper', raw=2047, angle_rad=0., split='train', calibration_hash='fixture')
     rows=[dict(raw=2047+direction*600,angle_rad=math.radians(48),split='train'),
           dict(raw=2047+direction*300,angle_rad=math.radians(24),split='validation')]
     for low,high in [(1300,2700),(1100,3100)]:
         motor=dict(mode='RANGE_0_100',calibration_hash='fixture',apply_drive_mode=False,
                    resolution=4096,calibration=dict(range_min=low,range_max=high,drive_mode=0))
-        grip=_gripper_joint(zero,rows,motor,[-.1,1.6])
+        refs = [zero, *[dict(zero, **r) for r in rows]]
+        grip = validate_joint(fit_joint(refs, motor, 'gripper', [-.1,1.6], 'gripper_zero_angle'))
+        assert grip['status']=='VALIDATED_MANUAL'
         assert joint_angle(grip,2047)==0.
         assert math.degrees(joint_angle(grip,2047+direction*250))==pytest.approx(20)
+        refs[2]['angle_rad']=math.radians(36)
+        invalid = validate_joint(fit_joint(refs, motor, 'gripper', [-.1,1.6], 'gripper_zero_angle'))
+        assert invalid['status']=='NEEDS_MORE_DATA' and not invalid['validation']['passed']
         with pytest.raises(ValueError):
-            _gripper_joint(zero,[rows[0],dict(rows[1],angle_rad=math.radians(36))],motor,[-.1,1.6])
-        with pytest.raises(ValueError):
-            _gripper_joint(zero,[],motor,[-.1,1.6])
+            fit_joint([zero], motor, 'gripper', [-.1,1.6], 'gripper_zero_angle')
+
+
+def test_existing_gripper_angle_sweep_is_preserved_until_remeasured(tmp_path,monkeypatch):
+    from types import SimpleNamespace
+    from scene_contract.calibration_set import read_set
+    from scene_contract.so101 import fit_joint
+    from robot_learning_workbench.robot import sdk_calibration as sdk
+
+    cfg = measured_pair(tmp_path, monkeypatch)
+    inputs = {k:str((cfg.parent/v).resolve()) for k,v in read(cfg)['inputs'].items()}
+    profile = read_set(cfg)['roles']['follower']['profile']
+    grip = profile['joints']['gripper']
+    zero, = grip['references']
+    refs = [zero, dict(zero,raw=2647,angle_rad=math.radians(48)),
+            dict(zero,raw=2347,angle_rad=math.radians(24),split='validation')]
+    old = validate_joint(fit_joint(refs,grip['motor'],'gripper',grip['limits'],'gripper_zero_angle'))
+    profile['joints']['gripper'] = old
+    profile['procedure'] = 'manual_zero_sweep/2'
+    path = tmp_path/'old-precision.json'
+    path.write_text(json.dumps(profile))
+    inputs['calibration_profile'] = str(path)
+    assert sdk._measured(inputs,'')
+    original = load_profile(path)
+    spec = read(inputs['device_profile'])
+    motors = {n:SimpleNamespace(id=i, model='sts3215',
+                                norm_mode=SimpleNamespace(name=original['joints'][n]['motor']['mode']))
+              for i,n in enumerate(JOINTS,1)}
+    bus = SimpleNamespace(motors=motors, apply_drive_mode=False, port='/fake')
+    records = {n:j['motor']['calibration'] for n,j in original['joints'].items()}
+    for name,version,angle in [('elbow_flex',2,48.),('gripper',3,600*360/4095)]:
+        retained = {n:j for n,j in original['joints'].items() if n!=name}
+        result = sdk._profile(spec,bus,records,inputs['robot_model'],sdk.digest(records),retained=retained)
+        assert result['procedure']==f'manual_zero_sweep/{version}'
+        entry = result['joints']['gripper']
+        assert math.degrees(c.joint_angle(entry,2647))==pytest.approx(angle)
+        if name!='gripper':
+            assert entry==old
+        else:
+            assert entry['status']=='REVIEWED_MANUAL' and 'validation' not in entry
+    assert load_profile(path)==original
+    profile['joints']['gripper']['references'][2]['angle_rad']=math.radians(36)
+    path.write_text(json.dumps(profile))
+    assert not sdk._measured(inputs,'')
 
 
 def test_p2_distinct_packets_require_increasing_camera_times():
@@ -1667,7 +1754,7 @@ def test_worker_measurement_reselect_rezero_freeze_and_partial_keep(monkeypatch)
 
     monkeypatch.setattr(sdk.time,'sleep',lambda duration:None)
     replies = []
-    saved,evidence,_ = sdk._measure(bus,before,baseline,{a,b,c},[-1,1],poll,
+    saved,evidence = sdk._measure(bus,before,baseline,{a,b,c},poll,
                                    lambda reason=None:replies.append(reason))
     assert len([r for r in replies if r])==1
     assert set(saved)==set(evidence)=={a,c}
@@ -1686,7 +1773,7 @@ def test_measurement_stale_read_and_cleanup_preserve_first_error(monkeypatch):
     bus = SimpleNamespace(sync_read=lambda *a,**kw:dict.fromkeys(JOINTS,0))
     with pytest.raises(ValueError,match='200ms') as err:
         try:
-            sdk._measure(bus,{}, {},set(JOINTS),[-1,1],None,None)
+            sdk._measure(bus,{}, {},set(JOINTS),None,None)
         finally:
             with sdk._cleanup():
                 raise RuntimeError('disconnect')

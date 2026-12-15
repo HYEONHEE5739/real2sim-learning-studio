@@ -115,9 +115,11 @@ python -B -m robot_learning_workbench.cli prepare /path/to/recipe.yaml \
    **4 · Calibration → 관절 보정**. Measure all six axes on the first pass.
    For the same device and role, select individual axes to recalibrate.
 2. Save the zero, move through the safe range in either order, then save the
-   range. The worker retains both extrema when the joint moves back. Enter
-   independent reference and check angles for the gripper in degrees. The
-   policy uses six absolute joint positions in model radians.
+   range. All six rows show encoder degrees from the saved zero and retain
+   both extrema. The gripper accepts one-sided travel from zero (at least
+   5°). No opening percentage or extra angle entry is required. Existing
+   profiles keep their original scales until the joint is recalibrated.
+   The policy uses six absolute joint positions in model radians.
 3. Review the selected axes before approving the change. A successful save
    publishes `calibration/<set_id>/<revision>/calibration.json` and derives
    the SDK and Precision files from the same measurements. An open project

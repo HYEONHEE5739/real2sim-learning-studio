@@ -517,6 +517,53 @@ def test_interactive_renderer_advances_physics_and_does_not_teleport_joints(tmp_
         assert response['sim_object_poses_world']['red_block']
         assert np.isfinite(response['sim_joint_delta_rad']).all()
 
+@pytest.mark.parametrize('capture', [False, True])
+def test_paired_session_starts_without_output_and_publishes_only_capture_reports(tmp_path, capture):
+    import time
+    from robot_learning_workbench.robot import real_sim
+    path, _, _ = observation_recipe(tmp_path)
+    plan = prepare_recipe(read_recipe(path))
+    assert plan.effective_settings['execution']['device_source'] == 'memory'
+    assert not plan.output_path.exists()
+    progress = {}
+    def record(event):
+        if event['kind'] == 'status':
+            progress.update(event['payload']['progress'])
+        if event['kind'] == 'command_ack':
+            assert event['payload']['status'] != 'rejected', event
+
+    requested = False
+    deadline = time.monotonic() + 30
+    def commands():
+        nonlocal requested
+        assert time.monotonic() < deadline, progress
+        assert not plan.output_path.exists()
+        if progress.get('connection_phase') == 'ready':
+            if not capture or progress.get('snapshots'):
+                return [dict(kind='cancel', command_id='stop', payload={})]
+            if not requested and progress.get('capture_ready'):
+                requested = True
+                return [dict(kind='session_snapshot', command_id='pair', payload={})]
+        return [dict(kind='session_heartbeat', payload=dict(timestamp_ns=time.monotonic_ns()))]
+
+    real_sim.run(plan, events=record, commands=commands)
+    assert progress['session_state'] == 'DISCONNECTED'
+    assert progress['snapshots'] == int(capture)
+    if capture:
+        assert [file.name for file in plan.output_path.iterdir()] == ['session-report.json']
+        report = read(plan.output_path/'session-report.json')
+        assert report['error'] is None and len(report['snapshots']) == 1
+        images = report['snapshots'][0]['images']
+        assert set(images) == {'side', 'wrist', 'sim_side', 'sim_wrist'}
+        from PIL import Image
+        for path in images.values():
+            with Image.open(path) as image:
+                assert image.size == (640, 480) and image.mode == 'RGB'
+                image.verify()
+    else:
+        assert not plan.output_path.exists()
+
+
 def test_real_sim_worker_keeps_native_pose_without_physics_between_previews(tmp_path):
     import time
     from robot_learning_workbench.robot.render_transport import RenderProcess
@@ -542,6 +589,7 @@ def test_real_sim_worker_keeps_native_pose_without_physics_between_previews(tmp_
         assert result['simulation_time_s']==first['simulation_time_s']==0
         assert result['state_application']=='native_measured_joint_state'
     finally:renderer.close()
+    assert not renderer.root.exists()
 
 def test_scene_observation_rejects_changed_mapping_and_manifest(tmp_path):
     import copy,shutil,os

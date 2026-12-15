@@ -18,11 +18,11 @@ Real/Sim은 **Capture한 관측만 촬영 결과로 저장**한다. 연결·Tele
 
 Workspace Pipeline의 **Real 메뉴는 Real Evaluation 한 항목**이다. 중복된 Teleoperation·Scene Prepare·Precision·Real/Sim 진입 메뉴와 Fake/Gripper 전용 UI 코드는 제거했다. Scene Prepare·Real/Sim·Precision은 각각 상단 작업 탭을 사용한다. Real Evaluation의 현재 실행기는 실제 관측 Policy 추론이며, 자율 실물 모터 Rollout이 구현됐다는 뜻은 아니다.
 
-Precision 화면은 **Precision 파일 선택 → 연결·선택 로봇 전체 토크 해제 → 기준 자세 기록·자동 계산 → 저장·자동 적용** 순서다. 화면을 열거나 준비 검사만 할 때는 포트를 열거나 토크를 바꾸지 않는다. 사용자가 연결 버튼을 누르면 선택한 Leader 또는 Follower의 6축 Torque를 해제하고 readback을 확인하며, Goal이나 Torque Enable은 보내지 않는다. 로봇을 지지한 상태에서 연결해야 한다. 종료할 때 토크를 자동으로 켜지 않는다.
+**4 · Calibration → 관절 보정**에서 장치와 역할을 선택한다. 팔을 지지하고 정지 상태를 확인한 뒤 새 보정을 시작한다. 첫 보정은 6축 전체를 측정한다. 유효한 기존 보정본이 있으면 다시 측정할 축만 체크할 수 있다. 선택하지 않은 축의 계수는 유지된다.
 
-기준각을 0°로 기록하면 그 자세가 0°가 되고, 13°로 기록하면 그 자세가 13°가 된다. 한 자세는 기존 SDK 스케일을 사용한 영점 보정이며, 여러 자세는 기존 `fit_joint` 계산으로 기울기와 기준각을 맞춘다. 계산한 관절은 `CALIBRATED_MANUAL / physical_verified=false`로 저장하고 계수·관절·Model·SDK identity를 다시 확인한다. 별도 자세 검증이나 보정 적용 버튼은 없다. 사용자가 보정하지 않은 다른 관절 값은 유지한다.
+그리퍼와 팔 모두 **현재 위치 0° 저장**으로 영점을 잡는다. 현재 각도는 엔코더 이동량으로 계산하며 각 행에서 RAW, 측정 범위, URDF 한계를 확인할 수 있다. **범위 저장** 후 **보정 완료**에서 변경 내용을 검토한다. 실물 장치에 기록하려면 별도의 현장 승인이 필요하다.
 
-**저장**은 선택한 Workspace Precision JSON을 교체하고, **다른 이름으로 저장**은 새 Precision JSON을 만든다. 둘 다 사용 장치 구성에 자동 반영되며, 새 구성이 필요하면 기존 구성에 정확히 연결된 Project Binding도 갱신한다. 기존 파일 bytes는 `calibration/history/<SHA>.json`에 보존한다. Workspace의 devices/calibration 밖 파일·SDK 보정 파일·닫힌 Scene Package를 덮어쓰지 않는다. Scene Package의 기존 Mapping identity를 자동으로 바꾸거나 새 물리 Calibration을 승인하지 않는다.
+보정 결과는 새 버전으로 저장된다. **프로젝트에 적용**으로 프로젝트 연결을 승인한다. 기존에 발행한 Scene 패키지의 매핑은 유지된다. [측정과 승인 절차](data-contracts.md#관절-보정과-영상-검토)에서 범위 저장 조건과 기존 보정본의 처리 방식을 확인할 수 있다.
 
 **자동 Scene 제작:** Scene Prepare → Auto Reconstruction에서 사진의 배치·Camera/렌즈 ID, 실측 Geometry, SAM 설명과 기존 모델 환경 경로를 등록한다. 생성/수정은 Candidate 안에서 수행하고 Current·기존 Export를 유지한다. 일반적인 사용자 흐름에서 Codex가 매번 좌표를 작성하도록 요구하지 않는다. 현재 사용법과 Camera/Depth 공동 보정·PhysX·독립 Backend 선정의 미완료 범위는 [자동 정합 안내](../real2sim_builder/AUTO_SCENE_FITTING.md)를 따른다.
 

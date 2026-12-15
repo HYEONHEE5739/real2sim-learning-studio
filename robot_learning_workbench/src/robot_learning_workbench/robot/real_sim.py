@@ -243,12 +243,13 @@ class RealSimSession:
             if self.control.recording_error and self.control.recording_error not in errors:errors.append(self.control.recording_error)
         try:close_devices({**(self.devices if stopped else{}),**self.cameras})
         except Exception as error:errors.append(str(error))
-        if self.renderer:
-            try:self.renderer.close()
-            except Exception as error:errors.append(str(error))
+        # Pending Pair publications still read PNGs owned by the renderer.
         try:
             close_capture_writer(self.capture_queue, self.writer)
         except Exception as error:errors.append(str(error))
+        if self.renderer:
+            try:self.renderer.close()
+            except Exception as error:errors.append(str(error))
         finish_session(self, errors, 'real_sim_close')
 
 

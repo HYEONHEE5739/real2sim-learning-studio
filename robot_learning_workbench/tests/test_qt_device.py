@@ -507,7 +507,7 @@ def test_precision_fresh_zero_and_p2_share_tab_without_teleop(tmp_path):
     qt('''
 from pathlib import Path
 import sys,yaml,json
-from PyQt6.QtWidgets import QApplication,QMessageBox,QInputDialog
+from PyQt6.QtWidgets import QApplication,QMessageBox
 from robot_learning_workbench.ui.precision_page import PrecisionPage
 app=QApplication([])
 root=Path(sys.argv[1])
@@ -532,7 +532,7 @@ p.client.send=lambda kind,payload:sent.append((kind,payload)) or str(len(sent))
 rows={name:dict(selected=True,current_raw=2000) for name in p.checks}
 def update(identity,active=None):
  p.update_progress({'calibration_prompt':dict(id=identity,role='leader',step='measure',
-                   active=active,rows=rows,text='test',limits_deg=[0.,90.])})
+                   active=active,rows=rows,text='test')})
 update('a')
 assert not p.tabs.isTabEnabled(1) and not p.select_all.isEnabled()
 p.zero['wrist_flex'].click()
@@ -549,10 +549,14 @@ p.save['wrist_flex'].click()
 assert json.loads(sent[-1][1]['response'])=={'action':'save','joint':'wrist_flex'}
 p.received(dict(kind='command_ack',payload=dict(status='rejected',command_id='2',reason='측정 부족')))
 assert '측정 부족' in p.state.text() and not p.finish.isEnabled()
-update('c','gripper')
-QInputDialog.getDouble=lambda *a:(37.25,True)
-p.train.click()
-assert json.loads(sent[-1][1]['response'])==dict(action='train',joint='gripper',degrees=37.25)
+update('c')
+p.zero['gripper'].click()
+assert json.loads(sent[-1][1]['response'])==dict(action='zero',joint='gripper')
+p.received(dict(kind='command_ack',payload=dict(status='completed',command_id='3')))
+rows['gripper'].update(current_rad=.5,zero_raw=2000,min_raw=2000,min_rad=0.,max_raw=2326,max_rad=.5)
+update('d','gripper')
+p.save['gripper'].click()
+assert json.loads(sent[-1][1]['response'])==dict(action='save',joint='gripper')
 p.client.running=False
 p.ended('cancelled')
 assert p.tabs.isTabEnabled(1) and len(calls)==1
@@ -626,6 +630,76 @@ assert len(signals)==1 and signals[0]['configuration_path']=='/devices/new/captu
 assert signals[0]['project']=='/project'
 assert not any(m in sys.modules for m in ('serial','lerobot','torch','mujoco'))
 p.close()
+''',tmp_path)
+
+
+def test_gripper_marker_and_degrees_from_zero_show_urdf(tmp_path):
+    qt('''
+import json, math, sys, yaml
+from pathlib import Path
+from PyQt6.QtWidgets import QApplication
+from robot_learning_workbench.ui.app import Window
+from robot_learning_workbench.ui.jobs import BackendJob
+from robot_learning_workbench.robot.sdk_calibration import JOINTS, _Sweep
+app = QApplication([])
+root = Path(sys.argv[1])
+device = root/'devices'/'example'
+device.mkdir(parents=True)
+model = root/'arm.urdf'
+limits = [(-115,115),(-105,105),(-105,95),(-100,100),(-160,160),(-10,100)]
+model.write_text('<robot>' + ''.join(
+ f'<joint name="{n}"><parent link="a"/><child link="b"/><origin/><axis xyz="0 0 1"/>'
+ f'<limit lower="{math.radians(lo)}" upper="{math.radians(hi)}"/></joint>'
+ for n,(lo,hi) in zip(JOINTS, limits)) + '</robot>')
+cfg = device/'capture.yaml'
+(device/'sdk.json').write_text('{}')
+(device/'follower.json').write_text(json.dumps(dict(role='follower',calibration_path=str(device/'sdk.json'),
+    sdk=dict(id='sdk',calibration_dir=str(device)))))
+(device/'cameras.json').write_text(json.dumps(dict(cameras={n:dict(index_or_path=n) for n in ('side','wrist')})))
+cfg.write_text(yaml.safe_dump(dict(stage='scene_capture',execution=dict(device_source='hardware'),
+    inputs=dict(device_profile='follower.json',camera_config='cameras.json',robot_model='../../arm.urdf'))))
+BackendJob.start = lambda *a, **k: None
+w = Window(sys.executable,root/'modules',root)
+p = w.sessions['precision']
+w.tabs.setCurrentWidget(p)
+w.resize(1320,900)
+w.show()
+app.processEvents()
+p.client.handle = dict(run_id='test')
+p.client.running = True
+p.inspect('gripper')
+sweep = _Sweep(2021, 0, 4096, None)
+for i,raw in enumerate((2021,2025,2500,2008)):
+ if i:
+  sweep.observe(raw,i)
+ rows = {n:dict(selected=True,current_raw=2000) for n in JOINTS}
+ rows['gripper'] = dict(sweep.row(raw),selected=True,saved=False,incomplete=sweep.incomplete(gripper=True))
+ p.update_progress(dict(calibration_prompt=dict(id=str(i),step='measure',role='follower',
+     text='그리퍼 영점 확정',active='gripper',rows=rows)))
+ app.processEvents()
+ assert p.values['gripper']['zero'].text() == '2021'
+ expected = f'{(raw-2021)*360/4095:+.1f}°' if i else '0.0°'
+ assert expected in p.detail_values['current'].text() and expected in p.values['gripper']['current'].text()
+ assert p.save['gripper'].isEnabled() == (i>=3)
+ assert '측정 중' in p.states['gripper'].text()
+ for gauge in (p.gauges['gripper'],p.gauge):
+  image = gauge.grab().toImage()
+  x = image.width()/2 + (image.width()/2 - (22 if gauge.detailed else 8))*(raw-2021)/2048
+  assert image.pixelColor(round(x),image.height()//2).name() == '#ffffff', raw
+ if raw == 2008:
+  assert w.grab().save(str(root/'gripper-degrees.png'))
+assert not hasattr(p,'train') and not hasattr(p,'validation')
+assert '+42.1°' in p.detail_values['max'].text() and '-1.1°' in p.detail_values['min'].text()
+for name,(lo,hi) in zip(JOINTS,limits):
+ label = p.urdf_labels[name]
+ assert label.isVisible() and f'{lo}°' in label.text() and f'{hi}°' in label.text()
+ assert label.width() >= label.sizeHint().width()
+assert not p.tabs.widget(0).horizontalScrollBar().maximum()
+assert not p.tabs.widget(0).verticalScrollBar().maximum()
+p.client.running = False
+p.configuration.setCurrentIndex(-1)
+assert all('°' not in label.text() for label in p.urdf_labels.values())
+w.close()
 ''',tmp_path)
 
 
