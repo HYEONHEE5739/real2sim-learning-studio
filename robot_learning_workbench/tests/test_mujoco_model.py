@@ -40,7 +40,6 @@ from robot_learning_workbench.robot.calibration import (
     EffectiveJointCalibration,
     GravityTorques,
     JOINTS,
-    native_from_raw,
     PrecisionMapper,
 )
 from robot_learning_workbench.robot.capture import snapshot_state
@@ -152,9 +151,9 @@ def test_agent_export_opens_real_sim_source_and_real_eval(tmp_path, monkeypatch,
     stamp=1_000_000_000
     motors={n:entry['motor'] for n,entry in follower.profile['joints'].items()}
     raw={n:round(follower.profile['joints'][n]['anchor_raw']) for n in JOINTS}
-    real={n:native_from_raw(raw[n],motors[n]) for n in JOINTS}
+    real=follower.raw_to_observation(raw)
     interval={'start':{'monotonic_ns':stamp-1},'end':{'monotonic_ns':stamp}}
-    history=[dict(timestamp_ns=stamp-i*100_000_000,native=real,raw=raw,feedback_interval=interval)
+    history=[dict(timestamp_ns=stamp-i*100_000_000,q_measured=list(real.values()),raw=raw,feedback_interval=interval)
              for i in range(6,-1,-1)]
     packets={name:dict(sequence=1,read_start={'monotonic_ns':stamp-20_000_000},
                        read_end={'monotonic_ns':stamp-1_000_000}) for name in ('side','wrist')}
@@ -629,6 +628,7 @@ def test_device_correction_only_toggles_sim_and_preserves_saved_raw_q(tmp_path):
         frame = session.renderer.last_live
         measured = frame['measured_q_rad']
         assert frame['sync_mode']=='effective_joint'
+        np.testing.assert_allclose(frame['effective_joint_rad'], np.array(measured)+[.03,.02,0.,0.,0.,0.], atol=1e-10)
         assert frame['applied_sim_joint_rad']!=measured
         session.dispatch([{'kind':'session_snapshot','command_id':'corrected','payload':{}},
                           {'kind':'sim_joint_correction','command_id':'off','payload':{'enabled':False}}])
@@ -2135,7 +2135,7 @@ def test_p2_video_manual_session_to_checked_publication(tmp_path,monkeypatch,nat
     from robot_learning_workbench.scene_preparation import resolve_registered_pose
     from robot_learning_workbench.robot import p2_video as video, pose_render
     from robot_learning_workbench.ui.session_operations import execute
-    from scene_contract.so101 import JOINTS, PrecisionMapper, native_from_raw
+    from scene_contract.so101 import JOINTS, PrecisionMapper
     from scene_contract.calibration_set import read_set
     from test_calibration_contract import measured_pair
 
@@ -2171,10 +2171,10 @@ def test_p2_video_manual_session_to_checked_publication(tmp_path,monkeypatch,nat
         raw = dict.fromkeys(JOINTS,2047)
         raw[JOINTS[0]] += 16*state['frame']
         follower.last_raw = raw
-        native = {j:native_from_raw(raw[j],specs[j]) for j in JOINTS}
-        state['q'] = mapper.calibrated_to_observation(native,raw)[JOINTS[0]]
+        measured = mapper.raw_to_observation(raw)
+        state['q'] = measured[JOINTS[0]]
         stamp = dict(monotonic_ns=time.monotonic_ns())
-        return native, dict(start=stamp,end=stamp)
+        return measured, dict(start=stamp,end=stamp)
     follower.read = read_follower
     def frame(position):
         img = np.zeros((480,640,3),np.uint8)

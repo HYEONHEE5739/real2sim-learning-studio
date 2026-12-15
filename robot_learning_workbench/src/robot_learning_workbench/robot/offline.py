@@ -35,7 +35,7 @@ def sdk_configuration(spec):
         cls=SO101FollowerConfig
     else:raise ValueError('Explicit leader/follower role required')
     cfg=cls(**dict(spec['sdk']))
-    if not cfg.use_degrees:raise ValueError('Precision mapping requires degree-native SDK config')
+    if not cfg.use_degrees:raise ValueError('SO101 motor declarations require use_degrees=True')
     if role=='follower' and (cfg.cameras or cfg.max_relative_target is not None or not cfg.disable_torque_on_disconnect):raise ValueError('Explicit camera ownership, no SDK target limiter, release-on-disconnect required')
     return cfg
 
@@ -64,31 +64,17 @@ def capture_binding(manifest,scene,calibration_id):
 
 
 def _encoding_follower(profile: dict, config: 'SO101FollowerConfig', calibration_path: Path) -> 'Follower':
-    """Tables for official SDK normalization; no serial constructor or IO handles."""
-    import hashlib,json
+    """Verify pinned motor declarations without a serial constructor or IO handles."""
+    import hashlib
     from types import SimpleNamespace
-    from lerobot.motors import Motor,MotorCalibration,MotorNormMode
-    from lerobot.motors.motors_bus import MotorsBus
-    from lerobot.motors.feetech.feetech import FeetechMotorsBus
-    from .devices import Follower
+    from .devices import Follower, offline_motor_tables
     raw=calibration_path.read_bytes()
     identity={**profile['identity'], 'port':str(Path(config.port).resolve())}
     profile={**profile, 'identity':identity}
     if hashlib.sha256(raw).hexdigest()!=identity['calibration_sha256']:raise ValueError('Motor calibration file identity changed')
-    motors={n:Motor(i+1,'sts3215',MotorNormMode.RANGE_0_100 if n=='gripper' else MotorNormMode.DEGREES) for i,n in enumerate(JOINTS)}
-    data=json.loads(raw)
-    if set(data)!=set(JOINTS):raise ValueError('Six SDK motor calibration records required')
-    for n,c in data.items():
-        if set(c)!={'id','drive_mode','homing_offset','range_min','range_max'} or any(type(v)is not int for v in c.values()):raise ValueError('Invalid integer SDK calibration')
-        if c['id']!=motors[n].id or c['drive_mode'] not in (0,1) or not 0<=c['range_min']<c['range_max']<4096:raise ValueError('Invalid SDK motor ID/range')
-    # Unlike Feetech.__init__, the official base initializer only builds tables.
-    bus=object.__new__(FeetechMotorsBus)
-    MotorsBus.__init__(bus,config.port,motors,{n:MotorCalibration(**c) for n,c in data.items()})
+    bus = offline_motor_tables(config.port, raw)
     follower=Follower(SimpleNamespace(id=config.id,bus=bus),profile=profile,identity=identity,calibration_path=calibration_path,model_hash=profile['urdf_sha256'])
     follower._check_identity(hardware=False)
-    low=bus._normalize({c.id:c.range_min for c in bus.calibration.values()})
-    high=bus._normalize({c.id:c.range_max for c in bus.calibration.values()})
-    follower.limits={n:sorted((low[m.id],high[m.id])) for n,m in motors.items()}
     return follower
 
 
@@ -221,7 +207,7 @@ def run(plan,*,events,commands):
                 if profile is None or not mapping_coordinates_equal(mapper.metadata(), PrecisionMapper(profile).metadata()):
                     raise ValueError('Selected Calibration and Scene command binding identity/model differ')
                 if 'motor_calibration' not in plan.resolved_inputs:
-                    report.update(status='PARTIAL',command_binding='device_profile.calibration_path missing; SDK encoding not verified')
+                    report.update(status='PARTIAL',command_binding='device_profile.calibration_path missing; RAW encoding not verified')
                 else:
                     from .control import encode_model_target
                     from .devices import DeviceError
@@ -230,12 +216,12 @@ def run(plan,*,events,commands):
                     if len(models)!=1 or file_sha256(models[0])!=mapper.profile['urdf_sha256']:raise ValueError('Command Calibration execution URDF identity differs')
                     try:
                         follower=_encoding_follower(profile,cfg,Path(plan.resolved_inputs['motor_calibration']['path']))
-                        _,native,checked=encode_model_target(real_target,follower=follower,model_bounds={n:s['limits'] for n,s in joint_specs(models[0]).items()})
+                        _,raw_goal,checked=encode_model_target(real_target,follower=follower,model_bounds={n:s['limits'] for n,s in joint_specs(models[0]).items()})
                     except (ValueError,DeviceError) as error:
                         recording.add(observation_row, images)
                         _reject_command(plan,report,error,recording,policy_record=record)
                         raise
-                    report['policy'].update(native_target=native,sdk_goal_raw=follower.last_encoded_goal_raw,command_preflight=checked)
+                    report['policy'].update(sdk_goal_raw={follower.bus.motors[n].id:raw_goal[n] for n in JOINTS},command_preflight=checked)
                     report['command_binding']='encoding verified offline; no hardware safety approval or command send'
             recording.add(observation_row, images)
     if plan.stage=='precision_calibration' and 'joint_reviews' not in report:raise ValueError('Explicit preserved calibration_profile required')

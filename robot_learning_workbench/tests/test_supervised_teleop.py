@@ -15,7 +15,6 @@ from robot_learning_workbench.robot.calibration import (
     joint_angle,
     JOINTS,
     PrecisionMapper,
-    raw_from_native,
 )
 from robot_learning_workbench.robot.devices import DeviceError
 from robot_learning_workbench.robot.real_sim import RealSimSession
@@ -152,7 +151,7 @@ def test_single_encoder_count_jitter_keeps_explicit_approval_usable(tmp_path,mon
         follower.bus.present['shoulder_pan']+=1
         c.start(command_id='start')
         assert c.active
-        assert 'send'not in trace,'Starting must not issue an unrequested Leader target'
+        assert trace.count('write_Goal_Position')==1,'Starting must not issue an unrequested Leader target'
     finally:c.stop();leader.close();follower.close()
 
 def test_powered_tracking_gap_does_not_block_read_only_proposal(tmp_path,monkeypatch):
@@ -170,7 +169,7 @@ def test_started_leader_motion_reaches_follower_and_native_sim_then_four_image_c
     import time,numpy as np
     from robot_learning_workbench.robot.real_sim import RealSimSession
     from robot_learning_workbench.robot.session_devices import construct
-    from robot_learning_workbench.robot.calibration import JOINTS,raw_from_native
+    from robot_learning_workbench.robot.calibration import JOINTS
     path,project,data,config=configured_scene(tmp_path)
     for name in('leader_device_profile','leader_calibration_profile'):data['inputs'][name]=config['inputs'][name]
     data['execution'] = dict(config['execution'], device_effective_enabled=corrected)
@@ -187,8 +186,7 @@ def test_started_leader_motion_reaches_follower_and_native_sim_then_four_image_c
         assert not s.teleoperation.active
         s.dispatch([{'kind':'teleop_start','command_id':'start','payload':{}}, ui_heartbeat()]);assert s.teleoperation.active
         q=dict(zip(JOINTS,s.history[-1]['q_measured']));q['shoulder_pan']+=.03
-        leader=devices['leader'];native=leader.precision_mapper.urdf_to_calibrated(q)
-        changed={n:round(raw_from_native(native[n],leader.motor_specs[n]))for n in JOINTS};read=leader.bus.sync_read
+        leader=devices['leader'];changed=leader.precision_mapper.urdf_to_raw(q);read=leader.bus.sync_read
         leader.bus.sync_read=lambda name,**kwargs:dict(changed)if name=='Present_Position'else read(name,**kwargs)
         until(lambda:abs(s.renderer.last_live['measured_q_rad'][0]-q['shoulder_pan'])<.005)
         assert abs(s.history[-1]['q_measured'][0]-q['shoulder_pan'])<.005
@@ -242,13 +240,13 @@ def test_capture_can_start_and_follow_leader(tmp_path):
     from test_calibration_contract import OLD
     from robot_learning_workbench.robot.session_devices import construct
     from robot_learning_workbench.robot.session import HardwareSession
-    from robot_learning_workbench.robot.calibration import JOINTS,raw_from_native
+    from robot_learning_workbench.robot.calibration import JOINTS
     path,_,data=session_recipe(tmp_path);data['inputs']['source_robot_model']=str(OLD);data['execution']={'device_source':'memory'};path.write_text(yaml.safe_dump(data))
     plan=prepare_recipe(read_recipe(path));devices,cameras,bounds=construct(plan);s=HardwareSession(plan,devices,cameras,bounds,events=lambda e:None)
     try:
         s.connect();s.dispatch([ui_heartbeat(), {'kind':'teleop_start','command_id':'start','payload':{}}]);assert s.teleoperation.active
         s.read_observation();before=s.history[-1]['q_measured'][0];target=dict(zip(JOINTS,s.history[-1]['q_measured']));target['shoulder_pan']+=.03
-        l=devices['leader'];native=l.precision_mapper.urdf_to_calibrated(target);raw={n:round(raw_from_native(native[n],l.motor_specs[n]))for n in JOINTS};read=l.bus.sync_read
+        l=devices['leader'];raw=l.precision_mapper.urdf_to_raw(target);read=l.bus.sync_read
         l.bus.sync_read=lambda name,**kw:raw.copy()if name=='Present_Position'else read(name,**kw)
         deadline=time.monotonic()+1
         while abs(s.history[-1]['q_measured'][0]-before)<=.02:
@@ -273,11 +271,11 @@ def test_teleop_saturates_only_within_approved_motor_model_intersection(tmp_path
     f,sdk,trace=make(tmp_path);f.connect();_,leader=bound('leader')
     limits={n:e['limits'] for n,e in f.profile['joints'].items()}
     requested={n:sum(pair)/2 for n,pair in leader.command_limits(limits).items()}
-    native=leader.urdf_to_calibrated(requested)
+    measured=leader.raw_to_observation(leader.urdf_to_raw(requested))
     engine=np.array([limits[n] for n in JOINTS]);engine[3,1]=requested['wrist_flex']-.1
-    q,goal,info=command_target(native,leader_mapper=leader,follower=f,model_bounds=limits,engine_bounds=engine)
+    q,goal,info=command_target(measured,leader_mapper=leader,follower=f,model_bounds=limits,engine_bounds=engine)
     assert info['saturation']['saturation_mask'][3] and q[3]<=engine[3,1]
-    assert 'send' not in trace and not info['hardware_measured']
+    assert 'write_Goal_Position' not in trace and not info['hardware_measured']
 
 
 # Supervised session
@@ -285,9 +283,8 @@ def test_teleop_saturates_only_within_approved_motor_model_intersection(tmp_path
 def devices(tmp_path):
     leader,ls,lt=make(tmp_path,'leader');follower,fs,ft=make(tmp_path,'follower')
     leader.read_only=True;follower.read_only=True;leader.connect();follower.connect()
-    q=follower.precision_mapper.calibrated_to_urdf(follower.read()[0])
-    native=leader.precision_mapper.urdf_to_calibrated(q)
-    ls.bus.present={n:round(raw_from_native(native[n],leader.motor_specs[n]))for n in JOINTS}
+    q,_=follower.read()
+    ls.bus.present=leader.precision_mapper.urdf_to_raw(q)
     registers={'Torque_Enable':dict.fromkeys(JOINTS,0),'Operating_Mode':dict.fromkeys(JOINTS,0)}
     read=fs.bus.sync_read;write=fs.bus.sync_write
     fs.bus.sync_read=lambda name,**kw:dict(registers[name])if name in registers else read(name,**kw)
@@ -440,12 +437,9 @@ def test_heartbeat_expiry_during_activation_blocks_next_write(supervised_worker,
 
 
 def move_leader_pan(leader, delta_rad):
-    native, _ = leader.read()
-    q = leader.precision_mapper.calibrated_to_urdf(native)
+    q, _ = leader.read()
     q['shoulder_pan'] += delta_rad
-    new_native = leader.precision_mapper.urdf_to_calibrated(q)
-    leader.bus.present['shoulder_pan'] = round(
-        raw_from_native(new_native['shoulder_pan'], leader.motor_specs['shoulder_pan']))
+    leader.bus.present['shoulder_pan'] = leader.precision_mapper.urdf_to_raw(q)['shoulder_pan']
 
 def test_start_rejects_large_leader_follower_gap_before_any_write(tmp_path):
     control, leader, follower, leader_trace, follower_trace, _ = supervised_session_controller(tmp_path)
@@ -465,7 +459,8 @@ def test_tick_limiter_caps_encoded_goals_from_feedback_and_previous_goal(tmp_pat
         control.start(command_id='start')
         move_leader_pan(leader, .45)
         first = control.tick()
-        assert trace.count('send') == 1
+        assert trace.count('write_Goal_Position') == 2  # activation hold + one new request
+        assert follower.bus.goal == {n:first['sdk_goal_raw'][follower.bus.motors[n].id] for n in JOINTS}
         assert first['requested_model_rad']['shoulder_pan'] - first['measured_model_rad'][0] > .40
         for name, measured, applied in zip(JOINTS, first['measured_model_rad'], first['applied_model_rad']):
             motor_id = follower.bus.motors[name].id
@@ -499,6 +494,7 @@ def test_teleoperation_requires_reviewed_precision_on_all_axes_before_actuation(
         device.profile = profile
         device.precision_mapper = PrecisionMapper(profile)
         device._mapping_hash = device.precision_mapper.metadata()['sha256']
+        device._bound_profile = copy.deepcopy(profile)  # Simulate connection with this partial profile.
         assert len(control.feedback()[2]) == 6
         with pytest.raises(Exception, match='reviewed references for all six joints'):
             control.start(command_id='start')
@@ -519,7 +515,7 @@ def test_observing_does_not_activate_and_start_command_is_one_use(tmp_path):
         with pytest.raises(Exception,match='consumed|active'):c.start(command_id='start')
         assert ft.count('write_Torque_Enable')==1 and 'configure'not in ft
         row=c.tick();assert len(row['measured_model_rad'])==6 and len(row['applied_model_rad'])==6
-        before=len(ft);c.stop();f.close();assert 'send'not in ft[before:]and 'disable'not in ft
+        before=len(ft);c.stop();f.close();assert ft[before:].count('write_Goal_Position') == 1 and 'disable'not in ft
     finally:l.close();f.close()
 
 @pytest.mark.parametrize('fault',['mode','missing_start','heartbeat','send'])
@@ -538,9 +534,9 @@ def test_unsafe_start_stale_session_or_unknown_send_blocks_further_commands(tmp_
                 else:f.bus.fault='send';c.last_raw_goal={}
                 with pytest.raises(Exception):c.tick()
                 assert not c.active
-                sends=ft.count('send')
+                sends=ft.count('write_Goal_Position')
                 with pytest.raises(Exception):c.tick()
-                assert ft.count('send')==sends
+                assert ft.count('write_Goal_Position')==sends
     finally:l.close();f.close()
 
 def test_changed_identity_or_mapping_cannot_start_motion(tmp_path):
@@ -554,21 +550,114 @@ def test_changed_identity_or_mapping_cannot_start_motion(tmp_path):
 def test_delayed_sdk_send_blocks_subsequent_goals_even_after_fresh_heartbeat(tmp_path,monkeypatch):
     c,l,f,lt,ft,_=supervised_session_controller(tmp_path)
     try:
-        c.start(command_id='start');c.last_raw_goal={};real=f.device.send_action
-        def slow(packet):time.sleep(.21);return real(packet)
-        monkeypatch.setattr(f.device,'send_action',slow)
+        c.start(command_id='start');c.last_raw_goal={};real=f.bus.sync_write
+        def slow(name, packet, **kwargs):
+            if name=='Goal_Position' and c.active:
+                time.sleep(.21)
+            return real(name, packet, **kwargs)
+        monkeypatch.setattr(f.bus,'sync_write',slow)
         with pytest.raises(Exception,match='deadline|delay'):c.tick()
         assert not c.active
         assert c.last_attempt['effect']=='unknown'and c.last_attempt['command_sent']=='unknown'and len(c.last_attempt['target_payload_rad'])==6
         c.heartbeat(time.monotonic_ns())
         with pytest.raises(Exception,match='start command'):c.tick()
-        assert ft.count('send')==1
+        assert ft.count('write_Goal_Position')==3  # activation, late command, stop hold
     finally:l.close();f.close()
+
+def test_fresh_studio_pair_drives_memory_bus_without_native_conversion(tmp_path, monkeypatch):
+    from scene_contract import so101
+    from scene_contract.calibration_set import read_set
+    from real2sim_builder.files import read
+    from test_calibration_contract import measured_pair
+    from robot_learning_workbench.robot.session_devices import device
+    from robot_learning_workbench.robot.supervised import Teleoperation
+
+    cfg = measured_pair(tmp_path/'workspace', monkeypatch)
+    def forbidden(*args, **kwargs):
+        pytest.fail('Fresh sweep must not decode or encode SDK coordinates')
+    monkeypatch.setattr(so101, 'native_from_raw', forbidden)
+    monkeypatch.setattr(so101, 'raw_from_native', forbidden)
+    pair = read_set(cfg)['roles']
+    devices = {}
+    for role, key in [('leader', 'leader_device_profile'), ('follower', 'device_profile')]:
+        path = cfg.parent/read(cfg)['inputs'][key]
+        spec = read(path)
+        spec['calibration_path'] = str((path.parent/spec['calibration_path']).resolve())
+        q = dict.fromkeys(JOINTS, 0.)
+        if role == 'leader':
+            q['gripper'] = 10 * so101.encoder_rad_per_count(4096)
+        devices[role] = device(spec, pair[role]['profile'], True, q, memory_port=tmp_path/role)
+    leader, follower = devices['leader'], devices['follower']
+    writes = []
+    write = follower.bus.sync_write
+    def track(name, packet, **options):
+        assert options == dict(normalize=False, num_retry=0)
+        if name == 'Goal_Position':
+            writes.append(dict(packet))
+        write(name, packet, **options)
+    follower.bus.sync_write = track
+    bounds = {name: entry['limits'] for name, entry in follower.profile['joints'].items()}
+    control = Teleoperation(leader, follower, model_bounds=bounds, session_id='fresh')
+    try:
+        leader.connect()
+        follower.connect()
+        control.feedback()
+        assert not writes
+        control.heartbeat(time.monotonic_ns())
+        control.start(command_id='start')
+        assert control.tick()['command_sent']
+        assert control.tick()['duplicate_suppressed']
+        assert writes == [dict.fromkeys(JOINTS, 2047), dict(dict.fromkeys(JOINTS, 2047), gripper=2057)]
+    finally:
+        leader.close()
+        follower.close()
+
+
+def test_teleop_gripper_matches_angle_across_different_zeros_and_travels(tmp_path):
+    control, leader, follower, lt, ft, _ = supervised_session_controller(tmp_path)
+    try:
+        left, right = [device.profile['joints']['gripper'] for device in (leader, follower)]
+        assert left['anchor_raw'] != right['anchor_raw']
+        assert len({c['range_max'] - c['range_min'] for c in
+                    (left['motor']['calibration'], right['motor']['calibration'])}) == 2
+        control.feedback()
+        assert not any(op.startswith('write_') for op in lt + ft)
+        control.start(command_id='start')
+        leader.bus.present['gripper'] += 10
+        requested = joint_angle(left, leader.bus.present['gripper'])
+        row = control.tick()
+        expected = follower.precision_mapper.joint_goal_raw('gripper', requested)
+        assert row['requested_model_rad']['gripper'] == requested
+        assert row['applied_model_rad'][-1] == pytest.approx(requested, abs=abs(right['rad_per_count'])/2)
+        assert expected == row['sdk_goal_raw'][6] == follower.bus.goal['gripper']
+        assert expected != leader.bus.present['gripper']
+        assert row['command_sent'] and control.tick()['duplicate_suppressed']
+        assert ft.count('write_Goal_Position') == 2  # initial hold and one new target
+    finally:
+        leader.close()
+        follower.close()
+
+
+@pytest.mark.parametrize('register', ['Operating_Mode', 'Torque_Enable'])
+def test_changed_position_mode_or_power_blocks_new_goal(tmp_path, register):
+    control, leader, follower, _, trace, registers = supervised_session_controller(tmp_path)
+    try:
+        control.start(command_id='start')
+        leader.bus.present['gripper'] += 10
+        registers[register]['gripper'] ^= 1
+        with pytest.raises(DeviceError, match='position mode/torque changed'):
+            control.tick()
+        assert not control.last_attempt['command_sent']
+        assert follower.bus.goal['gripper'] == follower.bus.present['gripper']
+    finally:
+        leader.close()
+        follower.close()
+
 
 def test_initial_unchanged_sdk_target_is_suppressed(tmp_path):
     c,l,f,lt,ft,_=supervised_session_controller(tmp_path)
     try:
-        c.start(command_id='start');r=c.tick();assert r['duplicate_suppressed']and not r['command_sent']and 'send'not in ft
+        c.start(command_id='start');r=c.tick();assert r['duplicate_suppressed']and not r['command_sent'] and ft.count('write_Goal_Position')==1
     finally:l.close();f.close()
 
 def test_slow_torque_activation_never_proceeds_to_goal_commands(tmp_path,monkeypatch):
@@ -581,7 +670,7 @@ def test_slow_torque_activation_never_proceeds_to_goal_commands(tmp_path,monkeyp
             return result
         monkeypatch.setattr(f.bus,'sync_write',delayed)
         with pytest.raises(Exception,match='deadline'):c.start(command_id='start')
-        assert not c.active and 'send'not in ft
+        assert not c.active and ft.count('write_Goal_Position') == 2
     finally:l.close();f.close()
 
 def test_initial_feedback_outside_command_range_stays_observation(tmp_path,monkeypatch):
@@ -605,10 +694,10 @@ def test_stale_feedback_reports_each_age_before_send(tmp_path, monkeypatch):
             interval['end']['monotonic_ns'] -= 120_000_000
             return sample, interval, q
         monkeypatch.setattr(control, 'feedback', delayed_feedback)
-        sends = trace.count('send')
+        sends = trace.count('write_Goal_Position')
         with pytest.raises(Exception, match=r'Stale feedback/Leader command .*Follower .*Leader .*100 ms'):
             control.tick()
-        assert not control.active and trace.count('send') == sends
+        assert not control.active and trace.count('write_Goal_Position') == sends+1  # stop hold only
     finally:
         leader.close()
         follower.close()
@@ -716,14 +805,10 @@ def test_stop_keeps_out_of_range_feedback_and_preexisting_torque(tmp_path):
 
 def policy_measure(follower, pan_rad=None):
     if pan_rad is not None:
-        native, _ = follower.read()
-        q = follower.precision_mapper.calibrated_to_urdf(native)
+        q, _ = follower.read()
         q['shoulder_pan'] = pan_rad
-        native = follower.precision_mapper.urdf_to_calibrated(q)
-        follower.bus.present['shoulder_pan'] = round(
-            raw_from_native(native['shoulder_pan'], follower.motor_specs['shoulder_pan']))
-    native, _ = follower.read()
-    q = follower.precision_mapper.calibrated_to_observation(native, raw=follower.last_raw)
+        follower.bus.present['shoulder_pan'] = follower.precision_mapper.urdf_to_raw(q)['shoulder_pan']
+    q, _ = follower.read()
     return np.array([q[name] for name in JOINTS])
 
 def test_policy_slew_quantization_with_lag_and_reversal(tmp_path, monkeypatch):
@@ -773,6 +858,24 @@ def test_policy_slew_quantization_with_lag_and_reversal(tmp_path, monkeypatch):
         leader.close()
         follower.close()
 
+@pytest.mark.parametrize('bad', [4., float('nan'), float('inf')])
+def test_invalid_physical_policy_goal_never_activates(tmp_path, bad):
+    from robot_learning_workbench.robot.supervised import PolicyActuation
+    leader, follower, _, trace, _ = devices(tmp_path)
+    try:
+        limits = {name: entry['limits'] for name, entry in follower.profile['joints'].items()}
+        policy = PolicyActuation(follower, limits, .5 / 30)
+        measured = policy_measure(follower)
+        target = measured.copy()
+        target[-1] = bad
+        with pytest.raises(ValueError, match='policy target'):
+            policy.send(target, measured, lambda: None)
+        assert not any(op.startswith('write_') for op in trace)
+    finally:
+        leader.close()
+        follower.close()
+
+
 def test_policy_rejects_feedback_beyond_the_tracking_limit(tmp_path):
     from robot_learning_workbench.robot.supervised import PolicyActuation
 
@@ -810,7 +913,7 @@ def test_stationary_leader_preserves_goal_with_gravity_sag(tmp_path, already_pow
             assert initial[0] - measured[0] == pytest.approx(.06, abs=.002)
             np.testing.assert_array_equal(row['applied_model_rad'], initial)
             assert row['duplicate_suppressed']
-        assert 'send' not in trace
+        assert trace.count('write_Goal_Position') == 1
     finally:
         leader.close()
         follower.close()
@@ -823,7 +926,7 @@ def test_excessive_teleop_tracking_error_explains_stop_before_send(tmp_path):
         with pytest.raises(DeviceError, match=r'(?i)tracking.*0\.15') as failure:
             control.tick()
         assert failure.value.effect == 'not_applied'
-        assert not control.active and 'send' not in trace
+        assert not control.active and trace.count('write_Goal_Position') == 2
     finally:
         leader.close()
         follower.close()
@@ -864,7 +967,7 @@ def test_thread_start_failure_immediately_ends_serial_authority(tmp_path, monkey
         assert not control.active
         assert follower.supervised_stop['state'] == 'held'
         assert loop.stop() == follower.supervised_stop
-        assert 'send' not in trace
+        assert trace.count('write_Goal_Position') == 2
     finally:
         leader.close()
         follower.close()
@@ -919,12 +1022,12 @@ def test_capture_observation_delay_does_not_suspend_approved_leader_control(tmp_
     path,_,data=session_recipe(tmp_path);data['inputs']['source_robot_model']=str(OLD);path.write_text(yaml.safe_dump(data));plan=prepare_recipe(read_recipe(path));devices,cameras,bounds=construct(plan);s=HardwareSession(plan,devices,cameras,bounds,events=lambda e:None)
     try:
         s.connect();s.dispatch([ui_heartbeat(), {'kind':'teleop_start','command_id':'start','payload':{}}]);assert s.teleoperation.active
-        follower=devices['follower'];native,_=follower.read();before=follower.precision_mapper.calibrated_to_urdf(native);target=before.copy();target['shoulder_pan']+=.03
-        leader=devices['leader'];native=leader.precision_mapper.urdf_to_calibrated(target);raw={n:round(raw_from_native(native[n],leader.motor_specs[n]))for n in JOINTS};read=leader.bus.sync_read
+        follower=devices['follower'];before,_=follower.read();target=before.copy();target['shoulder_pan']+=.03
+        leader=devices['leader'];raw=leader.precision_mapper.urdf_to_raw(target);read=leader.bus.sync_read
         leader.bus.sync_read=lambda name,**kw:raw.copy()if name=='Present_Position'else read(name,**kw)
         # No Session.observe calls while Camera/Pair/preview publication is busy.
         time.sleep(.28)
-        measured,_=follower.read();after=follower.precision_mapper.calibrated_to_urdf(measured)
+        after,_=follower.read()
         assert after['shoulder_pan']-before['shoulder_pan']>.02,'Leader control stalled behind the observation loop'
         assert s.teleoperation.active and s.teleoperation.sequence>=3
         s.command({'kind':'teleop_stop','command_id':'stop','payload':{}});count=s.teleoperation.sequence;time.sleep(.08);assert s.teleoperation.sequence==count
@@ -942,7 +1045,7 @@ def test_stop_during_leader_read_blocks_goal_before_transmission(tmp_path):
     try:
         loop.start('start');assert entered.wait(1)
         loop.stopped.set();release.set();loop.stop()
-        assert not c.active and 'send'not in trace
+        assert not c.active and trace.count('write_Goal_Position') == 2
     finally:release.set();loop.stop();l.close();f.close()
 
 def test_undrained_command_record_queue_stops_without_silent_loss(tmp_path):
@@ -954,7 +1057,7 @@ def test_undrained_command_record_queue_stops_without_silent_loss(tmp_path):
         deadline=time.monotonic()+1
         while loop.thread.is_alive():time.sleep(.01);assert time.monotonic()<deadline
         from types import SimpleNamespace
-        rows=[];error=loop.record_to(SimpleNamespace(append=rows.append));assert len(rows)==300 and 'queue full'in error and not c.active and 'send'not in trace
+        rows=[];error=loop.record_to(SimpleNamespace(append=rows.append));assert len(rows)==300 and 'queue full'in error and not c.active and trace.count('write_Goal_Position') == 2
     finally:loop.stop();l.close();f.close()
 
 def test_capture_control_record_failure_during_close_still_closes_all_owned_resources(tmp_path):
@@ -1085,7 +1188,7 @@ def test_goal_guard_detects_same_size_calibration_edit_with_preserved_mtime(tmp_
         os.utime(path, ns=(start.st_atime_ns, start.st_mtime_ns))
         with pytest.raises(DeviceError, match='Motor calibration file identity changed'):
             control.tick()
-        assert not control.active and 'send' not in trace
+        assert not control.active and trace.count('write_Goal_Position') == 2
     finally:
         control.stop()
         leader.close()
@@ -1112,7 +1215,7 @@ def test_fake_full_axis_loop_records_requested_applied_and_measured_separately(t
     rows,cancelled=teleoperation.collect(leader,follower,model_bounds=bounds,frames=3,commands=lambda:())
     assert not cancelled
     assert len(rows)==3 and all(len(row['applied_model_rad'])==6 for row in rows)
-    assert ft.count('send')==3 and all(row['hardware_verified'] is False for row in rows)
+    assert ft.count('write_Goal_Position')==4 and all(row['hardware_verified'] is False for row in rows)
     assert all(row['pre_measured_model_rad'] is not row['applied_model_rad']for row in rows)
     assert lt[-1]=='port_close'and ft[-1]=='port_close'
 
@@ -1173,7 +1276,7 @@ def test_full_fake_policy_loop_preserves_action_queue_reset_and_applied_readback
     from robot_learning_workbench.robot.calibration import JOINTS
     rows,cancelled=teleoperation.collect_policy(p,lambda b:b,lambda a:a,follower=f,contract={'joint_order':JOINTS},model_bounds=bounds,images=rgb,frames=3,commands=lambda:())
     assert calls==['reset','select','select','select','reset'] and not cancelled
-    assert len(rows)==3 and trace.count('send')==3
+    assert len(rows)==3 and trace.count('write_Goal_Position')==4
     assert all(row['hardware_verified'] is False and len(row['applied_model_rad'])==6 for row in rows)
 
 # Names used by fixtures imported from the original sections.
@@ -1192,11 +1295,11 @@ def test_fresh_tick_replaces_one_stale_sample_before_write(tmp_path, monkeypatch
             sample, interval, q = read()
             if not calls:
                 interval['end']['monotonic_ns'] -= 120_000_000
-            calls.append(trace.count('send'))
+            calls.append(trace.count('write_Goal_Position'))
             return sample, interval, q
         monkeypatch.setattr(control, 'feedback', delayed_once)
         control.tick()
-        assert calls == [0, 0] and trace.count('send') == 1
+        assert calls == [1, 1] and trace.count('write_Goal_Position') == 2
         assert control.last_attempt['retried'] and control.active
     finally:
         control.stop()
@@ -1216,7 +1319,7 @@ def test_view_loss_stops_unrecorded_control_without_more_writes(tmp_path):
         visible.clear()
         loop.thread.join(1.)
         assert not loop.thread.is_alive() and not control.active
-        assert '시야 미확인' in loop.error and not loop.rows and 'send' not in trace
+        assert '시야 미확인' in loop.error and not loop.rows and trace.count('write_Goal_Position') == 2
     finally:
         loop.stop()
         leader.close()

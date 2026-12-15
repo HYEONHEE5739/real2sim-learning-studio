@@ -8,7 +8,7 @@ import json
 import sys
 from contextlib import contextmanager
 from scene_contract.so101 import (
-    ENCODER_SWEEP, LEGACY_ANGLE_SWEEP, JOINTS, PrecisionMapper, encoder_rad_per_count,
+    MANUAL_SWEEPS, RAW_SWEEP, JOINTS, PrecisionMapper, encoder_rad_per_count,
     joint_specs, load_profile, unwrap,
 )
 from ..data.native import atomic_json, file_sha256, digest, read_json
@@ -365,7 +365,7 @@ def _profile(spec, bus, records, model, sdk_hash, *, retained=None):
     bounds = joint_specs(model)
     entries = {}
     for name, motor in bus.motors.items():
-        evidence = dict(joint=name, raw=2047, angle_rad=0., split='train', reference_kind='angle',
+        evidence = dict(joint=name, raw=2047, angle_rad=0., split='train', reference_kind='encoder_zero',
                         calibration_hash=sdk_hash, reference_id=uuid.uuid4().hex, evidence='manual')
         motor_spec = dict(calibration_hash=sdk_hash, calibration=records[name], resolution=4096,
                           mode=motor.norm_mode.name, apply_drive_mode=bool(bus.apply_drive_mode))
@@ -379,16 +379,12 @@ def _profile(spec, bus, records, model, sdk_hash, *, retained=None):
                 ref['calibration_hash'] = sdk_hash
             entries[name] = entry
         else:
-            # The SDK gripper is normalized, so derive its angle directly from
-            # the encoder. Keep the original DEGREES mapping on the arm.
-            mode = 'encoder_zero' if name == 'gripper' else 'angle'
-            entries[name] = review_joint(fit_joint([evidence], motor_spec, name, bounds[name]['limits'], mode))
-    procedure = (LEGACY_ANGLE_SWEEP if entries['gripper']['reference_mode'] == 'gripper_zero_angle'
-                 else ENCODER_SWEEP)
+            entries[name] = review_joint(fit_joint([evidence], motor_spec, name, bounds[name]['limits'], 'encoder_zero'))
     identity = dict(role=spec['role'], port=str(Path(bus.port).resolve()), calibration_sha256=sdk_hash,
                     id=Path(spec['calibration_path']).name if spec['role']=='leader' else spec['sdk']['id'],
                     motors={k:dict(id=m.id,model=m.model) for k,m in bus.motors.items()})
-    profile = dict(schema=SCHEMA, procedure=procedure, id='profile_'+uuid.uuid4().hex, role=spec['role'],
+    profile = dict(schema=SCHEMA, procedure=RAW_SWEEP, retained_joints=[n for n in JOINTS if retained and n in retained],
+                   id='profile_'+uuid.uuid4().hex, role=spec['role'],
                    identity=identity, usb_identity_sha256=digest(spec['usb_identity']),
                    urdf_sha256=file_sha256(model), joints=entries,
                    physical_verified=False, created_ns=time.time_ns())
@@ -598,7 +594,7 @@ def _measured(inputs,prefix):
         profile = load_profile(inputs[prefix+'calibration_profile'],role=role)
         # load_profile has already verified the six rows and the evidence for
         # the recorded procedure, including held-out angles on older profiles.
-        if profile.get('procedure') not in (LEGACY_ANGLE_SWEEP, ENCODER_SWEEP):
+        if profile.get('procedure') not in MANUAL_SWEEPS:
             return False
         spec = read(inputs[prefix+'device_profile'])
         calibration = (Path(inputs[prefix+'device_profile']).parent/spec['calibration_path']).resolve()

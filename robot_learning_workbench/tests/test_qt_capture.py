@@ -60,6 +60,7 @@ page.stop_timers();page.close()
 ''',tmp_path)
 
 def test_capture_explains_missing_configuration_after_project_selection(tmp_path):
+    Project.create(tmp_path,'empty')
     qt('''
 from pathlib import Path
 import sys
@@ -515,6 +516,7 @@ def test_history_thumbnails_keep_rows_compact_at_different_image_resolutions(tmp
     qt(r'''
 from pathlib import Path
 import sys
+from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QColor,QPixmap
 from PyQt6.QtWidgets import QApplication
 from robot_learning_workbench.ui.app import Window
@@ -554,7 +556,15 @@ for index,name in ((0,'capture'),(1,'real_sim')):
     assert min(heights)>=55 and max(heights)<=70, (name,heights)
     assert table.rowAt(table.viewport().height()-1)>=5
     assert table.item(0,table.q_column+1).toolTip()==reason
-    assert table.cellWidget(1,2).pixmap().width()==1920
+    if name=='real_sim':
+        table.append(dict(id='1', paired=True, stability=dict(stable=False,
+            joint_span_deg={'gripper':1.32}, failed_joints=['gripper'], thresholds={'span_deg':1.})))
+        assert '1.32° > 1.00°' in table.item(1,table.q_column+1).toolTip()
+    # Thumbnails now use scaled decoration pixmaps. The selected record retains its full original.
+    for row,width in ((1,1920),(2,640)):
+        icon=table.item(row,2).data(Qt.ItemDataRole.DecorationRole)
+        assert not icon.isNull() and icon.width()<=72 and icon.height()<=56
+        assert QPixmap(table.rows[row]['images']['side']).width()==width
     dialog.close()
 window.close()
 app.processEvents()
@@ -600,8 +610,9 @@ for index,name in [(0,'capture'),(1,'real_sim')]:
  import robot_learning_workbench.ui.snapshot_table as module
  seen=[]
  class Details:
-  def __init__(self,row,parent):seen.append(row['id'])
+  def __init__(self,row,parent,*,python):seen.append(row['id'])
   def exec(self):pass
+  def deleteLater(self):pass
  original=module.ResultsDialog;module.ResultsDialog=Details
  try:table.cellDoubleClicked.emit(5,0)
  finally:module.ResultsDialog=original
@@ -757,6 +768,21 @@ page.update_progress({'snapshot':{'id':'fresh','status':'SAVED','eligible_for_ca
 message=table.item(1,column).text()
 assert message=='부적격 (사유: 팔 움직임 1.85° > 1.00°)'
 assert page.operation_message.text()==message
+for stability,expected in [
+    ({'gripper_span_percentage_points':2.51},'그리퍼 2.51%p > 2.00%p'),
+    ({'joint_span_deg':{'gripper':1.3187},'failed_joints':['gripper'],'thresholds':{'span_deg':1.}},
+     '그리퍼(gripper) 1.32° > 1.00°')]:
+    page.update_progress({'snapshot':{'id':'fresh','status':'SAVED','eligible_for_calibration':False,
+        'quality':['Moving or warming-up observation'],'stability':stability}})
+    assert expected in table.item(1,column).text() and expected in page.operation_message.text()
+table.append(dict(id='damaged', eligible_for_calibration=False, quality=['Moving or warming-up observation'],
+                  stability={'stable':False,'failed_joints':['elbow_flex']}))
+assert '기록 불완전' in table.item(2,column).text()
+table.append(dict(id='continuous', stability={'stable':False,'failed_joints':['elbow_flex'],
+                 'joint_span_deg':{'elbow_flex':1.2},'thresholds':{'span_deg':1.}}))
+assert 'elbow_flex 1.20° > 1.00°' in table.item(3,column).text()
+page.update_progress({'q_measured':[0.]*6,'raw':{'gripper':2047}})
+assert 'RAW 2047' in page.joint_labels[-1].text() and '0.00°' in page.joint_labels[-1].text()
 page.stop_timers()
 page.close()
 """
@@ -768,6 +794,8 @@ page.close()
 # Capture session ui
 
 def test_project_selection_restores_saved_snapshots_and_clears_other_project(tmp_path):
+    for name in ('one', 'two'):
+        Project.create(tmp_path,name)
     qt('''
 from pathlib import Path
 import sys
@@ -780,7 +808,7 @@ p.project_result({'ok':True,'result':data})
 assert p.rows==[row]and p.snapshot_table.rowCount()==1
 p.project_result({'ok':True,'result':data})
 assert p.snapshot_table.rowCount()==1
-p.settings.recipe=lambda:{'stage':'scene_capture','inputs':{}}
+p.settings.recipe=lambda:{'stage':'scene_capture','inputs':{},'execution':{'device_source':'memory'}}
 p.client.connect_session=lambda path:None
 p.connect_session()
 assert p.rows==[row]and p.snapshot_table.rowCount()==1
@@ -1138,6 +1166,7 @@ close(window)
 # Studio redesign
 
 def test_scene_make_autosaves_then_opens_and_preserves_failed_draft(tmp_path):
+    Project.create(tmp_path/'scenes','test')
     qt('''
 from pathlib import Path
 import sys

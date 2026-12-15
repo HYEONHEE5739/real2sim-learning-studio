@@ -1,6 +1,6 @@
 """A session-local six-axis command capability; RO device APIs stay RO.
 
-SDK: LeRobot0.4.1 SO101Follower.send_action / MotorsBus.sync_write(num_retry=0).
+SDK: LeRobot0.4.1 MotorsBus.sync_write(num_retry=0).
 Only an explicit session teleop_start command activates Leader control.
 Policy control uses a separate capability after the Real Evaluation preflight.
 """
@@ -9,7 +9,6 @@ import time
 from threading import Lock
 import numpy as np
 from .calibration import JOINTS, joint_angle
-from .capture import observed_positions
 from .configuration import execution_command_bounds
 from .control import command_target
 from .devices import DeviceError, describe_motor_margin, motor_margin
@@ -17,6 +16,13 @@ from .devices import DeviceError, describe_motor_margin, motor_margin
 
 class _RefreshBeforeWrite(Exception):
     """The first read expired before any SDK write."""
+
+
+def _require_active_bus(bus):
+    """Check powered position mode before the final freshness guard."""
+    if (not bus.is_connected or bus.sync_read('Operating_Mode', normalize=False) != dict.fromkeys(JOINTS, 0)
+            or bus.sync_read('Torque_Enable', normalize=False) != dict.fromkeys(JOINTS, 1)):
+        raise ValueError('Follower disconnected or position mode/torque changed before Goal transmission')
 
 
 def _check_feedback(follower, raw, measured, bounds, step_limit):
@@ -100,30 +106,22 @@ class Teleoperation:
             raise ValueError('Teleoperation stopped before activation')
 
     def feedback(self):
-        native, interval = self.follower.read()
-        q = observed_positions(
-            self.follower.precision_mapper,
-            native,
-            raw=self.follower.last_raw,
-            motor_specs=self.follower.motor_specs,
-        )
+        q, interval = self.follower.read()
         self.last_feedback = {
-            'native': dict(native),
             'interval': interval,
             'raw': dict(self.follower.last_raw),
             'q_measured': [q[n] for n in JOINTS],
         }
-        return native, interval, np.array([q[n] for n in JOINTS])
+        return q, interval, np.array([q[n] for n in JOINTS])
 
     def _target(self, *, step_bounds=None):
-        native, interval = self.leader.read()
+        measured, interval = self.leader.read()
         target, command, details = command_target(
-            native,
+            measured,
             leader_mapper=self.leader.precision_mapper,
             follower=self.follower,
             model_bounds=self.bounds,
             engine_bounds=step_bounds,
-            leader_raw=self.leader.last_raw,
         )
         return target, command, details, interval
 
@@ -147,8 +145,7 @@ class Teleoperation:
             )
         if set(torque) != set(JOINTS) or any(torque[n] not in (0, 1) for n in JOINTS):
             raise ValueError('Unknown Torque state')
-        target, _, details, leader_interval = self._target()
-        target_raw = {n: self.follower.last_encoded_goal_raw[self.follower.bus.motors[n].id] for n in JOINTS}
+        target, target_raw, details, leader_interval = self._target()
         return dict(
             raw=raw,
             initial_target_raw=target_raw,
@@ -293,11 +290,9 @@ class Teleoperation:
                 if time.monotonic_ns() - begin > 200_000_000:
                     raise ValueError('Leader activation deadline exceeded; no Follower commands')
             # Recheck the Leader after any torque release, then sample the hold pose.
-            target, _, details, leader_interval = self._target()
+            target, target_raw, details, leader_interval = self._target()
             current['initial_target_rad'] = target.tolist()
-            current['initial_target_raw'] = {
-                n: self.follower.last_encoded_goal_raw[self.follower.bus.motors[n].id] for n in JOINTS
-            }
+            current['initial_target_raw'] = target_raw
             current['initial_target_saturation'] = details['saturation']
             current['leader_end_ns'] = leader_interval['end']['monotonic_ns']
             measured = self._activation_feedback()
@@ -335,7 +330,7 @@ class Teleoperation:
         return self.follower.stop()
 
     def _step_bounds(self, q):
-        # Intersect measured and previous-goal windows before integer SDK
+        # Intersect measured and previous-goal windows before integer RAW
         # encoding so rounding cannot step outside either safety bound.
         step = self.max_joint_delta_rad
         tracking = self.max_tracking_error_rad
@@ -381,10 +376,12 @@ class Teleoperation:
             # Follower.encode_goal verifies the Follower before encoding, after the
             # current feedback read. Keep the check closest to the goal boundary.
             target, command, details, leader_interval = self._target(step_bounds=self._step_bounds(q))
+            raw = {self.follower.bus.motors[n].id: command[n] for n in JOINTS}
+            duplicate = raw == self.last_raw_goal
+            if not duplicate:
+                _require_active_bus(self.follower.bus)
             self.check_view()
             begin = time.monotonic_ns()
-            raw = dict(self.follower.last_encoded_goal_raw)
-            duplicate = raw == self.last_raw_goal
             attempt.update(
                 requested_model_rad=details['requested_model_rad'],
                 target_payload_rad=target.tolist(),
@@ -417,11 +414,8 @@ class Teleoperation:
             if begin - self.last_heartbeat_ns > self.heartbeat_timeout_ns or begin - self.last_tick_ns > 200_000_000:
                 raise ValueError('Control deadline exceeded before Goal transmission')
             if not duplicate:
-                # Encoding already ran strict model/motor/Precision/SDK checks.
                 send_attempted = True
-                returned = self.follower.device.send_action({n + '.pos': command[n] for n in JOINTS})
-                if returned != {n + '.pos': command[n] for n in JOINTS}:
-                    raise ValueError('SDK changed the preflighted target')
+                self.follower.bus.sync_write('Goal_Position', command, normalize=False, num_retry=0)
             end = time.monotonic_ns()
             attempt.update(
                 send_end_ns=end,
@@ -505,8 +499,8 @@ class PolicyActuation:
         raw = self.follower.bus.sync_read('Present_Position', normalize=False)
         if set(raw) != set(JOINTS) or any(type(raw[name]) is not int for name in JOINTS):
             raise ValueError('Invalid six-axis Present_Position during policy activation')
-        entries = self.follower.precision_mapper.profile['joints']
-        angles = np.array([joint_angle(entries[name], raw[name]) for name in JOINTS])
+        measured = self.follower.precision_mapper.raw_to_observation(raw)
+        angles = np.array([measured[name] for name in JOINTS])
         self.check_feedback(angles, raw=raw)
         return raw, angles
 
@@ -539,6 +533,10 @@ class PolicyActuation:
         self.check_feedback(measured)
         if target.shape != measured.shape or not np.isfinite(target).all():
             raise ValueError('Invalid six-axis policy target')
+        outside = np.flatnonzero((target < low) | (target > high))
+        if outside.size:
+            i = outside[0]
+            raise ValueError(f'{JOINTS[i]}: policy target {target[i]} rad outside approved [{low[i]}, {high[i]}]')
         tracking = self.max_tracking_error_rad
         if np.any(np.abs(previous - measured) > tracking):
             raise ValueError(f'Follower tracking error exceeds {tracking:.2f} rad')
@@ -549,18 +547,17 @@ class PolicyActuation:
         step = self.step_limit * fraction
         lower = np.maximum.reduce([low, measured - tracking, previous - step])
         upper = np.minimum.reduce([high, measured + tracking, previous + step])
-        # Reserve half an encoder count before SDK quantization, then check the
+        # Reserve half an encoder count before encoder quantization, then check the
         # actual integer payload against the full interval.
         margin = np.array([abs(follower.profile['joints'][name]['rad_per_count']) / 2 for name in JOINTS])
         inset = np.minimum(margin, (upper - lower) / 2)
         requested = np.clip(target, lower + inset, upper - inset)
-        encoded, _, _ = encode_model_target(
+        encoded, raw, _ = encode_model_target(
             requested, follower=follower, model_bounds=dict(zip(JOINTS, self.bounds))
         )
         if np.any((encoded < lower - 1e-10) | (encoded > upper + 1e-10)):
             raise ValueError('Quantized goal falls outside the joint or step limit')
         bus = follower.bus
-        raw = {name: follower.last_encoded_goal_raw[bus.motors[name].id] for name in JOINTS}
         if not self.active:
             follower._check_identity(hardware=True)
             mode = bus.sync_read('Operating_Mode', normalize=False)
@@ -605,18 +602,22 @@ class PolicyActuation:
             self.active = True
             self.activation_pending = False
             self.previous = hold
-            raw, encoded = latest, hold
+            encoded = hold
+        else:
+            _require_active_bus(bus)
         try:
             guard()
         except PolicyFeedbackExpired:
             if self.ramp_started is None:
                 self.ramp_started = time.monotonic()
             raise
+        # The checked activation hold is the entire first tick. Do not resend it.
+        if self.ramp_started is None:
+            self.ramp_started = time.monotonic()
+            return encoded
         try:
             bus.sync_write('Goal_Position', raw, normalize=False, num_retry=0)
         except Exception as error:
             raise DeviceError('policy_goal', str(error), effect='unknown') from error
         self.previous = encoded
-        if self.ramp_started is None:
-            self.ramp_started = time.monotonic()
         return encoded

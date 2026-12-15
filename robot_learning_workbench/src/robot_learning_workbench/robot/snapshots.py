@@ -406,7 +406,7 @@ class SnapshotStore:
             quality=pending['quality'],timestamp_ns=pending['sample']['timestamp_ns'],unix_ns=pending['sample'].get('unix_ns'),q_measured=pending['sample']['q_measured'],calibration_approved=False,paired=paired)
         if not paired:
             result['eligible_for_calibration']=all(row.get('eligible',False) for row in metadata['images'])
-            result['stability']=pending.get('stability',{})
+        result['stability']=pending.get('stability',{})
         timing={**pending.get('save_timing_ms',{}),'pair':pair_ms,'finish':(time.monotonic()-begin)*1000}
         timing['total']=timing.get('prepare',0.)+timing['finish'];result['save_timing_ms']=timing;result['processing_times_ns']=processing
         self.completed[identifier]=result;return result

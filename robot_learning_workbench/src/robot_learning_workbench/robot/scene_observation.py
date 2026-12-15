@@ -1,8 +1,8 @@
 """Unbound camera/SDK observations for Scene preparation; no model or command authority."""
 from pathlib import Path
-import time,hashlib,copy,uuid
+import time,hashlib,copy
 from .devices import CameraReader,stereo_camera_configs,close_devices,disconnect_read_only_bus,serial_lease,stamp
-from .calibration import JOINTS,values
+from .calibration import JOINTS
 from ..data.native import atomic_json,file_sha256
 
 
@@ -32,9 +32,13 @@ class SDKObservation:
             raise
     def read(self):
         if not self.connected:raise ValueError('Observation device disconnected')
-        begin=stamp();raw=self.bus.sync_read('Present_Position',normalize=False);values(raw)
-        native=self.bus._normalize({self.bus.motors[n].id:v for n,v in raw.items()});self.last_raw=dict(raw)
-        return values({n:native[self.bus.motors[n].id]for n in JOINTS}),{'start':begin,'end':stamp()}
+        begin = stamp()
+        raw = self.bus.sync_read('Present_Position', normalize=False)
+        end = stamp()
+        if set(raw) != set(JOINTS) or any(type(v) is not int or not 0 <= v < 4096 for v in raw.values()):
+            raise ValueError('Invalid SO101 RAW feedback')
+        self.last_raw = {n:raw[n] for n in JOINTS}
+        return dict(self.last_raw), {'start':begin, 'end':end}
     def close(self):
         try:
             disconnect_read_only_bus(self.bus)
@@ -193,7 +197,7 @@ def run(plan,*,events,commands):
         writer=start_snapshot_writer(snapshot_writer(project=project,session_id=session_id))
         for d in devices.values():d.connect()
         for c in cameras.values():c.start()
-        emit(capture_reason='SDK native units only; model rad unavailable'if devices else'Camera reference capture; robot/model not required')
+        emit(capture_reason='관절 보정 미연결 · RAW만 표시하며 각도 안정성 판정 불가'if devices else'Camera reference capture; robot/model not required')
         while not finished:
             begin=time.monotonic()
             batch=list(commands());stops=[c for c in batch if c['kind']in('cancel','session_disconnect','session_finish')]
@@ -225,7 +229,8 @@ def run(plan,*,events,commands):
             if time.monotonic_ns()-last_heartbeat>3000000000:raise ValueError('UI heartbeat lost; closing observations')
             feedback=None
             if 'follower'in devices:
-                d=devices['follower'];native,interval=d.read();feedback={'native':native,'raw':d.last_raw,'interval':interval,'units':{n:'percent_0_100'if n=='gripper'else'calibration_relative_degree'for n in JOINTS}}
+                raw, interval = devices['follower'].read()
+                feedback = {'raw':raw, 'interval':interval, 'units':dict.fromkeys(JOINTS, 'homed_counts')}
                 feedback_history.append(copy.deepcopy(feedback))
             now=time.monotonic_ns();packets={n:c.nearest(now,not_after=True)for n,c in cameras.items()}
             if video._preview_sink:

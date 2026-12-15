@@ -22,7 +22,6 @@ from robot_learning_workbench.robot.calibration import (
     EffectiveJointCalibration,
     GravityTorques,
     JOINTS,
-    native_from_raw,
 )
 from robot_learning_workbench.robot.capture import snapshot_state
 from robot_learning_workbench.robot.configuration import create_leader, follower_observation
@@ -126,9 +125,9 @@ def test_agent_export_opens_real_sim_source_and_real_eval(tmp_path, monkeypatch,
     stamp=1_000_000_000
     motors={n:entry['motor'] for n,entry in follower.profile['joints'].items()}
     raw={n:round(follower.profile['joints'][n]['anchor_raw']) for n in JOINTS}
-    real={n:native_from_raw(raw[n],motors[n]) for n in JOINTS}
+    real=follower.raw_to_observation(raw)
     interval={'start':{'monotonic_ns':stamp-1},'end':{'monotonic_ns':stamp}}
-    history=[dict(timestamp_ns=stamp-i*100_000_000,native=real,raw=raw,feedback_interval=interval)
+    history=[dict(timestamp_ns=stamp-i*100_000_000,q_measured=list(real.values()),raw=raw,feedback_interval=interval)
              for i in range(6,-1,-1)]
     packets={name:dict(sequence=1,read_start={'monotonic_ns':stamp-20_000_000},
                        read_end={'monotonic_ns':stamp-1_000_000}) for name in ('side','wrist')}

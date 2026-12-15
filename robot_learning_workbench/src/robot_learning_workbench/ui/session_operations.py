@@ -33,7 +33,7 @@ def saved_snapshots(project):
                 warnings=read(metadata_path).get('quality_warnings',[]) if metadata_path else []
                 rows.append(dict(id=sample['id'],path=str(root),images=images,q_measured=sample['q_measured'],unix_ns=unix_ns,
                     eligible_for_calibration=sample.get('quality',{}).get('eligible_for_calibration'),
-                    quality=warnings,stability=state.get('real_stability',{}),
+                    quality=warnings,stability=state.get('real_stability',state.get('stability',{})),
                     timestamp_ns=sample['timestamp_ns'],session_id=manifest.get('session_identity',manifest['session_id']),paired=any(n.startswith('sim_')for n in images)))
             except FileNotFoundError:
                 continue

@@ -733,9 +733,9 @@ def test_raw_sdk_observer_has_no_motor_write_or_precision_requirement(tmp_path):
     class Bus:
         port='/fixture/port';motors={n:SimpleNamespace(id=i+1)for i,n in enumerate(JOINTS)}
         def sync_read(self,register,normalize):assert register=='Present_Position'and not normalize;return {n:2048 for n in JOINTS}
-        def _normalize(self,values):return {i:0. for i in values}
+        def _normalize(self,values):pytest.fail('RAW-only observation')
     device=SimpleNamespace(bus=Bus());o=SDKObservation(device,{'role':'follower'},tmp_path/'cal.json');o.connected=True
-    native,interval=o.read();assert set(native)==set(JOINTS)and o.last_raw['gripper']==2048
+    raw,interval=o.read();assert raw==o.last_raw==dict.fromkeys(JOINTS,2048)
     assert not hasattr(o,'send')and not hasattr(o,'activate')
 
 @pytest.mark.parametrize('wrist',[0,'/dev/video0'])
@@ -753,3 +753,60 @@ def test_camera_only_session_rejects_index_and_device_alias(tmp_path,monkeypatch
     monkeypatch.setattr(CameraReader,'from_config',lambda _ : object())
     with pytest.raises(ValueError,match='distinct cameras'):
         scene_observation.construct(plan)
+
+
+@pytest.mark.parametrize('width', [600, 900])
+@pytest.mark.parametrize('counts,stable', [(15,False), (10,True)])
+def test_gripper_stability_independent_of_range_and_click(width,counts,stable):
+    from scene_contract.so101 import fit_joint, review_joint, PrecisionMapper, SCHEMA
+    joints = {}
+    for name in JOINTS:
+        spec = dict(resolution=4096, calibration_hash='fixture',
+                    mode='RANGE_0_100' if name=='gripper' else 'DEGREES', apply_drive_mode=False,
+                    calibration=dict(range_min=2047, range_max=2047+width, drive_mode=0))
+        ref = dict(joint=name, raw=2047, angle_rad=0., split='train', calibration_hash='fixture')
+        joints[name] = review_joint(fit_joint([ref], spec, name, [-1.,2.], 'encoder_zero'))
+    mapper = PrecisionMapper(dict(schema=SCHEMA, joints=joints))
+    history = []
+    live = c.Stability()
+    for index in range(7):
+        raw = dict(dict.fromkeys(JOINTS,2047), gripper=2347+index%2*counts)
+        q = mapper.raw_to_observation(raw)
+        t = index*100_000_000
+        live.add(t,q)
+        history.append(dict(timestamp_ns=t, raw=raw, q_measured=list(q.values())))
+    result = live.assess()
+    assert result == live.at_click(history)
+    assert result['stable'] is stable
+    assert result['joint_span_deg']['gripper'] == pytest.approx(counts*360/4095)
+    assert result['failed_joints'] == ([] if stable else ['gripper'])
+    assert 'gripper_span_percentage_points' not in result
+    with pytest.raises(ValueError,match='q_measured'):
+        live.at_click([{'timestamp_ns':0, 'raw':raw}])
+
+
+@pytest.mark.parametrize('axis', ['elbow_flex','gripper'])
+@pytest.mark.parametrize('lo,hi,stable', [(0.,1.,True),(30.,31.,True),(0.,1.00001,False),(-.6,.6,False)])
+def test_stability_peak_to_peak_radians(axis, lo, hi, stable):
+    stability = c.Stability()
+    assert not stability.assess()['stable']
+    for i, angle in enumerate(np.linspace(lo,hi,7)):
+        stability.add(i*100_000_000, {**dict.fromkeys(JOINTS,0.),axis:np.deg2rad(angle)})
+    result = stability.assess()
+    assert result['stable'] is stable
+    assert result['joint_span_deg'][axis] == pytest.approx(hi-lo)
+    assert result['failed_joints'] == ([] if stable else [axis])
+    with pytest.raises(ValueError,match='increase'):
+        stability.add(500_000_000, np.zeros(6))
+
+
+def test_partial_calibration_cannot_grant_six_axis_stability():
+    from types import SimpleNamespace
+    mapper = SimpleNamespace(profile=dict(joints=dict.fromkeys(JOINTS[:-1])))
+    stability = c.Stability.for_device(SimpleNamespace(precision_mapper=mapper))
+    history = [dict(timestamp_ns=i*100_000_000, q_measured=[.1]*6) for i in range(7)]
+    for row in history:
+        stability.add(row['timestamp_ns'], row['q_measured'])
+    result = stability.assess()
+    assert not result['stable'] and result == stability.at_click(history)
+    assert 'gripper' in c.stability_reason(result) and '누락' in c.stability_reason(result)

@@ -334,6 +334,8 @@ def test_observation_outside_limits_is_retained_but_command_rejected(role):
     native['shoulder_pan']=c.native_from_raw(raw['shoulder_pan'],entry['motor'])
     observed=mapper.calibrated_to_observation(native,raw=raw)
     assert observed['shoulder_pan']>entry['limits'][1]
+    assert mapper.raw_to_observation(raw) == pytest.approx(observed)
+    with pytest.raises(ValueError):mapper.urdf_to_raw(observed)
     with pytest.raises(ValueError):mapper.urdf_to_calibrated(observed)
     with pytest.raises(ValueError,match='mismatch'):mapper.calibrated_to_observation({**native,'shoulder_pan':native['shoulder_pan']+1},raw=raw)
 
@@ -578,7 +580,7 @@ def write_observation(tmp_path, kind, workspace, model, mapping):
     stability = capture.Stability()
     history = []
     for timestamp in range(300_000_000, 1_000_000_001, 100_000_000):
-        stability.add(timestamp, native)
+        stability.add(timestamp, expected_q)
         history.append({'timestamp_ns': timestamp, 'native': dict(native)})
     packet = lambda timestamp: {'monotonic_ns': timestamp, 'unix_ns': timestamp + 1_000_000_000}
     state = {
@@ -890,7 +892,7 @@ def measured_pair(tmp_path, monkeypatch, roles=('follower','leader'), *, model=N
         port = '/fake'
         model_resolution_table = {'sts3215':4096}
         is_connected = False
-        apply_drive_mode = False
+        apply_drive_mode = True  # Match the Feetech bus declaration for reopening the saved pair.
 
         def __init__(self):
             self.motors = {n:SimpleNamespace(id=i,model='sts3215',norm_mode=SimpleNamespace(
@@ -1018,7 +1020,20 @@ def measured_pair(tmp_path, monkeypatch, roles=('follower','leader'), *, model=N
             assert mapper.raw_to_urdf(dict.fromkeys(JOINTS,2047),dict.fromkeys(JOINTS,0.))==dict.fromkeys(JOINTS,0.)
             assert native_from_raw(2047,profile['joints']['elbow_flex']['motor'])!=0
             grip=profile['joints']['gripper']
-            assert profile['procedure']=='manual_zero_sweep/3'
+            assert profile['procedure']=='manual_zero_sweep/4'
+            assert all(j['reference_mode']=='encoder_zero' for j in profile['joints'].values())
+            assert mapper.urdf_to_raw(dict.fromkeys(JOINTS,0.))==dict.fromkeys(JOINTS,2047)
+            for delta in (-10, 0, 10):
+                raw = dict.fromkeys(JOINTS, 2047 + delta)
+                q = mapper.raw_to_observation(raw)
+                assert q == pytest.approx(dict.fromkeys(JOINTS, delta*math.tau/4095))
+            # Reread the same poses after homing. Even out-of-model samples retain their sign.
+            for displacement in (-1750, -10, 0, 10, 600):
+                homed = (sdk._position(2000 + displacement, 100) - 53) % 4096
+                packet = dict(dict.fromkeys(JOINTS, 2047), gripper=homed)
+                assert mapper.raw_to_observation(packet)['gripper'] == pytest.approx(displacement * math.tau / 4095)
+            with pytest.raises(ValueError, match='half-turn'):
+                mapper.raw_to_observation(dict(dict.fromkeys(JOINTS, 2047), gripper=4095))
             assert grip['status']=='REVIEWED_MANUAL' and not grip['review']['independent_validation']
             assert grip['reference_mode']=='encoder_zero'
             assert grip['motor']['mode']=='RANGE_0_100'
@@ -1522,6 +1537,11 @@ def test_existing_gripper_angle_sweep_is_preserved_until_remeasured(tmp_path,mon
     refs = [zero, dict(zero,raw=2647,angle_rad=math.radians(48)),
             dict(zero,raw=2347,angle_rad=math.radians(24),split='validation')]
     old = validate_joint(fit_joint(refs,grip['motor'],'gripper',grip['limits'],'gripper_zero_angle'))
+    # Rebuild the archived /2 arm evidence using its original fitting rule.
+    for n in JOINTS[:-1]:
+        entry = profile['joints'][n]
+        profile['joints'][n] = c.review_joint(fit_joint(entry['references'],entry['motor'],n,entry['limits'],'angle'))
+    profile.pop('retained_joints')
     profile['joints']['gripper'] = old
     profile['procedure'] = 'manual_zero_sweep/2'
     path = tmp_path/'old-precision.json'
@@ -1533,12 +1553,26 @@ def test_existing_gripper_angle_sweep_is_preserved_until_remeasured(tmp_path,mon
     motors = {n:SimpleNamespace(id=i, model='sts3215',
                                 norm_mode=SimpleNamespace(name=original['joints'][n]['motor']['mode']))
               for i,n in enumerate(JOINTS,1)}
-    bus = SimpleNamespace(motors=motors, apply_drive_mode=False, port='/fake')
+    bus = SimpleNamespace(motors=motors, apply_drive_mode=grip['motor']['apply_drive_mode'], port='/fake')
     records = {n:j['motor']['calibration'] for n,j in original['joints'].items()}
-    for name,version,angle in [('elbow_flex',2,48.),('gripper',3,600*360/4095)]:
+    for name,angle in [('elbow_flex',48.),('gripper',600*360/4095)]:
         retained = {n:j for n,j in original['joints'].items() if n!=name}
         result = sdk._profile(spec,bus,records,inputs['robot_model'],sdk.digest(records),retained=retained)
-        assert result['procedure']==f'manual_zero_sweep/{version}'
+        assert result['procedure']=='manual_zero_sweep/4'
+        assert set(result['retained_joints']) == set(retained)
+        assert result['joints'][name]['reference_mode']=='encoder_zero'
+        if name == 'gripper':
+            prior = copy.deepcopy(result)
+            prior['procedure'] = 'manual_zero_sweep/3'
+            prior.pop('retained_joints')
+            for entry in prior['joints'].values():
+                entry['references'][0]['reference_kind'] = 'angle'
+            prior['joints']['gripper']['limits'] = [-.1, 1.6]
+            restored = c.mapper_from_metadata(PrecisionMapper(prior).metadata())
+            assert restored.profile == prior
+            # Archived /3 overtravel uses the historical URDF-midpoint branch.
+            packet = dict(dict.fromkeys(JOINTS, 2047), gripper=297)
+            assert restored.raw_to_observation(packet)['gripper'] == pytest.approx(2346 * math.tau / 4095)
         entry = result['joints']['gripper']
         assert math.degrees(c.joint_angle(entry,2647))==pytest.approx(angle)
         if name!='gripper':

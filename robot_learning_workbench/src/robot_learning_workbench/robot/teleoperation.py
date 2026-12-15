@@ -5,7 +5,6 @@ from collections.abc import Callable,Iterable
 import numpy as np
 from .calibration import JOINTS
 from .devices import DeviceError,close_devices
-from .capture import observed_positions
 from .control import command_target
 if TYPE_CHECKING:
     from .devices import Follower,Leader
@@ -23,15 +22,13 @@ def collect(leader: 'Leader', follower: 'Follower', *, model_bounds: dict, frame
         leader.connect();follower.connect();leader.activate();follower.activate()
         for _ in range(frames):
             if any(c['kind']=='cancel'for c in commands()):cancelled=True;break
-            native,interval=follower.read()
-            measured=observed_positions(follower.precision_mapper,native,raw=follower.last_raw,motor_specs=follower.motor_specs)
+            measured,interval=follower.read()
             source,source_interval=leader.read()
-            target,command,details=command_target(source,leader_mapper=leader.precision_mapper,follower=follower,model_bounds=model_bounds,leader_raw=leader.last_raw)
-            returned,sent=follower.send(command);after,after_interval=follower.read()
-            observed=observed_positions(follower.precision_mapper,after,raw=follower.last_raw,motor_specs=follower.motor_specs)
+            target,command,details=command_target(source,leader_mapper=leader.precision_mapper,follower=follower,model_bounds=model_bounds)
+            returned,sent=follower.send(command);observed,after_interval=follower.read()
             rows.append(dict(timestamp_ns=interval['end']['monotonic_ns'],pre_measured_model_rad=[measured[n]for n in JOINTS],
                 requested_model_rad=details['requested_model_rad'],applied_model_rad=target.tolist(),post_measured_model_rad=[observed[n]for n in JOINTS],
-                saturation=details['saturation'],native_sent=returned,send_timing=sent,leader_timing=source_interval,feedback_timing=after_interval,hardware_verified=False))
+                saturation=details['saturation'],raw_sent=returned,send_timing=sent,leader_timing=source_interval,feedback_timing=after_interval,hardware_verified=False))
         return rows,cancelled
     finally:close_devices({'leader':leader,'follower':follower})
 
@@ -47,15 +44,13 @@ def collect_policy(policy: object, pre: Callable, post: Callable, *, follower: '
         follower.connect();follower.activate()
         for _ in range(frames):
             if any(c['kind']=='cancel'for c in commands()):cancelled=True;break
-            native,interval=follower.read()
-            measured=observed_positions(follower.precision_mapper,native,raw=follower.last_raw,motor_specs=follower.motor_specs)
+            measured,interval=follower.read()
             batch=observation_batch([measured[n]for n in JOINTS],images,joint_order=JOINTS,task=task)
             begin=time.perf_counter();requested=infer(policy,pre,post,batch,contract=contract)[0]
             target,command,details=encode_model_target(requested,follower=follower,model_bounds=model_bounds)
-            returned,sent=follower.send(command);after,after_interval=follower.read()
-            actual=observed_positions(follower.precision_mapper,after,raw=follower.last_raw,motor_specs=follower.motor_specs)
+            returned,sent=follower.send(command);actual,after_interval=follower.read()
             rows.append(dict(timestamp_ns=interval['end']['monotonic_ns'],pre_measured_model_rad=[measured[n]for n in JOINTS],requested_model_rad=details['requested_model_rad'],
-                applied_model_rad=target.tolist(),post_measured_model_rad=[actual[n]for n in JOINTS],saturation=details['saturation'],native_sent=returned,
+                applied_model_rad=target.tolist(),post_measured_model_rad=[actual[n]for n in JOINTS],saturation=details['saturation'],raw_sent=returned,
                 send_timing=sent,feedback_timing=after_interval,inference_s=time.perf_counter()-begin,policy_queue_depth=action_queue_depth(policy),hardware_verified=False))
         return rows,cancelled
     finally:
@@ -64,40 +59,40 @@ def collect_policy(policy: object, pre: Callable, post: Callable, *, follower: '
 
 
 def fake_device(spec: dict, profile: dict, *, initial_model_q: dict|None=None) -> 'Follower':
-    """Memory-only SDK API, with official normalization math; no serial constructor."""
-    import json,hashlib
+    """Memory-only SDK API, with raw position registers; no serial constructor."""
+    import hashlib
     from pathlib import Path
     from types import SimpleNamespace as NS
-    from lerobot.motors import Motor,MotorCalibration,MotorNormMode
-    from lerobot.motors.motors_bus import MotorsBus
-    from lerobot.motors.feetech.feetech import FeetechMotorsBus
-    from .devices import Follower,Leader
+    from .devices import Follower, Leader, offline_motor_tables
     raw=Path(spec['calibration_path']).read_bytes()
     if hashlib.sha256(raw).hexdigest()!=profile['identity']['calibration_sha256']:raise ValueError('Fake calibration fixture identity differs')
-    calibration={n:MotorCalibration(**c)for n,c in json.loads(raw).items()}
-    motors={n:Motor(i+1,'sts3215',MotorNormMode.RANGE_0_100 if n=='gripper'else MotorNormMode.DEGREES)for i,n in enumerate(JOINTS)}
-    arithmetic=object.__new__(FeetechMotorsBus);MotorsBus.__init__(arithmetic,spec['sdk']['port'],motors,calibration)
+    tables = offline_motor_tables(spec['sdk']['port'], raw)
     present={n:int(e['anchor_raw'])for n,e in profile['joints'].items()}
     if initial_model_q is not None:
-        from .calibration import PrecisionMapper,raw_from_native
-        native=PrecisionMapper(profile).urdf_to_calibrated(initial_model_q)
-        present={n:round(raw_from_native(native[n],profile['joints'][n]['motor']))for n in JOINTS}
+        from .calibration import PrecisionMapper
+        present=PrecisionMapper(profile).urdf_to_raw(initial_model_q)
     goal=dict(present);registers={'Torque_Enable':dict.fromkeys(JOINTS,0),'Operating_Mode':dict.fromkeys(JOINTS,0)}
-    bus=NS(port=spec['sdk']['port'],is_connected=False,motors=motors,calibration=calibration,model_resolution_table=arithmetic.model_resolution_table,
-        apply_drive_mode=arithmetic.apply_drive_mode,_normalize=arithmetic._normalize,_unnormalize=arithmetic._unnormalize)
+    bus=NS(port=spec['sdk']['port'],is_connected=False,motors=tables.motors,calibration=tables.calibration,model_resolution_table=tables.model_resolution_table,
+        apply_drive_mode=tables.apply_drive_mode)
     def connect():bus.is_connected=True
     def disconnect(disable_torque=True):bus.is_connected=False
-    def read(name,normalize=False):return dict(present if name=='Present_Position'else goal if name=='Goal_Position'else registers[name])
-    def write(name,packet,normalize=False,**kwargs):(goal if name=='Goal_Position'else registers[name]).update(packet)
+    def read(name,normalize=False):
+        if normalize:
+            raise ValueError('Memory device expects RAW reads')
+        return dict(present if name=='Present_Position' else goal if name=='Goal_Position' else registers[name])
+    def write(name,packet,normalize=False,**kwargs):
+        if normalize or any(type(v) is not int for v in packet.values()):
+            raise ValueError('Memory device expects integer RAW writes')
+        if name=='Goal_Position':
+            goal.update(packet)
+            present.update(packet)
+        else:
+            registers[name].update(packet)
     def read_one(name,joint,normalize=False):
-        raw=read(name)[joint]
-        return bus._normalize({motors[joint].id:raw})[motors[joint].id]if normalize else raw
-    def send(packet):
-        normalized={motors[n].id:packet[n+'.pos']for n in JOINTS};encoded=bus._unnormalize(normalized)
-        present.update({n:encoded[m.id]for n,m in motors.items()});goal.update(present);return packet
+        return read(name,normalize)[joint]
     def disable_torque(names=None):registers['Torque_Enable'].update(dict.fromkeys(JOINTS if names is None else names,0))
     bus.connect=connect;bus.disconnect=disconnect;bus.sync_read=read;bus.read=read_one;bus.sync_write=write;bus.disable_torque=disable_torque;bus.port_handler=NS(closePort=disconnect)
-    sdk=NS(id=spec['sdk']['id'],bus=bus,is_calibrated=True,action_features={n+'.pos':float for n in JOINTS},configure=lambda:None,send_action=send)
+    sdk=NS(id=spec['sdk']['id'],bus=bus,is_calibrated=True,action_features={n+'.pos':float for n in JOINTS},configure=lambda:None)
     cls=Leader if spec['role']=='leader'else Follower
     return cls(sdk,profile=profile,calibration_path=spec['calibration_path'],identity=profile['identity'],model_hash=profile['urdf_sha256'])
 

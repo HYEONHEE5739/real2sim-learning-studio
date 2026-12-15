@@ -228,7 +228,7 @@ def test_real_runner_source_resume_cancel_and_device_cleanup(tmp_path):
     import yaml
     from scene_contract.package import load_scene
     from scene_contract.transforms import resolve_transform
-    from robot_learning_workbench.robot.calibration import mapper_from_scene,native_from_raw
+    from robot_learning_workbench.robot.calibration import mapper_from_scene
     from robot_learning_workbench.recipe import prepare_recipe,read_recipe
     from robot_learning_workbench.tasks.registry import load_registry
     from robot_learning_workbench.engines.mujoco.model import JOINTS
@@ -242,7 +242,7 @@ def test_real_runner_source_resume_cancel_and_device_cleanup(tmp_path):
         closed=False;activated=False
         def connect(self):pass
         def activate(self):self.activated=True
-        def read(self):return {n:native_from_raw(self.last_raw[n],mapper.profile['joints'][n]['motor']) for n in JOINTS},(0,0)
+        def read(self):return mapper.raw_to_observation(self.last_raw),(0,0)
         def close(self):self.closed=True
     config=dict(initial_joint_rad=[settings['initial_joint_rad'][n] for n in JOINTS],active_object_ids=['cube_red'],object_physics=json.loads((root/settings['baseline_metadata']['compiled_physics']['asset_path']).read_text())['objects'])
     (tmp_path/'engine.json').write_text(json.dumps(config));(tmp_path/'leader.json').write_text(json.dumps({'calibration_id':'leader'}))
@@ -350,16 +350,11 @@ def test_source_demo_native_targets_prefer_pinned_profile_and_preserve_leader(tm
     trajectories = {}
 
     class LeaderFixture:
-        last_raw = {}
-        precision_mapper = SimpleNamespace(
-            calibrated_to_observation=lambda native, raw: dict(zip(JOINTS, native)),
-            calibrated_to_urdf=lambda native: dict(zip(JOINTS, native)))
-
         def connect(self): pass
 
         def activate(self): pass
 
-        def read(self): return leader_q, None
+        def read(self): return dict(zip(JOINTS,leader_q)), None
 
         def close(self): pass
 
@@ -610,7 +605,7 @@ def test_follower_motion_updates_native_scene_and_pair_uses_four_images_without_
     import time,numpy as np
     from robot_learning_workbench.robot.real_sim import RealSimSession
     from robot_learning_workbench.robot.session_devices import construct
-    from robot_learning_workbench.robot.calibration import JOINTS,raw_from_native
+    from robot_learning_workbench.robot.calibration import JOINTS
     from robot_learning_workbench.data import video
     from real2sim_builder.capture import load_session
     path,project,_=observation_recipe(tmp_path);plan=prepare_recipe(read_recipe(path));devices,cameras,_=construct(plan);plan.output_path.mkdir();events=[]
@@ -633,8 +628,7 @@ def test_follower_motion_updates_native_scene_and_pair_uses_four_images_without_
                    for row in statuses)
         before = preview['sim_side']
         q=dict(zip(JOINTS,s.history[-1]['q_measured']));q['shoulder_pan']+=.15
-        native=follower.precision_mapper.urdf_to_calibrated(q)
-        measured_raw={n:round(raw_from_native(native[n],follower.motor_specs[n]))for n in JOINTS};original_read=follower.bus.sync_read
+        measured_raw=follower.precision_mapper.urdf_to_raw(q);original_read=follower.bus.sync_read
         follower.bus.sync_read=lambda name,normalize=False,**kwargs:dict(measured_raw)if name=='Present_Position'else original_read(name,normalize=normalize,**kwargs)
         until(lambda:abs(s.renderer.last_live['measured_q_rad'][0]-q['shoulder_pan'])<.01)
         assert not np.array_equal(before, preview['sim_side'])

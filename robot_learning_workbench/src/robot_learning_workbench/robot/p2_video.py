@@ -121,11 +121,10 @@ _STREAMS = ('side', 'sim_side')
 
 def _observation(follower, camera, renderer, previous):
     """Read one uncorrected pair, skipping only duplicate or late camera samples."""
-    from .capture import observed_positions
     from .sdk_calibration import _check_idle
 
     _check_idle(follower.bus)
-    native, interval = follower.read()
+    q, interval = follower.read()
     start, t = (interval[k]['monotonic_ns'] for k in ('start', 'end'))
     packet = camera.nearest(t, not_after=True, copy_rgb=False)
     if packet is None or previous and packet['sequence'] == previous['sequence']:
@@ -140,7 +139,6 @@ def _observation(follower, camera, renderer, previous):
     if t - stamp > 50_000_000:
         return None
     raw = dict(follower.last_raw)
-    q = observed_positions(follower.precision_mapper, native, raw=raw, motor_specs=follower.motor_specs)
     measured = [float(q[n]) for n in JOINTS]
     rendered = renderer.render(measured)
     applied = list(map(float, rendered['applied_sim_joint_rad']))

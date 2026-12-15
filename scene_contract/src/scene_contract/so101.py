@@ -8,6 +8,7 @@ import gzip
 import hashlib
 import json
 import math
+from numbers import Real
 from pathlib import Path
 from dataclasses import dataclass, asdict
 from collections.abc import Mapping
@@ -21,6 +22,8 @@ SCHEMA = 'so101.precision-calibration/1'
 MAPPING = 'so101.precision-joint-mapping/1'
 LEGACY_ANGLE_SWEEP = 'manual_zero_sweep/2'
 ENCODER_SWEEP = 'manual_zero_sweep/3'
+RAW_SWEEP = 'manual_zero_sweep/4'
+MANUAL_SWEEPS = (LEGACY_ANGLE_SWEEP, ENCODER_SWEEP, RAW_SWEEP)
 
 
 @dataclass(frozen=True)
@@ -254,7 +257,7 @@ def joint_raw_limits(entry):
     return sorted(entry['anchor_raw'] + (q-entry['reference_angle_rad'])/entry['rad_per_count']
                   for q in entry['limits'])
 
-def joint_raw_coordinate(entry, raw):
+def joint_raw_coordinate(entry, raw, *, observation=False):
     """Resolve the encoder branch using URDF bounds, never the taught interval."""
     raw = float(raw)
     if not math.isfinite(raw): raise ValueError('Nonfinite motor position')
@@ -263,21 +266,32 @@ def joint_raw_coordinate(entry, raw):
     margin = 1e-6 / abs(entry['rad_per_count'])
     first = math.ceil((lo-margin-raw)/period)
     last = math.floor((hi+margin-raw)/period)
-    if first > last: raise ValueError('Position outside URDF limits')
+    if first > last:
+        if not observation:
+            raise ValueError('Position outside URDF limits')
+        # Preserve the side of an overtravel. A taught encoder zero defines
+        # the same branch as the sweep. Older references can lie near one end.
+        # /3 grippers used the URDF midpoint. The reference kind travels with
+        # each retained joint across partial recalibrations.
+        taught_zero = entry['references'][0].get('reference_kind') == 'encoder_zero'
+        center = entry['anchor_raw'] if taught_zero else (lo + hi) / 2
+        return unwrap(raw, center, period)
     if first != last: raise ValueError('Ambiguous encoder branch within URDF limits')
     return raw + first*period
 
-def joint_angle(entry, raw):
-    x = joint_raw_coordinate(entry, raw)
+def joint_angle(entry, raw, *, observation=False):
+    x = joint_raw_coordinate(entry, raw, observation=observation)
     return entry['rad_per_count']*(x-entry['anchor_raw']) + entry['reference_angle_rad']
 
 def encoder_rad_per_count(resolution):
-    """SO-101 degree scale, independent of the SDK's normalized travel range."""
+    """SO-101 radians per count, independent of the taught travel range."""
     return math.tau / (resolution - 1)
 
 def fit_joint(references, spec, joint, limits, reference_mode='angle'):
     if not references: raise ValueError('Record a reference first')
     if reference_mode not in ('angle', 'legacy_endpoints', 'gripper_zero_angle', 'encoder_zero'): raise ValueError('Unknown reference mode')
+    if len(limits) != 2 or not np.isfinite(limits).all() or limits[0] >= limits[1]:
+        raise ValueError('Invalid URDF joint limits')
     if spec['resolution']<=1 or spec['calibration']['range_max']<=spec['calibration']['range_min']:
         raise ValueError('Invalid encoder resolution/range')
     for ref in references:
@@ -300,7 +314,8 @@ def fit_joint(references, spec, joint, limits, reference_mode='angle'):
     y = np.array([r['angle_rad'] for r in train], float)
     if reference_mode == 'encoder_zero':
         cal = spec['calibration']
-        if len(references) != 1 or y[0] != 0 or not cal['range_min'] <= anchor <= cal['range_max']:
+        if (len(references) != 1 or type(anchor) is not int or y[0] != 0
+                or not 0 <= cal['range_min'] <= anchor <= cal['range_max'] < period):
             raise ValueError('Expected one encoder zero within measured travel')
         slope = encoder_rad_per_count(period)
     elif reference_mode != 'gripper_zero_angle':
@@ -377,7 +392,13 @@ class PrecisionMapper:
         if profile.get('schema') != SCHEMA: raise ValueError('Unknown precision profile')
         if not profile.get('joints'):raise ValueError('Profile must contain a calibrated joint')
         procedure = profile.get('procedure')
-        swept = procedure in (LEGACY_ANGLE_SWEEP, ENCODER_SWEEP)
+        swept = procedure in MANUAL_SWEEPS
+        if str(procedure).startswith('manual_zero_sweep/') and not swept:
+            raise ValueError('Unknown manual sweep procedure')
+        retained = profile.get('retained_joints', [])
+        if procedure == RAW_SWEEP and (not isinstance(retained, list) or
+                retained != [n for n in JOINTS if n in retained] or len(retained) == len(JOINTS)):
+            raise ValueError('Invalid retained sweep joints')
         if swept and (set(profile['joints']) != set(JOINTS) or profile.get('physical_verified') is not False):
             raise ValueError('Manual sweeps require all six axes and cannot establish physical verification')
         for joint, entry in profile['joints'].items():
@@ -396,32 +417,71 @@ class PrecisionMapper:
                 motor = entry['motor']
                 cal = motor['calibration']
                 hand = joint == 'gripper'
-                legacy_hand = hand and procedure == LEGACY_ANGLE_SWEEP
-                mode = 'angle'
+                legacy_hand = hand and (procedure == LEGACY_ANGLE_SWEEP or
+                    (procedure == RAW_SWEEP and joint in retained and entry['reference_mode'] == 'gripper_zero_angle'))
                 if hand:
                     mode = 'gripper_zero_angle' if legacy_hand else 'encoder_zero'
-                if (entry.get('physical_verified') is not False or entry['direction'] != checked['direction']
+                elif procedure == RAW_SWEEP and (joint not in retained or entry['reference_mode'] != 'angle'):
+                    mode = 'encoder_zero'
+                else:
+                    mode = 'angle'
+                if (any(type(cal[k]) is not int for k in ('id','homing_offset','drive_mode','range_min','range_max'))
+                        or not -2047 <= cal['homing_offset'] <= 2047 or cal['drive_mode'] != 0
+                        or entry.get('physical_verified') is not False or entry['direction'] != checked['direction']
                         or entry['anchor_raw'] != 2047 or entry['reference_angle_rad'] != 0
                         or motor['resolution'] != 4096 or motor['calibration_hash'] != profile['identity']['calibration_sha256']
                         or motor['mode'] != ('RANGE_0_100' if hand else 'DEGREES')
                         or cal['id'] != JOINTS.index(joint)+1 or not 0 <= cal['range_min'] <= 2047 <= cal['range_max'] <= 4095
                         or entry['status'] != ('VALIDATED_MANUAL' if legacy_hand else 'REVIEWED_MANUAL')
                         or entry['reference_mode'] != mode
+                        or (procedure == RAW_SWEEP and joint not in retained
+                            and entry['references'][0].get('reference_kind') != 'encoder_zero')
                         or [r['split'] for r in entry['references']] != (['train','train','validation'] if legacy_hand else ['train'])
                         or entry.get('validation') != checked.get('validation')):
                     raise ValueError(joint + ': manual sweep evidence, direction or verification mismatch')
             for key in ('anchor_raw', 'reference_angle_rad', 'rad_per_count', 'raw_domain'):
                 if entry[key] != checked[key]: raise ValueError('Profile coefficients disagree with reference evidence')
 
-    def _forward(self, raw, joint):
+    def _forward(self, raw, joint, *, observation=False):
         entry = self.profile['joints'][joint]
-        try: return joint_angle(entry, raw)
+        try: return joint_angle(entry, raw, observation=observation)
         except ValueError as exc: raise ValueError(joint + ': ' + str(exc)) from exc
 
-    def raw_to_urdf(self, raw, native):
-        raw = values(raw); native = values(native)
-        q = LEGACY_MAPPER.calibrated_to_urdf(native)
-        for joint in self.profile['joints']: q[joint] = self._forward(raw[joint], joint)
+    def raw_to_urdf(self, raw, native=None):
+        """Strict model coordinates. Native values are only for old partial profiles."""
+        raw = values(raw)
+        q = {} if len(self.profile['joints']) == len(JOINTS) else LEGACY_MAPPER.calibrated_to_urdf(values(native))
+        for joint in JOINTS:
+            if joint in self.profile['joints']:
+                q[joint] = self._forward(raw[joint], joint)
+        return q
+
+    def raw_to_observation(self, raw, *, motor_specs=None):
+        """Decode homed integer registers, retaining out-of-travel measurements."""
+        if not isinstance(raw, Mapping) or set(raw) != set(JOINTS):
+            raise ValueError('Expected exact SO101 joints in raw feedback')
+        joints = self.profile['joints']
+        q = {}
+        for joint in JOINTS:
+            position = raw[joint]
+            entry = joints.get(joint)
+            if entry is None and (motor_specs is None or joint not in motor_specs):
+                raise ValueError(joint + ': missing measured calibration')
+            spec = entry['motor'] if entry else motor_specs[joint]
+            period = spec['resolution']
+            if type(position) is not int or not 0 <= position < period:
+                raise ValueError(f'{joint}: invalid integer Present_Position raw={position!r}')
+            if entry is None:
+                # Historical partial observation profiles alone use the old convention.
+                native = native_from_raw(position, spec)
+                q[joint] = (native * LEGACY_MAPPER.gripper_rad_per_percent if joint == 'gripper'
+                            else math.radians(native))
+                continue
+            angle = self._forward(position, joint, observation=True)
+            recovered = entry['anchor_raw'] + (angle-entry['reference_angle_rad']) / entry['rad_per_count']
+            if not math.isfinite(angle) or abs(math.remainder(recovered-position, period)) > 1e-7:
+                raise ValueError(f'{joint}: RAW/radian feedback roundtrip failed at {position}')
+            q[joint] = angle
         return q
 
     def calibrated_to_urdf(self, native):
@@ -435,8 +495,6 @@ class PrecisionMapper:
         native = values(native)
         if raw is not None: raw = values(raw)
         q = LEGACY_MAPPER.calibrated_to_urdf(native)
-        if raw is not None and (set(raw)!=set(JOINTS) or not np.isfinite(list(raw.values())).all()):
-            raise ValueError('Invalid raw feedback packet')
         for joint, entry in self.profile['joints'].items():
             position = raw_from_native(native[joint], entry['motor']) if raw is None else float(raw[joint])
             if raw is not None:
@@ -444,14 +502,7 @@ class PrecisionMapper:
                 normalized = native_from_raw(np.clip(position,cal['range_min'],cal['range_max'])
                     if spec['mode']=='RANGE_0_100' else position, spec)
                 if abs(normalized-native[joint])>1e-6: raise ValueError(joint+': raw/native packet mismatch')
-            try: q[joint] = self._forward(position, joint)
-            except ValueError as exc:
-                if 'Position outside URDF limits' not in str(exc): raise
-                # Use the URDF interval to choose the side of short overtravel.
-                # A reference near one endpoint can wrap a sample just beyond the other.
-                low, high = joint_raw_limits(entry)
-                x = unwrap(position, (low + high) / 2, entry['motor']['resolution'])
-                q[joint] = entry['rad_per_count']*(x-entry['anchor_raw']) + entry['reference_angle_rad']
+            q[joint] = self._forward(position, joint, observation=True)
         return q
 
     def command_limits(self, bounds):
@@ -482,35 +533,53 @@ class PrecisionMapper:
             result[joint] = intervals[0]
         return result
 
+    def joint_goal_raw(self, joint, angle):
+        """Select one integer on the measured and model-approved branch."""
+        entry = self.profile['joints'][joint]
+        if not isinstance(angle, Real) or isinstance(angle, bool) or not math.isfinite(angle):
+            raise ValueError(joint + ': finite target angle required')
+        if not entry['limits'][0] <= angle <= entry['limits'][1]: raise ValueError(joint + ': command outside URDF limits')
+        x = entry['anchor_raw'] + (angle - entry['reference_angle_rad']) / entry['rad_per_count']
+        cal = entry['motor']['calibration']; period = entry['motor']['resolution']
+        # Float round-trip at an integer boundary is not a different branch.
+        first = math.ceil((cal['range_min']-x-1e-7)/period)
+        last = math.floor((cal['range_max']-x+1e-7)/period)
+        if first > last:
+            raise ValueError(
+                f'{joint}: command outside calibrated motor range; '
+                f'requested={math.degrees(angle):+.2f} deg, '
+                f'reference-branch raw={x:.2f}, '
+                f'calibrated raw=[{cal["range_min"]}, {cal["range_max"]}]; '
+                'no goal sent. Move Leader toward its calibrated neutral pose before Start.'
+            )
+        if first != last: raise ValueError(joint + ': ambiguous command encoder branch')
+        # Quantize at the URDF boundary without rounding a valid goal beyond it.
+        lo, hi = joint_raw_limits(entry)
+        lower = math.ceil(max(cal['range_min'], lo+first*period))
+        upper = math.floor(min(cal['range_max'], hi+first*period))
+        if lower > upper: raise ValueError(joint + ': no representable motor goal inside URDF limits')
+        raw = min(upper, max(lower, round(x+first*period)))
+        resolved = joint_raw_coordinate(entry, raw)
+        if abs(resolved-(raw-first*period)) > 1e-6:
+            raise ValueError(joint + ': command encoder branch does not roundtrip')
+        actual = joint_angle(entry, raw)
+        if (not 0 <= raw < period or not cal['range_min'] <= raw <= cal['range_max']
+                or not entry['limits'][0] <= actual <= entry['limits'][1]):
+            raise ValueError(joint + ': integer goal outside measured or URDF limits')
+        return raw
+
+    def urdf_to_raw(self, q):
+        q = values(q)
+        if set(self.profile['joints']) != set(JOINTS):
+            raise ValueError('Six measured axes required for RAW goals')
+        return {joint: self.joint_goal_raw(joint, q[joint]) for joint in JOINTS}
+
     def urdf_to_calibrated(self, q):
+        """Compatibility for archived SDK-native targets."""
         q = values(q)
         native = LEGACY_MAPPER.urdf_to_calibrated(q)
         for joint, entry in self.profile['joints'].items():
-            if not entry['limits'][0] <= q[joint] <= entry['limits'][1]: raise ValueError(joint + ': command outside URDF limits')
-            x = entry['anchor_raw'] + (q[joint] - entry['reference_angle_rad']) / entry['rad_per_count']
-            cal = entry['motor']['calibration']; period = entry['motor']['resolution']
-            # Float round-trip at an integer boundary is not a different branch.
-            first = math.ceil((cal['range_min']-x-1e-7)/period)
-            last = math.floor((cal['range_max']-x+1e-7)/period)
-            if first > last:
-                raise ValueError(
-                    f'{joint}: command outside calibrated motor range; '
-                    f'requested={math.degrees(q[joint]):+.2f} deg, '
-                    f'reference-branch raw={x:.2f}, '
-                    f'calibrated raw=[{cal["range_min"]}, {cal["range_max"]}]; '
-                    'no goal sent. Move Leader toward its calibrated neutral pose before Start.'
-                )
-            if first != last: raise ValueError(joint + ': ambiguous command encoder branch')
-            # Quantize at the URDF boundary without rounding a valid goal beyond it.
-            lo, hi = joint_raw_limits(entry)
-            lower = math.ceil(max(cal['range_min'], lo+first*period))
-            upper = math.floor(min(cal['range_max'], hi+first*period))
-            if lower > upper: raise ValueError(joint + ': no representable motor goal inside URDF limits')
-            raw = min(upper, max(lower, round(x+first*period)))
-            resolved = joint_raw_coordinate(entry, raw)
-            if abs(resolved-(raw-first*period)) > 1e-6:
-                raise ValueError(joint + ': command encoder branch does not roundtrip')
-            native[joint] = native_from_raw(raw, entry['motor'])
+            native[joint] = native_from_raw(self.joint_goal_raw(joint, q[joint]), entry['motor'])
         return native
 
     def metadata(self):
@@ -519,6 +588,9 @@ class PrecisionMapper:
             'output': 'urdf_joint_radian', 'evidence': 'partial_manual_calibration', 'physical_verified': False,
             'operational_range': 'URDF limits; goals also require calibrated motor range and an unambiguous encoder branch',
             'legacy_joints': [n for n in JOINTS if n not in self.profile['joints']]}
+        if self.profile.get('procedure') == RAW_SWEEP:
+            spec['input'] = 'homed Present_Position integer counts'
+            spec['evidence'] = 'manual_zero_sweep'
         return {**spec, 'sha256': fingerprint(spec)}
 
 

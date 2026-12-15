@@ -1,5 +1,7 @@
 """Scene/engine selection, supervised Leader control and measured Follower→Sim views."""
 from pathlib import Path
+import math
+from ..robot.calibration import JOINTS
 from PyQt6.QtGui import QPixmap
 from PyQt6.QtCore import QTimer,QSize,QProcess
 from PyQt6.QtWidgets import (QAbstractItemView,QComboBox,QGridLayout,QHBoxLayout,QLabel,
@@ -254,6 +256,7 @@ class RealSimPage(QWidget):
                 preview.clear()
                 preview.setText('영상 없음')
             self.measured.setText('Follower 측정값 (rad) · —')
+            self.measured.setToolTip('')
             self.simulated.setText('Sim 관절값 (rad) · —')
             self.reset_capture_history();self.buttons();return
         if row:
@@ -360,7 +363,11 @@ class RealSimPage(QWidget):
         phases={'scene_check':'Scene 검사','devices':'장치 연결','cameras':'카메라 준비','sim_initialization':'Sim 초기화','first_frame':'첫 영상 대기'}
         self.capture_hint.show();self.capture_hint.setText(phases.get(p.get('connection_phase'),'연결 중…')if p.get('session_state')=='CONNECTING'else capture_progress_text(p))
         self.capture_hint.setToolTip(p.get('capture_reason',''))
-        if p.get('q_measured'):self.measured.setText('Follower 측정값 (rad) · '+', '.join(f'{q:.4f}'for q in p['q_measured']))
+        if p.get('q_measured'):
+            self.measured.setText('Follower 측정값 (rad) · '+', '.join(f'{q:.4f}' for q in p['q_measured']))
+            self.measured.setToolTip('\n'.join(
+                f"{name} · {math.degrees(q):.2f}° · RAW {p.get('raw', {}).get(name, '—')}"
+                for name, q in zip(JOINTS, p['q_measured'])))
         if p.get('simulation'):
             simulation=p['simulation'];delta=max(abs(q)for q in simulation['sim_joint_delta_rad'])
             application = simulation.get('state_application')

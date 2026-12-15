@@ -1,14 +1,13 @@
 """Persistent R03 hardware sessions. UI commands never carry motor targets."""
 import time
 from collections import deque
-from .capture import Stability,observed_positions,snapshot_state
+from .capture import Stability,read_feedback
 from .devices import close_devices,DeviceError
 from .session_loop import (cleanup_step, close_capture_writer, finish_session,
                            run_observation_loop, session_commands, session_output, stop_session)
 from .supervised import Teleoperation
 from .teleop_loop import TeleoperationLoop,control_diagnostics
 from .snapshots import SnapshotStore,snapshot_writer,start_snapshot_writer,CaptureQueue
-from .calibration import JOINTS
 from ..data.native import atomic_json
 
 
@@ -16,7 +15,7 @@ class HardwareSession:
     def __init__(self,plan,devices,cameras,bounds,*,events):
         self.plan=plan;self.devices=devices;self.cameras=cameras;self.events=events
         self.state='DISCONNECTED';self.terminal=False;self.closing=False;self.cancelled=False;self.finished=False;self.snapshots=[]
-        self.history=deque(maxlen=180);self.packets={};self.stability=Stability();self.capture_error='연결 후 안정된 관측을 기다립니다';self.seen=set()
+        self.history=deque(maxlen=180);self.packets={};self.stability=Stability.for_device(devices['follower']);self.capture_error='연결 후 안정된 관측을 기다립니다';self.seen=set()
         self.created_ns = time.monotonic_ns()
         self.last_heartbeat = None
         opts = plan.effective_settings['execution']
@@ -73,18 +72,10 @@ class HardwareSession:
             raise
 
     def read_observation(self):
-        if self.control:samples=self.control.samples(self.history[-1]['timestamp_ns']if self.history else 0)
-        else:
-            device=self.devices['follower'];native,interval=device.read();q=observed_positions(device.precision_mapper,native,raw=device.last_raw,motor_specs=device.motor_specs)
-            samples=[{'native':native,'interval':interval,'raw':dict(device.last_raw),'q_measured':[q[n]for n in JOINTS]}]
-        for sample in samples:
-            native=sample['native'];interval=sample['interval'];t=interval['end']['monotonic_ns']
-            if not self.history or t>self.history[-1]['timestamp_ns']:
-                self.history.append(dict(timestamp_ns=t,native=native,raw=sample['raw'],q_measured=sample['q_measured'],feedback_interval=interval));self.stability.add(t,native)
-        t=self.history[-1]['timestamp_ns']
+        t = read_feedback(self.devices['follower'], self.control, self.history, self.stability)
         self.packets={n:c.nearest(t,not_after=True,copy_rgb=False)for n,c in self.cameras.items()};self.observed_at_ns=time.monotonic_ns()
     def observe(self):
-        self.read_observation();device=self.devices['follower'];t=self.history[-1]['timestamp_ns']
+        self.read_observation();t=self.history[-1]['timestamp_ns']
         self.record_control()
         if self.packets:
             from ..data import video

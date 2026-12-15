@@ -160,7 +160,12 @@ def test_mujoco_real_generation_cancel_and_invalid_ik_never_publish(tmp_path,mon
     from mujoco_fixture import current_recordings
     template['inputs']['dataset']=str(current_recordings()[1])
     path.write_text(yaml.safe_dump(template,sort_keys=False));events=[]
-    result=datagen.run(prepare_recipe(read_recipe(path),tasks=registry),events=events.append,commands=lambda:({'command_id':'stop','kind':'cancel'},) if events[-1]['payload']['tick']==2 else ())
+    def cancel_after_two_steps():
+        # Command polling also runs before the generator emits its first frame.
+        if events and events[-1]['payload'].get('tick') == 2:
+            return ({'command_id':'stop','kind':'cancel'},)
+        return ()
+    result=datagen.run(prepare_recipe(read_recipe(path),tasks=registry),events=events.append,commands=cancel_after_two_steps)
     assert result.status=='cancelled' and not load_catalog(tmp_path/'cancelled').episodes
     assert history(tmp_path/'cancelled')[0]['diagnostics']['steps']==2
     template['output']['directory']=str(tmp_path/'invalid');path.write_text(yaml.safe_dump(template,sort_keys=False))

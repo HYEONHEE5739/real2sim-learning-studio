@@ -12,7 +12,7 @@ import hashlib
 import math
 import time
 from .calibration import (JOINTS, PrecisionMapper, profile_for_model, values,
-                          raw_from_native, native_from_raw, fingerprint)
+                          joint_angle, fingerprint)
 
 
 @dataclass(frozen=True)
@@ -130,8 +130,31 @@ def set_serial_exclusive(bus, enabled):
     fcntl.ioctl(bus.port_handler.ser.fileno(),termios.TIOCEXCL if enabled else termios.TIOCNXCL)
 
 
+def offline_motor_tables(port, calibration_bytes):
+    """Build SDK declarations only. Neither fake nor offline devices open a port."""
+    import json
+    from lerobot.motors import Motor, MotorCalibration, MotorNormMode
+    from lerobot.motors.motors_bus import MotorsBus
+    from lerobot.motors.feetech.feetech import FeetechMotorsBus
+
+    motors = {n: Motor(i+1, 'sts3215', MotorNormMode.RANGE_0_100 if n == 'gripper' else MotorNormMode.DEGREES)
+              for i, n in enumerate(JOINTS)}
+    data = json.loads(calibration_bytes)
+    if set(data) != set(JOINTS):
+        raise ValueError('Six SDK motor calibration records required')
+    for n, c in data.items():
+        if set(c) != {'id','drive_mode','homing_offset','range_min','range_max'} or any(type(v) is not int for v in c.values()):
+            raise ValueError('Invalid integer SDK calibration')
+        if c['id'] != motors[n].id or c['drive_mode'] not in (0,1) or not 0 <= c['range_min'] < c['range_max'] < 4096:
+            raise ValueError('Invalid SDK motor ID/range')
+    # The base initializer only builds tables. Feetech.__init__ creates serial handles.
+    bus = object.__new__(FeetechMotorsBus)
+    MotorsBus.__init__(bus, port, motors, {n: MotorCalibration(**c) for n, c in data.items()})
+    return bus
+
+
 class Follower:
-    """Read-only connect, explicit hold/configure activation and native commands."""
+    """Read-only connect, explicit hold/configure activation and RAW commands."""
     role='follower'
     @classmethod
     def from_config(cls, config, **binding):
@@ -161,8 +184,8 @@ class Follower:
         self._calibration_stamp = None
         self._bound_motor_specs = None
         self._closed=False; self._connected=False; self._activated=False; self._sending=False
-        self.last_raw=None; self.last_encoded_goal_raw=None; self._last_goal_ns=None
-        self.cleanup=None; self.metadata={'native_units':{n:'percent_0_100' if n=='gripper' else 'calibration_relative_degree' for n in JOINTS}}
+        self.last_raw=None; self._last_goal_ns=None
+        self.cleanup=None; self.metadata={'joint_units':['rad']*6, 'joint_order':list(JOINTS), 'raw_units':'homed_counts'}
         self._sdk_bus=any(c.__module__.startswith('lerobot.') for c in type(self.bus).__mro__)
         self.read_only=bool(read_only or self._sdk_bus)
         self._port_lock=None;self._kernel_lock=False
@@ -177,6 +200,8 @@ class Follower:
             verify_serial(self.usb_identity,self.bus.port)
         if self.identity != self.profile['identity'] or self.identity.get('role') != self.role or self.profile.get('role') != self.role:
             raise ValueError('Precision device/role identity mismatch')
+        if getattr(getattr(self.device, 'config', None), 'max_relative_target', None) is not None:
+            raise ValueError('Relative target rewriting is not supported')
         identifier=self.calibration_path.name if self.role=='leader' else self.device.id
         if str(Path(self.bus.port).resolve()) != self.identity['port'] or identifier != self.identity['id']:
             raise ValueError('SDK port/device id mismatch')
@@ -187,12 +212,13 @@ class Follower:
                 raise ValueError('Motor calibration file identity changed')
             self._calibration_stamp = signature
         if hardware and not self.device.is_calibrated: raise ValueError('Motor calibration registers mismatch')
-        if (self.precision_mapper.profile != self._bound_profile or self.profile != self._bound_profile
-                or hardware and self.precision_mapper.metadata()['sha256'] != self._mapping_hash):
+        if hardware and self.precision_mapper.metadata()['sha256'] != self._mapping_hash:
             raise ValueError('Precision mapping changed')
         self._verify_motor_specs()
 
     def _verify_motor_specs(self):
+        if self.precision_mapper.profile != self._bound_profile or self.profile != self._bound_profile:
+            raise ValueError('Precision mapping changed')
         bus = self.bus
         identities = self.identity['motors']
         if bus.motors.keys() != identities.keys():
@@ -242,9 +268,6 @@ class Follower:
                 self._kernel_lock=True
             self._check_identity(hardware=True)
             if self.role=='follower' and set(self.device.action_features) != {n+'.pos' for n in JOINTS}: raise ValueError('Unexpected action schema')
-            lo=self.bus._normalize({cal.id:cal.range_min for cal in self.bus.calibration.values()})
-            hi=self.bus._normalize({cal.id:cal.range_max for cal in self.bus.calibration.values()})
-            self.limits={n:sorted((lo[self.bus.motors[n].id],hi[self.bus.motors[n].id])) for n in JOINTS}
             self._connected=True
         except BaseException as exc:
             try: self.close()
@@ -254,13 +277,14 @@ class Follower:
     def read(self):
         if not self._connected: raise DeviceError('read','Not connected',effect='not_applied')
         try:
-            start=stamp()
-            raw=self.bus.sync_read('Present_Position',normalize=False)
-            values(raw)  # Validate without changing raw integer register values.
-            normalized=self.bus._normalize({self.bus.motors[n].id:v for n,v in raw.items()})
-            native=values({n:normalized[self.bus.motors[n].id] for n in JOINTS})
-            self.last_raw=dict(raw)
-            return native, {'start':start,'end':stamp()}
+            # Keep the full identity check at connect and at the command boundary.
+            self._verify_motor_specs()
+            start = stamp()
+            raw = self.bus.sync_read('Present_Position', normalize=False)
+            end = stamp()
+            self.last_raw = dict(raw)
+            measured = self.precision_mapper.raw_to_observation(raw, motor_specs=self.motor_specs)
+            return measured, {'start':start, 'end':end}
         except BaseException as exc: raise DeviceError('read',str(exc),effect='not_applied') from exc
 
     def activate(self):
@@ -364,28 +388,41 @@ class Follower:
             self.supervised_stop['invalid_feedback'] = invalid
         return self.supervised_stop
 
-    def encode_goal(self,target):
-        from .control import encode_goal
+    def encode_goal(self, target):
+        """From six physical radians to the exact named register packet and its pose."""
         try:
             self._check_identity()
-            return encode_goal(self,target)
-        except BaseException as exc: raise DeviceError('encode_goal',str(exc),effect='not_applied') from exc
+            raw = self.precision_mapper.urdf_to_raw(target)
+            actual = self.precision_mapper.raw_to_urdf(raw)
+            for name in JOINTS:
+                detail = motor_margin(self.bus.calibration[name], raw[name])
+                if detail['margin_raw'] < 0:
+                    raise ValueError(describe_motor_margin(name, detail))
+            if self.precision_mapper.urdf_to_raw(actual) != raw:
+                raise ValueError('Integer motor target failed RAW/radian roundtrip')
+            return raw, actual
+        except BaseException as exc:
+            raise DeviceError('encode_goal',str(exc),effect='not_applied') from exc
 
     def send(self,target):
         if self.read_only:raise DeviceError('send','ARM_MOTION_NOT_APPROVED: full-axis hardware send is prohibited',effect='not_applied')
         if not self._connected or not self._sending: raise DeviceError('send','Not activated or stopped',effect='not_applied')
         try:
-            self._check_identity();target=values(target)
-            if any(target[n]<self.limits[n][0]-1e-6 or target[n]>self.limits[n][1]+1e-6 for n in JOINTS):
-                raise ValueError('Native goal outside calibrated motor range')
+            self._check_identity()
+            target = dict(target)
+            if set(target) != set(JOINTS) or any(type(v) is not int for v in target.values()):
+                raise ValueError('Expected six integer RAW goals')
+            if self.precision_mapper.urdf_to_raw(self.precision_mapper.raw_to_urdf(target)) != target:
+                raise ValueError('Invalid Follower goal')
         except BaseException as exc: raise DeviceError('send',str(exc),effect='not_applied') from exc
         try:
-            start=stamp(); sent=self.device.send_action({n+'.pos':v for n,v in target.items()});end=stamp()
-            returned=values({n:sent[n+'.pos'] for n in JOINTS})
+            start = stamp()
+            self.bus.sync_write('Goal_Position', target, normalize=False, num_retry=0)
+            end = stamp()
             self.metadata['command_timing']={'send_ms':(end['monotonic_ns']-start['monotonic_ns'])/1e6,
                 'interval_ms':None if self._last_goal_ns is None else (end['monotonic_ns']-self._last_goal_ns)/1e6}
             self._last_goal_ns=end['monotonic_ns']
-            return returned,{'start':start,'end':end}
+            return target,{'start':start,'end':end}
         except BaseException as exc:
             self.stop()  # No replay of a command whose physical effect is unknown.
             raise DeviceError('send',str(exc),effect='unknown') from exc
@@ -461,7 +498,7 @@ class Leader(Follower):
 
 def gripper_proposal(follower: Follower, requested_rad: float, *, model_bounds: dict, max_delta_raw: int) -> dict:
     """Calculate a single-motor command; explicit displacement budget has no default."""
-    from .control import checked_target,encode_goal
+    from .control import checked_target
     import numpy as np
     if any(c.__module__.startswith('lerobot.')for c in type(follower.bus).__mro__) and not getattr(follower,'_command_binding_verified',False):
         raise DeviceError('gripper_preflight','Explicit command Calibration binding required; observation mapping alone cannot authorize motion',effect='not_applied')
@@ -470,27 +507,35 @@ def gripper_proposal(follower: Follower, requested_rad: float, *, model_bounds: 
     if type(max_delta_raw)is not int or max_delta_raw<=0 or isinstance(requested_rad,bool) or not math.isfinite(requested_rad):
         raise DeviceError('gripper_preflight','Explicit finite target and positive integer displacement budget required',effect='not_applied')
     follower._check_identity(hardware=True)
-    native,interval=follower.read();bus=follower.bus;current=int(follower.last_raw['gripper'])
+    measured,interval=follower.read();bus=follower.bus;current=follower.last_raw['gripper']
     if time.monotonic_ns()-interval['end']['monotonic_ns']>200_000_000 or interval['end']['monotonic_ns']-interval['start']['monotonic_ns']>200_000_000:raise DeviceError('gripper_preflight','Stale or slow feedback',effect='not_applied')
     if bus.motors['gripper'].id!=6 or bus.read('Operating_Mode','gripper',normalize=False)!=0 or bus.read('Torque_Enable','gripper',normalize=False)!=1:
         raise DeviceError('gripper_preflight','Expected motor6 in existing position mode with torque already on; no automatic torque change',effect='not_applied')
     if bus.read('Goal_Position','gripper',normalize=False)!=current:
         raise DeviceError('gripper_preflight','Existing gripper goal differs from feedback; motion state unclear',effect='not_applied')
     # Only the gripper inverse is needed: arm feedback is never an arm goal.
-    profile=copy.deepcopy(follower.profile)
-    if 'gripper'not in profile['joints']:raise DeviceError('gripper_preflight','Approved gripper Precision mapping missing',effect='not_applied')
-    profile['joints']={'gripper':profile['joints']['gripper']};mapper=PrecisionMapper(profile)
-    bounds=mapper.command_limits(model_bounds);request=np.zeros(6);request[-1]=requested_rad
-    diagnostic={};target=checked_target(request,limits=[bounds[n] for n in JOINTS],applied_dtype=np.float64,diagnostics=diagnostic)
-    native_goal=mapper.urdf_to_calibrated(dict(zip(JOINTS,target.tolist())))['gripper']
-    command,encoded=encode_goal(follower,{'gripper':native_goal},joints=('gripper',))
-    raw=int(follower.last_encoded_goal_raw[6]);delta=raw-current
-    actual=mapper.calibrated_to_urdf({**dict.fromkeys(JOINTS,0.),**encoded})['gripper']
+    mapper = follower.precision_mapper
+    if 'gripper' not in mapper.profile['joints']:
+        raise DeviceError('gripper_preflight','Approved gripper Precision mapping missing',effect='not_applied')
+    bounds = mapper.command_limits(model_bounds)
+    low, high = bounds['gripper']
+    margin = motor_margin(bus.calibration['gripper'], current)
+    if margin['margin_raw'] < 0 or not low <= measured['gripper'] <= high:
+        raise DeviceError('gripper_preflight', describe_motor_margin('gripper', margin) +
+                          f" · {measured['gripper']} rad outside [{low}, {high}]", effect='not_applied')
+    request = np.array([measured[n] for n in JOINTS])
+    request[-1] = requested_rad
+    diagnostic = {}
+    target = checked_target(request, limits=[bounds[n] for n in JOINTS], applied_dtype=np.float64,
+                            diagnostics=diagnostic)
+    raw = mapper.joint_goal_raw('gripper', target[-1])
+    actual = joint_angle(mapper.profile['joints']['gripper'], raw)
+    delta = raw-current
     if not bounds['gripper'][0]<=actual<=bounds['gripper'][1] or not 0<abs(delta)<=max_delta_raw:
         raise DeviceError('gripper_preflight','Target exceeds the explicitly approved single-step displacement or has no displacement',effect='not_applied')
     proposal=dict(identity=copy.deepcopy(follower.identity),mapping_sha256=follower._mapping_hash,motor_id=6,joint='gripper',
         current_raw=current,target_raw=raw,raw_delta=delta,max_delta_raw=max_delta_raw,requested_model_rad=requested_rad,
-        applied_model_rad=actual,native_command=command['gripper'],saturation=diagnostic,created_ns=time.monotonic_ns(),command_sent=False)
+        applied_model_rad=actual,saturation=diagnostic,created_ns=time.monotonic_ns(),command_sent=False)
     follower._gripper_proposal=fingerprint(proposal)
     return proposal
 
@@ -514,7 +559,7 @@ def send_gripper_once(follower: Follower, proposal: dict, *, approved: bool=Fals
     if time.monotonic_ns()-check_start>200_000_000:raise DeviceError('gripper_send','Pre-send reads exceeded 200ms; authorization consumed without sending',effect='not_applied')
     if fingerprint(proposal)!=getattr(follower,'_gripper_proposal',None):raise DeviceError('gripper_send','Stop invalidated authorization during pre-send reads',effect='not_applied')
     try:
-        start=stamp();bus.write('Goal_Position','gripper',proposal['target_raw'],normalize=False);end=stamp()
+        start=stamp();bus.write('Goal_Position','gripper',proposal['target_raw'],normalize=False,num_retry=0);end=stamp()
         feedback=bus.read('Present_Position','gripper',normalize=False)
         return dict(sent_joint='gripper',motor_id=6,command_count=1,start=start,end=end,feedback_raw=feedback,
                     target_raw=proposal['target_raw'],reached=feedback==proposal['target_raw'],arm_commands=0,torque_commands=0)

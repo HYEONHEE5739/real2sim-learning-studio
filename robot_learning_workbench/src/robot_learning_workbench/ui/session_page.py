@@ -11,6 +11,7 @@ from .snapshot_table import SnapshotTable,capture_eligibility_text
 from .device_setup import DeviceSetup
 from .scene_inputs import SceneInputs
 from .view import ppm_image
+from ..robot.calibration import JOINTS
 from .jobs import BackendJob
 from .paths import save_session_recipe
 from .theme import action_icon
@@ -497,12 +498,18 @@ class CapturePage(QWidget):
         teleop_reason=p.get('teleoperation_reason','');self.teleop_hint.setText(teleop_reason);self.teleop_hint.setVisible(connected and bool(teleop_reason))
         q=p.get('q_measured')
         if q:
-            for label,value in zip(self.joint_labels,q):label.setText(label.text().split('\n')[0]+f'\n{value:.4f} rad\n{math.degrees(value):.2f}°')
+            for name,label,value in zip(JOINTS,self.joint_labels,q):
+                raw = p.get('raw',{}).get(name)
+                detail = f'RAW {raw}' if raw is not None else f'{value:.4f} rad'
+                label.setText(label.text().split('\n')[0]+f'\n{detail}\n{math.degrees(value):.2f}°')
         if getattr(self.client,'stage',None)=='scene_capture'and not p.get('sdk_feedback'):
             for label in self.joint_labels:label.setText(label.text().split('\n')[0]+'\n로봇 미사용\n—')
         if p.get('sdk_feedback'):
             feedback=p['sdk_feedback']
-            for label,(name,value)in zip(self.joint_labels,feedback['native'].items()):label.setText(label.text().split('\n')[0]+f'\n{value:.2f} SDK'+(' %'if name=='gripper'else' °')+'\nmodel rad 미결합')
+            for name,label in zip(JOINTS,self.joint_labels):
+                raw = feedback.get('raw',{}).get(name)
+                detail = f'RAW {raw}' if raw is not None else 'RAW 미수신'
+                label.setText(label.text().split('\n')[0]+f'\n{detail}\n각도 보정 미연결')
         source=p.get('device_source');self.device_state.setText(('MEMORY · 합성 시험'if source=='memory'else'HARDWARE · 실측')+'\n'+('종료 중…'if self.finishing else state))
         for n,timing in p.get('camera_timing',{}).items():
             if timing:

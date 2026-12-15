@@ -2,8 +2,7 @@
 from collections import deque
 from pathlib import Path
 import time
-from .capture import Stability,observed_positions,snapshot_state,capture_reason
-from .calibration import JOINTS
+from .capture import Stability,read_feedback,capture_reason
 from .devices import close_devices,DeviceError
 from .session_loop import (cleanup_step, close_capture_writer, finish_session,
                            run_observation_loop, session_commands, session_output, STOP_COMMANDS, stop_session)
@@ -67,7 +66,7 @@ class RealSimSession:
             path=Path(profile['path'])
             load_effective_sync(load_scene(plan.resolved_inputs['scene']['path']),mode,path,
                                 profile['files'][path.name],self.follower.precision_mapper.metadata()['sha256'])
-        self.project=Project(plan.resolved_inputs['project']['root']);self.history=deque(maxlen=180);self.stability=Stability();self.packets={}
+        self.project=Project(plan.resolved_inputs['project']['root']);self.history=deque(maxlen=180);self.stability=Stability.for_device(self.follower);self.packets={}
         self.preview_sequences={};self.observation_tick=0
         self.store=SnapshotStore(self.project,session_id=plan.output_path.name.replace('-','_'),model=plan.resolved_inputs['robot_model']['path'],mapping=self.follower.precision_mapper.metadata())
         self.state='DISCONNECTED';self.terminal=False;self.closing=False;self.cancelled=False;self.renderer=None;self.snapshots=[];self.seen=set()
@@ -171,15 +170,7 @@ class RealSimSession:
                 self.last_error = reason
                 self.emit(error=reason)
     def read_observation(self):
-        if self.control:samples=self.control.samples(self.history[-1]['timestamp_ns']if self.history else 0)
-        else:
-            native,interval=self.follower.read();q=observed_positions(self.follower.precision_mapper,native,raw=self.follower.last_raw,motor_specs=self.follower.motor_specs)
-            samples=[{'native':native,'interval':interval,'raw':dict(self.follower.last_raw),'q_measured':[q[n]for n in JOINTS]}]
-        for sample in samples:
-            native=sample['native'];interval=sample['interval'];t=interval['end']['monotonic_ns']
-            if not self.history or t>self.history[-1]['timestamp_ns']:
-                self.history.append({'timestamp_ns':t,'native':native,'raw':sample['raw'],'q_measured':sample['q_measured'],'feedback_interval':interval});self.stability.add(t,native)
-        t=self.history[-1]['timestamp_ns']
+        t = read_feedback(self.devices['follower'], self.control, self.history, self.stability)
         self.packets={n:c.nearest(t,not_after=True,copy_rgb=False)for n,c in self.cameras.items()};self.observed_at=time.monotonic_ns()
     def observe(self):
         self.read_observation();t=self.history[-1]['timestamp_ns'];self.collect_control()
@@ -215,7 +206,7 @@ class RealSimSession:
         reason=capture_reason(self.history,self.stability,self.packets,self.store.last_sequences,busy=False)
         correction = (getattr(self.renderer,'ready',None) or {}).get('joint_correction',{})
         correction = {**correction, 'enabled':bool(correction.get('available') and getattr(self.renderer,'correction_enabled',False))}
-        self.emit(tick=self.observation_tick,q_measured=self.history[-1]['q_measured'],capture_ready=not reason,capture_reason=reason or'최신 측정 관절값으로 Real/Sim Capture할 수 있습니다',
+        self.emit(tick=self.observation_tick,q_measured=self.history[-1]['q_measured'],raw=self.history[-1]['raw'],capture_ready=not reason,capture_reason=reason or'최신 측정 관절값으로 Real/Sim Capture할 수 있습니다',
             joint_correction=correction,
             simulation=None if self.renderer.last_live is None else {key:self.renderer.last_live[key] for key in ('applied_sim_joint_rad','sim_target_joint_rad','sim_joint_delta_rad','physics_steps','simulation_time_s','state_application','sync_mode','effective_joint_rad','effective_calibration_sha256')if key in self.renderer.last_live},
             camera_timing={n:None if p is None else {**self.cameras[n].statistics(),'age_ms':(time.monotonic_ns()-p['read_end']['monotonic_ns'])/1e6,'joint_skew_ms':(p['read_end']['monotonic_ns']-t)/1e6}for n,p in self.packets.items()},

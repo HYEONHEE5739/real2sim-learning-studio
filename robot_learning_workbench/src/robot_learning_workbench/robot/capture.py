@@ -1,13 +1,12 @@
 """Host receipt-time Capture calculations. No acquisition, engine or writer loop."""
 from collections import deque
 from pathlib import Path
+import math
+from collections.abc import Mapping
 import copy
 import time
 import numpy as np
 from .calibration import JOINTS, LEGACY_MAPPER, mapper_from_metadata, values
-
-def require_capture_mapping(state):
-    mapper_from_metadata(state['sim_joint_mapping'])
 
 def to_sim(native): return LEGACY_MAPPER.calibrated_to_urdf(values(native))
 
@@ -33,73 +32,165 @@ def observed_positions(mapper, native, raw=None, motor_specs=None):
         raise ValueError('Non-finite or invalid observed joint coordinates')
     return {n:float(q[n]) for n in JOINTS}
 
+def measured_vector(q):
+    """Six physical joint angles in JOINTS order, before Sim/Real correction."""
+    if isinstance(q, Mapping):
+        q = list(values(q).values())
+    if isinstance(q, (list, tuple)) and any(isinstance(v, (bool, np.bool_)) for v in q):
+        raise ValueError('Invalid boolean in q_measured(rad)')
+    vector = np.asarray(q)
+    if vector.shape != (6,) or vector.dtype.kind not in 'fiu' or not np.isfinite(vector).all():
+        raise ValueError('6축 실측 관절각 q_measured(rad)가 없거나 올바르지 않습니다.')
+    return vector.astype(float, copy=True)
+
+
 class Stability:
-    def __init__(self, window_s=0.6, arm_span_deg=1.0, gripper_span=2.0, max_gap_s=0.2):
+    def __init__(self, window_s=0.6, span_deg=1.0, max_gap_s=0.2, *, missing_joints=()):
+        self.missing_joints = tuple(missing_joints)
         self.window_s = window_s
-        self.arm_span_deg = arm_span_deg
-        self.gripper_span = gripper_span
+        self.span_rad = math.radians(span_deg)
         self.max_gap_s = max_gap_s
         self.history = deque(maxlen=600)
 
-    def add(self, t_ns, native, tip=None):
+    @classmethod
+    def for_device(cls, device):
+        # Old partial profiles remain usable for viewing, never as six measured axes.
+        entries = getattr(device.precision_mapper, 'profile', {}).get('joints', {})
+        return cls(missing_joints=[n for n in JOINTS if n not in entries])
+
+    def add(self, t_ns, q_measured, tip=None):
         if not isinstance(t_ns,(int,np.integer)) or isinstance(t_ns,bool):raise ValueError('Integer host timestamp required')
-        native=values(native)
+        q = measured_vector(q_measured)
         if tip is not None:
             tip=np.array(tip,dtype=float,copy=True)
             if tip.shape!=(3,) or not np.isfinite(tip).all():raise ValueError('Invalid measured tip')
         if self.history and t_ns <= self.history[-1][0]:
             raise ValueError("History timestamps must increase")
-        self.history.append((t_ns, np.array([native[n] for n in JOINTS]), tip))
-        while len(self.history) > 2 and (t_ns - self.history[1][0]) / 1e9 > self.window_s * 1.5:
+        self.history.append((int(t_ns), q, tip))
+        start = t_ns - round(self.window_s * 1e9)
+        # Keep one boundary sample to prove coverage and the first sampling gap.
+        while len(self.history) > 1 and self.history[1][0] <= start:
             self.history.popleft()
 
     def assess(self):
+        if self.missing_joints:
+            return dict(stable=False, reason='missing_calibration', missing_joints=list(self.missing_joints))
         if len(self.history) < 3:
             return {"stable": False, "reason": "insufficient_history"}
         end = self.history[-1][0]
-        start = end - int(self.window_s * 1e9)
-        rows = list(self.history)
-        before = [i for i, r in enumerate(rows) if r[0] <= start]
-        if not before:
+        start = end - round(self.window_s * 1e9)
+        if self.history[0][0] > start:
             return {"stable": False, "reason": "warming_up"}
-        rows = rows[before[-1] :]
-        gaps = np.diff([r[0] for r in rows]) / 1e9
-        span = np.ptp(np.array([r[1] for r in rows]), axis=0)
+        rows = [row for row in self.history if row[0] >= start]
+        gap = max(np.diff([r[0] for r in self.history])) / 1e9
+        angles = np.stack([r[1] for r in rows])
+        low, high = angles.min(axis=0), angles.max(axis=0)
+        span = high - low
+        # Only account for subtraction roundoff at nonzero poses.
+        resolution = np.where((low == 0) | (high == 0), 0., np.spacing(np.maximum(abs(low), abs(high))))
+        failed = [n for n, delta, eps in zip(JOINTS, span, resolution) if delta > self.span_rad + eps]
         tips = [r[2] for r in rows if r[2] is not None]
         tip_span = max(np.linalg.norm(np.asarray(tips) - np.median(tips, axis=0), axis=1)) * 1000 if tips else None
-        stable = bool(
-            max(gaps) <= self.max_gap_s and max(span[:-1]) <= self.arm_span_deg and span[-1] <= self.gripper_span
-        )
+        stable = bool(gap <= self.max_gap_s and not failed)
         return {
-            "stable": stable,
-            "window_start_ns": rows[0][0],
-            "window_end_ns": end,
-            "max_gap_ms": float(max(gaps) * 1000),
-            "arm_span_deg": float(max(span[:-1])),
-            "gripper_span_percentage_points": float(span[-1]),
+            "stable": stable, "window_start_ns": start, "window_end_ns": end,
+            "max_gap_ms": float(gap * 1000),
+            "joint_span_deg": dict(zip(JOINTS, np.degrees(span).tolist())),
+            "failed_joints": failed,
             "sim_tip_spread_mm": float(tip_span) if tip_span is not None else None,
-            "thresholds": {
-                "window_s": self.window_s,
-                "arm_span_deg": self.arm_span_deg,
-                "gripper_span": self.gripper_span,
-                "max_gap_s": self.max_gap_s,
-            },
+            "thresholds": {"window_s": self.window_s, "span_deg": math.degrees(self.span_rad),
+                           "max_gap_s": self.max_gap_s},
             "reason": "stable" if stable else "motion_or_sampling_gap",
         }
 
-def align_measured(samples, timestamp, max_skew_ns=100_000_000, mapper=None, observation_only=False, motor_specs=None):
+    def at_click(self, history):
+        sampled = Stability(self.window_s, math.degrees(self.span_rad), self.max_gap_s, missing_joints=self.missing_joints)
+        for row in history:
+            sampled.add(row['timestamp_ns'], row.get('q_measured'))
+        return sampled.assess()
+
+
+def read_feedback(device, control, history, stability):
+    """Capture and Real/Sim consume the same physical samples exactly once."""
+    if control:
+        samples = control.samples(history[-1]['timestamp_ns'] if history else 0)
+    else:
+        q, interval = device.read()
+        samples = [dict(interval=interval, raw=dict(device.last_raw), q_measured=[q[n] for n in JOINTS])]
+    for sample in samples:
+        interval = sample['interval']
+        t = interval['end']['monotonic_ns']
+        if history and t == history[-1]['timestamp_ns']:
+            continue  # The control thread may return the same latest sample.
+        stability.add(t, sample.get('q_measured'))
+        history.append(dict(timestamp_ns=t, raw=sample['raw'], q_measured=sample['q_measured'],
+                            feedback_interval=interval))
+    if not history:
+        raise ValueError('Follower 실측 관절각 q_measured(rad)가 없습니다.')
+    return history[-1]['timestamp_ns']
+
+
+def stability_reason(assessment):
+    """Render current angle diagnostics and archived percentage-point records."""
+    try:
+        return _format_stability(assessment)
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+        # An incomplete diagnostic in an old archive must not hide other captures.
+        return '안정성 기록 불완전'
+
+
+def _format_stability(assessment):
+    thresholds = assessment.get('thresholds', {})
+    reasons = []
+    if assessment.get('missing_joints'):
+        reasons.append('실측 관절 보정 누락 · ' + ', '.join(assessment['missing_joints']))
+    for name in assessment.get('failed_joints', []):
+        span = assessment['joint_span_deg'][name]
+        label = '그리퍼(gripper)' if name == 'gripper' else name
+        limit = thresholds['span_deg']
+        if not math.isfinite(span) or not math.isfinite(limit):
+            raise ValueError('Invalid stability diagnostic')
+        shown = f'{span:.2f}' if round(span, 2) > limit else str(span)
+        reasons.append(f'{label} {shown}° > {limit:.2f}°')
+    if 'arm_span_deg' in assessment:
+        span, limit = assessment['arm_span_deg'], thresholds.get('arm_span_deg', 1.)
+        if span > limit:
+            reasons.append(f'팔 움직임 {span:.2f}° > {limit:.2f}°')
+    if 'gripper_span_percentage_points' in assessment:
+        span, limit = assessment['gripper_span_percentage_points'], thresholds.get('gripper_span', 2.)
+        if span > limit:
+            reasons.append(f'그리퍼 {span:.2f}%p > {limit:.2f}%p')
+    if assessment.get('max_gap_ms', 0) > 100:
+        reasons.append(f"관절 측정 간격 {assessment['max_gap_ms']:.1f}ms > 100ms")
+    if assessment.get('reason') in ('insufficient_history', 'warming_up'):
+        reasons.append('최소0.6초의 연속 관측이 필요합니다')
+    return ', '.join(reasons) or '자세 안정성 미충족'
+
+
+def _sample_angles(sample, mapper, motor_specs):
+    if 'q_measured' in sample:
+        q = measured_vector(sample['q_measured'])
+        if mapper and sample.get('raw') is not None:
+            decoded = mapper.raw_to_observation(sample['raw'], motor_specs=motor_specs)
+            if not np.allclose(q, [decoded[n] for n in JOINTS], rtol=0, atol=1e-10):
+                raise ValueError('Measured RAW/radian history mismatch')
+        return q.tolist()
+    if 'native' not in sample:
+        raise ValueError('실측 관절각 q_measured(rad)가 없습니다.')
+    # Pre-RAW snapshots stored the SDK-native packet.
+    decoded = (observed_positions(mapper, sample['native'], raw=sample.get('raw'), motor_specs=motor_specs)
+               if mapper else to_sim(sample['native']))
+    return [decoded[n] for n in JOINTS]
+
+
+def align_measured(samples, timestamp, max_skew_ns=100_000_000, mapper=None, motor_specs=None):
     """Interpolate measured arm values; gripper is held from the last sample."""
     if not samples:
         raise ValueError('Measured joint history missing')
     times = np.asarray([s['timestamp_ns'] for s in samples], dtype=np.int64)
     if np.any(np.diff(times) <= 0):
         raise ValueError('Measured timestamps must increase')
-    def measured(sample):
-        if mapper:
-            return observed_positions(mapper,sample['native'],raw=sample.get('raw'),motor_specs=motor_specs)
-        return to_sim(sample['native'])
-    decoded = [measured(sample) for sample in samples]
-    positions = np.asarray([[row[n] for n in JOINTS] for row in decoded])
+    positions = np.asarray([_sample_angles(sample, mapper, motor_specs) for sample in samples])
     right = int(np.searchsorted(times, timestamp))
     if right < len(times) and times[right] == timestamp:
         return positions[right].tolist()
@@ -137,6 +228,7 @@ def assess_pair(
     max_arm_error_rad=0.035,
     max_gripper_error=2.0,
 ):
+    """Read the legacy pair-error heuristic. New stability uses measured radians."""
     numeric=[max_skew_ms,max_age_ms,max_arm_error_rad,max_gripper_error]
     if error is not None:numeric += [error['max_arm_error_rad'],error['gripper_error_percentage_points']]
     if not np.isfinite(numeric).all() or min(numeric)<0:raise ValueError('Finite nonnegative pairing values required')
@@ -220,8 +312,6 @@ def prepare_snapshot(state, images, profile, now_ns=None):
         raise ValueError('Measured joint names/order mismatch')
     if not state.get('sim_joint_mapping'):
         raise ValueError('Snapshot requires explicit joint mapping metadata')
-    require_capture_mapping(state)
-    from .calibration import mapper_from_metadata
     mapper = mapper_from_metadata(state['sim_joint_mapping'])
     convert = mapper.calibrated_to_urdf
     observation_only = state.get('precision_observation_only') is True
@@ -229,12 +319,19 @@ def prepare_snapshot(state, images, profile, now_ns=None):
         if state.get('sent_target') is not None: raise ValueError('Passive capture must not contain a motor command')
     raw=(state.get('precision_raw_feedback') or {}).get('follower')
     motor_specs=state.get('hardware',{}).get('follower',{}).get('motor_specs')
-    q = observed_positions(mapper,state['physical_follower_measured_joint_state'],raw=raw,motor_specs=motor_specs)
-    samples = copy.deepcopy(state.get('measured_samples', []))
+    if 'physical_q_measured' in state:
+        q = dict(zip(JOINTS, _sample_angles(dict(q_measured=state['physical_q_measured'], raw=raw), mapper, motor_specs)))
+    else:
+        q = observed_positions(mapper,state['physical_follower_measured_joint_state'],raw=raw,motor_specs=motor_specs)
+    samples = state.get('measured_samples', [])
+    for sample in samples:
+        sample['q_measured'] = _sample_angles(sample, mapper, motor_specs)
     feedback_time = state['timestamps']['follower']['end']['monotonic_ns']
     if not samples or samples[-1]['timestamp_ns'] != feedback_time:
         raise ValueError('Latest measured feedback missing from history')
-    if not np.allclose([q[n] for n in JOINTS], align_measured(samples, feedback_time, mapper=mapper, observation_only=observation_only, motor_specs=motor_specs), atol=1e-8):
+    if any(b['timestamp_ns'] <= a['timestamp_ns'] for a, b in zip(samples,samples[1:])):
+        raise ValueError('Measured timestamps must increase')
+    if not np.allclose([q[n] for n in JOINTS], samples[-1]['q_measured'], rtol=0, atol=1e-8):
         raise ValueError('Measured feedback/history mismatch')
     if now_ns - feedback_time > 200_000_000 or feedback_time > now_ns:
         raise ValueError('Measured joint feedback is stale')
@@ -242,7 +339,7 @@ def prepare_snapshot(state, images, profile, now_ns=None):
     policy=state.get('capture_policy','calibration')
     if policy not in('observation','calibration'):raise ValueError('Unknown capture policy')
     if not stability.get('stable')and policy=='calibration':
-        raise ValueError('Robot pose is moving or feedback is warming up; hold still and retry')
+        raise ValueError('Robot pose is moving or feedback is warming up; hold still and retry · ' + stability_reason(stability))
     warnings = []if stability.get('stable')else['Moving or warming-up observation; excluded from calibration']
     sampling_ok=all(b['timestamp_ns']-a['timestamp_ns']<=100_000_000 for a,b in zip(samples,samples[1:]))
     if not sampling_ok and policy=='calibration':raise ValueError('Calibration measured feedback gap exceeds 100 ms')
@@ -273,18 +370,18 @@ def prepare_snapshot(state, images, profile, now_ns=None):
         observed.append({'camera': name, 'path': name + '.png', 'timestamp_ns': t,
                          'read_start_ns': start, 'sequence': packet['sequence'],
                          'resolution': list(rgb.shape[1::-1]), 'blur_variance': blur,
-                         'q_measured': align_measured(samples, t, mapper=mapper, observation_only=observation_only, motor_specs=motor_specs),
+                         'q_measured': align_measured(samples, t),
                          'joint_skew_ns': t - feedback_time, 'eligible': covered,
                          'timestamp_kind': 'host_read_interval_not_exposure'})
     # Read the recorded applied q of historical snapshots, without generating
     # that retired controller's metadata in new snapshots.
     command = (state.get('joint_control',{}).get('applied_joint_rad') or convert(state['sent_target'])) if state.get('sent_target') is not None else None
     measured = {'timestamp_ns': feedback_time, 'q_measured': [q[n] for n in JOINTS],
-                'q_native': state['physical_follower_measured_joint_state'],
+                **({'q_native':state['physical_follower_measured_joint_state']} if 'physical_follower_measured_joint_state' in state else {}),
                 'q_command': [command[n] for n in JOINTS] if command else None,
                 'command_timestamp_ns': state['timestamps']['send']['end']['monotonic_ns'] if command else None,
                 'captured_host_ns': now_ns,
-                'measured_samples': [{**a,'q_measured':align_measured([a],a['timestamp_ns'],mapper=mapper,observation_only=observation_only,motor_specs=motor_specs)} for a in samples], 'timestamps': state['timestamps'], 'real_stability': stability,
+                'measured_samples': samples, 'timestamps': state['timestamps'], 'real_stability': stability,
                 'precision_raw_feedback': state.get('precision_raw_feedback'), 'tracking': state.get('tracking'),
                 'precision_run_configuration': state.get('precision_run_configuration', {})}
     measured.update(precision_observation_only=observation_only, joint_limit_warnings=joint_limit_warnings,
@@ -298,11 +395,20 @@ def prepare_snapshot(state, images, profile, now_ns=None):
 
 def snapshot_state(device, history, packets, stability):
     """Project an owned feedback window into the existing Snapshot contract."""
-    start=stability.get('window_start_ns',history[0]['timestamp_ns']);history=[r for r in history if r['timestamp_ns']>=start]
-    last=history[-1];q=observed_positions(device.precision_mapper,last['native'],raw=last['raw'],motor_specs=device.motor_specs)
+    start = stability.get('window_start_ns', history[0]['timestamp_ns'])
+    first = max((i for i, row in enumerate(history) if row['timestamp_ns'] <= start), default=0)
+    history = history[first:]
+    last = history[-1]
+    samples = []
+    for row in history:
+        q = row.get('q_measured')
+        if q is None:
+            # Builder can also freeze a pre-migration native/raw history.
+            q = _sample_angles(row, device.precision_mapper, device.motor_specs)
+        samples.append(dict(timestamp_ns=row['timestamp_ns'], raw=row['raw'], q_measured=q))
     return dict(captured_host_ns=time.monotonic_ns(),joint_names=list(JOINTS),sim_joint_mapping=device.precision_mapper.metadata(),precision_observation_only=True,sent_target=None,
-        physical_follower_measured_joint_state=last['native'],physical_q_measured=[q[n]for n in JOINTS],precision_raw_feedback={'follower':last['raw']},
-        hardware={'follower':{'motor_specs':device.motor_specs,'identity':device.identity}},measured_samples=[{k:r[k]for k in('timestamp_ns','native','raw')}for r in history],
+        physical_q_measured=samples[-1]['q_measured'],precision_raw_feedback={'follower':last['raw']},
+        hardware={'follower':{'motor_specs':device.motor_specs,'identity':device.identity}},measured_samples=samples,
         real_stability=stability,timestamps={'follower':last['feedback_interval'],'real_cameras':{'real_'+n:{k:p[k]for k in('read_start','read_end','sequence')}for n,p in packets.items()}})
 
 
@@ -317,9 +423,7 @@ def freeze_capture(session,command,sequences):
     history=[r for r in session.history if r['timestamp_ns']<=requested]
     if not history or requested-history[-1]['timestamp_ns']>200_000_000:
         raise ValueError('No fresh measured feedback at the requested instant')
-    stability=Stability(session.stability.window_s,session.stability.arm_span_deg,session.stability.gripper_span,session.stability.max_gap_s)
-    for row in history:stability.add(row['timestamp_ns'],row['native'])
-    assessed=stability.assess()
+    assessed = session.stability.at_click(history)
     if set(session.cameras)!={'side','wrist'}:raise ValueError('Both Side/Wrist observations are required')
     feedback_time=history[-1]['timestamp_ns']
 
@@ -346,7 +450,8 @@ def freeze_capture(session,command,sequences):
             raise ValueError(name+': requested camera/q observation is stale or misaligned')
         if packet['sequence']<=last_sequence:raise ValueError(name+': a new frame is not available yet')
         packets[name]=packet
-    if policy=='calibration'and not assessed.get('stable'):raise ValueError('Calibration capture needs an already stable 0.6s observation; no later pose substituted')
+    if policy == 'calibration' and (not assessed.get('stable') or assessed['max_gap_ms'] > 100):
+        raise ValueError('Calibration capture needs an already stable 0.6s observation · ' + stability_reason(assessed))
     state=snapshot_state(session.devices['follower'],history,packets,assessed)
     state.update(captured_host_ns=requested,capture_policy=policy,camera_metadata={n:c.metadata for n,c in session.cameras.items()},
         device_source=session.plan.effective_settings['execution']['device_source'],
@@ -379,7 +484,7 @@ def save_session(root: Path|str, *, model: Path|str, mapping: dict, samples: lis
     Model dependencies share immutable files; original model bytes stay unchanged.
     """
     from pathlib import Path
-    import os,hashlib,json
+    import os,hashlib
     import xml.etree.ElementTree as ET
     from PIL import Image
     from ..data.native import atomic_json
@@ -436,25 +541,23 @@ def save_session(root: Path|str, *, model: Path|str, mapping: dict, samples: lis
 
 def capture_reason(history,stability,packets,sequences,*,busy=False):
     """Current observation eligibility; accepting a capture request is a separate state."""
-    reason=''
-    if busy:reason='Pair 렌더/저장 중';return reason
+    if busy: return 'Pair 렌더/저장 중'
     assessment=stability.assess()
-    if not history or not assessment.get('stable'):
-        if assessment.get('reason')in('insufficient_history','warming_up'):
-            reason='Follower 자세 안정 확인 중 · 최소0.6초의 연속 관측이 필요합니다'
-        else:
-            limits=assessment.get('thresholds',{})
-            reason=f"Follower 자세 안정 대기 · 관절 변화 {assessment.get('arm_span_deg',0):.2f}°/{limits.get('arm_span_deg',1.):.2f}°, 그리퍼 {assessment.get('gripper_span_percentage_points',0):.2f}/{limits.get('gripper_span',2.):.2f}%p, 측정 간격 {assessment.get('max_gap_ms',0):.0f}ms/100ms"
-        return reason
+    if not history:
+        return 'Follower 실측 관절각 q_measured(rad) 대기'
+    if not assessment.get('stable') or assessment.get('max_gap_ms', 0) > 100:
+        return 'Follower 자세 안정 대기 · ' + stability_reason(assessment)
     t=history[-1]['timestamp_ns'];now=time.monotonic_ns()
-    window=[r['timestamp_ns']for r in history if r['timestamp_ns']>=assessment['window_start_ns']]
-    gap=max((b-a for a,b in zip(window,window[1:])),default=0)
-    if gap>100_000_000:reason=f'관절 측정 간격 {gap/1e6:.0f}ms >100ms · 연속 Follower 관측 대기';return reason
+    if not 0 <= now-t <= 200_000_000:
+        return 'Follower 실측 관절값 최신성 미충족 · 200ms 이내 필요'
+    if set(packets) != {'side','wrist'}:
+        return 'Side/Wrist 영상 수신 대기'
     for name,p in packets.items():
         label=name.title()
-        if p is None:reason=label+' 영상 수신 대기';return reason
+        if p is None:return label+' 영상 수신 대기'
         age=now-p['read_end']['monotonic_ns'];skew=abs(t-p['read_end']['monotonic_ns'])
-        if age>200_000_000:reason=f'{label} 영상 age {age/1e6:.0f}ms >200ms · 새 프레임 대기';return reason
-        if skew>100_000_000:reason=f'{label} 영상↔관절 시간차 {skew/1e6:.0f}ms >100ms · 새 프레임 대기';return reason
-        if p['sequence']<=sequences.get(name,-1):reason=label+': 새 프레임 대기';return reason
+        if age < 0:return label+': 카메라 시각 오류'
+        if age>200_000_000:return f'{label} 영상 age {age/1e6:.0f}ms >200ms · 새 프레임 대기'
+        if skew>100_000_000:return f'{label} 영상↔관절 시간차 {skew/1e6:.0f}ms >100ms · 새 프레임 대기'
+        if p['sequence']<=sequences.get(name,-1):return label+': 새 프레임 대기'
     return ''

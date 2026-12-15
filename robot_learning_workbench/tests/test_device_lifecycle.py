@@ -2,7 +2,6 @@
 
 import copy
 import hashlib
-import json
 import math
 import pytest
 import time
@@ -13,9 +12,6 @@ from pathlib import Path
 from robot_learning_workbench.robot import devices as d, registration
 from robot_learning_workbench.robot.calibration import (
     JOINTS,
-    load_profile,
-    native_from_raw,
-    raw_from_native,
 )
 from robot_learning_workbench.robot.devices import DeviceError
 from test_calibration_contract import bound
@@ -357,9 +353,16 @@ class Bus:
         if name=='Present_Position':return dict(self.present)
         if name=='Goal_Position':return dict(self.goal) if self.fault!='readback' else dict.fromkeys(JOINTS,-1)
         return dict.fromkeys(JOINTS,0)
-    def sync_write(self,name,packet,**kw):self.trace.append('write_'+name);self.goal=dict(packet)
-    def _normalize(self,raw):return {m.id:max(0,min(100,native_from_raw(raw[m.id],self.specs[n]))) if n=='gripper' else native_from_raw(raw[m.id],self.specs[n]) for n,m in self.motors.items() if m.id in raw}
-    def _unnormalize(self,native):return {m.id:int(raw_from_native(native[m.id],self.specs[n])) for n,m in self.motors.items() if m.id in native}
+    def sync_write(self,name,packet,**kw):
+        self.trace.append('write_'+name)
+        assert kw.get('normalize') is False and kw.get('num_retry', 0) == 0
+        assert all(type(value) is int for value in packet.values())
+        if self.fault == 'send' and name == 'Goal_Position':
+            self.fault = None
+            raise TimeoutError('sent but response lost')
+        self.goal=dict(packet)
+    def _normalize(self,raw):pytest.fail('SDK normalization reached during RAW observation')
+    def _unnormalize(self,native):pytest.fail('SDK normalization reached during RAW goal encoding')
 
 class SDK:
     def __init__(self,profile,trace):
@@ -372,9 +375,7 @@ class SDK:
             if self.bus.fault=='configure':raise OSError('configure failed after register writes')
         finally:self.bus.torque=1;self.trace.append('enable')
     def send_action(self,packet):
-        self.trace.append('send')
-        if self.bus.fault=='send':raise TimeoutError('sent but response lost')
-        return packet
+        pytest.fail('SDK send_action would renormalize the verified integer packet')
 
 def robot_lifecycle_make(tmp_path,role='follower',*,port=None):
     saved,mapper=bound(role);trace=[];sdk=SDK(mapper.profile,trace)
@@ -393,14 +394,16 @@ def robot_lifecycle_make(tmp_path,role='follower',*,port=None):
 def test_connect_read_activate_hold_stop_and_duplicate_close(tmp_path):
     f,sdk,t=robot_lifecycle_make(tmp_path);f.connect()
     assert 'configure' not in t and 'send' not in t
-    native,interval=f.read();assert list(native)==list(JOINTS) and interval['start']['monotonic_ns']<=interval['end']['monotonic_ns']
+    q,interval=f.read();assert list(q)==list(JOINTS) and interval['start']['monotonic_ns']<=interval['end']['monotonic_ns']
+    raw, restored = f.encode_goal(q)
+    assert raw == f.last_raw and restored == q
     start=len(t);f.activate()
     assert t[start:start+5]==['disable','read_Present_Position','write_Goal_Position','read_Goal_Position','configure']
     assert sdk.bus.torque==1
     before=list(t);f.stop();assert t==before
-    with pytest.raises(d.DeviceError) as e:f.send(native)
+    with pytest.raises(d.DeviceError) as e:f.send(raw)
     assert e.value.effect=='not_applied'
-    f.activate();f.send(native)
+    f.activate();f.send(raw)
     f.close();after=list(t);f.close();assert t==after and not sdk.bus.is_connected
 
 @pytest.mark.parametrize('role',['follower','leader'])
@@ -430,11 +433,11 @@ def test_all_owned_devices_are_attempted_even_when_first_close_raises():
     assert trace==['precision','leader','camera'] and 'precision' in str(e.value)
 
 def test_send_timeout_effect_unknown_is_not_replayed(tmp_path):
-    f,sdk,t=robot_lifecycle_make(tmp_path);f.connect();native,_=f.read();f.activate();sdk.bus.fault='send'
-    with pytest.raises(d.DeviceError) as e:f.send(native)
-    assert e.value.effect=='unknown' and t.count('send')==1
-    with pytest.raises(d.DeviceError) as again:f.send(native)
-    assert again.value.effect=='not_applied' and t.count('send')==1
+    f,sdk,t=robot_lifecycle_make(tmp_path);f.connect();q,_=f.read();raw,_=f.encode_goal(q);f.activate();sdk.bus.fault='send'
+    with pytest.raises(d.DeviceError) as e:f.send(raw)
+    assert e.value.effect=='unknown' and t.count('write_Goal_Position')==2
+    with pytest.raises(d.DeviceError) as again:f.send(raw)
+    assert again.value.effect=='not_applied' and t.count('write_Goal_Position')==2
 
 @pytest.mark.parametrize('fault',['readback','disable'])
 def test_failed_hold_never_calls_configure_and_cleanup_is_explicit(tmp_path,fault):
@@ -444,29 +447,29 @@ def test_failed_hold_never_calls_configure_and_cleanup_is_explicit(tmp_path,faul
 
 @pytest.mark.parametrize('fault',['file','mapping','register','motor','nonfinite','bounds'])
 def test_pre_send_changes_are_rejected_before_goal(tmp_path,fault):
-    f,sdk,t=robot_lifecycle_make(tmp_path);f.connect();native,_=f.read();f.activate()
+    f,sdk,t=robot_lifecycle_make(tmp_path);f.connect();q,_=f.read();raw,_=f.encode_goal(q);f.activate()
     if fault=='file':f.calibration_path.write_text('changed')
     elif fault=='mapping':f.precision_mapper.profile['role']='wrong'
     elif fault=='register':sdk.bus.calibration['gripper'].homing_offset+=1
     elif fault=='motor':sdk.bus.motors['gripper'].id=999
-    elif fault=='nonfinite':native['gripper']=math.nan
-    else:native['gripper']=1e9
-    with pytest.raises(d.DeviceError) as e:f.send(native)
-    assert e.value.effect=='not_applied' and 'send' not in t
+    elif fault=='nonfinite':raw['gripper']=math.nan
+    else:raw['gripper']=10**9
+    with pytest.raises(d.DeviceError) as e:f.send(raw)
+    assert e.value.effect=='not_applied' and t.count('write_Goal_Position')==1
 
 def test_sdk_integer_encoding_and_teleop_model_quantization(tmp_path):
     from robot_learning_workbench.robot.control import command_target
     f,sdk,t=robot_lifecycle_make(tmp_path);f.connect();_,leader=bound('leader')
     limits={n:e['limits'] for n,e in f.profile['joints'].items()}
-    leader_native=leader.urdf_to_calibrated({n:sum(pair)/2 for n,pair in leader.command_limits(limits).items()})
-    q,command,diagnostics=command_target(leader_native,leader_mapper=leader,follower=f,model_bounds=limits)
+    leader_q=leader.raw_to_observation(leader.urdf_to_raw({n:sum(pair)/2 for n,pair in leader.command_limits(limits).items()}))
+    q,command,diagnostics=command_target(leader_q,leader_mapper=leader,follower=f,model_bounds=limits)
     assert q.dtype.name=='float64' and q.shape==(6,) and 'send' not in t
-    raw=sdk.bus._unnormalize({sdk.bus.motors[n].id:command[n] for n in JOINTS})
-    assert raw==f.last_encoded_goal_raw
-    measured=f.precision_mapper.calibrated_to_urdf({n:sdk.bus._normalize(raw)[sdk.bus.motors[n].id] for n in JOINTS})
+    assert all(type(v) is int for v in command.values())
+    measured=f.precision_mapper.raw_to_urdf(command)
+    assert not any(name.startswith('write_') for name in t)
     assert q.tolist()==[measured[n] for n in JOINTS]
     assert diagnostics['hardware_measured'] is False
-    with pytest.raises(ValueError):command_target(leader_native,leader_mapper=leader,follower=f,model_bounds=limits,engine_bounds=[[10,11]]*6)
+    with pytest.raises(ValueError):command_target(leader_q,leader_mapper=leader,follower=f,model_bounds=limits,engine_bounds=[[10,11]]*6)
 
 def test_leader_activation_only_releases_torque_and_has_no_send(tmp_path):
     f,sdk,t=robot_lifecycle_make(tmp_path,'leader');f.connect();start=len(t);f.activate()
@@ -514,7 +517,7 @@ def test_leader_identity_uses_selected_calibration_filename_like_b03(tmp_path):
     f.connect();assert f._connected
 
 def official_functions(file,class_name,names):
-    import ast,contextlib,logging
+    import ast,logging
     from enum import Enum
     from pathlib import Path
     root=Path('/home/hyeonhee/miniconda3/envs/lerobot-arena/lib/python3.11/site-packages/lerobot')
@@ -556,10 +559,34 @@ def test_actual_official_integer_encoder_over_sixty_b03_targets(tmp_path):
     bus._normalize=MethodType(functions['_normalize'],bus);bus._unnormalize=MethodType(functions['_unnormalize'],bus)
     f.connect();mapper=f.precision_mapper;bounds=mapper.command_limits({n:e['limits'] for n,e in mapper.profile['joints'].items()})
     for fraction in (.05,.25,.5,.75,.95):
-        q={n:v[0]+fraction*(v[1]-v[0]) for n,v in bounds.items()};native=mapper.urdf_to_calibrated(q)
-        command,encoded=f.encode_goal(native);actual=bus._unnormalize({bus.motors[n].id:command[n] for n in JOINTS})
-        assert actual==f.last_encoded_goal_raw
-        assert [encoded[n] for n in JOINTS]==[bus._normalize(actual)[bus.motors[n].id] for n in JOINTS]
+        q={n:v[0]+fraction*(v[1]-v[0]) for n,v in bounds.items()}
+        command,encoded=f.encode_goal(q)
+        assert command == mapper.urdf_to_raw(q)
+        assert encoded == mapper.raw_to_urdf(command)
+        # Legacy SDK coordinates remain readable, even where truncation would
+        # discard one count. They are not an intermediate motor command.
+        by_id = {bus.motors[n].id:command[n] for n in JOINTS}
+        legacy = bus._normalize(by_id)
+        truncated = bus._unnormalize(legacy)
+        assert all(truncated[i] in (v-1,v) for i,v in by_id.items())
+        assert mapper.calibrated_to_urdf({n:legacy[bus.motors[n].id] for n in JOINTS}) == pytest.approx(encoded)
+
+@pytest.mark.parametrize('bad', [None, True, 0.5, float('nan'), -1, 4096])
+def test_invalid_feedback_packet_stops_before_encoding(tmp_path, bad):
+    device, sdk, trace = robot_lifecycle_make(tmp_path)
+    device.read_only = True
+    device.connect()
+    try:
+        if bad is None:
+            del sdk.bus.present['gripper']
+        else:
+            sdk.bus.present['gripper'] = bad
+        with pytest.raises(d.DeviceError, match='raw feedback|Present_Position'):
+            device.read()
+        assert not any(op.startswith('write_') for op in trace)
+    finally:
+        device.close()
+
 
 def test_homed_raw_packet_is_not_cast_before_hold_write_or_saved_feedback(tmp_path):
     f,sdk,t=robot_lifecycle_make(tmp_path);f.connect();f.read()
@@ -585,7 +612,7 @@ def test_feedback_and_sdk_encoding_do_not_add_hardware_calibration_reads(tmp_pat
     f,sdk,t=robot_lifecycle_make(tmp_path);f.connect()
     def unexpected_check(_):raise AssertionError('Unexpected extra hardware calibration read')
     monkeypatch.setattr(type(sdk),'is_calibrated',property(unexpected_check))
-    native,_=f.read();f.encode_goal(native)
+    measured,_=f.read();f.encode_goal(measured)
 
 def test_camera_close_waits_for_blocked_read_before_disconnect():
     from threading import Event

@@ -16,7 +16,7 @@ from .session_loop import cleanup_step, session_output
 from .calibration import JOINTS, load_profile, mapper_from_scene
 from .devices import CameraReader, stereo_camera_configs, close_devices, DeviceError
 from .configuration import create_observer, execution_command_bounds, follower_observation, same_precision_device
-from .capture import observed_positions, Stability
+from .capture import Stability
 
 if TYPE_CHECKING:
     from ..recipe import PreparedRun
@@ -393,7 +393,7 @@ class _LiveSession:
         self.report['hardware_connected'] = True
         for camera in self.cameras.values():
             camera.start()
-        self.stability = Stability()
+        self.stability = Stability.for_device(self.device)
         deadline = time.monotonic() + 3
         while self.cameras and any(camera.nearest() is None for camera in self.cameras.values()):
             self.check_deadline()
@@ -407,10 +407,8 @@ class _LiveSession:
     def _initial_feedback(self):
         """Take a read-only, pre-approval sample, separate from the later dispatch read."""
         self.phase = 'initial_feedback'
-        native, interval = self.device.read()
+        positions, interval = self.device.read()
         self.report['initial_feedback'] = dict(interval=interval, raw=dict(self.device.last_raw))
-        positions = observed_positions(self.device.precision_mapper, native, raw=self.device.last_raw,
-                                       motor_specs=self.device.motor_specs)
         feedback = self.actuation.check_feedback([positions[name] for name in JOINTS])
         self.report['initial_feedback'] = dict(feedback, interval=interval)
         if feedback['near_limit']:
@@ -605,9 +603,7 @@ class _LiveSession:
             if index:
                 time.sleep(_CONTROL_PERIOD_S)
             try:
-                feedback, interval = self.device.read()
-                positions = observed_positions(self.device.precision_mapper, feedback,
-                                               raw=self.device.last_raw, motor_specs=self.device.motor_specs)
+                positions, interval = self.device.read()
                 sample = [positions[key] for key in JOINTS]
                 stamp = interval['end']['monotonic_ns']
                 if type(stamp) is not int or stamp <= before or not np.isfinite(sample).all():
@@ -740,7 +736,7 @@ class _LiveSession:
             self.benchmark = InferenceBenchmark()
             self.resume_after_ns = time.monotonic_ns()
             self.last_goal_dispatch = self.timing_span = None
-            self.stability = Stability()
+            self.stability = Stability.for_device(self.device)
             self.round_skips = {}
             self.camera_streak = self.expiry_streak = 0
             self.last_skip = None
@@ -961,11 +957,8 @@ class _LiveSession:
 
     def _read_observation(self, index):
         self.phase = 'device'
-        native, interval = self.device.read()
+        q, interval = self.device.read()
         t = interval['end']['monotonic_ns']
-        q = observed_positions(
-            self.device.precision_mapper, native, raw=self.device.last_raw, motor_specs=self.device.motor_specs
-        )
         if self.execute and not np.isfinite([q[name] for name in JOINTS]).all():
             raise ValueError('Nonfinite Follower joint observation')
         rgb = {}
@@ -1004,12 +997,11 @@ class _LiveSession:
             }
         if pending is not None:
             raise pending
-        self.stability.add(t, native)
+        self.stability.add(t, q)
         row = dict(
             id='sample_' + str(index),
             timestamp_ns=t,
             q_measured=[q[n] for n in JOINTS],
-            native=native,
             raw=dict(self.device.last_raw),
             camera_timing=timing,
             feedback_interval=interval,
@@ -1166,10 +1158,7 @@ class _LiveSession:
         if self.last_goal_dispatch is not None:
             self.wait_until(self.last_goal_dispatch + _CONTROL_PERIOD_S)
         self.check_deadline()
-        latest, command_feedback = self.device.read()
-        decoded = observed_positions(
-            self.device.precision_mapper, latest, raw=self.device.last_raw, motor_specs=self.device.motor_specs
-        )
+        decoded, command_feedback = self.device.read()
         command_q = np.array([decoded[name] for name in JOINTS])
         if not np.isfinite(command_q).all():
             raise ValueError('Nonfinite Follower command feedback')
@@ -1285,11 +1274,11 @@ class _LiveSession:
             'sim_joint_mapping': self.device.precision_mapper.metadata(),
             'precision_observation_only': True,
             'sent_target': None,
-            'physical_follower_measured_joint_state': last['native'],
+            'physical_q_measured': last['q_measured'],
             'precision_raw_feedback': {'follower': last['raw']},
             'hardware': {'follower': {'motor_specs': self.device.motor_specs}},
             'measured_samples': [
-                {'timestamp_ns': r['timestamp_ns'], 'native': r['native'], 'raw': r['raw']} for r in self.rows
+                {'timestamp_ns': r['timestamp_ns'], 'q_measured': r['q_measured'], 'raw': r['raw']} for r in self.rows
             ],
             'real_stability': last['stability'],
             'timestamps': {
@@ -1532,10 +1521,7 @@ def gripper_trial(
                 if time.monotonic() > deadline:
                     raise ValueError('Camera startup timeout')
                 time.sleep(0.01)
-            native, interval = device.read()
-            q = observed_positions(
-                device.precision_mapper, native, raw=device.last_raw, motor_specs=device.motor_specs
-            )
+            q, interval = device.read()
             stamp = interval['end']['monotonic_ns']
             packets = {name: camera.nearest(stamp) for name, camera in cameras.items()}
             now = time.monotonic_ns()

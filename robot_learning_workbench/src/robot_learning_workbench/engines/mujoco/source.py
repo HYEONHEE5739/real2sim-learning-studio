@@ -16,7 +16,7 @@ from .model import JOINTS,ModelConfig,build_model
 from .state import read_sample,restore_episode,snapshot
 from .control import step,command_target
 from .rendering import camera_rgb, episode_renderer, RendererSlot, render_workers
-from ...data.native import native_api,load_catalog,digest,history
+from ...data.native import native_api,load_catalog,history
 from ...data.video import AsyncVideoWriter
 
 
@@ -189,7 +189,6 @@ def run(plan,*,events,commands,leader=None):
     import mujoco
     from ...recipe import verify_prepared_inputs
     from ...run import StageResult
-    from ...robot.capture import observed_positions
     from ...robot.effective_profile import pipeline_joint_adapter, log_pipeline_correction
     verify_prepared_inputs(plan)
     if 'source_dataset' in plan.resolved_inputs:return run_recorded(plan,events=events,commands=commands)
@@ -220,9 +219,7 @@ def run(plan,*,events,commands,leader=None):
         # identity; port-number changes do not change calibrated coordinates.
         device.activate()
         def read_target():
-            native,_=device.read()
-            measured=observed_positions(device.precision_mapper,native,raw=device.last_raw,
-                                        motor_specs=getattr(device,'motor_specs',None))
+            measured,_=device.read()
             return np.array([measured[n] for n in JOINTS])
         retry_state=None
         retry=0

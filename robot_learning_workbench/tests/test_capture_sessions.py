@@ -100,7 +100,7 @@ def capture_contract_snapshot():
     native=m.urdf_to_calibrated({n:sum(v)/2 for n,v in bounds.items()})
     history=[];s=c.Stability();end=1000000000
     for i in range(8):
-        t=end-(7-i)*100000000;history.append({'timestamp_ns':t,'native':dict(native)});s.add(t,native)
+        t=end-(7-i)*100000000;history.append({'timestamp_ns':t,'native':dict(native)});s.add(t,m.calibrated_to_urdf(native))
     packet=lambda t:{'monotonic_ns':t,'unix_ns':t+1000000000}
     state={'joint_names':list(JOINTS),'sim_joint_mapping':m.metadata(),'physical_follower_measured_joint_state':native,
       'measured_samples':history,'real_stability':s.assess(),'precision_observation_only':True,'sent_target':None,
@@ -161,7 +161,7 @@ def test_real_fake_camera_thread_bounded_and_released():
     reader.close();reader.close();assert calls==['connect','disconnect'] and not reader.thread.is_alive()
 
 def test_partial_profile_uses_raw_gripper_evidence_beyond_sdk_saturation():
-    from robot_learning_workbench.robot.calibration import PrecisionMapper,native_from_raw,raw_from_native
+    from robot_learning_workbench.robot.calibration import PrecisionMapper,raw_from_native
     _,full=bound('follower');p=copy.deepcopy(full.profile);p['joints']={'shoulder_pan':p['joints']['shoulder_pan']};mapper=PrecisionMapper(p)
     native=dict.fromkeys(JOINTS,0.);specs={n:e['motor'] for n,e in full.profile['joints'].items()}
     raw={n:raw_from_native(native[n],specs[n]) for n in JOINTS};raw['gripper']=specs['gripper']['calibration']['range_max']+10;native['gripper']=100
@@ -273,12 +273,12 @@ def test_moving_observation_can_be_archived_but_is_never_calibration_eligible(tm
     import json
     from pathlib import Path
     import numpy as np
-    from robot_learning_workbench.robot.capture import snapshot_state,prepare_snapshot
+    from robot_learning_workbench.robot.capture import snapshot_state
     from real2sim_builder.capture import load_session
     with capture_evidence_batch_active_session(tmp_path,'scene_prepare')as(session,events,pending):
-        session.control.stop();follower=session.devices['follower'];native,interval=follower.read();t=interval['end']['monotonic_ns']
-        history=[dict(timestamp_ns=t-30_000_000,native=native,raw=dict(follower.last_raw),feedback_interval=interval),
-                 dict(timestamp_ns=t,native=native,raw=dict(follower.last_raw),feedback_interval=interval)]
+        session.control.stop();follower=session.devices['follower'];measured,interval=follower.read();t=interval['end']['monotonic_ns']
+        history=[dict(timestamp_ns=t-30_000_000,q_measured=list(measured.values()),raw=dict(follower.last_raw),feedback_interval=interval),
+                 dict(timestamp_ns=t,q_measured=list(measured.values()),raw=dict(follower.last_raw),feedback_interval=interval)]
         packets={n:dict(read_start={'monotonic_ns':t-2_000_000},read_end={'monotonic_ns':t-1_000_000},sequence=2)for n in('side','wrist')}
         state=snapshot_state(follower,history,packets,{'stable':False,'reason':'motion_or_sampling_gap'})
         state.update(capture_policy='observation',captured_host_ns=t)
@@ -317,9 +317,9 @@ def test_request_uses_the_recorded_instant_and_never_a_later_frame(tmp_path,monk
     from robot_learning_workbench.robot.capture import freeze_capture
     import numpy as np
     with capture_evidence_batch_active_session(tmp_path,'scene_prepare')as(session,events,_):
-        session.control.stop();follower=session.devices['follower'];native,interval=follower.read();t=interval['end']['monotonic_ns']
+        session.control.stop();follower=session.devices['follower'];measured,interval=follower.read();t=interval['end']['monotonic_ns']
         session.history.clear()
-        session.history.extend(dict(timestamp_ns=t-offset,native=native,raw=dict(follower.last_raw),feedback_interval=interval)for offset in(30_000_000,0))
+        session.history.extend(dict(timestamp_ns=t-offset,q_measured=list(measured.values()),raw=dict(follower.last_raw),feedback_interval=interval)for offset in(30_000_000,0))
         for camera in session.cameras.values():
             camera.close()
             camera.frames.clear()
@@ -338,7 +338,6 @@ def test_request_uses_the_recorded_instant_and_never_a_later_frame(tmp_path,monk
 def test_scene_prepare_saves_camera_frames_covered_by_measured_stability(tmp_path,monkeypatch,case):
     import numpy as np
     from real2sim_builder.capture import load_session
-    from robot_learning_workbench.robot.calibration import native_from_raw
     from robot_learning_workbench.robot.capture import freeze_capture
 
     with capture_evidence_batch_active_session(tmp_path,'scene_prepare') as (session,_,_):
@@ -352,9 +351,9 @@ def test_scene_prepare_saves_camera_frames_covered_by_measured_stability(tmp_pat
             raw=dict(follower.last_raw)
             if case=='moving' and offset==0:
                 raw['shoulder_pan']+=30
-            native={name:native_from_raw(value,follower.motor_specs[name]) for name,value in raw.items()}
+            measured=follower.precision_mapper.raw_to_observation(raw)
             interval={'start':{'monotonic_ns':stamp-1_000_000},'end':{'monotonic_ns':stamp}}
-            session.history.append(dict(timestamp_ns=stamp,native=native,raw=raw,feedback_interval=interval))
+            session.history.append(dict(timestamp_ns=stamp,q_measured=list(measured.values()),raw=raw,feedback_interval=interval))
         monkeypatch.setattr(session,'read_observation',lambda:None)
         gray=((np.indices((480,640))//8).sum(axis=0)%2*255).astype(np.uint8)
         sharp=np.repeat(gray[:,:,None],3,axis=2)
@@ -395,7 +394,7 @@ def test_scene_prepare_saves_camera_frames_covered_by_measured_stability(tmp_pat
             assert sequences=={'side':3,'wrist':3}
             assert all(img['eligible'] for img in samples[0]['images'])
         elif case=='moving':
-            assert state['real_stability']['arm_span_deg']>1.0
+            assert state['real_stability']['joint_span_deg']['shoulder_pan']>1.0
             assert any('Moving' in reason for reason in pending['quality'])
         else:
             assert any('stable measured coverage' in reason for reason in pending['quality'])
@@ -445,14 +444,13 @@ def test_actual_freshness_failure_during_queued_capture_stays_stopped(tmp_path,k
 def test_unbound_registration_keeps_each_camera_aligned_q_for_moving_capture(tmp_path):
     import numpy as np
     from robot_learning_workbench.robot.capture import snapshot_state
-    from robot_learning_workbench.robot.calibration import native_from_raw
     from real2sim_builder.capture import load_session
     with capture_evidence_batch_active_session(tmp_path,'scene_prepare')as(session,events,_):
         session.control.stop();f=session.devices['follower'];_,interval=f.read();t=interval['end']['monotonic_ns'];history=[]
         for offset,delta in[(80_000_000,0),(0,20)]:
             raw=dict(f.last_raw);raw['shoulder_pan']+=delta
-            native={n:native_from_raw(value,f.motor_specs[n])for n,value in raw.items()}
-            history.append(dict(timestamp_ns=t-offset,native=native,raw=raw,feedback_interval=interval))
+            measured=f.precision_mapper.raw_to_observation(raw)
+            history.append(dict(timestamp_ns=t-offset,q_measured=list(measured.values()),raw=raw,feedback_interval=interval))
         packets={n:dict(sequence=2,read_start={'monotonic_ns':t-41_000_000},read_end={'monotonic_ns':t-40_000_000})for n in('side','wrist')}
         state=snapshot_state(f,history,packets,{'stable':False,'reason':'motion_or_sampling_gap'})
         state.update(captured_host_ns=t,capture_policy='observation')
@@ -499,8 +497,8 @@ def active_session(tmp_path,kind):
     try:
         # Seal an actual measured-observation-format capture before activation;
         # all observations are synthetic, the SnapshotStore/Reader are real.
-        follower=devices['follower'];native,interval=follower.read();t=interval['end']['monotonic_ns']
-        history=[dict(timestamp_ns=t-(6-i)*100_000_000,native=native,raw=dict(follower.last_raw),feedback_interval=interval)for i in range(7)]
+        follower=devices['follower'];measured,interval=follower.read();t=interval['end']['monotonic_ns']
+        history=[dict(timestamp_ns=t-(6-i)*100_000_000,q_measured=list(measured.values()),raw=dict(follower.last_raw),feedback_interval=interval)for i in range(7)]
         packets={n:dict(read_start={'monotonic_ns':t-2_000_000},read_end={'monotonic_ns':t-1_000_000},sequence=1)for n in('side','wrist')}
         state=snapshot_state(follower,history,packets,dict(stable=True,window_start_ns=t-600_000_000,window_end_ns=t))
         pending=session.store.prepare('sealed_observation',state,{n:np.full((480,640,3),37,np.uint8)for n in('real_side','real_wrist')},now_ns=t)
@@ -841,8 +839,8 @@ def test_scene_free_pair_is_discoverable_and_candidate_reuses_captured_robot(tmp
     from robot_learning_workbench.robot.capture import snapshot_state
     follower,_,_=make(tmp_path);follower.connect()
     try:
-        native,interval=follower.read();t=interval['end']['monotonic_ns']
-        history=[{'timestamp_ns':t-(6-i)*100_000_000,'native':native,'raw':dict(follower.last_raw),'feedback_interval':interval}for i in range(7)]
+        measured,interval=follower.read();t=interval['end']['monotonic_ns']
+        history=[{'timestamp_ns':t-(6-i)*100_000_000,'q_measured':list(measured.values()),'raw':dict(follower.last_raw),'feedback_interval':interval}for i in range(7)]
         packets={n:{'read_start':{'monotonic_ns':t-2_000_000},'read_end':{'monotonic_ns':t-1_000_000},'sequence':1}for n in('side','wrist')}
         state=snapshot_state(follower,history,packets,{'stable':True,'window_start_ns':t-600_000_000,'window_end_ns':t})
         p=Project.create(tmp_path/'projects','new scene pair');store=SnapshotStore(p,session_id='session',model=CURRENT,mapping=follower.precision_mapper.metadata())
@@ -974,15 +972,15 @@ def test_stale_and_unstable_data_remain_ineligible(monkeypatch):
     s.stability=SimpleNamespace(assess=lambda:{'stable':False,'reason':'warming_up'})
     assert not s.capture_ready()and '0.6'in s.capture_error
 
-def test_unstable_gripper_reports_the_actual_sdk_percentage_point_limit(monkeypatch):
+def test_unstable_gripper_reports_the_measured_degree_limit(monkeypatch):
     from robot_learning_workbench.robot.capture import Stability
     from robot_learning_workbench.robot.calibration import JOINTS
     s=session(1000000000,monkeypatch);s.stability=Stability()
     for index in range(31):
-        native=dict.fromkeys(JOINTS,0.);native['gripper']=3. if index%2 else 0.
-        s.stability.add(100000000+index*30000000,native)
+        q=dict.fromkeys(JOINTS,0.);q['gripper']=np.deg2rad(3.) if index%2 else 0.
+        s.stability.add(100000000+index*30000000,q)
     assert not s.capture_ready()
-    assert '그리퍼'in s.capture_error and '3.00'in s.capture_error and '2.00%p'in s.capture_error
+    assert '그리퍼'in s.capture_error and '3.00'in s.capture_error and '1.00°'in s.capture_error and '%p' not in s.capture_error
 
 
 # Session runtime
@@ -1259,7 +1257,7 @@ def test_snapshot_store_repeats_without_reopening_devices_or_duplication(tmp_pat
     from robot_learning_workbench.robot.capture import snapshot_state
     f,_,trace=make(tmp_path);f.connect()
     try:
-        native,interval=f.read();t=interval['end']['monotonic_ns'];history=[{'timestamp_ns':t-(6-i)*100_000_000,'native':native,'raw':dict(f.last_raw),'feedback_interval':interval}for i in range(7)]
+        measured,interval=f.read();t=interval['end']['monotonic_ns'];history=[{'timestamp_ns':t-(6-i)*100_000_000,'q_measured':list(measured.values()),'raw':dict(f.last_raw),'feedback_interval':interval}for i in range(7)]
         packets={n:{'read_start':{'monotonic_ns':t-2_000_000},'read_end':{'monotonic_ns':t-1_000_000},'sequence':1}for n in('side','wrist')}
         state=snapshot_state(f,history,packets,{'stable':True,'window_start_ns':t-600_000_000,'window_end_ns':t})
         project=Project.create(tmp_path/'projects','Repeated');store=SnapshotStore(project,session_id='session1',model=CURRENT,mapping=f.precision_mapper.metadata())
@@ -1299,7 +1297,7 @@ def test_pair_registration_keeps_prior_capture_bytes_and_original_identity(tmp_p
     from robot_learning_workbench.data.native import file_sha256
     f,_,_=make(tmp_path);f.connect()
     try:
-        native,interval=f.read();t=interval['end']['monotonic_ns'];history=[{'timestamp_ns':t-(6-i)*100_000_000,'native':native,'raw':dict(f.last_raw),'feedback_interval':interval}for i in range(7)]
+        measured,interval=f.read();t=interval['end']['monotonic_ns'];history=[{'timestamp_ns':t-(6-i)*100_000_000,'q_measured':list(measured.values()),'raw':dict(f.last_raw),'feedback_interval':interval}for i in range(7)]
         packets={n:{'read_start':{'monotonic_ns':t-2_000_000},'read_end':{'monotonic_ns':t-1_000_000},'sequence':1}for n in('side','wrist')};state=snapshot_state(f,history,packets,{'stable':True,'window_start_ns':t-600_000_000,'window_end_ns':t})
         project=Project.create(tmp_path/'projects','Paired');store=SnapshotStore(project,session_id='session',model=CURRENT,mapping=f.precision_mapper.metadata());rgb={n:np.full((480,640,3),31,np.uint8)for n in('real_side','real_wrist')}
         pending=store.prepare('pair1',state,rgb,now_ns=t)
@@ -1380,9 +1378,9 @@ def test_snapshot_catalog_reads_healthy_shots_in_shared_dataset_after_deletion(t
     follower.connect()
     try:
         store=SnapshotStore(project,session_id='shared',model=CURRENT,mapping=follower.precision_mapper.metadata())
-        native,interval=follower.read()
+        measured,interval=follower.read()
         stamp=interval['end']['monotonic_ns']
-        history=[dict(timestamp_ns=stamp+i,native=native,raw=dict(follower.last_raw),
+        history=[dict(timestamp_ns=stamp+i,q_measured=list(measured.values()),raw=dict(follower.last_raw),
                       feedback_interval=interval) for i in (-30_000_000,0)]
         packets={name:dict(read_start={'monotonic_ns':stamp-2_000_000},
                            read_end={'monotonic_ns':stamp-1_000_000},sequence=1) for name in ('side','wrist')}
@@ -1761,7 +1759,7 @@ def test_calibration_preview_save_and_disconnection_boundaries(tmp_path, monkeyp
         return dict(sequence=seq+1, rgb=np.full((480,640,3),seq+1,np.uint8), read_start=stamp, read_end=stamp)
     def read():
         stamp = dict(monotonic_ns=time.monotonic_ns())
-        return {}, dict(start=stamp, end=stamp)
+        return dict.fromkeys(JOINTS,.1), dict(start=stamp, end=stamp)
     def render(q):
         if len(seen) == 2:
             fail_at('render')
@@ -1775,7 +1773,6 @@ def test_calibration_preview_save_and_disconnection_boundaries(tmp_path, monkeyp
     monkeypatch.setattr(p2_video,'_record_binding',lambda _:{})
     monkeypatch.setattr(p2_video,'_paths',lambda _:{})
     monkeypatch.setattr(p2_video,'preview_view',lambda *_:NS(scene_identity={}, verify=lambda:None))
-    monkeypatch.setattr(capture,'observed_positions',lambda *a,**kw:dict.fromkeys(JOINTS,.1))
     monkeypatch.setattr(pose_render,'create_pose_renderer',lambda *_:NS(render=render,close=lambda:trace.append('renderer')))
     if fault == 'disk':
         monkeypatch.setattr(video.AsyncVideoWriter, 'write', lambda *a,**k:fail_at('disk'))

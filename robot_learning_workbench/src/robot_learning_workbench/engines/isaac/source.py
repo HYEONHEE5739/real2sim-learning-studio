@@ -12,7 +12,7 @@ from scene_contract.objects import present_objects
 import time
 import numpy as np
 from .state import initial_state,read_sample
-from .mdp import apply_joint_targets,validate_targets
+from .mdp import validate_targets
 from robot_learning_workbench.data.recording import record_frame, add_initial, command_summary
 from robot_learning_workbench.commands import control_commands, step_completed
 from robot_learning_workbench.data.publication import publish_event,source_progress
@@ -201,7 +201,6 @@ def run(plan,*,events,commands,leader=None):
     from ...recipe import verify_prepared_inputs
     from ...data.native import load_catalog,history,file_sha256
     from ...robot.calibration import JOINTS
-    from ...robot.capture import observed_positions
     from ...robot.effective_profile import pipeline_joint_adapter, log_pipeline_correction
     from ...run import StageResult
     verify_prepared_inputs(plan)
@@ -228,9 +227,7 @@ def run(plan,*,events,commands,leader=None):
             # Constructor/connection validate Scene mapping, motors and USB identity.
             device.activate()
             def read_target():
-                native,_=device.read()
-                measured=observed_positions(device.precision_mapper,native,raw=device.last_raw,
-                                            motor_specs=getattr(device,'motor_specs',None))
+                measured,_=device.read()
                 return np.array([measured[n] for n in JOINTS])
             retry_state=None
             retry=0

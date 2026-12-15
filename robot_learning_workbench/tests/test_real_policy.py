@@ -1,7 +1,6 @@
 """Real policy contracts and regressions."""
 
 import copy
-import hashlib
 import inspect
 import json
 import numpy as np
@@ -17,7 +16,6 @@ from robot_learning_workbench.robot import control, devices, live, offline
 from robot_learning_workbench.robot.calibration import (
     joint_specs,
     JOINTS,
-    native_from_raw,
     PrecisionMapper,
 )
 from test_calibration_contract import bound, CURRENT
@@ -35,7 +33,8 @@ def follower(tmp_path):
     def read(register,joint,normalize=False):
         assert joint=='gripper'
         return {'Torque_Enable':1,'Operating_Mode':0,'Present_Position':sdk.bus.present[joint],'Goal_Position':sdk.bus.goal[joint]}[register]
-    def write(register,joint,value,normalize=False):
+    def write(register,joint,value,normalize=False,num_retry=0):
+        assert num_retry == 0
         assert joint=='gripper' and register=='Goal_Position' and not normalize
         trace.append(('write_one',register,joint,value));sdk.bus.goal[joint]=value;sdk.bus.present[joint]=value
     sdk.bus.read=read;sdk.bus.write=write
@@ -43,8 +42,8 @@ def follower(tmp_path):
 
 def test_only_single_approved_gripper_register_is_written(tmp_path):
     f,sdk,t,raw=follower(tmp_path)
-    limits={n:e['limits']for n,e in f.profile['joints'].items()};e=f.profile['joints']['gripper']
-    target=f.precision_mapper.calibrated_to_urdf({n:native_from_raw(raw+1 if n=='gripper' else sdk.bus.present[n],spec['motor'])for n,spec in f.profile['joints'].items()})['gripper']
+    limits={n:e['limits']for n,e in f.profile['joints'].items()}
+    target=f.precision_mapper.raw_to_observation(dict(sdk.bus.present, gripper=raw+1))['gripper']
     p=devices.gripper_proposal(f,target,model_bounds=limits,max_delta_raw=1)
     assert p['motor_id']==6 and p['raw_delta']==1
     with pytest.raises(devices.DeviceError):devices.send_gripper_once(f,p,approved=False)
@@ -376,7 +375,6 @@ def test_live_observation_resamples_only_fresh_complete_pairs(monkeypatch, case)
                     read_start={'monotonic_ns': t-lag-1}, read_end={'monotonic_ns': t-lag})
 
     monkeypatch.setattr(live, 'time', NS(monotonic=lambda:clock[0], monotonic_ns=lambda:round(clock[0]*1e9), sleep=sleep))
-    monkeypatch.setattr(live, 'observed_positions', lambda mapper, native, **kw: native)
     session.device = NS(read=read, precision_mapper=None, last_raw={}, motor_specs={})
     session.cameras = {n: NS(nearest=lambda t, name=n: nearest(name, t)) for n in camera_queries}
     session.poll_stop = lambda: case == 'cancel'
@@ -671,7 +669,7 @@ def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path,
     clock_offset_ns = 0
     read, write = bus.sync_read, bus.sync_write
     def read_register(name, **opts):
-        if name == 'Present_Position' and len(packets) == {'elbow_after_hold': 2, 'elbow_before_torque': 1}.get(outcome):
+        if name == 'Present_Position' and len(packets) == {'elbow_after_hold': 1, 'elbow_before_torque': 1}.get(outcome):
             bus.present['elbow_flex'] = 3058
         if outcome == 'base_before_hold' and name == 'Operating_Mode' and inverted:
             now[0] += .30
@@ -681,7 +679,7 @@ def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path,
             now[0] += .11
         if name == 'Torque_Enable':
             return dict.fromkeys(JOINTS, bus.torque)
-        if name == 'Goal_Position' and outcome in ('hold_readback_lost', 'failure_unknown_stop') and len(packets) == 3:
+        if name == 'Goal_Position' and outcome in ('hold_readback_lost', 'failure_unknown_stop') and len(packets) == 2:
             raise TimeoutError('Stop hold readback lost')
         return read(name, **opts)
     bus.sync_read = read_register
@@ -708,9 +706,7 @@ def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path,
         assert bus.calibration['elbow_flex'].range_max == 3053
         bus.present['elbow_flex'] = 3058 if outcome == 'elbow_before_approval' else 3052
     initial_raw = dict(bus.present)
-    measured = device.precision_mapper.calibrated_to_observation(
-        {name: bus._normalize({motor.id: initial_raw[name]})[motor.id] for name, motor in bus.motors.items()},
-        raw=initial_raw)
+    measured = device.precision_mapper.raw_to_observation(initial_raw)
     limit = np.array(list(measured.values())) + .01
     if outcome.startswith('elbow_'):
         limit[2] = calibration.joint_angle(device.profile['joints']['elbow_flex'], 3053)
@@ -764,7 +760,7 @@ def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path,
         if pacing and not inverted:
             now[0] += .057
         inverted.append(action.copy())
-        return action - .25
+        return np.clip(action - .25, lower, limit)  # Bounded RealPolicyCalibrationAdapter inverse.
     monkeypatch.setattr(effective_profile, 'pipeline_policy_adapter',
                         lambda *_: (None if outcome == 'missing_p2' else NS(real_to_sim=lambda q: np.asarray(q)+.25, sim_to_real=inverse),
                                     {'enabled': True, 'profile_name': 'P2', 'source': 'scene'}))
@@ -793,11 +789,11 @@ def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path,
             inference_started.set()
             release.wait(timeout=3.)  # Finite safety valve on the unfixed baseline.
             inference_done.set()
-        if outcome == 'failure_unknown_stop' and len(packets) == 2:
+        if outcome == 'failure_unknown_stop' and len(packets) == 1:
             raise ValueError('second policy input invalid')
         if outcome == 'cadence':
             time.sleep(.015)
-        if outcome in ('cancel', 'timeout') or outcome == 'active_cancel' and len(packets) == 3:
+        if outcome in ('cancel', 'timeout') or outcome == 'active_cancel' and len(packets) == 2:
             inference_started.set()
             release.wait(timeout=2.)
             time.sleep(.025)
@@ -870,12 +866,12 @@ def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path,
         if queued:
             return [queued.pop(0)]
         if (outcome in ('cancel', 'active_cancel', 'hung_inference') and inference_started.is_set()
-                or outcome in ('cancel_after_send', 'hold_readback_lost') and len(packets) == 2):
+                or outcome in ('cancel_after_send', 'hold_readback_lost') and len(packets) == 1 and bus.torque):
             return [{'kind': 'cancel', 'command_id': 'stop'}]
         return []
     plan = NS(stage='real_evaluation', scene=NS(), output_path=tmp_path/'out',
               effective_settings={'execution': {'mode': 'execute', 'enable_motion': True,
-                                  'max_frames': {'active_cancel': 3, 'execute': 2, 'cadence': 8, 'elbow_after_hold': 2,
+                                  'max_frames': {'active_cancel': 3, 'execute': 2, 'expired_after_send': 2, 'cadence': 8, 'elbow_after_hold': 2,
                                                  'feedback_after_pacing': 2, 'queued_frame_after_pacing': 2,
                                                  'failure_unknown_stop': 2, 'cold_warm': 2, 'camera_recover': 4,
                                                  'camera_limit': 7, 'feedback_recover': 4, 'feedback_limit': 5,
@@ -1070,7 +1066,7 @@ def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path,
                 assert report['activation_hold_readback_rad'][2] == measured['elbow_flex']
                 assert report['motion_stop']['state'] == 'unpowered'
             else:
-                assert packets == [initial_raw, initial_raw]
+                assert packets == [initial_raw]
                 assert report['initial_feedback']['joints']['elbow_flex']['margin_raw'] == 1
                 assert 'elbow_flex' in report['initial_feedback']['near_limit']
                 assert report['motion_stop']['state'] == report['command_effect'] == 'unknown'
@@ -1228,7 +1224,7 @@ def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path,
         assert policy_resets == [False] * (5 if outcome == 'active_cancel' else 4) + [True]
     if outcome in ('execute', 'active_cancel'):
         assert report['arm_commands'] == 2
-        assert packets[0] == initial_raw and packets[1] == initial_raw
+        assert packets[0] == initial_raw and packets[1] != initial_raw
         np.testing.assert_array_equal(inverted[0], [10.]*6)
         sent = np.array(report['observations'][0]['encoded_follower_target_rad'])
         actual = np.array(list(measured.values()))
@@ -1236,8 +1232,9 @@ def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path,
         second = np.array(report['observations'][1]['encoded_follower_target_rad'])
         assert np.all(second <= limit) and np.max(abs(second-actual)) <= .5/30
         assert np.any(second > actual)
+        assert len(packets) == 3  # activation hold, one policy target, stop hold
+        assert packets[1] == device.precision_mapper.urdf_to_raw(dict(zip(JOINTS,second)))
         if outcome == 'active_cancel':
-            assert len(packets) == 4
             assert any(row['payload']['command_id'] == 'stop' for row in stop_acks)
         assert report['operator_approval']['command_id'] == 'approve'
         assert report['inference_benchmark']['latency_ms']['command_delivery']['samples'] == report['arm_commands']
@@ -1249,13 +1246,13 @@ def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path,
     elif outcome == 'cadence':
         assert report['arm_commands'] == 8
         # The first write is the activation hold, the last is the stop hold.
-        intervals = np.diff(goal_times[1:-1])
+        intervals = np.diff(goal_times[:-1])
         assert np.min(intervals) >= .031 and np.median(intervals) < .044, intervals
         assert len(set(inference_workers)) == 1
         assert not inference_workers[0].is_alive()
     elif pacing:
         second = report['observations'][1]
-        earliest_read = goal_times[1] + 1 / 30 - 1e-8
+        earliest_read = goal_times[0] + 1 / 30 - 1e-8
         command_read = second['command_feedback_interval']['end']['monotonic_ns'] / 1e9
         if outcome == 'queued_frame_after_pacing':
             assert second['timestamp_ns'] / 1e9 >= earliest_read
@@ -1268,13 +1265,14 @@ def test_policy_execute_limits_raw_goals_and_stops_before_late_actions(tmp_path,
         assert report.get('command_effect') == 'unknown'
         assert report['status'] == 'FAILED' and report['arm_commands'] == 1
     elif outcome == 'expired_after_send':
-        assert report['status'] == 'EXECUTION_COMPLETED' and report['arm_commands'] == 1
-        assert report['observations'][0]['command_sent'] is True
+        assert report['status'] == 'EXECUTION_COMPLETED' and report['arm_commands'] == 2
+        assert report['observations'][1]['command_sent'] is True
+        assert len(packets) == 3  # initial hold, policy target, stop hold
     else:
         if outcome == 'cancel_after_send':
             from robot_learning_workbench.data.native import load_catalog, read_array
             catalog = load_catalog(plan.output_path)
-            assert report['arm_commands'] == 1 and len(packets) == 3
+            assert report['arm_commands'] == 1 and len(packets) == 2
             assert read_array(catalog.episodes[0], 'obs/events/command_sent').tolist() == [True]
         elif outcome == 'activation_ack_lost':
             assert report['arm_commands'] == 0
@@ -1417,8 +1415,6 @@ def test_shared_command_guards_without_connect_or_send(tmp_path,monkeypatch,case
     from robot_learning_workbench.robot.devices import DeviceError
     follower,_,trace=make(tmp_path);follower._check_identity()
     bus=follower.device.bus
-    low=bus._normalize({c.id:c.range_min for c in bus.calibration.values()});high=bus._normalize({c.id:c.range_max for c in bus.calibration.values()})
-    follower.limits={n:sorted((low[m.id],high[m.id])) for n,m in bus.motors.items()}
     bounds={n:s['limits']for n,s in joint_specs(CURRENT).items()};common=follower.precision_mapper.command_limits(bounds)
     q=np.array([sum(common[n])/2 for n in JOINTS]);kwargs={}
     if case=='motor':
@@ -1433,7 +1429,8 @@ def test_shared_command_guards_without_connect_or_send(tmp_path,monkeypatch,case
     if case=='branch':
         c=follower.precision_mapper.profile['joints'][JOINTS[0]]['motor']['calibration'];c['range_max']=c['range_min']+4096
     if case=='sdk':
-        original=bus._unnormalize;monkeypatch.setattr(bus,'_unnormalize',lambda target:{i:r+2 for i,r in original(target).items()})
+        # A mismatched motor register table must still block RAW transmission.
+        bus.calibration['gripper'].homing_offset += 1
     if case in ('safe','motor','quantization'):
         actual,_,report=control.encode_model_target(q,follower=follower,model_bounds=bounds,**kwargs)
         assert report['encoding_possible'] and all(common[n][0]<=actual[i]<=common[n][1]for i,n in enumerate(JOINTS))
@@ -1496,7 +1493,7 @@ def test_real_evaluation_converts_policy_io_and_never_sends(tmp_path, pipeline_s
     from robot_learning_workbench.learning import policy
     from robot_learning_workbench.recipe import prepare_recipe, read_recipe
     from robot_learning_workbench.robot import live
-    from robot_learning_workbench.robot.calibration import JOINTS, mapper_from_metadata, native_from_raw
+    from robot_learning_workbench.robot.calibration import JOINTS, mapper_from_metadata
     from robot_learning_workbench.robot.effective_profile import RealPolicyCalibrationAdapter, pipeline_joint_adapter
 
     _, mapping, approve, export = pipeline_scene
@@ -1531,8 +1528,7 @@ def test_real_evaluation_converts_policy_io_and_never_sends(tmp_path, pipeline_s
         def read(self):
             from time import monotonic_ns
 
-            native = {name: native_from_raw(self.last_raw[name], self.motor_specs[name]) for name in JOINTS}
-            return native, {'end': {'monotonic_ns': monotonic_ns()}}
+            return mapper.raw_to_observation(self.last_raw), {'end': {'monotonic_ns': monotonic_ns()}}
 
         def send(self, *_): pytest.fail('Observation-only Real Evaluation sent a command')
 
@@ -1549,7 +1545,15 @@ def test_real_evaluation_converts_policy_io_and_never_sends(tmp_path, pipeline_s
         return target[None]
 
     monkeypatch.setattr(policy, 'infer', infer)
+    calls = []
+    for name in ('real_to_sim', 'sim_to_real'):
+        transform = getattr(RealPolicyCalibrationAdapter, name)
+        def counted(self, value, name=name, transform=transform):
+            calls.append(name)
+            return transform(self, value)
+        monkeypatch.setattr(RealPolicyCalibrationAdapter, name, counted)
     result = live.run(plan, events=lambda _: None, commands=lambda: ())
+    assert calls == ['real_to_sim', 'sim_to_real']
     report = read(plan.output_path / 'hardware-report.json')
     row, = report['observations']
     assert result.status == 'completed' and report['arm_commands'] == 0 and not report['command_sent']
@@ -1558,8 +1562,7 @@ def test_real_evaluation_converts_policy_io_and_never_sends(tmp_path, pipeline_s
     assert read(packaged_profile) == read(profile)
     assert report['joint_correction']['sha256'] == sha(packaged_profile)
     assert row['raw'] == device.last_raw
-    native, _ = device.read()
-    decoded = mapper.calibrated_to_observation(native, raw=device.last_raw)
+    decoded, _ = device.read()
     np.testing.assert_array_equal(row['q_measured'], [decoded[name] for name in JOINTS])
     expected_observation = np.array(row['q_measured'])
     expected_observation[0] += .05
@@ -1676,18 +1679,17 @@ def test_actual_policy_to_fake_follower_encoding_uses_safe_mapping(tmp_path):
     policy,pre,post,record=load_policy(model)
     follower,sdk,trace=make(tmp_path);follower.connect()
     try:
-        native,_=follower.read();mapper=follower.precision_mapper
-        q=mapper.calibrated_to_urdf(native)
+        q,_=follower.read();mapper=follower.precision_mapper
         batch={'observation.state':torch.tensor([[q[n]for n in JOINTS]],dtype=torch.float32),**{'observation.images.'+n:torch.zeros(1,3,480,640)for n in ('side','wrist')}}
         requested=predict(policy,pre,post,batch)[0]
         limits=mapper.command_limits({n:e['limits']for n,e in mapper.profile['joints'].items()})
         applied=checked_target(requested,limits=[limits[n]for n in JOINTS],applied_dtype=np.float64)
-        encoded,quantized=follower.encode_goal(mapper.urdf_to_calibrated(dict(zip(JOINTS,applied))))
+        encoded,quantized=follower.encode_goal(dict(zip(JOINTS,applied)))
         assert set(encoded)==set(JOINTS)
         follower.activate();follower.send(encoded)
         policy.reset()
     finally:follower.close()
-    assert trace.count('send')==1 and not sdk.bus.is_connected
+    assert trace.count('write_Goal_Position')==2 and not sdk.bus.is_connected
 
 def test_capture_coordinates_require_explicit_model_mapping_and_radians():
     from robot_learning_workbench.robot.offline import capture_binding
@@ -1835,15 +1837,19 @@ def test_offline_command_encoding_does_not_require_historical_serial_endpoint(tm
     original_identity = profile['identity'].copy()
     assert spec['sdk']['port'] != original_identity['port']
 
-    def unexpected_connection(*_args, **_kwargs):
-        pytest.fail('Offline encoding must not connect to a serial endpoint')
+    def unexpected_sdk_call(*_args, **_kwargs):
+        pytest.fail('Offline encoding must not open a port or use SDK normalization')
 
-    monkeypatch.setattr(FeetechMotorsBus, 'connect', unexpected_connection)
+    for method in ('connect', '_normalize', '_unnormalize'):
+        monkeypatch.setattr(FeetechMotorsBus, method, unexpected_sdk_call)
 
     encoder = _encoding_follower(profile, sdk_configuration(spec), Path(spec['calibration_path']))
     assert encoder.identity == {**original_identity, 'port': spec['sdk']['port']}
     assert profile['identity'] == original_identity
-    assert set(encoder.limits) == set(profile['joints'])
+    assert set(encoder.motor_specs) == set(profile['joints'])
+    anchors = {name: int(j['anchor_raw']) for name, j in profile['joints'].items()}
+    q = encoder.precision_mapper.raw_to_observation(anchors)
+    assert encoder.encode_goal(q) == (anchors, q)
 
 @pytest.mark.parametrize('camera_offset_ns', [0, 201_000_000], ids=['recorded-pair', 'stale-pair'])
 def test_offline_real_policy_creates_review_only_native_catalog(tmp_path, monkeypatch, camera_offset_ns):
@@ -1926,7 +1932,7 @@ def test_real_eval_confirms_rest_only_after_three_stationary_samples(monkeypatch
     def read():
         nonlocal latest
         latest = next(stamps)
-        return {}, {'end': {'monotonic_ns': latest}}
+        return dict.fromkeys(JOINTS, (min(latest, 20) if settles else latest) * .01), {'end': {'monotonic_ns': latest}}
 
     session = live._LiveSession.__new__(live._LiveSession)
     session.execute = True
@@ -1937,8 +1943,6 @@ def test_real_eval_confirms_rest_only_after_three_stationary_samples(monkeypatch
     session.camera_streak = session.expiry_streak = 0
     session.stop_actuation = lambda: {'state': 'held', 'errors': []}
     monkeypatch.setattr(live, 'time', NS(monotonic=lambda: latest / 30, sleep=lambda _: None))
-    monkeypatch.setattr(live, 'observed_positions', lambda *args, **kwargs:
-                        dict.fromkeys(JOINTS, (min(latest, 20) if settles else latest) * .01))
     if settles:
         session._confirm_rest()
         assert session.report['stop_verified']
@@ -1968,9 +1972,8 @@ def test_policy_activation_holds_the_latest_checked_encoder_read(tmp_path, monke
     device.connect()
     bus = sdk.bus
     bus.torque = 0
-    native, _ = device.read()
-    measured = list(live.observed_positions(device.precision_mapper, native, raw=device.last_raw,
-                                            motor_specs=device.motor_specs).values())
+    q, _ = device.read()
+    measured = list(q.values())
     bounds = {name: row['limits'] for name, row in device.profile['joints'].items()}
     actuation = PolicyActuation(device, bounds, .5 / 30)
     latest = dict(device.last_raw)
@@ -2015,8 +2018,7 @@ def test_policy_activation_holds_the_latest_checked_encoder_read(tmp_path, monke
             assert payloads[-1] == ('Goal_Position', latest) and len(payloads) == 3
         else:
             sent = actuation.send(measured, measured, lambda: None)
-            assert payloads[:2] == [('Goal_Position', latest), ('Torque_Enable', dict.fromkeys(JOINTS, 1))]
-            assert payloads[-1] == ('Goal_Position', latest)
+            assert payloads == [('Goal_Position', latest), ('Torque_Enable', dict.fromkeys(JOINTS, 1))]
             assert sent[0] == pytest.approx(joint_angle(device.profile['joints']['shoulder_pan'], latest['shoulder_pan']))
     finally:
         # Restore the mock bus before closing and releasing any owned torque.

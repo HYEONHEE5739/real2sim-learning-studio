@@ -101,7 +101,7 @@ S02는 baked/result Asset SHA, runtime phase/input/output/order_index, input_cal
 
 B03 근거 (`git show f37be8a:docs/b03-calibration-device.md`)에 따라 다음 의미를 보존한다. 이는 필드를 중복 추가하거나 기존 형식을 복사하라는 요구가 아니다.
 
-- raw Present_Position은 이미 homing 적용된 count, native는 팔 degree/그리퍼 percent, model은 JOINTS 순서의 6 rad다. 프로필 JSON의 key 순서는 배열 순서가 아니다. observation·requested·encoded/SDK-returned goal·physical measured를 구분하고 SDK 반환을 실물 도달 ACK로 기록하지 않는다.
+- `Present_Position`은 호밍이 적용된 정수 RAW다. 실측값과 목표값은 `JOINTS` 순서의 절대 관절각 6개(rad)다. JSON 키 순서에 의존하지 않는다. 과거 `native` 기록의 팔은 도, 그리퍼는 퍼센트다. 요청값, 정수화 후 목표, 실측값을 구분한다. SDK 쓰기 성공만으로 실물 도달을 확정하지 않는다.
 - saved profile의 원 모델 identity와 limits-only 메모리 binding의 실행 identity·persisted=false를 구분한다. 동일 수치/프로필을 중복 저장하지 않으면서 필요한 정확한 모델 증거를 패키지에 포함한다. URDF baked `R_origin × R_axis` 및 USD counterpart와 residual fitting의 mapping identity를 유지하고 command에 재적용하지 않는다.
 - raw K/distortion, render K, optical mount와 runtime 동적 camera pose의 출처를 명시한다. 카메라/관절 시각은 host read interval이며 exposure/hardware sync 미가용이다. Capture의 quaternion xyzw와 Episode wxyz도 계약별로 구분한다.
 - REVIEWED_MANUAL·physical_verified=false, runtime READY와 Builder UNVALIDATED를 각각 보존한다. Stop/cleanup·configure/send 실패의 effect가 불명확하면 오류/미확정으로 기록하며 토크 해제·실물 Task 성공을 만들어 채우지 않는다. 실제 장치/새 변환·엔진 적용 검증은 미완료다.
@@ -395,15 +395,24 @@ Native 예약 기록은 실행당 SQLite 파일 하나에 누적된다. 캡처·
 
 ### SO-101 joint data contract
 
-관절 순서는 `shoulder_pan, shoulder_lift, elbow_flex, wrist_flex, wrist_roll, gripper`다. URDF 관절축과 Precision 프로필의 부호 있는 `rad_per_count`가 양의 방향을 결정한다. SDK의 팔 관절은 도, 그리퍼는 `0–100` 퍼센트이며, 이 값과 homed encoder count는 장치 경계에서 처리한다.
+관절 순서는 `shoulder_pan, shoulder_lift, elbow_flex, wrist_flex, wrist_roll, gripper`다. URDF 관절축과 Precision 프로필의 부호 있는 `rad_per_count`가 양의 방향을 결정한다. 장치에서 `normalize=False`로 읽은 RAW와 호스트 측정 시작·종료 시각을 보존한다. Studio가 각 축의 영점과 배율로 실측 관절각을 계산하고 RAW 왕복을 검사한다. LeRobot의 `DEGREES`와 `RANGE_0_100`은 장치 선언 검증과 구형 자료 판독에 남는다.
 
 | 구간 | 관측과 명령 |
 |---|---|
-| Scene Prepare · Real/Sim | `q_measured`는 Follower의 모델 rad 6개다. 원본 관측은 리미트 밖에서도 보존한다. Leader 수치는 별도 Precision 매핑으로 변환한다. |
-| Source Demo | 장치 보정을 사용할 때 Leader 모델 rad에 선택한 프로필의 보정을 적용해 Sim 목표를 계산한다. 두 엔진 모두 실행 URDF 리미트를 적용하고, 원 Leader·요청·적용 목표를 각각 기록한다. `collection/state`, `collection/action`의 마지막 칸은 레거시 표시용 `[0,1]` 값이다. |
-| Mimic/DataGen · LeRobot | Mimic의 7열 `actions` 끝은 절대 그리퍼 rad이며, 함께 저장된 6열 `joint_targets`의 그리퍼와 대조한다. `observation.state`는 pre-step `obs/policy/joint_pos`, `action`은 적용한 `joint_targets`이다. 둘 다 6축 모델 rad이며 공식 Dataset의 feature 이름·순서를 검증한다. |
+| Scene Prepare · Real/Sim | `q_measured`는 Follower 실측 rad 6개다. 범위를 벗어난 원값도 보존한다. 일반 Real/Sim 화면은 보정이 활성화된 경우에만 Sim 표시용으로 정변환을 한 번 적용한다. 오차 보정용 원본 녹화에는 적용하지 않는다. |
+| 실물 Teleop | Leader의 실측 rad를 Follower의 실측 범위·URDF·제어 한계 안으로 제한한다. Follower 자체 보정으로 정수 RAW를 구하고 복원한 각도와 RAW를 재검사한다. Sim / Real 오차 보정은 적용하지 않는다. 같은 목표의 재전송을 억제한다. |
+| Source Demo | 실시간 Leader 목표에만 선택한 정변환을 한 번 적용한다. 저장된 Sim Source 재생·Annotation·Datagen은 이미 Sim 좌표인 값을 사용한다. 두 엔진 모두 실행 URDF 리미트를 적용하고, 원 Leader·요청·적용 목표를 각각 기록한다. `collection/state`, `collection/action`의 마지막 칸은 레거시 표시용 `[0,1]` 값이다. |
+| Mimic/DataGen · LeRobot | Mimic의 7열 `actions` 끝은 절대 그리퍼 rad이며, 함께 저장된 6열 `joint_targets`의 그리퍼와 대조한다. `observation.state`는 pre-step `obs/policy/joint_pos`, `action`은 적용한 `joint_targets`이다. 둘 다 6축 모델 rad이며 공식 Dataset의 feature 이름·순서를 검증한다. 표시용 `collection/*`와 7열 `actions`는 학습 정답으로 쓰지 않는다. |
 | 학습 · Sim 평가 | 정책의 전·후처리기가 정규화와 역정규화를 수행한다. 시뮬레이터는 역정규화된 절대 모델 rad를 받으며 URDF 리미트를 검사한다. |
-| Real Evaluation | 장치 보정이 적용될 때 Follower 측정값을 `real_to_sim`으로 정책 좌표계에 맞추고 정책 출력을 `sim_to_real`로 변환한다. `observe_only`는 미리보기만 제공한다. `execute`는 현장 승인 뒤 범위·추종 오차·변화량을 검사한다. 제안 목표와 실제 전송 목표를 구분한다. |
+| Real Evaluation | 보정 사용 시 Follower 관측에 `real_to_sim`을 한 번, 정책 출력에 승인된 `sim_to_real`을 한 번 적용한다. `observe_only`는 미리보기만 제공한다. `execute`는 현장 승인 뒤 범위·추종 오차·변화량을 검사한다. 제안 목표와 실제 전송 목표를 구분한다. |
+
+Sim / Real 오차 보정은 팔 5축에 적용하고 그리퍼 각도는 통과시킨다. 명령 범위 검사는 그리퍼에도 적용한다. MuJoCo와 Isaac 모두 모델 경계에서 절대 rad를 유지한다. ACT의 학습 통계 정규화와 출력 역정규화는 정책 처리기가 담당한다.
+
+#### 캡처 안정성과 시간 조건
+
+- 실시간과 클릭 시점 모두 마지막 실측 시각까지 최근 0.6초를 검사한다. 오차 보정 전 `q_measured`의 축별 최댓값과 최솟값 차이가 모두 π/180 rad 이하여야 한다. −0.6°에서 +0.6°까지 움직이면 1.2°로 실패한다. 범위 저장, 명령 제한, 집기 성공 판정은 이 기준을 사용하지 않는다.
+- Stability의 기본 최대 측정 간격은 200ms다. 보정용 캡처에는 별도로 100ms 이하의 측정 간격, 200ms 이내의 최신 관측, 카메라와 관절의 시각 차이 100ms 이하, 안정 구간 안의 새 Side·Wrist 영상이 필요하다. 보정이 빠진 축이 있으면 사유를 표시한다. 미연결 사진과 RAW는 외형 참고용으로 남길 수 있다.
+- 새 기록은 `joint_span_deg`, `failed_joints`, `thresholds.span_deg`로 실제 변동폭과 기준을 표시한다. 기존 `arm_span_deg`는 도, `gripper_span_percentage_points`는 %p 단위로 읽는다.
 
 Annotation은 원본 Dataset을 수정하지 않고 새 결과를 만든다. 실제 재시뮬레이션에서 새 관측/영상이 만들어졌다면 원본과 동일하다고 참조하지 않는다. Curation의 순수 subset/annotation-only 부가 결과는 불변 input Episode를 ID/hash로 참조하여 큰 배열/영상을 복사하지 않을 수 있다. 공유용 독립 export 시 필요한 참조를 materialize하고 누락을 검사한다.
 
@@ -532,7 +541,7 @@ Worker 명령과 응답은 실행 폴더의 `control.sqlite3`에 보관한다. �
 ### 4 · Calibration → 관절 보정
 
 1. **Scene Prepare → 장치 설정**에서 역할, USB 장치, 카메라, URDF를 확인한다. **4 · Calibration → 관절 보정**에서 구성, 프로젝트, 기준 버전, Follower 또는 Leader를 확인한다. 해당 장치와 역할의 유효한 기준본이 없으면 6축을 모두 측정한다. 기준본이 있으면 바꿀 관절만 체크한다. 행 클릭은 아래 확대 게이지의 표시 대상만 바꾼다.
-2. 팔을 지지하고 정지와 토크 해제 조건을 확인한 뒤 **새 보정 시작**을 누른다. 한 축씩 URDF 영점에 놓고 **현재 위치 0° 저장**을 누른다. 응답 후 영점·최소·최대가 같은 RAW에서 시작한다. 양쪽 중 어느 쪽을 먼저 움직여도 된다. 흰 점은 현재 위치이고 막대 끝은 Worker가 기억한 극값이다. 안쪽으로 돌아와 **범위 저장**을 눌러도 두 극값이 유지된다. 영점 복귀는 필수가 아니다. 다시 영점을 지정하면 그 행만 초기화한다. 엔코더 경계를 넘거나 오래된 샘플은 저장 근거로 쓰지 않는다.
+2. 팔을 지지하고 정지와 토크 해제 조건을 확인한 뒤 **새 보정 시작**을 누른다. 한 축씩 URDF 영점에 놓고 **현재 위치 0° 저장**을 누른다. 응답 후 영점·최소·최대가 같은 RAW에서 시작한다. 양쪽 중 어느 쪽을 먼저 움직여도 된다. 흰 점은 현재 위치이고 막대 끝은 Worker가 기억한 극값이다. 안쪽으로 돌아와 **범위 저장**을 눌러도 두 극값이 유지된다. 영점 복귀는 필수가 아니다. 다시 영점을 지정하면 그 행만 초기화한다. 4095와 0 사이의 이동은 순환을 고려한다. 반 바퀴 부근에서 방향이 모호하거나 시각이 역행하면 측정을 중단한다.
 3. 그리퍼도 **현재 위치 0° 저장 → 범위 측정 → 범위 저장** 순서로 보정한다. 6축 모두 영점 직후부터 흰 점과 현재·최소·최대 각도가 표시된다. 각도는 엔코더 경계를 고려한 영점 대비 RAW 차이에 `360° / 4095`를 곱한다. 예를 들어 2021에서 2025로 움직이면 약 +0.35°다. 열림 비율, 기준각, 검증각은 입력하지 않는다. 닫힌 자세가 영점인 그리퍼는 한쪽으로만 측정할 수 있다. 저장에는 영점을 포함해 4개 이상의 샘플과 영점에서 5° 이상의 이동이 필요하다. 팔은 영점 양쪽으로 각각 10 RAW 이상 측정한다.
 4. 선택한 모든 행에 저장됨이 표시되면 **보정 완료**를 누른다. 영점에서 읽은 RAW와 호밍 후 RAW, 유지할 축, 변경 범위와 적용할 프로젝트를 대조한다. `APPLY`는 장치 쓰기의 별도 승인이다. 선택한 축의 호밍과 한계를 쓰고 잠금 복구·재독 후 새 버전을 발행한다. Follower 기준이 바뀌면 새 버전의 오차 보정을 재검토한다. 프로젝트 연결은 별도 승인한다. 실패하면 원래 값으로 복구하고 다시 읽는다. `calibration/.pending-<hash>.json`이 남으면 실물 실행을 차단한다. 같은 장치와 역할의 복구 내역을 확인하고 필요한 경우 `RESTORE`로 복구한다. 파일 버전만 바꿔서는 장치가 복구되지 않는다.
 
@@ -546,8 +555,10 @@ Worker 명령과 응답은 실행 폴더의 `control.sqlite3`에 보관한다. �
 - Real/Sim 설정 화면에서는 등록된 Manifest와 Scene 메타데이터, 선택한 보정을 읽는다. 전체 자산 검증은 실행 준비 때 수행한다. 장치 구성을 연결한 프로젝트와 실물 실행에서는 등록된 Scene의 P2를 우선한다. 다른 P2를 명시하면 준비 단계에서 중단한다. 구형 발행본에서 JSON 직렬화만 다르고 내용은 같은 경우에도 실제 실행에는 Scene 사본을 고정한다. P2 측정과 기존 명시적 동기화 모드는 자동 선택에서 제외한다. 장치 구성이 연결되지 않은 독립 `memory` 재생은 Recipe에 명시한 보정만 사용한다.
 - `calibration/<set_id>/rNNN/calibration.json`의 `so101.calibration-set/1`은 부모 지문, 관절 순서, 실물 절대 위치 계약(`coordinates=real_model_rad`, `units=rad`, `command=absolute_position`, `physical_verified=false`), 장치 ID, 역할별 SDK·Precision 값, 모델·카메라 지문, 측정 증거 경로와 SHA, 승인 P2를 보존한다. `sdk/<role>/<id>.json`, `precision/<role>.json`과 승인 후의 `effective_calibration.json`은 판독기용이다. `devices/<구성>/capture.yaml`과 역할 파일이 기준 보정본을 상대 경로와 지문으로 지정한다.
 - 새 보정본을 저장해도 열린 프로젝트의 장치 선택은 유지된다. **관절 보정 → 프로젝트에 적용**을 승인하면 프로젝트와 화면이 함께 바뀐다. 버전이 있는 보정본은 **고급 구성 새 파일 저장**으로 복사할 수 없다. 보정 파일 연결을 유지하려면 **선택 구성 적용**을 사용한다. 실물 실행은 일치하는 Scene Revision을 선택해야 한다. 설정만 교체해도 기존 Scene 안의 관측과 명령 좌표는 바뀌지 않는다. Recipe 준비 시 보정본과 판독 코드의 지문을 고정한다. 실행 직전과 재연결 시 입력을 재검사한다. 구형 YAML의 명시 경로가 다르면 프로젝트 장치 구성을 다시 연결하고 해당 Revision을 다시 선택한다. 구형 Scene은 패키지에 봉인한 P2가 우선이며 사본이 없을 때만 명시적으로 연결된 구성의 P2를 사용한다.
-- 그리퍼를 새로 측정하면 `manual_zero_sweep/3` 보정본에 영점과 엔코더 배율을 저장한다. 각도는 모터 엔코더에서 계산한 값이며 손가락의 실제 기구 각도를 독립 검증하지 않았다(`REVIEWED_MANUAL`, `physical_verified=false`). 기존 `manual_zero_sweep/2` 보정본은 저장한 기준각과 검증각을 다시 확인한다. 팔만 재측정하면 기존 그리퍼 계수와 검증 근거가 유지된다.
-- 6축은 `shoulder_pan, shoulder_lift, elbow_flex, wrist_flex, wrist_roll, gripper` 순서다. LeRobot 0.4.1 SDK의 팔은 도, 그리퍼는 0~100이다. Precision은 영점과 방향을 반영해 절대 model rad로 해석한다. 30°는 π/6 rad다. SDK의 50과 50° 사이에 고정 대응은 없다. 피드백은 초과한 Raw를 그대로 남긴다. 예를 들어 상한을 5카운트 넘으면 여유는 −5 counts다. 최초 승인 전과 전송 직전에 검사하며, 정지 확인 실패는 `unknown`으로 남는다.
+- 신규 전체 측정은 기존 CLI 보정 파일 없이 시작한다. 실행에는 명시적으로 연결된 `calibration.json`과 같은 버전의 파생 파일을 검증한다. 누락된 파일을 CLI 경로에서 자동으로 찾지 않는다.
+- `manual_zero_sweep/4`는 새로 측정한 모든 축에 `encoder_zero`를 쓴다. 측정 당시 RAW와 기존 호밍 오프셋의 합을 4096으로 나눈 나머지가 호밍 전 위치다. 새 호밍을 적용하면 저장한 영점은 RAW 2047이 된다. 실행 시 호밍을 다시 적용하지 않는다. 영점 대비 부호 있는 카운트 차이에 `2π/4095` rad를 곱한다. 측정 범위의 한쪽 끝을 갱신해도 영점과 배율은 유지된다.
+- 기존 `manual_zero_sweep/2`의 그리퍼 기준각·검증각과 `/3`의 엔코더 배율을 원래 규칙으로 확인한다. 부분 재보정 시 `retained_joints`에 명시한 축은 기존 계수와 검증 근거를 유지한다. 모터 엔코더 각도는 손가락 기구의 실측 정확도를 입증하지 않는다(`physical_verified=false`).
+- 실측 RAW와 URDF 범위를 독립적으로 확인한다. 예를 들어 `elbow_flex` 상한이 3053일 때 관측 3058은 여유 −5 counts로 기록하고 구동을 차단한다. 승인 전과 전송 직전에 확인하며, 토크 활성화 전 자세 유지와 정지 시 자세 유지 쓰기는 정책 목표 전송과 구분한다. 정지 확인 실패는 `unknown`으로 남긴다.
 
 ### 기존 Scene을 이용한 Sim / Real 오차 보정
 

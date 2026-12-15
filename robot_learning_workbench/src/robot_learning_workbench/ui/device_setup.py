@@ -190,7 +190,7 @@ class DeviceSetup(QDialog):
         self.robot.setCurrentIndex(0 if specs else 1)
         for name in('side','wrist'):
             combo=getattr(self,name);combo.blockSignals(True);combo.clear();p=cameras.get(name,{}).get('index_or_path');combo.addItem(str(p) if p is not None else '직접 시야',p);combo.blockSignals(False)
-        self.status.setText('저장 구성 복원 · '+('Precision/model rad 측정 가능 · 로봇 연결 · Teleop 버튼으로 연결 후 구동'if data['stage']!='scene_capture'else'SDK native / Camera 관측 · model rad 및 제어 권한 없음'))
+        self.status.setText('저장 구성 복원 · '+('Precision/model rad 측정 가능 · 로봇 연결 · Teleop 버튼으로 연결 후 구동'if data['stage']!='scene_capture'else'RAW / Camera 관측 · 각도 보정 미연결 · 제어 권한 없음'))
         if self.calibration_ref:
             self.status.setText(f"보정 {self.calibration_ref['set_id']} · {self.calibration_ref['revision']} · 연결 전 지문 확인")
         self.dirty=False;self.advanced.dirty=False;self.refresh_configurations()

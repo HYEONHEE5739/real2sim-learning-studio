@@ -112,7 +112,8 @@ python -B -m robot_learning_workbench.cli prepare /path/to/recipe.yaml \
 ## SO-101 calibration and Real Evaluation
 
 1. Register the device roles and robot URDF in Scene Prepare. Open
-   **4 · Calibration → 관절 보정**. Measure all six axes on the first pass.
+   **4 · Calibration → 관절 보정**. Measure all six axes separately for each
+   Leader and Follower. The first sweep needs no prior LeRobot CLI calibration.
    For the same device and role, select individual axes to recalibrate.
 2. Save the zero, move through the safe range in either order, then save the
    range. All six rows show encoder degrees from the saved zero and retain
@@ -126,7 +127,20 @@ python -B -m robot_learning_workbench.cli prepare /path/to/recipe.yaml \
    keeps its current binding until you choose **프로젝트에 적용**. Select a
    matching Scene revision before connecting.
 
-[Calibration and visual review](docs/data-contracts.md#관절-보정과-영상-검토)
+Studio reads homed integer `Present_Position` values through LeRobot. For
+new sweeps each count corresponds to 2π/4095 rad, with wrap every 4096 counts.
+Updating a travel limit preserves the taught zero and scale. Teleoperation
+uses the Leader angle and the Follower's own calibration. Studio checks the
+quantized goal in radians and sends that integer `Goal_Position` with SDK
+normalization disabled. A successful write does not confirm physical arrival.
+
+Capture checks the peak-to-peak span of **each of the six measured angles**
+over 0.6 s before Sim/Real correction. Each span must be at most 1°. The
+stability window allows gaps up to 0.2 s. Calibration captures also require
+gaps of at most 100 ms and fresh, time-aligned Side and Wrist frames.
+
+[Calibration and visual review](docs/data-contracts.md#관절-보정과-영상-검토) ·
+[Joint data contract](docs/data-contracts.md#so-101-joint-data-contract)
 
 Real/Sim, live Source Demo and Real Evaluation check the selected calibration
 against the sealed Scene. In **Sim / Real 오차 보정**, select an existing Scene and open

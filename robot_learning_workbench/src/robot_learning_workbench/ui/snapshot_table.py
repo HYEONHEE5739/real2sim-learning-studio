@@ -5,23 +5,22 @@ from PyQt6.QtCore import QSignalBlocker,QSize,Qt,pyqtSignal
 from real2sim_builder.ui_images import thumbnail as thumbnail
 from PyQt6.QtWidgets import QTableWidget,QTableWidgetItem,QHeaderView
 from .session_results import ResultsDialog
+from ..robot.capture import stability_reason
 
 
 def capture_eligibility_text(row):
     if row.get('kind')=='scene_materials':
         return '부적격 (사유: 측정 관절값 미연결)'
-    if row.get('eligible_for_calibration') is True:
-        return '적격'
-    if row.get('eligible_for_calibration') is not False:
-        return ''
-    reasons=[]
+    stability = row.get('stability')
+    unstable = isinstance(stability, dict) and stability.get('stable') is False
+    if not unstable and row.get('eligible_for_calibration') is not False:
+        return '적격' if row.get('eligible_for_calibration') is True else ''
+    reasons = [stability_reason(stability)] if unstable else []
     for reason in row.get('quality', []):
         camera=reason.partition(':')[0].title()
         if reason.startswith('Moving or warming-up'):
-            stability=row.get('stability',{})
-            span=stability.get('arm_span_deg',0.)
-            limit=stability.get('thresholds',{}).get('arm_span_deg',1.)
-            reasons.append(f'팔 움직임 {span:.2f}° > {limit:.2f}°' if span>limit else '자세 안정성 미충족')
+            if not unstable:
+                reasons.append(stability_reason(stability))
         elif 'stable measured coverage unavailable' in reason:
             reasons.append(f'{camera} 안정 시간 구간 미충족')
         elif 'blurred or textureless' in reason:
@@ -79,10 +78,13 @@ class SnapshotTable(QTableWidget):
         stamp=time.strftime('%H:%M:%S',time.localtime(row['unix_ns']/1e9))if row.get('unix_ns')else'시각 미기록'
         labels={'REQUESTED':'촬영 요청','OBSERVED':'관측 확보','QUEUED':'저장 대기','RAW_SAVED':'원본 저장','SIM_PAIR':'Sim/Pair 처리','REGISTERING':'등록 중','FAILED':'실패'}
         phase=row.get('phase');status=labels.get(phase,'Pair 저장'if row.get('paired')else'Capture 저장')
-        if not row.get('paired') and phase in (None,'RAW_SAVED','REGISTERING','REGISTERED'):
-            status=capture_eligibility_text(row) or status
+        if phase in (None,'RAW_SAVED','REGISTERING','REGISTERED'):
+            if not row.get('paired'):
+                status=capture_eligibility_text(row) or status
+            elif isinstance(row.get('stability'), dict) and row['stability'].get('stable') is False:
+                status += ' · ' + stability_reason(row['stability'])
         for c,value in{0:i+1,1:stamp,self.q_column:', '.join(f'{q:.4f}'for q in row.get('q_measured',[])),self.q_column+1:status}.items():self.setItem(i,c,QTableWidgetItem(str(value)))
-        self.item(i,self.q_column+1).setToolTip(row.get('error')or status)
+        self.item(i,self.q_column+1).setToolTip(status if phase == 'REGISTERED' else row.get('error') or status)
         for c,name in self.cameras.items():
             path = row.get('images', {}).get(name)
             if path and (path != previous.get('images', {}).get(name) or self.item(i, c) is None):
