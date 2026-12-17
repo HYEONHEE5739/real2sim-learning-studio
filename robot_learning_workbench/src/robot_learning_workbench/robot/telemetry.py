@@ -1,5 +1,4 @@
 """Bounded control records in the existing Native HDF5 contract, without fake RGB."""
-import numpy as np
 from concurrent.futures import ThreadPoolExecutor
 from .calibration import JOINTS
 
@@ -19,6 +18,12 @@ class Recorder:
             self.rows.append({**self.pending,'post_measured_model_rad':row['measured_model_rad']})
             if len(self.rows)>=300:self.flush()
         self.pending=row
+
+    def end_segment(self):
+        # A post-alignment observation cannot complete a pre-alignment action.
+        self.flush()
+        pending, self.pending = self.pending, None
+        return pending
 
     def flush(self):
         if not self.rows:return

@@ -439,7 +439,7 @@ class PrecisionPage(QWidget):
         active = prompt.get('active')
         for name in JOINTS:
             self.checks[name].setEnabled(partial)
-            self.zero[name].setEnabled(editing and name in self.selected and active in (None,name))
+            self.zero[name].setEnabled(editing and not prompt.get('retry') and name in self.selected and active in (None,name))
             reason = self.rows.get(name,{}).get('incomplete')
             self.save[name].setEnabled(editing and active==name and not reason)
             self.save[name].setToolTip(reason or '')

@@ -15,6 +15,13 @@ def ppm_image(raw):
 
 def capture_progress_text(progress):
     """Show what is pending; saving and motion authorization are independent."""
+    offer = progress.get('teleop_offer') or {}
+    if offer.get('action') == 'blocked':
+        return offer['reason']
+    if offer.get('action') == 'move':
+        return '관절 차이가 커서 Follower가 Leader 위치로 천천히 이동합니다'
+    if progress.get('session_state') == 'ALIGNING':
+        return '현재 자세 유지 중 · 버튼을 누르면 추종을 시작합니다.' if offer else '저속 이동 중 · 캡처와 제어 기록을 중지합니다.'
     if not progress.get('capture_pending'):return '원하는 순간 캡처하세요. 움직임·정합 품질은 촬영별로 기록합니다.'
     labels={'acquiring':'최신 영상·관절 정합 확인 중','prepare':'영상·측정값 저장 중',
             'render':'같은 자세의 Sim 영상 대기 중','finish':'Capture 등록 중','pending':'저장 대기 · 관측 보존됨'}

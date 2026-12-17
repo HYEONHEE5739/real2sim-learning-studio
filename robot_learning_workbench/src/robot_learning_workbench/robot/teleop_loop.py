@@ -31,21 +31,36 @@ class TeleoperationLoop:
         self.stop_result = None
         self.stop_error = None
 
-    def start(self, command_id):
+        self.pending_start = None
+        self.incomplete_records = deque(maxlen=32)
+
+    @property
+    def stop_unconfirmed(self):
+        return self.stop_error is not None or (self.stop_result or {}).get('state') == 'unknown'
+
+    def start(self, command_id, *, request=None):
         with self.lock:
-            if self.stop_error or (self.stop_result or {}).get('state') == 'unknown':
+            if self.stop_unconfirmed:
                 raise ValueError('이전 정지 미확인 · 재시작 금지')
             if self.recording_error:
                 raise ValueError('Control recording failed; close this session before reconnecting')
             if self.thread and self.thread.is_alive():
-                raise ValueError('Teleoperation already active')
-            self.thread = None
+                # During the hold only the owner thread may read the two devices.
+                motion = self.control.motion
+                if (request is None or not motion or not motion.settled
+                        or self.pending_start or self.stopped.is_set()):
+                    raise ValueError('Teleoperation already active')
+                self.pending_start = request
+                return
+            self.thread = self.pending_start = None
             self.stop_result = None
             self.stop_error = None
             self.error = None
             self.stopped.clear()
             try:
-                self.control.start(command_id=command_id)
+                self.control.start(command_id=command_id, request=request)
+                if not self.control.active and not self.control.motion:
+                    return  # the action changed before activation
             except BaseException:
                 self.stopped.set()
                 stop = getattr(getattr(self.control, 'follower', None), 'supervised_stop', None)
@@ -74,14 +89,16 @@ class TeleoperationLoop:
                         raise DeviceError(
                             'teleoperation', 'Control record queue full; no further goals', effect='not_applied'
                         )
+                    request, self.pending_start = self.pending_start, None
                 # Only this thread owns active serial I/O. The observation lock
                 # protects published data, never a potentially blocking SDK call.
-                row = self.control.tick()
+                row = self.control.tick(request)
                 feedback = copy.deepcopy(self.control.last_feedback)
                 with self.lock:
                     self.latest = feedback
                     self.feedback_history.append(feedback)
-                    self.rows.append(row)
+                    if row is not None:
+                        self.rows.append(row)
                     self.last_attempt = copy.deepcopy(self.control.last_attempt)
                 self.stopped.wait(max(0, 1 / 30 - (time.monotonic() - begin)))
         except Exception as error:
@@ -116,7 +133,8 @@ class TeleoperationLoop:
                 return copy.deepcopy(self.latest)
         # A joined/dead control thread has released serial ownership. Preserve
         # read-only observations after Teleop stops; never read alongside tick.
-        self.control.feedback()
+        _, _, measured = self.control.feedback()
+        self.control.preview(measured)
         feedback = copy.deepcopy(self.control.last_feedback)
         with self.lock:
             self.latest = feedback
@@ -171,6 +189,10 @@ class TeleoperationLoop:
 
     def request_stop(self):
         self.stopped.set()
+        with self.lock:
+            self.pending_start = None
+            if not self.thread or not self.thread.is_alive():
+                self.control.offer = None
 
     def stop(self):
         self.request_stop()
@@ -211,6 +233,7 @@ def control_diagnostics(loop):
         )
     with loop.lock:
         return dict(
+            incomplete_control_records=copy.deepcopy(list(loop.incomplete_records)),
             pending_control_rows=len(loop.rows),
             unwritten_control_records=copy.deepcopy(list(loop.rows)),
             control_record_error=loop.recording_error,

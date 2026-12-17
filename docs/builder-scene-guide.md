@@ -128,9 +128,9 @@ functions:
 
 Mimic은 기존 물체 기준 Pick & Place 생성기다. 다른 Acceptance 함수는 연결할 수 있지만 궤적은 기존 알고리즘이다. Acceptance Params에 object/target이 없으면 `execution.mimic_object`/`mimic_target`으로 명시하고, Annotation에 필요한 grasp 경계가 실제 기록돼 있어야 한다. 일반 Task 성공 함수만 바꾸어 임의 동작의 Mimic 지원을 주장하지 않는다.
 
-실물 Teleoperation은 Scene Prepare의 **텔레옵 시작** 버튼 또는 **Real/Sim 연결 · Teleop** 동작으로 바로 시작한다. 별도 체크리스트·승인 팝업·제안 SHA 전달 단계는 없다. 연결만 하는 Capture 버튼은 관측으로 시작하며, 화면 열기·설정 복원만으로 구동하지 않는다. 시작 명령을 받은 Worker가 현재 장치/보정·Position Mode·Feedback·목표를 확인하고, 미구동 축에 인코딩된 Leader 목표를 설정한 뒤 Torque를 켠다. 따라서 시작 시 실제 Follower가 움직일 수 있다. 측정값은 그대로 보존하며 실제 목표만 기존 model/motor/Precision 교집합으로 제한한다. SDK Encoding·Watchdog·Stop/Cancel과 중단 시 Torque 유지 정책은 유지한다. 이번 변경으로 실기 동작을 확인한 것은 아니며, 자율 Follower Policy Rollout은 아직 구현하지 않았다.
+Scene Prepare와 Real / Sim은 연결하면 현재 자세만 관측한다. 미리보기가 준비되면 같은 버튼에서 **Teleop 시작**을 선택한다. 큰 관절 차이가 있으면 [저속 이동과 대기](data-contracts.md#teleop-start-pose) 조건을 확인한다. 실물 저속 이동은 경로와 축별 구동 한계가 검증되지 않아 차단된다. 이동과 대기 중에는 촬영할 수 없다.
 
-Scene Prepare의 기본 조작은 **로봇 연결 → 텔레옵 시작 → 캡처 → 종료**다. 종료는 Teleop 제어·카메라·장치 연결과 해당 Session Worker를 정리하고 저장된 Snapshot은 유지한다. 촬영 대기는 화면에 짧게 표시하며 시간 정합·안정성의 상세 진단은 기존 결과/로그에 남긴다. Real/Sim의 Scene 목록 조회는 JSON 계약·Manifest를 확인하며 USD SDK나 엔진을 초기화하지 않는다.
+Scene Prepare의 기본 조작은 **로봇 연결 → 자세 확인 → 필요 시 Teleop 시작 → 캡처 → 종료**다. 종료는 Teleop 제어·카메라·장치 연결과 해당 Session Worker를 정리하고 저장된 Snapshot은 유지한다. 촬영 대기는 화면에 짧게 표시하며 시간 정합·안정성의 상세 진단은 기존 결과/로그에 남긴다. Real/Sim의 Scene 목록 조회는 JSON 계약·Manifest를 확인하며 USD SDK나 엔진을 초기화하지 않는다.
 
 
 ## 공용 Object Library와 현재 Scene 자료

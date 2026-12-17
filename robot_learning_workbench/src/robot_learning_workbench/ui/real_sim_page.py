@@ -17,7 +17,7 @@ from .theme import action_icon
 
 class RealSimPage(QWidget):
     def __init__(self,python,modules,workspace,parent=None):
-        super().__init__(parent);self.workspace=Path(workspace);self.template=None;self.project=None;self.last_progress={};self.start_pending=False;self.request_control=False;self.selection_key=None;self.recipe_path=None
+        super().__init__(parent);self.workspace=Path(workspace);self.template=None;self.project=None;self.last_progress={};self.selection_key=None;self.recipe_path=None
         self.selected_correction = {}
         self.pending_setup_stamp = None
         self.catalog_loaded = False
@@ -214,12 +214,11 @@ class RealSimPage(QWidget):
     def buttons(self):
         from PyQt6.QtCore import QProcess
         idle=not self.active()and self.job.process.state()==QProcess.ProcessState.NotRunning
-        starting=self.request_control or self.start_pending
-        ready=not starting and self.client.running and not self.client.cancel_requested and self.last_progress.get('session_state')=='OBSERVING'and self.last_progress.get('teleoperation_available',False)
-        self.scene_combo.setEnabled(idle);self.engine.setEnabled(idle);self.connect_button.setEnabled(idle and self.template is not None or bool(ready))
+        self.scene_combo.setEnabled(idle);self.engine.setEnabled(idle)
         self.refit_button.setEnabled(idle and self.scene_combo.currentData() is not None)
-        self.connect_button.setText('Teleop 활성'if self.last_progress.get('teleop_active') else'Teleop 시작 중…'if starting else'Teleop 다시 시작'if ready else'Real/Sim 연결 · Teleop')
-        self.capture_button.setEnabled(self.client.running and not self.client.cancel_requested and self.last_progress.get('capture_request_allowed',False))
+        self.client.teleop_button(self.connect_button, self.last_progress, self.client.running,
+                                  idle and self.template is not None, 'Real/Sim 연결 · Teleop')
+        self.capture_button.setEnabled(self.client.running and not self.client.cancel_requested and self.last_progress.get('capture_request_allowed',False) and self.last_progress.get('session_state') != 'ALIGNING')
         waiting=self.last_progress.get('capture_pending')and not self.last_progress.get('capture_request_allowed')
         full=self.last_progress.get('capture_queue_capacity')and self.last_progress.get('capture_queue_size',0)>=self.last_progress['capture_queue_capacity']
         self.capture_button.setText(('대기열 가득 참'if full else'캡처 중…')if waiting else'캡처');self.stop_button.setEnabled(self.active())
@@ -330,34 +329,27 @@ class RealSimPage(QWidget):
             self.selected_correction = result.get('joint_correction', {})
             self.capture_hint.setText('연결할 준비가 되었습니다.');self.capture_hint.show();self.operation_message.hide();self.buttons()
     def connect_session(self):
-        if not self.client.running:self.start_pending=False
         try:
-            if self.client.running:self.start_teleoperation();return
+            if self.client.running:
+                self.client.teleop_click(self.connect_button, self.last_progress)
+                return
             if self.active():return
             if any(p is not self and p.active()for p in getattr(self.window(),'sessions',{}).values())or any(p.active()for p in getattr(self.window(),'workflows',{}).values()):raise ValueError('다른 장치/Simulation Session을 먼저 중단하세요.')
             row = self.scene_combo.currentData()
             if self.template is None or not row or not Path(row['scene']).is_file():
                 self.scene_combo.setCurrentIndex(-1)
                 raise ValueError('실행 Scene을 다시 선택하세요.')
-            self.request_control = 'leader_device_profile' in self.template['inputs']
             path = save_session_recipe(self.workspace / 'real_sim', 'real_sim', self.template)
             self.last_progress={};self.operation_message.hide();self.recipe_path=path;self.client.connect_session(path);self.reset_capture_history()
             self.state.setText('CONNECTING · Scene/Follower/Camera 준비 중');self.buttons()
         except Exception as error:self.show_error(str(error))
     def send(self,kind,payload=None):
         try:
-            if kind=='teleop_start':
-                if self.start_pending:return
-                self.start_pending=True;self.buttons()
             self.operation_message.hide();self.client.send(kind,payload)
         except Exception as error:self.show_error(str(error))
-    def start_teleoperation(self):
-        if self.isVisible():self.send('teleop_start')
     def cancel_run(self):
-        self.request_control=False
         self.client.cancel();self.buttons()
     def update_progress(self,progress):
-        if progress.get('teleop_active') or progress.get('error'):self.start_pending=False
         self.last_progress.update(progress);p=self.last_progress;self.state.setText(('MEMORY · 합성 시험 / 'if p.get('device_source')=='memory'else'')+p.get('session_state','CONNECTING'));self.buttons()
         from .view import capture_progress_text
         phases={'scene_check':'Scene 검사','devices':'장치 연결','cameras':'카메라 준비','sim_initialization':'Sim 초기화','first_frame':'첫 영상 대기'}
@@ -397,9 +389,6 @@ class RealSimPage(QWidget):
             folder=Path(snapshot['path']).parent
             self.run_folder.setText('Capture 저장 폴더 · '+folder.name);self.run_folder.setToolTip(str(folder));self.run_folder.show()
         if progress.get('error'):self.show_error(progress['error'])
-        if self.request_control and p.get('session_state')=='OBSERVING'and p.get('teleoperation_available'):
-            self.request_control=False
-            if self.isVisible() and self.client.running and not self.client.cancel_requested and not progress.get('error'):self.send('teleop_start')
     def event_received(self,event):
         if event['kind']=='error'or event['kind']=='command_ack'and event['payload'].get('status')=='rejected':
             payload=event['payload'];reason=payload.get('reason')or payload.get('message')or str(payload)
@@ -408,9 +397,8 @@ class RealSimPage(QWidget):
         if name in self.previews:
             image=ppm_image(raw)
             if not image.isNull():self.previews[name].setPixmap(QPixmap.fromImage(image))
-    def show_error(self,message):self.start_pending=False;self.request_control=False;self.log.appendPlainText(message);self.operation_message.setText(message);self.operation_message.show()
+    def show_error(self,message):self.client.pending_start=None;self.log.appendPlainText(message);self.operation_message.setText(message);self.operation_message.show()
     def ended(self,status):
-        self.start_pending=False;self.request_control=False
         self.snapshot_table.finish_pending('연결 종료: 최종 저장·등록 완료를 확인하지 못했습니다. 원본 저장 경로를 확인하세요.')
         self.sync_capture_history()
         handle=self.client.handle
@@ -423,6 +411,5 @@ class RealSimPage(QWidget):
         for name,view in self.previews.items():view.clear();view.setText('연결 종료');view.set_camera_status(('SIM 'if name.startswith('sim_')else'REAL ')+name.removeprefix('sim_').upper()+' · 연결 종료')
     def hideEvent(self,event):
         self.catalog_timer.stop()
-        self.start_pending=False;self.request_control=False
         if self.client.running:self.send('teleop_stop')
         super().hideEvent(event)

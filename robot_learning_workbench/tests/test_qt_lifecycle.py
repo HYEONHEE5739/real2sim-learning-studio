@@ -164,10 +164,10 @@ def test_session_diagnostics_do_not_revoke_teleop_and_terminal_drain_blocks_send
 from robot_learning_workbench import run
 from robot_learning_workbench.ui.real_sim_page import RealSimPage
 page = RealSimPage(backend, 'modules', root)
-page.request_control = True
+page.client.pending_start = 'sent'
 page.client.job.log.emit('optional codec warning')
 page.job.log.emit('catalog diagnostic')
-assert page.request_control
+assert page.client.pending_start == 'sent'
 assert 'optional codec warning' in page.log.toPlainText()
 assert 'catalog diagnostic' in page.log.toPlainText()
 client = page.client
@@ -180,7 +180,7 @@ sent = []
 event = {'kind': 'status', 'payload': {'progress': {
     'session_state': 'OBSERVING', 'teleoperation_available': True}}}
 page.show()
-page.request_control = True
+page.client.pending_start = None
 with patch.object(run, 'read_status', return_value=SimpleNamespace(
     status='completed', phase='terminal', exit_code=0, process_error=None)), patch.object(
     run, 'read_events', side_effect=[SimpleNamespace(items=[event], next_seq=1),

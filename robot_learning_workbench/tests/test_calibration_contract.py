@@ -874,7 +874,7 @@ def test_calibration_set_rejects_wrong_semantics_with_consistent_hashes(tmp_path
         read_set(cfg)
 
 
-def measured_pair(tmp_path, monkeypatch, roles=('follower','leader'), *, model=None):
+def measured_pair(tmp_path, monkeypatch, roles=('follower','leader'), *, model=None, failed_sample=None):
     from dataclasses import dataclass
     from types import SimpleNamespace
     from robot_learning_workbench.recipe import read_recipe, prepare_recipe
@@ -1083,7 +1083,36 @@ def measured_pair(tmp_path, monkeypatch, roles=('follower','leader'), *, model=N
     bus.lock_changes.clear()
     seq = drive(('elbow_flex',),2050,1400,3000)
     order = []
+    prompts = []
+    if failed_sample is not None:
+        idle_sample = sdk._idle_sample
+        samples_read = []
+        def fault_once(bus, mapper, **kwargs):
+            samples_read.append(kwargs)
+            if len(samples_read)!=failed_sample:
+                return idle_sample(bus, mapper, **kwargs)
+            with monkeypatch.context() as fault:
+                read_registers = bus.sync_read
+                def packet(reg, normalize):
+                    values = read_registers(reg, normalize)
+                    if reg=='Present_Position':
+                        if failed_sample==1:
+                            del values['wrist_flex']
+                        else:
+                            values['gripper']=mapper.profile['joints']['gripper']['motor']['calibration']['range_min']-12
+                    return values
+                fault.setattr(bus,'sync_read',packet)
+                return idle_sample(bus, mapper, **kwargs)
+        monkeypatch.setattr(sdk,'_idle_sample',fault_once)
+
     def repeat(text, **details):
+        prompts.append(details['step'])
+        if details.get('retry'):
+            assert '누락' in text or '허용 범위 초과' in text
+            assert details['rows']['elbow_flex']['saved']
+            assert not (root/'capture.yaml').exists()
+            assert bus.saved['elbow_flex'].homing_offset==53
+            return json.dumps(dict(action='finish'))
         if details.get('step')=='start':
             return json.dumps(dict(selected=['elbow_flex']))
         if text.startswith('APPLY'):
@@ -1098,7 +1127,9 @@ def measured_pair(tmp_path, monkeypatch, roles=('follower','leader'), *, model=N
     result = sdk._fresh(plan,bus,spec,root,cfg,repeat,poll)
     assert order==[('zero','elbow_flex'),('range','elbow_flex')]
     assert bus.written[-1]=={'elbow_flex'} and cfg.read_bytes()==parent
-    assert bus.lock_changes==[('elbow_flex',0),('elbow_flex',1)]
+    assert prompts==['start']+(['apply'] if failed_sample in (2,3) else [])+(['measure'] if failed_sample else [])+['apply']
+    # A rejected post-write packet requires a verified rollback before reapproval.
+    assert bus.lock_changes==[('elbow_flex',0),('elbow_flex',1)]*(3 if failed_sample==3 else 1)
     assert registration.bound_configuration(project.root,tmp_path)==cfg
     child = load_profile(result['path'],role='leader')
     assert child['joints']['elbow_flex']['motor']['calibration']['homing_offset']==56
@@ -1374,6 +1405,70 @@ def test_gripper_closed_zero_keeps_degrees_when_travel_changes():
         assert math.degrees(sweep.row(2321)['current_rad']) == pytest.approx(300*360/4095)
         with pytest.raises(ValueError,match='one encoder zero'):
             c.fit_joint([zero,zero], motor, 'gripper', [-.1,1.6], 'encoder_zero')
+
+
+@pytest.mark.parametrize('failed_sample',[1,2,3])
+def test_retry_idle_observation_retains_sweep_and_renews_approval(tmp_path,monkeypatch,failed_sample):
+    measured_pair(tmp_path,monkeypatch,failed_sample=failed_sample)
+
+
+def test_torque_off_save_tolerance_preserves_real_positions_and_strict_goals(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from scene_contract.calibration_set import read_set
+    from robot_learning_workbench.robot import sdk_calibration as sdk
+
+    profile = read_set(measured_pair(tmp_path, monkeypatch))['roles']['follower']['profile']
+    mapper = PrecisionMapper(profile)
+    original = copy.deepcopy(mapper.profile)
+    raw = dict.fromkeys(JOINTS, 2047)
+    idle = dict.fromkeys(JOINTS, 0)
+
+    def read_bus(key, normalize):
+        assert normalize is False
+        return dict(raw if key == 'Present_Position' else idle)
+
+    bus = SimpleNamespace(sync_read=read_bus)
+    for name in JOINTS:
+        cal = profile['joints'][name]['motor']['calibration']
+        for edge, sign in [(cal['range_min'], -1), (cal['range_max'], 1)]:
+            raw[name] = edge
+            assert sdk._idle_sample(bus, mapper) == (raw, {})
+            for gap in [1, 3, 11]:
+                raw[name] = edge + sign * gap
+                saved, warning = sdk._idle_sample(bus, mapper)
+                assert saved == raw and warning[name]['homed_raw'] == raw[name]
+                assert warning[name]['delta_raw'] == sign * gap
+                assert warning[name]['delta_deg'] == pytest.approx(sign * gap * 360 / 4095)
+                with pytest.raises(ValueError):
+                    mapper.urdf_to_raw(mapper.raw_to_observation(raw))
+            raw[name] = edge + sign * 12
+            with pytest.raises(ValueError, match=name):
+                sdk._idle_sample(bus, mapper)
+        raw[name] = 2047
+    assert mapper.profile == original
+
+    # Old homing differs by 30 counts. Convert exactly once before writing.
+    old = {n: SimpleNamespace(homing_offset=entry['motor']['calibration']['homing_offset'])
+           for n, entry in profile['joints'].items()}
+    old['elbow_flex'].homing_offset -= 30
+    raw.update(elbow_flex=3058 + 3 + 30, gripper=1247 - 1)
+    saved, pre = sdk._idle_sample(bus, mapper, previous=old)
+    assert saved['elbow_flex'] == 3091
+    raw['elbow_flex'] -= 30
+    assert pre == sdk._idle_sample(bus, mapper)[1]
+    assert pre['elbow_flex']['delta_raw'] == 3 and pre['gripper']['delta_raw'] == -1
+    assert 'elbow_flex' in sdk._idle_summary(pre)
+    idle['elbow_flex'] = 1
+    with pytest.raises(ValueError, match='Torque'):
+        sdk._idle_sample(bus, mapper)
+    idle['elbow_flex'] = 0
+    for bad in (True, -1, 4096, 2047.0):
+        raw['gripper'] = bad
+        with pytest.raises(ValueError):
+            sdk._idle_sample(bus, mapper)
+    del raw['gripper']
+    with pytest.raises(ValueError):
+        sdk._idle_sample(bus, mapper)
 
 
 def test_per_axis_rejects_wrap_and_incomplete_sweeps():

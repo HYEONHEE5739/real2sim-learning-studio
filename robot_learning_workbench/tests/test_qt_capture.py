@@ -101,23 +101,27 @@ def settle():
 settle()
 '''
 
-def test_connect_click_starts_teleop_once_after_ready_and_never_rearms_after_fault(tmp_path):
+def test_connection_only_observes_and_each_teleop_start_requires_a_click(tmp_path):
     qt(SCRIPT+r'''
 assert not hasattr(p,'start_teleop_button'),'Scene Prepare must expose only three session actions'
 p.connect_button.click();assert len(connections)==1 and sent==[]
 p.update_progress({'session_state':'CONNECTING','teleoperation_available':True});assert not sent
-p.update_progress({'session_state':'OBSERVING','teleoperation_available':True,'teleop_active':False});assert sent==['teleop_start']
+p.update_progress({'session_state':'OBSERVING','teleoperation_available':True,'teleop_active':False})
+assert not sent and not p.connect_button.isEnabled()
+p.update_progress({'teleop_offer':dict(action='follow',request_id='first')})
+assert not sent and p.connect_button.text()=='Teleop 시작'
+p.connect_button.click();p.connect_button.click()
 for _ in range(4):p.update_progress({'session_state':'OBSERVING','teleoperation_available':True,'teleop_active':False})
 assert sent==['teleop_start'] and not p.connect_button.isEnabled()
-assert '시작 중' in p.connect_button.text()
+assert '확인 중' in p.connect_button.text()
 p.update_progress({'session_state':'TELEOP_ACTIVE','teleop_active':True});assert not p.connect_button.isEnabled()
-p.update_progress({'session_state':'OBSERVING','teleop_active':False,'error':'Stale feedback/Leader command'})
+p.update_progress({'session_state':'OBSERVING','teleop_active':False,'teleop_offer':dict(action='follow',request_id='second'),'error':'Stale feedback/Leader command'})
 assert sent==['teleop_start'] and p.connect_button.isEnabled()
 p.connect_button.click();assert sent==['teleop_start','teleop_start']and len(connections)==1
 p.client.running=False;w.close();settle()
 ''',tmp_path)
 
-def test_connect_start_intent_is_cancelled_on_finish_tab_change_rejection_and_camera_only(tmp_path):
+def test_no_start_on_finish_tab_change_rejection_and_camera_only(tmp_path):
     qt(SCRIPT+r'''
 for cancelled_by in ['finish','tab','rejected','client_error','camera_only']:
  p.client.running=False;p.finishing=False;p.last_progress={};w.tabs.setCurrentIndex(0);settle()
@@ -583,7 +587,7 @@ w=Window('/no/worker',root/'modules',root/'workspace');w.resize(1280,720);w.show
 for index,name in [(0,'capture'),(1,'real_sim')]:
  w.tabs.setCurrentIndex(index);app.processEvents();p=w.sessions[name];p.client.timer.stop();layout=p.session_layout
  sent=[];p.client.stage='capture_session'if name=='capture'else'paired_session';p.client.send=lambda kind,payload=None,**kw:sent.append(kind);p.client.running=True
- p.update_progress({'session_state':'OBSERVING','teleop_active':False,'teleoperation_available':True,'capture_request_allowed':True})
+ p.update_progress({'session_state':'OBSERVING','teleop_active':False,'teleoperation_available':True,'capture_request_allowed':True,'teleop_offer':dict(action='follow',request_id='first')})
  for i in range(20):p.snapshot_table.append({'id':str(i),'path':str(root/str(i)),'q_measured':[0.]*6})
  p.history_toggle.click();app.processEvents();p.snapshot_table.selectRow(5)
  table=p.snapshot_table;before=[r.copy()for r in table.rows]
@@ -1197,4 +1201,43 @@ assert len(calls)==3 and calls[-1]=='open' and not page.materials.has_unsaved_ma
 page.materials.reconstruct.click()
 assert calls[-2:]==['open','open']
 page.close()
+''',tmp_path)
+
+
+def test_capture_two_click_move_wait_follow_and_stop(tmp_path):
+    qt(SCRIPT+r'''
+p.connect_button.click()
+b=p.connect_button
+def status(state, action=None, token=None):
+ p.update_progress(dict(session_state=state, teleoperation_available=True, teleop_active=state=='TELEOP_ACTIVE',
+   capture_request_allowed=state!='ALIGNING',teleop_offer=dict(action=action,request_id=token) if action else None))
+ settle()
+status('OBSERVING','move','slow')
+assert not sent and b.text()=='Leader 위치로 천천히 이동'
+assert '관절 차이가 커서 Follower가 Leader 위치로 천천히 이동합니다' in p.capture_hint.text()
+b.click();b.click()
+assert sent==['teleop_start']
+status('ALIGNING')
+assert b.text()=='이동 중 · 정지' and not p.capture_button.isEnabled()
+b.click()
+assert sent[-1]=='teleop_stop'
+status('OBSERVING','move','again')
+b.click()
+status('ALIGNING')
+status('ALIGNING','follow','ready')
+assert b.text()=='이동 완료 · Teleop 시작' and not p.capture_button.isEnabled()
+assert sent==['teleop_start','teleop_stop','teleop_start']
+from PyQt6.QtCore import Qt
+from PyQt6.QtTest import QTest
+QTest.mousePress(b,Qt.MouseButton.LeftButton)
+status('ALIGNING','move','changed')
+QTest.mouseRelease(b,Qt.MouseButton.LeftButton)
+assert b.text()=='Leader 위치로 천천히 이동' and len(sent)==3
+status('ALIGNING','follow','new')
+b.click();b.click()
+status('TELEOP_ACTIVE')
+assert b.text()=='Teleop 활성' and p.capture_button.isEnabled()
+assert sent[-1]=='teleop_start' and len(sent)==4
+p.client.running=False
+w.close()
 ''',tmp_path)

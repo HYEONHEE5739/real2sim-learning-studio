@@ -103,6 +103,7 @@ def run(plan,*,events,commands):
         from lerobot.teleoperators.so101_leader.so101_leader import SO101Leader
         device=SO101Leader(cfg)
     plan.output_path.mkdir();deadline=time.monotonic()+plan.effective_settings['execution'].get('timeout_s',600);cancelled=False;error=None
+    failed_measurement = None
     def ack(c,status,reason=None):events({'kind':'command_ack','payload':{'command_id':c['command_id'],'status':status,**({'reason':reason}if reason else{})}})
     current = pending = None
     last_update = 0.
@@ -162,11 +163,13 @@ def run(plan,*,events,commands):
         digest=file_sha256(cal)
     except InterruptedError as exc:
         cancelled=True
+        failed_measurement = getattr(exc, 'failed_measurement', None)
         error=' · '.join([str(exc),*getattr(exc,'__notes__',[])])
         digest=None
         if fresh:
             events({'kind':'status','payload':{'progress':{'calibration_notice':error}}})
     except Exception as exc:
+        failed_measurement = getattr(exc, 'failed_measurement', None)
         error = ' · '.join([str(exc), *getattr(exc,'__notes__',[])])
         with _cleanup():
             reply(error)
@@ -174,7 +177,9 @@ def run(plan,*,events,commands):
         raise
     finally:
         with _cleanup():
-            atomic_json(plan.output_path/'sdk-calibration-report.json',{'role':spec['role'],'error':error,'calibration_path':spec['calibration_path'],'calibration_sha256':file_sha256(spec['calibration_path'])if Path(spec['calibration_path']).is_file()else None,'physical_verified':False,'procedure':'per-axis manual zero and measured ranges' if fresh else 'official SDK calibrate; manually supervised; torque may be disabled and calibration registers written'})
+            atomic_json(plan.output_path/'sdk-calibration-report.json',{
+                **({'failed_measurement':failed_measurement} if failed_measurement else {}),
+                'role':spec['role'],'error':error,'calibration_path':spec['calibration_path'],'calibration_sha256':file_sha256(spec['calibration_path'])if Path(spec['calibration_path']).is_file()else None,'physical_verified':False,'procedure':'per-axis manual zero and measured ranges' if fresh else 'official SDK calibrate; manually supervised; torque may be disabled and calibration registers written'})
     return StageResult('cancelled'if cancelled else'completed',(str(plan.output_path),),0,{'sdk_calibration_created':not cancelled,'sha256':digest,'physical_verified':False})
 
 
@@ -658,6 +663,65 @@ def _changes(name, old, new):
             f'Raw [{old.range_min}, {old.range_max}] → [{new.range_min}, {new.range_max}]')
 
 
+# Applies only to torque-off position samples taken while saving a calibration.
+# Never use this slack for motor registers, command bounds or motion feedback.
+_IDLE_SAMPLE_TOLERANCE_DEG = 1.0
+
+
+class _IdleSampleError(ValueError):
+    """A repeatable observation fault, never a register or identity failure."""
+
+
+def _idle_sample(bus, mapper, *, previous=None):
+    """Keep the original packet. Compare in the new homing frame exactly once."""
+    _check_idle(bus)
+    start = time.monotonic_ns()
+    packet = dict(bus.sync_read('Present_Position', normalize=False))
+    if set(packet) != set(JOINTS) or not 0 <= time.monotonic_ns() - start <= 200_000_000:
+        raise _IdleSampleError('6축 위치 관측 누락 또는 만료')
+    _check_idle(bus)
+    entries = mapper.profile['joints']
+    positions = {}
+    for name in JOINTS:
+        old = previous[name].homing_offset if previous is not None else 0
+        new = entries[name]['motor']['calibration']['homing_offset'] if previous is not None else 0
+        positions[name] = (_position(packet[name], old) - new) % 4096
+
+    # This checks RAW validity, the encoder branch and observation round-trip.
+    # A passive sample outside the range is not itself a valid motor goal.
+    angles = mapper.raw_to_observation(positions)
+    excursions, failures = {}, []
+    for name, pos in positions.items():
+        entry = entries[name]
+        cal = entry['motor']['calibration']
+        lo, hi = cal['range_min'], cal['range_max']
+        delta = pos - lo if pos < lo else pos - hi if pos > hi else 0
+        if delta:
+            deg = math.degrees(delta * abs(entry['rad_per_count']))
+            if (entry['reference_mode'] != 'encoder_zero' or not math.isfinite(deg)
+                    or abs(deg) > _IDLE_SAMPLE_TOLERANCE_DEG):
+                failures.append(f'{name} RAW {pos} [{lo}, {hi}] ({delta:+d} RAW, {deg:+.3f}°)')
+            excursions[name] = dict(homed_raw=pos, delta_raw=delta, delta_deg=deg)
+        lower, upper = entry['limits']
+        if not lower <= angles[name] <= upper:
+            # An unpowered reading never authorizes a position target.
+            row = excursions.setdefault(name, dict(homed_raw=pos, delta_raw=0, delta_deg=0.0))
+            row['outside_urdf'] = True
+        elif not delta and mapper.joint_goal_raw(name, angles[name]) != pos:
+            raise ValueError(name + ' 관측 변환 불일치')
+    if failures:
+        raise _IdleSampleError('정지 관측 허용 범위 초과 · ' + ' / '.join(failures))
+    return packet, excursions
+
+
+def _idle_summary(excursions):
+    lines = [f'정지 관측만 양끝 {_IDLE_SAMPLE_TOLERANCE_DEG:g}° 허용 · 측정값과 구동 한계는 유지']
+    for name, row in excursions.items():
+        note = ' · URDF 밖, 구동 불가' if row.get('outside_urdf') else ''
+        lines.append(f"{name} 관측 RAW {row['homed_raw']} ({row['delta_raw']:+d} RAW, {row['delta_deg']:+.3f}°){note}")
+    return '\n'.join(lines)
+
+
 def _fresh(plan, bus, spec, root, source, prompt, poll, *, checkpoint=lambda:None, reply=lambda reason=None:None):
     from real2sim_builder.files import read
     from scene_contract.calibration_set import read_set
@@ -702,6 +766,7 @@ def _fresh(plan, bus, spec, root, source, prompt, poll, *, checkpoint=lambda:Non
                 raise ValueError('프로젝트 또는 연결 장치 변경 · 장치 설정을 다시 선택하세요.')
 
     verify_source()
+    samples = None
     interrupted = journal.exists()
     exclusive = False
     def verify():
@@ -739,6 +804,7 @@ def _fresh(plan, bus, spec, root, source, prompt, poll, *, checkpoint=lambda:Non
         cal = Path(spec['calibration_path'])
         profile = _profile(spec, bus, records, model, digest(records), retained=retained)
         rows = review_rows(profile)
+        mapper = PrecisionMapper(profile)
         precision = root/(role+'-precision.json')
         device = root/(role+'.json')
         hashes = {cal:digest(records), precision:digest(profile), device:digest(spec)}
@@ -762,23 +828,6 @@ def _fresh(plan, bus, spec, root, source, prompt, poll, *, checkpoint=lambda:Non
         if 'gripper' in axes:
             scale = math.degrees(profile['joints']['gripper']['rad_per_count'])
             review += f'\n그리퍼 · 엔코더 {scale:.6f}°/RAW · 영점 기준 추정각'
-        response = prompt('APPLY · '+role+' · '+spec['usb_identity']['serial']+' · 수동 영점 및 범위 검토\n'+review+
-                          '\n승인하면 위 관절의 모터 레지스터에 기록합니다. 기존 장치 구성과 달라질 수 있습니다.',
-                          step='apply', rows=rows)
-        if response != 'APPLY':
-            raise InterruptedError('Calibration write declined')
-        verify_source()
-        if destination.exists():
-            raise ValueError('Calibration selection changed during review')
-        for file, payload in ((cal,records),(precision,profile),(device,spec)):
-            atomic_json(file,payload,exclusive=True)
-        before = {}
-        for name, item in target.items():
-            raw = before[name] = bus.read('Present_Position', name, normalize=False)
-            pos = (_position(raw, previous[name].homing_offset) - item.homing_offset) % 4096
-            if not item.range_min <= pos <= item.range_max:
-                raise ValueError(f'{name} 현재 Raw {pos}가 새 측정 범위 [{item.range_min}, {item.range_max}] 밖입니다.')
-
         def record_publication(draft):
             verify_source()
             # The publisher links this exact inode. Record ownership before that
@@ -792,11 +841,7 @@ def _fresh(plan, bus, spec, root, source, prompt, poll, *, checkpoint=lambda:Non
         def publish():
             if any(file_sha256(p) != h for p,h in hashes.items()):
                 raise ValueError('Calibration files changed before publication')
-            feedback = {}
-            for name, item in target.items():
-                raw = feedback[name] = bus.read('Present_Position',name,normalize=False)
-                if type(raw) is not int or not item.range_min <= raw <= item.range_max:
-                    raise ValueError(f'{name} 새 호밍 후 Raw {raw}가 측정 범위 [{item.range_min}, {item.range_max}] 밖입니다.')
+            feedback, post_write = _idle_sample(bus, mapper)
             verify_source()
             checkpoint()
             verify()
@@ -810,12 +855,56 @@ def _fresh(plan, bus, spec, root, source, prompt, poll, *, checkpoint=lambda:Non
                 changed=list(axes), before=_records(previous), readback=readback,
                 samples=samples, sweep_columns=['monotonic_ns','raw_before_homing'],
                 raw_before=before, raw_after=feedback, readback_ns=time.monotonic_ns(),
+                idle_observation=dict(tolerance_deg=_IDLE_SAMPLE_TOLERANCE_DEG, preview=preview,
+                                      before=pre_write, after=post_write),
                 physical_verified=False, profile_sha256=hashes[precision]), exclusive=True)
             publish_calibration(workspace=workspace, source=source, destination=destination,
                                 data=data, evidence=evidence, before_publish=record_publication)
 
-        checkpoint()
-        _write_verified(bus, previous, target, publish, changed=axes, verify=verify, journal=(journal,spec))
+        staged = False
+        while True:
+            try:
+                _, preview = _idle_sample(bus, mapper, previous=previous)
+                response = prompt('APPLY · '+role+' · '+spec['usb_identity']['serial']+
+                                  ' · 수동 영점 및 범위 검토\n'+review+'\n'+_idle_summary(preview)+
+                                  '\n승인하면 위 관절의 모터 레지스터에 기록합니다. 기존 장치 구성과 달라질 수 있습니다.',
+                                  step='apply', rows=rows)
+                if response != 'APPLY':
+                    raise InterruptedError('Calibration write declined')
+                verify_source()
+                if destination.exists():
+                    raise ValueError('Calibration selection changed during review')
+                before, pre_write = _idle_sample(bus, mapper, previous=previous)
+                if not staged:
+                    for file, payload in ((cal,records),(precision,profile),(device,spec)):
+                        atomic_json(file,payload,exclusive=True)
+                    staged = True
+                elif any(file_sha256(p) != h for p,h in hashes.items()):
+                    raise ValueError('Calibration files changed before retry')
+                checkpoint()
+                _write_verified(bus, previous, target, publish, changed=axes, verify=verify, journal=(journal,spec))
+                break
+            except _IdleSampleError as error:
+                # A post-write fault reaches here only after verified rollback.
+                # Keep the completed sweep and require both finish and fresh approval.
+                frozen = {n:dict(baseline_row(entry), selected=n in axes, saved=n in axes)
+                          for n,entry in profile['joints'].items()}
+                action = prompt(f'{error} · 영점과 범위를 유지합니다. 정지 상태를 확인하고 보정 완료를 다시 누르세요.',
+                                step='measure', retry=True, rows=frozen)
+                if json.loads(action).get('action') != 'finish':
+                    reply(str(error))
+                    raise
+                reply()
+                verify_source()
+                verify()
+                require_recovered(workspace,spec)
+                if bus.read_calibration()!=previous:
+                    raise ValueError('재검토 중 장치 보정값 변경')
+    except Exception as error:
+        if samples is not None and not (plan.output_path/'measurement.json').exists():
+            error.failed_measurement = dict(samples=samples, before=_records(previous),
+                                            sweep_columns=['monotonic_ns','raw_before_homing'])
+        raise
     finally:
         with _cleanup():
             try:

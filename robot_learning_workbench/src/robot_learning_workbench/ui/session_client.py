@@ -17,6 +17,7 @@ class SessionClient(QObject):
     def __init__(self,python,modules,parent=None):
         super().__init__(parent);self.modules=str(modules);self.handle=None;self.busy=False;self.running=False;self.phase=None;self.cursor=0;self.generations={};self.heartbeat=0;self.cancel_requested=False
         self.exit_pending=None
+        self.pending_start = None
         self.pair_frames = {}
         self.exit_deadline=0
         self.stop_kind=None
@@ -28,7 +29,7 @@ class SessionClient(QObject):
         if self.active():raise ValueError('기존 연결 종료를 기다리세요')
         self.exit_pending = None
         self.timer.stop()
-        self.handle = None
+        self.handle = self.pending_start = None
         self.pair_frames.clear()
 
     def connect_session(self,path):
@@ -96,6 +97,48 @@ class SessionClient(QObject):
             self.progress.emit({'capture_update':dict(id=('pair_'if self.stage=='paired_session'else'observation_'if self.stage=='scene_capture'else'snapshot_')+key,
                 command_id=key,phase='REQUESTED',requested_ns=payload.get('requested_ns'),path=None,q_measured=[])})
         return key
+    def teleop_button(self, button, progress, connected, can_connect, label):
+        """Render the action offered by this session, never queue a start on connect."""
+        offer = progress.get('teleop_offer') or {}
+        state = progress.get('session_state')
+        token = offer.get('request_id')
+        enabled = can_connect
+        if self.active():
+            label, enabled = '연결 중…', False
+        if connected and self.running and not self.cancel_requested:
+            if progress.get('teleop_active'):
+                label = 'Teleop 활성'
+            elif state == 'ALIGNING' and not offer:
+                label, enabled = '이동 중 · 정지', True
+            elif offer.get('action') == 'blocked':
+                label = '구동 차단'
+            elif token and state in ('OBSERVING', 'ALIGNING') and progress.get('teleoperation_available'):
+                enabled = token != self.pending_start
+                if not enabled:
+                    label = '요청 확인 중…'
+                elif offer['action'] == 'move':
+                    label = 'Leader 위치로 천천히 이동'
+                else:
+                    label = '이동 완료 · Teleop 시작' if state == 'ALIGNING' else 'Teleop 시작'
+            else:
+                label = '연결됨'
+        if button.isDown() and button.text() != label:
+            button.setDown(False)  # a release cannot approve a different action
+        button.setText(label)
+        button.setEnabled(enabled)
+
+    def teleop_click(self, button, progress):
+        if not button.isEnabled() or not button.isVisible() or self.cancel_requested:
+            return
+        offer = progress.get('teleop_offer') or {}
+        if progress.get('session_state') == 'ALIGNING' and not offer:
+            self.send('teleop_stop')
+        elif token := offer.get('request_id'):
+            if token != self.pending_start:
+                self.send('teleop_start', dict(request_id=token, requested_ns=time.monotonic_ns()))
+                self.pending_start = token
+                button.setEnabled(False)
+
     def poll(self):
         if self.busy:
             return

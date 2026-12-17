@@ -25,7 +25,7 @@ class CapturePage(QWidget):
         self.capture_removal_pending = None
         self.client=SessionClient(python,modules,self);self.settings=DeviceSetup(workspace,python,modules,self);self.job=BackendJob(python,self);self.job.finished.connect(self.project_result);self.job.process.stateChanged.connect(lambda _:self.buttons(self.client.running))
         self.client.progress.connect(self.update_progress);self.client.received.connect(self.event_received);self.client.preview.connect(self.show_preview);self.client.error.connect(self.show_error);self.client.terminal.connect(self.ended)
-        self.settings.calibration_client.terminal.connect(self.calibration_ended);self.request_control=False;self.start_pending=False
+        self.settings.calibration_client.terminal.connect(self.calibration_ended)
         self.session_layout=LiveSessionLayout(self);layout=self.session_layout.content_layout
         title=QLabel('1. Scene Prepare');title.setObjectName('dashboardTitle');self.session_layout.header.insertWidget(0,title)
         project_row=QHBoxLayout();layout.addLayout(project_row);project_row.addWidget(QLabel('Project'))
@@ -99,18 +99,16 @@ class CapturePage(QWidget):
         self.catalog_job=BackendJob(python,self);self.catalog_job.finished.connect(self.projects_loaded)
         self.catalog_job.start('source_scenes',workspace=str(self.workspace))
     def active(self):return self.client.active()or self.settings.calibration_client.active()
-    def cancel_run(self):self.start_pending=False;self.request_control=False;self.client.cancel();self.settings.calibration_client.cancel()
+    def cancel_run(self):self.client.cancel();self.settings.calibration_client.cancel()
     def buttons(self,connected):
         idle=not self.active()and not self.finishing and self.materials_write is None and self.job.process.state()==QProcess.ProcessState.NotRunning
         connected=connected and not self.finishing and not self.client.cancel_requested
         progress=self.last_progress
-        starting=self.request_control or self.start_pending
-        restart=not starting and connected and progress.get('session_state')=='OBSERVING'and progress.get('teleoperation_available',False)and not progress.get('teleop_active',False)
         inputs_saved=not self.materials.has_unsaved_materials()
         self.purpose.setEnabled(idle)
         manual = self.purpose.currentData() in ('manual', 'monitored')
-        self.connect_button.setEnabled(idle and (manual or self.project is not None) and inputs_saved and self.settings.saved_recipe is not None or restart)
-        self.connect_button.setText('Teleop 활성'if connected and progress.get('teleop_active')else'Teleop 시작 중…'if connected and starting else'Teleop 다시 시작'if restart else'연결됨'if connected else'연결 중…'if self.active()else'로봇 연결 · Teleop')
+        can_connect = idle and (manual or self.project is not None) and inputs_saved and self.settings.saved_recipe is not None
+        self.client.teleop_button(self.connect_button, progress, connected, can_connect, '로봇 연결 · Teleop')
         reason=''
         if self.finishing:reason='현재 연결 종료를 기다리세요.'
         elif self.active():reason='현재 Session이 연결 중이거나 실행 중입니다.'
@@ -118,9 +116,9 @@ class CapturePage(QWidget):
         elif self.project is None and not manual:reason='위에서 Project를 선택하거나 새 프로젝트를 만드세요.'
         elif not inputs_saved:reason='Scene 입력 자동 저장을 기다리세요.'
         elif self.settings.saved_recipe is None:reason='장치 설정에서 저장된 로봇·카메라 구성을 선택하고 적용하세요.'
-        self.connect_button.setToolTip((progress.get('teleoperation_reason')or reason)if connected else(reason or'연결 준비 후 Leader → Follower Teleop을 시작합니다.'));self.connection_hint.setText(reason)
+        self.connect_button.setToolTip((progress.get('teleoperation_reason') or self.connect_button.text()) if connected else (reason or '연결 후 자세를 확인하고 Teleop을 시작하세요.'));self.connection_hint.setText(reason)
         self.connection_hint.setVisible(bool(reason)and idle)
-        self.capture_button.setEnabled(connected and progress.get('capture_request_allowed',False))
+        self.capture_button.setEnabled(connected and progress.get('capture_request_allowed',False) and self.last_progress.get('session_state') != 'ALIGNING')
         waiting=connected and progress.get('capture_pending')and not progress.get('capture_request_allowed')
         full=progress.get('capture_queue_capacity')and progress.get('capture_queue_size',0)>=progress['capture_queue_capacity']
         self.capture_button.setText(('대기열 가득 참'if full else'캡처 중…')if waiting else'캡처')
@@ -421,10 +419,10 @@ class CapturePage(QWidget):
         if not self.materials.save_error and not self.materials.memo_timer.isActive():
             self.continue_after_save()
     def connect_session(self):
-        if not self.client.running:self.start_pending=False
         try:
             if self.client.running:
-                if self.isVisible()and self.last_progress.get('session_state')=='OBSERVING'and self.last_progress.get('teleoperation_available')and not self.finishing and not self.client.cancel_requested:self.send('teleop_start')
+                if not self.finishing:
+                    self.client.teleop_click(self.connect_button, self.last_progress)
                 return
             if self.active()or self.finishing:return
             if any(p is not self and p.active()for p in getattr(self.window(),'sessions',{}).values())or any(p.active()for p in getattr(self.window(),'workflows',{}).values()):raise ValueError('다른 Worker를 먼저 종료하세요')
@@ -454,8 +452,6 @@ class CapturePage(QWidget):
 
             self.last_progress={};self.operation_message.clear();self.operation_message.hide();self.teleop_hint.hide()
             path = save_session_recipe(self.workspace / 'capture', 'session', data)
-            # This click authorizes exactly one start after connection readiness.
-            self.request_control=data['stage']=='capture_session'and 'leader_device_profile'in data['inputs']
             self.client.connect_session(path)
             if manual:
                 self.session_label.setText('일반 Teleop · 촬영/제어 기록 꺼짐')
@@ -466,17 +462,14 @@ class CapturePage(QWidget):
                 self.session_label.setText('이번 실행 저장 폴더\n'+str(folder))
                 self.session_label.setToolTip(str(folder))
             self.buttons(False);self.state.setText('입력 검사 / CONNECTING')
-        except Exception as error:self.request_control=False;self.show_error(str(error))
+        except Exception as error:self.show_error(str(error))
     def send(self,kind,payload=None):
         try:
-            if kind in('teleop_start','session_snapshot'):self.operation_message.clear();self.operation_message.hide()
-            if kind=='teleop_start':
-                if self.start_pending:return
-                self.start_pending=True;self.buttons(True)
+            if kind=='session_snapshot':self.operation_message.clear();self.operation_message.hide()
             return self.client.send(kind,payload)
         except Exception as error:self.show_error(str(error))
     def finish(self):
-        self.request_control=False;self.finishing=True;self.state.setText('종료 중…')
+        self.finishing=True;self.state.setText('종료 중…')
         self.client.finish();self.settings.calibration_client.cancel()
         if self.client.active() and not self.client.cancel_requested:
             self.finishing=False
@@ -489,8 +482,7 @@ class CapturePage(QWidget):
             if not self.materials.save_error and not self.materials.memo_timer.isActive():
                 self.continue_after_save()
     def update_progress(self,progress):
-        if progress.get('teleop_active') or progress.get('error'):self.start_pending=False
-        self.last_progress.update(progress);p=self.last_progress;state=p.get('session_state','CONNECTING');connected=state in('OBSERVING','TELEOP_ACTIVE','CAPTURING');self.buttons(connected);self.state.setText('종료 중…'if self.finishing else state)
+        self.last_progress.update(progress);p=self.last_progress;state=p.get('session_state','CONNECTING');connected=state in('OBSERVING','TELEOP_ACTIVE','CAPTURING','ALIGNING');self.buttons(connected);self.state.setText('종료 중…'if self.finishing else state)
         self.capture_hint.setVisible(connected and not self.finishing)
         from .view import capture_progress_text
         self.capture_hint.setText(capture_progress_text(p))
@@ -521,23 +513,18 @@ class CapturePage(QWidget):
                 if row.get('phase') in ('RAW_SAVED','REGISTERED') or row.get('status')=='SAVED':
                     if message:=capture_eligibility_text(row):
                         self.operation_message.setText(message);self.operation_message.show()
-        if progress.get('error'):self.request_control=False;self.show_error(progress['error'])
-        if self.request_control and state=='OBSERVING':
-            self.request_control=False
-            if self.isVisible()and self.client.running and not self.finishing and not self.client.cancel_requested and p.get('teleoperation_available')and not p.get('teleop_active')and not progress.get('error'):self.send('teleop_start')
+        if progress.get('error'):self.show_error(progress['error'])
     def event_received(self,event):
         if event['kind']=='log':self.log.appendPlainText(str(event['payload'].get('message',event['payload'])));return
         if event['kind']=='error'or event['kind']=='command_ack'and event['payload'].get('status')=='rejected':
-            self.request_control=False
             payload=event['payload'];reason=payload.get('reason')or payload.get('message')or json.dumps(payload,ensure_ascii=False)
             self.snapshot_table.reject(payload.get('command_id'),reason);self.show_error(reason)
     def show_preview(self,camera,raw):
         if camera in self.previews:
             image=ppm_image(raw)
             if not image.isNull():self.previews[camera].setPixmap(QPixmap.fromImage(image))
-    def show_error(self,message):self.start_pending=False;self.request_control=False;self.log.appendPlainText(message);self.operation_message.setText(message);self.operation_message.show()
+    def show_error(self,message):self.client.pending_start=None;self.log.appendPlainText(message);self.operation_message.setText(message);self.operation_message.show()
     def ended(self,status):
-        self.start_pending=False;self.request_control=False
         self.snapshot_table.finish_pending('연결 종료: 최종 저장·등록 완료를 확인하지 못했습니다. 원본 저장 경로를 확인하세요.')
         if self.finishing and self.settings.calibration_client.active():self.buttons(False);return
         if self.finishing:self.session_label.setText('종료 · 저장된 Snapshot '+str(len(self.rows))+'개 표시\n'+self.session_label.toolTip())
@@ -553,7 +540,6 @@ class CapturePage(QWidget):
     def rows(self):return self.snapshot_table.rows
     def stop_timers(self):self.client.timer.stop();self.settings.calibration_client.timer.stop()
     def hideEvent(self,event):
-        self.start_pending=False;self.request_control=False
         if self.client.running and self.client.stage=='capture_session':self.send('teleop_stop')
         if not self.materials.save_error or self.materials.memo_timer.isActive():
             self.flush_materials()

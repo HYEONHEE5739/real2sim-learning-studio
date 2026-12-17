@@ -117,8 +117,17 @@ def read_feedback(device, control, history, stability):
     else:
         q, interval = device.read()
         samples = [dict(interval=interval, raw=dict(device.last_raw), q_measured=[q[n] for n in JOINTS])]
+    boundary = getattr(getattr(control, 'control', None), 'alignment_end_ns', 0)
+    if boundary and samples[-1]['interval']['end']['monotonic_ns'] <= boundary:
+        # Render the most recent pose until a new post-handoff sample arrives.
+        boundary = 0
+    if boundary and history and history[0]['timestamp_ns'] <= boundary:
+        history.clear()
+        stability.history.clear()
     for sample in samples:
         interval = sample['interval']
+        if boundary and interval['end']['monotonic_ns'] <= boundary:
+            continue
         t = interval['end']['monotonic_ns']
         if history and t == history[-1]['timestamp_ns']:
             continue  # The control thread may return the same latest sample.
@@ -418,9 +427,12 @@ def freeze_capture(session,command,sequences):
     requested=payload.get('requested_ns',received);policy=payload.get('policy','observation')
     if type(requested)is not int or not 0<requested<=received or received-requested>1_000_000_000:
         raise ValueError('Capture request timestamp is invalid or older than the retained request window')
+    boundary = getattr(getattr(session, 'teleoperation', None), 'alignment_end_ns', 0)
+    if getattr(session, 'state', None) == 'ALIGNING' or requested <= boundary:
+        raise ValueError('이동 및 대기 구간은 캡처할 수 없습니다')
     if policy not in('observation','calibration'):raise ValueError('Unknown capture policy')
     session.read_observation()
-    history=[r for r in session.history if r['timestamp_ns']<=requested]
+    history=[r for r in session.history if boundary < r['timestamp_ns'] <= requested]
     if not history or requested-history[-1]['timestamp_ns']>200_000_000:
         raise ValueError('No fresh measured feedback at the requested instant')
     assessed = session.stability.at_click(history)
@@ -429,7 +441,8 @@ def freeze_capture(session,command,sequences):
 
     def fresh(packet):
         end=packet['read_end']['monotonic_ns']
-        return requested-end<=200_000_000 and abs(end-feedback_time)<=100_000_000
+        return (requested-end<=200_000_000 and abs(end-feedback_time)<=100_000_000
+                and (not boundary or packet['read_start']['monotonic_ns'] > boundary))
 
     packets={}
     for name,camera in session.cameras.items():

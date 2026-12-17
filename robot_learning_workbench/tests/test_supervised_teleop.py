@@ -117,7 +117,7 @@ def test_paired_worker_accepts_current_session_teleoperation_commands(tmp_path,m
     from robot_learning_workbench import ipc, run
     root=tmp_path/'paired-worker';root.mkdir()
     ipc._atomic(root/'run.json',dict(request_id='pair',stage='paired_session',status='running',phase='running'))
-    commands=[{'command_id':'start','kind':'teleop_start','payload':{}},
+    commands=[{'command_id':'start','kind':'teleop_start','payload':dict(request_id='near',requested_ns=1)},
               {'command_id':'stop','kind':'teleop_stop','payload':{}}]
     for command in commands:
         run.send_command(run.RunHandle(root.name,'pair',root),command)
@@ -184,7 +184,7 @@ def test_started_leader_motion_reaches_follower_and_native_sim_then_four_image_c
     try:
         s.connect();until(lambda:s.state=='OBSERVING')
         assert not s.teleoperation.active
-        s.dispatch([{'kind':'teleop_start','command_id':'start','payload':{}}, ui_heartbeat()]);assert s.teleoperation.active
+        s.dispatch([click(s), ui_heartbeat()]);assert s.teleoperation.active
         q=dict(zip(JOINTS,s.history[-1]['q_measured']));q['shoulder_pan']+=.03
         leader=devices['leader'];changed=leader.precision_mapper.urdf_to_raw(q);read=leader.bus.sync_read
         leader.bus.sync_read=lambda name,**kwargs:dict(changed)if name=='Present_Position'else read(name,**kwargs)
@@ -244,7 +244,7 @@ def test_capture_can_start_and_follow_leader(tmp_path):
     path,_,data=session_recipe(tmp_path);data['inputs']['source_robot_model']=str(OLD);data['execution']={'device_source':'memory'};path.write_text(yaml.safe_dump(data))
     plan=prepare_recipe(read_recipe(path));devices,cameras,bounds=construct(plan);s=HardwareSession(plan,devices,cameras,bounds,events=lambda e:None)
     try:
-        s.connect();s.dispatch([ui_heartbeat(), {'kind':'teleop_start','command_id':'start','payload':{}}]);assert s.teleoperation.active
+        s.connect();s.dispatch([ui_heartbeat(), click(s)]);assert s.teleoperation.active
         s.read_observation();before=s.history[-1]['q_measured'][0];target=dict(zip(JOINTS,s.history[-1]['q_measured']));target['shoulder_pan']+=.03
         l=devices['leader'];raw=l.precision_mapper.urdf_to_raw(target);read=l.bus.sync_read
         l.bus.sync_read=lambda name,**kw:raw.copy()if name=='Present_Position'else read(name,**kw)
@@ -303,6 +303,15 @@ def supervised_session_controller(tmp_path):
     return control,l,f,lt,ft,registers
 
 
+def click(session, command_id='start'):
+    session.control.sample()
+    return dict(kind='teleop_start',command_id=command_id,payload=ticket(session.teleoperation.offer))
+
+
+def ticket(offer):
+    return dict(request_id=offer['request_id'],requested_ns=time.monotonic_ns())
+
+
 def ui_heartbeat(timestamp_ns=None):
     return dict(kind='session_heartbeat', command_id='liveness',
                 payload={'timestamp_ns': time.monotonic_ns() if timestamp_ns is None else timestamp_ns})
@@ -338,7 +347,7 @@ def supervised_worker(request, tmp_path, monkeypatch):
 @pytest.mark.parametrize('age', [None, 3_100_000_000, -1])
 def test_session_start_requires_real_ui_heartbeat(supervised_worker, age):
     session, now, events, lt, ft, _ = supervised_worker
-    batch = [dict(kind='teleop_start', command_id='start', payload={})]
+    batch = [click(session, 'start')]
     if age is not None:
         batch.append(ui_heartbeat(now[0] - age))
     session.dispatch(batch)
@@ -362,7 +371,7 @@ def test_delayed_ipc_start_is_rejected_before_lost_ui_disconnect(supervised_work
     handle = run.RunHandle(root.name, 'req', root)
     state = dict(seq=0, seen_commands=set(), command_seq=0, context={})
     session.events = lambda event: run._stage_event(root, state, event)
-    command = dict(kind='teleop_start', command_id='start', payload={})
+    command = click(session, 'start')
     run.touch_session(handle, now[0])
     assert run.send_command(handle, command).status == 'queued'
     now[0] += 3_100_000_000
@@ -377,7 +386,7 @@ def test_delayed_ipc_start_is_rejected_before_lost_ui_disconnect(supervised_work
 def test_batch_heartbeat_authorizes_start_but_expires_before_restart(supervised_worker, heartbeat_first):
     session, now, events, lt, ft, registers = supervised_worker
     stamp = now[0] - 500_000_000
-    batch = [dict(kind='teleop_start', command_id='first', payload={}), ui_heartbeat(stamp)]
+    batch = [click(session, 'first'), ui_heartbeat(stamp)]
     session.dispatch(batch[::-1] if heartbeat_first else batch)
     assert session.teleoperation.active
     assert ft.count('write_Goal_Position') == ft.count('write_Torque_Enable') == 1
@@ -386,12 +395,12 @@ def test_batch_heartbeat_authorizes_start_but_expires_before_restart(supervised_
     lt.clear()
     ft.clear()
     now[0] += 1_100_000_000
-    session.dispatch([dict(kind='teleop_start', command_id='again', payload={}), ui_heartbeat(stamp)])
+    session.dispatch([click(session, 'again'), ui_heartbeat(stamp)])
     assert [e for e in lt + ft if e in ('write_Goal_Position', 'write_Torque_Enable', 'send')] == []
     assert not session.teleoperation.active and session.teleoperation.last_heartbeat_ns == stamp
     assert [e['payload']['status'] for e in events if e['kind'] == 'command_ack'] == [
         'completed', 'completed', 'rejected']
-    session.dispatch([dict(kind='teleop_start', command_id='fresh', payload={}), ui_heartbeat()])
+    session.dispatch([click(session, 'fresh'), ui_heartbeat()])
     assert session.teleoperation.active
     assert ft.count('write_Goal_Position') == ft.count('write_Torque_Enable') == 1
 
@@ -399,7 +408,7 @@ def test_batch_heartbeat_authorizes_start_but_expires_before_restart(supervised_
 @pytest.mark.parametrize('kind', ['teleop_stop', 'cancel'])
 def test_session_stop_precedes_start_rejection(supervised_worker, kind):
     session, now, events, lt, ft, _ = supervised_worker
-    session.dispatch([dict(kind='teleop_start', command_id='first', payload={}),
+    session.dispatch([click(session, 'first'),
                       dict(kind=kind, command_id='stop', payload={}), ui_heartbeat()])
     assert [e for e in lt + ft if e in ('write_Goal_Position', 'write_Torque_Enable', 'send')] == []
     assert not session.teleoperation.active and session.control.stopped.is_set()
@@ -427,7 +436,7 @@ def test_heartbeat_expiry_during_activation_blocks_next_write(supervised_worker,
         view()
 
     monkeypatch.setattr(control, 'check_view', delayed_view)
-    session.dispatch([dict(kind='teleop_start', command_id='start', payload={}),
+    session.dispatch([click(session, 'start'),
                       ui_heartbeat(now[0] - 1_000_000_000)])
     assert [e for e in lt + ft if e in ('write_Goal_Position', 'write_Torque_Enable', 'send')] == (
         ['write_Goal_Position'] if boundary == 'torque' else [])
@@ -604,6 +613,21 @@ def test_fresh_studio_pair_drives_memory_bus_without_native_conversion(tmp_path,
         control.feedback()
         assert not writes
         control.heartbeat(time.monotonic_ns())
+        # A permissible idle sample never becomes a permissible activation pose.
+        read_registers = follower.bus.sync_read
+        outside = follower.bus.calibration['gripper'].range_min - 1
+        def idle_feedback(reg, **kwargs):
+            packet = read_registers(reg, **kwargs)
+            if reg=='Present_Position':
+                packet['gripper'] = outside
+            return packet
+        with monkeypatch.context() as fault:
+            fault.setattr(follower.bus,'sync_read',idle_feedback)
+            offer=control.preview(control.feedback()[2])
+            assert offer['action']=='blocked' and 'gripper' in offer['reason']
+            with pytest.raises(DeviceError,match='outside the safe command range'):
+                control.start(command_id='out_of_range')
+            assert not writes and follower.last_raw['gripper']==outside
         control.start(command_id='start')
         assert control.tick()['command_sent']
         assert control.tick()['duplicate_suppressed']
@@ -938,7 +962,8 @@ def test_restart_after_activation_failure_returns_new_unknown_stop(tmp_path, mon
         loop.start('first')
         assert loop.stop()['state'] == 'held'
 
-        def fail_restart(*, command_id):
+        def fail_restart(*, command_id, request=None):
+            assert command_id=='second' and request is None
             follower.supervised_stop = {'state': 'unknown', 'errors': ['hold readback lost']}
             raise DeviceError('activate', 'second activation failed', effect='unknown')
 
@@ -1006,14 +1031,16 @@ def test_capture_failure_reports_unconfirmed_stop_and_enters_observation(session
 
     def stop():
         session.teleoperation.active = False
+        session.control.stop_unconfirmed = True
         return {'state': 'unknown', 'errors': ['hold readback lost']}
 
     session.capture_queue = SimpleNamespace(request=capture_failed, progress=lambda: {}, pending_records=lambda: [])
-    session.control = SimpleNamespace(request_stop=lambda: None, stop=stop)
+    session.control = SimpleNamespace(request_stop=lambda: None, stop=stop, stop_unconfirmed=False)
     session.dispatch([{'kind': 'session_snapshot', 'command_id': 'snapshot', 'payload': {}}])
     assert session.state == 'OBSERVING'
     reported = [event['payload']['progress']['error'] for event in events if event['kind'] == 'status']
     assert any('feedback failed' in message and 'hold readback lost' in message for message in reported)
+    assert events[-1]['payload']['progress']['teleop_offer']['action']=='blocked'
 
 
 # Teleop cadence
@@ -1021,7 +1048,7 @@ def test_capture_failure_reports_unconfirmed_stop_and_enters_observation(session
 def test_capture_observation_delay_does_not_suspend_approved_leader_control(tmp_path):
     path,_,data=session_recipe(tmp_path);data['inputs']['source_robot_model']=str(OLD);path.write_text(yaml.safe_dump(data));plan=prepare_recipe(read_recipe(path));devices,cameras,bounds=construct(plan);s=HardwareSession(plan,devices,cameras,bounds,events=lambda e:None)
     try:
-        s.connect();s.dispatch([ui_heartbeat(), {'kind':'teleop_start','command_id':'start','payload':{}}]);assert s.teleoperation.active
+        s.connect();s.dispatch([ui_heartbeat(), click(s)]);assert s.teleoperation.active
         follower=devices['follower'];before,_=follower.read();target=before.copy();target['shoulder_pan']+=.03
         leader=devices['leader'];raw=leader.precision_mapper.urdf_to_raw(target);read=leader.bus.sync_read
         leader.bus.sync_read=lambda name,**kw:raw.copy()if name=='Present_Position'else read(name,**kw)
@@ -1107,9 +1134,10 @@ def test_session_report_snapshots_only_completed_control_diagnostics():
         last_activation={'started':True}
         last_attempt=None
 
-        def start(self,*,command_id):pass
+        def start(self,*,command_id,request=None):
+            self.active=True
 
-        def tick(self):
+        def tick(self,request=None):
             self.last_attempt={'effect':'pending-sdk-result'}
             entered.set()
             assert release.wait(3)
@@ -1324,3 +1352,482 @@ def test_view_loss_stops_unrecorded_control_without_more_writes(tmp_path):
         loop.stop()
         leader.close()
         follower.close()
+
+
+# Explicit slow move and independent start of live following.
+@pytest.fixture
+def alignment_rig(tmp_path, monkeypatch):
+    from robot_learning_workbench.robot.supervised import Teleoperation
+    now = [10_000_000_000]
+    monkeypatch.setattr(time, 'monotonic_ns', lambda: now[0])
+    leader, follower, lt, ft, registers = devices(tmp_path)
+    bounds = {n: e['limits'] for n, e in follower.profile['joints'].items()}
+    c = Teleoperation(leader, follower, model_bounds=bounds, session_id='test', device_source='memory')
+    c.heartbeat(now[0])
+    try:
+        yield c, now, lt, ft, registers
+    finally:
+        c.stop()
+        leader.close()
+        follower.close()
+
+
+def request_alignment(c, **degrees):
+    for joint, angle in degrees.items():
+        c.leader.bus.present[joint] = c.leader.precision_mapper.joint_goal_raw(joint, np.radians(angle))
+    return c.preview(c.feedback()[2])
+
+
+def press_alignment(c, offer):
+    payload = ticket(offer)
+    c.start(command_id='align', request=payload)
+    assert not c.active and c.motion and c.follower.bus.goal == c.follower.bus.present
+    return payload
+
+
+def advance_alignment(c, now, *, follow=True, step=33_333_333, request=None):
+    now[0] += step
+    if follow:
+        c.follower.bus.present = dict(c.follower.bus.goal)
+    c.heartbeat(now[0])
+    return c.tick(request)
+
+
+@pytest.mark.parametrize('angles', [dict(shoulder_pan=60), dict(gripper=40),
+                                    dict(shoulder_pan=60, wrist_flex=-35, gripper=30)])
+def test_alignment_measured_handoff_and_follow(alignment_rig, angles):
+    c, now, lt, ft, _ = alignment_rig
+    offer = request_alignment(c, **angles)
+    assert offer['action']=='move' and not any(item.startswith('write_') for item in lt+ft)
+    press_alignment(c, offer)
+    initial = c.last_goal_rad.copy()
+    final = np.asarray(c.last_activation['state']['initial_target_rad'])
+    previous, speed = initial, np.zeros(6)
+    for i in range(480):
+        dt = 130_000_000 if i == 99 else 33_333_333
+        assert advance_alignment(c, now, step=dt) is None and not c.active and c.sequence==0
+        velocity = (c.last_goal_rad-previous)*1e9/dt
+        assert np.all(abs(velocity)<=c.path.velocity)
+        assert np.all(abs(velocity-speed)*1e9/dt<=c.path.acceleration)
+        previous, speed = c.last_goal_rad, velocity
+        if i == 0:
+            assert max(abs(c.last_goal_rad - initial)) < .01
+        if c.motion.settled:
+            break
+    assert c.motion.settled and c.offer['action']=='follow'
+    np.testing.assert_array_equal(c.last_goal_rad, final)
+    np.testing.assert_array_equal(c.last_feedback['q_measured'], final)
+    move_leader_pan(c.leader, -.1)
+    assert advance_alignment(c, now) is None and not c.active
+    np.testing.assert_array_equal(c.last_goal_rad, final)
+    assert advance_alignment(c, now,request=ticket(c.offer)) is None
+    assert c.active and not c.motion and c.sequence==0
+    assert advance_alignment(c,now)['command_sent'] and c.sequence==1
+    assert .04 < abs(c.last_goal_rad[0]-final[0]) <= c.max_joint_delta_rad
+
+
+@pytest.mark.parametrize('start,requested,expected,align', [(0, 150, 133.89, True),
+                                                            (120, 150, 133.89, False),
+                                                            (0, -140, -77.63, True)])
+def test_alignment_wrist_uses_same_reachable_goal(alignment_rig, tmp_path, request, start, requested, expected, align):
+    import hashlib
+    from robot_learning_workbench.robot.devices import offline_motor_tables
+    from robot_learning_workbench.robot.sdk_calibration import _profile
+    from test_calibration_contract import CURRENT
+
+    c, now, _, _, _ = alignment_rig
+    # Use the measured motor interval itself, keeping the wider URDF limits.
+    records = {n: dict(id=i+1, drive_mode=0, homing_offset=0, range_min=500, range_max=3600)
+               for i, n in enumerate(JOINTS)}
+    records['wrist_roll'].update(range_min=1164, range_max=3570)
+    calibration = tmp_path/'test-wrist.json'
+    data = json.dumps(records).encode()
+    calibration.write_bytes(data)
+    spec = dict(role='follower', sdk=dict(id='test', port=str(tmp_path/'wrist-port')),
+                calibration_path=str(calibration), usb_identity={})
+    profile = _profile(spec, offline_motor_tables(spec['sdk']['port'], data), records, CURRENT,
+                       hashlib.sha256(data).hexdigest())
+    pose = dict.fromkeys(JOINTS, 0.)
+    pose['wrist_roll'] = np.radians(start)
+    c.follower = teleoperation.fake_device(spec, profile, initial_model_q=pose)
+    c.follower.read_only = True
+    c.follower.connect()
+    request.addfinalizer(c.follower.close)
+    c.leader.bus.present['wrist_roll'] = c.leader.precision_mapper.joint_goal_raw('wrist_roll', np.radians(requested))
+    if align:
+        offer = request_alignment(c)
+        assert offer['action']=='move'
+        c.start(command_id='align', request=ticket(offer))
+        assert np.degrees(c.last_activation['state']['requested_model_rad']['wrist_roll']) == pytest.approx(requested, abs=.1)
+        assert np.degrees(c.motion.end[4]) == pytest.approx(expected, abs=.1)
+        for _ in range(690):
+            advance_alignment(c, now, follow=False)
+            if c.motion.settled:
+                break
+        assert c.motion.settled and not c.active
+        advance_alignment(c,now,follow=False,request=ticket(c.offer))
+    else:
+        c.start(command_id='near')
+        for _ in range(9):
+            c.tick()
+    assert c.active and np.degrees(c.last_goal_rad[4]) == pytest.approx(expected, abs=.01)
+    assert c.follower.bus.sync_read('Goal_Position')['wrist_roll'] == (3570 if requested > 0 else 1164)
+
+
+@pytest.mark.parametrize('fault', ['hardware','collision','speed','missing','expired','future','foreign',
+                                   'near','mapping','stop','reconnect'])
+def test_alignment_approval_faults_are_write_free(alignment_rig, fault):
+    from dataclasses import replace
+    c, now, lt, ft, _ = alignment_rig
+    if fault == 'hardware':
+        c.path = None
+    if fault == 'speed':
+        c.path = replace(c.path, acceleration=(0.,) * 6)
+    if fault == 'collision':
+        c.path = replace(c.path, forbidden=(('table', [.4] + [-3]*5, [.5] + [3]*5),))
+    offer = request_alignment(c, shoulder_pan=60)
+    if fault in ('hardware', 'collision', 'speed'):
+        assert offer['action']=='blocked' and offer['reason'] and 'request_id' not in offer
+    else:
+        approval = ticket(offer)
+        if fault == 'expired':
+            now[0] += 1_000_000_001
+            c.heartbeat(now[0])
+        if fault == 'future':
+            approval['requested_ns']+=1
+        if fault == 'missing':
+            approval={}
+        if fault == 'foreign':
+            approval['request_id']='other'
+        if fault == 'mapping':
+            c.leader.precision_mapper.profile['role'] = 'wrong'
+        if fault == 'stop':
+            c.stop()
+        if fault == 'reconnect':
+            c.session_id = 'new-session'
+        if fault == 'near':
+            move_leader_pan(c.leader, -1.)
+            c.start(command_id='changed', request=approval)
+            assert c.offer['action']=='follow' and c.offer['request_id']!=offer['request_id']
+        else:
+            with pytest.raises((ValueError, DeviceError)):
+                c.start(command_id='late', request=approval)
+    assert not c.active and not c.motion and not any(op.startswith('write_') for op in lt + ft)
+
+
+@pytest.mark.parametrize('fault', ['path_exit', 'stalled', 'cancel', 'late', 'camera', 'heartbeat', 'torque',
+                                   'raw', 'leader_raw', 'unknown_send', 'unconfirmed_stop', 'wait_camera', 'wait_torque', 'wait_feedback', 'wait_goal', 'timeout'])
+def test_alignment_interruption_and_stop(alignment_rig, fault, record_property):
+    c, now, _, ft, registers = alignment_rig
+    offer = request_alignment(c, shoulder_pan=60)
+    approval = press_alignment(c, offer)
+    for _ in range(38):
+        advance_alignment(c, now)
+    if fault.startswith('wait_'):
+        while not c.motion.settled:
+            advance_alignment(c, now)
+        assert not c.active
+    before = ft.count('write_Goal_Position')
+    if fault == 'path_exit':
+        c.follower.bus.present['elbow_flex']+=1
+    elif fault == 'wait_goal':
+        c.follower.bus.goal['shoulder_pan']-=1
+    elif fault == 'wait_feedback':
+        c.follower.bus.present['shoulder_pan']-=40
+    elif fault in ('camera','wait_camera'):
+        c.check_view = lambda: (_ for _ in ()).throw(ValueError('view lost'))
+    elif fault == 'heartbeat':
+        c.last_heartbeat_ns -= 2_000_000_000
+    elif fault in ('torque','wait_torque'):
+        registers['Torque_Enable']['shoulder_pan'] = 0
+    elif fault == 'raw':
+        c.follower.bus.present['elbow_flex'] = c.follower.bus.calibration['elbow_flex'].range_max + 5
+    elif fault == 'leader_raw':
+        c.leader.bus.present['elbow_flex'] = c.leader.bus.calibration['elbow_flex'].range_max + 5
+    elif fault == 'unknown_send':
+        c.follower.bus.fault = 'send'
+    elif fault == 'unconfirmed_stop':
+        c.follower._torque_enabled_by_session.clear()
+        c.follower.bus.fault = 'readback'
+        c.cancelled=lambda:True
+    elif fault == 'cancel':
+        c.cancelled=lambda:True
+    elif fault == 'late':
+        now[0] += 201_000_000
+    elif fault == 'timeout':
+        c.motion.deadline = now[0] - 1
+    with pytest.raises(DeviceError) as exc:
+        if fault == 'stalled':
+            for _ in range(40):
+                advance_alignment(c, now, follow=False)
+        elif fault == 'unknown_send':
+            advance_alignment(c, now)
+        else:
+            c.tick()
+    assert not c.active and not c.motion and c.offer is None
+    if fault == 'leader_raw':
+        assert 'Leader 실측 범위' in str(exc.value) and 'margin=-5' in str(exc.value)
+    if fault == 'unknown_send':
+        assert exc.value.effect == 'unknown' and ft.count('write_Goal_Position') == before + 2
+    elif fault != 'stalled':
+        assert ft.count('write_Goal_Position') <= before + 1  # stop hold only
+    if fault == 'unconfirmed_stop':
+        assert c.follower.supervised_stop['state'] == 'unknown'
+        with pytest.raises(ValueError, match='not verified'):
+            c.start(command_id='restart')
+    if fault == 'stalled':
+        assert '정체' in str(exc.value) or 'tracking error' in str(exc.value)
+    record_property('last_goal_rad', c.last_goal_rad[0])
+    record_property('stop', c.follower.supervised_stop['state'])
+    with pytest.raises((DeviceError, ValueError)):
+        c.start(command_id='replay', request=approval)
+    assert not c.active
+    if fault == 'unconfirmed_stop':
+        with pytest.raises(DeviceError, match='Stop hold Goal readback differs'):
+            c.follower.close()
+
+
+@pytest.mark.parametrize('new_gap',[False,True])
+def test_fixed_target_settles_short_and_waits_for_the_next_click(alignment_rig,new_gap):
+    c, now, *_ = alignment_rig
+    offer = request_alignment(c,shoulder_pan=55)
+    move_leader_pan(c.leader,np.radians(5))
+    press_alignment(c,offer)
+    assert np.degrees(c.motion.end[0])==pytest.approx(60,abs=.15)
+    move_leader_pan(c.leader,-1.25)
+    stopped = c.follower.precision_mapper.joint_goal_raw('shoulder_pan',np.radians(59.6))
+    for _ in range(380):
+        c.follower.bus.present=dict(c.follower.bus.goal)
+        c.follower.bus.present['shoulder_pan']=min(stopped,c.follower.bus.present['shoulder_pan'])
+        advance_alignment(c,now,follow=False)
+        if c.motion.settled:
+            break
+    assert c.motion.settled and c.offer['action']=='move' and not c.active
+    if not new_gap:
+        move_leader_pan(c.leader,1.25)
+        advance_alignment(c,now,follow=False)
+        assert c.offer['action']=='follow' and not c.active
+        move_leader_pan(c.leader,-.1)
+    assert np.degrees(c.last_feedback['q_measured'][0])==pytest.approx(59.6,abs=.1)
+    final=c.last_goal_rad.copy()
+    for _ in range(650):
+        advance_alignment(c,now,follow=False)
+        np.testing.assert_array_equal(c.last_goal_rad,final)
+    assert not c.active
+    advance_alignment(c,now,follow=False,request=ticket(c.offer))
+    np.testing.assert_array_equal(c.last_goal_rad,final)
+    if new_gap:
+        assert not c.active and not c.motion.settled and c.motion.end[0]<0
+    else:
+        assert c.active and c.motion is None
+        assert advance_alignment(c,now,follow=False)['command_sent']
+        assert .04 < final[0]-c.last_goal_rad[0] <= c.max_joint_delta_rad
+
+
+def test_alignment_session_handoff_excludes_motion(supervised_worker, monkeypatch):
+    """Run the serial owner one turn at a time without sleeping on a fake clock."""
+    from robot_learning_workbench.robot.capture import freeze_capture, read_feedback
+    session, now, events, lt, ft, _ = supervised_worker
+    loop, c = session.control, session.teleoperation
+    move_leader_pan(c.leader, .45)
+    approval=click(session,'move')
+    session.emit()
+    assert session.state=='OBSERVING' and c.offer['action']=='move'
+    assert not any(op.startswith('write_') for op in lt + ft)
+    turn, done = threading.Event(), threading.Event()
+    def wait(seconds):
+        done.set()
+        while not loop.stopped.is_set():
+            if turn.wait(.01):
+                turn.clear()
+                break
+    monkeypatch.setattr(loop.stopped, 'wait', wait)
+    def step():
+        now[0] += 33_333_333
+        c.follower.bus.present = dict(c.follower.bus.goal)
+        session.dispatch([ui_heartbeat()])
+        done.clear()
+        turn.set()
+        assert done.wait(2), loop.error
+    if not isinstance(session, RealSimSession) and not session.manual:
+        loop.record = True
+        loop.rows = type(loop.rows)()
+    session.dispatch([approval, ui_heartbeat()])
+    assert done.wait(2) and session.state == 'ALIGNING'
+    progress = [e['payload']['progress'] for e in events if e['kind'] == 'status'][-1]
+    assert not progress['teleop_active'] and not progress['capture_request_allowed']
+    snapshot = dict(kind='session_snapshot', command_id='early',payload=dict(requested_ns=now[0]))
+    session.dispatch([dict(approval,command_id='replay'), snapshot, ui_heartbeat()])
+    assert [e['payload']['status'] for e in events if e['kind']=='command_ack'][-2:] == ['rejected','rejected']
+    assert not session.capture_queue.jobs
+    owner=loop.thread
+    for _ in range(200):
+        step()
+        assert not loop.rows and not c.sequence and not c.active
+        if c.motion.settled:
+            break
+    assert c.motion.settled and c.offer['action']=='follow'
+    session.emit()
+    assert session.state=='ALIGNING'
+    session.dispatch([dict(approval,command_id='delayed'),dict(snapshot,command_id='wait'),ui_heartbeat()])
+    assert [e['payload']['status'] for e in events if e['kind']=='command_ack'][-2:] == ['rejected','rejected']
+    assert not session.capture_queue.jobs and not loop.rows
+    start=click(session,'follow')
+    session.dispatch([start,dict(start,command_id='double'),ui_heartbeat()])
+    assert [e['payload']['status'] for e in events if e['kind']=='command_ack'][-2:] == ['completed','rejected']
+    step()
+    assert c.active and owner is loop.thread and not loop.rows
+    session.emit()
+    assert session.state == 'TELEOP_ACTIVE'
+    snapshot['payload']['requested_ns'] = c.alignment_end_ns
+    with pytest.raises(ValueError,match='대기 구간'):
+        freeze_capture(session,snapshot,{})
+    step()
+    read_feedback(c.follower, loop, session.history, session.stability)
+    assert len(session.history) == 1 and session.history[0]['timestamp_ns'] > c.alignment_end_ns
+    rows, error = loop.drain()
+    assert not error and len(rows) == (0 if getattr(session, 'manual', False) else 1)
+    if rows:
+        assert rows[0]['sequence'] == 1 and rows[0]['timestamp_ns'] > c.alignment_end_ns
+    session.dispatch([dict(kind='teleop_stop',command_id='stop',payload={})])
+    assert session.state == 'OBSERVING' and loop.stop_result['state'] == 'held'
+
+
+def test_near_preview_and_delayed_command_cannot_authorize_a_large_move(supervised_worker):
+    session,now,events,lt,ft,_=supervised_worker
+    c=session.teleoperation
+    start=click(session)
+    assert c.offer['action']=='follow'
+    move_leader_pan(c.leader,.6)
+    session.dispatch([ui_heartbeat(),start])
+    assert session.state=='OBSERVING' and c.offer['action']=='move'
+    assert not c.motion and not c.active and not any(x.startswith('write_') for x in lt+ft)
+    delayed=click(session,'delayed')
+    now[0]+=1_000_000_001
+    session.dispatch([ui_heartbeat(),delayed])
+    assert [e['payload']['status'] for e in events if e['kind']=='command_ack'][-1]=='rejected'
+    assert not c.motion and not c.active and not any(x.startswith('write_') for x in lt+ft)
+
+
+def test_alignment_stop_preempts_approval_and_delayed_replay(supervised_worker):
+    session, now, events, lt, ft, _ = supervised_worker
+    c = session.teleoperation
+    move_leader_pan(c.leader, .65)
+    approve=click(session,'press')
+    pulse=ui_heartbeat()
+    session.dispatch([approve, pulse, dict(kind='teleop_stop', command_id='stop', payload={})])
+    session.dispatch([dict(approve,command_id='late'),pulse])
+    assert session.state == 'OBSERVING' and not c.motion and not c.active
+    assert not any(op.startswith('write_') for op in lt + ft)
+    assert [e['payload']['status'] for e in events if e['kind']=='command_ack'][-3:] == [
+        'completed','rejected','rejected']
+
+
+@pytest.mark.parametrize('stage', ['capture_session','paired_session'])
+def test_teleop_ipc_needs_a_fresh_offer_separate_from_heartbeat(tmp_path, monkeypatch, stage):
+    from robot_learning_workbench import ipc, run
+    root = tmp_path/'worker'
+    root.mkdir()
+    ipc._atomic(root/'run.json', dict(request_id='req',stage=stage,status='running',phase='running'))
+    handle = run.RunHandle(root.name,'req',root)
+    state = dict(seq=0, seen_commands=set(), command_seq=0, context={})
+    command = dict(command_id='press',kind='teleop_start',payload=dict(request_id='ticket',requested_ns=time.monotonic_ns()))
+    for extra in (dict(workspace_clear=False), dict(target_rad=[0.]*6), dict(speed=1.)):
+        with pytest.raises(ipc.RunError):
+            run.send_command(handle, dict(command,payload={**command['payload'],**extra}))
+    assert run.send_command(handle,command).status == 'queued'
+    stamp = time.monotonic_ns()
+    run.touch_session(handle,stamp)
+    row, liveness = run._poll_commands(root,state,stage)
+    assert row == command and liveness == ui_heartbeat(stamp)
+    assert run.send_command(handle,command).status == 'accepted'
+    run.touch_session(handle,stamp+1)
+    heartbeat, = run._poll_commands(root,state,stage)
+    assert heartbeat == ui_heartbeat(stamp+1)
+    assert len(ipc.command_rows(root)) == 1
+
+
+@pytest.mark.parametrize('change', ['after_hold','after_enable','during_send_guard','replaced_bus'])
+def test_alignment_rechecks_approval_at_each_write(alignment_rig, monkeypatch, change):
+    c, now, _, ft, registers = alignment_rig
+    offer = request_alignment(c, shoulder_pan=60)
+    original = c.follower.bus.sync_write
+    def write(register, packet, **kwargs):
+        original(register, packet, **kwargs)
+        if ((register == 'Goal_Position' and change == 'after_hold')
+                or (register == 'Torque_Enable' and any(packet.values()) and change == 'after_enable')):
+            c.follower.bus.present['shoulder_pan']+=1
+    monkeypatch.setattr(c.follower.bus, 'sync_write', write)
+    if change in ('after_hold','after_enable'):
+        with pytest.raises(DeviceError, match='승인 이후'):
+            press_alignment(c, offer)
+        assert all(registers['Torque_Enable'].values()) == (change=='after_enable')
+    else:
+        press_alignment(c, offer)
+        for _ in range(40):
+            advance_alignment(c, now)
+        if change == 'replaced_bus':
+            monkeypatch.setattr(c.leader, 'bus', copy.copy(c.leader.bus))
+        else:
+            read = c.follower.bus.sync_read
+            def release(name, **kwargs):
+                result = read(name, **kwargs)
+                if name == 'Torque_Enable':
+                    c.cancelled=lambda: True
+                return result
+            monkeypatch.setattr(c.follower.bus, 'sync_read', release)
+        before = ft.count('write_Goal_Position')
+        with pytest.raises(DeviceError):
+            advance_alignment(c, now)
+        assert ft.count('write_Goal_Position') == before + 1  # only the verified stop hold
+    assert not c.active and not c.motion
+    if change=='after_hold':
+        # Feedback moved after Goal initialization. Never power on or write another goal.
+        assert ft.count('write_Goal_Position')==1 and 'write_Torque_Enable' not in ft
+        assert c.follower.supervised_stop['state']=='unpowered'
+        assert c.follower.bus.goal==c.last_activation['state']['raw']
+    else:
+        assert c.follower.bus.goal == c.follower.bus.present
+
+
+def test_alignment_does_not_complete_on_a_near_but_unsettled_sample(alignment_rig):
+    c, now, *_ = alignment_rig
+    press_alignment(c, request_alignment(c, shoulder_pan=60))
+    for _ in range(240):
+        advance_alignment(c, now)
+    assert not c.active
+    for i in range(16):
+        c.follower.bus.present = dict(c.follower.bus.goal)
+        c.follower.bus.present['shoulder_pan'] -= i % 2  # under angle tolerance, still moving
+        advance_alignment(c, now, follow=False)
+    assert not c.active and not c.motion.settled
+    for _ in range(25):
+        advance_alignment(c, now)
+    assert c.motion.settled and not c.active
+
+
+def test_alignment_recording_break_never_pairs_pre_and_post_motion():
+    from robot_learning_workbench.robot.telemetry import Recorder
+    recorder = Recorder.__new__(Recorder)
+    recorder.rows = []
+    recorder.saving = None
+    recorder.pending = dict(sequence=1, measured_model_rad=[0.] * 6)
+    assert recorder.end_segment()['sequence'] == 1
+    recorder.append(dict(sequence=2, measured_model_rad=[.6] * 6))
+    assert not recorder.rows
+    recorder.append(dict(sequence=3, measured_model_rad=[.61] * 6))
+    row, = recorder.rows
+    assert row['sequence'] == 2 and row['post_measured_model_rad'] == [.61] * 6
+
+
+def test_alignment_stall_inside_tracking_window(alignment_rig):
+    c, now, *_ = alignment_rig
+    press_alignment(c, request_alignment(c, shoulder_pan=60))
+    for _ in range(205):
+        advance_alignment(c, now)
+    gap = c.motion.end[0] - c.motion.sample[0]
+    assert c.path.settled_error < gap < c.max_tracking_error_rad
+    with pytest.raises(DeviceError, match='추종 정체'):
+        for _ in range(40):
+            advance_alignment(c, now, follow=False)
+    assert not c.active and c.follower.supervised_stop['state'] == 'held'

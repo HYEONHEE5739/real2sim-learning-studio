@@ -104,9 +104,10 @@ def session_recipe(tmp_path):
     path=tmp_path/'session.yaml';path.write_text(yaml.safe_dump(data));return path,project,data
 
 def test_session_control_uses_explicit_existing_r03_envelope(tmp_path):
-    for kind,payload in [('session_snapshot',{}),('session_disconnect',{}),('session_finish',{}),('teleop_start',{}),('teleop_stop',{})]:
+    for kind,payload in [('session_snapshot',{}),('session_disconnect',{}),('session_finish',{}),('teleop_start',dict(request_id='current',requested_ns=1)),('teleop_stop',{})]:
         assert _command({'command_id':'one','kind':kind,'payload':payload})['kind']==kind
-    with pytest.raises(Exception):_command({'command_id':'one','kind':'teleop_start','payload':{'approved':True}})
+    for payload in ({}, {'approved':True}, dict(request_id='current',requested_ns=True)):
+        with pytest.raises(Exception):_command({'command_id':'one','kind':'teleop_start','payload':payload})
 
 def test_session_heartbeat_is_bounded_latest_liveness_not_durable_user_commands(tmp_path):
     import time

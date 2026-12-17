@@ -277,7 +277,7 @@ def _ack(run_dir,state,command_id,status,*,applied_tick=None,reason=None):
 
 _COMMANDS={'gripper_approve':{'proposal_sha256','target_raw','supervised','clear','stop_ready'},'cancel':{'reason'},'pause':set(),'resume':set(),'step':{'count','tick','target_rad'},'mark':{'event','frame'},'skip':{'reason'},'save':set(),'discard':{'reason'}}
 _SESSION_COMMANDS={'session_snapshot':{'requested_ns','policy'},'session_disconnect':set(),'session_finish':set(),'teleop_stop':set(),
-                   'teleop_start':set(),'session_import':{'snapshot_id'},'sim_joint_correction':{'enabled'}}
+                   'teleop_start':{'request_id','requested_ns'},'session_import':{'snapshot_id'},'sim_joint_correction':{'enabled'}}
 _COMMANDS.update(_SESSION_COMMANDS)
 _COMMANDS['session_record_start'] = set()
 _COMMANDS['policy_approve'] = {'workspace_clear', 'emergency_stop_ready'}
@@ -295,6 +295,10 @@ def _command(command):
     if kind=='session_snapshot':
         if 'requested_ns'in payload and(type(payload['requested_ns'])is not int or payload['requested_ns']<=0):_fail('PROTOCOL_INVALID',kind,'positive integer request timestamp required')
         if 'policy'in payload and payload['policy']not in('observation','calibration'):_fail('PROTOCOL_INVALID',kind,'unknown capture policy')
+    if kind=='teleop_start':
+        _identifier(payload['request_id'])
+        if type(payload['requested_ns']) is not int or payload['requested_ns'] <= 0:
+            _fail('PROTOCOL_INVALID',kind,'Current Teleop click timestamp required')
     if kind=='session_import':_identifier(payload['snapshot_id'])
     if kind=='sim_joint_correction' and type(payload['enabled']) is not bool:
         _fail('PROTOCOL_INVALID',kind,'boolean enabled flag required')
@@ -365,6 +369,8 @@ def _poll_commands(root,state,stage,*,plan=None):
     out = []
     allowed={'cancel'}|({'pause','resume','step'} if stage in ('source','annotation','datagen','simulation_evaluation','real_sim') else set())|({'mark','skip'} if stage=='annotation' else set())|({'save','discard'} if stage=='source' else set())
     if stage in('scene_capture','capture_session','paired_session'):allowed|=set(_SESSION_COMMANDS)
+    if stage not in ('capture_session','paired_session'):
+        allowed.discard('teleop_start')
     if stage != 'paired_session':
         allowed.discard('sim_joint_correction')
     elif 'configuration' in getattr(plan, 'resolved_inputs', {}):

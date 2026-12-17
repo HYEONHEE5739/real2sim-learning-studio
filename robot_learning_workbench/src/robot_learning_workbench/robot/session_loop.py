@@ -11,6 +11,46 @@ from .devices import DeviceError
 STOP_COMMANDS = ('cancel', 'session_disconnect', 'session_finish', 'teleop_stop')
 
 
+def start_control(session, command):
+    if session.state not in ('OBSERVING', 'ALIGNING') or session.closing:
+        raise ValueError('Wait for observation before starting Teleop')
+    control = session.teleoperation
+    request = command['payload']
+    action = control.requested_action(request)
+    if action == 'move':
+        if session.capture_queue.jobs:
+            raise ValueError('기존 캡처 저장 완료 후 이동을 요청하세요')
+        if hasattr(session, 'recorder'):
+            session.record_control()
+            pending = session.recorder.end_segment()
+            if pending:
+                session.control.incomplete_records.append(pending)
+    elif getattr(session, 'record_enabled', False) and not hasattr(session, 'recorder'):
+        from .telemetry import Recorder
+        session.recorder = Recorder(session.plan, session.devices['follower'])
+    session.control.start(command['command_id'], request=request)
+    if control.motion:
+        session.state = 'ALIGNING'
+    elif control.active:
+        session.state = 'TELEOP_ACTIVE'
+    session.emit()
+
+
+def control_progress(session, progress):
+    control = session.teleoperation
+    active = bool(control and control.active)
+    if session.state == 'ALIGNING' and active:
+        session.state = 'TELEOP_ACTIVE'
+    offer = getattr(control, 'offer', None)
+    if session.control and session.control.stop_unconfirmed:
+        offer = dict(action='blocked', reason='정지 미확인 · 재시작 금지')
+    progress = {**session.capture_queue.progress(), **progress}
+    if session.state == 'ALIGNING':
+        progress.update(capture_request_allowed=False, capture_ready=False,
+                        capture_reason='이동 및 대기 중에는 캡처와 제어 기록을 중지합니다.')
+    return dict(progress, session_state=session.state, teleop_offer=offer, teleop_active=active)
+
+
 def session_commands(session, commands):
     """IPC appends liveness at the end of a batch. Stop before any other ACK."""
     rows = list(commands)

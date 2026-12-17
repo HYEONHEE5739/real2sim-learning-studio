@@ -3,7 +3,7 @@ import time
 from collections import deque
 from .capture import Stability,read_feedback
 from .devices import close_devices,DeviceError
-from .session_loop import (cleanup_step, close_capture_writer, finish_session,
+from .session_loop import (control_progress, start_control, cleanup_step, close_capture_writer, finish_session,
                            run_observation_loop, session_commands, session_output, stop_session)
 from .supervised import Teleoperation
 from .teleop_loop import TeleoperationLoop,control_diagnostics
@@ -33,16 +33,18 @@ class HardwareSession:
         self.capture_queue = CaptureQueue(self)
         self.teleoperation=None;self.control=None;self.observation_tick=0
         if 'leader'in devices:
-            self.teleoperation=Teleoperation(devices['leader'],devices['follower'],model_bounds=bounds,session_id=self.session_id);self.control=TeleoperationLoop(self.teleoperation, record=self.record_enabled, cameras=cameras)
+            self.teleoperation = Teleoperation(devices['leader'], devices['follower'], model_bounds=bounds,
+                                              session_id=self.session_id, device_source=opts['device_source'])
+            self.control = TeleoperationLoop(self.teleoperation, record=self.record_enabled, cameras=cameras)
 
     @property
     def teleop_active(self):return bool(self.teleoperation and self.teleoperation.active)
 
     def emit(self,*,tick=None,**progress):
         reason=''if self.teleoperation else'Leader를 선택하면 Teleoperation을 준비할 수 있습니다. 현재는 Follower 관측/Capture입니다.'
-        payload={'progress':{'session_state':self.state,'teleop_active':self.teleop_active,
+        payload={'progress':{**control_progress(self, progress),
             'teleoperation_available':self.teleoperation is not None,'teleoperation_reason':reason,
-            **self.capture_queue.progress(),'snapshots':len(self.snapshots),**progress}}
+            'snapshots':len(self.snapshots)}}
         if tick is not None:payload['tick']=tick
         if getattr(self, 'manual', False):
             payload['progress'].update(capture_request_allowed=False, purpose='manual')
@@ -89,7 +91,7 @@ class HardwareSession:
         if self.control is None:return
         error=self.control.record_to(getattr(self,'recorder',None))
         if error:
-            if self.state=='TELEOP_ACTIVE':self.state='OBSERVING'
+            if self.state in ('TELEOP_ACTIVE','ALIGNING'):self.state='OBSERVING'
             self.emit(error=error)
 
     def capture_ready(self):
@@ -133,13 +135,11 @@ class HardwareSession:
         try:
             if kind in('session_disconnect','session_finish'):
                 self.finished=kind=='session_finish';self.close()
-            elif kind=='teleop_start':
+            elif kind == 'teleop_start':
                 if self.control is None:raise ValueError('Leader/Precision 구성이 필요합니다. Follower 관측과 Snapshot은 계속 사용할 수 있습니다.')
-                self.teleoperation.require_heartbeat()
-                if self.record_enabled and not hasattr(self,'recorder'):
-                    from .telemetry import Recorder
-                    self.recorder = Recorder(self.plan, self.devices['follower'])
-                self.control.start(key);self.state='TELEOP_ACTIVE';self.emit()
+                start_control(self,command)
+            elif self.state == 'ALIGNING':
+                raise ValueError('이동 및 대기 중에는 캡처와 등록을 사용할 수 없습니다')
             elif kind in ('session_snapshot', 'session_import') and getattr(self, 'manual', False):
                 raise ValueError('일반 Teleop에서는 촬영을 사용하지 않습니다')
             elif kind=='session_snapshot':
@@ -159,7 +159,9 @@ class HardwareSession:
                 stop = self.control.stop()
                 if stop and stop['state'] == 'unknown':
                     reason += '; Follower stop not confirmed: ' + '; '.join(stop['errors'])
-            self.state='TELEOP_ACTIVE'if self.teleop_active else'OBSERVING';self.emit(error=reason,pending_captures=self.capture_queue.pending_records())
+            if self.state != 'ALIGNING':
+                self.state='TELEOP_ACTIVE'if self.teleop_active else'OBSERVING'
+            self.emit(error=reason,pending_captures=self.capture_queue.pending_records())
 
     def poll_capture(self):
         self.capture_queue.poll()

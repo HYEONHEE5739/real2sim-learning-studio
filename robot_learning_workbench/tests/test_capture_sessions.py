@@ -707,7 +707,7 @@ def test_two_actual_capture_transactions_keep_authorized_control_and_join_writer
     try:
         session.connect();writer_pid=session.writer.submit(os.getpid).result(timeout=10)
         assert writer_pid!=os.getpid(),'Save work still shares the motor owner interpreter'
-        cycle();session.dispatch([dict(kind='teleop_start',command_id='explicit_start',payload={})])
+        cycle();session.dispatch([dict(kind='teleop_start',command_id='explicit_start',payload=dict(request_id=session.teleoperation.offer['request_id'],requested_ns=time.monotonic_ns()))])
         activation=session.teleoperation.last_activation.copy()
         for index in range(2):
             deadline=time.monotonic()+15
@@ -941,6 +941,7 @@ def session(clock,monkeypatch):
     s=HardwareSession.__new__(HardwareSession);s.events=[];s.events=s.events.append
     s.manual = False  # Capture Teleop, not the manual-only session.
     from robot_learning_workbench.robot.supervised import Teleoperation
+    s.control=None
     s.state='OBSERVING';s.teleoperation=Teleoperation.__new__(Teleoperation);s.teleoperation.active=False;s.snapshots=[];s.terminal=False;s.closing=False
     s.capture_queue = snapshots.CaptureQueue(s)
     s.capture_error='';s.history=deque([{'timestamp_ns':clock-30000000},{'timestamp_ns':clock}])
@@ -1132,9 +1133,9 @@ def test_fake_supervised_cycle_records_native_targets_and_next_feedback(tmp_path
     path,project,spec=session_recipe(tmp_path);spec['inputs']['source_robot_model']=str(OLD);path.write_text(yaml.safe_dump(spec));plan=prepare_recipe(read_recipe(path))
     devices,cameras,bounds=construct(plan);events=[];s=HardwareSession(plan,devices,cameras,bounds,events=events.append)
     try:
-        s.connect()
+        s.connect();s.read_observation()
         s.dispatch([dict(kind='session_heartbeat', command_id='heartbeat', payload={'timestamp_ns': time.monotonic_ns()}),
-                    {'kind':'teleop_start','command_id':'start','payload':{}}])
+                    {'kind':'teleop_start','command_id':'start','payload':dict(request_id=s.teleoperation.offer['request_id'],requested_ns=time.monotonic_ns())}])
         assert s.teleoperation.active
         for _ in range(4):s.observe();time.sleep(.035)
         s.command({'kind':'teleop_stop','command_id':'stop','payload':{}});assert not s.teleoperation.active
@@ -1702,9 +1703,9 @@ def test_unrecorded_session_has_no_dataset_queue(tmp_path, monkeypatch, purpose)
     events = []
     worker = session.HardwareSession(plan, devices, cameras, bounds, events=events.append)
     try:
-        worker.connect()
+        worker.connect();worker.read_observation()
         worker.dispatch([dict(kind='session_heartbeat', command_id='heartbeat', payload={'timestamp_ns': time.monotonic_ns()}),
-                         dict(kind='teleop_start', command_id='one', payload={})])
+                         dict(kind='teleop_start', command_id='one', payload=dict(request_id=worker.teleoperation.offer['request_id'],requested_ns=time.monotonic_ns()))])
         time.sleep(.09)
         worker.observe()
         assert worker.teleop_active and worker.control.latest

@@ -73,6 +73,16 @@ views. Neither option records a dataset or needs a Scene. The corresponding
 the default control recording. **Capture · 촬영만 저장** saves synchronized
 captures without a control recording. Use **Real / Sim** for a rendered comparison.
 
+**Teleop start pose** is read-only on connection and reconnection. In Scene
+Prepare and Real / Sim, wait for a fresh preview. Press **Teleop 시작** to
+follow if all six measured gaps to the reachable target are at most 0.35 rad.
+For a larger gap on a verified memory path, press **Leader 위치로 천천히 이동**
+to move to a fixed target. **이동 중 · 정지** stops the move. After settling,
+the Follower holds its goal until you press **이동 완료 · Teleop 시작**.
+A new large gap requires a new move. Capture and recording exclude the move
+and hold. Physical slow moves remain blocked pending verified path clearance
+and per-axis drive limits. See the [start-pose contract](docs/data-contracts.md#teleop-start-pose).
+
 **Data Curation → 결과 관리** lists worker history separately from available
 outputs. Select a run, then **참조 확인** to see dependencies. For eligible
 closed results use **휴지통 이동** and **원위치 복원**. Both require a verified
@@ -129,7 +139,9 @@ python -B -m robot_learning_workbench.cli prepare /path/to/recipe.yaml \
 
 Studio reads homed integer `Present_Position` values through LeRobot. For
 new sweeps each count corresponds to 2π/4095 rad, with wrap every 4096 counts.
-Updating a travel limit preserves the taught zero and scale. Teleoperation
+For torque-off calibration saves only, Studio retains the actual readings and
+reports excursions up to 1° (11 counts) beyond a measured endpoint. The taught
+zero, travel limits and command checks remain unchanged. Teleoperation
 uses the Leader angle and the Follower's own calibration. Studio checks the
 quantized goal in radians and sends that integer `Goal_Position` with SDK
 normalization disabled. A successful write does not confirm physical arrival.

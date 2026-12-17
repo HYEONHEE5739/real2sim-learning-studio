@@ -782,3 +782,47 @@ client.terminal.emit('cancelled')
 assert page.recorder is None and not precision.active()
 assert window.close()
 """, tmp_path)
+
+
+def test_real_sim_block_move_wait_follow_and_stop(tmp_path):
+    qt('''
+from pathlib import Path
+import sys
+from PyQt6.QtWidgets import QApplication
+from robot_learning_workbench.ui.real_sim_page import RealSimPage
+from robot_learning_workbench.ui.jobs import BackendJob
+app=QApplication([])
+BackendJob.start=lambda *a,**k:None
+p=RealSimPage('/no/worker','unused',Path(sys.argv[1]))
+p.show()
+p.stop_timers()
+app.processEvents()
+p.client.running=True
+sent=[]
+p.client.send=lambda kind,payload=None:sent.append((kind,payload))
+b=p.connect_button
+p.update_progress(dict(session_state='OBSERVING', teleoperation_available=True,teleop_active=False,
+  teleop_offer=dict(action='blocked',reason='테이블 경로 미확인')))
+assert '테이블 경로 미확인' in p.capture_hint.text() and not b.isEnabled()
+b.click()
+assert not sent
+for token in ('cancel','ok'):
+ p.update_progress(dict(session_state='OBSERVING',teleop_offer=dict(action='move',request_id=token)))
+ assert b.text()=='Leader 위치로 천천히 이동' and '관절 차이가 커서' in p.capture_hint.text()
+ b.click();b.click()
+ assert sent[-1][0]=='teleop_start' and sent[-1][1]['request_id']==token
+ p.update_progress(dict(session_state='ALIGNING',capture_request_allowed=False,teleop_offer=None))
+ assert not p.capture_button.isEnabled() and b.text()=='이동 중 · 정지'
+ if token=='cancel':
+  b.click()
+  assert sent[-1]==('teleop_stop',None)
+ else:
+  p.update_progress(dict(session_state='ALIGNING',teleop_offer=dict(action='follow',request_id='ready')))
+  assert len(sent)==3 and not p.capture_button.isEnabled() and b.text()=='이동 완료 · Teleop 시작'
+  b.click();b.click()
+  assert len(sent)==4 and sent[-1][1]['request_id']=='ready'
+  p.update_progress(dict(session_state='TELEOP_ACTIVE',teleop_active=True,capture_request_allowed=True,teleop_offer=None))
+  assert b.text()=='Teleop 활성' and p.capture_button.isEnabled()
+p.client.running=False
+p.close()
+''',tmp_path)

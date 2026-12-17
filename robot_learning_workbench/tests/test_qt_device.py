@@ -347,7 +347,7 @@ setup.close()
 
 # Leader teleop ui
 
-def test_real_sim_connection_requests_supervised_leader_control_after_scene_ready(tmp_path):
+def test_real_sim_needs_explicit_click_after_scene_ready(tmp_path):
     qt('''
 from pathlib import Path
 import sys
@@ -355,9 +355,13 @@ from PyQt6.QtWidgets import QApplication
 from robot_learning_workbench.ui.app import Window
 app=QApplication([]);w=Window('/no/worker',Path(sys.argv[1])/'modules',Path(sys.argv[1])/'workspace');w.tabs.setCurrentIndex(1);w.show();app.processEvents();p=w.sessions['real_sim']
 p.client.timer.stop()  # The test supplies progress directly, without a worker handle.
-p.client.running=True;p.client.stage='paired_session';sent=[];p.client.send=lambda kind,payload=None:sent.append((kind,payload));p.request_control=True
+p.client.running=True;p.client.stage='paired_session';sent=[];p.client.send=lambda kind,payload=None:sent.append((kind,payload))
 p.update_progress({'session_state':'CONNECTING','teleoperation_available':True});app.processEvents();assert sent==[]
 p.update_progress({'session_state':'OBSERVING','teleoperation_available':True});app.processEvents()
+assert not sent and not p.connect_button.isEnabled()
+p.update_progress({'teleop_offer':dict(action='follow',request_id='fresh')})
+assert not sent and p.connect_button.text()=='Teleop 시작'
+p.connect_button.click()
 assert [row[0]for row in sent]==['teleop_start']
 p.update_progress({'session_state':'OBSERVING','teleoperation_available':True});app.processEvents();assert len(sent)==1 and not p.connect_button.isEnabled()
 p.update_progress({'session_state':'TELEOP_ACTIVE','teleop_active':True,'teleoperation_available':True});w.tabs.setCurrentIndex(0);app.processEvents()
@@ -467,8 +471,11 @@ from PyQt6.QtWidgets import QApplication
 from robot_learning_workbench.ui.app import Window
 app=QApplication([]);w=Window('/no/worker',Path(sys.argv[1])/'modules',Path(sys.argv[1])/'workspace');w.show();app.processEvents();p=w.sessions['capture']
 assert not hasattr(p.settings,'motion_limits')
-p.client.running=True;p.client.stage='capture_session';p.last_progress={'session_state':'OBSERVING','teleoperation_available':True};sent=[];p.client.send=lambda kind,payload=None:sent.append((kind,payload));p.buttons(True)
-p.connect_button.click();assert sent==[('teleop_start',None)]
+p.client.running=True;p.client.stage='capture_session';p.last_progress={'session_state':'OBSERVING','teleoperation_available':True,'teleop_offer':dict(action='follow',request_id='now')};sent=[];p.client.send=lambda kind,payload=None:sent.append((kind,payload));p.buttons(True)
+p.connect_button.click()
+(kind,payload),=sent
+assert kind=='teleop_start' and set(payload)=={'request_id','requested_ns'}
+assert payload['request_id']=='now' and payload['requested_ns']>0
 p.client.running=False;w.close();app.processEvents()
 ''',tmp_path)
 
@@ -616,6 +623,9 @@ assert p.checks['elbow_flex'].isChecked() and len(sent)==1
 p.finish.click()
 assert json.loads(sent[-1][1]['response'])['action']=='finish'
 p.received(dict(kind='command_ack',payload=dict(status='completed',command_id='2')))
+p.update_progress({'calibration_prompt':dict(id='retry',role='follower',step='measure',retry=True,rows=rows,text='관측 초과')})
+assert p.finish.isEnabled() and not p.zero['elbow_flex'].isEnabled() and not p.select_all.isEnabled()
+assert p.values['elbow_flex']['zero'].text()=='2047' and '저장됨' in p.states['elbow_flex'].text()
 QInputDialog.getText=lambda *a:('APPLY',False)
 p.update_progress({'calibration_prompt':dict(id='apply',role='follower',step='apply',text='APPLY',rows=rows)})
 app.processEvents()

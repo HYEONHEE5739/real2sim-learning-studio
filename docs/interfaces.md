@@ -548,13 +548,13 @@ All new-run suggestions remain editable; old artifacts are never migrated.
 
 ## Capture와 Real/Sim 연결
 
-`capture_session`은 Project·Leader/Follower·명시 Model/Precision/Camera 입력으로 관측과 별도 승인 Teleoperation을 제공한다. `paired_session`은 등록된 닫힌 Scene Package·engine_config와 Follower/Camera를 요구하며, Leader device/Precision은 함께 선택하는 선택 입력이다. 저장 구성의 Leader와 명령 제한을 버리지 않는다. CapturePage/RealSimPage는 별도 화면이며 승인/이동 제한 UI와 Snapshot 목록은 각각 한 구현을 공유한다. Real/Sim은 Scene/엔진 선택과 연결·Capture·중단을 제공하고, Scene 준비 뒤 현장 승인을 요청한다. 승인 취소 후에는 같은 연결에서 다시 승인할 수 있다. Input/메모·Candidate 편집은 이 화면에 없다.
+`capture_session`과 `paired_session`은 연결 후 먼저 관측한다. Leader와 Precision 구성이 있으면 두 화면의 기존 버튼으로 [Teleop 시작 자세](data-contracts.md#teleop-start-pose)를 확인한다. 직접 시야의 일반 Teleop은 Scene과 카메라 없이 사용할 수 있다. Real / Sim은 등록한 Scene Package와 엔진, Follower 및 카메라가 필요하다.
 
-명령 제한은 `max_command_step_rad`와 `max_follow_error_rad`이며 자동 승인 기본값은 없다. 장치 설정의 기본 폼과 JSON/YAML은 같은 편집 버퍼를 사용한다. 누락 시 Capture 시작/RealSim 연결에서 직접 입력하고 현재 연결의 `teleop_prepare`에 전달하므로 YAML 수정·재연결을 강제하지 않는다. 저장 구성은 새 파일로 만들며 원본 보정/Scene 파일을 수정하지 않는다.
+`teleop_start`는 현재 Worker가 제시한 `request_id`와 단조 시계의 클릭 시각 `requested_ns`만 받는다. 시각이 미래이거나 1초가 지났거나 미리보기와 맞지 않으면 실행하지 않는다. `teleop_stop`은 빈 payload를 사용한다. 세션 heartbeat로 클릭을 대신할 수 없다. 이동·대기 중에는 `ALIGNING`과 `teleop_active=false`를 유지한다. 대기 중에는 새 미리보기로만 다음 동작을 요청할 수 있다.
 
-`Teleoperation`은 승인된 Model/SDK/Precision/모터 교집합·Encoding·Saturation을 계산한다. 제안 SHA는 두 장치와 Mapping, 관절 범위, 현재 Raw/Goal/Mode/Torque 및 제한에 결합한다. 토크가 켜진 축의 Goal 불일치는 거부한다. 미구동 축은 명시 `initialize_goal` 승인 뒤 현재 Raw를 Goal에 정렬하고 readback 확인 후 Torque를 켠다. Leader Torque 해제도 같은 제안/승인에 포함한다. ±1count 측정 흔들림만 허용하며 인코딩 뒤와 Torque 직전에 자세/범위를 다시 검사한다. 초기화/제어200ms·feedback100ms·heartbeat1.5s 제한은 유지한다. 이 **세션 전용 감독 Teleop 권한**은 `device_command` Calibration·Gripper·자율 Policy 권한을 만들거나 physical_verified로 승격하지 않는다.
+`Teleoperation`은 장치 신원, 보정, 현재 자세와 Goal, 모드·토크를 확인한다. 새로 토크를 켜는 축은 현재 실측 RAW로 Goal을 초기화하고 재독한다. 이미 켜진 축의 기존 목표는 별도로 검사한다. 초기화와 제어 주기는 200ms, 피드백은 100ms, UI heartbeat는 1.5초 제한을 유지한다. 이 권한은 현재 세션의 감독 Teleop에만 적용한다.
 
-`TeleoperationLoop`가 활성 중 Serial SDK를30Hz로 단독 소유한다. Camera/렌더/파일 저장·R03 Preview는 이 루프 밖에 있다. 관측은 함께 고정된 Raw/Native/model q/시각을 읽고, 비활성일 때만 직접 Follower를 읽는다. 기존 Native Recorder는 실제 제어 행을 받아 저장하며300행 대기 queue가 가득 차면 다음 Goal을 중단한다. 기록 실패도 제어를 중단하고 같은 연결의 재승인을 거부한다. 실패한 미수락 행은 기존 session-report.json의 bounded 진단으로 남기며 재전송·Resume하지 않는다. 저장 장치 자체의 오류로 보고서도 기록할 수 없으면 그 오류를 전파한다. 실패를 정상 기록으로 바꾸지 않는다.
+`TeleoperationLoop`가 이동·대기·추종 중 직렬 통신을 30Hz로 단독 소유한다. 카메라·렌더·파일 저장은 루프 밖에서 수행한다. 제어 기록을 선택한 경우 Native Recorder에는 추종 행만 전달한다. 300행 대기열이 가득 차거나 기록에 실패하면 제어를 중단한다. 미기록 행은 세션 보고서에 남긴다.
 
 Project 등록 Scene identity와 실제 Manifest를 설정 복원·prepare에서 대조하고, 장치 연결 뒤 Prepared 입력을 재검사한다. render child 시작 직전에도 Scene·엔진 설정 SHA를 Prepared 값과 비교한다. NativeRenderer는 실제 MuJoCo/Isaac Scene의 관절 **상태**를 Follower 측정값으로 갱신한다. Leader 요청을 Sim 실측으로 대신 쓰거나 추가 runtime offset·IK·Physics rollout을 사용하지 않는다. Isaac 상태의 float32 표현 차이는 applied_sim_joint_rad/delta로 보존한다. 구형 Candidate 기반 paired_rerender Stage/전용 런타임은 제거된 상태이며 기존 real_sim Stage는 명시 offline 검사만 허용한다.
 

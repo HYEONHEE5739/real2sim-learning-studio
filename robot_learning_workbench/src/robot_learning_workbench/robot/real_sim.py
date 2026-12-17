@@ -4,7 +4,7 @@ from pathlib import Path
 import time
 from .capture import Stability,read_feedback,capture_reason
 from .devices import close_devices,DeviceError
-from .session_loop import (cleanup_step, close_capture_writer, finish_session,
+from .session_loop import (control_progress, start_control, cleanup_step, close_capture_writer, finish_session,
                            run_observation_loop, session_commands, session_output, STOP_COMMANDS, stop_session)
 from .snapshots import SnapshotStore,snapshot_writer,start_snapshot_writer,CaptureQueue
 from .render_transport import RenderProcess
@@ -77,13 +77,14 @@ class RealSimSession:
         if 'leader'in devices:
             from .calibration import joint_specs
             bounds={n:e['limits']for n,e in joint_specs(plan.resolved_inputs['robot_model']['path']).items()}
-            self.teleoperation=Teleoperation(devices['leader'],self.follower,model_bounds=bounds,session_id=plan.output_path.name)
+            self.teleoperation=Teleoperation(devices['leader'],self.follower,model_bounds=bounds,session_id=plan.output_path.name,
+                                              device_source=plan.effective_settings['execution']['device_source'])
             self.control=TeleoperationLoop(self.teleoperation, record=False, cameras=cameras, keep_diagnostics=True)
     def emit(self,*,tick=None,**progress):
-        payload={'progress':{'session_state':self.state,'device_source':self.plan.effective_settings['execution']['device_source'],
-            'teleop_active':bool(self.teleoperation and self.teleoperation.active),'teleoperation_available':self.teleoperation is not None,
+        payload={'progress':{**control_progress(self, progress),'device_source':self.plan.effective_settings['execution']['device_source'],
+            'teleoperation_available':self.teleoperation is not None,
             'teleoperation_reason':''if self.teleoperation else'Leader/Precision 구성이 없어 관측만 가능합니다. Capture의 장치 설정에서 Leader를 선택하세요.',
-            **self.capture_queue.progress(),'snapshots':len(self.snapshots),**progress}}
+            'snapshots':len(self.snapshots)}}
         if tick is not None:payload['tick']=tick
         self.events({'kind':'status','payload':payload})
     def ack(self,c,status='completed',reason=None):
@@ -126,7 +127,7 @@ class RealSimSession:
                     if c['kind']=='teleop_stop':
                         stop=self.control.stop() if self.control else None
                         if self.control:self.collect_control()
-                        if self.state=='TELEOP_ACTIVE':self.state='OBSERVING'
+                        if self.state in ('TELEOP_ACTIVE','ALIGNING'):self.state='OBSERVING'
                     else:
                         stop=None
                         self.close()
@@ -140,14 +141,15 @@ class RealSimSession:
                 self.ack(c)
                 if c['kind']=='teleop_stop':self.emit()
                 continue
-            if c['kind']=='teleop_start':
+            if c['kind'] == 'teleop_start':
                 try:
                     if self.teleoperation is None:raise ValueError('Leader and its Precision profile are required for Teleoperation')
-                    if self.state not in('OBSERVING','TELEOP_ACTIVE'):raise ValueError('Wait for Scene connection or Capture completion')
-                    self.control.start(c['command_id']);self.state='TELEOP_ACTIVE';self.emit();self.ack(c)
+                    start_control(self,c);self.ack(c)
                 except Exception as error:self.last_error=str(error);self.ack(c,'rejected',str(error));self.emit(error=str(error))
                 continue
             try:
+                if self.state == 'ALIGNING':
+                    raise ValueError('이동 및 대기 중에는 캡처와 설정 변경을 사용할 수 없습니다')
                 if c['kind']=='sim_joint_correction':
                     if self.closing or self.state not in ('OBSERVING','TELEOP_ACTIVE'):
                         raise ValueError('Wait for Real/Sim connection')
@@ -221,9 +223,8 @@ class RealSimSession:
         self.control_history.extend(rows)
         if error:
             self.last_error=error
-            if self.state=='TELEOP_ACTIVE':self.state='OBSERVING'
+            if self.state in ('TELEOP_ACTIVE','ALIGNING'):self.state='OBSERVING'
             self.emit(error=error)
-    def observation_state(self):return 'TELEOP_ACTIVE'if self.teleoperation and self.teleoperation.active else'OBSERVING'
     def close(self):
         if self.terminal:return
         stopped, errors = stop_session(self)
