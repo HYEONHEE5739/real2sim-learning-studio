@@ -35,24 +35,39 @@ def candidate_fixture(tmp_path):
 REPOSITORY = Path(__file__).resolve().parents[2]
 
 POSE_REVISION = 'refit_001-cup-ids'
+POSE_SOURCE = REPOSITORY / 'workbench_runs/scenes/colorblock-pickplace/exports' / POSE_REVISION
 
-def saved_device_recipe():
-    path = REPOSITORY / 'workbench_runs/devices/so-101-device/capture.yaml'
-    recipe = yaml.safe_load(path.read_text())
-    recipe['inputs'] = {key:str((path.parent/value).resolve()) for key,value in recipe['inputs'].items()}
-    return recipe
+def saved_device_recipe(tmp_path):
+    """Use the checked-in references matching POSE_REVISION, never the active device."""
+    from test_calibration_contract import CURRENT, OLD, fake_device_inputs
+    from robot_learning_workbench.robot.calibration import capture_coordinate_profile
+    projection = json.loads((POSE_SOURCE/'effective_calibration.json').read_text())['side_camera']
+    cameras = tmp_path/'cameras.json'
+    write(cameras, {'cameras': {name: dict(index_or_path=source, width=640, height=480, fps=30)
+                                for name, source in [('side', projection['camera_source']), ('wrist', 'memory:wrist')]}})
+    inputs = dict(robot_model=str(CURRENT), source_robot_model=str(OLD), camera_config=str(cameras))
+    for role, prefix in (('follower', ''), ('leader', 'leader_')):
+        device, profile = fake_device_inputs(tmp_path, role)
+        if role == 'follower':
+            archived = json.loads((POSE_SOURCE/'calibration.json').read_text())['records']['follower_mapping']
+            mapping = capture_coordinate_profile(archived['parameters']['profile'])
+            mapping['identity']['port'] = json.loads(Path(device).read_text())['sdk']['port']
+            write(Path(profile), mapping)
+        inputs[prefix+'device_profile'] = device
+        inputs[prefix+'calibration_profile'] = profile
+    return dict(schema_version=1, stage='capture_session', inputs=inputs,
+                execution={'device_source':'memory'}, output={'directory':str(tmp_path/'session')})
 
 def copy_pose_revision(project):
     from real2sim_builder.registration import register_export
 
-    source = REPOSITORY / 'workbench_runs/scenes/colorblock-pickplace/exports' / POSE_REVISION
     destination = project.root / 'exports' / POSE_REVISION
-    shutil.copytree(source, destination)
+    shutil.copytree(POSE_SOURCE, destination)
     return destination / 'scene.json', register_export(project, destination)
 
-def observation_recipe(tmp_path,engine='mujoco'):
+def observation_recipe(tmp_path,engine='mujoco',*,config=None):
     project=Project.create(tmp_path/'projects','Scene observation')
-    config=saved_device_recipe()
+    config=config or saved_device_recipe(tmp_path)
     inputs={k:v for k,v in config['inputs'].items()if not k.startswith('leader')}
     scene, record = copy_pose_revision(project)
     engine_key = 'isaac' if engine == 'isaaclab' else engine

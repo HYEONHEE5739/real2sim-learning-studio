@@ -127,6 +127,9 @@ def run(plan,*,events,commands):
         # Each action consumes a unique prompt. Display updates never consume it.
         if current is None or (details.get('step') == 'measure' and time.monotonic()-last_update >= .10):
             current = current or uuid.uuid4().hex
+            if fresh:
+                seconds = max(0, math.ceil(deadline - time.monotonic()))
+                text += f' · 남은 시간 {seconds//60}:{seconds%60:02d}'
             events({'kind':'status','payload':{'progress':{'calibration_prompt':{
                     'id':current,'text':text,'role':spec['role'],**details}}}})
             last_update = time.monotonic()
@@ -230,14 +233,16 @@ class _Sweep:
 
     def incomplete(self, gripper):
         if len(self.samples) < 4:
-            return '측정 샘플이 부족합니다. 천천히 움직인 뒤 다시 저장하세요.'
+            return f'측정 샘플이 부족합니다 ({len(self.samples)}/4). 천천히 움직인 뒤 다시 저장하세요.'
         if gripper:
             # A closed gripper can have one-sided travel. Require the same
             # separation from zero as the former reference, using the encoder.
-            if max(self.high[0], -self.low[0])*abs(self.slope) < math.radians(5):
-                return '그리퍼 영점에서 5° 이상 이동한 범위가 필요합니다.'
+            movement = max(self.high[0], -self.low[0])*abs(self.slope)
+            if movement < math.radians(5):
+                return f'그리퍼 영점에서 5° 이상 이동한 범위가 필요합니다. 현재 {math.degrees(movement):.3f}°'
         elif self.low[0] > -10 or self.high[0] < 10:
-            return '영점 양쪽을 모두 측정하세요. 이동 순서와 저장 위치는 자유입니다.'
+            return (f'영점 양쪽을 모두 측정하세요. 현재 RAW {self.low[0]:+d} ~ {self.high[0]:+d} · '
+                    '양쪽 각각 10 RAW 이상 필요 · 이동 순서와 저장 위치는 자유입니다.')
 
     def bounds(self, *, gripper=False):
         if reason := self.incomplete(gripper):
@@ -330,7 +335,7 @@ def _measure(bus, previous, baseline, axes, poll, reply):
                 saved.pop(name,None)
                 message = f'{name} · 영점 확정. 움직일 수 있는 범위를 천천히 측정하세요.'
             elif name != active:
-                raise ValueError('현재 위치에서 영점을 먼저 설정하세요.')
+                raise ValueError(f'{name} · 현재 위치에서 영점을 먼저 설정하세요.')
             elif action == 'save':
                 sweep = sweeps[name]
                 lo, hi = sweep.bounds(gripper=name=='gripper')
@@ -646,7 +651,9 @@ def review_rows(profile):
         record = entry['motor']['calibration']
         low, high = allowed[name]
         if low >= high or not low <= 0 <= high:
-            raise ValueError(name + ' 영점을 포함한 사용 가능 구간이 없습니다.')
+            raise ValueError(f'{name} 영점을 포함한 사용 가능 구간이 없습니다. '
+                             f"영점 RAW {entry['anchor_raw']}, 측정 [{record['range_min']}, {record['range_max']}] "
+                             f'· 교집합 {math.degrees(low):.2f}° ~ {math.degrees(high):.2f}°')
         measured = sorted((raw-entry['anchor_raw'])*entry['rad_per_count']
                           for raw in (record['range_min'], record['range_max']))
         reason = ['URDF' if measured[0] < bounds[name][0] else '실측',

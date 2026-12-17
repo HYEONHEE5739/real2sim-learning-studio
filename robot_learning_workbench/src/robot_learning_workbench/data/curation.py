@@ -302,6 +302,13 @@ def evaluation_summary(execution, attempts, *, labels=None, catalog=None):
         'policy_type': next((d['policy_type'] for d in details if d.get('policy_type')), execution.get('policy_type')),
     }
 
+    if stage == 'simulation_evaluation' and 'expert_round' not in execution:
+        measured = [detail['picked_and_placed'] for row, detail in zip(attempts, details)
+                    if row['status'] in ('success', 'failure') and row.get('episode_id')
+                    and type(detail.get('picked_and_placed')) is bool]
+        result['pick_release'] = dict(successes=sum(measured), measured=len(measured),
+                                      unknown=len(attempts) - len(measured),
+                                      success_rate=sum(measured) / len(measured) if measured else None)
     if stage == 'simulation_evaluation' and 'expert_round' in execution:
         # A terminal task result describes the mixed controller, never the policy alone.
         result.update(expert_round=execution['expert_round'], success_rate=None,

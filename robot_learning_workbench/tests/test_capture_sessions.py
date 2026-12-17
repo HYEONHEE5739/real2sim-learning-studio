@@ -12,7 +12,7 @@ import sys
 import time
 import yaml
 
-from authoring_fixture import copy_pose_revision, saved_device_recipe
+from authoring_fixture import observation_recipe
 from collections import deque
 from concurrent.futures import Future
 from contextlib import contextmanager
@@ -801,17 +801,6 @@ def test_save_child_failure_reports_renamed_capture_and_preserves_explicit_retry
 
 # Real sim observation
 
-def observation_recipe(tmp_path,engine='mujoco'):
-    project=Project.create(tmp_path/'projects','Scene observation')
-    config=saved_device_recipe()
-    inputs={k:v for k,v in config['inputs'].items()if not k.startswith('leader')}
-    scene, record = copy_pose_revision(project)
-    engine_key = 'isaac' if engine == 'isaaclab' else engine
-    inputs.update(project=str(project.root), scene=str(scene),
-                  engine_config=str(project.root / record['engine_profiles'][engine_key]['pose']))
-    data={'schema_version':1,'stage':'paired_session','engine':engine,'inputs':inputs,'execution':{'device_source':'memory'},'output':{'directory':str(tmp_path/'observation')}}
-    path=tmp_path/'observation.yaml';path.write_text(yaml.safe_dump(data));return path,project,data
-
 def test_paired_observation_needs_no_leader_or_motion_budget(tmp_path):
     from robot_learning_workbench.robot.session_devices import construct
     path,project,_=observation_recipe(tmp_path);plan=prepare_recipe(read_recipe(path));devices,cameras,_=construct(plan)
@@ -895,7 +884,9 @@ def test_scene_observation_accepts_two_clicks_and_updates_preview_while_writer_s
         def start(self):pass
         def close(self):self.closed=True
         def statistics(self):return {'received_fps':30.}
-        def nearest(self,target_ns,*,not_after):
+        def nearest(self,target_ns=None,*,not_after=False):
+            if target_ns is None:
+                return {'sequence':self.sequence}
             assert not_after
             self.sequence+=1;end=target_ns-5_000_000
             return dict(rgb=np.full((480,640,3),39,np.uint8),sequence=self.sequence,
@@ -966,6 +957,46 @@ def test_slow_frame_still_rejected_but_request_can_wait_for_next_frame(monkeypat
     assert s.capture_ready()
     s.emit()
     assert emitted[-1]['payload']['progress']['capture_request_allowed']
+
+def test_camera_start_wait_is_cancellable_and_only_names_missing_inputs(monkeypatch):
+    from robot_learning_workbench.robot import devices
+    now, messages = [0.], []
+    monkeypatch.setattr(devices, 'time', NS(monotonic=lambda: now[0], sleep=lambda delay: now.__setitem__(0, now[0]+delay)))
+    cameras = dict(side=NS(nearest=lambda: {}), wrist=NS(nearest=lambda: {} if now[0] >= 5.9 else None))
+    def wait(**options):
+        return devices.wait_for_cameras(cameras, progress=messages.append, **options)
+    assert wait(cancelled=lambda: False)
+    assert 5.9 <= now[0] < 6 and len(messages)==1 and 'wrist' in messages[0] and 'side' not in messages[0]
+    ready = now[0]
+    assert wait(cancelled=lambda: False) and now[0] == ready
+    cameras['wrist'].nearest = lambda: None
+    assert not wait(cancelled=lambda: now[0] >= ready+.04)
+    assert now[0] < ready+.1
+    start = now[0]
+    with pytest.raises(DeviceError, match='wrist.*재시도'):
+        wait(cancelled=lambda: False, timeout_s=8)
+    assert 8 <= now[0]-start < 8.1
+
+
+def test_still_window_countdown_recovers_after_motion_and_calibration_gap():
+    stability = c.Stability()
+    for index in range(7):
+        q = np.zeros(6)
+        if index == 2:
+            q[5] = np.deg2rad(1.001)
+        stability.add(index*100_000_000, q)
+    motion = stability.assess()
+    assert motion['failed_joints'] == ['gripper'] and motion['remaining_s'] == pytest.approx(.3)
+    assert '0.30초' in c.stability_reason(motion)
+    stability.add(750_000_000, np.zeros(6))
+    for ns in range(850_000_000, 1_350_000_000, 100_000_000):
+        stability.add(ns, np.zeros(6))
+    gap = stability.assess()
+    assert gap['stable'] and gap['max_gap_ms'] == 150 and gap['remaining_s'] == pytest.approx(.1)
+    stability.add(1_350_000_000, np.zeros(6))
+    stable = stability.assess()
+    assert stable['stable'] and stable['max_gap_ms'] == 100 and stable['remaining_s'] == 0
+
 
 def test_stale_and_unstable_data_remain_ineligible(monkeypatch):
     s=session(1000000000,monkeypatch);s.packets['side']['read_end']['monotonic_ns']=790000000
@@ -1516,7 +1547,7 @@ def test_native_physics_worker_can_start_with_an_optional_pose_profile(tmp_path,
                   device_sync={'path': 'not_used', 'digest': 'unused', 'enabled': True})
     (tmp_path / 'config.json').write_text(json.dumps(config))
     (tmp_path / 'stop').touch()
-    monkeypatch.setattr(scene_render, 'SceneView', lambda *_: SimpleNamespace(
+    monkeypatch.setattr(scene_render, 'SceneView', lambda *_, explicit=False: SimpleNamespace(
         identity=identity, simulation_mode='physics', render_type='native'))
 
     from contextlib import nullcontext

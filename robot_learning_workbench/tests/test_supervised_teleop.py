@@ -89,9 +89,8 @@ def test_follower_motion_after_hold_write_prevents_torque_enable(tmp_path, monke
 R=Path(__file__).resolve().parents[2]
 
 def configured_scene(tmp_path):
-    path,project,data=observation_recipe(tmp_path)
-    config=saved_device_recipe()
-    config['execution'].update(device_source='memory')
+    config=saved_device_recipe(tmp_path)
+    path,project,data=observation_recipe(tmp_path,config=config)
     stored=save_configuration(tmp_path,'Reviewed Leader and Follower',config)
     bind_configuration(project.root,stored,tmp_path)
     return path,project,data,config
@@ -577,11 +576,16 @@ def test_fresh_studio_pair_drives_memory_bus_without_native_conversion(tmp_path,
     from scene_contract import so101
     from scene_contract.calibration_set import read_set
     from real2sim_builder.files import read
-    from test_calibration_contract import measured_pair
+    from test_calibration_contract import CURRENT, measured_pair
     from robot_learning_workbench.robot.session_devices import device
     from robot_learning_workbench.robot.supervised import Teleoperation
 
-    cfg = measured_pair(tmp_path/'workspace', monkeypatch)
+    # The generic +/-2 rad fixture permits this gripper position. Use the
+    # selected SO-101 limits to exercise the actual URDF rejection.
+    model = tmp_path/'workspace'/'model.urdf'
+    model.parent.mkdir()
+    model.write_bytes(CURRENT.read_bytes())
+    cfg = measured_pair(model.parent, monkeypatch, model=model)
     def forbidden(*args, **kwargs):
         pytest.fail('Fresh sweep must not decode or encode SDK coordinates')
     monkeypatch.setattr(so101, 'native_from_raw', forbidden)
@@ -613,7 +617,7 @@ def test_fresh_studio_pair_drives_memory_bus_without_native_conversion(tmp_path,
         control.feedback()
         assert not writes
         control.heartbeat(time.monotonic_ns())
-        # A permissible idle sample never becomes a permissible activation pose.
+        # This fixture's gripper minimum is already below the URDF lower limit.
         read_registers = follower.bus.sync_read
         outside = follower.bus.calibration['gripper'].range_min - 1
         def idle_feedback(reg, **kwargs):
@@ -696,6 +700,158 @@ def test_slow_torque_activation_never_proceeds_to_goal_commands(tmp_path,monkeyp
         with pytest.raises(Exception,match='deadline'):c.start(command_id='start')
         assert not c.active and ft.count('write_Goal_Position') == 2
     finally:l.close();f.close()
+
+@pytest.fixture
+def endpoint_pair(tmp_path):
+    import hashlib
+    from robot_learning_workbench.robot.devices import offline_motor_tables
+    from robot_learning_workbench.robot.sdk_calibration import _profile
+    from robot_learning_workbench.robot.supervised import Teleoperation
+    from test_calibration_contract import CURRENT
+
+    def arm(role):
+        records = {n: dict(id=i+1, drive_mode=0, homing_offset=0, range_min=886, range_max=3080)
+                   for i, n in enumerate(JOINTS)}
+        records['gripper'].update(range_min=1935)
+        if role == 'leader':
+            records['wrist_flex'].update(range_max=3060)
+        data = json.dumps(records).encode()
+        path = tmp_path/(role+'.json')
+        path.write_bytes(data)
+        spec = dict(role=role, sdk=dict(id=role, port=str(tmp_path/role)),
+                    calibration_path=str(path), usb_identity={})
+        profile = _profile(spec, offline_motor_tables(spec['sdk']['port'], data), records,
+                           CURRENT, hashlib.sha256(data).hexdigest())
+        device = teleoperation.fake_device(spec, profile)
+        device.read_only = True
+        device.connect()
+        readings = {}
+        read = device.bus.sync_read
+        def sample(name, **kw):
+            packet = read(name, **kw)
+            return {**packet, **readings} if name == 'Present_Position' else packet
+        device.bus.sync_read = sample
+        return device, readings
+
+    leader, source = arm('leader')
+    follower, measured = arm('follower')
+    bounds = {n: e['limits'] for n, e in follower.profile['joints'].items()}
+    control = Teleoperation(leader, follower, model_bounds=bounds, session_id='endpoint')
+    control.heartbeat(time.monotonic_ns())
+    try:
+        yield control, source, measured
+    finally:
+        control.stop()
+        leader.close()
+        follower.close()
+
+
+@pytest.mark.parametrize('role', ['leader', 'follower'])
+def test_six_axis_teleop_margin_preserves_model_and_encoder_boundaries(endpoint_pair, role):
+    from robot_learning_workbench.robot.devices import motor_margin, teleop_endpoint
+    control, _, _ = endpoint_pair
+    device = getattr(control, role)
+    for name in JOINTS:
+        calibration = device.bus.calibration[name]
+        lower, upper = control.bounds[name]
+        for edge, direction in ((calibration.range_min, -1), (calibration.range_max, 1)):
+            for counts in (0, 1, 3, 10, 11, 12):
+                raw = edge + direction * counts
+                angle = (raw - 2047) * (2*np.pi/4095)
+                accepted = 0 < counts <= 11 and lower <= angle <= upper
+                actual = teleop_endpoint(device, name, motor_margin(calibration, raw),
+                                         control.bounds, measured=angle)
+                assert actual == (edge if accepted else None), (role, name, raw, angle)
+                if accepted:
+                    narrower = dict(control.bounds)
+                    narrower[name] = [(calibration.range_min-2047)*2*np.pi/4095,
+                                      (calibration.range_max-2047)*2*np.pi/4095]
+                    assert teleop_endpoint(device, name, motor_margin(calibration, raw), narrower) is None
+        for invalid in (-1, 4096):
+            assert teleop_endpoint(device, name, motor_margin(calibration, invalid), control.bounds) is None
+
+
+def test_start_pose_explains_block_and_recovery_never_reuses_approval(endpoint_pair):
+    control, source, measured = endpoint_pair
+    measured['elbow_flex'] = source['elbow_flex'] = 3081
+    q = control.feedback()[2]
+    first = control.preview(q)
+    assert '1°' in first['notice'] and '끝점 밖' in first['notice']
+    source['elbow_flex'] = 2047
+    blocked = control.preview(q)
+    assert blocked['action'] == 'blocked'
+    assert all(label in blocked['reason'] for label in ('elbow_flex', '현재', '요청', '도달 가능', '차이'))
+    measured['elbow_flex'] = 2047
+    recovered = control.preview(control.feedback()[2])
+    assert recovered['action'] == 'follow' and recovered['request_id'] != first['request_id']
+    assert not control.active and not any(control.follower.bus.sync_read('Torque_Enable').values())
+
+
+@pytest.mark.parametrize('edge,sign', [(886, -1), (3080, 1)])
+@pytest.mark.parametrize('counts', [1, 3, 11])
+def test_teleop_endpoint_keeps_measurement_and_bounds_goals(endpoint_pair, edge, sign, counts):
+    from robot_learning_workbench.robot.supervised import PolicyActuation
+    control, source, measured = endpoint_pair
+    joint = 'elbow_flex'
+    raw = edge + sign * counts
+    measured[joint] = source[joint] = raw
+    q = control.feedback()[2]
+    assert control.preview(q)['action'] == 'follow'
+    control.start(command_id='follow')
+    row = control.tick()
+    assert control.active and control.follower.last_raw[joint] == raw
+    assert row['measured_model_rad'][2] == row['requested_model_rad'][joint] == q[2]
+    assert row['sdk_goal_raw'][3] == edge
+    assert control.follower.bus.sync_read('Goal_Position')[joint] == edge
+    bounds = control.follower.precision_mapper.command_limits(control.bounds)
+    with pytest.raises(ValueError, match='outside the safe command range'):
+        PolicyActuation(control.follower, bounds, .05).check_feedback(q)
+    assert control.stop()['state'] == 'held'
+    assert control.follower.bus.sync_read('Goal_Position')[joint] == edge
+
+
+@pytest.mark.parametrize('leader', [True, False])
+@pytest.mark.parametrize('joint,edge,invalid', [
+    ('elbow_flex', 886, 874), ('elbow_flex', 3080, 3092),
+    ('gripper', 1935, 1933), ('gripper', 1935, 1925),  # both exceed the URDF limit
+])
+def test_teleop_endpoint_rejects_larger_or_urdf_excursions(endpoint_pair, leader, joint, edge, invalid):
+    control, source, measured = endpoint_pair
+    source[joint] = measured[joint] = edge
+    (source if leader else measured)[joint] = invalid
+    assert control.preview(control.feedback()[2])['action'] == 'blocked'
+    assert not any(control.follower.bus.sync_read('Torque_Enable').values())
+
+
+def test_teleop_keeps_leader_angle_within_follower_reach(endpoint_pair):
+    control, source, measured = endpoint_pair
+    source['wrist_flex'] = 3063
+    measured['wrist_flex'] = 3060
+    control.start(command_id='follow')
+    assert control.tick()['sdk_goal_raw'][4] == 3063
+
+
+def test_teleop_endpoint_while_following_returns_inward(endpoint_pair):
+    control, source, measured = endpoint_pair
+    source['elbow_flex'] = measured['elbow_flex'] = 3080
+    control.start(command_id='start')
+    measured['elbow_flex'] = 3083
+    source['elbow_flex'] = 3074
+    row = control.tick()
+    assert control.active and row['command_sent'] and row['sdk_goal_raw'][3] == 3074
+    assert control.follower.last_raw['elbow_flex'] == 3083
+    measured['elbow_flex'] = 3074
+    assert control.stop()['state'] == 'held'
+
+
+def test_teleop_stop_does_not_move_to_a_different_endpoint(endpoint_pair):
+    control, source, measured = endpoint_pair
+    source['elbow_flex'] = measured['elbow_flex'] = 3074
+    control.start(command_id='start')
+    measured['elbow_flex'] = 3083
+    assert control.stop()['state'] == 'released'
+    assert control.follower.bus.sync_read('Goal_Position')['elbow_flex'] == 3074
+
 
 def test_initial_feedback_outside_command_range_stays_observation(tmp_path,monkeypatch):
     c,l,f,lt,ft,_=supervised_session_controller(tmp_path)

@@ -54,6 +54,53 @@ def test_only_single_approved_gripper_register_is_written(tmp_path):
     assert [x for x in t if isinstance(x,tuple) and x[0]=='write_one']==[('write_one','Goal_Position','gripper',raw+1)]
     assert 'disable'not in t and 'configure'not in t and 'send'not in t
 
+@pytest.mark.parametrize('settles', [True, False])
+def test_gripper_one_count_disagreement_gets_one_read_only_recheck(tmp_path, settles):
+    f, sdk, trace, raw = follower(tmp_path)
+    target = f.precision_mapper.raw_to_observation(dict(sdk.bus.present, gripper=raw+1))['gripper']
+    limits = {n:e['limits'] for n,e in f.profile['joints'].items()}
+    read = sdk.bus.read
+    goals = []
+    def sample(register, *args, **kwargs):
+        if register == 'Goal_Position':
+            goals.append(raw if settles and goals else raw-1)
+            return goals[-1]
+        return read(register, *args, **kwargs)
+    sdk.bus.read = sample
+    try:
+        if settles:
+            result = devices.gripper_proposal(f, target, model_bounds=limits, max_delta_raw=1)
+            assert result['feedback_reads'] == 2 and result['hold_goal_raw'] == result['current_raw'] == raw
+        else:
+            with pytest.raises(devices.DeviceError, match=f'목표 RAW {raw-1}, 실측 RAW {raw}'):
+                devices.gripper_proposal(f, target, model_bounds=limits, max_delta_raw=1)
+        assert len(goals) == 2 and not any(isinstance(item, tuple) and item[0]=='write_one' for item in trace)
+    finally:
+        f.close()
+
+
+def test_gripper_changed_hold_requires_another_proposal_and_approval(tmp_path):
+    f, sdk, trace, raw = follower(tmp_path)
+    target = f.precision_mapper.raw_to_observation(dict(sdk.bus.present, gripper=raw+2))['gripper']
+    limits = {n:e['limits'] for n,e in f.profile['joints'].items()}
+    try:
+        first = devices.gripper_proposal(f, target, model_bounds=limits, max_delta_raw=2)
+        sdk.bus.present['gripper'] = sdk.bus.goal['gripper'] = raw+1
+        with pytest.raises(devices.GripperPoseChanged, match='승인 폐기'):
+            devices.send_gripper_once(f, first, approved=True)
+        current = devices.gripper_proposal(f, target, model_bounds=limits, max_delta_raw=2)
+        assert current['raw_delta'] == 1 and current['target_raw'] == first['target_raw']
+        with pytest.raises(devices.DeviceError, match='identity'):
+            devices.send_gripper_once(f, first, approved=True)
+        assert not any(isinstance(item, tuple) and item[0]=='write_one' for item in trace)
+        devices.send_gripper_once(f, current, approved=True)
+        with pytest.raises(devices.DeviceError):
+            devices.send_gripper_once(f, current, approved=True)
+        assert [x for x in trace if isinstance(x,tuple) and x[0]=='write_one']==[('write_one','Goal_Position','gripper',raw+2)]
+    finally:
+        f.close()
+
+
 def test_unapproved_large_or_stale_motion_is_blocked(tmp_path):
     f,_,t,_=follower(tmp_path);limits={n:e['limits']for n,e in f.profile['joints'].items()}
     with pytest.raises(devices.DeviceError):devices.gripper_proposal(f,100.,model_bounds=limits,max_delta_raw=1)
@@ -69,14 +116,14 @@ def test_actual_sdk_needs_explicit_command_phase_binding(tmp_path):
         devices.gripper_proposal(f,0.,model_bounds={n:e['limits']for n,e in f.profile['joints'].items()},max_delta_raw=1)
     f.close()
 
-@pytest.mark.parametrize('cancel_position',[None,'first','last','duplicate','send_timeout','resolved','conflict','changed'])
+@pytest.mark.parametrize('cancel_position',[None,'first','last','duplicate','send_timeout','resolved','conflict','changed','new_pose'])
 def test_worker_waits_for_exact_proposal_and_supervised_one_shot_approval(tmp_path,monkeypatch,cancel_position):
     from types import SimpleNamespace as NS
     from robot_learning_workbench.robot import live,configuration
     from robot_learning_workbench import recipe
     f,sdk,trace,raw=follower(tmp_path)
     entry=f.profile['joints']['gripper'];target=(raw+1-entry['anchor_raw'])*entry['rad_per_count']+entry['reference_angle_rad']
-    proposal=[]
+    proposal=[]; rejected=[]
     monkeypatch.setattr(live,'open_inputs',lambda _: (f,{}))
     monkeypatch.setattr(configuration,'bind_gripper_command',lambda *a: {'motion_approved':False})
     monkeypatch.setattr(recipe,'verify_prepared_inputs',lambda _:None)
@@ -89,6 +136,8 @@ def test_worker_waits_for_exact_proposal_and_supervised_one_shot_approval(tmp_pa
         p.resolved_inputs = {'device_command_calibration': {'value': 'prepared_command'}}
         if cancel_position == 'resolved':
             p.input_documents['device_profile'].clear()
+    if cancel_position == 'new_pose':
+        p.effective_settings['execution']['max_gripper_delta_raw'] = 2
     if cancel_position == 'changed':
         def recheck(_):
             if proposal:
@@ -96,10 +145,21 @@ def test_worker_waits_for_exact_proposal_and_supervised_one_shot_approval(tmp_pa
         monkeypatch.setattr(recipe, 'verify_prepared_inputs', recheck)
     def events(event):
         if 'gripper_proposal'in event.get('payload',{}).get('progress',{}):proposal.append(event['payload']['progress']['gripper_proposal'])
+        if event['kind']=='command_ack' and event['payload']['status']=='rejected':
+            rejected.append(event['payload']['command_id'])
     def commands():
         if not proposal:return ()
         from robot_learning_workbench.robot.calibration import fingerprint
         approve={'kind':'gripper_approve','command_id':'approved','payload':{'proposal_sha256':fingerprint(proposal[0]),'target_raw':proposal[0]['target_raw'],'supervised':True,'clear':True,'stop_ready':True}}
+        if cancel_position == 'new_pose':
+            if len(proposal) == 1:
+                sdk.bus.goal['gripper'] = sdk.bus.present['gripper'] = raw-1
+                return (approve, dict(approve, command_id='stale'))
+            assert rejected == ['approved', 'stale']
+            assert not any(isinstance(row, tuple) and row[0]=='write_one' for row in trace)
+            assert proposal[1]['raw_delta'] == 2 and proposal[1]['current_raw'] == raw-1
+            approve['payload']['proposal_sha256'] = fingerprint(proposal[1])
+            return (dict(approve, command_id='fresh'),)
         cancel={'kind':'cancel','command_id':'cancel'}
         return (cancel,approve)if cancel_position=='first'else(approve,cancel)if cancel_position=='last'else(approve,{**approve,'command_id':'second'})if cancel_position=='duplicate'else(approve,)
     if cancel_position in ('conflict', 'changed'):
@@ -117,7 +177,8 @@ def test_worker_waits_for_exact_proposal_and_supervised_one_shot_approval(tmp_pa
         assert report['command_sent']=='unknown' and report['effect']=='unknown' and report['status']=='FAILED'
         return
     result=live.run(p,events=events,commands=commands)
-    assert result.status==('cancelled'if cancel_position in ('first','last')else'completed') and len(proposal)==1
+    assert result.status==('cancelled'if cancel_position in ('first','last')else'completed')
+    assert len(proposal) == (2 if cancel_position == 'new_pose' else 1)
     assert len([r for r in trace if isinstance(r,tuple)and r[0]=='write_one'])==(0 if cancel_position in ('first','last')else 1)
 
 @pytest.mark.parametrize('hazard',['goal_changed','stopped','expired','packet_changed','stopped_during_read'])
@@ -138,9 +199,10 @@ def test_approval_is_invalidated_before_any_goal_write(tmp_path,hazard):
     f.close()
     assert not any(isinstance(x,tuple)and x[0]=='write_one'for x in trace)
 
-@pytest.mark.parametrize(('corrected', 'stale'), [(False, False), (True, False), (False, True)],
-                         ids=['without-profile', 'with-b10', 'stale-synchronized-pair'])
-def test_policy_gripper_path_uses_only_the_official_gripper_output(tmp_path,monkeypatch,corrected,stale):
+@pytest.mark.parametrize('profile', ['without-profile', 'disabled', 'forward-only', 'identity', 'with-b10', 'stale-synchronized-pair'])
+def test_policy_gripper_path_uses_only_the_official_gripper_output(tmp_path,monkeypatch,profile):
+    stale = profile == 'stale-synchronized-pair'
+    corrected = profile == 'with-b10'
     from types import SimpleNamespace as NS
     from robot_learning_workbench.robot import live,configuration
     from robot_learning_workbench import recipe
@@ -186,8 +248,8 @@ def test_policy_gripper_path_uses_only_the_official_gripper_output(tmp_path,monk
     monkeypatch.setattr(policy,'infer',lambda *a,**kw:np.array([[100.,100.,100.,100.,100.,target]]))
     from test_calibration_contract import CURRENT
     p=NS(stage='real_evaluation',engine='mujoco',scene=NS(scene={'robot':{'model_sha256':f.profile['urdf_sha256']}},files=[NS(path=CURRENT.name,sha256=f.profile['urdf_sha256'])],root=CURRENT.parent),input_documents={'device_profile':{'command_calibration_id':'explicit'}},resolved_inputs={},output_path=tmp_path/'policy',effective_settings={'execution':{'mode':'gripper_once','max_gripper_delta_raw':1}})
-    if corrected:
-        from real2sim_builder.files import sha, write
+    if profile != 'without-profile':
+        from real2sim_builder.files import read as read_record, sha, write
         from robot_learning_workbench.robot.calibration import EffectiveJointCalibration
         from robot_learning_workbench.robot.effective_profile import approve_device_profile
 
@@ -196,9 +258,13 @@ def test_policy_gripper_path_uses_only_the_official_gripper_output(tmp_path,monk
         config = tmp_path/'capture.yaml'
         write(config, {'inputs': {'calibration_profile':'precision.json','robot_model':str(CURRENT)}})
         source = tmp_path/'fit.json'
-        EffectiveJointCalibration(offset_rad=(.05,0.,0.,0.,0.), urdf_sha256=sha(CURRENT),
+        EffectiveJointCalibration(offset_rad=(.05 if corrected else 0.,0.,0.,0.,0.), urdf_sha256=sha(CURRENT),
                                   mapping_sha256=mapping['sha256']).save(source)
         approved = approve_device_profile(config, source, CURRENT, profile_name='B-10 fixture')
+        if profile != 'forward-only':
+            write(approved, dict(read_record(approved), inverse_approved=True), json_format=True)
+        if profile == 'disabled':
+            p.effective_settings['execution']['device_effective_enabled'] = False
         p.resolved_inputs['device_effective_calibration'] = {
             'path': str(approved), 'files': {approved.name: sha(approved)}, 'source': 'device'}
         p.scene.scene['robot']['asset_path'] = CURRENT.name
@@ -212,6 +278,12 @@ def test_policy_gripper_path_uses_only_the_official_gripper_output(tmp_path,monk
     def events(e):
         if 'gripper_proposal'in e.get('payload',{}).get('progress',{}):proposals.append(e['payload']['progress']['gripper_proposal'])
     def commands():return ({'kind':'gripper_approve','command_id':'one','payload':{'proposal_sha256':fingerprint(proposals[0]),'target_raw':proposals[0]['target_raw'],'supervised':True,'clear':True,'stop_ready':True}},)if proposals else ()
+    if profile in ('without-profile', 'disabled', 'forward-only'):
+        with pytest.raises(ValueError, match='P2'):
+            live.run(p, events=events, commands=commands)
+        assert not used_pixels and not proposals and not camera_requests
+        assert not any(isinstance(x,tuple) and x[0]=='write_one' for x in trace)
+        return
     if stale:
         import json
         with pytest.raises(TimeoutError, match='stale'):
@@ -225,7 +297,7 @@ def test_policy_gripper_path_uses_only_the_official_gripper_output(tmp_path,monk
     for pixels in used_pixels[0].values():
         np.testing.assert_array_equal(pixels, rectified)
     assert result.status=='completed' and len([x for x in trace if isinstance(x,tuple)and x[0]=='write_one'])==1
-    assert result.attempt_summary['joint_correction']['enabled'] is corrected
+    assert result.attempt_summary['joint_correction']['enabled'] is True
     delta = np.asarray(seen[0]) - result.attempt_summary['q_measured']
     np.testing.assert_allclose(delta, (.05 if corrected else 0.,0.,0.,0.,0.,0.), atol=1e-12)
     assert proposals[0]['requested_model_rad'] == target
@@ -305,6 +377,18 @@ def test_other_prepared_modes_and_missing_command_capability_keep_approval_block
     worker.send_command(handle,command)
     assert not _poll(handle,state,'real_evaluation',plan)
     assert worker.send_command(handle,command).status=='rejected'
+
+
+@pytest.mark.parametrize('declared,prepared,allowed',[(None,'pinned',True),('other','pinned',False),(None,42,False)])
+def test_gripper_ipc_requires_a_consistent_command_binding(tmp_path,declared,prepared,allowed):
+    handle,state=_ipc(tmp_path,'real_evaluation')
+    plan=NS(stage='real_evaluation',scene=NS(),input_documents={'device_profile':{'command_calibration_id':declared}},
+            resolved_inputs={'device_command_calibration':{'value':prepared}},
+            effective_settings={'execution':{'mode':'gripper_once','enable_motion':False,'max_gripper_delta_raw':1}})
+    command={'command_id':'approve','kind':'gripper_approve','payload':dict(proposal_sha256='0'*64,target_raw=1,
+              supervised=True,clear=True,stop_ready=True)}
+    worker.send_command(handle,command)
+    assert bool(_poll(handle,state,'real_evaluation',plan)) is allowed
 
 
 # Live robot stage
@@ -2078,3 +2162,11 @@ def test_alternating_camera_and_feedback_skips_share_one_control_deadline(monkey
         session._skip('L08', error, now, 1, 3)
     assert stopped == [True]
     assert session.report['failure_diagnostic']['control_gap_ms'] > 200
+    assert session.report['failure_diagnostic']['stop_trigger'] == 'K21'
+    assert session.report['failure_diagnostic']['consecutive_skips'] == 1
+    now = 11.
+    session.last_goal_dispatch = 10.91
+    with pytest.raises(TimeoutError, match='consecutive_skips'):
+        session._skip('L06', error, now, 2, 2)
+    assert session.report['failure_diagnostic']['remaining_control_ms'] == pytest.approx(110.)
+    assert session.report['failure_diagnostic']['stage'] == 'L06'

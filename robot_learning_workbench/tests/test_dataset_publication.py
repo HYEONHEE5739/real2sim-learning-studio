@@ -854,6 +854,10 @@ def test_upload_needs_explicit_scope_parent_and_confirmation(tmp_path,monkeypatc
     with pytest.raises(ValueError):hub.upload(tmp_path,'owner/data','dataset',parent='a'*40,private=True,confirm=False)
     with pytest.raises(ValueError):hub.upload(tmp_path,'owner/data','dataset',parent='c'*40,private=True,confirm=True)
     assert not calls
+    with pytest.raises(ValueError, match='Approved artifact files changed'):
+        hub.upload(tmp_path, 'owner/data', 'dataset', parent='a'*40, private=True, confirm=True,
+                   expected_files={'meta/info.json': 'e'*64})
+    assert not calls
     result=hub.upload(tmp_path,'owner/data','dataset',parent='a'*40,private=True,confirm=True)
     assert result['commit']=='b'*40 and calls[0]['parent_commit']=='a'*40
     assert 'token' not in calls[0] and 'delete_patterns' not in calls[0]
@@ -881,6 +885,14 @@ def test_empty_remote_repository_is_explicitly_blocked_instead_of_typeerror(monk
     monkeypatch.setattr(hub,'api',lambda:SimpleNamespace(repo_info=lambda *a,**kw:SimpleNamespace(sha=None,private=True)))
     with pytest.raises(ValueError,match='initial')as error:hub.resolve('owner/empty','dataset','main')
     assert error.value.code=='HUB_EMPTY_REPOSITORY'
+    assert 'README' in str(error.value)
+    with pytest.raises(ValueError, match='existing parent'):
+        hub.upload(Path('unused'), 'owner/empty', 'dataset', parent=None, private=True, confirm=True)
+    def forbidden(*args, **kwargs):
+        raise PermissionError('private')
+    monkeypatch.setattr(hub, 'api', lambda: SimpleNamespace(repo_info=forbidden))
+    with pytest.raises(PermissionError):
+        hub.resolve('owner/empty', 'dataset', 'main')
 
 
 # Lerobot dataset
@@ -1470,6 +1482,8 @@ def test_proven_independent_episodes_allow_validation_even_with_equal_names_or_a
     assert result.status=='completed'and calls==[0]
     report=native.read_json(plan.output_path/'validation.json')
     assert report['lineage_status']=='verified'and report['train_val_episode_overlap']==0
+    assert report['contract_source'] == 'checkpoint'
+    assert str(lineage_data['train']) not in json.dumps(report)
     assert report['robot_control_approved']is False
 
 @pytest.mark.parametrize('external',[False,True])
@@ -2573,3 +2587,25 @@ def test_hub_download_and_audit_share_snapshot_blob_boundary(tmp_path, monkeypat
             hub.download(resolved)
         with pytest.raises(ValueError):
             l.audit_external_dataset(root)
+
+
+def test_merge_across_scene_revisions_requires_positive_execution_evidence(tmp_path):
+    def source(name, basis):
+        settings = labelled_execution(TASK)
+        settings['scene_identity'] = dict(settings['scene_identity'], revision=name)
+        settings['calibration']['review'] = name
+        if basis is not None:
+            settings['execution_basis_sha256'] = basis
+        with native.NativeRun(tmp_path / name, settings) as run:
+            segment = run.segment('one')
+            segment.write_episode(episode(4), episode_id='demo')
+            segment.commit()
+        return native.load_catalog(run.root)
+    a, b = source('a', 'c'*64), source('b', 'c'*64)
+    out = l.merge([a, b], tmp_path/'merged')
+    assert l.control_contract(out)['execution_basis_sha256'] == 'c'*64
+    assert len(native.load_catalog(out).episodes) == 2
+    for other in [source('different', 'd'*64), source('missing', None)]:
+        with pytest.raises(native.DataError, match='execution_basis_sha256'):
+            l.merge([a, other], tmp_path/'invalid')
+        assert not (tmp_path/'invalid').exists()

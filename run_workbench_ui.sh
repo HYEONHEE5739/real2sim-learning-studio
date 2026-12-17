@@ -21,9 +21,8 @@ if [[ ! -f "$backend_python" || ! -x "$backend_python" ]]; then
 fi
 isaaclab_source=
 if [[ -n ${ISAACLAB_ROOT:-} ]]; then
-    isaaclab_source=$ISAACLAB_ROOT/source/isaaclab
-    if [[ ! -d "$isaaclab_source" ]]; then
-        printf 'ISAACLAB_ROOT/source/isaaclab does not exist: %s\n' "$isaaclab_source" >&2; exit 2
+    if [[ -d "$ISAACLAB_ROOT/source/isaaclab" ]]; then
+        isaaclab_source=$ISAACLAB_ROOT/source/isaaclab
     fi
 elif [[ -d "$HOME/IsaacLab/source/isaaclab" ]]; then
     isaaclab_source=$HOME/IsaacLab/source/isaaclab

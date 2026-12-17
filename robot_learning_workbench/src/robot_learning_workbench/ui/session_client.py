@@ -122,9 +122,11 @@ class SessionClient(QObject):
                     label = '이동 완료 · Teleop 시작' if state == 'ALIGNING' else 'Teleop 시작'
             else:
                 label = '연결됨'
-        if button.isDown() and button.text() != label:
+        if button.isDown() and (button.text() != label or button.property('teleopRequest') != token):
             button.setDown(False)  # a release cannot approve a different action
+        button.setProperty('teleopRequest', token)
         button.setText(label)
+        button.setToolTip(offer.get('reason') or offer.get('notice') or progress.get('teleoperation_reason') or '')
         button.setEnabled(enabled)
 
     def teleop_click(self, button, progress):

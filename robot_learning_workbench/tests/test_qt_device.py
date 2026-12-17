@@ -497,7 +497,7 @@ c=w.sessions['capture'];r=w.sessions['real_sim'];p=w.sessions['precision']
 assert hasattr(c,'snapshot_table')and hasattr(c,'client')
 assert set(r.previews)=={'side','wrist','sim_side','sim_wrist'}
 assert not c.connect_button.isEnabled()and not hasattr(c,'start_teleop_button')and not hasattr(r,'start_teleop_button')
-assert p.tabs.count()==2 and p.tabs.tabText(0)=='관절 보정' and p.tabs.tabText(1)=='Sim / Real 오차 보정'
+assert not hasattr(p,'correction') and not hasattr(p,'tabs') and p.scroll.widget()
 assert len(p.zero)==6 and not any(b.isEnabled() for b in p.zero.values()) and not p.finish.isEnabled()
 for page in (w.workflows['real_evaluation'],):
     assert not any(b.isEnabled() and any(word in b.text()for word in ('힘 풀기','Home','Start Teleop','Torque Enable'))for b in page.findChildren(QPushButton))
@@ -541,7 +541,7 @@ def update(identity,active=None):
  p.update_progress({'calibration_prompt':dict(id=identity,role='leader',step='measure',
                    active=active,rows=rows,text='test')})
 update('a')
-assert not p.tabs.isTabEnabled(1) and not p.select_all.isEnabled()
+assert p.active() and not p.select_all.isEnabled()
 p.zero['wrist_flex'].click()
 assert sent[-1][0]=='calibration_response' and sent[-1][1]['prompt_id']=='a'
 assert json.loads(sent[-1][1]['response'])=={'action':'zero','joint':'wrist_flex'}
@@ -566,7 +566,7 @@ p.save['gripper'].click()
 assert json.loads(sent[-1][1]['response'])==dict(action='save',joint='gripper')
 p.client.running=False
 p.ended('cancelled')
-assert p.tabs.isTabEnabled(1) and len(calls)==1
+assert not p.active() and len(calls)==1
 p.close()
 ''',tmp_path)
 
@@ -585,13 +585,10 @@ p=PrecisionPage(sys.executable,Path(sys.argv[1])/'modules',Path(sys.argv[1]))
 assert 'r003' in p.axis_version.text() and 'so101-' in p.axis_version.text()
 assert len(p.baseline)==6 and p.checks['gripper'].isEnabled()
 assert p.values['gripper']['zero'].text()=='2047' and '°' in p.values['gripper']['max'].text()
-active=p.correction.active
 existing=p.configuration.currentIndex()
-p.correction.active=lambda:True
 p.configuration.setCurrentIndex(-1)
 assert not p.baseline and not p.fresh.isEnabled()
 assert p.configuration.isEnabled() and p.role.isEnabled()
-p.correction.active=active
 p.configuration.setCurrentIndex(existing)
 assert p.fresh.isEnabled() and len(p.baseline)==6
 calls=[]
@@ -599,7 +596,7 @@ p.client.connect_session=lambda path:calls.append(path)
 QMessageBox.warning=lambda *a:QMessageBox.StandardButton.Yes
 QMessageBox.question=lambda *a:QMessageBox.StandardButton.Ok
 p.select_all.click()
-assert not p.selected and not p.fresh.isEnabled()
+assert not p.selected and not p.fresh.isEnabled() and '선택하세요' in p.summary.text()
 p.checks['elbow_flex'].click()
 p.row_headers['wrist_roll'].click()
 assert p.selected=={'elbow_flex'} and p.detail_joint=='wrist_roll'
@@ -704,8 +701,8 @@ for name,(lo,hi) in zip(JOINTS,limits):
  label = p.urdf_labels[name]
  assert label.isVisible() and f'{lo}°' in label.text() and f'{hi}°' in label.text()
  assert label.width() >= label.sizeHint().width()
-assert not p.tabs.widget(0).horizontalScrollBar().maximum()
-assert not p.tabs.widget(0).verticalScrollBar().maximum()
+assert not p.scroll.horizontalScrollBar().maximum()
+assert not p.scroll.verticalScrollBar().maximum()
 p.client.running = False
 p.configuration.setCurrentIndex(-1)
 assert all('°' not in label.text() for label in p.urdf_labels.values())
@@ -754,7 +751,7 @@ for i,raw in enumerate(samples):
  for width,height in ((1320,900),(1920,1080)):
   w.resize(width,height)
   app.processEvents()
-  scroll=p.tabs.widget(0)
+  scroll=p.scroll
   assert not scroll.horizontalScrollBar().maximum() and not scroll.verticalScrollBar().maximum()
   for button in [*p.zero.values(),*p.save.values(),p.finish]:
    assert button.isVisible() and button.width()>=button.sizeHint().width()

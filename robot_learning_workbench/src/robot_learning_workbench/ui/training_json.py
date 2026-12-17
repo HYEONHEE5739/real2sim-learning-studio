@@ -60,6 +60,8 @@ class TrainingJsonDialog(QDialog):
             script=self.page.editor.data();base=self.page.settings.base();inputs=script.get('inputs',{})
             dataset=inputs.get('dataset');output=script.get('output',{}).get('directory');mode=script.get('execution',{}).get('mode')
             if not dataset or not output:raise ValueError('먼저 YAML에서 Dataset과 출력 위치를 지정하세요.')
+            if data['policy'].setdefault('push_to_hub', False) is not False:
+                raise ValueError('로컬 학습에는 policy.push_to_hub를 false로 설정하고 발행은 Hub에서 별도로 승인하세요.')
             data.setdefault('dataset',{})['root']=str((base/dataset).resolve());data['output_dir']=str((base/output).resolve());data['resume']=mode=='resume'
             if mode=='finetune':
                 from ..recipe import policy_model_path

@@ -929,6 +929,9 @@ def test_calibration_policy_review_is_read_only_and_isolates_bad_steps(tmp_path)
     assert [row['step'] for row in rows] == [10000, 20000, None, 40000]
     assert rows[2]['differences'] == ['checkpoint_integrity']
     assert rows[0]['real_status'] == 'contract_match' and rows[0]['processor_sha256'] == rows[3]['processor_sha256']
+    pending = policy.calibration_policy_review(tmp_path, **dict(current, scene_identity=None, calibration_sha256=None))
+    assert pending[0]['real_status'] == 'unresolved' and '대상 미확정' in pending[0]['summary']
+    assert pending[2]['differences'] == ['checkpoint_integrity']
     changed = policy.calibration_policy_review(tmp_path, **dict(current, scene_identity=None, calibration_sha256='f'*64))
     assert all(row['real_status'] == 'blocked' for row in changed)
     assert set(changed[3]['differences']) == {'scene_identity', 'calibration_sha256'}
@@ -1059,3 +1062,40 @@ def test_device_validation_and_evaluation_draft_defaults(monkeypatch, tmp_path):
     assert device_report('cpu', model, batch)['inputs'] == 'cpu'
     with pytest.raises(ValueError, match='불일치'):
         device_report('cuda:0', model, batch)
+
+
+def test_verified_execution_semantics_across_revisions_and_parent_chain():
+    from robot_learning_workbench.data.control_contract import contract_differences, execution_semantics
+
+    scene = dict(revision='r1', units='m_rad_s', robot={'model': 'so101'}, frames={'robot_base': [1, 2, 3]},
+                 cameras={'wrist': {'translation': [0, 0, 1]}, 'side': {'translation': [1, 1, 1]}})
+    roles = {'leader': {'sdk_sha256': '1'*64}, 'follower': {'sdk_sha256': '2'*64, 'profile_sha256': '3'*64}}
+    inputs = {'calibration_set': {'roles': roles},
+              'device_effective_calibration': {'path': '/mount/p2.json', 'files': {'p2.json': '4'*64}}}
+    plan = NS(scene=NS(scene=scene, calibration={'records': {}}, files=()), resolved_inputs=inputs)
+    basis = execution_semantics(plan)
+    assert basis and len(basis) == 64
+    scene['revision'] = 'r2'
+    roles['leader']['sdk_sha256'] = '5'*64
+    inputs['device_effective_calibration']['path'] = '/other/p2.json'
+    assert execution_semantics(plan) == basis
+    current = dict(_live_policy_contract(), execution_basis_sha256=basis)
+    previous = dict(current, scene_identity={'revision': 'r1', 'manifest_sha256': 'e'*64}, calibration_sha256='d'*64)
+    assert not contract_differences(current, previous)
+    assert policy.training_control_evidence(current, inherited=True, parent={'control_contract': previous})['verified']
+    target = {k: current[k] for k in ('scene_identity', 'calibration_sha256', 'robot_model_sha256', 'execution_basis_sha256')}
+    assert not policy._compare_control(previous, **target)[1]
+    for mapping, key, value in [(roles['follower'], 'sdk_sha256', '6'*64),
+                                (scene['cameras']['wrist'], 'translation', [1, 0, 1]),
+                                (inputs['device_effective_calibration']['files'], 'p2.json', '7'*64)]:
+        original, mapping[key] = mapping[key], value
+        changed = dict(current, execution_basis_sha256=execution_semantics(plan))
+        assert 'execution_basis_sha256' in contract_differences(current, changed)
+        assert not policy.training_control_evidence(changed, inherited=True, parent={'control_contract': current})['verified']
+        assert 'execution_basis_sha256' in policy._compare_control(changed, **target)[1]
+        assert not policy._compare_control(changed, **target, simulation=True)[1]
+        mapping[key] = original
+    assert contract_differences(current, dict(previous, control_hz=60)) == ['control_hz']
+    assert contract_differences(dict(current, execution_basis_sha256=''), dict(previous, execution_basis_sha256=''))
+    del roles['follower']
+    assert execution_semantics(plan) is None

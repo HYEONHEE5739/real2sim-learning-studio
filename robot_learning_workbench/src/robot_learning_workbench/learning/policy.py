@@ -228,6 +228,8 @@ def _policy_coordinates_match(contract):
 
 def training_control_evidence(contract, *, inherited, parent=None):
     """Preserve gaps across fine-tune and resume. This never grants motion approval."""
+    from ..data.control_contract import contract_differences
+
     reasons = [] if contract else ['dataset_contract']
     if contract and not _policy_coordinates_match(contract):
         reasons.append('coordinate_space')
@@ -238,8 +240,8 @@ def training_control_evidence(contract, *, inherited, parent=None):
         elif contract:
             if not _policy_coordinates_match(previous):
                 reasons.append('parent.coordinate_space')
-            reasons.extend('parent.'+name for name in contract
-                           if name != 'coordinate_space' and previous.get(name) != contract[name])
+            reasons.extend('parent.' + name for name in contract_differences(contract, previous)
+                           if name != 'coordinate_space')
     return dict(verified=not reasons, reasons=reasons,
                 parent_contract_sha256=digest(previous) if previous else None,
                 parent_calibration_sha256=(previous or {}).get('calibration_sha256'))
@@ -255,6 +257,23 @@ def verified_parent_record(path, lineage):
     if digest(record) != lineage['input_checkpoint_sha256']:
         raise DataError('INPUT_CHANGED', 'checkpoint', 'Input checkpoint changed after lineage verification')
     return record
+
+
+def training_datasets(record):
+    """Pinned validation dependencies stay local to the checkpoint, outside public manifests."""
+    history = list(record.get('ancestor_datasets', ()))
+    if record.get('dataset_path') and record.get('dataset_identity'):
+        history.append({key: record[key] for key in ('dataset_path','dataset_identity')})
+    return history
+
+
+def dataset_history_known(record):
+    if 'dataset_history_complete' in record:
+        return record['dataset_history_complete'] is True
+    config = record.get('config') or {}
+    return bool(record.get('dataset_path') and record.get('dataset_identity')
+                and not (config.get('resume') or (config.get('policy') or {}).get('pretrained_path')
+                         or (record.get('training_lineage') or {}).get('input_checkpoint_sha256')))
 
 
 def seal_checkpoint(path: Path|str,*,dataset,config: dict,recipe_sha256: str,expected_dataset: dict|None=None,resolved_config: dict|None=None,lineage=None,parent_record=None) -> dict:
@@ -306,10 +325,13 @@ def seal_checkpoint(path: Path|str,*,dataset,config: dict,recipe_sha256: str,exp
     record['training_lineage'] = lineage
     if parent_record and digest(parent_record) != lineage.get('input_checkpoint_sha256'):
         raise DataError('INPUT_CHANGED', 'checkpoint', 'Parent checkpoint differs from verified training lineage')
+    inherited = bool(config.get('resume') or config['policy'].get('pretrained_path')
+                     or lineage.get('input_checkpoint_sha256'))
+    record['ancestor_datasets'] = [row for row in training_datasets(parent_record or {})
+                                   if row['dataset_identity'] != record['dataset_identity']]
+    record['dataset_history_complete'] = not inherited or dataset_history_known(parent_record or {})
     record['real_control_evidence'] = training_control_evidence(
-        record['control_contract'], inherited=bool(config.get('resume') or config['policy'].get('pretrained_path')
-                                                  or lineage.get('input_checkpoint_sha256')),
-        parent=parent_record)
+        record['control_contract'], inherited=inherited, parent=parent_record)
     if config.get('policy',{}).get('type')=='smolvla':
         from .smol_compat import identity
         record['smol_compatibility']=identity()
@@ -468,7 +490,7 @@ def inference_device(plan):
     return execution.get('inference_device', plan.input_documents.get('policy_config', {}).get('inference_device', 'cpu'))
 
 
-def _compare_control(contract, *, scene_identity, calibration_sha256, robot_model_sha256, simulation=False):
+def _compare_control(contract, *, scene_identity, calibration_sha256, robot_model_sha256, simulation=False, execution_basis_sha256=None):
     """Use identical IO checks for the calibration preview and execution."""
     from ..data.recording import policy_joint_contract
 
@@ -482,12 +504,14 @@ def _compare_control(contract, *, scene_identity, calibration_sha256, robot_mode
             and contract.get('cameras') == {'side': expected['cameras']['side']}):
         expected['cameras'] = {'side': expected['cameras']['side']}
     if contract and 'command_processing' in contract:expected['command_processing']={'position_target_policy':'saturation_inward_v1','training_target':'applied'}
-    comparison=expected
-    if simulation:
-        # A Policy can be evaluated in another environment with the same model
-        # coordinates and IO. Dataset Resume still pins the actual Scene/Policy.
-        comparison={k:v for k,v in expected.items()if k not in('scene_identity','calibration_sha256')}
-    differing=[k for k,v in comparison.items()if v is None or not contract or contract.get(k)!=v]
+    from ..data.control_contract import contract_differences
+    if execution_basis_sha256:
+        expected['execution_basis_sha256'] = execution_basis_sha256
+    differing = [key for key in contract_differences(expected, contract, simulation=simulation)
+                 if key != 'coordinate_space']
+    for key in ('scene_identity', 'calibration_sha256', 'robot_model_sha256'):
+        if expected[key] is None and (not simulation or key == 'robot_model_sha256') and key not in differing:
+            differing.append(key)
     if contract and not _policy_coordinates_match(contract):
         differing.append('coordinate_space')
     return expected, differing
@@ -515,7 +539,7 @@ def _policy_features_match(config, cameras):
     return shapes('input_features') == inputs and shapes('output_features') == {'action': (6,)}
 
 
-def calibration_policy_review(workspace, *, scene_identity, calibration_sha256, robot_model_sha256):
+def calibration_policy_review(workspace, *, scene_identity, calibration_sha256, robot_model_sha256, execution_basis_sha256=None):
     """Read closed local checkpoints, without inference, device access or execution approval."""
     rows = []
     policy_root = Path(workspace) / 'policy'
@@ -530,7 +554,7 @@ def calibration_policy_review(workspace, *, scene_identity, calibration_sha256, 
             contract = record.get('control_contract')
             expected, differences = _compare_control(
                 contract, scene_identity=scene_identity, calibration_sha256=calibration_sha256,
-                robot_model_sha256=robot_model_sha256)
+                robot_model_sha256=robot_model_sha256, execution_basis_sha256=execution_basis_sha256)
             differences.extend(real_control_blockers(record))
             config = read_json(root/'pretrained_model/config.json')
             if not _policy_features_match(config, expected['cameras']):
@@ -542,19 +566,22 @@ def calibration_policy_review(workspace, *, scene_identity, calibration_sha256, 
                                                     'pretrained_model/policy_postprocessor'))})
             # A new Scene cannot prove identical camera extrinsics from image shape alone.
             uncertain = []
-            if 'calibration_sha256' in differences:
+            if 'calibration_sha256' in differences or 'execution_basis_sha256' in differences:
                 uncertain.append('부호·영점·Sim / Real 오차 보정')
             if 'scene_identity' in differences:
                 uncertain.append('카메라 배치')
             status = '실물 보류 · ' + ', '.join(differences) if differences else '계약 일치 · 구동 승인 별도'
-            if uncertain:
+            unresolved = scene_identity is None and calibration_sha256 is None
+            if unresolved:
+                status = '대상 미확정 · Scene과 사용할 보정본을 선택하세요.'
+            elif uncertain:
                 status += ' · ' + ', '.join(uncertain) + ' 재검증 필요'
             io = '6축 rad · 명령 전 상태 → 절대 목표 · 30 Hz' if not set(differences).intersection(
                 ('joint_order', 'action', 'observation', 'control_hz', 'features', 'delta_action', 'coordinate_space')
             ) else '관절·제어 계약 확인 필요'
             rows.append(dict(path=str(root), step=record['step'], contract=contract,
                              processor_sha256=processors, differences=differences,
-                             real_status='blocked' if differences else 'contract_match',
+                             real_status='unresolved' if unresolved else 'blocked' if differences else 'contract_match',
                              summary=f'{label} · {record["step"]:,} step · {io} · 처리기 {processors[:12]} · {status}'))
         except (ValueError, OSError, TypeError, KeyError, AttributeError, RuntimeError) as error:
             rows.append(dict(path=str(root), step=None, contract=None, processor_sha256=None,
@@ -567,6 +594,7 @@ def policy_inputs(plan,urdf_sha256):
     """Offline/Sim can use a declaration. Live Real needs a matching sealed training contract."""
     from ..recipe import _plain
 
+    from ..data.control_contract import execution_semantics
     policy,pre,post,record=load_policy(plan.resolved_inputs['policy']['path'],device=inference_device(plan))
     if (hasattr(policy.config,'tokenizer_max_length') or hasattr(policy.config,'vlm_model_name') or hasattr(policy.config,'tokenizer_assets_repo')) and not plan.effective_settings['execution'].get('task_instruction'):raise DataError('POLICY_INCOMPATIBLE','task_instruction','Language-conditioned Policy needs explicit instruction')
     declared = _plain(plan.input_documents.get('policy_contract'))
@@ -576,7 +604,8 @@ def policy_inputs(plan,urdf_sha256):
     contract = saved if saved is not None else declared
     expected, differing = _compare_control(
         contract, scene_identity=_plain(plan.scene_identity), calibration_sha256=digest(_plain(plan.scene.calibration)),
-        robot_model_sha256=urdf_sha256, simulation=plan.stage == 'simulation_evaluation')
+        robot_model_sha256=urdf_sha256, simulation=plan.stage == 'simulation_evaluation',
+        execution_basis_sha256=execution_semantics(plan))
     if plan.stage == 'real_evaluation' and plan.effective_settings['execution'].get('mode') not in ('offline', 'fake_all'):
         blockers = real_control_blockers(record)
         if blockers:
@@ -584,8 +613,10 @@ def policy_inputs(plan,urdf_sha256):
                             ' · 관절 순서, 단위와 명령 시점이 검증된 학습 기록이 필요합니다. 실물 적용을 보류합니다.')
     if differing:
         detail = ''
+        if 'execution_basis_sha256' in differing:
+            detail = ' · Follower 보정, P2 또는 카메라의 동등성 근거가 없습니다. 학습에 사용한 장치와 보정본을 확인하세요.'
         if 'scene_identity' in differing:
-            detail = f" · 정책 Scene {(contract or {}).get('scene_identity')} · 선택 Scene {expected['scene_identity']} · Sim / Real 오차 보정과 카메라 동등성을 확인할 수 없습니다"
+            detail += f" · 정책 Scene {(contract or {}).get('scene_identity')} · 선택 Scene {expected['scene_identity']} · Sim / Real 오차 보정과 카메라 동등성을 확인할 수 없습니다"
         raise DataError('POLICY_INCOMPATIBLE','policy','Policy/live input contracts differ in: '+', '.join(differing)+'. Select a matching Scene/Policy. Action units are never inferred.' + detail)
     if any(getattr(policy.config,k,False) for k in ('adapt_to_pi_aloha','use_delta_joint_actions_aloha')):raise DataError('POLICY_INCOMPATIBLE','policy.action','Absolute model-radian targets required; Aloha/delta remapping is incompatible')
     if not _policy_features_match(policy.config, expected['cameras']):

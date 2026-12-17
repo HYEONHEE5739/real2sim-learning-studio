@@ -49,7 +49,8 @@ class RenderProcess:
         expected_settings=plan.resolved_inputs['engine_config']['files'][settings.name]
         if file_sha256(settings)!=expected_settings:raise ValueError('Prepared engine settings changed before render startup')
         identity=dict(scene=dict(plan.scene_identity),settings_sha256=expected_settings,mapping_sha256=mapping['sha256'],engine=plan.engine)
-        config = dict(scene=str(scene),settings=str(settings),mapping=mapping,identity=identity,engine=plan.engine)
+        config = dict(scene=str(scene),settings=str(settings),mapping=mapping,identity=identity,engine=plan.engine,
+                      explicit='calibration_configuration' in plan.resolved_inputs)
         mode = plan.effective_settings['execution'].get('sync_mode')
         if mode:
             profile = plan.resolved_inputs['effective_calibration']
@@ -93,6 +94,8 @@ class RenderProcess:
         if now-self.last_request<interval_ns:return
         self.number+=1;self.last_request=now;write_preview(self.root/'latest.json',{'id':'live_'+str(self.number),'q':list(q),'requested_ns':now,
             'correction_enabled':getattr(self,'correction_enabled',False)})
+
+        return 'live_'+str(self.number)
 
     def set_correction(self, enabled):
         if not (self.ready or {}).get('joint_correction', {}).get('available'):
@@ -153,6 +156,7 @@ class RenderProcess:
         if self.process.poll()is not None:raise ValueError('Scene render child exited: '+str(self.process.returncode))
         live=self._read('live-result.json',previous_id=self.last_live['id']if self.last_live is not None else None)
         if live is not None and (self.last_live is None or live['id']!=self.last_live['id']):
+            self.last_live_images = live['images']
             self.last_live={k:v for k,v in live.items()if k!='images'}
             from ..data import video
             if video._preview_sink is not None:

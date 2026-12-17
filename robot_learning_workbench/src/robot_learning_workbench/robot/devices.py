@@ -53,6 +53,29 @@ def describe_motor_margin(name, detail):
             f"margin={detail['margin_raw']:+d} counts")
 
 
+def teleop_endpoint(device, name, detail, model_bounds, *, measured=None):
+    """Nearest taught endpoint for a small Teleop observation overrun, else None."""
+    entry = device.precision_mapper.profile['joints'][name]
+    raw = detail['raw']
+    if (entry.get('reference_mode') != 'encoder_zero' or detail['margin_raw'] >= 0
+            or not 0 <= raw < entry['motor']['resolution']):
+        return None
+    endpoint = detail['range_min'] if raw < detail['range_min'] else detail['range_max']
+    tolerance = math.radians(1.0)
+    if abs((raw - endpoint) * entry['rad_per_count']) > tolerance:
+        return None
+    angle = joint_angle(entry, raw, observation=True)
+    edge = joint_angle(entry, endpoint, observation=True)
+    low, high = model_bounds[name]
+    if (not low <= angle <= high or not low <= edge <= high
+            or not entry['limits'][0] <= angle <= entry['limits'][1]
+            or not entry['limits'][0] <= edge <= entry['limits'][1]
+            or not abs(angle - edge) <= tolerance
+            or (measured is not None and not math.isclose(angle, measured, rel_tol=0., abs_tol=1e-9))):
+        return None
+    return endpoint
+
+
 def _file_stamp(path):
     info = path.stat()
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
@@ -337,7 +360,7 @@ class Follower:
             self._torque_enabled_by_session.difference_update(owned)
         return owned
 
-    def stop(self):
+    def stop(self, *, teleop_bounds=None):
         """End goal authority and attempt a verified hold for supervised motion."""
         self._sending=False; self._last_goal_ns=None
         self._gripper_proposal=None
@@ -360,10 +383,26 @@ class Follower:
                 mode = self.bus.sync_read('Operating_Mode', normalize=False)
                 present = self.bus.sync_read('Present_Position', normalize=False)
                 goal = {n: present[n] for n in JOINTS if n in powered}
+                existing = None
                 for name, raw in goal.items():
                     detail = motor_margin(self.bus.calibration[name], raw)
                     if detail['margin_raw'] < 0:
+                        # A stop must never request a new return-to-limit movement.
+                        endpoint = (teleop_endpoint(self, name, detail, teleop_bounds)
+                                    if teleop_bounds is not None else None)
+                        if endpoint is not None:
+                            if existing is None:
+                                existing = self.bus.sync_read('Goal_Position', normalize=False)
+                            if existing.get(name) == endpoint:
+                                goal[name] = endpoint
+                                continue
                         invalid[name] = detail
+                    elif teleop_bounds is not None:
+                        entry = self.precision_mapper.profile['joints'][name]
+                        angle = joint_angle(entry, raw, observation=True)
+                        low, high = teleop_bounds[name]
+                        if not (low <= angle <= high and entry['limits'][0] <= angle <= entry['limits'][1]):
+                            raise ValueError(f'{name}: stop hold outside URDF limits')
                 if invalid:
                     raise ValueError('Invalid raw Follower feedback at stop · ' + ', '.join(
                         describe_motor_margin(name, detail) for name, detail in invalid.items()))
@@ -496,23 +535,38 @@ class Leader(Follower):
     def send(self,target): raise DeviceError('send','Leader has no follower goal API',effect='not_applied')
 
 
+class GripperPoseChanged(DeviceError):
+    """Only a pre-write pose change can prompt a new one-shot proposal."""
+
+
 def gripper_proposal(follower: Follower, requested_rad: float, *, model_bounds: dict, max_delta_raw: int) -> dict:
     """Calculate a single-motor command; explicit displacement budget has no default."""
     from .control import checked_target
     import numpy as np
+    follower._gripper_proposal = None
     if any(c.__module__.startswith('lerobot.')for c in type(follower.bus).__mro__) and not getattr(follower,'_command_binding_verified',False):
         raise DeviceError('gripper_preflight','Explicit command Calibration binding required; observation mapping alone cannot authorize motion',effect='not_applied')
     if not follower.read_only or follower.role!='follower' or not follower._connected or getattr(follower,'_gripper_consumed',False):
         raise DeviceError('gripper_preflight','Connected observation-only Follower required; one shot per connection',effect='not_applied')
     if type(max_delta_raw)is not int or max_delta_raw<=0 or isinstance(requested_rad,bool) or not math.isfinite(requested_rad):
         raise DeviceError('gripper_preflight','Explicit finite target and positive integer displacement budget required',effect='not_applied')
-    follower._check_identity(hardware=True)
-    measured,interval=follower.read();bus=follower.bus;current=follower.last_raw['gripper']
-    if time.monotonic_ns()-interval['end']['monotonic_ns']>200_000_000 or interval['end']['monotonic_ns']-interval['start']['monotonic_ns']>200_000_000:raise DeviceError('gripper_preflight','Stale or slow feedback',effect='not_applied')
-    if bus.motors['gripper'].id!=6 or bus.read('Operating_Mode','gripper',normalize=False)!=0 or bus.read('Torque_Enable','gripper',normalize=False)!=1:
-        raise DeviceError('gripper_preflight','Expected motor6 in existing position mode with torque already on; no automatic torque change',effect='not_applied')
-    if bus.read('Goal_Position','gripper',normalize=False)!=current:
-        raise DeviceError('gripper_preflight','Existing gripper goal differs from feedback; motion state unclear',effect='not_applied')
+    bus = follower.bus
+    for attempt in range(2):
+        follower._check_identity(hardware=True)
+        measured, interval = follower.read()
+        current = follower.last_raw['gripper']
+        if bus.motors['gripper'].id!=6 or bus.read('Operating_Mode','gripper',normalize=False)!=0 or bus.read('Torque_Enable','gripper',normalize=False)!=1:
+            raise DeviceError('gripper_preflight','Expected motor6 in existing position mode with torque already on; no automatic torque change',effect='not_applied')
+        goal = bus.read('Goal_Position','gripper',normalize=False)
+        start, end = interval['start']['monotonic_ns'], interval['end']['monotonic_ns']
+        if not start <= end <= time.monotonic_ns() <= start + 200_000_000:
+            raise DeviceError('gripper_preflight','Stale or slow feedback',effect='not_applied')
+        if goal == current:
+            break
+        if attempt or abs(goal - current) != 1:
+            raise DeviceError('gripper_preflight', f'Existing gripper goal differs from feedback; motion state unclear '
+                              f'· 목표 RAW {goal}, 실측 RAW {current} · 정지 확인 후 다시 시도하세요.', effect='not_applied')
+        time.sleep(.02)
     # Only the gripper inverse is needed: arm feedback is never an arm goal.
     mapper = follower.precision_mapper
     if 'gripper' not in mapper.profile['joints']:
@@ -535,7 +589,8 @@ def gripper_proposal(follower: Follower, requested_rad: float, *, model_bounds: 
         raise DeviceError('gripper_preflight','Target exceeds the explicitly approved single-step displacement or has no displacement',effect='not_applied')
     proposal=dict(identity=copy.deepcopy(follower.identity),mapping_sha256=follower._mapping_hash,motor_id=6,joint='gripper',
         current_raw=current,target_raw=raw,raw_delta=delta,max_delta_raw=max_delta_raw,requested_model_rad=requested_rad,
-        applied_model_rad=actual,saturation=diagnostic,created_ns=time.monotonic_ns(),command_sent=False)
+        applied_model_rad=actual,saturation=diagnostic,created_ns=time.monotonic_ns(),command_sent=False,
+        hold_goal_raw=goal, feedback_reads=attempt+1)
     follower._gripper_proposal=fingerprint(proposal)
     return proposal
 
@@ -554,16 +609,51 @@ def send_gripper_once(follower: Follower, proposal: dict, *, approved: bool=Fals
         raise DeviceError('gripper_send','Proposal expired; new read and approval required',effect='not_applied')
     follower._gripper_consumed=True
     check_start=time.monotonic_ns();follower._check_identity(hardware=True);bus=follower.bus
-    if bus.read('Present_Position','gripper',normalize=False)!=proposal['current_raw'] or bus.read('Goal_Position','gripper',normalize=False)!=proposal['current_raw'] or bus.read('Torque_Enable','gripper',normalize=False)!=1 or bus.read('Operating_Mode','gripper',normalize=False)!=0:
+    present = bus.read('Present_Position','gripper',normalize=False)
+    goal = bus.read('Goal_Position','gripper',normalize=False)
+    if bus.read('Torque_Enable','gripper',normalize=False)!=1 or bus.read('Operating_Mode','gripper',normalize=False)!=0:
         raise DeviceError('gripper_send','Feedback/torque/mode changed; authorization invalid',effect='not_applied')
     if time.monotonic_ns()-check_start>200_000_000:raise DeviceError('gripper_send','Pre-send reads exceeded 200ms; authorization consumed without sending',effect='not_applied')
     if fingerprint(proposal)!=getattr(follower,'_gripper_proposal',None):raise DeviceError('gripper_send','Stop invalidated authorization during pre-send reads',effect='not_applied')
+    if present != proposal['current_raw'] or goal != present:
+        follower._gripper_proposal = None
+        follower._gripper_consumed = False  # no write attempted, old proposal invalidated
+        raise GripperPoseChanged('gripper_send', f"승인 당시 RAW {proposal['current_raw']} → 실측 RAW {present}, "
+                                 f"목표 RAW {goal} · 기존 승인 폐기", effect='not_applied')
     try:
         start=stamp();bus.write('Goal_Position','gripper',proposal['target_raw'],normalize=False,num_retry=0);end=stamp()
         feedback=bus.read('Present_Position','gripper',normalize=False)
         return dict(sent_joint='gripper',motor_id=6,command_count=1,start=start,end=end,feedback_raw=feedback,
                     target_raw=proposal['target_raw'],reached=feedback==proposal['target_raw'],arm_commands=0,torque_commands=0)
     except BaseException as error:raise DeviceError('gripper_send',str(error),effect='unknown')from error
+
+
+def wait_for_cameras(cameras, *, cancelled, progress, timeout_s=6.):
+    """Wait only for the first valid images. Active control owns its own freshness deadlines."""
+    started = time.monotonic()
+    deadline = started + max(6., timeout_s)
+    previous = None
+    while True:
+        missing = []
+        for name, camera in cameras.items():
+            try:
+                if camera.nearest() is None:
+                    missing.append(name)
+            except DeviceError as error:
+                raise DeviceError('camera_read', f'{name}: {error} · 카메라를 확인하고 다시 연결하세요.',
+                                  effect='not_applied') from error
+        if not missing:
+            return True
+        if cancelled():
+            return False
+        names = ', '.join(missing)
+        if time.monotonic() >= deadline:
+            raise DeviceError('camera_read', f'{names} 첫 영상 대기 시간 초과 · 연결을 확인하고 재시도하세요.',
+                              effect='not_applied')
+        if missing != previous and time.monotonic() - started >= .15:
+            progress(f'{names} 카메라 준비 중 · 첫 영상 대기 · 종료로 취소 가능')
+            previous = missing
+        time.sleep(.02)
 
 
 class CameraReader:
@@ -606,7 +696,15 @@ class CameraReader:
         seq=0
         try:
             while not self.stop.is_set():
-                begin=stamp();rgb=self.camera.read();end=stamp()
+                begin=stamp()
+                try:
+                    rgb=self.camera.read()
+                except TimeoutError:
+                    if seq:
+                        raise
+                    self.stop.wait(.02)
+                    continue
+                end=stamp()
                 if not isinstance(rgb,np.ndarray) or rgb.dtype!=np.uint8 or rgb.shape!=(self.resolution[1],self.resolution[0],3):
                     raise ValueError('Original RGB uint8 camera resolution mismatch')
                 owned = np.frombuffer(rgb.tobytes(), dtype=np.uint8).reshape(rgb.shape)

@@ -17,7 +17,7 @@ def run(root):
             from isaaclab.app import AppLauncher
             launcher=AppLauncher(headless=True,enable_cameras=True,device='cuda:0',fast_shutdown=False)
             startup['kit_ready']=time.monotonic_ns()
-        view=SceneView(config['scene'],config['engine'],config['settings'],config['mapping'])
+        view=SceneView(config['scene'],config['engine'],config['settings'],config['mapping'],explicit=config.get('explicit',False))
         startup['scene_loaded']=time.monotonic_ns()
         if view.identity!=config['identity']:raise ValueError('Scene changed before render child startup')
         comparison=view.simulation_mode=='pose'
@@ -38,6 +38,7 @@ def run(root):
                     name = renderer.configure_device_sync(**config['device_sync'])
                     correction = {'available': True, 'name': name}
                 except (ImportError, OSError, ValueError, KeyError, TypeError) as error:
+                    if config.get('explicit'):raise
                     correction['reason'] = str(error)
             startup['renderer_initialized']=time.monotonic_ns()
             interval=1/30 if comparison else renderer.control_dt_s

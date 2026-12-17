@@ -451,7 +451,7 @@ def resolve_isaac_robot_asset(project, scene, source_revision=None):
     return asset
 
 
-def _follower_records(calibration, spec, urdf, mapping):
+def follower_records(calibration, spec, urdf, mapping):
     """Make both runtime declarations from the same checked Precision profile."""
     from scene_contract.so101 import JOINTS, mapper_from_metadata
     mapper = mapper_from_metadata(mapping)
@@ -634,7 +634,7 @@ def _stage_calibration(project, source, staging, revision, mapping, effective, c
     spec.update(revision=revision, validation={'execution':'NOT_TESTED', 'geometry':'UNVALIDATED',
                 'physics':'UNVALIDATED', 'calibration_set':calibration_ref, 'source_scene':parent})
     calibration = {'schema_version':1, 'records':{}, 'evidence':{}}
-    _follower_records(calibration, spec, source.root/authored['robot_model']['path'], runtime)
+    follower_records(calibration, spec, source.root/authored['robot_model']['path'], runtime)
     # Link only manifest-owned native inputs. Personal recordings, Project
     # configuration, source provenance and fitting evidence stay with the parent.
     for item in source.files:
@@ -925,7 +925,7 @@ def export_revision(project,*,destination,candidate=None,calibration=None,requir
                 # A converted mapping's historical source must remain manifest-bound.
                 hashes={sha(target)for target in copied.values()}
                 if source in hashes and profile['urdf_sha256']==working.get('robot_model',{}).get('model_sha256'):
-                    _follower_records(calibration, spec, staging / model_path, mapping)
+                    follower_records(calibration, spec, staging / model_path, mapping)
         # Paths in explicit calibration records refer to this package. Missing model
         # bytes/parameters or baked-runtime duplicate declarations are rejected by S02.
         for name,record in calibration['records'].items():

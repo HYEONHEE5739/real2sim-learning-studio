@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from collections.abc import Callable, Iterable
 from concurrent.futures import Future, wait
+from contextlib import nullcontext
 from functools import partial
 from queue import Empty, Queue
 from threading import Thread
@@ -14,8 +15,8 @@ from ..data.native import DataError, atomic_json
 from ..learning.experiment import write_experiment_manifest
 from .session_loop import cleanup_step, session_output
 from .calibration import JOINTS, load_profile, mapper_from_scene
-from .devices import CameraReader, stereo_camera_configs, close_devices, DeviceError
-from .configuration import create_observer, execution_command_bounds, follower_observation, same_precision_device
+from .devices import CameraReader, stereo_camera_configs, close_devices, DeviceError, wait_for_cameras
+from .configuration import create_observer, execution_command_bounds, follower_observation, follower_view, same_precision_device
 from .capture import Stability
 
 if TYPE_CHECKING:
@@ -51,7 +52,8 @@ def open_inputs(plan: 'PreparedRun') -> tuple['Follower', dict[str, CameraReader
         if binding := plan.resolved_inputs.get('device_observation_calibration'):
             if spec.get('calibration_id') and spec['calibration_id'] != binding['value']:
                 raise ValueError('Prepared and explicit observation Calibration IDs differ')
-            _, mapper = follower_observation(plan.scene, profile, binding['value'])
+            view = follower_view(plan.scene,profile,plan.resolved_inputs)
+            _, mapper = follower_observation(view, profile, binding['value'])
             policy_camera_grids(plan.scene)
             if 'camera_config' not in plan.input_documents:
                 raise ValueError('Real Evaluation requires explicit Side/Wrist cameras')
@@ -394,12 +396,8 @@ class _LiveSession:
         for camera in self.cameras.values():
             camera.start()
         self.stability = Stability.for_device(self.device)
-        deadline = time.monotonic() + 3
-        while self.cameras and any(camera.nearest() is None for camera in self.cameras.values()):
-            self.check_deadline()
-            if time.monotonic() >= deadline:
-                raise TimeoutError('Camera startup timeout')
-            time.sleep(0.01)
+        wait_for_cameras(self.cameras, cancelled=self.check_deadline, timeout_s=self.limit or 6.,
+                         progress=lambda message: self.events({'kind': 'log', 'payload': {'message': message}}))
         if self.execute:
             self._warm_policy()
             self._initial_feedback()
@@ -487,7 +485,8 @@ class _LiveSession:
         from .supervised import PolicyActuation
 
         command_id, mapper = follower_command(
-            self.plan.scene,
+            follower_view(self.plan.scene,self.device.precision_mapper.profile,self.plan.resolved_inputs)
+            if 'calibration_configuration' in self.plan.resolved_inputs else self.plan.scene,
             self.device.precision_mapper,
             self.plan.resolved_inputs['device_command_calibration']['value'],
         )
@@ -550,7 +549,7 @@ class _LiveSession:
         return dict(stage=stage, round=None if getattr(self, 'base', False) else self.recording.saved + 1, episodes=None if getattr(self, 'base', False) else self.episode_count,
                     elapsed_ms=None if started is None else (time.monotonic() - started) * 1000,
                     deadline_ms=deadline_ms, signed_skew_ms=None, age_ms=None,
-                    consecutive_skips=max(self.camera_streak, self.expiry_streak),
+                    consecutive_skips=max(self.camera_streak, self.expiry_streak, getattr(self, 'inference_streak', 0)),
                     round_arm_commands=self.report['arm_commands']) | detail
 
     @staticmethod
@@ -561,7 +560,12 @@ class _LiveSession:
         packet = ''.join(f' · {name} {diagnostic[name]:+.1f}ms'
                          for name in ('signed_skew_ms', 'age_ms') if diagnostic[name] is not None)
         if 'remaining_control_ms' in diagnostic:
-            timing += f" · 복구 잔여 {diagnostic['remaining_control_ms']:.1f}ms"
+            timing += (f" · 제어 공백 {diagnostic['control_gap_ms']:.1f}ms"
+                       f" · 복구 잔여 {diagnostic['remaining_control_ms']:.1f}ms")
+        if trigger := diagnostic.get('stop_trigger'):
+            timing += f" · 중단 {trigger}"
+        if diagnostic.get('skip_limit'):
+            timing += f" · 연속 한도 {diagnostic['skip_limit']}회"
         scope = 'Base' if diagnostic['round'] is None else f"회차 {diagnostic['round']}/{diagnostic['episodes']}"
         return (f"{scope} · {diagnostic['stage']} · {message}"
                 f"{timing}{packet} · 연속 스킵 {diagnostic['consecutive_skips']} · 전송 {diagnostic['round_arm_commands']}")
@@ -812,9 +816,18 @@ class _LiveSession:
             raise TimeoutError('Real Evaluation session deadline exceeded')
         if (self.execute and self.actuation.active and self.last_goal_dispatch is not None
                 and time.monotonic() >= self.last_goal_dispatch + _LIVE_FRAME_AGE_NS / 1e9):
+            pending = self.pending_inference
+            last = self.last_skip or {}
+            stage = 'L06' if pending is not None and not pending.done() else 'L08'
+            if self.phase == 'camera':
+                stage = 'L03'
+            error = self._timing_failure(
+                stage, '마지막 유효 제어 이후 복구 기한 초과', self.last_goal_dispatch,
+                _LIVE_FRAME_AGE_NS / 1e6, stop_trigger='K21', phase=self.phase,
+                last_skip_stage=last.get('stage'), last_skip_reason=last.get('reason'),
+                skip_limit=last.get('skip_limit'))
             self.stop_actuation()
-            raise self._timing_failure('L08', '마지막 유효 제어 이후 복구 기한 초과',
-                                       self.last_goal_dispatch, _LIVE_FRAME_AGE_NS / 1e6)
+            raise error
 
     def wait_until(self, deadline):
         while (remaining := deadline - time.monotonic()) > 0:
@@ -910,6 +923,8 @@ class _LiveSession:
             self.stop_actuation()
             raise self._timing_failure(stage, '활성화 이후 유효한 목표 전송 시각을 확인할 수 없습니다')
         if streak >= limit or self.last_skip.get('remaining_control_ms') == 0:
+            self.last_skip['stop_trigger'] = (
+                'K21' if self.last_skip.get('remaining_control_ms') == 0 else 'consecutive_skips')
             self.report['failure_diagnostic'] = self.last_skip
             self.stop_actuation()
             raise TimeoutError(self._diagnostic_message(str(error), self.last_skip)) from error
@@ -1136,7 +1151,9 @@ class _LiveSession:
             self.check_deadline()
             if self.execute and time.monotonic() >= drain_deadline:
                 raise self._timing_failure('L06', 'Policy inference deadline exceeded', inference_start,
-                                           self.inference_limit * 1000, **self._packet_diagnostic(row, time.monotonic_ns()))
+                                           self.inference_limit * 1000, stop_trigger='inference_not_responding',
+                                           recovery_limit_ms=(drain_deadline-inference_start)*1000,
+                                           **self._packet_diagnostic(row, time.monotonic_ns()))
             time.sleep(.003)
         self.check_deadline()
         self.pending_inference = None
@@ -1467,8 +1484,8 @@ def gripper_trial(
     """R03 one-shot preflight, supervised approval, exactly one motor6 goal."""
     from ..recipe import verify_prepared_inputs
     from ..run import StageResult
-    from .configuration import bind_gripper_command, gripper_command_id
-    from .devices import gripper_proposal, send_gripper_once
+    from .configuration import prepare_gripper_command
+    from .devices import GripperPoseChanged, gripper_proposal, send_gripper_once
     from .calibration import joint_specs, fingerprint
 
     verify_prepared_inputs(plan)
@@ -1485,9 +1502,13 @@ def gripper_trial(
 
     recording = RealEvaluationRecording(plan) if plan.stage == 'real_evaluation' else None
     try:
-        command_id = gripper_command_id(plan)
-        bind_gripper_command(device, plan.scene, command_id)
+        prepare_gripper_command(device, plan)
         if plan.stage == 'real_evaluation':
+            from .effective_profile import pipeline_joint_adapter, log_pipeline_correction
+
+            joint_adapter, correction = pipeline_joint_adapter(plan, precision_mapper=device.precision_mapper)
+            report['joint_correction'] = correction
+            log_pipeline_correction(events, correction)
             policy, pre, post, record, contract = policy_bundle(plan)
         if not device._connected:
             device.connect()
@@ -1504,11 +1525,6 @@ def gripper_trial(
             from ..data.native import digest
             from ..learning.benchmark import InferenceBenchmark
             from ..learning.policy import observation_batch, infer
-            from .effective_profile import pipeline_joint_adapter, log_pipeline_correction
-
-            joint_adapter, correction = pipeline_joint_adapter(plan, precision_mapper=device.precision_mapper)
-            report['joint_correction'] = correction
-            log_pipeline_correction(events, correction)
             policy.reset()
             if set(cameras) != {'side', 'wrist'}:
                 raise ValueError('Real Policy needs both physical cameras')
@@ -1516,11 +1532,19 @@ def gripper_trial(
             report['policy_camera_projection_sha256'] = digest(grids)
             for c in cameras.values():
                 c.start()
-            deadline = time.monotonic() + 3
-            while any(c.nearest() is None for c in cameras.values()):
-                if time.monotonic() > deadline:
-                    raise ValueError('Camera startup timeout')
-                time.sleep(0.01)
+            def cancelled():
+                pending = list(commands())
+                for command in pending:
+                    ack = dict(command_id=command['command_id'], status='completed')
+                    if command['kind'] != 'cancel':
+                        ack.update(status='rejected', reason='카메라 준비 중 · 새 제안을 기다리세요.')
+                    events({'kind': 'command_ack', 'payload': ack})
+                return any(c['kind'] == 'cancel' for c in pending)
+
+            if not wait_for_cameras(cameras, cancelled=cancelled, timeout_s=opts.get('timeout_s') or 6.,
+                                    progress=lambda message: events({'kind': 'log', 'payload': {'message': message}})):
+                report['status'] = 'CANCELLED'
+                return StageResult('cancelled', (), 0, report)
             q, interval = device.read()
             stamp = interval['end']['monotonic_ns']
             packets = {name: camera.nearest(stamp) for name, camera in cameras.items()}
@@ -1533,7 +1557,7 @@ def gripper_trial(
             benchmark = InferenceBenchmark()
             timing = benchmark.frame()
             with timing.measure('preprocessing'):
-                observation = joint_adapter.real_to_sim(measured).tolist() if joint_adapter else measured
+                observation = joint_adapter.real_to_sim(measured).tolist()
                 pixels = {
                     name: rectify_rgb(packet['rgb'], grids[name], cached=True) for name, packet in packets.items()
                 }
@@ -1567,82 +1591,61 @@ def gripper_trial(
                 },
             )
             recording.add(observation_row, {name: packet['rgb'] for name, packet in packets.items()})
-        proposal = gripper_proposal(
-            device,
-            requested,
-            model_bounds={n: s['limits'] for n, s in joint_specs(models[0]).items()},
-            max_delta_raw=opts['max_gripper_delta_raw'],
-        )
-        report['proposal'] = proposal
-        events(
-            {
-                'kind': 'status',
-                'payload': {'progress': {'gripper_proposal': proposal}, 'episode_id': 'gripper-once'},
-            }
-        )
+        bounds = {n: s['limits'] for n, s in joint_specs(models[0]).items()}
+
+        def propose():
+            current = gripper_proposal(device, requested, model_bounds=bounds,
+                                       max_delta_raw=opts['max_gripper_delta_raw'])
+            report['proposal'] = current
+            events({'kind': 'status', 'payload': {
+                'progress': {'gripper_proposal': current}, 'episode_id': 'gripper-once'}})
+            return current
+
+        def acknowledge(command, reason=None):
+            ack = dict(command_id=command['command_id'], status='rejected' if reason else 'completed')
+            if reason:
+                ack['reason'] = reason
+            events({'kind': 'command_ack', 'payload': ack})
+
+        proposal = propose()
         deadline = time.monotonic() + 30
-        approved = False
-        cancelled = False
+        approved = cancelled = False
         while time.monotonic() < deadline and not approved and not cancelled:
             pending = list(commands())
-            if any(command['kind'] == 'cancel' for command in pending):
-                cancelled = True
+            cancelled = any(command['kind'] == 'cancel' for command in pending)
+            if cancelled:
                 device.stop()
-                for command in pending:
-                    ack = {
-                        'command_id': command['command_id'],
-                        'status': 'completed' if command['kind'] == 'cancel' else 'rejected',
-                    }
-                    if command['kind'] != 'cancel':
-                        ack['reason'] = 'Cancel takes priority over approval in the same command batch'
-                    events({'kind': 'command_ack', 'payload': ack})
-                break
             for command in pending:
                 payload = command.get('payload', {})
-                kind = command['kind']
-                if approved:
-                    events(
-                        {
-                            'kind': 'command_ack',
-                            'payload': {
-                                'command_id': command['command_id'],
-                                'status': 'rejected',
-                                'reason': 'One-shot approval already consumed; no second send',
-                            },
-                        }
-                    )
+                if cancelled:
+                    acknowledge(command, None if command['kind'] == 'cancel' else
+                                'Cancel takes priority over approval in the same command batch')
                     continue
-                if kind == 'cancel':
-                    cancelled = True
-                    ok = True
-                else:
-                    ok = (
-                        kind == 'gripper_approve'
-                        and payload.get('proposal_sha256') == fingerprint(proposal)
-                        and payload.get('target_raw') == proposal['target_raw']
-                        and all(payload.get(k) is True for k in ('supervised', 'clear', 'stop_ready'))
-                    )
-                    if ok:
-                        verify_prepared_inputs(plan)
-                        if recording is not None:
-                            delivery = benchmark.frame()
-                            with delivery.measure('command_delivery'):
-                                motion = send_gripper_once(device, proposal, approved=True)
-                            delivery.finish(active_cycle=False)
-                            report['inference_benchmark'] = benchmark.summary()
-                        else:
-                            motion = send_gripper_once(device, proposal, approved=True)
-                        report['motion'] = motion
-                        report['command_sent'] = True
-                        approved = True
-                        if recording is not None:
-                            observation_row.update(command_sent=True, command_kind='gripper')
-                ack = {'command_id': command['command_id'], 'status': 'completed' if ok else 'rejected'}
-                if not ok:
-                    ack['reason'] = (
-                        'Exact current proposal and explicit supervised/clear/stop-ready approval required'
-                    )
-                events({'kind': 'command_ack', 'payload': ack})
+                if approved:
+                    acknowledge(command, 'One-shot approval already consumed; no second send')
+                    continue
+                if (command['kind'] != 'gripper_approve'
+                        or payload.get('proposal_sha256') != fingerprint(proposal)
+                        or payload.get('target_raw') != proposal['target_raw']
+                        or not all(payload.get(k) is True for k in ('supervised', 'clear', 'stop_ready'))):
+                    acknowledge(command, 'Exact current proposal and explicit supervised/clear/stop-ready approval required')
+                    continue
+                verify_prepared_inputs(plan)
+                delivery = benchmark.frame() if recording is not None else None
+                try:
+                    with delivery.measure('command_delivery') if delivery is not None else nullcontext():
+                        motion = send_gripper_once(device, proposal, approved=True)
+                except GripperPoseChanged as error:
+                    acknowledge(command, str(error))
+                    proposal = propose()
+                    continue
+                report.update(motion=motion, command_sent=True)
+                approved = True
+                if delivery is not None:
+                    delivery.finish(active_cycle=False)
+                    report['inference_benchmark'] = benchmark.summary()
+                    observation_row.update(command_sent=True, command_kind='gripper')
+                acknowledge(command)
             if not approved and not cancelled:
                 time.sleep(0.05)
         report['status'] = (

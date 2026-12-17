@@ -76,11 +76,12 @@ class Stability:
         if self.missing_joints:
             return dict(stable=False, reason='missing_calibration', missing_joints=list(self.missing_joints))
         if len(self.history) < 3:
-            return {"stable": False, "reason": "insufficient_history"}
+            elapsed = (self.history[-1][0]-self.history[0][0])/1e9 if self.history else 0.
+            return {"stable": False, "reason": "insufficient_history", "remaining_s": max(0., self.window_s-elapsed)}
         end = self.history[-1][0]
         start = end - round(self.window_s * 1e9)
         if self.history[0][0] > start:
-            return {"stable": False, "reason": "warming_up"}
+            return {"stable": False, "reason": "warming_up", "remaining_s": (self.history[0][0]-start)/1e9}
         rows = [row for row in self.history if row[0] >= start]
         gap = max(np.diff([r[0] for r in self.history])) / 1e9
         angles = np.stack([r[1] for r in rows])
@@ -92,11 +93,25 @@ class Stability:
         tips = [r[2] for r in rows if r[2] is not None]
         tip_span = max(np.linalg.norm(np.asarray(tips) - np.median(tips, axis=0), axis=1)) * 1000 if tips else None
         stable = bool(gap <= self.max_gap_s and not failed)
+        # Estimate recovery from the longest continuous still suffix. Calibration
+        # requires <=100 ms even when generic observation allows a wider gap.
+        remaining = 0.
+        if failed or gap > min(.1, self.max_gap_s):
+            newest = self.history[-1]
+            low = high = newest[1]
+            since = end
+            for stamp, angles, _ in reversed(self.history):
+                low, high = np.minimum(low, angles), np.maximum(high, angles)
+                if since - stamp > min(.1, self.max_gap_s) * 1e9 or np.any(high-low > self.span_rad + resolution):
+                    break
+                since = stamp
+            remaining = max(0., (since-start)/1e9)
         return {
             "stable": stable, "window_start_ns": start, "window_end_ns": end,
             "max_gap_ms": float(gap * 1000),
             "joint_span_deg": dict(zip(JOINTS, np.degrees(span).tolist())),
             "failed_joints": failed,
+            "remaining_s": remaining,
             "sim_tip_spread_mm": float(tip_span) if tip_span is not None else None,
             "thresholds": {"window_s": self.window_s, "span_deg": math.degrees(self.span_rad),
                            "max_gap_s": self.max_gap_s},
@@ -173,6 +188,8 @@ def _format_stability(assessment):
         reasons.append(f"관절 측정 간격 {assessment['max_gap_ms']:.1f}ms > 100ms")
     if assessment.get('reason') in ('insufficient_history', 'warming_up'):
         reasons.append('최소0.6초의 연속 관측이 필요합니다')
+    if assessment.get('remaining_s', 0) > 0:
+        reasons.append(f"정지 유지 시 약 {assessment['remaining_s']:.2f}초 남음")
     return ', '.join(reasons) or '자세 안정성 미충족'
 
 

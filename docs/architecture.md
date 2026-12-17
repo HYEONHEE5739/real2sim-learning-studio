@@ -229,7 +229,7 @@ Isaac 시작은 `run.py` worker의 Isaac 분기에서 공식 `AppLauncher`를 �
 | `robot/devices.py` | 공식 LeRobot 장치·카메라와 기존 연결 수명/식별; UI 조회 시 연결 금지 |
 | `robot/calibration.py`, `scene_contract/so101.py` | 공용 엔코더 변환과 프로필 판독을 기존 import 경로에 제공 |
 | `robot/sdk_calibration.py`, `robot/registration.py` | 승인된 역할별 측정 및 복구, 보정본 발행과 프로젝트 연결 |
-| `robot/p2_video.py` | 무명령 관측, 녹화 쌍 검증과 보정 분석, 승인한 신규 Revision 발행 요청 |
+| `robot/p2_video.py` | Real/Sim의 관측 복사본과 구판 수동 녹화를 검증한다. CLI에서 분석과 승인, 선택적 Scene 발행을 처리한다. |
 | `robot/control.py` | measured/command 구분·장치 명령 제한·중지; 기존 안전 계약 보존 |
 | `robot/capture.py` | 동기 camera/joint snapshot·촬영/보정 자료 묶음 생성 |
 | `robot/real_sim.py` | 기존 실물/시뮬레이션 동기 관측·조작, 선택 엔진 구체 함수 직접 호출 |
@@ -237,7 +237,7 @@ Isaac 시작은 `run.py` worker의 Isaac 분기에서 공식 `AppLauncher`를 �
 | `ui/app.py` | 기존 전체 탐색/탭·화면 소유; 실행 계산 없음 |
 | `ui/recipe_editor.py` | 외부 파일 열기·주석 유지 편집·저장·dirty·오류 위치; 엔진 변경도 YAML 편집 |
 | `ui/workflow.py` | 단계 선택·파일/데이터 선택·실행/중지·진행·결과, 단계별 표시 구성 |
-| `ui/session_page.py`, `real_sim_page.py`, `precision_page.py`, `calibration_review.py`, `curation.py` | 촬영, Real/Sim, 관절 보정, 영상 검토, 데이터 선별을 맡고 계산은 대응 모듈에 요청 |
+| `ui/session_page.py`, `real_sim_page.py`, `precision_page.py`, `curation.py` | 촬영, Real/Sim, 관절 보정, 데이터 선별을 맡는다. |
 | `ui/preview.py` | Side/Wrist·timeline·재생/pause/step 표시 공유; 시뮬레이터 직접 소유 금지 |
 | `ui/theme.py` | 기존 색·간격·글꼴 공통 스타일; Task별 스타일 분기 없음 |
 
@@ -302,7 +302,7 @@ UI는 기존 PyQt6를 유지한다. UI용 환경과 Isaac/MuJoCo/학습용 환�
 |---|---|---|
 | Real2Sim Capture | camera preview·snapshot·로봇 상태·촬영 자료 저장 | 수집은 Workbench, Scene 구성은 Builder |
 | Real/Sim | 엔진 선택·실물/시뮬 영상·동기 조작·로그 | 엔진 변경을 Recipe에 반영; 모터 동작은 명시 실행 |
-| Calibration | 관절 보정 · Sim / Real 오차 보정 | 관절별 기준과 영상 기반 보정 근거를 분리하고 승인 후 새 버전을 발행한다. |
+| Calibration | 관절 보정 | 장치 측정과 프로젝트 기본값 적용을 별도로 승인한다. 영상 녹화는 Real / Sim에서 시작한다. |
 | Source | Leader 시연·시작/종료·Episode 저장/취소·Resume·Preview | 물체/배치는 Recipe; Source 성공 gate 강제 없음 |
 | Annotation | 자동/수동·Pause/Step/Mark/Skip·병렬 할당·채택 결과 | 기록 상태 복원; 수동 mark도 기존 물리 판정 우회 금지 |
 | DataGen | 입력 선택·진행·성공/실패 분류·취소/Resume·Preview | 고정 DLS + Best Effort, Solver/Failure Policy 선택 UI/Recipe 옵션 제외; 진단은 읽기 전용. 성공 수/시도 budget 구분; 배치 1000회 실패는 작업 중단 |

@@ -59,6 +59,13 @@ def test_session_prepared_identity_pins_project_identity_but_allows_new_evidence
 
 # Datagen settings
 
+def annotated_episode():
+    import torch
+    demo = episode(16)
+    demo.data['obs']['datagen_info'] = {'subtask_term_signals':{'grasp':(torch.arange(16)>=3).int()}}
+    return demo
+
+
 def inputs(tmp_path,scene,engine,declared):
     settings={'initial_joint_rad':[0.]*6,'active_object_ids':['cube_red'],
               'object_physics':{'cube_red':{'mass_kg':.05,'material':{'static_friction':1.,'dynamic_friction':1.,'restitution':0.}}}}
@@ -66,7 +73,10 @@ def inputs(tmp_path,scene,engine,declared):
     execution={'stage':'annotation','engine':engine,'scene_identity':asdict(scene.identity),
                'model_config':settings,'active_objects':['cube_red'],'partition':'unpartitioned',
                'recording':dict(joint_order=list(JOINTS),units='m_rad_s',pose_frame='robot_base',observation_phase='pre_step',task_phase='post_step',fps=30,resolution=[640,480])}
-    with NativeRun(tmp_path/'annotation',execution)as owner:pass
+    with NativeRun(tmp_path/'annotation',execution) as owner:
+        segment = owner.segment('one')
+        segment.write_episode(annotated_episode(), episode_id='demo')
+        segment.commit()
     values={'scene':'scene/scene.json','dataset':str(owner.root)}
     if declared is not None:
         override=deepcopy(settings);declared(override)
@@ -195,8 +205,8 @@ def save(tmp_path,text):
      ('functions.acceptance', 'explicit stage decision required')),
     ('simulation_evaluation', 'mujoco', {'scene': 'scene.json', 'policy': 'policy'},
      {'episodes': 1, 'seed': 0}, ('functions.success', 'explicit stage decision required')),
-    ('source', 'mujoco', {'scene': 'scene.json'}, {'num_episodes': 1, 'episodes': 1},
-     ('execution', 'Specify exactly one of num_episodes (additional) or episodes (legacy cumulative)')),
+    ('source', 'mujoco', {'scene': 'scene.json'}, {'num_episodes': 1, 'episodes': 2},
+     ('execution.num_episodes', '새 회차 수 num_episodes와 누적 episodes 중 하나만 지정하세요.')),
 ])
 def test_stage_error_contract(tmp_path, stage, engine, inputs, execution, expected):
     import yaml
@@ -243,7 +253,7 @@ output: {directory: models/new}
     with pytest.raises(r.RecipeError):r.read_recipe(save(tmp_path,train),expected_stage='annotation')
 
 @pytest.mark.parametrize('key',['ik_solver','ik_failure_policy','ik_parameters','ik_identity'])
-def test_datagen_ik_selection_rejected_even_when_fixed_value(tmp_path,key):
+def test_datagen_rejects_conflicting_ik_settings_and_normalizes_known_defaults(tmp_path,key):
     text='''schema_version: 1
 stage: datagen
 engine: mujoco
@@ -253,8 +263,12 @@ functions: {acceptance: {function: pick_place.v8_datagen, params: {object: red, 
 execution: {seed: 1, target_successes: 2, max_attempts: 4}
 output: {directory: new}
 '''
-    text=text.replace('seed: 1',key+': best_effort, seed: 1')
-    with pytest.raises(r.RecipeError) as error:r.read_recipe(save(tmp_path,text))
+    data = yaml.safe_load(text)
+    defaults = dict(ik_solver='pinocchio_dls', ik_failure_policy='best_effort', ik_parameters=dict(r.DLS_PARAMETERS))
+    data['execution'].update(defaults)
+    assert not defaults.keys() & read_recipe(save(tmp_path, yaml.safe_dump(data))).spec.execution.keys()
+    data['execution'][key] = 'stop' if key == 'ik_failure_policy' else 'best_effort'
+    with pytest.raises(r.RecipeError) as error:r.read_recipe(save(tmp_path,yaml.safe_dump(data)))
     assert error.value.code=='RECIPE_INVALID'
 
 def test_sequential_validation_rejects_large_batch_before_model_loading(tmp_path):
@@ -352,8 +366,15 @@ def test_recorded_source_in_registered_project_needs_no_leader(tmp_path, scene, 
     monkeypatch.setattr(scene_preparation, 'registered_scene',
                         lambda *_a, **_kw:(scene, {'scene':str(scene.root/'scene.json'), 'engine_config':str(profile)}))
     monkeypatch.setattr(scene_preparation, 'source_inputs', lambda *_a:pytest.fail('unexpected Leader lookup'))
-    with NativeRun(tmp_path/'previous', {'stage':'source','engine':'mujoco'}):
+    with NativeRun(tmp_path/'empty', {'stage':'source','engine':'mujoco'}):
         pass
+    empty = source_doc(tmp_path, inputs={'scene':str(project.root), 'source_dataset':'empty'})
+    with pytest.raises(recipe.RecipeError, match='Source'):
+        prepare_recipe(empty, scene=scene, tasks=recipe_preparation_registry())
+    with NativeRun(tmp_path/'previous', execution('source')) as run:
+        segment = run.segment('recording')
+        segment.write_episode(episode(), episode_id='one')
+        segment.commit()
     doc = source_doc(tmp_path, inputs={'scene':str(project.root), 'source_dataset':'previous'})
     plan = prepare_recipe(doc, scene=scene, tasks=recipe_preparation_registry())
     assert {'scene_project_binding','scene','source_dataset'} <= plan.resolved_inputs.keys()
@@ -745,7 +766,7 @@ def test_prepared_pipeline_consumes_only_selected_whole_episodes(tmp_path,datage
     with native.NativeRun(workspace/kind/'demo',settings)as owner:
         segment=owner.segment('one')
         for i in range(3):
-            segment.write_episode(episode(6),episode_id=f'e{i}',
+            segment.write_episode(annotated_episode() if kind=='annotation' else episode(6),episode_id=f'e{i}',
                                   metadata={'source_lineage':ancestor(f'original-{i}')} if kind=='annotation' else {})
         segment.commit()
     if role=='all':selected=save_revision(workspace,owner.root,'selected',exclude=['e1'])['all']
@@ -787,7 +808,11 @@ TASK='Pick the red cube and place it in cup 1.'
 
 @pytest.mark.parametrize('stage',['annotation','datagen'])
 def test_preparation_inherits_source_task_without_another_recipe_field(tmp_path,datagen_settings_scene,stage):
-    with native.NativeRun(tmp_path/'data',{'stage':'source'if stage=='annotation'else'annotation','scene_identity':asdict(datagen_settings_scene.identity),'active_objects':['cube_red'],'single_task':TASK}):pass
+    with native.NativeRun(tmp_path/'data',{'stage':'source'if stage=='annotation'else'annotation','scene_identity':asdict(datagen_settings_scene.identity),'active_objects':['cube_red'],'single_task':TASK}) as owner:
+        if stage == 'datagen':
+            segment = owner.segment('one')
+            segment.write_episode(annotated_episode(), episode_id='demo')
+            segment.commit()
     doc=revision_inputs_annotation_doc(tmp_path)if stage=='annotation'else datagen_settings_source_doc(tmp_path,stage=stage,inputs={'scene':'scene/scene.json','dataset':'data'},functions={'acceptance':{'function':'pick_place.v8_datagen','params':{'object':'cube_red','target':'cup'}}},execution={'seed':42,'num_episodes':20,'max_attempts':40})
     plan=recipe.prepare_recipe(doc,scene=datagen_settings_scene,tasks=registry())
     assert plan.effective_settings['execution']['single_task']==TASK
@@ -869,7 +894,7 @@ output: {directory: output}
 
 
 @pytest.mark.parametrize('invalid', [{}, {'duration_s': 0}, {'duration_s': float('inf')},
-                                     {'duration_s': 5,'episodes': 1}, {'duration_s': 5,'mode':'offline'}])
+                                     {'duration_s': 5,'episodes': 1, 'strategy': 'unknown'}, {'duration_s': 5,'mode':'offline'}])
 def test_base_duration_and_legacy_separation(tmp_path, invalid):
     path = tmp_path / 'base.yaml'
     doc = dict(schema_version=1, stage='real_evaluation', inputs=dict(policy='p', device_profile='d'),
@@ -880,6 +905,48 @@ def test_base_duration_and_legacy_separation(tmp_path, invalid):
     doc['execution']['duration_s'] = 1.5
     path.write_text(yaml.safe_dump(doc))
     assert read_recipe(path).spec.execution['duration_s'] == 1.5
+
+
+def test_real_eval_removes_only_explicitly_inactive_options(tmp_path):
+    doc = dict(schema_version=1, stage='real_evaluation', inputs=dict(policy='p', device_profile='d'),
+               execution=dict(mode='observe_only', enable_motion=False, duration_s=5, episodes=1,
+                              max_frames=10, timeout_s=4), output=dict(directory='out'))
+    with pytest.raises(r.RecipeError, match='strategy|episodes'):
+        read_recipe(save(tmp_path, yaml.safe_dump(doc)))
+    for strategy in ('base','episodic'):
+        doc['execution']['strategy'] = strategy
+        raw = yaml.safe_dump(doc)
+        opts = read_recipe(save(tmp_path, raw)).spec.execution
+        assert set(opts) == set(doc['execution']) - (
+            {'episodes', 'max_frames', 'timeout_s'} if strategy == 'base' else {'duration_s'})
+        assert (tmp_path/'recipe.yaml').read_text() == raw
+
+
+def test_normalized_source_aliases_are_lossless_and_isaac_check_is_lazy(tmp_path, monkeypatch, scene):
+    monkeypatch.setenv('ISAACLAB_ROOT', str(tmp_path/'no-lab'))
+    data = yaml.safe_load(source_yaml())
+    data['execution'].update(num_episodes=2, env_num=3, num_envs=3)
+    data['objects']['red']['placement']['params']['xy_m'] = [1, 2]
+    raw = yaml.safe_dump(data)
+    doc = read_recipe(save(tmp_path, raw))
+    assert doc.raw == raw.encode() and doc.spec.execution == {'num_episodes':2,'env_num':3}
+    assert 'xy_m' not in doc.spec.objects['red']['placement']['params']
+    prepare_recipe(source_doc(tmp_path, {}), scene=scene, tasks=recipe_preparation_registry())
+    data['engine'] = 'isaaclab'
+    with pytest.raises(r.RecipeError, match='ISAACLAB_ROOT'):
+        prepare_recipe(read_recipe(save(tmp_path, yaml.safe_dump(data))))
+    for fields, inputs in (({'num_envs':1}, {}), ({'env_num':True,'num_envs':1}, {}),
+                           ({'resume':True}, {}), ({}, {'resume_dataset':'previous'})):
+        invalid = deepcopy(data)
+        invalid['execution'].update(fields)
+        invalid['inputs'].update(inputs)
+        with pytest.raises(r.RecipeError, match='env_num|num_episodes'):
+            read_recipe(save(tmp_path, yaml.safe_dump(invalid)))
+    data['inputs']['resume_dataset'] = 'previous'
+    del data['execution']['episodes']
+    data['execution']['resume'] = True
+    with pytest.raises(r.RecipeError, match='resume_dataset'):
+        read_recipe(save(tmp_path, yaml.safe_dump(data)))
 
 
 def test_unbound_pipeline_cannot_borrow_another_devices_default_p2(tmp_path):

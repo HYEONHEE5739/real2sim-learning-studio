@@ -40,6 +40,11 @@ def episode_quality(catalog,ep,official):
         target_object_id=pick,target_objects=list(names),target_metric_status='NO_TASK_OBJECT'if not names else'MULTIPLE_TASK_OBJECTS'if len(names)>1 else'NOT_RECORDED')
     with ExitStack()as stack:
         group=stack.enter_context(episode_group(ep))
+        if native and catalog.execution.get('stage') == 'annotation':
+            from .recording import generation_issue
+            signal = group.get('obs/datagen_info/subtask_term_signals/grasp', ())
+            if issue := generation_issue(ep, signal):
+                result['flags'].append('Datagen · ' + issue)
         result['initial_objects']=initial_positions(catalog,ep,group=group)
         recording=catalog.execution.get('recording',{})
         metric_poses=recording.get('pose_frame')=='robot_base'and recording.get('units')=='m_rad_s'

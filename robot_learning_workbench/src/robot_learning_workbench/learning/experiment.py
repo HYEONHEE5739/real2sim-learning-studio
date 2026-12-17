@@ -305,8 +305,12 @@ def write_experiment_manifest(plan, *, dataset=None, training_config=None, check
     if plan.stage == 'real_evaluation':
         from ..data.real_evaluation import rollout_limits
 
+        from ..data.control_contract import execution_semantics
+
         manifest['evaluation_protocol'] = {'task': execution.get('task_instruction'), 'mode': execution.get('mode'),
                                            **rollout_limits(execution)}
+        if basis := execution_semantics(plan):
+            manifest['evaluation_protocol']['execution_basis_sha256'] = basis
     atomic_json(plan.output_path / 'experiment_manifest.json', manifest)
     return manifest
 
@@ -328,7 +332,7 @@ def evaluation_protocol(stage, manifest, execution, attempts):
         elif field in ('duration_s', 'timeout_s'):
             valid = ((value is None and field == 'timeout_s')
                      or (type(value) in (int, float) and 0 < value <= sys.float_info.max / 30))
-        elif field in ('mode', 'calibration') or (field == 'task' and value is not None):
+        elif field in ('mode', 'calibration', 'verdict_version') or (field == 'task' and value is not None):
             valid = isinstance(value, str) and bool(value.strip())
         elif field == 'strategy':
             valid = value in ('episodic', 'base')
@@ -365,6 +369,8 @@ def evaluation_protocol(stage, manifest, execution, attempts):
             if key == 'task' and isinstance(value, dict) and value == saved.get('success'):
                 continue
             merge(key, value)
+    if 'verdict_version' in execution:
+        merge('verdict_version', execution['verdict_version'])
     for key in ('single_task', 'task_instruction'):
         if key in execution:
             merge('task', execution[key])
@@ -376,6 +382,8 @@ def evaluation_protocol(stage, manifest, execution, attempts):
             merge('success', functions['success'])
     for attempt in attempts:
         detail = attempt.get('diagnostics', {})
+        if 'verdict_version' in detail:
+            merge('verdict_version', detail['verdict_version'])
         if 'task_instruction' in detail:
             merge('task', detail['task_instruction'])
         if stage == 'simulation_evaluation' and 'success_function' in detail:
@@ -403,6 +411,10 @@ def evaluation_protocol(stage, manifest, execution, attempts):
             merge('max_steps', evaluation_steps(protocol.pop('timeout_s')))
         if 'success' in protocol:
             protocol.setdefault('task', None)
+            binding = protocol['success']
+            name = binding.get('name') if isinstance(binding, dict) else binding
+            if name in ('pick_place.v8_evaluation', 'pick_place.placement'):
+                protocol.setdefault('verdict_version', 'pick_place.goal/1')
         elif not saved:
             issues.add('success_unknown')
     else:
@@ -916,10 +928,6 @@ def compare_experiments(runs, *, baseline):
             continue
         before, after = first['outcomes'] or {}, row['outcomes'] or {}
         reasons = []
-        evaluation = reference.get('evaluation_identity') or {}
-        if (evaluation.get('dataset_id') and evaluation.get('metadata_sha256')
-                and evaluation == conditions.get('evaluation_identity')):
-            reasons.append('same_evaluation')
         for name, left, right in (
             ('stage', first['stage'], row['stage']), ('engine', reference['engine'], conditions['engine']),
             ('scene', reference['scene_identity'] or reference['scene_revision'], conditions['scene_identity'] or conditions['scene_revision']),
@@ -968,10 +976,16 @@ def compare_experiments(runs, *, baseline):
         row['evaluation_use'] = ('feedback_retest' if evaluations[path] & feedback[path] else 'undetermined')
     for comparison in comparisons:
         path = comparison['run']
+        if evaluations[baseline] & evaluations[path]:
+            comparison['incomparable_conditions'].append('same_evaluation')
+            comparison['outcome_comparable'] = False
         if (evaluations[baseline] | evaluations[path]) & (feedback[baseline] | feedback[path]):
             comparison['incomparable_conditions'].append('feedback_retest')
             comparison['outcome_comparable'] = False
-            comparison['success_rate_delta_pp'] = None
+        if not comparison['outcome_comparable']:
+            for key in comparison:
+                if '_delta_' in key:
+                    comparison[key] = None
     return dict(schema_version=1, baseline=baseline, runs=rows, comparisons=comparisons)
 
 
@@ -1006,6 +1020,10 @@ def render_comparison_markdown(report):
                   ', '.join(f'{name} {count}' for name, count in sorted(reasons.items())) if reasons is not None else '미기록',
                   f"{display(latency['p50'])} / {display(latency['p95'])}", display(performance['peak_vram_mb']))
         lines.append('| ' + ' | '.join(map(cell, fields)) + ' |')
+    for run in report['runs']:
+        pick = (run.get('outcomes') or {}).get('pick_release')
+        if pick:
+            lines.append(f"\n집기 후 놓기 · {cell(run['path'])} · {pick['successes']}/{pick['measured']}회 확인 · 미확인 {pick['unknown']}회")
     lines.extend(['', '## 기준 대비 차이', '',
                   '| 실행 | 성공률 (%p) | 추론 p50 (ms) | 추론 p95 (ms) | VRAM (MB) | 비교 조건 차이 |',
                   '|---|---:|---:|---:|---:|---|'])

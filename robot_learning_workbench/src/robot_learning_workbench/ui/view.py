@@ -16,13 +16,23 @@ def ppm_image(raw):
 def capture_progress_text(progress):
     """Show what is pending; saving and motion authorization are independent."""
     offer = progress.get('teleop_offer') or {}
+    if progress.get('session_state') == 'CONNECTING':
+        return progress.get('capture_reason') or '장치 및 첫 영상 확인 중'
+    notice = offer.get('notice') or progress.get('teleop_notice', '')
+    prefix = notice + '\n' if notice else ''
     if offer.get('action') == 'blocked':
         return offer['reason']
     if offer.get('action') == 'move':
-        return '관절 차이가 커서 Follower가 Leader 위치로 천천히 이동합니다'
+        return prefix + '관절 차이가 커서 Follower가 Leader 위치로 천천히 이동합니다'
     if progress.get('session_state') == 'ALIGNING':
-        return '현재 자세 유지 중 · 버튼을 누르면 추종을 시작합니다.' if offer else '저속 이동 중 · 캡처와 제어 기록을 중지합니다.'
-    if not progress.get('capture_pending'):return '원하는 순간 캡처하세요. 움직임·정합 품질은 촬영별로 기록합니다.'
+        return prefix + '현재 자세 유지 중 · 버튼을 누르면 추종을 시작합니다.' if offer else '저속 이동 중 · 캡처와 제어 기록을 중지합니다.'
+    if progress.get('purpose') == 'manual':
+        return prefix + '직접 관찰 Teleop · 촬영 및 제어 기록 꺼짐'
+    if not progress.get('capture_pending'):
+        reason = progress.get('capture_reason')
+        if reason:
+            return prefix + ('일반 촬영 가능 · 보정용 ' if progress.get('capture_request_allowed') else '') + reason
+        return prefix + '원하는 순간 캡처하세요. 움직임·정합 품질은 촬영별로 기록합니다.'
     labels={'acquiring':'최신 영상·관절 정합 확인 중','prepare':'영상·측정값 저장 중',
             'render':'같은 자세의 Sim 영상 대기 중','finish':'Capture 등록 중','pending':'저장 대기 · 관측 보존됨'}
     labels.update(queued='원본 저장 대기',raw_saved='원본 저장 완료 · 후처리 대기',sim_pair='같은 측정 q의 Sim/Pair 처리 중',registering='Evidence 등록 중')
@@ -35,7 +45,7 @@ def capture_progress_text(progress):
     elapsed=progress.get('capture_elapsed_s')
     if isinstance(elapsed,(int,float)):text+=f' · {elapsed:.1f}초'
     if progress.get('teleop_active')is False and progress.get('teleoperation_available',True):text+=' · Teleop 중지됨'
-    return text
+    return prefix + text
 
 
 class LiveCameraArea(QWidget):

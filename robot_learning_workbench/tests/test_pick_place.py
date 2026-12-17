@@ -358,3 +358,32 @@ def test_release_delta_uses_radians_and_does_not_clear_grasp():
     for delta,expected in [(0.,False),(5e-5,False),(2e-4,True)]:
         actual=release_evidence(*args,[0.]*5+[base[5]+delta],5,20,*state)
         assert actual[2] is expected and tracker.completed
+
+
+def test_picked_and_placed_distinguishes_push_drop_and_unknown():
+    from robot_learning_workbench.tasks.evaluation import measured_pick_release
+    from robot_learning_workbench.data.curation import evaluation_summary
+
+    def sample(tick, grip, held):
+        return dict(tick=tick, joint_positions=[0]*5 + [grip], contacts={'left': held, 'right': held},
+                    grasp_inputs={'relative': np.array([0., 0., 0. if held else .02])})
+    opened = [0]*5 + [1.]
+    closed = [0]*6
+    assert measured_pick_release(sample(1, 1., False), {}, {}, grasp=False, placed=True, command=opened) is False
+    assert measured_pick_release({}, {}, {}, grasp=True, placed=True, command=opened) is None
+    for grip, applied, expected in [(1., opened, True), (0., opened, False), (1., closed, False)]:
+        report, state = {}, {}
+        assert not measured_pick_release(sample(1, 0., True), report, state, grasp=True, placed=False, command=closed)
+        assert measured_pick_release(sample(2, grip, False), report, state, grasp=True,
+                                     placed=True, command=applied) is expected
+        assert report['first_separation_post_tick'] == 2
+        assert (report.get('first_release_post_tick') == 2) is expected
+        assert measured_pick_release(sample(3, 1., False), report, state, grasp=True,
+                                     placed=True, command=opened) is expected
+    execution = dict(stage='simulation_evaluation')
+    rows = [dict(status='success', episode_id=str(i), diagnostics=dict(picked_and_placed=value))
+            for i, value in enumerate((True, False, None))]
+    summary = evaluation_summary(execution, rows)
+    assert summary['success_rate'] == 1.
+    assert summary['pick_release'] == dict(measured=2, successes=1, unknown=1, success_rate=.5)
+    assert 'pick_release' not in evaluation_summary(dict(execution, expert_round=1), rows)

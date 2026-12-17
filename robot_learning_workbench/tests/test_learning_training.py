@@ -1199,7 +1199,13 @@ def test_resumed_sim_feedback_pairs_and_independent_controls(tmp_path):
         return report['comparisons'][0]
 
     assert compare('A1', 'C')['success_rate_delta_pp'] == 0
-    assert compare('A1', 'A2')['success_rate_delta_pp'] == pytest.approx(100/6)
+    # The old apparent gain of 100/6 pp reuses the same attempts.
+    sibling = _resume_evaluation(a, tmp_path/'sibling')
+    runs['sibling'] = read_experiment_run(sibling)
+    for other in ('A2','sibling'):
+        pair = compare('A1', other)
+        assert not pair['outcome_comparable'] and 'same_evaluation' in pair['incomparable_conditions']
+        assert all(v is None for k,v in pair.items() if '_delta_' in k)
     assert compare('C', 'B', 'A', 'A1')['success_rate_delta_pp'] == 50
     assert compare('B', 'C', 'A1')['success_rate_delta_pp'] == -50
     pairs = [compare(*pair) for name in ('A', 'A1', 'A2') for pair in ((name, 'B'), ('B', name))]
@@ -2032,7 +2038,8 @@ def test_finetune_feedback_survives_detached_checkpoint_and_blocks_only_related_
         return folder, manifest
 
     parent, _ = publish('parent', [seen, shared])
-    parent_sha = native.digest(checkpoint_record(parent))
+    parent_record = checkpoint_record(parent)
+    parent_sha = native.digest(parent_record)
     child, manifest = publish('child', [shared, fresh], parent)
     detached = child.rename(tmp_path / 'detached')
     record = checkpoint_record(detached)
@@ -2059,6 +2066,9 @@ def test_finetune_feedback_survives_detached_checkpoint_and_blocks_only_related_
         assert report['comparisons'][1]['success_rate_delta_pp'] == (50. if baseline == 0 else 0.)
     assert manifest['previous_checkpoint'] == str(child.parent / '000001')
     assert manifest['input_checkpoint_sha256'] == parent_sha
+    assert record['dataset_history_complete']
+    expected = {k:parent_record[k] for k in ('dataset_identity','dataset_path')}
+    assert record['ancestor_datasets'] == ([expected] if record['dataset_identity']!=expected['dataset_identity'] else [])
     assert manifest['checkpoint_sha256'] == native.digest(record)
     assert manifest['dataset_mix']['feedback_evaluations'] == [seen, shared, fresh]
     assert record['training_lineage']['feedback_evaluations'] == [seen, shared, fresh]
@@ -2161,3 +2171,70 @@ def test_training_lineage_pins_prepared_parent_across_resume_and_legacy(tmp_path
         partial = training_lineage(catalog('B'), parent=tmp_path, prepared_files=legacy_files)
         assert partial['feedback_history_status'] == 'unknown'
         assert [row['dataset_id'] for row in partial['feedback_evaluations']] == ['B']
+
+
+def test_external_training_json_defaults_to_local_copy(tmp_path, training_data):
+    cfg = _ui_config(training_data, tmp_path / 'out')
+    assert cfg['policy'].pop('push_to_hub') is False
+    plan = _plan(tmp_path, cfg)
+    args, actual = training_command(plan)
+    assert 'push_to_hub' not in cfg['policy'] and actual['policy']['push_to_hub'] is False
+    frozen = freeze_inputs(plan, args, actual)
+    path = Path(next(arg.split('=', 1)[1] for arg in frozen if arg.startswith('--config_path=')))
+    assert json.loads(path.read_text())['policy']['push_to_hub'] is False
+
+
+def test_mixed_verdict_versions_keep_individual_results_and_suppress_all_deltas(tmp_path):
+    from robot_learning_workbench.learning.experiment import compare_experiments, read_experiment_run
+
+    paths = [_comparison_fixture(tmp_path/'before'), _comparison_fixture(tmp_path/'after', 2)]
+    for version, root in enumerate(paths):
+        path = root/'experiment_manifest.json'
+        data = json.loads(path.read_text())
+        data['evaluation_protocol']['verdict_version'] = f'goal/{version}'
+        path.write_text(json.dumps(data))
+        (root/'inference_benchmark.json').write_text(json.dumps(
+            {'latency_ms': {'model_forward': {'p50': 5 + version, 'p95': 7 + version}}}))
+    rows = [read_experiment_run(path) for path in paths]
+    result = compare_experiments(rows, baseline=rows[0]['path'])
+    assert [row['outcomes']['success_rate'] for row in rows] == [.25, .5]
+    pair = result['comparisons'][0]
+    assert 'verdict_version' in pair['incomparable_conditions']
+    assert pair['success_rate_delta_pp'] is None and pair['model_forward_p50_delta_ms'] is None
+
+
+def test_offline_validation_ignores_physical_revision_only_and_preserves_leakage_guard(tmp_path, monkeypatch):
+    from robot_learning_workbench.learning import validate
+    from robot_learning_workbench import recipe
+    from test_learning_policy import _live_policy_contract
+    current = _live_policy_contract()
+    sealed = dict(current, calibration_sha256='e'*64, scene_identity={'revision': 'old'})
+    dataset = SimpleNamespace(identity=native.DatasetIdentity(dataset_id='same', metadata_sha256='1'*64))
+    plan = SimpleNamespace(effective_settings={'execution': {}}, input_documents={},
+                           resolved_inputs={name: {'path': 'unused'} for name in ('policy', 'dataset')})
+    record = dict(dataset_path='training', dataset_identity=vars(dataset.identity), control_contract=sealed)
+    monkeypatch.setattr(recipe, 'verify_prepared_inputs', lambda p: None)
+    monkeypatch.setattr(validate, 'load_catalog', lambda *a, **kw: dataset)
+    monkeypatch.setattr(validate, 'control_contract', lambda c: current)
+    monkeypatch.setattr(validate, 'load_policy', lambda *a, **kw: (None, None, None, record))
+    def run():
+        return validate.evaluate(plan, events=None, commands=None)
+    with pytest.raises(native.DataError) as error:
+        run()
+    assert error.value.code == 'DATA_LEAKAGE'
+    record['ancestor_datasets'] = [dict(dataset_path='parent',dataset_identity=vars(dataset.identity))]
+    child = SimpleNamespace(identity=native.DatasetIdentity(dataset_id='child', metadata_sha256='2'*64))
+    record['dataset_identity'] = vars(child.identity)
+    monkeypatch.setattr(validate,'load_catalog',lambda path, **kw: child if path=='training' else dataset)
+    monkeypatch.setattr(validate,'episode_overlap',lambda *a: 0)
+    with pytest.raises(native.DataError) as error:
+        run()
+    assert error.value.code == 'DATA_LEAKAGE'
+    assert not validate.dataset_history_known(dict(record,config=dict(resume=True)))
+    sealed['control_hz'] = 60
+    with pytest.raises(native.DataError) as error:
+        run()
+    assert error.value.code == 'POLICY_INCOMPATIBLE'
+    plan.effective_settings['execution']['batch_size'] = 2
+    with pytest.raises(ValueError, match='batch_size=1'):
+        run()

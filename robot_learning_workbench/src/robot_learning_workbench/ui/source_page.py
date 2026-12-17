@@ -60,12 +60,12 @@ class SourcePage(QWidget):
     def active(self):return self.busy or self.client.active()
 
     def invalidate(self):
+        if not self.active():self.state.clear()
         self.ready=None;self.buttons()
-        if self.editor.dirty:self.state.setText('Script 편집 중 · 저장 및 적용하세요.')
 
     def buttons(self):
         active=self.active();self.settings.set_busy(active)
-        self.start_button.setEnabled(not active and self.editor.path is not None and self.editor.path.is_file() and not self.editor.dirty)
+        self.settings.update_start(self.start_button, self.state, active)
         self.cancel_button.setEnabled(self.client.active()and not self.client.cancel_requested)
         context=self.contexts.get(0);recording=self.client.running and not self.client.cancel_requested and context is not None and not self.pending_commands
         self.commands['save'].setEnabled(recording and context.get('tick',0)>0)

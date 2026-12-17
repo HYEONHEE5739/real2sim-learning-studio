@@ -104,8 +104,12 @@ def update_progress(state, payload):
 
 def snapshot(book):
     rows = [dict(book['per_env'][i]) for i in sorted(book['per_env'])]
-    return {'summary': {**book['summary'], **{key: sum(row[key] for row in rows) for key in COUNTERS}},
-            'per_env': rows}
+    summary = {**book['summary'], **{key: sum(row[key] for row in rows) for key in COUNTERS}}
+    if summary.get('target_successes') is not None and summary.get('max_attempts') is not None:
+        summary['shortfall'] = max(0, summary['target_successes'] - summary['successes'])
+        summary['goal_reached'] = not summary['shortfall']
+        summary['remaining_attempts'] = max(0, summary['max_attempts'] - summary['attempts'])
+    return {'summary': summary, 'per_env': rows}
 
 
 def attempt_result_summary(owner, original):

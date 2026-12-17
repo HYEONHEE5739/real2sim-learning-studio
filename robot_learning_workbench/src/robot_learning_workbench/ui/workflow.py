@@ -193,7 +193,9 @@ class WorkflowPage(QWidget):
         for field in self.expert_targets:
             field.setEnabled(self.commands['step'].isEnabled())
         if active:
-            mode = '정책 실행 중' if paused is False else '교정 목표 입력' if paused and synced else '동기 영상 대기'
+            mode = ('명령 확인과 다음 틱 대기' if self.expert_pending or self.expert_submitted else
+                    '한 스텝은 일시정지 후 가능' if paused is False else
+                    '교정 목표 입력' if self.commands['step'].isEnabled() else '현재 틱과 두 카메라 영상 동기화 대기')
             self.state.setText(f"{episode or '준비 중'} · 틱 {tick if tick is not None else '—'} · {mode}")
 
     def edit_training_json(self):
@@ -209,16 +211,16 @@ class WorkflowPage(QWidget):
 
     def buttons(self):
         active=self.active();self.settings.set_busy(active)
-        self.start_button.setEnabled(not active and not self.settings.invalid_selection and self.editor.path is not None and self.editor.path.is_file()and not self.editor.dirty)
+        self.settings.update_start(self.start_button, self.state, active)
         self.cancel_button.setEnabled(active and not(self.stop_requested and(self.busy or self.cancel_queued)))
         if hasattr(self,'hub_actions'):self.hub_actions.setEnabled(not active)
 
     def invalidate(self):
         self.ready=None
+        if not self.active():self.state.clear()
         if self.stage == 'train':
             self.preflight.clear()
             self.preflight.hide()
-        if self.editor.dirty:self.state.setText('Script 편집 중 · 저장 및 적용하세요.')
         self.buttons()
 
     def verify_recipe(self, path, prepared=None):
@@ -242,10 +244,10 @@ class WorkflowPage(QWidget):
             return
         try:
             data=self.editor.data();self.settings.validate_stage(data);self.sync_execution(data)
+            self.preflight_version = self.settings.version
             if self.stage == 'train':
                 self.preflight.hide()
                 self.preflight.clear()
-                self.preflight_version = self.settings.version
             if self.env_progress is not None:
                 self.handle = None
                 self.saved_attempt_progress = {}
@@ -279,7 +281,9 @@ class WorkflowPage(QWidget):
                     shortcut.setEnabled(live and not base)
             mode = '실물 구동' if self.execution.get('mode') == 'execute' else '정책 관측'
             self.start_button.setText(f"회차 1/{self.execution.get('episodes', 1)} 시작 · {mode}" if live else 'Policy 관측 시작')
-            if base:
+            if self.execution.get('mode')=='gripper_once':
+                self.start_button.setText('그리퍼 1회 제안 확인')
+            elif base:
                 self.start_button.setText(f"Base 시작 · {mode}")
         if self.stage=='annotation':self.mark_event.clear();self.mark_event.addItems(list(data.get('functions',{}).get('signals',{}))or['grasp'])
 
@@ -302,6 +306,8 @@ class WorkflowPage(QWidget):
         rate = f' · {rate_label} {successes / attempts:.1%}' if attempts else f' · {rate_label} —'
         if self.stage == 'datagen':
             text = f"성공 {successes} / 목표 {summary.get('target_successes') or '—'} · 시도 {attempts} / 최대 {summary.get('max_attempts') or '—'} · 실패 {failures}"
+            if 'shortfall' in summary:
+                text += f" · 남은 예산 {summary['remaining_attempts']}회 · {summary['shortfall']}개 부족"
         else:
             success_label = '채택' if self.stage == 'annotation' else '성공'
             text = f"완료 {attempts} / 전체 {summary.get('total_episodes') or '—'} · {success_label} {successes} · 실패 {failures}"
@@ -435,6 +441,20 @@ class WorkflowPage(QWidget):
                     getattr(self, '_supervised_run', None) == self.handle['run_id'])
 
     def show_round(self, progress, active):
+        if self.execution.get('mode')=='gripper_once':
+            proposal = progress.get('gripper_proposal')
+            self.manual_controls.setVisible(bool(active and proposal))
+            self.round_retry.setEnabled(False)
+            if proposal != getattr(self,'gripper_proposal',None):
+                self.round_pending = None
+            self.gripper_proposal = proposal
+            self.round_phase, self.round_target = 'gripper', 'gripper-once'
+            self.round_next.setEnabled(bool(active and proposal and self.can_approve_round() and not self.round_pending))
+            self.round_next.setText('그리퍼 1회 승인')
+            if active and proposal:
+                msg = '승인 전달 · 확인 중' if self.round_pending else '별도 승인 대기' if self.can_approve_round() else '시작한 화면에서만 승인 가능'
+                self.progress_text.setText(f"그리퍼 RAW {proposal['current_raw']} → {proposal['target_raw']} · {msg}")
+            return
         phase, target = progress.get('real_eval_state'), progress.get('target')
         self.manual_controls.setVisible(self.execution.get('mode') in ('observe_only', 'execute'))
         if (self.round_phase, self.round_target) != (phase, target):
@@ -457,6 +477,12 @@ class WorkflowPage(QWidget):
             text = {'waiting': '정지 확인 · 블록 재배치 후 다음 회차를 시작하세요',
                     'approval': '작업 공간 확인 및 실물 구동 승인 대기', 'saving': '정지 확인 · 저장 중',
                     'discarding': '폐기 중', 'recording': '기록 중'}.get(phase, phase)
+            if self.round_pending:
+                text = '요청 전달 · Worker 확인 대기'
+            elif not target and phase in ('waiting','approval','recording'):
+                text = '회차 준비 중 · 실행 대상 확인 대기'
+            elif phase in ('waiting', 'approval'):
+                text += ' · 재시도는 기록 중에 가능'
             self.progress_text.setText(f"회차 {progress['round']}/{progress['episodes']} · {text}")
         if (active and phase == 'approval' and self.round_consent == progress.get('attempt_id', target)
                 and not self.round_pending):
@@ -465,6 +491,22 @@ class WorkflowPage(QWidget):
 
     def advance_round(self):
         from PyQt6.QtWidgets import QMessageBox
+        if self.round_phase == 'gripper':
+            proposal, handle, ready = self.gripper_proposal, self.handle, self.ready
+            if (not proposal or self.round_pending or self.stop_requested or not self.can_approve_round()
+                    or not self.verify_recipe(self.editor.path,ready)):
+                return
+            answer = QMessageBox.question(self, '그리퍼 1회 승인',
+                f"모터 6만 RAW {proposal['current_raw']} → {proposal['target_raw']} (한도 {proposal['max_delta_raw']} RAW)\n"
+                "팔·토크 변경 없음. 현장에서 작업 공간과 비상 정지를 확인하고 한 번만 전송할까요?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+            if (answer == QMessageBox.StandardButton.Yes and self.handle is handle and self.ready is ready
+                    and self.can_approve_round() and self.round_next.isEnabled() and self.gripper_proposal==proposal
+                    and self.verify_recipe(self.editor.path,ready)):
+                from ..recipe import _bytes, _sha
+                self.send_round_command('gripper_approve',dict(proposal_sha256=_sha(_bytes(proposal)),
+                    target_raw=proposal['target_raw'],supervised=True,clear=True,stop_ready=True))
+            return
         if self.round_phase == 'recording':
             self.send_round_command('save')
             return
@@ -489,13 +531,14 @@ class WorkflowPage(QWidget):
                 and self.round_target == target and self.ready is ready and self.verify_recipe(self.editor.path, ready)):
             self.send_round_command('policy_approve')
 
-    def send_round_command(self, kind):
+    def send_round_command(self, kind, payload=None):
         from ..run import RunHandle, send_command
         if not self.handle or self.stop_requested or self.round_pending or not self.round_target:
             return
         handle = self.handle
         command_id = uuid.uuid4().hex
-        payload = dict(workspace_clear=True, emergency_stop_ready=True) if kind == 'policy_approve' else {}
+        if payload is None:
+            payload = dict(workspace_clear=True, emergency_stop_ready=True) if kind == 'policy_approve' else {}
         try:
             receipt = send_command(RunHandle(handle['run_id'], handle['request_id'], Path(handle['run_dir'])),
                                    dict(command_id=command_id, kind=kind, episode_id=self.round_target, payload=payload))
@@ -630,7 +673,7 @@ class WorkflowPage(QWidget):
         ready = self.ready
         if not self.verify_recipe(self.editor.path, ready):
             return
-        self.policy_approval_pending = self.stage == 'real_evaluation' and self.execution.get('mode') == 'execute'
+        self.policy_approval_pending = self.stage == 'real_evaluation' and self.execution.get('mode') in ('execute','gripper_once')
         if self.stage=='hub_upload':
             from PyQt6.QtWidgets import QMessageBox
             data=self.editor.data()
@@ -691,13 +734,14 @@ class WorkflowPage(QWidget):
 
     def job_finished(self,response):
         self.busy=False
-        if self.stage == 'train' and self.operation == 'prepare':
-            if getattr(self, 'preflight_version', None) != self.settings.version:
+        if self.operation == 'prepare':
+            if getattr(self, 'preflight_version', self.settings.version) != self.settings.version:
                 self.ready = self.operation = None
                 self.start_after_prepare = False
+                self.state.clear()
                 self.buttons()
                 return
-            if not response.get('ok') and not self.stop_requested:
+            if self.stage == 'train' and not response.get('ok') and not self.stop_requested:
                 message = response.get('error', {}).get('message', '입력 확인 실패')
                 self.show_training_checks({'checks': [dict(status='blocked', name='저장된 입력',
                     expected='Recipe와 Training JSON 일치', actual=message,
@@ -707,6 +751,14 @@ class WorkflowPage(QWidget):
             self.dataset_state='실물 결과 검증 실패: '+response.get('error',{}).get('message','오류')
         if not response.get('ok'):
             terminal_check=self.operation in ('terminal_hardware','terminal_catalog')
+            error = response.get('error', {})
+            if self.operation == 'prepare' and error.get('code') == 'INPUT_CHANGED':
+                for issue in error.get('issues', ()):
+                    key = issue.get('field', '').removeprefix('inputs.')
+                    if key in self.settings.selectors:
+                        self.settings.replaced_input = key
+                        self.settings.refresh_labels()
+                        break
             self.ready=None;self.operation=None;self.start_after_prepare=False;self.state.setText(response.get('error',{}).get('message','Backend 오류'));self.buttons()
             if terminal_check:self.poll()
             return
@@ -770,7 +822,7 @@ class WorkflowPage(QWidget):
                     self._supervised_run = handle.run_id
                     self._last_heartbeat = time.monotonic_ns()
                     touch_session(handle, self._last_heartbeat)
-                    self.state.setText('장치 연결 · 정책 워밍업 중 · 준비 후 실물 구동 승인')
+                    self.state.setText('그리퍼 제안 준비 중 · 별도 승인 필요' if self.execution.get('mode')=='gripper_once' else '장치 연결 · 정책 워밍업 중 · 준비 후 실물 구동 승인')
                 except Exception as error:
                     self.cancel_run()
                     self.show_error('운영자 연결 실패 · '+str(error))
@@ -875,7 +927,7 @@ class WorkflowPage(QWidget):
             if not progress.get('summary') and not (expert and 'expert_frames' in progress):
                 progress = outcome['summary'] if outcome['summary'].get('summary') else getattr(self, 'saved_attempt_progress', {})
             if not self.show_attempt_progress(progress):
-                self.progress_text.setText('Episode '+str(outcome['completed_episodes'])+' · Attempt '+str(outcome['attempts']if outcome['attempts']is not None else'미집계')+' · Env '+str(self.context.get('env_index','—'))+' / tick '+str(self.context.get('tick','—'))+(' · 목표 미달'if outcome['goal_reached']is False else''))
+                self.progress_text.setText('Episode '+str(outcome['completed_episodes'])+' · Attempt '+str(outcome['attempts']if outcome['attempts']is not None else'미집계')+' · Env '+str(self.context.get('env_index','—'))+' / tick '+str(self.context.get('tick','—'))+(' · '+(outcome.get('goal_message') or '목표 미달') if outcome['goal_reached']is False else''))
             round_progress = record.get('progress') or {}
             observed_frames=(record.get('attempt_summary') or {}).get('frames')
             if observed_frames is None:
@@ -888,7 +940,7 @@ class WorkflowPage(QWidget):
             controls_enabled = not self.stop_requested and not outcome['worker_finished'] and status.status!='unknown'
             if self.stage == 'real_evaluation':
                 target = round_progress.get('policy_approval_target')
-                if (target and controls_enabled and status.phase == 'running' and status.status == 'running'
+                if (self.execution.get('mode')=='execute' and target and controls_enabled and status.phase == 'running' and status.status == 'running'
                         and getattr(self, 'policy_approval_pending', False)
                         and getattr(self, '_supervised_run', None) == self.handle['run_id']):
                     self.confirm_policy_start(target)
@@ -905,6 +957,8 @@ class WorkflowPage(QWidget):
                 if kind == 'step':
                     vector = self.engine.currentText() == 'isaaclab' and int(self.execution.get('env_num', self.execution.get('num_envs', 1))) > 1
                     enabled = enabled and self.pending_step_id is None and not vector
+                    button.setText('한 스텝 · 단일 환경 전용' if vector else
+                                   '한 스텝 · 응답 대기' if self.pending_step_id else '한 스텝')
                 elif kind == 'mark':
                     enabled = (enabled and self.execution.get('mode') == 'manual' and bool(context.get('episode_id'))
                                and self.mark_frame.value() <= context.get('tick', -1))
@@ -927,7 +981,7 @@ class WorkflowPage(QWidget):
                     text+=' · 결과 경로 누락'
                 text+=' · 프로세스 종료 미확인'if status.exit_code is None else ' · Process exit '+str(status.exit_code)+(' (비정상 종료)'if status.exit_code!=0 else' (정상 종료)')
                 if outcome.get('existing_episodes') is not None:text+=' · 기존 '+str(outcome['existing_episodes'])+' / 추가 '+str(outcome['added_episodes'])
-                if outcome['goal_reached'] is False:text+=' · 목표 미달'
+                if outcome['goal_reached'] is False:text+=' · '+(outcome.get('goal_message') or '목표 미달')
                 if outcome['needs_resume']:text+=' · 새 worker에서 기존 Dataset 추가 저장 필요'
                 if outcome['budget_exhausted']:text+=' · Attempt 예산 소진'
                 if expert:

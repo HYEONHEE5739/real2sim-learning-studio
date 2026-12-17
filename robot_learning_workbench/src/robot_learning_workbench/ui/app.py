@@ -73,7 +73,7 @@ class Window(QMainWindow):
 
     def update_banner(self,index):
         if index not in(0,1,2,3):return
-        text={0:'로봇 연결 · Teleop 버튼으로 연결 후 Leader → Follower 제어 시작 · 종료하면 새 목표 전송 중단',1:'Real/Sim: Leader → 실제 Follower 제어 · Follower 측정 자세를 Sim에 반영',3:'Calibration · 관절 보정은 현장 승인 후 토크 해제 · Sim / Real 오차 보정은 Follower 무명령 관측'}
+        text={0:'로봇 연결 · Teleop 버튼으로 연결 후 Leader → Follower 제어 시작 · 종료하면 새 목표 전송 중단',1:'Real/Sim: Leader → 실제 Follower 제어 · Follower 측정 자세를 Sim에 반영',3:'Calibration · 관절 보정은 현장 승인 후 토크 해제 · 오차 보정용 녹화는 Real / Sim에서 진행하세요'}
         if index==2:text[index]='Source Demo: Leader → Simulation 로봇 · 실제 Follower 명령 없음'if self.pages[self._last_pipeline_row][1]is self.source else'Workspace Pipeline · 선택 단계의 Script와 입력으로 실행'
         self.safety.setText(text[index])
 

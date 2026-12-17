@@ -1991,3 +1991,174 @@ def test_measurement_worker_acknowledges_applied_actions_and_rejects_stale_promp
         return {}
     monkeypatch.setattr(sdk,'_fresh',measure)
     sdk.run(plan,events=events,commands=commands)
+
+
+def test_p2_screening_keeps_original_holdout_and_replaces_blur_and_delay():
+    from robot_learning_workbench.robot import p2_video as video
+    rows = [dict(frame=i,sequence=i+1,camera_ns=i*100_000_000,position_ns=i*100_000_000+100,
+                 q=[.03*i]+[0.]*5) for i in range(30)]
+    rows[3]['camera_ns'] -= 55_000_000
+    quality = dict.fromkeys(range(30),(30.,40.))
+    quality[20] = (1.,40.)
+    quality[1] = (1.,.1)
+    reasons = {}
+    fit, test = video._samples(rows,excluded=reasons,quality=quality)
+    assert len(fit)==6 and len(test)==3 and max(fit)<20<=min(test)
+    assert set(i for group in reasons.values() for i in group)=={1,3,20}
+    assert not {1,3,20}.intersection(fit+test)
+    # The only sufficiently distinct pose can sit between uniformly spaced targets.
+    varied = [dict(r,q=[.001*i,0.,0.,0.,0.,0.]) for i,r in enumerate(rows)]
+    varied[7]['q'][0] = .15
+    varied[23]['q'][0] = -.15
+    early,held = video._samples(varied,excluded={},quality=quality)
+    assert 7 in early and 23 in held
+    # Relative blur in the provisional holdout must be replaced before approval.
+    bright = dict(quality)
+    bright[21] = bright[29] = (500.,40.)
+    bright[24] = (10.,40.)
+    with pytest.raises(ValueError,match='검증 자세 2/3'):
+        video._samples(rows,excluded={},quality=bright)
+    bright[25] = (100.,40.)
+    _, held = video._samples(rows,excluded={},quality=bright)
+    assert 24 not in held and 25 in held
+    # Even when the initial 4 seconds were dropped, no late frame enters fit.
+    late = [dict(r,position_ns=4_000_000_001+i*500_000_000,camera_ns=4_000_000_000+i*500_000_000)
+            for i,r in enumerate(rows)]
+    early, held = video._samples(late,start_ns=0)
+    assert max(early) < 19 <= min(held)
+    for row in rows[20:]:
+        row['q'] = rows[9]['q']
+    with pytest.raises(ValueError,match='검증 자세'):
+        video._samples(rows,excluded={},quality=quality)
+    rows[2]['sequence'] = rows[1]['sequence']
+    with pytest.raises(ValueError,match='시간'):
+        video._samples(rows,excluded={},quality=quality)
+
+
+def test_p2_live_capture_uses_measured_frames_and_independent_clock_without_device_io(tmp_path,monkeypatch):
+    from types import SimpleNamespace
+    from robot_learning_workbench.robot import p2_video as video
+    from robot_learning_workbench import recipe
+    from robot_learning_workbench.data.io_primitives import atomic_json,decode_json
+    from scene_contract.so101 import JOINTS
+
+    (tmp_path/'calibration').mkdir()
+    cfg = tmp_path/'devices/fake/capture.yaml'
+    cfg.parent.mkdir(parents=True)
+    atomic_json(cfg,{})
+    inputs = {k:dict(path=cfg) for k in ('scene','engine_config','calibration_configuration','robot_model',
+                  'device_profile','calibration_profile','device_profile_sdk_calibration','camera_config','calibration_set')}
+    plan = SimpleNamespace(engine='mujoco',resolved_inputs=inputs,scene_identity={})
+    monkeypatch.setattr(recipe,'verify_prepared_inputs',lambda p:None)
+    monkeypatch.setattr(video,'_mapping',lambda p:dict(sha256='test'))
+    monkeypatch.setattr(video,'_record_binding',lambda p:dict())
+    now = [10**9]
+    def start():
+        return video.TeleopRecording(plan,wrist=True,clock=lambda:now[0])
+    inputs['device_effective_calibration'] = {}
+    with pytest.raises(ValueError,match='P2'):
+        start()
+    del inputs['device_effective_calibration']
+    image = np.zeros((480,640,3),np.uint8)
+    render = SimpleNamespace(last_live_images={'side':image,'wrist':image})
+    def observe(rec, i):
+        now[0] += 100_000_000
+        def stamp(d):
+            return dict(monotonic_ns=now[0]-d)
+        interval = dict(start=stamp(10),end=stamp(0))
+        feedback = dict(feedback_interval=interval,timestamp_ns=now[0],raw=dict.fromkeys(JOINTS,2047),q_measured=[.01*i]*6)
+        control = dict(feedback_interval=interval,requested_model_rad=[-.7]*6,applied_model_rad=[-.5]*6)
+        packets = {n:dict(sequence=i,read_start=stamp(800),read_end=stamp(delay),rgb=image)
+                   for n,delay in [('side',40),('wrist',410)]}
+        if i == 3:
+            packets.pop('wrist')
+        render.last_live = dict(id=str(i),generation=i,applied_sim_joint_rad=feedback['q_measured'])
+        rec.capture(str(i),feedback,packets,control,render)
+    rec = start()
+    try:
+        import time
+        # Advance the simulated camera only when the real encoder has consumed
+        # the previous burst. Storage backpressure is exercised separately.
+        for i in range(1,201):
+            deadline = time.monotonic()+5
+            while rec.queue.full() and rec.worker.is_alive() and time.monotonic()<deadline:
+                time.sleep(.002)
+            observe(rec,i)
+    finally:
+        rec.finish('incomplete')
+        rec.worker.join(timeout=20)
+    assert rec.progress()['status']=='completed',rec.error
+    report = decode_json((rec.folder/'session-report.json').read_bytes())
+    assert report['duration_s']==20 and len(report['frames'])==199 and not report['dropped'].get('storage_busy')
+    assert set(report['videos'])=={'side.mp4','sim_side.mp4','wrist.mp4','sim_wrist.mp4'}
+    for i,row in enumerate(report['frames']):
+        assert row['q']==row['sim_q']==[.01*row['sequence']]*6
+        assert row['control']['requested_model_rad']!=row['q']!=row['control']['applied_model_rad']
+        assert row['frame']==i
+        if i==2:
+            assert 'wrist' not in row
+        else:
+            assert row['wrist']['camera_ns']<row['camera_ns'] and row['wrist']['frame']==i-int(i>2)
+    rec = start()
+    observe(rec,1)
+    rec.finish('cancelled')
+    rec.worker.join(timeout=10)
+    assert decode_json((rec.folder/'session-report.json').read_bytes())['status']=='cancelled'
+    rec = start()
+    now[0]+=6_000_000_000
+    observe(rec,2)
+    rec.worker.join(timeout=10)
+    assert rec.status=='incomplete' and '5초' in rec.error
+    import queue
+    rec = start()
+    def full(*args):
+        raise queue.Full
+    with monkeypatch.context() as slow:
+        slow.setattr(rec.queue,'put_nowait',full)
+        observe(rec,1)
+    assert rec.drops['storage_busy']==1 and not rec.frames
+    observe(rec,2)
+    rec.finish('incomplete','camera disconnected')
+    rec.worker.join(timeout=10)
+    assert rec.status=='incomplete' and rec.frames[0]['sequence']==2
+    assert decode_json((rec.folder/'session-report.json').read_bytes())['error']=='camera disconnected'
+
+
+def test_p2_dispatch_is_exclusive_cancel_keeps_tracking_and_stop_wins(monkeypatch):
+    from types import SimpleNamespace as NS
+    from robot_learning_workbench.robot import p2_video, real_sim
+    calls = []
+    class Recording:
+        def __init__(self, plan, *, wrist):
+            calls.append(('record',wrist))
+            self.status = 'recording'
+            self.worker = NS(is_alive=lambda:self.status=='recording')
+        def finish(self,status,reason):
+            calls.append(('finish',status))
+            self.status = status
+    monkeypatch.setattr(p2_video,'TeleopRecording',Recording)
+    session = real_sim.RealSimSession.__new__(real_sim.RealSimSession)
+    session.seen = set()
+    session.terminal = session.closing = False
+    session.plan = object()
+    session.capture_queue = NS(jobs=[],render_error=None)
+    session.renderer = NS(correction_enabled=True,last_live={'id':'frame'})
+    session.state = 'TELEOP_ACTIVE'
+    session.teleoperation = NS(active=True)
+    session.control = NS(request_stop=lambda:calls.append('request_stop'),stop=lambda:calls.append('stop'))
+    session.collect_control = lambda:None
+    session.emit = lambda **kw:None
+    acks = {}
+    session.ack = lambda cmd,status='completed',reason=None:acks.update({cmd['command_id']:status})
+    def cmd(n,kind='p2_start'):
+        return dict(command_id=str(n),kind=kind,payload=dict(wrist=False) if kind=='p2_start' else {})
+    session.dispatch([cmd(1)])
+    assert acks['1']=='rejected' and not calls
+    session.renderer.correction_enabled = False
+    session.dispatch([cmd(2),cmd(2),cmd(3),cmd(4,'p2_cancel')])
+    assert acks['2']==acks['4']=='completed' and acks['3']=='rejected'
+    assert calls==[('record',False),('finish','cancelled')] and session.state=='TELEOP_ACTIVE'
+    session.dispatch([cmd(5)])
+    session.dispatch([cmd(6),cmd(7,'teleop_stop')])
+    assert calls[-3:]==['request_stop','stop',('finish','cancelled')]
+    assert session.state=='OBSERVING' and acks['6']=='rejected'

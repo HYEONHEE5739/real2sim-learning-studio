@@ -96,6 +96,7 @@ class SourceSettings(RecipeSettingsPanel):
         self.revision_rows = []
         self.scene_pin = (None, None)
         self.add_scene_inputs()
+        self.add_calibration_inputs()
         self.task_text = self.text_input('작업 문장')
         self.task_text.setPlaceholderText('single_task')
         self.task_text.textEdited.connect(lambda text:self.update_choice('single_task',text))
@@ -139,10 +140,16 @@ class SourceSettings(RecipeSettingsPanel):
 
     def set_busy(self,busy):
         for widget in(self.scene,self.open_scene,self.revision,self.task_text,self.joint_correction,self.load_button,self.save_button,self.yaml_button,self.placement_button,self.engine):widget.setEnabled(not busy)
+        self.calibration_choices['calibration_configuration'].setEnabled(not busy)
+        self.calibration_choices['p2_configuration'].setEnabled(
+            not busy and bool(self.calibration_choices['calibration_configuration'].currentData()))
         self.yaml_dialog.set_busy(busy)
 
     def check_scene(self):
-        if not self.isVisible() or not self.isEnabled():
+        if not self.isVisible() or not self.load_button.isEnabled():
+            return
+        self.check_script()
+        if not self.load_button.isEnabled():
             return
         project, revision = self.scene_pin
         if not project:
@@ -155,6 +162,7 @@ class SourceSettings(RecipeSettingsPanel):
 
     def scenes_loaded(self,response):
         if not response.get('ok'):self.error.emit(response.get('error',{}).get('message','Scene 목록을 읽지 못했습니다.'));return
+        self.calibration_options = response['result'].get('calibration_options', [])
         selected=self.scene.currentData();rows=response['result']['scenes'];self.scene.blockSignals(True);self.scene.clear();self.scene.addItem('Scene 선택',None)
         self.revision_rows = [row for row in self.revision_rows
                               if not Path(row['project']).is_relative_to(self.workspace.resolve() / 'scenes')]
@@ -241,6 +249,8 @@ class SourceSettings(RecipeSettingsPanel):
             self.engine.setCurrentIndex(self.engine.findText(engine) if isinstance(engine, str) else -1)
             inputs = data.get('inputs')
             inputs = inputs if isinstance(inputs, dict) else {}
+            self.sync_calibration(inputs)
+            self.joint_correction.setVisible(not inputs.get('calibration_configuration'))
             base = self.editor.path.parent if self.editor.path else self.directory
             declared, path, requested = declared_scene_selection(inputs, base, self.revision_rows)
             if path and not (Path(path)/'project.yaml').is_file():
@@ -290,6 +300,7 @@ class SourceSettings(RecipeSettingsPanel):
             text = SOURCE_RECIPE_GUIDE + text
         self.scene_pin = (None, None)
         self.editor.load(path, text=text)
+        self.reload_reason = ''
         self.sync_script(data)
         self.apply_requested.emit(self.editor.path)
 
@@ -324,7 +335,7 @@ class SourceSettings(RecipeSettingsPanel):
                 data['output']['directory'] = str((base/data['output']['directory']).resolve())
             if data != self.editor.data():
                 self.editor.set_data(data)
-            self.editor.save(target);self.sync_script(data)
+            self.editor.save(target);self.reload_reason='';self.sync_script(data)
             if self.yaml_dialog.isVisible():self.yaml_dialog.accept()
             self.apply_requested.emit(self.editor.path)
             return True

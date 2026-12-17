@@ -139,7 +139,7 @@ w.close();settle()
 
 def test_three_actions_fit_left_camera_column_and_right_sidebar_keeps_its_width(tmp_path):
     qt(SCRIPT+r'''
-for size in[(1280,720),(1650,920),(1920,1080)]:
+for size in[(1280,720),(1320,900),(1650,920),(1920,1080)]:
  w.resize(*size);settle()
  controls=[p.connect_button,p.capture_button,p.finish_button]
  assert not hasattr(p,'start_teleop_button')
@@ -152,6 +152,20 @@ for size in[(1280,720),(1650,920),(1920,1080)]:
  scroll=next(area for area in p.findChildren(QScrollArea) if area.widget() is sidebar)
  margins=sidebar.layout().contentsMargins()
  assert scroll.width()==240 and p.materials.width()==sidebar.width()-margins.left()-margins.right()
+p.connect_button.click()
+for size in [(1320,900),(1920,1080)]:
+ w.resize(*size)
+ p.update_progress(dict(session_state='CONNECTING',capture_reason='wrist 카메라 준비 중 · 첫 영상 대기'))
+ settle()
+ assert 'wrist' in p.capture_hint.text() and p.finish_button.isEnabled()
+ p.update_progress(dict(session_state='OBSERVING',capture_request_allowed=True,teleoperation_available=True,
+    capture_reason='그리퍼 1.20° > 1.00° · 정지 유지 시 약 0.40초 남음',
+    teleop_offer=dict(action='follow',request_id='start',notice='시작 시 토크가 꺼진 축은 최대 1° 이동할 수 있습니다.')))
+ settle()
+ assert '1°' in p.capture_hint.text() and '0.40초' in p.capture_hint.text()
+ assert p.capture_button.isEnabled() and p.connect_button.isEnabled()
+ assert all(b.visibleRegion().boundingRect().height()==b.height() for b in controls+[p.capture_hint])
+p.client.running=False
 w.close();settle()
 ''',tmp_path)
 
@@ -1233,6 +1247,10 @@ QTest.mousePress(b,Qt.MouseButton.LeftButton)
 status('ALIGNING','move','changed')
 QTest.mouseRelease(b,Qt.MouseButton.LeftButton)
 assert b.text()=='Leader 위치로 천천히 이동' and len(sent)==3
+QTest.mousePress(b,Qt.MouseButton.LeftButton)
+status('ALIGNING','move','rotated')
+QTest.mouseRelease(b,Qt.MouseButton.LeftButton)
+assert not b.isDown() and len(sent)==3, 'unchanged label cannot approve a replacement token'
 status('ALIGNING','follow','new')
 b.click();b.click()
 status('TELEOP_ACTIVE')

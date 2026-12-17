@@ -117,10 +117,76 @@ def validate_recording(recording):
 
 
 
-def validate_source_ranges(catalog):
-    if any(ep.start!=0 or ep.stop not in (None,ep.num_frames) for ep in catalog.episodes):
-        raise ValueError('Annotation requires complete Source episodes and original initial state; use a numerical Source stream to collect a new episode from a trim')
+def validate_source_stream_count(*, live, available, requested):
+    if live and requested != 1:
+        raise ValueError(f'Multi-env Source requires independent recorded streams; no Leader broadcast. '
+                         f'실시간 조작은 환경 1개만 가능합니다. num_envs={requested} → 1로 설정하세요.')
+    if not live and available < requested:
+        raise ValueError(f'Multi-env Source needs at least env_num explicit Source streams. '
+                         f'사용 가능한 기록 {available}개 / 요청 {requested}개. ' +
+                         (f'num_envs를 {available} 이하로 설정하세요.' if available else '비어 있지 않은 Source를 선택하세요.'))
 
+
+def validate_source_ranges(catalog):
+    trimmed = [str(getattr(ep, 'episode_id', i)) for i, ep in enumerate(catalog.episodes)
+               if ep.start or ep.stop not in (None, ep.num_frames)]
+    if trimmed:
+        raise ValueError('Annotation requires complete Source episodes and original initial state; '
+                         'use a numerical Source stream to collect a new episode from a trim. '
+                         '잘린 회차를 제외하거나 다시 수집하세요. ' + ', '.join(trimmed))
+
+
+GRASP_OFFSET = (0, 10)
+
+
+def generation_issue(row, signal, name='grasp', offsets=GRASP_OFFSET, place_min=0):
+    if row.start or row.stop not in (None, row.num_frames):
+        return 'Mimic needs complete annotated Episode boundaries · 잘린 회차'
+    raw = np.asarray(signal)
+    values = raw.reshape(-1)
+    if raw.shape not in ((row.num_frames,), (row.num_frames, 1)) or len(values) < 2:
+        return f'{name} 신호 누락 또는 길이 불일치 ({len(values)}/{row.num_frames})'
+    if (values[0] != 0 or values[-1] != 1 or not np.all((values == 0) | (values == 1))
+            or np.any(values[1:] < values[:-1])):
+        return f'{name} 마커 순서 오류 · 0에서 1로 한 번 전환해야 합니다.'
+    end = int(np.argmax(values)) + 1  # The marked frame belongs to the first subtask.
+    limit = row.num_frames + place_min
+    maximum = limit - end - 1
+    if offsets[1] > maximum:
+        hint = f'{end} + {maximum} < {limit}' if maximum >= 0 else '남은 프레임 없음'
+        return f'Mimic 생성 부적합 · {name}={end-1} · offset {offsets} · 최대 허용 {hint}.'
+
+
+def validate_generation_episodes(catalog, config=None, *, read_episode=None):
+    """Prepare checks only signal arrays. Engine reuse checks the actual pool and offsets."""
+    from .native import episode_group
+
+    if not catalog.episodes:
+        raise ValueError('생성할 시연이 0개입니다. 성공한 Annotation 회차를 선택하세요.')
+    name, offsets, place_min = 'grasp', GRASP_OFFSET, 0
+    if config is not None:
+        grasp, place = config.subtask_configs['tool0']
+        name, offsets = grasp.subtask_term_signal, grasp.subtask_term_offset_range
+        place_min = place.subtask_term_offset_range[0]
+    issues, records = [], []
+    for row in catalog.episodes:
+        signal = ()
+        if row.start == 0 and row.stop in (None, row.num_frames):
+            if read_episode is None:
+                with episode_group(row) as group:
+                    if group is not None:
+                        signal = np.asarray(group.get('obs/datagen_info/subtask_term_signals/' + name, ()))
+            else:
+                episode = read_episode(row)
+                records.append((row.episode_id, episode))
+                info = episode.data.get('obs', {}).get('datagen_info', {})
+                signal = info.get('subtask_term_signals', {}).get(name, ())
+        if issue := generation_issue(row, signal, name, offsets, place_min):
+            issues.append(f'{row.episode_id}: {issue}')
+    if issues:
+        raise ValueError(' / '.join(issues) + f' · 사용 가능 {len(catalog.episodes)-len(issues)}/{len(catalog.episodes)}. '
+                         '작업 판정은 유지됩니다. Dataset 편집에서 해당 회차를 제외한 선택본을 저장하거나 다시 수집하세요.')
+    return records
 
 
 def replay_settings(plan,catalog):

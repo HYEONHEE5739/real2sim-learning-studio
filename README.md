@@ -88,7 +88,9 @@ outputs. Select a run, then **참조 확인** to see dependencies. For eligible
 closed results use **휴지통 이동** and **원위치 복원**. Both require a verified
 owner and content fingerprint. **다시 연결** returns a manually moved original
 directory inside the workspace to its empty former location. It cannot recover
-deleted bytes. Use a new run name while the original occupies the trash.
+deleted bytes. Moving a finished result to the trash releases its name for
+a new run. Use **다른 이름으로 복원…** when the old location is occupied.
+Select the new result explicitly when reusing a path.
 Unverified older runs, shared assets, captures and registered
 Scenes remain protected. Removing a result externally does not erase its history.
 
@@ -139,9 +141,10 @@ python -B -m robot_learning_workbench.cli prepare /path/to/recipe.yaml \
 
 Studio reads homed integer `Present_Position` values through LeRobot. For
 new sweeps each count corresponds to 2π/4095 rad, with wrap every 4096 counts.
-For torque-off calibration saves only, Studio retains the actual readings and
-reports excursions up to 1° (11 counts) beyond a measured endpoint. The taught
-zero, travel limits and command checks remain unchanged. Teleoperation
+Torque-off calibration saves and Teleop accept readings up to 1° (11 counts)
+beyond a taught encoder-zero endpoint. Teleop requires the reading to stay
+inside the URDF limits. This tolerance never extends motor goals or applies
+to Real Evaluation. The original RAW and angle are retained. Teleoperation
 uses the Leader angle and the Follower's own calibration. Studio checks the
 quantized goal in radians and sends that integer `Goal_Position` with SDK
 normalization disabled. A successful write does not confirm physical arrival.
@@ -154,28 +157,25 @@ gaps of at most 100 ms and fresh, time-aligned Side and Wrist frames.
 [Calibration and visual review](docs/data-contracts.md#관절-보정과-영상-검토) ·
 [Joint data contract](docs/data-contracts.md#so-101-joint-data-contract)
 
-Real/Sim, live Source Demo and Real Evaluation check the selected calibration
-against the sealed Scene. In **Sim / Real 오차 보정**, select an existing Scene and open
-**Real / Sim 녹화**. Connect to preview the two Side views. Start recording
-only after checking both images, then finish and save. The Follower is
-observed with torque off. Reopen the recording to analyze a new attempt or
-continue an interrupted one. **HTML 근거** verifies the local report and its
-supporting files. A changed analysis requires a fresh review. Resuming a
-saved response does not authorize another upload.
-
-Reviewing the image sent for analysis, accepting the visual fit and
-approving its inverse for physical commands are separate decisions.
-Publication creates a new Scene revision and keeps the previous package.
-Existing checkpoints keep their original contract.
-For legacy packages the manifest snapshot takes priority. Only an explicitly
-bound device may supply a missing snapshot. Recorded Sim poses are already
-in model radians and receive no further correction.
-[Profile resolution](robot_learning_workbench/src/robot_learning_workbench/robot/effective_profile.py#L42)
+In **2 · Real / Sim**, select the Scene revision, **장치 · 관절 보정**
+and **오차 보정** independently. To collect an uncorrected pair, choose
+**끄기**, connect, check both views, start Teleop and press **오차 보정용 20초 녹화**.
+Finishing or cancelling the recording leaves Teleop running.
+Use **경로 복사** and the [local P2 review commands](docs/data-contracts.md#기존-scene에서-오차-보정용-영상-만들기).
+Only an explicit image approval sends the selected fit sheet. A cached
+response can resume locally. Approval saves a separate calibration.
+Sealing a Scene and approving inverse commands are separate options.
+Recorded Sim poses already use model radians.
 
 | Real Evaluation mode | Behavior |
 |---|---|
 | `observe_only` | Reads Follower feedback and cameras, runs policy inference, and displays command previews. |
+| `gripper_once` | Requires an explicit `max_gripper_delta_raw` and separate approval of the exact proposal. Keeps `enable_motion: false`. Sends at most one gripper goal, with no arm or torque writes. |
 | `execute` | Requires `enable_motion: true`, a matching Scene and Precision command mapping, and explicit on-site workspace and emergency-stop confirmation for each attempt. Requires valid observations and bounded policy targets. A stop request or timeout interrupts command delivery. |
+
+Both physical policy modes require an active P2 profile with explicit inverse
+approval, including when a legacy recipe is opened. Use `observe_only` to
+review a preview without commanding motion.
 
 Real Evaluation uses the undistorted Side/Wrist image grid, applies forward
 correction to the measured state, and applies the inverse and approved joint

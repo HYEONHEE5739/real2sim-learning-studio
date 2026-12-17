@@ -42,6 +42,8 @@ def start_position_coverage(catalog, package, object_id, frame, bounds_m, *, bin
         'samples': len(samples), 'missing_episodes': missing, 'outside_bounds': len(samples) - int(grid.sum()),
         'bounds_m': bounds.tolist(), 'grid_y_low_to_high': grid.tolist(),
         'occupied_cells': int(np.count_nonzero(grid)), 'total_cells': grid.size,
+        'seed': catalog.execution.get('seed'), 'rng_policy': catalog.execution.get('rng_policy'),
+        'identical_xy': bool(len(samples) > 1 and np.all(xy == xy[0])),
     }
 
 

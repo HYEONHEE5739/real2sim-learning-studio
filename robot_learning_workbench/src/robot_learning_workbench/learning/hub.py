@@ -29,7 +29,7 @@ def validate(repo_id,repo_type,revision):
 def resolve(repo_id: str,repo_type: str,revision: str) -> dict:
     validate(repo_id,repo_type,revision)
     info=api().repo_info(repo_id,repo_type=repo_type,revision=revision)
-    if info.sha is None:raise DataError('HUB_EMPTY_REPOSITORY','revision','Repository has no parent commit; initial publication is not supported by the guarded existing-Repo uploader. Creation and initial upload need separate approval.')
+    if info.sha is None:raise DataError('HUB_EMPTY_REPOSITORY','revision','No parent SHA for guarded initial publication. 부모 커밋을 확인할 수 없어 동시 덮어쓰기를 방지할 수 없습니다. 저장소와 권한을 확인하고, 빈 저장소라면 직접 README로 초기화한 뒤 부모 SHA를 다시 조회하고 업로드를 승인하세요.')
     if not isinstance(info.sha,str) or len(info.sha)!=40 or any(c not in '0123456789abcdef' for c in info.sha):raise ValueError('Hub did not return a pinned commit')
     return dict(repo_id=repo_id,repo_type=repo_type,revision=revision,commit=info.sha,private=info.private)
 
@@ -61,7 +61,7 @@ def upload(folder: Path,repo_id: str,repo_type: str,*,parent: str,private: bool,
     from ..data.lerobot import check_artifact_links, prepare_upload_dataset
 
     validate(repo_id,repo_type,revision)
-    if confirm is not True or type(private) is not bool or len(parent)!=40:raise ValueError('Explicit upload confirmation, visibility and existing parent commit required')
+    if confirm is not True or type(private) is not bool or not isinstance(parent, str) or len(parent)!=40 or any(c not in '0123456789abcdef' for c in parent):raise ValueError('Explicit upload confirmation, visibility and existing parent commit required')
     root=Path(folder).resolve()
     if not root.is_dir():raise ValueError('Explicit local artifact directory required')
     # Never upload workstation credentials/caches or a complete Workspace by accident.

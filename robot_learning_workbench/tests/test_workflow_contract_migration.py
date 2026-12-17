@@ -403,3 +403,23 @@ def test_source_and_annotation_record_current_contract_separately_from_input(tmp
     annotated = annotation_execution_contract(annotation, previous, **opts)
     assert annotated['workflow_contract_version'] == record['workflow_contract_version']
     assert annotated['workflow_code'] != record['workflow_code']
+
+
+def test_resume_after_constant_move_still_pins_solver_model_and_limits(tmp_path):
+    from robot_learning_workbench.generation import mimic
+
+    original = source_randomness_execution()
+    original['ik']['code_sha256'] = 'd2805867001621be4e6834626ea8dacd399990b6476f6b7e24ae8c59a9a102dc'
+    original['ik']['parameters'] = dict(mimic.DLS_PARAMETERS)
+    current = copy.deepcopy(original)
+    current['ik']['code_sha256'] = native.file_sha256(Path(mimic.__file__))
+    with NativeRun(tmp_path/'original', original):
+        pass
+    with native.resume_to(tmp_path/'original', tmp_path/'next', current) as owner:
+        assert read_json(owner.root/'run.json')['execution_history'][-1] == original
+    for index, (key, value) in enumerate([('model_sha256', 'c'*64), ('code_sha256', '1'*64),
+                                           ('parameters', {}), ('safety', {})]):
+        changed = copy.deepcopy(current)
+        changed['ik'][key] = value
+        with pytest.raises(DataError, match='ik'):
+            native.resume_to(tmp_path/'original', tmp_path/str(index), changed)

@@ -12,7 +12,7 @@ import numpy as np
 from .calibration import JOINTS, joint_angle
 from .configuration import execution_command_bounds
 from .control import AlignmentMotion, MemoryAlignmentPath, command_target
-from .devices import DeviceError, describe_motor_margin, motor_margin
+from .devices import DeviceError, describe_motor_margin, motor_margin, teleop_endpoint
 
 
 class _RefreshBeforeWrite(Exception):
@@ -26,7 +26,35 @@ def _require_active_bus(bus):
         raise ValueError('Follower disconnected or position mode/torque changed before Goal transmission')
 
 
-def _check_feedback(follower, raw, measured, bounds, step_limit):
+def _require_tracking(goal, measured, limit):
+    error = np.abs(goal - measured)
+    index = np.argmax(error)
+    if error[index] > limit:
+        raise ValueError(f'Follower tracking error exceeds {limit:.2f} rad · {JOINTS[index]} '
+                         f'실측 {measured[index]:.4f}, 이전 목표 {goal[index]:.4f}, 차이 {error[index]:.4f} rad')
+
+
+def pose_notice(measured, requested, target, *, clipped_only=False):
+    delta = np.abs(np.asarray(target) - measured)
+    clipped = np.abs(np.asarray(target) - [requested[n] for n in JOINTS])
+    # Do not show a warning for sub-count quantization.
+    if clipped_only and max(clipped) < np.radians(.1):
+        return ''
+    index = np.argmax(clipped if clipped_only else delta)
+    name = JOINTS[index]
+    return (f'{name} 현재 {np.degrees(measured[index]):.2f}° · 요청 {np.degrees(requested[name]):.2f}° · '
+            f'도달 가능 {np.degrees(target[index]):.2f}° · 현재와 차이 {np.degrees(delta[index]):.2f}°')
+
+
+def _limit_notice(feedback):
+    if not feedback['near_limit']:
+        return ''
+    return ', '.join(
+        ('실측 끝점 밖 · Teleop 허용 ' if 'endpoint_raw' in feedback['joints'][n] else '끝점 근접 ')
+        + describe_motor_margin(n, feedback['joints'][n]) for n in feedback['near_limit'])
+
+
+def _check_feedback(follower, raw, measured, bounds, step_limit, *, teleop_bounds=None):
     """Check the unmodified encoder packet and mapped pose independently."""
     if set(raw) != set(JOINTS) or np.shape(measured) != (len(JOINTS),) or not np.isfinite(measured).all():
         raise ValueError('Invalid six-axis Follower feedback')
@@ -42,6 +70,12 @@ def _check_feedback(follower, raw, measured, bounds, step_limit):
         detail.update(real_model_rad=angle, bounds_rad=[low, high], margin_rad=margin)
         joints[name] = detail
         if margin < 0 or detail['margin_raw'] < 0:
+            if teleop_bounds is not None:
+                endpoint = teleop_endpoint(follower, name, detail, teleop_bounds, measured=angle)
+                if endpoint is not None:
+                    detail['endpoint_raw'] = endpoint
+                    near.append(name)
+                    continue
             invalid.append(describe_motor_margin(name, detail) +
                            f' · {angle:.6f} rad [{low:.6f}, {high:.6f}] margin={margin:+.6f} rad')
         elif margin <= step_limit:
@@ -102,14 +136,20 @@ class Teleoperation:
     def _far(self, measured, target):
         return bool(np.any(np.abs(target - measured) > self.max_initial_displacement_rad))
 
-    def preview(self, measured, target=None):
+    def preview(self, measured, target=None, requested=None):
         """Only the serial owner reads poses. An offer never activates a device."""
+        notice = ''
+        margin = ''
         try:
             if target is None:
                 target, _, details, _ = self._target()
-                _check_feedback(self.follower, self.follower.last_raw, measured,
-                                details['bounds_rad'], self.max_joint_delta_rad)
+                requested = details['requested_model_rad']
+                feedback = _check_feedback(self.follower, self.follower.last_raw, measured,
+                                           details['bounds_rad'], self.max_joint_delta_rad, teleop_bounds=self.bounds)
+                margin = _limit_notice(feedback)
             far = self._far(measured, target)
+            if requested is not None:
+                notice = pose_notice(measured, requested, target, clipped_only=not far)
             if far:
                 self._verify_path(measured, target)
             binding = self._binding()
@@ -117,8 +157,10 @@ class Teleoperation:
             if (self.offer or {}).get('action') != action or self._offered_binding != binding:
                 self._offered_binding = binding
                 self.offer = dict(action=action, request_id=uuid.uuid4().hex)
+            warning = '시작 시 토크가 꺼진 축은 측정 범위 안쪽으로 최대 1° 이동할 수 있습니다.'
+            self.offer = dict(self.offer, notice=' · '.join(filter(None, (notice, margin, warning))))
         except (ValueError, DeviceError) as error:
-            self.offer = dict(action='blocked', reason=str(error))
+            self.offer = dict(action='blocked', reason=' · '.join(filter(None, (str(error), notice))))
         return self.offer
 
     def requested_action(self, payload):
@@ -127,7 +169,7 @@ class Teleoperation:
         stamp = payload.get('requested_ns')
         if (not offer.get('request_id') or payload.get('request_id') != offer['request_id']
                 or type(stamp) is not int or not 0 <= time.monotonic_ns() - stamp <= 1_000_000_000):
-            raise ValueError('현재 자세를 확인한 뒤 Teleop 버튼을 다시 눌러주세요.')
+            raise ValueError('동작 제안 변경 또는 클릭 유효 시간(1초) 만료 · 현재 자세를 확인한 뒤 Teleop 버튼을 다시 눌러주세요.')
         return offer['action']
 
     @property
@@ -148,7 +190,7 @@ class Teleoperation:
     def require_heartbeat(self):
         stamp = self.last_heartbeat_ns
         if stamp is None or not 0 <= time.monotonic_ns() - stamp <= self.heartbeat_timeout_ns:
-            raise ValueError('Missing or stale UI heartbeat · Teleoperation 시작 불가')
+            raise ValueError(f'Missing or stale UI heartbeat · {self.heartbeat_timeout_ns/1e9:g}초 이내 화면 응답 필요 · Teleoperation 시작 불가')
 
     def _check_activation(self):
         self.require_heartbeat()
@@ -165,10 +207,10 @@ class Teleoperation:
         return q, interval, np.array([q[n] for n in JOINTS])
 
     def _check_leader_range(self):
-        # The Leader may exceed the Follower's reach, never its own measured travel.
+        # Keep the measured request intact. Only the Follower goal is saturated.
         for name in JOINTS:
             margin = motor_margin(self.leader.bus.calibration[name], self.leader.last_raw[name])
-            if margin['margin_raw'] < 0:
+            if margin['margin_raw'] < 0 and teleop_endpoint(self.leader, name, margin, self.bounds) is None:
                 raise ValueError('Leader 실측 범위 이탈 · ' + describe_motor_margin(name, margin))
 
     def _target(self, *, step_bounds=None):
@@ -232,7 +274,8 @@ class Teleoperation:
 
     def _check_start_pose(self, current, measured, *, preflight=False):
         current['feedback_limits'] = _check_feedback(
-            self.follower, self.follower.last_raw, measured, current['bounds_rad'], self.max_joint_delta_rad)
+            self.follower, self.follower.last_raw, measured, current['bounds_rad'], self.max_joint_delta_rad,
+            teleop_bounds=self.bounds)
         target = np.asarray(current['initial_target_rad'])
         if preflight:
             goals, _ = self._activation_goals(current, measured, current['raw'])
@@ -270,15 +313,20 @@ class Teleoperation:
         return measured, target
 
     def _activation_goals(self, current, measured, present):
-        # Preserve goals on already powered joints. New torque starts at feedback.
-        goals = {n: current['goal'][n] if current['torque'][n] else present[n] for n in JOINTS}
+        # Only a user-requested start can initialize a new goal at the nearest
+        # verified endpoint. Preserve already powered goals and actual feedback.
+        joints = current['feedback_limits']['joints']
+        goals = {n: current['goal'][n] if current['torque'][n]
+                 else joints[n].get('endpoint_raw', present[n]) for n in JOINTS}
         entries = self.follower.precision_mapper.profile['joints']
         goal_rad = []
         for name, raw in goals.items():
             entry = entries[name]
             cal = entry['motor']['calibration']
             if type(raw) is not int or not cal['range_min'] <= raw <= cal['range_max']:
-                raise ValueError(f'{name}: unsafe activation motor goal')
+                raise ValueError(f'{name}: unsafe activation motor goal · 토크 {current["torque"][name]} '
+                                 f'· 목표 RAW {raw}, 실측 RAW {present[name]} '
+                                 f'· 허용 [{cal["range_min"]}, {cal["range_max"]}]')
             goal_rad.append(joint_angle(entry, raw))
         goal_rad = np.asarray(goal_rad)
         self._check_activation_goal(current, measured, goal_rad)
@@ -291,8 +339,13 @@ class Teleoperation:
         limits = [
             self.max_tracking_error_rad if current['torque'][name] else self.max_joint_delta_rad for name in JOINTS
         ]
-        if np.any((goal < low) | (goal > high)) or np.any(np.abs(goal - measured) > limits):
-            raise ValueError('Activation Goal is outside a safe step from Follower feedback')
+        invalid = np.flatnonzero((goal < low) | (goal > high) | (np.abs(goal-measured) > limits))
+        if invalid.size:
+            i = invalid[0]
+            name = JOINTS[i]
+            raise ValueError(f'Activation Goal is outside a safe step from Follower feedback · {name} '
+                             f'토크 {current["torque"][name]} · 목표 {goal[i]:.4f}, 실측 {measured[i]:.4f} rad '
+                             f'· 허용 [{low[i]:.4f}, {high[i]:.4f}], 차이 한도 {limits[i]:.4f} rad')
 
     def _enable_unpowered_joints(self, current, initialize, goals, goal_rad, begin):
         initial_goal = {n: goals[n] for n in initialize}
@@ -380,7 +433,7 @@ class Teleoperation:
                 if self._offered_binding != self._binding():
                     raise ValueError('Teleop 세션·장치·보정 변경')
                 if move != self._far(measured, target):
-                    self.preview(measured, target)
+                    self.preview(measured, target, current['requested_model_rad'])
                     return  # Different action now. Do not reuse the click.
             current['slow_move'] = move
             self._check_start_pose(current, measured, preflight=True)
@@ -440,15 +493,14 @@ class Teleoperation:
         if self.motion:
             self.alignment_end_ns = time.monotonic_ns()
             self.motion = None
-        return self.follower.stop()
+        return self.follower.stop(teleop_bounds=self.bounds)
 
     def _step_bounds(self, q):
         # Intersect measured and previous-goal windows before integer RAW
         # encoding so rounding cannot step outside either safety bound.
         step = self.max_joint_delta_rad
         tracking = self.max_tracking_error_rad
-        if np.any(np.abs(self.last_goal_rad - q) > tracking):
-            raise ValueError(f'Follower tracking error exceeds {tracking:.2f} rad')
+        _require_tracking(self.last_goal_rad, q, tracking)
         return np.column_stack(
             (
                 np.maximum(q - tracking, self.last_goal_rad - step),
@@ -497,7 +549,7 @@ class Teleoperation:
 
     def _handoff(self, request, q, live, end):
         # The same serial thread owns the hold and validates a new click.
-        offer = self.preview(q, live)
+        offer = self.preview(q, live, self.last_attempt['requested_model_rad'])
         if not request or request['request_id'] != offer.get('request_id'):
             return
         action = self.requested_action(request)
@@ -527,13 +579,16 @@ class Teleoperation:
             )
             self.last_attempt = attempt
             if heartbeat_age > self.heartbeat_timeout_ns or now - self.last_tick_ns > 200_000_000:
-                raise ValueError('Stale session heartbeat/control cycle')
+                raise ValueError(f'Stale session heartbeat/control cycle · UI {heartbeat_age/1e6:.1f}ms '
+                                 f'/ {self.heartbeat_timeout_ns/1e6:g}ms · 제어 {(now-self.last_tick_ns)/1e6:.1f}ms / 200ms')
             self.check_view()
             self.leader._check_identity()
             checked = time.monotonic_ns()
             _, feedback, q = self.feedback()
-            _check_feedback(self.follower, self.follower.last_raw, q,
-                            self.last_activation['state']['bounds_rad'], self.max_joint_delta_rad)
+            limits = _check_feedback(self.follower, self.follower.last_raw, q,
+                                     self.last_activation['state']['bounds_rad'], self.max_joint_delta_rad,
+                                     teleop_bounds=self.bounds)
+            attempt['limit_notice'] = _limit_notice(limits)
             # Follower.encode_goal verifies the Follower before encoding, after the
             # current feedback read. Keep the check closest to the goal boundary.
             step_bounds = self._step_bounds(q)
@@ -584,7 +639,9 @@ class Teleoperation:
             if self.cancelled():
                 raise ValueError('Teleoperation stopped before Goal transmission')
             if begin - self.last_heartbeat_ns > self.heartbeat_timeout_ns or begin - self.last_tick_ns > 200_000_000:
-                raise ValueError('Control deadline exceeded before Goal transmission')
+                raise ValueError('Control deadline exceeded before Goal transmission '
+                                 f'· 제어 {(begin-self.last_tick_ns)/1e6:.1f}ms / 200ms '
+                                 f'· UI {(begin-self.last_heartbeat_ns)/1e6:.1f}ms / {self.heartbeat_timeout_ns/1e6:g}ms')
             if not duplicate:
                 send_attempted = True
                 self.follower.bus.sync_write('Goal_Position', command, normalize=False, num_retry=0)
@@ -596,7 +653,8 @@ class Teleoperation:
                 effect='sdk_returned' if not duplicate else 'not_applied',
             )
             if end - now > 200_000_000:
-                raise ValueError('Control/send deadline exceeded; no further goals')
+                raise ValueError('Control/send deadline exceeded; no further goals '
+                                 f'· 제어 {(end-now)/1e6:.1f}ms / 200ms · 송신 {(end-begin)/1e6:.1f}ms')
             if not duplicate:
                 self.last_write_ns = end
             self.last_tick_ns = end
@@ -716,8 +774,7 @@ class PolicyActuation:
             i = outside[0]
             raise ValueError(f'{JOINTS[i]}: policy target {target[i]} rad outside approved [{low[i]}, {high[i]}]')
         tracking = self.max_tracking_error_rad
-        if np.any(np.abs(previous - measured) > tracking):
-            raise ValueError(f'Follower tracking error exceeds {tracking:.2f} rad')
+        _require_tracking(previous, measured, tracking)
         # Hold the observed pose on the first tick, then ramp the command budget.
         fraction = (
             0.0 if self.ramp_started is None else min(1.0, (time.monotonic() - self.ramp_started) / self.ramp_s)
@@ -771,8 +828,10 @@ class PolicyActuation:
                         bus.sync_read('Torque_Enable', normalize=False) != torque):
                     raise ValueError('Follower position mode or torque changed before policy torque activation')
                 fresh, _ = self._activation_position()
-                if any(abs(fresh[name] - latest[name]) > 3 for name in JOINTS):
-                    raise ValueError('Follower moved after hold readback; torque activation blocked')
+                for name in JOINTS:
+                    if abs(fresh[name] - latest[name]) > 3:
+                        raise ValueError('Follower moved after hold readback; torque activation blocked '
+                                         f'· {name} RAW {latest[name]} → {fresh[name]} · 허용 ±3')
                 guard()
                 follower._enable_supervised_torque(initialize)
                 if bus.sync_read('Torque_Enable', normalize=False) != dict.fromkeys(JOINTS, 1):

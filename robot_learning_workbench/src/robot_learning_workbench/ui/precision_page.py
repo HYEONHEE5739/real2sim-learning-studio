@@ -7,7 +7,7 @@ import yaml
 from PyQt6.QtCore import QPointF, QSignalBlocker, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QPainter, QPen
 from PyQt6.QtWidgets import (QCheckBox, QComboBox, QFileDialog, QGridLayout, QHBoxLayout, QInputDialog,
-                             QLabel, QMessageBox, QPushButton, QScrollArea, QSizePolicy, QStyle, QStyleOptionButton, QTabWidget,
+                             QLabel, QMessageBox, QPushButton, QScrollArea, QSizePolicy, QStyle, QStyleOptionButton,
                              QVBoxLayout, QWidget)
 from scene_contract.so101 import JOINTS, joint_specs
 
@@ -115,7 +115,6 @@ class PrecisionPage(QWidget):
 
     def __init__(self, python, modules, workspace, parent=None):
         super().__init__(parent)
-        from .calibration_review import CalibrationReviewPage
 
         self.workspace = Path(workspace).resolve()
         self.client = SessionClient(python,modules,self)
@@ -132,13 +131,12 @@ class PrecisionPage(QWidget):
         self.detail_joint = JOINTS[0]
         self.baseline = self.rows = {}
         self.selected = set(JOINTS)
-        self.tabs = QTabWidget()
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0,0,0,0)
-        layout.addWidget(self.tabs)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
-        self.tabs.addTab(scroll,'관절 보정')
+        self.scroll = scroll
+        layout.addWidget(scroll)
         panel = QWidget()
         page = QVBoxLayout(panel)
         page.setContentsMargins(12,8,12,8)
@@ -275,26 +273,17 @@ class PrecisionPage(QWidget):
         self.configuration.currentIndexChanged.connect(self.select_configuration)
         self.role.currentIndexChanged.connect(self.select_configuration)
         self.project.currentIndexChanged.connect(self.buttons)
-        self.correction = CalibrationReviewPage(python,modules,workspace,self)
-        self.tabs.addTab(self.correction,'Sim / Real 오차 보정')
-        self.correction.profile_saved.connect(self.saved)
         self.refresh()
 
-    def _joint_busy(self):
-        return self.client.active() or self.binding_pending
-
     def active(self):
-        return self._joint_busy() or self.correction.active()
+        return self.client.active() or self.binding_pending
 
     def stop_timers(self):
         self.client.timer.stop()
-        self.correction.stop_timers()
 
     def cancel_run(self):
         if self.client.active():
             self.client.cancel()
-        if self.correction.active():
-            self.correction.cancel_run()
         self.buttons()
 
     def showEvent(self, event):
@@ -302,7 +291,7 @@ class PrecisionPage(QWidget):
         self.refresh()
 
     def refresh(self):
-        if self._joint_busy():
+        if self.active():
             return
         from ..robot.registration import catalog_configurations, recent_device_configuration
         selected = self.configuration.currentData() or str(recent_device_configuration(self.workspace) or '')
@@ -340,7 +329,7 @@ class PrecisionPage(QWidget):
             label.setText(text)
 
     def select_configuration(self):
-        if self._joint_busy():
+        if self.active():
             return
         self.axis_version.setText('기준 보정본 없음')
         self.baseline, self.rows = {}, {}
@@ -417,20 +406,15 @@ class PrecisionPage(QWidget):
                     else:
                         _pair(widget,row,key,color if key=='current' else '#f2f2f4')
                 self.gauge.display(row,color)
-        saved = sum(bool(r.get('saved')) for r in self.rows.values())
-        self.summary.setText(f'선택 {count}개  ·  범위 저장 {saved}개  ·  기존 유지 {6-count}개')
         self.buttons()
 
     def buttons(self):
-        # A review job cannot own the joint selectors. Fresh calibration and
-        # project binding still check both tabs before starting any work.
-        busy = self._joint_busy()
+        busy = self.active()
         for widget in (self.configuration,self.project,self.refresh_button,self.role):
             widget.setEnabled(not busy)
         self.fresh.setEnabled(not busy and self.valid and bool(self.selected))
         self.apply_button.setEnabled(not busy and bool(self.baseline and self.project.currentData()))
         self.cancel.setEnabled(self.client.active() and not self.client.cancel_requested)
-        self.tabs.setTabEnabled(1,not busy)
         prompt = self.prompt or {}
         editing = (self.client.running and not self.client.cancel_requested and not self.pending
                    and prompt.get('step')=='measure')
@@ -442,9 +426,32 @@ class PrecisionPage(QWidget):
             self.zero[name].setEnabled(editing and not prompt.get('retry') and name in self.selected and active in (None,name))
             reason = self.rows.get(name,{}).get('incomplete')
             self.save[name].setEnabled(editing and active==name and not reason)
-            self.save[name].setToolTip(reason or '')
-        self.finish.setEnabled(editing and bool(self.selected) and all(
-            self.rows.get(n,{}).get('saved') for n in self.selected))
+            blocked = ('측정 시작 후 사용할 수 있습니다.' if not editing else
+                       '측정할 관절을 선택하세요.' if name not in self.selected else
+                       f'{active} 범위를 먼저 저장하세요.' if active and name!=active else '')
+            self.zero[name].setToolTip(blocked or ('측정을 다시 확인하세요.' if prompt.get('retry') else ''))
+            self.save[name].setToolTip(blocked or reason or ('영점을 먼저 저장하세요.' if not active else ''))
+        remaining = [name for name in JOINTS if name in self.selected and not self.rows.get(name,{}).get('saved')]
+        self.finish.setEnabled(editing and bool(self.selected) and not remaining)
+        instruction = ''
+        if self.client.cancel_requested:
+            instruction = '취소와 정지 확인 중'
+        elif busy and not editing:
+            instruction = '보정 응답 또는 현장 승인 대기 중'
+        elif not self.valid:
+            instruction = '사용할 장치 설정과 역할을 선택하세요.'
+        elif not self.selected:
+            instruction = '측정할 관절을 선택하세요.'
+        elif editing and remaining:
+            instruction = self.save[active].toolTip() if active else f'{remaining[0]} 영점을 저장하세요.'
+            instruction = instruction or f'{active} 범위를 저장하세요.'
+        elif not busy and not self.baseline:
+            instruction = '프로젝트 적용 전에 새 보정을 완료하세요.'
+        elif not busy and not self.project.currentData():
+            instruction = '기본값을 적용할 프로젝트를 선택하세요.'
+        count = len(self.selected)
+        self.summary.setText(f'선택 {count}개 · 저장 {count-len(remaining)}개 · 유지 {6-count}개  {instruction}')
+        self.summary.setToolTip(instruction)
 
     def change_selection(self,names):
         dropped = [n for n in self.selected-names if 'zero_raw' in self.rows.get(n,{})]

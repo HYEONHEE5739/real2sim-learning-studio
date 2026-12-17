@@ -229,7 +229,15 @@ def test_relocated_launcher_uses_explicit_existing_runtimes_and_workspace(tmp_pa
     assert str(lab / 'source/isaaclab') in paths
     assert not any('/home/hyeonhee/' in path for path in paths)
 
-@pytest.mark.parametrize('key', ['QT_PYTHON', 'BACKEND_PYTHON', 'ISAACLAB_ROOT'])
+def test_launcher_defers_invalid_isaaclab_root_until_engine_selected(tmp_path):
+    project, _, _, capture, env = _launcher(tmp_path)
+    env['ISAACLAB_ROOT'] = str(tmp_path / 'missing runtime')
+    result = subprocess.run(['bash', str(project / 'run_workbench_ui.sh')], env=env,
+                            capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert env['ISAACLAB_ROOT'] not in json.loads(capture.read_text())['pythonpath']
+
+@pytest.mark.parametrize('key', ['QT_PYTHON', 'BACKEND_PYTHON'])
 def test_launcher_rejects_missing_explicit_runtime_before_gui(tmp_path, key):
     project, _, _, capture, env = _launcher(tmp_path)
     env[key] = str(tmp_path / 'missing runtime')

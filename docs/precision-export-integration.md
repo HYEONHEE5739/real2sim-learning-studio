@@ -14,7 +14,7 @@
 
 **4 · Calibration → 관절 보정**에서 Leader와 Follower 각각의 영점과 범위를 측정하고 새 보정본을 발행한다. 그리퍼를 포함한 6축 모두 영점을 저장하면 엔코더 이동량이 각도(°)로 표시된다. 기존 Profile과 Scene에 봉인한 사본은 계속 읽을 수 있다. `precision_calibration`은 오프라인 검사로 유지한다. 이전의 기준점 편집과 임의 프로필 덮어쓰기 절차는 폐기했다.
 
-**Sim / Real 오차 보정**은 기존 Scene에 대응하는 Follower의 측정 자세와 Side 영상을 별도로 수집하고, 검토·발행 뒤에 새 Revision을 선택한다. [측정과 승인 절차](data-contracts.md#관절-보정과-영상-검토)를 따른다.
+**Sim / Real 오차 보정**은 기존 Scene과 선택한 관절 보정본으로 Real / Sim에서 수집한다. [20초 녹화와 로컬 검토](data-contracts.md#기존-scene에서-오차-보정용-영상-만들기)를 거쳐 승인한 보정본을 직접 선택한다. 고정 발행은 선택 사항이다.
 
 ## Builder Export → Real/Sim
 

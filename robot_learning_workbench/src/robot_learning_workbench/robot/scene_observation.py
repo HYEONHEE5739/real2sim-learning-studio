@@ -1,7 +1,7 @@
 """Unbound camera/SDK observations for Scene preparation; no model or command authority."""
 from pathlib import Path
 import time,hashlib,copy
-from .devices import CameraReader,stereo_camera_configs,close_devices,disconnect_read_only_bus,serial_lease,stamp
+from .devices import CameraReader,stereo_camera_configs,close_devices,disconnect_read_only_bus,serial_lease,stamp,wait_for_cameras
 from .calibration import JOINTS
 from ..data.native import atomic_json,file_sha256
 
@@ -193,22 +193,35 @@ def run(plan,*,events,commands):
                 retained=dict(id=key,command_id=job['command']['command_id'],path=str(project.root/'input/observations'/session_id/key),
                     phase='FAILED',error=str(exc),q_measured=[])
                 failures.append(retained);ack(job['command'],'rejected',str(exc));emit(capture_update=retained)
+    def requests():
+        nonlocal cancelled, finished, last_heartbeat
+        batch=list(commands());stops=[c for c in batch if c['kind']in('cancel','session_disconnect','session_finish')]
+        for c in batch:
+            k=c['kind']
+            if stops and c not in stops and k!='session_heartbeat':ack(c,'rejected','Stop/cancel takes precedence');continue
+            if k=='session_heartbeat':
+                t=c['payload']['timestamp_ns']
+                if 0<=time.monotonic_ns()-t<=1000000000:last_heartbeat=t
+            elif k in('cancel','session_disconnect','session_finish'):cancelled|=k=='cancel';finished=True;ack(c)
+            else:yield c
+
+    def stop_requested():
+        for c in requests():
+            ack(c, 'rejected', '카메라 준비 중 · 첫 영상 확인 후 다시 촬영하세요.')
+        return finished
+
     try:
         writer=start_snapshot_writer(snapshot_writer(project=project,session_id=session_id))
         for d in devices.values():d.connect()
         for c in cameras.values():c.start()
-        emit(capture_reason='관절 보정 미연결 · RAW만 표시하며 각도 안정성 판정 불가'if devices else'Camera reference capture; robot/model not required')
+        if wait_for_cameras(cameras, cancelled=stop_requested, progress=lambda message: emit(
+                session_state='CONNECTING', capture_request_allowed=False, capture_reason=message)):
+            emit(capture_reason='관절 보정 미연결 · RAW만 표시하며 각도 안정성 판정 불가'if devices else'Camera reference capture; robot/model not required')
         while not finished:
             begin=time.monotonic()
-            batch=list(commands());stops=[c for c in batch if c['kind']in('cancel','session_disconnect','session_finish')]
-            for c in batch:
-                k=c['kind']
-                if stops and c not in stops and k!='session_heartbeat':ack(c,'rejected','Stop/cancel takes precedence');continue
-                if k=='session_heartbeat':
-                    t=c['payload']['timestamp_ns']
-                    if 0<=time.monotonic_ns()-t<=1000000000:last_heartbeat=t
-                elif k in('cancel','session_disconnect','session_finish'):cancelled|=k=='cancel';finished=True;ack(c)
-                elif k=='session_snapshot':
+            for c in requests():
+                k = c['kind']
+                if k=='session_snapshot':
                     if len(jobs)>=2:ack(c,'rejected','Original save queue full (2)');continue
                     try:
                         requested=c['payload'].get('requested_ns',time.monotonic_ns())

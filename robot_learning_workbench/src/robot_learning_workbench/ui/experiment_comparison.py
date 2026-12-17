@@ -21,7 +21,7 @@ _VALUE = _PATH + 1
 _DASH = '—'
 _STAGES = {'simulation_evaluation': 'Sim 평가', 'real_evaluation': 'Real 평가',
            'offline_validation': '오프라인 검증', 'train': '모델 학습'}
-_FIELDS = {'task': '작업 문장', 'success': '성공 조건', 'placements': '물체 배치',
+_FIELDS = {'verdict_version': '판정 버전', 'execution_basis_sha256': '장치·카메라 보정', 'task': '작업 문장', 'success': '성공 조건', 'placements': '물체 배치',
            'seed': '시드', 'max_steps': '최대 스텝', 'mode': '실행 모드', 'strategy': '평가 방식',
            'max_frames': '최대 프레임', 'timeout_s': '제한 시간 (s)', 'duration_s': '실행 시간 (s)',
            'calibration': '보정', 'engine': '엔진', 'stage': '단계', 'scene': 'Scene'}
@@ -144,6 +144,8 @@ def _evidence(row):
     fields['Scene'] = c.get('scene_identity')
     fields['평가 원장'] = _LEDGERS.get(c.get('ledger'), c.get('ledger'))
     fields['성공률 분모'] = outcomes.get('denominator')
+    if pick := outcomes.get('pick_release'):
+        fields['집기 후 놓기'] = f"{pick['successes']}/{pick['measured']}회 확인 · 미확인 {pick['unknown']}회"
     if manual:
         fields['수동 판정 실패 사유'] = manual.get('failure_reasons')
     if outcomes:

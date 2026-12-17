@@ -1983,6 +1983,9 @@ def test_mix_recipe_protects_inputs_and_rechecks_before_trash(tmp_path, monkeypa
     script.write_text(yaml.safe_dump(spec))
     preview = results.inspect_result(tmp_path, root)
     assert preview['can_trash']
+    unrelated = script.with_name('unrelated.yaml')
+    unrelated.write_text(yaml.safe_dump(dict(kind='lerobot_mix',feedback_evaluations=['missing',None])))
+    assert results.inspect_result(tmp_path,root)['can_trash']
     if reference in ('dataset', 'path'):
         spec['sources'] = [{'id':'one', reference:os.path.relpath(root, script.parent)}]
     elif reference == 'feedback':
@@ -2016,8 +2019,14 @@ def test_result_trash_rechecks_impact_and_restores_without_clobber(tmp_path, mon
     assert not root.exists() and (handle.run_dir/'run.json').is_file()
     trashed = results.inspect_result(tmp_path, root)
     assert trashed['state'] == '휴지통' and trashed['can_restore']
+    # Only a committed receipt frees the original name for a new generation.
+    receipt = tmp_path/'.workbench-trash'/handle.run_id/'receipt.json'
+    saved = w._read(receipt)
+    w._atomic(receipt, dict(saved, state='moving'))
     with pytest.raises(w.RunError, match='휴지통'):
         w.check_new_output(root)
+    w._atomic(receipt, saved)
+    w.check_new_output(root)
     root.mkdir()
     with pytest.raises(ValueError):
         results.change_result(tmp_path, root, 'restore', expected=trashed['token'])
@@ -2026,6 +2035,128 @@ def test_result_trash_rechecks_impact_and_restores_without_clobber(tmp_path, mon
     results.change_result(tmp_path, root, 'restore', expected=trashed['token'])
     assert (root/'weights').read_bytes() == b'original weights'
     assert w.output_matches_run(root, handle.run_dir)
+
+
+@pytest.mark.parametrize('kind', ['dataset','policy','checkpoint'])
+def test_trashed_generation_survives_new_owner_and_restores_to_new_name(tmp_path, monkeypatch, kind):
+    from robot_learning_workbench import results
+
+    root, produce, _ = _reuse_fixture(tmp_path, monkeypatch, kind)
+    first = produce('first')
+    preview = results.inspect_result(tmp_path,root)
+    results.change_result(tmp_path,root,'trash',expected=preview['token'])
+    old = results.inspect_result(tmp_path,root)
+    assert old['can_restore']
+    second = produce('second')
+    assert first.run_id != second.run_id and not w.output_matches_run(root,first.run_dir)
+    assert w.output_matches_run(root,second.run_dir)
+    sealed = results.seal_result(root)
+    owner = w.output_reservation_path(root).read_bytes()
+    assert any(r['state']=='휴지통' and r['run_id']==first.run_id for r in results.result_history(tmp_path))
+    conflict = results.inspect_result(tmp_path,root,run_id=first.run_id)
+    assert conflict['can_restore'] and conflict['restore_as']
+    def restore(name, token=conflict['token']):
+        return results.change_result(tmp_path,root,'restore',expected=token,run_id=first.run_id,restore_name=name)
+    for name in ('../escape', root.name, '.hidden', None):
+        with pytest.raises(ValueError):
+            restore(name)
+    with pytest.raises(ValueError):
+        restore('old-copy', old['token'])
+    dest = root.with_name('old-copy')
+    dest.mkdir()
+    with pytest.raises(ValueError):
+        restore(dest.name)
+    dest.rmdir()
+    with w._output_lease(root):
+        assert restore(dest.name)['path'] == str(dest)
+    assert results.seal_result(dest) == w._read(first.run_dir/'run.json')['result_seal']
+    assert w.output_reservation_path(root).read_bytes() == owner and results.seal_result(root)==sealed
+    assert not w.output_matches_run(root,first.run_dir) and w.output_matches_run(root,second.run_dir)
+
+
+@pytest.mark.parametrize('stage,group,anchor,inputs,execution', [
+    ('source','source','run.json',dict(scene='scene'),dict(num_episodes=1)),
+    ('annotation','annotation','run.json',dict(dataset='source/input'),dict(mode='auto')),
+    ('datagen','datagen','run.json',dict(dataset='annotation/input',scene='scene'),dict(seed=0,max_attempts=1,num_episodes=1)),
+    ('convert','dataset','workbench.json',dict(dataset='datagen/input'),{}),
+    ('train','policy','training-result.json',dict(dataset='dataset/input',training_config='config'),dict(mode='scratch')),
+    ('simulation_evaluation','evaluation','evaluation-summary.json',dict(policy='policy/input',scene='scene'),dict(seed=0,episodes=1)),
+])
+def test_each_stage_isolates_removed_corrupt_and_trashed_generations(tmp_path, monkeypatch, stage, group, anchor, inputs, execution):
+    """Synthetic worker outputs exercise the actual reservation and history protocol only."""
+    import shutil
+    from robot_learning_workbench import results, recipe
+    monkeypatch.setattr(w.subprocess, 'Popen', lambda *a, **kw: None)
+    root = tmp_path/group/'demo'
+    data = dict(schema_version=1,stage=stage,inputs=inputs,execution=execution,output={'directory':str(root)})
+    spec = recipe.STAGE_SPECS[stage]
+    if spec.requires_engine:
+        data['engine'] = 'mujoco'
+    if spec.decision_role:
+        data['functions'] = {spec.decision_role:{'function':'fixture.decision'}}
+    path = tmp_path/'recipe.yaml'
+    path.write_text(yaml.safe_dump(data))
+    modules = tmp_path/'modules.yaml'
+    modules.write_text('[]')
+    def publish(name):
+        handle = w.start(w.StartRequest(name,path,read_recipe(path).sha256,stage,root,modules,w._sha(modules.read_bytes())))
+        root.mkdir()
+        w._atomic(root/anchor, {'dataset_id':name})
+        w._status(handle.run_dir, 'completed','terminal',output_file_identity=w._path_identity(root),
+                  result_seal=results.seal_result(root),output_refs=[str(root)])
+        return handle
+    deleted = publish('deleted')
+    (root/anchor).write_text('{"dataset_id":"replacement"}')
+    assert not results.inspect_result(tmp_path,root)['can_trash']
+    with pytest.raises(ValueError,match='SHA'):
+        results.verify_result_input(root)
+    shutil.rmtree(root)
+    assert results.result_history(tmp_path)[0]['state']=='누락'
+    trashed = publish('trashed')
+    preview = results.inspect_result(tmp_path,root)
+    results.change_result(tmp_path,root,'trash',expected=preview['token'])
+    current = publish('current')
+    assert results.verify_result_input(root,allow_reused=True) == current.run_id
+    with pytest.raises(results.SelectionRequired):
+        results.verify_result_input(root)
+    for previous in (deleted,trashed):
+        assert not w.output_matches_run(root,previous.run_dir)
+    prior = results.inspect_result(tmp_path,root,run_id=trashed.run_id)
+    results.change_result(tmp_path,root,'restore',expected=prior['token'],run_id=trashed.run_id,restore_name='archive')
+    assert w._read(root.with_name('archive')/anchor)['dataset_id']=='trashed'
+    assert w._read(root/anchor)['dataset_id']=='current' and w.output_matches_run(root,current.run_dir)
+
+
+def test_result_references_follow_real_media_links_and_skip_independent_files(tmp_path, monkeypatch):
+    from robot_learning_workbench import results
+
+    root, handle = _managed_result(tmp_path, monkeypatch)
+    media = tmp_path/'dataset'/'sample'/'videos'
+    media.mkdir(parents=True)
+    hard = media/'independent.mp4'
+    hard.hardlink_to(root/'weights')
+    stale = tmp_path/'scripts'/'unrelated.yaml'
+    stale.parent.mkdir()
+    stale.write_text('output: [broken')
+    preview = results.inspect_result(tmp_path,root)
+    assert preview['can_trash']
+    linked = media/'dependent.mp4'
+    linked.symlink_to(root/'weights')
+    report = results.inspect_result(tmp_path,root)
+    assert not report['can_trash'] and any(r['required'] and r['path'].endswith('dependent.mp4')
+                                          for r in report['references'])
+    with pytest.raises(ValueError):
+        results.change_result(tmp_path,root,'trash',expected=preview['token'])
+    linked.unlink()
+    meta = media.parent/'meta'
+    meta.mkdir()
+    declaration = meta/'info.json'
+    declaration.write_text(json.dumps({'video_path': str(root/'{key}.mp4')}))
+    assert not results.inspect_result(tmp_path,root)['can_trash']
+    declaration.write_text(json.dumps({'video_path':'videos/independent.mp4'}))
+    clean = results.inspect_result(tmp_path,root)
+    results.change_result(tmp_path,root,'trash',expected=clean['token'])
+    assert hard.read_bytes()==b'original weights' and not root.exists()
 
 
 def test_result_reconnect_checks_original_inode_hash_and_reservation(tmp_path, monkeypatch):

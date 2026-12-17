@@ -860,7 +860,7 @@ def _validate_continuation(catalog,execution,*,allow_producer_update=False):
         if ik.get('solver')!='pinocchio_dls' or ik.get('policy')!='best_effort':raise DataError('RESUME_INCOMPATIBLE','ik','only fixed Pinocchio DLS + Best Effort continuation is supported')
         fields={'solver','policy','code_sha256','model_sha256','frame','joint_order','parameters','safety','seed_reference'}
         if not fields<=ik.keys() or any(ik[k] is None for k in fields):raise DataError('RESUME_INCOMPATIBLE','ik','complete explicit solver/code/model/frame/parameters/safety/seed binding required')
-    from .workflow_migration import compatible_workflow, same_placement_after_module_move
+    from .workflow_migration import compatible_workflow, same_placement_after_module_move, same_ik_after_constant_move
 
     if not compatible_workflow(old, execution, append=allow_producer_update):
         raise DataError('RESUME_INCOMPATIBLE', 'execution',
@@ -870,6 +870,8 @@ def _validate_continuation(catalog,execution,*,allow_producer_update=False):
     provenance_fields = {'workflow_code', 'workflow_contract_version'}
     before = {key: value for key, value in old.items() if key not in provenance_fields}
     after = {key: value for key, value in execution.items() if key not in provenance_fields}
+    if old['stage'] == 'datagen' and same_ik_after_constant_move(before['ik'], after.get('ik') or {}):
+        before['ik'] = after['ik']
     if ('workflow_contract_version' not in old
             and same_placement_after_module_move(before.get('task_code'), after.get('task_code'),
                                                  execution.get('workflow_code', {}))):

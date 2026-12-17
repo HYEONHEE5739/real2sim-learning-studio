@@ -7,6 +7,9 @@ import threading
 import numpy as np
 import torch
 
+from ..recipe import DLS_PARAMETERS
+from ..data.recording import GRASP_OFFSET
+
 _RNG_LOCK=threading.RLock()
 
 
@@ -83,7 +86,7 @@ def subtask_configuration(subtasks,seed=1):
 
 
 def configuration(pick,place,seed=1):
-    return subtask_configuration((Subtask(pick,'grasp',(0,10)),Subtask(place,None)),seed)
+    return subtask_configuration((Subtask(pick,'grasp',GRASP_OFFSET),Subtask(place,None)),seed)
 
 
 def _planning_tensor(value,shape,field,*,dtype=torch.float32):
@@ -239,8 +242,6 @@ def plan_subtask(pool,index,boundaries,*,eef_pose,object_poses,stream,previous=N
 
 # Pinocchio owns model/Data; each worker binds its own mutable numerical workspace.
 # Official API: https://stack-of-tasks.github.io/pinocchio/
-DLS_PARAMETERS = dict(position_weight=1., orientation_weight=.01,
-                      max_iterations=200, tolerance=1e-3, damping=1e-3, step_size=.3)
 
 
 def _finite(value, shape, name):

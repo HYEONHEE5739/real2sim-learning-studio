@@ -11,6 +11,9 @@ import uuid
 import hashlib
 import json
 import os
+import queue
+import threading
+from collections import Counter
 from pathlib import Path
 import time
 from tempfile import TemporaryDirectory
@@ -20,6 +23,77 @@ import numpy as np
 from scene_contract.so101 import JOINTS, EffectiveJointCalibration, execution_urdf, joint_angle
 from scene_contract.calibration_set import read_set, reference
 from ..data.io_primitives import atomic_json, decode_json, digest as json_digest, file_sha256, write_atomic_bytes
+
+
+def run_analysis(operation, arguments):
+    """Dispatch only commands scoped to the selected recording and attempt."""
+    if operation=='history':
+        return {'recordings':recording_history(Path(arguments['workspace']).resolve(), arguments.get('project'))}
+    if operation in ('preview','analyze','cancel','rebuild','approve'):
+        workspace = Path(arguments['workspace']).resolve()
+        configuration = Path(arguments['configuration']).resolve()
+        folder = Path(arguments['folder']).resolve()
+        if (configuration.parent.parent != workspace/'devices' or configuration.name != 'capture.yaml'
+                or folder.parent != workspace/'calibration' or not folder.name.startswith('p2_')
+                or folder != Path(arguments['folder']).absolute()):
+            raise ValueError('현재 작업공간의 오차 보정 녹화와 장치를 선택하세요.')
+        output = Path(arguments['output']).absolute() if arguments.get('output') else None
+        if output and (output.parent != folder/'analyses' or output.resolve()!=output or not output.is_dir()):
+            raise ValueError('선택한 녹화에 속한 분석 시도를 확인하세요.')
+        if operation=='preview':
+            return preview_analysis(folder,configuration,output,report_sha256=arguments.get('report_sha256'))
+        if not output:
+            raise ValueError('분석 시도를 선택하세요.')
+        if operation=='rebuild':
+            return restore_report(output,arguments['report_sha256'],expected_review_sha256=arguments.get('sha256'))
+        if operation=='cancel':
+            return cancel_analysis(output, arguments['report_sha256'])
+        if operation=='analyze':
+            return analyze(folder,configuration,output,arguments['model'],effort=arguments.get('effort'),
+                           expected_review_sha256=arguments['sha256'],
+                           sheet_sha256=arguments['sheet_sha256'],report_sha256=arguments['report_sha256'])
+        return approve(output,configuration,folder,arguments['sha256'],
+                       approve_inverse=arguments.get('approve_inverse',False),publish=arguments.get('publish',False))
+    raise ValueError('Unknown P2 operation')
+
+
+def analysis_command(args):
+    folder = args.folder.absolute()
+    workspace = folder.parents[1]
+    if (folder.resolve() != folder or folder.parent != workspace/'calibration'
+            or not folder.name.startswith('p2_') or (folder/'session-report.json').is_symlink()):
+        raise ValueError('calibration/p2_… 원본 녹화 폴더를 선택하세요.')
+    if args.action != 'approve' and (args.publish or args.approve_inverse):
+        raise ValueError('발행과 역변환 승인은 approve에만 사용할 수 있습니다.')
+    if args.action != 'analyze' and (args.approve_sheet or args.model or args.effort):
+        raise ValueError('모델과 전송 승인은 analyze에만 지정하세요.')
+    if args.action == 'history':
+        return [row for row in recording_history(workspace) if row.get('folder') == str(folder)]
+    report = folder/'session-report.json'
+    raw = report.read_bytes()
+    configuration = (folder/decode_json(raw)['paths']['configuration']).resolve()
+    arguments = dict(workspace=workspace, folder=folder, configuration=configuration,
+                     report_sha256=hashlib.sha256(raw).hexdigest())
+    if args.attempt:
+        if Path(args.attempt).name != args.attempt or args.attempt in ('.','..'):
+            raise ValueError('해당 녹화의 분석 ID만 지정하세요.')
+        arguments['output'] = folder/'analyses'/args.attempt
+    elif args.action != 'preview':
+        raise ValueError('--attempt 분석 ID가 필요합니다.')
+    if args.action == 'resume':
+        preview = run_analysis('preview', arguments)
+        if not preview['has_response']:
+            return preview
+        return run_analysis('analyze', {**arguments, **preview})
+    if args.action in ('analyze','approve') and not args.review_sha256:
+        raise ValueError('--review-sha256 검토 지문이 필요합니다.')
+    if args.action == 'analyze':
+        if not args.model or not args.approve_sheet:
+            raise ValueError('전송 전 --model과 --approve-sheet 이미지 지문을 지정하세요.')
+        arguments.update(model=args.model, effort=args.effort, sheet_sha256=args.approve_sheet)
+    if args.action == 'approve':
+        arguments.update(approve_inverse=args.approve_inverse, publish=args.publish)
+    return run_analysis(args.action, dict(arguments,sha256=args.review_sha256))
 
 
 def _view(paths, mapping):
@@ -45,9 +119,11 @@ def _view(paths, mapping):
 
 
 def _paths(plan):
-    return {k:str(plan.resolved_inputs[k]['path']) for k in (
-        'scene','engine_config','configuration','robot_model','device_profile','calibration_profile',
-        'device_profile_sdk_calibration','camera_config')}
+    inputs = plan.resolved_inputs
+    cfg = next(inputs[key] for key in ('calibration_configuration','device_configuration','configuration') if key in inputs)
+    return dict(configuration=str(cfg['path']), **{k:str(inputs[k]['path']) for k in (
+        'scene','engine_config','robot_model','device_profile','calibration_profile',
+        'device_profile_sdk_calibration','camera_config')})
 
 
 def _mapping(paths):
@@ -119,14 +195,7 @@ def _record_binding(paths):
 _STREAMS = ('side', 'sim_side')
 
 
-def _observation(follower, camera, renderer, previous):
-    """Read one uncorrected pair, skipping only duplicate or late camera samples."""
-    from .sdk_calibration import _check_idle
-
-    _check_idle(follower.bus)
-    q, interval = follower.read()
-    start, t = (interval[k]['monotonic_ns'] for k in ('start', 'end'))
-    packet = camera.nearest(t, not_after=True, copy_rgb=False)
+def _timing(packet, start, t, previous):
     if packet is None or previous and packet['sequence'] == previous['sequence']:
         return None
     camera_start, stamp = (packet[k]['monotonic_ns'] for k in ('read_start', 'read_end'))
@@ -138,6 +207,189 @@ def _observation(follower, camera, renderer, previous):
         raise ValueError('Side 카메라 또는 관절 읽기 시간이 역행했습니다.')
     if t - stamp > 50_000_000:
         return None
+    return row
+
+
+class TeleopRecording:
+    """Match existing live render IDs to the measured sample and its camera packets.
+    The only consumer writes whole pairs, never acquiring a device or rendering.
+    """
+    def __init__(self, plan, *, wrist, clock=time.monotonic_ns):
+        if ('calibration_set' not in plan.resolved_inputs or
+                {'device_effective_calibration','effective_calibration'} & plan.resolved_inputs.keys()):
+            raise ValueError('관절 보정본을 선택하고 P2를 끈 뒤 다시 연결하세요.')
+        self.paths = _paths(plan)
+        self.folder = Path(self.paths['configuration']).parents[2]/'calibration'/('p2_'+uuid.uuid4().hex)
+        self.streams = _STREAMS + (('wrist','sim_wrist') if wrist else ())
+        self.pending = {}
+        self.drops = Counter()
+        self.previous = {}
+        self.frames = []
+        self.queue = queue.Queue(maxsize=6)
+        self.clock = clock
+        self.start = self.last = self.next_frame = clock()
+        self.status = 'recording'
+        self.error = ''
+        self.worker = threading.Thread(target=self._save, args=(plan,), name='p2-pairs')
+        self.worker.start()
+
+    def capture(self, request, feedback, packets, control, renderer):
+        if self.status != 'recording':
+            return
+        now = self.clock()
+        if now - self.last > 5_000_000_000:
+            self.finish('incomplete','Side/관절 동기화 또는 렌더 지연이 5초를 넘었습니다.')
+            return
+        if now - self.start >= 20_000_000_000:
+            self.finish('completed')
+            return
+        if request and feedback['timestamp_ns'] >= self.start:
+            if len(self.pending) >= 6:
+                self.pending.pop(next(iter(self.pending)))
+                self.drops['render_overrun'] += 1
+            self.pending[request] = feedback, packets, control
+        live = renderer.last_live
+        match = self.pending.pop(live['id'],None) if live else None
+        if not match:
+            return
+        feedback, packets, control = match
+        start, end = (feedback['feedback_interval'][k]['monotonic_ns'] for k in ('start','end'))
+        if end < self.next_frame:
+            return
+        images, times = [], {}
+        for name in self.streams[::2]:
+            packet = packets.get(name)
+            row = _timing(packet,start,end,self.previous.get(name))
+            if not row or row['camera_ns'] < self.start:
+                self.drops[name+'_missing_duplicate_or_late'] += 1
+                if name=='wrist':
+                    continue
+                return
+            times[name] = row
+            images.extend((packet['rgb'], renderer.last_live_images[name]))
+        self.previous.update(times)
+        measured = feedback['q_measured']
+        applied = live['applied_sim_joint_rad']
+        if len(applied)!=6 or not np.allclose(applied, measured, atol=1e-6, rtol=0):
+            raise ValueError('실측 자세와 보정 전 Sim 자세가 다릅니다.')
+        row = dict(times['side'], pair_id=live['generation'], q=list(measured), raw=dict(feedback['raw']),
+                   sim_q=list(applied), skew_ms=(end-times['side']['camera_ns'])/1e6,
+                   state='TELEOP_ACTIVE', render_id=live['id'])
+        if 'wrist' in times:
+            row['wrist'] = times['wrist']
+        if control and control.get('feedback_interval') == feedback['feedback_interval']:
+            row['control'] = {k:control[k] for k in ('requested_model_rad','applied_model_rad','command_sent') if k in control}
+        try:
+            self.queue.put_nowait((row, [image.copy() for image in images]))
+            self.last = now
+            self.next_frame = self.start+((end-self.start)//100_000_000+1)*100_000_000
+        except queue.Full:
+            self.drops['storage_busy'] += 1
+
+    def finish(self, status, error=''):
+        if self.status == 'recording':
+            self.drops['unfinished_render'] += len(self.pending)
+            self.pending.clear()
+            self.error = error
+            self.elapsed = (self.clock()-self.start)/1e9
+            self.result = status
+            self.status = 'saving'
+
+    def progress(self):
+        return dict(status=self.status, count=len(self.frames), dropped=sum(self.drops.values()),
+                    seconds=max(0,20-(self.clock()-self.start)/1e9),error=self.error,
+                    folder='' if self.worker.is_alive() else str(self.folder))
+
+    def _save(self, plan):
+        from ..recipe import verify_prepared_inputs
+        from ..data.video import AsyncVideoWriter
+        folder, paths = self.folder, self.paths
+        report = dict(schema='p2-video/1',session_id=folder.name,status='incomplete',
+                      paths={k:os.path.relpath(v,folder) for k,v in paths.items()},
+                      frames=self.frames, joints=list(JOINTS), started_ns=time.time_ns(),
+                      units=dict(raw='counts',q='real_model_rad',sim_q='model_rad'),
+                      source='teleop', video_fps=10, streams=list(_STREAMS), wrist_requested='wrist' in self.streams,
+                      start_monotonic_ns=self.start, scene=dict(plan.scene_identity),
+                      exposure='host read completion only; exposure instant unknown')
+        destination = folder/'session-report.json'
+        try:
+            if folder.parent.resolve()!=folder.parent:
+                raise ValueError('녹화 상위 폴더가 작업공간을 벗어났습니다.')
+            folder.mkdir()
+            identity = folder.stat()
+            def check_folder():
+                if folder.resolve()!=folder or not os.path.samestat(identity,folder.stat()):
+                    raise ValueError('녹화 폴더가 교체되었습니다.')
+            atomic_json(destination,report)
+            verify_prepared_inputs(plan)
+            if plan.engine != 'mujoco':
+                from real2sim_builder.project import Project
+                from ..scene_preparation import resolve_registered_pose
+                project = Project(Path(paths['scene']).parents[2],read_only=True)
+                _, pose = resolve_registered_pose(project,paths['scene'],'mujoco')
+                paths['live_engine_config'] = paths['engine_config']
+                paths['engine_config'] = str((project.root/pose).resolve())
+                report.update(paths={k:os.path.relpath(v,folder) for k,v in paths.items()})
+            report.update(binding=_record_binding(paths),mapping=_mapping(paths)['sha256'],
+                          inputs={k:file_sha256(p) for k,p in paths.items()})
+            with ExitStack() as stack:
+                check_folder()
+                writers = []
+                wrist_count = 0
+                while self.status == 'recording' or not self.queue.empty():
+                    try:
+                        row, images = self.queue.get(timeout=.05)
+                    except queue.Empty:
+                        continue
+                    check_folder()
+                    if 'wrist' in row:
+                        row['wrist']['frame'] = wrist_count
+                        wrist_count += 1
+                        report['streams'] = list(self.streams)
+                    for name in self.streams[len(writers):len(images)]:
+                        writers.append(stack.enter_context(closing(AsyncVideoWriter(folder/(name+'.mp4'),fps=10))))
+                    for writer, image in zip(writers[:len(images)], images, strict=True):
+                        writer.write(image,preview=False)
+                    self.frames.append(dict(row,frame=len(self.frames)))
+            check_folder()
+            report.update(duration_s=self.elapsed,dropped=dict(self.drops),error=self.error)
+            if self.result == 'completed':
+                if not self.frames:
+                    raise ValueError('저장된 영상 쌍이 없습니다.')
+                verify_prepared_inputs(plan)
+                report['videos'] = {}
+                for name in report['streams']:
+                    path = folder/(name+'.mp4')
+                    digest = file_sha256(path)
+                    _decode(path,{0},wrist_count if 'wrist' in name else len(self.frames))
+                    if file_sha256(path) != digest:
+                        raise ValueError('녹화 파일이 변경되었습니다.')
+                    report['videos'][path.name] = digest
+                if (report['binding'] != _record_binding(paths)
+                        or report['inputs'] != {k:file_sha256(p) for k,p in paths.items()}):
+                    raise ValueError('녹화 중 보정본 또는 입력이 변경되었습니다.')
+            check_folder()
+            atomic_json(destination,dict(report,status=self.result))
+            self.status = self.result
+        except Exception as exc:
+            self.error = str(exc)
+            self.status = 'incomplete'
+            if 'identity' in locals() and folder.resolve()==folder and folder.is_dir() and os.path.samestat(identity,folder.stat()):
+                atomic_json(destination,dict(report,error=self.error,dropped=dict(self.drops)))
+
+
+def _observation(follower, camera, renderer, previous):
+    """Read one uncorrected pair, skipping only duplicate or late camera samples."""
+    from .sdk_calibration import _check_idle
+
+    _check_idle(follower.bus)
+    q, interval = follower.read()
+    start, t = (interval[k]['monotonic_ns'] for k in ('start', 'end'))
+    packet = camera.nearest(t, not_after=True, copy_rgb=False)
+    row = _timing(packet, start, t, previous)
+    if row is None:
+        return None
+    stamp = row['camera_ns']
     raw = dict(follower.last_raw)
     measured = [float(q[n]) for n in JOINTS]
     rendered = renderer.render(measured)
@@ -292,20 +544,30 @@ def record(plan, devices, cameras, events, commands):
     return StageResult(status, (str(folder),), 0, {'p2_frames':count})
 
 
+def _videos(data):
+    streams = tuple(data.get('streams',_STREAMS))
+    if streams not in (_STREAMS,_STREAMS+('wrist','sim_wrist')):
+        raise ValueError('지원하지 않는 녹화 채널입니다.')
+    return [name+'.mp4' for name in streams]
+
+
 def _verified(folder, configuration):
     report = folder/'session-report.json'
     digest = file_sha256(report)
     data = decode_json(report.read_bytes())
     if data.get('status', 'completed') != 'completed' or data.get('session_id', folder.name) != folder.name:
         raise ValueError('불완전하거나 다른 녹화입니다. 완료된 녹화를 선택하세요.')
+    videos = _videos(data)
+    if data.get('source')=='teleop' and (data.get('duration_s',0)<20 or data.get('video_fps')!=10):
+        raise ValueError('20초 Teleop 녹화가 완료되지 않았습니다.')
     paths = data['paths'] = {k:str((folder/v).resolve()) for k,v in data['paths'].items()}
-    if (any((folder/n).is_symlink() for n in ('session-report.json','side.mp4','sim_side.mp4'))
+    if (any((folder/n).is_symlink() for n in ('session-report.json',*videos))
             or Path(paths['scene']).parents[3] != folder.parents[1]/'scenes'
             or Path(paths['scene']).parent.parent.name != 'exports'
             or data['schema'] != 'p2-video/1' or data['joints'] != list(JOINTS)
             or Path(paths['configuration']).resolve() != configuration
             or data['inputs'] != {k:file_sha256(p) for k,p in paths.items()}
-            or data['videos'] != {n:file_sha256(folder/n) for n in ('side.mp4','sim_side.mp4')}
+            or data['videos'] != {n:file_sha256(folder/n) for n in videos}
             or file_sha256(report) != digest):
         raise ValueError('Sim / Real 오차 보정 영상 또는 장치 설정이 변경되었습니다.')
     from real2sim_builder.project import Project
@@ -317,13 +579,20 @@ def _verified(folder, configuration):
     mapping = _mapping(paths)
     view = _view(paths, mapping)
     _check_rig(view, paths)
-    if data['binding'] != _record_binding(paths):
+    current_binding = _record_binding(paths)
+    # A live recording pins the registered Scene and configuration independently
+    # of subsequent Project edits. Sealing still checks the exact original index.
+    if data.get('source')=='teleop':
+        current_binding['project_sha256'] = data['binding']['project_sha256']
+    if data['binding'] != current_binding:
         raise ValueError('프로젝트 또는 보정본이 변경되었습니다. 다시 녹화하세요.')
     if data['scene'] != view.scene_identity or mapping['sha256'] != data['mapping']:
         raise ValueError('Scene 또는 관절 보정이 변경되었습니다.')
     # _mapping requires all six measured joints. Recompute even frames not
     # sampled for fitting, before the first preview pins this report's digest.
     joints = mapping['profile']['joints']
+    previous_wrist = None
+    render_ids = set()
     for i, row in enumerate(data['frames']):
         raw, q = row.get('raw'), row.get('q')
         if (not isinstance(raw, dict) or raw.keys() != joints.keys()
@@ -332,7 +601,25 @@ def _verified(folder, configuration):
                 or not isinstance(q, list) or len(q) != len(JOINTS)
                 or any(type(v) not in (float, int) for v in q)):
             raise ValueError(f'오차 보정 프레임 {i} · 6축 Raw 또는 관절각 기록을 확인하세요.')
-        expected = [joint_angle(joints[j], raw[j]) for j in JOINTS]
+        if data.get('source')=='teleop':
+            start = data['start_monotonic_ns']
+            if (type(start) is not int or row.get('state')!='TELEOP_ACTIVE'
+                    or type(row.get('render_id')) is not str or row['render_id'] in render_ids
+                    or not start <= row['camera_ns'] < start+20_000_000_000
+                    or not start <= row['position_ns'] < start+20_000_000_000
+                    or not {'camera_start_ns','position_start_ns'} <= row.keys()):
+                raise ValueError('Teleop 녹화 회차 또는 원본 시각이 다릅니다.')
+            render_ids.add(row['render_id'])
+        if 'wrist' in row:
+            wrist = row['wrist']
+            if (wrist['position_ns'] != row['position_ns'] or
+                    not 0 <= wrist['camera_start_ns'] <= wrist['camera_ns'] <= row['position_ns']
+                    or row['position_ns']-wrist['camera_ns'] > 50_000_000 or
+                    wrist['frame'] != (previous_wrist['frame']+1 if previous_wrist else 0)
+                    or previous_wrist and any(wrist[k]<=previous_wrist[k] for k in ('sequence','camera_ns'))):
+                raise ValueError('Wrist 대응 시각 오류')
+            previous_wrist = wrist
+        expected = [joint_angle(joints[j], raw[j],observation=True) for j in JOINTS]
         if not np.allclose(q, expected, rtol=0, atol=1e-9):
             raise ValueError(f'오차 보정 프레임 {i} · Raw와 Precision 관절각이 일치하지 않습니다.')
         if 'session_id' in data:
@@ -342,44 +629,97 @@ def _verified(folder, configuration):
                     or not np.allclose(row['sim_q'], q, rtol=0, atol=1e-6)
                     or row.get('skew_ms') != (row['position_ns'] - row['camera_ns'])/1e6):
                 raise ValueError(f'프레임 {i} · 녹화 쌍 또는 원본 렌더 입력이 변경되었습니다.')
+    if ('wrist.mp4' in videos) != bool(previous_wrist):
+        raise ValueError('Wrist 영상과 원본 대응표가 다릅니다.')
+    if previous_wrist:
+        for name in ('wrist.mp4','sim_wrist.mp4'):
+            _decode(folder/name,(),previous_wrist['frame']+1)
     return data, digest, view
 
 
-def _samples(rows):
+def _samples(rows, *, excluded=None, quality=None, start_ns=None):
     if len(rows) < 18:
-        raise ValueError('서로 다른 자세를 천천히 움직이며 더 길게 녹화하세요.')
+        raise ValueError(f'영상 쌍 {len(rows)}/18 · 서로 다른 자세를 천천히 움직이며 다시 녹화하세요.')
     q = np.asarray([r['q'] for r in rows], float)
     if q.shape != (len(rows),6) or not np.isfinite(q).all():
         raise ValueError('녹화된 관절 각도를 확인하세요.')
     clocks = ('sequence', 'position_ns', 'camera_ns')
     for i, row in enumerate(rows):
         if (row.get('frame') != i or any(type(row.get(key)) is not int for key in clocks)
-                or not 0 <= row['position_ns']-row['camera_ns'] <= 50_000_000
+                or excluded is None and not 0 <= row['position_ns']-row['camera_ns'] <= 50_000_000
                 or any(type(row.get(key, 0)) is not int or not 0 <= row.get(key, 0) <= row[end]
                        for key, end in (('position_start_ns','position_ns'), ('camera_start_ns','camera_ns')))
                 or i and any(row[key] <= rows[i-1][key] for key in clocks)):
             raise ValueError(f'오차 보정 프레임 {i} · 영상과 관절값의 시간 순서가 맞지 않습니다.')
-    cut = len(rows)*2//3
+    # Freeze the time boundary before inspecting image quality or fit errors.
+    first, last = rows[0]['position_ns'], rows[-1]['position_ns']
+    if start_ns is not None:
+        first, last = start_ns, start_ns+20_000_000_000
+    cut = next((i for i,r in enumerate(rows) if 3*(r['position_ns']-first)>=2*(last-first)),len(rows))
+    if cut==0 or cut==len(rows):
+        raise ValueError('분석 또는 검증 시간 구간에 자세가 없습니다.')
+    rejected = set()
+    if excluded is not None:
+        for start, end in ((0,cut),(cut,len(rows))):
+            threshold = .1*float(np.median([quality[i][0] for i in range(start,end)])) if quality else 0.
+            for i in range(start,end):
+                row = rows[i]
+                if not 0 <= row['position_ns']-row['camera_ns'] <= 50_000_000:
+                    reason = '시간 차이 0~50 ms 밖'
+                elif quality and quality[i][1] < 5:
+                    reason = '노출 부족 또는 가림'
+                elif quality and quality[i][0] <= threshold:
+                    reason = '선명도 부족'
+                else:
+                    continue
+                excluded.setdefault(reason,[]).append(i)
+                rejected.add(i)
+        if len(rows)-len(rejected) < 18:
+            raise ValueError(f'유효 영상 쌍 {len(rows)-len(rejected)}/18 · 제외 사유 {excluded}')
     groups = []
-    selected = []
     for start, end, count in ((0,cut,6),(cut,len(rows),3)):
-        group = []
-        # Reserve a disjoint final time window. Never use a returning copy
-        # of a training pose as an independent check of the same pose.
-        for target in np.linspace(start, end-1, count):
-            choices = sorted(range(start,end),key=lambda i:abs(i-target))
-            for i in choices:
-                if all(not np.allclose(q[i,:5],q[j,:5],rtol=0,atol=1e-6) for j in selected):
-                    group.append(i)
-                    selected.append(i)
-                    break
-        if len(group) < count or np.max(np.ptp(q[group,:5], axis=0)) < .08:
-            raise ValueError('자세 중복 또는 변화 부족 · 앞부분과 마지막 1/3에서 서로 다른 자세를 보여주세요.')
+        # A returning pose is never an independent holdout, even if its first
+        # appearance was a poor image. Select before any model or score exists.
+        candidates = [i for i in range(start,end) if i not in rejected
+                      and (not start or not np.any(np.max(np.abs(q[:cut,:5]-q[i,:5]),axis=1)<=1e-6))]
+        while True:
+            group = []
+            for target in np.linspace(start, end-1, count):
+                choices = [i for i in candidates if all(np.max(np.abs(q[i,:5]-q[j,:5]))>1e-6 for j in group)]
+                if choices:
+                    group.append(min(choices,key=lambda i:abs(i-target)))
+            if len(group)==count and np.max(np.ptp(q[group,:5],axis=0))<.08:
+                poses = q[candidates,:5]
+                axis = int(np.argmax(np.ptp(poses,axis=0)))
+                extremes = [candidates[k] for k in (poses[:,axis].argmin(),poses[:,axis].argmax())]
+                if np.ptp(q[extremes,axis])>=.08:
+                    keep = [i for i in group if all(np.max(np.abs(q[i,:5]-q[j,:5]))>1e-6 for j in extremes)]
+                    group = extremes + keep[:count-2]
+            if len(group)<count or np.max(np.ptp(q[group,:5],axis=0))<.08:
+                label = '검증' if start else '분석'
+                raise ValueError(f'{label} 자세 {len(group)}/{count} · 자세 중복 또는 변화 부족 · 해당 구간 팔 축 변화 0.08 rad 이상 필요')
+            if not quality or excluded is None:
+                break
+            threshold = .1*float(np.median([quality[i][0] for i in group]))
+            blurred = [i for i in group if quality[i][0] <= threshold]
+            if not blurred:
+                break
+            excluded.setdefault('선명도 부족',[]).extend(blurred)
+            rejected.update(blurred)
+            if len(rows)-len(rejected)<18:
+                raise ValueError(f'유효 영상 쌍 {len(rows)-len(rejected)}/18 · 제외 사유 {excluded}')
+            candidates = [i for i in candidates if i not in rejected]
         groups.append(sorted(group))
     return groups
 
 
-def _decode(path, indices, count):
+def _image_quality(rgb):
+    from scipy.ndimage import laplace
+    gray = rgb.mean(axis=2)
+    return float(laplace(gray).var()), float(gray.std())
+
+
+def _decode(path, indices, count, *, quality=None):
     import av
     from ..data.video import frame_seconds, timestamp_tolerance
     frames = {}
@@ -393,6 +733,8 @@ def _decode(path, indices, count):
             if at is None or abs(at-i/10) > tolerance:
                 raise ValueError(f'{path.name} 프레임 {i} · 녹화 시각이 10 FPS 쌍 순서와 일치하지 않습니다.')
             total += 1
+            if quality is not None:
+                quality[i] = _image_quality(frame.to_ndarray(format='rgb24'))
             if i in indices:
                 frames[i] = frame.to_ndarray(format='rgb24')
     if total != count or set(frames) != set(indices):
@@ -696,8 +1038,6 @@ def _fit(renderer, q, torque, real, before, fit, test, suggestion, *, supported=
 
 def _sampling_quality(rows, q, real, projection):
     """Bound the apparent correction due to host read skew, not exposure time."""
-    from scipy.ndimage import laplace
-
     quality = {}
     for i,image in real.items():
         other = i-1 if i else 1
@@ -712,7 +1052,7 @@ def _sampling_quality(rows, q, real, projection):
             raise ValueError(f'오차 보정 #{i} · 화면 안에서 관절 투영을 확인할 수 없습니다.')
         quality[i] = dict(frame=i,skew_ms=skew/1e6,timing_px=float(shifts[visible].max()),
                           stationary=bool(np.max(np.abs(delta[:5])) <= 2*np.pi/4096),
-                          sharpness=float(laplace(image.mean(axis=2)).var()))
+                          sharpness=_image_quality(image)[0])
     return quality
 
 
@@ -728,7 +1068,11 @@ def _analysis_inputs(folder, verified):
     from scene_contract.so101 import GravityTorques, mujoco_dynamics_urdf
     from scene_contract.effective_calibration import _kinematics_identity
     data, digest, view = verified
-    fit, test = _samples(data['frames'])
+    quality = {}
+    _decode(folder/'side.mp4',(),len(data['frames']),quality=quality)
+    data['excluded'] = {}
+    fit, test = _samples(data['frames'],excluded=data['excluded'],quality=quality,
+                         start_ns=data.get('start_monotonic_ns'))
     urdf = Path(data['paths']['robot_model'])
     if _kinematics_identity(GravityTorques(urdf)) != _kinematics_identity(GravityTorques(mujoco_dynamics_urdf(view.package))):
         raise ValueError('장치와 Scene의 관절 형상 또는 한계가 다릅니다.')
@@ -840,7 +1184,7 @@ def recording_history(workspace, project=None):
                 item.update(status='incomplete',error=str(record.get('error') or '녹화 중단'))
             elif (count and master and record.get('session_id',folder.name)==folder.name
                   and all((folder/n).is_file() and not (folder/n).is_symlink()
-                          for n in ('side.mp4','sim_side.mp4'))):
+                          for n in _videos(record))):
                 item['status'] = 'complete'
             attempts = folder/'analyses'
             if attempts.is_dir() and not attempts.is_symlink():
@@ -885,6 +1229,13 @@ def _read_attempt(output, report_sha256, *, expected_review_sha256=None):
 def restore_report(output,report_sha256, *, expected_review_sha256=None):
     with _exclusive(output):
         review = _read_attempt(output,report_sha256,expected_review_sha256=expected_review_sha256)
+        folder = output.parents[1]
+        source = folder/'session-report.json'
+        if not _matches(source,report_sha256):
+            raise ValueError('녹화 보고서가 변경되었습니다.')
+        recording = decode_json(source.read_bytes())
+        if any(not _matches(folder/name,recording['videos'].get(name)) for name in _videos(recording)):
+            raise ValueError('녹화 영상이 변경되었습니다.')
         for name,key in _PROOFS.items():
             if name!='index.html' and review.get(key) and not _matches(output/name,review[key]):
                 raise ValueError('보고서 근거가 누락되거나 변경되었습니다 · '+name)
@@ -961,17 +1312,19 @@ def rebuild_report(output, review=None, *, verify_existing=False):
         f"<h2>{esc(review['status'])} · {esc(review['stage'])}</h2>",
         f"<p>모델 {esc(review.get('model') or '미선택')} · 추론 강도 {esc(review.get('effort') or '기본')}</p>",
         f"<p>{esc(review.get('error') or review.get('verdict') or '검토 대기')}</p>",
-        '<p>수동 녹화로 부하 처짐은 검증하지 않았습니다. 시각 보정과 실제 명령 역변환은 별도 승인합니다.</p>'])
+        f"<p>입력 SHA-256 {esc(review.get('report_sha256'))} · 후보 SHA-256 {esc(review.get('candidate_sha256'))}</p>",
+        '<p>시차는 호스트 읽기 완료 기준이며 실제 노출 시각은 알 수 없습니다. 고정 배경이나 베이스가 가려지면 카메라와 관절 원인을 분리하기 어렵습니다.</p>',
+        '<p>한 회차로 부하 처짐은 검증하지 않았습니다. 시각 보정과 실제 명령 역변환은 별도 승인합니다.</p>'])
     if review.get('status') in ('failed','cancelled'):
         pieces.append('<p>입력과 계정을 확인한 뒤 이어서 실행하세요. 녹화나 자세가 부족하면 새 녹화를 선택하세요.</p>')
     for target,title in (('../../side.mp4','Real 원본'),('../../sim_side.mp4','Sim 원본'),
-                         ('execution.log','실행 로그'),('review.json','검토 지표'),('codex.json','모델 관찰'),
+                         ('../../wrist.mp4','Wrist 원본'),('../../sim_wrist.mp4','Sim Wrist'),('execution.log','실행 로그'),('review.json','검토 지표'),('codex.json','모델 관찰'),
                          ('joint-pixels.json','관절별 픽셀 오차'),('candidate.json','후보')):
         if (output/target).is_file() and not (output/target).is_symlink():
             pieces.append(f'<a href="{target}">{title}</a>')
     pieces.extend(['<h2>입력 선정</h2>',
                    f"<p>분석 {esc(review.get('fit',[]))} · 독립 검증 {esc(review.get('holdout',[]))}</p>"])
-    for reason,indices in review.get('excluded',{}).items():
+    for reason,indices in sorted(review.get('excluded',{}).items()):
         if indices:
             pieces.append(f'<p>{esc(reason)} · {esc(indices)}</p>')
     if anchor := review.get('base_alignment'):
@@ -1052,10 +1405,11 @@ def preview_analysis(folder, configuration, output=None, *, report_sha256=None):
             raise ValueError('녹화본이 변경되었습니다.')
         checkpoint()
         review.update(fit=fit,holdout=test)
-        excluded = {'중복 자세':[],'시간 구간별 표본 외':[]}
+        excluded = {'중복 자세':[],'시간 구간별 표본 외':[],**data['excluded']}
+        discarded = {i for indices in excluded.values() for i in indices}
         selected = q[fit+test,:5]
         for i,pose in enumerate(q):
-            if i not in fit+test:
+            if i not in fit+test and i not in discarded:
                 repeated = np.any(np.max(np.abs(selected-pose[:5]),axis=1)<=1e-6)
                 excluded['중복 자세' if repeated else '시간 구간별 표본 외'].append(i)
         review.update(excluded=excluded)
@@ -1134,15 +1488,7 @@ def _evaluate(folder,configuration,output,review,checkpoint):
             return _project(renderer,camera,pose)
         quality = _sampling_quality(data['frames'],q,real,projection)
         review['excluded']['가림 또는 대응 부족'] = [i for i in fit if i not in observations]
-        # Blur is judged against frames in the same split, never on holdout statistics during fitting.
-        for group,label in ((fit,'분석'),(test,'독립 검증')):
-            typical = float(np.median([quality[i]['sharpness'] for i in group]))
-            blurred = [i for i in group if quality[i]['sharpness'] <= .1*typical]
-            review['excluded'][label+' · 선명도 부족'] = blurred
-            if group is test and blurred:
-                raise ValueError('독립 검증 구간의 흔들림이나 가림을 확인하세요.')
-            for i in blurred:
-                observations.pop(i,None)
+        # The exact same sharpness gate already ran before sheet approval.
         if len(observations)<3:
             raise ValueError('서로 대응되는 관절을 찾은 영상이 부족합니다.')
         review['base_alignment'] = _base_alignment(marks,observations)
@@ -1194,13 +1540,15 @@ def _evaluate(folder,configuration,output,review,checkpoint):
                   fitted=list(observations),test=test,scores=scores,
                   offsets=best[:5].tolist(), sag=best[5:].tolist(),
                   image_sha256=file_sha256(output/'check.png'),
-                  verdict='시각 보정 승인 가능' if promoted else '승인 불가 · 시차를 넘는 개선과 독립 검증 지표를 확인하세요. 기존 보정 유지',
+                  verdict=('시각 보정 승인 가능' if promoted else
+                           '승인 불가 · 독립 검증 오차 악화' if scores['test_after']>scores['test_before'] else
+                           '승인 불가 · 개선 확인 안 됨 · 읽기 시차와 독립 검증 지표를 확인하세요.'),
                   candidate_sha256=file_sha256(output/'candidate.json') if promoted else None)
 
 
-def approve(output, configuration, folder, sha256, *, approve_inverse=False):
-    """Promote the reviewed evidence to a new calibration and sealed Scene, old revision intact."""
-    from .effective_profile import approve_device_profile
+def approve(output, configuration, folder, sha256, *, approve_inverse=False, publish=False):
+    """Store a reviewed calibration independently. Seal a Scene only on explicit request."""
+    from .effective_profile import approve_device_profile, scene_rig_digest
     from .registration import activate_device_configuration, publish_calibration
     from real2sim_builder.project import Project
     from real2sim_builder.export import publish_calibration_revision
@@ -1223,7 +1571,7 @@ def approve(output, configuration, folder, sha256, *, approve_inverse=False):
     if (review['folder'] != folder.name or review['configuration'] != configuration.parent.name
             or review['report_sha256'] != digest or not _improves(review['scores'])
             or review['scene'] != data['scene'] or review['project'] != view.package.root.parents[1].name
-            or (review['fit'],review['holdout']) != tuple(_samples(data['frames']))
+            or (review['fit'],review['holdout']) != _analysis_inputs(folder,(data,digest,view))[3:5]
             or review['before'] != data['binding']['calibration_set']
             or any(not _matches(path,expected) for path,expected in proofs.items())):
         raise ValueError('기존 설정 또는 오차 보정 후보가 변경되었습니다. 다시 분석하세요.')
@@ -1234,7 +1582,22 @@ def approve(output, configuration, folder, sha256, *, approve_inverse=False):
             or profile['offset_rad'] != review['offsets'] or any(profile['sag_rad_per_nm'])
             or not profile['review_ready']):
         raise ValueError('승인할 보정과 검토한 관절 계수가 다릅니다.')
-    effective.update(source_scene=data['scene'],camera_sha256=data['inputs']['camera_config'],
+    if approve_inverse:
+        from scene_contract.so101 import PrecisionMapper
+        from scene_contract.transforms import resolve_transform
+        from .effective_profile import DeviceJointAdapter, RealPolicyCalibrationAdapter
+        mapping = _mapping(data['paths'])
+        base = resolve_transform(view.package.scene['frames'],source='robot_base',target='world')
+        adapter = RealPolicyCalibrationAdapter(DeviceJointAdapter(effective, data['paths']['robot_model'],base,mapping),
+                                               PrecisionMapper(mapping['profile']))
+        for index in review['holdout']:
+            q = np.asarray(data['frames'][index]['q'])
+            target = adapter.real_to_sim(q)
+            if target[5]!=q[5] or not np.allclose(adapter.sim_to_real(target),q,rtol=0,atol=1e-6):
+                raise ValueError('검증 자세의 역변환 또는 그리퍼가 일치하지 않습니다.')
+        effective['inverse_review_sha256'] = sha256
+    effective.update(source_scene=data['scene'],rig_sha256=scene_rig_digest(view.package.root),
+                     camera_sha256=data['inputs']['camera_config'],
                      physical_verified=False, inverse_approved=approve_inverse is True)
     workspace = folder.parents[1]
     project = Project(view.package.root.parents[1])
@@ -1248,6 +1611,9 @@ def approve(output, configuration, folder, sha256, *, approve_inverse=False):
                 or any(master['evidence'][path.relative_to(workspace).as_posix()] != value
                        or file_sha256(path)!=value for path,value in proofs.items())):
             raise ValueError('승인 도중 보정 자료가 변경되었습니다.')
+        if not publish:
+            return dict(path=str(selected), previous=review['before'], calibration=reference(master),
+                        inverse_approved=effective['inverse_approved'], published=False)
         binding = dict(path=os.path.relpath(selected,project.root),sha256=file_sha256(selected),automatic_connect=False)
         destination = available_path(project.root/'exports',view.package.identity.revision+'-p2')
         identity = publish_calibration_revision(project,view.package.root,destination=destination,

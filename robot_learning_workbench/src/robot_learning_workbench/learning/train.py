@@ -62,7 +62,7 @@ def validate_config(config: dict,*,dataset: Path,output: Path,mode: str) -> None
     if not config.get('output_dir') or Path(config['output_dir']).resolve()!=output.resolve():raise DataError('TRAIN_CONFIG_INVALID','output_dir','Explicit new output must match Recipe')
     if not d.get('root') or Path(d['root']).resolve()!=dataset.resolve() or not isinstance(d.get('repo_id'),str):raise DataError('TRAIN_CONFIG_INVALID','dataset','Explicit local Dataset must match Recipe')
     if d.get('episodes') is not None or d.get('streaming') or d.get('revision'):raise DataError('TRAIN_CONFIG_INVALID','dataset','Use exact local materialization; no episodes filter/network revision')
-    if p.get('push_to_hub',True) or config.get('wandb',{}).get('enable',False):raise DataError('TRAIN_CONFIG_INVALID','external','Hub and WandB disabled in this runner')
+    if p.get('push_to_hub', False) is not False or config.get('wandb',{}).get('enable',False) is not False:raise DataError('TRAIN_CONFIG_INVALID','external','Hub and WandB disabled in this runner')
     if p.get('pretrained_backbone_weights') is not None:raise DataError('TRAIN_CONFIG_INVALID','weights','Use provisioned local pretrained Policy; no implicit backbone download')
     if mode=='scratch' and p.get('pretrained_path'):raise DataError('TRAIN_CONFIG_INVALID','weights','Scratch must not load Policy pretrained_path; select finetune')
     # On Resume the official parser replaces the historical base model with
@@ -267,7 +267,7 @@ def _training_checks(config, catalog, mode, record, *, processor_folder=None):
     if mode == 'scratch':
         report('새 학습', '초기 정책 없음', model)
     else:
-        detail = (f"누적 {record['step']} → {config['steps']} step" if mode=='resume'
+        detail = (f"누적 {record['step']} → {config['steps']} step · 추가 {config['steps']-record['step']} step" if mode=='resume'
                   else f"초기 가중치 · 새 학습 {config['steps']} step")
         report('체크포인트', f'{mode} · {model}', detail,
                '' if previous else '기존 모델의 관절·제어 계약 기록이 없어 호환성을 직접 확인하세요.')
@@ -277,6 +277,8 @@ def _training_checks(config, catalog, mode, record, *, processor_folder=None):
 def training_command(plan, *, checks=None) -> tuple[list[str],dict]:
     from ..recipe import _plain,policy_model_path
     config=_plain(plan.input_documents['training_config']);dataset=Path(plan.resolved_inputs['dataset']['path']);mode=plan.effective_settings['execution']['mode']
+    if isinstance(config.get('policy'), dict):
+        config['policy'].setdefault('push_to_hub', False)
     validate_config(config,dataset=dataset,output=plan.output_path,mode=mode)
     catalog = load_catalog(dataset)
     record = None
@@ -299,7 +301,7 @@ def training_command(plan, *, checks=None) -> tuple[list[str],dict]:
             from .smol_compat import matches_identity
             if not matches_identity(record.get('smol_compatibility')):raise DataError('RESUME_INCOMPATIBLE','smol_compatibility','Pinned loss patch identity differs or missing')
         if not _resume_config_matches(record['config'],config,resolved=record.get('resolved_config'),checkpoint=root):raise DataError('RESUME_INCOMPATIBLE','config','Only cumulative steps/new output/resume and official defaults may change')
-        if config['steps']<=record['step']:raise DataError('RESUME_INCOMPATIBLE','steps','New cumulative step target required')
+        if config['steps']<=record['step']:raise DataError('RESUME_INCOMPATIBLE','steps',f"New cumulative step target required · 현재 {record['step']}, 목표 {config['steps']}. 추가할 스텝을 현재 값에 더해 입력하세요.")
         args[-1]='--config_path='+str(root/'pretrained_model/train_config.json')
         args+=['--resume=true','--output_dir='+str(plan.output_path),'--steps='+str(config['steps'])]
     rows = _training_checks(config, catalog, mode, record, processor_folder=folder)

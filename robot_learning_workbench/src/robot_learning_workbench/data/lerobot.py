@@ -18,7 +18,7 @@ import av
 import numpy as np
 from .native import (Catalog,DatasetIdentity,NativeEpisode,DataError,load_catalog,read_array,episode_group,recorded_joint_correction,
                      atomic_json,read_json,share_file,digest,_sync,task_object_ids,evaluation_sources)
-from .control_contract import control_contract
+from .control_contract import control_contract, contract_differences
 from .curation import EVALUATION_STAGES, select_split
 from .lineage import (
     _ambiguous_resume_families, _origin_keys, episode_lineage, episode_origin,
@@ -476,8 +476,11 @@ def _publication_inputs(catalogs, split, *, mix=None):
             raise DataError('MIX_INVALID', 'cameras', 'Requested camera subset must exist in every source')
         contracts = [{**contract, 'cameras': {name: contract['cameras'][name] for name in cameras}}
                      for contract in contracts]
-    if merged and (any(c is None for c in contracts) or any(c!=contracts[0] for c in contracts[1:])):
-        raise DataError('MERGE_INCOMPATIBLE','control_contract','Scene/Calibration/model/state/action/camera/control meanings differ or are unproven')
+    for other in contracts[1:]:
+        if differences := contract_differences(contracts[0], other):
+            raise DataError('MERGE_INCOMPATIBLE', 'control_contract',
+                            'Scene/Calibration/model/state/action/camera/control meanings differ or are unproven: '
+                            + ', '.join(differences) + '. 같은 관절·카메라·보정 조건으로 기록한 데이터를 선택하거나 원본에서 다시 발행하세요.')
     pairs=[(cat,ep) for cat in catalogs for ep in select_split(cat,split)]
     chosen=[ep for _,ep in pairs];origins={};memberships={};groups={};aliases={};family_origins=[]
     lineage_memberships = []

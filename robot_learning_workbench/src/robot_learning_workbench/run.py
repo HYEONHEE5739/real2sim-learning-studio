@@ -177,11 +177,20 @@ def check_new_output(output):
     previous = _read(marker)
     if not isinstance(previous, dict) or not isinstance(previous.get('run_dir'), str):
         _fail('RUN_STATE_UNKNOWN', str(marker), 'missing reservation owner')
-    # Replacing this reservation would orphan the only verified route back from trash.
-    previous_id = Path(previous['run_dir']).name
-    if previous_id and os.path.lexists(output.parent.parent/'.workbench-trash'/previous_id/'result'):
-        _fail('OUTPUT_EXISTS', 'output.directory',
-              f'휴지통 원본의 복원 위치입니다 · 새 출력 이름을 지정하세요 · {output}')
+    # A completed trash move has its own receipt and immutable journal claim.
+    # Never strand a payload if the original rename was interrupted.
+    journal = Path(previous['run_dir'])
+    slot = output.parent.parent/'.workbench-trash'/journal.name
+    if os.path.lexists(slot/'result'):
+        if (slot.resolve() != slot or not (slot/'result').is_dir() or (slot/'result').is_symlink()
+                or (slot/'receipt.json').is_symlink() or not (slot/'receipt.json').is_file()):
+            _fail('RUN_STATE_UNKNOWN', 'output.directory', '휴지통 원본 또는 이동 기록을 확인하세요.')
+        receipt = _read(slot/'receipt.json')
+        if (not isinstance(receipt, dict)
+                or receipt.get('state') != 'trashed' or receipt.get('path') != str(output)
+                or receipt.get('generation') != previous.get('output_generation')
+                or receipt.get('run_id') != previous.get('run_id') or journal.name != previous.get('run_id')):
+            _fail('RUN_STATE_UNKNOWN', 'output.directory', '휴지통 이동 미확인 · 다른 출력 이름을 사용하세요.')
     try:
         status = read_status(previous['run_dir'])
     except RunError:
@@ -193,8 +202,8 @@ def check_new_output(output):
     if status.status in ('completed', 'cancelled', 'failed') or status.exit_code is not None:
         return
     if status.status == 'unknown':
-        _fail('RUN_STATE_UNKNOWN', 'output', 'cannot confirm the previous worker has stopped')
-    _fail('OUTPUT_EXISTS', 'output', 'reserved by another active run')
+        _fail('RUN_STATE_UNKNOWN', 'output', '이전 작업 종료 미확인 · 다른 출력 이름을 사용하세요.')
+    _fail('OUTPUT_EXISTS', 'output', '다른 작업이 실행 중입니다 · 다른 출력 이름을 사용하세요.')
 
 
 def output_matches_run(output, run_dir):

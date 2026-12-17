@@ -6,6 +6,7 @@ from types import MappingProxyType
 import hashlib
 import json
 import math
+import os
 import re
 import yaml
 
@@ -77,6 +78,8 @@ class RecipeSpec:
 
 
 TRAIN_MODEL_INPUT = MappingProxyType({'scratch': None, 'finetune': 'policy', 'resume': 'checkpoint'})
+DLS_PARAMETERS = MappingProxyType(dict(position_weight=1., orientation_weight=.01, max_iterations=200,
+                                       tolerance=1e-3, damping=1e-3, step_size=.3))
 RESULT_INPUTS = frozenset({'policy', 'dataset', 'datasets', 'resume_dataset', 'source_dataset',
                            'checkpoint', 'artifact', 'append_dataset'})
 
@@ -158,7 +161,8 @@ STAGE_SPECS = MappingProxyType({
         {'project', 'scene', 'engine_config', 'device_profile', 'calibration_profile', 'camera_config', 'robot_model'},
         {'device_source'},
         optional_inputs={'source_robot_model', 'leader_device_profile', 'leader_calibration_profile',
-                         'effective_calibration', 'device_effective_calibration', 'configuration'},
+                         'effective_calibration', 'device_effective_calibration', 'configuration',
+                         'calibration_configuration', 'p2_configuration'},
         optional_execution={'sync_mode', 'device_effective_enabled'}, native_mode='pose', sdk_calibration='session',
     ),
     'teleoperation': StageSpec(
@@ -170,7 +174,7 @@ STAGE_SPECS = MappingProxyType({
     'source': StageSpec(
         'engines.{engine}.source.run', {'scene'},
         optional_inputs={'device_profile', 'leader_calibration_profile', 'source_robot_model',
-                         'engine_config', 'resume_dataset', 'source_dataset'},
+                         'engine_config', 'resume_dataset', 'source_dataset', 'calibration_configuration', 'p2_configuration'},
         optional_execution=_PHYSICS_OPTIONS | {'single_task', 'episodes', 'num_episodes', 'resume',
                                                'episode_time_s', 'reset_time_s', 'device_effective_enabled'},
         function_roles={'signals', 'metrics'}, allows_objects=True, scene_binding='source',
@@ -201,7 +205,8 @@ STAGE_SPECS = MappingProxyType({
     ),
     'real_evaluation': StageSpec(
         'robot.live.run', {'policy', 'device_profile'},
-        optional_inputs={'scene', 'camera_config', 'calibration_profile', 'capture_session', 'policy_contract'},
+        optional_inputs={'scene', 'camera_config', 'calibration_profile', 'capture_session', 'policy_contract',
+                         'calibration_configuration', 'p2_configuration'},
         optional_execution={'strategy', 'duration_s', 'episodes', 'timeout_s', 'enable_motion', 'mode', 'task_instruction', 'max_frames',
                             'max_gripper_delta_raw', 'device_effective_enabled', 'max_joint_delta_rad',
                             'max_joint_speed_rad_s', 'inference_timeout_s', 'inference_device'},
@@ -320,6 +325,52 @@ def result_input_paths(data):
     return paths
 
 
+def normalize_recipe_options(data, path=None):
+    """Canonicalize a parsed copy only. The original bytes still identify the Recipe."""
+    stage = data.get('stage') if isinstance(data, dict) else None
+    spec = STAGE_SPECS.get(stage) if isinstance(stage, str) else None
+    if not spec or not isinstance(opts := data.get('execution'), dict) or not isinstance(inputs := data.get('inputs'), dict):
+        return
+    if 'env_num' in spec.optional_execution and 'num_envs' in opts:
+        value = opts['num_envs']
+        if 'env_num' in opts and (type(value) is not int or opts['env_num'] != value):
+            _fail('execution.env_num', 'env_num과 num_envs가 다릅니다. 환경 수를 하나만 지정하세요.', path)
+        opts.setdefault('env_num', opts.pop('num_envs'))
+    count = spec.append_counter
+    if count and count in opts and 'num_episodes' in opts:
+        # Cumulative and additional counts coincide only for a fresh recording.
+        if (not opts.get('resume') and 'resume_dataset' not in inputs
+                and type(opts[count]) is int and opts[count] == opts['num_episodes']):
+            opts.pop(count)
+        else:
+            _fail('execution.num_episodes', f'새 회차 수 num_episodes와 누적 {count} 중 하나만 지정하세요.', path)
+    if stage == 'real_evaluation':
+        if opts.get('strategy') == 'base':
+            for key in ('episodes', 'max_frames', 'timeout_s'):
+                opts.pop(key, None)
+        elif opts.get('strategy') == 'episodic':
+            opts.pop('duration_s', None)
+    if stage == 'datagen':
+        for key, fixed in (('ik_solver', 'pinocchio_dls'), ('ik_failure_policy', 'best_effort'),
+                           ('ik_parameters', DLS_PARAMETERS)):
+            if key not in opts:
+                continue
+            value = opts[key]
+            if value != fixed or (isinstance(value, dict) and any(type(v) not in (int,float) for v in value.values())):
+                _fail('execution.' + key, '고정 IK 설정과 다릅니다. 이 항목을 제거하세요.', path)
+            opts.pop(key)
+    if spec.allows_objects and isinstance(data.get('objects'), dict):
+        for obj in data['objects'].values():
+            placement = obj.get('placement') if isinstance(obj, dict) else None
+            if not isinstance(placement, dict) or not isinstance(params := placement.get('params'), dict):
+                continue
+            function = placement.get('function')
+            if function in ('placement.random_xy', 'placement.contact_random_xy', 'placement.surface_random_xy'):
+                params.pop('xy_m', None)
+            elif function in ('placement.fixed_xy', 'placement.contact_fixed_xy', 'placement.surface_fixed_xy'):
+                params.pop('bounds_m', None)
+
+
 def _validate(data,path):
     required={'schema_version','stage','inputs','execution','output'}
     _mapping(data,required|{'engine','objects','functions','input_identities'},required,'recipe',path)
@@ -356,6 +407,19 @@ def _validate(data,path):
             _fail('inputs', '전문가 교정은 실물 장치나 기존 실행 재개 없이 새 Sim 기록으로 시작하세요.', path)
         if 'task_instruction' not in opts:
             _fail('execution.task_instruction', '전문가 교정 데이터를 학습용으로 내보내려면 작업 문장이 필요합니다.', path)
+    if isinstance(data['inputs'], dict):
+        inputs = data['inputs']
+        if 'calibration_configuration' in inputs and stage in ('paired_session','real_evaluation'):
+            required = set(required) - {'device_profile','calibration_profile','camera_config','robot_model'}
+        if stage=='real_evaluation' and 'calibration_configuration' in inputs and 'scene' not in inputs:
+            _fail('inputs.scene','직접 선택한 보정본에는 실행 기준 Scene이 필요합니다.',path)
+        if 'p2_configuration' in inputs and 'calibration_configuration' not in inputs:
+            _fail('inputs.p2_configuration','먼저 관절 보정본을 직접 선택하세요.',path)
+        if {'calibration_configuration','p2_configuration'} & inputs.keys():
+            if {'configuration','effective_calibration','device_effective_calibration','source_dataset'} & inputs.keys():
+                _fail('inputs','보정 선택과 이전 방식 보정 또는 기록 재생을 함께 사용할 수 없습니다.',path)
+            if 'p2_configuration' in inputs and isinstance(data['execution'],dict) and data['execution'].get('device_effective_enabled') is False:
+                _fail('inputs.p2_configuration','오차 보정 끄기 또는 보정본 선택 중 하나만 지정하세요.',path)
     _mapping(data['inputs'], input_keys, required, 'inputs', path)
     if stage=='paired_session'and('leader_device_profile'in data['inputs'])!=('leader_calibration_profile'in data['inputs']):_fail('inputs','Leader device and Precision profile must be selected together',path)
     for key,value in data['inputs'].items():
@@ -414,15 +478,13 @@ def _validate(data,path):
             duration = opts.get('duration_s')
             if type(duration) not in (int, float) or not math.isfinite(duration) or duration <= 0:
                 _fail('execution.duration_s', 'Base 실행 시간은 양의 유한한 초 단위입니다', path)
-            if {'episodes', 'max_frames', 'timeout_s'} & opts.keys():
-                _fail('execution', 'Base는 회차·프레임·timeout_s 대신 duration_s를 사용합니다', path)
         elif 'episodes' not in opts or 'duration_s' in opts:
             _fail('execution.episodes', '회차 평가에는 episodes가 필요하며 duration_s는 사용할 수 없습니다', path)
     if stage=='real_evaluation' and data['execution'].get('mode') in ('observe_only', 'execute'):
         execute = data['execution']['mode'] == 'execute'
         if data['execution'].get('enable_motion', False) != execute:
             _fail('execution.enable_motion','Explicit enable_motion is required only for execute',path)
-        if execute and not {'scene', 'calibration_profile', 'camera_config'} <= data['inputs'].keys():
+        if execute and ('scene' not in data['inputs'] or ('calibration_configuration' not in data['inputs'] and not {'calibration_profile', 'camera_config'} <= data['inputs'].keys())):
             _fail('inputs','Real execution requires Scene, Follower Precision and both cameras',path)
     if stage=='scene_capture'and data['execution']['device_source']!='hardware':_fail('execution.device_source','Scene materials use real observations; use capture_session for mapped memory tests',path)
     if stage=='sdk_calibration' and ('configuration' in data['inputs']) != ('robot_model' in data['inputs']):
@@ -435,10 +497,9 @@ def _validate(data,path):
     if stage=='sdk_calibration'and data['execution']['confirm_on_site']is not True:_fail('execution.confirm_on_site','Explicit on-site calibration approval required',path)
     if count := stage_spec.append_counter:
         opts = data['execution']
-        if ('num_episodes' in opts)==(count in opts):_fail('execution','Specify exactly one of num_episodes (additional) or '+count+' (legacy cumulative)',path)
-        if opts.get('resume') and ('num_episodes' not in opts or 'resume_dataset' in data['inputs']):_fail('execution.resume','Same-path append needs additional num_episodes, without legacy resume_dataset',path)
+        if 'num_episodes' not in opts and count not in opts:_fail('execution.num_episodes','새로 생성할 회차 수를 지정하세요.',path)
+        if opts.get('resume') and ('num_episodes' not in opts or 'resume_dataset' in data['inputs']):_fail('execution.resume','같은 폴더 재개는 새 회차 수 num_episodes를 지정하고 별도 입력 resume_dataset을 제거하세요.',path)
     if stage=='source' and {'device_profile','source_dataset'}<=data['inputs'].keys():_fail('inputs','Leader input and recorded Source input cannot be combined',path)
-    if 'env_num' in data['execution'] and 'num_envs' in data['execution']:_fail('execution','Use env_num only, not two environment-count names',path)
     _mapping(data['output'],{'directory'}|({'repo_id'} if stage_spec.allows_output_repo else set()),{'directory'},'output',path)
     if any(not isinstance(v,str) or not v.strip() for v in data['output'].values()):_fail('output','nonempty paths/IDs required',path)
     identities = data.get('input_identities', {})
@@ -498,6 +559,7 @@ def _parse_recipe(path,raw,expected_stage=None):
     try:
         if any(isinstance(t,(yaml.tokens.AliasToken,yaml.tokens.AnchorToken)) for t in yaml.scan(raw)):_fail('yaml','anchors/aliases are unsupported',path)
         data=yaml.load(raw,Loader=Loader)
+        normalize_recipe_options(data, path)
         def check(value,field='recipe'):
             if isinstance(value,dict):
                 for key,v in value.items():
@@ -690,6 +752,9 @@ def _function_bindings(doc,scene,tasks,selected,engine):
 
 
 def prepare_recipe(doc,*,scene=None,tasks=None,inputs=None):
+    if doc.spec.engine == 'isaaclab' and (root := os.environ.get('ISAACLAB_ROOT')):
+        if not (Path(root) / 'source/isaaclab').is_dir():
+            _fail('engine', f'ISAACLAB_ROOT/source/isaaclab 경로를 확인하세요. 현재 설정 {root}', doc.path)
     from .data.native import load_catalog
     from .recipe_inputs import resolve_recipe_inputs, result_generation
 
@@ -798,11 +863,11 @@ def prepare_recipe(doc,*,scene=None,tasks=None,inputs=None):
     if measuring:
         code_names+=['robot/calibration.py','data/native.py']
     recording_calibration = spec.stage == 'paired_session' and 'configuration' in spec.inputs
-    if recording_calibration:
-        code_names.append('robot/p2_video.py')
     if recording_calibration or 'calibration_set' in resolved:
         code_names.extend(('robot/sdk_calibration.py', 'robot/registration.py'))
-    if spec.stage=='paired_session':code_names+=['engines/mujoco/rendering.py','robot/pose_render.py']
+    if 'calibration_configuration' in resolved and spec.stage!='paired_session':
+        code_names.extend(('robot/scene_render.py','robot/p2_video.py'))
+    if spec.stage=='paired_session':code_names+=['engines/mujoco/rendering.py','robot/pose_render.py','robot/p2_video.py']
     if stage_spec.decision_role:
         code_names.append('attempt_progress.py')
     code_root = Path(__file__).parent
@@ -850,6 +915,8 @@ def prepare_recipe(doc,*,scene=None,tasks=None,inputs=None):
         builder_names.append('project.py')
     if 'robot/effective_profile.py' in code_names or spec.stage == 'paired_session':
         builder_names.append('device_calibration.py')
+    if 'calibration_configuration' in resolved:
+        builder_names.append('export.py')
     if builder_names:
         from importlib.util import find_spec
 
@@ -877,6 +944,19 @@ def prepare_recipe(doc,*,scene=None,tasks=None,inputs=None):
     if stage_spec.dataset_format == 'replay' and dataset is not None and dataset.execution.get('single_task'):
         runtime_execution['single_task']=dataset.execution['single_task']
     if 'env_num' in runtime_execution:runtime_execution['num_envs']=runtime_execution['env_num']
+    if spec.stage in ('source','annotation','datagen'):
+        from .data.recording import validate_generation_episodes, validate_source_ranges, validate_source_stream_count
+        try:
+            if spec.stage == 'source':
+                replay = resolved.get('source_dataset')
+                available = len(load_catalog(replay['path']).episodes) if replay else 1
+                validate_source_stream_count(live=not replay, available=available, requested=runtime_execution.get('num_envs',1))
+            elif dataset and spec.stage=='datagen' and dataset.execution.get('stage')=='annotation':
+                validate_generation_episodes(dataset)
+            elif dataset and spec.stage=='annotation' and dataset.execution.get('stage')=='source':
+                validate_source_ranges(dataset)
+        except ValueError as exc:
+            _fail('inputs.dataset' if spec.stage!='source' else 'execution.num_envs',str(exc),doc.path)
     effective={'execution':runtime_execution,'task_modules_sha256':source_files,'code_files':code_files}
     if stage_spec.native_mode == 'physics':
         from .data.native import task_object_ids
@@ -886,7 +966,7 @@ def prepare_recipe(doc,*,scene=None,tasks=None,inputs=None):
             if spec.objects:targets=tuple(name for name in targets if name in spec.objects)
         else:targets=tuple(name for name,obj in spec.objects.items()if obj.get('task_object',not explicit_targets))
         effective['task_objects']=list(targets)
-    if spec.stage=='datagen':effective['ik_policy_contract']=dict(algorithm='pinocchio_dls',failure_policy='best_effort',parameters=dict(position_weight=1.,orientation_weight=.01,max_iterations=200,tolerance=1e-3,damping=1e-3,step_size=.3),safety=dict(finite=True,joint_limits=True,max_arm_command_jump_rad=.5,jump_reference='previous_applied_command_arm'),runtime_identity_state='requires E06 binding; no solver/model/code identity fabricated')
+    if spec.stage=='datagen':effective['ik_policy_contract']=dict(algorithm='pinocchio_dls',failure_policy='best_effort',parameters=dict(DLS_PARAMETERS),safety=dict(finite=True,joint_limits=True,max_arm_command_jump_rad=.5,jump_reference='previous_applied_command_arm'),runtime_identity_state='requires E06 binding; no solver/model/code identity fabricated')
     pending=[]
     if stage_spec.checks_scene_engine:pending.append('engine_binding_and_initial_state_restore')
     if spec.stage=='datagen':pending.append('datagen_ik_runtime_identity')
@@ -906,7 +986,7 @@ def verify_prepared_inputs(prepared):
             if not Path(entry['path']).exists():
                 _fail('inputs.'+field, f'준비 이후 입력 경로 누락 · {entry["path"]}', code='INPUT_MISSING')
             try:
-                if field == 'calibration_set':
+                if field in ('calibration_set','p2_set'):
                     from scene_contract.calibration_set import read_set
                     current = read_set(entry['configuration'])
                     if not current or current['sha256'] != entry['sha256']:

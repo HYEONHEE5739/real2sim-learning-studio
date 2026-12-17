@@ -3,7 +3,7 @@ import time
 from collections import deque
 from .capture import Stability,read_feedback
 from .devices import close_devices,DeviceError
-from .session_loop import (control_progress, start_control, cleanup_step, close_capture_writer, finish_session,
+from .session_loop import (await_session_cameras, control_progress, start_control, cleanup_step, close_capture_writer, finish_session,
                            run_observation_loop, session_commands, session_output, stop_session)
 from .supervised import Teleoperation
 from .teleop_loop import TeleoperationLoop,control_diagnostics
@@ -53,7 +53,7 @@ class HardwareSession:
     def ack(self,command,status='completed',reason=None):
         self.events({'kind':'command_ack','payload':{'command_id':command['command_id'],'status':status,**({'reason':reason}if reason else{})}})
 
-    def connect(self):
+    def connect(self, commands=None):
         self.state='CONNECTING';self.emit()
         try:
             writer, self.writer = self.writer, None
@@ -61,13 +61,9 @@ class HardwareSession:
                 self.writer = start_snapshot_writer(writer)
             for device in self.devices.values():device.connect()
             for camera in self.cameras.values():camera.start()
-            if self.control and self.cameras:
-                deadline = time.monotonic() + 1
-                while any(c.nearest(copy_rgb=False) is None for c in self.cameras.values()):
-                    if time.monotonic() >= deadline:
-                        raise DeviceError('camera_read', '카메라 시작 시야 미확인', effect='not_applied')
-                    time.sleep(.01)
-            self.state='OBSERVING';self.emit(device_source=self.plan.effective_settings['execution']['device_source'],identities={n:d.identity for n,d in self.devices.items()})
+            if not await_session_cameras(self, commands):
+                return
+            self.state='OBSERVING';self.emit(capture_reason='',device_source=self.plan.effective_settings['execution']['device_source'],identities={n:d.identity for n,d in self.devices.items()})
         except Exception:
             self.state='FAILED'
             with cleanup_step(): self.close()
@@ -199,7 +195,7 @@ def run(plan,*,events,commands):
             raise
         error = None
         try:
-            session.connect()
+            session.connect(commands)
             run_observation_loop(
                 session, commands, heartbeat_stage='session', heartbeat_message='UI heartbeat lost; no further goals',
                 after_observe=session.poll_capture,

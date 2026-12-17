@@ -782,6 +782,18 @@ assert not any(b.isEnabled() for b in dialog.actions.values())
 dialog.finished_job({'ok':True, 'result':dict(row, references=[], can_trash=True,
                     can_restore=False, can_reconnect=False, token='review')})
 assert dialog.actions['trash'].isEnabled()
+from PyQt6.QtWidgets import QInputDialog, QMessageBox
+dialog.inspect()
+dialog.finished_job({'ok':True,'result':dict(row,references=[],can_trash=False,can_restore=True,
+                    can_reconnect=False,token='proof',restore_as=True)})
+assert '다른 이름' in dialog.actions['restore'].text()
+QInputDialog.getText=lambda *a, **kw:('archived',True)
+QMessageBox.question=lambda *a: QMessageBox.StandardButton.Yes
+submitted=[]
+dialog.job.start=lambda op,**kw:submitted.append((op,kw))
+dialog.actions['restore'].click()
+assert submitted[0][0]=='change_result' and submitted[0][1]['restore_name']=='archived'
+assert submitted[0][1]['run_id']=='original' and submitted[0][1]['expected']=='proof'
 dialog.items.setCurrentIndex(0)
 assert not any(b.isEnabled() for b in dialog.actions.values())
 assert not (root/'.workbench-trash').exists()

@@ -84,6 +84,16 @@ def main(argv=None):
     p=commands.add_parser('events');p.add_argument('run_dir');p.add_argument('--after-seq',type=int,default=0);p.add_argument('--limit',type=int,default=200)
     p=commands.add_parser('command');p.add_argument('run_dir');p.add_argument('--id',required=True);p.add_argument('--kind',required=True);p.add_argument('--payload',default='{}');p.add_argument('--episode-id');p.add_argument('--env-index',type=int)
     p=commands.add_parser('worker',help=argparse.SUPPRESS);p.add_argument('run_dir');p.add_argument('--monitor',action='store_true',help=argparse.SUPPRESS)
+    p2 = commands.add_parser('p2',help='Local Real/Sim recording review and explicit image consent')
+    p2.add_argument('action',choices=('history','preview','analyze','cancel','resume','rebuild','approve'))
+    p2.add_argument('folder',type=Path,help='calibration/p2_… recording directory')
+    p2.add_argument('--attempt',help='analysis ID from preview')
+    p2.add_argument('--review-sha256',help='exact review digest returned as sha256')
+    p2.add_argument('--model',help='explicit image-capable model for analyze')
+    p2.add_argument('--effort')
+    p2.add_argument('--approve-sheet',help='consent to one analysis of this fit.png SHA-256')
+    p2.add_argument('--approve-inverse',action='store_true',help='separate inverse approval for Real Eval')
+    p2.add_argument('--publish',action='store_true',help='also bind the Project and seal a new Scene')
     mix = commands.add_parser('dataset-mix')
     mix.add_argument('recipe')
     mix.add_argument('--dry-run', action='store_true')
@@ -113,6 +123,12 @@ def main(argv=None):
         command.add_argument('--out', type=Path)
     args=parser.parse_args(argv)
     try:
+        if args.command == 'p2':
+            from .robot.p2_video import analysis_command
+            with contextlib.redirect_stdout(sys.stderr):
+                result = analysis_command(args)
+            print(json.dumps(result,ensure_ascii=False,allow_nan=False))
+            return 0
         if args.command in inspection_commands:
             return _inspection_command(args)
         if args.command == 'dataset-mix':

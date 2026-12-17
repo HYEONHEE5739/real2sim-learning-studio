@@ -48,7 +48,7 @@ Capture 폴더에는 Side/Wrist PNG·state·metadata·capture_manifest와 완료
 | 원본 이름·Evidence 역할 | `evidence.copy_input/add_image`, `observations.register_image/input_images`, Workbench `scene_preparation.save_inputs/scene_details` |
 | 입력 UI/실제 저장 전달 | `ui/scene_inputs.py`: Scene/Model 이미지 다중 선택·기타 자료 버튼·역할 그룹, 기존 `session_materials` 경로 |
 | 장치/관절 보정 | `robot/registration.py`의 `save_configuration`과 `publish_calibration`, `scene_contract/calibration_set.py`의 `read_set`, `ui/device_setup.py`, `ui/precision_page.py` |
-| Sim / Real 오차 보정 | `robot/p2_video.py`의 `record`, `recording_history`, `analyze`, `approve`와 [검토·발행 절차](data-contracts.md#관절-보정과-영상-검토) |
+| Sim / Real 오차 보정 | `robot/p2_video.py`의 `TeleopRecording`, `record`, `recording_history`, `analyze`, `approve`와 [검토·발행 절차](data-contracts.md#기존-scene에서-오차-보정용-영상-만들기) |
 | Capture/재열기 | `robot/snapshots.SnapshotStore`, Builder `capture._capture_destination/load_snapshots`, `ui/session_operations.saved_snapshots` |
 | 자산 버전·재사용·검증 | `object_assets.register_object_asset/asset_manifests/verify_object_asset`, `scene.local_path` |
 | Codex/Blender/정합 | `authoring`, `automation`, `rendering`, `calibration/joint.py`, `hybrid.py`: 순차 Job/Checkpoint·숨긴 Cache |

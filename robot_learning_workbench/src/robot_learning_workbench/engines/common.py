@@ -29,6 +29,9 @@ def open_collection(plan, execution):
 
 def source_execution_contract(plan, *, engine, model_sha256, urdf_sha256,
                               model_config, active_objects, joint_order):
+    from ..data.control_contract import execution_semantics
+
+    basis = execution_semantics(plan) if plan.stage == 'source' else None
     bindings = {role: _plain(binding) for role, binding in plan.function_bindings.items()
                 if binding.kind != 'placement'}
     task = plan.effective_settings['execution'].get('single_task')
@@ -45,6 +48,7 @@ def source_execution_contract(plan, *, engine, model_sha256, urdf_sha256,
         recording['collection_gripper_projection'] = 'legacy_clipped_fraction'
     recording.update(fps=30, resolution=[640, 480], codec='libx264', crf=18)
     return dict(
+        **({'execution_basis_sha256': basis} if basis else {}),
         **({'single_task': task} if task else {}),
         **({'source_functions': bindings} if bindings else {}),
         task_objects=list(plan.effective_settings.get('task_objects', plan.object_order)),
@@ -60,6 +64,17 @@ def source_execution_contract(plan, *, engine, model_sha256, urdf_sha256,
         workflow_code=workflow_sources(plan.effective_settings['code_files']),
         rng_policy='entropy_placement_per_call_v1', recording=recording,
     )
+
+
+def bind_recorded_streams(execution, catalog, episodes):
+    """A recorded replay uses the original coordinate proof, never the active device."""
+    execution.update(episodes=episodes, source_stream_identity=_plain(catalog.identity),
+                     source_input_kind='recorded_target_stream')
+    execution.pop('execution_basis_sha256', None)
+    if basis := catalog.execution.get('execution_basis_sha256'):
+        if not execution.get('scene_identity') or execution['scene_identity'] != catalog.execution.get('scene_identity'):
+            raise ValueError('Source stream Scene differs from the recorded camera and Follower basis')
+        execution['execution_basis_sha256'] = basis
 
 
 def placement_obstacles(plan, colliding_names, world_pose):
@@ -116,28 +131,9 @@ def load_generation_pool(catalog, config):
     """Check usable annotation tails without changing the event or the pinned IK module."""
     from ..generation import mimic
 
-    grasp, place = config.subtask_configs['tool0']
-    records = []
-    for row in catalog.episodes:
-        if row.start or row.stop not in (None, row.num_frames):
-            raise ValueError('Mimic needs complete annotated Episode boundaries')
-        episode = load_recorded_episode(row)
-        records.append((row.episode_id, episode))
-        signals = episode.data.get('obs', {}).get('datagen_info', {}).get('subtask_term_signals', {})
-        signal = np.asarray(signals.get(grasp.subtask_term_signal, ())).reshape(-1)
-        # Leave malformed or non-sequential signal diagnostics to the official pool.
-        if (len(signal) != row.num_frames or len(signal) < 2 or signal[0] != 0 or signal[-1] != 1
-                or not np.all((signal == 0) | (signal == 1)) or np.any(signal[1:] < signal[:-1])):
-            continue
-        end = int(np.argmax(signal)) + 1  # The marked frame belongs to the first subtask.
-        limit = row.num_frames + place.subtask_term_offset_range[0]
-        maximum = limit - end - 1
-        if grasp.subtask_term_offset_range[1] > maximum:
-            hint = f'{end} + {maximum} < {limit}' if maximum >= 0 else '남은 프레임 없음'
-            raise ValueError(
-                f'{row.episode_id}: Mimic 생성 부적합 · {grasp.subtask_term_signal}={end-1} · '
-                f'offset {grasp.subtask_term_offset_range} · 최대 허용 {hint}. '
-                '작업 판정은 유지됩니다. 생성 입력에서 해당 회차를 제외하거나 여유 프레임을 확보하세요.')
+    from ..data.recording import validate_generation_episodes
+
+    records = validate_generation_episodes(catalog, config, read_episode=load_recorded_episode)
     return mimic.source_pool(records, config)
 
 
@@ -151,6 +147,8 @@ def generation_execution(plan, base, catalog, pool, kin, opts):
         rng_policy='attempt_seed_mimic_entropy_placement_v1',
         mimic_configuration=_plain(pool.env_cfg.subtask_configs),
     )
+    if basis := catalog.execution.get('execution_basis_sha256'):
+        execution['execution_basis_sha256'] = basis
     if feedback := opts.get('target_feedback'):
         current = target_feedback_regions(feedback)[-1]
         placement = plan.function_bindings[f"objects.{current['object_id']}.placement"]
@@ -286,6 +284,9 @@ def finish_annotation(plan, episode, *, frames, controls, passed, report):
     report.update(status='success' if accepted else 'failure', physical_replay_passed=passed,
                   saturation=command_summary(episode))
     if not accepted:
+        report['reason'] = ('물리 재생 작업 조건 미충족' if not passed else
+                            f'수동 마커 오류 · 시작과 종료를 제외한 1~{frames - 2} 프레임에서 '
+                            + ('집기 한 번을 표시하세요.' if acceptance == 'pick_place.annotation' else '작업 이벤트를 표시하세요.'))
         return False
 
     episode.pre_export()

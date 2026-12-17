@@ -4,7 +4,7 @@ from pathlib import Path
 import time
 from .capture import Stability,read_feedback,capture_reason
 from .devices import close_devices,DeviceError
-from .session_loop import (control_progress, start_control, cleanup_step, close_capture_writer, finish_session,
+from .session_loop import (await_session_cameras, control_progress, start_control, cleanup_step, close_capture_writer, finish_session,
                            run_observation_loop, session_commands, session_output, STOP_COMMANDS, stop_session)
 from .snapshots import SnapshotStore,snapshot_writer,start_snapshot_writer,CaptureQueue
 from .render_transport import RenderProcess
@@ -55,6 +55,8 @@ def load_effective_sync(package, mode, path, digest, mapping_sha256):
 
 
 class RealSimSession:
+    recording = None
+
     def __init__(self,plan,devices,cameras,*,events):
         from real2sim_builder.project import Project
         if 'follower'not in devices or set(devices)-{'follower','leader'}:raise ValueError('Real/Sim requires a Follower and optional Leader')
@@ -85,11 +87,13 @@ class RealSimSession:
             'teleoperation_available':self.teleoperation is not None,
             'teleoperation_reason':''if self.teleoperation else'Leader/Precision 구성이 없어 관측만 가능합니다. Capture의 장치 설정에서 Leader를 선택하세요.',
             'snapshots':len(self.snapshots)}}
+        if self.recording:
+            payload['progress']['p2'] = self.recording.progress()
         if tick is not None:payload['tick']=tick
         self.events({'kind':'status','payload':payload})
     def ack(self,c,status='completed',reason=None):
         self.events({'kind':'command_ack','payload':{'command_id':c['command_id'],'status':status,**({'reason':reason}if reason else{})}})
-    def connect(self):
+    def connect(self, commands=None):
         self.state='CONNECTING';self.connection_times_ns['connect_started']=time.monotonic_ns()
         self.emit(connection_phase='scene_check',capture_reason='Scene 검사와 저장 Worker 준비 중')
         try:
@@ -101,6 +105,7 @@ class RealSimSession:
             self.emit(connection_phase='cameras')
             for role,camera in self.cameras.items():
                 self.connection_times_ns[role+'_camera_start']=time.monotonic_ns();camera.start()
+            if not await_session_cameras(self, commands):return
             from ..recipe import verify_prepared_inputs
             self.connection_times_ns['input_verify_started']=time.monotonic_ns();verify_prepared_inputs(self.plan)
             self.connection_times_ns['input_verified']=time.monotonic_ns();self.emit(connection_phase='sim_initialization')
@@ -126,6 +131,7 @@ class RealSimSession:
                 try:
                     if c['kind']=='teleop_stop':
                         stop=self.control.stop() if self.control else None
+                        if self.recording:self.recording.finish('cancelled','Teleop 중단')
                         if self.control:self.collect_control()
                         if self.state in ('TELEOP_ACTIVE','ALIGNING'):self.state='OBSERVING'
                     else:
@@ -150,6 +156,24 @@ class RealSimSession:
             try:
                 if self.state == 'ALIGNING':
                     raise ValueError('이동 및 대기 중에는 캡처와 설정 변경을 사용할 수 없습니다')
+                if c['kind']=='p2_cancel':
+                    if not self.recording or self.recording.status != 'recording':
+                        raise ValueError('진행 중인 녹화가 없습니다.')
+                    self.recording.finish('cancelled','녹화 취소')
+                    self.ack(c)
+                    continue
+                if self.recording and self.recording.worker.is_alive():
+                    raise ValueError('20초 녹화 또는 저장이 진행 중입니다.')
+                if c['kind']=='p2_start':
+                    from .p2_video import TeleopRecording
+                    if (self.closing or self.state!='TELEOP_ACTIVE' or not self.teleoperation.active
+                            or self.capture_queue.jobs or self.capture_queue.render_error
+                            or self.renderer.correction_enabled or not self.renderer.last_live):
+                        raise ValueError('보정 전 영상과 Teleop 추종 상태, 캡처 대기열을 확인하세요.')
+                    self.recording = TeleopRecording(self.plan, wrist=c['payload']['wrist'])
+                    self.ack(c)
+                    self.emit()
+                    continue
                 if c['kind']=='sim_joint_correction':
                     if self.closing or self.state not in ('OBSERVING','TELEOP_ACTIVE'):
                         raise ValueError('Wait for Real/Sim connection')
@@ -180,7 +204,17 @@ class RealSimSession:
             self.connection_times_ns['first_real_frames']=time.monotonic_ns()
         if not self.capture_queue.render_error:
             try:
-                self.renderer.observe(self.history[-1]['q_measured']);result=self.renderer.poll()
+                request=self.renderer.observe(self.history[-1]['q_measured']);result=self.renderer.poll()
+                if self.recording and self.recording.status == 'recording':
+                    try:
+                        if self.state!='TELEOP_ACTIVE' or not self.teleoperation.active:
+                            raise ValueError('Teleop 추종 중단')
+                        feedback = self.history[-1]
+                        control = next((row for row in reversed(self.control_history)
+                                        if row.get('feedback_interval') == feedback['feedback_interval']),None)
+                        self.recording.capture(request,feedback,self.packets,control,self.renderer)
+                    except Exception as exc:
+                        self.recording.finish('incomplete',str(exc))
                 if self.renderer.last_live is not None and self.state=='CONNECTING':
                     self.connection_times_ns['first_sim_frame']=time.monotonic_ns();self.state='OBSERVING'
                     self.emit(connection_phase='ready',connection_times_ns=dict(self.connection_times_ns),
@@ -188,8 +222,9 @@ class RealSimSession:
                 if result is not None:self.capture_queue.rendered(result)
             except Exception as error:
                 if self.state=='CONNECTING':raise
+                if self.recording:self.recording.finish('incomplete',str(error))
                 self.capture_queue.renderer_failed(error);self.emit(error='Sim renderer: '+str(error))
-        if self.state=='CONNECTING'and time.monotonic()>self.render_deadline:raise TimeoutError('Selected Scene did not initialize within180s')
+        if self.state=='CONNECTING'and time.monotonic()>self.render_deadline:raise TimeoutError('Sim 첫 영상 대기 180초 초과 · Scene과 엔진 설정을 확인하고 연결 해제 후 재시도하세요.')
         from ..data import video
         if video._preview_sink:
             projection=(self.renderer.last_live or {}).get('comparison_projection',{})
@@ -235,6 +270,9 @@ class RealSimSession:
             if self.control.recording_error and self.control.recording_error not in errors:errors.append(self.control.recording_error)
         try:close_devices({**(self.devices if stopped else{}),**self.cameras})
         except Exception as error:errors.append(str(error))
+        if self.recording:
+            self.recording.finish('incomplete','연결 종료')
+            self.recording.worker.join()
         # Pending Pair publications still read PNGs owned by the renderer.
         try:
             close_capture_writer(self.capture_queue, self.writer)
@@ -255,7 +293,8 @@ def run(plan,*,events,commands):
         return record(plan,devices,cameras,events,commands)
     session=None;error=None; saved=False
     try:
-        session=RealSimSession(plan,devices,cameras,events=events);session.connect()
+        session=RealSimSession(plan,devices,cameras,events=events)
+        session.connect(commands)
         run_observation_loop(
             session, commands, heartbeat_stage='real_sim', heartbeat_message='UI heartbeat lost; closing observation',
         )

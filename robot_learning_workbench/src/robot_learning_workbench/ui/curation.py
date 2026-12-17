@@ -1052,6 +1052,7 @@ class _ResultDialog(QDialog):
             for edge in result['references']:
                 lines.append(('필수' if edge['required'] else '이력') + f" · {edge['path']} · {edge['reason']}")
             self.details.setPlainText('\n'.join(lines + ([] if result['references'] else ['확인된 참조 없음'])))
+            self.actions['restore'].setText('다른 이름으로 복원…' if result.get('restore_as') else '원위치 복원')
             for key, button in self.actions.items():
                 button.setEnabled(result['can_'+key])
         else:
@@ -1067,7 +1068,17 @@ class _ResultDialog(QDialog):
             source = QFileDialog.getExistingDirectory(self, '원래 위치로 되돌릴 동일 원본 폴더', self.workspace)
             if not source:
                 return
-        message = self.actions[action].text() + '\n' + ((source + ' → ') if source else '') + view['path']
+        destination = Path(view['path'])
+        options = {}
+        if action == 'restore':
+            options['run_id'] = view['run_id']
+            if view.get('restore_as'):
+                name, accepted = QInputDialog.getText(self, '다른 이름으로 복원', '새 폴더 이름', text=destination.name+'-restored')
+                if not accepted or not name.strip() or Path(name).name != name or name.startswith('.'):
+                    return
+                destination = destination.with_name(name)
+                options['restore_name'] = name
+        message = self.actions[action].text() + '\n' + ((source + ' → ') if source else '') + str(destination)
         if QMessageBox.question(self, '대상 확인', message, QMessageBox.StandardButton.Yes |
                                 QMessageBox.StandardButton.No, QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes:
-            self.start('change_result', path=view['path'], expected=view['token'], action=action, source=source)
+            self.start('change_result', path=view['path'], expected=view['token'], action=action, source=source, **options)

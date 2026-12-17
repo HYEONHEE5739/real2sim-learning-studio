@@ -5,6 +5,63 @@ from .io_primitives import DataError, digest, parse_fps, read_json
 from .native import Catalog, load_catalog
 
 
+def _sha(value):
+    return isinstance(value, str) and len(value) == 64 and all(c in '0123456789abcdef' for c in value)
+
+
+def execution_semantics(plan):
+    """Bind verified Follower coordinates and camera geometry, independently of Scene labels."""
+    from ..recipe import _plain
+
+    inputs = getattr(plan, 'resolved_inputs', {})
+    follower = inputs.get('calibration_set', {}).get('roles', {}).get('follower', {})
+    if not all(_sha(follower.get(key)) for key in ('profile_sha256', 'sdk_sha256')):
+        return None
+    scene = plan.scene.scene
+    fields = ('units', 'robot', 'frames', 'cameras')
+    if not all(scene.get(key) for key in fields) or not {'side', 'wrist'} <= scene['cameras'].keys():
+        return None
+    p2 = inputs.get('device_effective_calibration')
+    correction = None
+    if p2:
+        correction = p2['files'].get(Path(p2['path']).name)
+        if not _sha(correction):
+            return None
+    # Referenced calibration parameters or camera assets are identified by content.
+    files = {item.path: item.sha256 for item in plan.scene.files}
+    def bound(value):
+        if isinstance(value, dict):
+            return {key: bound(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [bound(item) for item in value]
+        if isinstance(value, str) and value in files:
+            return {'file_sha256': files[value]}
+        return value
+    geometry = {key: _plain(scene[key]) for key in fields}
+    records = _plain(plan.scene.calibration['records'])
+    # Device encoder mapping comes from the selected and verified profile. Preserve
+    # every non-encoder transform (including baked geometry and camera calibration).
+    transforms = {key: record for key, record in records.items() if record['kind'] != 'encoder_mapping'}
+    return digest(dict(schema='so101.execution-basis/1', geometry=bound(geometry), transforms=bound(transforms),
+                       follower=_plain(follower), correction=correction))
+
+
+def contract_differences(expected, actual, *, simulation=False):
+    """Ignore revision metadata only with equal positive execution evidence on both sides."""
+    if not expected or not actual:
+        return list(expected or {}) or ['missing_contract']
+    basis = expected.get('execution_basis_sha256')
+    proven = _sha(basis) and basis == actual.get('execution_basis_sha256')
+    ignored = set()
+    if simulation or proven:
+        ignored.update(('scene_identity', 'calibration_sha256'))
+    if simulation:
+        ignored.add('execution_basis_sha256')
+    fields = (expected.keys() | actual.keys()) - ignored
+    return sorted(key for key in fields if expected.get(key) != actual.get(key)
+                  or key not in expected or key not in actual)
+
+
 def _camera_contract(catalog: Catalog,fps: int) -> dict:
     cameras=None
     for ep in catalog.episodes:
@@ -39,6 +96,8 @@ def control_contract(source: Catalog|Path|str) -> dict|None:
                 or not isinstance(saved.get('scene_identity'),dict) or not saved['scene_identity'].get('manifest_sha256')
                 or not saved.get('robot_model_sha256') or not saved.get('calibration_sha256')):
             raise DataError('CONTROL_CONTRACT_INVALID','control_contract','Unsupported or inconsistent stored policy meaning')
+        if 'execution_basis_sha256' in saved and not _sha(saved['execution_basis_sha256']):
+            raise DataError('CONTROL_CONTRACT_INVALID', 'execution_basis_sha256', 'Invalid execution proof')
         if catalog.kind == 'lerobot':
             metadata = read_json(catalog.root/'meta/info.json')
             fps = metadata['fps']
@@ -74,6 +133,10 @@ def control_contract(source: Catalog|Path|str) -> dict|None:
     cameras=_camera_contract(catalog,fps)
     contract=dict(schema_version=1,scene_identity=scene,calibration_sha256=digest(calibration),robot_model_sha256=models[0],
         pose_frame='robot_base',control_hz=fps,cameras=cameras,policy_tensor_dtype='float32', **joint_io)
+    if 'execution_basis_sha256' in execution:
+        if not _sha(execution['execution_basis_sha256']):
+            raise DataError('CONTROL_CONTRACT_INVALID', 'execution_basis_sha256', 'Invalid execution proof')
+        contract['execution_basis_sha256'] = execution['execution_basis_sha256']
     if recording.get('position_target_policy') is not None:
         if recording.get('position_target_policy')!='saturation_inward_v1' or recording.get('joint_targets_role')!='applied':raise DataError('CONTROL_CONTRACT_INVALID','recording','Unknown or ambiguous command policy/target role')
         contract['command_processing']={'position_target_policy':'saturation_inward_v1','training_target':'applied'}

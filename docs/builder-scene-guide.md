@@ -22,7 +22,7 @@ Workspace Pipeline의 **Real 메뉴는 Real Evaluation 한 항목**이다. 중�
 
 그리퍼와 팔 모두 **현재 위치 0° 저장**으로 영점을 잡는다. 현재 각도는 엔코더 이동량으로 계산하며 각 행에서 RAW, 측정 범위, URDF 한계를 확인할 수 있다. **범위 저장** 후 **보정 완료**에서 변경 내용을 검토한다. 실물 장치에 기록하려면 별도의 현장 승인이 필요하다.
 
-보정 결과는 새 버전으로 저장된다. **프로젝트에 적용**으로 프로젝트 연결을 승인한다. 기존에 발행한 Scene 패키지의 매핑은 유지된다. [측정과 승인 절차](data-contracts.md#관절-보정과-영상-검토)에서 범위 저장 조건과 기존 보정본의 처리 방식을 확인할 수 있다.
+보정 결과는 새 버전으로 저장된다. Real / Sim에서는 실행할 때 기존 Scene과 관절 보정본을 직접 고를 수 있다. [20초 녹화 및 로컬 검토](data-contracts.md#기존-scene에서-오차-보정용-영상-만들기)는 별도 Scene 발행 없이 시작한다. **프로젝트에 적용**으로 프로젝트 연결을 승인한다. 기존에 발행한 Scene 패키지의 매핑은 유지된다. [측정과 승인 절차](data-contracts.md#관절-보정과-영상-검토)에서 범위 저장 조건과 기존 보정본의 처리 방식을 확인할 수 있다.
 
 **자동 Scene 제작:** Scene Prepare → Auto Reconstruction에서 사진의 배치·Camera/렌즈 ID, 실측 Geometry, SAM 설명과 기존 모델 환경 경로를 등록한다. 생성/수정은 Candidate 안에서 수행하고 Current·기존 Export를 유지한다. 일반적인 사용자 흐름에서 Codex가 매번 좌표를 작성하도록 요구하지 않는다. 현재 사용법과 Camera/Depth 공동 보정·PhysX·독립 Backend 선정의 미완료 범위는 [자동 정합 안내](../real2sim_builder/AUTO_SCENE_FITTING.md)를 따른다.
 

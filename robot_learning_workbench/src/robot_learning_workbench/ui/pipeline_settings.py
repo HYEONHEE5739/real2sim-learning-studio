@@ -5,7 +5,7 @@ import yaml
 from PyQt6.QtCore import Qt,pyqtSignal,QProcess,QTimer
 from PyQt6.QtGui import QPalette
 from PyQt6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QPushButton, QLineEdit, QSpinBox,
+    QApplication, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QPushButton, QLineEdit, QSpinBox,
     QFileDialog, QComboBox, QDialog, QFrame, QSizePolicy, QStyle, QStyleOptionFrame, QStylePainter,
 )
 from .recipe_editor import RecipeEditorDialog
@@ -14,7 +14,7 @@ from .jobs import BackendJob
 from .view import update_scene_revisions
 from .theme import RECIPE_PANEL_STYLE
 from ..recipe_editing import declared_scene_selection
-from ..recipe import STAGE_SPECS, TRAIN_MODEL_INPUT, policy_model_path
+from ..recipe import STAGE_SPECS, TRAIN_MODEL_INPUT, normalize_recipe_options, policy_model_path
 from ..recipe_inputs import bind_result_inputs, mixed_dataset_selection
 
 
@@ -113,10 +113,12 @@ class _PathInput(QPushButton):
         self.setObjectName('pathInput')
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
 
-    def show_value(self, value, *, required, base, inactive_mode=None, mismatch=False):
+    def show_value(self, value, *, required, base, inactive_mode=None, mismatch=False, replaced=False):
         missing = bool(value and '://' not in value and not (base / value).exists())
         if inactive_mode:
             state, marker = 'optional', f'{inactive_mode} 전용'
+        elif replaced:
+            state, marker = 'missing', '새 결과 사용…'
         elif mismatch:
             state, marker = 'missing', '● 모델 불일치'
         elif missing or (required and not value):
@@ -126,7 +128,7 @@ class _PathInput(QPushButton):
             marker = _STATE_TEXT[state]
         _set_input_state(self, state)
         self.caption = f'{self.title}  {marker}'
-        self.detail = Path(value).name if value else ''
+        self.detail = '원본이 교체됨' if replaced else Path(value).name if value else ''
         self.setToolTip(value or self.title)
         self.setAccessibleDescription(f'{marker} {value}')
         self._fit_text()
@@ -179,8 +181,130 @@ class RecipeSettingsPanel(QWidget):
         self.save_button = QPushButton('저장 및 적용')
         self.save_button.setObjectName('primaryAction')
         box.addWidget(self.save_button)
+        self.reload_reason = ''
+        self.replaced_input = None
+        self.checked_script = None
+        self.calibration_choices = {}
+        self.calibration_options = []
+
+    def add_calibration_inputs(self):
+        for key, label in (('calibration_configuration', '관절 보정'), ('p2_configuration', 'Sim / Real 오차 보정')):
+            combo = _SceneCombo()
+            combo.setAccessibleName(label)
+            combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            self.field_heading(label, combo)
+            self.inputs_box.addWidget(combo)
+            self.calibration_choices[key] = combo
+            combo.activated.connect(lambda _, k=key: self.choose_calibration(k))
+
+    def choose_calibration(self, key):
+        value = self.calibration_choices[key].currentData()
+        def edit(data):
+            inputs = data.setdefault('inputs', {})
+            if key == 'calibration_configuration':
+                if value:
+                    for legacy in ('device_profile','leader_device_profile','leader_calibration_profile',
+                                   'source_robot_model','calibration_profile','camera_config','device_effective_calibration'):
+                        inputs.pop(legacy, None)
+                inputs.pop('p2_configuration', None)
+            if value:
+                inputs[key] = value
+            else:
+                inputs.pop(key, None)
+            data.setdefault('execution', {})['device_effective_enabled'] = bool(inputs.get('p2_configuration'))
+        try:
+            self.editor.update(edit)
+        except (ValueError, TypeError, AttributeError, yaml.YAMLError) as error:
+            self.error.emit('YAML을 먼저 수정하세요. ' + str(error))
+
+    def sync_calibration(self, inputs):
+        direct = bool(inputs.get('calibration_configuration'))
+        base = self.editor.path.parent if self.editor.path else self.directory
+        for key, combo in self.calibration_choices.items():
+            p2 = key == 'p2_configuration'
+            options = [(row['label'], row['path']) for row in self.calibration_options if not p2 or row['p2']]
+            value = inputs.get(key)
+            path = str((base/value).resolve()) if value and isinstance(value, str) else None
+            missing = path and not any(v == path for _, v in options)
+            if missing:
+                options.append((f'확인 필요 · {Path(path).parent.name}', path))
+            default = ('적용 안 함' if direct else '관절 보정 선택 후 지정') if p2 else '기존 입력 사용'
+            options.insert(0, (default, None))
+            if options != [(combo.itemText(i), combo.itemData(i)) for i in range(combo.count())]:
+                combo.clear()
+                for title, item in options:
+                    combo.addItem(title, item)
+            combo.setCurrentIndex(combo.findData(path) if path else 0)
+            combo.setToolTip(path or default)
+            combo.setEnabled(not p2 or direct)
+            self.field_state(combo, 'missing' if missing else 'ready' if path else 'optional')
+
+    @staticmethod
+    def file_version(path):
+        try:
+            info = path.stat()
+            return info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+        except OSError:
+            return None
+
+    def check_script(self):
+        """Reprepare changed settings while idle. Never restart a job or accept a replaced result."""
+        path = self.editor.path
+        if not path or not self.load_button.isEnabled() or QApplication.activeModalWidget():
+            return
+        if hasattr(self, 'duration') and self.duration.hasFocus() and self.duration.isModified():
+            return
+        training = None
+        if getattr(self, 'stage', None) == 'train' and not self.editor.dirty:
+            try:
+                training = self.file_version(path.parent / self.editor.data()['inputs']['training_config'])
+            except (KeyError, TypeError, ValueError, yaml.YAMLError):
+                pass
+        key = path, self.editor.saved_sha256, self.editor.dirty, self.file_version(path), training
+        before = self.checked_script
+        if key == before:
+            return
+        self.checked_script = key
+        try:
+            changed = self.editor.disk_sha256() != self.editor.saved_sha256
+            if changed and self.editor.dirty:
+                raise ValueError('외부 변경과 편집이 겹칩니다. 다른 이름으로 저장하거나 Recipe를 다시 불러오세요.')
+            if not self.editor.dirty and (changed or self.reload_reason or (
+                    before and key[:3] == before[:3] and training != before[-1])):
+                self.load_script(path)
+        except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError) as error:
+            self.reload_reason = f'Recipe · {error}'
+            self.changed.emit()
+
+    def update_start(self, button, state, active):
+        if active:
+            reason = '진행 중인 작업이 끝난 뒤 시작하세요.'
+        elif self.reload_reason:
+            reason = self.reload_reason
+        elif self.replaced_input:
+            reason = '원본이 교체됨 · 새 결과 사용에서 입력을 다시 선택하세요.'
+        elif getattr(self, 'invalid_selection', False):
+            reason = '현재 단계의 Recipe를 다시 선택하세요.'
+        elif self.editor.dirty:
+            reason = 'Script 편집 중 · 저장 및 적용하세요.'
+        elif self.editor.path is None or not self.editor.path.is_file():
+            reason = 'Recipe 파일을 불러오거나 저장 및 적용하세요.'
+        else:
+            reason = ''
+        button.setEnabled(not reason)
+        button.setToolTip(reason)
+        if not active and reason and not state.text():
+            state.setText(reason)
 
     def bind_script_inputs(self, data, base):
+        normalize_recipe_options(data)
+        if data['stage'] == 'train':
+            mode = data['execution']['mode']
+            if isinstance(mode, str) and mode in TRAIN_MODEL_INPUT:
+                for key in _TRAIN_PICKERS:
+                    if key != TRAIN_MODEL_INPUT[mode]:
+                        data['inputs'].pop(key, None)
+                        data.get('input_identities', {}).pop(key, None)
         def reselect(output):
             value = QFileDialog.getExistingDirectory(self, '동일 경로가 변경되었습니다. 이어쓸 Dataset을 다시 선택하세요.',
                                                      str(output.parent))
@@ -268,7 +392,7 @@ class RecipeSettingsPanel(QWidget):
             self.field_state(self.revision, 'optional')
         self.scene.setToolTip(path or 'Scene 선택')
         self.revision.setToolTip(self.revision.currentText())
-        if row and (ref:=row.get('calibration_set')):
+        if row and not inputs.get('calibration_configuration') and (ref:=row.get('calibration_set')):
             stage = getattr(self,'stage','source')
             action = calibration_note(ref, stage, inputs, execution)
             if stage == 'real_evaluation' and row.get('calibration_error'):
@@ -309,6 +433,8 @@ class PipelineSettings(RecipeSettingsPanel):
             box.addWidget(self.train_help)
         if self.stage_spec.scene_binding:
             self.add_scene_inputs()
+            if stage == 'real_evaluation':
+                self.add_calibration_inputs()
             self.open_scene.clicked.connect(self.choose_scene)
             self.scene.currentIndexChanged.connect(self.select_scene)
             self.revision.currentIndexChanged.connect(self.select_revision)
@@ -369,6 +495,7 @@ class PipelineSettings(RecipeSettingsPanel):
             self.field_heading('실행 모드', self.real_mode)
             self.real_mode.addItem('관측 · 추론 미리보기', 'observe_only')
             self.real_mode.addItem('실물 자율 구동', 'execute')
+            self.real_mode.addItem('그리퍼 1회 · 별도 승인', 'gripper_once')
             box.addWidget(self.real_mode)
             self.real_mode.currentIndexChanged.connect(self.select_real_mode)
         self.load_button.clicked.connect(self.choose_script)
@@ -402,6 +529,7 @@ class PipelineSettings(RecipeSettingsPanel):
             self.error.emit('YAML을 먼저 수정하세요: '+str(error))
 
     def edited(self):
+        self.replaced_input = None
         self.version+=1;self.refresh_labels();self.changed.emit()
 
     def update(self,fn):
@@ -449,8 +577,13 @@ class PipelineSettings(RecipeSettingsPanel):
         mode = self.real_mode.currentData()
         if mode is not None:
             try:
-                self.update(lambda data: data.setdefault('execution', {}).update(
-                    mode=mode, enable_motion=mode == 'execute'))
+                def edit(data):
+                    opts = data.setdefault('execution', {})
+                    opts.update(mode=mode, enable_motion=mode == 'execute')
+                    if mode == 'gripper_once':
+                        opts.pop('duration_s',None)
+                        opts.update(strategy='episodic',episodes=1)
+                self.update(edit)
             except (ValueError, AttributeError, yaml.YAMLError) as error:
                 self.error.emit('YAML을 먼저 수정하세요: '+str(error))
 
@@ -522,19 +655,22 @@ class PipelineSettings(RecipeSettingsPanel):
             if active:
                 required.add(active)
         elif self.stage == 'real_evaluation':
+            self.sync_calibration(inputs)
             required.update(('scene', 'calibration_profile', 'camera_config'))
         for key,button in self.selectors.items():
+            if key in ('device_profile', 'calibration_profile', 'camera_config'):
+                button.setVisible(not inputs.get('calibration_configuration'))
             value=inputs.get(key,'');value=value if isinstance(value,str)else''
             # The file picker is an alternate way to fill the same Scene input.
             if key == 'scene' and Path(value).name != 'scene.json':
                 value = ''
             if self.stage == 'train' and key in _TRAIN_PICKERS:
                 button.setEnabled(key == active)
-                button.show_value(value, required=key == active, base=self.base(),
+                button.show_value(value, required=key == active, base=self.base(), replaced=self.replaced_input==key,
                                   inactive_mode=_TRAIN_PICKERS[key][1] if key != active else None,
                                   mismatch=key == active and mismatch)
             else:
-                button.show_value(value, required=key != 'scene' and key in required, base=self.base())
+                button.show_value(value, required=key != 'scene' and key in required, base=self.base(), replaced=self.replaced_input==key)
         for (section,key),field in self.form_fields.items():
             group = data.get(section,{})
             value = group.get(key,'') if isinstance(group,dict) else ''
@@ -609,6 +745,9 @@ class PipelineSettings(RecipeSettingsPanel):
 
     def check_inputs(self):
         if not self.isVisible() or not self.isEnabled():
+            return
+        self.check_script()
+        if not self.isEnabled():
             return
         before = tuple(button.property('inputState') for button in self.selectors.values())
         rows = [row for row in self.scene_rows if Path(row['scene']).is_file()]
@@ -686,7 +825,7 @@ class PipelineSettings(RecipeSettingsPanel):
         def edit(data):
             inputs = data.setdefault('inputs', {})
             inputs.update(scene=row['project'], scene_revision=row['revision'])
-            if self.stage == 'real_evaluation' and row.get('calibration_inputs'):
+            if self.stage == 'real_evaluation' and not inputs.get('calibration_configuration') and row.get('calibration_inputs'):
                 inputs.update(row['calibration_inputs'])
             self.set_engine_config(inputs, row, data.get('engine'))
         try:self.update(edit);self.request_task()
@@ -790,6 +929,7 @@ class PipelineSettings(RecipeSettingsPanel):
         if not response.get('ok'):self.error.emit(response.get('error',{}).get('message','입력 조회 실패'));return
         data=response['result']
         if self.query_operation=='scenes':
+            self.calibration_options = data.get('calibration_options', [])
             self.scene_rows = [row for row in self.scene_rows
                                if not Path(row['project']).is_relative_to(self.workspace / 'scenes')]
             paths = {row['project'] for row in data['scenes']}
@@ -861,7 +1001,7 @@ class PipelineSettings(RecipeSettingsPanel):
             self.editor.load(path, text=with_recipe_guide(self.stage, text))
         except Exception:
             self.invalid_selection=True;self.changed.emit();raise
-        self.invalid_selection=False
+        self.invalid_selection=False;self.reload_reason=''
         self.scene_pin = (None, None)
         value = data.get('inputs', {}).get('scene')
         if self.scene is not None and isinstance(value, str) and value:
@@ -875,7 +1015,7 @@ class PipelineSettings(RecipeSettingsPanel):
         if self.stage == 'real_evaluation':
             execution = data.get('execution', {})
             mode = execution.get('mode')
-            if mode not in ('observe_only', 'execute') or execution.get('enable_motion', False) is not (mode == 'execute'):
+            if mode not in ('observe_only', 'execute', 'gripper_once') or execution.get('enable_motion', False) is not (mode == 'execute'):
                 raise ValueError('Real Evaluation 실행 모드와 enable_motion 설정을 확인하세요.')
 
     def restore_run_script(self,raw,base,snapshot):
@@ -914,7 +1054,7 @@ class PipelineSettings(RecipeSettingsPanel):
                 rebased = rebase_paths(data, self.base())
                 if rebased != self.editor.data():
                     self.editor.set_data(rebased)
-            self.editor.save(path);self.invalid_selection=False;self.script_path.setText(path.name);self.script_path.setToolTip(str(path))
+            self.editor.save(path);self.invalid_selection=False;self.reload_reason='';self.script_path.setText(path.name);self.script_path.setToolTip(str(path))
             if self.yaml_dialog.isVisible():self.yaml_dialog.accept()
             self.apply_requested.emit(path)
             return True

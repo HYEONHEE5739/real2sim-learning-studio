@@ -41,10 +41,13 @@ class RecipeEditor(QWidget):
         self.state = '저장됨'
         self.label.setText('저장됨 · ' + self.path.name)
 
+    def disk_sha256(self):
+        return hashlib.sha256(self.path.read_bytes()).hexdigest()
+
     def verify_saved(self, path, *, expected_sha256):
         if self.dirty or self.path is None or self.path != Path(path).resolve():
             raise ValueError('화면의 Recipe를 저장하고 다시 적용하세요.')
-        current_sha256 = hashlib.sha256(self.path.read_bytes()).hexdigest()
+        current_sha256 = self.disk_sha256()
         if current_sha256 != self.saved_sha256 or self.saved_sha256 != expected_sha256:
             raise ValueError('Recipe가 변경되었습니다. 파일을 다시 불러오거나 다른 이름으로 저장하세요.')
 
@@ -74,7 +77,7 @@ class RecipeEditor(QWidget):
         if protected_destination(target,backend_python=self.backend_python) or ('docs' in target.parts and 'evidence' in target.parts and target.exists()):
             raise ValueError('보존 자료입니다. 다른 이름으로 저장하세요')
         if target == self.path and self.saved_sha256 and target.exists():
-            if hashlib.sha256(target.read_bytes()).hexdigest() != self.saved_sha256:
+            if self.disk_sha256() != self.saved_sha256:
                 raise ValueError('Recipe가 변경되었습니다. 파일을 다시 불러오거나 다른 이름으로 저장하세요.')
         target.parent.mkdir(parents=True,exist_ok=True)
         file=QSaveFile(str(target))

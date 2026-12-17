@@ -5,10 +5,22 @@ from pathlib import Path
 import sys
 import time
 
-from .devices import DeviceError
+from .devices import DeviceError, wait_for_cameras
 
 
 STOP_COMMANDS = ('cancel', 'session_disconnect', 'session_finish', 'teleop_stop')
+
+
+def await_session_cameras(session, commands=None):
+    def cancelled():
+        if commands:
+            session.dispatch(commands())
+        return session.terminal
+
+    def progress(message):
+        session.emit(connection_phase='cameras', capture_reason=message)
+
+    return wait_for_cameras(session.cameras, cancelled=cancelled, progress=progress)
 
 
 def start_control(session, command):
@@ -44,7 +56,17 @@ def control_progress(session, progress):
     offer = getattr(control, 'offer', None)
     if session.control and session.control.stop_unconfirmed:
         offer = dict(action='blocked', reason='정지 미확인 · 재시작 금지')
+    elif (offer or {}).get('action') == 'move' and session.capture_queue.jobs:
+        offer = dict(action='blocked', reason='기존 캡처 저장 완료 후 이동을 요청하세요.')
     progress = {**session.capture_queue.progress(), **progress}
+    attempt = getattr(session.control, 'last_attempt', None) or {}
+    progress['teleop_notice'] = ''
+    if active and 'target_payload_rad' in attempt and not attempt.get('alignment'):
+        from .supervised import pose_notice
+        pose = pose_notice(
+            attempt['measured_model_rad'], attempt['requested_model_rad'], attempt['target_payload_rad'],
+            clipped_only=True)
+        progress['teleop_notice'] = ' · '.join(filter(None, (pose, attempt.get('limit_notice'))))
     if session.state == 'ALIGNING':
         progress.update(capture_request_allowed=False, capture_ready=False,
                         capture_reason='이동 및 대기 중에는 캡처와 제어 기록을 중지합니다.')
@@ -72,7 +94,12 @@ def session_commands(session, commands):
     if not stops:
         yield from pending
         return
-    yield from sorted(stops, key=lambda c: c['kind'] != 'cancel')
+    for command in sorted(stops, key=lambda c: c['kind'] != 'cancel'):
+        if command['kind'] == 'teleop_stop' and session.state == 'CONNECTING':
+            # An early stop must never promote the session to OBSERVING.
+            session.ack(command)
+        else:
+            yield command
     for command in pending:
         if command['command_id'] not in session.seen:
             session.seen.add(command['command_id'])

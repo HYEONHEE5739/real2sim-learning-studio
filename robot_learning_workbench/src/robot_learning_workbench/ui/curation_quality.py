@@ -88,7 +88,13 @@ class QualityOverview(QWidget):
             points.append(dict(xy=point[:2],name=row['selection_id'],index=i,flags=quality.get('flags',[]),placement_region=self.regions.get(name),**self.selection[i]))
         count=len(points)
         self.scatter.rows=points;self.scatter.selected=next((j for j,row in enumerate(points)if row['index']==self.index),-1);self.scatter.update()
-        self.position_note.setText(f'{count} / {len(self.rows)} Episode · Episode 시작 위치 · robot_base [m]'if points else'기록된 물체 위치가 없습니다. 위치를 추정하지 않습니다.')
+        note = f'{count} / {len(self.rows)} Episode · 시작 위치 · robot_base [m]' if points else '기록된 물체 위치가 없습니다. 위치를 추정하지 않습니다.'
+        if count > 1 and len({tuple(point['xy']) for point in points}) == 1:
+            note += ' · 기록된 모든 회차의 초기 XY가 같습니다. 배치 조건을 확인하세요.'
+        seeds = sorted({self.rows[point['index']]['seed'] for point in points if self.rows[point['index']].get('seed') is not None})
+        if seeds:
+            note += f' · 기록 시드 {seeds[0]}' + (f' 외 {len(seeds) - 1}개' if len(seeds) > 1 else '')
+        self.position_note.setText(note)
 
     def select(self,index):
         self.index=index;self.refresh()

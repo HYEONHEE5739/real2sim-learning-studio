@@ -174,8 +174,12 @@ def test_prepared_gripper_is_labeled_as_approval_pending_write_not_observation(m
     p=NS(stage='real_evaluation',effective_settings={'execution':{'mode':'gripper_once','max_gripper_delta_raw':1}},
         resolved_inputs={'calibration_profile':{'path':'controlled'}},input_documents={'device_profile':{'command_calibration_id':'command'}},scene=object(),sha256='a'*64,recipe_sha256='b'*64,summary=lambda:{})
     monkeypatch.setattr(cli,'prepare',lambda *a,**kw:p)
-    monkeypatch.setattr(live,'open_inputs',lambda _:(object(),{}))
+    monkeypatch.setattr(live,'open_inputs',lambda _:(NS(precision_mapper=object()),{}))
     monkeypatch.setattr(configuration,'bind_gripper_command',lambda *a:{'motion_approved':False})
+    with pytest.raises(ValueError,match='P2'):
+        operations.prepared('controlled','controlled')
+    from robot_learning_workbench.robot import effective_profile
+    monkeypatch.setattr(effective_profile,'pipeline_joint_adapter',lambda *a,**kw:(object(),{'enabled':True}))
     value=operations.prepared('controlled','controlled')
     assert value['runnable'] is True and value['state']=='runtime_ready'
     assert '그리퍼' in value['reason'] and '승인' in value['reason']

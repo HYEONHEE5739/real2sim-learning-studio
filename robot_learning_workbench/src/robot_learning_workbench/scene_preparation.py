@@ -416,13 +416,13 @@ def evaluation_device_inputs(project, ref):
             for key in ('device_profile','calibration_profile','camera_config')}
 
 
-def source_inputs(path,engine,revision=None):
+def source_inputs(path,engine,revision=None, *, configuration=None):
     """Resolve the registered Physics Package and the Project's Leader settings."""
     from .robot.registration import bound_configuration
 
     project = path if isinstance(path, Project) else Project(path, read_only=True)
     _, inputs = registered_scene(project, revision, engine=engine)
-    workspace=project.root.parent.parent;configuration=bound_configuration(project.root,workspace)
+    workspace=project.root.parent.parent;configuration=configuration or bound_configuration(project.root,workspace)
     if configuration is None:raise ValueError('이 Scene에 장치 설정이 없습니다. Scene Prepare에서 Leader 장치 구성을 저장하세요.')
     config = read(configuration)
     selected = config.get('inputs',{})

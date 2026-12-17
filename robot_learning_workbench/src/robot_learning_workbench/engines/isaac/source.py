@@ -6,14 +6,14 @@ from pathlib import Path
 from ..common import (
     collection_options, open_collection,
     load_recorded_episode, mark_placements_applied, placement_obstacles, plan_placement_reset,
-    recorded_source_targets, record_source_success, source_execution_contract, validate_reset_payload,
+    bind_recorded_streams, recorded_source_targets, record_source_success, source_execution_contract, validate_reset_payload,
 )
 from scene_contract.objects import present_objects
 import time
 import numpy as np
 from .state import initial_state,read_sample
 from .mdp import validate_targets
-from robot_learning_workbench.data.recording import record_frame, add_initial, command_summary
+from robot_learning_workbench.data.recording import record_frame, add_initial, command_summary, validate_source_stream_count
 from robot_learning_workbench.commands import control_commands, step_completed
 from robot_learning_workbench.data.publication import publish_event,source_progress
 from robot_learning_workbench.robot.configuration import create_leader
@@ -205,7 +205,7 @@ def run(plan,*,events,commands,leader=None):
     from ...run import StageResult
     verify_prepared_inputs(plan)
     if 'source_dataset' in plan.resolved_inputs:return run_recorded(plan,events=events,commands=commands)
-    if plan.effective_settings['execution'].get('num_envs',1)>1:raise ValueError('Multi-env Source requires independent recorded streams; no Leader broadcast')
+    validate_source_stream_count(live=True, available=0, requested=plan.effective_settings['execution'].get('num_envs', 1))
     settings=settings_for(plan);opts=collection_options(plan)
     if not {'episode_time_s','reset_time_s'}<=opts.keys():raise ValueError('Source timing must be explicit')
     joint_adapter, correction = pipeline_joint_adapter(plan)
@@ -300,7 +300,8 @@ def run_recorded(plan,*,events,commands):
     if catalog.execution.get('stage')!='source' or catalog.execution.get('engine')!='isaac' or not catalog.episodes:raise ValueError('Matching nonempty Isaac Source streams required')
     settings=settings_for(plan,catalog.execution['model_config']);opts=collection_options(plan)
     if catalog.execution.get('model_sha256')!=model_identity(plan.scene,settings):raise ValueError('Source stream model identity differs')
-    execution=execution_contract(plan,settings);execution.update(episodes=opts['episodes'],source_stream_identity=_plain(catalog.identity),source_input_kind='recorded_target_stream')
+    execution=execution_contract(plan,settings)
+    bind_recorded_streams(execution, catalog, opts['episodes'])
     inputs=execution_inputs(plan.scene,settings);kin=bind_kinematics(inputs['robot_urdf'],model_sha256=file_sha256(inputs['robot_urdf']),joint_order=JOINTS)
     env=None;owner=None;cancelled=False;plan.output_path.parent.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='isaac-source-recorded-',dir=plan.output_path.parent) as temp:
@@ -361,7 +362,7 @@ def collect_vector(plan,owner,env,kin,catalog,opts,*,events,commands):
     from ...run import StageResult
     from ...robot.calibration import JOINTS
     n=env.num_envs
-    if len(catalog.episodes)<n:raise ValueError('Multi-env Source needs at least env_num explicit Source streams')
+    validate_source_stream_count(live=False, available=len(catalog.episodes), requested=n)
     urdf=env.cfg.workbench_inputs['robot_urdf']
     kinematics=[bind_kinematics(urdf,model_sha256=kin.model_sha256,joint_order=JOINTS) for _ in range(n)]
     baseline=[initial_state(env,i) for i in range(n)];polls,send=command_channels(commands,events,n,vector=True)

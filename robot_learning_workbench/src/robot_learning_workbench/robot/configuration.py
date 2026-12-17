@@ -63,9 +63,17 @@ def gripper_command_id(plan):
     prepared = getattr(plan, 'resolved_inputs', {}).get('device_command_calibration', {}).get('value')
     if declared and prepared and declared != prepared:
         raise ValueError('Prepared and explicit gripper command Calibration IDs differ')
-    if plan.scene is None or not (prepared or declared):
+    if plan.scene is None or not isinstance(prepared or declared, str) or not (prepared or declared).strip():
         raise ValueError('Explicit Scene command Calibration required; no observation binding fallback')
     return prepared or declared
+
+
+def prepare_gripper_command(device: 'Follower', plan: 'PreparedRun') -> dict:
+    calibration_id = gripper_command_id(plan)
+    scene = plan.scene
+    if 'calibration_configuration' in getattr(plan, 'resolved_inputs', {}):
+        scene = follower_view(scene, device.precision_mapper.profile, plan.resolved_inputs)
+    return bind_gripper_command(device, scene, calibration_id)
 
 
 def bind_gripper_command(device: 'Follower', scene: 'ScenePackage', calibration_id: str) -> dict:
@@ -121,6 +129,32 @@ def create_leader(plan: 'PreparedRun') -> 'Leader':
         calibration_id=matches[0]
     mapper=mapper_from_scene(plan.scene,calibration_id,role='leader',phase='device_observation')
     return create_observer(spec,mapper.profile)
+
+
+def follower_view(package, profile, inputs):
+    """Derive only the two runtime records with the same checks as a sealed export.
+    The original Package remains the authority for policy provenance and geometry.
+    """
+    if 'calibration_configuration' not in inputs:
+        return package
+    from dataclasses import replace
+    from real2sim_builder.export import follower_records
+    from scene_contract.so101 import PrecisionMapper, capture_coordinate_profile, execution_urdf
+    from .scene_render import verify_pose_mapping
+    from ..recipe import _freeze, _plain
+
+    selected = inputs['calibration_set']
+    profile = capture_coordinate_profile(profile)
+    if (selected.get('selection') != 'explicit' or profile['role']!='follower'
+            or selected['roles']['follower']['sdk_sha256'] != profile['identity']['calibration_sha256']):
+        raise ValueError('직접 선택한 Follower의 보정 근거가 다릅니다.')
+    if any(record['kind']!='encoder_mapping' or record['target']!='robot'
+           for record in package.calibration['records'].values()):
+        raise ValueError('추가 Scene 변환과 실물 관절 보정의 관계를 먼저 확인하세요.')
+    runtime = verify_pose_mapping(package, PrecisionMapper(profile).metadata())
+    binding = {'records':{}}
+    follower_records(binding, _plain(package.scene), execution_urdf(package), runtime)
+    return replace(package,calibration=_freeze(binding))
 
 
 def follower_observation(package, profile, calibration_id=None):

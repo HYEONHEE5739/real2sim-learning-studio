@@ -1,13 +1,10 @@
-from scene_contract.naming import numbered_path
 """Basic device choices and an explicit advanced Recipe editor; no SDK in Qt."""
-import json
 from pathlib import Path
 import yaml
 from PyQt6.QtCore import QProcess,Qt,QTimer
-from PyQt6.QtWidgets import QDialog,QWidget,QVBoxLayout,QHBoxLayout,QFormLayout,QLineEdit,QPushButton,QLabel,QComboBox,QFileDialog,QMessageBox,QInputDialog
+from PyQt6.QtWidgets import QDialog,QWidget,QVBoxLayout,QHBoxLayout,QFormLayout,QLineEdit,QPushButton,QLabel,QComboBox,QFileDialog
 from .recipe_editor import RecipeEditor
 from .jobs import BackendJob
-from .session_client import SessionClient
 from .view import add_disclosure
 
 
@@ -53,7 +50,6 @@ class DeviceSetup(QDialog):
         self.job=BackendJob(python,self);self.job.finished.connect(self.result);self.job.log.connect(self.status.setText)
         self.catalog_job=None
         self.catalog_pending=False
-        self.calibration_client=SessionClient(python,modules,self);self.calibration_client.progress.connect(self.calibration_progress);self.calibration_client.error.connect(self.status.setText);self.calibration_client.terminal.connect(lambda state:self.status.setText('Calibration Worker '+state+' · 연결 전에 파일/장치 identity를 다시 검사합니다'))
         self.refresh_configurations()
     def changed(self,*_):
         self.dirty=True
@@ -217,7 +213,7 @@ class DeviceSetup(QDialog):
         parent = self.parentWidget()
         window = parent.window() if parent else None
         page = getattr(window,'sessions',{}).get('precision')
-        if page is None or page.active() or self.calibration_client.active() or self.job.process.state()!=QProcess.ProcessState.NotRunning:
+        if page is None or page.active() or self.job.process.state()!=QProcess.ProcessState.NotRunning:
             self.status.setText('진행 중인 작업을 종료하고 Calibration 탭을 선택하세요.')
             return
         path = str(self.saved_recipe)
@@ -228,64 +224,20 @@ class DeviceSetup(QDialog):
                 page.error('저장 장치 구성을 찾을 수 없습니다.')
                 return
             page.configuration.setCurrentIndex(index)
-            page.tabs.setCurrentIndex(0)
             window.tabs.setCurrentWidget(page)
         self.reject()
         QTimer.singleShot(0,select)
 
-    def calibration(self):
-        try:
-            data=self.recipe();role,ok=QInputDialog.getItem(self,'공식 SDK Calibration','개체 선택',['follower','leader'],0,False)
-            if not ok:return
-            answer=QMessageBox.warning(self,'현장 감독 SDK Calibration','공식 절차는 Torque를 끄고 Homing/Range 레지스터를 기록합니다. 팔을 지지하고 충돌 위험을 제거하세요. 직접 감독하며 수동 자세 이동과 각 SDK 지시에 응답할 준비가 됐습니까? 기존 Calibration은 덮어쓰지 않습니다.',QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.Cancel,QMessageBox.StandardButton.Cancel)
-            if answer!=QMessageBox.StandardButton.Yes:return
-            key='device_profile'if role=='follower'else'leader_device_profile';file=numbered_path(self.workspace/'devices','sdk_'+role,suffix='.yaml');output=numbered_path(self.workspace/'calibration','sdk_'+role)
-            file.parent.mkdir(parents=True,exist_ok=True);file.write_text(yaml.safe_dump({'schema_version':1,'stage':'sdk_calibration','inputs':{'device_profile':data['inputs'][key]},'execution':{'confirm_on_site':True,'timeout_s':600},'output':{'directory':str(output)}}));self.calibration_client.connect_session(file)
-        except Exception as error:self.status.setText(str(error))
-    def calibration_progress(self,progress):
-        prompt=progress.get('calibration_prompt')
-        client=self.calibration_client
-        if not prompt or not client.running or client.cancel_requested:
-            return
-        identity=(client.handle['run_id'],prompt['id'])
-        if identity==getattr(self,'calibration_prompt_identity',None):
-            return
-        self.calibration_prompt_identity=identity
-        QTimer.singleShot(0,lambda:self.show_calibration_prompt(identity,prompt))
-
-    def show_calibration_prompt(self,identity,prompt):
-        client=self.calibration_client
-        def current():
-            return (client.running and not client.cancel_requested
-                    and client.handle['run_id']==identity[0]
-                    and self.calibration_prompt_identity==identity)
-        if not current():
-            return
-        response,ok=QInputDialog.getText(self,'공식 SDK · '+prompt['role'],prompt['text'])
-        if not current():
-            return
-        try:
-            if ok:
-                client.send('calibration_response',{'prompt_id':prompt['id'],'response':response})
-            else:
-                client.cancel()
-        except (OSError, RuntimeError, ValueError) as error:
-            self.status.setText(str(error))
-    def accept(self):
-        if self.calibration_client.active():self.calibration_client.cancel();self.status.setText('Calibration Worker 종료를 기다립니다');return
-        super().accept()
     def done(self,result):
         if self.catalog_job is not None:
             self.catalog_job.retire()
             self.catalog_job=None
         super().done(result)
     def reject(self):
-        if self.calibration_client.active():self.calibration_client.cancel();self.status.setText('Calibration Worker 종료를 기다립니다');return
         from PyQt6.QtCore import QProcess
         if self.job.process.state()!=QProcess.ProcessState.NotRunning:self.status.setText('현재 장치 설정 작업이 끝날 때까지 기다리세요');return
         super().reject()
     def closeEvent(self,event):
-        if self.calibration_client.active():self.calibration_client.cancel();event.ignore();self.status.setText('Calibration Worker 종료를 기다립니다');return
         from PyQt6.QtCore import QProcess
         if self.job.process.state()!=QProcess.ProcessState.NotRunning:event.ignore();self.status.setText('현재 장치 설정 작업이 끝날 때까지 기다리세요');return
         super().closeEvent(event)

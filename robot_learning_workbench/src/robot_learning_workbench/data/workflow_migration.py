@@ -68,6 +68,14 @@ def same_workflow_after_package_split(before, after):
     return True
 
 
+def same_ik_after_constant_move(before, after):
+    """Only the reviewed constant extraction. Other IK fields still compare byte-for-byte."""
+    return (before.get('code_sha256'), after.get('code_sha256')) == (
+        'd2805867001621be4e6834626ea8dacd399990b6476f6b7e24ae8c59a9a102dc',
+        'cfff1331a9aa96fa6f34f894eb4bcc0831b2fa9b192e2759b32cd34b4c4fb91d',
+    ) and {**before, 'code_sha256': after['code_sha256']} == after
+
+
 def same_placement_after_module_move(before, after, workflow):
     """Recognize the exact placement source move only with the pinned 2D helper."""
     if not isinstance(before, Mapping) or not isinstance(after, Mapping) or before.keys() != after.keys():

@@ -132,7 +132,23 @@ def _resolve_device_model(project, configured):
     return configured
 
 
-def real_sim_setup(workspace,project,scene,engine):
+def calibration_options(workspace):
+    from scene_contract.calibration_set import read_set
+    from ..robot.registration import catalog_configurations
+    rows = []
+    for path, _ in catalog_configurations(workspace, check_inputs=False):
+        try:
+            record = read_set(path)
+            if record:
+                roles = '+'.join(sorted(k.title() for k in record['roles']))
+                rows.append(dict(path=str(path),label=f"{path.parent.name} · {roles} · {record['revision']}",
+                                 p2=bool(record['effective'])))
+        except (*CATALOG_ERRORS, RuntimeError):
+            continue
+    return rows
+
+
+def real_sim_setup(workspace,project,scene,engine,*,calibration_configuration=None,p2_configuration=None,enabled=True):
     import time
     begin=time.monotonic_ns()
     from real2sim_builder.project import Project
@@ -140,7 +156,7 @@ def real_sim_setup(workspace,project,scene,engine):
     from ..robot.registration import bound_configuration
     project = Project(project, read_only=True)
     scene, settings_path, bound, profile_sha = resolve_registered_pose(project, scene, engine, with_calibration=True)
-    config=bound_configuration(project.root,workspace)
+    config = Path(calibration_configuration).resolve() if calibration_configuration else bound_configuration(project.root,workspace)
     if config is None:raise ValueError('장치 구성이 없습니다. Scene Prepare의 장치 설정을 먼저 저장하세요.')
     data=read(config);keys=('device_profile','calibration_profile','leader_device_profile','leader_calibration_profile','camera_config','robot_model','source_robot_model');inputs={k:str((config.parent/v).resolve())for k,v in data['inputs'].items()if k in keys}
     required={'device_profile','calibration_profile','camera_config','robot_model'}
@@ -155,12 +171,24 @@ def real_sim_setup(workspace,project,scene,engine):
     from ..robot.effective_profile import resolve_scene_profile, load_device_profile
     if data.get('calibration_set') and 'leader_calibration_profile' not in inputs:
         inputs.pop('leader_device_profile',None)
-    selection = resolve_scene_profile(scene.parent, bound, profile_sha, configuration=config)
+    from scene_contract.calibration_set import read_set
+    if calibration_configuration:
+        inputs['calibration_configuration'] = str(config)
+    approved = None
+    if p2_configuration:
+        if not calibration_configuration or not (approved := read_set(p2_configuration)):
+            raise ValueError('P2를 적용할 관절 보정본과 승인된 오차 보정을 선택하세요.')
+        inputs['p2_configuration'] = str(p2_configuration)
+    if not enabled:
+        recipe['execution']['device_effective_enabled'] = False
+    selection = resolve_scene_profile(scene.parent, bound, profile_sha, configuration=config,
+                                      explicit=bool(calibration_configuration), correction=approved, enabled=enabled)
     correction = {'available': False}
     if selection:
         profile_path, _, expected = selection
         profile = load_device_profile(profile_path,expected_sha256=expected)
-        inputs['device_effective_calibration'] = str(profile_path)
+        if not calibration_configuration:
+            inputs['device_effective_calibration'] = str(profile_path)
         correction = {'available': True, 'enabled': True, 'name': profile['profile_name']}
     if ref := data.get('calibration_set'):
         correction['calibration_set'] = ref
@@ -172,36 +200,8 @@ def execute(operation,arguments):
     if operation=='session_precision_bind':
         from ..robot.sdk_calibration import bind_project
         return {'path':str(bind_project(**arguments)), 'project':arguments['project']}
-    if operation=='session_p2_history':
-        from ..robot.p2_video import recording_history
-        return {'recordings':recording_history(Path(arguments['workspace']).resolve(), arguments.get('project'))}
-    if operation in ('session_p2_preview','session_p2_analyze','session_p2_cancel','session_p2_rebuild','session_p2_approve'):
-        from ..robot.p2_video import analyze, approve, preview_analysis, cancel_analysis, restore_report
-        workspace = Path(arguments['workspace']).resolve()
-        configuration = Path(arguments['configuration']).resolve()
-        folder = Path(arguments['folder']).resolve()
-        if (configuration.parent.parent != workspace/'devices' or configuration.name != 'capture.yaml'
-                or folder.parent != workspace/'calibration' or not folder.name.startswith('p2_')
-                or folder != Path(arguments['folder']).absolute()):
-            raise ValueError('현재 작업공간의 오차 보정 녹화와 장치를 선택하세요.')
-        output = Path(arguments['output']).absolute() if arguments.get('output') else None
-        if output and (output.parent != folder/'analyses' or output.resolve()!=output or not output.is_dir()):
-            raise ValueError('선택한 녹화에 속한 분석 시도를 확인하세요.')
-        if operation=='session_p2_preview':
-            return preview_analysis(folder,configuration,output,report_sha256=arguments.get('report_sha256'))
-        if not output:
-            raise ValueError('분석 시도를 선택하세요.')
-        if operation=='session_p2_rebuild':
-            return restore_report(output,arguments['report_sha256'],expected_review_sha256=arguments.get('sha256'))
-        if operation=='session_p2_cancel':
-            return cancel_analysis(output, arguments['report_sha256'])
-        if operation=='session_p2_analyze':
-            return analyze(folder,configuration,output,arguments['model'],effort=arguments.get('effort'),
-                           expected_review_sha256=arguments['sha256'],
-                           sheet_sha256=arguments['sheet_sha256'],report_sha256=arguments['report_sha256'])
-        return approve(output,configuration,folder,arguments['sha256'],
-                       approve_inverse=arguments.get('approve_inverse',False))
-    if operation=='session_execution_scenes':return execution_scenes(arguments['workspace'])
+    if operation=='session_execution_scenes':
+        return {**execution_scenes(arguments['workspace']), 'calibration_options':calibration_options(arguments['workspace'])}
     if operation=='session_real_setup':return real_sim_setup(**arguments)
     if operation=='session_project':return catalog(arguments['path'],arguments.get('workspace'))
     if operation=='session_remove_captures':

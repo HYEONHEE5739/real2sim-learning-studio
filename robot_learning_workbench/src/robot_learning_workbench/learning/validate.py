@@ -4,14 +4,18 @@ from pathlib import Path
 import time,resource
 import numpy as np
 from ..data.native import load_catalog,DatasetIdentity,atomic_json,DataError,read_json
-from ..data.lerobot import control_contract,episode_overlap
+from ..data.lerobot import episode_overlap
+from ..data.control_contract import control_contract, contract_differences
 from ..data.io_primitives import inspection_output
-from .policy import inference_device,load_policy,infer,predict,reset_inference
+from .policy import inference_device,load_policy,infer,predict,reset_inference,training_datasets,dataset_history_known
 
 
 def evaluate(plan,*,events,commands):
     from ..recipe import verify_prepared_inputs,_plain
     from ..run import StageResult
+    opts = plan.effective_settings['execution']
+    if opts.get('batch_size', 1) != 1:
+        raise ValueError('Sequential Policy action queue validation requires batch_size=1')
     verify_prepared_inputs(plan);dataset=load_catalog(plan.resolved_inputs['dataset']['path']);contract=control_contract(dataset)
     policy,pre,post,record=load_policy(plan.resolved_inputs['policy']['path'], device=inference_device(plan))
     declared=_plain(plan.input_documents.get('policy_contract'))
@@ -20,15 +24,20 @@ def evaluate(plan,*,events,commands):
         contract=declared  # No declaration: compare numbers, without asserting robot units.
         source='explicit_policy_contract' if declared is not None else 'features_only'
     else:
-        if contract!=record['control_contract'] or declared is not None and declared!=contract:raise DataError('POLICY_INCOMPATIBLE','dataset','Scene/model/control/feature semantics differ')
+        sealed = record['control_contract']
+        if (declared is not None and declared != contract
+                or sealed != contract and contract_differences(sealed, contract, simulation=True)):
+            raise DataError('POLICY_INCOMPATIBLE','dataset','Scene/model/control/feature semantics differ')
         source='checkpoint'
     overlap=None
-    if record.get('dataset_path'):
-        training=load_catalog(record['dataset_path'],expected=DatasetIdentity(**record['dataset_identity']))
+    for dependency in training_datasets(record):
+        training=load_catalog(dependency['dataset_path'],expected=DatasetIdentity(**dependency['dataset_identity']))
         if dataset.identity==training.identity:raise DataError('DATA_LEAKAGE','validation','Training Dataset is not independent validation')
         overlap=episode_overlap(training,dataset)
         if overlap:raise DataError('DATA_LEAKAGE','validation','Train/validation Episodes, Native aliases or source ancestry overlap')
         if overlap is None and contract is not None:raise DataError('DATA_LEAKAGE','validation','Original Episode/Resume/source lineage is unproven')
+    if not dataset_history_known(record):
+        overlap = None  # A detached or external ancestor cannot prove independent validation.
     from lerobot.datasets.utils import dataset_to_policy_features
     metadata=read_json(dataset.root/'meta/info.json');available=dataset_to_policy_features(metadata['features'])
     inputs=policy.config.input_features or {};outputs=policy.config.output_features or {}
@@ -40,8 +49,6 @@ def evaluate(plan,*,events,commands):
     # timestamps would supply a second history axis to Diffusion/VQBeT here.
     d=LeRobotDataset(repo_id='workbench/native',root=dataset.root,video_backend='pyav')
     # Single-step queued inference: clear chunk on each Episode boundary.
-    opts=plan.effective_settings['execution'];batch_size=opts.get('batch_size',1)
-    if batch_size!=1:raise ValueError('Sequential Policy action queue validation requires batch_size=1')
     loader=DataLoader(d,batch_size=1,shuffle=False,num_workers=0);errors=[];latencies=[];last=None;cancelled=False
     from .benchmark import InferenceBenchmark
     benchmark = InferenceBenchmark()

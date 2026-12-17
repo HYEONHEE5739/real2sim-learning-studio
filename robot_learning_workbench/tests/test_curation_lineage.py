@@ -661,6 +661,12 @@ def test_saved_spawn_coverage_uses_observed_initial_pose_and_scene_frame(tmp_pat
     assert result['missing_episodes'] == ['missing']
     assert result['outside_bounds'] == 1
     assert result['grid_y_low_to_high'] == [[0, 0], [0, 2]]
+    assert result['identical_xy'] is False
+    catalog.episodes = [episodes[0], episodes[0]]
+    catalog.execution.update(seed=54, rng_policy='attempt_seed_mimic_entropy_placement_v1')
+    repeated = start_position_coverage(catalog, package, 'red', 'paper', [[-.1, -.1], [.1, .1]], bins=2)
+    assert repeated['identical_xy'] is True and repeated['seed'] == 54
+    assert repeated['rng_policy'] == catalog.execution['rng_policy']
 
 
 # Split revision datasets
@@ -1133,3 +1139,28 @@ def test_target_batch_keeps_exact_partial_write_results(tmp_path, monkeypatch):
     first, second = save_target_drafts(**args, expected_plan=plan)['regions']
     assert first['saved'] and file_sha256(Path(first['path'])) == first['recipe_sha256']
     assert not second['saved'] and not Path(second['path']).exists() and second['error'] == 'disk full'
+
+
+def test_annotation_curation_flags_allow_explicit_selection_without_mutating_markers(tmp_path):
+    import torch
+    from robot_learning_workbench.data.curation import save_curation
+    from robot_learning_workbench.data.quality import motion_quality
+    from robot_learning_workbench.data.recording import validate_generation_episodes
+
+    with NativeRun(tmp_path/'annotated', execution('annotation')) as run:
+        segment = run.segment('batch')
+        for name, mark in [('ok', 5), ('late', 27)]:
+            demo = episode(30)
+            info = demo.data.setdefault('obs', {}).setdefault('datagen_info', {})
+            info['subtask_term_signals'] = {'grasp': (torch.arange(30) >= mark).to(torch.uint8)}
+            segment.write_episode(demo, episode_id=name)
+        segment.commit()
+    catalog = native.load_catalog(run.root)
+    before = catalog.identity
+    flags = motion_quality(catalog)
+    assert any('grasp=27' in issue for issue in flags['late']['flags'])
+    assert not flags['ok']['flags']
+    chosen = save_curation(tmp_path/'selection.json', run.root, order=['ok'])
+    validate_generation_episodes(chosen)
+    assert native.load_catalog(run.root).identity == before
+    assert [e.episode_id for e in catalog.episodes] == ['ok', 'late']

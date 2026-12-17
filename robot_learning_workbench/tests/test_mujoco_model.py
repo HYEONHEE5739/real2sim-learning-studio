@@ -334,6 +334,8 @@ def test_agent_export_opens_real_sim_source_and_real_eval(tmp_path, monkeypatch,
     write(tmp_path/'execute.yaml', execute)
     execute_plan = prepare_recipe(read_recipe(tmp_path/'execute.yaml'))
     assert execute_plan.resolved_inputs['device_command_calibration']['value']=='follower_command'
+    with pytest.raises(ValueError,match='역변환'):
+        pipeline_joint_adapter(execute_plan,precision_mapper=follower)
     from robot_learning_workbench.robot.configuration import follower_command
     _, observer = follower_observation(package, bound('follower')[0])
     commands = package.calibration['records']
@@ -2134,7 +2136,7 @@ def test_p2_video_manual_session_to_checked_publication(tmp_path,monkeypatch,nat
     from real2sim_builder.registration import register_export
     from robot_learning_workbench.scene_preparation import resolve_registered_pose
     from robot_learning_workbench.robot import p2_video as video, pose_render
-    from robot_learning_workbench.ui.session_operations import execute
+    from robot_learning_workbench.robot.p2_video import run_analysis
     from scene_contract.so101 import JOINTS, PrecisionMapper
     from scene_contract.calibration_set import read_set
     from test_calibration_contract import measured_pair
@@ -2235,7 +2237,7 @@ def test_p2_video_manual_session_to_checked_publication(tmp_path,monkeypatch,nat
     args = dict(folder=str(folder),configuration=str(cfg),workspace=str(workspace))
     history_args = dict(workspace=str(workspace),project=str(project.root))
     def history():
-        return execute('session_p2_history',history_args)['recordings']
+        return run_analysis('history',history_args)['recordings']
     row = history()[0]
     assert row['frame_count']==24 and row['status']=='complete' and row['revision']=='parent'
     assert Path(row['thumbnail']).is_file() and row['analyses']==[]
@@ -2249,7 +2251,7 @@ def test_p2_video_manual_session_to_checked_publication(tmp_path,monkeypatch,nat
             changed['frames'][1]['q'][2] += .01
         source.write_text(json.dumps(changed))
         with pytest.raises(ValueError, match='Raw'):
-            execute('session_p2_preview', args)
+            run_analysis('preview', args)
     source.write_bytes(original_report)
     args['report_sha256'] = row['report_sha256']
     calls = []
@@ -2258,7 +2260,7 @@ def test_p2_video_manual_session_to_checked_publication(tmp_path,monkeypatch,nat
         assert effort=='high' and fit==preview['fit'] and max(fit)<min(preview['holdout'])
         calls.append(model)
         if len(calls)==1:
-            execute('session_p2_cancel',dict(args,output=str(sheet.parent)))
+            run_analysis('cancel',dict(args,output=str(sheet.parent)))
             checkpoint()
         detected = [(project_points(None,None,np.array(report['frames'][i]['q'])+.06)/[.64,.48]).tolist() for i in fit]
         if native_pose:
@@ -2266,17 +2268,29 @@ def test_p2_video_manual_session_to_checked_publication(tmp_path,monkeypatch,nat
         return dict(model=model,usable=True,reason='모의 관측 · Sim보다 오른쪽으로 이동한 관절 중심을 검출했습니다.',
                     proposal='검증 자세에서도 같은 오차가 감소하는지 확인하세요.',joints=detected)
     monkeypatch.setattr(video,'_codex',fake)
-    preview = execute('session_p2_preview',args)
+    from robot_learning_workbench.cli import main
+    from contextlib import redirect_stdout
+    from io import StringIO
+    def cli(action,*params):
+        stream = StringIO()
+        with redirect_stdout(stream):
+            assert main(['p2',action,str(folder),*params]) == 0
+        return json.loads(stream.getvalue())
+    assert cli('history')[0]['status']=='complete'
+    preview = cli('preview')
     out = Path(preview['output'])
     assert not calls and out.parent==folder/'analyses'
     assert history()[0]['analyses'][0]['status']=='preview'
     accepted = dict(args | preview,model='fixture-astra',effort='high')
-    with pytest.raises(InterruptedError):
-        execute('session_p2_analyze',accepted)
+    consent = ['p2','analyze',str(folder),'--attempt',out.name,'--model','fixture-astra',
+               '--effort','high','--review-sha256',preview['sha256']]
+    assert main(consent)==2 and not calls
+    assert main(consent+['--approve-sheet',preview['sheet_sha256']])==2
+    assert calls==['fixture-astra']
     assert history()[0]['analyses'][0]['status']=='cancelled'
     assert (out/'index.html').is_file() and (out/'execution.log').is_file()
     retry = dict(args,output=str(out))
-    retried = execute('session_p2_preview',retry)
+    retried = run_analysis('preview',retry)
     assert retried['output']==str(out)
     accepted['sha256'] = retried['sha256']
     prior_preview = (out/'review.json').read_bytes()
@@ -2285,10 +2299,10 @@ def test_p2_video_manual_session_to_checked_publication(tmp_path,monkeypatch,nat
         raise RuntimeError('fixture interrupted')
     monkeypatch.setattr(video,'_fit',fail)
     with pytest.raises(RuntimeError,match='fixture interrupted'):
-        execute('session_p2_analyze',accepted)
+        run_analysis('analyze',accepted)
     assert 'fixture interrupted' in (out/'index.html').read_text()
-    assert execute('session_p2_rebuild',retry)['path']==str(out/'index.html')
-    cached = execute('session_p2_preview',retry)
+    assert run_analysis('rebuild',retry)['path']==str(out/'index.html')
+    cached = run_analysis('preview',retry)
     assert cached['has_response']
     accepted['sha256'] = cached['sha256']
     # A stale preview has the same recording and image hashes but no model response.
@@ -2296,11 +2310,11 @@ def test_p2_video_manual_session_to_checked_publication(tmp_path,monkeypatch,nat
     reviewed = (out/'review.json').read_bytes()
     (out/'review.json').write_bytes(prior_preview)
     with pytest.raises(ValueError,match='변경'):
-        execute('session_p2_analyze',accepted)
+        run_analysis('analyze',accepted)
     assert len(calls)==2 and (out/'review.json').read_bytes()==prior_preview
     (out/'review.json').write_bytes(reviewed)
     monkeypatch.setattr(video,'_fit',original_fit)
-    result = execute('session_p2_analyze',accepted)
+    result = cli('resume','--attempt',out.name)
     assert result['candidate_sha256']
     if native_pose:
         assert result['offsets'][0]==pytest.approx(.06,abs=.015)
@@ -2315,15 +2329,15 @@ def test_p2_video_manual_session_to_checked_publication(tmp_path,monkeypatch,nat
     video.rebuild_report(escaped,dict(result,reason='<script>never()</script>',html_sha256=None))
     assert '&lt;script&gt;' in (escaped/'index.html').read_text()
     (out/'index.html').unlink()
-    assert execute('session_p2_rebuild',retry)['path']==str(out/'index.html')
+    assert run_analysis('rebuild',retry)['path']==str(out/'index.html')
     assert (out/'index.html').read_bytes()==before
     report_path = out/'index.html'
     original_stat = report_path.stat()
-    assert execute('session_p2_rebuild',retry)['html_sha256']==sha(report_path)
+    assert run_analysis('rebuild',retry)['html_sha256']==sha(report_path)
     assert report_path.stat().st_ino==original_stat.st_ino and report_path.stat().st_mtime_ns==original_stat.st_mtime_ns
     report_path.write_bytes(b'<script>tampered()</script>')
     with pytest.raises(ValueError,match='변경'):
-        execute('session_p2_rebuild',retry)
+        run_analysis('rebuild',retry)
     assert report_path.read_bytes()==b'<script>tampered()</script>'
     report_path.write_bytes(before)
     relocated = tmp_path/'moved'
@@ -2344,7 +2358,7 @@ def test_p2_video_manual_session_to_checked_publication(tmp_path,monkeypatch,nat
         for name in ('side.mp4','sim_side.mp4'):
             shutil.copy2(folder/name,legacy/name)
         legacy_args = dict(args,folder=str(legacy),report_sha256=sha(legacy/'session-report.json'))
-        assert execute('session_p2_preview',legacy_args)['fit']==preview['fit']
+        assert run_analysis('preview',legacy_args)['fit']==preview['fit']
         for name,status in [('p2_interrupted','incomplete'),('p2_corrupt','damaged')]:
             partial = folder.with_name(name)
             partial.mkdir()
@@ -2352,36 +2366,134 @@ def test_p2_video_manual_session_to_checked_publication(tmp_path,monkeypatch,nat
                                                     duration_s='bad' if name=='p2_corrupt' else 1.))
             assert next(r for r in history() if Path(r['folder'])==partial)['status']==status
         assert next(r for r in history() if Path(r['folder'])==folder)['status']=='complete'
-    new = execute('session_p2_preview',args)
+    new = run_analysis('preview',args)
     assert new['output']!=str(out) and len(next(r for r in history() if Path(r['folder'])==folder)['analyses'])==2
     blocked = dict(args | new,model='fixture-astra',effort='high')
     sheet = Path(new['output'])/'fit.png'
     sheet.write_bytes(b'changed')
     with pytest.raises(ValueError,match='변경'):
-        execute('session_p2_analyze',blocked)
+        run_analysis('analyze',blocked)
     assert len(calls)==2
     assert source.read_bytes()==original_report
     with pytest.raises(ValueError,match='변경'):
-        execute('session_p2_preview',{**args,'report_sha256':'stale'})
+        run_analysis('preview',{**args,'report_sha256':'stale'})
     assert result['sag']==[0.]*5 and len(result['scores']['validation'])==3
     check = Path(result['output'])/'check.png'
     proof = check.read_bytes()
     check.write_bytes(b'changed')
-    request = dict(args,output=result['output'],sha256=result['sha256'])
+    request = dict(args,publish=True,output=result['output'],sha256=result['sha256'])
     original = sha(project.root/'project.yaml')
     with pytest.raises(ValueError,match='변경'):
-        execute('session_p2_approve',request)
+        run_analysis('approve',request)
     assert sha(project.root/'project.yaml')==original
     check.write_bytes(proof)
+    from robot_learning_workbench.ui.session_operations import real_sim_setup, calibration_options
+    candidate = cli('approve','--attempt',out.name,'--review-sha256',result['sha256'])
+    assert not candidate['published'] and sha(project.root/'project.yaml')==original
+    assert any(option['p2'] and option['path']==candidate['path'] for option in calibration_options(workspace))
+    assert cli('rebuild','--attempt',out.name)['path']==str(out/'index.html')
+    side = folder/'side.mp4'
+    original_video = side.read_bytes()
+    side.write_bytes(original_video+b'x')
+    with pytest.raises(ValueError,match='변경'):
+        run_analysis('rebuild',retry)
+    side.write_bytes(original_video)
+    single = workspace/'devices/precision-followerTrue/capture.yaml'
+    assert 'leader_device_profile' in read(single)['inputs'] and 'leader_calibration_profile' not in read(single)['inputs']
+    observe = real_sim_setup(workspace,project.root,scene,'mujoco',calibration_configuration=single,enabled=False)
+    write(recipe,observe['recipe'])
+    assert 'leader_device_profile' not in prepare_recipe(read_recipe(recipe)).resolved_inputs
+    for p2, enabled in [(None,False),(None,True),(candidate['path'],True)]:
+        direct = real_sim_setup(workspace,project.root,scene,'mujoco',
+                                calibration_configuration=str(cfg),p2_configuration=p2,enabled=enabled)
+        write(recipe,direct['recipe'])
+        prepared = prepare_recipe(read_recipe(recipe))
+        entry = prepared.resolved_inputs['calibration_set']
+        assert entry['selection']=='explicit'
+        from robot_learning_workbench import cli as cli_module
+        from robot_learning_workbench.ui import operations
+        from robot_learning_workbench.robot import session_devices
+        with monkeypatch.context() as offline:
+            offline.setattr(cli_module,'prepare',lambda *a,**kw: prepared)
+            offline.setattr(session_devices,'construct',lambda plan:({'follower':follower},{},None))
+            assert operations.prepared(str(recipe),'')['state']=='runtime_ready'
+        assert entry['correction']==('forward' if p2 else ('unselected' if enabled else 'disabled'))
+        assert bool(prepared.resolved_inputs.get('device_effective_calibration'))==bool(p2)
+        if not enabled and not native_pose:
+            # Use the normal Teleop writer against the prepared Scene and real
+            # sealed calibration fixture, then reopen it via the offline CLI.
+            clock = [1_000_000_000]
+            rec = video.TeleopRecording(prepared,wrist=False,clock=lambda:clock[0])
+            try:
+                for i,row in enumerate(report['frames']):
+                    clock[0] += 800_000_000
+                    stamp = dict(monotonic_ns=clock[0])
+                    q = row['q']
+                    feedback = dict(q_measured=q,raw=row['raw'],timestamp_ns=clock[0],
+                                    feedback_interval=dict(start=stamp,end=stamp))
+                    packet = dict(sequence=i,read_start=stamp,read_end=stamp,rgb=frame(q[0]+.06))
+                    live = dict(id=str(i),generation=i+1,applied_sim_joint_rad=q)
+                    render = SimpleNamespace(last_live=live,last_live_images={'side':frame(q[0])})
+                    until = time.monotonic()+5
+                    while rec.queue.full() and rec.worker.is_alive() and time.monotonic()<until:
+                        time.sleep(.002)
+                    rec.capture(str(i),feedback,{'side':packet},None,render)
+                clock[0] = rec.start+20_000_000_000
+                rec.capture(None,None,None,None,None)
+            finally:
+                rec.finish('incomplete')
+                rec.worker.join(20)
+            assert rec.status=='completed' and len(rec.frames)==24,rec.error
+            stream = StringIO()
+            with redirect_stdout(stream):
+                assert main(['p2','preview',str(rec.folder)])==0,stream.getvalue()
+            chosen = json.loads(stream.getvalue())
+            assert len(chosen['fit'])==6 and len(chosen['holdout'])==3
+            assert max(chosen['fit'])<16<=min(chosen['holdout']) and len(calls)==2
+    assert sha(project.root/'project.yaml')==original
+    if not native_pose:
+        from robot_learning_workbench.recipe import verify_prepared_inputs, RecipeError
+        policy = tmp_path/'policy'
+        write(policy/'config.json',{})
+        def direct_plan(mode, p2_path):
+            execution = dict(episodes=1)
+            fields = dict(scene=str(scene),calibration_configuration=str(cfg))
+            if p2_path:
+                fields['p2_configuration'] = p2_path
+            if mode=='source':
+                write(recipe,dict(schema_version=1,stage='source',engine='mujoco',inputs=fields,
+                                  execution=execution,output=dict(directory=mode)))
+            else:
+                write(recipe,dict(schema_version=1,stage='real_evaluation',inputs=dict(fields,policy=str(policy)),
+                      execution=dict(execution,mode=mode,enable_motion=mode=='execute'),output=dict(directory=mode)))
+            plan = prepare_recipe(read_recipe(recipe))
+            verify_prepared_inputs(plan)
+            return plan
+        source = direct_plan('source',candidate['path'])
+        assert pipeline_joint_adapter(source)[1]['enabled']
+        assert direct_plan('observe_only',None).resolved_inputs['calibration_set']['correction']=='unselected'
+        for mode in ('gripper_once','execute'):
+            with pytest.raises(RecipeError,match='역변환'):
+                direct_plan(mode,candidate['path'])
+            with pytest.raises(RecipeError,match='승인된'):
+                direct_plan(mode,None)
+        checked = cli('approve','--attempt',out.name,'--review-sha256',result['sha256'],'--approve-inverse')
+        for mode in ('gripper_once','execute'):
+            live_plan = direct_plan(mode,checked['path'])
+            assert live_plan.resolved_inputs['calibration_set']['correction']=='forward_inverse'
+            if mode=='gripper_once':
+                from robot_learning_workbench.robot.configuration import prepare_gripper_command
+                assert not prepare_gripper_command(follower,live_plan)['motion_approved']
+        assert sha(project.root/'project.yaml')==original
     from real2sim_builder import export as builder_export
     def broken_publish(*a,**kw):
         raise RuntimeError('sealing interrupted')
     with monkeypatch.context() as ctx:
         ctx.setattr(builder_export,'publish_calibration_revision',broken_publish)
         with pytest.raises(RuntimeError,match='sealing interrupted'):
-            execute('session_p2_approve',request)
+            run_analysis('approve',request)
         assert sha(project.root/'project.yaml')==original
-    saved = execute('session_p2_approve',request)
+    saved = run_analysis('approve',request)
     assert bound_configuration(project.root,workspace)==Path(saved['path'])
     from robot_learning_workbench.robot.registration import recent_device_configuration
     assert recent_device_configuration(workspace)==Path(saved['path'])
@@ -2393,7 +2505,7 @@ def test_p2_video_manual_session_to_checked_publication(tmp_path,monkeypatch,nat
     published = [a for r in history() for a in r['analyses'] if a.get('status')=='published']
     assert len(published)==1 and not published[0]['can_approve'] and not published[0]['can_resume']
     with pytest.raises(ValueError,match='변경'):
-        execute('session_p2_approve',request)
+        run_analysis('approve',request)
 
 
 def test_calibration_review_rejects_returned_poses_mislabeled_frames_and_camera_motion():

@@ -7,7 +7,7 @@ from dataclasses import asdict
 from ..common import (
     collection_options, open_collection,
     load_recorded_episode, mark_placements_applied, placement_obstacles, plan_placement_reset,
-    recorded_source_targets, record_source_success, source_execution_contract, validate_reset_payload,
+    bind_recorded_streams, recorded_source_targets, record_source_success, source_execution_contract, validate_reset_payload,
 )
 import time
 import numpy as np
@@ -20,7 +20,7 @@ from ...data.native import native_api,load_catalog,history
 from ...data.video import AsyncVideoWriter
 
 
-from ...data.recording import pose7, record_frame, add_initial, command_summary, recorded_initial
+from ...data.recording import pose7, record_frame, add_initial, command_summary, recorded_initial, validate_source_stream_count
 from ...commands import control_commands, step_completed, command_channels
 from ...data.publication import publish_event,source_progress
 from ...robot.configuration import create_leader
@@ -192,7 +192,7 @@ def run(plan,*,events,commands,leader=None):
     from ...robot.effective_profile import pipeline_joint_adapter, log_pipeline_correction
     verify_prepared_inputs(plan)
     if 'source_dataset' in plan.resolved_inputs:return run_recorded(plan,events=events,commands=commands)
-    if plan.effective_settings['execution'].get('num_envs',1)>1:raise ValueError('Multi-env Source requires explicit independent recorded streams; no Leader broadcast')
+    validate_source_stream_count(live=True, available=0, requested=plan.effective_settings['execution'].get('num_envs', 1))
     cfg=resolved_model_config(plan)
     opts=collection_options(plan)
     if 'episode_time_s' not in opts or 'reset_time_s' not in opts:raise ValueError('Explicit Source episode_time_s/reset_time_s required')
@@ -287,7 +287,8 @@ def run_recorded(plan,*,events,commands):
     cfg=resolved_model_config(plan,catalog.execution.get('model_config'));model,b=build_model(plan.scene,cfg);data=mujoco.MjData(model)
     if catalog.execution.get('model_sha256')!=b.model_sha256:raise ValueError('Source stream model binding differs')
     opts=collection_options(plan)
-    execution=execution_contract(plan,b,cfg);execution.update(episodes=opts['episodes'],source_stream_identity=_plain(catalog.identity),source_input_kind='recorded_target_stream')
+    execution=execution_contract(plan,b,cfg)
+    bind_recorded_streams(execution, catalog, opts['episodes'])
     with open_collection(plan,execution) as owner, RendererSlot(model,b) as render_slot:
         if opts.get('num_envs',1)>1:return collect_streams(plan,owner,model,b,catalog,opts,events=events,commands=commands)
         count=len(load_catalog(owner.root).episodes);cancelled=False
@@ -317,7 +318,7 @@ def collect_streams(plan,owner,model,b,catalog,opts,*,events,commands):
     from ...run import StageResult
     from ...recipe import _plain
     n=opts['num_envs']
-    if len(catalog.episodes)<n:raise ValueError('Multi-env Source needs at least env_num explicit Source streams')
+    validate_source_stream_count(live=False, available=len(catalog.episodes), requested=n)
     states=[mujoco.MjData(model) for _ in range(n)];polls,send=command_channels(commands,events,n)
     def collect(i,source,segment,claim,*,renderer_slot):
         recorded=load_recorded_episode(source)

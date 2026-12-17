@@ -317,3 +317,61 @@ def test_short_successful_demo_reports_offset_limit_without_rewriting_grasp(monk
     assert data['obs']['datagen_info']['subtask_term_signals']['grasp'].sum() == 8
     cfg = mimic.subtask_configuration([mimic.Subtask('block', 'grasp', (0, 6)), mimic.Subtask('cup', None)])
     assert common.load_generation_pool(catalog, cfg).subtask_boundaries['tool0'][0][0][1] == 93
+
+
+def test_generation_preflight_collects_trim_missing_signal_order_and_short_tail(tmp_path):
+    import h5py
+    from types import SimpleNamespace
+    from robot_learning_workbench.data.recording import validate_generation_episodes, validate_source_stream_count
+    path = tmp_path / 'demos.h5'
+    demos = []
+    with h5py.File(path, 'w') as f:
+        for name in ('trim', 'missing', 'reverse', 'short', 'valid'):
+            row = SimpleNamespace(file=path, key=name, episode_id=name, format='isaac_hdf5',
+                                  start=int(name == 'trim'), stop=None, num_frames=30)
+            demos.append(row)
+            group = f.create_group('data/' + name)
+            if name != 'missing':
+                values = np.arange(30) >= (26 if name == 'short' else 10)
+                if name == 'reverse':
+                    values[20] = False
+                group['obs/datagen_info/subtask_term_signals/grasp'] = values
+    with pytest.raises(ValueError, match=r'trim.*missing.*reverse.*short.*1/5'):
+        validate_generation_episodes(SimpleNamespace(episodes=demos))
+    validate_generation_episodes(SimpleNamespace(episodes=demos[-1:]))
+    with pytest.raises(ValueError, match='0/4'):
+        validate_generation_episodes(SimpleNamespace(episodes=demos[:-1]))
+    with pytest.raises(ValueError, match='0개'):
+        validate_generation_episodes(SimpleNamespace(episodes=[]))
+    for live, available, hint in [(True, 0, 'Leader'), (False, 0, '0개'), (False, 2, '2개')]:
+        with pytest.raises(ValueError, match=hint):
+            validate_source_stream_count(live=live, available=available, requested=3)
+    validate_source_stream_count(live=False, available=3, requested=3)
+
+
+def test_datagen_resume_shortfall_after_exhausted_budget():
+    from robot_learning_workbench.attempt_progress import saved_attempt_progress
+    from robot_learning_workbench.ui.operations import run_outcome
+    rows = [dict(episode_id=str(i), status='success' if i < 37 else 'failure',
+                 diagnostics={'env_index': i % 3}) for i in range(80)]
+    progress = saved_attempt_progress(rows, dict(stage='datagen', target_successes=50, max_attempts=80))
+    outcome = run_outcome(dict(status='completed', attempt_summary=progress))
+    assert outcome['goal_reached'] is False
+    assert '37/50, 13개 부족' in outcome['goal_message']
+    assert progress['summary']['remaining_attempts'] == 0
+    assert sum(r['attempts'] for r in progress['per_env']) == 80
+
+
+def test_recorded_source_inherits_only_the_original_execution_basis():
+    from types import SimpleNamespace
+    from robot_learning_workbench.engines.common import bind_recorded_streams
+    source = SimpleNamespace(identity={'dataset_id': 'source'},
+                             execution={'scene_identity': {'revision': 'A'}, 'execution_basis_sha256': 'a'*64})
+    replay = dict(scene_identity={'revision': 'A'}, execution_basis_sha256='b'*64)
+    bind_recorded_streams(replay, source, 2)
+    assert replay['execution_basis_sha256'] == 'a'*64 and replay['episodes'] == 2
+    with pytest.raises(ValueError, match='Scene'):
+        bind_recorded_streams(dict(scene_identity={'revision': 'B'}), source, 2)
+    source.execution.pop('execution_basis_sha256')
+    bind_recorded_streams(replay, source, 1)
+    assert 'execution_basis_sha256' not in replay

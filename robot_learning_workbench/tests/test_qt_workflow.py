@@ -76,6 +76,34 @@ scene = str(workspace / 'exports/scene.json')
 QFileDialog.getOpenFileName = lambda *args, **kwargs: (scene, '')
 evaluate.selectors['scene'].click()
 assert evaluate.editor.data()['inputs']['scene'] == scene
+source.set_busy(False)
+options = [dict(path=str(workspace/'devices'/name/'capture.yaml'),label=name,p2=bool(i))
+           for i, name in enumerate(('direct', 'corrected'))]
+source.scenes_loaded(dict(ok=True,result=dict(scenes=[],calibration_options=options)))
+evaluate.query_operation='scenes'
+evaluate.received(dict(ok=True,result=dict(scenes=[],calibration_options=options)))
+for panel in (source,evaluate):
+    calibration = panel.calibration_choices['calibration_configuration']
+    p2 = panel.calibration_choices['p2_configuration']
+    assert calibration.count()==3 and p2.count()==2 and not p2.isEnabled()
+    calibration.setCurrentIndex(1)
+    calibration.activated.emit(1)
+    doc = panel.editor.data()
+    assert doc['inputs']['calibration_configuration']==options[0]['path']
+    assert not {'device_profile','calibration_profile','p2_configuration','camera_config'} & doc['inputs'].keys()
+    assert p2.isEnabled() and doc['execution']['device_effective_enabled'] is False
+    p2.setCurrentIndex(1)
+    p2.activated.emit(1)
+    doc = panel.editor.data()
+    assert doc['inputs']['p2_configuration']==options[1]['path']
+    assert doc['execution']['device_effective_enabled'] is True
+    calibration.setCurrentIndex(2)
+    calibration.activated.emit(2)
+    assert 'p2_configuration' not in panel.editor.data()['inputs']
+    assert panel.editor.data()['execution']['device_effective_enabled'] is False
+    panel.set_busy(True)
+    assert not calibration.isEnabled() and not p2.isEnabled()
+assert evaluate.editor.data()['inputs']['scene'] == scene
 ''', tmp_path)
 
 
@@ -247,6 +275,65 @@ assert p.editor.text.toPlainText().count('# Annotation 사용 안내')==1
 assert '# keep my task note' in p.editor.text.toPlainText()
 p.timer.stop();p.close()
 ''',tmp_path)
+
+def test_idle_watcher_reprepares_external_yaml_only_without_edits_or_approval(tmp_path):
+    qt(r'''
+import hashlib, sys, yaml
+from pathlib import Path
+from PyQt6.QtWidgets import QApplication
+from robot_learning_workbench.ui.workflow import WorkflowPage
+from robot_learning_workbench.ui.jobs import BackendJob
+app=QApplication([])
+BackendJob.start=lambda *a, **kw:None
+page=WorkflowPage('offline_validation','/no/worker','modules')
+calls=[]
+page.job.start=lambda op,**kw:calls.append(op)
+path=Path(sys.argv[1])/'validation.yaml'
+raw=yaml.safe_dump(page.editor.data())
+path.write_text(raw)
+page.settings.load_script(path)
+def prepared():
+    page.job_finished(dict(ok=True,result=dict(runnable=True, state='runtime_ready',
+        recipe_sha256=hashlib.sha256(path.read_bytes()).hexdigest(), prepared_sha256='plan')))
+prepared()
+page.settings.check_script()
+assert calls==['prepare']
+path.write_text(raw+'# updated\n')
+page.settings.check_script()
+page.settings.check_script()
+assert not page.ready and calls==['prepare','prepare']
+prepared()
+assert page.ready and '# updated' in page.editor.text.toPlainText()
+page.editor.text.appendPlainText('# draft')
+path.write_text(raw+'# external\n')
+page.settings.check_script()
+assert not page.start_button.isEnabled() and '다른 이름' in page.state.text()
+assert '# draft' in page.editor.text.toPlainText() and path.read_text()==raw+'# external\n'
+page.settings.load_script(path)
+prepared()
+page.settings.set_busy(True)
+path.write_text(raw)
+page.settings.check_script()
+assert calls==['prepare']*3 and '# external' in page.editor.text.toPlainText()
+page.settings.set_busy(False)
+page.settings.check_script()
+assert calls==['prepare']*4
+prepared()
+path.unlink()
+page.settings.check_script()
+assert not page.start_button.isEnabled() and 'Recipe' in page.state.text()
+path.write_text(raw)
+page.settings.check_script()
+assert calls==['prepare']*5
+page.job_finished(dict(ok=False,error=dict(code='INPUT_CHANGED',message='원본이 교체됨',
+                  issues=[dict(field='inputs.dataset',reason='원본이 교체됨')])))
+assert '새 결과 사용' in page.settings.selectors['dataset'].text()
+assert '새 결과 사용' not in page.settings.selectors['policy'].text()
+assert not page.ready and not page.start_button.isEnabled()
+page.editor.text.appendPlainText('# new choice')
+assert not page.settings.replaced_input and '저장' in page.state.text()
+page.timer.stop()
+''', tmp_path)
 
 def test_external_recipe_replacement_requires_reload_even_after_retry(tmp_path):
     qt(r'''
@@ -534,6 +621,12 @@ for stage in ('source','datagen','real_evaluation'):
     assert '추가 변환 없음' in note
  else:
     assert '관측' in note and '전송 없음' in note
+    settings.scene_rows[0]['calibration_inputs'] = dict(device_profile='old-device.json')
+    combo = settings.calibration_choices['calibration_configuration']
+    combo.addItem('New',str(workspace/'devices/new/capture.yaml'))
+    combo.setCurrentIndex(combo.count()-1)
+    combo.activated.emit(combo.currentIndex())
+    assert 'device_profile' not in settings.editor.data()['inputs']
  settings.revision.setCurrentIndex(1)
  assert settings.revision.currentData()=='old'
  if stage!='real_evaluation':
@@ -545,6 +638,9 @@ for stage in ('source','datagen','real_evaluation'):
  settings.save_and_apply()
  data=yaml.safe_load(target.read_text())
  assert calls==[target] and data['inputs']['scene']==project and data['inputs']['scene_revision']=='old'
+ if stage=='real_evaluation':
+    assert data['inputs']['calibration_configuration'].endswith('new/capture.yaml')
+    assert 'device_profile' not in data['inputs']
  settings.close()
 ''',tmp_path)
 
@@ -1898,3 +1994,51 @@ poll()
 assert '독립 평가 제외' in p.state.text() and '성공률' not in p.state.text(), p.state.text()
 window.close()
 ''', tmp_path)
+
+
+def test_gripper_requires_review_of_the_exact_one_shot_proposal(tmp_path):
+    qt(r'''
+import sys
+from types import SimpleNamespace as NS
+from PyQt6.QtWidgets import QApplication,QMessageBox
+from robot_learning_workbench.ui.workflow import WorkflowPage
+from robot_learning_workbench.ui.jobs import BackendJob
+from robot_learning_workbench import run
+from scene_contract.so101 import fingerprint
+app=QApplication([])
+BackendJob.start=lambda *a,**kw:None
+page=WorkflowPage('real_evaluation','/no/worker','modules')
+page.settings.real_mode.setCurrentIndex(page.settings.real_mode.findData('gripper_once'))
+data=page.editor.data()
+assert data['execution']['mode']=='gripper_once' and data['execution']['enable_motion'] is False
+page.settings.validate_stage(data)
+page.sync_execution(data)
+sent=[]
+page.verify_recipe=lambda *a:True
+page.ready={'verified':True}
+page.handle=dict(run_id='run',request_id='req',run_dir=sys.argv[1])
+page.stop_requested=False
+run.send_command=lambda handle,cmd: sent.append(cmd) or NS(status='accepted')
+old=dict(current_raw=23,target_raw=25,max_delta_raw=4,created_ns=100)
+new=dict(old,current_raw=24,created_ns=110)
+def show(p):
+    page.show_round(dict(gripper_proposal=p),True)
+show(old)
+assert not page.round_next.isEnabled()
+page._supervised_run='run'
+show(old)
+assert page.round_next.isEnabled() and not page.round_retry.isEnabled()
+QMessageBox.question=lambda *a: QMessageBox.StandardButton.No
+page.round_next.click()
+assert not sent
+QMessageBox.question=lambda *a: show(new) or QMessageBox.StandardButton.Yes
+page.round_next.click()
+assert not sent
+QMessageBox.question=lambda *a: QMessageBox.StandardButton.Yes
+page.round_next.click()
+show(new)
+page.round_next.click()
+assert len(sent)==1 and sent[0]['kind']=='gripper_approve'
+assert sent[0]['payload']==dict(target_raw=25,proposal_sha256=fingerprint(new),supervised=True,clear=True,stop_ready=True)
+assert sent[0]['episode_id']=='gripper-once'
+''',tmp_path)

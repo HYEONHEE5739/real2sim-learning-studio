@@ -10,7 +10,7 @@ _READ_ONLY = {
     'policy_catalog', 'positions', 'precision_profile', 'quality_report', 'refit_captures',
     'device_configurations', 'session_devices', 'session_execution_scenes', 'session_project', 'session_real_setup',
     'source_scenes', 'real_export_candidates', 'result_history', 'inspect_result',
-    'session_p2_history', 'comparison_choices', 'compare_runs', 'mix_preview', 'auto_compare_evaluation',
+    'comparison_choices', 'compare_runs', 'mix_preview', 'auto_compare_evaluation',
 }
 
 def read_only_operation(operation, arguments):
@@ -47,9 +47,17 @@ def run_outcome(record: dict) -> dict:
     rows=summary.get('history')
     successes=summary.get('successes',sum(r['status']=='success' for r in rows) if rows is not None else None)
     failures=summary.get('failures',sum(r['status'] in ('failure','ik_failure') for r in rows) if rows is not None else None)
+    progress = summary.get('summary') or record.get('progress', {}).get('summary', {})
+    goal = summary.get('target_reached', progress.get('goal_reached'))
+    message = None
+    if goal is False and status == 'completed' and progress.get('shortfall'):
+        message = (f"목표 미달 · {progress['successes']}/{progress['target_successes']}, {progress['shortfall']}개 부족"
+                   f" · 시도 {progress['attempts']}/{progress['max_attempts']} · 남은 예산 {progress['remaining_attempts']}회"
+                   + (" · 이어쓰려면 누적 최대 시도 수를 늘리세요." if not progress['remaining_attempts']
+                      else " · 기존 결과에서 이어쓰기 하세요."))
     return {'existing_episodes':summary.get('existing_episodes'),'added_episodes':summary.get('added_episodes'),'successes':successes,'failures':failures,'attempts':summary.get('attempts'),'success_rate':summary.get('success_rate'),'worker_status':status,'worker_finished':status in ('completed','failed','cancelled'),
         'completed_episodes':record.get('completed_episodes'),
-        'goal_reached':summary.get('target_reached'),'budget_exhausted':summary.get('budget_exhausted'),
+        'goal_reached':goal,'goal_message':message,'budget_exhausted':summary.get('budget_exhausted'),
         'needs_resume':summary.get('fresh_worker_required',False),'task_success':summary.get('latest',{}).get('success'),
         'error':record.get('error'),'summary':summary,
         'exit_code':record.get('exit_code'),'process_finished':record.get('exit_code') is not None,'process_error':record.get('process_error')}
@@ -76,19 +84,23 @@ def prepared(path: str,modules: str) -> dict:
             preview_view(plan,devices['follower'].precision_mapper.metadata())
             return {**support,'state':'runtime_ready','reason':'Sim / Real 오차 보정 · 관측 전용 · 모터 명령 없음',
                     'plan':plan.summary(),'prepared_sha256':plan.sha256,'recipe_sha256':plan.recipe_sha256}
-        SceneView(plan.resolved_inputs['scene']['path'],plan.engine,plan.resolved_inputs['engine_config']['path'],devices['follower'].precision_mapper.metadata())
-        return {**support,'state':'runtime_ready','reason':'Leader/Follower·Camera·Scene 준비 · Real/Sim 연결 동작으로 Teleoperation 시작, 측정 자세를 Sim에 반영','plan':plan.summary(),'prepared_sha256':plan.sha256,'recipe_sha256':plan.recipe_sha256}
+        SceneView(plan.resolved_inputs['scene']['path'],plan.engine,plan.resolved_inputs['engine_config']['path'],
+                  devices['follower'].precision_mapper.metadata(),explicit='calibration_configuration' in plan.resolved_inputs)
+        return {**support,'state':'runtime_ready','reason':'연결 후 Follower 실측 자세를 Sim에 반영합니다. Leader 추종은 Teleop 시작을 따로 누르세요.','plan':plan.summary(),'prepared_sha256':plan.sha256,'recipe_sha256':plan.recipe_sha256}
     if plan.stage=='capture_session':
         from ..robot.session_devices import construct
         construct(plan)
         return {**support,'state':'runtime_ready','reason':'지속 관측 준비 · Teleoperation 시작 버튼으로 실물 Leader 추종','plan':plan.summary(),'prepared_sha256':plan.sha256,'recipe_sha256':plan.recipe_sha256}
     if plan.stage in ('teleoperation','real_evaluation') and plan.effective_settings['execution'].get('mode')=='gripper_once':
         from ..robot.live import open_inputs
-        from ..robot.configuration import bind_gripper_command, gripper_command_id
+        from ..robot.configuration import prepare_gripper_command
         opts=plan.effective_settings['execution']
-        if 'max_gripper_delta_raw'not in opts or plan.stage=='teleoperation' and 'gripper_target_rad'not in opts:raise ValueError('명시 Target/작은 raw 변위 예산이 필요합니다. 기본 동작은 없습니다.')
-        command_id = gripper_command_id(plan)
-        device,_=open_inputs(plan);bind_gripper_command(device,plan.scene,command_id)
+        if 'max_gripper_delta_raw'not in opts or plan.stage=='teleoperation' and 'gripper_target_rad'not in opts:raise ValueError('실행 YAML에 허용할 최대 이동량 execution.max_gripper_delta_raw를 입력하세요. Teleoperation에는 gripper_target_rad도 필요합니다.')
+        device,_=open_inputs(plan)
+        prepare_gripper_command(device,plan)
+        if plan.stage == 'real_evaluation':
+            from ..robot.effective_profile import pipeline_joint_adapter
+            pipeline_joint_adapter(plan, precision_mapper=device.precision_mapper)
         return {**support,'state':'runtime_ready','reason':'그리퍼 전용 사전검사 → 별도 현장 승인 후 Goal 1회. 팔 5축/모든 Torque 쓰기 금지.','plan':plan.summary(),'prepared_sha256':plan.sha256,'recipe_sha256':plan.recipe_sha256}
     if plan.stage=='real_evaluation' and plan.effective_settings['execution'].get('mode')=='fake_all':
         from ..robot.teleoperation import fake_device
@@ -304,7 +316,8 @@ def execute(request: dict) -> dict:
         return create_repository(**args)
     if op=='source_scenes':
         from ..scene_preparation import list_scenes
-        result = {'scenes': list_scenes(args['workspace'])}
+        from .session_operations import calibration_options
+        result = {'scenes': list_scenes(args['workspace']), 'calibration_options':calibration_options(args['workspace'])}
         if args.get('include_revisions'):
             from .pipeline_inputs import scenes
             result['revisions'] = scenes(args['workspace'])['scenes']
@@ -323,7 +336,9 @@ def execute(request: dict) -> dict:
         return {'configurations':list(catalog_configurations(**args))}
     if op in ('pipeline_scenes','pipeline_dataset'):
         from .pipeline_inputs import scenes,dataset_inputs
-        return scenes(**args)if op=='pipeline_scenes'else dataset_inputs(**args)
+        if op == 'pipeline_dataset':return dataset_inputs(**args)
+        from .session_operations import calibration_options
+        return {**scenes(**args),'calibration_options':calibration_options(args['workspace'])}
     if op=='prepare':return prepared(**args)
     if op=='start':
         from ..run import start,StartRequest
@@ -482,12 +497,10 @@ def main():
             environment = object_library_environment(request['arguments']['project'], os.environ)
             if environment is not None:
                 _exec_runtime(raw, environment)
-        if request.get('operation') in ('prepare', 'start', 'pipeline_task', 'session_p2_approve') and importlib.util.find_spec('pxr') is None:
+        if request.get('operation') in ('prepare', 'start', 'pipeline_task') and importlib.util.find_spec('pxr') is None:
             op = request['operation']
             arguments = request['arguments']
-            if op == 'session_p2_approve':
-                isaac = True  # Builder verifies the USD dependency closure before publishing.
-            elif op == 'pipeline_task':
+            if op == 'pipeline_task':
                 isaac = arguments['engine'] == 'isaaclab'
             else:
                 from ..recipe import STAGE_SPECS, read_recipe

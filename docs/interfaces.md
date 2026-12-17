@@ -116,6 +116,8 @@ Annotation은 입력 Dataset의 SceneIdentity가 기준이다. Recipe의 추가 
 
 엔진 binding은 엔진 시작 후 별도 확인한다. 준비 단계에서 구조/선언 검사를 통과한 것과 physics scene 검사를 통과한 것을 UI에서 구분한다. 장치를 실제 제어하거나 Episode를 시작하기 전에 필요한 검사가 모두 끝나야 한다.
 
+직접 선택은 `inputs.calibration_configuration`과 선택적 `inputs.p2_configuration`에 같은 작업공간의 장치 구성 경로를 지정한다. 실제 입력 지문은 `resolved_inputs`에 저장한다. 재생 시 당시 계보와 세대 지문을 검사한다. 삭제한 경로에 새 결과를 만들면 기존 입력을 직접 다시 선택해야 한다. 휴지통 자료는 다른 이름으로 복원할 수 있다.
+
 ## 5. Task 등록·호출 Interface
 
 ### 5.1 선언과 검색
@@ -364,7 +366,7 @@ B03 (`git show f37be8a:docs/b03-calibration-device.md`)의 원래 함수·수치
 | PrecisionMapper.urdf_to_calibrated(q) | model rad→유일한 유효 정수 encoder를 표현하는 native 목표. 모델/모터 범위·branch 오류는 goal 전 거부 |
 | Leader/Follower.connect/read | 명시 device identity·기존 calibration, 자동 보정 금지. read 반환 native+host interval과 별도 raw 근거를 구분. connect 성공은 activate/도달 성공이 아님 |
 | Follower.activate/encode_goal/send | raw hold readback 후 공식 configure, readonly SDK encoding preflight, 실제 send의 세 효과를 구분. 반환 SDK native와 측정값은 다름 |
-| stop / close / 보정 | 정지 시 홀드와 토크 해제 결과를 구분한다. 관절 보정은 승인된 측정 절차를 사용하고 Sim / Real 오차 보정은 토크가 꺼진 상태만 관측한다. |
+| stop / close / 보정 | 정지 시 홀드와 토크 해제 결과를 구분한다. 관절 보정은 승인된 측정 절차를 사용하고 구판 수동 녹화는 무토크로 관측한다. 일반 Real/Sim의 `p2_start`는 보정 전 추종 상태에서 `wrist` 불리언을 받아 기존 실측과 렌더만 복사한다. `p2_cancel`은 녹화만 취소한다. |
 | CameraReader.nearest/close | 복사 RGB+host read interval 또는 missing/error. nearest 자체는 freshness 보장 없음. join timeout을 종료 완료로 해석 금지 |
 
 모든 배열은 JOINTS 순서이며 프로필 JSON의 key 순서와 다를 수 있다. policy observation float32, activation preflight float64·raw 정수, model/Telemetry의 기존 dtype를 임의 통일하지 않는다. raw K/distortion·virtual K·optical mount와 runtime pose, host monotonic/unix와 exposure 미가용을 명시한다. 새 schema는 불명 mapping을 DEFAULT_MAPPER로 자동 대체하지 않는다.
