@@ -1,17 +1,16 @@
 """Advanced Codex/source-refit contracts retained alongside the default staged pipeline."""
 import copy
-import numpy as np
 import pytest
 from real2sim_builder.project import Project
 from real2sim_builder.candidate import Candidate
 from real2sim_builder.files import read,sha
-from test_builder_export import legacy_scene
+from scene_fixture import table_scene
 
 
 def test_partial_measured_asset_constraints_survive_geometry_estimation():
     from real2sim_builder.authoring import geometry_specs
     from real2sim_builder.scene import value
-    scene=legacy_scene();paper=scene['objects'][1];paper['id']='paper'
+    scene=table_scene();paper=scene['objects'][1];paper['id']='paper'
     paper['dimensions']=value([.147,.151,.00015],'estimated',['render thickness'])
     paper['dimensions']['constraints']=value([.147,.151,None],'measured',['user outer border measurement'])
     specs=geometry_specs({'objects':{'paper':{'role':'workspace'}}},scene)
@@ -78,7 +77,7 @@ def test_agent_reconstruction_renders_and_reopens_native_package(tmp_path, monke
     from real2sim_builder.visual_evidence import comparison_image, selected_comparison
     source = selected_comparison(selected.root, selected.root/'fitting/final')
     assert all(comparison_image(selected.root, source, row['id'], 'sim') for row in captures)
-    assert Project(project.root).info['execution_packages'][0]['manifest_sha256']==package.identity.manifest_sha256
+    assert Project(project.root).info['execution_packages'][0]['revision']==package.identity.revision
     assert report['physical_verified'] is False
 
 

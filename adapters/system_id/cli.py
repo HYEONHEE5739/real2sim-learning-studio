@@ -5,12 +5,12 @@ import tempfile
 
 import numpy as np
 
-from robot_learning_workbench.data.native import atomic_json, file_sha256
+from robot_learning_workbench.data.native import atomic_json
 from robot_learning_workbench.robot.calibration import JOINTS
 
 from .analysis import compare_responses, held_target
 from .mujoco_replay import load_rig, replay
-from .records import LOG_SCHEMA, NANOSECONDS, PLAN_SCHEMA, SIM_SCHEMA, new_output, read_plan, read_telemetry
+from .records import LOG_SCHEMA, NANOSECONDS, PLAN_SCHEMA, SIM_SCHEMA, excitation, new_output, read_plan, read_telemetry
 from .trajectory import JOINT_MARGIN, MAX_ACCELERATION, MAX_SPEED, SAMPLE_HZ, trajectory
 
 
@@ -32,7 +32,7 @@ def save_plan(args, rig):
     atomic_json(output, payload, exclusive=True)
 
 
-def make_synthetic(plan, plan_path, output, *, delay_ms, tau_ms, gain):
+def make_synthetic(plan, output, *, delay_ms, tau_ms, gain):
     from scipy.signal import StateSpace, lsim
 
     if not 0 <= delay_ms <= 500 or not 5 <= tau_ms <= 1000 or not .5 <= gain <= 1.25:
@@ -52,7 +52,7 @@ def make_synthetic(plan, plan_path, output, *, delay_ms, tau_ms, gain):
     measured[:, axis] += np.interp(t, fast_t, response)
     speed = np.gradient(measured, t, axis=0)
     log = dict(schema=LOG_SCHEMA, source='synthetic', clock='synthetic_monotonic_ns',
-               trajectory_sha256=file_sha256(plan_path), joint_order=list(JOINTS), joint_space='real_model_rad',
+               excitation=excitation(plan), joint_order=list(JOINTS), joint_space='real_model_rad',
                injection={'delay_ms': delay_ms, 'time_constant_ms': tau_ms, 'gain': gain},
                commands=commands, feedback=[dict(time_ns=round(float(stamp)*NANOSECONDS),
                                                  q_rad=position.tolist(), velocity_rad_s=velocity.tolist())
@@ -64,7 +64,7 @@ def make_synthetic(plan, plan_path, output, *, delay_ms, tau_ms, gain):
 def run_comparison(args, rig, plan):
     from .report import save_report
 
-    data, tc, raw_command, tf, raw_real, optional = read_telemetry(args.telemetry, args.plan, plan)
+    data, tc, raw_command, tf, raw_real, optional = read_telemetry(args.telemetry, plan)
     output = new_output(args.output, args.project, args.device.parent, args.plan, args.telemetry)
     speed = optional.get('velocity_rad_s')
     # P2 currently has unit scale and zero sag, so its positional offset does
@@ -77,7 +77,6 @@ def run_comparison(args, rig, plan):
     result = compare_responses(tc, virtual['target_rad'], tf, real, virtual['q_rad'], shape=plan['shape'])
     result.update(schema='so101.system-id.report/1', identity=rig.identity, source=data['source'],
                   clock=data['clock'], excited_axis=plan['axis'], waveform=plan['shape'],
-                  trajectory_sha256=file_sha256(args.plan), telemetry_sha256=file_sha256(args.telemetry),
                   n_feedback=len(tf), n_commands=len(tc), physics_timestep_s=virtual['physics_timestep_s'],
                   max_command_tick_delay_ms=virtual['max_command_tick_delay_ms'],
                   replay_min_sampled_clearance_lower_bound_m=virtual['replay_min_sampled_clearance_lower_bound_m'],
@@ -132,7 +131,7 @@ def main(argv=None):
             plan = read_plan(args.plan, rig)
             if args.command == 'synthetic':
                 out = new_output(args.output, args.project, args.device.parent, args.plan)
-                make_synthetic(plan, args.plan, out, delay_ms=args.delay_ms, tau_ms=args.tau_ms, gain=args.gain)
+                make_synthetic(plan, out, delay_ms=args.delay_ms, tau_ms=args.tau_ms, gain=args.gain)
             else:
                 run_comparison(args, rig, plan)
     except (OSError, ValueError, KeyError, TypeError, RuntimeError) as error:

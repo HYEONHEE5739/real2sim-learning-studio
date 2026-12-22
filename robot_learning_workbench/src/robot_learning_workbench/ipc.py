@@ -177,7 +177,7 @@ def _journal_file(path):
 
 
 @contextmanager
-def _command_store(root, *, create=False):
+def _command_store(root, *, create=False, update=False):
     """Under the directory lock, bind this run to one journal and its latest commit."""
     path = Path(root) / 'control.sqlite3'
     record_path = Path(root) / 'run.json'
@@ -192,12 +192,12 @@ def _command_store(root, *, create=False):
     if not create and identity is None:
         yield None
         return
-    mode = 'rwc' if create and identity is None else 'rw' if create else 'ro'
+    mode = 'rwc' if create and identity is None else 'rw' if create or update else 'ro'
     try:
         with closing(sqlite3.connect(path.absolute().as_uri() + '?mode=' + mode, uri=True)) as db:
             identity = identity or _journal_file(path)
             with db:
-                db.execute('BEGIN IMMEDIATE' if create else 'BEGIN')
+                db.execute('BEGIN IMMEDIATE' if create or update else 'BEGIN')
                 if expected is None:
                     if db.execute("SELECT 1 FROM sqlite_master WHERE type='table'").fetchone():
                         _fail('RUN_STATE_UNKNOWN', 'control.sqlite3', '실행에 연결되지 않은 명령 저장소')
@@ -269,6 +269,21 @@ def _command_entry(db, command_id):
 def _save_receipt(db, receipt):
     db.execute('UPDATE commands SET receipt = ? WHERE command_id = ?',
                (_bytes(_plain(receipt)), receipt.command_id))
+
+
+def reject_undelivered(root, state):
+    """Close the gap between the final poll and terminal status without inferring effects."""
+    with _directory_lock(root), _command_store(root, update=True) as db:
+        if db is None:
+            return
+        receipts = [CommandReceipt(_identifier(key), 'rejected', reason='run ended before delivery')
+                    for key, in db.execute('SELECT command_id FROM commands '
+                                           'WHERE seq > ? AND receipt IS NULL ORDER BY seq',
+                                           (state['command_seq'],))]
+        for receipt in receipts:
+            _save_receipt(db, receipt)
+    for receipt in receipts:
+        _append_event(root, state, 'command_ack', _plain(receipt))
 
 
 def _ack(run_dir,state,command_id,status,*,applied_tick=None,reason=None):
@@ -381,7 +396,9 @@ def _poll_commands(root,state,stage,*,plan=None):
     if stage in('scene_capture','capture_session','paired_session'):allowed|=set(_SESSION_COMMANDS)
     if stage not in ('capture_session','paired_session'):
         allowed.discard('teleop_start')
-    if stage != 'paired_session':
+    if stage == 'paired_session':
+        allowed.difference_update(('session_snapshot', 'session_import'))
+    else:
         allowed.difference_update(('sim_joint_correction','p2_start','p2_stop','p2_cancel'))
     if stage=='sdk_calibration':allowed.add('calibration_response')
     if plan is not None and plan.stage==stage and stage in('teleoperation','real_evaluation'):

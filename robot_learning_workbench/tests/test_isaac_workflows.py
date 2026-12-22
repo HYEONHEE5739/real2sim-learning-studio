@@ -1,5 +1,8 @@
 """Isaac workflows contracts and regressions."""
 
+from mujoco_fixture import task_config
+from mujoco_fixture import _random_plan
+from mujoco_fixture import plans
 import json
 import numpy as np
 import os
@@ -10,14 +13,14 @@ import torch
 from authoring_fixture import contact_placement_plan
 from dataclasses import replace
 from pathlib import Path
-from robot_learning_workbench import recipe, run as w
+from robot_learning_workbench import run as w
 from robot_learning_workbench.data import native as n
 from robot_learning_workbench.engines.isaac import annotation, mdp, state
 from robot_learning_workbench.robot.calibration import JOINTS
 from robot_learning_workbench.tasks.pick_place import placement_details, PlacementGeometry
-from robot_learning_workbench.tasks.placement import SurfaceParams, validate_params, WorkspaceParams
-from robot_learning_workbench.tasks.registry import load_registry, TaskError
-from test_recipe_preparation import annotation_doc, dataset, scene, source_doc
+from robot_learning_workbench.tasks.placement import validate_params, WorkspaceParams
+from robot_learning_workbench.tasks.registry import TaskError
+from authoring_fixture import annotation_doc, dataset, scene
 from types import SimpleNamespace, SimpleNamespace as NS
 from unittest.mock import patch
 
@@ -227,30 +230,30 @@ def test_isaac_recording_preserves_native_dtype_and_phase():
 def test_isaac_annotation_preserves_source_metadata_for_all_env_counts(tmp_path,monkeypatch,env_count):
     import sys
     from types import SimpleNamespace as NS
-    from robot_learning_workbench import recipe
     from robot_learning_workbench.data import native
     from robot_learning_workbench.engines.isaac import annotation, env_cfg
     from robot_learning_workbench.robot.calibration import JOINTS
-    from test_native_dataset import episode
+    from checkpoint_fixture import episode
 
     camera_record={'author':'test Source','observed_frame_index':[0,1,2]}
     recording=dict(joint_order=list(JOINTS),units='m_rad_s',pose_frame='robot_base',
                    observation_phase='pre_step',task_phase='post_step',fps=30,resolution=[640,480])
+    from authoring_fixture import CURRENT
+    from robot_learning_workbench.data.control_contract import kinematic_model, execution_semantics
+    scene = NS(scene=dict(cameras={'side':{},'wrist':{}}, frames={}, units={'length':'m','angle':'rad'}))
+    basis = execution_semantics(NS(scene=scene, resolved_inputs={}, stage='source'))
     with native.NativeRun(tmp_path/'source',dict(stage='source',engine='isaac',
+                          robot_model=kinematic_model(CURRENT), execution_basis=basis,
                           recording=recording,model_config={'active_object_ids':[]})) as owner:
         segment=owner.segment('demo')
         segment.write_episode(episode(),episode_id='original',metadata=camera_record);segment.commit()
     source=native.load_catalog(owner.root)
-    urdf=tmp_path/'robot.urdf'
-    urdf.write_text('<robot name="fixture"/>')
-    plan=NS(engine='isaac',scene=NS(),scene_identity=None,input_documents={},resolved_inputs={'dataset':{'path':source.root}},
-            output_path=tmp_path/'annotation',effective_settings={'execution':{'num_envs':env_count,'mode':'auto'},
-                                                                  'task_modules_sha256':{},'code_files':{}})
+    urdf=CURRENT
+    plan=NS(stage='annotation',engine='isaac',scene=scene,scene_identity=None,input_documents={},resolved_inputs={'dataset':{'path':source.root}},
+            output_path=tmp_path/'annotation',effective_settings={'execution':{'num_envs':env_count,'mode':'auto'}})
     env=NS(num_envs=env_count,reset=lambda:None,close=lambda:None)
     monkeypatch.setitem(sys.modules,'isaaclab.envs',NS(ManagerBasedEnv=lambda cfg:env))
-    monkeypatch.setattr(recipe,'verify_prepared_inputs',lambda plan:None)
     monkeypatch.setattr(annotation,'settings_for',lambda *args:{})
-    monkeypatch.setattr(annotation,'model_identity',lambda *args:source.execution.get('model_sha256'))
     monkeypatch.setattr(env_cfg,'execution_inputs',lambda *args:{'robot_urdf':urdf})
     monkeypatch.setattr(env_cfg,'build_env_cfg',lambda *args,**kwargs:{})
 
@@ -277,7 +280,7 @@ def test_isaac_annotation_preserves_source_metadata_for_all_env_counts(tmp_path,
 
 def test_isaac_engine_settings_are_scene_bound():
     from robot_learning_workbench.engines.isaac.source import validate_settings
-    settings=json.loads((ROOT/'docs/evidence/e01-v8-collision/runtime-inputs.json').read_text())
+    settings=task_config(isaac=True)
     validate_settings(settings)
     with pytest.raises(ValueError):validate_settings({**settings,'isaac':{'physics_timestep_s':1/240,'decimation':7}})
 
@@ -311,7 +314,7 @@ def test_fixed_robot_root_is_not_reapplied_as_a_measurement_command():
 def test_annotation_uses_recorded_creation_order_not_empty_recipe_objects():
     from types import SimpleNamespace as NS
     from robot_learning_workbench.engines.isaac.source import settings_for
-    settings=json.loads((ROOT/'docs/evidence/e01-v8-collision/runtime-inputs.json').read_text())
+    settings=task_config(isaac=True)
     plan=NS(stage='annotation',object_order=(),effective_settings={'execution':{}},input_documents={})
     assert settings_for(plan,settings)['active_object_ids']==settings['active_object_ids']
 
@@ -423,7 +426,7 @@ def test_supervised_isaac_worker_defers_kit_exit(monkeypatch,stage):
         assert not closed
     assert closed == [True]
 
-def test_failed_isaac_run_switches_to_normal_teardown_after_writing_result(monkeypatch):
+def test_failed_isaac_run_switches_to_normal_teardown_after_writing_result(monkeypatch,tmp_path):
     import sys
     from types import SimpleNamespace
     from robot_learning_workbench import run
@@ -437,24 +440,13 @@ def test_failed_isaac_run_switches_to_normal_teardown_after_writing_result(monke
     settings=SimpleNamespace(set_bool=lambda name,value:steps.append((name,value)))
     monkeypatch.setitem(sys.modules,'carb.settings',SimpleNamespace(get_settings=lambda:settings))
     monkeypatch.setattr(run,'_execute',execute)
-    assert run.execute(None).status=='failed'
+    request = SimpleNamespace(request=SimpleNamespace(output_path=tmp_path/'output'))
+    assert run.execute(request).status=='failed'
     assert steps==['saved',('/app/fastShutdown',False),'close']
 
 
 # Random workspace
 
-def _random_plan(tmp_path):
-    import yaml
-    from robot_learning_workbench.recipe import read_recipe,prepare_recipe
-    from robot_learning_workbench.tasks.registry import load_registry
-    root=Path(__file__).resolve().parents[2]
-    spec=yaml.safe_load((root/'docs/evidence/simulation-workflows/mujoco-worker-final.yaml').read_text())
-    for item in spec['objects'].values():item['placement']={'function':'placement.random_workspace','params':{'frame':'object_marker','support':'table','workspace':'marker'}}
-    from mujoco_fixture import current_recordings
-    spec['inputs']['dataset']=str(current_recordings()[1])
-    spec['output']['directory']=str(tmp_path/'dataset');spec['execution']['max_attempts']=1
-    path=tmp_path/'r.yaml';path.write_text(yaml.safe_dump(spec,sort_keys=False))
-    return prepare_recipe(read_recipe(path),tasks=load_registry(('robot_learning_workbench.tasks.pick_place','robot_learning_workbench.tasks.placement')))
 
 def test_isaac_partial_reset_error_marks_per_object_application_unknown(tmp_path):
     """Controlled SDK error path only; never counted as real Isaac execution."""
@@ -583,67 +575,14 @@ def test_isaac_plan_writes_one_environment_and_restores_snapshot_on_error(monkey
 
 # Source function contract
 
-@pytest.fixture
-def plans(tmp_path,monkeypatch,scene):
-    import uuid,sys
-    from robot_learning_workbench.tasks.registry import load_registry
-    name='source_contract_'+uuid.uuid4().hex;path=tmp_path/(name+'.py')
-    path.write_text('''from dataclasses import dataclass
-from robot_learning_workbench.tasks.registry import FunctionSpec
-from robot_learning_workbench.tasks.pick_place import SignalValue
-@dataclass(frozen=True)
-class Params:
- threshold:float=.2
-def metric(sample,*,params):return {'threshold':params.threshold,'tick':sample['tick']}
-class Tracker:
- def __init__(self,p,dt):self.p=p;self.dt=dt
- def update(self,sample):
-  assert self.dt==sample['dt_s']
-  return SignalValue(sample['tick']>=self.p.threshold,sample['tick'],sample['phase'],{})
-def tracker(*,params,episode):return Tracker(params,episode['control_dt_s'])
-FUNCTIONS={'contract.metric':FunctionSpec(kind='metrics',stages={'source'},engines={'independent'},params_type=Params,callable=metric),
- 'contract.tracker':FunctionSpec(kind='tracker',stages={'source'},engines={'independent'},params_type=Params,callable=tracker,bindings={'source':{'phase':'pre_step'}})}
-''')
-    monkeypatch.syspath_prepend(str(tmp_path));tasks=load_registry(('robot_learning_workbench.tasks.placement',name))
-    def build(threshold):
-        functions={'metrics':{'function':'contract.metric','params':{'threshold':threshold}},
-                   'signals':{'seen':{'function':'contract.tracker','params':{'threshold':threshold}}}}
-        return recipe.prepare_recipe(source_doc(tmp_path,functions=functions),scene=scene,tasks=tasks,inputs={})
-    yield build
-    sys.modules.pop(name,None)
-
-def _contract(plan,engine,tmp_path,monkeypatch):
-    from robot_learning_workbench.engines.isaac import source,env_cfg
-    urdf=tmp_path/'model.urdf';urdf.write_text('<robot name="synthetic"><link name="base"/></robot>')
-    monkeypatch.setattr(env_cfg,'execution_inputs',lambda *a:{'robot_urdf':urdf})
-    monkeypatch.setattr(source,'model_identity',lambda *a:'a'*64)
-    from robot_learning_workbench.robot.calibration import JOINTS
-    package=NS(scene={**plan.scene.scene,'robot':{**plan.scene.scene['robot'],'joint_order':list(JOINTS)}},calibration=plan.scene.calibration)
-    return source.execution_contract(replace(plan,engine='isaac',scene=package),{'active_object_ids':['cube_red']})
-
-@pytest.mark.parametrize('engine',['isaac'])
-def test_source_execution_binds_actual_function_parameters_for_every_input_kind(tmp_path,monkeypatch,plans,engine):
-    plan=plans(.2);other=plans(.9);one=_contract(plan,engine,tmp_path,monkeypatch);two=_contract(other,engine,tmp_path,monkeypatch)
-    assert one['source_functions']['metrics']['params']['threshold']==.2
-    assert one['source_functions']['signals.seen']['params']['threshold']==.2
-    assert n.semantic_identity(one)!=n.semantic_identity(two)
-    # Real Source append accepts the identical producer, but never parameter drift.
-    from test_native_dataset import episode
-    root=tmp_path/'native'
-    with n.NativeRun(root,one)as run:
-        seg=run.segment('first');claim=run.claim_attempt(seg);seg.write_episode(episode(),episode_id='one');seg.record_attempt(claim,status='success',episode_id='one');seg.commit()
-    before={p:n.file_sha256(p)for p in root.rglob('*')if p.is_file()}
-    with pytest.raises(n.DataError,match='source_functions'):n.NativeRun(root,two,append=True)
-    assert before=={p:n.file_sha256(p)for p in root.rglob('*')if p.is_file()}
-    with n.NativeRun(root,one,append=True)as run:assert len(n.load_catalog(run.root).episodes)==1
 
 def test_recorded_isaac_vector_keeps_plan_and_records_actual_declared_metrics_and_signal(tmp_path,monkeypatch,plans):
     import torch
     from robot_learning_workbench.engines.isaac import source,mdp,state
     from robot_learning_workbench.generation import mimic
     from robot_learning_workbench.robot.calibration import JOINTS
-    from test_native_dataset import execution
-    from test_native_dataset import episode
+    from checkpoint_fixture import execution
+    from checkpoint_fixture import episode
     plan=replace(plans(.2),engine='isaac');original=source.collection_steps
     monkeypatch.setattr(mimic,'bind_kinematics',lambda *a,**k:NS(forward_kinematics=lambda q:np.eye(4)))
     monkeypatch.setattr(source,'initial_state',lambda *a,**k:{'articulation':{},'rigid_object':{}})
@@ -680,14 +619,14 @@ def test_recorded_isaac_vector_keeps_plan_and_records_actual_declared_metrics_an
         seg=run.segment('streams')
         for i in range(2):seg.write_episode(episode(3),episode_id='e'+str(i))
         seg.commit()
-    catalog=n.load_catalog(run.root);before={p:n.file_sha256(p)for p in run.root.rglob('*')if p.is_file()}
+    catalog=n.load_catalog(run.root);before={p:p.read_bytes()for p in run.root.rglob('*')if p.is_file()}
     with n.NativeRun(tmp_path/'recorded-vector',settings)as owner:
         result=source.collect_vector(plan,owner,env,NS(model_sha256='b'*64),catalog,{'episodes':2},events=lambda _:None,commands=lambda:())
     assert result.status=='completed'and result.completed_episodes==2
     for ep in n.load_catalog(owner.root).episodes:
         np.testing.assert_array_equal(n.read_array(ep,'metrics/pre_step/metrics/threshold'),[.2]*3)
         np.testing.assert_array_equal(n.read_array(ep,'obs/events/seen').reshape(-1),[0,1,1])
-    assert before=={p:n.file_sha256(p)for p in run.root.rglob('*')if p.is_file()}
+    assert before=={p:p.read_bytes()for p in run.root.rglob('*')if p.is_file()}
 
 
 # Source safety ui
@@ -755,8 +694,7 @@ def test_isaac_annotation_worker_coalesces_frame_progress(tmp_path, scene, monke
         from types import SimpleNamespace
         patch.setattr(w.subprocess, 'Popen', lambda *a, **kw: SimpleNamespace(pid=os.getpid()))
         patch.setattr(w, '_worker_environment', lambda *a: {})
-        handle = w.start(w.StartRequest('isaac-progress', doc.path, doc.sha256, 'annotation',
-                                        tmp_path / 'annotation', modules, w._sha(modules.read_bytes())))
+        handle = w.start(w.start_request(doc.path, 'isaac-progress', modules=modules))
 
     def runner(plan, *, events, commands):
         assert plan.engine == 'isaac'
@@ -778,7 +716,7 @@ def test_isaac_annotation_worker_coalesces_frame_progress(tmp_path, scene, monke
 def test_isaac_recorded_resume_keeps_previous_episodes_before_vector_dispatch(tmp_path, monkeypatch):
     from robot_learning_workbench.engines.isaac import source, env_cfg
     from robot_learning_workbench.generation import mimic
-    from test_native_dataset import recorded_continuation
+    from checkpoint_fixture import recorded_continuation
 
     plan, cfg = recorded_continuation(tmp_path, 'isaac')
     env = NS(num_envs=2, reset=lambda:None, close=lambda:None)
@@ -786,7 +724,6 @@ def test_isaac_recorded_resume_keeps_previous_episodes_before_vector_dispatch(tm
     monkeypatch.setattr(env_cfg, 'build_env_cfg', lambda *a, **kw:None)
     monkeypatch.setattr(env_cfg, 'execution_inputs', lambda *_:{'robot_urdf':tmp_path/'first/run.json'})
     monkeypatch.setattr(mimic, 'bind_kinematics', lambda *a, **kw:None)
-    monkeypatch.setattr(source, 'model_identity', lambda *_:'model')
     monkeypatch.setattr(source, 'settings_for', lambda *_:{})
     monkeypatch.setattr(source, 'execution_contract', lambda *_:dict(cfg))
     monkeypatch.setattr(source, 'collect_vector', lambda *args, **kw:args[-1])

@@ -23,7 +23,8 @@ def render(view):
   assert view.gl_error is None,view.gl_error
   assert time.monotonic()<deadline,'Textured preview did not finish'
  assert view.isValid()
- assert view.image.pixelColor(view.width()//2,view.height()//2).red()>250
+ frame=view.grabFramebuffer()
+ assert frame.pixelColor(frame.width()//2,frame.height()//2).red()>250
 def make_view():
  view=AssetViewport();view.resize(500,400);view.show();view.load(payload)
  view.state.update(yaw=0.,pitch=0.,grid=False,lighting=False)

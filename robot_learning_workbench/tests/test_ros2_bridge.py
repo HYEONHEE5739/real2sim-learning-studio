@@ -94,7 +94,7 @@ def test_ros_export_rejects_lerobot_before_reading_scene(contract, monkeypatch, 
     dataset = tmp_path / 'lerobot'
     ep = NativeEpisode('episode-0', dataset / 'data.parquet', '', 2, {}, {}, dataset, format='lerobot')
     catalog = SimpleNamespace(episodes=[ep], execution={'scene_identity': {
-        'scene_id': 'fixture', 'revision': 'v1', 'manifest_sha256': '0' * 64}})
+        'scene_id': 'fixture', 'revision': 'v1'}})
     monkeypatch.setattr(review, 'load_catalog', lambda _: catalog)
     monkeypatch.setattr(review, '_chunks', lambda *_, **__: (values for values in (np.array([0., .04]),)))
     scene = tmp_path / 'scene' / 'scene.json'
@@ -143,11 +143,8 @@ def _ros_episode(contract, monkeypatch, tmp_path, *, enabled, has_policy):
         for i, name in enumerate(contract.JOINTS)
     ) + '<joint name="tip" type="fixed"><parent link="link_6"/><child link="tool0"/>'
         '<origin xyz="0.1 0 0"/></joint></robot>')
-    urdf_hash = sha256(urdf.read_bytes()).hexdigest()
-    effective = root / 'real_sim_calibration.json'
-    effective.write_text(json.dumps({'profile_name': 'P2'}))
-    profile_hash = sha256(effective.read_bytes()).hexdigest()
-    identity = SceneIdentity('fixture', 'v1', '0' * 64)
+    from robot_learning_workbench.data.control_contract import kinematic_model
+    identity = SceneIdentity('fixture', 'v1')
     cameras = {
         name: {'K': np.eye(3).tolist(), 'distortion': [0.] * 5, 'resolution': [1, 1], 'frame_id': name,
                'convention': 'x_right_y_down_z_forward'} for name in contract.CAMERAS}
@@ -157,54 +154,61 @@ def _ros_episode(contract, monkeypatch, tmp_path, *, enabled, has_policy):
                              'robot_link_link_5': 'robot_base', 'wrist': 'robot_link_link_5'}.items()}
     package = SimpleNamespace(
         root=root, identity=identity, calibration={'records': {}},
-        files=[SimpleNamespace(path=urdf.name, sha256=urdf_hash),
-               SimpleNamespace(path=effective.name, sha256=profile_hash)],
+        files=[SimpleNamespace(path=urdf.name)],
         scene={'robot': {'joint_order': contract.JOINTS, 'asset_path': urdf.name}, 'frames': frames, 'cameras': cameras})
     media = {name: {'fps': 25} for name in contract.CAMERAS}
     metadata = {}
     if enabled is not None:
         metadata['joint_correction'] = {
-            'enabled': enabled, 'source': 'scene', 'sha256': profile_hash, 'profile_name': 'P2'}
+            'enabled': enabled, 'source': 'scene', 'coefficients': {'offset_rad': [0., .0663, 0., 0., .010]}}
     ep = NativeEpisode('episode-0', native, 'demo_0', 2, metadata, media, dataset)
     catalog = SimpleNamespace(
-        episodes=[ep], identity=DatasetIdentity('real', '1' * 64),
+        episodes=[ep], identity=DatasetIdentity('real'),
         execution={'engine': 'real', 'stage': 'real_evaluation', 'scene_identity': asdict(identity),
-                   'urdf_sha256': urdf_hash, 'recording': {'joint_order': contract.JOINTS, 'units': 'model_rad'}})
+                   'robot_model': kinematic_model(urdf), 'recording': {'joint_order': contract.JOINTS, 'units': 'model_rad'}})
     monkeypatch.setattr(review, 'load_catalog', lambda _: catalog)
     monkeypatch.setattr(review, '_chunks', lambda *_, **__: (values for values in (times,)))
     monkeypatch.setattr(review, '_video_frames', lambda ep, camera, start, stop: (
         (index, times[index], np.zeros((1, 1, 3), dtype=np.uint8)) for index in range(start, stop)))
     monkeypatch.setattr(export_episode, 'load_scene', lambda *_a, **_kw: package)
     monkeypatch.setattr(export_episode, 'package_rectification', lambda _: {})
-    return catalog, root, profile_hash, measured, corrected, state_key
+    return catalog, root, measured, corrected, state_key
+
+
+def test_ros_export_checks_recorded_kinematics_before_writing(contract, monkeypatch, tmp_path):
+    import export_episode
+
+    catalog, root, *_ = _ros_episode(contract, monkeypatch, tmp_path, enabled=False, has_policy=False)
+    episode, = catalog.episodes
+    catalog.execution['robot_model'][contract.JOINTS[0]]['axis']['xyz'][0] = 1.
+    output = tmp_path/'ros2'
+    with pytest.raises(ValueError, match='kinematics'):
+        export_episode.export_episode(episode.source_root, episode.episode_id, root/'scene.json', output)
+    assert not output.exists()
 
 
 @pytest.mark.parametrize('trace', ['disabled', 'device', 'execution', 'unknown'])
 def test_sim_ros_export_preserves_recorded_correction_without_reapplication(contract, monkeypatch, tmp_path, trace):
     import export_episode
 
-    catalog, root, packaged_sha, measured, _, state_key = _ros_episode(
+    catalog, root, measured, _, state_key = _ros_episode(
         contract, monkeypatch, tmp_path, enabled=None, has_policy=False)
     ep, = catalog.episodes
     catalog.execution.update(engine='mujoco', stage='source')
-    expected = None
+    coefficients = {'offset_rad': [.01, .02, 0., 0., 0.]}
     if trace == 'device':
-        ep.metadata['joint_correction'] = dict(enabled=True, source='device', sha256='a' * 64, profile_name='external')
-        expected = dict(name='external', sha256='a' * 64)
+        ep.metadata['joint_correction'] = dict(enabled=True, source='device', coefficients=coefficients)
     elif trace == 'disabled':
         ep.metadata['joint_correction'] = dict(enabled=False, reason='disabled')
     elif trace == 'execution':
-        catalog.execution['effective_joint_profile_sha256'] = 'b' * 64
-        expected = dict(name=None, sha256='b' * 64)
-    else:
-        expected = dict(name='P2', sha256=packaged_sha)
+        catalog.execution['execution_basis'] = {'correction': coefficients}
     output = tmp_path / 'ros2'
     export_episode.export_episode(ep.source_root, ep.episode_id, root / 'scene.json', output)
     header = json.loads((output / 'episode.json').read_text())
     assert header['joint_space'] == 'sim_model_rad' and header['joint_source'] == state_key
-    assert header['source']['calibration_profile'] == expected
-    if trace != 'execution':
-        assert header['source']['joint_correction'] == ep.metadata.get('joint_correction')
+    expected = (dict(enabled=True, source='execution', coefficients=coefficients)
+                if trace == 'execution' else ep.metadata.get('joint_correction'))
+    assert header['source']['joint_correction'] == expected
     np.testing.assert_allclose([row['q_rad'] for row in header['rows']], measured)
 
 
@@ -213,7 +217,7 @@ def test_real_ros_export_uses_declared_joint_space_for_joints_and_tf(contract, m
     import export_episode
     from real2sim_builder.calibration.geometry import link_transforms
 
-    catalog, root, profile_hash, measured, corrected, state_key = _ros_episode(
+    catalog, root, measured, corrected, state_key = _ros_episode(
         contract, monkeypatch, tmp_path, enabled=enabled, has_policy=has_policy)
     ep, = catalog.episodes
     dataset, urdf = ep.source_root, root / 'robot.urdf'
@@ -229,7 +233,6 @@ def test_real_ros_export_uses_declared_joint_space_for_joints_and_tf(contract, m
     frames = list(map(json.loads, (output / 'frames.jsonl').read_text().splitlines()))
     assert header['joint_space'] == ('sim_model_rad' if enabled else 'real_model_rad')
     assert header['joint_source'] == ('obs/evaluation/policy_observation_rad' if enabled else state_key)
-    assert header['source']['calibration_profile'] == ({'name': 'P2', 'sha256': profile_hash} if enabled else None)
     assert header['source']['joint_correction'] == ep.metadata.get('joint_correction')
     for frame, row, raw, q in zip(frames, header['rows'], measured, corrected if enabled else measured, strict=True):
         assert row['q_rad'] == pytest.approx(q)

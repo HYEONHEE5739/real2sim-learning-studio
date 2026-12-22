@@ -71,7 +71,6 @@ def test_external_world_pose_is_derived_from_metric_anchors_without_changing_sou
 
 @pytest.mark.parametrize('orientation', [3, 6])
 def test_observation_proposals_use_registered_exif_pixel_grid(tmp_path, monkeypatch, orientation):
-    import hashlib
     from PIL import ImageOps
     from real2sim_builder import observations
     from real2sim_builder.files import sha
@@ -89,8 +88,7 @@ def test_observation_proposals_use_registered_exif_pixel_grid(tmp_path, monkeypa
         expected = np.asarray(ImageOps.exif_transpose(raw).convert('RGB'))
     monkeypatch.setattr(observations, 'registered_images', lambda *_a, **_kw: ([image], 'layout', []))
     report = observations.propose_observations(project, candidate='preview')
-    prefix = hashlib.sha256(image['id'].encode()).hexdigest()[:20]
-    preview = (project.root/report['proposal_file']).with_name(prefix+'_preview.png')
+    preview = (project.root/report['proposal_file']).with_name(report['previews'][image['id']])
     with Image.open(preview) as rendered:
         np.testing.assert_array_equal(np.asarray(rendered), expected)
     assert sha(path) == original

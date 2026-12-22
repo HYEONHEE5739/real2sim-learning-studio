@@ -45,8 +45,10 @@ class InstalledPath:
             self.files[path] = stamp
 
         entry = inputs['teleop_alignment']
-        path = Path(entry['path'])
-        pin(path, entry['files'][path.name])
+        path = Path(entry['path']).resolve()
+        self.configuration = entry.get('configuration')
+        self.selection = path, entry['approved_content']
+        pin(*self.selection)
         record = decode_json(path.read_bytes())
         if (record['schema'] != 'so101.teleop-alignment/1' or record['joint_order'] != list(JOINTS)
                 or record['guarded_empty_workspace'] is not True or record['unloaded_gripper'] is not True
@@ -152,6 +154,12 @@ class InstalledPath:
     def verify(self):
         if time.time() >= self.expires:
             raise ValueError('설치 점검 기한 만료 · 현장 확인 후 다시 연결하세요.')
+        if self.configuration:
+            from real2sim_builder.files import read
+            config = Path(self.configuration)
+            selected = read(config).get('teleop_alignment')
+            if not selected or ((config.parent/selected['path']).resolve(),selected['approved_content']) != self.selection:
+                raise ValueError('설치 점검 자료가 해제 또는 변경되었습니다. 다시 연결하세요.')
         try:
             if all(_file_stamp(p) == stamp for p, stamp in self.files.items()):
                 return

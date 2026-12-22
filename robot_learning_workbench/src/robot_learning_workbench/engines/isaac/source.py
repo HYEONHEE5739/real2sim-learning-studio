@@ -17,7 +17,8 @@ from robot_learning_workbench.data.recording import record_frame, add_initial, c
 from robot_learning_workbench.commands import control_commands, step_completed
 from robot_learning_workbench.data.publication import publish_event,source_progress
 from robot_learning_workbench.robot.configuration import create_leader
-from ...data.native import native_api,digest
+from ...data.lineage import source_reference
+from ...data.native import native_api
 from ...data.video import AsyncVideoWriter
 
 
@@ -112,20 +113,11 @@ def settings_for(plan,recorded=None):
     return settings
 
 
-def model_identity(package,settings):
-    from .env_cfg import execution_inputs
-    from ...data.native import file_sha256
-    inputs=execution_inputs(package,settings)
-    return digest({'scene':inputs['scene_identity'],'settings':{k:v for k,v in settings.items() if k not in ('package_root','seed')},'usd_sha256':file_sha256(inputs['robot_usd']),'urdf_sha256':file_sha256(inputs['robot_urdf'])})
-
-
 def execution_contract(plan,settings):
     from .env_cfg import execution_inputs
-    from ...data.native import file_sha256
 
     return source_execution_contract(
-        plan, engine='isaac', model_sha256=model_identity(plan.scene, settings),
-        urdf_sha256=file_sha256(execution_inputs(plan.scene, settings)['robot_urdf']),
+        plan, engine='isaac', robot_model=execution_inputs(plan.scene, settings)['robot_urdf'],
         model_config={key: value for key, value in settings.items() if key != 'package_root'},
         active_objects=settings['active_object_ids'], joint_order=plan.scene.scene['robot']['joint_order'],
     )
@@ -198,19 +190,17 @@ def run(plan,*,events,commands,leader=None):
     from isaaclab.envs import ManagerBasedEnv
     from .env_cfg import build_env_cfg,execution_inputs
     from ...generation.mimic import bind_kinematics
-    from ...recipe import verify_prepared_inputs
-    from ...data.native import load_catalog,history,file_sha256
+    from ...data.native import load_catalog,history
     from ...robot.calibration import JOINTS
     from ...robot.effective_profile import pipeline_joint_adapter, log_pipeline_correction
     from ...run import StageResult
-    verify_prepared_inputs(plan)
     if 'source_dataset' in plan.resolved_inputs:return run_recorded(plan,events=events,commands=commands)
     validate_source_stream_count(live=True, available=0, requested=plan.effective_settings['execution'].get('num_envs', 1))
     settings=settings_for(plan);opts=collection_options(plan)
     if not {'episode_time_s','reset_time_s'}<=opts.keys():raise ValueError('Source timing must be explicit')
     joint_adapter, correction = pipeline_joint_adapter(plan)
     log_pipeline_correction(events, correction)
-    inputs=execution_inputs(plan.scene,settings);kin=bind_kinematics(inputs['robot_urdf'],model_sha256=file_sha256(inputs['robot_urdf']),joint_order=JOINTS)
+    inputs=execution_inputs(plan.scene,settings);kin=bind_kinematics(inputs['robot_urdf'],joint_order=JOINTS)
     env=owner=None;device=leader;cancelled=False
     plan.output_path.parent.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='isaac-source-',dir=plan.output_path.parent) as temporary:
@@ -218,8 +208,6 @@ def run(plan,*,events,commands,leader=None):
             env=ManagerBasedEnv(cfg=build_env_cfg(plan.scene,settings,runtime_directory=Path(temporary)/'runtime'));env.reset()
             execution=execution_contract(plan,settings)
             execution.update(episodes=opts['episodes'],episode_time_s=opts['episode_time_s'],reset_time_s=opts['reset_time_s'],device_identity=dict(plan.resolved_inputs['device_profile']))
-            if joint_adapter:
-                execution['effective_joint_profile_sha256'] = correction['sha256']
             owner=open_collection(plan,execution)
             count=len(load_catalog(owner.root).episodes)
             if count>=opts['episodes']:raise ValueError('Cumulative target must exceed previous completed count')
@@ -291,18 +279,17 @@ def run_recorded(plan,*,events,commands):
     from .env_cfg import build_env_cfg,execution_inputs
     from .state import restore_episode
     from robot_learning_workbench.data.recording import validate_recording
-    from ...data.native import load_catalog,history,file_sha256
+    from ...data.native import load_catalog,history
     from ...generation.mimic import bind_kinematics
-    from ...recipe import _plain
     from ...run import StageResult
     from ...robot.calibration import JOINTS
-    catalog=load_catalog(plan.resolved_inputs['source_dataset']['path']);validate_recording(catalog.execution.get('recording',{}))
+    from ..common import input_catalog
+    catalog=input_catalog(plan, 'source_dataset');validate_recording(catalog.execution.get('recording',{}))
     if catalog.execution.get('stage')!='source' or catalog.execution.get('engine')!='isaac' or not catalog.episodes:raise ValueError('Matching nonempty Isaac Source streams required')
     settings=settings_for(plan,catalog.execution['model_config']);opts=collection_options(plan)
-    if catalog.execution.get('model_sha256')!=model_identity(plan.scene,settings):raise ValueError('Source stream model identity differs')
     execution=execution_contract(plan,settings)
     bind_recorded_streams(execution, catalog, opts['episodes'])
-    inputs=execution_inputs(plan.scene,settings);kin=bind_kinematics(inputs['robot_urdf'],model_sha256=file_sha256(inputs['robot_urdf']),joint_order=JOINTS)
+    inputs=execution_inputs(plan.scene,settings);kin=bind_kinematics(inputs['robot_urdf'],joint_order=JOINTS)
     env=None;owner=None;cancelled=False;plan.output_path.parent.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='isaac-source-recorded-',dir=plan.output_path.parent) as temp:
         try:
@@ -325,7 +312,7 @@ def run_recorded(plan,*,events,commands):
                 except Exception as error:
                     segment.record_attempt(claim,status='failure',diagnostics={'code':getattr(error,'code','COLLECTION_ERROR'),'reason':str(error),'effect':getattr(error,'effect','unknown')});segment.commit();raise
                 if ep is not None:
-                    record_source_success(segment,claim,ep,episode_id=eid,metadata={'success_source':'recording_only','input_kind':'recorded_target_stream','source_initial_state_reused':not bool(plan.object_order),'env_index':0,'source_lineage':{'dataset':_plain(catalog.identity),'episode_id':source.episode_id},'initial_state_owner':'this_source_episode','saturation':command_summary(ep)},media=media)
+                    record_source_success(segment,claim,ep,episode_id=eid,metadata={'success_source':'recording_only','input_kind':'recorded_target_stream','source_initial_state_reused':not bool(plan.object_order),'env_index':0,'source_lineage':source_reference(catalog, source),'initial_state_owner':'this_source_episode','saturation':command_summary(ep)},media=media)
                     segment.commit();count+=1;publish_event(owner,eid,events)
                 else:segment.record_attempt(claim,status='cancelled' if status=='cancelled' else 'failure',diagnostics={'reason':status});segment.commit()
                 if status=='cancelled':cancelled=True;break
@@ -358,13 +345,12 @@ def collect_vector(plan,owner,env,kin,catalog,opts,*,events,commands):
     from robot_learning_workbench.data.recording import recorded_initial
     from ...generation.mimic import bind_kinematics
     from ...data.native import load_catalog,history
-    from ...recipe import _plain
     from ...run import StageResult
     from ...robot.calibration import JOINTS
     n=env.num_envs
     validate_source_stream_count(live=False, available=len(catalog.episodes), requested=n)
     urdf=env.cfg.workbench_inputs['robot_urdf']
-    kinematics=[bind_kinematics(urdf,model_sha256=kin.model_sha256,joint_order=JOINTS) for _ in range(n)]
+    kinematics=[bind_kinematics(urdf,joint_order=JOINTS) for _ in range(n)]
     baseline=[initial_state(env,i) for i in range(n)];polls,send=command_channels(commands,events,n,vector=True)
     count=len(load_catalog(owner.root).episodes);attempt=max((r['attempt'] for r in history(owner.root)),default=0);available=list(range(n));streams={};pending={};ready={};cancelled=False
     try:
@@ -390,7 +376,7 @@ def collect_vector(plan,owner,env,kin,catalog,opts,*,events,commands):
                     segment.record_attempt(claim,status='failure',diagnostics={'env_index':i,'reason':str(result),'effect':getattr(result,'effect','unknown')});segment.commit();raise result
                 ep,media,initial,status=result
                 if status=='completed':
-                    record_source_success(segment,claim,ep,episode_id=eid,metadata={'success_source':'recording_only','input_kind':'recorded_target_stream','source_initial_state_reused':not bool(plan.object_order),'env_index':i,'initial_frame':'scene_world','engine_env_origin':env.scene.env_origins[i].cpu().numpy().tolist(),'source_lineage':{'dataset':_plain(catalog.identity),'episode_id':source.episode_id,'frame_range':[source.start,source.stop or source.num_frames]},'initial_state_owner':'this_source_episode','saturation':command_summary(ep)},media=media)
+                    record_source_success(segment,claim,ep,episode_id=eid,metadata={'success_source':'recording_only','input_kind':'recorded_target_stream','source_initial_state_reused':not bool(plan.object_order),'env_index':i,'initial_frame':'scene_world','engine_env_origin':env.scene.env_origins[i].cpu().numpy().tolist(),'source_lineage':source_reference(catalog, source),'initial_state_owner':'this_source_episode','saturation':command_summary(ep)},media=media)
                     count+=1
                 else:segment.record_attempt(claim,status='cancelled' if status=='cancelled' else 'failure',diagnostics={'env_index':i,'reason':status})
                 segment.commit()

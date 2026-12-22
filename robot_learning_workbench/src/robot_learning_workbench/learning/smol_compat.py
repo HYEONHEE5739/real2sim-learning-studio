@@ -64,15 +64,6 @@ def enable():
     if not any(isinstance(f,_OneModule) for f in sys.meta_path):sys.meta_path.insert(0,_OneModule())
 
 
-# Bump PATCH_ID whenever patched_source changes the emitted policy behavior.
-def identity():
-    return {'patch_id': PATCH_ID, 'upstream_sha256': UPSTREAM_SHA256}
-
-
-def matches_identity(record):
-    return record == identity()
-
-
 if __name__=='__main__':
     import runpy
     enable();sys.argv=['lerobot_train',*sys.argv[1:]]

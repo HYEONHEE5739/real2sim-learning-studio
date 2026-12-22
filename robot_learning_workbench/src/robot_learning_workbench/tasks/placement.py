@@ -274,14 +274,12 @@ def contact_pose(parts, rotation, xy, support_pose):
 
 
 def _convex_mesh(scene, path):
-    import hashlib
     import json
     from scene_contract.package import verify_files
     entry=next((f for f in scene.files if f.path==path),None)
     if entry is None:raise ValueError('Collision mesh must be registered in Manifest')
     verify_files(scene.root,(entry,))
     raw=(scene.root/path).read_bytes()
-    if hashlib.sha256(raw).hexdigest()!=entry.sha256:raise ValueError('Collision mesh changed after verification')
     def unique(pairs):
         out={}
         for key,value in pairs:

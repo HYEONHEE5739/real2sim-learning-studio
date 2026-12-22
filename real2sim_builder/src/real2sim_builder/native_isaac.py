@@ -30,7 +30,7 @@ def scene_execution_inputs(package,settings,*,projection_adapter=False):
         mass=override.get('mass_kg',mass)
         if name in active and(type(mass)not in(int,float)or not math.isfinite(mass)or mass<=0):raise ValueError(name+': dynamic object requires explicit positive mass_kg')
         compiled[name]={'collision':override.get('collision',obj['role']!='reference_robot'),'mass_kg':mass,'material':override.get('material',{'static_friction':1. if friction is None else friction,'dynamic_friction':1. if friction is None else friction,'restitution':0.})}
-    authored=json.loads((package.root/'authored_scene.json').read_text())if(package.root/'authored_scene.json').is_file()else json.loads((package.root/'provenance.json').read_text())['original_scene']
+    authored=json.loads((package.root/'authored_scene.json').read_text())
     # Datums with no mass are Xforms in the rig USD. Use their rigid ancestor
     # as the sensor body while preserving the exact authored optical transform.
     from pxr import Sdf

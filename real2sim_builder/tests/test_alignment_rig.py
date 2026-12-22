@@ -17,7 +17,7 @@ def test_alignment_q_view_is_derived_from_named_raw_radians():
     assert original==saved
     assert row['q_measured']==[.5,.1] and row['joint_names']==['a','b'] and row['split']=='validation'
     assert row['robot_model_sha256']=='target' and row['capture_robot_model_sha256']=='source'
-    assert observations.source_record_digest(row)==observations.source_record_digest(original)
+    assert observations.observation_frame(row)==observations.observation_frame(original)
     for key,val in [('joint_names',['a','b']),('joint_units',['deg','deg']),('mapping_sha256','other'),
                     ('robot_model_sha256','other')]:
         with pytest.raises(ValueError):

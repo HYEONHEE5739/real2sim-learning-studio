@@ -187,14 +187,12 @@ def rectify_points(pixels, parameters):
 
 def package_rectification(package):
     """Read the camera grids pinned by the Package manifest."""
-    from .files import read, sha
+    from .files import read
 
     entry = next((file for file in package.files if file.path == 'camera_projection.json'), None)
     if entry is None:
         return {}
     path = package.root / entry.path
-    if sha(path) != entry.sha256:
-        raise ValueError('Packaged camera projection changed')
     record = read(path)
     if record.get('schema') != 'real2sim.camera-projection/1':
         raise ValueError('Unsupported packaged camera projection')

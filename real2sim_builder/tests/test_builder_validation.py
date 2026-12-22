@@ -2,6 +2,7 @@
 from pathlib import Path
 import numpy as np
 import pytest
+from scene_fixture import scene
 
 
 def test_rgb_and_silhouette_metrics_match_original_and_keep_missing_geometry_unknown(tmp_path):
@@ -27,17 +28,13 @@ def test_renderer_selection_requires_separate_worker_and_missing_blender_is_expl
     assert __import__('os').environ['PYTHONPATH']=='/foreign/numpy'
 
 
-def test_actual_mujoco_renderer_in_separate_worker_has_owned_rgb_and_object_mask(tmp_path):
-    import os,subprocess,sys
+def test_actual_mujoco_renderer_in_separate_worker_has_owned_rgb_and_object_mask(tmp_path, scene):
+    import json,os,subprocess,sys
     code='''
-import ast,json,sys,numpy as np
+import json,sys,numpy as np
 from pathlib import Path
-from real2sim_builder.project import empty,value
 from real2sim_builder.rendering import Renderer
-source=Path(sys.argv[2]).read_text()
-node=next(n for n in ast.parse(source).body if isinstance(n,ast.FunctionDef) and n.name=='scene');node.decorator_list=[]
-exec(compile(ast.Module(body=[node],type_ignores=[]),'original_scene_fixture','exec'))
-canonical=scene()
+canonical=json.load(sys.stdin)
 from copy import deepcopy
 left=deepcopy(canonical['cameras'][0]);left['id']='left';canonical['cameras'].append(left)
 with Renderer(canonical,Path(sys.argv[1]),Path(sys.argv[1])/'renderer','software-egl') as renderer:
@@ -47,9 +44,11 @@ with Renderer(canonical,Path(sys.argv[1]),Path(sys.argv[1])/'renderer','software
  print(json.dumps({'rendered':True,'shape':list(rgb.shape),'mask_pixels':int(mask.sum()),'physics_step':False}))
 '''
     env=os.environ.copy();env.pop('MUJOCO_GL',None)
-    fixture=Path(__file__).with_name('test_builder_calibration.py')
-    result=subprocess.run([sys.executable,'-B','-c',code,str(tmp_path),str(fixture)],capture_output=True,text=True,env=env)
+    result=subprocess.run([sys.executable,'-B','-c',code,str(tmp_path)],input=json.dumps(scene),
+                          capture_output=True,text=True,env=env)
     assert result.returncode==0,result.stdout+result.stderr
+
+
 def test_comparison_fast_png_retains_default_pixels_and_metrics(tmp_path):
     import numpy as np
     from PIL import Image

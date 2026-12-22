@@ -20,9 +20,8 @@ class EpisodeReview:
         self.scene=None;self.scene_note=''
         if workspace is not None:
             from .review_scene import ReviewScene
-            from .native import digest
             try:
-                key=digest({'scene':self.catalog.execution.get('scene_identity'),'urdf':self.catalog.execution.get('urdf_sha256'),'recording':self.catalog.execution.get('recording')})
+                key=self.catalog.identity.dataset_id
                 cache=scene_cache if scene_cache is not None else{}
                 if key not in cache:cache[key]=ReviewScene(self.catalog,workspace)
                 self.scene=cache[key]

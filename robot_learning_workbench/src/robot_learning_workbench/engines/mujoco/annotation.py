@@ -12,7 +12,7 @@ from .rendering import camera_rgb, episode_renderer, RendererSlot, render_worker
 from robot_learning_workbench.engines.mujoco.source import resolved_model_config, initial_arrays
 from robot_learning_workbench.data.recording import add_initial, record_frame
 from robot_learning_workbench.commands import control_commands, step_completed
-from ...data.native import NativeRun,native_api,load_catalog
+from ...data.native import NativeRun,native_api
 from ...data.video import AsyncVideoWriter
 from ...data.recording import record_metrics
 
@@ -86,20 +86,18 @@ def replay_episode(plan,model,data,b,source,segment,*,events,commands,env_index=
 
 def run(plan,*,events,commands):
     import mujoco
-    from ...recipe import verify_prepared_inputs,_plain
+    from ...recipe import _plain
     from ...run import StageResult
-    verify_prepared_inputs(plan)
-    catalog=load_catalog(plan.resolved_inputs['dataset']['path'])
+    from ..common import input_catalog
+    catalog=input_catalog(plan)
     if catalog.execution.get('stage')!='source':raise ValueError('Annotation requires original Source, not re-saved Annotation initial state')
     validate_recording(catalog.execution.get('recording',{}));validate_source_ranges(catalog)
     from ...data.recording import replay_settings
     cfg=resolved_model_config(plan,replay_settings(plan,catalog))
     if tuple(cfg.active_object_ids)!=tuple(catalog.execution['active_objects']):raise ValueError('Recorded active object ordering differs')
     model,b=build_model(plan.scene,cfg);data=mujoco.MjData(model)
-    if catalog.execution.get('engine')=='mujoco'and catalog.execution.get('model_sha256')!=b.model_sha256:raise ValueError('Source MuJoCo physical model differs from selected configuration')
-    if catalog.execution.get('urdf_sha256',b.urdf_sha256)!=b.urdf_sha256:raise ValueError('Source robot model coordinates differ from replay URDF')
     execution=annotation_execution_contract(
-        plan, catalog, engine='mujoco', model_sha256=b.model_sha256, urdf_sha256=b.urdf_sha256,
+        plan, catalog, engine='mujoco', robot_model=b.urdf_path,
         model_config=_plain(asdict(cfg)),
     )
     saved=0;cancelled=False;reports=[]

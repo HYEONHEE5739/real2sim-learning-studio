@@ -1,6 +1,6 @@
 import copy
 import pytest
-from test_builder_export import project_fixture
+from scene_fixture import project_fixture
 
 
 def test_builder_edits_and_exports_explicit_spawn_policy_without_changing_geometry(tmp_path):
@@ -33,7 +33,7 @@ def test_isaac_derived_layers_exclude_unselected_workpieces_and_their_children(t
     project.save_scene(scene);write(project.root/'working/validation/report.json',dict(passed=False,input_signature=project.signature(),scope='synthetic selection'))
     export_revision(project,destination=project.root/'exports/selected',allow_unvalidated=True)
     package=verify_package(project.root/'exports/selected')
-    inputs=dict(active_object_ids=('block',),task={'dynamic':['block']},compiled_physics={'objects':{}})
+    inputs=dict(source_settings={},active_object_ids=('block',),task={'dynamic':['block']},compiled_physics={'objects':{'block':{'mass_kg':.05}}})
     layers=write_scene_assets(package,inputs,tmp_path/'runtime')
     static=Usd.Stage.Open(str(layers['static']))
     assert not static.GetPrimAtPath('/Static/other').IsActive()

@@ -65,7 +65,7 @@ def run_scene_agent(project, *, candidate, config, scene_state=None, refit_only=
     """Run the workspace and publish the selected Scene as an immutable Review Package."""
     from dataclasses import asdict
     from .agent_workspace import run_workspace
-    from .export import export_revision, resolve_fingertip_urdf, verify_package
+    from .export import export_revision, verify_package
     from .registration import register_export
     from .scene import validate
     from .rendering import blender_environment
@@ -94,8 +94,6 @@ def run_scene_agent(project, *, candidate, config, scene_state=None, refit_only=
             native, required = agent_export_inputs(project,scene)
             stem = selected.name + '-review-' + review_id
             signature = project.signature(scene)
-            fingertip_model = resolve_fingertip_urdf(project, scene, selected.info.get('source_revision'))
-            fingertip_sha = sha(fingertip_model) if fingertip_model is not None else None
             export_root = project.root / 'exports'
             if export_root.is_symlink():
                 raise ValueError('Project exports must be a local directory')
@@ -114,8 +112,7 @@ def run_scene_agent(project, *, candidate, config, scene_state=None, refit_only=
                         provenance = read(destination / 'provenance.json')
                         if (package.identity.scene_id == project.info['id'] and package.identity.revision == revision
                                 and provenance.get('candidate') == selected.name
-                                and provenance.get('input_signature') == signature
-                                and provenance.get('fingertip_urdf_sha256') == fingertip_sha):
+                                and provenance.get('input_signature') == signature):
                             register_export(project, destination)
                             identity = package.identity
                             break
@@ -208,10 +205,8 @@ def pair_source(project,images, *, source_identity=None, verified=None):
                 return None,None,'PAIR_SOURCE_MISMATCH','Registered and archived Pair source identities disagree'
             baseline.update({k:pair[k]for k in('scene_identity','source_scene','joint_mapping')if k in pair})
         baselines.append(baseline);identity=baseline.get('scene_identity')
-        if not identity or set(identity)!={'scene_id','revision','manifest_sha256'}:
+        if not identity or set(identity)!={'scene_id','revision'}:
             return None,None,'PAIR_SOURCE_UNRESOLVED','Pair lacks a complete source Scene identity'
-        if baseline.get('workspace_context',{}).get('content_sha256')!=identity['manifest_sha256']:
-            return None,None,'PAIR_SOURCE_MISMATCH','Pair source identity disagrees with its recorded manifest'
         hint=baseline.get('source_scene',{})
         if hint.get('identity',identity)!=identity:return None,None,'PAIR_SOURCE_MISMATCH','Pair source locator identity mismatch'
         identities.append(identity)
@@ -219,7 +214,9 @@ def pair_source(project,images, *, source_identity=None, verified=None):
     identity=identities[0] if identities else source_identity
     if not identity:
         return None,None,'PAIR_SOURCE_UNRESOLVED','Select a verified source Revision for a fresh comparison'
-    paths=[project.root/r['path']for r in project.info.get('execution_packages',[])]
+    paths = [project.root/row['path'] for row in catalog_rows(project.info, 'execution_packages')
+             if isinstance(row.get('path'), str)
+             and all(row.get(key) == identity[key] for key in ('scene_id', 'revision'))]
     paths.extend(p.parent for p in (project.root/'exports').glob('*/scene.json'))
     paths.extend(p.parent for p in (project.root/'input/refit_sources').glob('*/scene.json'))
     for baseline in baselines:
@@ -230,10 +227,12 @@ def pair_source(project,images, *, source_identity=None, verified=None):
     failures=[]
     for path in dict.fromkeys(paths):
         try:
-            if sha(path/'manifest.json')!=identity['manifest_sha256']:continue
-            source_key = path.resolve(), identity['manifest_sha256']
+            source_key = path.resolve(), identity['scene_id'], identity['revision']
             cached = verified.get(source_key)
             if cached is None:
+                header = read(path/'scene.json')
+                if not isinstance(header, dict) or any(header.get(k) != v for k, v in identity.items()):
+                    continue
                 package = verify_package(path)
                 authored = next((entry for entry in package.files if entry.path == 'authored_scene.json'), None)
                 if authored is None:
@@ -244,9 +243,6 @@ def pair_source(project,images, *, source_identity=None, verified=None):
             else:
                 package, authored, raw = cached
             if asdict(package.identity)!=identity:raise ValueError('Scene identity differs from Pair')
-            for baseline in baselines:
-                expected=baseline.get('source_scene',{}).get('authored_scene_sha256')
-                if expected and expected!=authored.sha256:raise ValueError('Pair authored Scene SHA mismatch')
             scene=copy.deepcopy(raw)
             for asset in scene['assets'].values():asset['path']=local_path(path,asset['path']).relative_to(project.root).as_posix()
             if scene.get('robot_model'):
@@ -272,8 +268,7 @@ def pair_source(project,images, *, source_identity=None, verified=None):
             if cached is None:
                 validate(scene,project.root,complete=True)
                 verified[source_key] = package, authored, raw
-            record={'identity':identity,'path':path.relative_to(project.root).as_posix(),
-                'authored_scene_sha256':authored.sha256}
+            record={'identity':identity,'path':path.relative_to(project.root).as_posix()}
             return scene,record,None,None
         except (ValueError,OSError,KeyError)as error:failures.append(str(error))
     return None,None,'PAIR_SOURCE_UNRESOLVED','Verified source Revision unavailable: '+'; '.join(failures)
@@ -416,13 +411,11 @@ def _select_recorded_pairs(project, *, capture_ids=None, scene_state=None, sourc
             archived=read(path).get('scene_identity')
             if identity and identity!=archived:return unavailable('PAIR_SOURCE_MISMATCH','Registered and archived Pair source identities disagree')
             identity=archived
-        if not isinstance(identity,dict)or set(identity)!={'scene_id','revision','manifest_sha256'}or any(not isinstance(v,str)or not v for v in identity.values()):
+        if not isinstance(identity,dict)or set(identity)!={'scene_id','revision'}or any(not isinstance(v,str)or not v for v in identity.values()):
             return unavailable('PAIR_SOURCE_UNRESOLVED','Pair lacks a complete source Scene identity')
         if source_identity and identity!=source_identity:
             if explicit:return unavailable('PAIR_SOURCE_MISMATCH','Selected Capture belongs to a different source Revision')
             continue
-        if baseline.get('workspace_context',{}).get('content_sha256')!=identity['manifest_sha256']:
-            return unavailable('PAIR_SOURCE_MISMATCH','Pair source identity disagrees with its recorded manifest')
         selected.append(image);identities.append(identity)
     if not selected:return unavailable('PAIR_SOURCE_UNRESOLVED','No recorded Pair belongs to the selected source Revision')
     states={i.get('scene_state_id')for i in selected}
@@ -440,8 +433,7 @@ def alignment_source_identity(project, owner):
     receipt=report.get('review_package')
     if receipt:
         return receipt['identity']
-    path=owner.root/'candidate_scene.yaml'
-    return {'scene_id':project.info['id'], 'revision':owner.name, 'manifest_sha256':sha(path)}
+    return {'scene_id':project.info['id'], 'revision':owner.name}
 
 
 def initial_alignment_source(project, name, capture_ids, layout, *, rig_manifest=None, sensor_seed=None, excluded=None):
@@ -516,8 +508,7 @@ def _initial_alignment_base(project, name):
     if not scene['objects'] or any(obj['pose']['value'] is None for obj in scene['objects']):
         raise ValueError('Alignment needs a saved Scene with placed objects')
     validate(scene, project.root)
-    revision = {'identity':identity, 'initial_candidate':name, 'execution':execution,
-                'scene_sha256':sha(path)}
+    revision = {'identity':identity, 'initial_candidate':name, 'execution':execution}
     if receipt:
         revision['path'] = path.parent.relative_to(project.root).as_posix()
     return owner, scene, revision
@@ -715,10 +706,7 @@ def refit_pairs(project, *, candidate, scene_state, dataset=None, config=None,
         if exists:
             selected=Candidate(project,candidate)
             stored_revision = source_revision_at_current_path(project, selected.info.get('source_revision')) or {}
-            # Older Candidate receipts pin the same published identity/SHA without a locator.
-            same_revision = stored_revision == revision or (
-                'path' not in stored_revision and stored_revision == {k:v for k,v in revision.items() if k != 'path'})
-            if not same_revision or selected.scene.get('reconstruction_state',{}).get('id')!=scene_state:
+            if stored_revision != revision or selected.scene.get('reconstruction_state',{}).get('id')!=scene_state:
                 return unavailable('PAIR_CANDIDATE_MISMATCH',['Use a new Candidate for this source Revision/layout'])
         else:
             selected=Candidate.create(project,candidate,source_scene=source,source_revision=revision,

@@ -55,7 +55,7 @@ def robot_xml(urdf, base_pose, finger_convex, contact_pads, *, pose_only=False):
     result = ET.Element('mujocoinclude')
     assets = ET.SubElement(result, 'asset')
     meshes = {}
-    source_hashes = {str(urdf): hashlib.sha256(urdf.read_bytes()).hexdigest()}
+    source_hashes = {}
     if finger_convex is not None and finger_convex.get('schema') != 'so101.finger-convex-parts/1':
         raise ValueError('Unknown SO101 finger collision export')
     convex_parts = {(entry['link'], entry['collision_index']): entry for entry in (finger_convex or {}).get('meshes',[])}
@@ -102,7 +102,6 @@ def robot_xml(urdf, base_pose, finger_convex, contact_pads, *, pose_only=False):
                 if key not in meshes:
                     meshes[key] = f'mesh_{len(meshes)}'
                     ET.SubElement(assets, 'mesh', name=meshes[key], file=str(path), scale=scale)
-                    source_hashes[str(path)] = hashlib.sha256(path.read_bytes()).hexdigest()
                 attributes = {'name': f'{name}_{kind}_{index}', 'type': 'mesh', 'mesh': meshes[key], **pose_attrs(origin(geom.find('origin')))}
                 pad = geom.get('name') == PAD
                 if pad:
@@ -111,7 +110,9 @@ def robot_xml(urdf, base_pose, finger_convex, contact_pads, *, pose_only=False):
                         attributes['name'] += '_contact'
                 if kind == 'collision' and name in ('gripper', 'jaw')and finger_convex is not None:
                     entry = convex_parts.get((name, index))
-                    if not entry or entry['source_sha256'] != source_hashes[str(path)]:
+                    if path not in source_hashes:
+                        source_hashes[path] = hashlib.sha256(path.read_bytes()).hexdigest()
+                    if not entry or entry['source_sha256'] != source_hashes[path]:
                         raise ValueError('Finger collision STL changed; regenerate offline convex export: ' + str(path))
                     if not entry['parts']:
                         raise ValueError('Empty finger collision export')
@@ -154,7 +155,7 @@ def robot_xml(urdf, base_pose, finger_convex, contact_pads, *, pose_only=False):
             priority='1',condim='4',solref='.004 1',solimp='.95 .99 .001')
     result.tag='mujoco'
     ET.SubElement(result,'compiler',angle='radian',autolimits='true',inertiafromgeom='false')
-    return result, limits, source_hashes
+    return result, limits
 
 
 def apply_visual_gamma(root, gamma):
@@ -241,7 +242,7 @@ def assemble_scene_xml(scene, cfg, *, projection_adapter=False, pose_only=False,
     """Author Native MJCF at export time or load a pre-modular Scene."""
     from scene_contract.so101 import execution_urdf, mujoco_dynamics_urdf, package_asset
 
-    canonical=json.loads(package_asset(scene,'authored_scene.json').read_text())if (scene.root/'authored_scene.json').is_file()else json.loads(package_asset(scene,'provenance.json').read_text())['original_scene']
+    canonical=json.loads(package_asset(scene,'authored_scene.json').read_text())
     objects={obj['id']:obj for obj in canonical['objects']};frames=scene.scene['frames']
     base=resolve_transform(frames,source='robot_base',target='world')
     urdf=execution_urdf(scene)
@@ -253,7 +254,7 @@ def assemble_scene_xml(scene, cfg, *, projection_adapter=False, pose_only=False,
     else:
         model = mujoco_dynamics_urdf(scene)
         collision = _collision_inputs(scene)
-    robot,limits,_=robot_xml(model,base,collision['finger_convex_parts'],collision['contact_pads'],pose_only=pose_only)
+    robot,limits=robot_xml(model,base,collision['finger_convex_parts'],collision['contact_pads'],pose_only=pose_only)
     limits=np.asarray(limits)
     native_path=package_asset(scene,scene.scene['engines']['mujoco']['asset_path']);authored=ET.parse(native_path).getroot()
     output=ET.Element('mujoco',model='so101_workbench')
@@ -349,16 +350,6 @@ def assemble_scene_xml(scene, cfg, *, projection_adapter=False, pose_only=False,
         pose[:3,:3]=pose[:3,:3]@np.diag([1.,-1.,-1.]);k=np.array(camera['K'],float);k[0]*=width/camera['resolution'][0];k[1]*=height/camera['resolution'][1]
         intrinsic=mujoco_intrinsics(k, (width, height))
         ET.SubElement(parent,'camera',name=name,**pose_attrs(pose),resolution=f'{width} {height}',sensorsize=f'{width} {height}',focal=numbers(intrinsic[:2]),principal=numbers(intrinsic[2:]))
-    # Preserve the historical Physics state identity for recorded snapshots.
-    # The verified package manifest already pins the authored appearance.
-    model_sha = None
-    if legacy_state:
-        state_model = output
-        if cfg.visual_color_gamma != 1.0:
-            state_model = copy.deepcopy(output)
-            apply_visual_gamma(state_model, cfg.visual_color_gamma)
-        state_xml = ET.tostring(state_model, encoding='unicode').replace(str(scene.root), 'package:')
-        model_sha = hashlib.sha256((state_xml + scene.identity.manifest_sha256).encode()).hexdigest()
     width, height = cfg.width, cfg.height
     if not legacy_state and scene.scene['cameras']:
         resolutions = [camera['resolution'] for camera in scene.scene['cameras'].values()]
@@ -367,4 +358,4 @@ def assemble_scene_xml(scene, cfg, *, projection_adapter=False, pose_only=False,
     _apply_revision_lighting(output, authored, width, height)
     _restore_unassigned_robot_colors(output, objects, urdf, canonical)
     apply_visual_gamma(output, cfg.visual_color_gamma)
-    return output, model_sha, limits, urdf, base
+    return output, limits, urdf, base

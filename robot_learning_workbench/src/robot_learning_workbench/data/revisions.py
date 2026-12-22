@@ -10,7 +10,7 @@ from real2sim_builder.files import CATALOG_ERRORS
 import re, shutil, uuid
 from ..ipc import _directory_lock
 from . import curation
-from .native import DataError,load_catalog,read_json,task_object_ids
+from .native import DataError,read_json,task_object_ids
 
 
 def _metadata(document):
@@ -62,9 +62,9 @@ def list_revisions(workspace,source):
             document=read_json(path);meta=_metadata(document);reference=document.get('source',{})
             if not isinstance(reference,dict)or not isinstance(reference.get('identity'),dict):raise DataError('CURATION_INVALID','source','원본 참조가 없습니다.')
             if reference['identity'].get('dataset_id')!=original.identity.dataset_id:continue
-            belongs=True;selection=load_catalog(path)
+            belongs=True;selections=document['selections']
             rows.append(dict(path=str(resolved),name=meta.get('name',path.stem),number=meta.get('number'),title=(f"{meta['name']}_{meta['split']}_r{meta['number']:03d}"if meta.get('split')else path.stem),
-                             episodes=len(selection.episodes),total=len(original.episodes),readable=True,error=''))
+                             episodes=len(selections),total=len(original.episodes),readable=True,error=''))
         except FileNotFoundError:
             continue
         except (*CATALOG_ERRORS,RuntimeError) as error:

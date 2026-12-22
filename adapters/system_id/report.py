@@ -1,5 +1,4 @@
 """JSON and a portable Markdown/PNG response report."""
-import numpy as np
 
 from robot_learning_workbench.data.native import atomic_json
 from robot_learning_workbench.robot.calibration import JOINTS
@@ -64,7 +63,7 @@ def save_report(folder, report, command_t, commands, feedback_t, real, sim):
                          f'시정수 편차 {tau[0]:.1f}~{tau[1]:.1f} ms, 응답 이득비 {gain[0]:.3f}~{gain[1]:.3f}입니다.')
     if report['source'] == 'synthetic':
         lines.append('- 이 범위는 합성 검증 예시입니다. 실물 반복 측정에서 범위를 다시 산출합니다.')
-    lines.extend(['', '선택 로그 필드의 개수와 축별 최대 크기, SHA 및 시뮬레이션 태그는 '
+    lines.extend(['', '선택 로그 필드의 개수와 축별 최대 크기 및 시뮬레이션 태그는 '
                   '`report.json`에 기록했습니다.', ''])
     (folder/'report.md').write_text('\n'.join(lines), encoding='utf-8')
     atomic_json(folder/'report.json', report)

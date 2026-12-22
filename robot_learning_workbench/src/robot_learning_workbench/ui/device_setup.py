@@ -30,6 +30,14 @@ class DeviceSetup(QDialog):
         choose.clicked.connect(self.choose_model)
         model_row.addWidget(choose)
         form.addRow('로봇 모델', model_row)
+        alignment = QHBoxLayout()
+        self.alignment = QLabel('미선택')
+        alignment.addWidget(self.alignment, 1)
+        for label, action in [('점검 자료 선택', self.choose_alignment), ('해제', self.clear_alignment)]:
+            button = QPushButton(label)
+            button.clicked.connect(action)
+            alignment.addWidget(button)
+        form.addRow('Teleop 설치 점검', alignment)
         self.set_direct_sight(False)
         self.status=QLabel('장치 검색은 포트를 열거나 모터를 활성화하지 않습니다.');self.status.setWordWrap(True);box.addWidget(self.status)
         advanced_panel = QWidget()
@@ -125,6 +133,37 @@ class DeviceSetup(QDialog):
             self.model_file.setText(path)
             self.changed()
 
+    def clear_alignment(self):
+        if not self.saved_recipe or self.dirty:
+            self.status.setText('저장한 장치 구성을 먼저 선택하세요.')
+            return
+        self.request('set_alignment', workspace=str(self.workspace), configuration=str(self.saved_recipe))
+
+    def choose_alignment(self):
+        from PyQt6.QtWidgets import QMessageBox
+        import hashlib, json
+        if not self.saved_recipe or self.dirty or not getattr(self,'calibration_ref',None):
+            self.status.setText('Follower 하드웨어 캘리브레이션을 먼저 선택하세요.')
+            return
+        path,_ = QFileDialog.getOpenFileName(self,'설치 점검 근거',str(self.workspace),'JSON (*.json)')
+        if not path:
+            return
+        try:
+            raw = Path(path).read_bytes()
+            proof = json.loads(raw)
+            popup = QMessageBox(self)
+            popup.setWindowTitle('Teleop 설치 점검 자료 확인')
+            popup.setText(f"Follower {proof['follower_usb_identity']['serial']} · {proof['inspection']}\\n"
+                          '설치 상태, 방호 구역, 빈 그리퍼와 허용 한계를 확인했습니까?')
+            popup.setDetailedText(json.dumps(proof,ensure_ascii=False,indent=2))
+            popup.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+            popup.setDefaultButton(QMessageBox.StandardButton.No)
+            if popup.exec() == QMessageBox.StandardButton.Yes:
+                self.request('set_alignment', workspace=str(self.workspace), configuration=str(self.saved_recipe),
+                             path=path, approved_content=hashlib.sha256(raw).hexdigest())
+        except (ValueError, OSError, KeyError, TypeError) as exc:
+            self.status.setText('설치 자료를 확인하세요 · '+str(exc))
+
     def save_selected(self):
         choices = {k: getattr(self, k).currentData() for k in ('robot', 'leader', 'follower', 'side', 'wrist')}
         choices['direct_sight'] = self.direct_sight
@@ -175,6 +214,14 @@ class DeviceSetup(QDialog):
             raise ValueError('촬영에는 Side/Wrist 카메라 구성이 필요합니다')
         self.model_file.setText(data['inputs'].get('robot_model',''))
         self.calibration_ref = data.pop('calibration_set', None)
+        if self.calibration_ref:
+            for key in ('calibration_profile','leader_calibration_profile'):
+                if key in data['inputs']:
+                    data['inputs'][key] = str((path.parent/self.calibration_ref['path']).resolve())
+        data.pop('inverse_approval', None)
+        installation = data.pop('teleop_alignment', None)
+        self.alignment.setText(Path(installation['path']).name if installation else '미선택')
+        self.alignment.setToolTip(installation['path'] if installation else '')
         self.advanced.text.setPlainText(yaml.safe_dump(data,sort_keys=False,allow_unicode=True));self.saved_recipe=path
         self.name.setText(path.parent.name if path.name=='capture.yaml' else path.stem)
         for key,spec_key in(('leader','leader_device_profile'),('follower','device_profile')):
@@ -188,7 +235,7 @@ class DeviceSetup(QDialog):
             combo=getattr(self,name);combo.blockSignals(True);combo.clear();p=cameras.get(name,{}).get('index_or_path');combo.addItem(str(p) if p is not None else '직접 시야',p);combo.blockSignals(False)
         self.status.setText('저장 구성 복원 · '+('관절각 rad 측정 가능 · 로봇 연결 · Teleop 버튼으로 연결 후 구동'if data['stage']!='scene_capture'else'RAW / Camera 관측 · 각도 보정 미연결 · 제어 권한 없음'))
         if self.calibration_ref:
-            self.status.setText(f"보정 {self.calibration_ref['set_id']} · {self.calibration_ref['revision']} · 연결 전 지문 확인")
+            self.status.setText(f"보정 {self.calibration_ref['set_id']} · {self.calibration_ref['revision']} · 연결 전 측정값 확인")
         self.dirty=False;self.advanced.dirty=False;self.refresh_configurations()
     def save_advanced(self):
         if getattr(self, 'calibration_ref', None):

@@ -7,7 +7,7 @@ from real2sim_builder.project import Project,Candidate
 from real2sim_builder.files import read,write,sha
 from real2sim_builder.object_assets import register_object_asset,verify_object_asset,instance_operation
 from real2sim_builder.asset_view import load_asset_view
-from test_object_assets import asset_fixture
+from scene_fixture import asset_fixture
 
 
 def _l_shape(folder,rotation,orientation):
@@ -75,9 +75,9 @@ def test_first_binding_rejects_manifest_semantic_tampering_with_same_dependency_
 
 
 def test_legacy_asset_schema_binding_and_portable_export_remain_readonly(tmp_path):
-    from test_builder_export import legacy_scene
+    from scene_fixture import table_scene
     from real2sim_builder.export import export_revision,verify_package
-    project=Project.create(tmp_path/'projects','legacy');project.save_scene(legacy_scene())
+    project=Project.create(tmp_path/'projects','legacy');project.save_scene(table_scene())
     record=register_object_asset(project,asset_fixture(tmp_path/'source'),asset_id='legacy')
     record.pop('semantic_sha256');write(project.root/record['manifest'],record)
     assert record['schema']=='real2sim.object-asset/1'

@@ -174,7 +174,7 @@ page.timer.stop();page.close();settings.close()
 
 # Workbench editor
 
-WORKBENCH_EDITOR_UI=Path(__file__).resolve().parents[2]/'workbench_runs/runtime/qt/bin/python3.11'
+WORKBENCH_EDITOR_UI=Path(os.environ.get('QT_PYTHON', Path(__file__).resolve().parents[2]/'workbench_runs/runtime/qt/bin/python3.11'))
 
 def test_real_qt_recipe_edit_save_reload_and_inert_import(tmp_path):
     code='''
@@ -211,7 +211,7 @@ with patch.object(Path,'write_text') as write:
 
 # Workbench window
 
-UI=str(Path(__file__).resolve().parents[2]/'workbench_runs/runtime/qt/bin/python3.11')
+UI=str(Path(os.environ.get('QT_PYTHON', Path(__file__).resolve().parents[2]/'workbench_runs/runtime/qt/bin/python3.11')))
 
 def test_real_qt_stage_page_has_no_loss_or_pose_seed_and_dirty_disables_run(tmp_path):
     code='''
@@ -221,8 +221,12 @@ from pathlib import Path
 import sys
 app=QApplication([]);root=Path(sys.argv[1]);recipe=root/'r.yaml'
 recipe.write_text('schema_version: 1\\nstage: datagen\\nengine: mujoco\\ninputs: {}\\nexecution: {target_successes: 1, max_attempts: 2, seed: 1047}\\noutput: {directory: output}\\nobjects: {}\\n')
-w=WorkflowPage('datagen',sys.executable,root/'modules.yaml');w.job.start=lambda *a,**k:None;w.settings.load_script(recipe);w.busy=False
-assert not w.editor.dirty and not w.start_button.isEnabled()
+w=WorkflowPage('datagen',sys.executable,root/'modules.yaml')
+jobs=[]
+w.job.start=lambda op,**kw:jobs.append(op)
+w.settings.load_script(recipe)
+assert not w.editor.dirty and w.start_button.isEnabled()
+assert 'start' not in jobs and 'prepare' not in jobs
 w.editor.text.appendPlainText('# max_attempts edited in YAML');assert w.editor.dirty and not w.start_button.isEnabled()
 assert not any(x in sys.modules for x in ['torch','mujoco','isaaclab','lerobot'])
 w.timer.stop();w.close()
@@ -362,7 +366,7 @@ def test_studio_comparison_matches_cli_and_preserves_pipeline(tmp_path, monkeypa
     import sys
     from robot_learning_workbench.cli import main
 
-    from test_learning_training import _comparison_fixture
+    from checkpoint_fixture import _comparison_fixture
 
     evaluation = tmp_path / 'workspace' / 'evaluation'
     paths = []
@@ -493,7 +497,7 @@ def test_saved_labels_refresh_real_comparison_but_never_adopt_a_replacement(tmp_
     from robot_learning_workbench.learning.experiment import auto_compare_evaluation
     from robot_learning_workbench.results import comparison_choices
     from robot_learning_workbench.ui.operations import execute
-    from test_learning_training import _evaluation_run
+    from checkpoint_fixture import _evaluation_run
 
     a = _evaluation_run(tmp_path/'evaluation/A', real=True, outcomes=('drop_failure',))
     b = _evaluation_run(tmp_path/'evaluation/B', real=True, outcomes=(None,))
@@ -517,6 +521,9 @@ def test_saved_labels_refresh_real_comparison_but_never_adopt_a_replacement(tmp_
     tied = auto_compare_evaluation(tmp_path, b, baseline=items[0])
     assert tied['report']['comparisons'][0]['success_rate_delta_pp'] == 0
     shutil.copytree(b.rename(tmp_path/'archived'), b)
+    assert comparison_choices(tmp_path)[1]['token'] == items[1]['token']
+    b.rename(tmp_path/'copy')
+    _evaluation_run(b, real=True, outcomes=('success',))
     replaced = save(b, 1, 'other')
     copied = comparison_choices(tmp_path)
     assert replaced['comparison_change']['before'] != items[1]['token']
@@ -524,7 +531,7 @@ def test_saved_labels_refresh_real_comparison_but_never_adopt_a_replacement(tmp_
 
     def concurrent_update(**kwargs):
         labels = write_label(**kwargs)
-        (b/'inference_benchmark.json').write_text('{}')
+        write_label(**dict(kwargs, expected_version=labels['version'], outcome='drop_failure'))
         return labels
 
     monkeypatch.setattr(real_evaluation, 'save_manual_label', concurrent_update)
@@ -595,7 +602,7 @@ assert not any(op == 'start' for _, op, _ in requests)
 def test_comparison_manual_denominators_and_stale_replies(tmp_path):
     import json
     from robot_learning_workbench.learning.experiment import compare_saved_runs
-    from test_learning_training import _evaluation_run
+    from checkpoint_fixture import _evaluation_run
 
     roots = [
         _evaluation_run(tmp_path/'zero'/'run', real=True, outcomes=('grasp_failure',) * 5),
@@ -673,7 +680,7 @@ d.table.setCurrentCell(1, 0)
 assert 'no_scored_episodes' in d.reason_codes.text()
 d.table.setCurrentCell(0, 0)
 assert 'calibration' in d.reason_codes.text()
-assert any(cells(d.details,i) == ['보정', 'a'*64, 'b'*64] for i in range(d.details.rowCount()))
+assert any(cells(d.details,i) == ['보정', json.dumps({'scale':'a'}), json.dumps({'scale':'b'})] for i in range(d.details.rowCount()))
 pair = report['comparisons'][0]
 pair['incomparable_conditions'] += ['feedback_retest', 'new_issue']
 d.compare_button.click()

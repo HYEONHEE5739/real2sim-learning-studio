@@ -44,7 +44,7 @@ def episode_quality(catalog,ep,official):
             from .recording import generation_issue
             signal = group.get('obs/datagen_info/subtask_term_signals/grasp', ())
             if issue := generation_issue(ep, signal):
-                result['flags'].append('Datagen · ' + issue)
+                result['flags'].append('Datagen · ' + issue[1])
         result['initial_objects']=initial_positions(catalog,ep,group=group)
         recording=catalog.execution.get('recording',{})
         metric_poses=recording.get('pose_frame')=='robot_base'and recording.get('units')=='m_rad_s'

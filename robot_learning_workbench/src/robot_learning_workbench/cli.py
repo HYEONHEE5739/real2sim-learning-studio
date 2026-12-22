@@ -12,8 +12,8 @@ def prepare(path,*,stage=None,task_modules=None):
     doc=read_recipe(path,expected_stage=stage);tasks=None
     if doc.spec.objects or doc.spec.functions:
         if task_modules is None:raise RecipeError('TASK_MODULES_INVALID','task_modules','explicit task_modules.yaml required')
-        from .tasks.registry import read_module_names,load_registry
-        tasks=load_registry(read_module_names(Path(task_modules)))
+        from .tasks.registry import read_module_names,load_registry,selected_modules
+        tasks=load_registry(selected_modules(doc.spec,read_module_names(Path(task_modules))))
     return prepare_recipe(doc,scene=None,tasks=tasks,inputs={})
 
 
@@ -74,12 +74,35 @@ def _inspection_command(args):
     return 0
 
 
+def _confirm_upload(request):
+    if not sys.stdin.isatty() or not sys.stderr.isatty():
+        raise ValueError('업로드는 전송할 파일을 직접 확인할 수 있는 대화형 터미널에서 실행하세요.')
+    from .learning.hub import approved_files, upload_target
+
+    inputs, opts = request.recipe['inputs'], request.recipe['execution']
+    folder = (request.recipe_path.parent / inputs['artifact']).resolve()
+    target = upload_target(inputs, opts)
+    files = approved_files(folder, opts)
+    if not files:
+        raise ValueError('전송할 파일이 없습니다.')
+    scope = '비공개' if target['private'] else '공개'
+    parent = '첫 업로드' if target['initial'] else target['parent']
+    print(f"{str(folder)!r} → {target['repo_type']} {target['repo_id']!r} ({scope})",
+          f"브랜치 {target['revision']!r} · {parent}", f"전송 파일 {len(files)}개", sep='\n', file=sys.stderr)
+    for name in files:
+        print(f'  {name!r}', file=sys.stderr)
+    print('전송하려면 UPLOAD를 입력하세요. ', file=sys.stderr, end='', flush=True)
+    if sys.stdin.readline().strip() != 'UPLOAD':
+        raise ValueError('업로드를 취소했습니다.')
+    return dict(files=files, target=target)
+
+
 def main(argv=None):
     parser=argparse.ArgumentParser(prog='robot-learning-workbench')
     commands=parser.add_subparsers(dest='command',required=True)
     for name in ('validate','prepare'):
         p=commands.add_parser(name);p.add_argument('recipe');p.add_argument('--stage');p.add_argument('--task-modules')
-    p=commands.add_parser('run');p.add_argument('recipe');p.add_argument('--stage');p.add_argument('--task-modules');p.add_argument('--request-id',required=True);p.add_argument('--expected-sha256');p.add_argument('--expected-prepared-sha256');p.add_argument('--run-root')
+    p=commands.add_parser('run');p.add_argument('recipe');p.add_argument('--stage');p.add_argument('--task-modules');p.add_argument('--request-id',required=True);p.add_argument('--run-root')
     p=commands.add_parser('status');p.add_argument('run_dir')
     p=commands.add_parser('events');p.add_argument('run_dir');p.add_argument('--after-seq',type=int,default=0);p.add_argument('--limit',type=int,default=200)
     p=commands.add_parser('command');p.add_argument('run_dir');p.add_argument('--id',required=True);p.add_argument('--kind',required=True);p.add_argument('--payload',default='{}');p.add_argument('--episode-id');p.add_argument('--env-index',type=int)
@@ -168,8 +191,10 @@ def main(argv=None):
         if args.command in ('run','status','events','command'):
             from . import run
             if args.command=='run':
-                doc=read_recipe(args.recipe,expected_stage=args.stage);modules=Path(args.task_modules).resolve() if args.task_modules else None
-                request=run.StartRequest(args.request_id,doc.path,args.expected_sha256 or doc.sha256,doc.spec.stage,(doc.base_dir/doc.spec.output['directory']).resolve(),modules,run._sha(modules.read_bytes()) if modules else None,args.expected_prepared_sha256)
+                request = run.start_request(args.recipe, args.request_id, modules=args.task_modules, expected_stage=args.stage)
+                if request.expected_stage == 'hub_upload':
+                    from dataclasses import replace
+                    request = replace(request, upload_approval=_confirm_upload(request))
                 result=_plain(run.start(request,run_root=args.run_root))
             elif args.command=='status':result=_plain(run.read_status(args.run_dir))
             elif args.command=='events':result=_plain(run.read_events(args.run_dir,args.after_seq,args.limit))
@@ -181,7 +206,7 @@ def main(argv=None):
                 result=_plain(run.send_command(handle,command))
             print(json.dumps(result,ensure_ascii=False));return 0
         if args.command=='validate':
-            doc=read_recipe(args.recipe,expected_stage=args.stage);result={'recipe_sha256':doc.sha256,'stage':doc.spec.stage,'status':'syntax_valid'}
+            doc=read_recipe(args.recipe,expected_stage=args.stage);result={'stage':doc.spec.stage,'status':'syntax_valid'}
         else:
             with contextlib.redirect_stdout(sys.stderr):
                 plan=prepare(args.recipe,stage=args.stage,task_modules=args.task_modules)
@@ -190,7 +215,7 @@ def main(argv=None):
                 if plan.stage == 'train' and plan.resolved_inputs['dataset']['kind'] == 'lerobot_dataset':
                     from .learning.train import training_command
                     training_command(plan)
-            result=plan.summary();result['status']='prepared';result['prepared_sha256']=plan.sha256
+            result=plan.summary();result['status']='prepared'
         print(json.dumps(result,ensure_ascii=False));return 0
     except FileNotFoundError as exc:
         path = exc.filename or getattr(args, 'run_dir', None) or getattr(args, 'dataset', None)

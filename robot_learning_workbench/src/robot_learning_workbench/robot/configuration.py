@@ -13,7 +13,7 @@ def observation_configuration(spec: dict):
     """Official SDK config must load exactly the selected calibration bytes."""
     from .offline import sdk_configuration
     path=Path(spec['calibration_path']);cfg=sdk_configuration(spec)
-    if not path.is_absolute()or not path.is_file():raise ValueError('Explicit existing SDK calibration path required')
+    if not path.is_absolute() or ('calibration_set' not in spec and not path.is_file()):raise ValueError('Explicit existing SDK calibration path required')
     if path.name!=str(cfg.id)+'.json'or Path(cfg.calibration_dir or path.parent).resolve()!=path.parent.resolve():raise ValueError('SDK config must load the explicit calibration file')
     cfg.calibration_dir=path.parent
     return cfg
@@ -36,23 +36,24 @@ def precision_device_id(role, sdk_id, calibration_path):
 
 def create_observer(spec: dict, profile: dict) -> 'Follower':
     """Construct a pinned SDK observation device; never connect/configure/calibrate."""
-    import hashlib
-    from .devices import Follower,Leader
+    from .devices import Follower, Leader, raw_sdk
     import copy
     spec=copy.deepcopy(spec);profile=copy.deepcopy(profile)
     if spec.get('usb_identity'):
         from .registration import resolve_serial
         port=resolve_serial(spec['usb_identity']);spec['sdk']['port']=port;profile['identity']['port']=str(Path(port).resolve())
     role=spec['role'];path=Path(spec['calibration_path'])
-    if not path.is_absolute() or not path.is_file():raise ValueError('Explicit existing SDK calibration path required')
-    if hashlib.sha256(path.read_bytes()).hexdigest()!=profile['identity']['calibration_sha256']:raise ValueError('SDK calibration identity differs from Precision profile')
+    measured = 'calibration_set' in spec
+    if not path.is_absolute() or (not measured and not path.is_file()):raise ValueError('Explicit existing SDK calibration path required')
+    if not measured:
+        raw_sdk(spec, profile)
     cfg=observation_configuration(spec)
     if role!=profile['role'] or str(Path(cfg.port).resolve())!=profile['identity']['port']:raise ValueError('Device role/port differs from approved identity')
     if role=='follower' and cfg.id!=profile['identity']['id']:raise ValueError('Follower ID differs from approved identity')
     expected=precision_device_id(role, cfg.id, path)
     if expected!=profile['identity']['id']:raise ValueError('SDK calibration filename/device identity differs')
     cls=Leader if role=='leader' else Follower
-    device=cls.from_config(cfg,profile=profile,calibration_path=path,identity=profile['identity'],model_hash=profile['urdf_sha256'])
+    device=cls.from_config(cfg,profile=profile,calibration_path=path,identity=profile['identity'],model_hash=profile['urdf_sha256'],measured=measured)
     device.usb_identity=spec.get('usb_identity')
     return device
 
@@ -92,25 +93,21 @@ def create_leader(plan: 'PreparedRun') -> 'Leader':
     """Explicit SDK construction; callers must call connect/activate separately."""
     from .calibration import JOINTS, execution_urdf, load_profile, mapper_from_scene, profile_for_observation_model
     import json
-    from ..recipe import _plain
-    spec=_plain(plan.input_documents['device_profile']);role=spec.get('role','leader')
+    spec=dict(plan.input_documents['device_profile']);role=spec.get('role','leader')
     if role!='leader':raise ValueError('Source device_profile must select a Leader, never a Follower')
     spec['role']='leader'
     calibration_id=spec.get('calibration_id')
     if entry:=plan.resolved_inputs.get('leader_calibration_profile'):
         path=Path(entry['path'])
-        profile=load_profile(path,expected_sha256=entry['files'][path.name],role='leader')
+        profile=plan.input_documents.get('leader_calibration_profile') or load_profile(path,role='leader')
         if tuple(plan.scene.scene['robot']['joint_order'])!=JOINTS:
             raise ValueError('Leader requires the Scene model-radian joint order')
         source=None
         if model:=plan.resolved_inputs.get('source_robot_model'):
             source=Path(model['path'])
-            if model['files'][source.name]!=profile['urdf_sha256']:
-                raise ValueError('Pinned source URDF differs from Leader Precision')
-        else:
-            source=next((plan.scene.root/file.path for file in plan.scene.files
-                         if file.sha256==profile['urdf_sha256']),None)
-        effective=profile_for_observation_model(profile,execution_urdf(plan.scene),source)
+        from ..data.io_primitives import plain
+        effective=profile_for_observation_model(plain(profile),execution_urdf(plan.scene),source,
+                                                measured_joints=plain(plan.input_documents.get('robot_joints')))
         if calibration_id:
             from .calibration import PrecisionMapper
             from .registration import mapping_coordinates_equal
@@ -141,36 +138,32 @@ def follower_view(package, profile, inputs):
     from real2sim_builder.export import follower_records
     from scene_contract.so101 import PrecisionMapper, capture_coordinate_profile, execution_urdf
     from .scene_render import verify_pose_mapping
-    from ..recipe import _freeze, _plain
 
     selected = inputs['calibration_set']
     profile = capture_coordinate_profile(profile)
     if (selected.get('selection') != 'explicit' or profile['role']!='follower'
-            or selected['roles']['follower']['sdk_sha256'] != profile['identity']['calibration_sha256']):
+            or 'follower' not in selected['roles']):
         raise ValueError('직접 선택한 Follower의 보정 근거가 다릅니다.')
     if any(record['kind']!='encoder_mapping' or record['target']!='robot'
            for record in package.calibration['records'].values()):
         raise ValueError('추가 Scene 변환과 실물 관절 보정의 관계를 먼저 확인하세요.')
     runtime = verify_pose_mapping(package, PrecisionMapper(profile).metadata())
     binding = {'records':{}}
-    follower_records(binding, _plain(package.scene), execution_urdf(package), runtime)
-    return replace(package,calibration=_freeze(binding))
+    follower_records(binding, {'robot':dict(package.scene['robot'])}, execution_urdf(package), runtime)
+    return replace(package,calibration=binding)
 
 
 def follower_observation(package, profile, calibration_id=None):
     """Select one manifest-bound observation mapping for the chosen Precision."""
-    from ..data.native import file_sha256
-    from .calibration import capture_coordinate_profile, execution_urdf, mapper_from_scene
+    from .calibration import capture_coordinate_profile, mapper_from_scene
 
-    model_sha=file_sha256(execution_urdf(package))
     records=package.calibration['records']
     names=(calibration_id,) if calibration_id else records
     matches=[]
     for name in names:
         record=records.get(name,{})
         if (record.get('kind')!='encoder_mapping'
-                or record['application'].get('phase')!='device_observation'
-                or record.get('execution_model_sha256')!=model_sha):
+                or record['application'].get('phase')!='device_observation'):
             continue
         try:
             mapper=mapper_from_scene(package,name,role='follower',phase='device_observation')
@@ -179,9 +172,7 @@ def follower_observation(package, profile, calibration_id=None):
                 raise
             continue
         bound=capture_coordinate_profile(mapper.profile)
-        reference_hash=bound.get('runtime_model_binding',{}).get('saved_urdf_sha256')
-        if (not same_precision_device(bound['identity'], profile['identity']) or bound.get('id')!=profile.get('id')
-                or profile['urdf_sha256'] not in (bound['urdf_sha256'],reference_hash)):
+        if not same_precision_device(bound['identity'], profile['identity']) or bound.get('id')!=profile.get('id'):
             continue
         def coordinates(document):
             return {joint:{key:value for key,value in entry.items() if key!='limits'}

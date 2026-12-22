@@ -15,7 +15,6 @@ import yaml
 from authoring_fixture import observation_recipe
 from collections import deque
 from concurrent.futures import Future
-from contextlib import contextmanager
 from pathlib import Path
 from real2sim_builder.capture import import_session, load_session
 from real2sim_builder.project import Project
@@ -28,8 +27,7 @@ from robot_learning_workbench.robot.real_sim import RealSimSession
 from robot_learning_workbench.robot.session import HardwareSession
 from robot_learning_workbench.robot.session_devices import construct
 from robot_learning_workbench.robot.supervised import Teleoperation
-from test_calibration_contract import bound, OLD
-from test_runner_protocol import session_recipe
+from authoring_fixture import active_session, bound, OLD, session_recipe, snapshot
 from threading import Event
 from types import SimpleNamespace, SimpleNamespace as NS
 
@@ -58,7 +56,7 @@ def test_capture_rechecks_recovery_after_serial_lease(tmp_path, monkeypatch, kin
         monkeypatch.setattr(scene_observation, 'serial_lease', lease)
         reader = scene_observation.SDKObservation(sdk, spec, cal)
     else:
-        from test_device_lifecycle import robot_lifecycle_make
+        from authoring_fixture import robot_lifecycle_make
         monkeypatch.setattr(devices, 'serial_lease', lease)
         reader, _, trace = robot_lifecycle_make(tmp_path)
         reader.bus = bus
@@ -193,7 +191,7 @@ def test_camera_preview_shares_owned_readonly_rgb_even_if_sdk_reuses_buffer():
 
 def test_snapshot_registration_reads_the_evidence_index_once(tmp_path,monkeypatch):
     from real2sim_builder import files
-    with capture_evidence_batch_active_session(tmp_path,'scene_prepare')as(session,events,pending):
+    with active_session(tmp_path)as(session,events,pending):
         session.control.stop();reads=[];read=files.read
         def counted(path,*args,**kwargs):
             if Path(path)==session.project.root/'input/evidence.yaml':reads.append(str(path))
@@ -206,7 +204,7 @@ def test_snapshot_registration_reads_the_evidence_index_once(tmp_path,monkeypatc
 
 def test_pair_context_is_stored_once_and_old_consumers_receive_complete_fields(tmp_path):
     from real2sim_builder.files import read,sha
-    with capture_evidence_batch_active_session(tmp_path,'scene_prepare')as(session,events,pending):
+    with active_session(tmp_path)as(session,events,pending):
         session.control.stop()
         rendered=dict(images={n:np.full((480,640,3),90,np.uint8)for n in('side','wrist')},
             measured_q_rad=pending['sample']['q_measured'],applied_sim_joint_rad=pending['sample']['q_measured'],
@@ -234,7 +232,7 @@ def test_sealed_raw_capture_can_be_recovered_after_its_session_owner_closed(tmp_
     from robot_learning_workbench.robot.snapshots import SnapshotStore
     from real2sim_builder.files import sha
     from real2sim_builder.capture import load_session
-    with capture_evidence_batch_active_session(tmp_path,'scene_prepare')as(session,events,pending):
+    with active_session(tmp_path)as(session,events,pending):
         root=Path(pending['staging']);before={str(p.relative_to(root)):sha(p)for p in root.rglob('*')if p.is_file()}
         project=session.project;q=pending['sample']['q_measured']
     result=SnapshotStore.recover(project,root)
@@ -247,9 +245,8 @@ def test_sealed_raw_capture_can_be_recovered_after_its_session_owner_closed(tmp_
 
 # Capture request queue
 
-@pytest.mark.parametrize('kind',['scene_prepare','real_sim'])
-def test_two_capture_clicks_are_observed_before_the_first_save_finishes(tmp_path,kind,monkeypatch):
-    with capture_evidence_batch_active_session(tmp_path,kind)as(session,events,_):
+def test_two_capture_clicks_are_observed_before_the_first_save_finishes(tmp_path,monkeypatch):
+    with active_session(tmp_path)as(session,events,_):
         original=session.writer.submit;held=[]
         def slow_save(*args,**kwargs):
             future=Future();held.append(future);return future
@@ -272,7 +269,7 @@ def test_moving_observation_can_be_archived_but_is_never_calibration_eligible(tm
     import numpy as np
     from robot_learning_workbench.robot.capture import snapshot_state
     from real2sim_builder.capture import load_session
-    with capture_evidence_batch_active_session(tmp_path,'scene_prepare')as(session,events,pending):
+    with active_session(tmp_path)as(session,events,pending):
         session.control.stop();follower=session.devices['follower'];measured,interval=follower.read();t=interval['end']['monotonic_ns']
         history=[dict(timestamp_ns=t-30_000_000,q_measured=list(measured.values()),raw=dict(follower.last_raw),feedback_interval=interval),
                  dict(timestamp_ns=t,q_measured=list(measured.values()),raw=dict(follower.last_raw),feedback_interval=interval)]
@@ -288,9 +285,8 @@ def test_moving_observation_can_be_archived_but_is_never_calibration_eligible(tm
         measured=json.loads((Path(archived['staging'])/'state.json').read_text())
         assert measured['real_stability']['stable']is False
 
-@pytest.mark.parametrize('kind',['scene_prepare','real_sim'])
-def test_capture_queue_is_bounded_and_full_is_explicit_without_stopping_teleop(tmp_path,kind,monkeypatch):
-    with capture_evidence_batch_active_session(tmp_path,kind)as(session,events,_):
+def test_capture_queue_is_bounded_and_full_is_explicit_without_stopping_teleop(tmp_path,monkeypatch):
+    with active_session(tmp_path)as(session,events,_):
         time.sleep(.06);held=[];original=session.writer.submit
         def slow(*args,**kwargs):
             future=Future();held.append(future);return future
@@ -313,7 +309,7 @@ def test_capture_queue_is_bounded_and_full_is_explicit_without_stopping_teleop(t
 def test_request_uses_the_recorded_instant_and_never_a_later_frame(tmp_path,monkeypatch):
     from robot_learning_workbench.robot.capture import freeze_capture
     import numpy as np
-    with capture_evidence_batch_active_session(tmp_path,'scene_prepare')as(session,events,_):
+    with active_session(tmp_path)as(session,events,_):
         session.control.stop();follower=session.devices['follower'];measured,interval=follower.read();t=interval['end']['monotonic_ns']
         session.history.clear()
         session.history.extend(dict(timestamp_ns=t-offset,q_measured=list(measured.values()),raw=dict(follower.last_raw),feedback_interval=interval)for offset in(30_000_000,0))
@@ -337,7 +333,7 @@ def test_scene_prepare_saves_camera_frames_covered_by_measured_stability(tmp_pat
     from real2sim_builder.capture import load_session
     from robot_learning_workbench.robot.capture import freeze_capture
 
-    with capture_evidence_batch_active_session(tmp_path,'scene_prepare') as (session,_,_):
+    with active_session(tmp_path) as (session,_,_):
         session.control.stop()
         follower=session.devices['follower']
         follower.read()
@@ -413,9 +409,8 @@ def test_request_timestamp_and_nonterminal_receipt_travel_through_actual_r03(tmp
     for bad in[{'requested_ns':True},{'requested_ns':-1},{'policy':'made_up'}]:
         with pytest.raises(Exception):_command(dict(command_id='bad',kind='session_snapshot',payload=bad))
 
-@pytest.mark.parametrize('kind',['scene_prepare','real_sim'])
-def test_actual_freshness_failure_during_queued_capture_stays_stopped(tmp_path,kind,monkeypatch):
-    with capture_evidence_batch_active_session(tmp_path,kind)as(session,events,pending):
+def test_actual_freshness_failure_during_queued_capture_stays_stopped(tmp_path,monkeypatch):
+    with active_session(tmp_path)as(session,events,pending):
         held=Future();command=dict(kind='session_snapshot',command_id='slow',payload={})
         job=queued_writer(session,held,'finish',pending,command)
         try:
@@ -428,13 +423,13 @@ def test_actual_freshness_failure_during_queued_capture_stays_stopped(tmp_path,k
             while control.active:
                 assert time.monotonic()<deadline
                 time.sleep(.01)
-            (session.record_control if kind=='scene_prepare'else session.collect_control)()
+            (session.record_control)()
             assert session.state=='OBSERVING'
             assert 'Stale feedback'in control.last_attempt['error']
             assert control.last_attempt['timing_ms']['feedback_age']>100
         finally:
             held.set_exception(OSError('Capture test failed after safety stop'))
-            (session.poll_capture if kind=='scene_prepare'else session.poll_save)()
+            (session.poll_capture)()
         assert not control.active and session.state=='OBSERVING'
         assert session.capture_queue.failed[job['id']]['pending']is pending
 
@@ -442,7 +437,7 @@ def test_unbound_registration_keeps_each_camera_aligned_q_for_moving_capture(tmp
     import numpy as np
     from robot_learning_workbench.robot.capture import snapshot_state
     from real2sim_builder.capture import load_session
-    with capture_evidence_batch_active_session(tmp_path,'scene_prepare')as(session,events,_):
+    with active_session(tmp_path)as(session,events,_):
         session.control.stop();f=session.devices['follower'];_,interval=f.read();t=interval['end']['monotonic_ns'];history=[]
         for offset,delta in[(80_000_000,0),(0,20)]:
             raw=dict(f.last_raw);raw['shoulder_pan']+=delta
@@ -457,63 +452,18 @@ def test_unbound_registration_keeps_each_camera_aligned_q_for_moving_capture(tmp
         assert expected!=samples[0]['q_measured']
         assert all(row['q_measured']==expected and row['eligible']is False for row in session.project.evidence['images'])
 
-def test_writer_submission_failure_after_sim_result_releases_queue_and_keeps_raw(tmp_path,monkeypatch):
-    from pathlib import Path
-    with capture_evidence_batch_active_session(tmp_path,'real_sim')as(session,events,pending):
+def test_writer_submission_failure_releases_queue_and_keeps_raw(tmp_path,monkeypatch):
+    with active_session(tmp_path) as (session,events,pending):
         job=queued_writer(session,None,'finish',pending,dict(kind='session_snapshot',command_id='submitted',payload={}))
-        job['phase']='SIM_PAIR';session.capture_queue.rendering=job['id']
+        job['phase']='RAW_SAVED'
         def refused(*a,**k):raise OSError('Writer refused a postprocess job')
         monkeypatch.setattr(session.writer,'submit',refused)
-        session.capture_queue.rendered({'id':job['id']})
-        assert not session.capture_queue.jobs and session.capture_queue.rendering is None
+        session.poll_capture()
+        assert not session.capture_queue.jobs
         assert session.capture_queue.failed[job['id']]['pending']is pending
         assert Path(pending['staging'],'COMPLETE').is_file()
         assert session.teleoperation.active
 
-
-# Capture save continuity
-
-class NoRender:
-    """The save-result handler does not need to render or touch a GPU."""
-    def close(self):pass
-
-@contextmanager
-def active_session(tmp_path,kind):
-    path,project,spec=session_recipe(tmp_path)
-    spec['inputs']['source_robot_model']=str(OLD)
-    path.write_text(yaml.safe_dump(spec))
-    plan=prepare_recipe(read_recipe(path));plan.output_path.mkdir()
-    devices,cameras,bounds=construct(plan);events=[]
-    session=(HardwareSession(plan,devices,cameras,bounds,events=events.append)
-             if kind=='scene_prepare'else RealSimSession(plan,devices,cameras,events=events.append))
-    # Connect the explicit memory devices only. RealSimSession.connect would
-    # spawn a renderer; that separate boundary is intentionally not exercised.
-    for device in devices.values():device.connect()
-    session.state='OBSERVING'
-    if kind=='real_sim':session.renderer=NoRender()
-    try:
-        # Seal an actual measured-observation-format capture before activation;
-        # all observations are synthetic, the SnapshotStore/Reader are real.
-        follower=devices['follower'];measured,interval=follower.read();t=interval['end']['monotonic_ns']
-        history=[dict(timestamp_ns=t-(6-i)*100_000_000,q_measured=list(measured.values()),raw=dict(follower.last_raw),feedback_interval=interval)for i in range(7)]
-        packets={n:dict(read_start={'monotonic_ns':t-2_000_000},read_end={'monotonic_ns':t-1_000_000},sequence=1)for n in('side','wrist')}
-        state=snapshot_state(follower,history,packets,dict(stable=True,window_start_ns=t-600_000_000,window_end_ns=t))
-        pending=session.store.prepare('sealed_observation',state,{n:np.full((480,640,3),37,np.uint8)for n in('real_side','real_wrist')},now_ns=t)
-        if kind=='scene_prepare':
-            from robot_learning_workbench.robot.telemetry import Recorder
-            session.recorder=Recorder(plan,follower)
-        for camera in session.cameras.values():
-            camera.start()
-        deadline = time.monotonic() + 2
-        while any(camera.nearest() is None for camera in session.cameras.values()):
-            assert time.monotonic() < deadline
-            time.sleep(.002)
-        session.dispatch([dict(kind='session_heartbeat', command_id='heartbeat', payload={'timestamp_ns': time.monotonic_ns()})])
-        session.control.start('explicit_start');session.state='TELEOP_ACTIVE'
-        yield session,events,pending
-    finally:
-        # The completed fault Future has already been consumed by the test.
-        session.close()
 
 def queued_writer(session,future,phase,pending,command):
     job=dict(id=pending['id'],command=command,phase='QUEUED'if phase=='prepare'else'REGISTERING',
@@ -522,21 +472,20 @@ def queued_writer(session,future,phase,pending,command):
     session.capture_queue.jobs[job['id']]=job
     return job
 
-def complete_writer(session,kind,future,phase,pending,command):
+def complete_writer(session,future,phase,pending,command):
     """Deliver a real Future through the shared production save-result queue."""
     job=queued_writer(session,future,phase,pending,command)
-    (session.poll_capture if kind=='scene_prepare'else session.poll_save)()
+    (session.poll_capture)()
     return job
 
-@pytest.mark.parametrize('kind',['scene_prepare','real_sim'])
 @pytest.mark.parametrize('phase',['prepare','finish'])
-def test_capture_io_failure_retains_connection_and_existing_teleop_authorization(tmp_path,kind,phase):
-    with active_session(tmp_path,kind)as(session,events,pending):
+def test_capture_io_failure_retains_connection_and_existing_teleop_authorization(tmp_path,phase):
+    with active_session(tmp_path)as(session,events,pending):
         sealed=Path(pending['staging']);before={str(p.relative_to(sealed)):p.read_bytes()for p in sealed.rglob('*')if p.is_file()}
         activation=session.teleoperation.last_activation.copy();sequence=session.teleoperation.sequence
         future=Future();future.set_exception(OSError('injected capture disk/import error'))
         command=dict(kind='session_snapshot',command_id='save_failed',payload={})
-        complete_writer(session,kind,future,phase,pending,command)
+        complete_writer(session,future,phase,pending,command)
 
         assert session.teleoperation.active,'A Capture disk error unexpectedly stopped the already-authorized Teleop loop'
         assert not session.terminal and all(d.bus.is_connected for d in session.devices.values())
@@ -552,20 +501,18 @@ def test_capture_io_failure_retains_connection_and_existing_teleop_authorization
             time.sleep(.005)
             assert time.monotonic()<deadline
 
-@pytest.mark.parametrize('kind',['scene_prepare','real_sim'])
-def test_capture_device_fault_still_revokes_motion_authorization(tmp_path,kind):
-    with active_session(tmp_path,kind)as(session,events,pending):
+def test_capture_device_fault_still_revokes_motion_authorization(tmp_path):
+    with active_session(tmp_path)as(session,events,pending):
         future=Future();future.set_exception(DeviceError('device_identity','model/feedback identity invalid',effect='not_applied'))
         command=dict(kind='session_snapshot',command_id='device_failed',payload={})
-        complete_writer(session,kind,future,'finish',pending,command)
+        complete_writer(session,future,'finish',pending,command)
         assert not session.teleoperation.active
         assert session.state=='OBSERVING'
         assert session.capture_queue.failed[pending['id']]['pending']is pending
         assert Path(pending['staging']).is_dir()
 
-@pytest.mark.parametrize('kind',['scene_prepare','real_sim'])
-def test_stop_precedence_is_preserved_while_a_capture_write_is_pending(tmp_path,kind):
-    with active_session(tmp_path,kind)as(session,events,pending):
+def test_stop_precedence_is_preserved_while_a_capture_write_is_pending(tmp_path):
+    with active_session(tmp_path)as(session,events,pending):
         queued=dict(kind='session_snapshot',command_id='capture_after_stop',payload={})
         stopped=dict(kind='teleop_stop',command_id='explicit_stop',payload={})
         session.dispatch([queued,stopped])
@@ -573,14 +520,13 @@ def test_stop_precedence_is_preserved_while_a_capture_write_is_pending(tmp_path,
         assert any(e['kind']=='command_ack'and e['payload'].get('command_id')=='capture_after_stop'and e['payload']['status']=='rejected'for e in events)
         assert Path(pending['staging']).is_dir()
 
-@pytest.mark.parametrize('kind',['scene_prepare','real_sim'])
-def test_pending_capture_writer_keeps_the_existing_control_owner_progressing(tmp_path,kind):
-    with active_session(tmp_path,kind)as(session,events,pending):
+def test_pending_capture_writer_keeps_the_existing_control_owner_progressing(tmp_path):
+    with active_session(tmp_path)as(session,events,pending):
         future=Future()
         command=dict(kind='session_snapshot',command_id='slow_capture',payload={})
         job=queued_writer(session,future,'finish',pending,command)
-        poll=session.poll_capture if kind=='scene_prepare'else session.poll_save
-        drain=session.record_control if kind=='scene_prepare'else session.collect_control
+        poll=session.poll_capture
+        drain=session.record_control
         sequence=session.teleoperation.sequence;activation=session.teleoperation.last_activation.copy()
         try:
             # A writer that remains pending for many control cycles must not
@@ -602,7 +548,7 @@ def test_pending_capture_writer_keeps_the_existing_control_owner_progressing(tmp
 def test_unpaired_capture_publication_keeps_the_sealed_manifest_bytes(tmp_path):
     from pathlib import Path
     from real2sim_builder.capture import load_session
-    with active_session(tmp_path,'scene_prepare')as(session,events,pending):
+    with active_session(tmp_path)as(session,events,pending):
         before=(Path(pending['staging'])/'capture_manifest.yaml').read_bytes()
         result=session.store.finish(pending)
         assert (Path(result['path'])/'capture_manifest.yaml').read_bytes()==before
@@ -622,9 +568,8 @@ def cpu_workload(marker):
     sleep(160_000)
     return os.getpid()
 
-@pytest.mark.parametrize('kind',['scene_prepare','real_sim'])
-def test_capture_cpu_work_cannot_expire_fresh_control_feedback(tmp_path,kind):
-    with capture_evidence_batch_active_session(tmp_path,kind)as(session,events,pending):
+def test_capture_cpu_work_cannot_expire_fresh_control_feedback(tmp_path):
+    with active_session(tmp_path)as(session,events,pending):
         # Release the running memory serial owner before the one-cycle probe;
         # there is never concurrent SDK access. Starting this new controller is
         # explicit test authorization, never production automatic reactivation.
@@ -660,12 +605,10 @@ def test_capture_cpu_work_cannot_expire_fresh_control_feedback(tmp_path,kind):
             control.stop()
             if future is not None:future.result(timeout=10)
 
-@pytest.mark.parametrize('kind',['scene_prepare','real_sim'])
-def test_two_actual_capture_transactions_keep_authorized_control_and_join_writer(tmp_path,kind,monkeypatch):
+def test_two_actual_capture_transactions_keep_authorized_control_and_join_writer(tmp_path,monkeypatch):
     """Real writer/Reader/Project, memory serial/cameras; only render is synthetic."""
     import yaml
-    from test_runner_protocol import session_recipe
-    from test_calibration_contract import OLD
+    from authoring_fixture import OLD
     from robot_learning_workbench.recipe import prepare_recipe,read_recipe
     from robot_learning_workbench.robot.session_devices import construct
     from robot_learning_workbench.robot.session import HardwareSession
@@ -673,33 +616,14 @@ def test_two_actual_capture_transactions_keep_authorized_control_and_join_writer
     from real2sim_builder.project import Project
     from real2sim_builder.capture import load_session
 
-    class FrozenRender:
-        def __init__(self,*_):
-            self.last_live={'applied_sim_joint_rad':[0.]*6,'sim_target_joint_rad':[0.]*6,'sim_joint_delta_rad':[0.]*6,
-                'physics_steps':0,'simulation_time_s':0.,'state_application':'native_measured_joint_state',
-                'render_ms':0.,'sim_timestamp':{'monotonic_ns':time.monotonic_ns()}}
-            self.capture_id=None;self.closed=False
-        def observe(self,q):pass
-        def capture(self,pending):self.capture_id=pending['id'];self.q=pending['sample']['q_measured']
-        def poll(self):
-            if self.capture_id is None:return None
-            identifier=self.capture_id;self.capture_id=None
-            return dict(id=identifier,images={n:np.full((480,640,3),90,np.uint8)for n in('side','wrist')},
-                measured_q_rad=self.q,applied_sim_joint_rad=self.q,scene_identity={'manifest_sha256':'a'*64},
-                engine='synthetic',sim_timestamp={'monotonic_ns':time.monotonic_ns()},sim_cameras={},joint_mapping={})
-        def release_capture(self,_):return []
-        def close(self):self.closed=True
-
-    monkeypatch.setattr('robot_learning_workbench.robot.real_sim.RenderProcess',FrozenRender)
     path,project,spec=session_recipe(tmp_path);spec['inputs']['source_robot_model']=str(OLD);path.write_text(yaml.safe_dump(spec))
     plan=prepare_recipe(read_recipe(path));plan.output_path.mkdir();devices,cameras,bounds=construct(plan);events=[]
-    session=(HardwareSession(plan,devices,cameras,bounds,events=events.append)if kind=='scene_prepare'
-             else RealSimSession(plan,devices,cameras,events=events.append))
+    session=HardwareSession(plan,devices,cameras,bounds,events=events.append)
     writer_pid=None
     def cycle():
         session.dispatch([dict(kind='session_heartbeat',command_id='heartbeat',payload={'timestamp_ns':time.monotonic_ns()})])
         session.observe()
-        if kind=='scene_prepare':session.poll_capture()
+        session.poll_capture()
         time.sleep(1/30)
     try:
         session.connect();writer_pid=session.writer.submit(os.getpid).result(timeout=10)
@@ -719,7 +643,7 @@ def test_two_actual_capture_transactions_keep_authorized_control_and_join_writer
             assert session.teleoperation.last_activation==activation
             result=session.snapshots[index];manifest,rows,_=load_session(result['path'])
             assert rows[0]['q_measured']==result['q_measured']
-            assert result['paired']==(kind=='real_sim')
+            assert result['paired'] is False
             assert manifest['device_source']=='memory'
         evidence=Project(project.root).evidence
         assert len(evidence['capture_sessions'])==2 and len(evidence['images'])==4
@@ -737,7 +661,7 @@ def test_alignment_uses_signed_radians_and_holds_gripper():
 
 def test_genuine_feedback_deadline_still_stops_and_records_the_failing_cycle(tmp_path):
     from robot_learning_workbench.robot.devices import DeviceError
-    with capture_evidence_batch_active_session(tmp_path,'real_sim')as(session,events,pending):
+    with active_session(tmp_path)as(session,events,pending):
         session.control.stop();leader=session.devices['leader'];follower=session.devices['follower']
         control=Teleoperation(leader,follower,model_bounds={n:e['limits']for n,e in follower.profile['joints'].items()},session_id='deadline_probe')
         control.heartbeat(time.monotonic_ns())
@@ -763,15 +687,14 @@ def fail_import_in_save_child(pending):
     try:return save_snapshot('finish',pending)
     finally:capture.import_snapshots=original
 
-@pytest.mark.parametrize('kind',['scene_prepare','real_sim'])
-def test_save_child_failure_reports_renamed_capture_and_preserves_explicit_retry(tmp_path,kind):
+def test_save_child_failure_reports_renamed_capture_and_preserves_explicit_retry(tmp_path):
     from real2sim_builder.capture import load_session
-    with capture_evidence_batch_active_session(tmp_path,kind)as(session,events,pending):
+    with active_session(tmp_path)as(session,events,pending):
         original=(Path(pending['staging'])/'capture_manifest.yaml').read_bytes()
         future=session.writer.submit(fail_import_in_save_child,pending)
         with pytest.raises(OSError,match='after rename'):future.result(timeout=10)
         command=dict(kind='session_snapshot',command_id='failed_save',payload={})
-        complete_writer(session,kind,future,'finish',pending,command)
+        complete_writer(session,future,'finish',pending,command)
         assert session.teleoperation.active
         recovered=session.capture_queue.failed[pending['id']]['pending']
         assert recovered and recovered.get('path'),'Renamed capture path was lost across the process boundary'
@@ -779,15 +702,14 @@ def test_save_child_failure_reports_renamed_capture_and_preserves_explicit_retry
         assert not Path(recovered['staging']).exists() and sealed.is_dir()
         assert(sealed/'capture_manifest.yaml').read_bytes()==original
         assert load_session(sealed)[1][0]['q_measured']==pending['sample']['q_measured']
-        if kind=='scene_prepare':
-            session.dispatch([dict(kind='session_import',command_id='explicit_retry',payload={'snapshot_id':pending['id']})])
-            deadline=time.monotonic()+10
-            while session.capture_queue.jobs:
-                session.dispatch([dict(kind='session_heartbeat',command_id='heartbeat',payload={'timestamp_ns':time.monotonic_ns()})])
-                session.poll_capture();session.record_control();time.sleep(.02)
-                assert time.monotonic()<deadline
-            assert not session.capture_queue.jobs and session.snapshots[-1]['path']==str(sealed)
-            assert session.teleoperation.active
+        session.dispatch([dict(kind='session_import',command_id='explicit_retry',payload={'snapshot_id':pending['id']})])
+        deadline=time.monotonic()+10
+        while session.capture_queue.jobs:
+            session.dispatch([dict(kind='session_heartbeat',command_id='heartbeat',payload={'timestamp_ns':time.monotonic_ns()})])
+            session.poll_capture();session.record_control();time.sleep(.02)
+            assert time.monotonic()<deadline
+        assert not session.capture_queue.jobs and session.snapshots[-1]['path']==str(sealed)
+        assert session.teleoperation.active
 
 
 # Real sim observation
@@ -809,8 +731,8 @@ def test_memory_observer_does_not_claim_the_real_follower_serial_port(tmp_path):
 # Reconstruction pair integration
 
 def test_scene_free_pair_is_discoverable_and_candidate_reuses_captured_robot(tmp_path):
-    from test_device_lifecycle import robot_lifecycle_make as make
-    from test_calibration_contract import CURRENT
+    from authoring_fixture import robot_lifecycle_make as make
+    from authoring_fixture import CURRENT
     from real2sim_builder.project import Project,Candidate
     from real2sim_builder.files import sha
     from real2sim_builder.observations import input_images
@@ -884,7 +806,6 @@ def test_scene_observation_accepts_two_clicks_and_updates_preview_while_writer_s
                 read_start={'monotonic_ns':end-1_000_000,'unix_ns':time.time_ns()},
                 read_end={'monotonic_ns':end,'unix_ns':time.time_ns()})
     cameras={n:Camera()for n in('side','wrist')}
-    monkeypatch.setattr(recipe,'verify_prepared_inputs',lambda *_:None)
     monkeypatch.setattr(scene_observation,'construct',lambda *_:({},cameras))
     monkeypatch.setattr(snapshots,'snapshot_writer',lambda **_:Writer())
     events=[];preview=[];clicks=0;begin=time.monotonic()
@@ -927,7 +848,7 @@ def session(clock,monkeypatch):
     s.state='OBSERVING';s.teleoperation=Teleoperation.__new__(Teleoperation);s.teleoperation.active=False;s.snapshots=[];s.terminal=False;s.closing=False
     s.capture_queue = snapshots.CaptureQueue(s)
     s.capture_error='';s.history=deque([{'timestamp_ns':clock-30000000},{'timestamp_ns':clock}])
-    s.stability=SimpleNamespace(assess=lambda:{'stable':True,'window_start_ns':clock-600000000})
+    s.stability=SimpleNamespace(assess=lambda *args:{'stable':True,'window_start_ns':clock-600000000})
     s.packets={n:{'sequence':1,'read_end':{'monotonic_ns':clock-119000000}}for n in('side','wrist')};s.store=SimpleNamespace(last_sequences={})
     monkeypatch.setattr(module.time,'monotonic_ns',lambda:clock)
     return s
@@ -969,6 +890,24 @@ def test_camera_start_wait_is_cancellable_and_only_names_missing_inputs(monkeypa
     assert 8 <= now[0]-start < 8.1
 
 
+@pytest.mark.parametrize("gap_ms,samples,expected", [
+    (100,7,{'observation':True,'calibration':True}),
+    (150,5,{'observation':True,'calibration':False}),
+    (201,5,{'observation':False,'calibration':False}),
+])
+def test_preparation_and_click_share_sampling_policy(gap_ms,samples,expected):
+    monitor = c.Stability()
+    rows = [dict(timestamp_ns=i*gap_ms*1_000_000,q_measured=[0.]*6) for i in range(samples)]
+    for row in rows:
+        monitor.add(row['timestamp_ns'],row['q_measured'])
+    for purpose, ready in expected.items():
+        state = monitor.assess(purpose)
+        assert state==monitor.at_click(rows,purpose)
+        assert state['stable'] is ready and (state['remaining_s']==0) is ready
+        if not ready:
+            assert state['reason']=='motion_or_sampling_gap' and c.stability_reason(state)
+
+
 def test_still_window_countdown_recovers_after_motion_and_calibration_gap():
     stability = c.Stability()
     for index in range(7):
@@ -983,16 +922,18 @@ def test_still_window_countdown_recovers_after_motion_and_calibration_gap():
     for ns in range(850_000_000, 1_350_000_000, 100_000_000):
         stability.add(ns, np.zeros(6))
     gap = stability.assess()
-    assert gap['stable'] and gap['max_gap_ms'] == 150 and gap['remaining_s'] == pytest.approx(.1)
+    assert gap['stable'] and gap['max_gap_ms'] == 150 and gap['remaining_s'] == 0
+    guarded = stability.assess('calibration')
+    assert not guarded['stable'] and guarded['remaining_s'] == pytest.approx(.1)
     stability.add(1_350_000_000, np.zeros(6))
-    stable = stability.assess()
+    stable = stability.assess('calibration')
     assert stable['stable'] and stable['max_gap_ms'] == 100 and stable['remaining_s'] == 0
 
 
 def test_stale_and_unstable_data_remain_ineligible(monkeypatch):
     s=session(1000000000,monkeypatch);s.packets['side']['read_end']['monotonic_ns']=790000000
     assert not s.capture_ready()and '210'in s.capture_error and '200'in s.capture_error
-    s.stability=SimpleNamespace(assess=lambda:{'stable':False,'reason':'warming_up'})
+    s.stability=SimpleNamespace(assess=lambda *args:{'stable':False,'reason':'warming_up'})
     assert not s.capture_ready()and '0.6'in s.capture_error
 
 def test_unstable_gripper_reports_the_measured_degree_limit(monkeypatch):
@@ -1014,7 +955,7 @@ def test_capture_session_persists_observations_at_most_every_250_ms(tmp_path, mo
     from robot_learning_workbench import ipc, run as worker
     from robot_learning_workbench.robot.session import HardwareSession
     from robot_learning_workbench.robot.session_devices import construct
-    from test_calibration_contract import OLD
+    from authoring_fixture import OLD
 
     path, _, spec = session_recipe(tmp_path)
     spec['inputs']['source_robot_model'] = str(OLD)
@@ -1072,7 +1013,7 @@ def test_record_commands_only_reach_paired_worker(tmp_path, monkeypatch, kind):
 def test_persistent_session_connects_once_and_capture_commands_leave_it_observing(tmp_path):
     from robot_learning_workbench.robot.session import HardwareSession
     from robot_learning_workbench.robot.session_devices import construct
-    from test_calibration_contract import OLD
+    from authoring_fixture import OLD
     path,project,spec=session_recipe(tmp_path);spec['inputs']['source_robot_model']=str(OLD)
     import yaml
     path.write_text(yaml.safe_dump(spec));plan=prepare_recipe(read_recipe(path));devices,cameras,bounds=construct(plan)
@@ -1104,7 +1045,7 @@ def test_persistent_session_connects_once_and_capture_commands_leave_it_observin
 def test_session_cancel_in_same_batch_precedes_snapshot_or_motion(tmp_path):
     from robot_learning_workbench.robot.session import HardwareSession
     from robot_learning_workbench.robot.session_devices import construct
-    from test_calibration_contract import OLD
+    from authoring_fixture import OLD
     path,project,spec=session_recipe(tmp_path);spec['inputs']['source_robot_model']=str(OLD)
     import yaml
     path.write_text(yaml.safe_dump(spec));plan=prepare_recipe(read_recipe(path));devices,cameras,bounds=construct(plan)
@@ -1119,7 +1060,7 @@ def test_session_cancel_in_same_batch_precedes_snapshot_or_motion(tmp_path):
 def test_disconnect_drains_one_started_snapshot_after_stopping_devices(tmp_path, registration_started):
     from robot_learning_workbench.robot.session import HardwareSession
     from robot_learning_workbench.robot.session_devices import construct
-    from test_calibration_contract import OLD
+    from authoring_fixture import OLD
     import yaml
     path,project,spec=session_recipe(tmp_path);spec['inputs']['source_robot_model']=str(OLD);path.write_text(yaml.safe_dump(spec))
     plan=prepare_recipe(read_recipe(path));devices,cameras,bounds=construct(plan);events=[];s=HardwareSession(plan,devices,cameras,bounds,events=events.append)
@@ -1150,7 +1091,7 @@ def test_fake_supervised_cycle_records_native_targets_and_next_feedback(tmp_path
     from robot_learning_workbench.robot.session import HardwareSession
     from robot_learning_workbench.robot.session_devices import construct
     from robot_learning_workbench.data.native import load_catalog,read_array
-    from test_calibration_contract import OLD
+    from authoring_fixture import OLD
     import yaml
     path,project,spec=session_recipe(tmp_path);spec['inputs']['source_robot_model']=str(OLD);path.write_text(yaml.safe_dump(spec));plan=prepare_recipe(read_recipe(path))
     devices,cameras,bounds=construct(plan);events=[];s=HardwareSession(plan,devices,cameras,bounds,events=events.append)
@@ -1172,7 +1113,7 @@ def test_fake_supervised_cycle_records_native_targets_and_next_feedback(tmp_path
 def test_disconnect_cleanup_failure_is_not_normal_worker_completion(tmp_path,monkeypatch):
     from robot_learning_workbench.robot.session import HardwareSession
     from robot_learning_workbench.robot.session_devices import construct
-    from test_calibration_contract import OLD
+    from authoring_fixture import OLD
     import yaml
     path,project,spec=session_recipe(tmp_path);spec['inputs']['source_robot_model']=str(OLD);path.write_text(yaml.safe_dump(spec))
     plan=prepare_recipe(read_recipe(path));devices,cameras,bounds=construct(plan);s=HardwareSession(plan,devices,cameras,bounds,events=lambda e:None)
@@ -1222,7 +1163,7 @@ def test_retry_cannot_replace_pending_snapshot_command_during_save(tmp_path):
     from concurrent.futures import Future
     from robot_learning_workbench.robot.session import HardwareSession
     from robot_learning_workbench.robot.session_devices import construct
-    from test_calibration_contract import OLD
+    from authoring_fixture import OLD
     import yaml
     path,project,spec=session_recipe(tmp_path);spec['inputs']['source_robot_model']=str(OLD);path.write_text(yaml.safe_dump(spec))
     plan=prepare_recipe(read_recipe(path));devices,cameras,bounds=construct(plan);events=[];s=HardwareSession(plan,devices,cameras,bounds,events=events.append)
@@ -1234,11 +1175,6 @@ def test_retry_cannot_replace_pending_snapshot_command_during_save(tmp_path):
 
 
 # Session snapshots
-
-def snapshot(root,model):
-    save_session(root,model=model,mapping={'joint_order':list(JOINTS),'description':'controlled mapping fixture'},
-        samples=[{'id':'sample1','timestamp_ns':100,'q_measured':[0.]*6,'command_applied':False}],
-        images=[{n:np.full((480,640,3),17,np.uint8)for n in('side','wrist')}],metadata={'session_identity':'session1'})
 
 def test_scene_free_capture_registers_without_inventing_camera_or_base(tmp_path):
     project=Project.create(tmp_path/'projects','New capture');model=tmp_path/'robot.urdf'
@@ -1274,8 +1210,8 @@ def test_failed_registration_restores_project_and_keeps_owned_measurements(tmp_p
     assert load_session(source)[1][0]['q_measured']==[0.]*6
 
 def test_snapshot_store_repeats_without_reopening_devices_or_duplication(tmp_path):
-    from test_device_lifecycle import robot_lifecycle_make as make
-    from test_calibration_contract import CURRENT
+    from authoring_fixture import robot_lifecycle_make as make
+    from authoring_fixture import CURRENT
     from robot_learning_workbench.robot.snapshots import SnapshotStore
     from robot_learning_workbench.robot.capture import snapshot_state
     f,_,trace=make(tmp_path);f.connect()
@@ -1313,11 +1249,11 @@ def test_snapshot_store_repeats_without_reopening_devices_or_duplication(tmp_pat
 
 @pytest.mark.parametrize('interrupt',[None,'pair-manifest.json','registration'])
 def test_pair_registration_keeps_prior_capture_bytes_and_original_identity(tmp_path,interrupt):
-    from test_device_lifecycle import robot_lifecycle_make as make
-    from test_calibration_contract import CURRENT
+    from authoring_fixture import robot_lifecycle_make as make
+    from authoring_fixture import CURRENT
     from robot_learning_workbench.robot.snapshots import SnapshotStore
     from robot_learning_workbench.robot.capture import snapshot_state
-    from robot_learning_workbench.data.native import file_sha256
+    from robot_learning_workbench.data.io_primitives import file_sha256
     f,_,_=make(tmp_path);f.connect()
     try:
         measured,interval=f.read();t=interval['end']['monotonic_ns'];history=[{'timestamp_ns':t-(6-i)*100_000_000,'q_measured':list(measured.values()),'raw':dict(f.last_raw),'feedback_interval':interval}for i in range(7)]
@@ -1373,7 +1309,7 @@ def test_pair_registration_keeps_prior_capture_bytes_and_original_identity(tmp_p
 
 def test_pair_transport_image_is_shared_and_ipc_paths_are_not_published(tmp_path):
     from robot_learning_workbench.robot.pairs import write_pair
-    from robot_learning_workbench.data.native import atomic_json,file_sha256
+    from robot_learning_workbench.data.io_primitives import atomic_json,file_sha256
     from PIL import Image
     root=tmp_path/'pending';shot=root/'shots/one';shot.mkdir(parents=True);rgb=np.full((480,640,3),90,np.uint8)
     files={};images=[];transport=tmp_path/'renderer';transport.mkdir()
@@ -1386,15 +1322,15 @@ def test_pair_transport_image_is_shared_and_ipc_paths_are_not_published(tmp_path
     assert (shot/'sim_side.png').stat().st_ino==(transport/'side.png').stat().st_ino
     pair=json.loads((shot/'pair.json').read_text());assert 'files'not in pair
 
-def test_snapshot_catalog_reads_healthy_shots_in_shared_dataset_after_deletion(tmp_path):
+def test_snapshot_catalog_reads_healthy_shots_in_shared_dataset_after_deletion(tmp_path,monkeypatch):
     from shutil import copytree, rmtree
     from real2sim_builder.capture import load_snapshots
     from real2sim_builder.files import read, sha, write
     from robot_learning_workbench.robot.capture import snapshot_state
     from robot_learning_workbench.ui.session_operations import saved_snapshots
     from robot_learning_workbench.robot.snapshots import SnapshotStore
-    from test_calibration_contract import CURRENT
-    from test_device_lifecycle import robot_lifecycle_make as make
+    from authoring_fixture import CURRENT
+    from authoring_fixture import robot_lifecycle_make as make
 
     follower,_,_=make(tmp_path)
     project=Project.create(tmp_path/'workspace/scenes','Shared dataset')
@@ -1424,7 +1360,16 @@ def test_snapshot_catalog_reads_healthy_shots_in_shared_dataset_after_deletion(t
         manifest['snapshots'].append(dict(id='second',scene_state_id='layout_b',path='second',
                                            metadata_sha256=sha(second/'metadata.json')))
         write(root/'capture_manifest.yaml',manifest)
-        rows,errors=saved_snapshots(project)
+        model_files = {root/path for path in manifest['files']}
+        assert model_files
+        with monkeypatch.context() as patch:
+            from real2sim_builder import capture
+            def header_only(path):
+                assert path not in model_files
+                return sha(path)
+            patch.setattr(capture,'sha',header_only)
+            patch.setattr(capture,'validate_model_files',lambda *args:pytest.fail('catalog opened a model'))
+            rows,errors=saved_snapshots(project)
         assert not errors and {item['id'] for item in rows}=={row['id'],'second'}
         rmtree(second)
         rows,errors=saved_snapshots(project)
@@ -1530,7 +1475,7 @@ signal.pause()
         worker.process.wait(timeout=5)
         worker.log.close()
 
-def test_native_physics_worker_can_start_with_an_optional_pose_profile(tmp_path, monkeypatch):
+def test_native_physics_worker_rejects_pose_correction(tmp_path, monkeypatch):
     from robot_learning_workbench.robot import render_worker, scene_render
 
     identity = {'revision': 'test'}
@@ -1545,12 +1490,9 @@ def test_native_physics_worker_can_start_with_an_optional_pose_profile(tmp_path,
     monkeypatch.setattr(scene_render, 'create_renderer',
                         lambda *_: nullcontext(SimpleNamespace(control_dt_s=1 / 30)))
 
-    render_worker.run(tmp_path)
-
-    ready = json.loads((tmp_path / 'ready.json').read_text())
-    assert ready['physics_enabled']
-    assert ready['joint_correction']['available'] is False
-    assert not (tmp_path / 'error.json').exists()
+    with pytest.raises(ValueError, match='Native Pose'):
+        render_worker.run(tmp_path)
+    assert not (tmp_path / 'ready.json').exists()
 
 def _stall_writer_initializer(started):
     Path(started).write_text(str(os.getpid()))
@@ -1576,7 +1518,7 @@ def test_startup_timeout_reaps_a_real_spawned_writer(tmp_path, monkeypatch):
         pid = started.read_text()
         _wait_until(lambda: not Path('/proc', pid).exists())
 
-@pytest.mark.parametrize('kind', ['scene_prepare', 'real_sim', 'scene_observation'])
+@pytest.mark.parametrize('kind', ['scene_prepare', 'scene_observation'])
 def test_startup_timeout_aborts_save_owner_without_draining(tmp_path, monkeypatch, kind):
     from robot_learning_workbench import recipe
     from robot_learning_workbench.robot import real_sim, scene_observation, session
@@ -1614,18 +1556,16 @@ def test_startup_timeout_aborts_save_owner_without_draining(tmp_path, monkeypatc
     events = lambda _: None
 
     if kind == 'scene_observation':
-        monkeypatch.setattr(recipe, 'verify_prepared_inputs', lambda *_: None)
         monkeypatch.setattr(scene_observation, 'construct', lambda *_: (devices, {}))
         monkeypatch.setattr(snapshots, 'snapshot_writer', lambda **_: Writer())
         with pytest.raises(TimeoutError):
             scene_observation.run(plan, events=events, commands=lambda: ())
         assert (plan.output_path / 'session-report.json').is_file()
     else:
-        module = session if kind == 'scene_prepare' else real_sim
+        module = session
         monkeypatch.setattr(module, 'snapshot_writer', lambda _: Writer())
         monkeypatch.setattr(module, 'SnapshotStore', lambda *_, **__: None)
-        owner = (session.HardwareSession(plan, devices, {}, {}, events=events) if kind == 'scene_prepare'
-                 else real_sim.RealSimSession(plan, devices, {}, events=events))
+        owner = session.HardwareSession(plan, devices, {}, {}, events=events)
         with pytest.raises(TimeoutError):
             owner.connect()
         assert owner.terminal
@@ -1659,7 +1599,6 @@ def test_observation_loop_checks_commands_and_heartbeat_before_sampling(monkeypa
     assert actions == ['poll', 'first', 'sample', 'capture', 'cancel']
 
 # Names used by fixtures imported from the original sections.
-capture_evidence_batch_active_session = active_session
 
 
 @pytest.mark.parametrize("paired", [False, True])
@@ -1686,7 +1625,8 @@ def test_shutdown_stops_locally_before_broken_event_channel(paired):
         session.close()
     session.close()
     assert trace[:2] == ["signal", "stop"]
-    assert "writer" in trace and "queue" in trace and session.state == "FAILED"
+    assert ("writer" in trace and "queue" in trace) == (not paired)
+    assert session.state == "FAILED"
     assert ("renderer" in trace) == paired
 
 
@@ -1706,7 +1646,7 @@ def test_session_report_refuses_replaced_directory(tmp_path):
 def test_unrecorded_session_has_no_dataset_queue(tmp_path, monkeypatch, purpose):
     import yaml
     from robot_learning_workbench.robot import session, session_devices
-    from test_calibration_contract import OLD
+    from authoring_fixture import OLD
 
     path, _, spec = session_recipe(tmp_path)
     spec['inputs']['source_robot_model'] = str(OLD)

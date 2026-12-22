@@ -3,8 +3,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import os,time,json
 import numpy as np
-from PIL import Image
-from ..data.native import atomic_json,file_sha256,encoded
+from ..data.io_primitives import atomic_json,encoded
 
 
 def write_preview(path,value):
@@ -42,32 +41,29 @@ class RenderProcess:
     def __init__(self,plan,mapping):
         import subprocess,sys
         self.startup_times_ns={'parent_started':time.monotonic_ns()}
-        self.engine=plan.engine;self.capture_id=None;self.last_live=None;self.last_request=0;self.number=0;self.ready=None
+        self.engine=plan.engine;self.last_live=None;self.last_request=0;self.number=0;self.ready=None
         # Prepare/connect already verified the plan. The child loads SceneView
         # before declaring ready; the control owner need not build a second view.
         scene=Path(plan.resolved_inputs['scene']['path']);settings=Path(plan.resolved_inputs['engine_config']['path'])
-        expected_settings=plan.resolved_inputs['engine_config']['files'][settings.name]
-        if file_sha256(settings)!=expected_settings:raise ValueError('Prepared engine settings changed before render startup')
-        identity=dict(scene=dict(plan.scene_identity),settings_sha256=expected_settings,mapping_sha256=mapping['sha256'],engine=plan.engine)
+        from ..data.io_primitives import plain
+        pose=plain(plan.input_documents['engine_config'])
+        for key in ('package_root','scene_identity','render_type','simulation_mode'):
+            pose.pop(key,None)
+        identity=dict(scene=plain(plan.scene_identity),settings=pose,mapping=mapping,engine=plan.engine)
         config = dict(scene=str(scene),settings=str(settings),mapping=mapping,identity=identity,engine=plan.engine,
                       explicit='calibration_configuration' in plan.resolved_inputs)
-        mode = plan.effective_settings['execution'].get('sync_mode')
-        if mode:
-            profile = plan.resolved_inputs['effective_calibration']
-            path = Path(profile['path'])
-            config['effective_sync'] = dict(mode=mode,path=str(path),digest=profile['files'][path.name])
         self.correction_enabled = 'device_effective_calibration' in plan.resolved_inputs and (
             plan.effective_settings['execution'].get('device_effective_enabled', True))
         if row := plan.resolved_inputs.get('device_effective_calibration'):
             path = Path(row['path'])
-            config['device_sync'] = dict(path=str(path), digest=row['files'][path.name],
+            config['device_sync'] = dict(path=str(path),
                                          enabled=self.correction_enabled)
         env = None
         if self.engine == 'isaac':
             from real2sim_builder.cameras import isaac_usd_environment
             env = isaac_usd_environment()
         # Observation-only sessions have no published output directory. Keep
-        # IPC private until both the child and the frozen Pair writer finish.
+        # IPC private until the render child exits.
         self._storage = TemporaryDirectory(prefix='workbench-render-')
         self.root = Path(self._storage.name)
         try:
@@ -103,19 +99,8 @@ class RenderProcess:
         self.correction_enabled = enabled
         self.last_request = 0
 
-    def capture(self,pending):
-        if self.capture_id is not None:raise ValueError('One Pair render at a time')
-        self.capture_id=pending['id'];atomic_json(self.root/'capture.json',{'id':self.capture_id,'q':pending['sample']['q_measured'],'requested_ns':time.monotonic_ns(),
-            'correction_enabled':pending.get('correction_enabled',getattr(self,'correction_enabled',False))})
-
-    def prioritize_capture(self,pending):
-        path=self.root/'capture-priority'
-        if pending:
-            if not path.exists():path.touch()
-        else:path.unlink(missing_ok=True)
-
-    def _read(self,name,*,previous_id=None,decode=True):
-        read_started=time.monotonic_ns();sha_duration=0;path=self.root/name
+    def _read(self,name,*,previous_id=None):
+        read_started=time.monotonic_ns();path=self.root/name
         if not path.is_file():return None
         before=path.read_bytes();result=json.loads(before);images={}
         if result['id']==previous_id:return None
@@ -123,30 +108,24 @@ class RenderProcess:
             image=Path(row['path'])
             if not image.resolve().is_relative_to(self.root.resolve()):raise ValueError('Render result escaped owned storage')
             try:
-                if name == 'live-result.json' and row.get('transport') == 'rgb_ppm_v1':
-                    resolution = row.get('resolution')
-                    generation = result.get('generation')
-                    if (type(generation) is not int or generation < 1 or not isinstance(resolution, list)
-                            or len(resolution) != 2 or any(type(size) is not int or size < 1 for size in resolution)):
-                        return None
-                    width, height = resolution
-                    header = _live_rgb_header(camera, generation, width, height)
-                    raw = image.read_bytes()
-                    if not raw.startswith(header) or len(raw) != len(header) + width * height * 3:
-                        return None
-                    if decode:
-                        images[camera] = np.frombuffer(raw, dtype=np.uint8, offset=len(header)).reshape(height, width, 3)
-                else:
-                    begin=time.monotonic_ns();actual_sha=file_sha256(image);sha_duration+=time.monotonic_ns()-begin
-                    if actual_sha!=row['sha256']:return None
-                    if decode:
-                        with Image.open(image) as png:
-                            images[camera]=np.asarray(png.convert('RGB'))
+                if row.get('transport') != 'rgb_ppm_v1':
+                    return None
+                resolution = row.get('resolution')
+                generation = result.get('generation')
+                if (type(generation) is not int or generation < 1 or not isinstance(resolution, list)
+                        or len(resolution) != 2 or any(type(size) is not int or size < 1 for size in resolution)):
+                    return None
+                width, height = resolution
+                header = _live_rgb_header(camera, generation, width, height)
+                raw = image.read_bytes()
+                if not raw.startswith(header) or len(raw) != len(header) + width * height * 3:
+                    return None
+                images[camera] = np.frombuffer(raw, dtype=np.uint8, offset=len(header)).reshape(height, width, 3)
             except(FileNotFoundError,OSError):return None
         if path.read_bytes()!=before:return None
         # Missing historical worker timestamps stay missing; never invent them.
         verified=time.monotonic_ns();timing=dict(result.get('render_transport_times_ns',{}))
-        timing.update(parent_read_started=read_started,parent_verified=verified,parent_sha_duration=sha_duration)
+        timing.update(parent_read_started=read_started,parent_verified=verified)
         return {**result,'images':images,'result_latency_ms':(verified-result['requested_ns'])/1e6,
             'render_transport_times_ns':timing}
 
@@ -161,24 +140,6 @@ class RenderProcess:
             from ..data import video
             if video._preview_sink is not None:
                 for n,image in live['images'].items():video._preview_sink('sim_'+n,image,live['generation'],live['sim_timestamp']['monotonic_ns']/1e9,0)
-        # Frozen PNGs are decoded by the save process, not the interpreter that
-        # also schedules serial control. Live preview decoding stays unchanged.
-        result=self._read('capture-result.json',decode=False)if self.capture_id is not None else None
-        if result is not None and result['id']==self.capture_id:self.capture_id=None;return result
-
-    def release_capture(self,identifier):
-        # Scratch cleanup cannot turn an already published observation into failure.
-        import shutil
-        from real2sim_builder.scene import identifier as validate_id
-        validate_id(identifier);warnings=[]
-        try:shutil.rmtree(self.root/'captures'/identifier)
-        except FileNotFoundError:pass
-        except OSError as error:warnings.append(str(error))
-        try:
-            path=self.root/'capture-result.json'
-            if path.is_file()and json.loads(path.read_text()).get('id')==identifier:path.unlink()
-        except (OSError,ValueError)as error:warnings.append(str(error))
-        return warnings
 
     def close(self):
         from contextlib import suppress

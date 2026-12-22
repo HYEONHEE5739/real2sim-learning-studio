@@ -3,7 +3,7 @@ from pathlib import Path
 
 import numpy as np
 
-from robot_learning_workbench.data.native import file_sha256, read_json
+from robot_learning_workbench.data.native import read_json
 from robot_learning_workbench.robot.calibration import JOINTS
 
 from ..output_paths import new_output as validated_output
@@ -49,15 +49,19 @@ def read_plan(path, rig):
     return plan
 
 
-def read_telemetry(path, plan_path, plan):
+def excitation(plan):
+    return {key: plan[key] for key in ('identity', 'axis', 'shape', 'amplitude_rad', 'neutral_real_rad')}
+
+
+def read_telemetry(path, plan):
     """Return rebased timestamps and raw calibrated Follower model radians."""
     data = read_json(path)
     source = data.get('source')
-    if (data.get('schema') != LOG_SCHEMA or data.get('trajectory_sha256') != file_sha256(plan_path)
+    if (data.get('schema') != LOG_SCHEMA or data.get('excitation') != excitation(plan)
             or tuple(data.get('joint_order', ())) != JOINTS or data.get('joint_space') != 'real_model_rad'
             or source not in ('synthetic', 'hardware')
             or data.get('clock') != ('host_monotonic_ns' if source == 'hardware' else 'synthetic_monotonic_ns')):
-        raise ValueError('Telemetry needs an explicit common clock, pinned trajectory SHA, source and joint contract')
+        raise ValueError('Telemetry needs an explicit common clock, matching rig and excitation, source and joint contract')
     cn, command = _stream(data['commands'])
     fn, measured = _stream(data['feedback'])
     # Compare only the interval covered by both streams. Require a common

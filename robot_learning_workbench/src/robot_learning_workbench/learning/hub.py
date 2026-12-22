@@ -29,7 +29,10 @@ def validate(repo_id,repo_type,revision):
 def resolve(repo_id: str,repo_type: str,revision: str) -> dict:
     validate(repo_id,repo_type,revision)
     info=api().repo_info(repo_id,repo_type=repo_type,revision=revision)
-    if info.sha is None:raise DataError('HUB_EMPTY_REPOSITORY','revision','No parent SHA for guarded initial publication. 부모 커밋을 확인할 수 없어 동시 덮어쓰기를 방지할 수 없습니다. 저장소와 권한을 확인하고, 빈 저장소라면 직접 README로 초기화한 뒤 부모 SHA를 다시 조회하고 업로드를 승인하세요.')
+    if info.sha is None:
+        if getattr(info, 'siblings', None):
+            raise DataError('HUB_CONFLICT', 'revision', 'Remote repository has files but no parent commit')
+        return dict(repo_id=repo_id, repo_type=repo_type, revision=revision, commit=None, private=info.private)
     if not isinstance(info.sha,str) or len(info.sha)!=40 or any(c not in '0123456789abcdef' for c in info.sha):raise ValueError('Hub did not return a pinned commit')
     return dict(repo_id=repo_id,repo_type=repo_type,revision=revision,commit=info.sha,private=info.private)
 
@@ -48,37 +51,79 @@ def download(resolved: dict) -> str:
     return result
 
 
-def upload_files(files, repo_type):
-    """Shared with the final approval dialog. Local provenance is never a Hub file."""
+def upload_files(folder, repo_type, *, extra_files=()):
+    """Select only official artifacts and files the model publisher explicitly adds."""
+    from .policy import inference_files
+
+    root = Path(folder).resolve()
     if repo_type == 'model':
-        return sorted(name for name in files if name != 'execution.log')
-    return sorted(name for name in files if name in {'meta/info.json', 'meta/stats.json', 'meta/tasks.parquet'}
-                  or name.startswith(('data/', 'meta/episodes/')) and name.endswith('.parquet')
-                  or name.startswith('videos/') and name.endswith('.mp4'))
+        paths = inference_files(root)
+        paths.update(extra_files)
+    elif repo_type == 'dataset' and not extra_files:
+        paths = {name for path in root.rglob('*') if path.is_file()
+                 for name in [path.relative_to(root).as_posix()]
+                 if name in {'meta/info.json', 'meta/stats.json', 'meta/tasks.parquet'}
+                 or name.startswith(('data/', 'meta/episodes/')) and name.endswith('.parquet')
+                 or name.startswith('videos/') and name.endswith('.mp4')}
+    else:
+        raise ValueError('Invalid repository or extra files')
+    for name in paths:
+        path = root/name
+        if (Path(name).is_absolute() or '..' in Path(name).parts or not path.is_file()
+                or path.is_symlink() or not path.resolve().is_relative_to(root)
+                or any(part.startswith('.') for part in Path(name).parts)
+                or path.name in {'token', 'stored_tokens', 'execution.log'} or path.suffix.lower() in {'.pem', '.key'}):
+            raise ValueError(f'Cannot publish {name}')
+    return sorted(paths)
 
 
-def upload(folder: Path,repo_id: str,repo_type: str,*,parent: str,private: bool,confirm: bool,revision: str='main', expected_files=None) -> dict:
+def approved_files(folder, options):
+    from ..data.io_primitives import file_sha256
+
+    paths = upload_files(folder, options['repo_type'], extra_files=options.get('extra_files', ()))
+    return {name: file_sha256(Path(folder)/name) for name in paths}
+
+
+def upload_target(inputs, opts):
+    return dict(repo_id=inputs['repo_id'], repo_type=opts['repo_type'], private=opts['private'],
+                revision=inputs.get('revision', 'main'), parent=opts['parent_commit'],
+                initial=opts.get('initial_upload', False))
+
+
+def upload_approval(plan):
+    from ..recipe import _plain
+
+    inputs = plan.resolved_inputs
+    target = {key: inputs[key]['value'] for key in ('repo_id', 'revision') if key in inputs}
+    return dict(files=_plain(inputs['artifact']['files']),
+                target=upload_target(target, plan.effective_settings['execution']))
+
+
+def upload(folder: Path,repo_id: str,repo_type: str,*,parent: str,private: bool,confirm: bool,revision: str='main', expected_files=None, initial=False, extra_files=()) -> dict:
     from ..data.lerobot import check_artifact_links, prepare_upload_dataset
 
     validate(repo_id,repo_type,revision)
-    if confirm is not True or type(private) is not bool or not isinstance(parent, str) or len(parent)!=40 or any(c not in '0123456789abcdef' for c in parent):raise ValueError('Explicit upload confirmation, visibility and existing parent commit required')
+    if confirm is not True or type(private) is not bool:
+        raise ValueError('Explicit upload confirmation and visibility required')
+    if parent is None:
+        if initial is not True:
+            raise ValueError('Explicit first upload confirmation required')
+    elif initial or not isinstance(parent, str) or len(parent)!=40 or any(c not in '0123456789abcdef' for c in parent):
+        raise ValueError('Explicit parent commit required')
     root=Path(folder).resolve()
     if not root.is_dir():raise ValueError('Explicit local artifact directory required')
     # Never upload workstation credentials/caches or a complete Workspace by accident.
-    check_artifact_links(root)
-    forbidden={'.git','.env','.netrc','.git-credentials','.cache','.ssh','token','stored_tokens'}
-    if any(p.name in forbidden or p.suffix.lower() in ('.pem','.key') for p in root.rglob('*')):raise ValueError('Credential/cache files are not publishable artifacts')
+    if repo_type == 'dataset':
+        check_artifact_links(root)
     if repo_type=='dataset' and not (root/'meta/info.json').is_file():raise ValueError('Official LeRobot Dataset artifact required')
     if repo_type=='model' and not all((root/n).is_file() for n in ('config.json','model.safetensors','policy_preprocessor.json','policy_postprocessor.json')):raise ValueError('Official Policy and processors required')
     import shutil
     from tempfile import TemporaryDirectory
-    from ..data.native import file_sha256
-    from ..recipe import _artifact
+    from ..data.io_primitives import file_sha256
 
-    current_files = _artifact(root)['files']
-    if expected_files is not None and current_files != expected_files:
+    paths = upload_files(root, repo_type, extra_files=extra_files)
+    if expected_files is not None and paths != sorted(expected_files):
         raise ValueError('Approved artifact files changed before upload')
-    paths = upload_files(current_files, repo_type)
     # Freeze all bytes and isolate all rewrites from local originals and hardlinks.
     with TemporaryDirectory(prefix='hub-upload-') as tmp:
         staging = Path(tmp)
@@ -86,8 +131,8 @@ def upload(folder: Path,repo_id: str,repo_type: str,*,parent: str,private: bool,
             target = staging / name
             target.parent.mkdir(exist_ok=True, parents=True)
             shutil.copyfile(root / name, target)
-            if file_sha256(target) != current_files[name]:
-                raise ValueError(f'Approved file changed during staging: {name}')
+            if expected_files is not None and file_sha256(target) != expected_files[name]:
+                raise ValueError(f'Approved artifact files changed during staging: {name}')
         if repo_type == 'dataset':
             prepare_upload_dataset(staging)
         if sorted(p.relative_to(staging).as_posix() for p in staging.rglob('*') if p.is_file()) != paths:
@@ -99,19 +144,20 @@ def upload(folder: Path,repo_id: str,repo_type: str,*,parent: str,private: bool,
     return dict(repo_id=repo_id,repo_type=repo_type,commit=result.oid,url=result.commit_url,private=private)
 
 
-def run(plan,*,events,commands):
+def run(plan,*,events,commands,approval=None):
     """R03 owns the attempt; a bounded child owns the explicit network operation."""
     import os,sys,json,time,subprocess
-    from ..recipe import verify_prepared_inputs,_plain
+    from ..recipe import _plain
     from ..run import StageResult, output_auxiliary_path
     from .train import stop_child
-    verify_prepared_inputs(plan)
     if plan.output_path.exists():raise ValueError('New Hub receipt output required')
     opts=_plain(plan.effective_settings['execution']);inputs=plan.resolved_inputs
     payload=dict(operation=plan.stage,repo_id=inputs['repo_id']['value'],repo_type=opts['repo_type'],revision=inputs.get('revision',{}).get('value','main'))
     if plan.stage=='hub_upload':
-        if opts.get('confirm_upload') is not True:raise ValueError('Explicit upload confirmation required')
-        payload.update(folder=inputs['artifact']['path'],expected_files=_plain(inputs['artifact']['files']),parent=opts['parent_commit'],private=opts['private'],confirm=True)
+        if approval != upload_approval(plan):
+            raise DataError('INPUT_CHANGED', 'artifact', '업로드 대상 또는 파일 내용이 변경되었습니다. 다시 확인하세요.')
+        payload.update(folder=inputs['artifact']['path'],expected_files=_plain(inputs['artifact']['files']),parent=opts['parent_commit'],private=opts['private'],confirm=True,
+                       initial=opts.get('initial_upload',False), extra_files=opts.get('extra_files',()))
     else:
         revision=payload['revision']
         if len(revision)!=40 or any(c not in '0123456789abcdef' for c in revision):raise ValueError('Resolve and save a commit before downloading')

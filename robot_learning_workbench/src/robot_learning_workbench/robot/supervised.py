@@ -116,7 +116,7 @@ class Teleoperation:
         self.last_goal_rad = None
         self.path = None
         self.device_source = device_source
-        self.path_error = 'Follower 설정 옆 teleop-alignment.json 설치 점검 자료가 필요합니다.'
+        self.path_error = '장치 설정에서 Follower 설치 점검 자료를 선택하세요.'
         if device_source == 'memory':
             self.path = MemoryAlignmentPath()
         elif device_source == 'hardware' and plan and 'teleop_alignment' in plan.resolved_inputs:
@@ -133,7 +133,7 @@ class Teleoperation:
     def _binding(self):
         return (self.session_id, self.path, tuple(tuple(self.bounds[n]) for n in JOINTS), *(
             (id(device), id(device.bus), device._sdk_bus, repr(getattr(device, 'usb_identity', None)),
-             device.precision_mapper.metadata()['sha256'])
+             device.precision_mapper)
             for device in (self.leader, self.follower)))
 
     def _verify_path(self, start, end):
@@ -281,8 +281,6 @@ class Teleoperation:
             initial_displacement_rad=(target - q).tolist(),
             follower_identity=self.follower.identity,
             leader_identity=self.leader.identity,
-            follower_mapping=self.follower.precision_mapper.metadata()['sha256'],
-            leader_mapping=self.leader.precision_mapper.metadata()['sha256'],
         )
 
     def _activation_feedback(self):

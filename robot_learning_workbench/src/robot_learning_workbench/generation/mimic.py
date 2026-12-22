@@ -13,13 +13,6 @@ from ..data.recording import GRASP_OFFSET
 _RNG_LOCK=threading.RLock()
 
 
-def attempt_seed(seed,index):
-    """v8 scheduler attempt identity, independent of success count/worker order."""
-    if type(seed) is not int or seed<0 or type(index) is not int or index<0:
-        raise ValueError('Nonnegative integer base seed and attempt required')
-    return int(np.random.SeedSequence([seed,index]).generate_state(1)[0])
-
-
 class RandomStream:
     """Original NumPy/Torch CPU stream isolation, including nested/error paths."""
     def __init__(self,seed):
@@ -274,17 +267,13 @@ class IKResult:
     identity: dict
 
 
-def bind_kinematics(urdf, *, model_sha256, joint_order):
-    from pathlib import Path
-    from ..data.native import file_sha256
+def bind_kinematics(urdf, *, joint_order):
     from ..robot.calibration import JOINTS
     if tuple(joint_order)!=tuple(JOINTS):raise ValueError('Exact SO101 joint order required')
-    if file_sha256(urdf)!=model_sha256:raise ValueError('IK model identity mismatch')
     kin=SO101Kinematics(str(urdf),joint_names=list(JOINTS[:5]))
-    kin.model_sha256=model_sha256
     kin.limits=np.array([[kin.model.lowerPositionLimit[kin.model.joints[kin.model.getJointId(n)].idx_q],kin.model.upperPositionLimit[kin.model.joints[kin.model.getJointId(n)].idx_q]] for n in JOINTS])
-    kin.identity=dict(solver='pinocchio_dls',policy='best_effort',model_sha256=model_sha256,
-        code_sha256=file_sha256(Path(__file__)),frame='robot_base',target_frame='tool0',joint_order=list(JOINTS),
+    kin.identity=dict(solver='pinocchio_dls',policy='best_effort',
+        frame='robot_base',target_frame='tool0',joint_order=list(JOINTS),
         parameters=dict(DLS_PARAMETERS),seed_reference='measured_joint_positions',
         safety=dict(finite=True,joint_limits=True,max_arm_command_jump_rad=.5,jump_reference='previous_applied_command_arm'))
     return kin
@@ -296,11 +285,11 @@ class IKFailure(ValueError):
         super().__init__(diagnostics['failure_reason'])
 
 
-def solve_dls(kinematics,target,measured,previous_applied,gripper,*,model_sha256,joint_order,frame,units):
+def solve_dls(kinematics,target,measured,previous_applied,gripper,*,joint_order,frame,units):
     """Compute fixed DLS + Best Effort eligibility; caller owns actual application."""
     from scene_contract.transforms import validate_transform
     from ..robot.calibration import JOINTS
-    if model_sha256!=kinematics.model_sha256 or tuple(joint_order)!=tuple(JOINTS) or frame!='robot_base' or units!='m_rad':
+    if tuple(joint_order)!=tuple(JOINTS) or frame!='robot_base' or units!='m_rad':
         raise ValueError('IK model/frame/joint order/unit mismatch')
     goal=validate_transform(target);observed=_finite(measured,(6,),'measured model joints')
     previous=_finite(previous_applied,(6,),'previous applied command')

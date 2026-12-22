@@ -10,26 +10,13 @@ DEVICE=so-101-device "${BACKEND_PYTHON:-python}" -B - <<'PY'
 from pathlib import Path
 import os
 from scene_contract.calibration_set import read_set
-from real2sim_builder.files import read
-from robot_learning_workbench.robot.registration import validate_device_configuration
-from robot_learning_workbench.robot.sdk_calibration import _measured, require_recovered
-
-root = Path(os.environ.get("WORKBENCH_WORKSPACE") or "workbench_runs").resolve()
+root = Path(os.environ.get("WORKBENCH_WORKSPACE") or "workbench_runs")
 cfg = root / "devices" / os.environ["DEVICE"] / "capture.yaml"
-validate_device_configuration(root, cfg)
-record = read_set(cfg)
+record = read_set(cfg, cameras=True)
 if not record:
-    raise ValueError("선택한 장치에 하드웨어 보정본이 없습니다.")
-print(record["revision"], Path(record["path"]).name, "attached correction", bool(record.get("effective")))
-inputs = {k: str((cfg.parent / v).resolve()) for k, v in read(cfg)["inputs"].items()}
-for role, prefix in (("leader", "leader_"), ("follower", "")):
-    if role not in record["roles"]:
-        print(role, "미등록")
-        continue
-    require_recovered(root, read(inputs[prefix + "device_profile"]))
-    if not _measured(inputs, prefix):
-        raise ValueError(role + "의 장치와 6축 보정 파일을 확인하세요.")
-    print(role, "측정 파일 확인")
+    raise ValueError("하드웨어 캘리브레이션을 선택하세요.")
+for role in record["roles"]:
+    print(role, record["revision"])
     for name in record["joint_order"]:
         joint = record["roles"][role]["profile"]["joints"][name]
         limits = joint["motor"]["calibration"]
@@ -37,49 +24,32 @@ for role, prefix in (("leader", "leader_"), ("follower", "")):
 PY
 ```
 
-### 읽는 방법
+각 행은 관절 이름, 호밍을 반영한 영점과 양 끝의 RAW다. Follower만 점검하려면 read_set의 roles에 ('follower',)를 지정한다. 파일을 읽어도 현재 설치 조건이나 모터 레지스터 상태는 확인할 수 없다.
 
-양쪽을 측정한 장치라면 역할마다 6개 관절이 나와야 한다. `zero`는 호밍이 반영된 영점 RAW다. `min`과 `max`는 실제로 기록한 가동 범위다. `attached correction`은 장치 보정본의 영상 보정 유무만 나타낸다. 새 Scene 내부 보정 여부는 선택한 Revision에서 확인한다.
+## 오프라인 회귀
 
-| 메시지 | 먼저 확인할 항목 |
-| --- | --- |
-| 파일 없음 | 보고 있는 작업공간과 `capture.yaml`의 상대경로 |
-| 지문 불일치 | 선택한 보정 버전과 해당 폴더의 원본·파생 파일. 원본을 찾아 대조하고 불일치 파일을 임의로 다시 봉인하지 않는다. |
-| 역할 미등록 | Leader만 저장한 버전을 고르지 않았는지 확인한다. |
-| 복구 미확인 | 해당 장치에 중단된 레지스터 기록이 있는지 확인한다. 저널을 지워 해결하지 않는다. |
+[검사 도구](../.agents/skills/verify-real2sim/SKILL.md)를 백엔드 Python에서 실행한다. 기존 Qt 인터프리터는 QT_PYTHON으로 지정한다. 테스트는 임시 파일, 합성 녹화와 메모리 장치를 사용한다. 개인 작업공간과 과거 증거 자료 없이 실행하도록 유지한다.
 
-파일 확인으로 현재 모터의 레지스터나 조립 상태까지 확인할 수는 없다. 모터를 교체했거나 혼을 다시 조립했다면 영향을 받은 축을 점검한다.
+저장소의 `docs/`는 설명서 전용이다. pytest와 자식 프로세스에는 이 디렉터리가 비어 있는 읽기 전용 공간으로 보인다. 검증 로그·JUnit·임시 렌더는 검사 도구가 출력하는 시스템 임시 경로에서 확인한다. Studio의 세션과 Recipe 실행 결과는 작업공간에 저장한다. 과거 검증 폴더를 복원하거나 새로 만들 필요가 없다. Scene의 `input/evidence.yaml`과 Candidate의 검토 이미지는 해당 Scene에 속한다.
 
-## 개발용 검사
+~~~bash
+CHECK=.agents/skills/verify-real2sim/scripts/check.py
+python -B "$CHECK" ui-integration
+python -B "$CHECK" --level runtime precision-alignment
+python -B "$CHECK" --test real2sim_builder/tests/test_builder_export.py
+~~~
 
-변경한 경로만 선택한다. 필요한 의존성이 있는 환경에서 아래 명령 중 해당하는 것을 실행한다. Qt와 물리 엔진의 네이티브 라이브러리가 충돌한다면 환경별로 나눠 실행하고 각각의 결과를 남긴다.
+전체 회귀를 명시적으로 요청받은 경우에만 같은 도구로 --full --collect-only와 --full을 실행한다. 네트워크 차단이나 Codex 실행 격리가 실패하면 검사 환경을 확인한다. 3D 뷰포트는 데스크톱 OpenGL 컨텍스트가 필요하다. USD를 여는 검사와 물리·센서를 실제로 실행하는 검사는 구분한다.
 
-```bash
-python -B .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_calibration_contract.py::test_per_axis_zero_before_range_is_independent_of_previous_sdk
-python -B .agents/skills/verify-real2sim/scripts/check.py --test real2sim_builder/tests/test_effective_joint_calibration.py::test_recorded_scene_keeps_validation_separate
-python -B .agents/skills/verify-real2sim/scripts/check.py --test robot_learning_workbench/tests/test_mujoco_model.py::test_recording_refit_reexports_cameras_and_only_forward_correction
-python -B .agents/skills/verify-real2sim/scripts/check.py capture
-python -B .agents/skills/verify-real2sim/scripts/check.py ui-integration
-python -B .agents/skills/verify-real2sim/scripts/check.py --level runtime native-simulation
-git diff --check
-```
+## 보관 자료 선택 검사
 
-기본 검사는 임시 자료를 사용한다. 실제 MuJoCo 렌더, Isaac 물리 실행, 실물 영상 보정, 정책의 실물 성공률은 별도 결과다. 의존성이 없어 검사를 시작하지 못한 경우 통과에 포함하지 않는다.
+합성 검사에 보관 자료 대조를 추가하려면 절대 경로를 해당 명령에만 지정한다. 카메라 입력은 Side와 Wrist의 원래 내부행렬, 부모 프레임과 광학·엔진 변환을 담은 camera-probes.json이다. 로봇 입력은 메시가 연결된 SO-101 URDF와 finger_convex_parts.json 및 usd_contact_pads.json이 있는 폴더다. 경로를 지정한 경우 읽기나 검증이 실패하면 검사도 실패한다.
 
-Qt 수명주기 검사는 일부 테스트가 백엔드 프로세스에서도 PyQt6를 불러온다. 두 환경이 같은 Python 버전과 ABI를 사용한다면 다음처럼 해당 검사에만 Qt 경로를 추가한다. 임시 경로의 상위 폴더에 `.git`이 있으면 Studio가 새 데이터셋 생성을 차단하므로 저장소 밖의 쓰기 가능한 임시 경로를 쓴다.
+~~~bash
+REAL2SIM_CAMERA_PROBES="$PROBES" python -B "$CHECK" --test real2sim_builder/tests/test_builder_calibration.py::test_camera_matrices_and_projection_direction
+REAL2SIM_MODEL_URDF="$URDF" REAL2SIM_FINGER_ASSETS="$PARTS" python -B "$CHECK" --test robot_learning_workbench/tests/test_mujoco_model.py::test_robot_compiler_keeps_calibrated_model_and_installs_finger_parts
+~~~
 
-```bash
-backend="${BACKEND_PYTHON:-python}"
-qt="${QT_PYTHON:-$PWD/workbench_runs/runtime/qt/bin/python3.11}"
-backend_lib=$("$backend" -B -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
-qt_lib=$("$qt" -B -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
-TMPDIR=/var/tmp PYTHONPATH="$backend_lib:$qt_lib" "$backend" -B .agents/skills/verify-real2sim/scripts/check.py \
-  --test robot_learning_workbench/tests/test_qt_lifecycle.py \
-  --test robot_learning_workbench/tests/test_qt_workflow.py
-```
+## 현장 검증
 
-## 녹화와 정합 확인
-
-[Real / Sim 화면](builder-scene-guide.md)에서 초기 Scene을 선택하고 연결을 종료한 뒤 녹화 폴더를 연다. **정밀 정합 · 새 Scene 만들기**에서 비교 이미지를 확인한다. **로컬 정합만 진행**을 누르면 외부 판독을 생략한다. 전송을 승인한 경우에도 정합용 Side 비교 이미지 한 장만 사용한다.
-
-같은 녹화 폴더의 `refinement.html`에서 정합에 쓰지 않은 뒤쪽 자세의 Side 윤곽과 Wrist 특징점 오차를 비교한다. 검증 기준을 통과하면 새 Scene이 등록된다. 통과하지 못하면 보고서에 남은 이유를 확인하고 초기 Scene을 계속 사용할 수 있다. 영상 파일이 생성되었다는 사실만으로 자세 수와 관측 품질을 판단할 수 없다.
+[Scene 제작](builder-scene-guide.md)에서 지정한 자세로 관측 결과를 확인한다. [하드웨어와 피드백](calibration-and-feedback.md)의 설치 조건, 독립 자세 실측값과 명령 한계를 검토한다. 현장 점검이 끝나기 전에는 실물 명령을 승인하지 않는다. 모의 장치의 전송 기록은 현장 검증을 대신할 수 없다.

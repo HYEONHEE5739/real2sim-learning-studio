@@ -1,6 +1,5 @@
 """Defaults and file semantics for the existing pipeline Recipe contract."""
 from pathlib import Path
-import uuid
 import yaml
 from ..recipe import STAGE_SPECS
 from .paths import output_path as output_path
@@ -29,7 +28,7 @@ _DRAFT_EXECUTION = {
                                   headless=True, task_instruction=''),
     'offline_validation': dict(batch_size=1, max_batches=10),
     'hub_download': dict(repo_type='dataset'),
-    'hub_upload': dict(repo_type='dataset', parent_commit='', private=True, confirm_upload=False),
+    'hub_upload': dict(repo_type='dataset', parent_commit='', private=True),
     'real_evaluation': dict(strategy='base', mode='observe_only', duration_s=20.0, enable_motion=False),
 }
 
@@ -213,16 +212,23 @@ def rebase_paths(data, base):
 
 def calibration_note(ref, stage, inputs, execution, *, prepared=False):
     """Explain the coordinate boundary of the selected stage and mode."""
-    if not isinstance(ref, dict) or not isinstance(ref.get('set_id'), str) or not ref.get('revision'):
-        return '보정본 식별 정보 확인 필요'
-    version = f"보정 {ref['set_id'][-8:]}/{ref['revision']}"
+    if not isinstance(ref,dict):
+        return '하드웨어 캘리브레이션 선택 필요'
+    if ref.get('device_id'):
+        version = 'Follower '+ref['device_id']
+    elif ref.get('set_id') and ref.get('revision'):
+        version = f"보정 {ref['set_id'][-8:]}/{ref['revision']}"
+    else:
+        return '하드웨어 캘리브레이션 선택 필요'
     if stage == 'paired_session':
         return version + ' · Sim 표시용 · Teleop 명령 미적용'
     if stage == 'source' and inputs.get('source_dataset'):
         return version + ' · 기록 재생 · 추가 변환 없음'
     if stage not in ('source', 'real_evaluation'):
         return version + ' · Sim 절대 rad · 추가 변환 없음'
-    if not execution.get('device_effective_enabled', True):
+    if ref.get('correction'):
+        version += ' · ' + ref['correction']
+    elif not execution.get('device_effective_enabled', True):
         version += ' · Real/Sim 보정 캘리브레이션 꺼짐'
     elif prepared and 'device_effective_calibration' not in inputs:
         version += ' · Real/Sim 보정 캘리브레이션 미적용'

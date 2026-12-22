@@ -1,5 +1,5 @@
 """Saved Recipe editor state. A buffer is never a runnable configuration."""
-import hashlib
+import copy
 import os
 from pathlib import Path
 import yaml
@@ -23,11 +23,14 @@ class RecipeEditor(QWidget):
     changed=pyqtSignal()
     def __init__(self,parent=None,*,backend_python=None):
         super().__init__(parent);self.path=None;self.dirty=False;self.state='편집 중'
-        self.saved_sha256 = None
+        self.saved_text = None
+        self._data = None
+        self.append_owner = None
         self.backend_python=backend_python
         layout=QVBoxLayout(self);self.label=QLabel('저장 Recipe를 선택하세요');self.text=QPlainTextEdit();self.text.setObjectName('codeEditor');layout.addWidget(self.label);layout.addWidget(self.text)
         self.text.textChanged.connect(self.edited)
     def edited(self):
+        self._data=None
         self.dirty=True;self.state='편집 중';self.label.setText('편집 중 — 저장한 뒤 검사하세요');self.changed.emit()
     def load(self, path, *, text=None):
         target = Path(path).resolve()
@@ -36,26 +39,45 @@ class RecipeEditor(QWidget):
         if text is not None and _split_guide(text)[1] != _split_guide(original)[1]:
             raise ValueError('불러오는 동안 Recipe가 변경되었습니다. 파일을 다시 선택하세요.')
         self.path = target
-        self.saved_sha256 = hashlib.sha256(raw).hexdigest()
+        self.saved_text = original
         self.text.setPlainText(original if text is None else text)
         self.dirty = False
+        self.remember_append()
         self.state = '저장됨'
         self.label.setText('저장됨 · ' + self.path.name)
 
-    def disk_sha256(self):
-        return hashlib.sha256(self.path.read_bytes()).hexdigest()
+    def remember_append(self):
+        self.append_owner = None
+        try:
+            data = self.data()
+            if data.get('execution', {}).get('resume'):
+                from ..run import append_owner
+                self.append_owner = append_owner(self.path.parent/data['output']['directory'])
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, yaml.YAMLError):
+            # Editing an incomplete draft is allowed. The worker still requires a valid source.
+            pass
 
-    def verify_saved(self, path, *, expected_sha256):
+    def verify_saved(self, path):
         if self.dirty or self.path is None or self.path != Path(path).resolve():
             raise ValueError('화면의 Recipe를 저장하고 다시 적용하세요.')
-        current_sha256 = self.disk_sha256()
-        if current_sha256 != self.saved_sha256 or self.saved_sha256 != expected_sha256:
-            raise ValueError('Recipe가 변경되었습니다. 파일을 다시 불러오거나 다른 이름으로 저장하세요.')
+        if not self.path.is_file():
+            raise ValueError(f'Recipe 파일 누락 · {self.path}')
 
     def data(self):
-        result=yaml.safe_load(self.text.toPlainText())
-        if not isinstance(result,dict):raise ValueError('Recipe는 YAML mapping이어야 합니다')
-        return result
+        if self._data is None:
+            result = yaml.safe_load(self.text.toPlainText())
+            if not isinstance(result,dict):
+                raise ValueError('Recipe는 YAML mapping이어야 합니다')
+            self._data = result
+        return copy.deepcopy(self._data)
+
+    def display_snapshot(self, data):
+        """A running worker keeps its launch values even as the file is edited."""
+        if not self.dirty and data != self.data():
+            self.set_data(data)
+            self.dirty = False
+            self.state = '실행 요청'
+            self.label.setText('실행 요청 · ' + self.path.name)
 
     def set_data(self, data, *, template=None):
         """Retain the leading YAML guide when selectors regenerate the mapping."""
@@ -65,6 +87,7 @@ class RecipeEditor(QWidget):
         if prefix and not prefix.endswith('\n'):
             prefix += '\n'
         self.text.setPlainText(prefix + yaml.safe_dump(data, sort_keys=False, allow_unicode=True))
+        self._data = copy.deepcopy(data)
 
     def update(self,fn):
         data = self.data()
@@ -76,11 +99,10 @@ class RecipeEditor(QWidget):
         from ..recipe import output_conflict
         from .paths import protected_destination
 
-        editing = target == self.path and self.saved_sha256 and target.is_file() and not target.is_symlink()
+        editing = target == self.path and self.saved_text is not None and target.is_file() and not target.is_symlink()
         if not editing and os.path.lexists(target):
             raise ValueError(output_conflict(target))
-        if protected_destination(target, backend_python=self.backend_python, workspace=workspace) or (
-                'docs' in target.parts and 'evidence' in target.parts and target.exists()):
+        if protected_destination(target, backend_python=self.backend_python, workspace=workspace):
             raise ValueError('보존 자료입니다. 다른 이름으로 저장하세요')
         return editing
 
@@ -91,7 +113,7 @@ class RecipeEditor(QWidget):
         if target is None:raise ValueError('저장 위치를 선택하세요')
         content=self.text.toPlainText().encode('utf-8')
         if self.check_save_target(target):
-            if self.disk_sha256() != self.saved_sha256:
+            if target.read_text(encoding='utf-8-sig') != self.saved_text:
                 raise ValueError('Recipe가 변경되었습니다. 파일을 다시 불러오거나 다른 이름으로 저장하세요.')
             file=QSaveFile(str(target))
             if not file.open(QIODevice.OpenModeFlag.WriteOnly):
@@ -104,8 +126,10 @@ class RecipeEditor(QWidget):
                 raise OSError(file.errorString())
         else:
             save_new_script(target,content)
-        self.saved_sha256 = hashlib.sha256(content).hexdigest()
-        self.path=target;self.dirty=False;self.state='저장됨';self.label.setText('저장됨 · '+target.name);self.changed.emit()
+        self.saved_text = content.decode('utf-8')
+        self.path = target
+        self.remember_append()
+        self.dirty=False;self.state='저장됨';self.label.setText('저장됨 · '+target.name);self.changed.emit()
 
 
 class RecipeSyntaxHighlighter(QSyntaxHighlighter):

@@ -2,7 +2,6 @@
 import copy
 import numpy as np
 from ..scene import transform
-from ..files import sha
 
 
 def _alignment_prior(scene, prior):
@@ -13,12 +12,8 @@ def _alignment_prior(scene, prior):
     from .registration import align_points
 
     package=Path(prior['package'])
-    digest=sha(package/'manifest.json')
-    if digest != prior['manifest_sha256']:
-        raise ValueError('Alignment seed package identity changed')
-    entry=next((e for e in read(package/'manifest.json')['files'] if e['path']=='authored_scene.json'),None)
-    if not entry or sha(package/'authored_scene.json')!=entry['sha256']:
-        raise ValueError('Alignment seed scene differs from manifest')
+    if not any(e['path']=='authored_scene.json' for e in read(package/'manifest.json')['files']):
+        raise ValueError('Alignment seed scene missing from manifest')
     old=read(package/'authored_scene.json')
     sources={o['id']:o for o in old['objects']}
     targets={o['id']:o for o in scene['objects']}
@@ -34,7 +29,7 @@ def _alignment_prior(scene, prior):
     T=np.array(fit['T_target_source'])
     if T[2,2]<0.999999:raise ValueError('Matched object layout reverses the support normal')
     T[2,3]=dz
-    identity='Estimated prior '+digest+' via '+str(matches)+'; seed planar RMSE '+str(fit['rmse'])+' m; shared installation unverified'
+    identity='Estimated prior '+package.name+' via '+str(matches)+'; seed planar RMSE '+str(fit['rmse'])+' m; shared installation unverified'
     base=scene['frames'].get('robot_base')
     if base and base['parent']=='world' and base['transform']['provenance'] in ('estimated','unknown'):
         from ..scene import value

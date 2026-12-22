@@ -3,6 +3,7 @@
 import numpy as np
 import os
 import pytest
+from robot_learning_workbench.data.io_primitives import file_sha256
 import subprocess
 import sys
 
@@ -11,26 +12,14 @@ from robot_learning_workbench.data.native import NativeRun
 from robot_learning_workbench.data.revisions import save_revision
 from robot_learning_workbench.data.video import AsyncVideoWriter
 from robot_learning_workbench.ui.operations import execute
-from test_curation_lineage import ancestor, dataset
-from test_native_dataset import episode, execution
+from checkpoint_fixture import ancestor, dataset
+from checkpoint_fixture import episode, execution
 from test_qt_shell import UI
 
 
 # Curation library
 
-@pytest.fixture
-def library(tmp_path):
-    workspace=tmp_path/'workspace';video=tmp_path/'camera.mp4'
-    writer=AsyncVideoWriter(video,width=64,height=48)
-    for value in (30,60,90,120):writer.write(np.full((48,64,3),value,np.uint8))
-    writer.close();paths={}
-    for stage in ('source','annotation','datagen'):
-        with native.NativeRun(workspace/stage/('my-'+stage),execution(stage))as run:
-            segment=run.segment('one');segment.write_episode(episode(4),episode_id='source-11' if stage=='source' else 'episode-1',
-                metadata={'success_source':'recording_only'if stage=='source'else'physical_task'},media={'side':video,'wrist':video});segment.commit()
-        paths[stage]=run.root
-    paths['lerobot']=lerobot.materialize(paths['source'],workspace/'dataset'/'official',task='Pick the red cube')
-    return workspace,paths
+from checkpoint_fixture import library
 
 def test_evaluation_catalog_filters_and_qt_summary(tmp_path):
     import json
@@ -309,7 +298,7 @@ def choose(dialog):
 DatasetMergeDialog.exec=choose;QFileDialog.getExistingDirectory=lambda *args,**kw:str(root)
 QTest.mouseClick(p.buttons['Dataset Merge'],Qt.MouseButton.LeftButton);app.processEvents()
 assert calls[-1][0]=='merge' and calls[-1][1]['sources']==[str(root/'one'),str(root/'three')]
-assert p.source not in calls[-1][1]['sources']
+assert p.source not in calls[-1][1]['sources'] and calls[-1][1]['workspace']==str(root)
 p.operation='merge';p.finished({'ok':True,'result':{'path':str(root/'merged')}})
 assert p.source==str(root/'native') and p.dirty,'Merge discarded unsaved Curation edits'
 assert str(root/'merged')in p.state.text()
@@ -319,17 +308,17 @@ p.close();app.processEvents()
     assert result.returncode==0,result.stdout+result.stderr
 
 def test_qt_ten_to_eight_two_exports_and_merge_uses_actual_official_writers(tmp_path):
-    from test_native_dataset import execution
-    from test_native_dataset import episode
+    from checkpoint_fixture import execution
+    from checkpoint_fixture import episode
     from robot_learning_workbench.robot.calibration import JOINTS
-    settings=execution('source');settings.update(single_task='Pick the red cube.',calibration={'records':{}},urdf_sha256='d'*64)
+    settings=execution('source');settings.update(single_task='Pick the red cube.')
     settings['recording'].update(joint_order=list(JOINTS),units='m_rad_s',pose_frame='robot_base',observation_phase='pre_step',task_phase='post_step',fps=30)
     workspace=tmp_path/'space';(workspace/'dataset').mkdir(parents=True)
     with native.NativeRun(workspace/'source/demo',settings)as owner:
         segment=owner.segment('one')
         for i in range(10):segment.write_episode(episode(6),episode_id=f'e{i}')
         segment.commit()
-    before={p:native.file_sha256(p)for p in owner.root.rglob('*')if p.is_file()}
+    before={p:file_sha256(p)for p in owner.root.rglob('*')if p.is_file()}
     code='''
 from pathlib import Path
 import sys,time
@@ -373,7 +362,7 @@ p.close();app.processEvents()
     assert sorted(len(native.load_catalog(root).episodes)for root in exports)==[2,8]
     merged=next((workspace/'dataset').glob('merged_*'));catalog=native.load_catalog(merged)
     assert len(catalog.episodes)==10 and sorted(len(ids)for ids in catalog.splits.values())==[2,8]
-    assert before=={p:native.file_sha256(p)for p in owner.root.rglob('*')if p.is_file()}
+    assert before=={p:file_sha256(p)for p in owner.root.rglob('*')if p.is_file()}
 
 
 # Revision inputs
@@ -523,7 +512,7 @@ p.perform=lambda op,**args:calls.append((op,args))
 QFileDialog.getExistingDirectory=lambda *args:str(root/'exports')
 p.export()
 assert calls[-1][0]=='materialize' and 'split'not in calls[-1][1]
-assert calls[-1][1]['source']==str(first)
+assert calls[-1][1]['source']==str(first) and calls[-1][1]['workspace']==str(root)
 p.close();wait(lambda:not p.preview_directory.exists())
 '''
     result=subprocess.run([UI,'-B','-c',code,sys.executable,str(workspace)],env=dict(os.environ,QT_QPA_PLATFORM='offscreen'),capture_output=True,text=True,timeout=110)
@@ -536,7 +525,7 @@ TASK='Pick the red cube and place it in cup 1.'
 
 def labelled_source(root,task=TASK):
     from robot_learning_workbench.robot.calibration import JOINTS
-    settings=execution('source');settings.update(single_task=task,calibration={'records':{}},urdf_sha256='d'*64)
+    settings=execution('source');settings.update(single_task=task)
     settings['recording'].update(joint_order=list(JOINTS),units='m_rad_s',pose_frame='robot_base',observation_phase='pre_step',task_phase='post_step',fps=30)
     with native.NativeRun(root,settings)as run:
         segment=run.segment('one');segment.write_episode(episode(4),episode_id='demo');segment.commit()
@@ -602,8 +591,8 @@ page.close()
 def test_actual_backend_curation_trim_frame_and_revision_roundtrip(tmp_path):
     from robot_learning_workbench.data import native as n
     from robot_learning_workbench.data.video import AsyncVideoWriter
-    from test_native_dataset import execution
-    from test_native_dataset import episode
+    from checkpoint_fixture import execution
+    from checkpoint_fixture import episode
     import numpy as np,sys
     video=tmp_path/'camera.mp4';writer=AsyncVideoWriter(video,width=64,height=48)
     for i in range(6):writer.write(np.full((48,64,3),i*30,np.uint8))
@@ -613,7 +602,7 @@ def test_actual_backend_curation_trim_frame_and_revision_roundtrip(tmp_path):
         import torch
         e.data['obs']['datagen_info']={'subtask_term_signals':{'grasp':torch.tensor([[0],[0],[0],[1],[1],[1]],dtype=torch.uint8)}}
         segment.write_episode(e,episode_id='ep',media={'side':video});segment.commit()
-    before=n.file_sha256(n.load_catalog(owner.root).episodes[0].file)
+    before=file_sha256(n.load_catalog(owner.root).episodes[0].file)
     qt('''
 from pathlib import Path
 import sys,time,json
@@ -654,7 +643,7 @@ p.analysis_toggle.setChecked(True);app.processEvents()
 p.preview_tabs.setCurrentIndex(1);app.processEvents()
 p.close();app.processEvents()
 '''.replace('BACKEND_PYTHON',sys.executable),tmp_path)
-    assert n.file_sha256(n.load_catalog(owner.root).episodes[0].file)==before
+    assert file_sha256(n.load_catalog(owner.root).episodes[0].file)==before
 
 
 def test_expert_export_is_explicit_bound_to_source_and_opens_mix_only_on_success(tmp_path):
@@ -672,9 +661,8 @@ BackendJob.start = lambda self, op, **args: jobs.append((op, args))
 p = CurationPage("/no/worker",root)
 p.original_source = p.source = str(root/"rollout")
 (root/"rollout").mkdir()
-p.source_identity = p.file_identity(p.source)
 p.source_files = ()
-p.original_identity = {"dataset_id":"r", "metadata_sha256":"a"*64}
+p.original_identity = {"dataset_id":"r"}
 summary = dict(stage="simulation_evaluation",expert_round=2,expert_frames=0)
 p.show()
 p.show_evaluation_summary(summary)
@@ -713,6 +701,26 @@ summary = dict(stage='real_evaluation', failure_reasons={}, success_rate=None, a
                successes=0, failures=0, cancelled=0, unscored=0, unrecorded_attempts=0)
 page.show_evaluation_summary(summary)
 assert not page.promote_button.isHidden()
+from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtWidgets import QCheckBox, QFileDialog, QListWidget
+page.original_identity = {'dataset_id':'offline'}
+page.original_source = str(page.workspace/'source')
+calls = []
+page.perform = lambda op, **kw: calls.append((op, kw))
+QFileDialog.getSaveFileName = lambda *a: (str(page.workspace/'dataset'), '')
+def accept():
+    dialog = app.activeModalWidget()
+    check = dialog.findChild(QCheckBox)
+    assert not check.isChecked()
+    check.setChecked(True)
+    dialog.findChild(QListWidget).item(0).setCheckState(Qt.CheckState.Checked)
+    dialog.accept()
+QTimer.singleShot(0, accept)
+page.select_export_rounds(dict(identity=page.original_identity, label_version=page.manual_label_version,
+                              episodes=[dict(episode_id='attempt1', outcome='success', reason=None)]))
+op, args = calls.pop()
+assert op == 'export_real_eval' and args['deep'] and args['episode_ids'] == ['attempt1']
+assert args['workspace'] == str(page.workspace)
 page.show_evaluation_summary(None)
 assert page.promote_button.isHidden()
 """, tmp_path)
@@ -906,15 +914,15 @@ d.show()
 assert d.seed.text() == '7'
 d.preview_button.click()
 third = d.job
-plan = dict(counts={'demo':1}, split_counts={'train':2,'test':0,'val':0},
+plan = dict(disk={'copy_bytes': 32, 'free_bytes': 1500}, counts={'demo':1}, split_counts={'train':2,'test':0,'val':0},
             excluded=[dict(source='demo',reason='idle')], requested_episodes=1,
             published_episodes=2, published_frames=48, cameras=['side','wrist'], output=d.output.text())
 success = dict(ok=True,result=plan)
 first.finished.emit(success)
 second.finished.emit(success)
 assert d.job is third and not d.publish_button.isEnabled()
-third.finished.emit(dict(ok=True,result=dict(plan,output_conflict='occupied')))
-assert not d.publish_button.isEnabled() and 'occupied' in d.summary.toPlainText()
+third.finished.emit(dict(ok=False,error={'message':'occupied'}))
+assert not d.publish_button.isEnabled() and 'occupied' in d.status.text()
 d.preview_button.click()
 d.job.finished.emit(success)
 assert d.publish_button.isEnabled() and not d.train_button.isEnabled()
@@ -944,8 +952,8 @@ assert d.form.isEnabled() and d.preview_button.isEnabled() and 'source changed' 
 d.preview_button.click()
 d.job.finished.emit(success)
 d.publish_button.click()
-d.job.finished.emit(dict(ok=True,result={'output':d.output.text(),'publication':{'pin':{'dataset_id':'mixed'}}}))
-assert d.publication['pin']['dataset_id'] == 'mixed'
+d.job.finished.emit(dict(ok=True,result={'output':d.output.text(),'publication':{'dataset_id':'mixed'}}))
+assert d.publication['dataset_id'] == 'mixed'
 assert d.train_button.isEnabled() and not transfers
 d.train_button.click()
 assert transfers == [d.output.text()]
@@ -958,7 +966,7 @@ d.close()
 
 def test_qt_multiple_target_regions_preview_and_open_without_start(tmp_path, monkeypatch):
     import json
-    from test_curation_lineage import target_batch
+    from checkpoint_fixture import target_batch
     from scene_contract.package import load_scene
     from robot_learning_workbench.ui import operations
 
@@ -990,7 +998,6 @@ p.datasets.refresh = lambda: None
 p.resize(1320, 900)
 p.show()
 p.source = str(root / 'evaluation')
-p.source_identity = p.file_identity(p.source)
 p.eval_identity = grid['dataset_identity']
 p.eval_toggle.show()
 p.eval_toggle.setChecked(True)

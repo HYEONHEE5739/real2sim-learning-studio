@@ -21,7 +21,7 @@ _VALUE = _PATH + 1
 _DASH = '—'
 _STAGES = {'simulation_evaluation': 'Sim 평가', 'real_evaluation': 'Real 평가',
            'offline_validation': '오프라인 검증', 'train': '모델 학습'}
-_FIELDS = {'verdict_version': '판정 버전', 'execution_basis_sha256': '장치·카메라 보정', 'task': '작업 문장', 'success': '성공 조건', 'placements': '물체 배치',
+_FIELDS = {'verdict_version': '판정 버전', 'execution_basis': '장치·카메라 보정', 'task': '작업 문장', 'success': '성공 조건', 'placements': '물체 배치',
            'seed': '시드', 'max_steps': '최대 스텝', 'mode': '실행 모드', 'strategy': '평가 방식',
            'max_frames': '최대 프레임', 'timeout_s': '제한 시간 (s)', 'duration_s': '실행 시간 (s)',
            'calibration': '보정', 'engine': '엔진', 'stage': '단계', 'scene': 'Scene'}
@@ -165,10 +165,10 @@ def _evidence(row):
     fields['카메라'] = c.get('cameras')
     fields['체크포인트'] = c.get('checkpoint')
     fields['스텝'] = c.get('checkpoint_step')
-    fields['체크포인트 SHA'] = c.get('checkpoint_sha256')
+    fields['체크포인트 ID'] = c.get('checkpoint_id')
     fields['연결된 학습 실행'] = row.get('training_runs')
-    fields['학습 데이터 ID · SHA'] = c.get('dataset_identity')
-    fields['평가 ID · SHA'] = c.get('evaluation_identity')
+    fields['학습 데이터 ID'] = c.get('dataset_identity')
+    fields['평가 ID'] = c.get('evaluation_identity')
     fields['이어받은 평가'] = c.get('evaluation_ancestors')
     fields['학습에 사용한 평가'] = (c.get('mix') or {}).get('feedback_evaluations')
     fields['학습 이력'] = c.get('feedback_history_status')
@@ -637,6 +637,10 @@ class ExperimentComparisonDialog(QDialog):
             message = '비교 보류 · ' + ' · '.join(dict.fromkeys(_explain(key) for key in reasons))
         else:
             message = '기준 대비 ' + _score(candidate, pair)[4][0]
+        if counts := pair.get('research_counts'):
+            values = [f"{key} {score['successes']}/{score['attempts']} ({score['success_rate']:.1%})"
+                      for key, score in counts.items()]
+            message += '\n연구용 조건별 성공 횟수 · ' + ' · '.join(values)
         self.reason.setText(message)
         self.reason_codes.setText(' · '.join(reasons))
         self.reason_codes.setVisible(bool(reasons))

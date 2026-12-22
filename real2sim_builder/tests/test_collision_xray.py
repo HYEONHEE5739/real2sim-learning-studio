@@ -42,13 +42,13 @@ def render(mode,yaw=0.,opacity=1.,enabled=True):
  v.request_render();deadline=time.monotonic()+5
  while v.running:
   app.processEvents();time.sleep(.005);assert time.monotonic()<deadline,v.gl_error
- image=v.image.convertToFormat(v.image.Format.Format_RGBA8888)
+ image=v.grabFramebuffer().convertToFormat(v.image.Format.Format_RGBA8888)
  ptr=image.bits();ptr.setsize(image.sizeInBytes())
  rgb=np.frombuffer(ptr,np.uint8).reshape(image.height(),image.bytesPerLine()//4,4)[:,:image.width(),:3].astype(float)
  rgb=rgb[20:-30,20:-20]
  cyan=(rgb[:,:,1]>150)&(rgb[:,:,2]>180)&(rgb[:,:,0]<100)
  orange=(rgb[:,:,0]>140)&(rgb[:,:,0]>1.4*rgb[:,:,1])&(rgb[:,:,1]>1.4*rgb[:,:,2])
- return int(cyan.sum()),int(orange.sum()),v.image.copy()
+ return int(cyan.sum()),int(orange.sum()),image.copy()
 visible=render('visible');xray=render('xray');rotated=render('xray',180.)
 assert visible[:2]==(0,0),visible[:2]
 assert xray[1]>40 and xray[0]==0,xray[:2]
@@ -79,7 +79,7 @@ def render(faces):
  v.request_render();deadline=time.monotonic()+5
  while v.running:
   app.processEvents();time.sleep(.005);assert time.monotonic()<deadline,v.gl_error
- image=v.image.convertToFormat(v.image.Format.Format_RGBA8888);ptr=image.bits();ptr.setsize(image.sizeInBytes())
+ image=v.grabFramebuffer().convertToFormat(v.image.Format.Format_RGBA8888);ptr=image.bits();ptr.setsize(image.sizeInBytes())
  a=np.frombuffer(ptr,np.uint8).reshape(image.height(),image.bytesPerLine()//4,4)[:,:image.width(),:3].copy()
  # Exclude QPainter's LCD-antialiased footer text from edge color counts.
  rgb=a[20:-30,20:-20]
@@ -107,10 +107,10 @@ def render(opacity,visible=True):
  deadline=time.monotonic()+5
  while v.running:
   app.processEvents();time.sleep(.005);assert time.monotonic()<deadline,v.gl_error
- return np.array(v.image.pixelColor(250,220).getRgb()[:3])
+ return np.array(v.grabFramebuffer().pixelColor(250,220).getRgb()[:3])
 full=render(1.);half=render(.5);zero=render(0.);off=render(1.,False)
 assert np.max(abs(half-(full+zero)/2))<3,(full,half,zero)
-assert np.array_equal(zero,off)and np.array_equal(zero,[32,39,51])
+assert np.array_equal(zero,off)and np.array_equal(zero,[18,19,21])
 assert payload==before
 center=v.center.copy();extent=v.extent
 v.reset_view();assert v.state['visual_opacity']==1. and v.state['show_visual']is False

@@ -1,77 +1,105 @@
 """Recorded SO-101 feature, model-radian and camera clock contracts."""
 from pathlib import Path
 
-from .io_primitives import DataError, digest, parse_fps, read_json
+from .io_primitives import DataError, parse_fps, read_json
 from .native import Catalog, load_catalog
 
 
-def _sha(value):
-    return isinstance(value, str) and len(value) == 64 and all(c in '0123456789abcdef' for c in value)
-
-
 def correction_semantics(record):
-    """Identify the checked DeviceJointAdapter transform, independently of approval receipts."""
     from scene_contract.effective_calibration import joint_profile
+    from ..recipe import _plain
 
     profile = joint_profile(record)
-    return digest(dict(schema=record['schema'], mapping=record['mapping_identity'],
-                       kinematics=record.get('kinematics_identity'), gravity=record['gravity_identity'],
-                       torque_reference=record.get('gravity_revalidation', {}).get('previous_identity'),
-                       side_camera=record.get('side_camera'),
-                       coefficients={key: getattr(profile, key)
-                                     for key in ('scale', 'offset_rad', 'sag_rad_per_nm')}))
+    result = {key: _plain(getattr(profile, key)) for key in ('scale', 'offset_rad', 'sag_rad_per_nm')}
+    if any(profile.sag_rad_per_nm):
+        result['gravity'] = record['gravity_identity']
+    return result
+
+
+def kinematic_model(path):
+    """The chain used by the controller, independent of URDF mesh paths and comments."""
+    import xml.etree.ElementTree as ET
+
+    joints = {}
+    for joint in ET.parse(path).getroot().findall('joint'):
+        name = joint.attrib['name']
+        if name in joints:
+            raise ValueError(f'Duplicate URDF joint {name}')
+        joint_data = {'type': joint.attrib['type']}
+        for element in ('parent', 'child', 'origin', 'axis', 'limit', 'mimic'):
+            node = joint.find(element)
+            if node is not None:
+                joint_data[element] = {k: v if k in ('link', 'joint') else [float(x) for x in v.split()]
+                                       for k, v in node.attrib.items()}
+        joints[name] = joint_data
+    if not joints:
+        raise ValueError('URDF joint tree is empty')
+    return joints
 
 
 def execution_semantics(plan):
-    """Bind verified Follower coordinates and camera geometry, independently of Scene labels."""
+    """Compare the applied coordinate system, including camera pose and encoder conversion."""
     from ..recipe import _plain
 
-    inputs = getattr(plan, 'resolved_inputs', {})
-    follower = inputs.get('calibration_set', {}).get('roles', {}).get('follower', {})
-    if not all(_sha(follower.get(key)) for key in ('profile_sha256', 'sdk_sha256')):
-        return None
+    inputs = plan.resolved_inputs
     scene = plan.scene.scene
-    fields = ('units', 'robot', 'frames', 'cameras')
-    if not all(scene.get(key) for key in fields) or not {'side', 'wrist'} <= scene['cameras'].keys():
-        return None
-    p2 = inputs.get('device_effective_calibration')
-    correction = p2.get('transform_sha256') if p2 else None
-    if p2 and not _sha(correction):
+    cameras = scene.get('cameras', {})
+    if not {'side', 'wrist'} <= cameras.keys():
+        raise ValueError('Side and wrist camera geometry required')
+    calibration = inputs.get('device_effective_calibration')
+    if calibration and not calibration.get('coefficients'):
         raise ValueError('Real/Sim 보정 변환 정보가 없습니다.')
-    # Referenced calibration parameters or camera assets are identified by content.
-    files = {item.path: item.sha256 for item in plan.scene.files}
-    def bound(value):
-        if isinstance(value, dict):
-            return {key: bound(item) for key, item in value.items()}
-        if isinstance(value, list):
-            return [bound(item) for item in value]
-        if isinstance(value, str) and value in files:
-            return {'file_sha256': files[value]}
-        return value
-    geometry = {key: _plain(scene[key]) for key in fields}
-    records = _plain(plan.scene.calibration['records'])
-    # Device encoder mapping comes from the selected and verified profile. Preserve
-    # every non-encoder transform (including baked geometry and camera calibration).
-    transforms = {key: record for key, record in records.items() if record['kind'] != 'encoder_mapping'}
-    basis = dict(schema='so101.execution-basis/2', geometry=bound(geometry), transforms=bound(transforms),
-                 follower=_plain(follower), correction=correction)
-    return digest(basis)
+    coefficients = calibration and calibration['coefficients']
+    follower = inputs.get('calibration_set', {}).get('roles', {}).get('follower')
+    bound = scene.get('validation', {}).get('follower_setup')
+    if bound:
+        mapping = {key: bound[key] for key in ('axis_order', 'joints')}
+        if follower and _plain(follower) != _plain(mapping):
+            raise ValueError('Scene과 Follower 관절 좌표가 다릅니다.')
+        follower = mapping
+    # The simulator consumes model radians. Compare its own Scene mapping and
+    # fitted values without transforming policy targets a second time.
+    if plan.stage == 'simulation_evaluation':
+        from scene_contract.effective_calibration import scene_correction
+
+        path = scene_correction(plan.scene.files)
+        if path:
+            fitted = read_json(plan.scene.root / path)
+            if _plain(follower) != fitted['mapping_identity']:
+                raise ValueError('Scene과 보정본의 Follower 관절 좌표가 다릅니다.')
+            coefficients = correction_semantics(fitted)
+    # Object placements and camera quality reports vary between trials. Only
+    # the two optical paths and their ancestors define policy coordinates.
+    geometry = {name: {k: v for k, v in cameras[name].items() if k != 'validation'}
+                for name in ('side', 'wrist')}
+    frames = _plain(scene['frames'])
+    pending = {'robot_base', 'world'}
+    for camera in geometry.values():
+        pending.update(camera[key] for key in ('frame_id', 'mount_frame_id', 'optical_frame_id') if key in camera)
+    parents = {}
+    while pending:
+        key = pending.pop()
+        if key in parents or key not in frames:
+            continue
+        node = parents[key] = frames[key]
+        if isinstance(node, dict) and node.get('parent'):
+            pending.add(node['parent'])
+    return _plain(dict(
+        units=scene['units'], frames=parents, cameras=geometry,
+        follower=follower, correction=coefficients,
+    ))
 
 
-def contract_differences(expected, actual, *, simulation=False):
-    """Ignore revision metadata only with equal positive execution evidence on both sides."""
+def contract_differences(expected, actual):
+    """A Scene rename does not change the recorded control coordinates."""
     if not expected or not actual:
         return list(expected or {}) or ['missing_contract']
-    basis = expected.get('execution_basis_sha256')
-    proven = _sha(basis) and basis == actual.get('execution_basis_sha256')
-    ignored = set()
-    if simulation or proven:
-        ignored.update(('scene_identity', 'calibration_sha256'))
-    if simulation:
-        ignored.add('execution_basis_sha256')
-    fields = (expected.keys() | actual.keys()) - ignored
-    return sorted(key for key in fields if expected.get(key) != actual.get(key)
-                  or key not in expected or key not in actual)
+    fields = (expected.keys() | actual.keys()) - {'scene_identity'}
+    differences = {key for key in fields if key not in expected or key not in actual or expected[key] != actual[key]}
+    for key in ('robot_model', 'execution_basis'):
+        if not expected.get(key):
+            differences.add(key)
+    return sorted(differences)
 
 
 def _camera_contract(catalog: Catalog,fps: int) -> dict:
@@ -99,17 +127,15 @@ def control_contract(source: Catalog|Path|str) -> dict|None:
     joint_io = policy_joint_contract()
     catalog=source if isinstance(source,Catalog) else load_catalog(source)
     if catalog.kind=='curated' and catalog.episodes and catalog.episodes[0].format=='lerobot':
-        return control_contract(load_catalog(catalog.episodes[0].source_root))
+        return control_contract(catalog.parent)
     saved=(catalog.metadata or {}).get('control_contract')
     if saved is not None:
         if (not isinstance(saved,dict) or saved.get('schema_version')!=1
                 or any(saved.get(key) != value for key, value in joint_io.items())
                 or saved.get('policy_tensor_dtype')!='float32' or saved.get('pose_frame')!='robot_base'
-                or not isinstance(saved.get('scene_identity'),dict) or not saved['scene_identity'].get('manifest_sha256')
-                or not saved.get('robot_model_sha256') or not saved.get('calibration_sha256')):
+                or not isinstance(saved.get('robot_model'), dict) or not saved['robot_model']
+                or not isinstance(saved.get('execution_basis'), dict) or not saved['execution_basis']):
             raise DataError('CONTROL_CONTRACT_INVALID','control_contract','Unsupported or inconsistent stored policy meaning')
-        if 'execution_basis_sha256' in saved and not _sha(saved['execution_basis_sha256']):
-            raise DataError('CONTROL_CONTRACT_INVALID', 'execution_basis_sha256', 'Invalid execution proof')
         if catalog.kind == 'lerobot':
             metadata = read_json(catalog.root/'meta/info.json')
             fps = metadata['fps']
@@ -133,22 +159,14 @@ def control_contract(source: Catalog|Path|str) -> dict|None:
     if (recording.get('units')!='m_rad_s' or recording.get('observation_phase')!='pre_step'
             or recording.get('task_phase')!='post_step' or recording.get('pose_frame')!='robot_base'):
         raise DataError('CONTROL_CONTRACT_INVALID','recording','Explicit pre-step model-radian contract required')
-    calibration=execution.get('calibration');scene=execution.get('scene_identity')
-    if not isinstance(calibration,dict) or not scene or not scene.get('manifest_sha256'):
-        raise DataError('CONTROL_CONTRACT_INVALID','identity','Scene and Calibration identity required')
-    models=[execution.get('urdf_sha256'),execution.get('ik',{}).get('model_sha256')]
-    models += [r.get('execution_model_sha256') for r in calibration.get('records',{}).values() if r.get('kind')=='robot_residual']
-    models=[value for value in models if value]
-    if not models or len(set(models))!=1:raise DataError('CONTROL_CONTRACT_INVALID','model','Unambiguous execution kinematic model required')
+    if any(not isinstance(execution.get(key), dict) or not execution[key] for key in ('robot_model', 'execution_basis')):
+        raise DataError('CONTROL_CONTRACT_INVALID','execution_basis','Execution coordinates and robot model required')
     fps=recording.get('fps')
     if type(fps) is not int or fps<=0:raise DataError('CONTROL_CONTRACT_INVALID','fps','Explicit integer control/recording FPS required')
     cameras=_camera_contract(catalog,fps)
-    contract=dict(schema_version=1,scene_identity=scene,calibration_sha256=digest(calibration),robot_model_sha256=models[0],
+    contract=dict(schema_version=1,scene_identity=execution.get('scene_identity'),
+        execution_basis=execution['execution_basis'],robot_model=execution['robot_model'],
         pose_frame='robot_base',control_hz=fps,cameras=cameras,policy_tensor_dtype='float32', **joint_io)
-    if 'execution_basis_sha256' in execution:
-        if not _sha(execution['execution_basis_sha256']):
-            raise DataError('CONTROL_CONTRACT_INVALID', 'execution_basis_sha256', 'Invalid execution proof')
-        contract['execution_basis_sha256'] = execution['execution_basis_sha256']
     if recording.get('position_target_policy') is not None:
         if recording.get('position_target_policy')!='saturation_inward_v1' or recording.get('joint_targets_role')!='applied':raise DataError('CONTROL_CONTRACT_INVALID','recording','Unknown or ambiguous command policy/target role')
         contract['command_processing']={'position_target_policy':'saturation_inward_v1','training_target':'applied'}

@@ -182,10 +182,8 @@ class HardwareSession:
 
 
 def run(plan,*,events,commands):
-    from ..recipe import verify_prepared_inputs
     from ..run import StageResult
     from .session_devices import construct
-    verify_prepared_inputs(plan)
     with session_output(plan, events) as destination:
         devices, cameras, bounds = construct(plan)
         try:

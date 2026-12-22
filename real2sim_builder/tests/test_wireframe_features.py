@@ -90,6 +90,7 @@ for i in range(64):
 mesh={'kind':'collision','vertices':vertices,'faces':faces,'uv':[],'texture_png':None}
 v.load({'meshes':[dict(mesh,kind='visual',color=[.4]*3),mesh]})
 def wait():
+ v.grabFramebuffer()
  deadline=time.monotonic()+5
  while v.running:
   app.processEvents();time.sleep(.005);assert time.monotonic()<deadline,v.gl_error
@@ -131,7 +132,7 @@ def render(alpha,yaw=0.,mode='xray'):
  v.request_render();deadline=time.monotonic()+5
  while v.running:
   app.processEvents();time.sleep(.005);assert time.monotonic()<deadline,v.gl_error
- image=v.image.convertToFormat(v.image.Format.Format_RGBA8888);ptr=image.bits();ptr.setsize(image.sizeInBytes())
+ image=v.grabFramebuffer().convertToFormat(v.image.Format.Format_RGBA8888);ptr=image.bits();ptr.setsize(image.sizeInBytes())
  return np.frombuffer(ptr,np.uint8).reshape(image.height(),image.bytesPerLine()//4,4)[:,:image.width(),:3].astype(float)
 for yaw in[0.,180.]:
  frames={a:render(a,yaw)for a in[0.,.2,.5,1.]}

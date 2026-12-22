@@ -119,17 +119,19 @@ def image_quality_reasons(sample,image):
     return reasons
 
 
-def _snapshot_archive_index(project, destination, manifest, samples):
-    paths = set(manifest['files'])
+def snapshot_files(manifest, samples):
+    """The closure checked by load_snapshots, including already verified sidecars."""
+    files = dict(manifest['files'])
     for sample in samples:
-        metadata = sample['metadata_path']
-        paths.add(metadata)
-        paths.update((Path(metadata).parent / path).as_posix()
-                     for path in snapshot_metadata((destination / metadata).parent)['files'])
+        files.update(sample['files'])
+    return files
+
+
+def _snapshot_archive_index(project, destination, manifest, samples):
     return {'schema': manifest['schema'], 'dataset_id': manifest['source_dataset_id'],
             'scene_state_id': manifest['scene_state_id'], 'snapshot_ids': [sample['id'] for sample in samples],
             'input_files': [{'path': (destination / path).relative_to(project.root).as_posix(),
-                             'sha256': sha(destination / path)} for path in sorted(paths)]}
+                             'sha256': digest} for path, digest in sorted(snapshot_files(manifest, samples).items())]}
 
 
 def _capture_view_id(dataset, snapshot, camera):
@@ -151,7 +153,7 @@ def register_unbound(project, destination, manifest, samples, *, evidence=None):
             dataset = manifest.get('source_dataset_id', manifest['session_id'])
             row=dict(role='capture',id=_capture_view_id(dataset, sample['id'], image['camera']),path=relative,camera=image['camera'],
                      split=sample.get('split',manifest['split']),group_id=sample.get('group_id',manifest['group_id']),session_id=manifest['session_id'],
-                     sha256=sha(project.root/relative),timestamp_ns=image['timestamp_ns'],resolution=image['resolution'],
+                     sha256=sample.get('files', manifest['files'])[image['path']],timestamp_ns=image['timestamp_ns'],resolution=image['resolution'],
                      scene_state_id=manifest.get('scene_state_id'),snapshot_id=sample['id'],
                      joint_names=manifest['joint_names'],q_measured=image.get('q_measured',sample['q_measured']),eligible=False,
                      exclusion_reasons=['unbound_capture_calibration',*quality],capture_quality_reasons=quality,quality_override=manifest.get('quality_override'),
@@ -170,7 +172,7 @@ def register_unbound(project, destination, manifest, samples, *, evidence=None):
         source.update(_snapshot_archive_index(project, destination, manifest, samples))
     else:
         source['input_files'] = [{'path': (destination / path).relative_to(project.root).as_posix(),
-                                  'sha256': sha(destination / path)} for path in sorted(manifest['files'])]
+                                  'sha256': digest} for path, digest in sorted(manifest['files'].items())]
     evidence.setdefault('capture_sessions',[]).append(source)
     project.write_evidence(evidence);project.invalidate()
     report=dict(imported=len(observed),eligible=0,status='NEEDS_MORE_DATA',scope='ARCHIVED_OBSERVATIONS_ONLY',physical_verified=False)
@@ -260,11 +262,11 @@ def mapping_contract(manifest):
         raise ValueError('Manual precision mapping is not externally physically verified')
 
 
-def load_session(root):
+def load_session(root, *, catalog_errors=None):
     root = Path(root).resolve()
     m = read(root / 'capture_manifest.yaml')
     if m.get('schema') == 'real2sim.snapshot/1':
-        return load_snapshots(root)
+        return _load_snapshots(root, (), None, errors=catalog_errors, manifest=m)
     if m.get('schema') != CAPTURE_SCHEMA or not (root / 'COMPLETE').exists():
         raise ValueError('Incomplete/unsupported capture dataset')
     identifier(m['session_id'])
@@ -278,14 +280,18 @@ def load_session(root):
     if m.get('quality', {}).get('incomplete'):
         raise ValueError('Capture marked incomplete')
     for relative, digest in m['files'].items():
-        if sha(local_path(root, relative)) != digest:
+        path = local_path(root,relative)
+        if catalog_errors is not None:
+            path.stat()
+        elif sha(path) != digest:
             raise ValueError('Immutable capture hash mismatch: ' + relative)
     for key in ('samples', 'events'):
         if m[key] not in m['files']:
             raise ValueError('Unhashed capture data')
     if m['robot']['path'] not in m['files']:
         raise ValueError('Unhashed robot model')
-    validate_model_files(root, m)
+    if catalog_errors is None:
+        validate_model_files(root, m)
     mapping_contract(m)
     samples = read(local_path(root, m['samples']))
     events = read(local_path(root, m['events']))
@@ -363,7 +369,7 @@ def _import_session(project, root, max_skew_ns=100000000, loaded=None, *, eviden
         scene['reconstruction_state'] = {'id': m['scene_state_id'], 'assumption': 'fixed objects/base; varying measured robot pose'}
         project.save_scene(scene)
     if scene.get('robot_model'):
-        if scene['robot_model']['model_sha256'] != sha(destination / m['robot']['path']):
+        if scene['robot_model']['model_sha256'] != m['files'][m['robot']['path']]:
             raise ValueError('Robot model differs across capture sessions')
         if scene['robot_model']['joint_names'] != m['joint_names'] or scene['robot_model']['mapping'] != m['joint_mapping']:
             raise ValueError('Joint mapping/order differs across capture sessions')
@@ -377,12 +383,12 @@ def _import_session(project, root, max_skew_ns=100000000, loaded=None, *, eviden
         for obj in scene['objects']:
             if obj.get('link'):
                 obj['link_local_pose'] = (np.linalg.inv(fk[obj['link']]) @ np.asarray(obj['pose']['value'])).tolist()
-        scene['robot_model'] = {'format': m['robot']['format'], 'path': (destination / m['robot']['path']).relative_to(project.root).as_posix(), 'model_sha256': sha(destination / m['robot']['path']), 'joint_names': m['joint_names'], 'mapping': m['joint_mapping'], 'mapping_verified': m['robot'].get('mapping_verified', False)}
+        scene['robot_model'] = {'format': m['robot']['format'], 'path': (destination / m['robot']['path']).relative_to(project.root).as_posix(), 'model_sha256': m['files'][m['robot']['path']], 'joint_names': m['joint_names'], 'mapping': m['joint_mapping'], 'mapping_verified': m['robot'].get('mapping_verified', False)}
         scene['robot_model']['source_robot_sha256'] = m.get('source_robot_sha256')
         scene['robot_model']['joint_coordinate_status'] = 'URDF_RAD_MANUAL_PRECISION' if m['joint_mapping'].get('schema') == 'so101.precision-joint-mapping/1' else 'LEGACY_OR_GENERIC_RECORDED_MAPPING'
-        for path in (destination / 'robot_model').rglob('*'):
-            if path.is_file():
-                scene['assets']['robot_input_' + sha(path)[:16]] = {'path': path.relative_to(project.root).as_posix(), 'sha256': sha(path), 'source': 'immutable_capture_robot'}
+        for name, content in m['files'].items():
+            if name.startswith('robot_model/'):
+                scene['assets']['robot_input_' + content[:16]] = {'path': (destination / name).relative_to(project.root).as_posix(), 'sha256': content, 'source': 'immutable_capture_robot'}
         base_source = m['robot'].get('base_provenance', {})
         if isinstance(base_source, dict):
             base_source = base_source.get('T_world', 'estimated')
@@ -443,7 +449,7 @@ def _import_session(project, root, max_skew_ns=100000000, loaded=None, *, eviden
                 reasons.append(str(exc))
                 q = None
             relative = (destination / image['path']).relative_to(project.root).as_posix()
-            observation = {'role':'capture','id': _capture_view_id(m.get('source_dataset_id', m['session_id']), sample['id'], image['camera']), 'path': relative, 'camera': image['camera'], 'split': sample.get('split', m['split']), 'snapshot_id': sample['id'] if m['purpose'] == 'snapshot' else None, 'scene_state_id': m.get('scene_state_id'), 'resolution': image['resolution'], 'sha256': sha(project.root / relative), 'timestamp_ns': t, 'group_id': sample.get('group_id', m['group_id']), 'session_id': m['session_id'], 'q_measured': q, 'joint_names': m['joint_names'], 'eligible': not reasons or bool(m.get('quality_override')), 'exclusion_reasons': [] if m.get('quality_override') else reasons, 'capture_quality_reasons': reasons, 'quality_override': m.get('quality_override'), 'capture_manifest': (destination / 'capture_manifest.yaml').relative_to(project.root).as_posix()}
+            observation = {'role':'capture','id': _capture_view_id(m.get('source_dataset_id', m['session_id']), sample['id'], image['camera']), 'path': relative, 'camera': image['camera'], 'split': sample.get('split', m['split']), 'snapshot_id': sample['id'] if m['purpose'] == 'snapshot' else None, 'scene_state_id': m.get('scene_state_id'), 'resolution': image['resolution'], 'sha256': sample.get('files', m['files'])[image['path']], 'timestamp_ns': t, 'group_id': sample.get('group_id', m['group_id']), 'session_id': m['session_id'], 'q_measured': q, 'joint_names': m['joint_names'], 'eligible': not reasons or bool(m.get('quality_override')), 'exclusion_reasons': [] if m.get('quality_override') else reasons, 'capture_quality_reasons': reasons, 'quality_override': m.get('quality_override'), 'capture_manifest': (destination / 'capture_manifest.yaml').relative_to(project.root).as_posix()}
             observation.update(sensors[image['camera']])
             if image.get('runtime_baseline'):
                 observation['runtime_baseline'] = copy.deepcopy(image['runtime_baseline'])
@@ -583,7 +589,8 @@ def import_session(project, root, max_skew_ns=100000000, loaded=None, *, evidenc
 def _import_session_transaction(project, root, max_skew_ns=100000000, loaded=None, *, evidence=None):
     project.require_writable()
     'Restore project metadata on failed import; never alter immutable source input.'
-    m, _, _ = loaded or load_session(root)
+    loaded = loaded or load_session(root)
+    m, _, _ = loaded
     evidence=project.read_evidence(resolve=False, live_only=True)if evidence is None else evidence
     destination = _capture_destination(project,root,m['session_id'])
     in_place=root.resolve()==destination.resolve()
@@ -672,7 +679,7 @@ def legacy_static_reasons(manifest, events, timestamp):
     return reasons
 
 
-def snapshot_metadata(folder):
+def snapshot_metadata(folder, *, metadata_sha=None):
     """Resolve a sealed Pair sidecar without altering the raw observation."""
     folder = Path(folder)
     raw = read(folder / 'metadata.json')
@@ -681,7 +688,7 @@ def snapshot_metadata(folder):
         record = read(marker)
         files = record['files']
         if (record.get('schema') != 'real2sim.capture-pair/1'
-                or record['raw_metadata_sha256'] != sha(folder / 'metadata.json')
+                or record['raw_metadata_sha256'] != (metadata_sha or sha(folder / 'metadata.json'))
                 or 'pair.json' not in files or set(files).intersection(raw['files'])):
             raise ValueError('Changed or invalid Pair manifest')
         for name, digest in files.items():
@@ -692,10 +699,10 @@ def snapshot_metadata(folder):
     return raw
 
 
-def catalog_snapshot_metadata(folder, errors):
+def catalog_snapshot_metadata(folder, errors, *, metadata_sha=None):
     """A damaged optional Pair must not hide the sealed raw capture in a list."""
     try:
-        return snapshot_metadata(folder)
+        return snapshot_metadata(folder, metadata_sha=metadata_sha)
     except FileNotFoundError:
         return read(folder/'metadata.json')
     except (*CATALOG_ERRORS,RuntimeError) as error:
@@ -711,16 +718,14 @@ def load_snapshots(root, validation=(), scene_state=None, *, snapshot_ids=None, 
 
 
 def catalog_snapshots(root, errors):
-    """Verify the common dataset records and isolate damaged observations."""
-    manifest = read(Path(root) / 'capture_manifest.yaml')
-    if manifest.get('schema') != 'real2sim.snapshot/1':
-        return load_session(root)
-    return _load_snapshots(root, (), None, errors=errors)
+    """List each observation independently, leaving model contents to load_session."""
+    return load_session(root, catalog_errors=errors)
 
 
-def _load_snapshots(root, validation, scene_state, *, errors=None, snapshot_ids=None, raw_only=False):
+def _load_snapshots(root, validation, scene_state, *, errors=None, snapshot_ids=None, raw_only=False, manifest=None):
     root = Path(root).resolve()
-    manifest = read(root / 'capture_manifest.yaml')
+    if manifest is None:
+        manifest = read(root / 'capture_manifest.yaml')
     if manifest.get('schema') != 'real2sim.snapshot/1' or not (root / 'COMPLETE').is_file():
         raise ValueError('Incomplete snapshot dataset')
     policy=manifest.get('capture_policy','calibration')
@@ -734,10 +739,14 @@ def _load_snapshots(root, validation, scene_state, *, errors=None, snapshot_ids=
     if manifest['q_measured_source'] != 'physical_follower_feedback_converted_to_model':
         raise ValueError('Snapshot must contain actual measured feedback')
     for path, digest in manifest['files'].items():
-        if sha(local_path(root, path)) != digest:
+        target = local_path(root,path)
+        if errors is not None:
+            target.stat()
+        elif sha(target) != digest:
             raise ValueError('Snapshot common file hash mismatch: ' + path)
-    validate_model_files(root, manifest)
-    validate_joint_units(root / manifest['robot']['path'], names, manifest['joint_units'])
+    if errors is None:
+        validate_model_files(root, manifest)
+        validate_joint_units(root / manifest['robot']['path'], names, manifest['joint_units'])
     mapping_contract(manifest)
     if errors is None:
         states = {row['scene_state_id'] for row in manifest['snapshots']}
@@ -783,7 +792,7 @@ def _load_snapshots(root, validation, scene_state, *, errors=None, snapshot_ids=
             if errors is None:
                 raise
             errors.append(f"{root}/{row.get('path', '?')}: {error}")
-    normalized = {**manifest, 'source_dataset_id': manifest['dataset_id'], 'session_id': manifest.get('session_id',manifest['dataset_id'] + '_' + sha(root / 'capture_manifest.yaml')[:12]), 'group_id': manifest['dataset_id'], 'scene_state_id': scene_state, 'purpose': 'snapshot', 'split': 'train'}
+    normalized = {**manifest, 'source_dataset_id': manifest['dataset_id'], 'session_id': manifest.get('session_id') or manifest['dataset_id'], 'group_id': manifest['dataset_id'], 'scene_state_id': scene_state, 'purpose': 'snapshot', 'split': 'train'}
     return (normalized, samples, [])
 
 
@@ -794,13 +803,17 @@ def _load_snapshot(root, manifest, row, scene_state, validation, policy, errors,
         scene_state = identifier(row['scene_state_id'])
     identifier(row['id'])
     folder = local_path(root, row['path'])
-    metadata = (read(folder/'metadata.json') if raw_only else snapshot_metadata(folder) if errors is None
-                else catalog_snapshot_metadata(folder, errors))
-    if not (folder / 'COMPLETE').is_file() or sha(folder / 'metadata.json') != row['metadata_sha256']:
+    metadata_sha = sha(folder / 'metadata.json')
+    if not (folder / 'COMPLETE').is_file() or metadata_sha != row['metadata_sha256']:
         raise ValueError('Incomplete or changed snapshot metadata')
+    raw = read(folder/'metadata.json')
+    metadata = raw
+    if not raw_only and (folder/'pair-manifest.json').exists():
+        metadata = (snapshot_metadata(folder, metadata_sha=metadata_sha) if errors is None
+                    else catalog_snapshot_metadata(folder, errors, metadata_sha=metadata_sha))
     if metadata['id'] != row['id'] or metadata['scene_state_id'] != scene_state:
         raise ValueError('Snapshot identity/state mismatch')
-    for path, digest in metadata['files'].items():
+    for path, digest in raw['files'].items():
         if sha(local_path(folder, path)) != digest:
             raise ValueError('Snapshot file hash mismatch: ' + path)
     if 'state.json' not in metadata['files']:
@@ -892,7 +905,9 @@ def _load_snapshot(root, manifest, row, scene_state, validation, policy, errors,
     quality = {'eligible_for_calibration': eligible}
     if eligible and legacy_blur_rechecked:
         quality['legacy_blur_rechecked'] = True
-    return {'id': row['id'], 'timestamp_ns': state['timestamp_ns'], 'q_measured': state['q_measured'], 'measured_history': history, 'quality': quality, 'images': images, 'metadata_path': (folder / 'metadata.json').relative_to(root).as_posix(), 'split': 'validation' if row['id'] in validation else 'train', 'group_id': manifest['dataset_id'] + '_' + row['id'],
+    files = {(folder / key).relative_to(root).as_posix(): value
+             for key, value in {**metadata['files'], 'metadata.json':metadata_sha}.items()}
+    return {'id': row['id'], 'files':files, 'timestamp_ns': state['timestamp_ns'], 'q_measured': state['q_measured'], 'measured_history': history, 'quality': quality, 'images': images, 'metadata_path': (folder / 'metadata.json').relative_to(root).as_posix(), 'split': 'validation' if row['id'] in validation else 'train', 'group_id': manifest['dataset_id'] + '_' + row['id'],
             'historical_pair_present': (folder/'pair.json').exists() or (folder/'pair-manifest.json').exists()}
 
 
@@ -949,7 +964,7 @@ def _import_snapshots_transaction(project, root, validation=(), scene_state=None
             if previous:
                 if any((i['split'] != sample['split'] for i in previous)):
                     raise ValueError('Cannot reassign imported snapshot split; use a new project before fitting')
-                incoming = {image['camera']: sha(root / image['path']) for image in sample['images']}
+                incoming = {image['camera']: sample['files'][image['path']] for image in sample['images']}
                 if any(row['sha256'] != incoming.get(row['camera']) for row in previous):
                     raise ValueError('Imported snapshot RGB identity changed')
                 continue
@@ -966,7 +981,11 @@ def _import_snapshots_transaction(project, root, validation=(), scene_state=None
             # the original copied manifest and give this import its own record.
             if root.is_relative_to((project.root / 'input/captures').resolve()):
                 raise ValueError('Registered snapshot archive has changed; import from a separate source directory')
-            m['session_id'] += '_' + sha(root / 'capture_manifest.yaml')[:12]
+            names = {row['id'] for row in sessions}
+            number = 2
+            while f"{m['session_id']}_{number}" in names:
+                number += 1
+            m['session_id'] += f'_{number}'
         representatives = [(np.asarray(i['q_measured']), i['group_id'], i['split']) for i in existing if i.get('eligible') and i.get('q_measured')]
         for sample in new:
             q = np.asarray(sample['q_measured'])

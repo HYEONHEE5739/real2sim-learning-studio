@@ -176,6 +176,17 @@ def offline_motor_tables(port, calibration_bytes):
     return bus
 
 
+def raw_sdk(spec, profile):
+    """Only the selected hardware measurement supplies homing and register ranges."""
+    if 'calibration_set' in spec:
+        return {n:profile['joints'][n]['motor']['calibration'] for n in JOINTS}
+    import json
+    saved = json.loads(Path(spec['calibration_path']).read_bytes())
+    if not isinstance(saved,dict) or any(saved.get(n) != joint['motor']['calibration'] for n,joint in profile['joints'].items()):
+        raise ValueError('Motor calibration differs from Precision measurement')
+    return saved
+
+
 class Follower:
     """Read-only connect, explicit hold/configure activation and RAW commands."""
     role='follower'
@@ -185,26 +196,39 @@ class Follower:
         from importlib.metadata import version
         if version('lerobot') != '0.4.1': raise ValueError('LeRobot 0.4.1 required')
         if cls.role=='leader':
-            from lerobot.teleoperators.so101_leader.so101_leader import SO101Leader
-            device=SO101Leader(config)
+            from lerobot.teleoperators.so101_leader.so101_leader import SO101Leader as sdk_type
         else:
-            from lerobot.robots.so101_follower.so101_follower import SO101Follower
+            from lerobot.robots.so101_follower.so101_follower import SO101Follower as sdk_type
             if config.cameras or config.max_relative_target is not None or not config.use_degrees or not config.disable_torque_on_disconnect:
                 raise ValueError('Expected degree-mode SO101 without cameras/relative target rewrite')
-            device=SO101Follower(config)
+        if binding.get('measured'):
+            from tempfile import TemporaryDirectory
+            from lerobot.motors import MotorCalibration
+            # SDK constructors can auto-load a calibration directory. Keep them
+            # isolated from any stale sidecar before installing measured values.
+            config = copy.copy(config)
+            with TemporaryDirectory(prefix='so101-registers-') as scratch:
+                config.calibration_dir = Path(scratch)
+                device = sdk_type(config)
+            profile = binding['profile']
+            registers = {n:MotorCalibration(**profile['joints'][n]['motor']['calibration']) for n in JOINTS}
+            device.calibration = device.bus.calibration = registers
+        else:
+            device = sdk_type(config)
         # Production SDK devices are observation-only. Full-axis activation/send
         # remains available only to explicit in-memory devices in tests.
         binding['read_only']=True
         return cls(device,**binding)
     def __init__(self, device, *, profile, calibration_path, identity, model_hash,
-                 source_model=None, execution_model=None, read_only=False):
+                 source_model=None, execution_model=None, read_only=False, measured=False):
         self.device=device; self.bus=device.bus; self.identity=copy.deepcopy(identity)
         self.calibration_path=Path(calibration_path)
         self.profile=profile_for_model(profile,model_hash,source_model=source_model,execution_model=execution_model)
         self.precision_mapper=PrecisionMapper(self.profile)
         self._mapping_hash=self.precision_mapper.metadata()['sha256']
         self._bound_profile = copy.deepcopy(self.profile)
-        self._calibration_stamp = None
+        self.measured = measured
+        self._sdk_stamp = None
         self._bound_motor_specs = None
         self._closed=False; self._connected=False; self._activated=False; self._sending=False
         self.last_raw=None; self._last_goal_ns=None
@@ -228,15 +252,16 @@ class Follower:
         identifier=self.calibration_path.name if self.role=='leader' else self.device.id
         if str(Path(self.bus.port).resolve()) != self.identity['port'] or identifier != self.identity['id']:
             raise ValueError('SDK port/device id mismatch')
-        signature = _file_stamp(self.calibration_path)
-        if hardware or self._calibration_stamp != signature:
-            digest = hashlib.sha256(self.calibration_path.read_bytes()).hexdigest()
-            if digest != self.identity['calibration_sha256'] or _file_stamp(self.calibration_path) != signature:
-                raise ValueError('Motor calibration file identity changed')
-            self._calibration_stamp = signature
-        if hardware and not self.device.is_calibrated: raise ValueError('Motor calibration registers mismatch')
-        if hardware and self.precision_mapper.metadata()['sha256'] != self._mapping_hash:
-            raise ValueError('Precision mapping changed')
+        if not self.measured:
+            stamp = _file_stamp(self.calibration_path)
+            if stamp != self._sdk_stamp:
+                try:
+                    raw_sdk({'calibration_path':self.calibration_path}, self.profile)
+                except ValueError as exc:
+                    raise ValueError('Motor calibration measurement changed') from exc
+                self._sdk_stamp = stamp
+        if hardware and not self.device.is_calibrated:
+            raise ValueError('Motor calibration registers mismatch')
         self._verify_motor_specs()
 
     def _verify_motor_specs(self):
@@ -585,7 +610,7 @@ def gripper_proposal(follower: Follower, requested_rad: float, *, model_bounds: 
     raw = mapper.joint_goal_raw('gripper', target[-1])
     actual = joint_angle(mapper.profile['joints']['gripper'], raw)
     delta = raw-current
-    if not bounds['gripper'][0]<=actual<=bounds['gripper'][1] or not 0<abs(delta)<=max_delta_raw:
+    if not low<=requested_rad<=high or not low<=actual<=high or not 0<abs(delta)<=max_delta_raw:
         raise DeviceError('gripper_preflight','Target exceeds the explicitly approved single-step displacement or has no displacement',effect='not_applied')
     proposal=dict(identity=copy.deepcopy(follower.identity),mapping_sha256=follower._mapping_hash,motor_id=6,joint='gripper',
         current_raw=current,target_raw=raw,raw_delta=delta,max_delta_raw=max_delta_raw,requested_model_rad=requested_rad,
@@ -595,7 +620,7 @@ def gripper_proposal(follower: Follower, requested_rad: float, *, model_bounds: 
     return proposal
 
 
-def send_gripper_once(follower: Follower, proposal: dict, *, approved: bool=False) -> dict:
+def send_gripper_once(follower: Follower, proposal: dict, *, approved: bool=False, guard=None) -> dict:
     """One explicit Goal_Position write to motor6; no arm/torque/configuration writes.
 
     Approval must be supplied by a supervised user after reviewing this proposal.
@@ -613,6 +638,8 @@ def send_gripper_once(follower: Follower, proposal: dict, *, approved: bool=Fals
     goal = bus.read('Goal_Position','gripper',normalize=False)
     if bus.read('Torque_Enable','gripper',normalize=False)!=1 or bus.read('Operating_Mode','gripper',normalize=False)!=0:
         raise DeviceError('gripper_send','Feedback/torque/mode changed; authorization invalid',effect='not_applied')
+    if guard:
+        guard()
     if time.monotonic_ns()-check_start>200_000_000:raise DeviceError('gripper_send','Pre-send reads exceeded 200ms; authorization consumed without sending',effect='not_applied')
     if fingerprint(proposal)!=getattr(follower,'_gripper_proposal',None):raise DeviceError('gripper_send','Stop invalidated authorization during pre-send reads',effect='not_applied')
     if present != proposal['current_raw'] or goal != present:

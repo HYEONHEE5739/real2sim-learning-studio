@@ -6,6 +6,8 @@ import json
 import numpy as np
 import os
 import pytest
+from checkpoint_fixture import add, dataset_append_execution, recorded_continuation
+from robot_learning_workbench.data.io_primitives import file_sha256
 import subprocess
 import sys
 import time
@@ -26,17 +28,10 @@ from types import SimpleNamespace
 
 # Dataset append
 
-def dataset_append_execution():
-    return dict(stage='source',engine='mujoco',scene_identity={'revision':'r'},model_sha256='model',calibration={},task_code={},seed=7,recording={'joint_order':['q'],'position_target_policy':'saturation_inward_v1'},active_objects=['cube'],partition='unpartitioned',rng_policy='source_base_seed_plus_attempt_minus_one',episodes=2)
 
-def add(owner):
-    import torch
-    number=max((r['attempt'] for r in history(owner.root)),default=0)+1
-    segment=owner.segment('source-'+str(number));claim=owner.claim_attempt(segment);ep=native_api()[0]();ep.data={'actions':torch.zeros((2,7))};ep.success=True
-    segment.write_episode(ep,episode_id='source-'+str(number));segment.record_attempt(claim,status='success',episode_id='source-'+str(number));segment.commit()
 
 @pytest.mark.parametrize('damage', ['truncate', 'intents', 'attempts'])
-def test_listing_isolates_partial_sqlite_and_append_keeps_disk_untouched(tmp_path, damage):
+def test_listing_uses_summary_and_append_checks_sqlite_without_writing(tmp_path, damage):
     import sqlite3
     from contextlib import closing
     from robot_learning_workbench.data.curation import discover_datasets
@@ -52,7 +47,7 @@ def test_listing_isolates_partial_sqlite_and_append_keeps_disk_untouched(tmp_pat
         with closing(sqlite3.connect(ledger)) as db, db:
             db.execute('DELETE FROM ' + damage)
     before = {p: p.read_bytes() for p in run.root.rglob('*') if p.is_file()}
-    assert {row['name']:row['readable'] for row in discover_datasets(tmp_path)} == {'good': True, 'partial': False}
+    assert {row['name']:row['readable'] for row in discover_datasets(tmp_path)} == {'good': True, 'partial': True}
     with pytest.raises(n.DataError):
         NativeRun(run.root, cfg, append=True)
     assert {p: p.read_bytes() for p in run.root.rglob('*') if p.is_file()} == before
@@ -98,7 +93,7 @@ def test_append_mismatch_and_concurrent_owner_cannot_modify_dataset(tmp_path):
         add(owner)
         with pytest.raises(DataError):NativeRun(path,cfg,append=True)
     raw=(path/'run.json').read_bytes()
-    for field in ['scene_identity','model_sha256','recording','stage']:
+    for field in ['scene_identity','robot_model','recording','stage']:
         with pytest.raises(DataError):NativeRun(path,{**cfg,field:'different'},append=True)
         assert (path/'run.json').read_bytes()==raw
     with pytest.raises(DataError):NativeRun(path,cfg)
@@ -226,20 +221,20 @@ s=r.segment('unfinished');r.claim_attempt(s);s.write_episode(episode(),episode_i
     kill_at_marker(code,tmp_path)
     catalog=n.load_catalog(tmp_path/'run');assert [e.episode_id for e in catalog.episodes]==['first']
     handler=n.open_native(catalog.episodes[0]);assert len(handler.load_episode('demo_0','cpu').data['actions'])==3;handler.close()
-    before=n.file_sha256(catalog.episodes[0].file)
+    before=file_sha256(catalog.episodes[0].file)
     with pytest.raises(n.DataError):n.resume_to(tmp_path/'run',tmp_path/'blocked',native_crash_execution())
     report=n.recover(tmp_path/'run',acknowledge_interrupted=True)
     assert report['interrupted_attempts']==[2] and not report['staging_promoted']
     with n.resume_to(tmp_path/'run',tmp_path/'resumed',native_crash_execution()) as run:
         s=run.segment('next');assert run.claim_attempt(s)['attempt']==3
-    assert n.file_sha256(catalog.episodes[0].file)==before
+    assert file_sha256(catalog.episodes[0].file)==before
 
 def test_killed_lerobot_child_cannot_invalidate_prior_finalized_dataset(tmp_path):
     import json
     with n.NativeRun(tmp_path/'source',native_crash_execution()) as run:
         s=run.segment('one');s.write_episode(native_crash_episode(),episode_id='first');s.commit()
     good=l.materialize(run.root,tmp_path/'good')
-    before={str(p.relative_to(good)):n.file_sha256(p) for p in good.rglob('*') if p.is_file()}
+    before={str(p.relative_to(good)):file_sha256(p) for p in good.rglob('*') if p.is_file()}
     code='''
 import sys,time,numpy as np
 from pathlib import Path
@@ -253,19 +248,12 @@ d.save_episode();(root/'ready').write_text('ready');time.sleep(300)
     with pytest.raises(n.DataError):l.create_staging(tmp_path/'pending',features={},fps=30)
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
     assert len(LeRobotDataset('workbench/native',root=good,video_backend='pyav'))==3
-    assert before=={str(p.relative_to(good)):n.file_sha256(p) for p in good.rglob('*') if p.is_file()}
+    assert before=={str(p.relative_to(good)):file_sha256(p) for p in good.rglob('*') if p.is_file()}
 
 
 # Native dataset
 
-def episode(frames=3):
-    from isaaclab.utils.datasets import EpisodeData
-    import torch
-    e=EpisodeData();e.data={'actions':torch.arange(frames*7,dtype=torch.float64).reshape(frames,7),'joint_targets':torch.ones((frames,6),dtype=torch.float64),'obs':{'policy':{'joint_pos':torch.zeros((frames,6),dtype=torch.float64)},'timestamp':torch.arange(frames,dtype=torch.float64).reshape(-1,1)/30}}
-    e.seed=1047;e.success=True;return e
-
-def execution(stage='datagen'):
-    return {'stage':stage,'seed':1047,'scene_identity':{'scene_id':'scene','revision':'v8','manifest_sha256':'a'*64},'calibration':'cal1','task_code':'b'*64,'ik':{'solver':'pinocchio_dls','policy':'best_effort','code_sha256':'c'*64,'model_sha256':'d'*64,'frame':'robot_base/tool0','joint_order':['a','b','c','d','e'],'parameters':{'damping':.001},'safety':{'max_arm_command_jump_rad':.5},'seed_reference':'measured_model_q'},'max_attempts':10,'target_successes':3,'engine':'mujoco','recording':{'phase':'pre_step','joint_order':['a','b','c','d','e','gripper'],'units':'model_rad'},'model_sha256':'d'*64,'active_objects':['cube_red'],'partition':'unpartitioned','rng_policy':'attempt_seed_v1','annotated_input':{'sha256':'e'*64},'source_pool_order':['demo_0']}
+from checkpoint_fixture import episode, execution
 
 def test_native_segment_never_replaces_existing_empty_directory(tmp_path):
     with n.NativeRun(tmp_path/'data', execution()) as owner:
@@ -361,7 +349,7 @@ def test_episode_media_location_preserves_catalog_and_publication_identity(tmp_p
             assert manifest['episodes'][ep.key]['media']['side']['path'] == f'{ep.key}/side.mp4'
         assert not (published.path / 'media').exists()
         run_fields = {k:v for k,v in owner.record.items() if k not in ('closed', 'published_segments')}
-        assert catalog.identity.metadata_sha256 == n.digest({'run': run_fields, 'segments': [manifest]})
+        assert catalog.identity.dataset_id == run_fields['dataset_id']
         manifest['episodes']['demo_0']['media']['side']['path'] = 'media/demo_0/side.mp4'
         n.atomic_json(header,manifest)
         with pytest.raises(DataError, match='media.path'):
@@ -397,9 +385,14 @@ def test_invalid_or_unstageable_media_cannot_mutate_hdf5(tmp_path, monkeypatch, 
         segment.write_episode(episode(), episode_id='good')
         if failure == 'cross_mount':
             monkeypatch.setattr(os, 'link', link_side_only)
+            segment.write_episode(episode(), episode_id='copied', media=media)
+            segment.commit()
+            source = Path(load_catalog(run.root).episodes[-1].media['wrist']['path'])
+            assert not source.samefile(media['wrist']) and source.read_bytes() == media['wrist'].read_bytes()
+            return
         with pytest.raises(n.DataError) as error:
             segment.write_episode(episode(), episode_id='bad', media=media)
-        assert error.value.code == ('DATA_INVALID' if failure == 'frame_count' else 'SHARING_UNAVAILABLE')
+        assert error.value.code == 'DATA_INVALID'
         assert segment.handler.demo_count == 1
         assert not list(segment.folder.rglob('*.mp4'))
         with pytest.raises(n.DataError, match='failed/closed segment'):
@@ -423,7 +416,7 @@ def test_real_evaluation_publishes_camera_media_across_filesystems(tmp_path, mon
         temporary_media = Path(recording.temp.name) / 'side.mp4'
         media = n.load_catalog(plan.output_path).episodes[0].media['side']
         assert media['frames'] == 1 and media['fps'] == '30'
-        assert n.file_sha256(media['path']) == n.file_sha256(temporary_media)
+        assert file_sha256(media['path']) == file_sha256(temporary_media)
     finally:
         recording.close()
     assert not temporary_media.exists() and Path(media['path']).is_file()
@@ -440,7 +433,7 @@ def test_attempt_seed_budget_and_resume_share_closed_native_files(tmp_path):
     seg.record_attempt(claim,status='ik_failure');seg.commit();resumed.close()
     a=n.load_catalog(run.root).episodes[0].file;b=n.load_catalog(tmp_path/'resumed').episodes[0].file
     assert a.stat().st_ino==b.stat().st_ino
-    for key,value in [('seed',2),('calibration','other'),('task_code','other'),('ik',{'solver':'scipy_ls','policy':'strict'})]:
+    for key,value in [('seed',2),('execution_basis','other'),('model_config','other'),('ik',{'solver':'scipy_ls','policy':'strict'})]:
         with pytest.raises(n.DataError):n.resume_to(run.root,tmp_path/('bad-'+key),{**requested,key:value})
 
 def test_final_comparison_never_drops_an_interrupted_evaluation(tmp_path):
@@ -566,7 +559,7 @@ def test_same_count_ledger_with_different_claims_is_not_the_same_evaluation(tmp_
     assert history(root, require_final=True)[0]['status'] == 'cancelled'
     with n._ledger(root, mode='rw') as db:
         db.execute('UPDATE intents SET record=? WHERE intent_id=?',
-                   (n.encoded({**segment.claim, 'request_sha256': '0'*64}), 'discarded'))
+                   (n.encoded({**segment.claim, 'request': {'camera': 'changed'}}), 'discarded'))
     with pytest.raises(DataError, match='원장'):
         history(root, require_final=True)
 
@@ -607,20 +600,20 @@ def test_interrupted_attempt_requires_explicit_recovery_and_never_repeats_seed(t
     resumed=n.resume_to(run.root,tmp_path/'next',execution());seg=resumed.segment('new');new=resumed.claim_attempt(seg)
     assert new['attempt']==2 and new['seed']!=claim['seed'];resumed.close()
 
-def test_dataset_order_is_numeric_record_order_and_mimic_pool_order_is_explicit(tmp_path):
+def test_dataset_pool_keeps_explicit_numeric_record_order(tmp_path):
     with n.NativeRun(tmp_path/'data',execution()) as run:
         seg=run.segment('many')
         for i in range(12):seg.write_episode(episode(),episode_id=f'ep{i}')
         seg.commit()
     catalog=n.load_catalog(run.root)
     assert [e.episode_id for e in catalog.episodes]==[f'ep{i}' for i in range(12)]
-    assert [e.episode_id for e in n.mimic_episodes(catalog)]==['ep0','ep1','ep10','ep11','ep2','ep3','ep4','ep5','ep6','ep7','ep8','ep9']
+    assert all('pool_key' not in row.metadata for row in catalog.episodes)
 
 def test_normal_commit_never_hashes_arrays_or_decodes_video(tmp_path,monkeypatch):
     with n.NativeRun(tmp_path/'run',execution()) as run:
         seg=run.segment('fast')
         def expensive(*args,**kwargs):raise AssertionError('normal path must not hash payload')
-        monkeypatch.setattr(n,'file_sha256',expensive)
+        monkeypatch.setattr('robot_learning_workbench.data.io_primitives.file_sha256',expensive)
         seg.write_episode(episode(),episode_id='e');seg.commit()
     assert len(n.load_catalog(run.root).episodes)==1
 
@@ -667,7 +660,7 @@ def test_owner_close_does_not_change_already_published_data_identity(tmp_path):
     identity=n.load_catalog(run.root).identity;run.close()
     assert n.load_catalog(run.root,expected=identity).identity==identity
 
-@pytest.mark.parametrize('missing',['engine','recording','model_sha256','active_objects','partition','rng_policy','annotated_input','source_pool_order'])
+@pytest.mark.parametrize('missing',['engine','recording','robot_model','active_objects','partition','rng_policy','annotated_input','source_pool_order'])
 def test_incomplete_runtime_identity_never_claims_exact_resume(tmp_path,missing):
     cfg=execution();cfg.pop(missing)
     with n.NativeRun(tmp_path/'run',cfg) as run:
@@ -780,7 +773,7 @@ def test_missing_evaluation_ancestry_does_not_authorize_resume_or_comparison(tmp
     assert file.read_bytes() == before and not (tmp_path/'c').exists()
 
 
-@pytest.mark.parametrize('fault', ['self', 'sha', 'conflict', 'invalid_id', 'missing_parent', 'erased', 'excess'])
+@pytest.mark.parametrize('fault', ['self', 'conflict', 'invalid_id', 'missing_parent', 'erased', 'excess'])
 def test_corrupt_evaluation_ancestry_keeps_scores_but_not_deltas(tmp_path, fault):
     from robot_learning_workbench.learning.experiment import read_comparison_run, compare_experiments
 
@@ -797,13 +790,11 @@ def test_corrupt_evaluation_ancestry_keeps_scores_but_not_deltas(tmp_path, fault
     if fault == 'self':
         sources.append(vars(load_catalog(child.root).identity))
     elif fault == 'conflict':
-        sources.append(dict(parent, metadata_sha256='1'*64))
+        sources.append(dict(parent))
     elif fault == 'missing_parent':
         del record['parent']
     elif fault == 'erased':
         sources.clear()
-    elif fault == 'sha':
-        parent['metadata_sha256'] = 'xyz'
     elif fault == 'invalid_id':
         parent['dataset_id'] = '../bad'
     record['evaluation_ancestry'] = {'ancestors': sources, 'partial': False,
@@ -822,12 +813,12 @@ def test_corrupt_evaluation_ancestry_keeps_scores_but_not_deltas(tmp_path, fault
 def test_completed_failure_episode_resumes_but_unknown_and_changed_policy_do_not(tmp_path):
     import torch
     from robot_learning_workbench.data.native import NativeRun,native_api,resume_to,load_catalog,history
-    execution=dict(stage='simulation_evaluation',scene_identity={'revision':'one'},calibration={},task_code={},seed=7,engine='mujoco',recording={},model_sha256='model',active_objects=['cube'],partition='unpartitioned',rng_policy='fixed',policy_identity='policy-a',evaluation_contract='recipe-a',episodes=1)
+    execution=dict(stage='simulation_evaluation',scene_identity={'revision':'one'},execution_basis={'units':'m_rad_s'},model_config={},seed=7,engine='mujoco',recording={},robot_model={'joint':'model'},active_objects=['cube'],partition='unpartitioned',rng_policy='fixed',policy_identity='policy-a',evaluation_contract='recipe-a',episodes=1)
     ep=native_api()[0]();ep.data={'actions':torch.zeros((2,7)),'obs':{'policy':{'joint_pos':torch.zeros((2,6))}}};ep.success=False
     with NativeRun(tmp_path/'old',execution) as run:
         segment=run.segment('evaluation-1');claim=run.claim_attempt(segment)
         segment.write_episode(ep,episode_id='evaluation-1');segment.record_attempt(claim,status='failure',episode_id='evaluation-1',diagnostics={'category':'max_steps'});segment.commit()
-    for key in ('policy_identity','model_sha256','scene_identity','evaluation_contract'):
+    for key in ('policy_identity','robot_model','scene_identity','evaluation_contract'):
         wrong={**execution,key:'different','episodes':2}
         with pytest.raises(ValueError):resume_to(tmp_path/'old',tmp_path/key,wrong)
         assert not (tmp_path/key).exists()
@@ -912,25 +903,6 @@ def test_collection_continuation_preserves_previous_and_counts_additions(tmp_pat
     assert collection_options(plan) == {goal:5,'max_attempts':10,'previous_episodes':3}
 
 
-def recorded_continuation(tmp_path, engine):
-    from robot_learning_workbench.robot.calibration import JOINTS
-    from robot_learning_workbench.recipe import _plain
-
-    cfg = dict(dataset_append_execution(), engine=engine, model_config={})
-    cfg['recording'].update(joint_order=list(JOINTS), units='m_rad_s', pose_frame='robot_base',
-                            observation_phase='pre_step', task_phase='post_step', fps=30, resolution=[640,480])
-    source, previous = tmp_path/'stream', tmp_path/'first'
-    with NativeRun(source, cfg) as owner:
-        add(owner)
-        add(owner)
-    first = dict(cfg, source_stream_identity=_plain(load_catalog(source).identity),
-                 source_input_kind='recorded_target_stream')
-    with NativeRun(previous, first) as owner:
-        add(owner)
-    plan = SimpleNamespace(stage='source', scene=None, output_path=tmp_path/'next',
-                           effective_settings={'execution':{'num_episodes':2,'num_envs':2}},
-                           resolved_inputs={'resume_dataset':{'path':str(previous)},'source_dataset':{'path':str(source)}})
-    return plan, cfg
 
 
 def test_native_dataset_requires_current_schema_and_sqlite(tmp_path):

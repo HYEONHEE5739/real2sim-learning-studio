@@ -10,66 +10,41 @@ import sys
 import yaml
 
 from collections import deque
-from copy import deepcopy
 from pathlib import Path
 from real2sim_builder.export import export_revision
 from real2sim_builder.files import write
 from robot_learning_workbench.engines.mujoco.placement_preview import load_revision
 from robot_learning_workbench.tasks import placement
 from robot_learning_workbench.ui.session_operations import execution_scenes, real_sim_setup
-from test_mujoco_model import native_reconstruction_execution_native_project as native_project
+from authoring_fixture import native_project, package, _bind_synthetic_configuration
 
 
 # Placement editor
 
 ROOT = Path(__file__).resolve().parents[2]
 
-QT = ROOT/'workbench_runs/runtime/qt/bin/python3.11'
+QT = Path(os.environ.get('QT_PYTHON', ROOT/'workbench_runs/runtime/qt/bin/python3.11'))
 
 MODULES = ROOT/'robot_learning_workbench/task_modules.yaml'
 
-@pytest.fixture
-def package(tmp_path):
-    from real2sim_builder.export import export_revision
-    from real2sim_builder.files import write
-    from test_mujoco_model import native_reconstruction_execution_native_project as native_project
-
-    _,project,_=native_project(tmp_path)
-    scene=project.scene
-    scene['objects'][1].update(id='red_block',spawn='recipe')
-    for name,role,position,size in (
-        ('paper','workspace',(.10,.20,.0012),(.18,.16,.0024)),
-        ('cup_far','receptacle',(-.185,-.20,.04),(.05,.05,.08)),
-    ):
-        obj=deepcopy(scene['objects'][0])
-        obj.update(id=name,role=role)
-        matrix=np.eye(4)
-        matrix[:3,3]=position
-        if name=='paper':
-            matrix[:3,:3]=placement.yaw_matrix(np.deg2rad(17.))
-        obj['pose']['value']=matrix.tolist()
-        obj['dimensions']['value']=list(size)
-        scene['objects'].append(obj)
-    project.save_scene(scene)
-    write(project.root/'working/validation/report.json',dict(passed=False,input_signature=project.signature()))
-    export_revision(project,destination=project.root/'exports/ui-placement',revision='ui-placement',
-                    allow_unvalidated=True,native_options={'initial_joint_rad':[0.]*6})
-    return load_revision(project.root,'ui-placement')
 
 def test_registered_project_qt_apply_prepare_and_reload(tmp_path):
-    project_path=os.environ.get('REAL2SIM_PLACEMENT_TEST_PROJECT')
-    if not project_path or not QT.is_file():pytest.skip('Explicit read-only project and Workbench Qt required')
+    from authoring_fixture import fake_device_inputs
+    from mujoco_fixture import task_project
+    from robot_learning_workbench.robot.registration import save_configuration, bind_configuration
     from robot_learning_workbench.cli import prepare
     from robot_learning_workbench.engines.mujoco.source import reset_placements, resolved_model_config
     from robot_learning_workbench.engines.mujoco.model import build_model
     from robot_learning_workbench.engines.mujoco.state import restore_episode
     import mujoco
 
-    project=Path(project_path)
-    try:
-        package=load_revision(project,'refit_001-modular-isaac-mujoco')
-    except ValueError:
-        package=load_revision(project)
+    project = task_project(tmp_path).parent.parent
+    workspace = project.parent.parent
+    device, profile = fake_device_inputs(tmp_path,'leader')
+    config = save_configuration(workspace, 'synthetic-leader', dict(inputs=dict(
+        leader_device_profile=device,leader_calibration_profile=profile)))
+    bind_configuration(project, config, workspace)
+    package = load_revision(project)
     files=[project/'project.yaml',package.root/'manifest.json',*(package.root/f.path for f in package.files)]
     before={path:hashlib.sha256(path.read_bytes()).hexdigest() for path in files}
     script=tmp_path/'source.yaml'
@@ -112,16 +87,16 @@ dialog=settings.findChild(PlacementEditor)
 assert dialog is not None
 wait(lambda:dialog.apply.isEnabled())
 red=next(dialog.items.item(i) for i in range(dialog.items.count())
-         if dialog.items.item(i).data(Qt.ItemDataRole.UserRole)=='red_block')
+         if dialog.items.item(i).data(Qt.ItemDataRole.UserRole)=='cube_red')
 red.setCheckState(Qt.CheckState.Checked)
-wait(lambda:dialog.apply.isEnabled() and 'red_block' in dialog.state['objects'])
+wait(lambda:dialog.apply.isEnabled() and 'cube_red' in dialog.state['objects'])
 for mode in ('Top-Down','Side Cam','3D Free'):
     dialog.views[mode].click()
     wait(lambda:dialog.apply.isEnabled() and dialog.state['view']==mode)
     assert not dialog.viewport.image.isNull()
     if mode!='3D Free':
         assert dialog.grab().save(str(Path(screenshot).with_name(mode.lower().replace(' ','-')+'.png')))
-dialog.send('edit',surface='desk / paper',xy=[0.,0.])
+dialog.send('edit',surface='table / marker',xy=[0.,0.])
 wait(lambda:dialog.apply.isEnabled())
 def yaw(angle):
     return dialog.apply.isEnabled() and abs(dialog.state.get('yaw_deg',-1)-angle)<1e-8
@@ -140,11 +115,11 @@ QTest.keyClick(dialog.viewport,Qt.Key.Key_Q)
 wait(lambda:yaw(175.))
 dialog.yaw_slider.setValue(270)
 wait(lambda:yaw(270.))
-assert abs(yaml.safe_load(dialog.live.toPlainText())['objects']['red_block']['placement']['params']['yaw_rad']-4.71238898038469)<1e-12
+assert abs(yaml.safe_load(dialog.live.toPlainText())['objects']['cube_red']['placement']['params']['yaw_rad']-4.71238898038469)<1e-12
 cup=next(dialog.items.item(i) for i in range(dialog.items.count())
-         if dialog.items.item(i).data(Qt.ItemDataRole.UserRole) in ('cup_2','cup_far'))
+         if dialog.items.item(i).data(Qt.ItemDataRole.UserRole) in ('cup_a','cup_b'))
 dialog.items.setCurrentItem(cup)
-wait(lambda:dialog.apply.isEnabled() and dialog.state['selected'] in ('cup_2','cup_far'))
+wait(lambda:dialog.apply.isEnabled() and dialog.state['selected'] in ('cup_a','cup_b'))
 assert not dialog.yaw_input.isEnabled()
 assert dialog.grab().save(str(Path(screenshot).with_name('selected-cup.png')))
 QTest.keyClick(dialog.viewport,Qt.Key.Key_Escape)
@@ -157,17 +132,14 @@ QFileDialog.getSaveFileName=lambda *a,**k:(saved,'')
 dialog.apply.click()
 assert paths==[Path(saved)] and not dialog.isVisible()
 wait(lambda:page.ready is not None or not page.busy)
-# The offline runner hides /dev. The genuine Source USB preflight may
-# therefore block after the Recipe has been successfully saved and parsed.
-assert page.ready is not None or 'USB identity missing or not unique' in page.state.text(),(
-    page.state.text(),page.log.toPlainText())
+assert page.ready and not page.active(), (page.state.text(),page.log.toPlainText())
 QCoreApplication.sendPostedEvents(None,QEvent.Type.DeferredDelete)
 settings.editor.load(saved)
 settings.placement_button.click()
 dialog=settings.findChild(PlacementEditor)
 wait(lambda:dialog.apply.isEnabled())
 red=next(dialog.items.item(i) for i in range(dialog.items.count())
-         if dialog.items.item(i).data(Qt.ItemDataRole.UserRole)=='red_block')
+         if dialog.items.item(i).data(Qt.ItemDataRole.UserRole)=='cube_red')
 dialog.items.setCurrentItem(red)
 wait(lambda:yaw(270.))
 assert json.loads(Path(snapshot).read_text())['xyz']==dialog.state['xyz']
@@ -182,7 +154,7 @@ page.close()
     assert screenshot.stat().st_size>20_000
     saved_doc=yaml.safe_load(saved.read_text())
     assert {k:v for k,v in saved_doc.items() if k!='objects'}=={k:v for k,v in before_yaml.items() if k!='objects'}
-    assert saved_doc['objects']['red_block']['placement']['params']['yaw_rad']==pytest.approx(1.5*np.pi)
+    assert saved_doc['objects']['cube_red']['placement']['params']['yaw_rad']==pytest.approx(1.5*np.pi)
     plan=prepare(saved,task_modules=MODULES)
     config=resolved_model_config(plan)
     model,bindings=build_model(plan.scene,config)
@@ -190,10 +162,10 @@ page.close()
     restore_episode(model,state,bindings,None)
     reset_placements(plan,model,state,bindings)
     xyz=json.loads(snapshot.read_text())['xyz']
-    np.testing.assert_allclose(state.xpos[bindings.object_body_ids['red_block']],xyz,atol=1e-10)
+    np.testing.assert_allclose(state.xpos[bindings.object_body_ids['cube_red']],xyz,atol=1e-10)
     from scene_contract.transforms import resolve_transform
-    paper=resolve_transform(plan.scene.scene['frames'],source='object_paper',target='world')
-    np.testing.assert_allclose(state.xmat[bindings.object_body_ids['red_block']].reshape(3,3),
+    paper=resolve_transform(plan.scene.scene['frames'],source='object_marker',target='world')
+    np.testing.assert_allclose(state.xmat[bindings.object_body_ids['cube_red']].reshape(3,3),
                                paper[:3,:3]@placement.yaw_matrix(1.5*np.pi),atol=1e-10)
     assert {path:hashlib.sha256(path.read_bytes()).hexdigest() for path in files}==before
 
@@ -207,30 +179,6 @@ def exported_scene(tmp_path):
     identity = export_revision(project, destination=destination, revision="selection_review", allow_unvalidated=True,native_options={'initial_joint_rad':[0.]*6})
     return workspace, project, destination, identity
 
-def _bind_synthetic_configuration(workspace, project):
-    from robot_learning_workbench.robot.registration import bind_configuration, save_configuration
-
-    root = workspace / "devices" / "synthetic-inputs"
-    root.mkdir(parents=True)
-    sdk = root / "sdk.json"
-    write(sdk, {})
-    device = root / "device.json"
-    write(device, {"role": "follower", "calibration_path": str(sdk)})
-    calibration = root / "precision.json"
-    write(calibration, {"synthetic": True})
-    cameras = root / "cameras.json"
-    write(cameras, {"cameras": {}})
-    model = root / "robot.urdf"
-    model.write_text('<robot name="synthetic"><link name="base"/></robot>')
-    # Selection resolves these owned paths. Device validation remains pending.
-    configuration = save_configuration(workspace, "Synthetic selection", {
-        "schema_version": 1, "stage": "scene_capture",
-        "inputs": {"device_profile": str(device), "calibration_profile": str(calibration),
-                   "camera_config": str(cameras), "robot_model": str(model)},
-        "execution": {"device_source": "memory"}, "output": {"directory": "unused"},
-    })
-    bind_configuration(project.root, configuration, workspace)
-    return configuration
 
 def test_unchanged_successful_ui_selection_does_not_start_duplicate_setup_jobs(exported_scene, tmp_path):
     from test_qt_shell import ui_restoration_qt as qt

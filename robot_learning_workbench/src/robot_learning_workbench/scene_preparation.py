@@ -238,6 +238,7 @@ def _read_registered_scene_metadata(scene, record):
 
 
 def _catalog_engine_profiles(project, record, engines, mode):
+    from scene_contract.package import execution_profile
     profiles = {}
     reason = None
     for engine in engines:
@@ -248,10 +249,10 @@ def _catalog_engine_profiles(project, record, engines, mode):
             path = (project.root / relative).resolve()
             if not path.is_relative_to(project.root):
                 raise ValueError('Native settings outside Project')
-            settings = read(path)
+            settings = execution_profile(path, engine, mode)
             if settings['render_type'] != 'native' or settings['simulation_mode'] != mode or any(
                 settings['scene_identity'][key] != record[key]
-                for key in ('scene_id', 'revision', 'manifest_sha256')
+                for key in ('scene_id', 'revision')
             ):
                 raise ValueError('Native settings identity changed')
             profiles[engine] = relative if mode == 'pose' else str(path)
@@ -293,7 +294,7 @@ def execution_scenes(workspace, *, mode='pose', project_path=None):
                 if mode == 'physics' and not scene.is_relative_to(project.root):
                     continue
                 if not all(isinstance(record.get(key), str) and record[key]
-                           for key in ('scene_id', 'revision', 'manifest_sha256')):
+                           for key in ('scene_id', 'revision')):
                     continue
             except (*CATALOG_ERRORS, RuntimeError):
                 continue
@@ -312,12 +313,12 @@ def execution_scenes(workspace, *, mode='pose', project_path=None):
                 'project': str(project.root), 'project_id': project.info['id'],
                 'scene_id': record['scene_id'], 'scene': str(scene),
                 'engines': sorted(profiles), 'engine_config': profiles,
-                'manifest_sha256': record['manifest_sha256'], 'valid': valid, 'reason': reason,
+                'valid': valid, 'reason': reason,
                 'readiness': record.get('execution_readiness', {}),
                 'asset_integrity': 'CHECKED_AT_PREPARE',
             }
-            if valid and (ref := metadata.get('validation',{}).get('calibration_set')):
-                row['calibration_set'] = ref
+            if valid and (ref := metadata.get('validation',{}).get('follower_setup')):
+                row['follower_setup'] = ref
                 try:
                     row['calibration_inputs'] = evaluation_device_inputs(project, ref)
                 except (*CATALOG_ERRORS,RuntimeError) as exc:
@@ -350,7 +351,7 @@ def resolve_registered_pose(project, scene, engine, *, with_calibration=False):
     if with_calibration:
         from scene_contract.effective_calibration import scene_correction
         profile = scene_correction(files)
-        return scene, settings_path, metadata.get('validation', {}).get('calibration_set'), profile
+        return scene, settings_path, metadata.get('validation', {}).get('follower_setup'), profile
     return scene, settings_path
 
 
@@ -382,8 +383,8 @@ def registered_scene(project, revision=None, *, engine=None):
         raise ValueError('Scene 실행 자산은 선택 Project 내부에 있어야 합니다.')
     if not scene.is_file():
         raise FileNotFoundError(f'등록된 Scene 패키지 누락 · {scene}')
-    identity = SceneIdentity(record['scene_id'], record['revision'], record['manifest_sha256'])
-    package = load_scene(scene, expected=identity, check_evidence=False, check_payloads=False)
+    identity = SceneIdentity(record['scene_id'], record['revision'])
+    package = load_scene(scene, expected=identity)
     if engine is None:
         return package, {'scene': str(scene)}
     engine_key = 'isaac' if engine == 'isaaclab' else engine
@@ -397,22 +398,22 @@ def registered_scene(project, revision=None, *, engine=None):
     settings=(project.root/settings_path).resolve()
     if not settings.is_relative_to(project.root):raise ValueError('Scene 실행 설정은 선택 Project 내부에 있어야 합니다.')
     if engine_key not in package.scene['engines']:raise ValueError('Scene Package가 선택 엔진을 지원하지 않습니다.')
-    config=read(settings)
+    from scene_contract.package import execution_profile
+    config=execution_profile(settings,engine_key,'physics')
     if config.get('render_type')!='native'or config.get('simulation_mode')!='physics':raise ValueError('Source에는 Native Physics 설정이 필요합니다. Native Pose는 영상 비교용입니다.')
-    if config.get('scene_identity') != {'scene_id': identity.scene_id, 'revision': identity.revision,
-                                        'manifest_sha256': identity.manifest_sha256}:
+    if config.get('scene_identity') != {'scene_id': identity.scene_id, 'revision': identity.revision}:
         raise ValueError('Native Physics 실행 설정의 Scene identity가 다릅니다.')
     return package, {'scene': str(scene), 'engine_config': str(settings)}
 
 
 def evaluation_device_inputs(project, ref):
-    """Catalog projection only. Prepare still checks all selected bytes."""
+    from scene_contract.calibration_set import follower_setup
     from .robot.registration import bound_configuration
     cfg = bound_configuration(project.root, project.root.parent.parent)
     if not cfg:
         raise ValueError('프로젝트에 장치 보정본을 연결하세요.')
     data = read(cfg)
-    if any(data.get('calibration_set',{}).get(k)!=ref[k] for k in ('sha256','revision','set_id')):
+    if follower_setup(cfg) != ref:
         raise ValueError('프로젝트의 보정 버전과 다릅니다.')
     return {key:str((cfg.parent/data['inputs'][key]).resolve())
             for key in ('device_profile','calibration_profile','camera_config')}
@@ -436,6 +437,7 @@ def source_inputs(path,engine,revision=None, *, configuration=None):
     if read(leader).get('role')!='leader':raise ValueError('Source는 Leader만 읽으며 실제 Follower를 제어하지 않습니다.')
     inputs['device_profile'] = str(leader)
     if profile := selected.get('leader_calibration_profile'):
+        profile = config.get('calibration_set',{}).get('path',profile)
         inputs['leader_calibration_profile']=str((configuration.parent/profile).resolve())
         if source := selected.get('source_robot_model') or (config.get('calibration_set') and selected.get('robot_model')):
             inputs['source_robot_model']=str((configuration.parent/source).resolve())

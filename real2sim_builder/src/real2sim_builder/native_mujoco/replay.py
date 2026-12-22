@@ -12,9 +12,10 @@ from .state import read_sample, restore_episode
 def replay_action_trace(package, settings, trace, *, checkpoint=None, control_case='recorded_targets'):
     """Replay model-radian commands from a declared initial Native scene."""
     import mujoco
+    from scene_contract.so101 import execution_urdf, joint_specs
 
     if (trace.get('scene_identity')!=asdict(package.identity)
-            or trace.get('robot_model_sha256')!=package.scene['robot']['source_model_sha256']
+            or trace.get('kinematics') != joint_specs(execution_urdf(package))
             or trace.get('joint_order')!=list(JOINTS)):
         raise ValueError('Action trace Scene, URDF or joint order differs')
     if trace.get('provenance') not in ('fixture','recorded'):

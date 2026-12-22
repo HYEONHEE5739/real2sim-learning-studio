@@ -6,14 +6,14 @@ import pytest
 from real2sim_builder.files import write
 from real2sim_builder.project import Project
 from real2sim_builder.scene import empty, value
-from test_builder_export import legacy_scene
+from scene_fixture import table_scene
 
 
 def test_submission_protects_measured_values_and_asset_paths(tmp_path):
     from real2sim_builder.agent_workspace import compile_scene
 
     project = Project.create(tmp_path, 'protected')
-    seed = legacy_scene()
+    seed = table_scene()
     scene = copy.deepcopy(seed)
     scene['objects'][0]['dimensions']['value'][0] *= 2
     path = tmp_path / 'submission.json'
@@ -32,7 +32,7 @@ def test_submission_accepts_existing_scene_with_unconstrained_script_outputs(tmp
     from real2sim_builder.agent_workspace import compile_scene
 
     project = Project.create(tmp_path, 'scene')
-    seed = legacy_scene()
+    seed = table_scene()
     seed['objects'][1]['pose']['provenance'] = 'estimated'
     scene = copy.deepcopy(seed)
     scene['objects'][1]['pose']['value'][0][3] += .025
@@ -121,7 +121,7 @@ def test_phone_only_proposal_is_saved_without_native_alignment(tmp_path, monkeyp
     from real2sim_builder.files import read
 
     project = Project.create(tmp_path / 'scenes', 'reference only')
-    seed = legacy_scene()
+    seed = table_scene()
     project.save_scene(seed)
     photos = phone_inputs(project, tmp_path)
 
@@ -161,7 +161,7 @@ def scene_prepare_fixture(tmp_path, name, *, multiple=False, inertial=False):
     project = Project.create(tmp_path / 'scenes', name)
     _existing_scene(project, model, mapper, layout)
     scene = project.scene
-    seed = legacy_scene()
+    seed = table_scene()
     scene['objects'].extend(seed['objects'])
     scene['cameras'][0]['pose'] = seed['cameras'][0]['pose']
     wrist = scene['cameras'][1]
@@ -393,7 +393,8 @@ if not request['preloaded']:
     identity = subprocess.check_output([sys.executable, '-B', '-c',
         'import sys; from robot_learning_workbench.robot.calibration import GravityTorques; '
         'from robot_learning_workbench.robot.effective_profile import _gravity_identity; '
-        'print(_gravity_identity(GravityTorques(sys.argv[1])))', str(urdf)], text=True).strip()
+        'import json; print(json.dumps(_gravity_identity(GravityTorques(sys.argv[1]))))', str(urdf)], text=True).strip()
+    identity = json.loads(identity)
 else:
     identity = _gravity_identity(GravityTorques(urdf))
 profile = {'schema': SCHEMA, 'device_id': 'fixture', 'profile_name': 'B-10',
@@ -740,7 +741,7 @@ def test_initial_requests_data_but_keeps_scene_before_stop(tmp_path, monkeypatch
     evidence = project.evidence
     evidence['images'] = [photos[0]]
     project.write_evidence(evidence)
-    seed = legacy_scene()
+    seed = table_scene()
     project.save_scene(seed)
     def submit(owner, work, attempt, deadline, *, continuation):
         scene = read(work / 'inputs/scene.json')
@@ -788,7 +789,7 @@ def test_initial_saves_visual_asset_with_unfinished_sibling_and_no_camera(tmp_pa
     from real2sim_builder.files import read
     from real2sim_builder.object_assets import list_object_assets
     from real2sim_builder.rendering import partial_render_scene
-    from test_object_assets import asset_fixture
+    from scene_fixture import asset_fixture
 
     project = Project.create(tmp_path/'scenes', 'visual mesh')
     phone_inputs(project, tmp_path)
@@ -809,7 +810,7 @@ def test_initial_saves_visual_asset_with_unfinished_sibling_and_no_camera(tmp_pa
         stage = Usd.Stage.Open(str(path))
         stage.RemovePrim('/Object/Collision')
         stage.GetRootLayer().Save()
-        obj = copy.deepcopy(legacy_scene()['objects'][1])
+        obj = copy.deepcopy(table_scene()['objects'][1])
         for key in ('dimensions', 'pose', 'color'):
             obj[key]['provenance'] = 'estimated'
         obj['physics'] = {'mass_kg':value(None), 'friction':value(None)}
@@ -848,7 +849,7 @@ def test_completed_submission_survives_interrupted_turn(tmp_path, monkeypatch, f
     from real2sim_builder.candidate import Candidate
     from real2sim_builder.files import read
     project = Project.create(tmp_path/'scenes', failure)
-    project.save_scene(legacy_scene())
+    project.save_scene(table_scene())
     phone_inputs(project, tmp_path)
     def submit(owner, work, attempt, deadline, *, continuation):
         scene = read(work/'inputs/scene.json')
@@ -884,7 +885,7 @@ def test_rejected_draft_leaves_previous_receipt_and_scene_intact(tmp_path, monke
     from real2sim_builder.files import sha
 
     project = Project.create(tmp_path/'scenes', 'draft transaction')
-    project.save_scene(legacy_scene())
+    project.save_scene(table_scene())
     owner = Candidate.create(project, 'candidate')
     prior = owner.scene
     prior['lights']['ambient'] = value([.22]*3, 'estimated')
@@ -1160,7 +1161,7 @@ def test_refit_can_render_and_adopt_structure_from_frozen_catalogue(tmp_path, mo
     from real2sim_builder.editing import apply
     from real2sim_builder.files import read, sha
     from real2sim_builder.object_assets import instance_operation, register_object_asset
-    from test_object_assets import asset_fixture
+    from scene_fixture import asset_fixture
 
     project, _, captures = scene_prepare_fixture(tmp_path, 'structure')
     evidence = project.read_evidence(resolve=False)
@@ -1212,7 +1213,7 @@ def test_estimated_primitives_and_explicit_temporary_removal(tmp_path):
     from real2sim_builder.agent_workspace import compile_scene
 
     project = Project.create(tmp_path, 'temporary objects')
-    seed = legacy_scene()
+    seed = table_scene()
     scene = copy.deepcopy(seed)
     primitive = copy.deepcopy(scene['objects'][1])
     primitive.update(id='temporary', visual={'type':'cylinder'}, collision={'type':'unknown'},
@@ -1246,7 +1247,7 @@ def test_first_draft_recovers_after_process_exit_between_receipt_and_scene(tmp_p
     from real2sim_builder.files import read
 
     project = Project.create(tmp_path/'scenes', 'crash at publication')
-    project.save_scene(legacy_scene())
+    project.save_scene(table_scene())
     phone_inputs(project, tmp_path)
     child = """
 import os, sys

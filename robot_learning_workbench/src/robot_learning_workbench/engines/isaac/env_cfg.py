@@ -5,7 +5,6 @@ Source: https://isaac-sim.github.io/IsaacLab/v2.3.0/source/api/lab/isaaclab.sim.
 This module's import and execution-input validation do not import Isaac/PhysX.
 """
 from pathlib import Path
-import hashlib
 import json
 import math
 import numpy as np
@@ -60,46 +59,7 @@ def execution_inputs(package, settings, *, projection_adapter=False):
     mode = settings.get('simulation_mode', 'physics')
     if settings.get('render_type','native')!='native' or (mode!='physics' and not (mode=='pose' and projection_adapter)):
         raise ValueError('Task Physics requires a Native Physics profile; Pose/Authored is not physics')
-    if 'baseline_metadata'not in settings:return scene_execution_inputs(package,settings,projection_adapter=projection_adapter)
-    identity=settings['scene_identity']
-    if any(identity[k]!=getattr(package.identity,k) for k in ('scene_id','revision','manifest_sha256')):
-        raise ValueError('Scene identity differs from execution input')
-    files={f.path:f for f in package.files}
-    def read_bound(row):
-        path=row['asset_path']
-        if path not in files or files[path].sha256!=row['sha256']:raise ValueError('Execution metadata outside manifest or wrong hash')
-        source=package.root/path;raw=source.read_bytes()
-        if hashlib.sha256(raw).hexdigest()!=row['sha256']:raise ValueError('Execution input changed')
-        return json.loads(raw)
-    metadata={key:read_bound(settings['baseline_metadata'][key]) for key in ('profile','task','physics','compiled_physics')}
-    joints=tuple(package.scene['robot']['joint_order'])
-    if joints!=('shoulder_pan','shoulder_lift','elbow_flex','wrist_flex','wrist_roll','gripper'):
-        raise ValueError('Unsupported joint order for SO101 environment')
-    q=settings['initial_joint_rad']
-    if set(q)!=set(joints) or not all(math.isfinite(q[n]) for n in joints):raise ValueError('Invalid full initial model-radian joint state')
-    objects=tuple(settings['active_object_ids'])
-    if len(set(objects))!=len(objects) or any(n not in package.scene['objects'] or package.scene['objects'][n]['role']!='task_object' for n in objects):
-        raise ValueError('Active objects must be distinct declared task objects')
-    physics=settings['isaac'];dt=physics['physics_timestep_s'];decimation=physics['decimation']
-    if not isinstance(dt,(int,float)) or not math.isfinite(dt) or dt<=0 or type(decimation) is not int or decimation<=0:
-        raise ValueError('Invalid explicit physics timestep/decimation')
-    candidates=[]
-    for record in package.calibration['records'].values():
-        if record['kind']=='robot_residual' and record['application']['mode']=='baked':
-            for path in record['application']['asset_paths']:
-                if Path(path).suffix=='.urdf':candidates.append((path,record['execution_model_sha256']))
-    if len(candidates)!=1:raise ValueError('One explicitly bound baked execution URDF required')
-    model,digest=candidates[0]
-    if model not in files or files[model].sha256!=digest or hashlib.sha256((package.root/model).read_bytes()).hexdigest()!=digest:
-        raise ValueError('Execution model identity differs from baked Calibration')
-    binding=package.scene['robot'].get('bindings',{}).get('isaac',{})
-    usd=binding.get('asset_path')
-    if usd not in files or Path(usd).suffix.lower() not in ('.usd','.usda','.usdc'):
-        raise ValueError('Explicit packaged Isaac execution USD required; no importer fallback')
-    if hashlib.sha256((package.root/usd).read_bytes()).hexdigest()!=files[usd].sha256:
-        raise ValueError('Isaac execution USD identity changed')
-    return dict(metadata,robot_usd=package.root/usd,robot_urdf=package.root/model,joint_order=joints,initial_joint_rad=dict(q),active_object_ids=objects,
-                dt=dt,decimation=decimation,seed=settings['seed'],scene_identity=dict(identity),source_settings=settings)
+    return scene_execution_inputs(package, settings, projection_adapter=projection_adapter)
 
 
 def _cook_box_as_primitive(stage, prim):
@@ -139,7 +99,7 @@ def write_scene_assets(package, inputs, directory):
     if directory.is_relative_to(package.root):raise ValueError('Runtime assets must not modify Scene package')
     directory.mkdir(parents=True,exist_ok=False)
     source=package.root/package.scene['engines']['isaac']['asset_path']
-    provenance=json.loads((package.root/'authored_scene.json').read_text())if (package.root/'authored_scene.json').is_file()else json.loads((package.root/'provenance.json').read_text())['original_scene']
+    provenance=json.loads((package.root/'authored_scene.json').read_text())
     originals={o['id']:o for o in provenance['objects']}
     def mounted(name):
         frame=originals[name]['frame']
@@ -149,7 +109,6 @@ def write_scene_assets(package, inputs, directory):
         return None
     from scene_contract.objects import present_objects
     pose_only = inputs['source_settings'].get('simulation_mode') == 'pose'
-    derived_scene = 'baseline_metadata' not in inputs['source_settings']
     present=set(originals if pose_only else present_objects(package.scene,inputs['active_object_ids']))
     attached=[n for n in originals if n in present and mounted(n)]
     targets=[n for n,o in package.scene['objects'].items() if not pose_only and n in present and o['role']=='receptacle']
@@ -170,7 +129,7 @@ def write_scene_assets(package, inputs, directory):
         collision=inputs['compiled_physics']['objects'].get(name,{}).get('collision',False)
         for child in Usd.PrimRange(stage.GetPrimAtPath(path)):
             if child.HasAPI(UsdPhysics.CollisionAPI):
-                if derived_scene and collision and child.IsA(UsdGeom.Mesh):
+                if collision and child.IsA(UsdGeom.Mesh):
                     _cook_box_as_primitive(stage, child)
                 UsdPhysics.CollisionAPI(child).CreateCollisionEnabledAttr(collision)
     for name in package.scene['cameras']:stage.OverridePrim('/Static/'+name).SetActive(False)
@@ -191,7 +150,7 @@ def write_scene_assets(package, inputs, directory):
         physical=UsdShade.Material.Define(stage,'/Object/PhysicsMaterial');mat=UsdPhysics.MaterialAPI.Apply(physical.GetPrim())
         spec=inputs['compiled_physics']['objects'].get(name,{})
         dimensions = package.scene['objects'][name].get('task_geometry', {}).get('dimensions_m')
-        if derived_scene and name in inputs['active_object_ids'] and dimensions is not None:
+        if name in inputs['active_object_ids'] and dimensions is not None:
             # Match the declared-size cuboid inertia used by the MuJoCo
             # compiler. A compound surface decomposition can otherwise shift COM.
             size = np.asarray(dimensions, dtype=float)
@@ -331,8 +290,8 @@ def build_env_cfg(package,settings,*,runtime_directory,device='cuda:0',num_envs=
     scene.workspace_static=AssetBaseCfg(prim_path='{ENV_REGEX_NS}/Workspace',spawn=sim.UsdFileCfg(usd_path=str(assets['static'])))
     for name,file in assets['mounted'].items():
         from scene_contract.transforms import resolve_transform
-        authored=json.loads((package.root/('authored_scene.json'if(package.root/'authored_scene.json').is_file()else'provenance.json')).read_text())
-        authored=authored.get('original_scene',authored);row=next(o for o in authored['objects']if o['id']==name);frame=row['frame']
+        authored=json.loads((package.root/'authored_scene.json').read_text())
+        row=next(o for o in authored['objects']if o['id']==name);frame=row['frame']
         while not frame.startswith('robot_link_'):frame=authored['frames'][frame]['parent']
         local=resolve_transform(package.scene['frames'],source=package.scene['objects'][name]['frame_id'],target=frame)
         mount_pos,mount_rot=pose(local)

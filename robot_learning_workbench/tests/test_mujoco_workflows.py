@@ -1,5 +1,7 @@
 """Mujoco workflows contracts and regressions."""
 
+from mujoco_fixture import task_package, task_config
+from mujoco_fixture import plans
 import av
 import json
 import mujoco
@@ -9,11 +11,9 @@ import shutil
 import yaml
 
 from concurrent.futures import as_completed, ThreadPoolExecutor
-from authoring_fixture import observation_recipe
+from authoring_fixture import observation_recipe, CURRENT
 from dataclasses import replace
 from pathlib import Path
-from real2sim_builder.files import read, sha
-from real2sim_builder.project import Project
 from robot_learning_workbench import recipe
 from robot_learning_workbench.data import native as n
 from robot_learning_workbench.data.native import load_catalog, NativeRun, read_array
@@ -25,7 +25,7 @@ from robot_learning_workbench.recipe import prepare_recipe, read_recipe
 from robot_learning_workbench.robot.control import checked_target
 from robot_learning_workbench.run import preview_session, read_preview_frame
 from scene_contract.package import load_scene, SceneIdentity
-from test_recipe_preparation import recipe_preparation_registry as registry, scene, source_doc
+from authoring_fixture import recipe_preparation_registry as registry, scene, source_doc
 from types import SimpleNamespace, SimpleNamespace as NS
 
 
@@ -46,8 +46,8 @@ def test_source_target_keeps_signed_gripper_in_model_radians():
 ROOT=Path(__file__).resolve().parents[2]
 
 def actual_model():
-    s=json.loads((ROOT/'docs/evidence/e01-v8-collision/runtime-inputs.json').read_text());p=Path(s['package_root'])
-    cfg=ModelConfig(tuple(s['initial_joint_rad'][n] for n in JOINTS),('cube_red',),json.loads((p/s['baseline_metadata']['compiled_physics']['asset_path']).read_text())['objects'])
+    p=task_package()
+    cfg=ModelConfig(**task_config())
     return build_model(load_scene(p/'scene.json'),cfg)
 
 def test_four_actual_independent_states_render_contexts_and_single_native_publisher(tmp_path):
@@ -145,8 +145,8 @@ def test_actual_source_collect_publish_and_cancel(tmp_path):
     from robot_learning_workbench.engines.mujoco.model import build_model,ModelConfig,JOINTS
     from robot_learning_workbench.engines.mujoco.state import restore_episode
     from robot_learning_workbench.data.native import NativeRun
-    settings=json.loads((MUJOCO_WORKFLOWS_ROOT/'docs/evidence/e01-v8-collision/runtime-inputs.json').read_text());root=Path(settings['package_root'])
-    cfg=ModelConfig(tuple(settings['initial_joint_rad'][n] for n in JOINTS),('cube_red',),json.loads((root/settings['baseline_metadata']['compiled_physics']['asset_path']).read_text())['objects'])
+    root=task_package()
+    cfg=ModelConfig(**task_config())
     model,b=build_model(load_scene(root/'scene.json'),cfg);data=mujoco.MjData(model);restore_episode(model,data,b,None)
     initial=data.qpos[list(b.q_indices)].copy();target=initial.copy();target[0]+=.01
     with NativeRun(tmp_path/'out',{'stage':'source','seed':4}) as run:
@@ -214,14 +214,14 @@ def test_annotation_requires_recorded_units_phase_and_order():
 def test_real_runner_source_resume_cancel_and_device_cleanup(tmp_path):
     import yaml
     from scene_contract.package import load_scene
-    from scene_contract.transforms import resolve_transform
-    from robot_learning_workbench.robot.calibration import mapper_from_scene
     from robot_learning_workbench.recipe import prepare_recipe,read_recipe
     from robot_learning_workbench.tasks.registry import load_registry
     from robot_learning_workbench.engines.mujoco.model import JOINTS
     from robot_learning_workbench.data.native import history
-    settings=json.loads((MUJOCO_WORKFLOWS_ROOT/'docs/evidence/e01-v8-collision/runtime-inputs.json').read_text());root=Path(settings['package_root']);scene=load_scene(root/'scene.json')
-    mapper=mapper_from_scene(scene,'leader',role='leader',phase='device_observation')
+    root=task_package()
+    scene=load_scene(root/'scene.json')
+    from authoring_fixture import bound
+    _,mapper=bound('leader')
     class RecordedLeader:
         # Fake input device only; state/steps/cameras/Native writer remain real.
         precision_mapper=mapper
@@ -231,10 +231,9 @@ def test_real_runner_source_resume_cancel_and_device_cleanup(tmp_path):
         def activate(self):self.activated=True
         def read(self):return mapper.raw_to_observation(self.last_raw),(0,0)
         def close(self):self.closed=True
-    config=dict(initial_joint_rad=[settings['initial_joint_rad'][n] for n in JOINTS],active_object_ids=['cube_red'],object_physics=json.loads((root/settings['baseline_metadata']['compiled_physics']['asset_path']).read_text())['objects'])
-    (tmp_path/'engine.json').write_text(json.dumps(config));(tmp_path/'leader.json').write_text(json.dumps({'calibration_id':'leader'}))
-    pose=resolve_transform(scene.scene['frames'],source=scene.scene['objects']['table']['frame_id'],target='world')
-    spec=dict(schema_version=1,stage='source',engine='mujoco',inputs={'scene':str(root/'scene.json'),'engine_config':'engine.json','device_profile':'leader.json'},execution={'episodes':1,'episode_time_s':.067,'reset_time_s':0.},output={'directory':'out'},objects={'cube_red':{'placement':{'function':'placement.fixed_xy','params':{'frame':'world','support':'table','xy_m':pose[:2,3].tolist()}}}})
+    config=task_config()
+    (tmp_path/'engine.json').write_text(json.dumps(config));(tmp_path/'leader.json').write_text(json.dumps({'role':'leader','calibration_id':'leader'}))
+    spec=dict(schema_version=1,stage='source',engine='mujoco',inputs={'scene':str(root/'scene.json'),'engine_config':'engine.json','device_profile':'leader.json'},execution={'episodes':1,'episode_time_s':.067,'reset_time_s':0.},output={'directory':'out'},objects={'cube_red':{'placement':{'function':'placement.fixed_xy','params':{'frame':'world','support':'table','xy_m':[0.,-.22]}}}})
     registry=load_registry(('robot_learning_workbench.tasks.placement',));path=tmp_path/'source.yaml'
     def prepare():path.write_text(yaml.safe_dump(spec));return prepare_recipe(read_recipe(path),tasks=registry)
     device=RecordedLeader();events=[];result=source.run(prepare(),leader=device,events=events.append,commands=lambda:())
@@ -256,7 +255,7 @@ def test_actual_annotation_cancel_never_publishes_partial_episode(tmp_path):
     from robot_learning_workbench.recipe import prepare_recipe,read_recipe
     from robot_learning_workbench.tasks.registry import load_registry
     from robot_learning_workbench.data.native import history
-    settings=json.loads((MUJOCO_WORKFLOWS_ROOT/'docs/evidence/e01-v8-collision/runtime-inputs.json').read_text())
+    settings={'package_root':str(task_package(False))}
     from mujoco_fixture import current_recordings
     original=current_recordings()[0]
     spec=dict(schema_version=1,stage='annotation',engine='mujoco',inputs={'scene':str(Path(settings['package_root'])/'scene.json'),'dataset':str(original)},execution={'mode':'auto'},functions={'acceptance':{'function':'pick_place.annotation','params':{'object':'cube_red','target':'cup_a'}}},output={'directory':str(tmp_path/'cancelled')})
@@ -279,156 +278,65 @@ def test_reset_cooldown_rejects_step_without_fake_completion():
 
 # Pipeline effective calibration
 
-@pytest.fixture
-def pipeline_scene(tmp_path):
-    from real2sim_builder.export import export_revision
-    from real2sim_builder.files import write
-    from robot_learning_workbench.robot.calibration import EffectiveJointCalibration
-    from robot_learning_workbench.robot.effective_profile import approve_device_profile
-    from robot_learning_workbench.robot.registration import bind_configuration
-    from test_mujoco_model import native_reconstruction_execution_native_project as native_project
 
-    workspace, project, mapping = native_project(tmp_path)
-    scene = project.scene
-    robot = project.root / scene['robot_model']['path']
-    selected_device = workspace / 'devices/fixture'
-    selected_device.mkdir(parents=True)
-    write(selected_device / 'leader.json', {'role': 'leader'}, json_format=True)
-    write(selected_device / 'capture.yaml', {'inputs': {'leader_device_profile': 'leader.json'}})
-    bind_configuration(project.root, selected_device / 'capture.yaml', workspace)
-    default_device = selected_device
-    write(default_device / 'capture.yaml',
-          {'inputs': {'robot_model': str(robot), 'calibration_profile': 'precision.json',
-                      'leader_device_profile': 'leader.json'}})
-    bind_configuration(project.root, selected_device / 'capture.yaml', workspace)
-    write(default_device / 'precision.json', mapping['profile'], json_format=True)
+def test_source_applies_scene_fit_once_and_discards_only_the_current_attempt(tmp_path, monkeypatch):
+    from authoring_fixture import published_fit
 
-    def approve(offset, name):
-        fit = tmp_path / 'fit.json'
-        EffectiveJointCalibration(offset_rad=(offset, 0., 0., 0., 0.),
-                                  urdf_sha256=sha(robot), mapping_sha256=mapping['sha256']).save(fit)
-        return approve_device_profile(default_device / 'capture.yaml', fit, robot, profile_name=name)
+    _, config, _, output = published_fit(tmp_path, monkeypatch, offset=.04)
+    observed = [.1, .05, -.06, .04, .1, .4]
 
-    def export(name, *, profile=None):
-        if profile:
-            scene.setdefault('reconstruction_state', {})['device_joint_calibration'] = read(profile)
-        project.save_scene(scene)
-        write(project.root / 'working/validation/report.json',
-              {'passed': False, 'input_signature': project.signature()})
-        destination = project.root / 'exports' / name
-        export_revision(project, destination=destination, revision=name, allow_unvalidated=True,
-                        native_options={'initial_joint_rad': [0.]*6})
-        return destination / 'scene.json'
-
-    return project, mapping, approve, export
-
-def test_source_demo_native_targets_prefer_pinned_profile_and_preserve_leader(tmp_path, pipeline_scene):
-    from types import SimpleNamespace
-
-    from real2sim_builder.files import write
-    from robot_learning_workbench.data.native import load_catalog, read_array
-    from robot_learning_workbench.engines.mujoco import source
-    from robot_learning_workbench.recipe import RecipeError, prepare_recipe, read_recipe, verify_prepared_inputs
-    from robot_learning_workbench.robot.calibration import JOINTS
-
-    project, _, approve, export = pipeline_scene
-    export('without-profile')
-    leader_q = [.1, .05, -.06, .04, .1, -.12]
-    trajectories = {}
-
-    class LeaderFixture:
+    class Leader:
         def connect(self): pass
-
         def activate(self): pass
-
-        def read(self): return dict(zip(JOINTS,leader_q)), None
-
+        def read(self): return dict(zip(JOINTS, observed)), None
         def close(self): pass
 
-    def run(label, reason, offset=0., expected_profile=None, enabled=True, exercise_retry=False):
-        recipe = tmp_path / (label + '.yaml')
-        execution = {'episodes': 1, 'episode_time_s': .3, 'reset_time_s': 0.}
-        if not enabled:
-            execution['device_effective_enabled'] = False
-        write(recipe, dict(schema_version=1, stage='source', engine='mujoco',
-                           inputs={'scene': str(project.root)},
-                           execution=execution,
-                           output={'directory': label}))
+    for enabled in (True, False):
+        recipe = tmp_path / 'source.yaml'
+        recipe.write_text(yaml.safe_dump(dict(schema_version=1, stage='source', engine='mujoco',
+            inputs={'scene': str(output/'scene.json'), 'calibration_configuration':str(config)},
+            execution={'episodes':1, 'episode_time_s':.25, 'reset_time_s':0., 'device_effective_enabled':enabled},
+            output={'directory':'corrected' if enabled else 'raw'})))
         plan = prepare_recipe(read_recipe(recipe))
-        if expected_profile is not None:
-            entry = plan.resolved_inputs['device_effective_calibration']
-            assert entry['path'] == str(expected_profile)
-            assert entry['files'][expected_profile.name] == sha(expected_profile)
-        else:
-            assert 'device_effective_calibration' not in plan.resolved_inputs
         events = []
-        discarded_id = None
-        sent_stale_save = False
+        discarded = None
+        stale = False
         def commands():
-            nonlocal discarded_id, sent_stale_save
+            nonlocal discarded, stale
             payload = events[-1]['payload']
-            if exercise_retry and discarded_id is None and payload.get('tick') == 1:
-                discarded_id = payload['episode_id']
-                return ({'kind':'discard','command_id':'retry','episode_id':discarded_id,'payload':{'reason':'user'}},)
-            if discarded_id is not None and not sent_stale_save and payload.get('tick') == 0:
-                sent_stale_save = True
-                return ({'kind':'save','command_id':'stale-save','episode_id':discarded_id},)
+            if enabled and discarded is None and payload.get('tick') == 1:
+                discarded = payload['episode_id']
+                return ({'kind':'discard','command_id':'retry','episode_id':discarded,'payload':{'reason':'user'}},)
+            if discarded and not stale and payload.get('tick') == 0:
+                stale = True
+                return ({'kind':'save','command_id':'stale-save','episode_id':discarded},)
             return ()
-        result = source.run(plan, events=events.append, commands=commands, leader=LeaderFixture())
+        result = source.run(plan, events=events.append, commands=commands, leader=Leader())
         assert result.completed_episodes == 1
-        phases = [(progress['source_phase'], progress['source_episode_number'])
-                  for event in events if 'source_phase' in (progress := event['payload'].get('progress', {}))]
-        assert phases == ([('resetting',1),('recording',1),('discarded',1)] if exercise_retry else []) + [
-            ('resetting',1),('recording',1)]
-        assert events[-1]['kind'] == 'episode_committed'
-        catalog = load_catalog(plan.output_path)
-        episode = catalog.episodes[0]
-        assert episode.episode_id == 'source-1'
-        assert len(list((plan.output_path / 'segments').iterdir())) == 1
-        import sqlite3
-        from contextlib import closing
-        with closing(sqlite3.connect((plan.output_path / 'collection.sqlite3').as_uri() + '?mode=ro', uri=True)) as db:
-            assert db.execute('SELECT attempt FROM attempts').fetchall() == [(1,)]
-            assert db.execute('SELECT count(*) FROM intents').fetchone() == (1,)
+        phases = [progress['source_phase'] for event in events
+                  if 'source_phase' in (progress := event['payload'].get('progress', {}))]
+        assert phases == (['resetting','recording','discarded'] if enabled else []) + ['resetting','recording']
+        if enabled:
+            assert any(event['kind']=='command_ack' and event['payload']['command_id']=='stale-save'
+                       and event['payload']['status']=='rejected' for event in events)
+        episode, = load_catalog(plan.output_path).episodes
+        assert episode.episode_id == 'source-1' and len(n.history(plan.output_path)) == 1
         assert not (plan.output_path / '.staging').exists()
-        if exercise_retry:
-            assert any(event['kind'] == 'command_ack' and event['payload']['command_id'] == 'stale-save'
-                       and event['payload']['status'] == 'rejected' for event in events)
         correction = episode.metadata['joint_correction']
-        assert correction['enabled'] == bool(offset)
-        if expected_profile is not None:
-            assert correction['source'] == reason and correction['sha256'] == sha(expected_profile)
-            assert catalog.execution['effective_joint_profile_sha256'] == correction['sha256']
+        assert correction['enabled'] is enabled
+        if enabled:
+            assert correction['source'] == 'scene'
         else:
-            assert correction['reason'] == reason
-        assert any('Sim 관절 보정' in event['payload']['message']
-                   for event in events if event['kind'] == 'log')
+            assert correction['reason'] == 'disabled'
         raw = read_array(episode, 'collection/requested_action')
-        np.testing.assert_array_equal(raw, np.tile(leader_q, (len(raw), 1)))
-        command = read_array(episode, 'commands/requested_joint_rad')
-        expected = np.tile(leader_q, (len(raw), 1))
-        expected[:, 0] += offset
-        np.testing.assert_allclose(command, expected, atol=1e-12, rtol=0)
+        expected = np.tile(observed, (len(raw), 1))
+        np.testing.assert_array_equal(raw, expected)
+        if enabled:
+            expected[:,0] += .04
+        np.testing.assert_allclose(read_array(episode, 'commands/requested_joint_rad'), expected, atol=1e-12, rtol=0)
         np.testing.assert_allclose(read_array(episode, 'joint_targets'), expected, atol=1e-7, rtol=0)
-        measured = read_array(episode, 'obs/policy/joint_pos')
-        assert measured.shape == expected.shape and np.isfinite(measured).all()
-        trajectories[label] = measured
-        assert leader_q == [.1, .05, -.06, .04, .1, -.12]
-        return plan
-
-    run('missing', 'profile_missing', exercise_retry=True)
-    device_profile = approve(.04, 'Fixture B-10')
-    pinned_device = run('device', 'device', .04, device_profile)
-    scene_entry = export('with-profile', profile=device_profile)
-    approve(.09, 'Newer fixture profile')
-    with pytest.raises(RecipeError, match='file bytes changed'):
-        verify_prepared_inputs(pinned_device)
-    run('packaged', 'scene', .04, scene_entry.parent / device_profile.name)
-    run('disabled', 'disabled', enabled=False)
-    np.testing.assert_array_equal(trajectories['disabled'],trajectories['missing'])
-    np.testing.assert_array_equal(trajectories['packaged'],trajectories['device'])
-    assert not np.allclose(trajectories['packaged'][:,0],trajectories['disabled'][:,0])
-    assert (scene_entry.parent / device_profile.name).is_file()
+        actual = read_array(episode, 'obs/policy/joint_pos')
+        assert actual.shape == expected.shape and np.isfinite(actual).all()
 
 
 # Position saturation
@@ -469,7 +377,7 @@ def test_offline_pose_renderer_projects_measured_follower_state_without_physics_
         first=renderer.render(q);q[0]=.2;second=renderer.render(q)
     assert first['physics_steps']==second['physics_steps']==0
     np.testing.assert_array_equal(second['applied_sim_joint_rad'],q)
-    assert second['scene_identity']['manifest_sha256']==plan.scene_identity['manifest_sha256']
+    assert second['scene_identity']==dict(plan.scene_identity)
     assert all(rgb.shape==(480,640,3)for rgb in second['images'].values())
     assert not np.array_equal(first['images']['side'],second['images']['side'])
 
@@ -480,10 +388,10 @@ def test_interactive_renderer_advances_physics_and_does_not_teleport_joints(tmp_
     path,project,_=observation_recipe(tmp_path);plan=prepare_recipe(read_recipe(path));devices,_,_=construct(plan)
     (registration,) = project.info['execution_packages']
     settings = project.root / registration['engine_profiles']['mujoco']['physics']
-    view=SceneView(plan.scene.root/'scene.json',plan.engine,settings,devices['follower'].precision_mapper.metadata())
+    view=SceneView(plan.scene.root/'scene.json',plan.engine,settings,devices['follower'].precision_mapper.metadata(), mode='physics')
     with create_renderer(view,tmp_path/'physics') as renderer:
         q=np.array(renderer.binding.initial_joint_rad)
-        qi,_=renderer.binding.object_indices['red_block']
+        qi,_=renderer.binding.object_indices['block']
         renderer.data.qpos[qi+2]+=.03
         raised=float(renderer.data.qpos[qi+2]);initial_time=float(renderer.data.time)
         first=renderer.render(q)
@@ -496,11 +404,10 @@ def test_interactive_renderer_advances_physics_and_does_not_teleport_joints(tmp_
         assert response['sim_target_joint_rad']==pytest.approx(target)
         assert response['state_application']=='native_physics_joint_target'
         assert response['total_physics_steps']>first['total_physics_steps']
-        assert response['sim_object_poses_world']['red_block']
+        assert response['sim_object_poses_world']['block']
         assert np.isfinite(response['sim_joint_delta_rad']).all()
 
-@pytest.mark.parametrize('capture', [False, True])
-def test_paired_session_starts_without_output_and_publishes_only_capture_reports(tmp_path, capture):
+def test_paired_session_cancel_leaves_no_photo_queue_or_files(tmp_path):
     import time
     from robot_learning_workbench.robot import real_sim
     path, _, _ = observation_recipe(tmp_path)
@@ -514,36 +421,19 @@ def test_paired_session_starts_without_output_and_publishes_only_capture_reports
         if event['kind'] == 'command_ack':
             assert event['payload']['status'] != 'rejected', event
 
-    requested = False
     deadline = time.monotonic() + 30
     def commands():
-        nonlocal requested
         assert time.monotonic() < deadline, progress
         assert not plan.output_path.exists()
         if progress.get('connection_phase') == 'ready':
-            if not capture or progress.get('snapshots'):
-                return [dict(kind='cancel', command_id='stop', payload={})]
-            if not requested and progress.get('capture_ready'):
-                requested = True
-                return [dict(kind='session_snapshot', command_id='pair', payload={})]
+            return [dict(kind='cancel', command_id='stop', payload={})]
         return [dict(kind='session_heartbeat', payload=dict(timestamp_ns=time.monotonic_ns()))]
 
-    real_sim.run(plan, events=record, commands=commands)
+    result = real_sim.run(plan, events=record, commands=commands)
+    assert result.status == 'cancelled'
     assert progress['session_state'] == 'DISCONNECTED'
-    assert progress['snapshots'] == int(capture)
-    if capture:
-        assert [file.name for file in plan.output_path.iterdir()] == ['session-report.json']
-        report = read(plan.output_path/'session-report.json')
-        assert report['error'] is None and len(report['snapshots']) == 1
-        images = report['snapshots'][0]['images']
-        assert set(images) == {'side', 'wrist', 'sim_side', 'sim_wrist'}
-        from PIL import Image
-        for path in images.values():
-            with Image.open(path) as image:
-                assert image.size == (640, 480) and image.mode == 'RGB'
-                image.verify()
-    else:
-        assert not plan.output_path.exists()
+    assert 'snapshots' not in progress and 'capture_ready' not in progress
+    assert not plan.output_path.exists()
 
 
 def test_real_sim_worker_keeps_native_pose_without_physics_between_previews(tmp_path):
@@ -563,17 +453,16 @@ def test_real_sim_worker_keeps_native_pose_without_physics_between_previews(tmp_
         renderer.observe(q);wait_for(lambda:renderer.last_live is not None)
         first=renderer.last_live.copy()
         time.sleep(.2)
-        renderer.capture({'id':'pair_tick','sample':{'q_measured':q}})
-        result=None;deadline=time.monotonic()+20
-        while result is None:
-            result=renderer.poll();time.sleep(.01);assert time.monotonic()<deadline
+        renderer.observe(q)
+        wait_for(lambda: renderer.last_live['id'] != first['id'])
+        result = renderer.last_live
         assert result['total_physics_steps']==first['total_physics_steps']==0
         assert result['simulation_time_s']==first['simulation_time_s']==0
         assert result['state_application']=='native_measured_joint_state'
     finally:renderer.close()
     assert not renderer.root.exists()
 
-def test_scene_observation_rejects_changed_mapping_and_manifest(tmp_path):
+def test_scene_observation_rejects_wrong_mapping_and_accepts_reformatted_manifest(tmp_path):
     import copy,shutil,os
     from robot_learning_workbench.robot.scene_render import SceneView
     from robot_learning_workbench.robot.session_devices import construct
@@ -586,15 +475,14 @@ def test_scene_observation_rejects_changed_mapping_and_manifest(tmp_path):
     root=tmp_path/'closed-scene';shutil.copytree(plan.scene.root,root,copy_function=owned_file)
     view=SceneView(root/'scene.json',plan.engine,plan.resolved_inputs['engine_config']['path'],mapping)
     manifest=root/'manifest.json';manifest.write_text(json.dumps(json.loads(manifest.read_text()),indent=3))
-    with pytest.raises(ValueError,match='[Ii]dentity|[Mm]anifest|[Rr]evision'):view.verify()
+    assert SceneView(root/'scene.json',plan.engine,plan.resolved_inputs['engine_config']['path'],mapping).scene_identity == view.scene_identity
 
-def test_follower_motion_updates_native_scene_and_pair_uses_four_images_without_writes(tmp_path, monkeypatch):
+def test_follower_motion_updates_native_scene_and_rejects_photo_without_motor_writes(tmp_path, monkeypatch):
     import time,numpy as np
     from robot_learning_workbench.robot.real_sim import RealSimSession
     from robot_learning_workbench.robot.session_devices import construct
     from robot_learning_workbench.robot.calibration import JOINTS
     from robot_learning_workbench.data import video
-    from real2sim_builder.capture import load_session
     path,project,_=observation_recipe(tmp_path);plan=prepare_recipe(read_recipe(path));devices,cameras,_=construct(plan);plan.output_path.mkdir();events=[]
     follower=devices['follower']
     preview = {}
@@ -619,32 +507,41 @@ def test_follower_motion_updates_native_scene_and_pair_uses_four_images_without_
         follower.bus.sync_read=lambda name,normalize=False,**kwargs:dict(measured_raw)if name=='Present_Position'else original_read(name,normalize=normalize,**kwargs)
         until(lambda:abs(s.renderer.last_live['measured_q_rad'][0]-q['shoulder_pan'])<.01)
         assert not np.array_equal(before, preview['sim_side'])
-        s.dispatch([{'kind':'session_snapshot','command_id':'pair','payload':{}}]);until(lambda:len(s.snapshots)==1)
-        saved=s.snapshots[0];assert set(saved['images'])=={'side','wrist','sim_side','sim_wrist'}
-        manifest,rows,_=load_session(saved['path']);assert manifest['command_source']=='measured_observation_no_training_action'
-        shot=Path(saved['path']);pair=json.loads((shot/'pair.json').read_text());state=json.loads((shot/'state.json').read_text())
-        assert state['q_command']is None and pair['physics_steps']==0
-        assert pair['state_application']=='native_measured_joint_state'
-        np.testing.assert_array_equal(pair['measured_q_rad'],saved['q_measured'])
-        np.testing.assert_allclose(pair['sim_target_joint_rad'],saved['q_measured'],rtol=0,atol=1e-6)
-        np.testing.assert_allclose(np.array(pair['applied_sim_joint_rad'])-pair['measured_q_rad'],pair['sim_joint_delta_rad'])
-        assert pair['sim_object_poses_world'] and pair['simulation_time_s']==0
-        assert 'scene_identity'in pair and 'candidate_identity'not in pair
-        assert s.teleoperation is None
+        assert not hasattr(s,'queue') and s.teleoperation is None
+        live = s.renderer.last_live
+        assert live['physics_steps'] == 0 and live['state_application'] == 'native_measured_joint_state'
+        np.testing.assert_allclose(live['sim_target_joint_rad'], live['measured_q_rad'], rtol=0, atol=1e-6)
+        assert live['sim_object_poses_world'] and live['simulation_time_s'] == 0
         s.dispatch([{'kind':'session_snapshot','command_id':'late','payload':{}},{'kind':'cancel','command_id':'stop','payload':{}}])
-        assert s.terminal and s.cancelled and len(s.snapshots)==1
+        assert s.terminal and s.cancelled and not list(plan.output_path.iterdir())
         assert any(e['kind']=='command_ack'and e['payload']['command_id']=='late'and e['payload']['status']=='rejected'for e in events)
         assert all(not d._connected for d in devices.values())
     finally:s.close()
 
-def test_renderer_rejects_settings_changed_after_prepare_before_spawn(tmp_path,monkeypatch):
-    from robot_learning_workbench.robot.render_transport import RenderProcess
+def test_session_rechecks_live_device_after_cameras_before_renderer(tmp_path,monkeypatch):
+    from dataclasses import replace
+    from robot_learning_workbench.robot import real_sim
     from robot_learning_workbench.robot.session_devices import construct
-    import subprocess
-    path,project,_=observation_recipe(tmp_path);plan=prepare_recipe(read_recipe(path));devices,_,_=construct(plan);plan.output_path.mkdir()
-    settings=Path(plan.resolved_inputs['engine_config']['path']);settings.write_text(json.dumps(json.loads(settings.read_text()),indent=3))
-    monkeypatch.setattr(subprocess,'Popen',lambda *a,**k:pytest.fail('Changed Prepared inputs must be rejected before spawning a render child'))
-    with pytest.raises(ValueError,match='[Pp]repared|settings|changed'):RenderProcess(plan,devices['follower'].precision_mapper.metadata())
+
+    path,_,_=observation_recipe(tmp_path)
+    memory = prepare_recipe(read_recipe(path))
+    devices,cameras,bounds = construct(memory)
+    order = []
+    def replaced(*, hardware):
+        assert hardware and order == ['cameras']
+        order.append('identity')
+        raise ValueError('synthetic device replaced')
+    monkeypatch.setattr(devices['follower'], '_check_identity', replaced)
+    monkeypatch.setattr(real_sim, 'await_session_cameras', lambda *args:order.append('cameras') or True)
+    monkeypatch.setattr(real_sim, 'RenderProcess', lambda *args:pytest.fail('replaced device reached renderer'))
+    plan = replace(memory, effective_settings={'execution':{'device_source':'hardware'}})
+    # The device and cameras were constructed in memory. Only the post-connect check is exercised.
+    monkeypatch.setattr(devices['follower'], 'connect', lambda:None)
+    session = real_sim.RealSimSession(plan,devices,cameras,bounds=bounds,events=lambda *_:None)
+    with pytest.raises(ValueError,match='synthetic device replaced'):
+        session.connect()
+    assert order == ['cameras','identity'] and session.terminal
+
 
 def test_legacy_finite_real_sim_is_inspection_only(tmp_path):
     path,project,data=observation_recipe(tmp_path);data['stage']='real_sim';data['inputs']={'scene':data['inputs']['scene'],'device_profile':data['inputs']['device_profile']};data['execution']={'mode':'observe_only','max_frames':3};path.write_text(yaml.safe_dump(data))
@@ -660,7 +557,7 @@ def test_source_yaml_accepts_task_and_execution_contract_records_it(tmp_path,sce
     plan=recipe.prepare_recipe(doc,scene=scene,tasks=registry())
     from robot_learning_workbench.engines.mujoco.source import execution_contract
     from robot_learning_workbench.engines.mujoco.model import ModelConfig
-    binding=SimpleNamespace(model_sha256='a'*64,urdf_sha256='d'*64,dynamic_objects=('cube_red',))
+    binding=SimpleNamespace(urdf_path=CURRENT,dynamic_objects=('cube_red',))
     result=execution_contract(plan,binding,ModelConfig((0,)*6,('cube_red',),{}))
     assert result['single_task']==TASK and 'seed'not in result
     for value in ('', '   ',123):
@@ -669,56 +566,6 @@ def test_source_yaml_accepts_task_and_execution_contract_records_it(tmp_path,sce
 
 # Source function contract
 
-@pytest.fixture
-def plans(tmp_path,monkeypatch,scene):
-    import uuid,sys
-    from robot_learning_workbench.tasks.registry import load_registry
-    name='source_contract_'+uuid.uuid4().hex;path=tmp_path/(name+'.py')
-    path.write_text('''from dataclasses import dataclass
-from robot_learning_workbench.tasks.registry import FunctionSpec
-from robot_learning_workbench.tasks.pick_place import SignalValue
-@dataclass(frozen=True)
-class Params:
- threshold:float=.2
-def metric(sample,*,params):return {'threshold':params.threshold,'tick':sample['tick']}
-class Tracker:
- def __init__(self,p,dt):self.p=p;self.dt=dt
- def update(self,sample):
-  assert self.dt==sample['dt_s']
-  return SignalValue(sample['tick']>=self.p.threshold,sample['tick'],sample['phase'],{})
-def tracker(*,params,episode):return Tracker(params,episode['control_dt_s'])
-FUNCTIONS={'contract.metric':FunctionSpec(kind='metrics',stages={'source'},engines={'independent'},params_type=Params,callable=metric),
- 'contract.tracker':FunctionSpec(kind='tracker',stages={'source'},engines={'independent'},params_type=Params,callable=tracker,bindings={'source':{'phase':'pre_step'}})}
-''')
-    monkeypatch.syspath_prepend(str(tmp_path));tasks=load_registry(('robot_learning_workbench.tasks.placement',name))
-    def build(threshold):
-        functions={'metrics':{'function':'contract.metric','params':{'threshold':threshold}},
-                   'signals':{'seen':{'function':'contract.tracker','params':{'threshold':threshold}}}}
-        return recipe.prepare_recipe(source_doc(tmp_path,functions=functions),scene=scene,tasks=tasks,inputs={})
-    yield build
-    sys.modules.pop(name,None)
-
-def _contract(plan,engine,tmp_path,monkeypatch):
-    from robot_learning_workbench.engines.mujoco.source import execution_contract
-    from robot_learning_workbench.engines.mujoco.model import ModelConfig
-    return execution_contract(plan,NS(model_sha256='a'*64,urdf_sha256='b'*64,dynamic_objects=('cube_red',)),ModelConfig((0.,)*6,('cube_red',),{}))
-
-
-@pytest.mark.parametrize('engine',['mujoco'])
-def test_source_execution_binds_actual_function_parameters_for_every_input_kind(tmp_path,monkeypatch,plans,engine):
-    plan=plans(.2);other=plans(.9);one=_contract(plan,engine,tmp_path,monkeypatch);two=_contract(other,engine,tmp_path,monkeypatch)
-    assert one['source_functions']['metrics']['params']['threshold']==.2
-    assert one['source_functions']['signals.seen']['params']['threshold']==.2
-    assert n.semantic_identity(one)!=n.semantic_identity(two)
-    # Real Source append accepts the identical producer, but never parameter drift.
-    from test_native_dataset import episode
-    root=tmp_path/'native'
-    with n.NativeRun(root,one)as run:
-        seg=run.segment('first');claim=run.claim_attempt(seg);seg.write_episode(episode(),episode_id='one');seg.record_attempt(claim,status='success',episode_id='one');seg.commit()
-    before={p:n.file_sha256(p)for p in root.rglob('*')if p.is_file()}
-    with pytest.raises(n.DataError,match='source_functions'):n.NativeRun(root,two,append=True)
-    assert before=={p:n.file_sha256(p)for p in root.rglob('*')if p.is_file()}
-    with n.NativeRun(root,one,append=True)as run:assert len(n.load_catalog(run.root).episodes)==1
 
 def test_single_mujoco_source_records_the_same_task_metrics_and_signals(tmp_path,plans):
     import mujoco
@@ -727,10 +574,8 @@ def test_single_mujoco_source_records_the_same_task_metrics_and_signals(tmp_path
     from robot_learning_workbench.engines.mujoco.model import ModelConfig,build_model,JOINTS
     from robot_learning_workbench.engines.mujoco.state import restore_episode
     root=Path(__file__).resolve().parents[2]
-    settings=json.loads((root/'docs/evidence/e01-v8-collision/runtime-inputs.json').read_text());package=Path(settings['package_root'])
-    physics=json.loads((package/settings['baseline_metadata']['compiled_physics']['asset_path']).read_text())['objects']
-    cfg=ModelConfig(tuple(settings['initial_joint_rad'][name]for name in JOINTS),('cube_red',),physics,
-                    physics_timestep_s=1/210,decimation=7)
+    package=task_package()
+    cfg=ModelConfig(**task_config())
     model,b=build_model(load_scene(package/'scene.json'),cfg);data=mujoco.MjData(model);restore_episode(model,data,b,None)
     target=data.qpos[list(b.q_indices)].copy();plan=plans(.2)
     with n.NativeRun(tmp_path/'single',{'stage':'source','seed':4})as owner:
@@ -768,7 +613,7 @@ def marker_model():
         <camera name="side" pos="0 0 1"/><camera name="wrist" pos="0 0 1"/>{bodies}</worldbody>
         <actuator>{actuators}</actuator></mujoco>''')
     data=mujoco.MjData(model);mujoco.mj_forward(model,data)
-    binding=SimpleNamespace(model_sha256='0'*64,scene_identity=SceneIdentity('fixture','marker','0'*64),
+    binding=SimpleNamespace(model_sha256='0'*64,scene_identity=SceneIdentity('fixture','marker'),
         q_indices=tuple(range(6)),v_indices=tuple(range(6)),actuator_ids=tuple(range(6)),
         limits=np.tile([-2.,2.],(6,1)),world_from_robot_base=np.eye(4),object_body_ids={},
         eef_id=model.site('tool0').id,decimation=1,width=640,height=480)
@@ -847,7 +692,7 @@ def test_source_task_flags_are_boolean_and_recorded_separately_from_creation_lis
     plan=recipe.prepare_recipe(source_doc(tmp_path,objects),scene=scene,tasks=registry())
     assert plan.object_order==('cube_red','cube_blue')
     assert list(plan.effective_settings['task_objects'])==['cube_blue']
-    b=SimpleNamespace(model_sha256='a'*64,urdf_sha256='b'*64,dynamic_objects=plan.object_order)
+    b=SimpleNamespace(urdf_path=CURRENT,dynamic_objects=plan.object_order)
     recorded=execution_contract(plan,b,ModelConfig((0,)*6,plan.object_order,{}))
     assert recorded['task_objects']==['cube_blue'] and recorded['active_objects']==['cube_red','cube_blue']
     objects['cube_red'].pop('task_object')
@@ -859,7 +704,7 @@ def test_source_task_flags_are_boolean_and_recorded_separately_from_creation_lis
 
 def test_mujoco_recorded_resume_keeps_previous_episodes_before_vector_dispatch(tmp_path, monkeypatch):
     from types import SimpleNamespace
-    from test_native_dataset import recorded_continuation
+    from checkpoint_fixture import recorded_continuation
 
     plan, cfg = recorded_continuation(tmp_path, 'mujoco')
     model = mujoco.MjModel.from_xml_string('<mujoco/>')

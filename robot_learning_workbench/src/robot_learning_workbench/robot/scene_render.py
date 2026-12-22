@@ -3,27 +3,25 @@ from pathlib import Path
 from dataclasses import asdict
 import copy,json,time
 import numpy as np
-from scene_contract.package import load_scene
+from scene_contract.package import load_scene, execution_profile
 from .calibration import JOINTS,mapper_from_scene
 from .registration import mapping_coordinates_equal
-from ..data.native import file_sha256
 
 
 def verify_pose_mapping(package, mapping):
     from real2sim_builder.device_calibration import revision_mapping
     authored = json.loads((package.root/'authored_scene.json').read_bytes())
-    return revision_mapping(package, authored, mapping, None)
+    return revision_mapping(package, authored, mapping)
 
 
 class SceneView:
-    def __init__(self,scene,engine,settings,mapping,*,explicit=False):
+    def __init__(self,scene,engine,settings,mapping,*,explicit=False,mode='pose'):
         self.path=Path(scene).resolve();self.engine=engine;self.settings_path=Path(settings).resolve();self.mapping=copy.deepcopy(mapping)
         self.package=load_scene(self.path);self.scene_identity=asdict(self.package.identity)
         if engine not in self.package.scene['engines']:raise ValueError('Selected Scene does not declare this engine')
-        authored=self.package.root/'authored_scene.json'
-        self.source_scene={'package_path':str(self.package.root),'identity':self.scene_identity,
-            'authored_scene_sha256':file_sha256(authored)if authored.is_file()else None}
-        self.settings_sha256=file_sha256(self.settings_path);self.settings=json.loads(self.settings_path.read_text());self.settings.pop('package_root',None)
+        self.source_scene = {'package_path':str(self.package.root),'identity':self.scene_identity}
+        self.settings = execution_profile(self.settings_path, engine, mode)
+        self.settings.pop('package_root', None)
         expected_identity=self.settings.pop('scene_identity',None)
         if expected_identity is not None and expected_identity!=self.scene_identity:raise ValueError('Engine settings belong to another Scene revision')
         self.render_type=self.settings.pop('render_type','native')
@@ -45,18 +43,7 @@ class SceneView:
             verify_pose_mapping(self.package, self.mapping)
         elif not (mapping_coordinates_equal(expected,self.mapping) or mapping_coordinates_equal(archived,self.mapping)):
             raise ValueError('Follower measured coordinates differ from selected Scene Calibration')
-        self.watched=[self.path,self.package.root/'manifest.json',self.settings_path,*[self.package.root/f.path for f in self.package.files]]
-        self.stats=self._stats();self.identity={'scene':self.scene_identity,'settings_sha256':self.settings_sha256,'mapping_sha256':mapping['sha256'],'engine':engine}
-    def _stats(self):
-        result=[]
-        for path in self.watched:
-            stat=path.stat();result.append((str(path),stat.st_ino,stat.st_size,stat.st_mtime_ns,stat.st_ctime_ns))
-        return result
-    def verify(self):
-        if self._stats()!=self.stats:
-            load_scene(self.path,expected=self.package.identity)
-            if file_sha256(self.settings_path)!=self.settings_sha256:raise ValueError('Engine settings changed during Real/Sim connection')
-            self.stats=self._stats()
+        self.identity = dict(scene=self.scene_identity, engine=engine, settings=self.settings, mapping=self.mapping)
 
 
 class NativeRenderer:
@@ -131,7 +118,7 @@ class NativeRenderer:
 
     def advance(self,q):
         """Progress a control interval even when no new preview is requested."""
-        self.view.verify();measured=self._measured(q)
+        measured=self._measured(q)
         target,steps=self._advance(measured);self.total_physics_steps+=steps
         return target
     def _measured(self,q):
@@ -153,7 +140,7 @@ class NativeRenderer:
         robot=self.env.scene['robot'];ids=[robot.joint_names.index(n)for n in JOINTS]
         return robot.data.joint_pos_target[0,ids].detach().cpu().numpy().copy(),self.env.cfg.decimation
     def render(self,q, *, rectified=False):
-        self.view.verify();begin=time.monotonic_ns();measured=self._measured(q);images={};cameras={};objects={}
+        begin=time.monotonic_ns();measured=self._measured(q);images={};cameras={};objects={}
         if hasattr(self, '_rectified_projection'):
             self._set_comparison_projection(rectified)
         comparison_projection = getattr(self, 'rectification', {})

@@ -1,7 +1,6 @@
 """Discover live workers and self-contained results, and support explicit reversible moves."""
 from contextlib import ExitStack
 import ctypes
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -10,7 +9,7 @@ import stat
 import yaml
 
 from .ipc import _atomic, _directory_lock, _identifier, _sync, read_status
-from .recipe import output_conflict, RESULT_INPUTS, _bytes, _parse_recipe, _sha
+from .recipe import output_conflict, _bytes, _sha
 from .run import _output_lease, _path_identity, output_reservation_path
 from .run_archive import read_archive
 
@@ -38,12 +37,8 @@ def _document(path):
     return _read_document(path)[0]
 
 
-def _digest(value):
-    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
-
-
-def _tree_hash(root, *, include_labels=False):
-    """Check local file inventory for moves without opening video and model payloads."""
+def _move_inventory(root):
+    """Inspect links and file ownership only for an explicit trash or restore action."""
     entries = []
     device = root.stat().st_dev
     def fail(error):
@@ -63,29 +58,22 @@ def _tree_hash(root, *, include_labels=False):
             elif stat.S_ISDIR(entry.st_mode):
                 value = 'directory'
             elif stat.S_ISREG(entry.st_mode):
-                if relative == 'execution.log' or (not include_labels and relative == 'manual-labels.json'):
-                    continue
-                value = entry.st_ino, entry.st_size, entry.st_mtime_ns
+                value = [entry.st_ino, entry.st_size]
             else:
                 raise ValueError(f'일반 파일이 아닙니다 · {relative}')
-            entries.append((relative, value))
-    return _digest(sorted(entries))
+            entries.append([relative, value])
+    return sorted(entries)
 
 
 def seal_result(root):
-    """The terminal journal binds a directory to its anchor and local file inventory."""
+    """Keep the result owner's anchor for destructive actions without walking its payload."""
     root = Path(root)
     if root.is_symlink() or not root.is_dir():
         return None
     name = next((name for name in _ANCHORS if (root/name).is_file()), None)
     if not name or (root/name).resolve() != root/name:
         return None
-    return dict(anchor=name, stamp=_stamp(root/name), tree=_tree_hash(root))
-
-
-def _stamp(file):
-    info = file.stat()
-    return [info.st_ino, info.st_size, info.st_mtime_ns]
+    return dict(anchor=name, owner=list(_path_identity(root/name)))
 
 
 def seal_failed_report(root):
@@ -114,7 +102,7 @@ def anchor_matches(path, seal):
     file = Path(path)/anchor
     if anchor not in _ANCHORS or file != file.resolve() or not file.is_file():
         return False
-    return _stamp(file) == seal['stamp']
+    return list(_path_identity(file)) == seal['owner']
 
 
 def _managed(workspace, path):
@@ -165,21 +153,15 @@ def _history_row(workspace, journal, root, *, record=None):
             row['state'] = '상태 불명' if read_status(journal).status == 'unknown' else '진행 중'
         elif not root.exists():
             row['state'] = '누락'
-        elif data.get('output_file_identity') and tuple(data['output_file_identity']) != _path_identity(root):
-            row['state'] = '교체'
+        elif data['status'] == 'failed':
+            row['state'] = '실패 · 참조 확인 필요' if data.get('failure_cleanup_confirmed') else '실패 · 소유권 미확인'
         else:
-            seal = data.get('result_seal')
-            if seal and not anchor_matches(root, seal):
-                row['state'] = '손상 또는 교체'
-            elif data['status'] == 'failed':
-                row['state'] = '실패 · 참조 확인 필요' if data.get('failure_cleanup_confirmed') else '실패 · 소유권 미확인'
-            else:
-                row['state'] = '종료 · 참조 확인 필요'
-                if (data['status'] in ('completed', 'cancelled') and data.get('run_id') == run_id
-                        and (journal is None or marker.get('run_dir') == str(journal))):
-                    row['published_stage'] = data.get('stage')
-                    if 'expert_round' in data.get('attempt_summary', {}):
-                        row['expert_round'] = data['attempt_summary']['expert_round']
+            row['state'] = '종료 · 참조 확인 필요'
+            if (data['status'] in ('completed', 'cancelled') and data.get('run_id') == run_id
+                    and (journal is None or marker.get('run_dir') == str(journal))):
+                row['published_stage'] = data.get('stage')
+                if 'expert_round' in data.get('attempt_summary', {}):
+                    row['expert_round'] = data['attempt_summary']['expert_round']
     except _ERRORS:
         pass
     return row
@@ -242,35 +224,23 @@ def _comparison_token(root, run_id, *, with_origin=False):
             or '.workbench-runs' in root.parts):
         return None
     reservation = output_reservation_path(root)
-    stamp = [_path_identity(root), run_id]
     if os.path.lexists(reservation):
-        marker = _document(reservation)
-        if not run_id or marker['run_id'] != run_id:
+        if not run_id or _document(reservation)['run_id'] != run_id:
             return None
-        stamp.extend((marker['run_dir'], marker.get('output_generation')))
-    else:
-        record = read_archive(root)
-        if (record and record['run_id']) != run_id:
-            return None
-        if record:
-            stamp.extend((record['output_generation'], _stamp(root/'execution.log')))
-    labels = []
-    for name in ('run.json', 'experiment_manifest.json', 'inference_benchmark.json',
-                 'manual-labels.json', *_EXPERIMENT_FILES):
-        file = root/name
-        if file.is_file():
-            info = file.stat()
-            target = labels if name == 'manual-labels.json' else stamp
-            target.extend((name, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns))
-    token = _digest(stamp + labels)
-    return (token, _digest(stamp)) if with_origin else token
+    elif run_id and (read_archive(root) or {}).get('run_id') != run_id:
+        return None
+    owner = {'path':str(root), 'run_id':run_id,
+             'report':next((name for name in _EXPERIMENT_FILES if (root/name).is_file()), None)}
+    if (root/'run.json').is_file():
+        owner['dataset_id'] = _document(root/'run.json').get('dataset_id')
+    labels = root/'manual-labels.json'
+    token = dict(owner, labels=_document(labels).get('version') if labels.is_file() else None)
+    return (token, owner) if with_origin else token
 
 
 def _explicit_result(workspace, root):
     """Check the selected path's own claim without broadening workspace discovery."""
     journal, item, _ = _owner(root, allow_custom_journal=True)
-    if not item.get('output_file_identity') or not item.get('result_seal'):
-        raise ValueError('실행 결과의 지문을 확인할 수 없습니다.')
     return _history_row(workspace, journal, root, record=item)
 
 
@@ -301,7 +271,7 @@ def comparison_choices(workspace, extra_paths=()):
     for row in rows:
         root, run_id = Path(row['path']), row['run_id']
         stage = row.get('published_stage')
-        if 'expert_round' in row or (run_id is not None and stage not in _EXPERIMENT_FILES.values()):
+        if row['state'] == '실행 기록 손상' or 'expert_round' in row or (run_id is not None and stage not in _EXPERIMENT_FILES.values()):
             continue
         try:
             token = _comparison_token(root, run_id)
@@ -373,10 +343,9 @@ def label_comparison_tokens(root):
         return None, None  # An unavailable comparison must not prevent a valid label save.
 
 
-def _references(workspace, root, *, generation=None, compact=False):
+def _references(workspace, root):
     """Read actual input edges. An old run's own output directory is never an input."""
     edges = set()
-    past_generations = set()
     def report(path, reason, required):
         name = path.relative_to(workspace) if path.is_relative_to(workspace) else path
         edges.add((str(name), reason, required))
@@ -388,48 +357,23 @@ def _references(workspace, root, *, generation=None, compact=False):
         if path == root or path.is_relative_to(root):
             report(file, reason, required)
 
-    def inputs(file, data, active, *, recipe_bytes=None):
-        # Only static Recipes may lose a dependency. Live jobs still own their paths.
-        pins = {}
-        if recipe_bytes is not None and generation and data.get('input_identities'):
-            try:
-                # The general YAML reader silently collapses duplicate keys.
-                pins = _parse_recipe(file, recipe_bytes).spec.input_identities
-            except _ERRORS:
-                pass  # Incomplete or malformed Recipe: keep every path protected.
-
-        def declared(key, value, reason, index=0):
-            required = active
-            if recipe_bytes is not None and generation and key in RESULT_INPUTS:
-                pin = pins.get(key)
-                if key == 'datasets' and pin:
-                    pin = pin[index]
-                selected = pin and pin.get('generation')
-                # A selected Recipe cannot consume a different compact generation.
-                # Active jobs above are still protected independently of these pins.
-                if selected in past_generations or (compact and selected and selected != generation):
-                    reason += ' · 과거 세대 참조'
-                    required = False
-                elif selected != generation:
-                    reason += ' · 세대 확인 불가 · 입력을 다시 선택하세요'
-            check(file, value, reason, required)
-
+    def inputs(file, data, active):
         for key, raw in data.get('inputs', {}).items():
-            if recipe_bytes is not None and data.get('stage') == 'train' and key in ('checkpoint','policy'):
+            if data.get('stage') == 'train' and key in ('checkpoint','policy'):
                 from .recipe import TRAIN_MODEL_INPUT
                 mode = data.get('execution', {}).get('mode')
                 if mode in TRAIN_MODEL_INPUT and TRAIN_MODEL_INPUT[mode] != key:
                     continue
-            for index, item in enumerate(raw if isinstance(raw, list) else [raw]):
+            for item in raw if isinstance(raw, list) else [raw]:
                 if isinstance(item, dict):
                     item = item.get('path')
                 if key in ('repo_id', 'revision', 'scene_revision'):
                     continue
-                declared(key, item, f"{data.get('stage', '')} · {key}", index)
+                check(file, item, f"{data.get('stage', '')} · {key}", active)
                 if key == 'scene' and data['inputs'].get('scene_revision') and isinstance(item, str):
                     check(file, str(Path(item)/'exports'/data['inputs']['scene_revision']), 'Scene Revision', active)
         if data.get('execution', {}).get('resume'):
-            declared('append_dataset', data.get('output', {}).get('directory'), '이어쓰기')
+            check(file, data.get('output', {}).get('directory'), '이어쓰기', active)
         if data.get('kind') == 'lerobot_mix':
             malformed = False
             for key, label in (('sources','Dataset mixer'),('feedback_evaluations','Dataset mixer · 환류 평가')):
@@ -449,16 +393,6 @@ def _references(workspace, root, *, generation=None, compact=False):
 
     for journal, output in _jobs(workspace):
         if output == root:
-            # A generation starts with its creating job. Appends have their own
-            # run IDs but keep the original generation. Never open a path from a pin.
-            if generation and journal.name != generation:
-                try:
-                    item, proof = _journal_claim(root, journal)
-                    if (proof['output_generation'] == journal.name and item['phase'] == 'terminal'
-                            and item.get('output_file_identity') and item.get('result_seal')):
-                        past_generations.add(journal.name)
-                except _ERRORS:
-                    pass  # Missing history cannot prove a reference is obsolete.
             continue
         active = None
         try:
@@ -470,7 +404,7 @@ def _references(workspace, root, *, generation=None, compact=False):
             if active:
                 request = _document(journal/'worker_request.json')['request']
                 script = Path(request['recipe_path'])
-                inputs(script, _document(script), True)
+                inputs(script, request['recipe'], True)
         except _ERRORS:
             # A missing archive cannot reserve every unrelated output forever.
             # Still treat any recoverable input of an unknown worker as active.
@@ -478,7 +412,7 @@ def _references(workspace, root, *, generation=None, compact=False):
                 try:
                     request = _document(journal/'worker_request.json')['request']
                     script = Path(request['recipe_path'])
-                    inputs(script, _document(script), True)
+                    inputs(script, request['recipe'], True)
                 except _ERRORS:
                     report(journal, '실행 입력 확인 불가', active is True)
 
@@ -523,15 +457,19 @@ def _references(workspace, root, *, generation=None, compact=False):
                     for key in ('video_path', 'data_path'):
                         check(file, data.get(key), '원본 데이터 경로 · 복원 또는 독립 사본 필요', base=file.parent.parent)
                 if recipe and ('stage' in data or data.get('kind') == 'lerobot_mix'):
-                    inputs(file, data, True, recipe_bytes=raw)
+                    inputs(file, data, True)
                 if data.get('kind') == 'curated_native':
                     original = data['source']['path']
                     redirected = data.get('relocations', {}).get(original, original)
-                    check(file, redirected, 'Curation 원본', True)
-                if name == 'workbench-checkpoint.json':
-                    check(file, data.get('dataset_path'), '학습 재개·Offline Validation 원본')
-                    for ancestor in data.get('ancestor_datasets', ()):
-                        check(file, ancestor.get('dataset_path'), '부모 모델의 검증용 학습 원본')
+                    from .data.native import DataError, _id
+                    # A saved selection cannot open a new dataset with the old name.
+                    selected = data['source'].get('identity')
+                    saved_id = selected.get('dataset_id') if isinstance(selected, dict) else None
+                    try:
+                        replaced = (file.parent/redirected).resolve() == root and _id(identity) != _id(saved_id)
+                    except DataError:
+                        replaced = False
+                    check(file, redirected, 'Curation 이전 원본' if replaced else 'Curation 원본', not replaced)
                 if name == 'train_config.json':
                     check(file, (data.get('dataset') or {}).get('root'), '학습 설정 이력', False)
                     check(file, (data.get('policy') or {}).get('pretrained_path'), '학습 초기 가중치', False)
@@ -602,31 +540,14 @@ class SelectionRequired(ValueError):
     """An old path alone no longer identifies the selected result."""
 
 
-def verify_result_input(path, *, require_selection=False):
-    """Resolve the current local generation without opening unrelated run histories."""
-    path = Path(path)
-    for root in (path, *path.parents):
-        if not root.is_dir():
-            continue
-        marker = output_reservation_path(root)
-        if os.path.lexists(marker):
-            owner = _document(marker)
-            journal = Path(owner['run_dir'])
-            record = _document(journal/'run.json') if (journal/'run.json').is_file() else {}
-        else:
-            record = owner = read_archive(root)
-            if not record:
-                continue
-        if require_selection and owner.get('output_reused'):
-            raise SelectionRequired(f'실행할 원본을 다시 선택하세요 · {root}')
-        if record.get('status') == 'failed' and record.get('stage') == 'real_evaluation':
-            raise ValueError(f'실패한 평가 결과를 실행 입력으로 사용할 수 없습니다 · {root}')
-        if record.get('output_file_identity') and tuple(record['output_file_identity']) != _path_identity(root):
-            raise ValueError(f'동일 경로의 결과 폴더가 교체되었습니다 · {root}')
-        seal = record.get('result_seal')
-        if seal and not anchor_matches(root, seal):
-            raise ValueError(f'실행 결과의 기준 파일이 변경되었습니다 · {root}')
-        return owner.get('output_generation')
+def verify_result_input(path):
+    """Reject a live writer at the selected result. The consumer checks its format."""
+    from .data.native import _inactive
+    root = Path(path)
+    with _output_lease(root):
+        if (root/'.writer.lock').is_file():
+            with _inactive(root):
+                pass
 
 
 def _selected_owner(workspace, root, run_id):
@@ -676,7 +597,7 @@ def inspect_result(workspace, path, *, run_id=None):
             return dict(result, state='보호 대상')
         result.update(run_id=item['run_id'], generation=generation)
         if not (workspace/'.workbench-trash'/item['run_id']/'result').is_dir():
-            result['references'] = _references(workspace, root, generation=generation, compact=journal is None)
+            result['references'] = _references(workspace, root)
         if item['stage'] not in MANAGED_STAGES:
             return dict(result, state='보호 대상')
         status = read_status(journal).status if journal else item['status']
@@ -705,12 +626,14 @@ def inspect_result(workspace, path, *, run_id=None):
         elif tuple(expected) != _path_identity(target):
             return dict(result, state='교체')
         else:
+            if status == 'failed' and _document(target/'hardware-report.json').get('status') != 'FAILED':
+                return dict(result, state='실패 보고서 불일치')
             seal = seal_result(target)
             if not seal or stored and stored != seal:
                 return dict(result, state='손상 또는 교체')
             if not stored:
                 return dict(result, reason='과거 실행에 소유 기록이 없어 이동을 차단했습니다.')
-            result['contents'] = _tree_hash(target, include_labels=True) if (target/'manual-labels.json').exists() else seal['tree']
+            result['contents'] = _move_inventory(target)
             if stored_in_trash:
                 receipt = _document(slot/'receipt.json')
                 if receipt.get('state') != 'trashed' or (receipt['path'], receipt['generation'], receipt['run_id'], receipt['contents']) != (
@@ -722,7 +645,9 @@ def inspect_result(workspace, path, *, run_id=None):
             else:
                 result.update(state='실패 · 정리 전용' if status == 'failed' else '정상',
                               can_trash=not any(e['required'] for e in result['references']))
-        result['token'] = _digest([result, stored, expected, item['status']])
+        result['token'] = dict(owner=list(expected or ()), run_id=item['run_id'], state=result['state'],
+                               restore_as=result.get('restore_as', False),
+                               references=result['references'], contents=result.pop('contents', None))
     except _ERRORS as error:
         return dict(result, reason=str(error), can_trash=False, can_restore=False, can_reconnect=False)
     return result
@@ -799,7 +724,7 @@ def change_result(workspace, path, action, *, expected, source=None, run_id=None
                 raise ValueError('휴지통 경로 오류')
             _sync(slot.parent)
         receipt = dict(path=str(root), run_id=item['run_id'], generation=generation,
-                       contents=view.get('contents'), state='moving')
+                       contents=view['token']['contents'], state='moving')
         if restore_name is not None:
             # Do not rewrite the historical output claim or transfer it to a different path.
             receipt['restored_to'] = str(dest)

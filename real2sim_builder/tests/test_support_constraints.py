@@ -3,11 +3,11 @@ import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation
 from real2sim_builder.scene import value,world_pose,frame_world,validate
-from test_builder_export import legacy_scene
+from scene_fixture import table_scene
 
 
 def supported(tilt=0.):
-    s=legacy_scene();table,block=s['objects'];table['pose']['value']=np.eye(4).tolist()
+    s=table_scene();table,block=s['objects'];table['pose']['value']=np.eye(4).tolist()
     table['pose']['value'][:3]= (np.c_[Rotation.from_euler('y',tilt).as_matrix(),[.1,-.2,.3]]).tolist()
     block['pose']=value(np.eye(4).tolist(),'estimated',['bad initialization'])
     s['geometry_constraints']={'schema':'real2sim.geometry-constraints/1','units':'m','distances':[],
@@ -164,7 +164,7 @@ def test_new_asset_contact_is_recalculated_before_candidate_validation(tmp_path)
     from real2sim_builder.initialization import project_supports
     from real2sim_builder.object_assets import register_object_asset,instance_operation
     from real2sim_builder.scene import support_metrics
-    from test_object_assets import asset_fixture
+    from scene_fixture import asset_fixture
     p=Project.create(tmp_path/'projects','new asset');s,_=project_supports(supported())
     s['objects'][1]['dimensions']['provenance']='estimated';p.save_scene(s);c=Candidate.create(p,'contact')
     record=register_object_asset(p,asset_fixture(tmp_path/'asset'),asset_id='small_block')
@@ -233,7 +233,7 @@ def test_declared_support_transitions_to_native_contact_check(tmp_path):
     from real2sim_builder.validation import physics_probe
 
     project = Project.create(tmp_path/'scenes', 'support dynamics')
-    scene = legacy_scene()
+    scene = table_scene()
     scene['objects'][1]['physics']['mass_kg'] = value(.03, 'estimated')
     scene['geometry_constraints'] = {'schema':'real2sim.geometry-constraints/1','units':'m','distances':[],
         'supports':{'block':{'support':'table','source':'measured','evidence':['fixture contact']}}}

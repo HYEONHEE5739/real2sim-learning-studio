@@ -4,11 +4,11 @@ import numpy as np
 import pytest
 from PIL import Image
 from real2sim_builder.scene import value
-from test_builder_export import legacy_scene
+from scene_fixture import table_scene
 
 
 def scene_with_roles():
-    scene=legacy_scene();base=scene['cameras'][0];scene['cameras']=[]
+    scene=table_scene();base=scene['cameras'][0];scene['cameras']=[]
     for name in ('optical_a','optical_b','side','wrist_photo','appearance'):
         cam=copy.deepcopy(base);cam['id']=name;scene['cameras'].append(cam)
     images=[{'id':'capture_a','camera':'optical_a','role':'capture','camera_type':'side'},
@@ -46,7 +46,7 @@ def test_conflicting_or_absent_role_metadata_cannot_allocate_arbitrary_sensors()
     from real2sim_builder.cameras import select_render_cameras,camera_roles
     scene,images=scene_with_roles();images[0]['camera_type']='external'
     with pytest.raises(ValueError,match='Conflicting'):camera_roles(scene,images)
-    plain=legacy_scene()
+    plain=table_scene()
     with pytest.raises(ValueError,match='metadata'):select_render_cameras(plain)
     plain['cameras'][0]['purpose']='inspection'
     assert camera_roles(plain)['side']=='reference'
@@ -60,7 +60,7 @@ def test_photo_comparison_opens_one_virtual_camera_at_a_time_and_closes_on_failu
     from real2sim_builder.observations import register_image
     from real2sim_builder.authoring import bind_scene_views
     from real2sim_builder.validation import alignment_metrics
-    p=Project.create(tmp_path,'reference lifetime');scene=legacy_scene();cam=scene['cameras'][0];cam['id']='photo_0';p.save_scene(scene);c=Candidate.create(p,'auto')
+    p=Project.create(tmp_path,'reference lifetime');scene=table_scene();cam=scene['cameras'][0];cam['id']='photo_0';p.save_scene(scene);c=Candidate.create(p,'auto')
     scene['cameras'] = []
     images = []
     for index in range(8):
@@ -164,7 +164,7 @@ def test_isaac_compare_worker_requests_rgb_and_object_labels_and_releases_runtim
         options['renderer_factory'](scene,p.root,folder)
         return {'images':[],'physics_steps':0}
     monkeypatch.setattr(validation,'alignment_metrics',compare)
-    write(tmp_path/'request.json',{'project':str(tmp_path),'scene':legacy_scene(),'options':{},'operation':'compare'})
+    write(tmp_path/'request.json',{'project':str(tmp_path),'scene':table_scene(),'options':{},'operation':'compare'})
     isaac_render.worker(tmp_path)
     assert outputs==[('rgb','semantic_segmentation')]
     assert closed==[True]and read(tmp_path/'report.json')['physics_steps']==0
@@ -194,7 +194,7 @@ def test_isaac_camera_switch_uses_real_usd_schema_without_rebuilding_geometry(tm
     from pxr import Usd,UsdGeom
     from real2sim_builder.isaac_render import IsaacRenderer
     from real2sim_builder.exporters.usd import export
-    scene=legacy_scene();scene['cameras'][0]['id']='photo_a';before=copy.deepcopy(scene)
+    scene=table_scene();scene['cameras'][0]['id']='photo_a';before=copy.deepcopy(scene)
     path=tmp_path/'scene.usda';export(scene,tmp_path,path)
     stage=Usd.Stage.CreateInMemory();stage.DefinePrim('/World/Authored','Xform').GetReferences().AddReference(str(path),'/Scene')
     attached=[];detached=[];destroyed=[]
@@ -233,7 +233,7 @@ def test_isaac_camera_switch_uses_real_usd_schema_without_rebuilding_geometry(tm
 def test_mujoco_unknown_camera_update_preserves_existing_native_positions(tmp_path):
     from real2sim_builder.rendering import Renderer
 
-    scene = legacy_scene()
+    scene = table_scene()
     with Renderer(scene, tmp_path, tmp_path / 'native') as renderer:
         positions = renderer.model.cam_pos.copy()
         renamed = copy.deepcopy(scene)
@@ -259,7 +259,7 @@ def test_blender_categorical_mask_cannot_create_an_invisible_object(tmp_path, mo
         pytest.skip('A local Blender executable is required')
     monkeypatch.setenv('REAL2SIM_BLENDER', executable)
 
-    scene = legacy_scene()
+    scene = table_scene()
     hidden, visible = scene['objects']
     hidden['pose']['value'][0][3] = 5.
     visible['pose'] = value([[.9, -np.sqrt(.19), 0, .037],

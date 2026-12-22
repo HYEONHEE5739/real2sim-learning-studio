@@ -1,6 +1,5 @@
 """Candidate-local image proposals reviewed by Codex, never measured evidence."""
 import copy
-import hashlib
 import json
 from pathlib import Path
 
@@ -8,16 +7,8 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageOps
 
-from .files import CATALOG_ERRORS, digest, read, sha, write
+from .files import CATALOG_ERRORS, read, sha, write
 from .scene import identifier, local_path
-
-
-def _digest(data):
-    return digest(data, compact=False)
-
-
-def _scene_digest(scene):
-    return _digest({k: v for k, v in scene.items() if k != 'derived_observations'})
 
 
 def _record_observation_usage(project, rows, scene, purpose, *, holdout=False):
@@ -31,7 +22,7 @@ def _record_observation_usage(project, rows, scene, purpose, *, holdout=False):
                 'exposed_observations':identities,
                 'exposed_groups':sorted({row['group_id'] for row in rows if row.get('group_id')}),
                 'exposed_image_sha256':sorted({row['sha256'] for row in rows if row.get('sha256')}),
-                'scene_sha256':_scene_digest(scene), 'independent_verification':False,
+                'independent_verification':False,
             },allow_nan=False)+'\n')
 
 
@@ -79,8 +70,14 @@ def camera_type(image):
     return kind
 
 
-def source_record_digest(image):
-    return image.get('_source_record_sha256')or _digest(image)
+def observation_frame(image):
+    # A derived view can reorder joints. Retain the measurements as registered.
+    if '_capture_frame' in image:
+        return image['_capture_frame']
+    keys = ('scene_state_id', 'camera', 'camera_type', 'resolution', 'split', 'group_id',
+            'joint_names', 'joint_units', 'q_measured', 'timestamp_ns', 'image_timestamp_ns',
+            'joint_timestamp_ns', 'mapping_sha256', 'robot_model_sha256')
+    return {key: image[key] for key in keys if key in image}
 
 
 def alignment_observation(scene, original):
@@ -90,7 +87,7 @@ def alignment_observation(scene, original):
     held=(scene or {}).get('reconstruction_state',{}).get('alignment_validation_image_ids',[])
     if not binding and original.get('id') not in held:
         return original
-    row=dict(original, _source_record_sha256=source_record_digest(original))
+    row=dict(original, _capture_frame=observation_frame(original))
     if row.get('id') in held:
         row['split']='validation'
     if not binding or row.get('q_measured') is None:
@@ -181,11 +178,11 @@ def registered_images(project,scene_state=None,*,scene=None):
         if selected is not None and original['id'] not in selected:continue
         image=copy.deepcopy(original);registration=registrations.get(image['id'])
         if registration:
-            if registration['source_image_sha256']!=image['sha256']or registration['image_record_sha256']!=_digest(original):raise ValueError('View registration source changed')
+            if registration['source_image_sha256']!=image['sha256']or registration['capture_frame']!=observation_frame(original):raise ValueError('View registration source changed')
             from .scene import camera_calibration_signature
             cam=next(c for c in scene['cameras']if c['id']==image['camera'])
             if registration.get('camera_signature')!=camera_calibration_signature(scene,cam):raise ValueError('View registration Camera calibration changed; register again')
-            image['_source_record_sha256']=_digest(original)
+            image['_capture_frame']=observation_frame(original)
             image['eligible']=registration['status']in('REGISTERED_ESTIMATED','REGISTERED_CALIBRATED')and not view_quality_reasons(original,rechecked=rechecked)
             image['registration_status']=registration['status']
             image['comparison_scope']=registration.get('comparison_scope','full_scene')
@@ -277,7 +274,7 @@ def register_views(candidate,anchors=None,*,scene_state=None,scene=None,persist=
     """Metric PnP for external views; calibrated fixed/mounted cameras stay fixed."""
     from .candidate import exclusive
     from .calibration.registration import camera_from_anchors
-    from .scene import frame_world,value,world_pose
+    from .scene import value
     anchors=anchors or{}
     with exclusive(candidate.project):
         candidate.require_open();scene=copy.deepcopy(scene)if scene is not None else candidate.scene;images,state,needs=input_images(candidate.project,scene_state)
@@ -294,7 +291,7 @@ def register_views(candidate,anchors=None,*,scene_state=None,scene=None,persist=
             prior=registrations.get(image['id'])
             if not binding and prior and prior['status']in('REGISTERED_ESTIMATED','REGISTERED_CALIBRATED'):
                 from .scene import camera_calibration_signature
-                if prior['source_image_sha256']!=image['sha256']or prior['image_record_sha256']!=_digest(image)or prior['camera_signature']!=camera_calibration_signature(scene,cam):
+                if prior['source_image_sha256']!=image['sha256']or prior['capture_frame']!=observation_frame(image)or prior['camera_signature']!=camera_calibration_signature(scene,cam):
                     raise ValueError('Camera registration is stale; initialize again')
                 rows.append(prior);continue
             calibrated=all(cam[k]['provenance']in('measured','calibrated')for k in('K','pose','distortion'))
@@ -322,7 +319,7 @@ def register_views(candidate,anchors=None,*,scene_state=None,scene=None,persist=
                 pose=np.asarray(report['T_world_camera']);pose[:3,:3]=pose[:3,:3]@optical_rotation.T
                 pose=pose.tolist();status='REGISTERED_ESTIMATED'
             from .scene import camera_calibration_signature
-            row={'image_id':image['id'],'source_image_sha256':image['sha256'],'image_record_sha256':_digest(image),
+            row={'image_id':image['id'],'source_image_sha256':image['sha256'],'capture_frame':observation_frame(image),
                  'scene_state_id':state,'camera_type':kind,'camera':image['camera'],'status':status,'T_world_camera':pose,
                  'camera_signature':camera_calibration_signature(scene,cam),'pixel_from_camera':pixel_affine.tolist(),'optical_from_camera':optical_rotation.tolist(),'metric_anchors':copy.deepcopy(binding),
                  'calibration_evidence':binding.get('evidence',cam['pose'].get('evidence',[])),
@@ -346,18 +343,18 @@ def annotation_evidence(project, scene, *, include_selection_guards=False, inclu
         if image is None or image['sha256'] != row['source_image_sha256']:
             raise ValueError('Approved observation source identity changed')
         if (image.get('scene_state_id') != row['scene_state_id']
-                or _digest(image) != row['image_record_sha256']
+                or observation_frame(image) != row['capture_frame']
                 or sha(local_path(project.root, image['path'])) != image['sha256']):
             raise ValueError('Approved observation layout/image changed')
     for row in layer.get('masks', []):
         if sha(local_path(project.root, row['path'])) != row['sha256']:
             raise ValueError('Approved mask changed')
     for kind in ('landmarks', 'masks'):
-        geometry = {obj['id']:landmark_geometry_digest(obj)
+        geometry = {obj['id']:landmark_geometry(obj)
                     for obj in scene['objects']} if kind=='landmarks' else {}
         annotations = [r for r in layer.get(kind, [])
                        if (include_partial_model or r.get('geometry_basis') not in ('partially_measured_model','agent_visual_model'))
-                       and ('geometry_sha256' not in r or r['geometry_sha256']==geometry.get(r['object']))]
+                       and ('geometry' not in r or r['geometry']==geometry.get(r['object']))]
         result.setdefault(kind, []).extend(copy.deepcopy(annotations))
     if scene.get('view_registrations'):
         registered,_,_=registered_images(project,scene=scene)
@@ -474,15 +471,11 @@ def propose_observations(project, *, scene_state=None, options=None, candidate=N
             if {row['id'] for row in images}!=requested:
                 raise ValueError('Feature proposals require eligible training observations')
         scene = c.scene
-        payload = {'images': images, 'options': options, 'scene': _scene_digest(scene), 'scene_state_id': state,
-                   'rgb_grid': 'exif_transposed'}
-        digest = _digest(payload)
-        folder = c.root/'observations'/digest[:20]
+        from scene_contract.naming import numbered_path
+        folder = numbered_path(c.root/'observations', 'proposal')
         path = folder/'proposals.json'
-        if path.exists():
-            return read(path)
-        proposals = []
-        for image in images:
+        proposals, previews = [], {}
+        for number,image in enumerate(images,1):
             with Image.open(local_path(project.root, image['path'])) as source:
                 rgb = np.asarray(ImageOps.exif_transpose(source).convert('RGB'))
             if list(rgb.shape[1::-1]) != image['resolution']:
@@ -507,11 +500,11 @@ def propose_observations(project, *, scene_state=None, options=None, candidate=N
                         'detector': pattern['type'], 'confidence': .9}
                        for feature, uv, hint in _patterns(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY), pattern))
             for index, row in enumerate(raw):
-                key = hashlib.sha256(f"{digest}:{image['id']}:{index}".encode()).hexdigest()[:24]
+                key = f"{number:03d}_{index:03d}_{folder.name}"
                 mask = row.pop('mask', None)
                 row.update(id=key, image_id=image['id'], scene_state_id=state, camera=image['camera'],
                            object_id=None, occluded=None, source_image_sha256=image['sha256'],
-                           image_record_sha256=source_record_digest(image),
+                           capture_frame=observation_frame(image),
                            provenance='derived', correspondence_verified=False)
                 if mask is not None:
                     target = folder/(key+'.png')
@@ -536,10 +529,11 @@ def propose_observations(project, *, scene_state=None, options=None, candidate=N
                     draw.ellipse((x-3, y-3, x+3, y+3), fill='red')
                 proposals.append(row)
             folder.mkdir(parents=True, exist_ok=True)
-            preview.save(folder/(hashlib.sha256(image['id'].encode()).hexdigest()[:20]+'_preview.png'))
+            previews[image['id']] = f'view_{number:03d}.png'
+            preview.save(folder/previews[image['id']])
         report = {'schema': 'real2sim.observation-proposals/1', 'candidate': name,
-                  'scene_state_id': state, 'project_id': project.info['id'], 'input_digest': digest,
-                  'scene_sha256': _scene_digest(scene),
+                  'scene_state_id': state, 'project_id': project.info['id'], 'previews': previews,
+                  'objects': {o['id']:landmark_geometry(o) for o in scene['objects']},
                   'proposal_file': path.relative_to(project.root).as_posix(), 'proposals': proposals,
                   'needs': needs or ([] if proposals else ['No reliable feature proposed; retain the Scene draft']),
                   'status': 'PROPOSED' if proposals else 'NEEDS_MORE_DATA', 'physical_verified': False}
@@ -547,8 +541,8 @@ def propose_observations(project, *, scene_state=None, options=None, candidate=N
         return report
 
 
-def landmark_geometry_digest(obj):
-    return _digest({key:obj[key] for key in ('dimensions','visual')})
+def landmark_geometry(obj):
+    return dict(dimensions=obj['dimensions']['value'], visual=obj['visual'])
 
 
 def landmark_geometry_basis(obj):
@@ -580,8 +574,6 @@ def commit_observation_proposals(project, proposal_file, *, selections=None):
     with exclusive(project):
         c.require_open()
         scene = c.scene
-        if _scene_digest(scene) != proposal['scene_sha256']:
-            raise ValueError('Candidate geometry changed; generate proposals again')
         objects = {o['id']: o for o in scene['objects']}
         images, state, _ = registered_images(project, proposal['scene_state_id'],scene=scene)
         images = {i['id']: i for i in images}
@@ -592,11 +584,13 @@ def commit_observation_proposals(project, proposal_file, *, selections=None):
         for selection in selections:
             row = proposals[selection['proposal_id']]
             image = images[row['image_id']]
-            if image['sha256'] != row['source_image_sha256'] or source_record_digest(image) != row['image_record_sha256']:
+            if image['sha256'] != row['source_image_sha256'] or observation_frame(image) != row['capture_frame']:
                 raise ValueError('Proposal image changed')
             object_id = selection.get('object_id')
             if object_id not in objects:
                 raise ValueError('Codex must identify an existing object explicitly')
+            if landmark_geometry(objects[object_id]) != proposal['objects'].get(object_id):
+                raise ValueError('Selected object geometry changed; generate proposals again')
             common = {'proposal_id': row['id'], 'observation': image['id'], 'object': object_id,
                       'camera': image['camera'], 'split': image['split'], 'scene_state_id': state,
                       'provenance': 'derived', 'source_image_sha256': image['sha256'],
@@ -605,7 +599,7 @@ def commit_observation_proposals(project, proposal_file, *, selections=None):
             common['feature_id'] = row['feature_id']
             if row['detector']=='agent_visual_annotation':
                 common['evidence'] = [row['description']]
-                common['geometry_sha256'] = landmark_geometry_digest(objects[object_id])
+                common['geometry'] = landmark_geometry(objects[object_id])
                 common['geometry_basis'] = landmark_geometry_basis(objects[object_id])
             uv = selection.get('uv_px', row.get('uv_px'))
             point = {k: selection[k] for k in ('point_m', 'point_fraction') if k in selection}
@@ -646,7 +640,7 @@ def commit_observation_proposals(project, proposal_file, *, selections=None):
                 return any(k in record and existing.get(k) == record[k] for k in ('point_m', 'point_fraction'))
             layer[kind] = [r for r in layer[kind] if not same_feature(r)]+[record]
             source = {'image_id': image['id'], 'scene_state_id': state, 'source_image_sha256': image['sha256'],
-                      'image_record_sha256': source_record_digest(image)}
+                      'capture_frame': observation_frame(image)}
             if source not in layer['sources']:
                 layer['sources'].append(source)
         scene['derived_observations'] = layer

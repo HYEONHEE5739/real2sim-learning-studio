@@ -633,7 +633,7 @@ def _setup(candidate, config, scene_state, refit):
 
 def bind_device_joint_calibration(project, seed):
     """Use the bound hardware coordinates alone for a new Scene Prepare draft."""
-    from scene_contract.calibration_set import read_set, reference
+    from scene_contract.calibration_set import read_set, reference, follower_setup
     from scene_contract.effective_calibration import _mapping_identity
     from scene_contract.so101 import PrecisionMapper
     from .project import bound_configuration
@@ -641,17 +641,17 @@ def bind_device_joint_calibration(project, seed):
     state = seed.setdefault('reconstruction_state', {})
     state.pop('device_joint_calibration', None)
     state.pop('calibration_set', None)
+    state.pop('follower_setup', None)
     configuration = bound_configuration(project.root, project.workspace)
     if not configuration:
         return
-    selected = read_set(configuration)
+    selected = read_set(configuration,roles=('follower',),cameras=True)
     if not selected:
         return
-    if selected['effective']:
-        raise ValueError('초기 Scene에는 영상 보정이 없는 하드웨어 보정본을 선택하세요.')
     mapping = (seed.get('robot_model') or {}).get('mapping')
     if mapping and 'follower' in selected['roles']:
         configured = PrecisionMapper(selected['roles']['follower']['profile']).metadata()
         if _mapping_identity(mapping) != _mapping_identity(configured):
             raise ValueError('Capture and selected Follower coordinates differ')
         state['calibration_set'] = reference(selected)
+        state['follower_setup'] = follower_setup(configuration, selected)

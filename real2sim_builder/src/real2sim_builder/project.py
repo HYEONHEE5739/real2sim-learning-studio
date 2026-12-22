@@ -166,10 +166,12 @@ class Project:
         return compact_baseline_references(self, kept)
 
     def existing_package_records(self, records):
-        """Omit absent package roots while retaining records for strict verification."""
-        return [row for row in records if not (
-            isinstance(row, dict) and isinstance(row.get('path'), str) and row['path']
-            and path_missing(self.root / row['path']))]
+        """Only well-formed, present revisions can own an execution path."""
+        if not isinstance(records, list):
+            return []
+        return [row for row in records if isinstance(row, dict) and
+                all(isinstance(row.get(key), str) and row[key] for key in ('path', 'scene_id', 'revision'))
+                and '\0' not in row['path'] and not path_missing(self.root / row['path'] / 'scene.json')]
 
     def prune_missing_inputs(self):
         """Refresh the editable Project indexes and return the pruned evidence."""
@@ -227,34 +229,33 @@ class Project:
             self.update(status='DRAFT', stage=None, decision='CONTINUE', needs=[], export=None, error=None, task='Inputs changed; validation must be rerun')
 
     def signature(self, scene=None, *, pending_capture_selection=False):
-        """Bind a validation decision to the exact scene and local evidence bytes."""
+        """Bind a review to its render geometry, measurements and selected observations."""
         scene = scene if scene is not None else self.scene
-        # Starting a Candidate checks its base Scene separately. Images enter
-        # the signature after the Builder has verified the selected Capture set.
         records = (self.read_evidence(image_ids=set(), resolve=False) if pending_capture_selection
                    else self.scene_evidence(scene))
-        evidence = {k:v for k,v in records.items() if k not in('briefs','current_brief','scene_briefs')}
-        memo=scene_memo(self)
-        files = {}
-
-        def collect(node):
-            if isinstance(node, dict):
-                for key, item in node.items():
-                    if key in ('path', 'mask') and isinstance(item, str):
-                        if item not in files:
-                            files[item] = sha(local_path(self.root, item))
-                    else:
-                        collect(item)
-            elif isinstance(node, list):
-                for item in node:
-                    collect(item)
-        collect(evidence)
-        collect(scene['assets'])
-        collect(scene.get('derived_observations', {}))
-        collect(scene.get('reconstruction_observations', {}))
-        collect(scene.get('reconstruction_configuration',{}))
-
-        return {'scene_sha256': digest(scene, compact=False), 'evidence_sha256': digest(evidence, compact=False), 'scene_memo_sha256':memo['sha256'], 'files': files}
+        # Imported video, unrelated references, UI state and past reviews never
+        # authorize a comparison. A selected frame has its own archived RGB.
+        observations = {key: records[key] for key in (
+            'images', 'landmarks', 'masks', 'distances', 'measurement_sets', 'capture_sessions',
+        ) if records.get(key)}
+        target = {key: scene[key] for key in (
+            'schema', 'name', 'units', 'coordinates', 'frames', 'objects', 'cameras', 'lights',
+            'assets', 'robot_model', 'robot_rig', 'world_registration', 'view_registrations',
+            'workflow', 'geometry_constraints', 'reconstruction_state', 'derived_observations',
+        ) if key in scene}
+        # Explicit inputs only. Do not interpret arbitrary nested metadata as file paths.
+        paths = {asset['path'] for asset in scene['assets'].values()}
+        if model := scene.get('robot_model'):
+            paths.add(model['path'])
+        for key in ('images', 'masks', 'measurement_sets', 'capture_sessions'):
+            paths.update(row['path'] for row in observations.get(key, ()))
+        paths.update(row['path'] for row in scene.get('derived_observations', {}).get('masks', ()))
+        return {
+            'target_sha256': digest(target),
+            'observations_sha256': digest(observations),
+            'scene_memo_sha256': scene_memo(self)['sha256'],
+            'files': {path: sha(local_path(self.root, path)) for path in sorted(paths)},
+        }
 
     def checkpoint(self):
         self.require_writable()
@@ -321,7 +322,7 @@ def bound_configuration(project,workspace):
     project=Project(project,read_only=True);binding=project.info.get('device_configuration')
     if not binding:return None
     path=(project.root/binding['path']).resolve();workspace=Path(workspace).resolve()
-    if not path.is_relative_to(workspace/'devices')or not path.is_file()or sha(path)!=binding['sha256']:raise ValueError('Bound device configuration missing or changed; review and bind again')
+    if not path.is_relative_to(workspace/'devices')or not path.is_file():raise ValueError('Bound device configuration missing or changed; review and bind again')
     return path
 
 

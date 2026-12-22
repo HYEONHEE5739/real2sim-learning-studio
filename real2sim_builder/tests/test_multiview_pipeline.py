@@ -68,8 +68,8 @@ def observations_fixture(tmp_path):
 
 def test_native_renderer_updates_camera_intrinsics_and_returns_optical_depth(tmp_path):
     from real2sim_builder.rendering import Renderer
-    from test_builder_export import legacy_scene
-    scene=legacy_scene();trial=copy.deepcopy(scene)
+    from scene_fixture import table_scene
+    scene=table_scene();trial=copy.deepcopy(scene)
     trial['cameras'][0]['pose']['value'][0][3]+=.02
     trial['cameras'][0]['K']['value'][0][0]*=1.05
     trial['cameras'][0]['K']['value'][0][2]+=3
@@ -84,8 +84,8 @@ def test_native_renderer_updates_camera_intrinsics_and_returns_optical_depth(tmp
 def test_native_renderer_updates_appearance_and_lighting_like_fresh_export(tmp_path):
     from real2sim_builder.rendering import Renderer
     from real2sim_builder.scene import value
-    from test_builder_export import legacy_scene
-    scene=legacy_scene();scene['objects'][1]['material']={'roughness':value(.2),'metallic':value(.1)}
+    from scene_fixture import table_scene
+    scene=table_scene();scene['objects'][1]['material']={'roughness':value(.2),'metallic':value(.1)}
     trial=copy.deepcopy(scene);trial['objects'][1]['color']=value([.1,.6,.2])
     trial['objects'][1]['material']={'roughness':value(.8),'metallic':value(.6)}
     trial['lights']['ambient']=value([.12,.2,.17])
@@ -101,11 +101,11 @@ def test_native_renderer_updates_appearance_and_lighting_like_fresh_export(tmp_p
 
 
 def rendered_fixture(tmp_path):
-    from test_builder_export import legacy_scene
+    from scene_fixture import table_scene
     from real2sim_builder.rendering import Renderer
     from real2sim_builder.observations import register_image,register_views
     from real2sim_builder.scene import value,world_pose
-    p=Project.create(tmp_path/'scenes','closed loop');truth=legacy_scene()
+    p=Project.create(tmp_path/'scenes','closed loop');truth=table_scene()
     second=copy.deepcopy(truth['cameras'][0]);second['id']='other';second['pose']['value'][1][3]*=-1
     # Look at the same workpiece from the other side.
     eye=np.array([.6,-.4,.5]);forward=-eye/np.linalg.norm(eye);right=np.cross(forward,[0,0,1]);right/=np.linalg.norm(right)
@@ -132,8 +132,8 @@ def test_shared_lens_intrinsics_follow_explicit_resize_crop_without_changing_bas
     from real2sim_builder.cameras import camera_pixels
     from real2sim_builder.capture import observation_scene
     from real2sim_builder.scene import value
-    from test_builder_export import legacy_scene
-    scene=legacy_scene();camera=scene['cameras'][0];before=copy.deepcopy(camera)
+    from scene_fixture import table_scene
+    scene=table_scene();camera=scene['cameras'][0];before=copy.deepcopy(camera)
     image={'id':'half','camera':'side','camera_type':'external','resolution':[80,60],'sha256':'x','scene_state_id':'layout'}
     matrix,_=camera_pixels(camera,image)
     np.testing.assert_allclose(matrix,np.diag([.5,.5,1]))
@@ -150,8 +150,8 @@ def test_shared_lens_intrinsics_follow_explicit_resize_crop_without_changing_bas
 
 def test_exif_rotation_shares_one_physical_lens_in_original_pixel_coordinates(tmp_path):
     from real2sim_builder.cameras import camera_pixels
-    from test_builder_export import legacy_scene
-    camera=legacy_scene()['cameras'][0];k=np.asarray(camera['K']['value']);k[0,0]=150;k[1,1]=170;k[0,2]=73;k[1,2]=51
+    from scene_fixture import table_scene
+    camera=table_scene()['cameras'][0];k=np.asarray(camera['K']['value']);k[0,0]=150;k[1,1]=170;k[0,2]=73;k[1,2]=51
     camera['K']['value']=k.tolist()
     image={'resolution':[120,160],'exif_orientation':6}
     affine,optical=camera_pixels(camera,image)
@@ -169,9 +169,9 @@ def test_fixed_side_pose_is_shared_across_exif_rotated_observations(tmp_path):
     from real2sim_builder.authoring import bind_scene_views
     from real2sim_builder.capture import observation_scene
     from real2sim_builder.observations import register_image, registered_images
-    from test_builder_export import legacy_scene
+    from scene_fixture import table_scene
     p=Project.create(tmp_path/'scenes','same physical side')
-    scene=legacy_scene()
+    scene=table_scene()
     cam=scene['cameras'][0]
     p.save_scene(scene)
     for orientation in (1,6):
@@ -201,8 +201,8 @@ def test_passive_probe_rejects_final_penetration_even_with_zero_velocity(tmp_pat
     import mujoco
     from real2sim_builder.validation import physics_probe
     from real2sim_builder.scene import value
-    from test_builder_export import legacy_scene
-    p=Project.create(tmp_path/'scenes','penetration check');scene=legacy_scene();scene['objects'][1]['physics']['mass_kg']=value(.03,'estimated')
+    from scene_fixture import table_scene
+    p=Project.create(tmp_path/'scenes','penetration check');scene=table_scene();scene['objects'][1]['physics']['mass_kg']=value(.03,'estimated')
     def jammed_step(model,data):
         data.qpos[2]=.027;data.qvel[:]=0
         mujoco.mj_forward(model,data)
@@ -213,7 +213,7 @@ def test_passive_probe_rejects_final_penetration_even_with_zero_velocity(tmp_pat
 
 
 def test_sensor_images_join_registered_photo_views_without_merging_source_layout_ids(tmp_path):
-    from real2sim_builder.observations import registered_images,register_image,source_record_digest
+    from real2sim_builder.observations import registered_images,register_image,observation_frame
     from real2sim_builder.scene import camera_calibration_signature
     from PIL import Image
     project,truth,observed=rendered_fixture(tmp_path)
@@ -221,7 +221,7 @@ def test_sensor_images_join_registered_photo_views_without_merging_source_layout
     sensor=register_image(project,path,camera='sensor',camera_type='side',scene_state='capture')
     scene=observed;cam=__import__('copy').deepcopy(scene['cameras'][0]);cam['id']='sensor';scene['cameras'].append(cam)
     scene['view_registrations'][sensor['id']]={'source_image_sha256':sensor['sha256'],
-        'image_record_sha256':source_record_digest(sensor),'camera_signature':camera_calibration_signature(scene,cam),
+        'capture_frame':observation_frame(sensor),'camera_signature':camera_calibration_signature(scene,cam),
         'status':'REGISTERED_ESTIMATED','scene_state_id':'capture','use_for_joint_fitting':True}
     images,_,_=registered_images(project,scene=scene)
     assert sensor['id']in{i['id']for i in images}

@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 from .candidate import exclusive
 from .files import workspace_runtime
-from .project import Project,read,write
+from .project import Project,read
 
 
 def _bootstrap_usd(project):
@@ -75,23 +75,18 @@ def main(argv=None):
     args=parser.parse_args(argv)
     if args.command=='replay-actions':
         from .export import verify_package
-        from .files import sha
         from .native_mujoco.replay import replay_action_trace
         package=verify_package(args.package)
         settings=read(package.root/'execution_profiles.json').get('mujoco',{}).get('physics')
         if settings is None:
             raise ValueError('Native MuJoCo Physics is blocked for this Package')
-        trace=Path(args.trace)
-        source=sha(trace)
-        report=replay_action_trace(package,settings,read(trace),control_case=args.control_case)
-        if sha(trace)!=source:
-            raise ValueError('Action trace changed during replay')
-        print(json.dumps({**report,'action_trace_sha256':source},indent=2))
+        report = replay_action_trace(package, settings, read(Path(args.trace)), control_case=args.control_case)
+        print(json.dumps(report, indent=2))
         return 0
     if args.command=='capabilities':
         from .rendering import capability
         import importlib.util
-        print(json.dumps({'geometry_input':'measured primitives and OBJ/STL; GLB/glTF LEGACY_UNSUPPORTED','unknown_camera_fit':['bootstrap','intrinsics','camera','distortion (k1)','quality'],'precision_mapping':'portable so101.precision-joint-mapping/1 hash/order/URDF-frame checks; manual status retained','capture_schema':['real2sim.snapshot/1','real2sim.capture/1 (legacy)'],'per_observation_fk':['urdf','scalar_joint_mjcf'],'scene_alignment':'Codex Agent; shared sensors and measured-q render comparisons','auto_observations':'auto-observe; Candidate-local Codex-reviewed derived proposals','native_scene_contract':'schema_version=1; immutable new destination','articulated_action_replay':False,'workflow_schema':'so101.scene-workflow/1','workflow_authoring':'candidate edit --edits (set_workflow)','workflow_recipe':'SO101 pick/place only; metadata validation is not executed-task validation','blender':capability(), **{n:importlib.util.find_spec(n) is not None for n in ('mujoco','pxr','trimesh')}},indent=2));return 0
+        print(json.dumps({'geometry_input':'measured primitives and OBJ/STL; GLB/glTF LEGACY_UNSUPPORTED','unknown_camera_fit':['bootstrap','intrinsics','camera','distortion (k1)','quality'],'precision_mapping':'portable so101.precision-joint-mapping/1 hash/order/URDF-frame checks; manual status retained','capture_schema':['real2sim.snapshot/1','real2sim.capture/1 (legacy)'],'per_observation_fk':['urdf','scalar_joint_mjcf'],'scene_alignment':'Codex Agent; shared sensors and measured-q render comparisons','auto_observations':'auto-observe; Candidate-local Codex-reviewed derived proposals','native_scene_contract':'schema_version=1; immutable new destination','articulated_action_replay':True,'workflow_schema':'so101.scene-workflow/1','workflow_authoring':'candidate edit --edits (set_workflow)','workflow_recipe':'SO101 pick/place only; metadata validation is not executed-task validation','blender':capability(), **{n:importlib.util.find_spec(n) is not None for n in ('mujoco','pxr','trimesh')}},indent=2));return 0
     if args.command=='clone':
         from .project import clone_project
         print(clone_project(args.source,args.destination).root);return 0

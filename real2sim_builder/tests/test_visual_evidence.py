@@ -80,7 +80,7 @@ def test_rebuild_dashboard_from_saved_views_without_extra_index(tmp_path):
          'objects': [{'object_id': 'cup', 'landmark_rmse_px': float(i + 1)}]}
         for i, camera in enumerate(['side']*4 + ['wrist'])
     ]
-    metrics = {'input_signature': {'scene_sha256': 'fixture'}, 'images': rows}
+    metrics = {'input_signature': {'target_sha256': 'fixture'}, 'images': rows}
     for folder in (source, review/'comparison'):
         write(folder/'metrics.json', metrics)
         for row in rows:

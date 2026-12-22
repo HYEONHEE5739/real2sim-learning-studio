@@ -46,9 +46,25 @@ class WorkflowPage(QWidget):
             status.setObjectName('safetyBanner')
             status.setWordWrap(True)
             box.addWidget(status)
+            review_row = QHBoxLayout()
+            self.inverse_status = QLabel('정합 미선택')
+            self.inverse_status.setWordWrap(True)
+            review_row.addWidget(self.inverse_status,1)
+            self.review_inverse = QPushButton('역변환 검증·승인')
+            self.review_inverse.clicked.connect(lambda: self.inverse_action('review'))
+            self.revoke_inverse = QPushButton('승인 취소')
+            self.revoke_inverse.clicked.connect(lambda: self.inverse_action('revoke'))
+            review_row.addWidget(self.review_inverse)
+            review_row.addWidget(self.revoke_inverse)
+            box.addLayout(review_row)
+            self.inverse_job = BackendJob(python,self)
+            self.inverse_job.finished.connect(self.inverse_finished)
         self.state=QLabel('입력을 선택하거나 Script를 불러오세요.');self.state.setWordWrap(True);self.state.setStyleSheet('background: transparent; padding: 6px;')
         self.action_card=QWidget();self.action_card.setObjectName('actionCard');actions=QHBoxLayout(self.action_card);actions.addWidget(self.state,1);box.addWidget(self.action_card)
         self.start_button=QPushButton({'annotation':'Annotation 시작','datagen':'데이터 생성 시작','train':'학습 시작','simulation_evaluation':'Sim 평가 시작','real_evaluation':'Policy 관측 시작','offline_validation':'Validation 시작','hub_download':'다운로드 시작','hub_upload':'업로드 시작'}[stage]);self.start_button.setObjectName('primaryAction')
+        self.inspect_button = QPushButton('상세 검사')
+        self.inspect_button.clicked.connect(lambda: self.apply_script(self.editor.path, inspect=True))
+        actions.addWidget(self.inspect_button)
         self.cancel_button=QPushButton('현재 workflow 중지');self.cancel_button.setObjectName('stopAction');actions.addWidget(self.start_button);actions.addWidget(self.cancel_button)
         if stage == 'train':
             self.preflight = QTreeWidget()
@@ -143,6 +159,120 @@ class WorkflowPage(QWidget):
             self.settings.tools_grid.addWidget(self.hub_actions, self.settings.tools_grid.rowCount(), 0, 1, 2)
         self.buttons()
 
+    def inverse_inputs(self):
+        data = self.editor.data()
+        inputs = data['inputs']
+        row = self.settings.selected_revision()
+        base = self.settings.base()
+        if selected := inputs.get('calibration_configuration'):
+            config = (base/selected).resolve()
+        elif device := inputs.get('device_profile'):
+            config = (base/device).resolve().parent/'capture.yaml'
+        elif row:
+            from ..robot.registration import bound_configuration
+            config = bound_configuration(row['project'],self.workspace)
+        else:
+            config = None
+        if not config:
+            raise ValueError('검증할 Follower 하드웨어 캘리브레이션을 선택하세요.')
+        scene = row['scene'] if row else str((base/inputs.get('scene','')).resolve())
+        return dict(configuration=str(config),scene=scene)
+
+    def inverse_action(self, action, **values):
+        from PyQt6.QtWidgets import QMessageBox
+        try:
+            if action != 'revoke' and self.active():
+                raise ValueError('관측을 마친 뒤 검증 결과를 확인하세요.')
+            selection = self.inverse_inputs()
+            if action == 'revoke':
+                if QMessageBox.question(self,'역변환 승인 취소',
+                        Path(selection['configuration']).parent.name+'의 승인을 취소할까요? 이후 실물 명령은 차단됩니다.'
+                        )!=QMessageBox.StandardButton.Yes:
+                    return
+            elif not self.editor.data().get('execution',{}).get('device_effective_enabled',True):
+                raise ValueError('사용자가 보정을 끔 · 자동 선택을 켜세요.')
+            self.inverse_selection = selection
+            self.inverse_job.start('inverse_review', action=action, **selection, **values)
+            self.inverse_status.setText('로컬 승인 상태 확인 중…')
+        except (KeyError,OSError,RuntimeError,ValueError) as error:
+            self.inverse_status.setText(str(error))
+
+    def inverse_finished(self, response):
+        from PyQt6.QtWidgets import QMessageBox,QInputDialog
+        if not response.get('ok'):
+            self.inverse_status.setText('확인 필요 · '+response.get('error',{}).get('message','검증 오류'))
+            return
+        try:
+            if self.inverse_selection != self.inverse_inputs():
+                raise ValueError('선택이 바뀌었습니다. 현재 장치를 다시 검토하세요.')
+        except (ValueError,KeyError,OSError) as error:
+            self.inverse_status.setText(str(error))
+            return
+        result = response['result']
+        if 'approved' in result:
+            self.inverse_status.setText(result['status'])
+            return
+        target = result['target']
+        self.inverse_status.setText(result.get('status') or ' · '.join(result['issues']) or '독립 자세 검증 완료 · 검토자 승인 대기')
+        dialog = QDialog(self)
+        dialog.setWindowTitle('역변환 검증 · 장치 명령 없음')
+        dialog.resize(760,540)
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(QLabel('Follower '+target['setup']['usb_identity']['serial']+' · 6축 순서 '+
+                                 ' / '.join(target['setup']['axis_order'])))
+        summary = QPlainTextEdit()
+        summary.setReadOnly(True)
+        summary.setPlainText(json.dumps({k:result[k] for k in ('reviewer','approved_at','issues','holdout_q','rows') if k in result},ensure_ascii=False,indent=2)
+                             +'\n'+json.dumps(target,ensure_ascii=False,indent=2))
+        layout.addWidget(summary)
+        layout.addWidget(QLabel('독립 자세 순서대로 현장 실측 정수 RAW와 별도 측정한 기준 모델 각도(rad)를 입력하세요.'))
+        evidence = QPlainTextEdit()
+        sample = dict(inspection='',measurements=[dict(raw=[],model_q=[]) for _ in result['holdout_q']])
+        evidence.setPlainText(json.dumps(result.get('evidence',sample),ensure_ascii=False,indent=2))
+        layout.addWidget(evidence)
+        buttons = QHBoxLayout()
+        layout.addLayout(buttons)
+        load = QPushButton('점검 자료 불러오기')
+        check = QPushButton('오차·도달 범위 검증')
+        approve = QPushButton('역변환 승인')
+        for button in (load,check,approve):
+            buttons.addWidget(button)
+        approve.setEnabled(result['valid'])
+        evidence.textChanged.connect(lambda: approve.setEnabled(False))
+
+        def load_data():
+            path = QFileDialog.getOpenFileName(dialog,'현장 점검 자료',str(self.workspace),'JSON (*.json)')[0]
+            if path:
+                try:
+                    evidence.setPlainText(Path(path).read_text())
+                except OSError as exc:
+                    QMessageBox.warning(dialog,'파일 읽기 실패',str(exc))
+
+        def validate():
+            try:
+                data = json.loads(evidence.toPlainText())
+                if not isinstance(data,dict):
+                    raise ValueError('현장 점검 자료는 JSON 객체여야 합니다.')
+                data.setdefault('setup',target)
+            except ValueError as exc:
+                QMessageBox.warning(dialog,'측정값 확인',str(exc))
+                return
+            dialog.accept()
+            self.inverse_action('review',evidence=data)
+
+        def accept():
+            reviewer,ok = QInputDialog.getText(dialog,'역변환 승인',
+                '현재 설치 상태와 독립 검증 결과를 확인했습니다. 검토자 이름을 입력하세요. 매 구동 동의는 별도입니다.')
+            if ok and reviewer.strip():
+                dialog.accept()
+                self.inverse_action('approve',review={k:v for k,v in result.items() if k not in ('status','reviewer','approved_at')},reviewer=reviewer)
+
+        load.clicked.connect(load_data)
+        check.clicked.connect(validate)
+        approve.clicked.connect(accept)
+        dialog.exec()
+        dialog.deleteLater()
+
     def build_expert_controls(self, controls):
         from scene_contract.so101 import JOINTS
         self.expert_targets = []
@@ -212,12 +342,19 @@ class WorkflowPage(QWidget):
     def buttons(self):
         active=self.active();self.settings.set_busy(active)
         self.settings.update_start(self.start_button, self.state, active)
+        self.inspect_button.setEnabled(self.start_button.isEnabled())
         self.cancel_button.setEnabled(active and self.operation not in ('terminal_catalog', 'terminal_hardware')
             and not(self.stop_requested and(self.busy or self.cancel_queued)))
         if hasattr(self,'hub_actions'):self.hub_actions.setEnabled(not active)
 
     def invalidate(self):
         self.ready=None
+        if self.stage == 'real_evaluation':
+            from ..robot.effective_profile import correction_status
+            enabled = self.settings.correction_mode.currentData() is not False
+            self.inverse_status.setText('선택 변경 · 역변환 승인 확인 필요' if enabled
+                                        else correction_status(None,enabled=False))
+            self.review_inverse.setEnabled(enabled)
         if not self.active():self.state.clear()
         if self.stage == 'train':
             self.preflight.clear()
@@ -226,8 +363,9 @@ class WorkflowPage(QWidget):
 
     def verify_recipe(self, path, prepared=None):
         try:
-            expected = self.editor.saved_sha256 if prepared is None else prepared.get('recipe_sha256')
-            self.editor.verify_saved(path, expected_sha256=expected)
+            if self.handle and getattr(self, '_supervised_run', None) == self.handle.get('run_id'):
+                return self.ready is prepared and not self.editor.dirty
+            self.editor.verify_saved(path)
         except (OSError, ValueError) as error:
             self.ready = None
             self.start_after_prepare = False
@@ -237,7 +375,7 @@ class WorkflowPage(QWidget):
             return False
         return True
 
-    def apply_script(self,path,*,start=False):
+    def apply_script(self,path,*,start=False,inspect=False):
         if self.active():self.show_error('현재 실행이 끝난 뒤 Script를 적용하세요.');return
         if self.settings.query_operation=='dataset'and self.settings.query_version==self.settings.version and self.settings.query.process.state()!=QProcess.ProcessState.NotRunning:
             self.show_error('입력 데이터의 Scene 조회가 끝난 뒤 적용하세요.');return
@@ -254,8 +392,13 @@ class WorkflowPage(QWidget):
                 self.saved_attempt_progress = {}
                 self.show_attempt_progress({})
                 self.progress_text.clear()
+            if not (inspect or start):
+                self.ready = {'stage':self.stage}
+                self.state.setText('설정 선택 · ' + self.editor.path.name)
+                self.buttons()
+                return
             self.ready=None;self.stop_requested=False;self.cancel_command_id=None;self.cancel_queued=False;self.start_after_prepare=start;self.busy=True;self.operation='prepare';self.state.setText('Script와 입력 준비 중…');self.buttons()
-            self.job.start('prepare',path=str(path),modules=self.modules)
+            self.job.start('prepare',path=str(path),modules=self.modules,engine=data.get('engine'))
         except Exception as error:self.busy=False;self.start_after_prepare=False;self.show_error(str(error));self.buttons()
 
     def sync_execution(self,data):
@@ -331,6 +474,8 @@ class WorkflowPage(QWidget):
         return True
 
     def display_hardware_result(self,data):
+        if preview:=data.get('inverse_review'):
+            self.log.appendPlainText('실측·모델 목표·역변환·한계 적용·양자화·잔차(rad) · '+json.dumps(preview,ensure_ascii=False))
         self.log.appendPlainText('최근 Run '+str(data.get('status'))+' · 측정 '+str(data.get('frames',0))+' frame · command_sent='+str(data.get('command_sent',False)))
         if 'control_ticks' in data:
             self.log.appendPlainText(
@@ -505,8 +650,8 @@ class WorkflowPage(QWidget):
             if (answer == QMessageBox.StandardButton.Yes and self.handle is handle and self.ready is ready
                     and self.can_approve_round() and self.round_next.isEnabled() and self.gripper_proposal==proposal
                     and self.verify_recipe(self.editor.path,ready)):
-                from ..recipe import _bytes, _sha
-                self.send_round_command('gripper_approve',dict(proposal_sha256=_sha(_bytes(proposal)),
+                from scene_contract.so101 import fingerprint
+                self.send_round_command('gripper_approve',dict(proposal_sha256=fingerprint(proposal),
                     target_raw=proposal['target_raw'],supervised=True,clear=True,stop_ready=True))
             return
         if self.round_phase == 'recording':
@@ -592,8 +737,9 @@ class WorkflowPage(QWidget):
         folder=QFileDialog.getExistingDirectory(self,'저장 결과 폴더 (execution.log) 또는 실행 중인 Run 폴더')
         if not folder:return
         try:
-            from ..run import load_worker_request,read_status,saved_recipe_bytes,snapshot_bytes
-            from ..recipe import _parse_recipe
+            import yaml
+            from ..run import load_worker_request,read_status
+            from ..recipe import recipe_document
             from ..run_archive import read_archive
             from ..ipc import RunStatus
             path = Path(folder).resolve()
@@ -601,8 +747,8 @@ class WorkflowPage(QWidget):
             if archive is not None:
                 if archive['stage'] != self.stage:
                     raise ValueError('현재 화면과 저장 결과의 단계가 다릅니다.')
-                raw = snapshot_bytes(archive['saved_yaml']['recipe'])
-                doc = _parse_recipe(Path(archive['recipe_path']), raw, self.stage)
+                doc = recipe_document(Path(archive['recipe_path']), archive['recipe'], self.stage)
+                raw = yaml.safe_dump(archive['recipe'], allow_unicode=True, sort_keys=False).encode()
                 snapshot = path / 'execution.log'
                 status = RunStatus(archive['status'], 'terminal', archive.get('progress'), 0,
                                    archive.get('error'), archive.get('exit_code'), archive.get('process_error'))
@@ -611,9 +757,9 @@ class WorkflowPage(QWidget):
                 record=json.loads((path/'run.json').read_text());wire=load_worker_request(path);req=wire.request
                 if record['stage']!=self.stage or req.expected_stage!=self.stage:raise ValueError('현재 화면과 Run stage가 다릅니다')
                 if wire.run_id!=path.name or record['run_id']!=wire.run_id or record['request_id']!=req.request_id or wire.run_dir.resolve()!=path:raise ValueError('Run identity가 저장된 실행과 다릅니다.')
-                raw,snapshot=saved_recipe_bytes(path,req.recipe_path)
-                doc=_parse_recipe(req.recipe_path,raw,self.stage)
-                if doc.sha256!=req.expected_recipe_sha256:raise ValueError('저장된 Run Script가 변경되었습니다.')
+                doc = recipe_document(req.recipe_path, req.recipe, self.stage)
+                raw = yaml.safe_dump(req.recipe, allow_unicode=True, sort_keys=False).encode()
+                snapshot = path / 'worker_request.json'
                 if(doc.base_dir/doc.spec.output['directory']).resolve()!=req.output_path.resolve():raise ValueError('저장된 Run 출력 identity가 다릅니다.')
                 status=read_status(path)
                 handle = dict(run_id=wire.run_id, request_id=req.request_id, run_dir=str(path),
@@ -695,7 +841,13 @@ class WorkflowPage(QWidget):
         if hasattr(self,'hub_actions')and self.hub_actions.job.process.state()!=QProcess.ProcessState.NotRunning:self.show_error('Hub 조회가 끝난 뒤 실행하세요.');return
         if any(page is not self and page.active() for page in [*getattr(self.window(),'workflows',{}).values(),*getattr(self.window(),'sessions',{}).values()]):
             self.state.setText('현재 실행 중인 worker를 종료한 뒤 시작하세요');return
-        if self.ready is None:self.apply_script(self.editor.path,start=True);return
+        if self.stage == 'hub_upload' and not (self.ready or {}).get('upload_approval'):
+            self.apply_script(self.editor.path,start=True)
+            return
+        if self.ready is None:
+            self.apply_script(self.editor.path)
+            if self.ready is None:
+                return
         ready = self.ready
         if not self.verify_recipe(self.editor.path, ready):
             return
@@ -703,15 +855,15 @@ class WorkflowPage(QWidget):
         if self.stage=='hub_upload':
             from PyQt6.QtWidgets import QMessageBox
             data=self.editor.data()
-            if not data.get('execution',{}).get('confirm_upload'):self.show_error('업로드할 Script의 confirm_upload: true를 저장 및 적용하세요.');return
             inputs, opts = data['inputs'], data['execution']
             files = ready.get('upload_files', [])
             if not files:
                 self.show_error('전송 파일 목록이 없습니다. 저장 및 적용 후 다시 확인하세요.')
                 return
             scope = '비공개' if opts.get('private') else '공개'
+            parent = '첫 업로드' if opts.get('initial_upload') else opts['parent_commit']
             message = (f"{inputs.get('artifact', '')} → {inputs.get('repo_id', '')}\n"
-                       f"브랜치 {inputs.get('revision') or 'main'} · {scope}\n")
+                       f"브랜치 {inputs.get('revision') or 'main'} · {scope} · {parent}\n")
             if opts.get('repo_type') == 'dataset':
                 message += '선별 영상은 선택 구간만 다시 인코딩합니다.\n'
             manifest = '\n'.join(files)
@@ -743,7 +895,10 @@ class WorkflowPage(QWidget):
         self.stop_requested=False;self.cancel_command_id=None;self.cancel_queued=False
         self.request_id=uuid.uuid4().hex;self.operation='start';self.busy=True;self.start_button.setEnabled(False);self.state.setText('worker 시작 준비 중…')
         self.buttons()
-        try:self.job.start('start',path=str(self.editor.path),modules=self.modules,request_id=self.request_id,expected_recipe_sha256=self.ready['recipe_sha256'],expected_prepared_sha256=self.ready['prepared_sha256'])
+        try:
+            self.job.start('start',path=str(self.editor.path),modules=self.modules,request_id=self.request_id,
+                           selected=self.editor.data(),append_owner=self.editor.append_owner,
+                           upload_approval=self.ready.get('upload_approval'))
         except Exception as error:self.job_finished({'ok':False,'error':{'message':str(error)}})
     def show_training_checks(self, report):
         from PyQt6.QtWidgets import QHeaderView
@@ -770,7 +925,7 @@ class WorkflowPage(QWidget):
             if self.stage == 'train' and not response.get('ok') and not self.stop_requested:
                 message = response.get('error', {}).get('message', '입력 확인 실패')
                 self.show_training_checks({'checks': [dict(status='blocked', name='저장된 입력',
-                    expected='Recipe와 Training JSON 일치', actual=message,
+                    expected='학습 입력과 모델 설정', actual=message,
                     fix='데이터·학습 방식·경로를 맞춘 뒤 다시 저장 및 적용하세요.')]})
         if self.operation=='terminal_catalog':self.dataset_state='저장 검증 통과' if response.get('ok') else '저장 검증 실패: '+response.get('error',{}).get('message','오류')
         if self.operation=='terminal_hardware' and not response.get('ok'):
@@ -778,13 +933,6 @@ class WorkflowPage(QWidget):
         if not response.get('ok'):
             terminal_check=self.operation in ('terminal_hardware','terminal_catalog')
             error = response.get('error', {})
-            if self.operation == 'prepare' and error.get('code') == 'INPUT_CHANGED':
-                for issue in error.get('issues', ()):
-                    key = issue.get('field', '').removeprefix('inputs.')
-                    if key in self.settings.selectors:
-                        self.settings.replaced_input = key
-                        self.settings.refresh_labels()
-                        break
             self.ready=None;self.operation=None;self.start_after_prepare=False;self.state.setText(response.get('error',{}).get('message','Backend 오류'));self.buttons()
             if terminal_check:self.poll()
             return
@@ -805,6 +953,8 @@ class WorkflowPage(QWidget):
                 if checks['status'] == 'warning':
                     self.state.setText('학습 준비 · 확인 필요 · 아래 표에서 미확인 항목을 검토하세요.')
             if self.ready:
+                for notice in data.get('plan', {}).get('effective_settings', {}).get('notices', ()):
+                    self.log.appendPlainText(notice)
                 from .pipeline_scripts import prepared_scene_log
                 if message := prepared_scene_log(data.get('plan', {})):
                     self.log.appendPlainText(message)
@@ -832,6 +982,15 @@ class WorkflowPage(QWidget):
                 summary = self.saved_attempt_progress['summary']
                 summary['total_episodes'] = summary['attempts']
         elif self.operation=='start':
+            if data.get('runnable') is False:
+                self.ready = self.operation = None
+                self.show_error(data['reason'])
+                self.buttons()
+                return
+            if snapshot := data.get('recipe'):
+                self.editor.display_snapshot(snapshot)
+                self.sync_execution(snapshot)
+                self.ready = {'stage':self.stage}
             self.reset_frame_context()
             if self.stage == 'real_evaluation':
                 self.round_consent = self.round_pending = self.round_target = self.round_phase = None

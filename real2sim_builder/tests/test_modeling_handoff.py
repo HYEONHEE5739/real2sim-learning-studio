@@ -82,10 +82,10 @@ def test_open_cup_keeps_visual_and_convex_collision_separate_and_block_reaches_b
     from real2sim_builder.object_assets import instance_operation
     from real2sim_builder.scene import value
     from real2sim_builder.exporters import mjcf
-    from test_builder_export import legacy_scene
+    from scene_fixture import table_scene
     import numpy as np,os,mujoco
     monkeypatch.setenv('REAL2SIM_BLENDER',os.environ['REAL2SIM_BLENDER'])
-    p=Project.create(tmp_path/'projects','open cup');p.save_scene(legacy_scene());c=Candidate.create(p,'cup_drop')
+    p=Project.create(tmp_path/'projects','open cup');p.save_scene(table_scene());c=Candidate.create(p,'cup_drop')
     script=tmp_path/'cup.py';script.write_text(open_cup_script())
     record=author_object_assets(c,script,['cup'])['assets'][0]
     assert len(record['visual'])==1 and len(record['collision'])==17

@@ -1,17 +1,15 @@
 """Run-level provenance. Only resolved inputs and published checkpoints are recorded."""
 from dataclasses import asdict
-from hashlib import sha256
 from pathlib import Path
 import sys
 import zlib
 
-from ..data.native import atomic_json, decode_json, digest, read_json
+from ..data.native import atomic_json, read_json
 
 
-def _manifest_matches_step(metadata, identity, sha):
-    return (metadata.get('stage') == 'train' and sha and metadata.get('checkpoint_sha256') == sha
-            and identity.get('dataset_id') and metadata.get('dataset_id') == identity['dataset_id']
-            and identity.get('metadata_sha256') and metadata.get('dataset_metadata_sha256') == identity['metadata_sha256'])
+def _manifest_matches_step(metadata, identity, checkpoint_id):
+    return (metadata.get('stage') == 'train' and checkpoint_id and metadata.get('checkpoint_id') == checkpoint_id
+            and identity.get('dataset_id') and metadata.get('dataset_id') == identity['dataset_id'])
 
 
 def _training_origin(checkpoint_path, record):
@@ -24,7 +22,7 @@ def _training_origin(checkpoint_path, record):
         metadata = read_json(path.parents[1] / 'experiment_manifest.json')
     except (OSError, ValueError):
         return {}
-    if isinstance(metadata, dict) and _manifest_matches_step(metadata, record.get('dataset_identity') or {}, digest(record)):
+    if isinstance(metadata, dict) and _manifest_matches_step(metadata, record.get('dataset_identity') or {}, record.get('checkpoint_id')):
         return metadata
     return {}
 
@@ -34,7 +32,7 @@ def _checkpoint_history(record, origin):
     from ..data.lerobot import _feedback_ids
 
     lineage = record.get('training_lineage') or dict(
-        input_checkpoint_sha256=None, feedback_history_status='unknown', feedback_evaluations=[])
+        input_checkpoint_id=None, feedback_history_status='unknown', feedback_evaluations=[])
     known = (origin.get('dataset_mix') or {}).get('feedback_evaluations') or []
     if not known:
         return lineage
@@ -48,7 +46,7 @@ def checkpoint_evidence(checkpoint_path, record):
     return origin, _checkpoint_history(record, origin)
 
 
-def training_lineage(dataset, *, parent=None, resume=False, prepared_files=None):
+def training_lineage(dataset, *, parent=None, resume=False, parent_record=None):
     """Freeze feedback once, while the initial model is still the verified input."""
     from ..data.lerobot import _feedback_ids
     from .policy import checkpoint_record
@@ -60,72 +58,21 @@ def training_lineage(dataset, *, parent=None, resume=False, prepared_files=None)
     known = bool(metadata.get('dataset_id') or metadata.get('mix')) and plan.get('feedback_history_status') != 'unknown'
     inherited = []
     status = 'recorded' if known and not (parent or resume) else 'unknown'
-    parent_sha = None
+    parent_id = None
     if parent:
         root = Path(parent).resolve()
         if root.name == 'pretrained_model':
             root = root.parent
         seal = root / 'workbench-checkpoint.json'
-        if prepared_files is not None and 'workbench-checkpoint.json' in prepared_files:
-            # training_command verified all checkpoint files. Bind the same
-            # seal here without rehashing the weights on every saved step.
-            raw = seal.read_bytes()
-            if sha256(raw).hexdigest() != prepared_files[seal.name]:
-                raise ValueError('Input checkpoint changed after preparation')
-            record = decode_json(raw)
-        elif prepared_files is None and seal.is_file():
-            record = checkpoint_record(root)
-        else:
-            record = None
+        record = parent_record or (checkpoint_record(root) if seal.is_file() else None)
         if record:
-            parent_sha = digest(record)
+            parent_id = record.get('checkpoint_id')
             _, lineage = checkpoint_evidence(root, record)
             inherited = lineage['feedback_evaluations']
             if known:
                 status = lineage['feedback_history_status']
-    return dict(input_checkpoint_sha256=parent_sha, feedback_history_status=status,
+    return dict(input_checkpoint_id=parent_id, feedback_history_status=status,
                 feedback_evaluations=_feedback_ids(sources, inherited))
-
-
-def _scene_profile(scene):
-    if scene is None:
-        return None
-    from scene_contract.effective_calibration import scene_correction
-
-    snapshot = scene_correction(scene.files)
-    if not snapshot:
-        return None
-    name, digest = snapshot
-    try:
-        data = decode_json((scene.root / name).read_bytes())
-        label = data.get('profile_name') if isinstance(data, dict) else None
-    except (OSError, ValueError):
-        label = None
-    return {'profile_name': label, 'sha256': digest, 'source': 'scene',
-            'enabled': False, 'scope': 'scene_snapshot_only'}
-
-
-def _dataset_scene_profile(dataset, identity):
-    """Resolve an exact registered Scene snapshot when the Dataset only pins its identity."""
-    if not all(identity.get(field) for field in ('scene_id', 'revision', 'manifest_sha256')):
-        return None
-    workspace = next((parent for parent in dataset.root.parents if parent.name == 'workbench_runs'), None)
-    if workspace is None:
-        return None
-    from ..scene_preparation import CATALOG_ERRORS, catalog_projects, registered_scene, scene_registration
-
-    for project in catalog_projects(workspace):
-        if project.info['id'] != identity['scene_id']:
-            continue
-        try:
-            registration = scene_registration(project, identity['revision'])
-            if registration.get('manifest_sha256') == identity['manifest_sha256']:
-                package, _ = registered_scene(project, identity['revision'])
-                if package.identity.manifest_sha256 == identity['manifest_sha256']:
-                    return _scene_profile(package)
-        except CATALOG_ERRORS:
-            continue
-    return None
 
 
 def write_experiment_manifest(plan, *, dataset=None, training_config=None, checkpoints=(),
@@ -139,8 +86,7 @@ def write_experiment_manifest(plan, *, dataset=None, training_config=None, check
     scene_identity = _plain(getattr(plan, 'scene_identity', None)) or {}
     checkpoint_path = inputs.get('policy', {}).get('path')
     previous_checkpoint = None
-    dataset_entry = inputs.get('dataset', {})
-    dataset_sha = dataset_version = None
+    dataset_version = None
     dataset_identity = policy_record.get('dataset_identity') or {}
     calibration = correction
     if plan.stage == 'train':
@@ -156,62 +102,39 @@ def write_experiment_manifest(plan, *, dataset=None, training_config=None, check
         seed = training_config.get('seed')
         if dataset is not None:
             dataset_identity = vars(dataset.identity)
-            dataset_sha = dataset_entry.get('identity') or dataset_identity.get('metadata_sha256')
             if dataset.kind == 'lerobot':
                 dataset_version = read_json(dataset.root / 'meta/info.json').get('codebase_version')
             source = dataset.execution
             scene_identity = source.get('scene_identity') or scene_identity
-            if profile_sha := source.get('effective_joint_profile_sha256'):
-                calibration = {'sha256': profile_sha, 'profile_name': source.get('effective_joint_profile_name'),
-                               'source': 'dataset', 'scope': 'dataset_lineage'}
     else:
         policy_config = documents.get('policy_config', {})
-        config = {'recipe_sha256': getattr(plan, 'recipe_sha256', None),
-                  'settings': plan.effective_settings, 'policy': policy_config,
+        config = {'settings': plan.effective_settings, 'policy': policy_config,
                   'engine': documents.get('engine_config'), 'functions': getattr(plan, 'function_bindings', {})}
         seed = execution.get('seed')
         origin, lineage = checkpoint_evidence(checkpoint_path, policy_record)
         dataset_version = origin.get('dataset_version')
         dataset_mix = origin.get('dataset_mix')
-        dataset_sha = origin.get('dataset_sha256')
         previous_checkpoint = origin.get('previous_checkpoint')
-        if calibration is None and plan.stage == 'simulation_evaluation':
-            calibration = _scene_profile(getattr(plan, 'scene', None))
-    metadata_sha = dataset_identity.get('metadata_sha256')
     contract = policy_record.get('control_contract') or documents.get('policy_contract') or {}
     if not contract and dataset is not None:
         contract = (getattr(dataset, 'metadata', None) or {}).get('control_contract') or {}
     scene_identity = scene_identity or contract.get('scene_identity') or {}
-    if calibration is None and dataset is not None:
-        calibration = _dataset_scene_profile(dataset, scene_identity)
+    if calibration is None and (correction := (contract.get('execution_basis') or {}).get('correction')):
+        calibration = dict(coefficients=correction, source='dataset', scope='dataset_lineage')
     manifest = dict(schema_version=1, stage=plan.stage, engine=getattr(plan, 'engine', None),
-                    recipe_sha256=getattr(plan, 'recipe_sha256', None),
                     dataset_id=dataset_identity.get('dataset_id'), dataset_version=dataset_version,
-                    dataset_sha256=dataset_sha or metadata_sha, dataset_metadata_sha256=metadata_sha,
-                    dataset_sha256_scope='prepared_metadata_and_file_sizes' if dataset_sha and dataset_sha != metadata_sha
-                    else 'catalog_metadata' if metadata_sha else None,
                     scene_revision=scene_identity.get('revision'), scene_identity=scene_identity or None,
-                    calibration_profile=calibration, scene_calibration_sha256=contract.get('calibration_sha256'),
-                    policy_type=policy_config.get('type'), config_hash=digest(_plain(config)), seed=seed,
+                    calibration_profile=calibration, policy_type=policy_config.get('type'), seed=seed,
                     checkpoint_path=checkpoint_path, previous_checkpoint=previous_checkpoint)
-    # The original model input is distinct from the previous step in this run.
-    if plan.stage == 'train':
-        manifest['input_checkpoint'] = parent
-        if checkpoints and checkpoints[-1].get('sha256'):
-            manifest['checkpoint_sha256'] = checkpoints[-1]['sha256']
-        elif checkpoint_path and (seal := Path(checkpoint_path) / 'workbench-checkpoint.json').is_file():
-            record = read_json(seal)
-            if (record.get('step') == checkpoints[-1]['step'] and record.get('dataset_identity') == dataset_identity
-                    and record.get('recipe_sha256') == manifest['recipe_sha256']):
-                manifest['checkpoint_sha256'] = digest(record)
-    manifest['input_checkpoint_sha256'] = lineage.get('input_checkpoint_sha256')
+    if plan.stage == 'train' and checkpoints:
+        manifest['checkpoint_id'] = checkpoints[-1].get('checkpoint_id')
+    manifest['input_checkpoint_id'] = lineage.get('input_checkpoint_id')
     manifest['feedback_history_status'] = lineage['feedback_history_status']
     if dataset_mix or lineage['feedback_evaluations']:
-        manifest['dataset_mix'] = {'plan_sha256': (dataset_mix or {}).get('plan_sha256'),
-                                   'recipe': (dataset_mix or {}).get('recipe'),
+        manifest['dataset_mix'] = {'recipe': (dataset_mix or {}).get('recipe'),
                                    'feedback_evaluations': lineage['feedback_evaluations']}
     if policy_record:
-        manifest['checkpoint_sha256'] = digest(policy_record)
+        manifest['checkpoint_id'] = policy_record.get('checkpoint_id')
     if contract.get('cameras'):
         manifest['policy_cameras'] = sorted(contract['cameras'])
     if plan.stage == 'simulation_evaluation':
@@ -234,8 +157,10 @@ def write_experiment_manifest(plan, *, dataset=None, training_config=None, check
 
         manifest['evaluation_protocol'] = {'task': execution.get('task_instruction'), 'mode': execution.get('mode'),
                                            **rollout_limits(execution)}
-        if basis := execution_semantics(plan):
-            manifest['evaluation_protocol']['execution_basis_sha256'] = basis
+        if matched := execution.get('matching_sim_protocol'):
+            manifest['evaluation_protocol'].update(_plain(matched))
+        if getattr(plan, 'scene', None) and (basis := execution_semantics(plan)):
+            manifest['evaluation_protocol']['execution_basis'] = basis
     atomic_json(plan.output_path / 'experiment_manifest.json', manifest)
     return manifest
 
@@ -257,7 +182,9 @@ def evaluation_protocol(stage, manifest, execution, attempts):
         elif field in ('duration_s', 'timeout_s'):
             valid = ((value is None and field == 'timeout_s')
                      or (type(value) in (int, float) and 0 < value <= sys.float_info.max / 30))
-        elif field in ('mode', 'calibration', 'verdict_version') or (field == 'task' and value is not None):
+        elif field == 'calibration':
+            valid = value == 'disabled' or (isinstance(value, dict) and bool(value))
+        elif field in ('mode', 'verdict_version') or (field == 'task' and value is not None):
             valid = isinstance(value, str) and bool(value.strip())
         elif field == 'strategy':
             valid = value in ('episodic', 'base')
@@ -282,7 +209,7 @@ def evaluation_protocol(stage, manifest, execution, attempts):
         elif profile.get('enabled') is False:
             merge('calibration', 'disabled')
         elif profile.get('enabled') is True:
-            merge('calibration', profile.get('sha256'))
+            merge('calibration', profile.get('coefficients'))
         elif 'enabled' in profile:
             issues.add('calibration_invalid')
 
@@ -399,32 +326,35 @@ def _sealed_checkpoints(root, training, manifest, dataset_identity):
     for candidate in candidates:
         if not isinstance(candidate, dict) or not isinstance(candidate.get('path'), str):
             raise ValueError('training-result.json · invalid checkpoint entry')
-        folder = Path(candidate['path']).resolve()
+        relative = Path(candidate['path'])
+        folder = (root / relative).resolve()
+        if relative.is_absolute() or not folder.is_relative_to(root/'checkpoints'):
+            raise ValueError('training-result.json · local checkpoint path required')
         path = folder / 'workbench-checkpoint.json'
-        if not folder.is_relative_to(root / 'checkpoints') or not path.is_file():
+        if not path.is_file():
             continue
         seal = read_json(path)
         if not isinstance(seal, dict) or seal.get('complete') is not True:
             continue
         identity = seal.get('dataset_identity')
         step = seal.get('step')
-        sha = digest(seal)
-        expected = [candidate.get('sha256')]
-        if manifest.get('checkpoint_path') and Path(manifest['checkpoint_path']).resolve() == folder:
-            expected.append(manifest.get('checkpoint_sha256'))
+        checkpoint_id = seal.get('checkpoint_id')
+        expected = [candidate.get('checkpoint_id')]
+        if manifest.get('checkpoint_path') and (root / manifest['checkpoint_path']).resolve() == folder:
+            expected.append(manifest.get('checkpoint_id'))
         if (type(step) is not int or step != candidate.get('step') or not isinstance(identity, dict)
                 or any(value and identity.get(key) != value for key, value in dataset_identity.items())
-                or any(value and value != sha for value in expected)):
+                or any(value and value != checkpoint_id for value in expected)):
             raise ValueError(f'training-result.json · checkpoint identity mismatch · {path}')
         # An unpinned legacy step can be displayed, but its path cannot attest
         # which checkpoint produced the training manifest's feedback history.
-        item = dict(path=str(folder), step=step, dataset_identity=identity, sha256=sha if any(expected) else None)
-        if item['sha256']:
-            origin = manifest if _manifest_matches_step(manifest, identity, sha) else {}
+        item = dict(path=str(folder), step=step, dataset_identity=identity, checkpoint_id=checkpoint_id if any(expected) else None)
+        if item['checkpoint_id']:
+            origin = manifest if _manifest_matches_step(manifest, identity, checkpoint_id) else {}
             history = _checkpoint_history(seal, origin)
             item['feedback_evaluations'] = _checked_feedback(history, path)
-            if 'input_checkpoint_sha256' in (seal.get('training_lineage') or {}):
-                item['input_checkpoint_sha256'] = history['input_checkpoint_sha256']
+            if 'input_checkpoint_id' in (seal.get('training_lineage') or {}):
+                item['input_checkpoint_id'] = history['input_checkpoint_id']
         steps.append(item)
     return steps
 
@@ -531,15 +461,14 @@ def read_experiment_run(path):
 
     engine = reconcile('engine', engine_name(execution.get('engine')), engine_name(manifest.get('engine')))
     scene = reconcile('scene', execution.get('scene_identity'), manifest.get('scene_identity'))
-    checkpoint_sha = reconcile('checkpoint', execution.get('policy_identity'), manifest.get('checkpoint_sha256'))
+    checkpoint_id = reconcile('checkpoint', execution.get('policy_identity'), manifest.get('checkpoint_id'))
     training_dataset = execution.get('policy_training_dataset') or {}
     if not isinstance(training_dataset, dict):
         raise ValueError('Invalid policy_training_dataset')
     dataset_identity = dict(
-        dataset_id=reconcile('dataset', training_dataset.get('dataset_id'), manifest.get('dataset_id')),
-        metadata_sha256=reconcile('dataset_metadata', training_dataset.get('metadata_sha256'), manifest.get('dataset_metadata_sha256')))
+        dataset_id=reconcile('dataset', training_dataset.get('dataset_id'), manifest.get('dataset_id')))
     lineage_status = manifest.get('feedback_history_status', 'unknown')
-    if any(key in issues for key in ('checkpoint_conflict', 'dataset_conflict', 'dataset_metadata_conflict')):
+    if any(key in issues for key in ('checkpoint_conflict', 'dataset_conflict')):
         mix = None
         lineage_status = 'unknown'
         warnings.append('평가 기록과 매니페스트의 모델 또는 학습 데이터가 달라 학습 이력을 연결하지 않았습니다.')
@@ -555,13 +484,18 @@ def read_experiment_run(path):
     checkpoint = manifest.get('checkpoint_path') or (outcomes or {}).get('policy_checkpoint')
     sealed_checkpoints = []
     if stage == 'train':
+        if checkpoint:
+            relative = Path(checkpoint)
+            if relative.is_absolute() or not (root/relative).resolve().is_relative_to(root/'checkpoints'):
+                raise ValueError('experiment_manifest.json · local checkpoint path required')
+            checkpoint = str((root/relative).resolve())
         sealed_checkpoints = _sealed_checkpoints(root, training, manifest, dataset_identity)
         if sealed_checkpoints:
             latest = max(sealed_checkpoints, key=lambda row: row['step'])
             if not all(dataset_identity.values()):
                 dataset_identity = {key: latest['dataset_identity'].get(key) for key in dataset_identity}
             if checkpoint is None or Path(checkpoint).resolve() == Path(latest['path']):
-                checkpoint, checkpoint_sha = latest['path'], latest['sha256']
+                checkpoint, checkpoint_id = latest['path'], latest['checkpoint_id']
     cameras = manifest.get('policy_cameras')
     if cameras is not None and (not isinstance(cameras, list) or not all(isinstance(k, str) for k in cameras)):
         warnings.append('experiment_manifest.json · policy_cameras 형식 오류')
@@ -570,13 +504,12 @@ def read_experiment_run(path):
         engine=engine,
         scene_identity=scene, scene_revision=(scene or {}).get('revision') or manifest.get('scene_revision'),
         policy_type=manifest.get('policy_type') or (outcomes or {}).get('policy_type'),
-        checkpoint=checkpoint, checkpoint_sha256=checkpoint_sha, sealed_checkpoints=sealed_checkpoints,
+        checkpoint=checkpoint, checkpoint_id=checkpoint_id, sealed_checkpoints=sealed_checkpoints,
         checkpoint_step=(outcomes or {}).get('policy_checkpoint_step', validation.get('checkpoint_step')),
         dataset_identity=dataset_identity,
         mix=mix, cameras=cameras, ledger=ledger, protocol_issues=issues,
         feedback_history_status=lineage_status,
-        input_checkpoint_sha256=manifest.get('input_checkpoint_sha256'),
-        recipe_sha256=manifest.get('recipe_sha256'), config_hash=manifest.get('config_hash'),
+        input_checkpoint_id=manifest.get('input_checkpoint_id'),
         seed=manifest.get('seed', execution.get('seed')), protocol=protocol,
         evaluation_identity=evaluation_identity, evaluation_ancestors=ancestors),
         outcomes=outcomes, performance=_comparison_performance(benchmark, warnings),
@@ -632,29 +565,29 @@ def _comparison_hint(choice, name):
 def _training_evidence(choices, conditions):
     """Keep all verified uses. Only infer a parent from unambiguous evidence."""
     identity = conditions['dataset_identity']
-    sha = conditions['checkpoint_sha256']
-    if not sha or not all(identity.values()):
+    checkpoint_id = conditions['checkpoint_id']
+    if not checkpoint_id or not all(identity.values()):
         return {}, None
     runs, claims = {}, set()
     for item in choices:
         if item['stage'] != 'train':
             continue
         manifest = _comparison_hint(item, 'experiment_manifest.json')
-        if manifest.get('checkpoint_sha256') != sha:
+        if manifest.get('checkpoint_id') != checkpoint_id:
             steps = _comparison_hint(item, 'training-result.json').get('checkpoints')
-            if not isinstance(steps, list) or not any(isinstance(s, dict) and s.get('sha256') == sha for s in steps):
+            if not isinstance(steps, list) or not any(isinstance(s, dict) and s.get('checkpoint_id') == checkpoint_id for s in steps):
                 continue
         training = read_comparison_run(item['path'], expected=item)
         trained = training['conditions'] or {}
         for step in trained.get('sealed_checkpoints', ()):
-            if step['sha256'] != sha or step['dataset_identity'] != identity:
+            if step['checkpoint_id'] != checkpoint_id or step['dataset_identity'] != identity:
                 continue
             runs[item['path']] = training
-            history = digest(step['feedback_evaluations'])
-            parent = trained['input_checkpoint_sha256'] if trained['checkpoint_sha256'] == sha else None
+            history = tuple(sorted(row['dataset_id'] for row in step['feedback_evaluations']))
+            parent = trained['input_checkpoint_id'] if trained['checkpoint_id'] == checkpoint_id else None
             if isinstance(parent, str) and parent:
                 claims.add((parent, history))
-            parent = step.get('input_checkpoint_sha256', parent)
+            parent = step.get('input_checkpoint_id', parent)
             claims.add((parent if isinstance(parent, str) else None, history))
     return runs, claims.pop()[0] if len(claims) == 1 else None
 
@@ -689,8 +622,8 @@ def auto_compare_evaluation(workspace, path, *, expected_run_id=None, expected=N
     if baseline and baseline not in others:
         return result('unavailable', '기준 평가가 현재 평가와 같거나 변경되었습니다. 다시 선택하세요.')
 
-    parent = conditions['input_checkpoint_sha256']
-    conflicts = {'checkpoint_conflict', 'dataset_conflict', 'dataset_metadata_conflict'}
+    parent = conditions['input_checkpoint_id']
+    conflicts = {'checkpoint_conflict', 'dataset_conflict'}
 
     def evidence_for(row):
         if conflicts.intersection(row['protocol_issues']):
@@ -700,17 +633,16 @@ def auto_compare_evaluation(workspace, path, *, expected_run_id=None, expected=N
     training, verified_parent = evidence_for(conditions)
     if conflicts.intersection(conditions['protocol_issues']):
         parent = None
-    elif parent is None and 'input_checkpoint_sha256' not in _comparison_hint(current, 'experiment_manifest.json'):
+    elif parent is None and 'input_checkpoint_id' not in _comparison_hint(current, 'experiment_manifest.json'):
         parent = verified_parent
-    if not baseline and (not isinstance(parent, str) or len(parent) != 64
-                         or any(c not in '0123456789abcdef' for c in parent)):
+    if not baseline and (not isinstance(parent, str) or not parent):
         return result('choose' if others else 'waiting',
                       '초기 학습이거나 부모 체크포인트 근거가 없습니다. 기준 평가를 선택하세요.', others)
 
     matches = []
     for item in ([baseline] if baseline else others):
         if not baseline:
-            hint = _comparison_hint(item, 'experiment_manifest.json').get('checkpoint_sha256')
+            hint = _comparison_hint(item, 'experiment_manifest.json').get('checkpoint_id')
             if not hint:
                 execution = _comparison_hint(item, 'run.json').get('execution')
                 hint = execution.get('policy_identity') if isinstance(execution, dict) else None
@@ -722,7 +654,7 @@ def auto_compare_evaluation(workspace, path, *, expected_run_id=None, expected=N
             if baseline:
                 return result('unavailable', prior['error'])
             continue
-        if not baseline and (evidence['checkpoint_sha256'] != parent
+        if not baseline and (evidence['checkpoint_id'] != parent
                              or conflicts.intersection(evidence['protocol_issues'])):
             continue
         if conditions['evaluation_identity'] and conditions['evaluation_identity'] == evidence['evaluation_identity']:
@@ -789,14 +721,14 @@ def compare_experiments(runs, *, baseline):
                 if train['stage'] != 'train':
                     continue
                 checkpoints = trained['sealed_checkpoints'] or [
-                    {'sha256': trained['checkpoint_sha256'], 'path': trained['checkpoint'],
+                    {'checkpoint_id': trained['checkpoint_id'], 'path': trained['checkpoint'],
                      'feedback_evaluations': (trained.get('mix') or {}).get('feedback_evaluations', []),
                      'dataset_identity': trained['dataset_identity']}
                 ]
                 for checkpoint in checkpoints:
                     if checkpoint['dataset_identity'] != identity:
                         continue
-                    if conditions['checkpoint_sha256'] and checkpoint['sha256'] == conditions['checkpoint_sha256']:
+                    if conditions['checkpoint_id'] and checkpoint['checkpoint_id'] == conditions['checkpoint_id']:
                         row['training_runs'].append(train['path'])
                         linked_feedback[row['path']].update(
                             item['dataset_id'] for item in checkpoint.get('feedback_evaluations', ()))
@@ -839,6 +771,19 @@ def compare_experiments(runs, *, baseline):
             if same_runtime and old['cycle_scope'] and old['cycle_scope'] == new['cycle_scope'] else None,
             peak_vram_delta_mb=diff(old['peak_vram_mb'], new['peak_vram_mb'])
             if same_runtime and old['vram_scope'] and old['vram_scope'] == new['vram_scope'] else None))
+        if {first['stage'], row['stage']} == {'simulation_evaluation', 'real_evaluation'}:
+            left, right = reference['protocol'] or {}, conditions['protocol'] or {}
+            required = ('task', 'placements', 'success')
+            same = (all(left.get(k) and left[k] == right.get(k) for k in required)
+                    and left.get('verdict_version') == right.get('verdict_version'))
+            sim, real = (before, after) if first['stage'] == 'simulation_evaluation' else (after, before)
+            manual = real.get('manual') or {}
+            if (same and sim.get('attempts') and not sim.get('expert_round') and manual.get('scored')
+                    and not any(condition.get('protocol_issues') for condition in (reference, conditions))):
+                comparisons[-1]['research_counts'] = {
+                    'sim': dict(successes=sim['successes'], attempts=sim['attempts'], success_rate=sim['success_rate']),
+                    'real': dict(successes=manual['successes'], attempts=manual['scored'], success_rate=manual['success_rate']),
+                }
     # A model can have seen the *other* evaluation in this pair. Do not let
     # an unrelated third model invalidate the comparison.
     feedback, evaluations = {}, {}
@@ -909,6 +854,11 @@ def render_comparison_markdown(report):
                   display(delta['model_forward_p95_delta_ms']), display(delta['peak_vram_delta_mb']),
                   ', '.join(delta['incomparable_conditions']) or '—')
         lines.append('| ' + ' | '.join(map(cell, fields)) + ' |')
+    for delta in report['comparisons']:
+        if counts := delta.get('research_counts'):
+            values = [f"{kind} {score['successes']}/{score['attempts']} ({display(score['success_rate'], rate=True)})"
+                      for kind, score in counts.items()]
+            lines.append(f"\n연구용 조건별 성공 횟수 · {cell(delta['run'])} · " + ' · '.join(values))
     lines.extend(['', '## 실행 조건과 저장 근거', ''])
     for run in report['runs']:
         condition, performance = run['conditions'], run['performance']
@@ -920,11 +870,10 @@ def render_comparison_markdown(report):
         for warning in run.get('warnings', []):
             lines.append(f'- 경고 · {cell(warning)}')
         identity = condition['dataset_identity']
-        lines.append(f"- 데이터 {identity['dataset_id'] or '미기록'} · SHA {identity['metadata_sha256'] or '미기록'}")
+        lines.append(f"- 데이터 {identity['dataset_id'] or '미기록'}")
         mix = condition.get('mix') or {}
         lines.append(f"- 정책 {condition['policy_type'] or '미기록'} · 체크포인트 {condition['checkpoint'] or condition['checkpoint_step'] or '미기록'}")
-        lines.append(f"- Scene {condition['scene_revision'] or '미기록'} · seed {display(condition['seed'])} · 믹서 계획 {mix.get('plan_sha256') or '미기록'}")
-        lines.append(f"- Recipe SHA {condition['recipe_sha256'] or '미기록'} · 설정 SHA {condition['config_hash'] or '미기록'}")
+        lines.append(f"- Scene {condition['scene_revision'] or '미기록'} · seed {display(condition['seed'])}")
         cycle = performance['control_cycle_ms']
         lines.append(f"- 제어 주기 p50 / p95 {display(cycle['p50'])} / {display(cycle['p95'])} ms")
         if performance['vram_scope']:

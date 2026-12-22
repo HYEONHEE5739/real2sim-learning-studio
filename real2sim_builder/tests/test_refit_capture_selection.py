@@ -1,7 +1,6 @@
 """Explicit Capture selection through real Qt/CLI/Pair readers; no device/model work."""
 import copy
 from dataclasses import asdict
-import json
 import os
 from pathlib import Path
 import subprocess
@@ -21,7 +20,7 @@ from real2sim_builder.project import Project
 from robot_learning_workbench.robot.calibration import JOINTS
 from robot_learning_workbench.robot.capture import snapshot_state
 from robot_learning_workbench.robot.snapshots import SnapshotStore
-from test_builder_export import legacy_scene
+from scene_fixture import table_scene
 from test_capture_sensor_contract import _robot, _rgb
 
 
@@ -56,8 +55,7 @@ def _snapshot(project, store, mapper, identifier, layout, identity, package, seq
         'measured_q_rad': pending['sample']['q_measured'],
         'applied_sim_joint_rad': [q+.01 for q in pending['sample']['q_measured']],
         'scene_identity': identity,
-        'source_scene': {'package_path': str(package), 'identity': identity,
-                         'authored_scene_sha256': sha(package/'authored_scene.json')},
+        'source_scene': {'package_path': str(package), 'identity': identity},
         'engine': 'synthetic', 'sim_timestamp': {'monotonic_ns': stamp},
         'sim_cameras': {}, 'joint_mapping': mapper.metadata(),
     })
@@ -66,7 +64,7 @@ def _snapshot(project, store, mapper, identifier, layout, identity, package, seq
 def _fixture(tmp_path, *, second_source=False, same_layout=False, source_robot=False, raw_second=False):
     model, mapper = _robot(tmp_path)
     project = Project.create(tmp_path/'projects', 'explicit refit selection')
-    source=legacy_scene()
+    source=table_scene()
     if source_robot:
         from real2sim_builder.scene import value
         owned=project.root/'input/model.urdf';owned.write_bytes(model.read_bytes())
@@ -199,10 +197,10 @@ def test_referenced_pair_corruption_keeps_the_existing_backend_needs_contract(tm
     assert not(project.root/'scratch/agent/tampered_ref').exists()
 
 
-@pytest.mark.parametrize('bad', ['none', 'package_sha', 'model_sha', 'mapping_sha', 'joint_order'])
+@pytest.mark.parametrize('bad', ['none', 'formatting', 'model_sha', 'mapping_sha', 'joint_order'])
 def test_selection_keeps_real_source_package_and_robot_identity_guards(tmp_path, monkeypatch, bad):
     project, package, identity, _ = _fixture(tmp_path, source_robot=True)
-    if bad == 'package_sha':
+    if bad == 'formatting':
         (package/'manifest.json').write_bytes((package/'manifest.json').read_bytes()+b'\n')
     elif bad != 'none':
         evidence=project.evidence
@@ -216,9 +214,9 @@ def test_selection_keeps_real_source_package_and_robot_identity_guards(tmp_path,
     monkeypatch.setattr(automation,'run_scene_agent',lambda *args,**kw:calls.append(kw)or _agent(*args,**kw))
     result=automation.refit_pairs(project,candidate='identity',scene_state='layout_a',config={
         'refit_capture_ids':['capture_a'],'refit_source_identity':identity,'numeric_refinement':{'enabled':True}})
-    assert result['status']==('DRAFT_READY'if bad=='none'else'NEEDS_MORE_DATA'),result
-    assert bool(calls)==(bad=='none')
-    assert (project.root/'scratch/agent/identity/candidate.json').exists()==(bad=='none')
+    assert result['status']==('DRAFT_READY'if bad in ('none', 'formatting')else'NEEDS_MORE_DATA'),result
+    assert bool(calls)==(bad in ('none', 'formatting'))
+    assert (project.root/'scratch/agent/identity/candidate.json').exists()==(bad in ('none', 'formatting'))
     assert _immutable(project)==before
 
 

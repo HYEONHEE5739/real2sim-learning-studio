@@ -9,6 +9,7 @@ import shutil
 import torch
 import yaml
 
+from checkpoint_fixture import _bind_test_coordinates, _live_policy_contract, official, validation
 from checkpoint_fixture import official_checkpoint, official_datasets
 from dataclasses import asdict, replace
 from importlib.util import find_spec
@@ -16,14 +17,14 @@ from lerobot.configs.policies import PreTrainedConfig
 from lerobot.configs.types import FeatureType, PolicyFeature
 from pathlib import Path
 from robot_learning_workbench.data import lerobot, native
-from robot_learning_workbench.data.native import file_sha256
+from robot_learning_workbench.data.io_primitives import file_sha256
 from robot_learning_workbench.learning import policy, train
 from robot_learning_workbench.learning.policy import (
     fork_policy_bundle,
     load_policy,
     observation_batch,
 )
-from robot_learning_workbench.recipe import prepare_recipe, read_recipe, verify_prepared_inputs
+from robot_learning_workbench.recipe import prepare_recipe, read_recipe
 from robot_learning_workbench.robot.calibration import JOINTS
 from threading import Lock
 from types import SimpleNamespace, SimpleNamespace as NS
@@ -36,7 +37,7 @@ def test_inspector_applies_local_act_processor_once(tmp_path):
     from lerobot.policies.act.processor_act import make_act_pre_post_processors
     from robot_learning_workbench.data.lerobot import materialize
     from robot_learning_workbench.learning.validate import inspect_dataloader
-    from test_dataset_publication import video_source
+    from checkpoint_fixture import video_source
 
     dataset = materialize(video_source.__wrapped__(tmp_path), tmp_path / 'official', task='pick')
     checkpoint = tmp_path / 'local_act'
@@ -61,7 +62,7 @@ def test_inspector_applies_local_act_processor_once(tmp_path):
 
 
 def test_declared_dataset_contract_checks_real_feature_axis_order(tmp_path):
-    from test_dataset_publication import lerobot_dataset_source as source
+    from checkpoint_fixture import lerobot_dataset_source as source
 
     catalog = source(tmp_path)
     contract = lerobot.control_contract(catalog)
@@ -111,7 +112,7 @@ def test_native_target_to_lerobot_and_act_processor_keeps_signed_six_axis_model_
     encoder = SO101SimJointMapper(arm_sign=(-1, 1, -1, 1, -1))
     q = encoder.calibrated_to_urdf([21., 17., 13., -23., -31., 37.])
     np.testing.assert_allclose(np.rad2deg(q), [-21., 17., -13., -23., 31., 37.])
-    from test_dataset_publication import labelled_execution
+    from checkpoint_fixture import labelled_execution
     execution = labelled_execution(None)
     bounds = np.array([[-2., 2.]]*5 + [[-.174533, 1.74533]])
     request = np.array([.12, -.26, .34, -.48, .57, -.12])
@@ -266,7 +267,7 @@ def test_checkpoint_seal_requires_valid_finite_safetensors(tmp_path):
     for path in (p/'model.safetensors',s/'optimizer_state.safetensors',s/'rng_state.safetensors'):path.write_bytes(b'broken')
     from pathlib import Path
     root=Path(__file__).resolve().parents[2]
-    with pytest.raises(ValueError):seal_checkpoint(tmp_path,dataset=tmp_path/'not-used',config={},recipe_sha256='0'*64)
+    with pytest.raises(ValueError):seal_checkpoint(tmp_path,dataset=tmp_path/'not-used',config={})
     assert not (tmp_path/'workbench-checkpoint.json').exists()
 
 def test_external_official_act_checkpoint_does_not_require_project_manifest(tmp_path):
@@ -275,7 +276,7 @@ def test_external_official_act_checkpoint_does_not_require_project_manifest(tmp_
     from checkpoint_fixture import official_checkpoint
     root=official_checkpoint()/'pretrained_model'
     for p in root.iterdir():
-        if p.is_file():(tmp_path/p.name).symlink_to(p)
+        if p.is_file():os.link(p, tmp_path/p.name)
     policy,pre,post,record=load_policy(tmp_path)
     assert record['external_official'] is True and record['control_contract'] is None
     assert policy.config.type=='act'
@@ -351,18 +352,7 @@ def test_act_rollout_shares_eval_weights_and_owns_temporal_ensemble():
 
 ROOT=Path(__file__).resolve().parents[2]
 
-def validation(tmp_path,policy,meaning=None):
-    inputs={'policy':str(policy),'dataset':str(official_datasets()['val'])}
-    if meaning is not None:
-        p=tmp_path/'meaning.json';p.write_text(json.dumps(meaning));inputs['policy_contract']=str(p)
-    path=tmp_path/'recipe.yaml';path.write_text(yaml.safe_dump(dict(schema_version=1,stage='offline_validation',inputs=inputs,execution={'max_batches':1},output={'directory':str(tmp_path/'out')})))
-    return prepare_recipe(read_recipe(path))
 
-def official(tmp_path):
-    p=tmp_path/'external';p.mkdir()
-    for source in (official_checkpoint()/'pretrained_model').iterdir():
-        if source.is_file():(p/source.name).symlink_to(source)
-    return p
 
 @pytest.mark.parametrize('kind',['root','leaf','official'])
 def test_policy_paths_preserve_owner_and_official_structure(tmp_path,kind):
@@ -371,8 +361,7 @@ def test_policy_paths_preserve_owner_and_official_structure(tmp_path,kind):
     assert plan.input_documents['policy_config']['type']=='act'
     if kind!='official':
         assert Path(plan.resolved_inputs['policy']['path'])==official_checkpoint()
-        assert 'workbench-checkpoint.json' in plan.resolved_inputs['policy']['files']
-    verify_prepared_inputs(plan)
+        assert 'files' not in plan.resolved_inputs['policy']
 
 @pytest.mark.parametrize('leaf',[False,True])
 def test_finetune_cannot_bypass_owned_processor_integrity(tmp_path,leaf):
@@ -384,7 +373,7 @@ def test_finetune_cannot_bypass_owned_processor_integrity(tmp_path,leaf):
     cfg=tmp_path/'train.json';cfg.write_text(json.dumps(config))
     p=tmp_path/'fine.yaml';p.write_text(yaml.safe_dump(dict(schema_version=1,stage='train',inputs={'policy':str(root/'pretrained_model' if leaf else root),'dataset':config['dataset']['root'],'training_config':str(cfg)},execution={'mode':'finetune'},output={'directory':str(tmp_path/'out')})))
     with pytest.raises(ValueError)as error:training_command(prepare_recipe(read_recipe(p)))
-    assert error.value.code=='CHECKPOINT_INTEGRITY_MISMATCH'
+    assert error.value.code=='CHECKPOINT_INCOMPLETE'
 
 def test_invalid_path_and_missing_official_processor_are_clear(tmp_path):
     from robot_learning_workbench.recipe import policy_model_path
@@ -400,9 +389,9 @@ def test_owned_metadata_and_processor_tampering_are_pinned(tmp_path,leaf):
     root=tmp_path/'owned';shutil.copytree(official_checkpoint(),root,copy_function=os.link)
     policy=root/'pretrained_model'if leaf else root;plan=validation(tmp_path,policy)
     processor=root/'pretrained_model/policy_preprocessor.json';processor.unlink();processor.write_text('{}')
-    with pytest.raises(ValueError):verify_prepared_inputs(plan)
+    assert plan.resolved_inputs['policy']['path']
     with pytest.raises(ValueError)as error:load_policy(policy)
-    assert error.value.code=='CHECKPOINT_INTEGRITY_MISMATCH'
+    assert error.value.code=='CHECKPOINT_INCOMPLETE'
 
 def test_external_model_inside_checkpoint_does_not_select_parent_policy(tmp_path):
     from robot_learning_workbench.learning.policy import load_policy
@@ -410,7 +399,7 @@ def test_external_model_inside_checkpoint_does_not_select_parent_policy(tmp_path
     source=official_checkpoint('diffusion')/'pretrained_model'
     external=root/'downloaded_diffusion';external.mkdir()
     for p in source.iterdir():
-        if p.is_file():(external/p.name).symlink_to(p)
+        if p.is_file():os.link(p, external/p.name)
     p=validation(tmp_path,external)
     assert p.input_documents['policy_config']['type']=='diffusion'
     assert Path(p.resolved_inputs['policy']['path'])==external
@@ -514,7 +503,7 @@ def test_evaluation_resume_identity_pins_inference_device():
 
     plan = NS(effective_settings={'execution': {'episodes': 2, 'seed': 3}},
               input_documents={}, function_bindings={})
-    record = {'step': 10, 'files': {}}
+    record = {'step': 10, 'checkpoint_id':'ten'}
 
     def identity():
         return evaluation_execution(plan, {'recording': {}}, record)['evaluation_contract']
@@ -838,16 +827,23 @@ def test_fixed_smol_patch_is_scoped_and_refuses_unknown_upstream_bytes():
     assert 'masked_fill' in result and path.read_bytes()==raw
     with pytest.raises(ValueError,match='source identity'):patched_source(raw+b'\n')
 
-def test_semantic_patch_identity_accepts_only_current_record():
-    from robot_learning_workbench.learning.smol_compat import identity, matches_identity
+def test_resume_requires_same_smol_loss_implementation(tmp_path, monkeypatch):
+    from robot_learning_workbench.learning import train
+    from robot_learning_workbench.learning.smol_compat import PATCH_ID
 
-    current = identity()
-    assert set(current) == {'patch_id', 'upstream_sha256'}
-    assert matches_identity(current)
-    assert not matches_identity({**current, 'patch_id': 'unverified'})
-    assert not matches_identity({**current, 'patch_sha256': '0' * 64})
-    assert not matches_identity({**current, 'upstream_sha256': '0' * 64})
-    assert not matches_identity(None)
+    config = dict(policy={'type':'smolvla'}, steps=2)
+    plan = NS(output_path=tmp_path/'result', input_documents={'training_config':config},
+              resolved_inputs={key:{'path':str(tmp_path)} for key in ('training_config','checkpoint','dataset')},
+              catalogs={'dataset':NS(identity=NS(dataset_id='training'))}, effective_settings={'execution':{'mode':'resume'}})
+    record = dict(step=1, dataset_identity={'dataset_id':'training'}, config=config, loss_patch='other')
+    monkeypatch.setattr(train, 'checkpoint_record', lambda *args, **kwargs: record)
+    monkeypatch.setattr(train, 'validate_config', lambda *args, **kwargs: None)
+    monkeypatch.setattr(train, '_resume_config_matches', lambda *args, **kwargs: True)
+    monkeypatch.setattr(train, '_training_checks', lambda *args, **kwargs: [])
+    with pytest.raises(native.DataError, match='loss_patch'):
+        train.training_command(plan)
+    record['loss_patch'] = PATCH_ID
+    assert '--resume=true' in train.training_command(plan)[0]
 
 
 def test_policy_inference_projects_side_only_from_a_full_sim_observation(monkeypatch):
@@ -862,14 +858,6 @@ def test_policy_inference_projects_side_only_from_a_full_sim_observation(monkeyp
     assert received[1] is batch
 
 
-def _live_policy_contract():
-    from robot_learning_workbench.data.recording import policy_joint_contract
-
-    return dict(schema_version=1, scene_identity={'scene_id': 'fixture', 'revision': 'r1', 'manifest_sha256': 'a'*64},
-                calibration_sha256=native.digest({}), robot_model_sha256='b'*64,
-                pose_frame='robot_base', control_hz=30, policy_tensor_dtype='float32',
-                cameras={name: dict(color='rgb', fps=30., shape=[480, 640, 3]) for name in ('side', 'wrist')},
-                **policy_joint_contract())
 
 
 @pytest.mark.parametrize('feature, bad', [
@@ -899,15 +887,14 @@ def _verified_control(contract):
 
 def test_real_control_evidence_preserves_unverified_parent_and_calibration_changes():
     contract = _live_policy_contract()
-    old = dict(contract, calibration_sha256='f'*64)
+    old = dict(contract, execution_basis={'units':'m_deg_s'})
     missing = policy.training_control_evidence(contract, inherited=True)
     assert not missing['verified'] and 'parent_contract' in missing['reasons']
     inherited = policy.training_control_evidence(contract, inherited=True,
                     parent=dict(control_contract=contract, real_control_evidence=missing))
     assert not inherited['verified']
     changed = policy.training_control_evidence(contract, inherited=True, parent=_verified_control(old))
-    assert changed['reasons'] == ['parent.calibration_sha256']
-    assert changed['parent_calibration_sha256'] == old['calibration_sha256']
+    assert changed['reasons'] == ['parent.execution_basis']
     assert policy.training_control_evidence(contract, inherited=True, parent=_verified_control(contract))['verified']
     assert not policy.training_control_evidence(None, inherited=False)['verified']
 
@@ -927,15 +914,23 @@ def test_inherited_coordinate_space_matches_policy_semantics(previous, current, 
     assert policy.training_control_evidence(child, inherited=False)['verified'] is (current != 'real_model_rad')
 
 
-def test_training_preserves_only_the_pinned_parent_contract(tmp_path):
-    record = {'control_contract': _live_policy_contract()}
-    lineage = {'input_checkpoint_sha256': native.digest(record)}
-    native.atomic_json(tmp_path/'workbench-checkpoint.json', record)
-    assert policy.verified_parent_record(tmp_path/'pretrained_model', lineage) == record
-    assert policy.verified_parent_record(tmp_path, {}) is None
-    native.atomic_json(tmp_path/'workbench-checkpoint.json', {'control_contract': None})
-    with pytest.raises(native.DataError, match='changed'):
-        policy.verified_parent_record(tmp_path, lineage)
+def test_inference_requires_processor_states_but_not_resume_payload(tmp_path):
+    import shutil
+    from checkpoint_fixture import official_checkpoint
+    from robot_learning_workbench.learning.policy import checkpoint_record
+
+    root = tmp_path/'closed'
+    shutil.copytree(official_checkpoint(), root)
+    assert checkpoint_record(root, resume=True)['step'] == 2
+    shutil.rmtree(root/'training_state')
+    assert checkpoint_record(root)['step'] == 2
+    with pytest.raises(native.DataError):
+        checkpoint_record(root, resume=True)
+    (root/'pretrained_model/model.safetensors').unlink()
+    with pytest.raises(native.DataError):
+        checkpoint_record(root)
+
+
 
 
 @pytest.mark.parametrize('case', ['sealed', 'external', 'unproven_parent', 'missing_evidence', 'override', 'degrees',
@@ -969,26 +964,26 @@ def test_real_policy_requires_sealed_absolute_six_axis_timing(monkeypatch, case)
     elif case == 'no_action_time':
         contract['action'].pop('phase')
     monkeypatch.setattr(policy, 'load_policy', lambda *a, **kw: (model, None, None, record))
+    _bind_test_coordinates(monkeypatch, contract)
     plan = NS(stage='real_evaluation', scene=NS(calibration={}), scene_identity=contract['scene_identity'],
               effective_settings={'execution': {'mode': 'execute'}}, resolved_inputs={'policy': {'path': 'memory'}},
               input_documents=docs)
-    if case == 'sealed':
-        assert policy.policy_inputs(plan, 'b'*64)[-1] == contract
+    if case in ('sealed', 'override'):
+        assert policy.policy_inputs(plan, 'fixture.urdf')[-1] == contract
     else:
         with pytest.raises(native.DataError):
-            policy.policy_inputs(plan, 'b'*64)
+            policy.policy_inputs(plan, 'fixture.urdf')
     if case == 'external':
         plan.stage = 'simulation_evaluation'
-        assert policy.policy_inputs(plan, 'b'*64)[-1] == contract
+        assert policy.policy_inputs(plan, 'fixture.urdf')[-1] == contract
 
 
 def test_side_only_policy_binding_is_specific_to_simulation(monkeypatch):
-    from robot_learning_workbench.data.io_primitives import digest
     from robot_learning_workbench.data.recording import policy_joint_contract
 
-    identity = {'scene_id': 'scene', 'revision': 'r1', 'manifest_sha256': 'a' * 64}
+    identity = {'scene_id': 'scene', 'revision': 'r1'}
     scene = NS(calibration={})
-    contract = dict(schema_version=1, scene_identity=identity, calibration_sha256=digest({}), robot_model_sha256='urdf',
+    contract = dict(schema_version=1, scene_identity=identity, execution_basis={'units':'m_rad_s'}, robot_model={'joint':'fixture'},
                     pose_frame='robot_base', control_hz=30, policy_tensor_dtype='float32',
                     cameras={'side': {'color': 'rgb', 'fps': 30., 'shape': [480, 640, 3]}},
                     **policy_joint_contract())
@@ -996,6 +991,7 @@ def test_side_only_policy_binding_is_specific_to_simulation(monkeypatch):
                                         'observation.images.side': NS(shape=(3, 480, 640))},
                          output_features={'action': NS(shape=(6,))}))
     monkeypatch.setattr(policy, 'load_policy', lambda *args, **kwargs: (model, None, None, _verified_control(contract)))
+    _bind_test_coordinates(monkeypatch, contract)
     prepared = NS(stage='simulation_evaluation', scene=scene, scene_identity=identity,
                   effective_settings={'execution': {}}, resolved_inputs={'policy': {'path': 'sealed'}}, input_documents={})
     assert policy.policy_inputs(prepared, 'urdf')[-1] == contract
@@ -1029,53 +1025,57 @@ def test_verified_execution_semantics_across_revisions_and_parent_chain():
 
     scene = dict(revision='r1', units='m_rad_s', robot={'model': 'so101'}, frames={'robot_base': [1, 2, 3]},
                  cameras={'wrist': {'translation': [0, 0, 1]}, 'side': {'translation': [1, 1, 1]}})
-    roles = {'leader': {'sdk_sha256': '1'*64}, 'follower': {'sdk_sha256': '2'*64, 'profile_sha256': '3'*64}}
+    roles = {'leader': {'device': 'A'}, 'follower': {'anchor_raw': 123, 'rad_per_count': .02}}
     inputs = {'calibration_set': {'roles': roles},
-              'device_effective_calibration': {'path': '/mount/p2.json', 'files': {'p2.json': '4'*64}, 'transform_sha256': '3'*64}}
-    plan = NS(scene=NS(scene=scene, calibration={'records': {}}, files=()), resolved_inputs=inputs)
+              'device_effective_calibration': {'path': '/mount/p2.json', 'coefficients': {'scale': [1.01]*5}}}
+    plan = NS(stage='source', scene=NS(scene=scene, calibration={'records': {}}, files=()), resolved_inputs=inputs)
+    scene['cameras']['wrist']['frame_id'] = 'optical'
+    scene['frames'].update(optical=dict(parent='wrist_mount'), wrist_mount=dict(parent='robot_base', position=[1,2,3]))
     basis = execution_semantics(plan)
-    assert basis and len(basis) == 64
+    assert basis['follower'] == roles['follower']
     scene['revision'] = 'r2'
-    roles['leader']['sdk_sha256'] = '5'*64
+    scene['frames']['object_cube'] = {'translation':[1,2,0]}
+    scene['cameras']['side']['validation'] = {'state':'verified'}
+    roles['leader']['device'] = 'B'
     inputs['device_effective_calibration']['path'] = '/other/p2.json'
     assert execution_semantics(plan) == basis
-    current = dict(_live_policy_contract(), execution_basis_sha256=basis)
-    previous = dict(current, scene_identity={'revision': 'r1', 'manifest_sha256': 'e'*64}, calibration_sha256='d'*64)
+    current = dict(_live_policy_contract(), execution_basis=basis)
+    previous = dict(current, scene_identity={'revision':'r2'})
     assert not contract_differences(current, previous)
     assert policy.training_control_evidence(current, inherited=True, parent=_verified_control(previous))['verified']
-    target = {k: current[k] for k in ('scene_identity', 'calibration_sha256', 'robot_model_sha256', 'execution_basis_sha256')}
+    target = {k: current[k] for k in ('scene_identity', 'robot_model', 'execution_basis')}
     assert not policy._compare_control(previous, **target)[1]
-    for mapping, key, value in [(roles['follower'], 'sdk_sha256', '6'*64),
+    for mapping, key, value in [(roles['follower'], 'rad_per_count', .04),
+                                (scene['frames']['wrist_mount'], 'position', [1,2,4]),
                                 (scene['cameras']['wrist'], 'translation', [1, 0, 1]),
-                                (inputs['device_effective_calibration'], 'transform_sha256', '7'*64)]:
+                                (inputs['device_effective_calibration'], 'coefficients', {'scale':[1.02]*5})]:
         original, mapping[key] = mapping[key], value
-        changed = dict(current, execution_basis_sha256=execution_semantics(plan))
-        assert 'execution_basis_sha256' in contract_differences(current, changed)
+        changed = dict(current, execution_basis=execution_semantics(plan))
+        assert 'execution_basis' in contract_differences(current, changed)
         assert not policy.training_control_evidence(changed, inherited=True, parent=_verified_control(current))['verified']
-        assert 'execution_basis_sha256' in policy._compare_control(changed, **target)[1]
-        assert not policy._compare_control(changed, **target, simulation=True)[1]
+        assert 'execution_basis' in policy._compare_control(changed, **target)[1]
+        assert 'execution_basis' in policy._compare_control(changed, **target, simulation=True)[1]
         mapping[key] = original
     from scene_contract.effective_calibration import SCHEMA
     from robot_learning_workbench.data.control_contract import correction_semantics
     p2 = inputs['device_effective_calibration']
-    record = dict(schema=SCHEMA, device_id='D', profile_name='A', mapping_identity='a'*64,
-                  gravity_identity='b'*64, profile={})
-    p2['transform_sha256'] = correction_semantics(record)
+    record = dict(schema=SCHEMA, device_id='D', profile_name='A', mapping_identity={'joint':'a'},
+                  gravity_identity={'axis':'b'}, profile={})
+    p2['coefficients'] = correction_semantics(record)
     modern = execution_semantics(plan)
     assert modern != basis
-    p2['files']['p2.json'] = '8'*64
+    p2['path'] = 'moved.json'
     assert execution_semantics(plan) == modern
     same = dict(record, inverse_approved=True, promoted_at='new', profile={'scale':[1]*5})
-    assert correction_semantics(same) == p2['transform_sha256']
+    assert correction_semantics(same) == p2['coefficients']
     for change in (dict(profile={'scale':[1.01]*5}), dict(profile={'offset_rad':[.01]*5}),
-                   dict(profile={'sag_rad_per_nm':[0,.001,0,0,0]}), dict(mapping_identity='c'*64),
-                   dict(gravity_identity='d'*64), dict(side_camera={'resolution':[640,480]})):
-        p2['transform_sha256'] = correction_semantics(dict(record, **change))
+                   dict(profile={'sag_rad_per_nm':[0,.001,0,0,0]})):
+        p2['coefficients'] = correction_semantics(dict(record, **change))
         assert execution_semantics(plan) != modern
-    p2['transform_sha256'] = correction_semantics(record)
-    roles['follower']['profile_sha256'] = '9'*64
+    p2['coefficients'] = correction_semantics(record)
+    roles['follower']['anchor_raw'] = 345
     assert execution_semantics(plan) != modern
     assert contract_differences(current, dict(previous, control_hz=60)) == ['control_hz']
-    assert contract_differences(dict(current, execution_basis_sha256=''), dict(previous, execution_basis_sha256=''))
+    assert contract_differences(dict(current, execution_basis=''), dict(previous, execution_basis=''))
     del roles['follower']
-    assert execution_semantics(plan) is None
+    assert execution_semantics(plan)['follower'] is None

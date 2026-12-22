@@ -4,7 +4,7 @@ import pytest
 from real2sim_builder.project import Project, Candidate
 from real2sim_builder.files import sha
 from real2sim_builder.object_assets import register_object_asset, instance_operation
-from test_object_assets import asset_fixture
+from scene_fixture import asset_fixture
 
 
 def test_new_asset_changes_only_unmeasured_dimensions(tmp_path):

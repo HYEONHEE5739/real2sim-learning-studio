@@ -1,6 +1,5 @@
 """Synthetic validation work bounds without weakening asset or collision checks."""
 from collections import Counter
-from pathlib import Path
 
 import numpy as np
 import pytest
@@ -61,35 +60,29 @@ def _compound_scene(root, part_count=6):
 
 
 @pytest.mark.parametrize("part_count", [1, 6])
-def test_complete_validation_hashes_each_asset_once_despite_compound_parts(tmp_path, monkeypatch, part_count):
+def test_each_collision_mesh_is_checked_once_per_validation(tmp_path, monkeypatch, part_count):
     scene = _compound_scene(tmp_path, part_count)
-    hash_calls = Counter()
-    real_sha = scene_module.sha
-
-    def counted_sha(path):
-        hash_calls[Path(path).resolve()] += 1
-        return real_sha(path)
-
-    monkeypatch.setattr(scene_module, "sha", counted_sha)
-    expected = Counter({(tmp_path / asset["path"]).resolve(): 1 for asset in scene["assets"].values()})
-
-    # Each complete call owns one integrity pass, including unrelated assets.
+    calls = Counter()
+    check = scene_module._convex_mesh
+    def measured(path):
+        calls[path] += 1
+        return check(path)
+    monkeypatch.setattr(scene_module, "_convex_mesh", measured)
     for _ in range(2):
-        hash_calls.clear()
+        calls.clear()
         assert scene_module.validate(scene, tmp_path, complete=True) is scene
-        assert hash_calls == expected
+        assert list(calls.values()) == [1]
 
 
 @pytest.mark.parametrize("asset_id", ["collision_mesh", "visual_mesh", "unrelated_usda"])
-def test_complete_validation_rechecks_asset_integrity_after_a_success(tmp_path, asset_id):
+def test_complete_validation_handles_equivalent_copy_and_missing_asset(tmp_path, asset_id):
     scene = _compound_scene(tmp_path)
-    scene_module.validate(scene, tmp_path, complete=True)
     path = tmp_path / scene["assets"][asset_id]["path"]
-    # Keep OBJ/USDA syntax valid so the failure must come from the stored SHA.
     with path.open("a") as stream:
-        stream.write("\n# synthetic asset changed after validation\n")
-
-    with pytest.raises(ValueError, match="Source asset hash changed"):
+        stream.write("\n# formatting only\n")
+    scene_module.validate(scene, tmp_path, complete=True)
+    path.unlink()
+    with pytest.raises((ValueError, FileNotFoundError)):
         scene_module.validate(scene, tmp_path, complete=True)
 
 
@@ -117,7 +110,7 @@ def test_complete_validation_rejects_a_genuinely_nonconvex_mesh(tmp_path, collis
 def test_dynamic_pose_check_has_no_asset_io_and_rejects_invalid_fk(tmp_path,monkeypatch):
     scene=_compound_scene(tmp_path)
     scene_module.validate(scene,tmp_path,complete=True)
-    monkeypatch.setattr(scene_module,"sha",lambda *_:pytest.fail("Dynamic state rehashed static assets"))
+    monkeypatch.setattr(scene_module,"_convex_mesh",lambda *_:pytest.fail("Dynamic state rehashed static assets"))
     scene_module.validate_pose_state(scene)
     scene["objects"][0]["pose"]["value"][0][3]=float("nan")
     with pytest.raises(ValueError,match="finite"):

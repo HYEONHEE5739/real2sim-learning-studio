@@ -8,13 +8,13 @@ from real2sim_builder.calibration.camera import project_point
 from real2sim_builder.calibration.geometry import fit, metrics
 from real2sim_builder.files import sha, write
 from real2sim_builder.scene import camera_calibration_signature, value
-from test_builder_calibration import fixture
+from scene_fixture import camera_project
 
 
 
 
 def _holdout_problem(tmp_path):
-    project, scene = fixture(tmp_path, wrist=True)
+    project, scene = camera_project(tmp_path, wrist=True)
     camera = scene['cameras'][0]
     camera['frame'] = 'world'
     camera['K'] = value([[400, 0, 320], [0, 400, 240], [0, 0, 1]], 'optimized')

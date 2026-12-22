@@ -4,8 +4,8 @@ from dataclasses import replace
 from pathlib import Path
 
 from .recipe import (
-    RESULT_INPUTS, STAGE_SPECS, TRAIN_MODEL_INPUT, _artifact, _bytes, _fail, _freeze, _json_input, _plain, _sha,
-    _resolve, _scene_project_binding, _official_dataset, policy_model_path, result_input_paths,
+    STAGE_SPECS, TRAIN_MODEL_INPUT, _artifact, _fail, _freeze, _json_input, _plain,
+    _resolve, _scene_project_binding, policy_model_path,
 )
 
 
@@ -15,125 +15,6 @@ def _policy_root(path):
     if folder.name == 'pretrained_model' and (folder.parent/'workbench-checkpoint.json').is_file():
         return folder.parent
     return path
-
-
-def _selection_identity(path, generation, *, files=None):
-    """Read immutable selection evidence without importing a model or dataset backend."""
-    from .results import _document
-    from .data.io_primitives import file_sha256 as _hash
-
-    pin = {'generation': generation} if generation else {}
-    if path.is_file():  # Curation revision
-        pin['sha256'] = _hash(path)
-        if path.suffix == '.json' and (view := _document(path)).get('kind') == 'curated_native':
-            pin['dataset_id'] = view['view_id']
-    elif (path/'run.json').is_file():
-        # Appending segments preserves the original dataset and its metadata.
-        record = _document(path/'run.json')
-        pin.update(dataset_id=record['dataset_id'], sha256=_sha(_bytes(record['metadata'])))
-    elif (path/'meta/info.json').is_file():
-        manifest = path/'workbench.json'
-        if manifest.is_file():
-            dataset_id = _document(manifest).get('dataset_id')
-            if dataset_id:
-                pin['dataset_id'] = dataset_id
-        if files is None:
-            files = {p.relative_to(path).as_posix():_hash(p) for p in (path/'meta').rglob('*') if p.is_file()}
-            if manifest.is_file():
-                files['workbench.json'] = _hash(manifest)
-        pin['sha256'] = _sha(_bytes({k:v for k,v in files.items() if k.startswith('meta/') or k == 'workbench.json'}))
-    else:
-        checkpoint = path/'workbench-checkpoint.json'
-        if checkpoint.is_file():
-            pin['sha256'] = _hash(checkpoint)
-            if files is not None and any(files.get(name) != sha for name, sha in _document(checkpoint).get('files', {}).items()):
-                raise ValueError(f'저장된 체크포인트 파일의 SHA-256 불일치 · {path}')
-        else:
-            if files is None:
-                if not ((path/'config.json').is_file() or (path/'pretrained_model/config.json').is_file()):
-                    raise ValueError(f'Dataset 또는 정책 메타데이터가 없습니다 · {path}')
-                files = _artifact(path)['files']
-            pin['sha256'] = _sha(_bytes(files))
-    return pin
-
-
-def mixed_dataset_selection(path, *, expected=None, bound=None):
-    """Keep the temporary publication generation separate from the portable Recipe pin."""
-    from .results import SelectionRequired, verify_result_input
-    from .run import _path_identity
-
-    path = Path(path)
-    if bound is None:
-        bound = _selection_identity(path, verify_result_input(path))
-    current = dict(directory=list(_path_identity(path)), pin=bound)
-    if (not bound.get('dataset_id') or path.resolve() != path or
-            expected is not None and any(expected.get(k) != v for k, v in current.items())):
-        raise SelectionRequired(f'발행한 Dataset이 변경되었습니다. 학습 입력에서 다시 선택하세요 · {path}')
-    return current
-
-
-def _needs_selection(key, execution):
-    return key in ('append_dataset', 'resume_dataset') or (
-        key in ('checkpoint', 'policy', 'dataset') and execution.get('mode') in ('resume', 'execute', 'gripper_once'))
-
-
-def result_generation(doc, key, path, *, index=0, files=None):
-    """Apply identical path and generation checks in Prepare, the worker and append reservation."""
-    from .results import verify_result_input
-
-    expected = (doc.spec.input_identities or {}).get(key)
-    if expected and key == 'datasets':
-        expected = expected[index]
-    try:
-        generation = verify_result_input(path, require_selection=expected is None and _needs_selection(key, doc.spec.execution))
-        if expected is not None and _selection_identity(path, generation, files=files) != expected:
-            raise ValueError(f'원본이 교체됨 · 새 결과 사용 시 입력을 다시 선택하세요 · {path}')
-    except (ValueError, OSError, KeyError, TypeError, RuntimeError, AttributeError) as error:
-        field = 'output.directory' if key == 'append_dataset' else 'inputs.'+key
-        _fail(field, str(error), doc.path, code='INPUT_CHANGED')
-    # A deliberate selection can pin the artifact by ID and hash even when
-    # the reservation is gone. It must never recreate a missing owner.
-    return {'output_generation':generation} if generation or expected is not None else {}
-
-
-def bind_result_inputs(data, base, *, selected=None, reselect_append=None):
-    """Pin an explicit picker choice or fill unambiguous missing pins on save."""
-    from .results import SelectionRequired, verify_result_input
-
-    inputs = result_input_paths(data)
-    pins = {k:v for k,v in data.get('input_identities', {}).items() if k in inputs}
-    for key, value in inputs.items():
-        if (selected is None and data['stage'] == 'train' and key in TRAIN_MODEL_INPUT.values()
-                and key != TRAIN_MODEL_INPUT.get(data['execution'].get('mode'))):
-            continue  # Never inspect an inactive saved selection when saving the draft.
-        if selected is not None and key not in selected:
-            continue
-        if selected is None and key in pins and key != 'append_dataset':
-            continue
-        values = value if key == 'datasets' else [value]
-        if not values or not all(isinstance(v, str) and v and not v.startswith('hf://') and (base/v).exists() for v in values):
-            continue  # Incomplete drafts are allowed. Prepare enforces required files.
-        identities = []
-        for value in values:
-            path = (base/value).resolve()
-            if key in ('policy', 'checkpoint'):
-                path = _policy_root(path)
-            try:
-                generation = verify_result_input(path, require_selection=(
-                    selected is None and key not in pins and _needs_selection(key, data.get('execution', {}))))
-                identity = _selection_identity(path, generation)
-                if selected is None and key in pins and identity != pins[key]:
-                    raise SelectionRequired(f'이어쓰기 원본이 변경되었습니다. 다시 선택하세요 · {path}')
-            except SelectionRequired:
-                if key != 'append_dataset' or not reselect_append or not reselect_append(path):
-                    raise
-                identity = _selection_identity(path, verify_result_input(path))
-            identities.append(identity)
-        pins[key] = identities if key == 'datasets' else identities[0]
-    if pins:
-        data['input_identities'] = pins
-    else:
-        data.pop('input_identities', None)
 
 
 def _source_binding(project, revision, engine, resolved, configuration=None):
@@ -204,6 +85,7 @@ def resolve_recipe_inputs(doc, scene, catalog):
     stage_spec = STAGE_SPECS[spec.stage]
     resolved = {}
     documents = {}
+    catalogs = {}
     dataset = None
     if spec.stage == 'hub_download':
         revision = spec.inputs.get('revision', '')
@@ -229,14 +111,17 @@ def resolve_recipe_inputs(doc, scene, catalog):
             fields = {'device_profile','calibration_profile','camera_config'}
             if spec.stage == 'paired_session':
                 fields.add('robot_model')
-                if 'leader_calibration_profile' in config['inputs']:
+                if not spec.execution.get('observe_only') and 'leader_calibration_profile' in config['inputs']:
                     fields.update(('leader_device_profile','leader_calibration_profile'))
                 if spec.execution['device_source'] != config['execution']['device_source']:
                     _fail('execution.device_source','선택한 장치 구성의 실행 방식과 다릅니다.',doc.path)
             for key in fields:
                 if key not in config['inputs']:
                     _fail('inputs.'+key,'선택한 장치 구성에 필수 입력이 없습니다.',doc.path)
-                actual = (path.parent/config['inputs'][key]).resolve()
+                location = config['inputs'][key]
+                if key in ('calibration_profile','leader_calibration_profile') and 'calibration_set' in config:
+                    location = config['calibration_set']['path']
+                actual = (path.parent/location).resolve()
                 if key in expanded and _resolve(doc,expanded[key]) != actual:
                     _fail('inputs.'+key,'선택한 관절 보정본과 다릅니다. 이전 입력을 해제하세요.',doc.path)
                 expanded[key] = str(actual)
@@ -253,7 +138,7 @@ def resolve_recipe_inputs(doc, scene, catalog):
         if key in ('repo_id','revision'):
             resolved[key]=_freeze({'kind':'identifier','value':value});continue
         values=value if key=='datasets' else (value,);items=[]
-        for index, item in enumerate(values):
+        for item in values:
             pinned=None
             if item.startswith('hf://'):
                 pinned=catalog.get(key)
@@ -266,6 +151,9 @@ def resolve_recipe_inputs(doc, scene, catalog):
             # identity checks in load_scene, also used by the Studio catalog.
             if key != 'scene' and not path.exists():
                 _fail('inputs.'+key, f'필수 입력 경로 누락 · {path}', doc.path, code='INPUT_MISSING')
+            if key in ('dataset','datasets','resume_dataset','source_dataset','checkpoint','policy','artifact'):
+                from .results import verify_result_input
+                verify_result_input(path)
             if key == 'resume_dataset' and not (path / 'run.json').is_file():
                 _fail('inputs.resume_dataset', '이어갈 Native 원본 실행 폴더를 선택하세요.', doc.path,
                       code='RESUME_INCOMPATIBLE')
@@ -277,10 +165,9 @@ def resolve_recipe_inputs(doc, scene, catalog):
             if key in ('policy', 'checkpoint'):
                 path = _policy_root(path)
             if key=='scene':
-                actual = scene = load_scene(path, expected=scene.identity if scene is not None else None,
-                                            check_evidence=False, check_payloads=spec.stage in ('real_evaluation', 'paired_session'))
+                actual = scene = load_scene(path, expected=scene.identity if scene is not None else None)
                 identity=_plain(actual.identity);entry={'kind':'scene','path':str(path),'identity':identity}
-            elif key in ('dataset','datasets','resume_dataset','source_dataset') and ((path/'run.json').is_file() or (path.is_file() and path.suffix=='.json' and _json_input(path)[0].get('kind')=='curated_native')):
+            elif key in ('dataset','datasets','resume_dataset','source_dataset') and ((path/'run.json').is_file() or (path.is_file() and path.suffix=='.json')):
                 try:
                     data=load_catalog(path)
                 except ValueError as error:
@@ -290,6 +177,10 @@ def resolve_recipe_inputs(doc, scene, catalog):
                 if stage_spec.dataset_format == 'publication' and data.execution.get('stage') in ('simulation_evaluation', 'real_evaluation'):
                     _fail('inputs.'+key,'Evaluation recordings are review-only',doc.path,code='EVALUATION_DATASET')
                 if stage_spec.dataset_format == 'official':_fail('inputs.'+key,'explicit exact Native LeRobot materialization required; no episodes= selection fallback',doc.path,code='MATERIALIZATION_REQUIRED')
+                if key == 'datasets':
+                    catalogs.setdefault(key, []).append(data)
+                else:
+                    catalogs[key] = data
                 if key=='dataset':dataset=data
                 if key == 'resume_dataset':
                     if data.execution.get('expert_round'):
@@ -307,33 +198,40 @@ def resolve_recipe_inputs(doc, scene, catalog):
                         _fail('inputs.'+key,'Native recording required for replay; policy inputs require official LeRobot Metadata, with explicit conversion and no retired-format fallback',doc.path,code='INPUT_FORMAT_UNSUPPORTED')
                 if key == 'artifact' and spec.stage == 'hub_upload' and spec.execution['repo_type'] == 'dataset':
                     load_catalog(path)
-                # External transfer pins the bytes of every file, including shared video shards.
+                entry = _artifact(path)
+                if key == 'artifact' and spec.stage == 'hub_upload':
+                    from .learning.hub import approved_files
+                    entry['files'] = approved_files(path, spec.execution)
                 if key == 'dataset' and stage_spec.dataset_format == 'official' and (path/'meta/tasks.parquet').is_file():
-                    entry = _official_dataset(path)
-                else:
-                    entry = _artifact(path)
+                    try:
+                        catalogs[key] = load_catalog(path)
+                    except ValueError as error:
+                        if getattr(error, 'code', None) in ('DATA_MISSING', 'DATA_PARTIAL'):
+                            _fail('inputs.dataset', str(error), doc.path, code='INPUT_MISSING')
+                        raise
+                    entry.update(kind='lerobot_dataset',identity=_plain(catalogs[key].identity))
                 if path.is_file() and path.suffix=='.json':
-                    data,digest=_json_input(path)
-                    if entry['files'][path.name]!=digest:_fail('inputs.'+key,'changed during read',doc.path,code='INPUT_CHANGED')
+                    if key == 'engine_config':
+                        from scene_contract.package import execution_profile
+                        data = execution_profile(path, spec.engine, stage_spec.native_mode or 'physics')
+                    else:
+                        data = _json_input(path)
                     if key in ('device_profile','leader_device_profile'):
                         from scene_contract.calibration_set import device_spec
                         data = device_spec(path, data)
                     documents[key]=_freeze(data)
                 if key=='policy':
                     folder=policy_model_path(path);config_path=folder/'config.json'
-                    config,digest=_json_input(config_path)
-                    if entry['files'][config_path.relative_to(path).as_posix()]!=digest:_fail('inputs.policy','changed config',doc.path,code='INPUT_CHANGED')
+                    config = _json_input(config_path)
                     if (config.get('type') in ('simvla','smolvla') and spec.stage in ('simulation_evaluation','real_evaluation')
                             and not spec.execution.get('task_instruction')):
                         _fail('execution.task_instruction',('SimVLA' if config['type']=='simvla' else 'SmolVLA') + ' requires a task instruction',doc.path)
                     documents['policy_config']=_freeze(config)
                 if key=='dataset' and stage_spec.dataset_format == 'official' and (not path.is_dir() or not (path/'meta/info.json').is_file()):
                     _fail('inputs.dataset','official Dataset metadata required; legacy inputs need explicit conversion',doc.path)
-            if key in RESULT_INPUTS:
-                entry.update(result_generation(doc, key, path, index=index, files=entry.get('files')))
             if pinned is not None:entry.update(source_uri=item,revision=pinned['revision'],resolution='caller_pinned_snapshot')
             provided=catalog.get(key)
-            if provided is not None:
+            if provided is not None and pinned is None and 'identity' in entry:
                 identity=_plain(getattr(provided,'identity',provided.get('identity',provided) if isinstance(provided,Mapping) else provided))
                 if identity!=entry['identity']:_fail('inputs.'+key,'catalog identity differs from saved input',doc.path,code='INPUT_CHANGED')
             items.append(_freeze(entry))
@@ -342,48 +240,38 @@ def resolve_recipe_inputs(doc, scene, catalog):
         configuration, selected = _pin_devices(spec, resolved, documents, scene)
     except (ValueError, OSError, KeyError, TypeError) as exc:
         _fail('inputs.calibration_profile', str(exc), doc.path)
-    if stage_spec.sdk_calibration == 'motor' and (calibration:=documents.get('device_profile',{}).get('calibration_path')):
+    if stage_spec.sdk_calibration == 'motor' and not selected and (calibration:=documents.get('device_profile',{}).get('calibration_path')):
         path=Path(calibration)
         if not path.is_absolute():_fail('inputs.device_profile.calibration_path','explicit absolute SDK calibration path required',doc.path)
         resolved['motor_calibration']=_freeze(_artifact(path.resolve()))
     if (spec.stage in ('capture_session', 'paired_session') and spec.execution.get('device_source') == 'hardware'
             and 'leader_device_profile' in resolved):
-        installation = Path(resolved['device_profile']['path']).with_name('teleop-alignment.json')
-        if installation.is_file() and not installation.is_symlink():
-            resolved['teleop_alignment'] = _freeze(_artifact(installation))
-    if stage_spec.sdk_calibration == 'session':
+        from real2sim_builder.files import read
+        installation = read(configuration).get('teleop_alignment') if configuration else None
+        if installation:
+            resolved['teleop_alignment'] = _freeze(dict(installation,kind='file',configuration=str(configuration),
+                path=str(configuration.parent/installation['path'])))
+    if stage_spec.sdk_calibration == 'session' and not selected:
         for name in('device_profile','leader_device_profile'):
             if name not in documents:continue
             path=Path(documents[name]['calibration_path'])
             if not path.is_absolute():_fail('inputs.'+name,'explicit SDK calibration path required',doc.path)
             resolved[name+'_sdk_calibration']=_freeze(_artifact(path.resolve()))
     if spec.stage=='paired_session':
-        if selected and 'effective_calibration' in resolved:
-            _fail('inputs.effective_calibration','통합 보정본과 다른 보정을 중복 적용할 수 없습니다.',doc.path)
         standalone = configuration is None and spec.execution['device_source'] == 'memory'
-        if not standalone and 'effective_calibration' not in resolved:
-            _resolve_correction(doc, spec, scene, configuration, selected, resolved)
+        record = None if standalone else _resolve_correction(doc, spec, scene, configuration, selected, resolved)
         from real2sim_builder.project import Project
         project=Project(resolved['project']['root'],read_only=True)
-        rows=[r for r in project.info.get('execution_packages',[])if(project.root/r['path']/'scene.json').resolve()==scene.root/'scene.json']
+        rows = [row for row in project.existing_package_records(project.info.get('execution_packages'))
+                if (project.root/row['path']/'scene.json').resolve() == scene.root/'scene.json']
         if len(rows)!=1:_fail('inputs.scene','registered Scene Package required for Real/Sim',doc.path)
-        if any(rows[0].get(k)!=getattr(scene.identity,k)for k in('scene_id','revision','manifest_sha256')):_fail('inputs.scene','registered Scene Revision/Manifest identity differs',doc.path,code='SCENE_INTEGRITY_MISMATCH')
+        if any(rows[0].get(k)!=getattr(scene.identity,k)for k in('scene_id','revision')):_fail('inputs.scene','registered Scene ID or revision differs',doc.path,code='SCENE_INTEGRITY_MISMATCH')
         key='isaac'if spec.engine=='isaaclab'else spec.engine
         settings=rows[0].get('engine_profiles',{}).get(key,{}).get('pose')
         if not settings or not(project.root/settings).resolve().is_relative_to(project.root)or(project.root/settings).resolve()!=Path(resolved['engine_config']['path']):_fail('inputs.engine_config','registered Native Pose configuration required for Real/Sim',doc.path)
-        sync_mode = spec.execution.get('sync_mode')
-        if bool(sync_mode) != ('effective_calibration' in resolved) or (sync_mode and key!='mujoco'):
-            _fail('execution.sync_mode','Effective sync requires an explicit calibration input and Native MuJoCo Pose',doc.path)
-        if sync_mode and resolved['effective_calibration']['kind']!='file':
-            _fail('inputs.effective_calibration','One verified calibration JSON file is required',doc.path)
-        if 'device_effective_calibration' in resolved and (
-                sync_mode or resolved['device_effective_calibration']['kind'] != 'file'):
-            _fail('inputs.device_effective_calibration','One device profile file without a Scene-specific sync mode is required',doc.path)
-        if profile := resolved.get('device_effective_calibration'):
-            from .robot.effective_profile import device_side_projection, load_device_profile
+        if record is not None:
+            from .robot.effective_profile import device_side_projection
             try:
-                path = Path(profile['path'])
-                record = load_device_profile(path, expected_sha256=profile['files'][path.name])
                 grid = device_side_projection(record, documents['camera_config']['cameras']['side'])
                 if grid and grid['resolution'] != list(scene.scene['cameras']['side']['resolution']):
                     raise ValueError('Device Side calibration resolution differs from the Scene camera')
@@ -397,8 +285,7 @@ def resolve_recipe_inputs(doc, scene, catalog):
         if config is not None and(config.get('render_type','native')!='native'or config.get('simulation_mode',None if required_mode=='pose'else'physics')!=required_mode):
             _fail('inputs.engine_config','Native '+required_mode+' configuration required',doc.path)
     if scene is not None and 'scene' not in resolved:
-        scene=load_scene(scene.root/'scene.json', expected=scene.identity, check_evidence=False,
-                         check_payloads=spec.stage in ('real_evaluation', 'paired_session'))
+        scene=load_scene(scene.root/'scene.json', expected=scene.identity)
         resolved['scene']=_freeze({'kind':'scene','path':str(scene.root/'scene.json'),'identity':_plain(scene.identity)})
     if (spec.stage=='real_evaluation' and selected and scene is None
             and spec.execution.get('mode') in ('execute','gripper_once')):
@@ -406,12 +293,9 @@ def resolve_recipe_inputs(doc, scene, catalog):
     if ((spec.stage=='real_evaluation' and spec.execution.get('mode') in ('observe_only', 'execute')
          or selected and spec.execution.get('mode') in ('gripper_once','offline'))
             and scene is not None and 'calibration_profile' in resolved):
-        from .robot.calibration import load_profile
         from .robot.configuration import follower_command, follower_observation, follower_view
         try:
-            local=resolved['calibration_profile']
-            path=Path(local['path'])
-            profile=load_profile(path,expected_sha256=local['files'][path.name],role='follower')
+            profile=_plain(documents['calibration_profile'])
             device=documents['device_profile']
             if device.get('role')!='follower':
                 raise ValueError('Real Evaluation requires a Follower observation device')
@@ -429,57 +313,45 @@ def resolve_recipe_inputs(doc, scene, catalog):
     if scene is not None and (spec.stage=='source' and 'source_dataset' not in resolved
             or spec.stage=='real_evaluation' and spec.execution.get('mode') in ('observe_only','execute','offline','gripper_once')):
         _resolve_correction(doc, spec, scene, configuration, selected, resolved)
-    return spec, scene, dataset, resolved, documents
+    return spec, scene, dataset, resolved, documents, catalogs
 
 
 def _resolve_correction(doc, spec, scene, configuration, selected, resolved):
-    from scene_contract.calibration_set import read_set, reference
-    from .robot.effective_profile import pipeline_profile, load_device_profile
+    from .robot.effective_profile import pipeline_profile, load_device_profile, check_inverse_approval, correction_status
+    from .data.control_contract import correction_semantics
 
-    enabled = spec.execution.get('device_effective_enabled',True)
-    direct = 'calibration_configuration' in resolved
-    approved = None
+    enabled = spec.execution.get('device_effective_enabled', True)
+    live = spec.stage=='real_evaluation' and spec.execution.get('mode') in ('execute','gripper_once')
     try:
-        if choice := resolved.get('p2_configuration'):
-            path = Path(choice['path'])
-            if not selected or path.name != 'capture.yaml' or path.parents[2] != configuration.parents[2]:
-                raise ValueError('선택한 장치와 같은 작업공간의 승인된 Real/Sim 보정 캘리브레이션을 선택하세요.')
-            approved = selected if configuration == path else read_set(path)
-            if not approved or not approved['effective']:
-                raise ValueError('선택한 보정본에는 승인된 Real/Sim 보정 캘리브레이션이 없습니다.')
-            resolved['p2_set'] = _freeze({**_artifact(Path(approved['path'])), **reference(approved),
-                                          'configuration':str(path)})
         selection = pipeline_profile(scene, configuration=configuration,
-                      source=spec.stage=='source', selected=selected, explicit=direct, enabled=enabled, correction=approved)
+                                     source=spec.stage=='source', selected=selected, enabled=enabled)
         requested = resolved.pop('device_effective_calibration',None)
         if selection:
-            path, origin, expected = selection
-            entry = _artifact(path)
-            if entry['files'][path.name] != expected:
-                raise ValueError('오차 보정 파일이 변경되었습니다.')
-            profile = None
-            if spec.stage != 'paired_session':
-                from .data.control_contract import correction_semantics
-                profile = load_device_profile(path, expected_sha256=expected)
-                entry['transform_sha256'] = correction_semantics(profile)
-            if requested:
-                supplied = Path(requested['path'])
-                digest = requested['files'].get(supplied.name)
-                if digest != expected and (selected or load_device_profile(supplied, expected_sha256=digest)
-                                           != (profile or load_device_profile(path, expected_sha256=expected))):
-                    raise ValueError('명시한 Sim / Real 오차 보정과 Scene 보정본이 다릅니다. 승인된 파일을 다시 선택하세요.')
-            resolved['device_effective_calibration'] = _freeze({**entry,'source':origin})
+            path, origin = selection
+            if requested and Path(requested['path']).resolve() != path.resolve():
+                raise ValueError('선택한 Scene의 Real/Sim 정합 원본과 다릅니다.')
+            profile = load_device_profile(path)
+            resolved['device_effective_calibration'] = _freeze(dict(_artifact(path),source=origin,
+                                                        coefficients=correction_semantics(profile)))
         elif enabled and requested:
-            raise ValueError('선택한 Scene에 사용할 수 있는 Real/Sim 보정 캘리브레이션이 없습니다.')
-        live = spec.stage=='real_evaluation' and spec.execution.get('mode') in ('execute','gripper_once')
-        if live and selected:
-            if not selection or not (approved or selected)['effective']:
-                raise ValueError('실물 실행에는 승인된 보정본을 적용하세요.')
-            if profile.get('inverse_approved') is not True:
-                raise ValueError('영상 검토 전용 보정입니다. 실물 역변환 승인이 필요합니다.')
+            raise ValueError('선택한 Scene에 사용할 수 있는 Real/Sim 보정이 없습니다.')
+        if live:
+            if not selection or not selected:
+                raise ValueError('실물 역변환 승인에는 Follower와 정밀 정합 Scene이 필요합니다.')
+            resolved['calibration_set'] = _freeze(dict(resolved['calibration_set'],
+                inverse_approval=check_inverse_approval(configuration,scene,selected=selected)))
         if selected:
-            state = ('forward_inverse' if live else 'forward') if selection else ('disabled' if not enabled else 'unselected')
+            state = correction_status(selection,configuration=configuration,enabled=enabled,approved=live)
+            if selection and not live and spec.stage=='real_evaluation':
+                from real2sim_builder.files import read
+                if read(configuration).get('inverse_approval'):
+                    try:
+                        check_inverse_approval(configuration,scene,selected=selected)
+                        state = correction_status(selection,approved=True)
+                    except (ValueError,OSError,KeyError,TypeError) as exc:
+                        state = correction_status(selection,reason=str(exc))
             resolved['calibration_set'] = _freeze({**resolved['calibration_set'],'correction':state})
+        return profile if selection else None
     except (OSError,ValueError,KeyError,TypeError) as error:
         _fail('inputs.device_effective_calibration',str(error),doc.path)
 
@@ -523,49 +395,56 @@ def _pin_devices(spec, resolved, documents, scene):
     if len(configs)>1:
         raise ValueError('프로젝트와 Recipe 장치 구성이 다릅니다. Scene 버전과 장치를 다시 선택하세요.')
     config = next(iter(configs),None)
-    selected = read_set(config) if config else None
+    roles = {documents[k]['role'] for k in devices}
+    selected = read_set(config, roles=roles, cameras='camera_config' in resolved) if config else None
     if config and not direct and 'source_device_configuration' not in resolved:
         resolved['device_configuration'] = _freeze(_artifact(config))
     if direct and not selected:
         raise ValueError('선택한 장치 설정에 발행된 관절 보정본이 없습니다.')
+    from real2sim_builder.files import read
+    from scene_contract.so101 import joint_specs
+    inputs = read(config)['inputs'] if selected else {}
+    if spec.stage in ('capture_session','paired_session') and 'robot_model' in resolved:
+        specs = (selected['kinematics'] if selected and
+                 (config.parent/inputs['robot_model']).resolve()==Path(resolved['robot_model']['path'])
+                 else joint_specs(resolved['robot_model']['path']))
+        documents['robot_joints'] = _freeze(specs)
+    if selected and 'leader' in roles and 'leader_calibration_profile' in resolved and 'robot_model' not in resolved:
+        documents['robot_joints'] = _freeze(selected['kinematics'])
     if not selected:
         if any('calibration_set' in documents[key] for key in devices):
             raise ValueError('장치의 통합 보정본 연결이 사라졌습니다.')
         return config, None
 
+    from scene_contract.effective_calibration import mapping_coordinates
     for key in devices:
         device = documents[key]
         role = device['role']
-        row = selected['roles'].get(role)
-        if (not row or device.get('calibration_set',{}).get('sha256') != selected['sha256']
-                or device['sdk']['id'] != row['device']['id'] or device['usb_identity'] != row['device']['usb_identity']):
-            raise ValueError(f'{role} 장치와 선택된 보정본이 다릅니다. Scene의 장치 설정을 다시 연결하세요.')
+        row = selected['roles'][role]
+        if (device['sdk']['id'] != row['device']['id']
+                or _plain(device['usb_identity']) != row['device']['usb_identity']):
+            raise ValueError(f'{role} 장치와 선택된 보정본이 다릅니다.')
         profile_key = 'leader_calibration_profile' if role=='leader' and spec.stage!='precision_calibration' else 'calibration_profile'
         if profile_key in resolved:
-            entry = resolved[profile_key]
-            if entry['files'][Path(entry['path']).name] != row['profile_sha256']:
-                raise ValueError(f'{role} · 기존 YAML의 하드웨어 캘리브레이션과 선택한 보정본이 다릅니다.')
+            path = Path(resolved[profile_key]['path']).resolve()
+            expected = (config.parent/inputs[profile_key]).resolve()
+            if path not in (expected,Path(selected['path'])):
+                raise ValueError(f'{role} 하드웨어 캘리브레이션과 선택한 보정본이 다릅니다.')
+            documents[profile_key] = _freeze(row['profile'])
         elif spec.stage not in ('precision_calibration','scene_capture'):
             raise ValueError(f'{role} · 하드웨어 캘리브레이션을 선택하세요.')
-        sdk = Path(device['calibration_path'])
-        if _artifact(sdk)['files'][sdk.name] != row['sdk_sha256']:
-            raise ValueError(f'{role} · SDK 파일 지문이 보정본과 다릅니다.')
-    for name, expected in selected['input_sha256'].items():
-        if name in resolved and resolved[name]['files'][Path(resolved[name]['path']).name] != expected:
-            raise ValueError(f'{name} · 보정 때 사용한 파일과 다릅니다.')
-    roles = {documents[k]['role'] for k in devices}
-    if spec.stage == 'source' and 'follower' in selected['roles']:
-        roles.add('follower')
-    if direct and scene is not None and 'follower' in selected['roles'] and spec.stage in ('paired_session','source','real_evaluation'):
-        from types import SimpleNamespace
+    if ('robot_model' in resolved and (config.parent/inputs['robot_model']).resolve()!=Path(resolved['robot_model']['path'])
+            and (_plain(documents.get('robot_joints')) or joint_specs(resolved['robot_model']['path'])) != selected['kinematics']):
+        raise ValueError('선택한 하드웨어의 관절 모델이 다릅니다.')
+    if 'camera_config' in resolved and (config.parent/inputs['camera_config']).resolve()!=Path(resolved['camera_config']['path']):
+        from scene_contract.calibration_set import _camera_setup
+        if selected['cameras'] != _camera_setup(Path(resolved['camera_config']['path'])):
+            raise ValueError('보정한 카메라 설정이 다릅니다.')
+    if direct and scene is not None and 'follower' in roles and spec.stage=='paired_session':
         from .robot.scene_render import verify_pose_mapping
-        from .robot.p2_video import _check_rig
         from scene_contract.so101 import PrecisionMapper
-        if spec.stage != 'real_evaluation':
-            verify_pose_mapping(scene, PrecisionMapper(selected['roles']['follower']['profile']).metadata())
-        if 'camera_config' in resolved:
-            _check_rig(SimpleNamespace(package=scene), {'camera_config':resolved['camera_config']['path']})
+        verify_pose_mapping(scene, PrecisionMapper(selected['roles']['follower']['profile']).metadata())
     resolved['calibration_set'] = _freeze({**_artifact(Path(selected['path'])), **reference(selected),
         'configuration':str(config), 'selection':'explicit' if direct else 'bound',
-        'roles':{role:{k:selected['roles'][role][k] for k in ('profile_sha256','sdk_sha256')} for role in roles}})
+        'roles':{role:mapping_coordinates(selected['roles'][role]['profile']) for role in roles}})
     return config, selected

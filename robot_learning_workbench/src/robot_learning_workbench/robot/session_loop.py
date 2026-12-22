@@ -30,7 +30,7 @@ def start_control(session, command):
     request = command['payload']
     action = control.requested_action(request)
     if action == 'move':
-        if session.capture_queue.jobs:
+        if (queue := getattr(session,'capture_queue', None)) and queue.jobs:
             raise ValueError('기존 캡처 저장 완료 후 이동을 요청하세요')
         if hasattr(session, 'recorder'):
             session.record_control()
@@ -56,9 +56,10 @@ def control_progress(session, progress):
     offer = getattr(control, 'offer', None)
     if session.control and session.control.stop_unconfirmed:
         offer = dict(action='blocked', reason='정지 미확인 · 재시작 금지')
-    elif (offer or {}).get('action') == 'move' and session.capture_queue.jobs:
+    elif (offer or {}).get('action') == 'move' and (queue := getattr(session,'capture_queue', None)) and queue.jobs:
         offer = dict(action='blocked', reason='기존 캡처 저장 완료 후 이동을 요청하세요.')
-    progress = {**session.capture_queue.progress(), **progress}
+    if queue := getattr(session,'capture_queue', None):
+        progress = {**queue.progress(), **progress}
     attempt = getattr(session.control, 'last_attempt', None) or {}
     progress['teleop_notice'] = ''
     if active and 'target_payload_rad' in attempt and not attempt.get('alignment'):

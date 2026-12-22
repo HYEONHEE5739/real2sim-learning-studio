@@ -19,16 +19,18 @@
 
 ## 어디를 열어야 할까?
 
-| 찾을 자료 | 폴더 또는 파일 | 내용 |
-| --- | --- | --- |
-| 장치 | `devices/<이름>/capture.yaml` | Leader, Follower와 카메라 연결 설정 |
-| 하드웨어 보정 | `calibration/<세트>/<버전>/calibration.json` | 6축 영점과 범위. SDK와 측정 파일은 함께 보관한다. |
-| Scene | `scenes/<이름>/project.yaml` | 장치와 제작 정보. 처음에는 `input/`과 `working/`만 만든다. |
-| 렌더링과 학습에 쓸 Scene | `scenes/<이름>/exports/<버전>/scene.json` | 엔진 자산과 보정이 있는 경우 `real_sim_calibration.json`을 같은 버전에서 찾는다. |
-| Real / Sim 영상 | `recordings/<날짜-시각-밀리초>/` | 녹화 한 번에 폴더 하나. 정합 전후 비교는 같은 위치의 `refinement.html`을 연다. |
-| 시연과 데이터 생성 | `source/<이름>/`, `annotation/<이름>/`, `datagen/<이름>/` | 단계별 결과. Native 데이터의 `segments/`는 저장 단위다. |
-| 데이터 선별 | `curation/source-demo/clean_r001.json` | `source/demo`에서 선별한 예시. 나눠 저장할 때만 `clean_r001/`에 `train.json`과 `val.json`을 함께 둔다. |
-| 학습과 평가 | `dataset/`, `policy/`, `evaluation/` | 학습 데이터, 모델, 평가 결과. LeRobot과 엔진이 요구하는 내부 경로는 유지한다. |
+| 폴더 | 계속 쓸 때 보존할 파일 | 직접 읽는 기능 | 정리할 수 있는 항목 |
+| --- | --- | --- | --- |
+| `devices/<이름>/` | `capture.yaml`에 연결 설정과 선택한 하드웨어 보정 경로를 둔다. 승인한 경우 `inverse_approval`이 포함된다. | 장치 선택, Real / Sim, 실물 평가 | 역변환 승인 취소는 Real Evaluation 화면에서 한다. |
+| `calibration/<세트>/<버전>/` | `calibration.json`의 역할별 6축 측정값과 참조한 장치 자료 | 하드웨어 확인, 관측, 구동 | 원본을 보존한다. 통신용 SDK 값은 연결할 때 선택한 원본에서 얻는다. |
+| `scenes/<이름>/` | `project.yaml`, `input/evidence.yaml`, `working/state.json`과 보관 중인 사진·실측·자산 | Scene Prepare, 제작 재개 | 재개할 작업의 `working/`과 원본은 보존한다. |
+| `scenes/<이름>/exports/<버전>/` | `scene.json`, `manifest.json`, `calibration.json`, `execution_profiles.json`과 참조 파일. 정합본에는 `real_sim_calibration.json`도 있다. | Scene 선택, Real / Sim, 엔진 실행 | 사용하는 버전 내부의 파일을 따로 지우지 않는다. |
+| `recordings/<날짜-시각-밀리초>/` | 영상 4개와 `session-report.json` | Real / Sim 검토·재분석 | 분석 종료 후 미리보기는 회수된다. 필요 없는 `refinement.html`은 다시 분석할 때 갱신된다. |
+| `source/<이름>/`, `annotation/<이름>/`, `datagen/<이름>/` | `run.json`, `collection.sqlite3`, `.writer.lock`과 `segments/<번호-이름>/`의 `data.hdf5`, `segment.json.gz` | Native 읽기, 분할, 선별, 이어쓰기 | 실행 이력과 관리 기능이 더 필요 없을 때만 `execution.log`를 정리한다. |
+| `curation/source-demo/` | `clean_r001.json` 또는 분할한 `clean_r001/train.json`과 `val.json`, 참조한 원본 구간 | 선별 편집, LeRobot 변환 | 더 이상 참조하지 않는 선별본은 원본과 별도로 관리한다. |
+| `dataset/<이름>/` | LeRobot의 `meta/`, `data/`, 영상 및 Studio 발행 시의 `workbench.json` | 학습, 검증, 혼합 | 사용하는 회차에 연결된 영상과 메타데이터를 유지한다. |
+| `policy/<이름>/checkpoints/<단계>/` | `workbench-checkpoint.json`, `pretrained_model/`의 설정·가중치·처리기. 같은 학습을 재개할 때는 `training_state/`도 필요하다. | 정책 추론, 실물·시뮬레이션 평가, 학습 재개 | 결과 정리 전에 평가와 재개에 선택한 체크포인트를 확인한다. |
+| `evaluation/<이름>/` | 평가 방식에 따른 시도 기록, `experiment_manifest.json`과 요약 | 평가 결과, 실패 분석, 실행 비교 | 이력을 비교하려면 실험 기록과 관련 요약까지 보존한다. |
 
 새 프로젝트는 `project.yaml`, `input/evidence.yaml`, `working/state.json` 세 파일로 시작한다. 작업 상태와 프로젝트 식별자는 `working/state.json`에 함께 저장한다. 이 파일의 `project_id`가 없거나 `project.yaml`의 `id`와 다르면 읽기 전용으로 열린다. 기존 폴더를 직접 수정하지 말고 새 프로젝트를 만들어 저장한 장치 구성을 선택한다.
 
@@ -50,7 +52,7 @@ Studio에서 Source Demo를 한 번 시작해 시연 10개를 저장하면 실�
 | 시점 | 기록과 용도 |
 | --- | --- |
 | 실행 중 | 결과 옆의 숨김 폴더 `.workbench-runs/`에서 진행률, 미리보기, 중지 명령과 처리 여부를 관리한다. 이름을 동시에 쓰지 않게 잠근다. |
-| Studio에서 시작한 작업의 완료·취소와 프로세스 종료 확인 | 화면이 마지막 이벤트를 받은 뒤 결과 안에 `execution.log` 하나를 쓴다. 설정 원문, 실행 ID, 상태, 요약과 짧은 로그가 들어 있다. 기본 실행 경로의 해당 작업 임시 파일과 빈 관리 폴더를 정리한다. |
+| Studio에서 시작한 작업의 완료·취소와 프로세스 종료 확인 | 화면이 마지막 이벤트를 받은 뒤 결과 안에 `execution.log` 하나를 쓴다. 시작 시 확정한 설정값, 실행 ID, 상태, 요약과 짧은 로그가 들어 있다. YAML의 주석과 편집 이력은 포함하지 않는다. 기본 실행 경로의 해당 작업 임시 파일과 빈 관리 폴더를 정리한다. |
 | 저장한 결과가 없는 정상 종료 | 실행 요약 때문에 빈 결과 폴더를 만들지 않는다. |
 | 실행 실패·종료 미확인·낯선 파일 발견 | 해당 실행의 복구·진단 자료를 유지한다. 별도 CLI로 시작한 작업이나 과거 폴더를 일괄 청소하지 않는다. |
 
@@ -58,8 +60,14 @@ Studio에서 Source Demo를 한 번 시작해 시연 10개를 저장하면 실�
 
 `execution.log`는 로컬용이다. 기록된 설정에 개인 경로가 포함될 수 있다. Studio의 데이터·모델 Hub 업로드에서 루트 요약을 제외한다. 정상적으로 이어쓴 결과에서는 마지막 실행의 요약이 이전 요약을 대체한다. 매번 실행한 이벤트 전체를 종료 후 다시 재생할 수는 없다.
 
-Native 데이터 안의 `run.json`과 `collection.sqlite3`는 데이터 구성과 시도 내역을 읽을 때 필요하다. 회차별 배열과 메타데이터는 `segments/<번호-이름>/data.hdf5`와 `segment.json.gz`에 있다. 작업 중 명령을 주고받는 `control.sqlite3`와 용도가 다르다. 자동 연결용 임시 YAML은 종료 시점에 저장한 사본과 내용이 동일할 때만 정리한다. 사용자 작성 YAML은 건드리지 않는다.
+실행 중 `.workbench-runs/<실행 ID>/control.sqlite3`는 명령과 처리 여부를 보관한다. `.workbench-runs/requests/`는 요청의 중복 실행을 막고, 같은 출력 위치의 사용 권한은 프로세스 잠금과 `.workbench-output-<키>.json`에서 확인한다. 이 파일들을 지워도 실행 중인 프로세스를 안전하게 중지할 수 없다. 완료 후 Studio는 자동 생성한 연결용 YAML도 원본과 같은 파일이고 편집되지 않았을 때만 정리한다. 사용자 작성 YAML은 그대로 둔다.
+
+## 복사·이동과 이름 재사용
+
+- `source/demo/` 전체를 다른 디스크에 복사하면 새 Annotation에서 복사본을 직접 선택할 수 있다. 시각이 달라져도 현재 원본의 구조와 필요한 회차를 읽는다. 상위 폴더의 과거 로그는 사용하지 않는다. 선별 JSON만 복사하면 원본 영상까지 복사되지는 않는다.
+- 실행 요약이 함께 복사되어도 이전 창의 이어쓰기나 삭제 권한은 승계되지 않는다. 이동한 입력의 새 경로를 선택하고, 결과는 비어 있는 새 이름에 저장한다.
+- Studio의 휴지통은 `.workbench-trash/<실행 ID>/result/`에 결과를 옮기고 `receipt.json`에 이동 정보를 남긴다. 그 사이 `source/demo/`가 새 결과로 채워졌다면 이전 결과를 복원할 때 다른 이름을 쓴다. 새 결과를 덮어쓰지 않는다.
 
 ## 파일 지문은 언제 확인하나?
 
-새 이름을 쓸 수 있는지는 과거 지문에 의존하지 않는다. 장치 측정 원본과 선택한 모델, 데이터의 출처, 전송을 승인한 이미지처럼 잘못된 자료로 작업하면 문제가 생기는 지점에서는 내용을 확인한다. 코드 버전이 바뀌어도 측정값을 다시 만들 필요는 없다. [실행 전 파일 검사](local-runtime-validation.md)와 [Scene 제작 순서](builder-scene-guide.md)를 참고한다.
+일반 실행은 현재 선택한 파일과 실행에 필요한 수치·형식을 확인한다. 외부 전송을 승인한 파일과 실물 변환 검증 근거, 실행 요청 전달은 해당 내용이 바뀌면 중단한다. [실행 전 파일 검사](local-runtime-validation.md)와 [Scene 제작 순서](builder-scene-guide.md)를 참고한다.

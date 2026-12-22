@@ -4,7 +4,7 @@ import copy
 from real2sim_builder.candidate import exclusive
 from real2sim_builder.scene import identifier, validate, value
 import numpy as np
-from real2sim_builder.files import read, sha, write
+from real2sim_builder.files import read, write
 
 
 def measured_geometry(scene, measurements):

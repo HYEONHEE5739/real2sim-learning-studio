@@ -5,7 +5,7 @@ from tempfile import gettempdir
 import uuid
 from PyQt6.QtCore import Qt,QTimer,QElapsedTimer,pyqtSignal
 from PyQt6.QtGui import QPixmap,QColor
-from PyQt6.QtWidgets import QMessageBox,QWidget,QVBoxLayout,QHBoxLayout,QPushButton,QLabel,QFileDialog,QTableWidget,QTableWidgetItem,QAbstractItemView,QSpinBox,QComboBox,QScrollArea,QSplitter,QGridLayout,QListWidget,QListWidgetItem,QTabWidget,QDoubleSpinBox,QInputDialog,QHeaderView,QDialog,QPlainTextEdit,QLineEdit,QFormLayout,QDialogButtonBox
+from PyQt6.QtWidgets import QMessageBox,QWidget,QVBoxLayout,QHBoxLayout,QPushButton,QLabel,QFileDialog,QTableWidget,QTableWidgetItem,QAbstractItemView,QSpinBox,QComboBox,QScrollArea,QSplitter,QGridLayout,QListWidget,QListWidgetItem,QTabWidget,QDoubleSpinBox,QInputDialog,QHeaderView,QDialog,QPlainTextEdit,QLineEdit,QFormLayout,QDialogButtonBox,QCheckBox
 from .view import ppm_image
 from .jobs import BackendJob
 from .dataset_picker import DatasetPicker, EVAL_LABELS
@@ -190,7 +190,6 @@ class CurationPage(QWidget):
         self.reader=ReviewClient(python,self.workspace,self.preview_directory,self);self.reader.opened.connect(self.review_opened);self.reader.frame.connect(self.review_finished);self.reader.error.connect(self.review_error)
         self.play_timer=QTimer(self);self.play_timer.setInterval(16);self.play_timer.timeout.connect(self.advance)
         self.source_files = ()
-        self.source_identity = None
         self.source_watch=QTimer(self);self.source_watch.setInterval(750)
         self.source_watch.timeout.connect(self.check_source)
 
@@ -273,6 +272,8 @@ class CurationPage(QWidget):
             else:
                 item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
                 item.setCheckState(Qt.CheckState.Unchecked)
+        deep = QCheckBox('영상 전체 프레임을 원본과 정밀 대조')
+        layout.addWidget(deep)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
@@ -286,7 +287,8 @@ class CurationPage(QWidget):
             return
         output, _ = QFileDialog.getSaveFileName(self, '새 LeRobot Dataset 폴더 이름', str(self.workspace / 'dataset'))
         if output:
-            self.perform('export_real_eval', source=self.original_source, output=output, episode_ids=selected,
+            self.perform('export_real_eval', workspace=str(self.workspace), source=self.original_source,
+                         output=output, episode_ids=selected, deep=deep.isChecked(),
                          expected_identity=result['identity'], expected_label_version=result['label_version'])
 
     def edit_manual_label(self):
@@ -333,7 +335,7 @@ class CurationPage(QWidget):
                 self.state.setText('실측 좌표를 X, Y 형식으로 입력하세요.')
                 return
             initial = dict(object_id=object_id.text().strip(), frame=frame.text().strip(), xy_m=coordinates,
-                           scene_manifest_sha256=self.eval_scene_sha, source='operator_measured')
+                           scene_identity=self.eval_scene_identity, source='operator_measured')
         self.perform('manual_eval_label', run=source, workspace=str(self.workspace), episode_id=row['episode_id'],
                      outcome=verdict, note=note.toPlainText(), initial_position=initial,
                      expected_identity=identity, expected_version=version)
@@ -425,7 +427,7 @@ class CurationPage(QWidget):
                 destination += '.yaml'
             self.target_request = dict(workspace=str(self.workspace), source=self.source,
                 expected_identity=grid['dataset_identity'], expected_label_version=grid['label_version'],
-                expected_starts_sha256=grid['starts_sha256'], template=template, destination=destination,
+                expected_starts=grid['rows'], template=template, destination=destination,
                 task_modules=self.task_modules, object_id=grid['object_id'], frame=grid['frame'],
                 bounds_m=grid['bounds_m'], bins=len(grid['cells']),
                 regions=[dict(cell=cell, radius_m=self.eval_radius.value()) for cell in self.selected_failures()])
@@ -498,12 +500,12 @@ class CurationPage(QWidget):
     def open_target_draft(self):
         if self.busy or not self.open_draft.isEnabled() or not self.target_plan:
             return
-        from hashlib import sha256
+        import yaml
         row = self.target_plan['regions'][self.drafts.currentRow()]
         try:
-            if sha256(Path(row['path']).read_bytes()).hexdigest() != row['recipe_sha256']:
+            if yaml.safe_load(Path(row['path']).read_text()) != row['recipe']:
                 raise ValueError('저장 후 초안이 변경되었습니다. 파일을 확인하세요.')
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, yaml.YAMLError) as exc:
             self.state.setText(str(exc))
             return
         self.datagen_requested.emit(row['path'])
@@ -644,16 +646,8 @@ class CurationPage(QWidget):
     def closeEvent(self,event):
         self.close_review();super().closeEvent(event)
 
-    @staticmethod
-    def file_identity(path):
-        try:
-            stat = Path(path).stat()
-        except OSError:
-            return None
-        return stat.st_dev, stat.st_ino
-
     def check_source(self):
-        if self.source and self.file_identity(self.source) != self.source_identity:
+        if self.source and not Path(self.source).exists():
             self.datasets.clear_selection()
             self.load_source('', notice='선택한 Dataset 또는 Revision이 삭제되었습니다.')
         elif self.source and self.original_source and (
@@ -746,7 +740,6 @@ class CurationPage(QWidget):
         self.show_evaluation_summary(None)
         self.eval_identity = None
         self.source_files = ()
-        self.source_identity = None
         for button in self.buttons.values():button.setEnabled(False)
         self.split_provenance = None
         self.quality_button.setEnabled(False)
@@ -759,7 +752,6 @@ class CurationPage(QWidget):
         for label in self.images.values():label.clear();label.setText('영상 없음')
         if not path:
             self.state.setText(notice or '선택할 Dataset이 없습니다.');self.episode_title.setText('Episode 없음');self.task_label.setText('작업 설명 · Dataset 없음');return
-        self.source_identity = self.file_identity(path)
         self.perform('curation_editor',workspace=str(self.workspace),path=path)
     def edited(self,item=None):
         if self.loading:return
@@ -802,8 +794,7 @@ class CurationPage(QWidget):
             self.stop_playback();self.state.setText(response.get('error',{}).get('message','오류'));return
         result=response['result'];self.state.setText('완료')
         if self.operation=='curation_editor':
-            identity = self.file_identity(result['path'])
-            if identity is None or identity != self.source_identity:
+            if not Path(result['path']).exists():
                 self.datasets.clear_selection()
                 self.load_source('', notice='선택한 Dataset 또는 Revision이 삭제되었습니다.')
                 return
@@ -834,7 +825,7 @@ class CurationPage(QWidget):
             self.rows=result['inspection']['episodes'];self.overview.set_rows(self.rows,result.get('task_objects',()));self.loading=True;self.table.setRowCount(len(self.rows))
             self.eval_identity = inspection.get('scope', {}).get('identity')
             self.manual_label_version = inspection.get('manual_label_version', 0)
-            self.eval_scene_sha = (inspection.get('evaluation') or {}).get('scene_manifest_sha256')
+            self.eval_scene_identity = (inspection.get('evaluation') or {}).get('scene_identity')
             self.show_evaluation_summary(inspection.get('evaluation'))
             try:
                 for i,row in enumerate(self.rows):
@@ -943,7 +934,7 @@ class CurationPage(QWidget):
     def export(self):
         if not self.stable():return
         parent=QFileDialog.getExistingDirectory(self,'새 Export 출력 상위 폴더',str(self.workspace/'dataset'))
-        if parent:self.perform('materialize',source=self.source,output=str(Path(parent)/numbered_path(parent,'lerobot').name))
+        if parent:self.perform('materialize',workspace=str(self.workspace),source=self.source,output=str(Path(parent)/numbered_path(parent,'lerobot').name))
     def open_mix(self, path=None):
         from .dataset_merge import DatasetMixDialog
         if self.mix_dialog is None:
@@ -964,7 +955,7 @@ class CurationPage(QWidget):
         finally:
             dialog.deleteLater()
         parent=QFileDialog.getExistingDirectory(self,'새 Dataset Merge 출력 상위 폴더',str(self.workspace/'dataset'))
-        if parent:self.perform('merge',sources=sources,output=str(Path(parent)/numbered_path(parent,'merged').name))
+        if parent:self.perform('merge',workspace=str(self.workspace),sources=sources,output=str(Path(parent)/numbered_path(parent,'merged').name))
 
 
 class _ResultDialog(QDialog):

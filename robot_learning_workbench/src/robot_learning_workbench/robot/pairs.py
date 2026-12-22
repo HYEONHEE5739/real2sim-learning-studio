@@ -3,7 +3,7 @@ from pathlib import Path
 import os
 import numpy as np
 from PIL import Image
-from ..data.native import atomic_json,file_sha256,digest
+from ..data.io_primitives import atomic_json,file_sha256
 
 
 def write_pair(root,manifest,pending,rendered,*,diagnostics=True):
@@ -23,7 +23,7 @@ def write_pair(root,manifest,pending,rendered,*,diagnostics=True):
     if manifest.get('pair_scene_identity') is not None and manifest['pair_scene_identity'] != rendered['scene_identity']:
         raise ValueError('Rendered Scene differs from requested Scene')
     derived = {}
-    context={'workspace_id':manifest['project_id'],'content_sha256':rendered['scene_identity']['manifest_sha256'],'builder':{'manifest_sha256':digest(rendered['scene_identity'])}}
+    context = {'workspace_id':manifest['project_id'], 'scene':rendered['scene_identity']}
     metrics={};sim_files={};rectified_real={}
     for image in metadata['images']:
         name=image['camera'];transport=rendered.get('files',{}).get(name)
@@ -42,7 +42,6 @@ def write_pair(root,manifest,pending,rendered,*,diagnostics=True):
             derived[rectified_real[name]] = file_sha256(output)
         sim='sim_'+name+'.png'
         if transport is not None:
-            if file_sha256(transport['path'])!=transport['sha256']:raise ValueError('Rendered transport bytes changed')
             (shot/sim).unlink(missing_ok=True)
             os.link(transport['path'],shot/sim)
         else:
@@ -75,8 +74,11 @@ def render_comparisons(root,destination):
     if destination.is_relative_to(root):raise ValueError('Derived comparisons must stay outside the immutable original Capture')
     from real2sim_builder.capture import snapshot_metadata
     metadata=snapshot_metadata(root)
-    if file_sha256(root/'pair.json')!=metadata['files']['pair.json']:raise ValueError('Source Pair hash changed')
-    pair=read(root/'pair.json');prepared=[];sources={}
+    # snapshot_metadata verifies the attached pair and derived images once.
+    attached = (root/'pair-manifest.json').is_file()
+    if not attached and file_sha256(root/'pair.json') != metadata['files']['pair.json']:
+        raise ValueError('Source Pair hash changed')
+    pair=read(root/'pair.json');prepared=[]
     for camera,sim in pair['sim_images'].items():
         original=pair.get('rectified_real_images', {}).get(camera)
         if original is None:
@@ -84,8 +86,10 @@ def render_comparisons(root,destination):
         paths=[]
         for relative in(original,sim):
             path=local_path(root,relative)
-            if file_sha256(path)!=metadata['files'][relative]:raise ValueError('Original comparison image hash changed')
-            sources[relative]=metadata['files'][relative];paths.append(path)
+            raw = any(row['path']==relative for row in metadata['images'])
+            if (raw or not attached) and file_sha256(path)!=metadata['files'][relative]:
+                raise ValueError('Original comparison image hash changed')
+            paths.append(path)
         prepared.append((camera,paths))
     # Validate every source before writing any derivative.
     outputs=[]
@@ -95,6 +99,4 @@ def render_comparisons(root,destination):
         if any(not np.isclose(metrics[k],pair['comparison'][camera][k],rtol=0,atol=1e-12)for k in metrics):
             raise ValueError('Saved comparison metrics differ from immutable source')
         outputs.extend(str(destination/camera/(kind+'.png'))for kind in('side_by_side','overlay','diff'))
-    atomic_json(destination/'source.json',{'pair_sha256':metadata['files']['pair.json'],'images':sources,
-        'scene_identity':pair.get('scene_identity'),'measured_q_rad':pair.get('measured_q_rad'),'sim_cameras':pair.get('sim_cameras')})
     return outputs

@@ -2,9 +2,8 @@
 from ...attempt_progress import attach_progress, attempt_result_summary
 from pathlib import Path
 from ..common import annotation_execution_contract, finish_annotation, load_recorded_episode
-import time
 import numpy as np
-from .source import record_frame,settings_for,model_identity
+from .source import record_frame,settings_for
 from .state import initial_state,restore_episode,read_sample,validate_initial,_matrix
 from .mdp import apply_joint_targets,validate_targets
 from robot_learning_workbench.data.recording import add_initial
@@ -13,7 +12,7 @@ from robot_learning_workbench.data.publication import publish_annotation
 from robot_learning_workbench.tasks.evaluation import trackers_for
 from ...tasks.evaluation import accept_annotation as accept_annotation
 from robot_learning_workbench.data.recording import recorded_initial, validate_recording, validate_source_ranges
-from ...data.native import native_api,load_catalog,NativeRun
+from ...data.native import native_api,NativeRun
 from ...data.video import AsyncVideoWriter
 from ...data.recording import record_metrics
 
@@ -142,19 +141,15 @@ def run(plan,*,events,commands):
     import tempfile
     from isaaclab.envs import ManagerBasedEnv
     from .env_cfg import build_env_cfg
-    from ...recipe import verify_prepared_inputs,_plain
+    from ...recipe import _plain
     from ...run import StageResult
-    verify_prepared_inputs(plan);catalog=load_catalog(plan.resolved_inputs['dataset']['path'])
+    from ..common import input_catalog
+    catalog=input_catalog(plan)
     from ...data.recording import replay_settings
     validate_source(catalog);settings=settings_for(plan,replay_settings(plan,catalog))
-    if catalog.execution.get('engine')=='isaac'and catalog.execution.get('model_sha256')!=model_identity(plan.scene,settings):raise ValueError('Source Isaac physical model differs from replay configuration')
     from .env_cfg import execution_inputs
-    from ...data.native import file_sha256
-    urdf_sha=file_sha256(execution_inputs(plan.scene,settings)['robot_urdf'])
-    if catalog.execution.get('urdf_sha256',urdf_sha)!=urdf_sha:raise ValueError('Source robot model coordinates differ from replay URDF')
     execution=annotation_execution_contract(
-        plan, catalog, engine='isaac', model_sha256=model_identity(plan.scene,settings),
-        urdf_sha256=urdf_sha, model_config=settings,
+        plan, catalog, engine='isaac', robot_model=execution_inputs(plan.scene,settings)['robot_urdf'], model_config=settings,
     )
     env=None;saved=0;cancelled=False;reports=[]
     plan.output_path.parent.mkdir(parents=True,exist_ok=True)

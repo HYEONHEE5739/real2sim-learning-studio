@@ -92,7 +92,10 @@ class RealSimPage(QWidget):
         box.addLayout(choices)
         self.calibration = QComboBox()
         self.p2_selection = QComboBox()
-        for label,combo in [('하드웨어 캘리브레이션',self.calibration),('Real/Sim 보정 캘리브레이션',self.p2_selection)]:
+        self.input_mode = QComboBox()
+        self.input_mode.addItem('Teleop', False)
+        self.input_mode.addItem('Follower 관측 전용', True)
+        for label,combo in [('하드웨어 캘리브레이션',self.calibration),('Real/Sim 보정 캘리브레이션',self.p2_selection),('연결',self.input_mode)]:
             choices.addWidget(QLabel(label))
             choices.addWidget(combo,1)
             combo.currentIndexChanged.connect(self.load_selected)
@@ -170,8 +173,8 @@ class RealSimPage(QWidget):
             box.addItem(default,None)
             if box is self.p2_selection:
                 box.addItem('끄기 · 오차 보정 전 수집',False)
-            for option in options:
-                if box is self.calibration or option['p2']:
+            else:
+                for option in options:
                     box.addItem(option['label'],option['path'])
             if previous is not None:
                 index = box.findData(previous)
@@ -182,7 +185,7 @@ class RealSimPage(QWidget):
             box.blockSignals(False)
 
     def selection(self,row):
-        return row['scene'],self.engine.currentData(),self.calibration.currentData(),self.p2_selection.currentData()
+        return row['scene'],self.engine.currentData(),self.calibration.currentData(),self.p2_selection.currentData(),self.input_mode.currentData()
 
     def record_click(self):
         recording = self.last_progress.get('p2', {}).get('status') == 'recording'
@@ -274,8 +277,7 @@ class RealSimPage(QWidget):
             try:
                 options = review_recording(self, review)
                 if options is not None and not getattr(self.window(),'closing',False):
-                    keys = ('attempt','sheet_sha256','report_sha256')
-                    self.refine_job('session_refine_scene', **options, **{k:review[k] for k in keys})
+                    self.refine_job('session_refine_scene', **options, sheet_sha256=review['sheet_sha256'])
                     return
             except (ValueError, RuntimeError, OSError, KeyError, TypeError) as error:
                 self.show_error(str(error))
@@ -343,7 +345,7 @@ class RealSimPage(QWidget):
             self.catalog_timer.start();self.refresh_scenes()
     def buttons(self):
         idle=not self.refining and not self.active() and self.job.process.state()==QProcess.ProcessState.NotRunning
-        self.calibration.setEnabled(idle);self.p2_selection.setEnabled(idle)
+        self.calibration.setEnabled(idle);self.p2_selection.setEnabled(idle);self.input_mode.setEnabled(idle)
         self.scene_combo.setEnabled(idle);self.engine.setEnabled(idle)
         self.client.teleop_button(self.connect_button, self.last_progress, self.client.running,
                                   idle and self.template is not None, 'Real/Sim 연결 · Teleop')
@@ -410,7 +412,7 @@ class RealSimPage(QWidget):
                 return
             self.pending_setup_stamp=stamp
             self.job.start('session_real_setup',workspace=str(self.workspace),project=row['project'],scene=row['scene'],engine=self.engine.currentData(),
-                           calibration_configuration=selection[2],p2_configuration=selection[3] or None,enabled=selection[3] is not False)
+                           calibration_configuration=selection[2],observe_only=selection[4],enabled=selection[3] is not False)
     def loaded(self,response):
         if getattr(self.window(),'closing',False):return
         if self.refining:
@@ -439,7 +441,7 @@ class RealSimPage(QWidget):
                     self.p2_selection.setCurrentIndex(0)
                     self.p2_selection.blockSignals(False)
             elif previous:
-                keys = ('scene', 'manifest_sha256', 'project_id', 'scene_id')
+                keys = ('scene', 'revision', 'project_id', 'scene_id')
                 index = next((i for i, row in enumerate(rows)
                               if all(row.get(key) == previous.get(key) for key in keys)), -1)
             elif rows and not self.catalog_loaded:

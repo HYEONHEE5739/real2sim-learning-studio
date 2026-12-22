@@ -14,7 +14,8 @@ import numpy as np
 from ..data.native import DataError, atomic_json
 from ..learning.experiment import write_experiment_manifest
 from .session_loop import cleanup_step, session_output
-from .calibration import JOINTS, load_profile, mapper_from_scene
+from .calibration import JOINTS, execution_urdf, mapper_from_scene
+from .effective_profile import require_inverse_approval
 from .devices import CameraReader, stereo_camera_configs, close_devices, DeviceError, wait_for_cameras
 from .configuration import create_observer, execution_command_bounds, follower_observation, follower_view, same_precision_device
 from .capture import Stability
@@ -31,13 +32,7 @@ def policy_bundle(plan: 'PreparedRun') -> tuple:
 
     if plan.scene is None:
         raise ValueError('Explicit Scene and Policy control binding required before live inference')
-    urdf = plan.scene.scene['robot'].get('model_sha256')
-    if not urdf:
-        from ..data.native import file_sha256
-        from .calibration import execution_urdf
-
-        urdf = file_sha256(execution_urdf(plan.scene))
-    return policy_inputs(plan, urdf)
+    return policy_inputs(plan, execution_urdf(plan.scene))
 
 
 def open_inputs(plan: 'PreparedRun') -> tuple['Follower', dict[str, CameraReader]]:
@@ -45,9 +40,7 @@ def open_inputs(plan: 'PreparedRun') -> tuple['Follower', dict[str, CameraReader
     from ..recipe import _plain
 
     spec = _plain(plan.input_documents['device_profile'])
-    selected = plan.resolved_inputs['calibration_profile']
-    path = Path(selected['path'])
-    profile = load_profile(path, expected_sha256=selected['files'][path.name], role=spec['role'])
+    profile = plan.input_documents['calibration_profile']
     if plan.scene is not None:
         if binding := plan.resolved_inputs.get('device_observation_calibration'):
             if spec.get('calibration_id') and spec['calibration_id'] != binding['value']:
@@ -245,7 +238,6 @@ def require_policy_camera_time(name, stamp, joint_stamp, *, now=None):
 def run(
     plan: 'PreparedRun', *, events: Callable[[dict], None], commands: Callable[[], Iterable[dict]]
 ) -> 'StageResult':
-    from ..recipe import verify_prepared_inputs
     from ..run import StageResult
 
     opts = plan.effective_settings['execution']
@@ -264,7 +256,6 @@ def run(
     episodes = opts.get('episodes', 1)
     if type(episodes) is not int or episodes < 1:
         raise ValueError('Positive episodes required')
-    verify_prepared_inputs(plan)
     frames = opts.get('max_frames', 1)
     if type(frames) is not int or frames < 1:
         raise ValueError('Positive observation max_frames required')
@@ -278,7 +269,7 @@ def run(
         session.connect()
         if execute:
             # A command queued before this connection was ready cannot approve motion.
-            verify_prepared_inputs(plan)
+            require_inverse_approval(plan)
             session.check_deadline()
             session.phase = 'operator_approval'
             target = 'approval-' + uuid.uuid4().hex
@@ -287,7 +278,7 @@ def run(
             approval = _await_policy_approval(events, commands, target)
             if approval is None:
                 return StageResult('cancelled', (), 0, {'frames': 0, 'arm_commands': 0, 'command_sent': False})
-            verify_prepared_inputs(plan)
+            require_inverse_approval(plan)
             session.report['operator_approval'] = approval
             session.phase = 'policy_ready'
         if plan.stage == 'real_evaluation':
@@ -458,19 +449,16 @@ class _LiveSession:
 
     def _prepare_policy(self):
         from ..data.real_evaluation import RealEvaluationRecording
-        from ..data.native import digest
         from .effective_profile import pipeline_policy_adapter, log_pipeline_correction
 
         if not self.base:
             self.recording = RealEvaluationRecording(self.plan)
             self.recording.check_ownership = getattr(self.events, 'check_ownership', lambda: None)
         self.report['policy'] = {
-            'identity': digest(self.policy_record),
             'step': self.policy_record.get('step'),
             'control_contract': self.contract,
         }
         self.grids = policy_camera_grids(self.plan.scene)
-        self.report['policy_camera_projection_sha256'] = digest(self.grids)
         self.policy_calibration, correction = pipeline_policy_adapter(self.plan, self.device.precision_mapper)
         if self.recording is not None and self.execute and self.policy_calibration is not None:
             self.recording.real_to_sim = self.policy_calibration.real_to_sim
@@ -642,19 +630,18 @@ class _LiveSession:
                 if chosen['kind'] == 'cancel':
                     return False
                 if self.execute:
-                    from ..recipe import verify_prepared_inputs
 
                     # Later failures still need to finalize the already published run.
                     self.phase = 'round_approval'
                     self.report.pop('operator_approval', None)
-                    verify_prepared_inputs(self.plan)
+                    require_inverse_approval(self.plan)
                     self._initial_feedback()
                     self.check_deadline()
                     target = self._round_status('approval')
                     approval = _await_policy_approval(self.events, self.commands, target)
                     if approval is None:
                         return False
-                    verify_prepared_inputs(self.plan)
+                    require_inverse_approval(self.plan)
                     self.report['operator_approval'] = approval
                     self.phase = 'policy_ready'
                 return True
@@ -1075,7 +1062,12 @@ class _LiveSession:
         )
         if self.policy_calibration:
             with self.timing_span.measure('postprocessing'):
-                row['real_command_preview_rad'] = self.policy_calibration.sim_to_real(action).tolist()
+                preview = self.policy_calibration.preview(action)
+                row['real_command_preview_rad'] = preview['limited_q']
+                row['inverse_review'] = preview
+                self.report['inverse_review'] = dict(preview, measured_q=row['q_measured'])
+                if self.execute and preview['blocked_axes']:
+                    raise ValueError('역변환 범위 초과 · '+', '.join(preview['blocked_axes']))
         if self.execute:
             dispatch_started = time.monotonic()
             expired = None
@@ -1198,6 +1190,7 @@ class _LiveSession:
 
         def check_freshness():
             nonlocal dispatch_started
+            require_inverse_approval(self.plan)
             self.check_deadline()
             now = time.monotonic_ns()
             if self.activation_wait is not None and not self.actuation.active and time.monotonic() - self.activation_wait >= .2:
@@ -1281,9 +1274,9 @@ class _LiveSession:
         if 'robot_model' not in self.plan.resolved_inputs:
             raise ValueError('Explicit portable robot_model required')
         model = Path(self.plan.resolved_inputs['robot_model']['path'])
-        from ..data.native import file_sha256
+        from .calibration import joint_specs
 
-        if file_sha256(model) != self.device.profile['urdf_sha256']:
+        if any(self.device.profile['joints'][n]['limits'] != row['limits'] for n,row in joint_specs(model).items()):
             raise ValueError('Capture model differs from Precision mapping')
         last = self.rows[-1]
         state = {
@@ -1334,11 +1327,9 @@ class _LiveSession:
             'camera_metadata': self.report['camera_metadata'],
         }
         if self.plan.scene is not None:
-            from ..data.native import digest
 
             metadata.update(
                 scene_identity=_plain(self.plan.scene_identity),
-                calibration_sha256=digest(_plain(self.plan.scene.calibration)),
             )
         save_session(
             self.plan.output_path,
@@ -1482,13 +1473,11 @@ def gripper_trial(
     plan: 'PreparedRun', *, events: Callable[[dict], None], commands: Callable[[], Iterable[dict]]
 ) -> 'StageResult':
     """R03 one-shot preflight, supervised approval, exactly one motor6 goal."""
-    from ..recipe import verify_prepared_inputs
     from ..run import StageResult
     from .configuration import prepare_gripper_command
     from .devices import GripperPoseChanged, gripper_proposal, send_gripper_once
     from .calibration import joint_specs, fingerprint
 
-    verify_prepared_inputs(plan)
     opts = plan.effective_settings['execution']
     if plan.stage not in ('teleoperation', 'real_evaluation'):
         raise DataError('ARM_MOTION_NOT_APPROVED', 'stage', 'Gripper-only Teleoperation/Policy stage required')
@@ -1501,6 +1490,29 @@ def gripper_trial(
     from ..data.real_evaluation import RealEvaluationRecording, save_real_evaluation
 
     recording = RealEvaluationRecording(plan) if plan.stage == 'real_evaluation' else None
+
+    def acknowledge(command, reason=None):
+        ack = dict(command_id=command['command_id'], status='rejected' if reason else 'completed')
+        if reason:
+            ack['reason'] = reason
+        events({'kind': 'command_ack', 'payload': ack})
+
+    def poll_stop(reason):
+        pending = tuple(commands())
+        stop = any(command['kind'] == 'cancel' for command in pending)
+        if stop:
+            device.stop()
+        for command in pending:
+            acknowledge(command, None if command['kind'] == 'cancel' else reason)
+        return stop
+
+    def before_send():
+        if plan.stage == 'real_evaluation':
+            require_inverse_approval(plan)
+        # Device feedback reads can outlast a UI stop request.
+        if poll_stop('이미 그리퍼 1회 승인을 처리하고 있습니다.'):
+            raise _PolicyCancelled
+
     try:
         prepare_gripper_command(device, plan)
         if plan.stage == 'real_evaluation':
@@ -1512,36 +1524,21 @@ def gripper_trial(
             policy, pre, post, record, contract = policy_bundle(plan)
         if not device._connected:
             device.connect()
-        models = [
-            plan.scene.root / f.path
-            for f in plan.scene.files
-            if f.sha256 == device.profile['urdf_sha256'] and f.path.endswith('.urdf')
-        ]
-        if len(models) != 1:
-            raise ValueError('Exact command mapping URDF required')
+        model = execution_urdf(plan.scene)
         requested = opts.get('gripper_target_rad')
         if plan.stage == 'real_evaluation':
             from real2sim_builder.cameras import rectify_rgb
-            from ..data.native import digest
             from ..learning.benchmark import InferenceBenchmark
             from ..learning.policy import observation_batch, infer
             policy.reset()
             if set(cameras) != {'side', 'wrist'}:
                 raise ValueError('Real Policy needs both physical cameras')
             grids = policy_camera_grids(plan.scene)
-            report['policy_camera_projection_sha256'] = digest(grids)
             for c in cameras.values():
                 c.start()
-            def cancelled():
-                pending = list(commands())
-                for command in pending:
-                    ack = dict(command_id=command['command_id'], status='completed')
-                    if command['kind'] != 'cancel':
-                        ack.update(status='rejected', reason='카메라 준비 중 · 새 제안을 기다리세요.')
-                    events({'kind': 'command_ack', 'payload': ack})
-                return any(c['kind'] == 'cancel' for c in pending)
 
-            if not wait_for_cameras(cameras, cancelled=cancelled, timeout_s=opts.get('timeout_s') or 6.,
+            if not wait_for_cameras(cameras, cancelled=partial(poll_stop, '카메라 준비 중 · 새 제안을 기다리세요.'),
+                                    timeout_s=opts.get('timeout_s') or 6.,
                                     progress=lambda message: events({'kind': 'log', 'payload': {'message': message}})):
                 report['status'] = 'CANCELLED'
                 return StageResult('cancelled', (), 0, report)
@@ -1591,7 +1588,7 @@ def gripper_trial(
                 },
             )
             recording.add(observation_row, {name: packet['rgb'] for name, packet in packets.items()})
-        bounds = {n: s['limits'] for n, s in joint_specs(models[0]).items()}
+        bounds = {n: s['limits'] for n, s in joint_specs(model).items()}
 
         def propose():
             current = gripper_proposal(device, requested, model_bounds=bounds,
@@ -1600,12 +1597,6 @@ def gripper_trial(
             events({'kind': 'status', 'payload': {
                 'progress': {'gripper_proposal': current}, 'episode_id': 'gripper-once'}})
             return current
-
-        def acknowledge(command, reason=None):
-            ack = dict(command_id=command['command_id'], status='rejected' if reason else 'completed')
-            if reason:
-                ack['reason'] = reason
-            events({'kind': 'command_ack', 'payload': ack})
 
         proposal = propose()
         deadline = time.monotonic() + 30
@@ -1630,11 +1621,14 @@ def gripper_trial(
                         or not all(payload.get(k) is True for k in ('supervised', 'clear', 'stop_ready'))):
                     acknowledge(command, 'Exact current proposal and explicit supervised/clear/stop-ready approval required')
                     continue
-                verify_prepared_inputs(plan)
                 delivery = benchmark.frame() if recording is not None else None
                 try:
                     with delivery.measure('command_delivery') if delivery is not None else nullcontext():
-                        motion = send_gripper_once(device, proposal, approved=True)
+                        motion = send_gripper_once(device, proposal, approved=True, guard=before_send)
+                except _PolicyCancelled:
+                    cancelled = True
+                    acknowledge(command, '중단 요청으로 그리퍼 전송을 취소했습니다.')
+                    continue
                 except GripperPoseChanged as error:
                     acknowledge(command, str(error))
                     proposal = propose()

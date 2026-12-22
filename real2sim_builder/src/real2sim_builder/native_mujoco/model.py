@@ -8,7 +8,7 @@ from pathlib import Path
 from scene_contract.so101 import JOINTS, execution_urdf, package_asset
 from dataclasses import dataclass
 from collections.abc import Mapping
-import hashlib,json,xml.etree.ElementTree as ET
+import xml.etree.ElementTree as ET
 import numpy as np
 from ..exporters.mjcf_articulation import apply_visual_gamma, robot_xml, transform
 from scene_contract.transforms import resolve_transform
@@ -33,8 +33,7 @@ class ModelConfig:
 @dataclass(frozen=True)
 class ModelBindings:
     scene_identity: object
-    model_sha256: str
-    urdf_sha256: str
+    urdf_path: Path
     joint_ids: tuple
     q_indices: tuple
     v_indices: tuple
@@ -81,7 +80,7 @@ def build_model(scene, prepared, *, projection_adapter=False, pose_only=False):
         return build_native_model(scene,cfg,pose_only=pose_only)
     from ..exporters.mjcf_articulation import assemble_scene_xml
 
-    output, model_sha, limits, urdf, base = assemble_scene_xml(
+    output, limits, urdf, base = assemble_scene_xml(
         scene, cfg, projection_adapter=projection_adapter, pose_only=pose_only)
     if np.any(initial<limits[:,0]) or np.any(initial>limits[:,1]):raise ValueError('Initial joints outside model limits')
     model = mujoco.MjModel.from_xml_string(ET.tostring(output, encoding='unicode'))
@@ -94,7 +93,7 @@ def build_model(scene, prepared, *, projection_adapter=False, pose_only=False):
     object_indices={name:(int(model.jnt_qposadr[model.joint('object_free_'+name).id]),int(model.jnt_dofadr[model.joint('object_free_'+name).id])) for name in dynamic}
     for value in (initial,limits,base):value.setflags(write=False)
     finger_bodies=ids(mujoco.mjtObj.mjOBJ_BODY,['robot_gripper','robot_jaw']);finger_geom_ids=tuple(i for i in range(model.ngeom) if model.geom_bodyid[i] in finger_bodies and model.geom_contype[i])
-    return model,ModelBindings(scene.identity,model_sha,hashlib.sha256(urdf.read_bytes()).hexdigest(),joints,tuple(map(int,model.jnt_qposadr[list(joints)])),tuple(map(int,model.jnt_dofadr[list(joints)])),actuators,limits,initial,dynamic,object_indices,objects_ids,model.site('tool0').id,finger_bodies,finger_geom_ids,{name:model.camera(name).id for name in scene.scene['cameras']},base,cfg.decimation,cfg.width,cfg.height,scene.scene['robot'].get('collision',{}))
+    return model,ModelBindings(scene.identity,urdf,joints,tuple(map(int,model.jnt_qposadr[list(joints)])),tuple(map(int,model.jnt_dofadr[list(joints)])),actuators,limits,initial,dynamic,object_indices,objects_ids,model.site('tool0').id,finger_bodies,finger_geom_ids,{name:model.camera(name).id for name in scene.scene['cameras']},base,cfg.decimation,cfg.width,cfg.height,scene.scene['robot'].get('collision',{}))
 
 
 def build_native_model(package,cfg,*,pose_only=False):
@@ -111,7 +110,7 @@ def build_native_model(package,cfg,*,pose_only=False):
                 name not in cfg.object_ids and obj['role'] == 'receptacle'
                 for name, obj in package.scene['objects'].items() if name in present):
             raise ValueError('Modular MJCF retains the published receptacles; select recipe objects to change membership')
-        model, identity = _load_modular_model(package, path, binding['modules'], present)
+        model = _load_modular_model(package, path, binding['modules'], present)
         if not np.isclose(model.opt.timestep, cfg.physics_timestep_s, rtol=1e-12, atol=0):
             raise ValueError('Execution timestep differs from the published MJCF')
         if any(tuple(package.scene['cameras'][name]['resolution']) != (cfg.width, cfg.height)
@@ -127,7 +126,6 @@ def build_native_model(package,cfg,*,pose_only=False):
             model=spec.compile()
         else:model=mujoco.MjModel.from_xml_path(str(path))
         model.opt.timestep=cfg.physics_timestep_s
-        identity=hashlib.sha256((package.identity.manifest_sha256+json.dumps({'settings':dict(cfg.__dict__)},sort_keys=True)).encode()).hexdigest()
     def required(kind,name):
         index=mujoco.mj_name2id(model,kind,name)
         if index<0:raise ValueError('Declared MJCF is missing '+name)
@@ -164,7 +162,7 @@ def build_native_model(package,cfg,*,pose_only=False):
     eef_id=required(mujoco.mjtObj.mjOBJ_SITE,binding.get('eef_site',cfg.eef_site))
     if not modular:
         model.site_rgba[eef_id,3]=0  # Legacy authored sites can be visible.
-    return model,ModelBindings(package.identity,identity,hashlib.sha256(urdf.read_bytes()).hexdigest(),joints,tuple(int(model.jnt_qposadr[i])for i in joints),tuple(int(model.jnt_dofadr[i])for i in joints),tuple(actuators),limits,initial,tuple(cfg.active_object_ids),indices,objects,eef_id,fingers,tuple(i for i in range(model.ngeom)if model.geom_bodyid[i]in fingers and model.geom_contype[i]),cameras,base,cfg.decimation,cfg.width,cfg.height,{})
+    return model,ModelBindings(package.identity,urdf,joints,tuple(int(model.jnt_qposadr[i])for i in joints),tuple(int(model.jnt_dofadr[i])for i in joints),tuple(actuators),limits,initial,tuple(cfg.active_object_ids),indices,objects,eef_id,fingers,tuple(i for i in range(model.ngeom)if model.geom_bodyid[i]in fingers and model.geom_contype[i]),cameras,base,cfg.decimation,cfg.width,cfg.height,{})
 
 
 def _load_modular_model(package, entry, modules, present):
@@ -188,5 +186,4 @@ def _load_modular_model(package, entry, modules, present):
             path = Path(temp) / 'scene.xml'
             ET.ElementTree(wrapper).write(path, encoding='utf-8')
             model = mujoco.MjModel.from_xml_path(str(path))
-    identity = hashlib.sha256(json.dumps([package.identity.manifest_sha256, includes]).encode()).hexdigest()
-    return model, identity
+    return model

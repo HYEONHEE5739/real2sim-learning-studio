@@ -60,12 +60,11 @@ def collect_policy(policy: object, pre: Callable, post: Callable, *, follower: '
 
 def fake_device(spec: dict, profile: dict, *, initial_model_q: dict|None=None) -> 'Follower':
     """Memory-only SDK API, with raw position registers; no serial constructor."""
-    import hashlib
-    from pathlib import Path
+    from ..data.io_primitives import encoded
     from types import SimpleNamespace as NS
     from .devices import Follower, Leader, offline_motor_tables
-    raw=Path(spec['calibration_path']).read_bytes()
-    if hashlib.sha256(raw).hexdigest()!=profile['identity']['calibration_sha256']:raise ValueError('Fake calibration fixture identity differs')
+    from .devices import raw_sdk
+    raw = encoded(raw_sdk(spec, profile))
     tables = offline_motor_tables(spec['sdk']['port'], raw)
     present={n:int(e['anchor_raw'])for n,e in profile['joints'].items()}
     if initial_model_q is not None:
@@ -94,21 +93,21 @@ def fake_device(spec: dict, profile: dict, *, initial_model_q: dict|None=None) -
     bus.connect=connect;bus.disconnect=disconnect;bus.sync_read=read;bus.read=read_one;bus.sync_write=write;bus.disable_torque=disable_torque;bus.port_handler=NS(closePort=disconnect)
     sdk=NS(id=spec['sdk']['id'],bus=bus,is_calibrated=True,action_features={n+'.pos':float for n in JOINTS},configure=lambda:None)
     cls=Leader if spec['role']=='leader'else Follower
-    return cls(sdk,profile=profile,calibration_path=spec['calibration_path'],identity=profile['identity'],model_hash=profile['urdf_sha256'])
+    return cls(sdk,profile=profile,measured='calibration_set' in spec,calibration_path=spec['calibration_path'],identity=profile['identity'],model_hash=profile['urdf_sha256'])
 
 
 def run(plan: 'PreparedRun', *, events: Callable[[dict],None], commands: Callable[[],Iterable[dict]]) -> 'StageResult':
     """Persist an explicitly Fake full-axis Episode in the existing Native format."""
-    from ..recipe import verify_prepared_inputs,_plain
+    from ..recipe import _plain
     from ..data.native import NativeRun,native_api
     from ..run import StageResult
-    from .calibration import load_profile
-    verify_prepared_inputs(plan);opts=plan.effective_settings['execution']
+    from scene_contract.effective_calibration import mapping_coordinates
+    opts=plan.effective_settings['execution']
     if opts.get('mode')!='fake_all':
         from .live import run as live_run
         return live_run(plan,events=events,commands=commands)
     spec=_plain(plan.input_documents['device_profile'])
-    profile=load_profile(plan.resolved_inputs['calibration_profile']['path'],role='follower')
+    profile=_plain(plan.input_documents['calibration_profile'])
     if plan.scene is not None and spec.get('calibration_id'):
         from .calibration import mapper_from_scene
         bound=mapper_from_scene(plan.scene,spec['calibration_id'],role='follower',phase='device_observation').profile
@@ -121,13 +120,12 @@ def run(plan: 'PreparedRun', *, events: Callable[[dict],None], commands: Callabl
         rows,cancelled=collect_policy(policy,pre,post,follower=f,contract=contract,model_bounds={n:e['limits']for n,e in profile['joints'].items()},
             images={n:np.zeros((480,640,3),np.uint8)for n in ('side','wrist')},frames=opts['max_frames'],commands=commands,task=opts.get('task_instruction'))
     else:
-        leader_spec=_plain(plan.input_documents['leader_device_profile']);leader_profile=load_profile(plan.resolved_inputs['leader_calibration_profile']['path'],role='leader')
+        leader_spec=_plain(plan.input_documents['leader_device_profile']);leader_profile=_plain(plan.input_documents['leader_calibration_profile'])
         l=fake_device(leader_spec,leader_profile)
         rows,cancelled=collect(l,f,model_bounds={n:e['limits']for n,e in profile['joints'].items()},frames=opts['max_frames'],commands=commands)
-    execution={'stage':plan.stage,'engine':'fake','seed':0,'hardware_connected':False,'recording_only':True,'action_encoding':'absolute_model_joint_position_target_rad6','joint_order':list(JOINTS),'synthetic_rgb_input':plan.stage=='real_evaluation','model_sha256':profile['urdf_sha256']}
+    execution={'stage':plan.stage,'engine':'fake','seed':0,'hardware_connected':False,'recording_only':True,'action_encoding':'absolute_model_joint_position_target_rad6','joint_order':list(JOINTS),'synthetic_rgb_input':plan.stage=='real_evaluation','coordinates':mapping_coordinates(profile)}
     if plan.stage=='real_evaluation':
-        from ..data.native import digest
-        execution['policy']={'identity':digest(record),'step':record.get('step'),'control_contract':contract}
+        execution['policy']={'step':record.get('step'),'control_contract':contract}
     import torch
     with NativeRun(plan.output_path,execution)as owner:
         segment=owner.segment('fake-teleoperation');claim=owner.claim_attempt(segment);ep=native_api()[0]();ep.seed=0;ep.success=True

@@ -5,6 +5,8 @@ import os
 import sys
 import time
 
+from ..recipe import PROJECT_ROOT
+
 # Default locations offered by Studio. Saved Recipes supply their own output path.
 GROUPS = {
     'teleoperation': 'source', 'scene': 'scenes', 'source': 'source', 'annotation': 'annotation',
@@ -41,6 +43,8 @@ def save_session_recipe(directory, prefix, recipe):
     from ..run import RunError, check_new_output
 
     root = Path(directory).resolve()
+    if root.is_relative_to(PROJECT_ROOT / 'docs'):
+        raise ValueError('문서 폴더 밖에 세션을 저장하세요.')
     root.mkdir(parents=True, exist_ok=True)
     stamp = time.strftime('%Y%m%d')
     project = recipe.get('inputs', {}).get('project')
@@ -113,5 +117,6 @@ def protected_destination(path, *, backend_python=None, workspace=None):
     if any(target.is_relative_to(root.resolve()) for root in roots):return True
     # Other checkouts are protected by their own Git boundary, without knowing
     # any unrelated project's name or installation location.
-    project=Path(__file__).resolve().parents[4]
-    return any(parent!=project and (parent/'.git').exists() for parent in target.parents)
+    return target.is_relative_to(PROJECT_ROOT / 'docs') or any(
+        parent != PROJECT_ROOT and (parent/'.git').exists() for parent in target.parents
+    )

@@ -34,19 +34,17 @@ def object_library_environment(project_path, environment):
 
 
 def stage_support(stage: str) -> dict:
-    if stage in ('scene_capture','sdk_calibration','capture_session','paired_session','teleoperation','annotation','datagen','simulation_evaluation','train','offline_validation','hub_download','hub_upload'):
-        return {'runnable':True,'reason':'지원 입력 검증 후 실행; 엔진 초기화는 실행 시 확인'}
-    if stage=='real_evaluation':return {'runnable':True,'reason':'실물 관측과 정책 추론 · execute 모드는 명령 매핑과 명시 시작이 필요합니다'}
-    if stage in ('capture','precision_calibration','real_sim'):return {'runnable':True,'reason':'오프라인 보존 자료/SDK 설정 검사만 실행합니다. 실제 장치/모터/카메라를 연결하지 않습니다.'}
-    if stage=='source':return {'runnable':True,'reason':'Recorded Target Stream 또는 Live Leader 읽기 → Simulation Source. 실제 Follower 명령 없음.'}
-    return {'runnable':False,'reason':'이 단계의 실행 Runner는 구현·검증되지 않았습니다. 직접 API 기능과 구분합니다.'}
+    from ..recipe import STAGE_SPECS
+    spec = STAGE_SPECS.get(stage)
+    if not spec:
+        return {'runnable':False,'reason':'등록된 실행 단계를 선택하세요.'}
+    return {'runnable':spec.interface != 'dedicated','interface':spec.interface,'reason':spec.guide}
 
 
 def run_outcome(record: dict) -> dict:
     summary=record.get('attempt_summary') or {};status=record.get('status','unknown')
-    rows=summary.get('history')
-    successes=summary.get('successes',sum(r['status']=='success' for r in rows) if rows is not None else None)
-    failures=summary.get('failures',sum(r['status'] in ('failure','ik_failure') for r in rows) if rows is not None else None)
+    successes=summary.get('successes')
+    failures=summary.get('failures')
     progress = summary.get('summary') or record.get('progress', {}).get('summary', {})
     goal = summary.get('target_reached', progress.get('goal_reached'))
     message = None
@@ -67,25 +65,9 @@ def prepared(path: str,modules: str) -> dict:
     from ..cli import prepare
     plan=prepare(path,task_modules=modules);support=stage_support(plan.stage)
     if not support['runnable']:return {**support,'state':'prepared','plan':plan.summary()}
-    if plan.stage=='scene_capture':
-        from ..robot.scene_observation import construct
-        construct(plan)  # Identity resolution and constructors only, never connect.
-        return {**support,'state':'runtime_ready','plan':plan.summary(),'prepared_sha256':plan.sha256,'recipe_sha256':plan.recipe_sha256}
-    if plan.stage=='sdk_calibration':
+    if plan.stage == 'sdk_calibration':
         from ..robot.sdk_calibration import validate
         validate(plan)
-        return {**support,'state':'runtime_ready','plan':plan.summary(),'prepared_sha256':plan.sha256,'recipe_sha256':plan.recipe_sha256}
-    if plan.stage=='paired_session':
-        from ..robot.session_devices import construct
-        from ..robot.scene_render import SceneView
-        devices,cameras,_=construct(plan)
-        SceneView(plan.resolved_inputs['scene']['path'],plan.engine,plan.resolved_inputs['engine_config']['path'],
-                  devices['follower'].precision_mapper.metadata(),explicit='calibration_configuration' in plan.resolved_inputs)
-        return {**support,'state':'runtime_ready','reason':'연결 후 Follower 실측 자세를 Sim에 반영합니다. Leader 추종은 Teleop 시작을 따로 누르세요.','plan':plan.summary(),'prepared_sha256':plan.sha256,'recipe_sha256':plan.recipe_sha256}
-    if plan.stage=='capture_session':
-        from ..robot.session_devices import construct
-        construct(plan)
-        return {**support,'state':'runtime_ready','reason':'지속 관측 준비 · Teleoperation 시작 버튼으로 실물 Leader 추종','plan':plan.summary(),'prepared_sha256':plan.sha256,'recipe_sha256':plan.recipe_sha256}
     if plan.stage in ('teleoperation','real_evaluation') and plan.effective_settings['execution'].get('mode')=='gripper_once':
         from ..robot.live import open_inputs
         from ..robot.configuration import prepare_gripper_command
@@ -96,13 +78,13 @@ def prepared(path: str,modules: str) -> dict:
         if plan.stage == 'real_evaluation':
             from ..robot.effective_profile import pipeline_joint_adapter
             pipeline_joint_adapter(plan, precision_mapper=device.precision_mapper)
-        return {**support,'state':'runtime_ready','reason':'그리퍼 전용 사전검사 → 별도 현장 승인 후 Goal 1회. 팔 5축/모든 Torque 쓰기 금지.','plan':plan.summary(),'prepared_sha256':plan.sha256,'recipe_sha256':plan.recipe_sha256}
+        return {**support,'state':'runtime_ready','reason':'그리퍼 전용 사전검사 → 별도 현장 승인 후 Goal 1회. 팔 5축/모든 Torque 쓰기 금지.','plan':plan.summary()}
     if plan.stage=='real_evaluation' and plan.effective_settings['execution'].get('mode')=='fake_all':
         from ..robot.teleoperation import fake_device
         from ..robot.calibration import load_profile
         from ..recipe import _plain
         fake_device(_plain(plan.input_documents['device_profile']),load_profile(plan.resolved_inputs['calibration_profile']['path'],role='follower'))
-        return {**support,'state':'runtime_ready','reason':'Fake 6축 Policy · 메모리 장치/합성 RGB만 사용 · 실물 포트/명령 없음','plan':plan.summary(),'prepared_sha256':plan.sha256,'recipe_sha256':plan.recipe_sha256}
+        return {**support,'state':'runtime_ready','reason':'Fake 6축 Policy · 메모리 장치/합성 RGB만 사용 · 실물 포트/명령 없음','plan':plan.summary()}
     if plan.stage in ('capture','precision_calibration','real_evaluation','real_sim') and plan.effective_settings['execution'].get('mode')!='offline':
         from ..robot.live import open_inputs
         execute = plan.stage == 'real_evaluation' and plan.effective_settings['execution'].get('mode') == 'execute'
@@ -123,7 +105,7 @@ def prepared(path: str,modules: str) -> dict:
             RealPolicyCalibrationAdapter(adapter, device.precision_mapper)
         reason = ('실물 정책 명령 매핑 확인 · 시작 전 현장 안전 확인 필요' if execute
                   else '실물 읽기 전용 · Goal/Torque 쓰기 없음')
-        return {**support,'state':'runtime_ready','reason':reason,'plan':plan.summary(),'prepared_sha256':plan.sha256,'recipe_sha256':plan.recipe_sha256}
+        return {**support,'state':'runtime_ready','reason':reason,'plan':plan.summary()}
     if plan.stage=='teleoperation':
         if plan.effective_settings['execution']['mode']=='fake_all':
             from ..robot.teleoperation import fake_device
@@ -137,9 +119,8 @@ def prepared(path: str,modules: str) -> dict:
             open_inputs(plan)
     if plan.stage=='source':
         if 'source_dataset' in plan.resolved_inputs:
-            from ..data.native import load_catalog
             from robot_learning_workbench.data.recording import validate_recording
-            source=load_catalog(plan.resolved_inputs['source_dataset']['path']);validate_recording(source.execution.get('recording',{}))
+            source=plan.catalogs['source_dataset'];validate_recording(source.execution.get('recording',{}))
             if source.execution.get('stage')!='source' or source.execution.get('engine')!=plan.engine or not source.episodes:raise ValueError('엔진이 일치하는 Source target stream이 필요합니다')
         else:
             if plan.engine=='mujoco':
@@ -157,9 +138,8 @@ def prepared(path: str,modules: str) -> dict:
         from importlib import import_module
         import_module('robot_learning_workbench.engines.'+plan.engine+'.datagen').load_inputs(plan)
     elif plan.stage=='annotation':
-        from ..data.native import load_catalog
         from robot_learning_workbench.data.recording import validate_recording
-        catalog=load_catalog(plan.resolved_inputs['dataset']['path']);validate_recording(catalog.execution.get('recording',{}))
+        catalog=plan.catalogs['dataset'];validate_recording(catalog.execution.get('recording',{}))
         from robot_learning_workbench.data.recording import validate_source_ranges
         validate_source_ranges(catalog)
         if catalog.execution.get('stage')!='source':raise ValueError('원본 Source Dataset이 필요합니다')
@@ -180,13 +160,13 @@ def prepared(path: str,modules: str) -> dict:
         name=plan.input_documents['policy_config'].get('type')
         register_policy_type(name)
         if name not in PreTrainedConfig.get_known_choices():raise ValueError('설치된 LeRobot에 등록되지 않은 Policy입니다')
-    result = {**support,'state':'runtime_ready','plan':plan.summary(),'prepared_sha256':plan.sha256,'recipe_sha256':plan.recipe_sha256}
+    result = {**support,'state':'runtime_ready','plan':plan.summary()}
     if plan.stage == 'train':
         result['training_preflight'] = checks
     if plan.stage == 'hub_upload':
-        from ..learning.hub import upload_files
-        result['upload_files'] = upload_files(plan.resolved_inputs['artifact']['files'],
-                                              plan.effective_settings['execution']['repo_type'])
+        from ..learning.hub import upload_approval
+        result['upload_approval'] = upload_approval(plan)
+        result['upload_files'] = sorted(result['upload_approval']['files'])
     return result
 
 
@@ -211,6 +191,20 @@ def _evaluation_scene(workspace, catalog):
 def execute(request: dict) -> dict:
     """Explicit existing function calls, not an extensible operation registry."""
     op=request['operation'];args=request.get('arguments',{})
+    if op == 'set_alignment':
+        from ..robot.registration import set_alignment
+        return set_alignment(**args)
+    if op == 'inverse_review':
+        from ..robot.effective_profile import inverse_review, set_inverse_approval
+        config, scene = args['configuration'], args['scene']
+        action = args.get('action', 'review')
+        if action == 'review':
+            return inverse_review(config, scene, evidence=args.get('evidence'))
+        if action == 'approve':
+            return set_inverse_approval(config, scene, review=args['review'], reviewer=args['reviewer'])
+        if action == 'revoke':
+            return set_inverse_approval(config, scene)
+        raise ValueError('잘못된 역변환 승인 요청입니다.')
     if op in ('mix_preview', 'mix_publish'):
         from ..data.lerobot import materialize_mix
         from .paths import protected_destination
@@ -223,17 +217,8 @@ def execute(request: dict) -> dict:
         if not args.get('expected_plan'):
             raise ValueError('혼합 계획을 먼저 확인하세요.')
         from ..data.native import load_catalog
-        from ..recipe_inputs import mixed_dataset_selection
-
-        publication = {}
-        def pin(staging):
-            publication.update(mixed_dataset_selection(staging))
-
-        path = materialize_mix(recipe, base_dir=base, expected_plan=args['expected_plan'], on_staged=pin)
-        catalog = load_catalog(path)
-        mixed_dataset_selection(path, expected=publication)
-        publication.update(identity=vars(catalog.identity), plan_sha256=catalog.metadata['mix']['plan_sha256'])
-        return {'output': str(path), 'publication': publication}
+        path = materialize_mix(recipe, base_dir=base, expected_plan=args['expected_plan'])
+        return {'output': str(path), 'publication': vars(load_catalog(path).identity)}
     if op == 'auto_compare_evaluation':
         from ..learning.experiment import auto_compare_evaluation
         return auto_compare_evaluation(**args)
@@ -255,13 +240,12 @@ def execute(request: dict) -> dict:
         return library_operation(project_path,action,**arguments)
     if op=='precision_profile':
         from ..robot.calibration import load_profile,JOINTS
-        from ..data.native import file_sha256
-        profile=load_profile(args['path']);joints=[];references=[]
+        profile=load_profile(args['path'], role=args.get('role'));joints=[];references=[]
         for name in JOINTS:
             entry=profile['joints'][name]
             joints.append({'joint':name,'anchor_raw':entry['anchor_raw'],'rad_per_count':entry['rad_per_count'],'reference_angle_rad':entry['reference_angle_rad'],'max_error_deg':entry.get('review',{}).get('max_error_deg'),'status':entry['status']})
             references.extend({'joint':name,'raw':ref['raw'],'angle_rad':ref.get('angle_rad'),'split':ref.get('split'),'evidence':ref.get('evidence'),'reference_id':ref.get('reference_id')}for ref in entry.get('references',[]))
-        return {'path':str(Path(args['path']).resolve()),'source_sha256':file_sha256(args['path']),'role':profile['role'],'urdf_sha256':profile['urdf_sha256'],'physical_verified':profile.get('physical_verified',False),'joints':joints,'references':references}
+        return {'path':str(Path(args['path']).resolve()),'role':profile['role'],'physical_verified':profile.get('physical_verified',False),'joints':joints,'references':references}
     if op=='episode_plot':return episode_plot(**args)
     if op=='positions':
         from scene_contract.package import load_scene
@@ -334,33 +318,54 @@ def execute(request: dict) -> dict:
         if op == 'pipeline_dataset':return dataset_inputs(**args)
         from .session_operations import calibration_options
         return {**scenes(**args),'calibration_options':calibration_options(args['workspace'])}
-    if op=='prepare':return prepared(**args)
+    if op=='prepare':return prepared(args['path'], args['modules'])
     if op=='start':
-        from ..run import start,StartRequest
-        from ..recipe import read_recipe
-        from ..data.native import file_sha256
-        doc=read_recipe(args['path'])
-        if doc.sha256!=args['expected_recipe_sha256']:raise ValueError('검사 후 Recipe가 변경되었습니다. 다시 검사하세요.')
-        modules=Path(args['modules']);ready=prepared(args['path'],str(modules))
-        if ready['prepared_sha256']!=args['expected_prepared_sha256']:raise ValueError('검사 후 입력이 변경되었습니다. 다시 검사하세요.')
-        if not ready['runnable']:raise ValueError(ready['reason'])
-        output=(doc.base_dir/doc.spec.output['directory']).resolve()
-        needs_tasks=bool(doc.spec.objects or doc.spec.functions)
-        handle=start(StartRequest(args['request_id'],doc.path,doc.sha256,doc.spec.stage,output,modules if needs_tasks else None,file_sha256(modules) if needs_tasks else None,ready['prepared_sha256']))
-        return {'run_id':handle.run_id,'request_id':handle.request_id,'run_dir':str(handle.run_dir),'output_path':str(output)}
+        from ..run import start, start_request
+        selected = args.get('selected')
+        req = start_request(args['path'], args['request_id'], modules=args.get('modules'),
+                            expected_stage=selected and selected.get('stage'),
+                            upload_approval=args.get('upload_approval'))
+        support = stage_support(req.expected_stage)
+        if not support['runnable']:
+            return support
+        if selected:
+            from ..recipe import normalize_recipe_options
+            normalize_recipe_options(selected)
+            expected = (req.recipe_path.parent/selected['output']['directory']).absolute()
+            if expected.parent.resolve()/expected.name != req.output_path:
+                raise ValueError('출력 위치가 변경되었습니다. Script를 다시 열어 확인하세요.')
+            if req.append_owner and list(req.append_owner) != list(args.get('append_owner') or ()):
+                raise ValueError('이어 쓸 결과가 변경되었습니다. 원본을 다시 선택하세요.')
+            if req.expected_stage in ('real_evaluation','hub_upload','hub_download','capture') or support['interface'] == 'session':
+                fields = ('inputs', 'engine') if req.expected_stage == 'source' else ('inputs', 'engine', 'execution')
+                if any(selected.get(key) != req.recipe.get(key) for key in fields):
+                    raise ValueError('연결·실행 대상이 변경되었습니다. Script를 다시 열어 확인하세요.')
+        handle = start(req)
+        return {'run_id':handle.run_id,'request_id':handle.request_id,'run_dir':str(handle.run_dir),
+                'output_path':str(req.output_path),'recipe':req.recipe}
     if op == 'real_export_candidates':
         from ..data.curation import real_eval_export_candidates
         return real_eval_export_candidates(**args)
-    if op == 'export_real_eval':
-        from ..data.lerobot import export_real_eval_episodes
-        return {'path': str(export_real_eval_episodes(**args))}
-    if op == 'export_expert_corrections':
-        from ..data.lerobot import export_expert_corrections
+    if op in ('export_real_eval', 'export_expert_corrections', 'materialize', 'merge'):
+        from ..data import lerobot
         from .paths import protected_destination
         if protected_destination(args['output'], workspace=args['workspace']):
             raise ValueError('원본과 런타임 밖의 새 Dataset 위치를 선택하세요.')
-        path = export_expert_corrections(args['source'], args['output'], expected_identity=args['expected_identity'])
-        return {'path': str(path)}
+        inputs = {k: v for k, v in args.items() if k != 'workspace'}
+        if op == 'merge':
+            from ..data.native import load_catalog, DataError
+            catalogs = [load_catalog(path) for path in inputs['sources']]
+            if any(catalog.kind != 'lerobot' for catalog in catalogs):
+                raise DataError('MERGE_INCOMPATIBLE', 'sources', 'Dataset Merge는 LeRobot Dataset 폴더를 선택하세요.')
+            inputs['sources'] = catalogs
+            output = lerobot.merge(**inputs)
+        elif op == 'materialize':
+            output = lerobot.materialize(**inputs)
+        elif op == 'export_real_eval':
+            output = lerobot.export_real_eval_episodes(**inputs)
+        else:
+            output = lerobot.export_expert_corrections(**inputs)
+        return {'path': str(output)}
     if op == 'manual_eval_label':
         from ..data.real_evaluation import save_manual_label
         from ..results import label_comparison_tokens
@@ -380,7 +385,8 @@ def execute(request: dict) -> dict:
         labels = save_manual_label(**{key: value for key, value in args.items() if key != 'workspace'})
         after, current = label_comparison_tokens(root)
         change = dict(path=str(root), identity=labels['dataset_identity'], before=before,
-                      after=after if original and original == current else None)
+                      after=after if original and original == current
+                      and after['labels'] == labels['version'] else None)
         return dict(labels, comparison_change=change)
     if op in ('eval_grid', 'target_datagen_preview', 'target_datagen_draft'):
         from ..data.native import load_catalog, task_object_ids
@@ -409,7 +415,7 @@ def execute(request: dict) -> dict:
         if (args.get('expected_identity') != starts['dataset_identity']
                 or args.get('expected_label_version') != starts['label_version']):
             raise ValueError('평가 원본 또는 수동 판정이 변경되었습니다. 다시 열어 주세요.')
-        grid = outcome_grid(starts.pop('rows'), bins=args.get('bins', 8))
+        grid = outcome_grid(starts['rows'], bins=args.get('bins', 8))
         return {**starts, **grid, 'objects': object_ids, 'frames': sorted(scene.scene['frames'])}
     if op=='curation_datasets':
         from ..data.curation import discover_datasets
@@ -452,19 +458,12 @@ def execute(request: dict) -> dict:
             h,w=rgb.shape[:2];target=folder/(camera+'.ppm')
             target.write_bytes(f'P6\n{w} {h}\n255\n'.encode()+rgb.tobytes());images[camera]=str(target)
         return {**result,'images':images}
-    if op in ('split','save_curation','materialize','merge'):
+    if op in ('split', 'save_curation'):
         from ..data import curation
-        if op=='split':return curation.split_dataset(**args)
-        if op=='save_curation':
-            curation.save_curation(**args);return {'path':str(Path(args['path']).resolve())}
-        from ..data import lerobot
-        if op=='merge':
-            from ..data.native import load_catalog,DataError
-            catalogs=[load_catalog(path)for path in args['sources']]
-            if any(catalog.kind!='lerobot'for catalog in catalogs):raise DataError('MERGE_INCOMPATIBLE','sources','Dataset Merge는 LeRobot Dataset 폴더를 선택하세요.')
-            output=lerobot.merge(**{**args,'sources':catalogs})
-        else:output=lerobot.materialize(**args)
-        return {'path':str(output)}
+        if op == 'split':
+            return curation.split_dataset(**args)
+        curation.save_curation(**args)
+        return {'path': str(Path(args['path']).resolve())}
     raise ValueError('지원하지 않는 UI operation: '+op)
 
 
@@ -492,22 +491,16 @@ def main():
             environment = object_library_environment(request['arguments']['project'], os.environ)
             if environment is not None:
                 _exec_runtime(raw, environment)
-        if request.get('operation') in ('prepare', 'start', 'pipeline_task') and importlib.util.find_spec('pxr') is None:
-            op = request['operation']
-            arguments = request['arguments']
-            if op == 'pipeline_task':
-                isaac = arguments['engine'] == 'isaaclab'
-            else:
-                from ..recipe import STAGE_SPECS, read_recipe
-                spec = read_recipe(arguments['path']).spec
-                isaac = spec.engine == 'isaaclab' and STAGE_SPECS[spec.stage].native_mode == 'physics'
-            if isaac:
-                from real2sim_builder.cameras import isaac_usd_environment
-                # USD shared-library paths are read when the interpreter starts.
-                env = isaac_usd_environment()
-                if env.get('PYTHONPATH') == os.environ.get('PYTHONPATH'):
-                    raise RuntimeError('NEEDS_RUNTIME: Isaac OpenUSD could not be loaded')
-                _exec_runtime(raw, env)
+        if (request.get('operation') in ('prepare', 'pipeline_task')
+                and request['arguments'].get('engine') == 'isaaclab'
+                and importlib.util.find_spec('pxr') is None):
+            from real2sim_builder.cameras import isaac_usd_environment
+            # Only explicit inspections use this process. Starts configure the
+            # worker from the normalized Recipe actually selected at launch.
+            env = isaac_usd_environment()
+            if env.get('PYTHONPATH') == os.environ.get('PYTHONPATH'):
+                raise RuntimeError('NEEDS_RUNTIME: Isaac OpenUSD could not be loaded')
+            _exec_runtime(raw, env)
         with contextlib.redirect_stdout(sys.stderr):result=execute(request)
         print(json.dumps({'ok':True,'result':plain(result)},ensure_ascii=False));return 0
     except Exception as error:

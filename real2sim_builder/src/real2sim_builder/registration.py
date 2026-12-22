@@ -92,16 +92,10 @@ def native_profiles(package, options, image_records):
     return profiles,readiness
 
 
-def register_export(project,package_path,*,source_project_id=None,project_update=None,just_published=False):
-    project.require_writable();root=Path(package_path).resolve();package=verify_package(root)
+def register_export(project,package_path,*,source_project_id=None,just_published=False,package=None):
+    project.require_writable();root=Path(package_path).resolve();package=package or verify_package(root)
     with exclusive(project):
         info=read(project.root/'project.yaml');original=info.get('execution_packages',[])
-        if project_update is not None:
-            if info.get('device_configuration') != project.info.get('device_configuration'):
-                raise ValueError('Project device selection changed while publishing')
-            from .export import _verify_calibration_selection
-            _verify_calibration_selection(project, project_update, package)
-            info.update(project_update)
         rows=project.existing_package_records(original)
         if just_published:
             # The exclusive rename proved that this path was free. Any row at
@@ -112,37 +106,25 @@ def register_export(project,package_path,*,source_project_id=None,project_update
             same_path=(project.root/entry['path']).resolve()==root
             same_revision=(entry['scene_id'],entry['revision'])==(package.identity.scene_id,package.identity.revision)
             if same_path or same_revision:
-                if existing or not(same_path and same_revision and entry['manifest_sha256']==package.identity.manifest_sha256):
+                if existing or not(same_path and same_revision):
                     raise ValueError('Conflicting immutable native revision')
                 existing=entry
-        settings={};created=[];profiles={}
-        try:
-            for engine in package.scene['engines']:
-                declared=read(root/'execution_profiles.json').get(engine,{})
-                if set(declared)-{'pose','physics'}:raise ValueError('Only Native Pose/Physics profiles may be registered')
-                profiles[engine]={}
-                for mode,values in declared.items():
-                    path=project.root/'configuration'/('native-'+package.identity.manifest_sha256+'-'+engine+'-'+mode+'.json')
-                    from dataclasses import asdict
-                    payload={**values,'render_type':'native','simulation_mode':mode,'scene_identity':asdict(package.identity)}
-                    if path.is_symlink()or path.parent.is_symlink():raise ValueError('Native execution settings symlink is forbidden')
-                    if path.exists():
-                        if read(path)!=payload:raise ValueError('Immutable native execution settings changed')
-                    else:write(path,payload);created.append(path)
-                    profiles[engine][mode]=path.relative_to(project.root).as_posix()
-                if 'pose'in profiles[engine]:settings[engine]=profiles[engine]['pose']
-            row={'path':root.relative_to(project.root).as_posix()if root.is_relative_to(project.root)else str(root),'scene_id':package.identity.scene_id,'revision':package.identity.revision,
-                 'manifest_sha256':package.identity.manifest_sha256,'source_project_id':source_project_id or project.info['id'],'engine_config':settings}
-            row.update(engine_profiles=profiles,execution_readiness=read(root/'scene.json')['validation']['native_readiness'])
-            if existing is None:
-                rows.append(row)
-            elif existing!=row:
-                raise ValueError('Registered native profile differs from verified package')
-            if rows!=original or project_update is not None:
-                info['execution_packages'] = rows
-                write(project.root/'project.yaml',info)
-        except BaseException:
-            for path in created:path.unlink(missing_ok=True)
-            raise
-        project.info=info
+        location = root.relative_to(project.root) if root.is_relative_to(project.root) else root
+        path = (location / 'execution_profiles.json').as_posix()
+        profiles = read(root/'execution_profiles.json')
+        if any(engine not in package.scene['engines'] or set(modes) - {'pose','physics'}
+               for engine, modes in profiles.items()):
+            raise ValueError('Only Native Pose/Physics profiles may be registered')
+        row = dict(path=location.as_posix(), scene_id=package.identity.scene_id,
+                   revision=package.identity.revision, source_project_id=source_project_id or project.info['id'],
+                   engine_profiles={engine:dict.fromkeys(modes, path) for engine,modes in profiles.items()},
+                   execution_readiness=read(root/'scene.json')['validation']['native_readiness'])
+        if existing is None:
+            rows.append(row)
+        elif existing != row:
+            raise ValueError('Registered native profile differs from published package')
+        if rows != original:
+            info['execution_packages'] = rows
+            write(project.root/'project.yaml', info)
+        project.info = info
     return row

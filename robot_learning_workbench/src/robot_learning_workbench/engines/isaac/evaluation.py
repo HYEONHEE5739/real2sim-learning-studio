@@ -22,7 +22,7 @@ from robot_learning_workbench.commands import control_commands, step_completed
 from ...learning.policy import infer,observation_batch,preflight_action,ActionRejected
 from ...learning.benchmark import InferenceBenchmark
 from ...learning.experiment import write_experiment_manifest
-from ...data.native import NativeRun,resume_to,history,load_catalog,native_api,DataError,file_sha256,atomic_json
+from ...data.native import NativeRun,resume_to,history,load_catalog,native_api,atomic_json
 from ...data.video import AsyncVideoWriter
 
 
@@ -41,7 +41,7 @@ def rollout_steps(plan,env,kin,bundle,segment,claim,*,events,commands,env_index=
     ep=native_api()[0]();ep.seed=claim['seed'];add_initial(ep,initial_state(env,env_index,relative=True))
     base=np.asarray(env.cfg.workbench_inputs['profile']['robot_base']['T_world']);bounds=np.array(env.cfg.workbench_joint_limits_rad)
     signals={};trackers=trackers_for(plan,eid,control_dt_s=env.step_dt,env_index=env_index);state={};videos={};previous=None;latencies=[];tick=0;placed=False;grasp=False
-    report=dict(env_index=env_index,initial_frame='scene_world',engine_env_origin=env.scene.env_origins[env_index].cpu().numpy().tolist(),success=False,category='max_steps',steps=0,first_grasp_post_tick=None,first_placement_post_tick=None,policy_reset=True,physics_effect='not_started',recipe_sha256=plan.recipe_sha256)
+    report=dict(env_index=env_index,initial_frame='scene_world',engine_env_origin=env.scene.env_origins[env_index].cpu().numpy().tolist(),success=False,category='max_steps',steps=0,first_grasp_post_tick=None,first_placement_post_tick=None,policy_reset=True,physics_effect='not_started')
     controls=dict(paused=False,steps=0,cancelled=False,marks=[],skipped=False)
     def sample(phase,t):return task_sample(env,plan,phase,t,eid,signals,env_index=env_index)
     initial_row=sample('pre_step',0);initial_positions={n:p[:3,3].copy()for n,p in initial_row['object_poses'].items()};phase='camera';applying=False
@@ -113,13 +113,12 @@ def rollout_steps(plan,env,kin,bundle,segment,claim,*,events,commands,env_index=
 def run(plan,*,events,commands):
     from isaaclab.envs import ManagerBasedEnv
     from .env_cfg import execution_inputs,build_env_cfg
-    from ...recipe import verify_prepared_inputs
     from ...generation.mimic import bind_kinematics
     from ...robot.calibration import JOINTS
-    verify_prepared_inputs(plan);settings=settings_for(plan)
+    settings=settings_for(plan)
     if not set(plan.object_order)<=set(settings['active_object_ids']):raise ValueError('Evaluation object order differs from bound Scene')
-    inputs=execution_inputs(plan.scene,settings);urdf=inputs['robot_urdf'];sha=file_sha256(urdf)
-    bundle=policy_inputs(plan,sha);kin=bind_kinematics(urdf,model_sha256=sha,joint_order=JOINTS)
+    inputs=execution_inputs(plan.scene,settings);urdf=inputs['robot_urdf']
+    bundle=policy_inputs(plan,urdf);kin=bind_kinematics(urdf,joint_order=JOINTS)
     execution=evaluation_execution(plan,execution_contract(plan,settings),bundle[3]);previous=plan.resolved_inputs.get('resume_dataset')
     owner=resume_to(previous['path'],plan.output_path,execution) if previous else NativeRun(plan.output_path,execution)
     from ...tasks.evaluation import evaluation_provenance
@@ -163,7 +162,7 @@ def rollout_vector(plan,owner,env,kin,bundle,execution,*,events,commands,benchma
     from ...run import StageResult
     n=env.num_envs;polls,send=command_channels(commands,events,n,vector=True);bundles=[fork_policy_bundle(bundle) for _ in range(n)]
     urdf=env.cfg.workbench_inputs['robot_urdf']
-    kinematics=[bind_kinematics(urdf,model_sha256=kin.model_sha256,joint_order=JOINTS) for _ in range(n)];references=[initial_state(env,i) for i in range(n)]
+    kinematics=[bind_kinematics(urdf,joint_order=JOINTS) for _ in range(n)];references=[initial_state(env,i) for i in range(n)]
     number=max((r['attempt'] for r in history(owner.root)),default=0);streams={};pending={};ready={};delivery_ms={};available=list(range(n));cancelled=False;summary={}
     try:
         while streams or (available and number<execution['episodes'] and not cancelled):

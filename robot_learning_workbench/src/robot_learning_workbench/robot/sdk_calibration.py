@@ -1,6 +1,6 @@
 """User-supervised official SDK setup, separate from read-only Capture Sessions."""
 from pathlib import Path
-import time,uuid,builtins
+import time,uuid
 from dataclasses import asdict, replace
 import copy
 import math
@@ -9,9 +9,9 @@ import sys
 from contextlib import contextmanager
 from scene_contract.so101 import (
     RAW_SWEEP, JOINTS, PrecisionMapper, encoder_rad_per_count,
-    joint_specs, load_profile, unwrap,
+    joint_specs, unwrap,
 )
-from ..data.native import atomic_json, file_sha256, digest, read_json
+from ..data.io_primitives import atomic_json, file_sha256, digest, read_json
 from .devices import disconnect_read_only_bus, serial_lease
 
 
@@ -26,8 +26,8 @@ def validate_spec(spec,config_root,approved):
 
 
 def validate(plan):
-    from ..recipe import _plain
-    file=Path(plan.resolved_inputs['device_profile']['path']);spec=_plain(plan.input_documents['device_profile'])
+    file=Path(plan.resolved_inputs['device_profile']['path'])
+    spec=copy.deepcopy(plan.input_documents['device_profile'])
     if 'configuration' in plan.resolved_inputs:
         import re
         from real2sim_builder.files import read
@@ -54,48 +54,39 @@ def validate(plan):
         for key in ('calibration_id', 'command_calibration_id', 'calibration_set'):
             spec.pop(key, None)
         return spec
-    validate_spec(spec,file.parent,plan.effective_settings['execution']['confirm_on_site']);return spec
-
-
-def calibrate(device,prompt,range_enter):
-    """Adapt official interactive prompts to R03; SDK procedure itself stays unchanged."""
-    from unittest.mock import patch
-    try:
-        device.bus.connect()  # Do not call official connect/configure.
-        import lerobot.motors.motors_bus as official_bus
-        with patch.object(builtins,'input',prompt),patch.object(official_bus,'enter_pressed',range_enter):device.calibrate()
-    except BaseException as error:
-        try:
-            disconnect_read_only_bus(device.bus)
-        except BaseException as cleanup:
-            error.add_note(f'SDK bus cleanup failed: {cleanup}')
-        raise
-    else:
-        disconnect_read_only_bus(device.bus)
+    raise ValueError('장치 설정을 저장하고 Precision에서 관절별 보정을 시작하세요.')
 
 
 def run(plan,*,events,commands):
-    from ..recipe import verify_prepared_inputs
+    from importlib.metadata import version
+    from scene_contract.naming import reserve_directory
+    from .registration import resolve_serial
+
+    spec = validate(plan)
+    if version('lerobot') != '0.4.1':
+        raise ValueError('LeRobot 0.4.1 required for per-axis calibration')
+    spec['sdk']['port'] = resolve_serial(spec['usb_identity'])
+    source = Path(plan.resolved_inputs['configuration']['path'])
+    root = reserve_directory(source.parent.parent, 'precision-'+spec['role'])
+    try:
+        return _run_measurement(plan, spec, source, root, events, commands)
+    finally:
+        for folder in (root/'calibration'/spec['role'], root/'calibration'):
+            if folder.is_dir() and not any(folder.iterdir()):
+                folder.rmdir()
+        if not any(root.iterdir()):
+            root.rmdir()
+
+
+def _run_measurement(plan, spec, source, root, events, commands):
     from ..run import StageResult
     from .offline import sdk_configuration
-    from .registration import resolve_serial
-    verify_prepared_inputs(plan);spec=validate(plan);spec['sdk']['port']=resolve_serial(spec['usb_identity'])
-    fresh = 'configuration' in plan.resolved_inputs
-    if fresh:
-        from scene_contract.naming import reserve_directory
-        source = Path(plan.resolved_inputs['configuration']['path'])
-        root = reserve_directory(source.parent.parent, 'precision-'+spec['role'])
-        folder = root/'calibration'/spec['role']
-        folder.mkdir(parents=True)
-        spec['sdk']['calibration_dir'] = str(folder)
-        spec['calibration_path'] = str(folder/(spec['sdk']['id']+'.json'))
-        validate_spec(spec,root,True)
+    folder = root/'calibration'/spec['role']
+    spec['sdk']['calibration_dir'] = str(folder)
+    spec['calibration_path'] = str(folder/(spec['sdk']['id']+'.json'))
+    validate_spec(spec,root,True)
     cfg=sdk_configuration(spec)
-    cfg.calibration_dir=Path(spec['calibration_path']).parent
-    if fresh:
-        from importlib.metadata import version
-        if version('lerobot') != '0.4.1':
-            raise ValueError('LeRobot 0.4.1 required for per-axis calibration')
+    cfg.calibration_dir=folder
     if spec['role']=='follower':
         from lerobot.robots.so101_follower.so101_follower import SO101Follower
         device=SO101Follower(cfg)
@@ -127,9 +118,8 @@ def run(plan,*,events,commands):
         # Each action consumes a unique prompt. Display updates never consume it.
         if current is None or (details.get('step') == 'measure' and time.monotonic()-last_update >= .10):
             current = current or uuid.uuid4().hex
-            if fresh:
-                seconds = max(0, math.ceil(deadline - time.monotonic()))
-                text += f' · 남은 시간 {seconds//60}:{seconds%60:02d}'
+            seconds = max(0, math.ceil(deadline - time.monotonic()))
+            text += f' · 남은 시간 {seconds//60}:{seconds%60:02d}'
             events({'kind':'status','payload':{'progress':{'calibration_prompt':{
                     'id':current,'text':text,'role':spec['role'],**details}}}})
             last_update = time.monotonic()
@@ -151,26 +141,15 @@ def run(plan,*,events,commands):
             response=poll(text,**details)
             if response is not None:return response
             time.sleep(.05)
-    def range_enter():return poll('Torque is disabled. Move each joint manually through its safe range. Finish recording only after all ranges have been observed; press Continue to finish.')is not None
     try:
         with serial_lease(cfg.port):
-            if fresh:
-                saved = _fresh(plan, device.bus, spec, root, source, prompt, poll, checkpoint=checkpoint, reply=reply)
-                events({'kind':'status','payload':{'progress':{'fresh_saved':saved}}})
-            else:
-                require_recovered(None, spec)
-                prompt('직접 감독하며 공식 SDK Calibration을 시작할 준비가 됐으면 계속하세요. Torque Disable 및 Homing/Range 레지스터 쓰기가 이어집니다.')
-                calibrate(device,prompt,range_enter)
-        cal=Path(spec['calibration_path'])
-        if not cal.is_file():raise ValueError('Official SDK did not save its Calibration file')
-        digest=file_sha256(cal)
+            saved = _fresh(plan, device.bus, spec, root, source, prompt, poll, checkpoint=checkpoint, reply=reply)
+            events({'kind':'status','payload':{'progress':{'fresh_saved':saved}}})
     except InterruptedError as exc:
         cancelled=True
         failed_measurement = getattr(exc, 'failed_measurement', None)
         error=' · '.join([str(exc),*getattr(exc,'__notes__',[])])
-        digest=None
-        if fresh:
-            events({'kind':'status','payload':{'progress':{'calibration_notice':error}}})
+        events({'kind':'status','payload':{'progress':{'calibration_notice':error}}})
     except Exception as exc:
         failed_measurement = getattr(exc, 'failed_measurement', None)
         error = ' · '.join([str(exc), *getattr(exc,'__notes__',[])])
@@ -182,8 +161,10 @@ def run(plan,*,events,commands):
         with _cleanup():
             atomic_json(plan.output_path/'sdk-calibration-report.json',{
                 **({'failed_measurement':failed_measurement} if failed_measurement else {}),
-                'role':spec['role'],'error':error,'calibration_path':spec['calibration_path'],'calibration_sha256':file_sha256(spec['calibration_path'])if Path(spec['calibration_path']).is_file()else None,'physical_verified':False,'procedure':'per-axis manual zero and measured ranges' if fresh else 'official SDK calibrate; manually supervised; torque may be disabled and calibration registers written'})
-    return StageResult('cancelled'if cancelled else'completed',(str(plan.output_path),),0,{'sdk_calibration_created':not cancelled,'sha256':digest,'physical_verified':False})
+                'role':spec['role'],'error':error, 'physical_verified':False,
+                'procedure':'per-axis manual zero and measured ranges'})
+    return StageResult('cancelled'if cancelled else'completed',(str(plan.output_path),),0,
+                       {'sdk_calibration_created':not cancelled,'physical_verified':False})
 
 
 def _position(value, old_offset):
@@ -597,44 +578,23 @@ def _write_verified(bus, previous, target, publish, *, changed=None, verify=lamb
         _clear_journal(path)
 
 
-def _measured(inputs,prefix):
+def bind_project(workspace,configuration,project):
     from real2sim_builder.files import read
-    try:
-        role = 'leader' if prefix else 'follower'
-        profile = load_profile(inputs[prefix+'calibration_profile'],role=role)
-        if profile.get('procedure') != RAW_SWEEP:
-            return False
-        spec = read(inputs[prefix+'device_profile'])
-        calibration = (Path(inputs[prefix+'device_profile']).parent/spec['calibration_path']).resolve()
-        records = read_json(calibration)
-        identity = profile['identity']
-        return (spec['role']==role==identity['role'] and identity['id']==(calibration.name if prefix else spec['sdk']['id'])
-                and calibration.name==spec['sdk']['id']+'.json'
-                and profile.get('usb_identity_sha256')==digest(spec['usb_identity'])
-                and identity['calibration_sha256']==file_sha256(calibration)
-                and profile['urdf_sha256']==file_sha256(inputs['robot_model'])
-                and all(entry['anchor_raw']==2047 and entry['reference_angle_rad']==0.
-                        and entry['motor']['calibration']==records[name]
-                        and entry['motor']['calibration_hash']==identity['calibration_sha256']
-                        for name,entry in profile['joints'].items()))
-    except (KeyError,TypeError,ValueError,OSError,AttributeError):
-        return False
-
-
-def bind_project(workspace,configuration,project,expected_sha256):
-    from real2sim_builder.files import read
+    from scene_contract.calibration_set import read_set
     from .registration import activate_device_configuration
     workspace = Path(workspace).resolve()
     config = Path(configuration).resolve()
+    folder = Path(project).resolve()
     if (config.parent.parent!=workspace/'devices' or config.name!='capture.yaml'
-            or Path(project).resolve().parent!=workspace/'scenes' or file_sha256(config)!=expected_sha256):
+            or folder.parent!=workspace/'scenes' or not (folder/'project.yaml').is_file()):
         raise ValueError('선택한 프로젝트와 보정 구성을 다시 확인하세요.')
-    inputs = {k:str((config.parent/v).resolve()) for k,v in read(config)['inputs'].items()}
-    roles = [p for p in ('','leader_') if p+'calibration_profile' in inputs]
-    if not roles or any(not _measured(inputs,p) for p in roles):
+    record = read_set(config)
+    if not record:
         raise ValueError('사용할 로봇의 6축 영점과 범위를 먼저 저장하세요.')
-    for prefix in roles:
-        require_recovered(workspace, read(inputs[prefix+'device_profile']))
+    inputs = read(config)['inputs']
+    for role in record['roles']:
+        key = 'leader_device_profile' if role=='leader' else 'device_profile'
+        require_recovered(workspace, read(config.parent/inputs[key]))
     return activate_device_configuration(workspace,config,project=project)
 
 
@@ -732,7 +692,6 @@ def _fresh(plan, bus, spec, root, source, prompt, poll, *, checkpoint=lambda:Non
     from scene_contract.calibration_set import read_set
     from .devices import set_serial_exclusive
     from .registration import activate_device_configuration, publish_calibration, verify_serial
-    from ..recipe import verify_prepared_inputs
 
     role = spec['role']
     prefix = 'leader_' if role=='leader' else ''
@@ -754,21 +713,19 @@ def _fresh(plan, bus, spec, root, source, prompt, poll, *, checkpoint=lambda:Non
     if not axes:
         raise ValueError('보정할 관절을 선택하세요.')
     baseline = {}
-    if parent and role in parent['roles'] and _measured(inputs,prefix):
+    if parent and role in parent['roles']:
         baseline = parent['roles'][role]['profile']['joints']
     if not baseline and len(axes)!=len(JOINTS):
         raise ValueError('부분 보정에는 동일한 장치·모델의 기준 보정본이 필요합니다.')
-    project = request.get('project')
+    original = read(source)
+    device_key = prefix+'device_profile'
+    selected = read(inputs[device_key])
+    model_joints = joint_specs(model)
     def verify_source():
-        verify_prepared_inputs(plan)
-        if (read_set(source) != parent or
-                ('source_sha256' in request and file_sha256(source)!=request['source_sha256'])):
+        current = read(source)
+        if (current['inputs'] != original['inputs'] or read_set(source) != parent
+                or read(inputs[device_key]) != selected or joint_specs(model) != model_joints):
             raise ValueError('기준 보정본 변경 · 장치 설정을 다시 선택하세요.')
-        if project:
-            folder = Path(project).resolve()
-            if (folder.parent != workspace/'scenes' or
-                    file_sha256(folder/'project.yaml') != request.get('project_sha256')):
-                raise ValueError('프로젝트 또는 연결 장치 변경 · 장치 설정을 다시 선택하세요.')
 
     verify_source()
     samples = None
@@ -806,28 +763,19 @@ def _fresh(plan, bus, spec, root, source, prompt, poll, *, checkpoint=lambda:Non
         retained = {n:baseline[n] for n in JOINTS if n not in axes}
         target = {**previous, **saved}
         records = _records(target)
-        cal = Path(spec['calibration_path'])
         profile = _profile(spec, bus, records, model, digest(records), retained=retained)
         rows = review_rows(profile)
         mapper = PrecisionMapper(profile)
-        precision = root/(role+'-precision.json')
-        device = root/(role+'.json')
-        hashes = {cal:digest(records), precision:digest(profile), device:digest(spec)}
-        inputs[prefix+'device_profile'] = str(device)
-        inputs[prefix+'calibration_profile'] = str(precision)
-        other = 'leader_' if role=='follower' else ''
-        if other+'device_profile' in inputs and not _measured(inputs,other):
-            inputs.pop(other+'calibration_profile',None)
-            data['stage'] = 'scene_capture'
-        if ({'device_profile','calibration_profile'} <= inputs.keys() and ('camera_config' in inputs or
-                (data['execution'].get('direct_sight') is True and 'leader_calibration_profile' in inputs))):
+        measured_roles = set(parent['roles']) if parent else set()
+        measured_roles.add(role)
+        if 'follower' in measured_roles and ('camera_config' in inputs or
+                (data['execution'].get('direct_sight') is True and 'leader' in measured_roles)):
             data['stage'] = 'capture_session'
+        else:
+            data['stage'] = 'scene_capture'
         destination = root/'capture.yaml'
         review = '기준 보정본 · ' + (parent['revision'] if parent else '없음')
-        review += '\n프로젝트 · ' + (Path(project).name+' (발행 후 별도 적용)' if project else '선택 안 함')
         review += '\n기존 유지 · ' + (', '.join(retained) or '없음')
-        if parent and parent['effective']:
-            review += '\nSim / Real 오차 보정 · ' + ('Follower 기준 변경으로 재검토 필요' if role=='follower' else '기존 유지')
         review += '\n' + '\n'.join(_changes(k, previous[k], target[k]) +
             f" · 영점 RAW {samples[k]['zero_raw']} → 호밍 후 {samples[k]['zero_after_homing']}" for k in axes)
         if 'gripper' in axes:
@@ -844,8 +792,6 @@ def _fresh(plan, bus, spec, root, source, prompt, poll, *, checkpoint=lambda:Non
             atomic_json(journal, pending)
 
         def publish():
-            if any(file_sha256(p) != h for p,h in hashes.items()):
-                raise ValueError('Calibration files changed before publication')
             feedback, post_write = _idle_sample(bus, mapper)
             verify_source()
             checkpoint()
@@ -862,11 +808,10 @@ def _fresh(plan, bus, spec, root, source, prompt, poll, *, checkpoint=lambda:Non
                 raw_before=before, raw_after=feedback, readback_ns=time.monotonic_ns(),
                 idle_observation=dict(tolerance_deg=_IDLE_SAMPLE_TOLERANCE_DEG, preview=preview,
                                       before=pre_write, after=post_write),
-                physical_verified=False, profile_sha256=hashes[precision]), exclusive=True)
+                physical_verified=False), exclusive=True)
             publish_calibration(workspace=workspace, source=source, destination=destination,
-                                data=data, evidence=evidence, before_publish=record_publication)
+                                data=data, evidence=evidence, measured=(spec,profile), before_publish=record_publication)
 
-        staged = False
         while True:
             try:
                 _, preview = _idle_sample(bus, mapper, previous=previous)
@@ -880,12 +825,6 @@ def _fresh(plan, bus, spec, root, source, prompt, poll, *, checkpoint=lambda:Non
                 if destination.exists():
                     raise ValueError('Calibration selection changed during review')
                 before, pre_write = _idle_sample(bus, mapper, previous=previous)
-                if not staged:
-                    for file, payload in ((cal,records),(precision,profile),(device,spec)):
-                        atomic_json(file,payload,exclusive=True)
-                    staged = True
-                elif any(file_sha256(p) != h for p,h in hashes.items()):
-                    raise ValueError('Calibration files changed before retry')
                 checkpoint()
                 _write_verified(bus, previous, target, publish, changed=axes, verify=verify, journal=(journal,spec))
                 break
@@ -919,6 +858,7 @@ def _fresh(plan, bus, spec, root, source, prompt, poll, *, checkpoint=lambda:Non
                 with _cleanup():
                     disconnect_read_only_bus(bus)
 
+    precision = (destination.parent/read(destination)['calibration_set']['path']).resolve()
     activation_error = None
     try:
         activate_device_configuration(workspace, destination)
@@ -927,4 +867,4 @@ def _fresh(plan, bus, spec, root, source, prompt, poll, *, checkpoint=lambda:Non
     return dict(active=activation_error is None, activation_error=activation_error,
                 configuration_path=str(destination), source_configuration_path=str(source),
                 profile_path=str(precision), path=str(precision), sdk_calibration_changed=True,
-                physical_verified=False, sha256=hashes[precision])
+                physical_verified=False)

@@ -4,6 +4,8 @@ import copy
 import json
 import numpy as np
 import pytest
+from checkpoint_fixture import _mix_fixture, _write_native
+from robot_learning_workbench.data.io_primitives import file_sha256
 import shutil
 import yaml
 
@@ -28,7 +30,7 @@ from robot_learning_workbench.data.video import AsyncVideoWriter
 from robot_learning_workbench.learning import validate
 from robot_learning_workbench.recipe import prepare_recipe, read_recipe
 from robot_learning_workbench.ui.operations import execute
-from test_native_dataset import episode, execution
+from checkpoint_fixture import episode, execution, video_source, labelled_execution, lerobot_dataset_source, _three_frame_video
 from types import SimpleNamespace
 
 
@@ -149,11 +151,11 @@ def test_inspection_cli_refuses_outputs_in_input_or_workspace(tmp_path, command,
 # Conversion cancel
 
 @pytest.mark.parametrize('stage',['convert','merge'])
-def test_cancel_after_first_episode_closes_writer_and_preserves_staging(tmp_path,monkeypatch,stage):
+def test_cancel_after_first_episode_closes_writer_and_releases_owned_staging(tmp_path,monkeypatch,stage):
     from lerobot.datasets.lerobot_dataset import LeRobotDatasetMetadata,LeRobotDataset
     roots=[source(tmp_path,'one').root]
     if stage=='merge':roots.append(source(tmp_path,'two','isaac').root)
-    before={p:n.file_sha256(p)for root in roots for p in root.rglob('*')if p.is_file()}
+    before={p:file_sha256(p)for root in roots for p in root.rglob('*')if p.is_file()}
     output=tmp_path/'out';path=tmp_path/'job.yaml'
     path.write_text(yaml.safe_dump(dict(schema_version=1,stage=stage,
         inputs={'datasets':[str(p)for p in roots]}if stage=='merge'else{'dataset':str(roots[0])},
@@ -171,12 +173,10 @@ def test_cancel_after_first_episode_closes_writer_and_preserves_staging(tmp_path
     result=l.run(plan,events=events.append,commands=commands)
     assert result.status=='cancelled'and not result.output_refs
     assert len(saved)==1 and output.with_name('out.staging')in closed
-    assert not output.exists()and output.with_name('out.staging').is_dir()
+    assert not output.exists() and not output.with_name('out.staging').exists()
     assert [r['payload']['status']for r in events if r['kind']=='command_ack']==['completed']
-    import pyarrow.parquet as pq
-    for p in output.with_name('out.staging').rglob('*.parquet'):pq.read_metadata(p)
-    assert before=={p:n.file_sha256(p)for root in roots for p in root.rglob('*')if p.is_file()}
-    with pytest.raises(n.DataError,match='out.staging'):l.materialize(roots[0],output,task='pick cube')
+    assert before=={p:file_sha256(p)for root in roots for p in root.rglob('*')if p.is_file()}
+    assert l.materialize(roots[0], output, task='pick cube') == output
 
 def test_cancel_is_polled_during_video_decode(tmp_path,monkeypatch):
     """A single long video must not postpone Cancel until the Episode ends."""
@@ -210,15 +210,7 @@ def test_normal_convert_still_completes_and_failure_is_not_cancelled(tmp_path,mo
 
 # Curation export
 
-@pytest.fixture
-def video_source(tmp_path):
-    from robot_learning_workbench.data.video import AsyncVideoWriter
-    video=tmp_path/'camera.mp4';writer=AsyncVideoWriter(video,width=64,height=48)
-    for i in range(6):writer.write(np.full((48,64,3),i*30,np.uint8))
-    writer.close()
-    with n.NativeRun(tmp_path/'source',execution()) as run:
-        segment=run.segment('one');segment.write_episode(episode(6),episode_id='e0',media={'side':video});segment.commit()
-    return n.load_catalog(run.root)
+
 
 def test_selected_video_review_uses_absolute_frame_without_previous_fallback(video_source,tmp_path):
     view=c.save_curation(tmp_path/'view.json',video_source,frame_ranges={'e0':(2,5)})
@@ -239,13 +231,13 @@ def test_rgb_statistics_state_sampling_scope(video_source,tmp_path):
 def test_revision_lineage_reload_and_independent_export_are_unchanged(video_source,tmp_path):
     v1=c.save_curation(tmp_path/'v1.json',video_source)
     v2=c.save_curation(tmp_path/'v2.json',n.load_catalog(v1.root))
-    before=n.file_sha256(video_source.episodes[0].file)
+    before=file_sha256(video_source.episodes[0].file)
     archive=c.export_native(v2,tmp_path/'archive')
     assert archive.execution['archive_only'] is True
     assert archive.episodes[0].file.stat().st_ino!=video_source.episodes[0].file.stat().st_ino
     assert Path(archive.episodes[0].media['side']['path']).stat().st_ino!=Path(video_source.episodes[0].media['side']['path']).stat().st_ino
     np.testing.assert_array_equal(n.read_array(archive.episodes[0],'joint_targets'),n.read_array(video_source.episodes[0],'joint_targets'))
-    assert n.file_sha256(video_source.episodes[0].file)==before
+    assert file_sha256(video_source.episodes[0].file)==before
     history=c.revision_history(v2)
     assert [r['kind'] for r in history]==['curated','curated','native']
     assert history[0]['identity']==__import__('dataclasses').asdict(v2.identity)
@@ -346,23 +338,11 @@ def test_recipe_worker_convert_reuses_materialize_and_official_consumer(tmp_path
 
 # Curation library
 
-@pytest.fixture
-def library(tmp_path):
-    workspace=tmp_path/'workspace';video=tmp_path/'camera.mp4'
-    writer=AsyncVideoWriter(video,width=64,height=48)
-    for value in (30,60,90,120):writer.write(np.full((48,64,3),value,np.uint8))
-    writer.close();paths={}
-    for stage in ('source','annotation','datagen'):
-        with native.NativeRun(workspace/stage/('my-'+stage),execution(stage))as run:
-            segment=run.segment('one');segment.write_episode(episode(4),episode_id='source-11' if stage=='source' else 'episode-1',
-                metadata={'success_source':'recording_only'if stage=='source'else'physical_task'},media={'side':video,'wrist':video});segment.commit()
-        paths[stage]=run.root
-    paths['lerobot']=lerobot.materialize(paths['source'],workspace/'dataset'/'official',task='Pick the red cube')
-    return workspace,paths
+from checkpoint_fixture import library
 
 def test_catalog_discovers_source_annotation_datagen_and_official_and_reviews_each(library,tmp_path):
     workspace,paths=library
-    before={p:native.file_sha256(p)for p in workspace.rglob('*')if p.is_file()}
+    before={p:file_sha256(p)for p in workspace.rglob('*')if p.is_file()}
     rows=execute({'operation':'curation_datasets','arguments':{'workspace':str(workspace)}})['datasets']
     assert {r['category']for r in rows}=={'source','annotation','datagen','lerobot'}
     assert {r['path']for r in rows}=={str(p)for p in paths.values()}
@@ -378,7 +358,7 @@ def test_catalog_discovers_source_annotation_datagen_and_official_and_reviews_ea
             assert abs(np.frombuffer(pixels,np.uint8).mean()-90)<3
         plot=execute({'operation':'episode_plot','arguments':{'source':row['path'],'selection_id':selection}})
         assert plot['frames']==4 and len(plot['targets'])==4
-    assert before=={p:native.file_sha256(p)for p in workspace.rglob('*')if p.is_file()}
+    assert before=={p:file_sha256(p)for p in workspace.rglob('*')if p.is_file()}
 
 def test_library_reports_broken_and_empty_runs_without_hiding_good_results(library):
     workspace,paths=library
@@ -393,7 +373,7 @@ def test_library_reports_broken_and_empty_runs_without_hiding_good_results(libra
 def test_persistent_reader_seeks_exact_recorded_frames_for_all_four_types(library):
     from robot_learning_workbench.data.review import EpisodeReview
     workspace,paths=library
-    before={p:native.file_sha256(p)for p in workspace.rglob('*')if p.is_file()}
+    before={p:file_sha256(p)for p in workspace.rglob('*')if p.is_file()}
     for source in paths.values():
         ep=native.load_catalog(source).episodes[0]
         reader=EpisodeReview(source,ep.selection_id or ep.episode_id)
@@ -409,7 +389,7 @@ def test_persistent_reader_seeks_exact_recorded_frames_for_all_four_types(librar
                 assert abs(result['video_pts_s']['side']-index/30)<1e-6
         finally:reader.close()
         assert not reader.decoders and reader.file is None
-    assert before=={p:native.file_sha256(p)for p in workspace.rglob('*')if p.is_file()}
+    assert before=={p:file_sha256(p)for p in workspace.rglob('*')if p.is_file()}
 
 def test_manual_deletion_isolated_in_dataset_picker_and_stale_recipe_blocks(library):
     from shutil import rmtree
@@ -454,7 +434,7 @@ def test_owned_publication_reuses_commits_with_canonical_identity(tmp_path, monk
 
     def events(event):
         worker._stage_event(event_dir, state, event)
-        observed.append(event['payload']['dataset_identity']['metadata_sha256'])
+        observed.append(event['payload']['dataset_identity']['dataset_id'])
 
     with native.NativeRun(tmp_path / 'native', execution('simulation_evaluation')) as owner:
         segments = [owner.segment(f'ep-{i}') for i in range(4)]
@@ -466,7 +446,7 @@ def test_owned_publication_reuses_commits_with_canonical_identity(tmp_path, monk
                     owner, segments[ordinal], claims[ordinal], episode(), {},
                     {'category': 'max_steps', 'success': False}, events)
             catalog = native.load_catalog(owner.root)
-            assert observed[-1] == catalog.identity.metadata_sha256
+            assert observed[-1] == catalog.identity.dataset_id
             assert summary['completed_episodes'] == summary['failures'] == len(observed)
         assert [ep.episode_id for ep in catalog.episodes] == [f'evaluation-{i}' for i in range(1, 5)]
     assert opens == ['00000001-ep-1']
@@ -489,7 +469,7 @@ def test_resumed_publication_revalidates_unknown_events(tmp_path):
         events = []
         publication.publish_event(resumed, 'new', events.append)
         full = native.load_catalog(owner.root)
-        assert events[0]['payload']['dataset_identity']['metadata_sha256'] == full.identity.metadata_sha256
+        assert events[0]['payload']['dataset_identity']['dataset_id'] == full.identity.dataset_id
         # Plain protocol input cannot use writer-local proof. An old segment
         # disappearing after the event was sent changes the verified identity.
         import shutil
@@ -498,7 +478,7 @@ def test_resumed_publication_revalidates_unknown_events(tmp_path):
         (event_dir / 'run.json').write_text('{}')
         metadata = owner.root / 'run.json'
         original = metadata.read_bytes()
-        native.atomic_json(metadata, dict(native.read_json(metadata), metadata={'changed': True}))
+        native.atomic_json(metadata, dict(native.read_json(metadata), dataset_id='different-source'))
         with pytest.raises(native.DataError, match='metadata identity changed'):
             worker._stage_event(event_dir, {'seq': 0, 'context': {}}, dict(events[0]))
         metadata.write_bytes(original)
@@ -630,27 +610,37 @@ def test_motion_metrics_match_framewise_reference_across_chunk_boundaries(tmp_pa
 
 # Dataset merge
 
+@pytest.mark.parametrize('operation', ['merge', 'materialize', 'export_real_eval', 'export_expert_corrections'])
+@pytest.mark.parametrize('folder', ['scenes', 'devices', 'runtime', '.assets'])
+def test_publication_refuses_protected_output_before_loading_dataset(tmp_path, operation, folder):
+    parent = tmp_path/folder/'original'
+    parent.mkdir(parents=True)
+    with pytest.raises(ValueError, match='새 Dataset 위치'):
+        execute(dict(operation=operation, arguments=dict(workspace=str(tmp_path), output=str(parent/'new'))))
+    assert not list(parent.iterdir())
+
+
 def test_ui_operation_merges_three_official_datasets_with_exact_actions_and_unchanged_inputs(tmp_path):
     source = lerobot_dataset_source
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
     originals=[source(tmp_path,'source'+str(i))for i in range(3)]
     roots=[lerobot.materialize(cat,tmp_path/f'dataset{i}',task='Pick the red cube')for i,cat in enumerate(originals)]
-    before={p:native.file_sha256(p)for root in roots for p in root.rglob('*')if p.is_file()}
-    result=execute({'operation':'merge','arguments':{'sources':[str(root)for root in roots],'output':str(tmp_path/'merged')}})
+    before={p:file_sha256(p)for root in roots for p in root.rglob('*')if p.is_file()}
+    result=execute({'operation':'merge','arguments':{'workspace':str(tmp_path),'sources':[str(root)for root in roots],'output':str(tmp_path/'merged')}})
     ds=LeRobotDataset('workbench/native',root=result['path'],video_backend='pyav')
     assert ds.num_episodes==6 and len(ds)==18
     expected=np.concatenate([native.read_array(ep,'joint_targets')for cat in originals for ep in cat.episodes])
     np.testing.assert_array_equal(np.asarray(ds.hf_dataset.with_format(None)[:]['action']),expected)
-    assert before=={p:native.file_sha256(p)for root in roots for p in root.rglob('*')if p.is_file()}
+    assert before=={p:file_sha256(p)for root in roots for p in root.rglob('*')if p.is_file()}
     with pytest.raises(native.DataError):
-        execute({'operation':'merge','arguments':{'sources':[str(roots[0]),str(roots[0])],'output':str(tmp_path/'duplicate')}})
+        execute({'operation':'merge','arguments':{'workspace':str(tmp_path),'sources':[str(roots[0]),str(roots[0])],'output':str(tmp_path/'duplicate')}})
     assert not(tmp_path/'duplicate').exists()
 
 def test_ui_merge_requires_official_folders_before_creating_output(tmp_path):
     source = lerobot_dataset_source
     one=source(tmp_path,'one');two=source(tmp_path,'two')
     with pytest.raises(native.DataError,match='LeRobot'):
-        execute({'operation':'merge','arguments':{'sources':[str(one.root),str(two.root)],'output':str(tmp_path/'bad')}})
+        execute({'operation':'merge','arguments':{'workspace':str(tmp_path),'sources':[str(one.root),str(two.root)],'output':str(tmp_path/'bad')}})
     assert not(tmp_path/'bad').exists() and not(tmp_path/'bad.staging').exists()
 
 
@@ -659,7 +649,7 @@ def test_ui_merge_requires_official_folders_before_creating_output(tmp_path):
 def test_failure_after_one_official_episode_is_not_discoverable_or_directly_readable(tmp_path,monkeypatch):
     from lerobot.datasets.lerobot_dataset import LeRobotDataset,LeRobotDatasetMetadata
     cat=source(tmp_path,'source');base=tmp_path/'workspace/dataset';base.mkdir(parents=True)
-    good=l.materialize(cat,base/'good',task='pick cube');before={p:n.file_sha256(p)for p in good.rglob('*')if p.is_file()}
+    good=l.materialize(cat,base/'good',task='pick cube');before={p:file_sha256(p)for p in good.rglob('*')if p.is_file()}
     save=LeRobotDatasetMetadata.save_episode;write=LeRobotDataset._save_episode_data;count=0;during=[]
     def observed(self,*args,**kwargs):
         result=save(self,*args,**kwargs);during.extend(c.discover_datasets(base.parent));return result
@@ -670,14 +660,11 @@ def test_failure_after_one_official_episode_is_not_discoverable_or_directly_read
         return write(self,*args,**kwargs)
     monkeypatch.setattr(LeRobotDatasetMetadata,'save_episode',observed);monkeypatch.setattr(LeRobotDataset,'_save_episode_data',failed)
     with pytest.raises(OSError,match='second Episode'):l.materialize(cat,base/'failed',task='pick cube')
-    pending=base/'failed.staging';assert pending.is_dir()and not(base/'failed').exists()
-    evidence={p:n.file_sha256(p)for p in pending.rglob('*')if p.is_file()}
+    pending=base/'failed.staging';assert not pending.exists() and not(base/'failed').exists()
     assert all(Path(row['path'])!=pending for row in during)
     assert all(Path(row['path'])!=pending for row in c.discover_datasets(base.parent))
     with pytest.raises(n.DataError):n.load_catalog(pending)
-    with pytest.raises(n.DataError):l.lerobot_catalog(pending)
-    assert evidence=={p:n.file_sha256(p)for p in pending.rglob('*')if p.is_file()}
-    assert before=={p:n.file_sha256(p)for p in good.rglob('*')if p.is_file()}
+    assert before=={p:file_sha256(p)for p in good.rglob('*')if p.is_file()}
 
 def test_failed_final_rename_cannot_be_read_even_after_writers_are_closed(tmp_path,monkeypatch):
     cat=source(tmp_path);output=tmp_path/'workspace/dataset/final';output.parent.mkdir(parents=True)
@@ -688,11 +675,9 @@ def test_failed_final_rename_cannot_be_read_even_after_writers_are_closed(tmp_pa
     monkeypatch.setattr(l,'_move',failed)
     with pytest.raises(OSError,match='publish rename denied'):l.materialize(cat,output,task='pick cube')
     pending=output.with_name('final.staging')
-    assert not output.exists()and pending.is_dir()
+    assert not output.exists() and not pending.exists()
     with pytest.raises(n.DataError):n.load_catalog(pending)
     assert c.discover_datasets(tmp_path/'workspace')==[]
-    renamed=output.parent/'renamed-failure';shutil.copytree(pending,renamed)
-    with pytest.raises(n.DataError):n.load_catalog(renamed)
 
 def test_publication_rejects_dangling_link_and_concurrent_empty_directory(tmp_path, monkeypatch):
     catalog = source(tmp_path)
@@ -743,7 +728,7 @@ def test_retried_conversion_publishes_without_touching_old_staging(tmp_path, mon
     script = tmp_path / 'convert.yaml'
     script.write_text(yaml.safe_dump(dict(schema_version=1, stage='convert', inputs={'dataset': str(catalog.root)},
                                           execution={'task_instruction': 'pick cube'}, output={'directory': str(output)})))
-    req = run.StartRequest('convert-first', script, read_recipe(script).sha256, 'convert', output)
+    req = run.start_request(script, 'convert-first', expected_stage='convert')
     with monkeypatch.context() as worker:
         worker.setattr(run.subprocess, 'Popen', lambda *a, **kw: None)
         first = run.start(req)
@@ -777,7 +762,7 @@ def test_failed_publication_intent_write_closes_official_dataset(tmp_path,monkey
     with pytest.raises(OSError,match='intent write failed'):
         l.create_staging(tmp_path/'out',features={'action':{'dtype':'float32','shape':(6,),'names':None}},fps=30)
     assert tmp_path/'out.staging'in closed
-    assert not(tmp_path/'out').exists()and(tmp_path/'out.staging').is_dir()
+    assert not(tmp_path/'out').exists() and not(tmp_path/'out.staging').exists()
 
 
 # Dataset validation
@@ -817,7 +802,7 @@ def test_lerobot_original_frame_indices_are_used_for_drops_and_duplicates(tmp_pa
               'action': np.zeros((4, 6))}
     ep = SimpleNamespace(format='lerobot', episode_id='e0', selection_id=None, start=0, stop=None,
                          num_frames=4, metadata={}, media={})
-    dataset = Catalog(Path(tmp_path), DatasetIdentity('fixture', '0'*64), (ep,),
+    dataset = Catalog(Path(tmp_path), DatasetIdentity('fixture'), (ep,),
                       {'recording': {'fps': 30, 'units': 'model_rad'}}, kind='lerobot')
     monkeypatch.setattr(curation, '_catalog', lambda source: dataset)
 
@@ -841,7 +826,7 @@ def test_video_skew_uses_original_joint_clock_and_reports_additional_camera(tmp_
               'observation.state': np.zeros((3, 6)), 'action': np.zeros((3, 6))}
     ep = SimpleNamespace(format='lerobot', episode_id='e0', selection_id=None, start=0, stop=None,
                          num_frames=3, metadata={}, media={'overhead': info})
-    dataset = Catalog(tmp_path, DatasetIdentity('fixture', '0'*64), (ep,), {'recording': {'fps': 30}}, kind='lerobot')
+    dataset = Catalog(tmp_path, DatasetIdentity('fixture'), (ep,), {'recording': {'fps': 30}}, kind='lerobot')
     monkeypatch.setattr(curation, '_catalog', lambda source: dataset)
     monkeypatch.setattr(validation, '_read', lambda episode, name, official, group: values.get(name))
 
@@ -854,12 +839,35 @@ def test_video_skew_uses_original_joint_clock_and_reports_additional_camera(tmp_
 
 # Hub transfer
 
-def test_upload_never_includes_the_local_execution_summary():
-    from robot_learning_workbench.learning.hub import upload_files
+def test_upload_only_selects_model_processors_tokenizer_and_explicit_extras(tmp_path, monkeypatch):
+    from robot_learning_workbench.learning import hub
 
-    names = ['execution.log', 'config.json', 'weights/execution.log']
-    assert upload_files(names, 'model') == ['config.json', 'weights/execution.log']
-    assert upload_files(['execution.log', 'meta/info.json'], 'dataset') == ['meta/info.json']
+    (tmp_path / 'shots').mkdir()
+    files = {'config.json', 'model.safetensors', 'tokenizer.json', 'policy_preprocessor.json',
+             'policy_postprocessor.json', 'normalization.safetensors'}
+    for name in files | {'notes.txt', 'shots/raw.mp4', 'execution.log'}:
+        (tmp_path / name).write_text('{"steps":[{"state_file":"normalization.safetensors"}]}')
+    assert hub.upload_files(tmp_path, 'model') == sorted(files)
+    assert hub.upload_files(tmp_path, 'model', extra_files=['notes.txt']) == sorted(files | {'notes.txt'})
+    expected = hub.approved_files(tmp_path, {'repo_type': 'model'})
+    calls = []
+    class API:
+        def repo_info(self, *a, **kw):
+            return SimpleNamespace(sha=None, private=True, siblings=[])
+        def upload_folder(self, **kw):
+            calls.append(kw)
+            assert {path.name for path in kw['folder_path'].iterdir()} == files
+            return SimpleNamespace(oid='a' * 40, commit_url='fake')
+    monkeypatch.setattr(hub, 'api', API)
+    opts = dict(parent=None, private=True, initial=True, confirm=True, expected_files=expected)
+    (tmp_path / 'notes.txt').write_text('changed')
+    hub.upload(tmp_path, 'owner/model', 'model', **opts)
+    assert len(calls) == 1 and calls[0]['parent_commit'] is None
+    (tmp_path / 'tokenizer.json').write_text('changed')
+    with pytest.raises(ValueError, match='Approved artifact files changed'):
+        hub.upload(tmp_path, 'owner/model', 'model', **opts)
+    assert len(calls) == 1
+
 
 def test_resolve_pins_commit_and_download_reuses_official_cache(tmp_path,monkeypatch):
     from robot_learning_workbench.learning import hub
@@ -910,14 +918,18 @@ def test_create_repository_needs_explicit_approval_and_never_reuses_existing(tmp
     out=hub.create_repository('owner/new-data','dataset',private=True,confirm=True)
     assert out['private'] is True and calls==[{'repo_id':'owner/new-data','repo_type':'dataset','private':True,'exist_ok':False}]
 
-def test_empty_remote_repository_is_explicitly_blocked_instead_of_typeerror(monkeypatch):
+def test_first_upload_requires_empty_remote_and_confirmation(tmp_path, monkeypatch):
     from robot_learning_workbench.learning import hub
-    monkeypatch.setattr(hub,'api',lambda:SimpleNamespace(repo_info=lambda *a,**kw:SimpleNamespace(sha=None,private=True)))
-    with pytest.raises(ValueError,match='initial')as error:hub.resolve('owner/empty','dataset','main')
-    assert error.value.code=='HUB_EMPTY_REPOSITORY'
-    assert 'README' in str(error.value)
-    with pytest.raises(ValueError, match='existing parent'):
-        hub.upload(Path('unused'), 'owner/empty', 'dataset', parent=None, private=True, confirm=True)
+    remote = SimpleNamespace(sha=None, private=True, siblings=[])
+    monkeypatch.setattr(hub, 'api', lambda: SimpleNamespace(repo_info=lambda *a, **kw: remote))
+    assert hub.resolve('owner/empty', 'dataset', 'main')['commit'] is None
+    with pytest.raises(ValueError, match='first upload'):
+        hub.upload(tmp_path, 'owner/empty', 'dataset', parent=None, private=True, confirm=True)
+    (tmp_path/'meta').mkdir()
+    (tmp_path/'meta/info.json').write_text('{}')
+    remote.sha = 'b' * 40
+    with pytest.raises(ValueError, match='Remote parent'):
+        hub.upload(tmp_path, 'owner/empty', 'dataset', parent=None, private=True, confirm=True, initial=True)
     def forbidden(*args, **kwargs):
         raise PermissionError('private')
     monkeypatch.setattr(hub, 'api', lambda: SimpleNamespace(repo_info=forbidden))
@@ -929,20 +941,7 @@ def test_empty_remote_repository_is_explicitly_blocked_instead_of_typeerror(monk
 
 ROOT=Path(__file__).resolve().parents[2]
 
-def lerobot_dataset_source(tmp_path,name='source',engine='mujoco',dtype='float64',episode_metadata=None,media=None):
-    import torch
-    # Declared synthetic numerical fixture, not a physical robot/simulation trial.
-    meta = dict(labelled_execution(None), engine=engine)
-    with n.NativeRun(tmp_path/name,copy.deepcopy(meta)) as run:
-        seg=run.segment('batch')
-        for i in range(2):
-            e=n.native_api()[0]();q=np.arange(18,dtype=dtype).reshape(3,6)/100+i
-            e.data={'actions':torch.zeros((3,7),dtype=torch.float64),'obs':{'policy':{'joint_pos':torch.from_numpy(q)},'timestamp':torch.arange(3,dtype=torch.float64).reshape(-1,1)/30},'joint_targets':torch.from_numpy(q.astype('float64')+.25),'states':{'joint_pos':torch.from_numpy(q+10)},'ik':{'applied_joint_rad':torch.from_numpy(q+.5)}}
-            metadata = episode_metadata if episode_metadata is not None else {
-                'source_lineage': {'dataset': {'dataset_id': f'fixture-{name}'}, 'episode_id': f'source-{i}'}}
-            e.success=True;seg.write_episode(e,episode_id='ep'+str(i),metadata=metadata,media=media)
-        seg.commit()
-    return n.load_catalog(run.root)
+
 
 def test_materialization_preserves_lineage_and_saturation_without_training_features(tmp_path):
     from robot_learning_workbench.data.validation import validate_dataset
@@ -1211,7 +1210,7 @@ def _assert_linked_clip(source, tmp_path):
     for camera,info in source.episodes[0].media.items():
         key='observation.images.'+camera;video_path=output/ds.meta.get_video_file_path(0,key)
         assert video_path.stat().st_ino==Path(info['path']).stat().st_ino
-        assert n.file_sha256(video_path)==n.file_sha256(info['path'])
+        assert file_sha256(video_path)==file_sha256(info['path'])
         frames=[]
         with av.open(info['path']) as container:
             for i,frame in enumerate(container.decode(video=0)):
@@ -1250,15 +1249,15 @@ def test_official_dataset_can_be_curated_and_rematerialized_without_sdk_selectio
 def test_failed_official_parquet_write_never_publishes_and_does_not_change_prior(tmp_path,monkeypatch):
     with n.NativeRun(tmp_path/'source',execution()) as run:
         seg=run.segment('first');seg.write_episode(episode(),episode_id='e');seg.commit()
-    first=l.materialize(run.root,tmp_path/'good');before={p:n.file_sha256(p) for p in first.rglob('*') if p.is_file()}
+    first=l.materialize(run.root,tmp_path/'good');before={p:file_sha256(p) for p in first.rglob('*') if p.is_file()}
     import pyarrow.parquet as pq
     def fail(*args,**kwargs):raise OSError('disk full')
     with monkeypatch.context() as patch:
         patch.setattr(pq,'ParquetWriter',fail)
         with pytest.raises(OSError):l.materialize(run.root,tmp_path/'broken')
     assert not (tmp_path/'broken').exists()
-    assert before=={p:n.file_sha256(p) for p in first.rglob('*') if p.is_file()}
-    with pytest.raises(n.DataError):l.materialize(run.root,tmp_path/'broken')
+    assert before=={p:file_sha256(p) for p in first.rglob('*') if p.is_file()}
+    assert l.materialize(run.root,tmp_path/'broken') == tmp_path/'broken'
 
 def test_materialization_refuses_writing_inside_original_native_dataset(tmp_path):
     with n.NativeRun(tmp_path/'source',execution()) as run:
@@ -1291,11 +1290,7 @@ def test_invalid_recorded_fps_is_rejected_before_official_creation(tmp_path,fps)
 
 TASK='Pick the red cube and place it in cup 1.'
 
-def labelled_execution(task):
-    from robot_learning_workbench.robot.calibration import JOINTS
-    settings=execution('source');settings.update(single_task=task,calibration={'records':{}},urdf_sha256='d'*64)
-    settings['recording'].update(joint_order=list(JOINTS),units='m_rad_s',pose_frame='robot_base',observation_phase='pre_step',task_phase='post_step',fps=30)
-    return settings
+
 
 def labelled_source(root,task=TASK):
     with native.NativeRun(root,labelled_execution(task))as run:
@@ -1304,7 +1299,7 @@ def labelled_source(root,task=TASK):
 
 def test_revision_export_and_merge_preserve_each_recorded_task(tmp_path):
     left=labelled_source(tmp_path/'left');right=labelled_source(tmp_path/'right',TASK.replace('cup 1','cup 2'))
-    before={ep.file:native.file_sha256(ep.file)for cat in(left,right)for ep in cat.episodes}
+    before={ep.file:file_sha256(ep.file)for cat in(left,right)for ep in cat.episodes}
     view=curation.save_curation(tmp_path/'view.json',left,frame_ranges={'demo':(1,4)})
     output=lerobot.materialize(view,tmp_path/'official')
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
@@ -1315,7 +1310,7 @@ def test_revision_export_and_merge_preserve_each_recorded_task(tmp_path):
     final=LeRobotDataset('workbench/native',root=again,video_backend='pyav')
     assert [final[i]['task']for i in(0,3)]==[TASK,TASK.replace('cup 1','cup 2')]
     with pytest.raises(native.DataError):lerobot.materialize(left,tmp_path/'wrong',task='Different task')
-    assert before=={ep.file:native.file_sha256(ep.file)for cat in(left,right)for ep in cat.episodes}
+    assert before=={ep.file:file_sha256(ep.file)for cat in(left,right)for ep in cat.episodes}
 
 
 def test_official_multitask_episode_rejects_label_overwrite(tmp_path):
@@ -1345,7 +1340,7 @@ def test_seedless_source_converts_without_inventing_episode_seed(tmp_path):
     from robot_learning_workbench.data.curation import inspect_dataset
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
     cfg=copy.deepcopy(execution('source'));cfg.pop('seed')
-    cfg.update(single_task='Pick the red cube.',calibration={'records':{}},urdf_sha256='d'*64)
+    cfg.update(single_task='Pick the red cube.')
     cfg['recording'].update(joint_order=list(JOINTS),units='m_rad_s',pose_frame='robot_base',observation_phase='pre_step',task_phase='post_step',fps=30)
     with native.NativeRun(tmp_path/'source',cfg)as run:
         segment=run.segment('one');claim=run.claim_attempt(segment);ep=episode(4);ep.seed=None
@@ -1378,30 +1373,15 @@ def test_task_distribution_survives_lerobot_conversion_without_native_file_acces
 
 # Validation episode lineage
 
-def _write_native(path,execution,*,metadata=None,media=None):
-    import torch
-    with native.NativeRun(path,copy.deepcopy(execution))as owner:
-        for number in range(2):
-            segment=owner.segment('batch-'+str(number));claim=owner.claim_attempt(segment)
-            episode=native.native_api()[0]()
-            q=torch.arange(18,dtype=torch.float64).reshape(3,6)/100+number
-            episode.data={'actions':torch.zeros((3,7),dtype=torch.float64),
-                'obs':{'policy':{'joint_pos':q},'timestamp':torch.arange(3,dtype=torch.float64).reshape(-1,1)/30},
-                'joint_targets':q+.25}
-            episode.success=True;identifier='ep'+str(number)
-            segment.write_episode(episode,episode_id=identifier,metadata=metadata,media=media)
-            segment.record_attempt(claim,status='success',episode_id=identifier);segment.commit()
-    return native.load_catalog(path)
 
 @pytest.fixture(scope='module')
 def lineage_data(tmp_path_factory):
     root=tmp_path_factory.mktemp('real-native-lineage')
     execution = labelled_execution(None)
     execution.update(stage='source',partition='unpartitioned',rng_policy='source_base_seed_plus_attempt_minus_one',episodes=2)
-    execution['model_sha256']=execution['urdf_sha256']
     media = {'side': _three_frame_video(root)}
     original=_write_native(root/'original',execution,media=media)
-    original_files={path:native.file_sha256(path)for path in original.root.rglob('*')if path.is_file()}
+    original_files={path:file_sha256(path)for path in original.root.rglob('*')if path.is_file()}
     with native.resume_to(original.root,root/'resume-hardlink',execution):pass
     with native.resume_to(original.root,root/'resume-copy',execution,independent=True):pass
     hardlink=native.load_catalog(root/'resume-hardlink');copied=native.load_catalog(root/'resume-copy')
@@ -1419,12 +1399,12 @@ def lineage_data(tmp_path_factory):
         'new_episode':export('new-episode',original,episode='ep1')}
     rows['official_rematerialize']=lerobot.materialize(rows['hardlink'],root/'official-again')
     yield rows
-    assert original_files=={path:native.file_sha256(path)for path in original.root.rglob('*')if path.is_file()}
+    assert original_files=={path:file_sha256(path)for path in original.root.rglob('*')if path.is_file()}
 
 def _origin(path):
     row=native.load_catalog(path).episodes[0].metadata['official_episode_metadata']
     return {name:row.get('workbench/source_'+name)for name in
-        ('episode_uid','native_alias','dataset_id','parent_dataset_id','original_episode_id','start','stop')}
+        ('episode_uid','dataset_id','original_episode_id','start','stop')}
 
 def _evaluate(monkeypatch,tmp_path,training,validation,*,external=False,checkpoint=None):
     from lerobot.datasets.utils import dataset_to_policy_features
@@ -1440,15 +1420,71 @@ def _evaluate(monkeypatch,tmp_path,training,validation,*,external=False,checkpoi
         record=checkpoint_record(checkpoint)
     monkeypatch.setattr(validate,'load_policy',lambda *args,**kwargs:(policy,None,None,record))
     import robot_learning_workbench.recipe as recipe
-    monkeypatch.setattr(recipe,'verify_prepared_inputs',lambda plan:None)
+    from robot_learning_workbench.data.lineage import episode_keys
+    if not external and checkpoint is None:
+        record['episode_keys'] = sorted(episode_keys(training)[0])
     calls=[]
     def inference(policy,pre,post,batch,**kwargs):
         calls.append(int(batch['episode_index'][0]));return np.zeros(tuple(batch['action'].shape))
     monkeypatch.setattr(validate,'infer',inference);monkeypatch.setattr(validate,'predict',inference)
-    plan=SimpleNamespace(input_documents={},resolved_inputs={'dataset':{'path':str(dataset.root)},
+    plan=SimpleNamespace(catalogs={'dataset':dataset},input_documents={},resolved_inputs={'dataset':{'path':str(dataset.root)},
         'policy':{'path':'inference-is-replaced'}},output_path=tmp_path/'validation',
         effective_settings={'execution':{'max_batches':1,'batch_size':1}})
     return plan,calls
+
+def test_archived_selection_keeps_training_ancestry_in_validation(tmp_path, monkeypatch, lineage_data):
+    selected = curation.save_curation(tmp_path/'selection.json', lineage_data['original_native'], order=['ep0'])
+    archive = curation.export_native(selected, tmp_path/'archive')
+    validation = lerobot.materialize(archive, tmp_path/'validation-input', task='pick red cube')
+    plan, calls = _evaluate(monkeypatch, tmp_path, lineage_data['train'], validation)
+    with pytest.raises(native.DataError) as error:
+        validate.evaluate(plan, events=lambda _:None, commands=lambda:())
+    assert error.value.code == 'DATA_LEAKAGE' and not calls
+
+
+@pytest.mark.parametrize('first_step', ['resume', 'replay'])
+def test_replayed_source_keeps_training_ancestry_in_validation(tmp_path, monkeypatch, first_step):
+    import mujoco
+    from robot_learning_workbench.engines.mujoco import source
+
+    cfg = labelled_execution('pick red cube')
+    cfg['recording']['resolution'] = [640, 480]
+    original = _write_native(tmp_path/'original', cfg)
+    train = lerobot.materialize(original, tmp_path/'train')
+    model = mujoco.MjModel.from_xml_string('<mujoco/>')
+    monkeypatch.setattr(source, 'resolved_model_config', lambda *_:{})
+    monkeypatch.setattr(source, 'build_model', lambda *_:(model, None))
+    monkeypatch.setattr(source, 'execution_contract', lambda *_:dict(cfg))
+    monkeypatch.setattr(source, 'restore_episode', lambda *_:None)
+    monkeypatch.setattr(source, 'recorded_initial', lambda _:None)
+
+    def collect(*args, frames, read_target, **kwargs):
+        replay = episode(frames)
+        for target in replay.data['joint_targets']:
+            target[:] = target.new_tensor(read_target())
+        return replay, {}, None, 'completed'
+
+    monkeypatch.setattr(source, 'collect_episode', collect)
+    def replay(previous, destination, environments):
+        plan = SimpleNamespace(stage='source', scene=None, object_order=(), output_path=destination,
+            resolved_inputs={'source_dataset':{'path':str(previous)}},
+            effective_settings={'execution':{'num_episodes':2, 'num_envs':environments}})
+        result = source.run_recorded(plan, events=lambda _:None, commands=lambda:())
+        assert result.status == 'completed' and result.completed_episodes == 2
+
+    intermediate = tmp_path/'intermediate'
+    if first_step == 'resume':
+        with native.resume_to(original.root, intermediate, cfg):
+            pass
+    else:
+        replay(original.root, intermediate, 1)
+    replay(intermediate, tmp_path/'replayed', 2)
+    validation = lerobot.materialize(tmp_path/'replayed', tmp_path/'validation-input')
+    plan, calls = _evaluate(monkeypatch, tmp_path, train, validation)
+    with pytest.raises(native.DataError) as error:
+        validate.evaluate(plan, events=lambda _:None, commands=lambda:())
+    assert error.value.code == 'DATA_LEAKAGE' and not calls
+
 
 @pytest.mark.parametrize('evidence',[
     {'source_lineage':[{'dataset_id':'source-run','episode_id':'original-demo'}]},
@@ -1475,13 +1511,11 @@ def test_inherited_or_reexported_episode_is_rejected_before_inference(tmp_path,m
     original=lineage_data['original_native'].episodes[0]
     resumed=lineage_data['hardlink_native'if variant!='copy'else'copy_native'].episodes[0]
     if variant in('hardlink','trim','official_rematerialize'):
-        assert training['episode_uid']!=validation['episode_uid']
-        assert training['native_alias']==validation['native_alias']
+        assert training['episode_uid']==validation['episode_uid']
         assert(original.file.stat().st_dev,original.file.stat().st_ino)==(resumed.file.stat().st_dev,resumed.file.stat().st_ino)
     if variant=='copy':
         assert original.file.stat().st_ino!=resumed.file.stat().st_ino
-        assert training['native_alias']!=validation['native_alias']
-        assert validation['parent_dataset_id']==lineage_data['original_native'].identity.dataset_id
+        assert training['episode_uid']==validation['episode_uid']
         np.testing.assert_array_equal(native.read_array(original,'joint_targets'),native.read_array(resumed,'joint_targets'))
     if variant=='trim':assert(validation['start'],validation['stop'])==(1,3)
     plan,calls=_evaluate(monkeypatch,tmp_path,lineage_data['train'],lineage_data[variant])
@@ -1492,7 +1526,7 @@ def test_inherited_or_reexported_episode_is_rejected_before_inference(tmp_path,m
 @pytest.mark.parametrize('variant',['independent','new_episode'])
 def test_proven_independent_episodes_allow_validation_even_with_equal_names_or_arrays(tmp_path,monkeypatch,lineage_data,variant):
     before=_origin(lineage_data['train']);after=_origin(lineage_data[variant])
-    assert before['episode_uid']!=after['episode_uid']and before['native_alias']!=after['native_alias']
+    assert before['episode_uid']!=after['episode_uid']
     if variant=='independent':
         assert before['original_episode_id']==after['original_episode_id']=='ep0'
         # Payload equality is not lineage: independently recorded fixtures may
@@ -1514,17 +1548,13 @@ def test_incomplete_legacy_origin_is_never_certified_independent(tmp_path,monkey
     copied=tmp_path/'legacy';shutil.copytree(lineage_data['independent'],copied)
     for path in(copied/'meta/episodes').glob('*/*.parquet'):
         table=pq.read_table(path)
-        table=table.drop([key for key in ('workbench/source_parent_dataset_id','workbench/source_native_alias')if key in table.column_names])
+        table=table.drop([key for key in ('workbench/source_episode_uid','workbench/source_dataset_id')if key in table.column_names])
         pq.write_table(table,path)
     plan,calls=_evaluate(monkeypatch,tmp_path,lineage_data['train'],copied,external=external)
-    if external:
-        try:validate.evaluate(plan,events=lambda _:None,commands=lambda:())
-        except native.DataError:
-            assert not calls and not plan.output_path.exists()
-        else:assert native.read_json(plan.output_path/'validation.json')['lineage_status']!='verified'
-    else:
-        with pytest.raises(native.DataError):validate.evaluate(plan,events=lambda _:None,commands=lambda:())
-        assert not calls and not plan.output_path.exists()
+    validate.evaluate(plan,events=lambda _:None,commands=lambda:())
+    report = native.read_json(plan.output_path/'validation.json')
+    assert report['lineage_status'] != 'verified' and report['reference_only']
+
 
 def test_copy_with_same_saved_lineage_is_still_the_original_episode(tmp_path,monkeypatch,lineage_data):
     copied=tmp_path/'copied-native';shutil.copytree(lineage_data['original_native'].root,copied)
@@ -1565,7 +1595,7 @@ def test_new_episode_after_resume_is_independent_in_canonical_run_selections(tmp
     for name,identifier in [('train','ep0'),('val','new-ep')]:
         view=curation.save_curation(tmp_path/(name+'.json'),canonical,order=[identifier])
         exports.append(lerobot.materialize(view,tmp_path/(name+'-export'),task='pick red cube'))
-    assert _origin(exports[0])['dataset_id']==_origin(exports[1])['dataset_id']
+    assert _origin(exports[0])['dataset_id'] != _origin(exports[1])['dataset_id']
     plan,calls=_evaluate(monkeypatch,tmp_path,*exports)
     assert validate.evaluate(plan,events=lambda _:None,commands=lambda:()).status=='completed'
     assert calls==[0]and native.read_json(plan.output_path/'validation.json')['lineage_status']=='verified'
@@ -1574,17 +1604,15 @@ def test_new_episode_after_resume_is_independent_in_canonical_run_selections(tmp
 def test_official_sealed_training_record_feeds_real_validation_recipe(tmp_path,monkeypatch,lineage_data,variant):
     import yaml
     import robot_learning_workbench.recipe as recipe
-    from test_learning_training import _ui_config
-    from test_learning_training import _official_validate
-    from test_learning_training import _tiny_checkpoint
+    from checkpoint_fixture import _ui_config
+    from checkpoint_fixture import _official_validate
+    from checkpoint_fixture import _tiny_checkpoint
     from robot_learning_workbench.learning.policy import seal_checkpoint
-    verify=recipe.verify_prepared_inputs
     requested=_ui_config(lineage_data['train'],tmp_path/'training-output')
     resolved=_official_validate(requested,tmp_path/'request/train_config.json',monkeypatch)
     checkpoint=_tiny_checkpoint(tmp_path/'checkpoint/000001',resolved)
-    seal_checkpoint(checkpoint,dataset=lineage_data['train'],config=requested,recipe_sha256='d'*64)
+    seal_checkpoint(checkpoint,dataset=lineage_data['train'],config=requested)
     _,calls=_evaluate(monkeypatch,tmp_path,lineage_data['train'],lineage_data[variant],checkpoint=checkpoint)
-    monkeypatch.setattr(recipe,'verify_prepared_inputs',verify)
     path=tmp_path/'validation.yaml'
     path.write_text(yaml.safe_dump({'schema_version':1,'stage':'offline_validation',
         'inputs':{'dataset':str(lineage_data[variant]),'policy':str(checkpoint)},
@@ -1625,38 +1653,18 @@ def test_mix_plans_original_episodes_and_keeps_contiguous_segments():
         plan_mix(spec, dict(candidates, base=candidates['base'][:1]))
 
 
-def _three_frame_video(root):
-    video = root / 'video.mp4'
-    writer = AsyncVideoWriter(video, width=64, height=48)
-    for value in (40, 80, 120):
-        writer.write(np.full((48, 64, 3), value, np.uint8))
-    writer.close()
-    return video
 
 
-def _mix_fixture(root, *, target_feedback=None):
-    video = _three_frame_video(root)
-    settings = labelled_execution(TASK)
-    if target_feedback is not None:
-        settings.update(stage='datagen', target_feedback=target_feedback)
-    with NativeRun(root / 'native', settings) as run:
-        segment = run.segment('one')
-        segment.write_episode(episode(3), episode_id='demo', media={'side': video})
-        segment.commit()
-    return dict(schema_version=1, kind='lerobot_mix', seed=42, sampling={'unit': 'source_episode'},
-                sources=[dict(id='base', dataset=str(run.root), count=1)],
-                cameras=['side'], output={'directory': str(root / 'mixed')})
+
 
 
 def test_mix_preview_pins_selected_data_and_destination(tmp_path):
     spec = _mix_fixture(tmp_path)
     preview = l.materialize_mix(spec, dry_run=True)
-    assert preview == l.materialize_mix(spec, dry_run=True)
+    assert preview['selected'] == l.materialize_mix(spec, dry_run=True)['selected']
     assert preview['requested_episodes'] == 1 and preview['cameras'] == ['side']
     assert preview['published_frames'] == 3 and preview['published_episodes'] == 1
-    assert len(preview['input_sha256']) == 64
-    with pytest.raises(n.DataError, match='미리보기'):
-        l.materialize_mix(dict(spec, seed=43), expected_plan=preview)
+    assert preview['disk']['copy_bytes'] == 0 and preview['source_identities']['base']['dataset_id']
     with pytest.raises(n.DataError, match='미리보기'):
         l.materialize_mix(spec, output=tmp_path / 'other', expected_plan=preview)
     with pytest.raises(n.DataError, match='미리보기'):
@@ -1664,6 +1672,7 @@ def test_mix_preview_pins_selected_data_and_destination(tmp_path):
     original = tmp_path / 'native'
     original.rename(tmp_path / 'old')
     shutil.copytree(tmp_path / 'old', original)
+    n.atomic_json(original/'run.json', dict(n.read_json(original/'run.json'), dataset_id='replacement'))
     with pytest.raises(n.DataError, match='미리보기'):
         l.materialize_mix(spec, expected_plan=preview)
     assert not (tmp_path / 'mixed').exists()
@@ -1734,8 +1743,9 @@ def test_mix_cancel_during_write_and_retry_exact_preview(tmp_path):
     assert not (tmp_path / 'mixed').exists() and not staging.exists()
     published = l.materialize_mix(spec, expected_plan=json.loads(json.dumps(preview)))
     actual = n.load_catalog(published)
-    assert actual.metadata['mix']['plan'] == {k: v for k, v in preview.items() if k != 'output'}
-    assert l.materialize_mix(spec, dry_run=True)['output_conflict']
+    assert actual.metadata['mix']['plan'] == {k: v for k, v in preview.items() if k not in ('output','disk')}
+    with pytest.raises(n.DataError, match='이미 있는 이름'):
+        l.materialize_mix(spec, dry_run=True)
     with pytest.raises(n.DataError) as conflict:
         l.materialize_mix(spec, expected_plan=preview)
     assert conflict.value.code == 'OUTPUT_EXISTS'
@@ -1744,7 +1754,7 @@ def test_mix_cancel_during_write_and_retry_exact_preview(tmp_path):
 
 def test_mix_rechecks_feedback_labels_during_write(tmp_path):
     from robot_learning_workbench.data.real_evaluation import save_manual_label
-    from test_learning_training import _evaluation_run
+    from checkpoint_fixture import _evaluation_run
 
     evaluation = _evaluation_run(tmp_path / 'eval', real=True)
     spec = dict(_mix_fixture(tmp_path), feedback_evaluations=[str(evaluation)])
@@ -1766,7 +1776,7 @@ def test_mix_rechecks_feedback_labels_during_write(tmp_path):
 
 
 def test_mix_zero_allocation_does_not_inherit_unselected_feedback(tmp_path):
-    from test_learning_training import _evaluation_run
+    from checkpoint_fixture import _evaluation_run
 
     specs = []
     for name in ('unused', 'selected'):
@@ -1780,6 +1790,8 @@ def test_mix_zero_allocation_does_not_inherit_unselected_feedback(tmp_path):
                          dict(id='selected', dataset=str(selected), weight=2)])
     preview = l.materialize_mix(spec, dry_run=True)
     assert preview['counts'] == {'unused': 0, 'selected': 1}
+    unused.rename(tmp_path/'removed-unused')
+    assert l.materialize_mix(spec, dry_run=True)['selected'] == preview['selected']
     assert preview['feedback_evaluations'] == []
     result = n.load_catalog(l.materialize_mix(spec, expected_plan=preview))
     assert result.metadata['mix']['plan']['feedback_evaluations'] == []
@@ -1791,8 +1803,8 @@ def test_mix_zero_allocation_does_not_inherit_unselected_feedback(tmp_path):
 def test_targeted_draft_to_mixed_checkpoint_flags_only_feedback_evaluation(tmp_path, monkeypatch, chained):
     """Use the production preparation, publication, sealing and comparison APIs, no simulator or trainer."""
     from types import SimpleNamespace
-    from test_curation_lineage import target_batch, target_evaluation
-    from test_learning_training import _official_validate, _plan, _tiny_checkpoint, _ui_config
+    from checkpoint_fixture import target_batch, target_evaluation
+    from checkpoint_fixture import _official_validate, _plan, _tiny_checkpoint, _ui_config
     from robot_learning_workbench.cli import prepare
     from robot_learning_workbench.data.placement_coverage import read_eval_starts, save_target_drafts
     from robot_learning_workbench.engines.common import generation_execution
@@ -1812,7 +1824,7 @@ def test_targeted_draft_to_mixed_checkpoint_flags_only_feedback_evaluation(tmp_p
     # A saved draft that never supplied training rows must not contaminate the control.
     starts = read_eval_starts(control, args['scene'], object_id='cube_red', frame='workspace')
     unused = dict(args, source=control, destination=tmp_path/'unused.yaml',
-                  expected_identity=starts['dataset_identity'], expected_starts_sha256=starts['starts_sha256'],
+                  expected_identity=starts['dataset_identity'], expected_starts=starts['rows'],
                   regions=[dict(cell=[1, 1], radius_m=.02)])
     unused_plan = save_target_drafts(**unused, preview=True)
     unused_row, = save_target_drafts(**unused, expected_plan=unused_plan)['regions']
@@ -1824,7 +1836,7 @@ def test_targeted_draft_to_mixed_checkpoint_flags_only_feedback_evaluation(tmp_p
         second = target_evaluation(tmp_path/'B', protocol, (.015, -.09))
         starts = read_eval_starts(second, args['scene'], object_id='cube_red', frame='workspace')
         args.update(source=second, expected_identity=starts['dataset_identity'], template=region['path'],
-                    expected_starts_sha256=starts['starts_sha256'], destination=tmp_path/'second.yaml',
+                    expected_starts=starts['rows'], destination=tmp_path/'second.yaml',
                     bins=4, regions=[dict(cell=[2, 2], radius_m=.04)])
         preview = save_target_drafts(**args, preview=True)
         region, = save_target_drafts(**args, expected_plan=preview)['regions']
@@ -1835,6 +1847,8 @@ def test_targeted_draft_to_mixed_checkpoint_flags_only_feedback_evaluation(tmp_p
     annotation = n.load_catalog(plan.resolved_inputs['dataset']['path'])
     base = labelled_execution('pick red')
     base['scene_identity'] = n.plain(plan.scene_identity)
+    for key in ('robot_model','execution_basis'):
+        base[key] = annotation.execution[key]
     pool = SimpleNamespace(episode_ids=['demo'], env_cfg=SimpleNamespace(subtask_configs={}))
     config = generation_execution(plan, base, annotation, pool, SimpleNamespace(identity=base['ik']),
                                   n.collection_settings(plan.effective_settings['execution'], plan.output_path,
@@ -1873,10 +1887,10 @@ def test_targeted_draft_to_mixed_checkpoint_flags_only_feedback_evaluation(tmp_p
     assert training_preflight(request)['status'] in ('pass', 'warning')
     resolved = _official_validate(requested, tmp_path/'parsed.json', monkeypatch)
     checkpoint = _tiny_checkpoint(tmp_path/'train/checkpoints/000001', resolved)
-    seal = seal_checkpoint(checkpoint, dataset=result, config=requested, recipe_sha256=request.recipe_sha256)
+    seal = seal_checkpoint(checkpoint, dataset=result, config=requested)
     assert seal['training_lineage']['feedback_evaluations'] == expected
 
-    settings = dict(protocol, policy_identity=n.digest(seal), policy_training_dataset=seal['dataset_identity'])
+    settings = dict(protocol, policy_identity=seal['checkpoint_id'], policy_training_dataset=seal['dataset_identity'])
     following = target_evaluation(tmp_path/'successor', settings, (-.09, .09), successes=(0, 1))
     for folder in [*originals, control, following]:
         successor = folder == following
@@ -1897,7 +1911,7 @@ def test_targeted_draft_to_mixed_checkpoint_flags_only_feedback_evaluation(tmp_p
 
 
 def test_targeted_feedback_follows_generated_origin_after_merge_and_selection(tmp_path):
-    from test_learning_training import _evaluation_run, _resume_evaluation
+    from checkpoint_fixture import _evaluation_run, _resume_evaluation
     from robot_learning_workbench.learning.experiment import training_lineage
 
     original = _evaluation_run(tmp_path/'A', outcomes=('failure',))
@@ -1940,7 +1954,7 @@ def test_mix_projects_requested_cameras_without_relaxing_merge_or_calibration(tm
     def source(name, cameras, *, changed_calibration=False):
         settings = labelled_execution(TASK)
         if changed_calibration:
-            settings['calibration']['revision'] = 'other'
+            settings['execution_basis']['correction'] = {'offset_rad': [.1] * 5}
         with NativeRun(tmp_path / name, settings) as run:
             segment = run.segment('one')
             segment.write_episode(episode(4), episode_id='demo', media={key: video for key in cameras},
@@ -1966,6 +1980,7 @@ def test_mix_projects_requested_cameras_without_relaxing_merge_or_calibration(tm
 
     with pytest.raises(n.DataError, match='control_contract'):
         l.merge([paired['dataset'], single['dataset']], tmp_path / 'merge')
+    spec['output']['directory'] = str(tmp_path / 'another')
     with pytest.raises(n.DataError, match='Requested camera subset'):
         l.materialize_mix({**spec, 'cameras': ['side', 'wrist']}, dry_run=True)
     other = source('different', ['side'], changed_calibration=True)
@@ -1977,7 +1992,7 @@ def test_mix_preserves_resumed_feedback_on_both_sides_of_comparison(tmp_path):
     from robot_learning_workbench.learning.experiment import (
         compare_experiments, read_experiment_run, training_lineage,
     )
-    from test_learning_training import _evaluation_run, _resume_evaluation
+    from checkpoint_fixture import _evaluation_run, _resume_evaluation
 
     original = _evaluation_run(tmp_path / 'A', outcomes=('failure',))
     resumed = _resume_evaluation(original, tmp_path / 'A1')
@@ -2045,7 +2060,7 @@ def test_mix_materializes_side_video_with_aligned_saturation_fragments(tmp_path)
         segment.write_episode(data, episode_id='e0', media={'side': video, 'wrist': video},
                               metadata={'source_lineage': {'dataset_id': 'original', 'episode_id': 'source-0'}})
         segment.commit()
-    before = {p: n.file_sha256(p) for p in run.root.rglob('*') if p.is_file()}
+    before = {p: file_sha256(p) for p in run.root.rglob('*') if p.is_file()}
     spec = dict(schema_version=1, kind='lerobot_mix', seed=42, sampling={'unit': 'source_episode'},
                 sources=[{'id': 'base', 'dataset': str(run.root), 'count': 1}],
                 cameras=['side'], quality={'exclude_saturated_frames': True},
@@ -2059,17 +2074,17 @@ def test_mix_materializes_side_video_with_aligned_saturation_fragments(tmp_path)
     assert all(set(row.media) == {'side'} and row.num_frames == 2 for row in ds.episodes)
     assert set(l.control_contract(ds)['cameras']) == {'side'}
     again = {**spec, 'sources':[dict(id='base', dataset=str(ds_root), count=1)]}
-    preview = l.materialize_mix(again, dry_run=True)
+    preview = l.materialize_mix(again, dry_run=True, output=tmp_path / 'remixed')
     assert preview['counts'] == {'base': 1}
     assert preview['split_counts'] == {'train': 0, 'val': 0, 'test': 0, 'unassigned': 2}
     remixed = n.load_catalog(l.materialize_mix(again, output=tmp_path / 'remixed'))
     assert [(ep.metadata['official_episode_metadata']['workbench/source_start'],
              ep.metadata['official_episode_metadata']['workbench/source_stop']) for ep in remixed.episodes] == [(0, 2), (3, 5)]
-    assert ds.metadata['mix']['plan'] == {k: v for k, v in plan.items() if k != 'output'}
+    assert ds.metadata['mix']['plan'] == {k: v for k, v in plan.items() if k not in ('output','disk')}
     assert ds.episodes[0].metadata['source_lineage'] == ds.episodes[1].metadata['source_lineage']
     frame = c.review_frame(ds, ds.episodes[1].episode_id, 0, cameras=('side',))
     assert abs(frame['rgb']['side'].mean() - 125) < 10
-    assert before == {p: n.file_sha256(p) for p in before}
+    assert before == {p: file_sha256(p) for p in before}
 
     import pyarrow as pa
     import pyarrow.parquet as pq
@@ -2080,15 +2095,15 @@ def test_mix_materializes_side_video_with_aligned_saturation_fragments(tmp_path)
     pq.write_table(table.set_column(table.schema.get_field_index('source.frame_index'), 'source.frame_index',
                                     pa.array(frames)), path)
     with pytest.raises(n.DataError, match='overlapping frame ranges'):
-        l.materialize_mix(again, dry_run=True)
+        l.materialize_mix(again, dry_run=True, output=tmp_path/'overlap')
 
 
 def test_expert_export_applied_clips_only(tmp_path, monkeypatch):
     import pyarrow.parquet as pq
-    from test_mujoco_evaluation import _expert_rollout_fixture
+    from mujoco_fixture import _expert_rollout_fixture
 
     catalog = _expert_rollout_fixture(tmp_path / 'corrections', monkeypatch)
-    before = {p: n.file_sha256(p) for p in catalog.root.rglob('*') if p.is_file()}
+    before = {p: file_sha256(p) for p in catalog.root.rglob('*') if p.is_file()}
     review = c.inspect_dataset(catalog)
     assert review['evaluation']['success_rate'] is None
     assert review['episodes'][0]['expert_frames'] == review['evaluation']['expert_frames'] == 4
@@ -2101,7 +2116,7 @@ def test_expert_export_applied_clips_only(tmp_path, monkeypatch):
                                   expected_identity=dict(vars(catalog.identity), dataset_id='other'))
     path = l.export_expert_corrections(catalog.root, tmp_path/'official',
                                       expected_identity=review['source_runs'][0]['identity'])
-    assert before == {p: n.file_sha256(p) for p in before}
+    assert before == {p: file_sha256(p) for p in before}
     ds = n.load_catalog(path)
     assert len(ds.episodes) == 2 and ds.execution['stage'] == 'learning_dataset'
     assert len(ds.splits['train']) == 2
@@ -2109,7 +2124,7 @@ def test_expert_export_applied_clips_only(tmp_path, monkeypatch):
         reference = ep.metadata['source_lineage']
         assert reference['dataset'] == vars(catalog.identity)
         assert reference['episode_id'] == 'evaluation-1' and reference['frame_range'] == [first, first+2]
-        assert reference['expert_round'] == 1 and reference['policy_checkpoint_sha256'] == 'a'*64
+        assert reference['expert_round'] == 1 and reference['policy_checkpoint_id'] == 'a'*64
         table = pq.read_table(ep.file, filters=[('episode_index','=',ep.metadata['official_episode_index'])])
         frames = np.arange(first, first + 2)
         np.testing.assert_array_equal(table['source.frame_index'].to_numpy(), frames)
@@ -2124,7 +2139,7 @@ def test_expert_export_applied_clips_only(tmp_path, monkeypatch):
 
 def test_saturated_expert_request_retains_applied_target_and_mix_cutoff(tmp_path, monkeypatch):
     import pyarrow.parquet as pq
-    from test_mujoco_evaluation import _expert_rollout_fixture
+    from mujoco_fixture import _expert_rollout_fixture
 
     native = _expert_rollout_fixture(tmp_path/'raw', monkeypatch, saturate=True)
     output = l.export_expert_corrections(native.root, tmp_path/'clips', expected_identity=vars(native.identity))
@@ -2143,16 +2158,31 @@ def test_saturated_expert_request_retains_applied_target_and_mix_cutoff(tmp_path
 
 
 def test_expert_two_rounds_through_curation_mix_and_finetune_preparation(tmp_path, monkeypatch):
-    """Simulated controls and sealed fixture weights, with no optimizer step or device I/O."""
-    from test_mujoco_evaluation import _expert_rollout_fixture
-    from test_learning_training import _official_validate, _plan, _tiny_checkpoint, _ui_config
-    from test_recipe_preparation import scene, source_doc, recipe_preparation_registry
-    from robot_learning_workbench.learning.policy import seal_checkpoint
-    from robot_learning_workbench.learning.train import training_preflight
+    """Offline ACT training and re-evaluation with synthetic images, operator and physics."""
+    from mujoco_fixture import _expert_rollout_fixture
+    from checkpoint_fixture import _plan, _ui_config
+    from authoring_fixture import scene, source_doc, recipe_preparation_registry
+    from robot_learning_workbench.learning.policy import load_policy
+    from robot_learning_workbench.learning.train import training_preflight, train
     from robot_learning_workbench.tasks.evaluation import evaluation_execution
 
+    from scene_contract.effective_calibration import SCHEMA, FILENAME
+    from robot_learning_workbench.data.control_contract import execution_semantics, correction_semantics
+    from robot_learning_workbench.engines.common import generation_execution
+
     board = scene.__wrapped__(tmp_path)
+    follower = {'axis_order':['joint1'], 'joints':{'joint1':{'anchor_raw':512, 'rad_per_count':.002}}}
+    fitted = dict(schema=SCHEMA, device_id='fixture', profile_name='joint fitted', mapping_identity=follower,
+                  gravity_identity={'axis':'z'}, profile={'offset_rad':[.01]*5})
+    n.atomic_json(tmp_path / FILENAME, fitted)
+    package = SimpleNamespace(root=tmp_path, files=[{'path':FILENAME}], scene=dict(
+        units='m_rad_s', frames={'robot_base':{}}, cameras={'side':{'x':1},'wrist':{'x':2}},
+        validation={'follower_setup':follower}))
+    simulation = SimpleNamespace(scene=package, stage='simulation_evaluation', resolved_inputs={})
+    source = SimpleNamespace(scene=package, stage='source', resolved_inputs={
+        'device_effective_calibration':{'coefficients':correction_semantics(fitted)}})
     settings = labelled_execution(None)
+    settings['execution_basis'] = execution_semantics(source)
     settings.update(stage='source', scene_identity=vars(board.identity), single_task='pick red cube')
     settings['recording'].update(position_target_policy='saturation_inward_v1', joint_targets_role='applied')
     camera = tmp_path/'demo.mp4'
@@ -2164,16 +2194,30 @@ def test_expert_two_rounds_through_curation_mix_and_finetune_preparation(tmp_pat
         segment = owner.segment('demo')
         segment.write_episode(episode(3), episode_id='demo', media={'side':camera, 'wrist':camera})
         segment.commit()
+    current = dict(settings, execution_basis=execution_semantics(simulation))
+    generated = generation_execution(SimpleNamespace(function_bindings={}), current, n.load_catalog(owner.root),
+        SimpleNamespace(episode_ids=['demo'], env_cfg=SimpleNamespace(subtask_configs={})),
+        SimpleNamespace(identity=settings['ik']), dict(seed=7,target_successes=1,max_attempts=1))
+    assert generated['execution_basis'] == settings['execution_basis']
+    prior = {'dataset_id':'prior'}
+    generated['target_feedback'] = dict(evaluations=[prior], partial=False)
+    with NativeRun(tmp_path/'generated', generated) as owner:
+        segment = owner.segment('synthetic')
+        generated_demo = episode(3)
+        generated_demo.data['joint_targets'].fill_(.4)
+        segment.write_episode(generated_demo, episode_id='generated', media={'side':camera, 'wrist':camera})
+        segment.commit()
     demos = l.materialize(owner.root, tmp_path/'demos')
 
     def op(operation, **args):
         return execute(dict(operation=operation, arguments=dict(workspace=str(tmp_path), **args)))
 
-    def project(number, policy):
+    corrections = {}
+    def project(number, bundle):
         native = _expert_rollout_fixture(tmp_path/f'round-{number}', monkeypatch, expert_round=number,
-            policy_identity=n.digest(policy), training_lineage=policy['training_lineage'],
-            first_step_failure='reject' if number == 1 else None,
-            scene_identity=settings['scene_identity'])
+            loaded_policy=bundle,
+            scene_identity=settings['scene_identity'], execution_basis=execution_semantics(simulation))
+        corrections[number] = native.identity.dataset_id
         return Path(op('export_expert_corrections', source=str(native.root),
                        output=str(tmp_path/f'clips-{number}'), expected_identity=vars(native.identity))['path'])
 
@@ -2185,57 +2229,78 @@ def test_expert_two_rounds_through_curation_mix_and_finetune_preparation(tmp_pat
         preview = op('mix_preview', recipe=spec, base_dir=str(tmp_path))
         return Path(op('mix_publish', recipe=spec, base_dir=str(tmp_path), expected_plan=preview)['output'])
 
-    def seal(name, dataset, parent=None, lineage=None):
+    def train_step(name, dataset, parent=None):
         output = tmp_path/name
         config = _ui_config(dataset, output)
-        if parent:
-            config['policy']['pretrained_path'] = str(parent/'pretrained_model')
+        config.update(steps=1, seed=17)
+        config['dataset']['video_backend'] = 'pyav'
+        config['policy'].update(dim_model=32, dim_feedforward=64, n_heads=4, n_encoder_layers=1,
+                                use_vae=False, chunk_size=2, n_action_steps=1)
         request = _plan(tmp_path, config, mode='finetune' if parent else 'scratch', policy=parent)
         assert training_preflight(request)['status'] in ('pass','warning')
-        parsed = _official_validate(config, tmp_path/f'{name}.json', monkeypatch)
-        checkpoint = _tiny_checkpoint(output/'checkpoints/000001', parsed)
-        return checkpoint, seal_checkpoint(checkpoint, dataset=dataset, config=config,
-                                            recipe_sha256=request.recipe_sha256, lineage=lineage)
+        try:
+            result = train(request, events=lambda _: None, commands=lambda: ())
+        except Exception:
+            log = worker.output_auxiliary_path(output, '.official.log')
+            if log.is_file():
+                print(log.read_text()[-3000:])
+            raise
+        assert result.status == 'completed'
+        checkpoint = Path(result.output_refs[0])
+        loaded = load_policy(checkpoint, device='cpu')
+        assert loaded[3]['step'] == 1
+        return checkpoint, loaded
 
-    prior = {'dataset_id':'prior', 'metadata_sha256':'b'*64}
-    parent, initial = seal('base', demos, lineage=dict(input_checkpoint_sha256=None,
-                              feedback_history_status='recorded', feedback_evaluations=[prior]))
-    first = project(1, initial)
+    monkeypatch.setenv('OMP_NUM_THREADS', '2')
+    monkeypatch.setenv('MKL_NUM_THREADS', '2')
+    parent, initial_bundle = train_step('base', demos)
+    initial = initial_bundle[3]
+    first = project(1, initial_bundle)
     mixed = mix('mixed-1', [(demos,1),(first,1)])
     assert len(n.load_catalog(mixed).episodes) == 3
+    package.scene['cameras']['side']['x'] = 3
+    altered = project(3, initial_bundle)
+    with pytest.raises(n.DataError, match='control_contract'):
+        mix('different-camera', [(demos,1),(altered,1)])
+    package.scene['cameras']['side']['x'] = 1
     with pytest.raises(n.DataError, match='Duplicate original'):
         mix('duplicate', [(mixed,2),(first,1)])
     with pytest.raises(n.DataError, match='retain their saved split'):
         c.save_curation(tmp_path/'val.json', first, splits={'val':[e.episode_id for e in n.load_catalog(first).episodes]})
-    successor, seal2 = seal('finetune', mixed, parent)
-    assert seal2['training_lineage']['input_checkpoint_sha256'] == n.digest(initial)
+    successor, learned = train_step('finetune', mixed, parent)
+    seal2 = learned[3]
+    fresh = _expert_rollout_fixture(tmp_path/'fresh', monkeypatch, expert_round=None, loaded_policy=learned,
+        scene_identity=settings['scene_identity'], execution_basis=execution_semantics(simulation))
+    assert fresh.execution['policy_identity'] == seal2['checkpoint_id']
+    feedback = {row['dataset_id'] for row in seal2['training_lineage']['feedback_evaluations']}
+    assert feedback == {'prior', corrections[1]} and fresh.identity.dataset_id not in feedback
+    assert seal2['training_lineage']['input_checkpoint_id'] == initial['checkpoint_id']
     doc = source_doc(tmp_path, stage='simulation_evaluation',
         inputs=dict(scene='scene/scene.json', policy=str(successor)),
         execution=dict(expert_round=2, seed=1, episodes=1, task_instruction='pick red cube'),
         functions={'success':dict(function='pick_place.v8_evaluation',params=dict(object='cube_red',target='cup'))})
     plan = prepare_recipe(doc, scene=board, tasks=recipe_preparation_registry(), inputs={})
     prepared = evaluation_execution(plan, copy.deepcopy(settings), seal2)
-    assert prepared['expert_round'] == 2 and prepared['policy_identity'] == n.digest(seal2)
-    second = project(2, seal2)
+    assert prepared['expert_round'] == 2 and prepared['policy_identity'] == seal2['checkpoint_id']
+    second = project(2, learned)
     cumulative = n.load_catalog(mix('mixed-2', [(mixed,2),(second,1)]))
     assert len(cumulative.episodes) == 5
     recorded = cumulative.metadata['mix']['plan']
-    assert recorded['feedback_evaluations'] == [prior]
-    assert {row['expert_round']: row['policy_checkpoint_sha256'] for row in recorded['expert_sources'].values()
-            } == {1:n.digest(initial), 2:n.digest(seal2)}
+    assert {row['dataset_id'] for row in recorded['feedback_evaluations']} == {'prior', corrections[1], corrections[2]}
+    assert {row['expert_round']: row['policy_checkpoint_id'] for row in recorded['expert_sources'].values()
+            } == {1:initial['checkpoint_id'], 2:seal2['checkpoint_id']}
 
 
 @pytest.mark.parametrize('change', ['cancel', 'empty', 'frame', 'target', 'clock'])
 def test_expert_export_rejects_incomplete_and_misaligned_corrections(tmp_path, monkeypatch, change):
     import h5py
-    from test_mujoco_evaluation import _expert_rollout_fixture
+    from mujoco_fixture import _expert_rollout_fixture
 
     catalog = _expert_rollout_fixture(tmp_path/'run', monkeypatch, cancel=change == 'cancel',
                                       intervene=change != 'empty')
     if change == 'cancel':
         attempt, = n.history(catalog.root, require_final=True)
         assert attempt['diagnostics']['expert_frames'] == 1
-        assert attempt['diagnostics']['expert_controls']['version'] == 1
         assert not catalog.episodes
     if change in ('frame', 'target', 'clock'):
         episode, = catalog.episodes
@@ -2248,55 +2313,39 @@ def test_expert_export_rejects_incomplete_and_misaligned_corrections(tmp_path, m
     assert not (tmp_path/'invalid').exists()
 
 
-@pytest.mark.parametrize('change', ['actor', 'commands', 'order', 'legacy'])
-def test_expert_export_checks_collection_time_evidence(tmp_path, monkeypatch, change):
+@pytest.mark.parametrize('change', ['actor', 'commands', 'order'])
+def test_expert_export_checks_actor_request_and_frame_alignment(tmp_path, monkeypatch, change):
     import h5py
-    from test_mujoco_evaluation import _expert_rollout_fixture
-    from robot_learning_workbench.engines.mujoco import evaluation
+    from mujoco_fixture import _expert_rollout_fixture
 
-    if change == 'legacy':
-        rollout = evaluation.rollout
-
-        def legacy_rollout(*args, **kwargs):
-            ep, media, report = rollout(*args, **kwargs)
-            report.pop('expert_controls', None)
-            return ep, media, report
-
-        monkeypatch.setattr(evaluation, 'rollout', legacy_rollout)
     catalog = _expert_rollout_fixture(tmp_path/'run', monkeypatch)
     episode, = catalog.episodes
-    if change != 'legacy':
-        with h5py.File(episode.file, 'r+') as h5:
-            group = h5['data/'+episode.key]
-            if change == 'actor':
-                active = group['expert/active'][()]
-                active[[0, 2]] = active[[2, 0]]
-                group['expert/active'][...] = active
-            else:
-                for key in ('expert/requested_rad', 'commands/requested_joint_rad',
-                            'joint_targets', 'commands/applied_joint_rad'):
-                    values = group[key][()]
-                    if change == 'commands':
-                        values[0] += .01
-                    else:
-                        values = values[[3, 4, 2, 0, 1, 5]]
-                    group[key][...] = values
-    before = {p: n.file_sha256(p) for p in catalog.root.rglob('*') if p.is_file()}
+    with h5py.File(episode.file, 'r+') as h5:
+        group = h5['data/'+episode.key]
+        if change == 'actor':
+            active = group['expert/active'][()]
+            active[[0, 2]] = active[[2, 0]]
+            group['expert/active'][...] = active
+        elif change == 'commands':
+            group['expert/requested_rad'][0, 0] += .01
+        else:
+            indices = group['expert/frame_index']
+            indices[...] = indices[()][[3, 4, 2, 0, 1, 5]]
+    before = {p: file_sha256(p) for p in catalog.root.rglob('*') if p.is_file()}
     assert c.inspect_dataset(catalog)['episodes'][0]['expert_frames'] == 4
-    with pytest.raises(n.DataError, match='수집 당시' if change == 'legacy' else '교정'):
+    with pytest.raises(n.DataError, match='교정'):
         l.export_expert_corrections(catalog.root, tmp_path/'invalid', expected_identity=vars(catalog.identity))
     assert not (tmp_path/'invalid').exists()
-    assert before == {p: n.file_sha256(p) for p in catalog.root.rglob('*') if p.is_file()}
+    assert before == {p: file_sha256(p) for p in catalog.root.rglob('*') if p.is_file()}
 
 
 def test_expert_export_accepts_equal_policy_and_operator_commands(tmp_path, monkeypatch):
-    from test_mujoco_evaluation import _expert_rollout_fixture
+    from mujoco_fixture import _expert_rollout_fixture
 
     catalog = _expert_rollout_fixture(tmp_path/'run', monkeypatch, same_target=True)
     episode, = catalog.episodes
     np.testing.assert_array_equal(n.read_array(episode, 'expert/requested_rad'),
                                   n.read_array(episode, 'expert/policy_target_rad'))
-    assert episode.metadata['expert_controls']['version'] == 1
     output = l.export_expert_corrections(catalog.root, tmp_path/'valid', expected_identity=vars(catalog.identity))
     ranges = [ep.metadata['source_lineage']['frame_range'] for ep in n.load_catalog(output).episodes]
     assert ranges == [[0, 2], [3, 5]]
@@ -2362,7 +2411,7 @@ def test_execute_promotes_only_contiguous_policy_frames(tmp_path, kinds, expecte
 
     def export():
         return l.export_real_eval_episodes(source, output, episode_ids=[ep.episode_id],
-                                           expected_identity=choices['identity'], expected_label_version=0)
+                                           expected_identity=choices['identity'], expected_label_version=0, deep=kinds[0] == 'initial_hold')
 
     if expected is None:
         assert 'policy' in row['reason']
@@ -2374,7 +2423,7 @@ def test_execute_promotes_only_contiguous_policy_frames(tmp_path, kinds, expecte
     indices = list(range(*expected))
     assert row['reason'] is None
     signals = [[[i + offset] * 6 for offset in (.5, .125, .375)] for i in indices]
-    assert ep.metadata['training_promotion']['signals_sha256'] == n.digest(signals)
+    assert ep.metadata['training_promotion']['frame_range'] == list(expected)
     export()
     data = pq.read_table(next((output / 'data').rglob('*.parquet')))
     assert data['source.frame_index'].to_pylist() == indices
@@ -2446,7 +2495,7 @@ def test_deleted_parquet_is_reported_and_blocks_training_inspection(library, tmp
         lerobot.lerobot_catalog(root)
     assert shard.relative_to(root).as_posix() in str(raised.value)
     rows = {row['path']: row for row in curation.discover_datasets(workspace)}
-    assert rows[str(root)]['availability'] == 'partial'
+    assert str(root) in rows  # Enumeration is metadata-only. Loading checks shards.
     assert rows[str(paths['source'])]['readable']
     assert not shard.exists()
 
@@ -2493,7 +2542,7 @@ def test_hub_upload_only_selected_frames_on_shared_video(tmp_path, monkeypatch):
                 cameras=['side'], quality={'exclude_saturated_frames': True},
                 output={'directory': str(tmp_path / 'mixed')})
     root = l.materialize_mix(spec)
-    expected = _artifact(root)['files']
+    expected = hub.approved_files(root, {'repo_type': 'dataset'})
     calls = []
     class API:
         def repo_info(self, *args, **kwargs):
@@ -2502,7 +2551,7 @@ def test_hub_upload_only_selected_frames_on_shared_video(tmp_path, monkeypatch):
             calls.append(kwargs)
             folder = Path(kwargs['folder_path'])
             files = sorted(p.relative_to(folder).as_posix() for p in folder.rglob('*') if p.is_file())
-            assert files == hub.upload_files(expected, 'dataset')
+            assert files == sorted(expected)
             assert 'workbench.json' not in files
             assert all(str(tmp_path).encode() not in (folder / f).read_bytes() for f in files)
             video, = (folder / 'videos').rglob('*.mp4')
@@ -2515,7 +2564,7 @@ def test_hub_upload_only_selected_frames_on_shared_video(tmp_path, monkeypatch):
     def send():
         hub.upload(root, 'owner/data', 'dataset', parent='a'*40, private=True, confirm=True, expected_files=expected)
     send()
-    assert _artifact(root)['files'] == expected
+    assert hub.approved_files(root, {'repo_type': 'dataset'}) == expected
     (root / 'data/surprise.parquet').write_bytes(b'not approved')
     with pytest.raises(ValueError, match='changed'):
         send()
@@ -2528,7 +2577,7 @@ def test_hub_upload_only_selected_frames_on_shared_video(tmp_path, monkeypatch):
     for changed, reason in ((original.replace_schema_metadata({b'path': str(tmp_path).encode()}), 'local path'),
                             (pa.concat_tables([original, original.slice(0, 1)]), 'Unselected Parquet')):
         pq.write_table(changed, shard)
-        expected = _artifact(root)['files']
+        expected = hub.approved_files(root, {'repo_type': 'dataset'})
         with pytest.raises(ValueError, match=reason):
             send()
     assert len(calls) == 1
@@ -2613,19 +2662,90 @@ def test_merge_across_scene_revisions_requires_positive_execution_evidence(tmp_p
     def source(name, basis):
         settings = labelled_execution(TASK)
         settings['scene_identity'] = dict(settings['scene_identity'], revision=name)
-        settings['calibration']['review'] = name
+        settings.pop('execution_basis', None)
         if basis is not None:
-            settings['execution_basis_sha256'] = basis
+            settings['execution_basis'] = basis
         with native.NativeRun(tmp_path / name, settings) as run:
             segment = run.segment('one')
             segment.write_episode(episode(4), episode_id='demo')
             segment.commit()
         return native.load_catalog(run.root)
-    a, b = source('a', 'c'*64), source('b', 'c'*64)
+    a, b = source('a', {'units': 'm'}), source('b', {'units': 'm'})
     out = l.merge([a, b], tmp_path/'merged')
-    assert l.control_contract(out)['execution_basis_sha256'] == 'c'*64
+    assert l.control_contract(out)['execution_basis'] == {'units': 'm'}
     assert len(native.load_catalog(out).episodes) == 2
-    for other in [source('different', 'd'*64), source('missing', None)]:
-        with pytest.raises(native.DataError, match='execution_basis_sha256'):
+    for other in [source('different', {'units': 'mm'}), source('missing', None)]:
+        with pytest.raises(native.DataError, match='execution_basis'):
             l.merge([a, other], tmp_path/'invalid')
         assert not (tmp_path/'invalid').exists()
+
+
+def test_mix_skips_full_video_digest_and_copies_only_on_exdev(tmp_path, monkeypatch):
+    import av
+    import errno
+    import os
+    import shutil
+    from robot_learning_workbench.data import io_primitives
+
+    spec = _mix_fixture(tmp_path)
+    source = Path(n.load_catalog(tmp_path/'native').episodes[0].media['side']['path'])
+    monkeypatch.setattr(io_primitives, 'file_sha256', lambda *a: pytest.fail('preview hashed file'))
+    plan = l.materialize_mix(spec, dry_run=True)
+    replacement = tmp_path/'replacement.mp4'
+    shutil.copyfile(source, replacement)
+    replacement.replace(source)
+    link = os.link
+    def fail(error):
+        def attempt(a, b, *args, **kwargs):
+            if Path(a) == source:
+                raise OSError(error, 'synthetic link failure')
+            return link(a, b, *args, **kwargs)
+        return attempt
+    monkeypatch.setattr(os, 'link', fail(errno.EACCES))
+    with pytest.raises(PermissionError):
+        l.materialize_mix(spec, expected_plan=plan)
+    assert not (tmp_path/'mixed.staging').exists()
+    monkeypatch.setattr(os, 'link', fail(errno.EXDEV))
+    with monkeypatch.context() as patch:
+        def full(*args):
+            raise OSError(errno.ENOSPC, 'no space')
+        patch.setattr(shutil, 'copyfileobj', full)
+        with pytest.raises(OSError, match='no space'):
+            l.materialize_mix(spec, expected_plan=plan)
+    assert not (tmp_path/'mixed.staging').exists()
+    output = l.materialize_mix(spec, expected_plan=plan)
+    target = next((output/'videos').rglob('*.mp4'))
+    assert not target.samefile(source)
+    source.unlink()
+    assert n.load_catalog(output).episodes[0].num_frames == 3
+    with av.open(str(target)) as video:
+        assert sum(1 for _ in video.decode(video=0)) == 3
+
+
+@pytest.mark.parametrize('status', ['COMPLETED', 'CANCELLED', 'FAILED'])
+def test_record_real_result_once_and_keep_first_error(tmp_path, status):
+    from robot_learning_workbench.data.real_evaluation import save_real_evaluation
+    calls = []
+    def save(report):
+        calls.append('native')
+        if status != 'COMPLETED':
+            raise ValueError('native failed')
+        return 1
+    def writer(*args, **options):
+        calls.append('manifest')
+        if status != 'COMPLETED':
+            raise ValueError('manifest failed')
+    recording = SimpleNamespace(plan=SimpleNamespace(output_path=tmp_path/'out'), finalized=False,
+                                save=save, check_output=lambda:None, directory_identity=None,
+                                close=lambda:calls.append('close'))
+    report = dict(status=status)
+    def publish():
+        return save_real_evaluation(recording, report, 'summary.json', manifest_writer=writer)
+    if status == 'CANCELLED':
+        with pytest.raises(ValueError, match='native failed'):
+            publish()
+    else:
+        assert publish() == int(status == 'COMPLETED')
+    assert publish() == 0
+    assert calls == ['native','manifest','close']
+    assert n.read_json(tmp_path/'out/summary.json')['status'] == status

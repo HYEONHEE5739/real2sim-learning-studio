@@ -17,7 +17,7 @@ p=Project.create(Path(sys.argv[1]),'simple UI')
 ui.ReconstructionDialog.refresh_account=lambda self:None
 '''
     env=dict(os.environ,QT_QPA_PLATFORM='offscreen',XDG_CONFIG_HOME=str(tmp_path/'qt-settings'));env.pop('PYTHONHOME',None)
-    python=Path('workbench_runs/runtime/qt/bin/python3.11').absolute()
+    python=Path(os.environ.get('QT_PYTHON', Path('workbench_runs/runtime/qt/bin/python3.11').absolute()))
     result=subprocess.run([str(python),'-B','-c',setup+code,str(tmp_path)],env=env,capture_output=True,text=True,timeout=30)
     assert result.returncode==0,result.stdout+result.stderr
 
@@ -33,7 +33,7 @@ from real2sim_builder import automation
 from real2sim_builder.candidate import Candidate
 from real2sim_builder.ui_refit_inputs import RefitInputs
 from robot_learning_workbench.ui.snapshot_table import SnapshotTable
-identity=SceneIdentity(p.info['id'],'auto_003-review','a'*64)
+identity=SceneIdentity(p.info['id'],'auto_003-review')
 package.load_scene=lambda path: SimpleNamespace(identity=identity)
 source=p.root/'exports/auto_003/scene.json'
 write(source.parent/'authored_scene.json', {'reconstruction_state': {'input_image_ids':['prior_side']}})
@@ -45,7 +45,7 @@ for name in ['current', 'extra', 'prior']:
         write(rgb.with_suffix('.yaml'), {})
         rgb.write_bytes(b'fixture')
         manifest=archive/'capture_manifest.yaml'
-        write(manifest, {'pair_scene_identity': {'scene_id':p.info['id'],'revision':'auto_003-review','manifest_sha256':'a'*64}})
+        write(manifest, {'pair_scene_identity': {'scene_id':p.info['id'],'revision':'auto_003-review'}})
         images.append({'id':name+'_'+camera, 'snapshot_id':name, 'scene_state_id':'layout',
                        'camera':camera,'path':rgb.relative_to(p.root).as_posix(),
                        'capture_manifest':manifest.relative_to(p.root).as_posix(),
@@ -135,7 +135,7 @@ from real2sim_builder.ui_refit_inputs import RefitInputs
 from robot_learning_workbench.ui.snapshot_table import SnapshotTable
 case=read(Path(sys.argv[1])/'archive-case.json')
 project=Project(case['project'])
-identity=SceneIdentity(project.info['id'],'saved','a'*64)
+identity=SceneIdentity(project.info['id'],'saved')
 package.load_scene=lambda path: SimpleNamespace(identity=identity)
 source=project.root/'exports/saved/scene.json'
 table=SnapshotTable(paired=True)
@@ -245,7 +245,7 @@ commands=[];d.start_cli=lambda args:commands.append(args)
 d.fresh_run=True
 d.launch();assert '--run-modeling' not in commands[0] and '--candidate'in commands[0]
 assert read(Path(commands[0][commands[0].index('--config')+1]))['candidate']==d.candidate_name
-identity={'scene_id':'source','revision':'rev','manifest_sha256':'a'*64}
+identity={'scene_id':'source','revision':'rev'}
 evidence=p.evidence;evidence['images']=[{'id':'pair_side','snapshot_id':'chosen','scene_state_id':'layout',
  'runtime_baseline':{'scene_identity':identity,'workspace_context':{'content_sha256':'a'*64}}}]
 write(p.root/'input/evidence.yaml',evidence)
@@ -377,7 +377,7 @@ from real2sim_builder.candidate import Candidate
 c=Candidate.create(p,'earlier');p.update(candidate='earlier')
 write(p.root/'input/reconstruction.yaml',{'candidate':'earlier','scene_state_id':'old'})
 # The latest layout is still usable when its Capture is explicitly selected.
-identity={'scene_id':'source','revision':'rev','manifest_sha256':'a'*64}
+identity={'scene_id':'source','revision':'rev'}
 import real2sim_builder.automation as automation
 automation.select_refit_pairs=lambda *args, **kwargs:{'scene_state_id':'new','source_identity':identity,'capture_ids':['latest']}
 d=ui.ReconstructionDialog(p.root,sys.executable,refit=True,capture_ids=['latest'])

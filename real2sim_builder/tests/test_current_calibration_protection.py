@@ -13,7 +13,7 @@ from real2sim_builder import agent_workspace, export
 from real2sim_builder.automation import reconstruct
 from real2sim_builder.candidate import Candidate, project_busy
 from real2sim_builder.cli import main
-from test_builder_calibration import scene
+from scene_fixture import scene
 
 
 def landmarks(truth):

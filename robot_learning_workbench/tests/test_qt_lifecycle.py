@@ -99,43 +99,43 @@ source.close();device.close()
 
 # Shared application boundaries
 
-def test_shared_rpc_transport_handles_partial_and_invalid_records():
-    from robot_learning_workbench.ui.rpc_client import JsonLineRpcClient
+def test_shared_rpc_transport_handles_partial_and_invalid_records(tmp_path):
+    qt(r"""
+from robot_learning_workbench.ui.rpc_client import JsonLineRpcClient
 
-    rpc = JsonLineRpcClient()
-    chunks = iter((b'{"id":1', b'}\n[]\ninvalid\n{"id":2}\n'))
-    rpc.process = SimpleNamespace(readAllStandardOutput=lambda: next(chunks))
-    assert list(rpc.responses()) == []
-    assert list(rpc.responses()) == [{'id': 1}, None, None, {'id': 2}]
-    assert rpc.encode({'id': 3}) == b'{"id": 3}\n'
+rpc = JsonLineRpcClient()
+chunks = iter((b'{"id":1', b'}\n[]\ninvalid\n{"id":2}\n'))
+rpc.process = SimpleNamespace(readAllStandardOutput=lambda: next(chunks))
+assert list(rpc.responses()) == []
+assert list(rpc.responses()) == [{'id': 1}, None, None, {'id': 2}]
+assert rpc.encode({'id': 3}) == b'{"id": 3}\n'
+""", tmp_path)
 
-def test_object_library_environment_is_resolved_only_in_backend(monkeypatch, tmp_path):
-    from PyQt6.QtCore import QProcess
 
-    from robot_learning_workbench.ui import builder_facade, operations
-    from robot_learning_workbench.ui.jobs import BackendJob
+def test_object_library_environment_is_resolved_only_in_backend(tmp_path):
+    qt("""
+from robot_learning_workbench.ui import builder_facade, operations
+from robot_learning_workbench.ui.jobs import BackendJob
 
-    looked_up = []
-    source = tmp_path/'runtime'
-    def resolve(project):
-        looked_up.append(project)
-        return source
+looked_up = []
+source = root/'runtime'
+def resolve(project):
+    looked_up.append(project)
+    return source
 
-    monkeypatch.setattr(builder_facade, 'library_runtime_source', resolve)
-    job = BackendJob('/no/worker')
-    job.process = SimpleNamespace(
-        state=lambda: 0, setProcessEnvironment=lambda _value: None, start=lambda *_: None,
-        write=lambda _value: None, closeWriteChannel=lambda: None,
-    )
-    from PyQt6.QtCore import QProcess
-    job.process.state=lambda: QProcess.ProcessState.NotRunning
-    job.start('object_library', project='scene', action='list')
-    assert job.read_only and not looked_up
-    environment = operations.object_library_environment('scene', {'PYTHONPATH': '/existing'})
-    assert looked_up == ['scene']
-    assert environment['PYTHONPATH'].split(':') == [str(source), '/existing']
-    assert environment['LD_LIBRARY_PATH'].split(':')[0] == str(source/'bin')
-    assert operations.object_library_environment('scene', environment) is None
+builder_facade.library_runtime_source = resolve
+job = BackendJob('/no/worker')
+job.process = SimpleNamespace(
+    state=lambda: QProcess.ProcessState.NotRunning, setProcessEnvironment=lambda _value: None,
+    start=lambda *_: None, write=lambda _value: None, closeWriteChannel=lambda: None)
+job.start('object_library', project='scene', action='list')
+assert job.read_only and not looked_up
+environment = operations.object_library_environment('scene', {'PYTHONPATH': '/existing'})
+assert looked_up == ['scene']
+assert environment['PYTHONPATH'].split(':') == [str(source), '/existing']
+assert environment['LD_LIBRARY_PATH'].split(':')[0] == str(source/'bin')
+assert operations.object_library_environment('scene', environment) is None
+""", tmp_path)
 
 
 # Studio ui recovery
@@ -398,7 +398,6 @@ from robot_learning_workbench.ui.curation import CurationPage
 with patch.object(BackendJob, 'start'):
     page = CurationPage(backend, root)
 page.source = str(root)
-page.source_identity = page.file_identity(root)
 page.loading = True
 page.rows = [{'selection_id': 'episode', 'selection_range': [0, 10]}]
 page.table.setRowCount(1)
@@ -632,8 +631,7 @@ def test_only_running_session_is_polled(app, monkeypatch, tmp_path):
     assert not page.timer.isActive()
     assert page.handle == handle
 
-@pytest.mark.parametrize('prepared', [False, True], ids=['connect', 'start-prepared'])
-def test_session_restart_drops_previous_exit_poll(app, tmp_path, monkeypatch, prepared):
+def test_session_restart_drops_previous_exit_poll(app, tmp_path, monkeypatch):
     from robot_learning_workbench.ui.session_client import SessionClient
 
     client = SessionClient(sys.executable, tmp_path / 'modules.yaml')
@@ -642,10 +640,7 @@ def test_session_restart_drops_previous_exit_poll(app, tmp_path, monkeypatch, pr
     recipe = tmp_path / 'session.yaml'
     recipe.write_text('stage: real_sim\n')
     monkeypatch.setattr(client.job, 'start', lambda *_args, **_kw: None)
-    if prepared:
-        client.start_prepared(recipe, {'recipe_sha256': 'r', 'prepared_sha256': 'p'})
-    else:
-        client.connect_session(recipe)
+    client.connect_session(recipe, selected={'stage':'real_sim'})
     assert client.busy
     assert client.exit_pending is None
     assert not client.timer.isActive()
@@ -898,6 +893,28 @@ editor.save(target)
 editor.text.setPlainText('stage: datagen')
 editor.save()
 assert target.read_text() == 'stage: datagen'
+from robot_learning_workbench.ui import paths
+with patch.object(paths, 'PROJECT_ROOT', root/'checkout'):
+    docs = paths.PROJECT_ROOT/'docs'
+    docs.mkdir(parents=True)
+    alias = root/'alias'
+    alias.symlink_to(docs, target_is_directory=True)
+    for save in (lambda: editor.save(alias/'new'/'run.yaml'),
+                 lambda: paths.save_session_recipe(docs/'new', 'session', {'stage': 'capture_session'})):
+        try:
+            save()
+        except ValueError:
+            pass
+        else:
+            raise AssertionError('Saved into the documentation tree')
+    assert not list(docs.iterdir())
+    other = root/'docs'/'project'/'settings.yaml'
+    other.parent.mkdir(parents=True)
+    other.write_text('stage: annotation')
+    editor.load(other)
+    editor.text.setPlainText('stage: source')
+    editor.save()
+    assert other.read_text() == 'stage: source'
 """, tmp_path)
 
 
@@ -923,7 +940,7 @@ for case in ('ok', 'edited', 'replaced', 'different', 'user'):
     if case == 'replaced':
         path.rename(folder/'moved')
         path.write_bytes(raw)
-    _release_recipe(client.generated_recipe, path.with_suffix(''), b'other' if case=='different' else raw)
+    _release_recipe(client.generated_recipe, folder/'other' if case=='different' else path.with_suffix(''))
     assert path.exists() == (case != 'ok'), case
 recipe = {'stage': 'capture_session', 'inputs': {'project': str(root)}}
 first = client.session_recipe(root, 'session', recipe)

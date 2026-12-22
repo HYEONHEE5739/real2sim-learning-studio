@@ -1,23 +1,7 @@
 """Pre-step recording and recorded-input contracts shared by concrete engines."""
-import hashlib
-import struct
-from pathlib import Path
 import numpy as np
 from scipy.spatial.transform import Rotation
 from ..robot.calibration import JOINTS
-
-
-class ExpertControlDigest:
-    """Ordered applied steps, including policy ticks. v1 uses little-endian u64, bool and 12 float64s."""
-
-    def __init__(self, episode_id, expert_round):
-        self._hash = hashlib.sha256(f'expert-controls/1\0{episode_id}\0{expert_round}\0'.encode())
-
-    def update(self, tick, expert, requested, applied):
-        self._hash.update(struct.pack('<Q?12d', tick, expert, *requested, *applied))
-
-    def record(self):
-        return {'version': 1, 'sha256': self._hash.hexdigest()}
 
 
 def policy_joint_contract():
@@ -104,13 +88,9 @@ def validate_recording(recording):
 
 
 def validate_source_stream_count(*, live, available, requested):
-    if live and requested != 1:
-        raise ValueError(f'Multi-env Source requires independent recorded streams; no Leader broadcast. '
-                         f'실시간 조작은 환경 1개만 가능합니다. num_envs={requested} → 1로 설정하세요.')
-    if not live and available < requested:
-        raise ValueError(f'Multi-env Source needs at least env_num explicit Source streams. '
-                         f'사용 가능한 기록 {available}개 / 요청 {requested}개. ' +
-                         (f'num_envs를 {available} 이하로 설정하세요.' if available else '비어 있지 않은 Source를 선택하세요.'))
+    if not live and available <= 0:
+        raise ValueError('비어 있지 않은 Source를 선택하세요.')
+    return 1 if live else min(requested, available)
 
 
 def validate_source_ranges(catalog):
@@ -127,23 +107,23 @@ GRASP_OFFSET = (0, 10)
 
 def generation_issue(row, signal, name='grasp', offsets=GRASP_OFFSET, place_min=0):
     if row.start or row.stop not in (None, row.num_frames):
-        return 'Mimic needs complete annotated Episode boundaries · 잘린 회차'
+        return 'trim', 'Mimic needs complete annotated Episode boundaries · 잘린 회차'
     raw = np.asarray(signal)
     values = raw.reshape(-1)
     if raw.shape not in ((row.num_frames,), (row.num_frames, 1)) or len(values) < 2:
-        return f'{name} 신호 누락 또는 길이 불일치 ({len(values)}/{row.num_frames})'
+        return 'marker', f'{name} 신호 누락 또는 길이 불일치 ({len(values)}/{row.num_frames})'
     if (values[0] != 0 or values[-1] != 1 or not np.all((values == 0) | (values == 1))
             or np.any(values[1:] < values[:-1])):
-        return f'{name} 마커 순서 오류 · 0에서 1로 한 번 전환해야 합니다.'
+        return 'marker', f'{name} 마커 순서 오류 · 0에서 1로 한 번 전환해야 합니다.'
     end = int(np.argmax(values)) + 1  # The marked frame belongs to the first subtask.
     limit = row.num_frames + place_min
     maximum = limit - end - 1
     if offsets[1] > maximum:
         hint = f'{end} + {maximum} < {limit}' if maximum >= 0 else '남은 프레임 없음'
-        return f'Mimic 생성 부적합 · {name}={end-1} · offset {offsets} · 최대 허용 {hint}.'
+        return 'short', f'Mimic 생성 부적합 · {name}={end-1} · offset {offsets} · 최대 허용 {hint}.'
 
 
-def validate_generation_episodes(catalog, config=None, *, read_episode=None):
+def validate_generation_episodes(catalog, config=None, *, read_episode=None, notices=None):
     """Prepare checks only signal arrays. Engine reuse checks the actual pool and offsets."""
     from .native import episode_group
 
@@ -164,14 +144,22 @@ def validate_generation_episodes(catalog, config=None, *, read_episode=None):
                         signal = np.asarray(group.get('obs/datagen_info/subtask_term_signals/' + name, ()))
             else:
                 episode = read_episode(row)
-                records.append((row.episode_id, episode))
                 info = episode.data.get('obs', {}).get('datagen_info', {})
                 signal = info.get('subtask_term_signals', {}).get(name, ())
-        if issue := generation_issue(row, signal, name, offsets, place_min):
-            issues.append(f'{row.episode_id}: {issue}')
+        issue = generation_issue(row, signal, name, offsets, place_min)
+        if issue:
+            kind, reason = issue
+            if kind != 'short':
+                raise ValueError(f'{row.episode_id}: {reason}')
+            issues.append(f'{row.episode_id}: {reason}')
+        else:
+            records.append(row if read_episode is None else (row.episode_id, episode))
     if issues:
-        raise ValueError(' / '.join(issues) + f' · 사용 가능 {len(catalog.episodes)-len(issues)}/{len(catalog.episodes)}. '
-                         '작업 판정은 유지됩니다. Dataset 편집에서 해당 회차를 제외한 선택본을 저장하거나 다시 수집하세요.')
+        message = ' / '.join(issues) + f' · 사용 가능 {len(records)}/{len(catalog.episodes)}. 짧은 시연만 제외합니다.'
+        if not records:
+            raise ValueError(message)
+        if notices is not None:
+            notices.append(message)
     return records
 
 

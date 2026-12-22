@@ -11,39 +11,36 @@ import time
 import numpy as np
 
 from scene_contract.so101 import JOINTS, PrecisionMapper, joint_angle
-from scene_contract.calibration_set import read_set, reference
-from ..data.io_primitives import atomic_json, decode_json, file_sha256
+from scene_contract.calibration_set import read_set, follower_setup
+from ..data.io_primitives import atomic_json, decode_json, plain
 
 
 def _paths(plan):
     inputs = plan.resolved_inputs
     return dict(configuration=str(inputs['calibration_set']['configuration']), **{k:str(inputs[k]['path']) for k in (
-        'scene','engine_config','robot_model','device_profile','calibration_profile',
-        'device_profile_sdk_calibration','camera_config')})
+        'scene','robot_model','device_profile','calibration_profile',
+        'camera_config')})
 
 
 def _mapping(paths):
     from real2sim_builder.files import read
-    from .sdk_calibration import _measured, require_recovered
+    from .sdk_calibration import require_recovered
     cfg = Path(paths['configuration']).resolve()
     data = read(cfg)
     if data['execution']['device_source'] != 'hardware':
         raise ValueError('Sim / Real 오차 보정 · 실물 Follower 설정이 필요합니다.')
     for key in ('device_profile','robot_model','calibration_profile','camera_config'):
-        if (cfg.parent/data['inputs'][key]).resolve() != Path(paths[key]).resolve():
+        expected = data['calibration_set']['path'] if key == 'calibration_profile' and 'calibration_set' in data else data['inputs'][key]
+        if (cfg.parent/expected).resolve() != Path(paths[key]).resolve():
             raise ValueError('Selected device configuration changed: '+key)
-    selected = read_set(cfg)
+    selected = read_set(cfg, roles=('follower',), cameras=True)
     if not selected or 'follower' not in selected['roles']:
         raise ValueError('Sim / Real 오차 보정 녹화에는 새 Follower 보정본이 필요합니다.')
     spec = read(paths['device_profile'])
     require_recovered(cfg.parents[2], spec)
-    sdk = Path(paths['device_profile']).parent/spec['calibration_path']
-    if sdk.resolve() != Path(paths['device_profile_sdk_calibration']).resolve():
-        raise ValueError('Follower SDK 보정 경로가 변경되었습니다.')
-    inputs = {k:str((cfg.parent/v).resolve()) for k,v in data['inputs'].items()}
-    if not _measured(inputs,''):
-        raise ValueError('장치 설정에서 Follower 영점과 범위, 그리퍼 측정값을 확인하세요.')
-    return PrecisionMapper(selected['roles']['follower']['profile']).metadata(), reference(selected)
+    from real2sim_builder.device_calibration import portable_mapping
+    mapping = PrecisionMapper(selected['roles']['follower']['profile']).metadata()
+    return portable_mapping(mapping), follower_setup(cfg, selected)
 
 
 def _check_camera(settings, grid):
@@ -53,27 +50,39 @@ def _check_camera(settings, grid):
         raise ValueError('카메라 설정과 Scene 원본 격자가 다릅니다. 렌즈와 해상도를 확인하세요.')
 
 
-def _check_rig(view, paths):
-    from real2sim_builder.cameras import package_rectification
+def _check_rig(package, paths):
+    from .effective_profile import scene_geometry
     from real2sim_builder.files import read
     cameras = read(paths['camera_config'])['cameras']
-    projections = package_rectification(view.package)
-    for name in ('side','wrist'):
-        original = view.package.scene['cameras'][name]
-        grid = projections.get(name,{})
-        _check_camera(cameras[name], dict(resolution=original['resolution'],K=grid.get('raw_K',original['K']),
-                                          distortion=grid.get('raw_distortion',original['distortion'])))
+    geometry = scene_geometry(package)
+    for name, grid in geometry['cameras'].items():
+        _check_camera(cameras[name], dict(resolution=grid['resolution'], K=grid['raw_K'],
+                                         distortion=grid['raw_distortion']))
+    return geometry
 
 
 _TELEOP_STREAMS = ('side', 'sim_side', 'wrist', 'sim_wrist')
 _SIGNAL_TIMEOUT_NS = 5_000_000_000
 
 
-def recording_blocker(bound, snapshot, selected):
+def recording_blocker(bound, snapshot, selected, *, isaac_scene=None):
     if snapshot:
         return '정밀 정합용 녹화는 영상 보정이 없는 초기 Scene에서 시작하세요.'
-    if not selected or bound != reference(selected):
+    if not selected or plain(bound) != plain(selected):
         return '초기 Scene과 같은 하드웨어 캘리브레이션을 선택하세요.'
+    if isaac_scene is not None:
+        from real2sim_builder.project import Project
+        from scene_contract.package import execution_profile
+        from ..scene_preparation import resolve_registered_pose
+        try:
+            project = Project(Path(isaac_scene).parents[2], read_only=True)
+            _, path = resolve_registered_pose(project, isaac_scene, 'mujoco')
+            settings = Path(isaac_scene).with_name('execution_profiles.json')
+            if (project.root/path).resolve() != settings:
+                raise ValueError('등록된 Pose 설정과 Scene 폴더가 다릅니다.')
+            execution_profile(settings, 'mujoco', 'pose')
+        except (OSError, ValueError, KeyError) as error:
+            return f'정합 녹화에는 MuJoCo Pose도 필요합니다 · {error}'
     return ''
 
 
@@ -102,11 +111,14 @@ class TeleopRecording:
         if ('calibration_set' not in plan.resolved_inputs or
                 {'device_effective_calibration','effective_calibration'} & plan.resolved_inputs.keys()):
             raise ValueError('하드웨어 캘리브레이션을 선택하고 Real/Sim 보정을 끈 뒤 다시 연결하세요.')
-        reason = recording_blocker(plan.scene.scene['validation'].get('calibration_set'),
-                                   scene_correction(plan.scene.files), plan.resolved_inputs['calibration_set'])
+        self.paths = _paths(plan)
+        self.mapping, self.setup = _mapping(self.paths)
+        reason = recording_blocker(plan.scene.scene['validation'].get('follower_setup'),
+                                   scene_correction(plan.scene.files), self.setup,
+                                   isaac_scene=self.paths['scene'] if plan.engine != 'mujoco' else None)
         if reason:
             raise ValueError(reason)
-        self.paths = _paths(plan)
+        self.geometry = _check_rig(plan.scene, self.paths)
         stamp = datetime.now().strftime('%Y%m%d-%H%M%S-%f')[:-3]
         self.folder = Path(self.paths['configuration']).parents[2]/'recordings'/stamp
         self.stop = None
@@ -188,11 +200,11 @@ class TeleopRecording:
                     analysis_hint=self.analysis_hint, folder='' if self.worker.is_alive() else str(self.folder))
 
     def _save(self, plan):
-        from ..recipe import verify_prepared_inputs
         from ..data.video import AsyncVideoWriter
         folder, paths = self.folder, self.paths
         report = dict(schema='p2-video/1',session_id=folder.name,status='incomplete',
-                      paths={k:os.path.relpath(v,folder) for k,v in paths.items()},
+                      paths={'scene':os.path.relpath(paths['scene'],folder)},
+                      mapping=self.mapping, follower_setup=self.setup, geometry=self.geometry,
                       frames=self.frames, joints=list(JOINTS), started_ns=time.time_ns(),
                       units=dict(raw='counts',q='real_model_rad',sim_q='model_rad'),
                       source='teleop', video_fps=10, streams=list(_TELEOP_STREAMS),
@@ -212,18 +224,6 @@ class TeleopRecording:
                 if folder.resolve()!=folder or not os.path.samestat(identity,folder.stat()):
                     raise ValueError('녹화 폴더가 교체되었습니다.')
             atomic_json(destination,report)
-            verify_prepared_inputs(plan)
-            if plan.engine != 'mujoco':
-                from real2sim_builder.project import Project
-                from ..scene_preparation import resolve_registered_pose
-                project = Project(Path(paths['scene']).parents[2],read_only=True)
-                _, pose = resolve_registered_pose(project,paths['scene'],'mujoco')
-                paths['live_engine_config'] = paths['engine_config']
-                paths['engine_config'] = str((project.root/pose).resolve())
-                report.update(paths={k:os.path.relpath(v,folder) for k,v in paths.items()})
-            mapping, hardware = _mapping(paths)
-            report.update(calibration_set=hardware,mapping=mapping['sha256'],
-                          inputs={k:file_sha256(p) for k,p in paths.items()})
             with ExitStack() as stack:
                 check_folder()
                 writers = [stack.enter_context(closing(AsyncVideoWriter(folder/(name+'.mp4'),fps=10)))
@@ -244,20 +244,16 @@ class TeleopRecording:
             if self.result == 'completed':
                 if not self.frames:
                     raise ValueError('저장된 영상 쌍이 없습니다.')
-                verify_prepared_inputs(plan)
-                report['videos'] = {}
-                for name in report['streams']:
-                    path = folder/(name+'.mp4')
-                    digest = file_sha256(path)
-                    _decode(path,{0},len(self.frames))
-                    if file_sha256(path) != digest:
-                        raise ValueError('녹화 파일이 변경되었습니다.')
-                    report['videos'][path.name] = digest
-                if report['inputs'] != {k:file_sha256(p) for k,p in paths.items()}:
-                    raise ValueError('녹화 중 보정본 또는 입력이 변경되었습니다.')
+                report['videos'] = [name+'.mp4' for name in _TELEOP_STREAMS]
+                metrics = {'side.mp4':{}, 'wrist.mp4':{}}
+                for name in report['videos']:
+                    _decode(folder/name, (), len(self.frames), quality=metrics.get(name))
+                quality = [list(map(min, metrics['side.mp4'][i], metrics['wrist.mp4'][i]))
+                           for i in range(len(self.frames))]
+                report['quality'] = quality
                 # The MP4s are complete even if this take cannot support a fit.
                 try:
-                    _samples(self.frames, start_ns=self.start, stop_ns=self.stop)
+                    _samples(self.frames, quality=quality, excluded={}, start_ns=self.start, stop_ns=self.stop)
                 except ValueError as exc:
                     self.analysis_hint = f'분석 보류 · {exc} · 다시 녹화하세요.'
                 else:
@@ -275,11 +271,10 @@ class TeleopRecording:
                 atomic_json(destination,dict(report,error=self.error,dropped=dict(self.drops)))
 
 
-def _verified(folder, configuration):
+def _verified(folder):
     report = folder/'session-report.json'
-    digest = file_sha256(report)
     data = decode_json(report.read_bytes())
-    if data.get('status') != 'completed' or data.get('session_id') != folder.name:
+    if data.get('status') != 'completed' or not data.get('session_id'):
         raise ValueError('불완전하거나 다른 녹화입니다. 완료된 녹화를 선택하세요.')
     if data.get('source') != 'teleop' or tuple(data.get('streams', ())) != _TELEOP_STREAMS:
         raise ValueError('Side·Wrist와 Sim 네 채널의 Teleop 녹화를 선택하세요.')
@@ -289,32 +284,32 @@ def _verified(folder, configuration):
             or data.get('duration_s') != (stop-start)/1e9
             or data.get('video_fps')!=10 or not data.get('frames')):
         raise ValueError('Teleop 녹화 시작·종료 시각과 저장된 영상을 확인하세요.')
-    paths = data['paths'] = {k:str((folder/v).resolve()) for k,v in data['paths'].items()}
+    scene = Path(data['paths']['scene'])
+    if scene.is_absolute():
+        raise ValueError('녹화 폴더 기준 Scene 상대 경로가 필요합니다.')
+    scene = (folder/scene).resolve()
+    data['paths'] = {'scene': str(scene)}
     if (any((folder/n).is_symlink() for n in ('session-report.json',*videos))
-            or Path(paths['scene']).parents[3] != folder.parents[1]/'scenes'
-            or Path(paths['scene']).parent.parent.name != 'exports'
+            or scene.name != 'scene.json' or scene.parent.parent.name != 'exports'
+            or scene.parent.parent.parent.parent != folder.parent.parent/'scenes'
             or data['schema'] != 'p2-video/1' or data['joints'] != list(JOINTS)
-            or Path(paths['configuration']).resolve() != configuration
-            or data['inputs'] != {k:file_sha256(p) for k,p in paths.items()}
-            or data['videos'] != {n:file_sha256(folder/n) for n in videos}
-            or file_sha256(report) != digest):
-        raise ValueError('Sim / Real 오차 보정 영상 또는 장치 설정이 변경되었습니다.')
+            or data['videos'] != videos or not all((folder/n).is_file() for n in videos)
+            or np.shape(data.get('quality')) != (len(data['frames']),2)
+            or not np.isfinite(data['quality']).all()
+            or data.get('units') != dict(raw='counts',q='real_model_rad',sim_q='model_rad')):
+        raise ValueError('Sim / Real 영상 또는 녹화 정보가 손상되었습니다.')
     from real2sim_builder.project import Project
     from .scene_render import SceneView
     from ..scene_preparation import resolve_registered_pose
-    project = Project(Path(paths['scene']).parents[2],read_only=True)
-    _, settings = resolve_registered_pose(project,paths['scene'],'mujoco')
-    if (project.root/settings).resolve()!=Path(paths['engine_config']):
-        raise ValueError('녹화본과 등록된 Scene의 Pose 설정이 다릅니다.')
-    mapping, hardware = _mapping(paths)
-    view = SceneView(paths['scene'], 'mujoco', paths['engine_config'], mapping, explicit=True)
-    _check_rig(view, paths)
-    if data['calibration_set'] != hardware:
-        raise ValueError('녹화한 하드웨어 캘리브레이션이 변경되었습니다.')
-    if data['scene'] != view.scene_identity or mapping['sha256'] != data['mapping']:
-        raise ValueError('Scene 또는 관절 보정이 변경되었습니다.')
-    # _mapping requires all six measured joints. Recompute even frames not
-    # sampled for fitting, before the first preview pins this report's digest.
+    project = Project(scene.parents[2], read_only=True)
+    _, settings = resolve_registered_pose(project, scene, 'mujoco')
+    mapping = data['mapping']
+    view = SceneView(scene, 'mujoco', project.root/settings, mapping, explicit=True)
+    from .effective_profile import scene_geometry
+    if (data['scene'] != view.scene_identity
+            or data.get('geometry') != scene_geometry(view.package)
+            or plain(view.package.scene['validation'].get('follower_setup')) != data['follower_setup']):
+        raise ValueError('녹화한 Scene 또는 Follower와 카메라 구성이 다릅니다.')
     joints = mapping['profile']['joints']
     previous_wrist = None
     render_ids = set()
@@ -350,12 +345,10 @@ def _verified(folder, configuration):
                 or not np.allclose(row['sim_q'], q, rtol=0, atol=1e-6)
                 or row.get('skew_ms') != (row['position_ns'] - row['camera_ns'])/1e6):
             raise ValueError(f'프레임 {i} · 녹화 쌍 또는 원본 렌더 입력이 변경되었습니다.')
-    return data, digest, view
+    return data, view
 
 
 def _samples(rows, *, excluded=None, quality=None, start_ns=None, stop_ns=None):
-    if len(rows) < 18:
-        raise ValueError(f'영상 쌍 {len(rows)}/18 · 서로 다른 팔 자세가 필요합니다')
     q = np.asarray([r['q'] for r in rows], float)
     if q.shape != (len(rows),6) or not np.isfinite(q).all():
         raise ValueError('녹화된 관절 각도를 확인하세요.')
@@ -393,8 +386,6 @@ def _samples(rows, *, excluded=None, quality=None, start_ns=None, stop_ns=None):
                     continue
                 excluded.setdefault(reason,[]).append(i)
                 rejected.add(i)
-        if len(rows)-len(rejected) < 18:
-            raise ValueError(f'유효 영상 쌍 {len(rows)-len(rejected)}/18 · 제외 사유 {excluded}')
     # Exclude returning poses, including poor first appearances. A nearest
     # neighbour index avoids a quadratic scan on operator-timed recordings.
     from scipy.spatial import cKDTree
@@ -433,8 +424,6 @@ def _samples(rows, *, excluded=None, quality=None, start_ns=None, stop_ns=None):
                 break
             excluded.setdefault('선명도 부족',[]).extend(blurred)
             rejected.update(blurred)
-            if len(rows)-len(rejected)<18:
-                raise ValueError(f'유효 영상 쌍 {len(rows)-len(rejected)}/18 · 제외 사유 {excluded}')
             candidates = [i for i in candidates if i not in rejected]
         groups.append(sorted(group))
     return groups
@@ -449,21 +438,37 @@ def _image_quality(rgb):
 def _decode(path, indices, count, *, quality=None):
     import av
     from ..data.video import frame_seconds, timestamp_tolerance
+    requested = sorted(set(indices))
     frames = {}
-    total = 0
     with av.open(str(path)) as container:
-        tolerance = timestamp_tolerance(container.streams.video[0])
-        for i, frame in enumerate(container.decode(video=0)):
-            if (frame.width, frame.height) != (640, 480):
-                raise ValueError(f'오차 보정 {path.name} 프레임 {i} · 640×480 영상이 필요합니다.')
-            at = frame_seconds(frame)
-            if at is None or abs(at-i/10) > tolerance:
-                raise ValueError(f'{path.name} 프레임 {i} · 녹화 시각이 10 FPS 쌍 순서와 일치하지 않습니다.')
-            total += 1
-            if quality is not None:
-                quality[i] = _image_quality(frame.to_ndarray(format='rgb24'))
-            if i in indices:
-                frames[i] = frame.to_ndarray(format='rgb24')
-    if total != count or set(frames) != set(indices):
-        raise ValueError('Video frame count differs from measured positions')
+        stream = container.streams.video[0]
+        tolerance = timestamp_tolerance(stream)
+        if stream.frames and stream.frames != count:
+            raise ValueError(f'{path.name} 영상 길이와 측정 프레임 수가 다릅니다.')
+        # Finalization checks the whole stream. Review seeks to keyframes and
+        # converts only the selected frames to RGB, in chronological order.
+        decoder = container.decode(video=0)
+        previous = -1
+        for i in requested or range(count):
+            if i - previous > 250:
+                container.seek(int(i / 10 / stream.time_base), stream=stream)
+                decoder = container.decode(video=0)
+            for frame in decoder:
+                at = frame_seconds(frame)
+                if requested and at is not None and at < i/10 - tolerance:
+                    continue
+                if at is None or abs(at-i/10) > tolerance:
+                    raise ValueError(f'{path.name} 프레임 {i} · 녹화 시각이 10 FPS 쌍 순서와 일치하지 않습니다.')
+                if (frame.width, frame.height) != (640,480):
+                    raise ValueError(f'오차 보정 {path.name} 프레임 {i} · 640×480 영상이 필요합니다.')
+                if quality is not None:
+                    quality[i] = _image_quality(frame.to_ndarray(format='rgb24'))
+                if requested:
+                    frames[i] = frame.to_ndarray(format='rgb24')
+                previous = i
+                break
+            else:
+                raise ValueError(f'{path.name} 프레임 {i}을 읽을 수 없습니다.')
+        if not requested and next(decoder,None) is not None:
+            raise ValueError('Video frame count differs from measured positions')
     return frames

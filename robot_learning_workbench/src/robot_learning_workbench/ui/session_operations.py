@@ -124,14 +124,13 @@ def calibration_options(workspace):
             record = calibration_summary(path)
             if record:
                 roles = '+'.join(sorted(k.title() for k in record['roles']))
-                rows.append(dict(path=str(path),label=f"{path.parent.name} · {roles} · {record['revision']}",
-                                 p2=bool(record['effective'])))
+                rows.append(dict(path=str(path),label=f"{path.parent.name} · {roles} · {record['revision']}"))
         except (*CATALOG_ERRORS, RuntimeError):
             continue
     return rows
 
 
-def real_sim_setup(workspace,project,scene,engine,*,calibration_configuration=None,p2_configuration=None,enabled=True):
+def real_sim_setup(workspace,project,scene,engine,*,calibration_configuration=None,observe_only=False,enabled=True):
     import time
     begin=time.monotonic_ns()
     from real2sim_builder.project import Project
@@ -142,42 +141,44 @@ def real_sim_setup(workspace,project,scene,engine,*,calibration_configuration=No
     config = Path(calibration_configuration).resolve() if calibration_configuration else bound_configuration(project.root,workspace)
     if config is None:raise ValueError('장치 구성이 없습니다. Scene Prepare의 장치 설정을 먼저 저장하세요.')
     data=read(config);keys=('device_profile','calibration_profile','leader_device_profile','leader_calibration_profile','camera_config','robot_model','source_robot_model');inputs={k:str((config.parent/v).resolve())for k,v in data['inputs'].items()if k in keys}
+    if ref := data.get('calibration_set'):
+        for key in ('calibration_profile','leader_calibration_profile'):
+            if key in inputs:
+                inputs[key] = str((config.parent/ref['path']).resolve())
     required={'device_profile','calibration_profile','camera_config','robot_model'}
     if not required<=inputs.keys():raise ValueError('Follower의 모델·하드웨어 캘리브레이션·카메라 구성을 확인하세요.')
     if not Path(inputs['robot_model']).is_file():
         raise FileNotFoundError(inputs['robot_model'])
     settings=(project.root/settings_path).resolve()
     if not settings.is_relative_to(project.root):raise ValueError('Scene engine settings escaped selected Project')
-    values=read(settings)
+    from scene_contract.package import execution_profile
+    values=execution_profile(settings, engine, 'pose')
     if values.get('render_type')!='native'or values.get('simulation_mode')!='pose':raise ValueError('Real/Sim requires Native Pose settings')
     inputs.update(project=str(project.root),scene=str(scene),engine_config=str(settings))
     recipe={'schema_version':1,'stage':'paired_session','engine':engine,'inputs':inputs,'execution':{'device_source':data['execution']['device_source']},'output':{'directory':'new-real-sim'}}
     from ..robot.effective_profile import resolve_scene_profile, load_device_profile
-    if data.get('calibration_set') and 'leader_calibration_profile' not in inputs:
-        inputs.pop('leader_device_profile',None)
-    from scene_contract.calibration_set import read_set
+    from scene_contract.calibration_set import follower_setup, read_set
+    if observe_only or (data.get('calibration_set') and 'leader_calibration_profile' not in inputs):
+        recipe['execution']['observe_only'] = True
+        for key in ('leader_device_profile','leader_calibration_profile','source_robot_model'):
+            inputs.pop(key, None)
     if calibration_configuration:
         inputs['calibration_configuration'] = str(config)
-    approved = None
-    if p2_configuration:
-        if not calibration_configuration or not (approved := read_set(p2_configuration)):
-            raise ValueError('하드웨어 캘리브레이션과 승인된 Real/Sim 보정 캘리브레이션을 선택하세요.')
-        inputs['p2_configuration'] = str(p2_configuration)
     if not enabled:
         recipe['execution']['device_effective_enabled'] = False
+    selected = read_set(config, roles=('follower',), cameras=True) if data.get('calibration_set') else None
     selection = resolve_scene_profile(scene.parent, bound, snapshot, configuration=config,
-                                      explicit=bool(calibration_configuration), correction=approved, enabled=enabled)
+                                      selected=selected, enabled=enabled)
     correction = {'available': False, 'reason': 'Scene에 영상 보정 없음' if enabled else '보정 전 녹화 모드'}
     if selection:
-        profile_path, _, expected = selection
-        profile = load_device_profile(profile_path,expected_sha256=expected)
-        if not calibration_configuration:
-            inputs['device_effective_calibration'] = str(profile_path)
+        profile_path, _ = selection
+        profile = load_device_profile(profile_path)
         correction = {'available': True, 'enabled': True, 'name': profile['profile_name']}
     if ref := data.get('calibration_set'):
         from ..robot.p2_video import recording_blocker
         correction['calibration_set'] = ref
-        correction['recording_blocked'] = recording_blocker(bound, snapshot, ref)
+        correction['recording_blocked'] = recording_blocker(
+            bound, snapshot, follower_setup(config, selected), isaac_scene=scene if engine != 'mujoco' else None)
     return {'project':str(project.root),'name':project.info['name'],'recipe':recipe,'configuration':str(config),
         'joint_correction':correction,'setup_ms':(time.monotonic_ns()-begin)/1e6,'asset_integrity':'CHECKED_AT_PREPARE'}
 
@@ -191,8 +192,7 @@ def execute(operation,arguments):
         source = arguments['project'], arguments['scene'], arguments['recording']
         if operation == 'session_refine_preview':
             return prepare_review(*source)
-        keys = ('model', 'attempt', 'sheet_sha256', 'report_sha256')
-        return refine_review(*source, **{key: arguments[key] for key in keys})
+        return refine_review(*source, model=arguments['model'], sheet_sha256=arguments['sheet_sha256'])
     if operation=='session_execution_scenes':
         return {**execution_scenes(arguments['workspace']), 'calibration_options':calibration_options(arguments['workspace'])}
     if operation=='session_real_setup':return real_sim_setup(**arguments)

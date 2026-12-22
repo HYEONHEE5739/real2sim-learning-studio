@@ -4,17 +4,16 @@ from PyQt6.QtCore import QLocale,Qt,QUrl
 from PyQt6.QtGui import QPixmap,QShortcut,QKeySequence,QDesktopServices
 from PyQt6.QtWidgets import QWidget,QVBoxLayout,QHBoxLayout,QLabel,QPushButton,QComboBox,QScrollArea,QSplitter,QGridLayout,QPlainTextEdit,QCheckBox
 from .view import ppm_image
-from .jobs import BackendJob
 from .session_client import SessionClient
 from .source_settings import SourceSettings
 from .paths import run_result_path
-from .view import LiveCameraView,missing_prepared_input
+from .view import LiveCameraView
 
 
 class SourcePage(QWidget):
     def __init__(self,python,modules,workspace,parent=None):
         super().__init__(parent);self.stage='source';self.workspace=Path(workspace);self.modules=str(modules)
-        self.ready=None;self.busy=False;self.apply_cancelled=False;self.start_after_prepare=False;self.contexts={};self.saved=set();self.pending_commands=set();self.last_error=None
+        self.ready=None;self.contexts={};self.saved=set();self.pending_commands=set();self.last_error=None
         self.episode_number = None
         self.speech = None
         self.engine=QComboBox(self);self.engine.addItems(['mujoco','isaaclab'])
@@ -43,8 +42,8 @@ class SourcePage(QWidget):
         self.settings_scroll=QScrollArea();self.settings_scroll.setObjectName('settingsPanel');self.settings_scroll.setWidgetResizable(True);self.settings_scroll.setFixedWidth(240)
         self.settings=SourceSettings(python,workspace,self.engine,self);self.editor=self.settings.editor;self.settings_scroll.setWidget(self.settings);self.splitter.addWidget(self.settings_scroll)
         self.splitter.setChildrenCollapsible(False);self.splitter.setStretchFactor(0,1);self.splitter.setStretchFactor(1,0);self.splitter.setSizes([850,240])
-        self.job=BackendJob(python,self);self.job.finished.connect(self.prepared);self.job.log.connect(self.log.appendPlainText)
         self.client.log.connect(self.log.appendPlainText)
+        self.client.progress.connect(self.show_snapshot)
         self.settings.changed.connect(self.invalidate);self.settings.error.connect(self.show_error);self.settings.apply_requested.connect(self.apply_script)
         self.start_button.clicked.connect(self.start_run);self.cancel_button.clicked.connect(self.cancel_run);self.result_button.clicked.connect(self.open_result)
         self.viewer.setFocusPolicy(Qt.FocusPolicy.StrongFocus);self.shortcuts=[]
@@ -57,7 +56,7 @@ class SourcePage(QWidget):
     def handle(self):return self.client.handle
     @property
     def timer(self):return self.client.timer
-    def active(self):return self.busy or self.client.active()
+    def active(self):return self.client.active()
 
     def invalidate(self):
         if not self.active():self.state.clear()
@@ -71,50 +70,35 @@ class SourcePage(QWidget):
         self.commands['save'].setEnabled(recording and context.get('tick',0)>0)
         self.commands['discard'].setEnabled(recording);self.result_button.setEnabled(bool(self.handle))
 
-    def apply_script(self,path,*,start=False):
-        if self.active():self.show_error('현재 실행이 끝난 뒤 Script를 적용하세요.');return
-        self.ready=None;self.busy=True;self.apply_cancelled=False;self.start_after_prepare=start;self.state.setText('Scene과 Script 준비 중…');self.buttons()
-        try:
-            self.editor.verify_saved(path, expected_sha256=self.editor.saved_sha256)
-            self.job.start('prepare',path=str(path),modules=self.modules)
-        except Exception as error:
-            self.busy=False;self.start_after_prepare=False;self.show_error(str(error));self.buttons()
-
-    def prepared(self,response):
-        self.busy=False;start=self.start_after_prepare;self.start_after_prepare=False
-        if self.apply_cancelled:self.state.setText('Script 적용을 취소했습니다.');self.buttons();return
-        if not response.get('ok'):self.show_error(response.get('error',{}).get('message','Script 적용 실패'));self.buttons();return
-        result=response['result']
-        try:
-            self.editor.verify_saved(self.editor.path, expected_sha256=result.get('recipe_sha256'))
-        except (OSError, ValueError) as error:
-            self.ready=None;self.show_error(str(error));self.buttons();return
-        if missing := missing_prepared_input(result):
-            self.show_error(missing);self.buttons();return
-        if result.get('runnable'):
-            self.ready=result;self.state.setText('실행 준비됨 · '+self.editor.path.name)
-            from .pipeline_scripts import prepared_scene_log
-            if message := prepared_scene_log(result['plan']):
-                self.log.appendPlainText(message)
-        else:self.show_error(result.get('reason','실행 준비가 되지 않았습니다.'))
+    def apply_script(self,path):
+        if self.active():
+            return
+        self.editor.verify_saved(path)
+        self.ready = self.editor.data()
+        self.state.setText('설정 선택 · ' + self.editor.path.name)
         self.buttons()
-        if start and self.ready is not None:self.start_run()
 
     def start_run(self):
         if self.active()or self.editor.path is None or self.editor.dirty:return
         if any(page is not self and page.active()for page in [*getattr(self.window(),'workflows',{}).values(),*getattr(self.window(),'sessions',{}).values()]):self.show_error('다른 실행을 종료한 뒤 시작하세요.');return
-        if self.ready is None:self.apply_script(self.editor.path,start=True);return
         try:
-            self.editor.verify_saved(self.editor.path, expected_sha256=self.ready.get('recipe_sha256'))
+            self.editor.verify_saved(self.editor.path)
         except (OSError, ValueError) as error:
             self.ready=None;self.show_error(str(error));self.buttons();return
         self.contexts.clear();self.saved.clear();self.pending_commands.clear();self.last_error=None;self.state.setText('Simulation과 Leader 연결 중…')
         self.episode_number = None
         self.stop_speech()
         for name,view in self.previews.items():view.clear();view.setText(name+' · 연결 중')
-        try:self.client.start_prepared(self.editor.path,self.ready);self.viewer.setFocus()
+        try:
+            self.client.connect_session(self.editor.path,selected=self.editor.data(),append_owner=self.editor.append_owner)
+            self.viewer.setFocus()
         except Exception as error:self.ready=None;self.show_error(str(error))
         self.buttons()
+
+    def show_snapshot(self, progress):
+        if 'recipe' in progress:
+            self.editor.display_snapshot(progress['recipe'])
+            self.ready = progress['recipe']
 
     def command(self,kind):
         if not self.commands[kind].isEnabled():return
@@ -126,7 +110,7 @@ class SourcePage(QWidget):
 
     def cancel_run(self):
         self.stop_speech()
-        self.apply_cancelled=True;self.start_after_prepare=False;self.ready=None;self.client.cancel();self.buttons()
+        self.ready=None;self.client.cancel();self.buttons()
         if self.client.active():self.state.setText('중단 요청 · Leader와 Simulation 정리를 기다립니다.')
 
     def received(self,event):

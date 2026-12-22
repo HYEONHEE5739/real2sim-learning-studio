@@ -3,6 +3,8 @@
 import json
 import numpy as np
 import pytest
+from checkpoint_fixture import ancestor, dataset, target_batch, target_evaluation
+from robot_learning_workbench.data.io_primitives import file_sha256
 import subprocess
 import sys
 
@@ -13,15 +15,15 @@ from robot_learning_workbench.data.curation import load_curation, save_curation,
 from robot_learning_workbench.data.native import (
     atomic_json,
     DataError,
-    file_sha256,
     load_catalog,
     NativeRun,
     read_json,
 )
 from robot_learning_workbench.data.quality import motion_quality
+from robot_learning_workbench.data.control_contract import kinematic_model
 from robot_learning_workbench.ui.operations import execute
 from scene_contract.package import SceneIdentity
-from test_native_dataset import episode, execution
+from checkpoint_fixture import episode, execution
 from types import SimpleNamespace
 
 
@@ -156,7 +158,7 @@ def test_identity_checked_relocation_is_usable_and_new_revision_persists_it(sour
     assert c.revision_history(next_view)[-1]['path']==str(moved)
 
 def test_curated_merged_official_review_keeps_known_policy_units(tmp_path):
-    from test_dataset_publication import lerobot_dataset_source as create
+    from checkpoint_fixture import lerobot_dataset_source as create
     from robot_learning_workbench.data import lerobot
     one=create(tmp_path,'one');two=create(tmp_path,'two')
     merged=lerobot.merge([one,two],tmp_path/'merged',task='Pick red cube')
@@ -175,8 +177,6 @@ def test_review_force_rows_preserve_values_and_units():
 
 # Curation lineage
 
-def ancestor(episode_id):
-    return {'dataset': {'dataset_id': 'source-A'}, 'episode_id': episode_id}
 
 def test_split_keeps_transitively_related_demonstrations_on_one_side(tmp_path):
     output = tmp_path / 'mimic'
@@ -344,17 +344,11 @@ def test_trim_recomputes_metrics_against_the_original_quality_reference(tmp_path
 
 # Curation revisions
 
-def dataset(root,stage='source', *, count=3):
-    with native.NativeRun(root,execution(stage))as owner:
-        segment=owner.segment('one')
-        for i in range(count):segment.write_episode(episode(6),episode_id='e'+str(i))
-        segment.commit()
-    return native.load_catalog(root)
 
 def test_managed_versions_use_original_root_and_require_opened_revision(tmp_path):
     from robot_learning_workbench.data.revisions import save_revision,editor_state,list_revisions
     workspace=tmp_path/'space';source=dataset(workspace/'source/demo1')
-    before={p:native.file_sha256(p)for p in source.root.rglob('*')if p.is_file()}
+    before={p:file_sha256(p)for p in source.root.rglob('*')if p.is_file()}
     first=save_revision(workspace,source.root,'기본선별',exclude=['e1'],frame_ranges={'e0':(1,4)})['all']
     assert first.root==workspace/'curation/source-demo1/기본선별_r001.json'
     state=editor_state(first.root)
@@ -376,7 +370,7 @@ def test_managed_versions_use_original_root_and_require_opened_revision(tmp_path
     fresh = save_revision(workspace, source.root, '새선별', exclude=['e2'])['all']
     assert [ep.episode_id for ep in fresh.episodes] == ['e0', 'e1']
     assert fresh.episodes[0].start == 0
-    assert before=={p:native.file_sha256(p)for p in source.root.rglob('*')if p.is_file()}
+    assert before=={p:file_sha256(p)for p in source.root.rglob('*')if p.is_file()}
 
 @pytest.mark.parametrize('stage',['source','annotation','datagen','lerobot'])
 def test_revisions_are_grouped_by_original_dataset_kind(tmp_path,stage):
@@ -467,7 +461,7 @@ def test_ten_to_eight_to_seven_is_a_subset_dataset_without_payload_changes(tmp_p
         segment=owner.segment('one')
         for i in range(1,11):segment.write_episode(episode(6),episode_id=f'source-{i}')
         segment.commit()
-    before={p:native.file_sha256(p)for p in root.rglob('*')if p.is_file()}
+    before={p:file_sha256(p)for p in root.rglob('*')if p.is_file()}
     first=save_revision(workspace,root,'selected',exclude=['source-4','source-5'])['all']
     assert len(editor_catalog(workspace,first.root)['inspection']['episodes'])==8
     second=save_revision(workspace,first.root,'selected',exclude=['source-8'])['all']
@@ -482,7 +476,7 @@ def test_ten_to_eight_to_seven_is_a_subset_dataset_without_payload_changes(tmp_p
     with pytest.raises(native.DataError):save_revision(workspace,first.root,'invalid',order=['source-4'])['all']
     first.root.unlink()
     assert len(native.load_catalog(second.root).episodes)==7
-    assert before=={p:native.file_sha256(p)for p in root.rglob('*')if p.is_file()}
+    assert before=={p:file_sha256(p)for p in root.rglob('*')if p.is_file()}
 
 def test_child_revision_preserves_parent_trim_and_splits_and_cannot_expand_them(tmp_path):
     from robot_learning_workbench.data.revisions import save_revision
@@ -502,7 +496,10 @@ def test_broken_revision_is_visible_and_changed_original_is_not_silently_rebound
     assert len(entries)==2 and next(r for r in entries if r['path']==str(broken))['readable']is False
     doc=json.loads((source.root/'run.json').read_text());doc['test_changed_original']=True;(source.root/'run.json').write_text(json.dumps(doc))
     entries=list_revisions(workspace,source.root)
-    assert next(r for r in entries if r['path']==str(revision.root))['readable']is False
+    assert next(r for r in entries if r['path']==str(revision.root))['readable'] is True
+    assert editor_state(revision.root)['original'].identity == source.identity
+    doc['dataset_id'] = 'replacement'
+    (source.root/'run.json').write_text(json.dumps(doc))
     with pytest.raises(native.DataError):editor_state(revision.root)
     with pytest.raises(native.DataError):save_revision(workspace,source.root,'clean',expected_original=asdict(source.identity))['all']
     assert not revision.root.with_name('clean_r002.json').exists()
@@ -533,7 +530,7 @@ def test_review_scene_uses_all_parts_of_exported_compound_visual(tmp_path):
     from robot_learning_workbench.data.review_scene import ReviewScene
     from robot_learning_workbench.robot.calibration import execution_urdf, JOINTS
     from scene_contract.package import load_scene
-    from test_mujoco_model import native_reconstruction_execution_native_project as native_project
+    from authoring_fixture import native_project
 
     workspace, project, _ = native_project(tmp_path)
     scene = project.scene
@@ -551,7 +548,7 @@ def test_review_scene_uses_all_parts_of_exported_compound_visual(tmp_path):
                     native_options={'initial_joint_rad': [0.] * 6})
     package = load_scene(destination / 'scene.json')
     catalog = SimpleNamespace(execution={
-        'scene_identity': asdict(package.identity), 'urdf_sha256': file_sha256(execution_urdf(package)),
+        'scene_identity': asdict(package.identity), 'robot_model': kinematic_model(execution_urdf(package)),
         'recording': {'pose_frame': 'robot_base', 'units': 'm_rad_s', 'joint_order': list(JOINTS)},
     })
     review = ReviewScene(catalog, workspace)
@@ -572,7 +569,7 @@ def hundred(tmp_path):
     return n.load_catalog(run.root)
 
 def test_v1_80_exit_reload_v2_70_and_unchanged_source(hundred,tmp_path):
-    source=hundred;before={p:n.file_sha256(p) for p in source.root.rglob('*') if p.is_file()}
+    source=hundred;before={p:file_sha256(p) for p in source.root.rglob('*') if p.is_file()}
     v1=c.save_curation(tmp_path/'v1.json',source,exclude=[f'e{i}' for i in range(20)])
     assert v1.kind=='curated' and len(v1.episodes)==80 and len(n.load_catalog(source.root).episodes)==100
     code='from robot_learning_workbench.data.native import load_catalog;import sys,json;d=load_catalog(sys.argv[1]);print(json.dumps([e.episode_id for e in d.episodes]))'
@@ -580,7 +577,7 @@ def test_v1_80_exit_reload_v2_70_and_unchanged_source(hundred,tmp_path):
     assert json.loads(result.stdout)==[f'e{i}' for i in range(20,100)]
     loaded=n.load_catalog(tmp_path/'v1.json');v2=c.save_curation(tmp_path/'v2.json',loaded,exclude=[f'e{i}' for i in range(20,30)])
     assert [e.episode_id for e in v2.episodes]==[f'e{i}' for i in range(30,100)]
-    assert before=={p:n.file_sha256(p) for p in source.root.rglob('*') if p.is_file()}
+    assert before=={p:file_sha256(p) for p in source.root.rglob('*') if p.is_file()}
     from robot_learning_workbench.data.lerobot import materialize
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
     for view,count in [(v1,80),(v2,70)]:
@@ -619,12 +616,12 @@ def test_lift_and_movement_follow_explicit_target_independent_of_active_order(tm
         ep=episode(4);fixed=np.tile(np.eye(4),(4,1,1));moving=fixed.copy();moving[:,2,3]=[0,.1,.2,.2]
         ep.data['obs']['datagen_info']={'object_pose':{'distractor':torch.from_numpy(fixed),'target':torch.from_numpy(moving)}}
         segment=owner.segment('one');segment.write_episode(ep,episode_id='one');segment.commit()
-    before={p:n.file_sha256(p)for p in owner.root.rglob('*')if p.is_file()}
+    before={p:file_sha256(p)for p in owner.root.rglob('*')if p.is_file()}
     quality=motion_quality(n.load_catalog(owner.root))['one']
     assert quality['lift_height_m']==pytest.approx(.2)and quality['target_movement_m']==pytest.approx(.2)
     assert quality['target_object_id']=='target'and quality['target_metric_status']=='AVAILABLE'
     assert set(quality['initial_objects'])=={'target'}
-    assert before=={p:n.file_sha256(p)for p in owner.root.rglob('*')if p.is_file()}
+    assert before=={p:file_sha256(p)for p in owner.root.rglob('*')if p.is_file()}
 
 @pytest.mark.parametrize('targets,status',[([], 'NO_TASK_OBJECT'),(['one','two'],'MULTIPLE_TASK_OBJECTS'),(['missing'],'NOT_RECORDED')])
 def test_unavailable_task_target_is_explicit_without_inventing_scalar_motion(tmp_path,targets,status):
@@ -679,7 +676,7 @@ def test_saved_spawn_coverage_uses_observed_initial_pose_and_scene_frame(tmp_pat
     from dataclasses import asdict
     from robot_learning_workbench.data.placement_coverage import start_position_coverage
 
-    identity = SceneIdentity('fixture', 'spawn', '0'*64)
+    identity = SceneIdentity('fixture', 'spawn')
     package = SimpleNamespace(identity=identity, scene={'objects': {'red': {}}, 'frames': {
         'world': {'parent': None, 'T_parent_from_frame': np.eye(4).tolist(), 'state': 'reference'},
         'robot_base': {'parent': 'world', 'T_parent_from_frame': np.eye(4).tolist(), 'state': 'reference'},
@@ -716,7 +713,7 @@ def test_saved_spawn_coverage_uses_observed_initial_pose_and_scene_frame(tmp_pat
 
 def test_split_saves_only_each_role_and_preserves_trim_original_and_input_contract(tmp_path):
     workspace=tmp_path/'space';source=split_revision_datasets_dataset(workspace/'source/demo')
-    before={p:native.file_sha256(p)for p in source.root.rglob('*')if p.is_file()}
+    before={p:file_sha256(p)for p in source.root.rglob('*')if p.is_file()}
     saved=revisions.save_revision(workspace,source,'selected',exclude=['e1'],frame_ranges={'e0':(1,4)},splits={'train':['e0'],'val':['e2']})
     assert set(saved)=={'train','val'}
     for role,id_,interval in [('train','e0',(1,4)),('val','e2',(0,6))]:
@@ -727,7 +724,7 @@ def test_split_saves_only_each_role_and_preserves_trim_original_and_input_contra
         assert revisions.editor_catalog(workspace,catalog)['inspection']['episodes'][0]['episode_id']==id_
         assert revisions.editor_state(catalog)['original'].root==source.root
     assert len(revisions.list_revisions(workspace,source))==2
-    assert before=={p:native.file_sha256(p)for p in source.root.rglob('*')if p.is_file()}
+    assert before=={p:file_sha256(p)for p in source.root.rglob('*')if p.is_file()}
 
 def test_mixed_assigned_and_blank_split_is_not_silently_dropped(tmp_path):
     workspace=tmp_path/'space';source=split_revision_datasets_dataset(workspace/'source/demo')
@@ -772,11 +769,11 @@ def test_legacy_combined_revision_remains_readable_and_resaves_as_two_files(tmp_
     workspace=tmp_path/'space';source=split_revision_datasets_dataset(workspace/'source/demo')
     old_path=workspace/'curation/source-demo/selected_r001.json'
     old=curation.save_curation(old_path,source,splits={'train':['e0','e1'],'val':['e2']},revision={'name':'selected','number':1})
-    before=native.file_sha256(old_path)
+    before=file_sha256(old_path)
     saved=revisions.save_revision(workspace,old,'selected')
     assert all(catalog.root.parent.name=='selected_r002'for catalog in saved.values())
     assert [len(saved[role].episodes)for role in('train','val')]==[2,1]
-    assert native.file_sha256(old_path)==before and len(native.load_catalog(old_path).episodes)==3
+    assert file_sha256(old_path)==before and len(native.load_catalog(old_path).episodes)==3
 
 @pytest.mark.parametrize('selected_view', [False, True])
 def test_split_provenance_keeps_a_real_input_identity_and_labels_group_ratio(tmp_path, selected_view):
@@ -811,8 +808,8 @@ def test_split_folder_has_normal_workspace_directory_permissions(tmp_path):
 
 def test_episode_plot_is_bounded_and_uses_recorded_targets_and_selection(tmp_path):
     import numpy as np
-    from test_native_dataset import execution
-    from test_native_dataset import episode
+    from checkpoint_fixture import execution
+    from checkpoint_fixture import episode
     from robot_learning_workbench.data.native import NativeRun
     from robot_learning_workbench.data.curation import save_curation
     from robot_learning_workbench.ui.operations import execute
@@ -916,8 +913,7 @@ def test_missing_final_ledger_is_isolated_in_curation(source, tmp_path):
     root = source.root.rename(folder / 'evaluation')
     (root / 'collection.sqlite3').rename(tmp_path / 'detached')
     row, = c.discover_datasets(tmp_path)
-    assert not row['readable'] and row['availability'] == 'partial'
-    assert 'collection.sqlite3' in row['error']
+    assert row['readable'] and row['episodes'] == len(source.episodes)
     with pytest.raises(DataError, match='collection.sqlite3'):
         c.inspect_dataset(root)
     assert not (root / 'collection.sqlite3').exists()
@@ -1022,19 +1018,14 @@ def test_far_failure_cells_make_distinct_drafts_with_original_annotation():
 
 
 @pytest.mark.parametrize('previous', ['resume_dataset', 'append_dataset'])
-@pytest.mark.parametrize('pin_annotation', [True, False])
-def test_target_datagen_draft_retains_only_active_input_identities(tmp_path, previous, pin_annotation):
+def test_target_datagen_draft_retains_annotation_path(tmp_path, previous):
     import yaml
     from robot_learning_workbench.data.placement_coverage import target_datagen_drafts
     from robot_learning_workbench.recipe import read_recipe
 
-    annotation = {'dataset_id': 'annotation', 'generation': 'gen-a', 'sha256': 'a' * 64}
-    pins = {previous: {'dataset_id': 'old-run', 'sha256': 'b' * 64}}
-    if pin_annotation:
-        pins['dataset'] = annotation
     template = {
         'schema_version': 1, 'stage': 'datagen', 'engine': 'mujoco',
-        'inputs': {'scene': 'scene.json', 'dataset': 'annotation'}, 'input_identities': pins,
+        'inputs': {'scene': 'scene.json', 'dataset': 'annotation'},
         'execution': {'seed': 1, 'max_attempts': 5, 'num_episodes': 2, 'resume': previous == 'append_dataset'},
         'output': {'directory': 'previous-output'},
         'objects': {'red': {'placement': {'function': 'placement.fixed_xy',
@@ -1049,13 +1040,12 @@ def test_target_datagen_draft_retains_only_active_input_identities(tmp_path, pre
 
     draft, = target_datagen_drafts(template, [[{'xy_m': [0., 0.]}]],
         placement={'object_id': 'red', 'frame': 'paper'}, radius_m=.01, output_root=tmp_path)
-    assert template == yaml.safe_load(original.raw)
+    assert dict(original.spec.inputs) == template['inputs']
     assert 'resume_dataset' not in draft['inputs'] and not draft['execution']['resume']
-    assert ('input_identities' in draft) == pin_annotation
     target = tmp_path / 'draft.yaml'
     target.write_text(yaml.safe_dump(draft))
     parsed = read_recipe(target, expected_stage='datagen')
-    assert parsed.spec.input_identities == ({'dataset': annotation} if pin_annotation else {})
+    assert parsed.spec.inputs['dataset'] == 'annotation'
 
 
 def test_manual_outcome_summary_keeps_observation_and_infrastructure_results_separate():
@@ -1073,52 +1063,8 @@ def test_manual_outcome_summary_keeps_observation_and_infrastructure_results_sep
     assert summary['failure_reasons'] == {'serial_timeout': 1}
 
 
-def target_batch(tmp_path, *, positions=(-.09, .09)):
-    from test_recipe_preparation import inputs, source_doc, targeted_scene
-    from robot_learning_workbench.data.placement_coverage import read_eval_starts
-
-    scene = targeted_scene(tmp_path)
-    inputs(tmp_path, scene, 'mujoco', None)
-    doc = source_doc(tmp_path, stage='datagen', inputs=dict(scene='scene/scene.json', dataset='annotation'),
-        functions={'acceptance': {'function': 'pick_place.v8_datagen', 'params': {'object': 'cube_red', 'target': 'cup'}}},
-        objects={'cube_red': {'placement': {'function': 'placement.random_xy', 'params': {
-            'frame': 'workspace', 'support': 'marker_top', 'rules': 'collision_contact',
-            'bounds_m': [[-.1, -.1], [.1, .1]]}}}},
-        execution=dict(seed=17, num_episodes=1, max_attempts=4))
-    cfg = dict(execution('simulation_evaluation'), scene_identity=asdict(scene.identity),
-               source_functions={'success': {'name': 'pick_place.success'}}, placements={}, max_steps=300,
-               evaluation_contract='sim', policy_identity='1' * 64,
-               policy_training_dataset={'dataset_id': 'training', 'metadata_sha256': '2' * 64})
-    root = target_evaluation(tmp_path / 'evaluation', cfg, positions)
-    starts = read_eval_starts(root, scene, object_id='cube_red', frame='workspace')
-    return dict(source=root, scene=scene.root / 'scene.json', template=doc.path,
-                object_id='cube_red', frame='workspace', bins=2, bounds_m=[[-.1, -.1], [.1, .1]],
-                destination=tmp_path / 'target.yaml', output_root=tmp_path / 'datagen',
-                task_modules=Path(__file__).parents[1] / 'task_modules.yaml',
-                expected_identity=starts['dataset_identity'], expected_label_version=0,
-                expected_starts_sha256=starts['starts_sha256'],
-                regions=[dict(cell=[0, 0], radius_m=.02), dict(cell=[1, 1], radius_m=.03,
-                                                           num_episodes=3, max_attempts=8)])
 
 
-def target_evaluation(root, cfg, positions, *, successes=()):
-    import torch
-
-    with NativeRun(root, cfg) as run:
-        segment = run.segment('grid')
-        for index, x in enumerate(positions):
-            claim = run.claim_attempt(segment)
-            sample = episode(3)
-            sample.success = index in successes
-            sample.data['initial_state'] = {'rigid_object': {'cube_red': {
-                'root_pose': torch.tensor([[x, x, .1, 1., 0., 0., 0.]], dtype=torch.float64)}}}
-            key = f'episode-{index}'
-            category = 'task_success' if sample.success else 'max_steps'
-            segment.write_episode(sample, episode_id=key, metadata={'category': category})
-            segment.record_attempt(claim, status='success' if sample.success else 'failure',
-                                   episode_id=key, diagnostics={'task_instruction': 'pick red'})
-        segment.commit()
-    return root
 
 
 def test_multiple_failure_cells_preview_save_and_recheck(tmp_path):
@@ -1135,10 +1081,13 @@ def test_multiple_failure_cells_preview_save_and_recheck(tmp_path):
     assert (first['num_episodes'], second['num_episodes'], second['max_attempts']) == (1, 3, 8)
     assert not any(Path(row['path']).exists() for row in plan['regions'])
     args['template'].write_bytes(args['template'].read_bytes() + b'\n')
+    assert save_target_drafts(**args, preview=True) == plan
+    args['template'].write_text(args['template'].read_text().replace('seed: 17', 'seed: 18'))
     with pytest.raises(ValueError, match='변경'):
         save_target_drafts(**args, expected_plan=plan)
+    args['template'].write_text(args['template'].read_text().replace('seed: 18', 'seed: 17'))
     with pytest.raises(ValueError, match='시작 위치'):
-        save_target_drafts(**dict(args, expected_starts_sha256='a' * 64), preview=True)
+        save_target_drafts(**dict(args, expected_starts=[{}]), preview=True)
     plan = save_target_drafts(**args, preview=True)
     collision = Path(second['path'])
     collision.write_text('existing')
@@ -1151,7 +1100,7 @@ def test_multiple_failure_cells_preview_save_and_recheck(tmp_path):
     for row in result['regions']:
         assert row['saved'] and not Path(row['output']).exists()
         draft = yaml.safe_load(Path(row['path']).read_text())
-        assert draft['input_identities']['dataset']['dataset_id'] == load_catalog(tmp_path / 'annotation').identity.dataset_id
+        assert Path(draft['inputs']['dataset']) == tmp_path/'annotation'
         assert draft['execution']['target_feedback'] == dict(plan['feedback'], cell=row['cell'])
         assert draft['execution']['target_feedback']['evaluations'] == [args['expected_identity']]
         assert draft['execution']['seed'] == row['seed'] == 17
@@ -1183,10 +1132,10 @@ def test_target_batch_preserves_partial_history_and_rejects_conflicting_sha(tmp_
     assert yaml.safe_load(Path(third['path']).read_bytes())['execution']['target_feedback'] == history
 
     args.update(template=tmp_path/'tampered.yaml', destination=tmp_path/'conflict.yaml')
-    previous['evaluations'] = [dict(identity, metadata_sha256='0'*64)]
+    previous['evaluations'] = [dict(dataset_id='')]
     args['template'].write_text(yaml.safe_dump(template))
-    preview = save_target_drafts(**args, preview=True)
-    assert not preview['ready'] and 'SHA' in preview['regions'][0]['error']
+    with pytest.raises(ValueError):
+        save_target_drafts(**args, preview=True)
     assert not args['destination'].exists()
 
 
@@ -1208,7 +1157,7 @@ def test_target_batch_keeps_exact_partial_write_results(tmp_path, monkeypatch):
         return original_write(path, raw, **kwargs)
     monkeypatch.setattr(io_primitives, 'write_atomic_bytes', write)
     first, second = save_target_drafts(**args, expected_plan=plan)['regions']
-    assert first['saved'] and file_sha256(Path(first['path'])) == first['recipe_sha256']
+    assert first['saved'] and Path(first['path']).is_file()
     assert not second['saved'] and not Path(second['path']).exists() and second['error'] == 'disk full'
 
 
@@ -1235,3 +1184,55 @@ def test_annotation_curation_flags_allow_explicit_selection_without_mutating_mar
     validate_generation_episodes(chosen)
     assert native.load_catalog(run.root).identity == before
     assert [e.episode_id for e in catalog.episodes] == ['ok', 'late']
+
+
+def test_append_keeps_selected_episode_but_recreated_source_does_not(tmp_path, monkeypatch):
+    import h5py
+    from checkpoint_fixture import dataset_append_execution, add
+
+    root = tmp_path/'source'/'demo'
+    cfg = dataset_append_execution()
+    with NativeRun(root, cfg) as run:
+        add(run)
+    choice = save_curation(tmp_path/'chosen.json', root, order=['source-1'])
+    with NativeRun(root, cfg, append=True) as run:
+        add(run)
+    with monkeypatch.context() as patch:
+        patch.setattr(h5py, 'File', lambda *a, **kw: pytest.fail('listing opened HDF5'))
+        assert c.discover_datasets(tmp_path)[0]['episodes'] == 2
+    current = load_curation(choice.root)
+    assert [ep.episode_id for ep in current.episodes] == ['source-1']
+    root.rename(tmp_path/'old')
+    with NativeRun(root, cfg) as run:
+        add(run)
+    with pytest.raises(DataError) as error:
+        load_curation(choice.root)
+    assert error.value.code == 'CURATION_SOURCE_INVALID'
+
+
+def test_single_selection_stages_before_publish_and_preserves_competing_file(tmp_path, monkeypatch):
+    from robot_learning_workbench import results
+
+    original = dataset(tmp_path/'source')
+    path = tmp_path/'choice.json'
+    check = c.load_curation
+    def lose_source(staged):
+        original.root.rename(tmp_path/'moved')
+        return check(staged)
+    with monkeypatch.context() as patch:
+        patch.setattr(c, 'load_curation', lose_source)
+        with pytest.raises(DataError) as error:
+            save_curation(path, original)
+    assert error.value.code == 'CURATION_SOURCE_MISSING'
+    assert not path.exists() and not list(tmp_path.glob('*.staging'))
+    (tmp_path/'moved').rename(original.root)
+    assert save_curation(path, original).root == path
+    occupied = tmp_path/'race.json'
+    move = results._move
+    def arrive_first(source, target):
+        target.write_text('other writer')
+        move(source, target)
+    monkeypatch.setattr(results, '_move', arrive_first)
+    with pytest.raises(FileExistsError):
+        save_curation(occupied, original)
+    assert occupied.read_text() == 'other writer' and not list(tmp_path.glob('*.staging'))

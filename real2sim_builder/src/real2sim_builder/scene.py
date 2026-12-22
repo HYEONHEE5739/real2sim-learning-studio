@@ -1,9 +1,8 @@
 """Canonical metric authoring Scene, evidence values and geometry validation."""
 import copy,re
-from functools import lru_cache
 from pathlib import Path
 import numpy as np
-from .files import digest, path_has_symlink, resolved_within, sha
+from .files import digest, path_has_symlink, resolved_within
 GEOMETRY_CONSTRAINT_SCHEMA = 'real2sim.geometry-constraints/1'
 WORKFLOW_SCHEMA = 'so101.scene-workflow/1'
 
@@ -84,8 +83,7 @@ def local_path(root, relative):
                            message='Asset path escapes package')
 
 
-@lru_cache(maxsize=64)
-def _convex_mesh(path, checksum):
+def _convex_mesh(path):
     from .calibration.geometry import mesh_data
 
     vertices, faces = mesh_data(path)
@@ -105,12 +103,10 @@ def _convex_mesh(path, checksum):
         if np.any((lo < -1e-6) & (hi > 1e-6)):
             convex = False
             break
-    if sha(path) != checksum:
-        raise ValueError('Source collision asset changed during validation')
     return convex
 
 
-def _validate_mesh(geometry, assets, root, *, collision, digests=None):
+def _validate_mesh(geometry, assets, root, *, collision, validated):
     scale = np.asarray(geometry.get('scale', [1, 1, 1]))
     if scale.shape != (3,) or not np.isfinite(scale).all() or min(scale) <= 0:
         raise ValueError('Invalid mesh scale')
@@ -118,11 +114,10 @@ def _validate_mesh(geometry, assets, root, *, collision, digests=None):
         raise ValueError('Unknown mesh asset')
     if collision and root:
         path = local_path(root, assets[geometry['asset']]['path'])
-        if digests is None:
-            digests = {}
-        if path not in digests:
-            digests[path] = sha(path)
-        if not _convex_mesh(path, digests[path]):
+        if path in validated:
+            return
+        validated.add(path)
+        if not _convex_mesh(path):
             raise ValueError('Concave collision mesh: use primitive/convex compound decomposition')
 
 
@@ -152,7 +147,7 @@ def validate_pose_state(scene):
 
 
 def validate(scene, root=None, complete=False):
-    asset_digests = {}
+    validated = set()
     if scene.get('schema') != SCHEMA or scene.get('units') != 'm':
         raise ValueError('Unsupported scene schema/units')
     if scene.get('scan_initialization') or any(Path(a.get('path','')).suffix.lower() in ('.glb','.gltf') for a in scene.get('assets',{}).values()):
@@ -204,11 +199,11 @@ def validate(scene, root=None, complete=False):
                     if part.get('asset')and part['asset']not in scene['assets']:raise ValueError('Unknown compound asset')
                     if part.get('texture')and part['texture']not in scene['assets']:raise ValueError('Unknown compound texture')
                     if part['type']=='mesh':
-                        _validate_mesh(part,scene['assets'],root,collision=field=='collision',digests=asset_digests)
+                        _validate_mesh(part,scene['assets'],root,collision=field=='collision',validated=validated)
             if geometry.get('texture') and geometry['texture'] not in scene['assets']:
                 raise ValueError('Unknown texture asset')
             if geometry['type'] == 'mesh':
-                _validate_mesh(geometry,scene['assets'],root,collision=field=='collision',digests=asset_digests)
+                _validate_mesh(geometry,scene['assets'],root,collision=field=='collision',validated=validated)
             if geometry['type'] == 'container':
                 wall = checked_value(geometry['wall'])
                 if complete and (wall is None or dims is None):
@@ -280,11 +275,6 @@ def validate(scene, root=None, complete=False):
             file = local_path(root, asset['path'])
             if not file.is_file():
                 raise ValueError('Asset missing')
-            if asset.get('sha256'):
-                if file not in asset_digests:
-                    asset_digests[file] = sha(file)
-                if asset_digests[file] != asset['sha256']:
-                    raise ValueError('Source asset hash changed')
     if 'geometry_constraints' in scene:
         validate_geometry_constraints(scene)
         support_report=support_metrics(scene,root=root)

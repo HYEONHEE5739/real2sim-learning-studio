@@ -15,7 +15,6 @@ from .view import update_scene_revisions
 from .theme import RECIPE_PANEL_STYLE
 from ..recipe_editing import declared_scene_selection
 from ..recipe import STAGE_SPECS, TRAIN_MODEL_INPUT, normalize_recipe_options, policy_model_path
-from ..recipe_inputs import bind_result_inputs, mixed_dataset_selection
 
 
 SELECTORS = {
@@ -182,102 +181,71 @@ class RecipeSettingsPanel(QWidget):
         self.save_button.setObjectName('primaryAction')
         box.addWidget(self.save_button)
         self.reload_reason = ''
-        self.replaced_input = None
-        self.checked_script = None
         self.calibration_choices = {}
         self.calibration_options = []
 
     def add_calibration_inputs(self):
-        for key, label in (('calibration_configuration', '하드웨어 캘리브레이션'), ('p2_configuration', 'Real/Sim 보정 캘리브레이션')):
-            combo = _SceneCombo()
-            combo.setAccessibleName(label)
-            combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-            self.field_heading(label, combo)
-            self.inputs_box.addWidget(combo)
-            self.calibration_choices[key] = combo
-            combo.activated.connect(lambda _, k=key: self.choose_calibration(k))
+        key, label = 'calibration_configuration', '하드웨어 캘리브레이션'
+        combo = self.calibration_choices[key] = _SceneCombo()
+        combo.setAccessibleName(label)
+        combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.field_heading(label, combo)
+        self.inputs_box.addWidget(combo)
+        combo.activated.connect(lambda: self.choose_calibration(key))
+        if getattr(self,'stage',None)=='real_evaluation':
+            self.correction_mode = QComboBox()
+            self.correction_mode.addItem('Scene 정방향 자동 선택', True)
+            self.correction_mode.addItem('보정 끄기 · 관측 전용', False)
+            self.correction_mode.activated.connect(
+                lambda: self.edit_field('execution','device_effective_enabled',self.correction_mode.currentData()))
+            self.inputs_box.addWidget(self.correction_mode)
 
     def choose_calibration(self, key):
         value = self.calibration_choices[key].currentData()
         def edit(data):
             inputs = data.setdefault('inputs', {})
-            if key == 'calibration_configuration':
-                if value:
-                    for legacy in ('device_profile','leader_device_profile','leader_calibration_profile',
-                                   'source_robot_model','calibration_profile','camera_config','device_effective_calibration'):
-                        inputs.pop(legacy, None)
-                inputs.pop('p2_configuration', None)
             if value:
+                for legacy in ('device_profile','leader_device_profile','leader_calibration_profile',
+                               'source_robot_model','calibration_profile','camera_config','device_effective_calibration'):
+                    inputs.pop(legacy, None)
                 inputs[key] = value
             else:
                 inputs.pop(key, None)
-            execution = data.setdefault('execution', {})
-            if key == 'p2_configuration':
-                execution['device_effective_enabled'] = value is not False
-            else:
-                execution.setdefault('device_effective_enabled', True)
         try:
             self.editor.update(edit)
         except (ValueError, TypeError, AttributeError, yaml.YAMLError) as error:
             self.error.emit('YAML을 먼저 수정하세요. ' + str(error))
 
     def sync_calibration(self, inputs, execution):
-        direct = bool(inputs.get('calibration_configuration'))
         base = self.editor.path.parent if self.editor.path else self.directory
         for key, combo in self.calibration_choices.items():
-            p2 = key == 'p2_configuration'
-            options = [(row['label'], row['path']) for row in self.calibration_options if not p2 or row['p2']]
+            options = [('기존 입력 사용',None)] + [(row['label'], row['path']) for row in self.calibration_options]
             value = inputs.get(key)
             path = str((base/value).resolve()) if value and isinstance(value, str) else None
             missing = path and not any(v == path for _, v in options)
             if missing:
                 options.append((f'확인 필요 · {Path(path).parent.name}', path))
-            default = 'Scene 보정 자동 선택' if p2 else '기존 입력 사용'
-            if p2 and direct:
-                options.append(('끄기', False))
-            options.insert(0, (default, None))
             if options != [(combo.itemText(i), combo.itemData(i)) for i in range(combo.count())]:
                 combo.clear()
                 for title, item in options:
                     combo.addItem(title, item)
-            off = p2 and direct and execution.get('device_effective_enabled') is False
-            combo.setCurrentIndex(len(options)-1 if off else combo.findData(path) if path else 0)
-            combo.setToolTip('끄기' if off else path or default)
-            combo.setEnabled(not p2 or direct)
+            combo.setCurrentIndex(combo.findData(path) if path else 0)
+            combo.setToolTip(path or options[0][0])
             self.field_state(combo, 'missing' if missing else 'ready' if path else 'optional')
-
-    @staticmethod
-    def file_version(path):
-        try:
-            info = path.stat()
-            return info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
-        except OSError:
-            return None
+        if hasattr(self,'correction_mode'):
+            self.correction_mode.setCurrentIndex(0 if execution.get('device_effective_enabled',True) else 1)
 
     def check_script(self):
-        """Reprepare changed settings while idle. Never restart a job or accept a replaced result."""
         path = self.editor.path
         if not path or not self.load_button.isEnabled() or QApplication.activeModalWidget():
             return
         if hasattr(self, 'duration') and self.duration.hasFocus() and self.duration.isModified():
             return
-        training = None
-        if getattr(self, 'stage', None) == 'train' and not self.editor.dirty:
-            try:
-                training = self.file_version(path.parent / self.editor.data()['inputs']['training_config'])
-            except (KeyError, TypeError, ValueError, yaml.YAMLError):
-                pass
-        key = path, self.editor.saved_sha256, self.editor.dirty, self.file_version(path), training
-        before = self.checked_script
-        if key == before:
-            return
-        self.checked_script = key
         try:
-            changed = self.editor.disk_sha256() != self.editor.saved_sha256
+            changed = path.read_text(encoding='utf-8-sig') != self.editor.saved_text
             if changed and self.editor.dirty:
                 raise ValueError('외부 변경과 편집이 겹칩니다. 다른 이름으로 저장하거나 Recipe를 다시 불러오세요.')
-            if not self.editor.dirty and (changed or self.reload_reason or (
-                    before and key[:3] == before[:3] and training != before[-1])):
+            if not self.editor.dirty and (changed or self.reload_reason):
                 self.load_script(path)
         except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError) as error:
             self.reload_reason = f'Recipe · {error}'
@@ -288,8 +256,6 @@ class RecipeSettingsPanel(QWidget):
             reason = '진행 중인 작업이 끝난 뒤 시작하세요.'
         elif self.reload_reason:
             reason = self.reload_reason
-        elif self.replaced_input:
-            reason = '원본이 교체됨 · 새 결과 사용에서 입력을 다시 선택하세요.'
         elif getattr(self, 'invalid_selection', False):
             reason = '현재 단계의 Recipe를 다시 선택하세요.'
         elif self.editor.dirty:
@@ -326,12 +292,6 @@ class RecipeSettingsPanel(QWidget):
                 for key in _TRAIN_PICKERS:
                     if key != TRAIN_MODEL_INPUT[mode]:
                         data['inputs'].pop(key, None)
-                        data.get('input_identities', {}).pop(key, None)
-        def reselect(output):
-            value = QFileDialog.getExistingDirectory(self, '동일 경로가 변경되었습니다. 이어쓸 Dataset을 다시 선택하세요.',
-                                                     str(output.parent))
-            return bool(value and Path(value).resolve() == output)
-        bind_result_inputs(data, base, reselect_append=reselect)
 
     @staticmethod
     def _heading(box, title):
@@ -414,7 +374,7 @@ class RecipeSettingsPanel(QWidget):
             self.field_state(self.revision, 'optional')
         self.scene.setToolTip(path or 'Scene 선택')
         self.revision.setToolTip(self.revision.currentText())
-        if row and not inputs.get('calibration_configuration') and (ref:=row.get('calibration_set')):
+        if row and not inputs.get('calibration_configuration') and (ref:=row.get('follower_setup')):
             stage = getattr(self,'stage','source')
             action = calibration_note(ref, stage, inputs, execution)
             if stage == 'real_evaluation' and row.get('calibration_error'):
@@ -551,7 +511,6 @@ class PipelineSettings(RecipeSettingsPanel):
             self.error.emit('YAML을 먼저 수정하세요: '+str(error))
 
     def edited(self):
-        self.replaced_input = None
         self.version+=1;self.refresh_labels();self.changed.emit()
 
     def update(self,fn):
@@ -609,14 +568,8 @@ class PipelineSettings(RecipeSettingsPanel):
             except (ValueError, AttributeError, yaml.YAMLError) as error:
                 self.error.emit('YAML을 먼저 수정하세요: '+str(error))
 
-    def set_inputs(self,values,*,publication=None):
-        def edit(data):
-            data.setdefault('inputs',{}).update(values)
-            bind_result_inputs(data, self.base(), selected=values)
-            if publication is not None:
-                mixed_dataset_selection(values['dataset'], expected=publication,
-                                        bound=data.get('input_identities', {}).get('dataset', {}))
-        self.update(edit)
+    def set_inputs(self, values):
+        self.update(lambda data: data.setdefault('inputs', {}).update(values))
 
     def base(self):return self.editor.path.parent if self.editor.path else self.directory
 
@@ -688,11 +641,11 @@ class PipelineSettings(RecipeSettingsPanel):
                 value = ''
             if self.stage == 'train' and key in _TRAIN_PICKERS:
                 button.setEnabled(key == active)
-                button.show_value(value, required=key == active, base=self.base(), replaced=self.replaced_input==key,
+                button.show_value(value, required=key == active, base=self.base(),
                                   inactive_mode=_TRAIN_PICKERS[key][1] if key != active else None,
                                   mismatch=key == active and mismatch)
             else:
-                button.show_value(value, required=key != 'scene' and key in required, base=self.base(), replaced=self.replaced_input==key)
+                button.show_value(value, required=key != 'scene' and key in required, base=self.base())
         for (section,key),field in self.form_fields.items():
             group = data.get(section,{})
             value = group.get(key,'') if isinstance(group,dict) else ''
@@ -934,7 +887,6 @@ class PipelineSettings(RecipeSettingsPanel):
                 def edit(data):
                     data.setdefault('inputs',{}).update(dataset=value,scene='');data['inputs'].pop('engine_config',None)
                     data['inputs'].pop('scene_revision',None)
-                    bind_result_inputs(data, self.base(), selected={'dataset'})
                 self.update(edit)
             elif key == 'scene':
                 row = next((row for row in self.scene_rows if row['scene'] == str(Path(value).resolve())), None)

@@ -3,13 +3,12 @@
 
 from ...attempt_progress import attach_progress, attempt_result_summary
 from ..common import require_evaluation_budget, run_evaluation_attempts
-from pathlib import Path
 import time,resource
 import numpy as np
 from .rendering import camera_rgb, episode_renderer, RendererSlot, render_workers
 from ...learning.policy import load_policy,infer,observation_batch,preflight_action,ActionRejected
-from ...data.native import NativeRun,load_catalog,history,resume_to,digest,atomic_json,native_api,DataError
-from robot_learning_workbench.data.recording import ExpertControlDigest, add_initial, record_frame
+from ...data.native import NativeRun,load_catalog,history,resume_to,atomic_json,native_api
+from robot_learning_workbench.data.recording import add_initial, record_frame
 from robot_learning_workbench.commands import control_commands, reject_unapplied_step, step_completed
 from robot_learning_workbench.data.publication import publish_event
 
@@ -60,11 +59,10 @@ def rollout(plan,model,data,b,kin,policy_bundle,segment,claim,*,events,commands,
     eid='evaluation-'+str(claim['attempt']);ep=native_api()[0]();ep.seed=claim['seed'];add_initial(ep,initial_arrays(model,data,b))
     initial=snapshot(model,data,b)
     signals={};trackers=trackers_for(plan,eid,control_dt_s=float(model.opt.timestep)*b.decimation,env_index=env_index);state={};videos={};previous=None;latencies=[];tick=0;placed=False;grasp=False
-    report=dict(env_index=env_index,success=False,category='max_steps',steps=0,first_grasp_post_tick=None,first_placement_post_tick=None,initial_snapshot=initial,policy_reset=True,physics_effect='not_started',recipe_sha256=plan.recipe_sha256)
+    report=dict(env_index=env_index,success=False,category='max_steps',steps=0,first_grasp_post_tick=None,first_placement_post_tick=None,initial_snapshot=initial,policy_reset=True,physics_effect='not_started')
     controls=dict(paused=False,steps=0,cancelled=False,marks=[],skipped=False)
     if expert_round:
         controls.update(paused=True, expert_round=expert_round)
-        evidence = ExpertControlDigest(eid, expert_round)
         report.update(expert_round=expert_round, expert_frames=0, expert_limits_rad=np.asarray(b.limits).tolist())
     def sample(phase,t):
         from ...tasks.execution import contact_object,add_placement_points
@@ -132,7 +130,6 @@ def rollout(plan,model,data,b,kin,policy_bundle,segment,claim,*,events,commands,
                 if expert_round:
                     # A post-step observation failure cannot undo a confirmed correction.
                     step_completed(controls, events, tick)
-                    evidence.update(tick, correction is not None, requested, target)
                     ep.add('expert/active',torch.tensor(int(correction is not None),dtype=torch.uint8))
                     ep.add('expert/frame_index',torch.tensor(tick,dtype=torch.int64))
                     ep.add('expert/policy_target_rad',torch.tensor(original,dtype=torch.float64))
@@ -171,8 +168,6 @@ def rollout(plan,model,data,b,kin,policy_bundle,segment,claim,*,events,commands,
         report.update(execution_failure(error,phase=phase,steps=tick,applying=applying))
         return None,{},report
     finally:
-        if expert_round:
-            report['expert_controls'] = evidence.record()
         if timing is not None:
             timing.finish()
         from robot_learning_workbench.data.recording import command_summary
@@ -185,16 +180,15 @@ def rollout(plan,model,data,b,kin,policy_bundle,segment,claim,*,events,commands,
 
 def run(plan,*,events,commands):
     import mujoco
-    from ...recipe import verify_prepared_inputs
     from ...generation.mimic import bind_kinematics
     from .source import resolved_model_config,execution_contract,reset_placements
     from .model import build_model
     from ...robot.calibration import JOINTS,execution_urdf
     from .state import restore_episode
-    verify_prepared_inputs(plan);cfg=resolved_model_config(plan)
+    cfg=resolved_model_config(plan)
     if not set(plan.object_order)<=set(cfg.active_object_ids):raise ValueError('Evaluation creation order differs from explicit engine configuration')
-    model,b=build_model(plan.scene,cfg);data=mujoco.MjData(model);bundle=policy_inputs(plan,b.urdf_sha256)
-    kin=bind_kinematics(execution_urdf(plan.scene),model_sha256=b.urdf_sha256,joint_order=JOINTS)
+    model,b=build_model(plan.scene,cfg);data=mujoco.MjData(model);bundle=policy_inputs(plan,b.urdf_path)
+    kin=bind_kinematics(execution_urdf(plan.scene),joint_order=JOINTS)
     execution=evaluation_execution(plan,execution_contract(plan,b,cfg),bundle[3]);previous=plan.resolved_inputs.get('resume_dataset')
     owner=resume_to(previous['path'],plan.output_path,execution) if previous else NativeRun(plan.output_path,execution)
     from ...tasks.evaluation import evaluation_provenance
@@ -236,7 +230,7 @@ def rollout_parallel(plan,owner,model,b,kin,bundle,execution,*,events,commands,b
     from ...run import StageResult
     from ...learning.policy import fork_policy_bundle
     n=plan.effective_settings['execution']['num_envs'];states=[mujoco.MjData(model) for _ in range(n)]
-    bundles=[fork_policy_bundle(bundle) for _ in range(n)];kinematics=[bind_kinematics(execution_urdf(plan.scene),model_sha256=b.urdf_sha256,joint_order=JOINTS) for _ in range(n)]
+    bundles=[fork_policy_bundle(bundle) for _ in range(n)];kinematics=[bind_kinematics(execution_urdf(plan.scene),joint_order=JOINTS) for _ in range(n)]
     polls,send=command_channels(commands,events,n);number=max((a['attempt'] for a in history(owner.root)),default=0);available=list(range(n));pending={};cancelled=False;fatal=None;summary={}
     def evaluate(i,segment,claim,*,renderer_slot):
         started=time.perf_counter()

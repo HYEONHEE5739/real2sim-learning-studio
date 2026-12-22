@@ -16,7 +16,7 @@ from real2sim_builder.project import Project
 
 
 def rig_fixture(tmp_path):
-    from test_object_assets import asset_fixture
+    from scene_fixture import asset_fixture
     from real2sim_builder.object_assets import register_object_asset
     import trimesh
     project=Project.create(tmp_path/'projects','Rig fixture')

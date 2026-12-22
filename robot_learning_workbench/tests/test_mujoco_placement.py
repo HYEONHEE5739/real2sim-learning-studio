@@ -1,5 +1,7 @@
 """Mujoco placement contracts and regressions."""
 
+from mujoco_fixture import task_recipe
+from authoring_fixture import package, export_project
 import hashlib
 import json
 import mujoco
@@ -18,14 +20,9 @@ from robot_learning_workbench.engines.mujoco.placement_preview import (
 from robot_learning_workbench.engines.mujoco.source import reset_placements
 from robot_learning_workbench.engines.mujoco.state import snapshot
 from robot_learning_workbench.tasks import placement
-from robot_learning_workbench.tasks.placement import (
-    PlacementParams,
-    SurfaceParams,
-    validate_params,
-    WorkspaceParams,
-)
+from robot_learning_workbench.tasks.placement import PlacementParams, validate_params, WorkspaceParams
 from robot_learning_workbench.tasks.registry import load_registry, TaskError
-from scene_contract.package import load_scene, SceneIdentity, verify_files
+from scene_contract.package import SceneIdentity, verify_files
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -34,17 +31,13 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 
-PROJECT = ROOT / 'workbench_runs/scenes/colorblock-pickplace'
-
-
-
-def registered_cup_revision(project, revision):
-    if not (project / 'project.yaml').is_file():
-        pytest.skip('The colorblock-pickplace project is available in the local Studio workspace')
-    package = load_revision(project, revision)
-    assert package.identity.revision == revision
+def registered_cup_revision(tmp_path):
+    from mujoco_fixture import task_project
+    folder = task_project(tmp_path)
+    project = folder.parents[1]
+    package = load_revision(project, folder.name)
     verify_files(package.root, package.files)
-    return package
+    return project, package
 
 
 def test_registered_refit_prepares_default_cup_predicate_and_detects_mujoco_seating(tmp_path):
@@ -58,22 +51,20 @@ def test_registered_refit_prepares_default_cup_predicate_and_detects_mujoco_seat
     from robot_learning_workbench.tasks.execution import add_placement_points, predicate
     from robot_learning_workbench.tasks.registry import validate_params
 
-    actual_refit = registered_cup_revision(PROJECT, 'refit_001-cup-ids')
-    target = 'cup_2'
-    protected = [PROJECT / 'project.yaml', actual_refit.root / 'manifest.json']
+    project_root, actual_refit = registered_cup_revision(tmp_path)
+    target = 'cup_a'
+    protected = [project_root / 'project.yaml', actual_refit.root / 'manifest.json']
     original = [sha(path) for path in protected]
-    assert 'wall_m' not in actual_refit.scene['objects'][target]['task_geometry']
-    policy = tmp_path / 'policy'
-    policy.mkdir()
-    write(policy / 'config.json', {'type': 'act'})
-    params = {'object': 'red_block', 'target': target}
+    from checkpoint_fixture import official_checkpoint
+    policy = official_checkpoint()
+    params = {'object': 'cube_red', 'target': target}
     recipe = tmp_path / 'eval.yaml'
     write(recipe, {'schema_version': 1, 'stage': 'simulation_evaluation', 'engine': 'mujoco',
-                   'inputs': {'scene': str(PROJECT), 'scene_revision': actual_refit.identity.revision,
+                   'inputs': {'scene': str(project_root), 'scene_revision': actual_refit.identity.revision,
                               'policy': str(policy)},
                    'execution': {'episodes': 1, 'seed': 1},
-                   'objects': {'red_block': {'placement': {'function': 'placement.fixed_xy',
-                               'params': {'frame': 'world', 'support': 'desk', 'xy_m': [-.019, -.264]}}}},
+                   'objects': {'cube_red': {'placement': {'function': 'placement.fixed_xy',
+                               'params': {'frame': 'world', 'support': 'table', 'xy_m': [-.019, -.264]}}}},
                    'functions': {'success': {'function': 'pick_place.v8_evaluation', 'params': params}},
                    'output': {'directory': str(tmp_path / 'output')}})
     plan = prepare(recipe, task_modules=str(ROOT / 'robot_learning_workbench/task_modules.yaml'))
@@ -81,9 +72,8 @@ def test_registered_refit_prepares_default_cup_predicate_and_detects_mujoco_seat
     binding = plan.function_bindings['success'].params
     assert binding.relation == 'contained_and_settled'
     geo = binding._geometry
-    assert .0011 < geo.wall_m < .0015
-    assert geo.floor_z_m == pytest.approx(-.0288, abs=1e-7)
-    assert geo.rim_z_m == pytest.approx(.0315, abs=1e-7)
+    assert geo.wall_m == pytest.approx(.0027)
+    assert geo.target_dimensions_m[2] == pytest.approx(.063, abs=1e-7)
     # These Prepare bindings use the same sealed cavity in both engines.
     for stage, fn in [('annotation', 'annotation'), ('datagen', 'v8_datagen')]:
         for engine in ('mujoco', 'isaac'):
@@ -93,7 +83,7 @@ def test_registered_refit_prepares_default_cup_predicate_and_detects_mujoco_seat
 
     model, bindings = build_model(plan.scene, resolved_model_config(plan))
     data = mujoco.MjData(model)
-    index, _ = bindings.object_indices['red_block']
+    index, _ = bindings.object_indices['cube_red']
 
     def settle(*, over_cup):
         restore_episode(model, data, bindings, None)
@@ -109,15 +99,15 @@ def test_registered_refit_prepares_default_cup_predicate_and_detects_mujoco_seat
 
     seated, success = settle(over_cup=True)
     assert success
-    points = seated['placement_points']['red_block']['points']
-    assert points[:, 2].min() == pytest.approx(geo.floor_z_m, abs=.001)
+    points = seated['placement_points']['cube_red']['points']
+    assert points[:, 2].min() == pytest.approx(-.0288, abs=.001)
     outside, success = settle(over_cup=False)
     assert not success
     assert pick_place.v8_metrics(outside, params=binding)['speed_ok']
 
     torch = pytest.importorskip('torch')
     result = pick_place.placement_details(torch.as_tensor(points, dtype=torch.float32),
-        torch.as_tensor(seated['linear_velocities']['red_block'], dtype=torch.float32), geo)
+        torch.as_tensor(seated['linear_velocities']['cube_red'], dtype=torch.float32), geo)
     assert result['success']
     verify_files(actual_refit.root, actual_refit.files)
     assert [sha(path) for path in protected] == original
@@ -129,14 +119,10 @@ def test_temporary_refit_export_records_inferred_geometry_without_rewriting_orig
     from real2sim_builder.export import export_revision, verify_package
     from real2sim_builder.project import Project
 
-    actual_refit = registered_cup_revision(PROJECT, 'refit_001-cup-ids')
-    candidate = PROJECT / 'scratch/agent/refit_001'
-    protected = [candidate / name for name in ('candidate.json', 'metrics.json', 'candidate_scene.yaml')]
-    protected += [PROJECT / 'project.yaml', actual_refit.root / 'manifest.json']
+    project_root, actual_refit = registered_cup_revision(tmp_path)
+    protected = [project_root / 'project.yaml', actual_refit.root / 'manifest.json']
     before = [sha(path) for path in protected]
 
-    # The sealed authored scene owns its mesh closure. The historical Candidate
-    # still points at an earlier checkpoint whose export was relocated.
     project = Project.create(tmp_path / 'scenes', 'cup-geometry-replay')
     copytree(actual_refit.root / 'assets', project.root / 'assets')
     project.save_scene(read(actual_refit.root / 'authored_scene.json'))
@@ -147,19 +133,17 @@ def test_temporary_refit_export_records_inferred_geometry_without_rewriting_orig
     exported = verify_package(destination)
     assert exported.identity == identity
     authored = {row['id']: row for row in read(destination / 'authored_scene.json')['objects']}
-    for name in ('cup_2', 'cup_1'):
+    for name in ('cup_a', 'cup_b'):
         geometry = read(destination / 'scene.json')['objects'][name]['task_geometry']
-        assert geometry == authored[name]['task_geometry']
-        assert geometry['wall_m'] == pytest.approx(.00124446, abs=1e-7)
-        assert geometry['floor_thickness_m'] == pytest.approx(.0027, abs=1e-7)
-        assert geometry['radial_sections_m'][-1][1] > geometry['radial_sections_m'][0][1]
+        assert geometry['wall_m'] == pytest.approx(.0027)
+        assert geometry['bottom_diameter_m'] == pytest.approx(.058)
+        assert authored[name]['collision']['type'] == 'container'
         assert exported.scene['objects'][name]['collision'] == actual_refit.scene['objects'][name]['collision']
     verify_files(actual_refit.root, actual_refit.files)
     assert [sha(path) for path in protected] == before
 
 def test_export_preserves_explicit_cup_geometry(tmp_path, monkeypatch):
     from copy import deepcopy
-    from test_mujoco_model import export_registration_export_project as export_project
     from real2sim_builder.export import export_revision
 
     _, project = export_project(tmp_path)
@@ -186,33 +170,6 @@ def test_export_preserves_explicit_cup_geometry(tmp_path, monkeypatch):
 
 # Placement editor
 
-@pytest.fixture
-def package(tmp_path):
-    from real2sim_builder.export import export_revision
-    from real2sim_builder.files import write
-    from test_mujoco_model import native_reconstruction_execution_native_project as native_project
-
-    _,project,_=native_project(tmp_path)
-    scene=project.scene
-    scene['objects'][1].update(id='red_block',spawn='recipe')
-    for name,role,position,size in (
-        ('paper','workspace',(.10,.20,.0012),(.18,.16,.0024)),
-        ('cup_far','receptacle',(-.185,-.20,.04),(.05,.05,.08)),
-    ):
-        obj=deepcopy(scene['objects'][0])
-        obj.update(id=name,role=role)
-        matrix=np.eye(4)
-        matrix[:3,3]=position
-        if name=='paper':
-            matrix[:3,:3]=placement.yaw_matrix(np.deg2rad(17.))
-        obj['pose']['value']=matrix.tolist()
-        obj['dimensions']['value']=list(size)
-        scene['objects'].append(obj)
-    project.save_scene(scene)
-    write(project.root/'working/validation/report.json',dict(passed=False,input_signature=project.signature()))
-    export_revision(project,destination=project.root/'exports/ui-placement',revision='ui-placement',
-                    allow_unvalidated=True,native_options={'initial_joint_rad':[0.]*6})
-    return load_revision(project.root,'ui-placement')
 
 def screen_point(view,world):
     camera=view.mj.mjv_averageCamera(*view.renderer.scene.camera)
@@ -459,12 +416,7 @@ def test_actual_mujoco_reset_uses_entropy_and_applies_whole_batch(tmp_path):
     from robot_learning_workbench.engines.mujoco.source import reset_placements
     from robot_learning_workbench.engines.mujoco.state import restore_episode
     root=Path(__file__).resolve().parents[2]
-    spec=yaml.safe_load((root/'docs/evidence/simulation-workflows/mujoco-worker-final.yaml').read_text())
-    # Placement reset needs the recorded model settings, not a replay of its videos.
-    recording = json.loads((Path(spec['inputs'].pop('dataset'))/'run.json').read_text())
-    settings = tmp_path/'physics.json'
-    settings.write_text(json.dumps(recording['execution']['model_config']))
-    spec['inputs']['engine_config'] = str(settings)
+    spec=task_recipe('simulation_evaluation')
     policy = tmp_path/'policy'
     policy.mkdir()
     write(policy/'config.json', {'type': 'act'})
@@ -503,7 +455,7 @@ def contact_batch(second_xy, *, include_fixed=True):
     mujoco.mj_forward(model, state)
     body_names = ('desk', 'red', 'blue', 'cup') if include_fixed else ('desk', 'red', 'blue')
     engine = SimpleNamespace(
-        model_sha256='0'*64, scene_identity=SceneIdentity('fixture', 'spawn', '0'*64),
+        model_sha256='0'*64, scene_identity=SceneIdentity('fixture','spawn'),
         object_body_ids={name: model.body(name).id for name in body_names},
         object_indices={'red': (0, 0), 'blue': (7, 6)},
     )
@@ -599,7 +551,7 @@ def test_native_mujoco_removes_optional_bodies_instead_of_only_hiding_them(tmp_p
     entries=[SimpleNamespace(path=p.name,sha256=hashlib.sha256(p.read_bytes()).hexdigest())for p in root.iterdir()]
     objects={name:dict(role='task_object',spawn='recipe')for name in('red','blue','green')}
     frames={'world':dict(parent=None,state='reference',T_parent_from_frame=np.eye(4).tolist()),'robot_base':dict(parent='world',state='reference',T_parent_from_frame=np.eye(4).tolist())}
-    package=SimpleNamespace(root=root,files=entries,identity=SimpleNamespace(manifest_sha256='a'*64),calibration={'records':{}},scene=dict(objects=objects,frames=frames,cameras={},robot=dict(asset_path='robot.urdf',bindings={'mujoco':dict(asset_path='native.xml',base_body='base')})))
+    package=SimpleNamespace(root=root,files=entries,identity=SceneIdentity('fixture','sheet'),calibration={'records':{}},scene=dict(objects=objects,frames=frames,cameras={},robot=dict(asset_path='robot.urdf',bindings={'mujoco':dict(asset_path='native.xml',base_body='base')})))
     cfg=ModelConfig((0.,)*6,('blue',),{})
     # Native binding also needs the two named recording cameras.
     path.write_text(path.read_text().replace('</worldbody>','<camera name="side"/><camera name="wrist"/></worldbody>'))
@@ -619,23 +571,13 @@ def test_native_mujoco_removes_optional_bodies_instead_of_only_hiding_them(tmp_p
 
 # Workspace contact surface
 
-def workspace_scene(sheet_z):
-    def frame(z):
-        pose=np.eye(4);pose[2,3]=z
-        return {'parent':'world','T_parent_from_frame':pose.tolist(),'state':'reference'}
-    def box(role,frame_id,dimensions):
-        return {'role':role,'frame_id':frame_id,'collision':{'kind':'primitive','primitive':'box','dimensions_m':dimensions}}
-    return SimpleNamespace(scene={
-        'frames':{'world':{'parent':None,'T_parent_from_frame':np.eye(4).tolist(),'state':'reference'},
-                  'table_frame':frame(.025),'object_marker':frame(sheet_z),'red_frame':frame(.08)},
-        'objects':{'table':box('support','table_frame',[1.,.8,.05]),
-                   'marker':box('workspace','object_marker',[.15,.15,.0005]),
-                   'cube_red':box('task_object','red_frame',[.024,.024,.024])},
-        'supports':{'table':{'object_id':'table'}}})
+from mujoco_fixture import workspace_scene
 
 @pytest.mark.parametrize('sheet_z', [.05,.049])
 def test_random_reset_clears_sheet_and_table_and_rests_on_highest_surface(sheet_z):
     scene=workspace_scene(sheet_z)
+    for key in ('cube_blue','cube_green'):
+        del scene.scene['objects'][key]
     params=placement.WorkspaceParams('cube_red','object_marker','table','marker')
     placement.validate_params(params,scene)
     plan=SimpleNamespace(scene=scene,object_order=('cube_red',),
@@ -648,7 +590,7 @@ def test_random_reset_clears_sheet_and_table_and_rests_on_highest_surface(sheet_
         <body name="cube_red" pos="0 0 .08"><freejoint/><geom name="red" type="box" size=".012 .012 .012" mass=".02"/></body>
         </worldbody></mujoco>''')
     data=mujoco.MjData(model);mujoco.mj_forward(model,data)
-    bindings=SimpleNamespace(model_sha256='0'*64,scene_identity=SceneIdentity('fixture','sheet','0'*64),
+    bindings=SimpleNamespace(model_sha256='0'*64,scene_identity=SceneIdentity('fixture','sheet'),
         object_body_ids={name:model.body(name).id for name in scene.scene['objects']},
         object_indices={'cube_red':(0,0)})
     with patch.object(np.random,'default_rng',return_value=np.random.Generator(np.random.PCG64(0))):
@@ -666,7 +608,7 @@ def test_real_penetration_is_still_rejected_and_reset_is_rolled_back():
         <body name="cube_red" pos="0 0 .08"><freejoint/><geom type="box" size=".012 .012 .012" mass=".02"/></body>
         </worldbody></mujoco>''')
     data=mujoco.MjData(model);mujoco.mj_forward(model,data)
-    bindings=SimpleNamespace(model_sha256='0'*64,scene_identity=SceneIdentity('fixture','sheet','0'*64),
+    bindings=SimpleNamespace(model_sha256='0'*64,scene_identity=SceneIdentity('fixture','sheet'),
         object_body_ids={'cube_red':model.body('cube_red').id},object_indices={'cube_red':(0,0)})
     before=snapshot(model,data,bindings);pose=np.eye(4);pose[2,3]=.05
     with pytest.raises(ValueError,match='penetrates'):

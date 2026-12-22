@@ -25,13 +25,8 @@ def device_side_projection(record, camera_settings=None):
     return rectification_parameters(side['K'], side['distortion'], side['resolution'])
 
 
-def load_device_profile(path, *, expected_sha256=None):
-    raw = Path(path).read_bytes()
-    if expected_sha256:
-        import hashlib
-        if hashlib.sha256(raw).hexdigest() != expected_sha256:
-            raise ValueError('Device effective profile changed after Prepare')
-    record = json.loads(raw)
+def load_device_profile(path):
+    record = json.loads(Path(path).read_bytes())
     joint_profile(record)
     device_side_projection(record)
     return record
@@ -45,13 +40,13 @@ def configuration_mapping(configuration):
     configuration = Path(configuration).resolve()
     inputs = read(configuration)['inputs']
     urdf = configuration.parent / inputs['robot_model']
-    selected = read_set(configuration)
+    selected = read_set(configuration, roles=('follower',))
     if selected is None:
         profile = load_profile(configuration.parent / inputs['calibration_profile'], role='follower')
     else:
         if 'follower' not in selected['roles']:
             raise ValueError('A Follower is required for a Scene observation mapping')
-        profile = selected['roles']['follower']['profile']
+        return PrecisionMapper(selected['roles']['follower']['profile']).metadata()
     digest = sha(urdf)
     if profile['urdf_sha256'] != digest:
         source = configuration.parent / inputs['source_robot_model']
@@ -85,18 +80,20 @@ def fixed_camera_mapping(mapping, model_sha256):
     return PrecisionMapper(profile).metadata()
 
 
-def revision_mapping(package, authored, mapping, effective):
+def revision_mapping(package, authored, mapping):
     """Prove model, fixed camera, mount and projection compatibility before publishing."""
     import numpy as np
-    from scene_contract.effective_calibration import DeviceJointAdapter, joint_profile
-    from scene_contract.so101 import execution_urdf, mujoco_dynamics_urdf, profile_for_observation_model
+    from scene_contract.so101 import execution_urdf, profile_for_observation_model, joint_specs
     from scene_contract.transforms import resolve_transform
     from .cameras import package_rectification
     from .scene import frame_world, world_pose
 
     nominal = execution_urdf(package)
     model = authored['robot_model']
-    if model['model_sha256'] != sha(nominal) or (package.root/model['path']).resolve() != nominal:
+    from scene_contract.package import _freeze
+    setup = package.scene.get('validation', {}).get('follower_setup')
+    if ((package.root/model['path']).resolve() != nominal
+            or setup and setup['kinematics'] != _freeze(joint_specs(nominal))):
         raise ValueError('Scene coordinate URDF differs from its authored model')
     portable = portable_mapping(mapping)
     profile = portable['profile']
@@ -104,7 +101,7 @@ def revision_mapping(package, authored, mapping, effective):
     if profile['urdf_sha256'] != model['model_sha256']:
         binding = model.get('capture_kinematics') or {}
         source = next((package.root/item.path for item in package.files
-                       if item.sha256 == profile['urdf_sha256']), None)
+                       if item.path.endswith('.urdf') and sha(package.root/item.path) == profile['urdf_sha256']), None)
         if (source is None or binding.get('status') != 'KINEMATICS_COMPATIBLE'
                 or binding.get('source_model_sha256') != profile['urdf_sha256']
                 or binding.get('target_model_sha256') != model['model_sha256']
@@ -135,52 +132,4 @@ def revision_mapping(package, authored, mapping, effective):
                                    resolve_transform(frames, source=spec['frame_id'], target='world'),
                                    atol=1e-9, rtol=0)):
             raise ValueError(name + ' camera mount or projection differs from authored Scene')
-    if effective is not None:
-        fit = joint_profile(effective)
-        if (not fit.review_ready or effective['device_id'] != profile['identity']['id']
-                or fit.urdf_sha256 != profile['urdf_sha256']
-                or fit.mapping_sha256 != mapping['sha256']):
-            raise ValueError('P2 approval requires the exact measured Follower mapping and model')
-        if 'side_camera' in effective:
-            lens = device_side_projection(effective)
-            if any(not np.array_equal(lens[key], grids.get('side', {}).get(key))
-                   for key in ('resolution','raw_K','raw_distortion','newCameraMatrix')):
-                raise ValueError('Approved Side camera differs from the Scene lens')
-        for urdf in {nominal, mujoco_dynamics_urdf(package)}:
-            DeviceJointAdapter(effective, urdf, base, runtime, gravity_reference=nominal)
     return runtime
-
-
-def capture_fk_evidence(images, original_mapping, authored, root):
-    """Replay only observations whose historical encoder reference is still proven."""
-    from scene_contract.so101 import JOINTS
-    from .capture import ObservationKinematics
-    from .files import digest
-    from .scene import frame_world
-
-    model = authored['robot_model']
-    record = authored['reconstruction_state'].get('device_joint_calibration')
-    base = frame_world(authored, 'robot_base')
-    mapping = model['mapping']
-    compatible = original_mapping and portable_mapping(original_mapping) == mapping
-    poses = ObservationKinematics()
-    results = []
-    for image in images:
-        if image.get('q_measured') is None:
-            continue
-        result = {'image_id':image.get('id'), 'mapping_sha256':image.get('mapping_sha256')}
-        results.append(result)
-        if (not compatible or image.get('mapping_sha256') != original_mapping['sha256']
-                or image.get('robot_model_sha256') != mapping['profile']['urdf_sha256']):
-            result.update(status='HELD', reason='Original homing and encoder samples required for remapping')
-            continue
-        if image.get('joint_names') != list(JOINTS) or image.get('joint_units') != ['rad']*6:
-            result.update(status='HELD', reason='Unverified measured joint order or units')
-            continue
-        try:
-            joints = dict(zip(JOINTS, image['q_measured'], strict=True))
-            fk = poses.corrected_poses(root/model['path'], joints, record, base, mapping)
-            result.update(status='RECOMPUTED', fk_sha256=digest({k:v.tolist() for k,v in fk.items()}))
-        except (ValueError, TypeError, KeyError) as error:
-            result.update(status='HELD', reason=str(error))
-    return results

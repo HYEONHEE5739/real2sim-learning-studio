@@ -67,8 +67,7 @@ def test_data_and_task_helpers_do_not_depend_on_runner_or_ui():
 
 def test_append_retains_provenance_and_checks_the_recording_contract(tmp_path):
     import pytest
-    from test_native_dataset import dataset_append_execution as execution
-    from test_native_dataset import add
+    from checkpoint_fixture import add, dataset_append_execution as execution
     from robot_learning_workbench.data.native import NativeRun,load_catalog,read_json,DataError
     old = dict(execution(), workflow_contract_version='native-collection/1')
     path=tmp_path/'source'
@@ -151,16 +150,18 @@ def test_recipe_always_uses_the_specified_path(tmp_path):
     assert _resolve(SimpleNamespace(base_dir=tmp_path), path) == tmp_path/path
 
 
-def test_device_profile_sdk_calibration_bytes_are_pinned(tmp_path):
+def test_device_sdk_calibration_is_required_only_by_its_consumer(tmp_path):
     import json,yaml
-    from robot_learning_workbench.recipe import read_recipe,prepare_recipe,verify_prepared_inputs
+    from robot_learning_workbench.recipe import read_recipe,prepare_recipe
     from checkpoint_fixture import official_checkpoint
     cal=tmp_path/'motors.json';cal.write_text('{}')
     device=tmp_path/'device.json';device.write_text(json.dumps({'role':'follower','sdk':{'port':'/dev/not-opened','id':'offline'},'calibration_path':str(cal)}))
     recipe=tmp_path/'real.yaml';recipe.write_text(yaml.safe_dump(dict(schema_version=1,stage='real_evaluation',inputs={'device_profile':str(device),'policy':str(official_checkpoint())},execution={'mode':'offline','episodes':1},output={'directory':str(tmp_path/'out')})))
     prepared=prepare_recipe(read_recipe(recipe));assert prepared.resolved_inputs['motor_calibration']['path']==str(cal)
-    cal.write_text('{"changed":true}')
-    with pytest.raises(ValueError,match='changed'):verify_prepared_inputs(prepared)
+    assert 'files' not in prepared.resolved_inputs['motor_calibration']
+    cal.unlink()
+    with pytest.raises(ValueError,match='motors.json'):
+        prepare_recipe(read_recipe(recipe))
 
 
 # Runtime portability

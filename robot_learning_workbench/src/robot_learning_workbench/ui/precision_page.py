@@ -345,10 +345,9 @@ class PrecisionPage(QWidget):
                 if data['inputs'].get('robot_model'):
                     model = Path(path).parent / data['inputs']['robot_model']
                 key = 'leader_device_profile' if self.role.currentData()=='leader' else 'device_profile'
-                record = read_set(path)
+                record = read_set(path, roles=(self.role.currentData(),) if key.replace('device_', 'calibration_') in data['inputs'] else ())
                 if record:
-                    self.axis_version.setText(f"기준 {record['set_id']} · {record['revision']} · " +
-                        ('Real/Sim 보정 캘리브레이션 승인됨' if record['effective'] else '오차 보정 미적용'))
+                    self.axis_version.setText(f"기준 {record['set_id']} · {record['revision']}")
                     role = record['roles'].get(self.role.currentData())
                     if role:
                         self.baseline = {n:baseline_row(joint) for n,joint in role['profile']['joints'].items()}
@@ -501,10 +500,7 @@ class PrecisionPage(QWidget):
                 model = QFileDialog.getOpenFileName(self,'작업공간 URDF 선택',str(self.workspace),'URDF (*.urdf)')[0]
                 if not model:
                     return
-            project = self.project.currentData()
-            from ..data.native import file_sha256
-            self.start_request = dict(selected=sorted(self.selected),project=project,source_sha256=file_sha256(path),
-                project_sha256=file_sha256(Path(project)/'project.yaml') if project else None)
+            self.start_request = dict(selected=sorted(self.selected))
             inputs = dict(configuration=str(path),device_profile=str((path.parent/data['inputs'][key]).resolve()),
                           robot_model=str((path.parent/model).resolve()))
             recipe = dict(schema_version=1,stage='sdk_calibration',inputs=inputs,
@@ -622,13 +618,11 @@ class PrecisionPage(QWidget):
             self.profile_saved.emit(result)
 
     def apply_project(self):
-        from ..data.native import file_sha256
         try:
             if self.active() or any(p.active() for p in
                     (*getattr(self.window(),'sessions',{}).values(),*getattr(self.window(),'workflows',{}).values())):
                 raise ValueError('진행 중인 작업을 먼저 종료하세요.')
             path,project = Path(self.configuration.currentData()),Path(self.project.currentData())
-            digest = file_sha256(path)
             if QMessageBox.question(self,'프로젝트 장치 설정 변경',
                     f'{project.name}에 {path.parent.name} 보정을 적용할까요? 기존 Scene 버전과 학습 자료는 유지됩니다.',
                     QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.Cancel,
@@ -636,7 +630,7 @@ class PrecisionPage(QWidget):
                 self.binding_pending = True
                 self.buttons()
                 self.binding.start('session_precision_bind',workspace=str(self.workspace),configuration=str(path),
-                                   project=str(project),expected_sha256=digest)
+                                   project=str(project))
         except Exception as exc:
             self.binding_pending = False
             self.error(str(exc))

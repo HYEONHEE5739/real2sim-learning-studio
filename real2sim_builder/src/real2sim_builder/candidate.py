@@ -115,11 +115,15 @@ class Candidate:
                     raise ValueError('Invalid allowed object fields')
                 scope = {'target_object': target_object, 'allow': fields}
             root.mkdir(parents=True, exist_ok=False)
+            info = dict(scope=scope, id=name, status='OPEN', base_signature=current_signature,
+                        source_revision=source_revision, base_exists=(project.root / 'working/current_scene.yaml').exists(),
+                        pending_capture_selection=pending_capture_selection)
             if source_revision:
-                write(root / 'alignment_source.yaml', scene)
+                source = root / 'alignment_source.yaml'
+                write(source, scene)
+                info['base_scene_sha256'] = sha(source)
             write(root / 'candidate_scene.yaml', scene)
-            write(root / 'candidate.json', {'scope': scope, 'base_scene_sha256': sha(root / 'candidate_scene.yaml'), 'id': name, 'status': 'OPEN', 'base_signature': current_signature, 'source_revision': source_revision, 'base_exists': (project.root / 'working/current_scene.yaml').exists(),
-                                            'pending_capture_selection': pending_capture_selection})
+            write(root / 'candidate.json', info)
         return cls(project, name)
 
     @property

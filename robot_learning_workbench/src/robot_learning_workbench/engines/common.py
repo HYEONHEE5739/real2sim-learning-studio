@@ -26,11 +26,10 @@ def open_collection(plan, execution):
     return NativeRun(plan.output_path, execution, append=plan.effective_settings['execution'].get('resume', False))
 
 
-def source_execution_contract(plan, *, engine, model_sha256, urdf_sha256,
+def source_execution_contract(plan, *, engine, robot_model,
                               model_config, active_objects, joint_order):
-    from ..data.control_contract import execution_semantics
+    from ..data.control_contract import execution_semantics, kinematic_model
 
-    basis = execution_semantics(plan) if plan.stage == 'source' else None
     bindings = {role: _plain(binding) for role, binding in plan.function_bindings.items()
                 if binding.kind != 'placement'}
     task = plan.effective_settings['execution'].get('single_task')
@@ -47,18 +46,16 @@ def source_execution_contract(plan, *, engine, model_sha256, urdf_sha256,
         recording['collection_gripper_projection'] = 'legacy_clipped_fraction'
     recording.update(fps=30, resolution=[640, 480], codec='libx264', crf=18)
     return dict(
-        **({'execution_basis_sha256': basis} if basis else {}),
+        execution_basis=execution_semantics(plan), robot_model=kinematic_model(robot_model),
         **({'single_task': task} if task else {}),
         **({'source_functions': bindings} if bindings else {}),
         task_objects=list(plan.effective_settings.get('task_objects', plan.object_order)),
         stage=plan.stage, engine=engine, scene_identity=_plain(plan.scene_identity),
-        calibration=_plain(plan.scene.calibration), model_sha256=model_sha256, urdf_sha256=urdf_sha256,
         model_config=model_config, active_objects=active,
         static_environment=[name for name in present_objects(plan.scene.scene, active) if name not in active],
         partition='unpartitioned',
         placements={role: _plain(binding) for role, binding in plan.function_bindings.items()
                     if binding.kind == 'placement'},
-        task_code=_plain(plan.effective_settings['task_modules_sha256']),
         workflow_contract_version=WORKFLOW_CONTRACT_VERSION,
         rng_policy='entropy_placement_per_call_v1', recording=recording,
     )
@@ -68,11 +65,21 @@ def bind_recorded_streams(execution, catalog, episodes):
     """A recorded replay uses the original coordinate proof, never the active device."""
     execution.update(episodes=episodes, source_stream_identity=_plain(catalog.identity),
                      source_input_kind='recorded_target_stream')
-    execution.pop('execution_basis_sha256', None)
-    if basis := catalog.execution.get('execution_basis_sha256'):
-        if not execution.get('scene_identity') or execution['scene_identity'] != catalog.execution.get('scene_identity'):
-            raise ValueError('Source stream Scene differs from the recorded camera and Follower basis')
-        execution['execution_basis_sha256'] = basis
+    execution['execution_basis'] = recorded_basis(execution, catalog)
+
+
+def recorded_basis(execution, catalog):
+    """Replay inherits only the recorded device, never a different robot or camera."""
+    basis = catalog.execution.get('execution_basis')
+    if (not basis or not execution.get('robot_model') or catalog.execution.get('robot_model') != execution['robot_model']
+            or any(basis.get(key) != execution['execution_basis'].get(key)
+                   for key in ('units', 'frames', 'cameras'))):
+        raise ValueError('Recorded joint or camera coordinate system differs from the replay configuration')
+    return basis
+
+
+def input_catalog(plan, key='dataset'):
+    return getattr(plan, 'catalogs', {}).get(key) or load_catalog(plan.resolved_inputs[key]['path'])
 
 
 def placement_obstacles(plan, colliding_names, world_pose):
@@ -145,8 +152,7 @@ def generation_execution(plan, base, catalog, pool, kin, opts):
         rng_policy='attempt_seed_mimic_entropy_placement_v1',
         mimic_configuration=_plain(pool.env_cfg.subtask_configs),
     )
-    if basis := catalog.execution.get('execution_basis_sha256'):
-        execution['execution_basis_sha256'] = basis
+    execution['execution_basis'] = recorded_basis(base, catalog)
     if feedback := opts.get('target_feedback'):
         current = target_feedback_regions(feedback)[-1]
         placement = plan.function_bindings[f"objects.{current['object_id']}.placement"]
@@ -158,8 +164,6 @@ def generation_execution(plan, base, catalog, pool, kin, opts):
 def run_generation_attempts(owner, catalog, kin, opts, *, reset, place, generate,
                             events, commands, random_poses, legacy_random_worker=None):
     from ..commands import command_channels
-    from ..run import StageResult
-
     count = len(load_catalog(owner.root).episodes)
     attempt = max((row['attempt'] for row in history(owner.root)), default=0)
     cancelled = False
@@ -208,16 +212,24 @@ def run_generation_attempts(owner, catalog, kin, opts, *, reset, place, generate
             break
         if legacy_random_worker:
             break
-    target_reached = count >= opts['target_successes']
-    budget_exhausted = attempt >= opts['max_attempts']
+    return generation_result(owner, opts, count, attempt, cancelled, legacy_random_worker=legacy_random_worker)
+
+
+def generation_result(owner, opts, count, attempt, cancelled, *, legacy_random_worker=None, **details):
+    from ..run import StageResult
+
     existing = opts.get('previous_episodes', 0)
-    summary = dict(existing_episodes=existing, added_episodes=count - existing, attempts=attempt,
-                   target_reached=target_reached, budget_exhausted=budget_exhausted)
+    reached = count >= opts['target_successes']
+    exhausted = attempt >= opts['max_attempts']
+    result = attempt_result_summary(owner, dict(details, existing_episodes=existing,
+        added_episodes=count-existing, target_reached=reached, budget_exhausted=exhausted,
+        shortfall=max(0, opts['target_successes']-count)))
+    progress = result.get('summary', {})
+    result.update(attempts=progress.get('attempts', attempt), successes=count,
+                  failures=progress.get('failures', max(0, attempt-count-int(cancelled))))
     if legacy_random_worker is not None:
-        summary['fresh_worker_required'] = not cancelled and legacy_random_worker and not target_reached and not budget_exhausted
-    summary['history'] = history(owner.root)
-    return StageResult('cancelled' if cancelled else 'completed', (str(owner.root),), count,
-                       attempt_result_summary(owner, summary))
+        result['fresh_worker_required'] = bool(legacy_random_worker and not (cancelled or reached or exhausted))
+    return StageResult('cancelled' if cancelled else 'completed', (str(owner.root),), count, result)
 
 
 def require_evaluation_budget(owner, execution):
@@ -253,12 +265,14 @@ def run_evaluation_attempts(owner, execution, *, reset, rollout, events):
                        len(load_catalog(owner.root).episodes), attempt_result_summary(owner, summary))
 
 
-def annotation_execution_contract(plan, catalog, *, engine, model_sha256, urdf_sha256, model_config):
+def annotation_execution_contract(plan, catalog, *, engine, robot_model, model_config):
+    from ..data.control_contract import execution_semantics, kinematic_model
+
+    current = dict(execution_basis=execution_semantics(plan), robot_model=kinematic_model(robot_model))
     return dict(
-        catalog.execution, engine=engine, model_sha256=model_sha256, urdf_sha256=urdf_sha256,
+        catalog.execution, engine=engine, execution_basis=recorded_basis(current, catalog),
         model_config=model_config, replay_source_engine=catalog.execution.get('engine'),
         physics_equivalence_verified=False, stage='annotation', source_dataset=_plain(catalog.identity),
-        task_code=_plain(plan.effective_settings['task_modules_sha256']),
         annotation_mode=plan.effective_settings['execution']['mode'],
         workflow_contract_version=WORKFLOW_CONTRACT_VERSION,
         recording=dict(catalog.execution['recording'], position_target_policy='saturation_inward_v1',

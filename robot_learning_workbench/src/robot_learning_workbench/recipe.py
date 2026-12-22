@@ -10,6 +10,8 @@ import os
 import re
 import yaml
 
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
+
 
 @dataclass(frozen=True)
 class Issue:
@@ -53,21 +55,17 @@ class RecipeSpec:
     engine:str|None=None
     objects:Mapping=None
     functions:Mapping=None
-    input_identities:Mapping=None
 
 
 TRAIN_MODEL_INPUT = MappingProxyType({'scratch': None, 'finetune': 'policy', 'resume': 'checkpoint'})
 DLS_PARAMETERS = MappingProxyType(dict(position_weight=1., orientation_weight=.01, max_iterations=200,
                                        tolerance=1e-3, damping=1e-3, step_size=.3))
-RESULT_INPUTS = frozenset({'policy', 'dataset', 'datasets', 'resume_dataset', 'source_dataset',
-                           'checkpoint', 'artifact', 'append_dataset'})
 
 
 @dataclass(frozen=True)
 class RecipeDocument:
     path:Path
-    raw:bytes
-    sha256:str
+    data:Mapping
     base_dir:Path
     spec:RecipeSpec
 
@@ -88,12 +86,13 @@ class StageSpec:
     allows_output_repo: bool = False
     scene_binding: str | None = None
     native_mode: str | None = None
-    legacy_scene_engine: bool = False
     mode_runners: tuple[tuple[str, str], ...] = ()
     vector_pause: bool = False
     dataset_format: str | None = None
     append_counter: str | None = None
     sdk_calibration: str | None = None
+    interface: str = 'workflow'
+    guide: str = '입력을 설정한 뒤 실행하세요.'
 
     def __post_init__(self):
         # Keep the existing first-missing-field behavior for each key set.
@@ -104,11 +103,11 @@ class StageSpec:
 
     @property
     def checks_scene_engine(self):
-        return self.native_mode == 'physics' or self.legacy_scene_engine
+        return self.native_mode == 'physics' or (self.interface == 'offline' and 'scene' in self.required_inputs)
 
     @property
     def requires_engine(self):
-        return self.native_mode is not None or self.legacy_scene_engine
+        return self.native_mode is not None or self.checks_scene_engine
 
     @property
     def hub_transfer(self):
@@ -124,40 +123,46 @@ STAGE_SPECS = MappingProxyType({
         optional_inputs={'device_profile', 'leader_device_profile', 'calibration_profile',
                          'leader_calibration_profile', 'robot_model', 'source_robot_model'},
         sdk_calibration='session',
+        interface='session', guide='Scene Prepare에서 사진을 저장하세요.',
     ),
     'sdk_calibration': StageSpec(
         'robot.sdk_calibration.run', {'device_profile'}, {'confirm_on_site'}, optional_execution={'timeout_s'},
         optional_inputs={'configuration', 'robot_model'},
+        interface='session', guide='하드웨어 캘리브레이션 화면에서 장치를 확인하세요.',
     ),
     'capture_session': StageSpec(
         'robot.session.run', {'project', 'device_profile', 'calibration_profile', 'camera_config', 'robot_model'},
         {'device_source'}, optional_inputs={'source_robot_model', 'leader_device_profile', 'leader_calibration_profile'},
         optional_execution={'purpose', 'direct_sight', 'record_control'},
         sdk_calibration='session',
+        interface='session', guide='장치를 연결한 뒤 추종을 별도로 시작하세요.',
     ),
     'paired_session': StageSpec(
         'robot.real_sim.run',
         {'project', 'scene', 'engine_config', 'device_profile', 'calibration_profile', 'camera_config', 'robot_model'},
         {'device_source'},
         optional_inputs={'source_robot_model', 'leader_device_profile', 'leader_calibration_profile',
-                         'effective_calibration', 'device_effective_calibration',
-                         'calibration_configuration', 'p2_configuration'},
-        optional_execution={'sync_mode', 'device_effective_enabled'}, native_mode='pose', sdk_calibration='session',
+                         'device_effective_calibration',
+                         'calibration_configuration'},
+        optional_execution={'device_effective_enabled', 'observe_only'}, native_mode='pose', sdk_calibration='session',
+        interface='session', guide='Real / Sim 화면에서 연결하고 Teleop을 별도로 시작하세요.',
     ),
     'teleoperation': StageSpec(
         'robot.teleoperation.run', {'device_profile', 'calibration_profile'}, {'mode'},
         optional_inputs={'leader_device_profile', 'leader_calibration_profile', 'scene', 'camera_config'},
         optional_execution={'max_frames', 'gripper_target_rad', 'max_gripper_delta_raw'},
         modes=('fake_all', 'observe_only', 'gripper_once'), sdk_calibration='motor',
+        interface='session', guide='장치 연결과 별도로 동작을 승인하세요.',
     ),
     'source': StageSpec(
         'engines.{engine}.source.run', {'scene'},
         optional_inputs={'device_profile', 'leader_calibration_profile', 'source_robot_model',
-                         'engine_config', 'resume_dataset', 'source_dataset', 'calibration_configuration', 'p2_configuration'},
+                         'engine_config', 'resume_dataset', 'source_dataset', 'calibration_configuration'},
         optional_execution=_PHYSICS_OPTIONS | {'single_task', 'episodes', 'num_episodes', 'resume',
                                                'episode_time_s', 'reset_time_s', 'device_effective_enabled'},
         function_roles={'signals', 'metrics'}, allows_objects=True, scene_binding='source',
         native_mode='physics', append_counter='episodes', sdk_calibration='motor',
+        interface='session', guide='기록을 재생하거나 Leader 관측으로 시뮬레이션을 실행합니다. 실제 Follower 명령 없음.',
     ),
     'annotation': StageSpec(
         'engines.{engine}.annotation.run', {'dataset'}, {'mode'},
@@ -185,12 +190,13 @@ STAGE_SPECS = MappingProxyType({
     'real_evaluation': StageSpec(
         'robot.live.run', {'policy', 'device_profile'},
         optional_inputs={'scene', 'camera_config', 'calibration_profile', 'capture_session', 'policy_contract',
-                         'calibration_configuration', 'p2_configuration'},
+                         'calibration_configuration'},
         optional_execution={'strategy', 'duration_s', 'episodes', 'timeout_s', 'enable_motion', 'mode', 'task_instruction', 'max_frames',
-                            'max_gripper_delta_raw', 'device_effective_enabled', 'max_joint_delta_rad',
+                            'max_gripper_delta_raw', 'device_effective_enabled', 'max_joint_delta_rad', 'matching_sim_protocol',
                             'max_joint_speed_rad_s', 'inference_timeout_s', 'inference_device'},
         modes=('offline', 'observe_only', 'execute', 'gripper_once', 'fake_all'), mode_runners=_LIVE_MODE_RUNNERS,
         scene_binding='registered', sdk_calibration='motor',
+        interface='workflow', guide='실물 관측과 정책 추론 · 구동은 현장 승인이 필요합니다.',
     ),
     'train': StageSpec(
         'learning.train.train', {'dataset', 'training_config'}, {'mode'},
@@ -205,14 +211,16 @@ STAGE_SPECS = MappingProxyType({
         'data.lerobot.run', {'dataset'}, optional_inputs={'feature_mapping'},
         optional_execution={'task_instruction'}, dataset_format='publication',
         allows_output_repo=True,
+        interface='dedicated', guide='데이터 선별 화면에서 LeRobot으로 내보내세요.',
     ),
     'merge': StageSpec(
         'data.lerobot.run', {'datasets'}, optional_execution={'task_instruction'},
         dataset_format='publication', allows_output_repo=True,
+        interface='dedicated', guide='데이터 혼합 화면에서 병합할 데이터와 비율을 선택하세요.',
     ),
     'hub_upload': StageSpec(
-        'learning.hub.run', {'artifact', 'repo_id'}, {'repo_type', 'parent_commit', 'private', 'confirm_upload'},
-        optional_inputs={'revision'},
+        'learning.hub.run', {'artifact', 'repo_id'}, {'repo_type', 'parent_commit', 'private'},
+        optional_inputs={'revision'}, optional_execution={'initial_upload', 'extra_files'},
     ),
     'hub_download': StageSpec(
         'learning.hub.run', {'repo_id'}, {'repo_type'}, optional_inputs={'revision'},
@@ -222,16 +230,19 @@ STAGE_SPECS = MappingProxyType({
         optional_inputs={'calibration_profile', 'capture_session', 'scene', 'robot_model'},
         optional_execution={'episodes', 'mode', 'max_frames'}, modes=('offline', 'observe_only', 'live_capture'),
         mode_runners=_LIVE_MODE_RUNNERS, sdk_calibration='motor',
+        interface='offline', guide='저장 자료와 장치 구성을 검사합니다. 촬영은 Scene Prepare에서 시작하세요.',
     ),
     'precision_calibration': StageSpec(
         'robot.live.run', {'device_profile'}, {'mode'}, optional_inputs={'calibration_profile'}, modes=('offline',),
         mode_runners=_LIVE_MODE_RUNNERS, sdk_calibration='motor',
+        interface='offline', guide='저장 자료를 검사합니다. 실제 측정은 하드웨어 캘리브레이션 화면을 사용하세요.',
     ),
     'real_sim': StageSpec(
         'robot.live.run', {'scene', 'device_profile'}, {'mode'},
         optional_inputs={'camera_config', 'calibration_profile', 'capture_session', 'engine_config', 'robot_model'},
-        modes=('offline',), function_roles={'signals', 'metrics'}, legacy_scene_engine=True,
+        modes=('offline',), function_roles={'signals', 'metrics'},
         mode_runners=_LIVE_MODE_RUNNERS, sdk_calibration='motor',
+        interface='offline', guide='저장 자료로만 실행합니다. 실시간 연결은 Real / Sim 화면을 사용하세요.',
     ),
 })
 
@@ -270,12 +281,10 @@ def _validate_target_feedback(value, field, path):
         _fail(field, '평가 출처 목록과 재개 이력의 완전성 표시가 필요합니다.', path)
     seen = set()
     for origin in origins:
-        keys = {'dataset_id', 'metadata_sha256'}
-        _mapping(origin, keys, keys, field+'.evaluations', path)
-        name, sha = origin['dataset_id'], origin['metadata_sha256']
-        if (not isinstance(name, str) or not name.strip() or name in seen
-                or not isinstance(sha, str) or not re.fullmatch('[0-9a-f]{64}', sha)):
-            _fail(field+'.evaluations', '평가별 고유 ID와 SHA-256이 필요합니다.', path)
+        _mapping(origin, {'dataset_id'}, {'dataset_id'}, field+'.evaluations', path)
+        name = origin['dataset_id']
+        if not isinstance(name, str) or not name.strip() or name in seen:
+            _fail(field+'.evaluations', '평가별 고유 ID가 필요합니다.', path)
         seen.add(name)
     regions = target_feedback_regions(value)
     if not isinstance(regions, list) or not regions:
@@ -296,16 +305,8 @@ def _validate_target_feedback(value, field, path):
         _fail(field, '구역별 평가 ID와 평가 출처가 일치하지 않습니다.', path)
 
 
-def result_input_paths(data):
-    """Include the existing output only when this Recipe consumes it as an append input."""
-    paths = {k:v for k,v in data['inputs'].items() if k in RESULT_INPUTS}
-    if STAGE_SPECS[data['stage']].append_counter and data['execution'].get('resume'):
-        paths['append_dataset'] = data['output']['directory']
-    return paths
-
-
 def normalize_recipe_options(data, path=None):
-    """Canonicalize a parsed copy only. The original bytes still identify the Recipe."""
+    """Normalize options once, before handing the selected settings to the worker."""
     stage = data.get('stage') if isinstance(data, dict) else None
     spec = STAGE_SPECS.get(stage) if isinstance(stage, str) else None
     if not spec or not isinstance(opts := data.get('execution'), dict) or not isinstance(inputs := data.get('inputs'), dict):
@@ -352,7 +353,7 @@ def normalize_recipe_options(data, path=None):
 
 def _validate(data,path):
     required={'schema_version','stage','inputs','execution','output'}
-    _mapping(data,required|{'engine','objects','functions','input_identities'},required,'recipe',path)
+    _mapping(data,required|{'engine','objects','functions'},required,'recipe',path)
     if type(data['schema_version']) is not int or data['schema_version']!=1:_fail('schema_version','unsupported Schema',path,code='SCHEMA_UNSUPPORTED')
     stage=data['stage']
     if not isinstance(stage,str) or stage not in STAGE_SPECS:_fail('stage','unknown stage',path)
@@ -392,14 +393,12 @@ def _validate(data,path):
             required = set(required) - {'device_profile','calibration_profile','camera_config','robot_model'}
         if stage=='real_evaluation' and 'calibration_configuration' in inputs and 'scene' not in inputs:
             _fail('inputs.scene','직접 선택한 보정본에는 실행 기준 Scene이 필요합니다.',path)
-        if 'p2_configuration' in inputs and 'calibration_configuration' not in inputs:
-            _fail('inputs.p2_configuration','먼저 관절 보정본을 직접 선택하세요.',path)
-        if {'calibration_configuration','p2_configuration'} & inputs.keys():
-            if {'effective_calibration','device_effective_calibration','source_dataset'} & inputs.keys():
-                _fail('inputs','보정 선택과 이전 방식 보정 또는 기록 재생을 함께 사용할 수 없습니다.',path)
-            if 'p2_configuration' in inputs and isinstance(data['execution'],dict) and data['execution'].get('device_effective_enabled') is False:
-                _fail('inputs.p2_configuration','오차 보정 끄기 또는 보정본 선택 중 하나만 지정하세요.',path)
+        if 'calibration_configuration' in inputs and {'device_effective_calibration','source_dataset'} & inputs.keys():
+            _fail('inputs','직접 선택한 보정과 별도 보정 파일 또는 기록 재생을 함께 사용할 수 없습니다.',path)
     _mapping(data['inputs'], input_keys, required, 'inputs', path)
+    if stage=='paired_session' and isinstance(data.get('execution'),dict) and data['execution'].get('observe_only'):
+        if {'leader_device_profile','leader_calibration_profile'} & data['inputs'].keys():
+            _fail('inputs','관측 전용 세션에서 Leader 선택을 해제하세요.',path)
     if stage=='paired_session'and('leader_device_profile'in data['inputs'])!=('leader_calibration_profile'in data['inputs']):_fail('inputs','Leader device and Precision profile must be selected together',path)
     for key,value in data['inputs'].items():
         if key=='scene_revision' and value in ('', None):continue
@@ -409,7 +408,7 @@ def _validate(data,path):
              stage_spec.required_execution, 'execution', path)
     for key,value in data['execution'].items():
         where='execution.'+key
-        if key in ('direct_sight', 'record_control'):
+        if key in ('direct_sight', 'record_control', 'observe_only'):
             if type(value) is not bool:_fail(where,'true or false required',path)
         elif key=='device_source':
             if value not in('hardware','memory'):_fail(where,'explicit hardware or memory required',path)
@@ -423,12 +422,24 @@ def _validate(data,path):
         elif key=='repo_type':
             if value not in ('dataset','model'):_fail(where,'dataset or model required',path)
         elif key=='parent_commit':
-            if not isinstance(value,str) or len(value)!=40 or any(c not in '0123456789abcdef' for c in value):_fail(where,'resolved parent commit required',path)
+            if value is None:
+                if data['execution'].get('initial_upload') is not True:
+                    _fail(where, '빈 저장소의 첫 업로드를 명시적으로 확인하세요.', path)
+            elif data['execution'].get('initial_upload') or not isinstance(value,str) or len(value)!=40 or any(c not in '0123456789abcdef' for c in value):
+                _fail(where,'resolved parent commit required',path)
+        elif key=='matching_sim_protocol':
+            if (not isinstance(value, dict) or set(value) - {'placements', 'success', 'verdict_version'}
+                    or not all(isinstance(value.get(k),dict) and value[k] for k in ('placements', 'success'))
+                    or data['execution'].get('mode') != 'execute' or not data['execution'].get('task_instruction')):
+                _fail(where, '수행 과제와 실물 채점에 대응하는 Sim 배치 및 성공 조건이 필요합니다.', path)
+        elif key=='extra_files':
+            if data['execution'].get('repo_type')!='model' or not isinstance(value,list) or any(not isinstance(name,str) or not name for name in value):
+                _fail(where, '추가 모델 파일의 상대 경로 목록이 필요합니다.', path)
         elif key=='seed':
             if type(value) is not int or not 0<=value<2**32:_fail(where,'uint32 integer required',path)
         elif key=='target_feedback':
             _validate_target_feedback(value, where, path)
-        elif key in ('headless','enable_motion','resume','private','confirm_upload','confirm_on_site','device_effective_enabled'):
+        elif key in ('headless','enable_motion','resume','private','initial_upload','confirm_on_site','device_effective_enabled'):
             if type(value) is not bool:_fail(where,'boolean required',path)
         elif key in ('timeout_s','episode_time_s','reset_time_s'):
             if type(value) not in (int,float) or not math.isfinite(value) or (value<0 if key=='reset_time_s' else value<=0):_fail(where,'finite valid seconds required',path)
@@ -442,8 +453,6 @@ def _validate(data,path):
             if not isinstance(value,str)or not value.strip():_fail(where,'explicit Scene object ID required',path)
         elif key in ('task_instruction','single_task'):
             if not isinstance(value,str) or not value.strip():_fail(where,'explicit language instruction required',path)
-        elif key=='sync_mode':
-            if value not in ('effective_joint','ee_ik'):_fail(where,'effective_joint or ee_ik required',path)
         elif key=='mode':
             if value not in stage_spec.modes:_fail(where,'unsupported stage mode',path)
     if stage == 'real_evaluation':
@@ -476,19 +485,6 @@ def _validate(data,path):
     if stage=='source' and {'device_profile','source_dataset'}<=data['inputs'].keys():_fail('inputs','Leader input and recorded Source input cannot be combined',path)
     _mapping(data['output'],{'directory'}|({'repo_id'} if stage_spec.allows_output_repo else set()),{'directory'},'output',path)
     if any(not isinstance(v,str) or not v.strip() for v in data['output'].values()):_fail('output','nonempty paths/IDs required',path)
-    identities = data.get('input_identities', {})
-    paths = result_input_paths(data)
-    _mapping(identities, paths, set(), 'input_identities', path)
-    for key, identity in identities.items():
-        pins = identity if key == 'datasets' else [identity]
-        field = 'input_identities.' + key
-        if not isinstance(pins, list) or len(pins) != (len(paths[key]) if key == 'datasets' else 1):
-            _fail(field, 'one identity per input required', path)
-        for pin in pins:
-            _mapping(pin, {'generation', 'dataset_id', 'sha256'}, {'sha256'}, field, path)
-            if (not all(isinstance(v, str) and v for v in pin.values())
-                    or not re.fullmatch('[0-9a-f]{64}', pin['sha256'])):
-                _fail(field, 'invalid input identity', path)
     objects=data.get('objects',{})
     if stage_spec.allows_objects:
         if not isinstance(objects,dict):_fail('objects','explicit creation list required',path)
@@ -509,7 +505,7 @@ def _validate(data,path):
         else:_declaration(value,'functions.'+role,path)
     needed = stage_spec.decision_role
     if needed and needed not in functions:_fail('functions.'+needed,'explicit stage decision required',path)
-    return RecipeSpec(1,stage,_freeze(data['inputs']),_freeze(data['execution']),_freeze(data['output']),data.get('engine'),_freeze(objects),_freeze(functions),_freeze(identities))
+    return RecipeSpec(1,stage,_freeze(data['inputs']),_freeze(data['execution']),_freeze(data['output']),data.get('engine'),_freeze(objects),_freeze(functions))
 
 
 def read_recipe(path,*,expected_stage=None):
@@ -521,7 +517,11 @@ def read_recipe(path,*,expected_stage=None):
 
 
 def _parse_recipe(path,raw,expected_stage=None):
-    class Loader(yaml.SafeLoader):pass
+    class Loader(yaml.SafeLoader):
+        def compose_node(self, parent, index):
+            if getattr(self.peek_event(), 'anchor', None) is not None:
+                _fail('yaml', 'anchors/aliases are unsupported', path)
+            return super().compose_node(parent, index)
     def mapping(loader,node):
         result={}
         for key_node,value_node in node.value:
@@ -531,24 +531,36 @@ def _parse_recipe(path,raw,expected_stage=None):
         return result
     Loader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,mapping)
     try:
-        if any(isinstance(t,(yaml.tokens.AliasToken,yaml.tokens.AnchorToken)) for t in yaml.scan(raw)):_fail('yaml','anchors/aliases are unsupported',path)
         data=yaml.load(raw,Loader=Loader)
         normalize_recipe_options(data, path)
-        def check(value,field='recipe'):
-            if isinstance(value,dict):
-                for key,v in value.items():
-                    if isinstance(data,dict) and data.get('stage')=='datagen' and key in ('ik_solver','ik_failure_policy','ik_parameters','ik_identity','ik_configuration','ik_policy_configuration'):_fail(field+'.'+key,'IK is fixed by the system',path)
-                    check(v,field+'.'+key)
-            elif isinstance(value,list):
-                for i,v in enumerate(value):check(v,f'{field}[{i}]')
-            elif value is not None and type(value) not in (str,int,float,bool):_fail(field,'only JSON scalar/list/mapping values allowed',path)
-            elif type(value) is float and not math.isfinite(value):_fail(field,'nonfinite value',path)
-        check(data);spec=_validate(data,path)
-        if expected_stage is not None and spec.stage!=expected_stage:_fail('stage','different UI/CLI stage',path)
-        return RecipeDocument(path,raw,_sha(raw),path.parent,spec)
+        return recipe_document(path, data, expected_stage)
     except yaml.YAMLError as exc:
         mark=getattr(exc,'problem_mark',None)
         raise RecipeError('RECIPE_INVALID','yaml',str(exc),path,mark.line+1 if mark else None) from exc
+
+
+def recipe_document(path, data, expected_stage=None):
+    """Validate the same plain value schema at the YAML and worker JSON boundaries."""
+    def check(value,field='recipe'):
+        if isinstance(value,dict):
+            for key,v in value.items():
+                if not isinstance(key, str):
+                    _fail(field, 'string keys required', path)
+                if isinstance(data,dict) and data.get('stage')=='datagen' and key in ('ik_solver','ik_failure_policy','ik_parameters','ik_identity','ik_configuration','ik_policy_configuration'):
+                    _fail(field+'.'+key,'IK is fixed by the system',path)
+                check(v,field+'.'+key)
+        elif isinstance(value,list):
+            for i,v in enumerate(value):
+                check(v,f'{field}[{i}]')
+        elif value is not None and type(value) not in (str,int,float,bool):
+            _fail(field,'only JSON scalar/list/mapping values allowed',path)
+        elif type(value) is float and not math.isfinite(value):
+            _fail(field,'nonfinite value',path)
+    check(data)
+    spec=_validate(data,path)
+    if expected_stage is not None and spec.stage!=expected_stage:
+        _fail('stage','다른 단계의 Script입니다. 현재 화면의 파일을 선택하세요.',path)
+    return RecipeDocument(path,_freeze(data),path.parent,spec)
 
 
 @dataclass(frozen=True)
@@ -564,7 +576,6 @@ class FunctionBinding:
 
 @dataclass(frozen=True)
 class PreparedRun:
-    recipe_sha256:str
     stage:str
     engine:str|None
     resolved_inputs:Mapping
@@ -572,18 +583,16 @@ class PreparedRun:
     object_order:tuple
     function_bindings:Mapping
     effective_settings:Mapping
-    code_identity:str
     output_path:Path
     pending_checks:tuple
     input_documents:Mapping
     scene:object=None
     tasks:object=None
 
-    @property
-    def sha256(self):return _sha(_bytes(self.summary()))
+    catalogs:Mapping = None
 
     def summary(self):
-        return {k:_plain(getattr(self,k)) for k in ('recipe_sha256','stage','engine','resolved_inputs','scene_identity','object_order','function_bindings','effective_settings','code_identity','output_path','pending_checks')}
+        return {k:_plain(getattr(self,k)) for k in ('stage','engine','resolved_inputs','scene_identity','object_order','function_bindings','effective_settings','output_path','pending_checks')}
 
 
 def output_conflict(path):
@@ -603,55 +612,27 @@ def policy_model_path(path: Path|str) -> Path:
     raise RecipeError('INPUT_INVALID','inputs.policy','Select an official Model folder with config.json, model.safetensors and processors, a Workbench checkpoint root with workbench-checkpoint.json/pretrained_model/, or its pretrained_model/ folder. Training Resume also requires training_state/.')
 
 
-def _artifact(path, *, recursive=True):
-    from .data.io_primitives import file_sha256
-    if not path.exists():_fail('inputs',f'missing {path}',code='INPUT_MISSING')
-    entries={}
-    single = path.is_file()
-    summary = path/'execution.log'
-    paths=[path] if single else sorted(path.rglob('*') if recursive else path.iterdir())
-    for file in paths:
-        # The optional run summary belongs to the local UI, not the payload.
-        if file == summary:
-            continue
-        if file.is_symlink() and not file.is_file():_fail('inputs',f'directory/broken symlink requires explicit resolution: {file}',code='INPUT_INVALID')
-        if file.is_file():entries[file.name if single else file.relative_to(path).as_posix()]=file_sha256(file)
-    return {'path':str(path),'kind':'file' if single else 'directory','identity':_sha(_bytes(entries)),'files':entries}
+def _artifact(path):
+    if not path.exists():
+        _fail('inputs',f'필수 입력 경로 누락 · {path}',code='INPUT_MISSING')
+    if not (path.is_file() or path.is_dir()):
+        _fail('inputs',f'일반 파일 또는 폴더를 선택하세요 · {path}',code='INPUT_INVALID')
+    return {'path':str(path), 'kind':'file' if path.is_file() else 'directory'}
 
 
 def _scene_project_binding(project, revision, *, source):
     path = project.root / 'project.yaml'
     if not revision:
         return {**_artifact(path), 'root': str(project.root), 'name': project.info['name']}
-    from .scene_preparation import scene_registration
-    record = scene_registration(project, revision)
-    binding = {'id': project.info['id'], 'name': project.info['name'], 'registration': record}
-    if source:
-        binding['device_configuration'] = project.info.get('device_configuration')
-    return {'path': str(path), 'kind': 'scene_project_registration', 'identity': _sha(_bytes(binding)),
+    return {'path': str(path), 'kind': 'scene_project_registration',
             'root': str(project.root), 'name': project.info['name'], 'revision': revision, 'source': source}
-
-
-def _official_dataset(path):
-    """Pin small official metadata and file sizes, sharing immutable bulk bytes."""
-    from .data.native import file_sha256,load_catalog
-    try:
-        load_catalog(path)
-    except ValueError as error:
-        if getattr(error, 'code', None) in ('DATA_MISSING', 'DATA_PARTIAL'):
-            raise RecipeError('INPUT_MISSING', 'inputs.dataset', str(error)) from error
-        raise
-    files={p.relative_to(path).as_posix():file_sha256(p) for p in (path/'meta').rglob('*') if p.is_file()}
-    if (path/'workbench.json').is_file():files['workbench.json']=file_sha256(path/'workbench.json')
-    sizes={p.relative_to(path).as_posix():p.stat().st_size for name in ('data','videos') for p in (path/name).rglob('*') if p.is_file()}
-    return {'path':str(path),'kind':'lerobot_dataset','identity':_sha(_bytes({'metadata':files,'sizes':sizes})),'files':files,'bulk_sizes':sizes}
 
 
 def _json_input(path):
     from .data.native import decode_json
     raw=path.read_bytes();data=decode_json(raw)
     if not isinstance(data,dict):_fail('inputs',f'{path} must contain a JSON object')
-    return data,_sha(raw)
+    return data
 
 
 def _bind(tasks,scene,stage,engine,selected,role,decl,*,params_extra=None,request_fields=None):
@@ -735,9 +716,9 @@ def prepare_recipe(doc,*,scene=None,tasks=None,inputs=None):
         if not (Path(root) / 'source/isaaclab').is_dir():
             _fail('engine', f'ISAACLAB_ROOT/source/isaaclab 경로를 확인하세요. 현재 설정 {root}', doc.path)
     from .data.native import load_catalog
-    from .recipe_inputs import resolve_recipe_inputs, result_generation
+    from .recipe_inputs import resolve_recipe_inputs
 
-    spec, scene, dataset, resolved, documents = resolve_recipe_inputs(doc, scene, inputs or {})
+    spec, scene, dataset, resolved, documents, catalogs = resolve_recipe_inputs(doc, scene, inputs or {})
     stage_spec = STAGE_SPECS[spec.stage]
     expected=None
     if dataset is not None and stage_spec.dataset_format == 'replay':
@@ -745,7 +726,7 @@ def prepare_recipe(doc,*,scene=None,tasks=None,inputs=None):
         expected=dataset.execution.get('scene_identity')
         if not expected:_fail('inputs.dataset','recorded Scene identity missing; validated migration required',doc.path,code='SCENE_REVISION_MISSING')
         if scene is None:_fail('inputs.scene','exact recorded Scene package location required',doc.path,code='SCENE_REVISION_MISSING')
-        if _plain(scene.identity)!=_plain(expected):_fail('inputs.scene','recorded Revision/hash mismatch',doc.path,code='SCENE_INTEGRITY_MISMATCH')
+        if _plain(scene.identity)!=_plain(expected):_fail('inputs.scene','recorded Scene/Revision mismatch',doc.path,code='SCENE_INTEGRITY_MISMATCH')
     engine='isaac' if spec.engine=='isaaclab' else spec.engine
     if stage_spec.checks_scene_engine:
         if scene is None:_fail('inputs.scene','Scene package required',doc.path)
@@ -767,26 +748,16 @@ def prepare_recipe(doc,*,scene=None,tasks=None,inputs=None):
     destination=doc.base_dir/spec.output['directory']
     output=destination.resolve()
     if spec.stage=='train':
-        config=documents['training_config']
-        if bool(config.get('resume',False))!=(spec.execution['mode']=='resume'):_fail('inputs.training_config.resume','differs from saved mode',doc.path,code='INPUT_CONFLICT')
         if spec.execution['mode']=='finetune' and 'policy' not in resolved:_fail('inputs.policy','Fine-tuning requires an explicit local Policy',doc.path)
         if spec.execution['mode']=='resume' and 'checkpoint' not in resolved:_fail('inputs.checkpoint','explicit closed local checkpoint required',doc.path,code='RESUME_INCOMPATIBLE')
-        if config.get('output_dir') is not None:
-            declared=config['output_dir']
-            if not isinstance(declared,str) or not Path(declared).is_absolute() or Path(declared).resolve()!=output:_fail('inputs.training_config.output_dir','explicit absolute official output must match Recipe; no silent override',doc.path,code='INPUT_CONFLICT')
-        declared_dataset=config.get('dataset',{})
-        if isinstance(declared_dataset,Mapping) and declared_dataset.get('root') is not None:
-            root=declared_dataset['root']
-            if not isinstance(root,str) or not Path(root).is_absolute() or Path(root).resolve()!=Path(resolved['dataset']['path']):_fail('inputs.training_config.dataset.root','official Dataset root differs from Recipe',doc.path,code='INPUT_CONFLICT')
     appending=stage_spec.append_counter is not None and spec.execution.get('resume',False)
     if appending:
         previous=load_catalog(output)
         if previous.kind!='native' or previous.execution.get('stage')!=spec.stage or previous.execution.get('engine')!=engine:_fail('output.directory','Matching native stage/engine required for append',doc.path,code='RESUME_INCOMPATIBLE')
-        generation = result_generation(doc, 'append_dataset', output)
-        resolved['append_dataset']=_freeze({'kind':'native_dataset','path':str(output),'identity':_plain(previous.identity), **generation})
+        catalogs['append_dataset'] = previous
+        resolved['append_dataset']=_freeze({'kind':'native_dataset','path':str(output),'identity':_plain(previous.identity)})
     elif os.path.lexists(destination):
         _fail('output.directory',output_conflict(destination),doc.path,code='OUTPUT_EXISTS')
-    source_files={}
     for entry in resolved.values():
         rows=entry if isinstance(entry,tuple) else (entry,)
         for row in rows:
@@ -796,30 +767,35 @@ def prepare_recipe(doc,*,scene=None,tasks=None,inputs=None):
                 if appending and p==output and row.get('kind')=='native_dataset':continue
                 if row['kind']=='scene' and output.is_relative_to(p.parent):_fail('output.directory','must not write inside immutable Scene package',doc.path)
                 if output==p or output in p.parents or (p.is_dir() and output.is_relative_to(p)):_fail('output.directory','must be separate from all immutable inputs',doc.path)
-    if tasks is not None:
-        import inspect
-        used={Path(inspect.getsourcefile(tasks.functions[b.name].callable)).resolve()for b in bindings.values()}
-        used.update(Path(inspect.getsourcefile(tasks.validators[b.name])).resolve()for b in bindings.values()if b.name in tasks.validators)
-        used.update(Path(inspect.getsourcefile(tasks.functions[b.name].params_type)).resolve()for b in bindings.values())
-        source_files={name:digest for name,digest in tasks.source_sha256.items()if Path(name).resolve()in used}
     runtime_execution=_plain(spec.execution)
     if stage_spec.dataset_format == 'replay' and dataset is not None and dataset.execution.get('single_task'):
         runtime_execution['single_task']=dataset.execution['single_task']
     if 'env_num' in runtime_execution:runtime_execution['num_envs']=runtime_execution['env_num']
+    notices = []
     if spec.stage in ('source','annotation','datagen'):
         from .data.recording import validate_generation_episodes, validate_source_ranges, validate_source_stream_count
         try:
             if spec.stage == 'source':
                 replay = resolved.get('source_dataset')
-                available = len(load_catalog(replay['path']).episodes) if replay else 1
-                validate_source_stream_count(live=not replay, available=available, requested=runtime_execution.get('num_envs',1))
+                available = len(catalogs['source_dataset'].episodes) if replay else 1
+                requested = runtime_execution.get('num_envs', 1)
+                actual = validate_source_stream_count(live=not replay, available=available, requested=requested)
+                if actual != requested:
+                    runtime_execution['num_envs'] = actual
+                    if 'env_num' in runtime_execution:
+                        runtime_execution['env_num'] = actual
+                    notices.append(f'Source 병렬 환경 {requested}개 요청 → {actual}개 사용')
             elif dataset and spec.stage=='datagen' and dataset.execution.get('stage')=='annotation':
-                validate_generation_episodes(dataset)
+                from dataclasses import replace
+                valid = validate_generation_episodes(dataset, notices=notices)
+                dataset = catalogs['dataset'] = replace(dataset, episodes=tuple(valid))
             elif dataset and spec.stage=='annotation' and dataset.execution.get('stage')=='source':
                 validate_source_ranges(dataset)
         except ValueError as exc:
             _fail('inputs.dataset' if spec.stage!='source' else 'execution.num_envs',str(exc),doc.path)
-    effective={'execution':runtime_execution,'task_modules_sha256':source_files}
+    effective={'execution':runtime_execution}
+    if notices:
+        effective['notices'] = notices
     if stage_spec.native_mode == 'physics':
         from .data.native import task_object_ids
         explicit_targets=any('task_object'in obj for obj in spec.objects.values())
@@ -835,45 +811,5 @@ def prepare_recipe(doc,*,scene=None,tasks=None,inputs=None):
     if spec.stage=='train':pending.append('official_training_validation')
     if 'policy' in spec.inputs:pending.append('official_policy_processor_validation')
     if any(k in spec.inputs for k in ('device_profile','camera_config','calibration_profile')):pending.append('device_calibration_validation')
-    # Source layout is not part of the data format. Pin only task callbacks in use.
-    from .data.native import WORKFLOW_CONTRACT_VERSION
-    code = _sha(_bytes([WORKFLOW_CONTRACT_VERSION, sorted(set(source_files.values()))]))
-    return PreparedRun(doc.sha256,spec.stage,engine,_freeze(resolved),_freeze(_plain(scene.identity)) if scene else None,order,bindings,_freeze(effective),code,output,tuple(pending),_freeze(documents),scene,tasks)
-
-
-def verify_prepared_inputs(prepared):
-    from scene_contract.package import load_scene,SceneIdentity
-    from .data.native import load_catalog,DatasetIdentity
-    for field, value in prepared.resolved_inputs.items():
-        for entry in (value if isinstance(value,tuple) else (value,)):
-            if entry['kind']=='identifier':continue
-            if not Path(entry['path']).exists():
-                _fail('inputs.'+field, f'준비 이후 입력 경로 누락 · {entry["path"]}', code='INPUT_MISSING')
-            try:
-                if field in ('calibration_set','p2_set'):
-                    from scene_contract.calibration_set import read_set
-                    current = read_set(entry['configuration'])
-                    if not current or current['sha256'] != entry['sha256']:
-                        raise ValueError('준비 이후 보정본이 변경되었습니다.')
-                if field in RESULT_INPUTS:
-                    from .results import verify_result_input
-                    generation = verify_result_input(entry['path'])
-                    if generation != entry.get('output_generation'):
-                        raise ValueError('실행 결과 세대가 변경되었습니다. 입력을 다시 선택하세요.')
-                if entry['kind'] == 'scene':
-                    load_scene(Path(entry['path']), expected=SceneIdentity(**entry['identity']),
-                               check_evidence=False, check_payloads=prepared.stage in ('real_evaluation', 'paired_session'))
-                elif entry['kind']=='native_dataset':
-                    load_catalog(entry['path'],expected=DatasetIdentity(**entry['identity']))
-                elif entry['kind']=='lerobot_dataset':
-                    if _official_dataset(Path(entry['path']))['identity']!=entry['identity']:raise ValueError('official metadata or bulk sizes changed')
-                elif entry['kind']=='scene_project_registration':
-                    from real2sim_builder.project import Project
-                    project = Project(entry['root'], read_only=True)
-                    if _scene_project_binding(project, entry['revision'], source=entry['source'])['identity'] != entry['identity']:
-                        raise ValueError('Registered Scene or Project device binding changed')
-                elif _artifact(Path(entry['path']))['identity']!=entry['identity']:raise ValueError('file bytes changed')
-            except (ValueError,OSError,KeyError,TypeError) as exc:
-                raise RecipeError('INPUT_CHANGED', 'inputs.'+field, f'{exc} · {entry["path"]}') from exc
-    for path,digest in prepared.effective_settings['task_modules_sha256'].items():
-        if _sha(Path(path).read_bytes())!=digest:_fail('functions','Task code changed',code='INPUT_CHANGED')
+    return PreparedRun(spec.stage,engine,_freeze(resolved),_freeze(_plain(scene.identity)) if scene else None,
+                       order,bindings,_freeze(effective),output,tuple(pending),_plain(documents),scene,tasks,catalogs)

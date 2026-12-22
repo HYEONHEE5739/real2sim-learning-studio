@@ -1,6 +1,7 @@
 """Bounded control records in the existing Native HDF5 contract, without fake RGB."""
 from concurrent.futures import ThreadPoolExecutor
 from .calibration import JOINTS
+from scene_contract.effective_calibration import mapping_coordinates
 
 
 class Recorder:
@@ -9,7 +10,7 @@ class Recorder:
         self.Episode=native_api()[0];self.pending=None;self.rows=[];self.index=0;self.origin=None
         self.writer=ThreadPoolExecutor(max_workers=1,thread_name_prefix='teleop-native');self.saving=None;self.root=plan.output_path/'teleoperation'
         self.owner=NativeRun(plan.output_path/'teleoperation',dict(stage='teleoperation',engine=plan.effective_settings['execution']['device_source'],seed=0,
-            recording_only=True,joint_order=list(JOINTS),model_sha256=follower.profile['urdf_sha256'],hardware_connected=plan.effective_settings['execution']['device_source']=='hardware',
+            recording_only=True,joint_order=list(JOINTS),coordinates=mapping_coordinates(follower.profile),hardware_connected=plan.effective_settings['execution']['device_source']=='hardware',
             training_ready=False,scope='actual requested/applied targets with next measured feedback; no synchronized control video'))
 
     def append(self,row):

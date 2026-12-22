@@ -3,12 +3,11 @@
 Sources: MuJoCo3.3.7 Python API and pinned Isaac Lab2.3 Mimic calculation subset.
 https://mujoco.readthedocs.io/en/3.3.7/python.html
 """
-from ...attempt_progress import attach_progress, attempt_result_summary
-from ..common import collection_options, generation_execution, load_generation_pool, open_collection, run_generation_attempts
-from pathlib import Path
+from ...attempt_progress import attach_progress
+from ..common import collection_options, generation_execution, generation_result, load_generation_pool, open_collection, run_generation_attempts
 import numpy as np
 from ...generation import mimic
-from ...data.native import load_catalog,file_sha256
+from ...data.native import load_catalog
 from .rendering import camera_rgb, episode_renderer, RendererSlot, render_workers
 from robot_learning_workbench.data.recording import validate_recording,datagen_settings,validate_datagen_annotation
 from ...robot.calibration import JOINTS,execution_urdf
@@ -18,7 +17,8 @@ from ...data.recording import record_metrics
 from ...data.publication import publish_generation
 
 def load_inputs(plan):
-    catalog=load_catalog(plan.resolved_inputs['dataset']['path'])
+    from ..common import input_catalog
+    catalog=input_catalog(plan)
     validate_datagen_annotation('mujoco',catalog)
     validate_recording(catalog.execution.get('recording',{}))
     if 'partition' not in catalog.execution or catalog.execution['partition'] is None:raise ValueError('Explicit Annotation partition identity required')
@@ -30,7 +30,7 @@ def load_inputs(plan):
     obj,target=mimic_objects(plan);conf=mimic.configuration(obj,target,plan.effective_settings['execution']['seed'])
     pool=load_generation_pool(catalog,conf)
     path=execution_urdf(plan.scene)
-    kin=mimic.bind_kinematics(path,model_sha256=file_sha256(path),joint_order=JOINTS)
+    kin=mimic.bind_kinematics(path,joint_order=JOINTS)
     return catalog,pool,cfg,kin
 
 
@@ -79,7 +79,7 @@ def generate_attempt(plan,model,data,b,pool,kin,segment,claim,*,events,commands,
                     import time
                     ik_started=time.perf_counter()
                     try:
-                        result=mimic.solve_dls(kin,goal,before['joint_positions'],previous_command,grip,model_sha256=b.urdf_sha256,joint_order=JOINTS,frame='robot_base',units='m_rad')
+                        result=mimic.solve_dls(kin,goal,before['joint_positions'],previous_command,grip,joint_order=JOINTS,frame='robot_base',units='m_rad')
                     except mimic.IKFailure as error:
                         report.update(category='ik_failure',steps=tick,invalid_ik=error.diagnostics);return None,{},report
                     try:target=command_target(result.command,b)
@@ -130,13 +130,11 @@ def generate_attempt(plan,model,data,b,pool,kin,segment,claim,*,events,commands,
 
 def run(plan,*,events,commands):
     import mujoco
-    from ...recipe import verify_prepared_inputs
     from robot_learning_workbench.engines.mujoco.source import execution_contract, reset_placements
     from .model import build_model
     from .state import restore_episode
-    verify_prepared_inputs(plan);catalog,pool,cfg,kin=load_inputs(plan)
+    catalog,pool,cfg,kin=load_inputs(plan)
     model,b=build_model(plan.scene,cfg);data=mujoco.MjData(model)
-    if catalog.execution.get('model_sha256')!=b.model_sha256:raise ValueError('Annotation model identity differs from generation model')
     from ...tasks.placement import uses_workspace_random
     random_poses=uses_workspace_random(plan)
     opts=collection_options(plan)
@@ -167,9 +165,8 @@ def run_parallel(plan,owner,model,b,pool,catalog,kin,opts,*,events,commands):
     from .state import restore_episode
     from ...tasks.registry import TaskError
     from ...data.native import history
-    from ...run import StageResult
     n=opts['num_envs'];states=[mujoco.MjData(model) for _ in range(n)]
-    kinematics=[mimic.bind_kinematics(execution_urdf(plan.scene),model_sha256=b.urdf_sha256,joint_order=JOINTS) for _ in range(n)]
+    kinematics=[mimic.bind_kinematics(execution_urdf(plan.scene),joint_order=JOINTS) for _ in range(n)]
     polls,send=command_channels(commands,events,n)
     def generate(i,segment,claim,*,renderer_slot):
         started=time.perf_counter();data=states[i];placements=None
@@ -213,6 +210,6 @@ def run_parallel(plan,owner,model,b,pool,catalog,kin,opts,*,events,commands):
                     if error is not None:fatal=fatal or error;send.stop()
         finally:send.stop()
     if fatal is not None:raise fatal
-    return StageResult('cancelled' if cancelled else 'completed',(str(owner.root),),count,attempt_result_summary(owner, {'env_num':n,'execution_mode':'concurrent_mjdata_threads','existing_episodes':opts.get('previous_episodes',0),'added_episodes':count-opts.get('previous_episodes',0),'attempts':attempt,'target_reached':count>=opts['target_successes'],'budget_exhausted':attempt>=opts['max_attempts'],'history':history(owner.root)}))
+    return generation_result(owner, opts, count, attempt, cancelled, env_num=n, execution_mode='concurrent_mjdata_threads')
 
 

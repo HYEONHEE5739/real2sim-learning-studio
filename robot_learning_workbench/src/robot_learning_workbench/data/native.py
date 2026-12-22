@@ -7,7 +7,7 @@ from contextlib import ExitStack, closing, contextmanager, nullcontext
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
-import hashlib
+import errno
 import os
 import re
 import shutil
@@ -16,14 +16,21 @@ import uuid
 import numpy as np
 
 from .io_primitives import (
-    DataError, atomic_json, decode_json, digest, encoded, file_sha256,
-    link_or_copy_verified, plain, read_json, sync_directory as _sync,
+    DataError, atomic_json, decode_json, encoded,
+    plain, read_json, sync_directory as _sync,
 )
 
 
 # Bump when observable collection, replay or continuation semantics change.
 NATIVE_RUN_SCHEMA = 2
 WORKFLOW_CONTRACT_VERSION = 'native-collection/1'
+
+
+def attempt_seed(seed,index):
+    """v8 scheduler attempt identity, independent of success count/worker order."""
+    if type(seed) is not int or seed<0 or type(index) is not int or index<0:
+        raise ValueError('Nonnegative integer base seed and attempt required')
+    return int(np.random.SeedSequence([seed,index]).generate_state(1)[0])
 
 
 def _id(value):
@@ -45,13 +52,12 @@ def native_api():
 
 
 def semantic_identity(execution):
-    return digest({k:v for k,v in execution.items() if k not in ('max_attempts','target_successes','episodes')})
+    return {k:v for k,v in execution.items() if k not in ('max_attempts','target_successes','episodes')}
 
 
 @dataclass(frozen=True)
 class DatasetIdentity:
     dataset_id:str
-    metadata_sha256:str
 
 
 @dataclass(frozen=True)
@@ -78,6 +84,7 @@ class Catalog:
     kind:str='native'
     splits:dict|None=None
     metadata:dict|None=None
+    parent:"Catalog | None"=None
 
 
 def recorded_joint_correction(catalog: Catalog, episode: NativeEpisode) -> dict | None:
@@ -86,9 +93,9 @@ def recorded_joint_correction(catalog: Catalog, episode: NativeEpisode) -> dict 
     if correction is not None:
         return correction
     # Live Sim Source records the active adapter once for the collection.
-    sha = catalog.execution.get('effective_joint_profile_sha256')
-    if sha and catalog.execution.get('engine') != 'real':
-        return dict(enabled=True, source='execution', sha256=sha)
+    correction = catalog.execution.get('execution_basis', {}).get('correction')
+    if correction and catalog.execution.get('engine') != 'real':
+        return dict(enabled=True, source='execution', coefficients=correction)
     return None
 
 
@@ -96,7 +103,7 @@ def open_native(episode):
     _,Handler=native_api();handler=Handler();handler.open(str(episode.file),'r');return handler
 
 
-def load_catalog(path,*,expected=None):
+def load_catalog(path,*,expected=None,segments=None,episode_ids=None):
     root=Path(path).resolve()
     if not root.exists():
         raise DataError('DATA_MISSING', 'dataset', f'데이터 경로 누락 · {root}')
@@ -106,10 +113,10 @@ def load_catalog(path,*,expected=None):
     if (root/'meta/info.json').is_file():
         from .lerobot import lerobot_catalog
         return lerobot_catalog(root,expected=expected)
-    return _load_native_catalog(root, expected=expected)
+    return _load_native_catalog(root, expected=expected, selected=segments, episode_ids=episode_ids)
 
 
-def _check_published_segments(root, record):
+def _check_published_segments(root, record, selected=None):
     """Use the existing run record to distinguish publication from allocation."""
     segments = root / 'segments'
     missing = []
@@ -121,8 +128,11 @@ def _check_published_segments(root, record):
         published = record.get('published_segments', ())
         if not isinstance(published, (list, tuple)) or any(not isinstance(name, str) for name in published):
             raise DataError('DATA_INVALID', 'published_segments', f'게시 목록을 읽을 수 없습니다 · {root}')
-        folders = {folder for folder in segments.iterdir() if folder.is_dir()}
-        folders.update(_path(segments, name) for name in published)
+        if selected:
+            folders = {_path(segments, _id(name)) for name in selected}
+        else:
+            folders = {folder for folder in segments.iterdir() if folder.is_dir()}
+            folders.update(_path(segments, name) for name in published)
         for folder in sorted(folders):
             missing.extend(f'segments/{folder.name}/{name}' for name in ('segment.json.gz', 'data.hdf5')
                            if not (folder / name).is_file())
@@ -130,10 +140,7 @@ def _check_published_segments(root, record):
         raise DataError('DATA_PARTIAL', 'dataset', f"부분 삭제 · {root} · {', '.join(missing)}")
 
 
-def _record_identity(record):
-    # Finalization and explicit recovery must not invalidate an episode or its labels.
-    mutable = ('closed', 'published_segments', 'attempt_ledger_version', 'attempt_ledger', 'pending_ledger')
-    return {key: value for key, value in record.items() if key not in mutable}
+    return sorted(folders)
 
 
 def evaluation_sources(catalog, *, record=None):
@@ -156,10 +163,7 @@ def evaluation_sources(catalog, *, record=None):
             key = _id(value.get('dataset_id'))
         except DataError:
             invalid('잘못된 평가 ID')
-        sha = value.get('metadata_sha256')
-        if not isinstance(sha, str) or not re.fullmatch('[0-9a-f]{64}', sha):
-            invalid('잘못된 평가 SHA-256')
-        return dict(dataset_id=key, metadata_sha256=sha)
+        return dict(dataset_id=key)
 
     current = identity(vars(catalog.identity))
     if record.get('dataset_id') != current['dataset_id']:
@@ -185,27 +189,25 @@ def evaluation_sources(catalog, *, record=None):
     for item in ancestors:
         origin = identity(item)
         key = origin['dataset_id']
-        if key == current['dataset_id'] or (key in sources and sources[key] != origin):
-            invalid('자기 참조 또는 동일 평가 ID의 SHA-256 충돌')
+        if key in sources:
+            invalid('자기 참조 또는 평가 ID 중복')
         sources[key] = origin
     return list(sources.values())
 
 
-def _load_native_catalog(root, *, expected=None, on_segment=None):
+def _load_native_catalog(root, *, expected=None, on_segment=None, selected=None, episode_ids=None):
     if not (root/'run.json').is_file():
         raise DataError('DATA_MISSING', 'dataset', f'실행 메타데이터 누락 · {root / "run.json"}')
     record=read_json(root/'run.json')
     if record.get('kind')!='native_run' or record.get('schema_version')!=NATIVE_RUN_SCHEMA:raise DataError('SCHEMA_UNSUPPORTED','run','새 Native 형식으로 다시 수집하세요.')
-    _check_published_segments(root, record)
+    folders = _check_published_segments(root, record, selected)
     metadata = record.get('metadata')
     if not isinstance(metadata, dict):
         raise DataError('DATA_INVALID', str(root/'run.json'), '수집 메타데이터가 없거나 손상되었습니다.')
     rows=[];metas=[];seen=set()
-    producer = semantic_identity(record['execution'])
-    for folder in sorted((root/'segments').iterdir()):
+    for folder in folders:
         if not folder.is_dir():continue
         meta=read_json(folder/'segment.json.gz')
-        if meta.get('execution_identity') != producer:raise DataError('RESUME_INCOMPATIBLE','execution','segment identity mismatch')
         if meta.get('complete') is not True:raise DataError('DATA_INCOMPLETE',str(folder),'unsealed published segment')
         import h5py
         metas.append(meta)
@@ -224,9 +226,11 @@ def _load_native_catalog(root, *, expected=None, on_segment=None):
                         raise DataError('DATA_INVALID','media.path',f'Expected {relative}')
                     target = _path(folder,relative)
                     media[camera] = {**info,'path':str(target)}
-                for info in media.values():
-                    p=Path(info['path'])
-                    if not p.is_file() or p.stat().st_size!=info['size_bytes']:raise DataError('DATA_PARTIAL' if not p.is_file() else 'DATA_INCOMPLETE', str(p), '부분 삭제 또는 영상 크기 변경')
+                if episode_ids is None or item['episode_id'] in episode_ids:
+                    for info in media.values():
+                        p = Path(info['path'])
+                        if not p.is_file() or p.stat().st_size != info['size_bytes']:
+                            raise DataError('DATA_PARTIAL' if not p.is_file() else 'DATA_INCOMPLETE', str(p), '부분 삭제 또는 영상 크기 변경')
                 rows.append(NativeEpisode(item['episode_id'],folder/'data.hdf5',key,count,item['metadata'],media,root))
         if on_segment is not None:
             on_segment(folder.name, meta)
@@ -236,13 +240,9 @@ def _load_native_catalog(root, *, expected=None, on_segment=None):
             intents, attempts = db.execute('SELECT (SELECT count(*) FROM intents), (SELECT count(*) FROM attempts)').fetchone()
         if intents < len(metas) or attempts < sum(len(meta['attempts']) for meta in metas):
             raise DataError('DATA_PARTIAL', str(root/'collection.sqlite3'), '게시된 결과의 원장 기록이 없습니다.')
-    identity=DatasetIdentity(record['dataset_id'],digest({'run':_record_identity(record),'segments':metas}))
+    identity=DatasetIdentity(_id(record['dataset_id']))
     if expected is not None and identity!=expected:raise DataError('INPUT_CHANGED',str(root),'Native metadata identity changed')
     return Catalog(root,identity,tuple(rows),record['execution'],metadata=metadata)
-
-
-def mimic_episodes(catalog):
-    return tuple(sorted(catalog.episodes,key=lambda e:e.metadata['pool_key']))
 
 
 @contextmanager
@@ -266,10 +266,15 @@ def read_array(episode,name,*,frames=True,group=None):
 
 def share_file(source,target,*,independent=False):
     source=Path(source).resolve();target=Path(target);target.parent.mkdir(parents=True,exist_ok=True)
-    if independent:shutil.copyfile(source,target)
-    else:
-        try:os.link(source,target)
-        except OSError as exc:raise DataError('SHARING_UNAVAILABLE',str(source),'same-filesystem hardlink required; request independent copy explicitly') from exc
+    if not independent:
+        try:
+            os.link(source, target)
+            return
+        except OSError as exc:
+            if exc.errno != errno.EXDEV:
+                raise
+    with source.open('rb') as src, target.open('xb') as dst:
+        shutil.copyfileobj(src, dst)
 
 
 def _media_header(source, camera, count):
@@ -301,10 +306,6 @@ class _PublicationIndex:
 
     def __init__(self, record):
         self.dataset_id = record['dataset_id']
-        prefix = b'{"run":' + encoded(_record_identity(record)) + b',"segments":['
-        self.pending = {}
-        self.hasher = hashlib.sha256(prefix)
-        self.last = None
         self.episodes = {}
         self.attempts = set()
         self.outcomes = Counter()
@@ -320,31 +321,13 @@ class _PublicationIndex:
             self.categories[category] += 1
 
     def add(self, name, metadata):
-        self.pending[name] = encoded(metadata)
         self.episodes.update((row['episode_id'], name) for row in metadata['episodes'].values())
         for row in metadata['attempts']:
             self.record_attempt(row)
 
-    def seal_before(self, earliest_open):
-        # Vector workers finish out of allocation order. Keep only the tail
-        # that could still change order as lower-ordinal segments finish.
-        for name in sorted(self.pending):
-            if earliest_open is not None and name >= earliest_open:
-                break
-            if self.last is not None:
-                self.hasher.update(b',')
-            self.hasher.update(self.pending.pop(name))
-            self.last = name
-
     @property
     def identity(self):
-        hasher = self.hasher.copy()
-        for i, name in enumerate(sorted(self.pending)):
-            if i or self.last is not None:
-                hasher.update(b',')
-            hasher.update(self.pending[name])
-        hasher.update(b']}')
-        return DatasetIdentity(self.dataset_id, hasher.hexdigest())
+        return DatasetIdentity(self.dataset_id)
 
 
 @contextmanager
@@ -376,29 +359,30 @@ def _intent_ordinal(claim):
     return int(Path(claim['target']).name.split('-')[0])
 
 
-def _ledger_seal(db, *, prefix=None):
-    """Hash canonical claim records in key order, independent of SQLite page layout."""
-    fingerprint = hashlib.sha256()
-    # Intent IDs sort lexically, but only the segment ordinal is monotonic across runs.
+def _ledger_summary(db, *, prefix=None):
+    """Detect missing or rolled back attempts, including interrupted collections."""
+    interrupted = []
     last_ordinal = -1
     for key, raw in db.execute('SELECT intent_id, record FROM intents ORDER BY intent_id'):
         claim = decode_json(raw)
         ordinal = _intent_ordinal(claim)
         if prefix is not None and ordinal > prefix['last_ordinal']:
             continue
-        fingerprint.update(encoded((key, claim)))
+        if claim.get('state') == 'interrupted_unknown':
+            interrupted.append(key)
         last_ordinal = max(last_ordinal, ordinal)
     count = last = 0
     for number, raw in db.execute('SELECT attempt, record FROM attempts ORDER BY attempt'):
         if prefix is not None and number > prefix['last_attempt']:
             break
-        fingerprint.update(encoded((number, decode_json(raw))))
+        if decode_json(raw).get('state') == 'interrupted_unknown':
+            interrupted.append(number)
         last = number
         count += 1
-    return {'count': count, 'last_attempt': last, 'last_ordinal': last_ordinal, 'sha256': fingerprint.hexdigest()}
+    return {'count': count, 'last_attempt': last, 'last_ordinal': last_ordinal, 'interrupted': interrupted}
 
 
-def _requires_ledger_seal(record):
+def _requires_ledger_summary(record):
     from .curation import EVALUATION_STAGES
     return record is not None and record['execution']['stage'] in EVALUATION_STAGES and (
         record.get('closed') or 'attempt_ledger' in record or 'pending_ledger' in record)
@@ -416,7 +400,7 @@ def _verify_ledger(record, db, *, recovering=False):
         prefix = expected[0]
         if not isinstance(prefix, dict) or any(type(prefix.get(k)) is not int for k in ('last_ordinal', 'last_attempt')):
             raise DataError('NATIVE_STATE_UNKNOWN', 'collection.sqlite3', '이전 평가 원장의 검증 범위가 잘못되었습니다')
-    if record.get('attempt_ledger_version') != 1 or _ledger_seal(db, prefix=prefix) not in expected:
+    if record.get('attempt_ledger_version') != 1 or _ledger_summary(db, prefix=prefix) not in expected:
         raise DataError('NATIVE_STATE_UNKNOWN', 'collection.sqlite3', '종료 시 기록한 평가 시도 원장과 일치하지 않습니다')
 
 
@@ -450,7 +434,7 @@ class NativeRun:
                 pass
             self.metadata = plain(metadata or {})
             self.record = {'kind': 'native_run', 'schema_version': NATIVE_RUN_SCHEMA, 'dataset_id': uuid.uuid4().hex,
-                           'execution': self.execution, 'closed': False, 'metadata': self.metadata}
+                           'summary': {'episodes': 0, 'frames': 0}, 'execution': self.execution, 'closed': False, 'metadata': self.metadata}
             if execution['stage'] in EVALUATION_STAGES:
                 self.record['attempt_ledger_version'] = 1
             if parent is not None:
@@ -461,7 +445,7 @@ class NativeRun:
         except BaseException:
             self._lock.close()
             raise
-        self._pending=[];self._ordinal=0;self._episode_ordinal=0;self._episode_ids=set();self._closed=False
+        self._pending=[];self._ordinal=0;self._episode_ids=set();self._closed=False
 
     def publication_index(self):
         if self._publications is None:
@@ -470,8 +454,6 @@ class NativeRun:
             for row in _interrupted_attempts(self.root):
                 index.record_attempt(row)
             self._publications = index
-        first_open = min((Path(segment.claim['target']).name for segment in self._pending), default=None)
-        self._publications.seal_before(first_open)
         return self._publications
 
     def _append_existing(self,metadata):
@@ -488,15 +470,16 @@ class NativeRun:
             self.metadata=catalog.metadata;self.record=read_json(self.root/'run.json')
             self.record['published_segments'] = sorted(
                 folder.name for folder in (self.root/'segments').iterdir() if folder.is_dir())
+            self.record['summary'] = dict(episodes=len(catalog.episodes), frames=sum(ep.num_frames for ep in catalog.episodes))
             self.record['execution']=self.execution;self.record['closed']=False
             if self.execution['stage'] == 'simulation_evaluation':
                 self.record['attempt_ledger_version'] = 1
                 if 'attempt_ledger' not in self.record:
                     with _ledger(self.root) as db:
-                        self.record['attempt_ledger'] = _ledger_seal(db)
+                        self.record['attempt_ledger'] = _ledger_summary(db)
             atomic_json(self.root/'run.json',self.record)
             self._pending=[];self._closed=False
-            self._ordinal=_next_segment_ordinal(self.root);self._episode_ordinal=len(catalog.episodes);self._episode_ids={ep.episode_id for ep in catalog.episodes}
+            self._ordinal=_next_segment_ordinal(self.root);self._episode_ids={ep.episode_id for ep in catalog.episodes}
         except BaseException:self._lock.close();raise
 
     def _check_writer(self):
@@ -521,7 +504,7 @@ class NativeRun:
                 base = self.execution.get('seed')
                 if type(base) is not int or base < 0:
                     raise DataError('DATA_INVALID','seed','explicit seed required')
-                claim['seed'] = (int(np.random.SeedSequence([base,number]).generate_state(1)[0])
+                claim['seed'] = (attempt_seed(base, number)
                                  if self.execution['stage']=='datagen' else (base+number-1)%2**32)
             db.execute('INSERT INTO attempts VALUES (?, ?)', (number, encoded(claim)))
         return claim
@@ -530,15 +513,15 @@ class NativeRun:
         self._check_writer()
         if self._closed:raise DataError('DATA_INVALID','run','closed owner')
         _id(intent_id)
-        request_hash = digest(request or {})
+        request = plain(request or {})
         with _ledger(self.root, mode='rw') as db:
             claim = _ledger_record(db.execute('SELECT record FROM intents WHERE intent_id=?', (intent_id,)))
             if claim is None:
                 target = f'segments/{self._ordinal:08d}-{intent_id}'
-                claim = {'intent_id':intent_id, 'request_sha256':request_hash, 'target':target, 'state':'claimed'}
+                claim = {'intent_id':intent_id, 'request':request, 'target':target, 'state':'claimed'}
                 db.execute('INSERT INTO intents VALUES (?, ?)', (intent_id, encoded(claim)))
                 self._ordinal += 1
-            elif claim['request_sha256'] != request_hash:
+            elif claim['request'] != request:
                 raise DataError('REQUEST_CONFLICT',intent_id,'same intent with different payload')
             else:
                 target = _path(self.root,claim['target'])
@@ -558,9 +541,9 @@ class NativeRun:
             if 'attempt_ledger_version' in self.record:
                 with _ledger(self.root) as db:
                     db.execute('BEGIN')
-                    if _requires_ledger_seal(self.record):
+                    if _requires_ledger_summary(self.record):
                         _verify_ledger(self.record, db)
-                    self.record['attempt_ledger'] = _ledger_seal(db)
+                    self.record['attempt_ledger'] = _ledger_summary(db)
                 self._check_writer()
             self.record['closed']=True;atomic_json(self.root/'run.json',self.record)
             staging = self.root / '.staging'
@@ -611,7 +594,7 @@ class NativeSegment:
                     elif field.split('/')[0] in ('actions','joint_targets','obs','states','collection','ik') and (not hasattr(value,'shape') or not value.shape or value.shape[0]!=count):
                         raise DataError('DATA_INVALID',field,'known time-series count mismatch')
             lengths(episode.data)
-            ep_metadata={'pool_key':f'demo_{self.owner._episode_ordinal}','official_success':episode.success,**plain(metadata or {})}
+            ep_metadata={**plain(metadata or {}),'origin_dataset_id':self.owner.record['dataset_id'],'official_success':episode.success}
             sources = {}
             for camera, item in (media or {}).items():
                 _id(camera)
@@ -624,7 +607,6 @@ class NativeSegment:
                 stored[camera] = {**header, 'path': target.relative_to(self.folder).as_posix(),
                                   'size_bytes': target.stat().st_size}
             self.handler.write_episode(episode)  # Installed official gzip/Tensor implementation.
-            self.owner._episode_ordinal+=1
             self.owner._episode_ids.add(episode_id)
             self.rows[key]={'episode_id':episode_id,'num_frames':count,'metadata':ep_metadata,'media':stored}
             return key  # Pending, never a completion acknowledgement.
@@ -647,7 +629,7 @@ class NativeSegment:
                 for key,row in self.rows.items():
                     if int(f['data/'+key].attrs['num_samples'])!=row['num_frames']:raise DataError('DATA_INCOMPLETE',key,'known count mismatch')
             with (self.folder/'data.hdf5').open('rb') as f:os.fsync(f.fileno())
-            metadata={'complete':True,'execution_identity':semantic_identity(self.owner.execution),'intent':self.claim,'episodes':self.rows,'episode_order':list(self.rows),'attempts':self.attempts}
+            metadata={'complete':True,'intent':self.claim,'episodes':self.rows,'episode_order':list(self.rows),'attempts':self.attempts}
             atomic_json(self.folder/'segment.json.gz',metadata,exclusive=True)
             for key, row in self.rows.items():
                 for info in row['media'].values():
@@ -660,6 +642,9 @@ class NativeSegment:
             _move(self.folder, target)
             self.owner._check_writer()
             self.owner.record.setdefault('published_segments', []).append(target.name)
+            summary = self.owner.record['summary']
+            summary['episodes'] += len(self.rows)
+            summary['frames'] += sum(row['num_frames'] for row in self.rows.values())
             atomic_json(self.owner.root / 'run.json', self.owner.record)
             _sync(target.parent)
             self.published=True
@@ -738,19 +723,27 @@ def _history(root, record, *, require_final=False, recovering=False):
     if require_final and record.get('closed') is not True:
         raise DataError('RUN_ACTIVE', str(root), '평가 기록이 아직 종료되지 않았습니다')
     _check_published_segments(root, record)
-    for path in sorted((root/'segments').glob('*/segment.json.gz')):rows.extend(read_json(path)['attempts'])
+    intents = {}
+    for path in sorted((root/'segments').glob('*/segment.json.gz')):
+        segment = read_json(path)
+        rows.extend(segment['attempts'])
+        if require_final:
+            intent = segment['intent']
+            intents[intent['intent_id']] = intent
     published = {row['attempt']:row['intent_id'] for row in rows}
-    rows.extend(_interrupted_attempts(root, published=published, record=record, final=require_final, recovering=recovering))
+    rows.extend(_interrupted_attempts(root, published=published, intents=intents, record=record, final=require_final, recovering=recovering))
     numbers=[row['attempt'] for row in rows]
     if len(set(numbers))!=len(numbers):raise DataError('DATA_INVALID','attempts','duplicate attempt history')
     return sorted(rows,key=lambda row:row['attempt'])
 
 
-def _interrupted_attempts(root, *, published=None, record=None, final=False, recovering=False):
+def _interrupted_attempts(root, *, published=None, intents=None, record=None, final=False, recovering=False):
     """Always reconcile published attempts. Allow extra pending claims while collecting."""
     def interrupted(claims, attempts):
         if final:
             for claim in claims:
+                if claim['state'] == 'claimed' and intents.pop(claim['intent_id'], None) != claim:
+                    raise DataError('NATIVE_STATE_UNKNOWN', str(root), '시도 원장과 게시된 수집 요청이 다릅니다')
                 if claim['state'] == 'claimed' and not _path(root, claim['target']).is_dir():
                     raise DataError('NATIVE_STATE_UNKNOWN', str(root), '미확정 평가 기록이 있습니다')
         for row in attempts:
@@ -759,13 +752,13 @@ def _interrupted_attempts(root, *, published=None, record=None, final=False, rec
             elif published is not None and (final or row['attempt'] in published):
                 if published.pop(row['attempt'], None) != row['intent_id']:
                     raise DataError('NATIVE_STATE_UNKNOWN', str(root), '시도와 게시 결과가 일치하지 않습니다')
-        if published:
+        if published or intents:
             raise DataError('DATA_PARTIAL', str(root), '게시된 시도의 원장 기록이 없습니다')
 
     if not (root / 'collection.sqlite3').is_file():
         raise DataError('DATA_PARTIAL', str(root), '시도 원장 collection.sqlite3 누락')
     with _ledger(root) as db:
-        if _requires_ledger_seal(record):
+        if _requires_ledger_summary(record):
             db.execute('BEGIN')
             _verify_ledger(record, db, recovering=recovering)
         claims = (decode_json(raw) for (raw,) in db.execute('SELECT record FROM intents')) if final else ()
@@ -787,9 +780,9 @@ def _unresolved_claims(root, *, acknowledge=False):
             finalize = (record['execution']['stage'] in EVALUATION_STAGES
                         and (bool(intents or attempts) or not record.get('closed')))
             if finalize:
-                if _requires_ledger_seal(record):
+                if _requires_ledger_summary(record):
                     _verify_ledger(record, db, recovering=True)
-                record.update(closed=False, attempt_ledger_version=1, attempt_ledger=_ledger_seal(db))
+                record.update(closed=False, attempt_ledger_version=1, attempt_ledger=_ledger_summary(db))
             db.executemany('UPDATE intents SET record=? WHERE intent_id=?',
                            [(encoded({**r,'state':'interrupted_unknown'}),r['intent_id']) for r in intents])
             db.executemany('UPDATE attempts SET record=? WHERE attempt=?',
@@ -797,7 +790,7 @@ def _unresolved_claims(root, *, acknowledge=False):
             if finalize:
                 # Publish both possible transaction states before SQLite commits.
                 # Only an explicit recovery may finish an interrupted publication.
-                record['pending_ledger'] = _ledger_seal(db)
+                record['pending_ledger'] = _ledger_summary(db)
                 atomic_json(root/'run.json', record)
     if finalize:
         record.update(closed=True, attempt_ledger=record.pop('pending_ledger'))
@@ -818,7 +811,7 @@ def recover(root,*,acknowledge_interrupted=False):
 
 def _validate_continuation(catalog,execution):
     old=catalog.execution
-    required={'scene_identity','calibration','task_code','engine','recording','model_sha256','active_objects','partition','rng_policy'}
+    required={'scene_identity','execution_basis','engine','recording','robot_model','model_config','active_objects','partition','rng_policy'}
     if old.get('stage')in('datagen','simulation_evaluation'):required.add('seed')
     if old.get('stage')=='simulation_evaluation':required.update(('policy_identity','evaluation_contract'))
     if old.get('stage')=='datagen':required.update(('annotated_input','source_pool_order'))
@@ -827,8 +820,8 @@ def _validate_continuation(catalog,execution):
     if old['stage']=='datagen':
         ik=old['ik']
         if ik.get('solver')!='pinocchio_dls' or ik.get('policy')!='best_effort':raise DataError('RESUME_INCOMPATIBLE','ik','only fixed Pinocchio DLS + Best Effort continuation is supported')
-        fields={'solver','policy','code_sha256','model_sha256','frame','joint_order','parameters','safety','seed_reference'}
-        if not fields<=ik.keys() or any(ik[k] is None for k in fields):raise DataError('RESUME_INCOMPATIBLE','ik','complete explicit solver/code/model/frame/parameters/safety/seed binding required')
+        fields={'solver','policy','frame','joint_order','parameters','safety','seed_reference'}
+        if not fields<=ik.keys() or any(ik[k] is None for k in fields):raise DataError('RESUME_INCOMPATIBLE','ik','complete explicit solver/frame/parameters/safety/seed binding required')
     if old['stage'] not in ('source','datagen','simulation_evaluation') or semantic_identity(old)!=semantic_identity(execution):raise DataError('RESUME_INCOMPATIBLE','execution','Changed collection contract fields: '+', '.join(k for k in set(old)|set(execution)if k not in('max_attempts','target_successes','episodes')and old.get(k)!=execution.get(k)))
     attempts=history(catalog.root)
     success_ids=[row.get('episode_id') for row in attempts if row['status']=='success' or (old['stage']=='simulation_evaluation' and row['status']=='failure' and row.get('episode_id') is not None)]
@@ -858,9 +851,9 @@ def resume_to(previous,output,execution,*,independent=False):
             if execution['stage'] == 'simulation_evaluation':
                 with _ledger(previous) as db:
                     db.execute('BEGIN')
-                    if _requires_ledger_seal(prior_record):
+                    if _requires_ledger_summary(prior_record):
                         _verify_ledger(prior_record, db)
-                    run.record['attempt_ledger'] = _ledger_seal(db)
+                    run.record['attempt_ledger'] = _ledger_summary(db)
                 atomic_json(run.root/'run.json',run.record)
             for folder in (previous/'segments').iterdir():
                 if not folder.is_dir():continue
@@ -871,8 +864,8 @@ def resume_to(previous,output,execution,*,independent=False):
             with _ledger(previous) as source, closing(sqlite3.connect(run.root / 'collection.sqlite3')) as target_db:
                 source.backup(target_db)
             run._ordinal = _next_segment_ordinal(run.root)
-            run._episode_ordinal=len(catalog.episodes)
             run._episode_ids={ep.episode_id for ep in catalog.episodes}
+            run.record['summary'] = dict(episodes=len(catalog.episodes), frames=sum(ep.num_frames for ep in catalog.episodes))
             run.record['published_segments'] = sorted(folder.name for folder in (run.root/'segments').iterdir() if folder.is_dir())
             atomic_json(run.root/'run.json',run.record)
             return run

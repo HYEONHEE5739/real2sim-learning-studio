@@ -14,8 +14,8 @@ from robot_learning_workbench.tasks.registry import (
     TaskError,
     validate_params,
 )
-from test_native_dataset import episode, execution
-from test_recipe_preparation import (
+from checkpoint_fixture import episode, execution
+from authoring_fixture import (
     annotation_doc,
     recipe_preparation_registry as registry,
     scene as task_objects_scene,
@@ -39,7 +39,6 @@ def test_shared_annotation_retains_manual_boundary_schema(acceptance, marks, man
     import torch
 
     from robot_learning_workbench.engines.common import finish_annotation
-    from test_native_dataset import episode
 
     native = episode(4)
     native.success = False
@@ -103,9 +102,12 @@ def test_annotation_uses_recorded_instances_even_with_an_engine_template(tmp_pat
 
 def test_module_list_is_data_only_and_preserves_order(tmp_path):
     path=tmp_path/"task_modules.yaml"
-    path.write_text("# Explicit order\nmodules:\n  - not_imported_task_b\n  - not_imported_task_a\n")
-    assert read_module_names(path)==("not_imported_task_b","not_imported_task_a")
-    assert "not_imported_task_b" not in sys.modules
+    path.write_text("# Explicit order\nmodules:\n  - robot_learning_workbench.tasks.pick_place\n  - robot_learning_workbench.tasks.placement\n")
+    assert read_module_names(path)==("robot_learning_workbench.tasks.pick_place","robot_learning_workbench.tasks.placement")
+    path.write_text("modules: [unlisted_task]\n")
+    with pytest.raises(TaskError):
+        read_module_names(path)
+    assert 'unlisted_task' not in sys.modules
 
 def test_empty_explicit_list_is_valid(tmp_path):
     path=tmp_path/"task_modules.yaml";path.write_text("modules: []\n")
@@ -120,6 +122,19 @@ def test_invalid_module_lists_are_rejected_without_import(tmp_path,text):
     assert raised.value.code=="TASK_MODULES_INVALID"
     assert raised.value.effect=="not_started"
     assert raised.value.issues[0].field
+
+def test_untrusted_builtin_location_is_rejected_before_import(monkeypatch, tmp_path):
+    name = 'robot_learning_workbench.tasks.pick_place'
+    original = importlib.import_module
+    def guarded_import(module):
+        if module == name:
+            pytest.fail('module executed before location check')
+        return original(module)
+    monkeypatch.setattr(importlib.util, 'find_spec', lambda _:SimpleNamespace(origin=str(tmp_path/'pick_place.py')))
+    monkeypatch.setattr(importlib, 'import_module', guarded_import)
+    with pytest.raises(TaskError, match='위치'):
+        load_registry((name,))
+
 
 def test_module_list_read_errors_are_structured(tmp_path):
     with pytest.raises(TaskError):read_module_names(tmp_path/"missing.yaml")
@@ -154,11 +169,12 @@ def task_module(tmp_path, monkeypatch):
 def test_explicit_registration_keeps_plain_callable_without_running_it(task_module,tmp_path):
     name=task_module()
     path=tmp_path/"task_modules.yaml";path.write_text(f"modules: [{name}]\n")
-    registry=load_registry(read_module_names(path))
+    with pytest.raises(TaskError):
+        read_module_names(path)
+    registry=load_registry((name,))
     spec=resolve(registry,"test.check",kind="predicate",stage="annotation",engine="mujoco")
     assert spec.callable is sys.modules[name].check
     assert registry.modules==(name,)
-    assert registry.source_sha256
     assert resolve(registry,"test.tracker",kind="tracker",stage="annotation",engine=None).callable is sys.modules[name].create
     with pytest.raises(TypeError):registry.functions["extra"]=spec
     with pytest.raises(AttributeError):spec.engines.add("isaac")
@@ -247,7 +263,7 @@ FUNCTIONS={"test.refs": FunctionSpec(kind="predicate", stages={"annotation"}, en
 
 @pytest.fixture
 def scene(tmp_path):
-    import hashlib,json
+    import json
     from scene_contract.package import load_scene
     root=tmp_path/"scene";root.mkdir()
     identity=[[1,0,0,0],[0,1,0,0],[0,0,1,0],[0,0,0,1]]
@@ -257,7 +273,7 @@ def scene(tmp_path):
         "robot":{},"cameras":{},"supports":{"table":{"frame_id":"world"}},"engines":{},"validation":{},"calibration":"calibration.json","manifest":"manifest.json"}
     (root/"scene.json").write_text(json.dumps(data))
     (root/"calibration.json").write_text(json.dumps({"schema_version":1,"records":{},"evidence":{}}))
-    entries=[{"path":p.name,"size_bytes":p.stat().st_size,"sha256":hashlib.sha256(p.read_bytes()).hexdigest()} for p in (root/"scene.json",root/"calibration.json")]
+    entries=[{"path":p.name} for p in (root/"scene.json",root/"calibration.json")]
     (root/"manifest.json").write_text(json.dumps({"schema_version":1,"files":entries}))
     return load_scene(root/"scene.json")
 
@@ -426,11 +442,11 @@ def test_explicit_module_params_then_direct_plain_function_call(task_module):
     assert spec.callable({"value":0.09},params=params) is True
     assert spec.callable({"value":0.11},params=params) is False
 
-def test_empty_declaration_module_still_has_source_identity(task_module):
+def test_empty_declaration_module_does_not_invent_functions(task_module):
     name=task_module('FUNCTIONS = {}\n')
     registry=load_registry((name,))
     assert not registry.functions
-    assert str(__import__('pathlib').Path(sys.modules[name].__file__).resolve()) in registry.source_sha256
+    assert not registry.functions
 
 def test_changed_task_module_is_not_revalidated_from_old_import_cache(task_module):
     name = task_module()

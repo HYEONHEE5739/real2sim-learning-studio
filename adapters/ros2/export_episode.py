@@ -1,4 +1,4 @@
-"""Export one sealed Native episode using the Workbench Python interpreter."""
+"""Export one Native episode using the Workbench Python interpreter."""
 import argparse
 from dataclasses import asdict
 from hashlib import sha256
@@ -16,7 +16,8 @@ else:
     from contract import CAMERAS, JOINTS, SCHEMA, new_output, recorded_times, transform_digest
 from real2sim_builder.calibration.geometry import compile_link_transforms
 from real2sim_builder.cameras import package_rectification
-from robot_learning_workbench.data.native import file_sha256, recorded_joint_correction
+from robot_learning_workbench.data.control_contract import kinematic_model
+from robot_learning_workbench.data.native import recorded_joint_correction
 from robot_learning_workbench.data.review import EpisodeReview
 from robot_learning_workbench.robot.calibration import execution_urdf, package_asset
 from scene_contract.package import SceneIdentity, load_scene
@@ -103,8 +104,8 @@ def _export(review, package, folder, limit):
     if tuple(package.scene['robot']['joint_order']) != JOINTS:
         raise ValueError('Scene joint order differs from the bridge contract')
     urdf = execution_urdf(package)
-    if file_sha256(urdf) != execution.get('urdf_sha256'):
-        raise ValueError('Recorded execution URDF and Scene Package differ')
+    if kinematic_model(urdf) != execution.get('robot_model'):
+        raise ValueError('Recorded joints and Scene kinematics differ')
     description, base, edges = robot_description(urdf, package)
     description_raw = description.encode('utf-8')
     (folder/'robot.urdf').write_bytes(description_raw)
@@ -173,15 +174,6 @@ def _export(review, package, folder, limit):
                           dynamic_tf_sha256=transform_digest(transforms))
             stream.write(json.dumps({'index': index, 'tf': transforms}, allow_nan=False)+'\n')
 
-    profile = next((file for file in package.files if file.path == 'real_sim_calibration.json'), None)
-    profile_meta = None
-    if correction is not None and correction.get('enabled') is True:
-        profile_meta = {'name': correction.get('profile_name'), 'sha256': correction.get('sha256')}
-    elif correction is None and profile is not None and not real:
-        # Historical Sim packages only identify the available profile. Leave
-        # joint_correction unknown, even when this legacy reference is present.
-        record = json.loads(package_asset(package, profile.path).read_text())
-        profile_meta = {'name': record.get('profile_name'), 'sha256': profile.sha256}
     header = dict(schema=SCHEMA, joint_units='rad', joint_order=JOINTS, joint_space=joint_space,
                   joint_source=joint_field, cameras=cameras, static_tf=static,
                   robot_description_sha256=sha256(description_raw).hexdigest(),
@@ -189,7 +181,6 @@ def _export(review, package, folder, limit):
                   dynamic_edges=[[edge['parent'], edge['child']] for edge in transforms], rows=stamps,
                   source={'dataset': asdict(review.catalog.identity), 'scene': asdict(package.identity),
                           'episode': review.episode.selection_id or review.episode.episode_id,
-                          'urdf_sha256': execution['urdf_sha256'], 'calibration_profile': profile_meta,
                           'joint_correction': correction},
                   clock={'ros_epoch': 'episode_relative_rebased', 'source': 'host_monotonic_relative' if real else
                          'recorded_simulation_control_time',

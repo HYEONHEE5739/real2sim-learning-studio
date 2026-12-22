@@ -83,29 +83,17 @@ evaluate.query_operation='scenes'
 evaluate.received(dict(ok=True,result=dict(scenes=[],calibration_options=options)))
 for panel in (source,evaluate):
     calibration = panel.calibration_choices['calibration_configuration']
-    p2 = panel.calibration_choices['p2_configuration']
-    assert calibration.count()==3 and p2.count()==2 and not p2.isEnabled()
-    calibration.setCurrentIndex(1)
-    calibration.activated.emit(1)
-    doc = panel.editor.data()
-    assert doc['inputs']['calibration_configuration']==options[0]['path']
-    assert not {'device_profile','calibration_profile','p2_configuration','camera_config'} & doc['inputs'].keys()
-    assert p2.isEnabled() and doc['execution']['device_effective_enabled'] is True
-    assert p2.currentText() == 'Scene 보정 자동 선택'
-    p2.setCurrentIndex(p2.count()-1)
-    p2.activated.emit(p2.currentIndex())
-    assert panel.editor.data()['execution']['device_effective_enabled'] is False
-    p2.setCurrentIndex(1)
-    p2.activated.emit(1)
-    doc = panel.editor.data()
-    assert doc['inputs']['p2_configuration']==options[1]['path']
-    assert doc['execution']['device_effective_enabled'] is True
-    calibration.setCurrentIndex(2)
-    calibration.activated.emit(2)
-    assert 'p2_configuration' not in panel.editor.data()['inputs']
-    assert panel.editor.data()['execution']['device_effective_enabled'] is True
+    assert set(panel.calibration_choices) == {'calibration_configuration'}
+    assert calibration.count() == 3
+    for index in (1, 2):
+        calibration.setCurrentIndex(index)
+        calibration.activated.emit(index)
+        doc = panel.editor.data()
+        assert doc['inputs']['calibration_configuration'] == options[index-1]['path']
+        assert not {'device_profile','calibration_profile','camera_config'} & doc['inputs'].keys()
+        assert doc['execution'].get('device_effective_enabled',True) is True
     panel.set_busy(True)
-    assert not calibration.isEnabled() and not p2.isEnabled()
+    assert not calibration.isEnabled()
 assert evaluate.editor.data()['inputs']['scene'] == scene
 ''', tmp_path)
 
@@ -201,7 +189,7 @@ data=p.editor.data();p.settings.validate_stage(data);p.sync_execution(data)
 assert data['execution']['enable_motion'] is True
 path=Path(sys.argv[1])/'eval.yaml'
 path.write_text(p.editor.text.toPlainText());p.editor.load(path)
-p.ready={'recipe_sha256':p.editor.saved_sha256,'prepared_sha256':'b'}
+p.ready={'stage':p.stage}
 messages=[];requests=[]
 p.job.start=lambda *args,**kw:requests.append((args,kw))
 choice=CHOICE
@@ -226,7 +214,7 @@ record['progress']={'policy_approval_target':'ready-after-warmup'}
 p.poll()
 assert len(messages)==1 and '0.5 rad/s' in messages[0] and '비상 정지' in messages[0]
 command=command_rows(run)[0]['payload']
-if choice == 'yes':
+if choice in ('yes','changed'):
     assert command['episode_id']=='ready-after-warmup'
     assert command['kind']=='policy_approve'
     assert command['payload']==dict(workspace_clear=True,emergency_stop_ready=True)
@@ -252,12 +240,10 @@ r.write_text('# keep my task note\\nschema_version: 1\\nstage: annotation\\nengi
 original=r.read_bytes();p=WorkflowPage('annotation','/no/worker','modules');p.show();app.processEvents();requests=[]
 p.job.start=lambda operation,**kw:requests.append((operation,kw))
 p.settings.load_script(r)
-assert r.read_bytes()==original and p.busy and requests[-1][0]=='prepare'
+assert r.read_bytes()==original and not p.busy and not requests
 assert p.editor.text.toPlainText().startswith('# Annotation 사용 안내')
 assert '# keep my task note' in p.editor.text.toPlainText()
-sha=hashlib.sha256(original).hexdigest()
-p.job_finished({'ok':True,'result':{'runnable':True,'state':'runtime_ready','reason':'ready','recipe_sha256':sha,'prepared_sha256':'plan'}})
-assert p.start_button.isEnabled()and all(op=='prepare'for op,_ in requests)
+assert p.start_button.isEnabled() and not requests
 p.settings.yaml_button.click();app.processEvents()
 p.settings.set_inputs({'dataset':'./source'})
 assert '# Annotation 사용 안내' in p.editor.text.toPlainText()
@@ -269,19 +255,18 @@ assert not p.settings.yaml_dialog.isVisible()
 assert target.read_text().count('# Annotation 사용 안내')==1
 assert '# keep my task note' in target.read_text()
 assert Path(saved['inputs']['dataset'])==root/'source'and Path(saved['output']['directory'])==root/'annotation'
-assert r.read_bytes()==original and not p.editor.dirty and p.busy
-assert p.editor.saved_sha256 == hashlib.sha256(target.read_bytes()).hexdigest()
-p.cancel_run();p.job_finished({'ok':True,'result':{'runnable':True,'state':'runtime_ready','reason':'late','recipe_sha256':hashlib.sha256(target.read_bytes()).hexdigest(),'prepared_sha256':'late'}})
-assert p.ready is None and not p.busy and all(op=='prepare'for op,_ in requests)
+assert r.read_bytes()==original and not p.editor.dirty and not p.busy
+assert p.editor.saved_text == target.read_text()
+assert p.ready and not requests
 p.settings.restore_run_script(target.read_bytes(),target.parent,target)
 assert p.editor.text.toPlainText().count('# Annotation 사용 안내')==1
 assert '# keep my task note' in p.editor.text.toPlainText()
 p.timer.stop();p.close()
 ''',tmp_path)
 
-def test_idle_watcher_reprepares_external_yaml_only_without_edits_or_approval(tmp_path):
+def test_open_saved_yaml_is_preview_only_and_start_uses_backend_snapshot(tmp_path):
     qt(r'''
-import hashlib, sys, yaml
+import sys, yaml
 from pathlib import Path
 from PyQt6.QtWidgets import QApplication
 from robot_learning_workbench.ui.workflow import WorkflowPage
@@ -290,108 +275,42 @@ app=QApplication([])
 BackendJob.start=lambda *a, **kw:None
 page=WorkflowPage('offline_validation','/no/worker','modules')
 calls=[]
-page.job.start=lambda op,**kw:calls.append(op)
+page.job.start=lambda op,**kw:calls.append((op,kw))
 path=Path(sys.argv[1])/'validation.yaml'
-raw=yaml.safe_dump(page.editor.data())
-path.write_text(raw)
+data=page.editor.data()
+data['inputs'].update(policy='old-policy',dataset='data')
+path.write_text(yaml.safe_dump(data))
 page.settings.load_script(path)
-def prepared():
-    page.job_finished(dict(ok=True,result=dict(runnable=True, state='runtime_ready',
-        recipe_sha256=hashlib.sha256(path.read_bytes()).hexdigest(), prepared_sha256='plan')))
-prepared()
-page.settings.check_script()
-assert calls==['prepare']
-path.write_text(raw+'# updated\n')
-page.settings.check_script()
-page.settings.check_script()
-assert not page.ready and calls==['prepare','prepare']
-prepared()
-assert page.ready and '# updated' in page.editor.text.toPlainText()
-page.editor.text.appendPlainText('# draft')
-path.write_text(raw+'# external\n')
-page.settings.check_script()
-assert not page.start_button.isEnabled() and '다른 이름' in page.state.text()
-assert '# draft' in page.editor.text.toPlainText() and path.read_text()==raw+'# external\n'
-page.settings.load_script(path)
-prepared()
-page.settings.set_busy(True)
-path.write_text(raw)
-page.settings.check_script()
-assert calls==['prepare']*3 and '# external' in page.editor.text.toPlainText()
-page.settings.set_busy(False)
-page.settings.check_script()
-assert calls==['prepare']*4
-prepared()
-path.unlink()
-page.settings.check_script()
-assert not page.start_button.isEnabled() and 'Recipe' in page.state.text()
-path.write_text(raw)
-page.settings.check_script()
-assert calls==['prepare']*5
-page.job_finished(dict(ok=False,error=dict(code='INPUT_CHANGED',message='원본이 교체됨',
-                  issues=[dict(field='inputs.dataset',reason='원본이 교체됨')])))
-assert '새 결과 사용' in page.settings.selectors['dataset'].text()
-assert '새 결과 사용' not in page.settings.selectors['policy'].text()
-assert not page.ready and not page.start_button.isEnabled()
-page.editor.text.appendPlainText('# new choice')
-assert not page.settings.replaced_input and '저장' in page.state.text()
+assert not calls and page.ready and page.start_button.isEnabled()
+path.write_text('# comment\n'+path.read_text())
+page.start_run()
+assert len(calls) == 1 and calls[0][0] == 'start' and calls[0][1]['selected'] == data
+data['inputs']['policy']='latest-policy'
+page.job_finished(dict(ok=True,result=dict(run_id='run1',request_id='one',
+    run_dir=str(path.parent/'run1'),output_path=str(path.parent/'output'),recipe=data)))
+assert page.editor.data() == data and not page.editor.dirty
 page.timer.stop()
 ''', tmp_path)
 
-def test_external_recipe_replacement_requires_reload_even_after_retry(tmp_path):
-    qt(r'''
-import hashlib, sys, yaml
-from pathlib import Path
-from PyQt6.QtWidgets import QApplication, QMessageBox
-from robot_learning_workbench.ui.workflow import WorkflowPage
 
+def test_external_recipe_edit_cannot_be_overwritten_by_stale_save(tmp_path):
+    qt(r'''
+import sys, yaml
+from pathlib import Path
+from PyQt6.QtWidgets import QApplication
+from robot_learning_workbench.ui.workflow import WorkflowPage
 app = QApplication([])
 page = WorkflowPage('hub_upload', '/no/worker', 'modules')
 path = Path(sys.argv[1]) / 'upload.yaml'
 data = page.editor.data()
-data['inputs'].update(artifact='dataset', repo_id='owner/first', revision='main')
-data['execution'].update(parent_commit='a'*40, confirm_upload=True)
+data['inputs'].update(artifact='dataset',repo_id='owner/first',revision='main')
+data['execution'].update(parent_commit='a'*40)
 first = b'\xef\xbb\xbf' + yaml.safe_dump(data, line_break='\r\n').encode()
 second = first.replace(b'owner/first', b'owner/second')
-calls, prompts = [], []
-page.job.start = lambda operation, **kwargs: calls.append(operation)
-QMessageBox.question = lambda *args: prompts.append(args[2]) or QMessageBox.StandardButton.No
-def complete(raw):
-    page.job_finished(dict(ok=True, result=dict(runnable=True, state='runtime_ready',
-        recipe_sha256=hashlib.sha256(raw).hexdigest(), prepared_sha256='plan', upload_files=['meta/info.json'])))
-
 path.write_bytes(first)
 page.settings.load_script(path)
-shown = page.editor.text.toPlainText()
-assert shown.startswith('# Hub 업로드') and 'owner/first' in shown
-assert page.editor.saved_sha256 == hashlib.sha256(first).hexdigest()
+assert 'owner/first' in page.editor.text.toPlainText()
 path.write_bytes(second)
-complete(second)  # Backend and disk agree, the editor does not.
-assert page.ready is None
-page.start_run()
-page.start_run()
-assert calls == ['prepare'] and not prompts
-assert page.editor.text.toPlainText() == shown and path.read_bytes() == second
-
-page.settings.load_script(path)
-complete(second)
-assert page.ready
-path.write_bytes(first)
-page.start_run()
-page.start_run()
-assert page.ready is None and calls == ['prepare', 'prepare'] and not prompts
-page.settings.load_script(path)
-complete(first)
-def replace_during_confirmation(*args):
-    prompts.append(args[2])
-    path.write_bytes(second)
-    return QMessageBox.StandardButton.Yes
-QMessageBox.question = replace_during_confirmation
-page.start_run()
-assert len(prompts) == 1 and 'owner/first' in prompts[0]
-assert '브랜치 main' in prompts[0] and '비공개' in prompts[0] and 'meta/info.json' in prompts[0]
-assert page.ready is None and 'start' not in calls
-assert page.editor.text.toPlainText() == shown and path.read_bytes() == second
 try:
     page.editor.save()
 except ValueError as exc:
@@ -414,8 +333,6 @@ for stage, revision in [('hub_upload', 'release'), ('hub_upload', ''), ('hub_dow
     page = WorkflowPage(stage, '/no/worker', 'modules')
     data = page.editor.data()
     data['inputs'].update(repo_id='owner/repo', revision=revision)
-    if stage == 'hub_upload':
-        data['execution']['confirm_upload'] = True
     page.editor.set_data(data)
     hub = page.hub_actions
     calls = []
@@ -428,7 +345,7 @@ for stage, revision in [('hub_upload', 'release'), ('hub_upload', ''), ('hub_dow
         assert saved['inputs']['revision'] == (revision or 'main')
         assert saved['execution']['parent_commit'] == commit
         assert saved['execution']['private'] is False
-        assert saved['execution']['confirm_upload'] is False
+        assert 'confirm_upload' not in saved['execution']
     else:
         assert saved['inputs']['revision'] == commit
         assert 'parent_commit' not in saved['execution']
@@ -444,23 +361,26 @@ from PyQt6.QtWidgets import QApplication,QMessageBox
 from robot_learning_workbench.ui.workflow import WorkflowPage
 app=QApplication([]);root=Path(sys.argv[1]);p=WorkflowPage('hub_upload','/no/worker','modules')
 requests=[];p.job.start=lambda op,**kw:requests.append((op,kw))
-data=p.editor.data();data['inputs'].update(artifact=str(root/'dataset'),repo_id='owner/repo');data['execution'].update(parent_commit='a'*40,confirm_upload=True)
+data=p.editor.data();data['inputs'].update(artifact=str(root/'dataset'),repo_id='owner/repo');data['execution'].update(parent_commit='a'*40)
 r=root/'upload.yaml';r.write_text(yaml.safe_dump(data));p.settings.load_script(r)
-sha=hashlib.sha256(r.read_bytes()).hexdigest()
-p.job_finished({'ok':True,'result':{'runnable':True,'state':'runtime_ready','reason':'ready','recipe_sha256':sha,'prepared_sha256':'plan'}})
+assert not requests
 p.hub_actions.operation='resolve';p.hub_actions.version=p.settings.version
 p.editor.text.appendPlainText('# edit');before=p.editor.text.toPlainText()
 p.hub_actions.received({'ok':True,'result':{'commit':'b'*40,'private':False}})
 assert p.editor.text.toPlainText()==before
-p.settings.load_script(r);p.job_finished({'ok':True,'result':{'runnable':True,'state':'runtime_ready','reason':'ready','recipe_sha256':sha,'prepared_sha256':'plan'}})
+p.settings.load_script(r)
 prompts=[]
 QMessageBox.question=lambda *a,**kw:prompts.append(a[2]) or QMessageBox.StandardButton.No
-p.start_run();assert not prompts and all(op=='prepare'for op,_ in requests)
-p.ready['upload_files']=['meta/info.json','videos/a.mp4']
-p.start_run();assert all(op=='prepare'for op,_ in requests)
-assert len(prompts)==1 and all(path in prompts[0] for path in p.ready['upload_files'])
+p.start_run()
+assert not prompts and [op for op,_ in requests] == ['prepare']
+files=['meta/info.json','videos/a.mp4']
+approval=dict(files={name:'a'*64 for name in files}, target=dict(repo_id='owner/repo'))
+p.job_finished(dict(ok=True,result=dict(runnable=True,state='runtime_ready',upload_approval=approval,upload_files=files)))
+assert len(prompts)==1 and all(path in prompts[0] for path in files)
+assert all(op=='prepare' for op,_ in requests)
 QMessageBox.question=lambda *a,**kw:QMessageBox.StandardButton.Yes
-p.start_run();assert requests[-1][0]=='start'and requests[-1][1]['expected_prepared_sha256']=='plan'
+p.start_run()
+assert requests[-1][0]=='start' and requests[-1][1]['upload_approval']==approval
 p.busy=False;p.timer.stop();p.close()
 ''',tmp_path)
 
@@ -531,7 +451,7 @@ new=root/'saved.json';QFileDialog.getSaveFileName=lambda *args,**kw:(str(new),''
 dialog.save();saved=json.loads(new.read_text())
 assert saved['policy']==dict(cfg['policy'],push_to_hub=False)
 assert all(saved[k]==v for k,v in cfg.items() if k!='policy') and json.loads(old.read_text())==cfg
-assert saved['dataset']['root']==str(root/'dataset')and saved['output_dir']==p.editor.data()['output']['directory']and saved['resume']is False
+assert 'root' not in saved['dataset'] and not {'output_dir','resume','checkpoint_path'} & saved.keys()
 assert p.editor.data()['inputs']['training_config']==str(new)and p.editor.dirty
 new=root/'scratch.json'
 cfg['policy']['pretrained_path']=str(root/'previous')
@@ -599,7 +519,7 @@ rows=[dict(project=project,name='Work Bench',revision=rev,scene=str(root/path/'s
            engines=engines,engine_config={key:str(root/(rev+'-'+key+'.json')) for key in engines})
       for rev,path,engines in [('old','scratch/agent/a/exports/old',['mujoco']),
                                ('new','exports/new',['mujoco','isaac'])]]
-rows[1]['calibration_set'] = dict(set_id='abcdef12345678', revision='v07', sha256='a'*64)
+rows[1]['follower_setup'] = dict(set_id='abcdef12345678', revision='v07')
 for row in rows:
  target=Path(row['scene']);target.parent.mkdir(parents=True,exist_ok=True);target.write_text('{}')
 (root/'project.yaml').write_text('schema: real2sim.project/1')
@@ -999,11 +919,11 @@ p.settings.update_choice('scene',str(root/'my-scene'))
 p.settings.joint_correction.setChecked(False)
 assert p.editor.text.toPlainText().startswith(header)
 target=root/'scripts'/'source'/'custom.yaml';requests=[];parents=[]
-p.job.start=lambda operation,**kw:requests.append((operation,kw))
+p.client.job.start=lambda operation,**kw:requests.append((operation,kw))
 QFileDialog.getSaveFileName=lambda parent,*args: (parents.append(parent) or str(target),'')
 p.settings.yaml_button.click();dialog.save_button.click()
 assert parents==[dialog] and not dialog.isVisible()
-assert requests==[('prepare',{'path':str(target),'modules':'modules'})]
+assert not requests and p.ready and p.start_button.isEnabled()
 assert not p.editor.dirty and 'num_episodes: 3' in target.read_text()
 p.timer.stop();p.close()
 ''',tmp_path)
@@ -1037,14 +957,11 @@ for name,header in (('custom',custom),('plain',''),('current',guide)):
     assert page.editor.data()==yaml.safe_load(original)
     assert not page.editor.dirty and path.read_text()==original
 page.busy=False
-page.ready={'recipe_sha256':page.editor.saved_sha256}
 requests=[]
-page.client.start_prepared=lambda *a:requests.append('start')
-page.job.start=lambda *a,**kw:requests.append('prepare')
+page.client.connect_session=lambda *a,**kw:requests.append((a,kw))
 path.write_text(original+'# external change\\n')
 page.start_run()
-page.start_run()
-assert not requests and page.ready is None
+assert len(requests)==1 and requests[0][1]['selected']==yaml.safe_load(original)
 page.timer.stop();page.close()
 ''',tmp_path)
 
@@ -1100,7 +1017,7 @@ assert rebase_paths(other, base)['inputs'] == dict(datasets=[str(root/'a'),str(b
     output = tmp_path/'recipes/demo'
     monkeypatch.setattr(run.subprocess, 'Popen', lambda *a, **kw: pytest.fail('occupied output launched a worker'))
     with pytest.raises(run.RunError, match='이미 있는 이름입니다') as caught:
-        run.start(run.StartRequest('save-as', doc.path, doc.sha256, 'source', output))
+        run.start(run.start_request(doc.path, 'save-as'))
     assert str(output) in str(caught.value)
     assert not (output.parent/'.workbench-runs').exists()
 
@@ -1158,11 +1075,11 @@ from PyQt6.QtWidgets import QApplication
 from robot_learning_workbench.ui.workflow import WorkflowPage
 app=QApplication([]);root=Path(sys.argv[1]);r=root/'r.yaml';r.write_text('schema_version: 1\\nstage: datagen\\nengine: mujoco\\ninputs: {}\\nexecution: {num_episodes: 1}\\noutput: {directory: data}\\n')
 p=WorkflowPage('datagen','/no/worker','modules');p.job.start=lambda *a,**k:None;p.settings.load_script(r);p.operation='prepare';p.busy=True
-sha=hashlib.sha256(r.read_bytes()).hexdigest();p.editor.text.appendPlainText('# edit while preparing')
-p.job_finished({'ok':True,'result':{'runnable':True,'state':'runtime_ready','reason':'ready','recipe_sha256':sha,'prepared_sha256':'old-check'}})
+p.editor.text.appendPlainText('# edit while preparing')
+p.job_finished({'ok':True,'result':{'runnable':True,'state':'runtime_ready','reason':'ready'}})
 assert p.ready is None and not p.start_button.isEnabled() and p.editor.dirty
 p.settings.load_script(r);r.unlink();p.operation='prepare'
-p.job_finished({'ok':True,'result':{'runnable':True,'state':'runtime_ready','reason':'ready','recipe_sha256':sha,'prepared_sha256':'old-check'}})
+p.job_finished({'ok':True,'result':{'runnable':True,'state':'runtime_ready','reason':'ready'}})
 assert p.ready is None and not p.start_button.isEnabled() and ('Recipe'in p.state.text()or 'r.yaml'in p.state.text())
 p.timer.stop();p.close()
 ''',tmp_path)
@@ -1187,7 +1104,7 @@ p = w.workflows['datagen']
 draft = root/'target.yaml'
 draft.write_text(p.editor.text.toPlainText())
 w.curation.datagen_requested.emit(str(draft))
-assert w.stack.currentWidget() is p and p.busy and requests[-1] == 'prepare'
+assert w.stack.currentWidget() is p and not p.busy and p.ready and 'prepare' not in requests
 assert 'start' not in requests
 p.job_finished({'ok':False, 'error':{'message':'fixture'}})
 p.editor.text.appendPlainText('# pending')
@@ -1209,9 +1126,9 @@ assert 'start' not in requests
 ''',tmp_path)
 
 
-def test_mix_to_train_never_repins_replaced_dataset_or_overwrites_a_new_selection(tmp_path):
+def test_mix_to_train_does_not_overwrite_a_new_selection(tmp_path):
     import json
-    from test_dataset_publication import _mix_fixture
+    from checkpoint_fixture import _mix_fixture
     from robot_learning_workbench.data.native import load_catalog
     from robot_learning_workbench.ui.operations import execute
 
@@ -1254,32 +1171,6 @@ assert d.train_button.isEnabled()
 warnings = []
 QMessageBox.warning = lambda _, title, text: warnings.append(text)
 QMessageBox.question = lambda *a, **kw: QMessageBox.StandardButton.Yes
-def swap():
-    a.rename(root/'hold')
-    b.rename(a)
-    (root/'hold').rename(b)
-def draft():
-    return train.editor.text.toPlainText(), train.settings.version, train.editor.dirty
-before = draft()
-swap()
-d.train_button.click()
-assert draft() == before and d.isVisible() and '다시 선택' in warnings.pop()
-swap()
-tasks = a/'meta/tasks.parquet'
-original = tasks.read_bytes()
-tasks.write_bytes(original + b'modified')
-d.train_button.click()
-assert draft() == before and d.isVisible() and '다시 선택' in warnings.pop()
-tasks.write_bytes(original)
-bind = pipeline_settings.bind_result_inputs
-def swap_at_binding(*args, **kwargs):
-    swap()
-    bind(*args, **kwargs)
-pipeline_settings.bind_result_inputs = swap_at_binding
-d.train_button.click()
-assert draft() == before and d.isVisible() and '다시 선택' in warnings.pop()
-swap()
-pipeline_settings.bind_result_inputs = bind
 def changed(*args, **kwargs):
     train.settings.set_inputs({'dataset':'new selection'})
     return QMessageBox.StandardButton.Yes
@@ -1291,11 +1182,10 @@ d.train_button.click()
 assert not d.isVisible()
 data = train.editor.data()
 assert data['inputs']['dataset'] == str(a)
-assert data['input_identities']['dataset'] == reply['publication']['pin']
+assert set(data['inputs']) >= {'dataset'}
 assert not {'torch','lerobot'} & set(sys.modules)
 ''', tmp_path)
-    assert first['publication']['identity'] == vars(a.identity)
-    assert first['publication']['plan_sha256'] == a.metadata['mix']['plan_sha256']
+    assert first['publication'] == vars(a.identity)
 
 
 def test_mixed_dataset_handoff_preserves_drafts_and_invalidates_stale_preflight(tmp_path):
@@ -1303,7 +1193,6 @@ def test_mixed_dataset_handoff_preserves_drafts_and_invalidates_stale_preflight(
 import sys
 from pathlib import Path
 from PyQt6.QtWidgets import QApplication, QMessageBox
-from robot_learning_workbench.recipe_inputs import mixed_dataset_selection
 from robot_learning_workbench.ui.app import Window
 from robot_learning_workbench.ui.jobs import BackendJob
 BackendJob.start = lambda *args, **kwargs: None
@@ -1322,7 +1211,7 @@ page = w.workflows["train"]
 page.settings.set_inputs({"dataset": "other"})
 dialog = w.curation.mix_dialog
 dialog.published = str(output)
-dialog.publication = mixed_dataset_selection(output)
+dialog.publication = {'dataset_id':'published'}
 QMessageBox.question = lambda *a, **kw: QMessageBox.StandardButton.No
 dialog.train_requested.emit(str(output))
 assert page.editor.data()["inputs"]["dataset"] == "other" and dialog.isVisible()
@@ -1335,10 +1224,10 @@ def load_saved():
     script.write_text(page.editor.text.toPlainText())
     page.editor.load(script)
 load_saved()
-page.apply_script(page.editor.path)
+page.apply_script(page.editor.path, inspect=True)
 check = dict(status="warning",name="출처",expected="관절 순서",actual="미기록",fix="원본 확인")
 report = dict(training_preflight=dict(status="warning",checks=[check]),
-              recipe_sha256=page.editor.saved_sha256,runnable=True,state="runtime_ready",plan={})
+              runnable=True,state="runtime_ready",plan={})
 page.job_finished(dict(ok=True,result=report))
 for size in [(1320,900),(1920,1080)]:
     w.resize(*size)
@@ -1346,16 +1235,16 @@ for size in [(1320,900),(1920,1080)]:
     assert page.ready and page.preflight.isVisible(), page.state.text()
     assert page.preflight.topLevelItem(0).text(0) == "확인 필요"
     assert page.preflight.width() > 400
-page.apply_script(page.editor.path)
+page.apply_script(page.editor.path, inspect=True)
 page.settings.set_inputs({"dataset":"new"})
 page.job_finished(dict(ok=True,result=report))
 assert not page.ready and page.preflight.isHidden() and not page.start_button.isEnabled()
 load_saved()
-page.apply_script(page.editor.path)
+page.apply_script(page.editor.path, inspect=True)
 page.job_finished(dict(ok=False,error={"message":"split val"}))
 assert page.preflight.topLevelItem(0).text(0) == "실행 불가"
 assert not page.ready and page.preflight.topLevelItem(0).text(3) == "split val"
-page.start_button.click()
+page.inspect_button.click()
 assert page.operation == "prepare" and not page.ready and not page.handle
 ''', tmp_path)
 
@@ -1387,8 +1276,7 @@ from pathlib import Path
 from robot_learning_workbench import run
 from robot_learning_workbench.data import native
 sys.path.insert(0,TESTS)
-from test_native_dataset import episode
-from test_native_dataset import execution
+from checkpoint_fixture import episode, execution
 request=run.load_worker_request(Path(sys.argv[1]))
 def publish(plan,*,events,commands):
     with native.NativeRun(plan.output_path,execution()) as writer:
@@ -1566,7 +1454,7 @@ from robot_learning_workbench.ui.workflow import WorkflowPage
 app=QApplication([]);root=Path(sys.argv[1]);p=WorkflowPage('offline_validation','/no/worker','modules');p.timer.stop()
 folder=root/'old';folder.mkdir();(folder/'run.json').write_text(json.dumps(dict(status='completed',phase='terminal',request_id='old-request')))
 p.handle={'run_id':'old','request_id':'old-request','run_dir':str(folder),'output_path':str(root/'old-output')}
-script=root/'r.yaml';script.write_text(yaml.safe_dump(p.editor.data()));p.editor.load(script);p.ready={'recipe_sha256':p.editor.saved_sha256,'prepared_sha256':'plan'}
+script=root/'r.yaml';script.write_text(yaml.safe_dump(p.editor.data()));p.editor.load(script);p.ready={'stage':p.stage}
 requests=[];p.job.start=lambda op,**kw:requests.append((op,kw));p.start_run()
 assert p.handle is None and p.operation=='start'and p.active()and requests[-1][0]=='start'
 p.cancel_run();p.job_finished({'ok':False,'error':{'message':'controlled start failure'}});p.close()
@@ -1612,11 +1500,11 @@ app=QApplication([]);root=Path(sys.argv[1]);p=WorkflowPage('annotation','/no/wor
 data=dict(schema_version=1,stage='annotation',engine='isaaclab',inputs={'dataset':'./source','scene':'./scene.json'},execution={'mode':'manual','env_num':4},functions={'acceptance':{'function':'pick_place.annotation','params':{'object':'red','target':'cup'}},'signals':{'grasp':{'function':'pick_place.stable_grasp','params':{'object':'red'}}}},output={'directory':'./output'})
 original=root/'original.yaml';original.write_text(yaml.safe_dump(data));raw=original.read_bytes()
 folder=root/'saved-run';folder.mkdir();(folder/'commands').mkdir()
-req=StartRequest('request',original,hashlib.sha256(raw).hexdigest(),'annotation',root/'output')
+req=StartRequest('request',original,'annotation',root/'output',data)
 (folder/'worker_request.json').write_text(json.dumps(_plain(WorkerRequest(req,folder.name,folder,sys.executable,'fixture'))))
 (folder/'run.json').write_text(json.dumps(dict(run_id=folder.name,request_id='request',stage='annotation',status='running',phase='running',completed_episodes=0)))
 if SNAPSHOT:
- (folder/'prepared.json').write_text(json.dumps({'saved_yaml':{'recipe':raw.decode()}}));original.write_text('stage: source\\n')
+ original.write_text('stage: source\\n')
 before={str(f):f.read_bytes()for f in(folder/'worker_request.json',folder/'run.json',original)}
 requests=[];p.job.start=lambda *a,**k:requests.append((a,k));QFileDialog.getExistingDirectory=lambda *a,**k:str(folder)
 p.reopen_run()
@@ -1631,7 +1519,7 @@ status=json.loads((folder/'run.json').read_text());status.update(status='cancell
 p.close()
 '''.replace('SNAPSHOT',repr(snapshot)),tmp_path)
 
-def test_reopen_rejects_changed_snapshot_before_attaching(tmp_path):
+def test_reopen_rejects_mismatched_request_output_before_attaching(tmp_path):
     pipeline_selection_sync_qt('''
 import sys,json,hashlib
 from pathlib import Path
@@ -1640,10 +1528,9 @@ from robot_learning_workbench.ui.workflow import WorkflowPage
 from robot_learning_workbench.run import StartRequest,WorkerRequest,_plain
 app=QApplication([]);root=Path(sys.argv[1]);p=WorkflowPage('annotation','/no/worker','modules');p.timer.stop()
 original=root/'original.yaml';original.write_text('schema_version: 1\\nstage: annotation\\nengine: mujoco\\ninputs: {dataset: source}\\nexecution: {mode: auto}\\nfunctions: {acceptance: {function: pick_place.annotation, params: {object: red, target: cup}}}\\noutput: {directory: output}\\n')
-folder=root/'saved-run';folder.mkdir();req=StartRequest('request',original,hashlib.sha256(original.read_bytes()).hexdigest(),'annotation',root/'output')
+folder=root/'saved-run';folder.mkdir();req=StartRequest('request',original,'annotation',root/'unexpected',__import__('yaml').safe_load(original.read_text()))
 (folder/'worker_request.json').write_text(json.dumps(_plain(WorkerRequest(req,folder.name,folder,sys.executable,'fixture'))))
 (folder/'run.json').write_text(json.dumps(dict(run_id=folder.name,request_id='request',stage='annotation',status='completed',phase='terminal')))
-(folder/'prepared.json').write_text(json.dumps({'saved_yaml':{'recipe':original.read_text()+'# changed\\n'}}))
 QFileDialog.getExistingDirectory=lambda *a,**k:str(folder);p.reopen_run()
 assert p.handle is None and not p.active()and not p.start_button.isEnabled()
 assert '변경'in p.state.text()or 'identity'in p.state.text()
@@ -1748,7 +1635,7 @@ page.show_round({**progress, 'real_eval_state':'waiting'}, True)
 page.advance_round()
 assert not sent and '승인' in page.progress_text.text()
 assert not page.round_next.isEnabled()
-page.ready = {'recipe_sha256': 'ready'}
+page.ready = {'stage':'source'}
 page._supervised_run = 'reopened'
 page.verify_recipe = lambda *args: False
 page.advance_round()
@@ -1795,7 +1682,7 @@ assert not page.settings.directory.exists()
 ''', tmp_path)
 
 
-def test_pipeline_save_pins_inputs_and_reselection_is_explicit(tmp_path):
+def test_pipeline_save_tracks_paths_only_even_after_reselection(tmp_path):
     qt('''
 from pathlib import Path
 import sys, yaml
@@ -1831,28 +1718,24 @@ errors = []
 panel.error.connect(errors.append)
 panel.load_script(source)
 assert panel.save_and_apply() and source.read_bytes() == old, errors
-pins = yaml.safe_load(target.read_bytes())['input_identities']
-assert pins['dataset']['generation'] == 'A' and pins['dataset']['dataset_id'] == 'first'
-assert len(pins['policy']['sha256']) == 64
+saved = yaml.safe_load(target.read_bytes())
+assert set(saved)=={'schema_version','stage','inputs','execution','output'}
+assert (target.parent/saved['inputs']['dataset']).resolve() == dataset
 publish('B')
 reopened = PipelineSettings('offline_validation', sys.executable, root, QComboBox())
 reopened.load_script(source)
-buffer = reopened.editor.text.toPlainText()
-assert not reopened.save_and_apply()
-assert reopened.editor.text.toPlainText() == buffer and not reopened.editor.dirty
-assert yaml.safe_load(target.read_bytes())['input_identities'] == pins
+assert not reopened.save_and_apply() and yaml.safe_load(target.read_bytes())==saved
 target = root/'next.yaml'
 assert reopened.save_and_apply() and source.read_bytes() == old
-assert yaml.safe_load(target.read_bytes())['input_identities']['dataset']['generation'] == 'B'
 QFileDialog.getExistingDirectory = lambda *args: str(dataset)
 reopened.choose_input('dataset')
-assert reopened.editor.data()['input_identities']['dataset']['generation'] == 'B'
-assert reopened.save_and_apply() and yaml.safe_load(target.read_bytes())['input_identities']['dataset']['generation'] == 'B'
+assert (target.parent/reopened.editor.data()['inputs']['dataset']).resolve() == dataset
+assert set(reopened.editor.data())==set(saved)
 assert not any(n in sys.modules for n in ('torch','lerobot','mujoco','isaaclab'))
 ''', tmp_path)
 
 
-def test_append_reselection_and_removing_unused_training_pins(tmp_path):
+def test_append_owner_is_held_in_editor_only(tmp_path):
     qt('''
 from pathlib import Path
 import sys, yaml
@@ -1880,20 +1763,12 @@ doc['output']['directory'] = str(output)
 panel.editor.set_data(doc)
 target = root/'source.yaml'
 QFileDialog.getSaveFileName = lambda *a: (str(target), '')
-QFileDialog.getExistingDirectory = lambda *a: ''
-assert not panel.save_and_apply() and not target.exists()
-QFileDialog.getExistingDirectory = lambda *a: str(output)
 assert panel.save_and_apply()
-assert yaml.safe_load(target.read_bytes())['input_identities']['append_dataset']['generation'] == 'B'
-model = root/'weights'
-model.mkdir()
-_atomic(model/'config.json', dict(type='act'))
-train = PipelineSettings('train', sys.executable, root, engine)
-train.set_inputs({'policy':str(model)})
-assert 'policy' in train.editor.data()['input_identities']
-train.update(lambda data: data['inputs'].pop('policy'))
-train.set_inputs({'checkpoint':str(model)})
-assert set(train.editor.data()['input_identities']) == {'checkpoint'}
+assert panel.editor.append_owner == (output.stat().st_dev,output.stat().st_ino)
+assert set(yaml.safe_load(target.read_bytes()))==set(doc)
+output.rename(root/'previous')
+output.mkdir()
+assert panel.editor.append_owner != (output.stat().st_dev,output.stat().st_ino)
 ''', tmp_path)
 
 
@@ -2117,7 +1992,7 @@ recipe=dict(schema_version=1,stage='annotation',engine='mujoco',inputs={'dataset
             execution={'mode':'auto'},functions={'acceptance':{'function':'pick_place.annotation',
             'params':{'object':'red','target':'cup'}}},output={'directory':'./output'})
 summary=dict(status='completed',stage='annotation',run_id='old',recipe_path=str(root/'script.yaml'),
-             saved_yaml={'recipe':yaml.safe_dump(recipe)},progress={},exit_code=0,
+             recipe=recipe,progress={},exit_code=0,
              completed_episodes=2,log='saved message')
 def publish(run_id):
     run._atomic(output/'execution.log', dict(summary, schema='studio.execution/1', phase='terminal',
@@ -2174,3 +2049,42 @@ client.poll();client.poll()
 assert seen==['completed',('owned',0)] and handle['archived']
 assert client.exit_pending is None and not client.timer.isActive()
 """,tmp_path)
+
+
+def test_model_extras_require_a_fresh_confirmation_and_stay_within_model_folder(tmp_path):
+    qt('''
+import sys
+from pathlib import Path
+from PyQt6.QtWidgets import QApplication, QFileDialog, QMessageBox
+from robot_learning_workbench.ui.workflow import WorkflowPage
+app = QApplication([])
+root = Path(sys.argv[1])
+folder = root/'model'
+folder.mkdir()
+(folder/'notes.txt').write_text('test')
+page = WorkflowPage('hub_upload', '/no/worker', 'modules')
+page.timer.stop()
+data = page.editor.data()
+data['inputs'].update(artifact=str(folder), repo_id='owner/model')
+data['execution'].update(repo_type='model')
+page.editor.set_data(data)
+QFileDialog.getOpenFileNames = lambda *args: ([str(root/'outside')], '')
+page.hub_actions.extras.click()
+assert 'extra_files' not in page.editor.data()['execution']
+QFileDialog.getOpenFileNames = lambda *args: ([str(folder/'notes.txt')], '')
+page.hub_actions.extras.click()
+opts = page.editor.data()['execution']
+assert opts['extra_files'] == ['notes.txt'] and 'confirm_upload' not in opts
+hub = page.hub_actions
+hub.operation = 'resolve'
+hub.version = page.settings.version
+answer = dict(ok=True,result=dict(repo_id='owner/model',revision='main',commit=None,private=True))
+QMessageBox.question=lambda *args: QMessageBox.StandardButton.No
+hub.received(answer)
+assert not page.editor.data()['execution'].get('initial_upload')
+QMessageBox.question=lambda *args: QMessageBox.StandardButton.Yes
+hub.received(answer)
+opts = page.editor.data()['execution']
+assert opts['initial_upload'] is True and opts['parent_commit'] is None
+page.close()
+''', tmp_path)

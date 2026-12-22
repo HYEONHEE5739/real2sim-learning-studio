@@ -4,6 +4,7 @@ import copy
 import hashlib
 import json
 import math
+from authoring_fixture import CURRENT, OLD, bound, measured_pair, _owned_camera_pair
 import numpy as np
 import pytest
 import yaml
@@ -12,7 +13,7 @@ from pathlib import Path
 from real2sim_builder.capture import load_session
 from real2sim_builder.files import read, write
 from real2sim_builder.project import Project
-from robot_learning_workbench.data.native import file_sha256
+from robot_learning_workbench.data.io_primitives import file_sha256
 from robot_learning_workbench.robot import calibration as c, capture, control
 from robot_learning_workbench.robot.calibration import (
     fingerprint,
@@ -29,6 +30,36 @@ from robot_learning_workbench.robot.snapshots import SnapshotStore
 
 
 # Device registration
+
+def test_follower_observation_skips_missing_leader_and_builds_only_one_device(tmp_path,monkeypatch):
+    from types import SimpleNamespace
+    from authoring_fixture import published_fit
+    from robot_learning_workbench.recipe import read_recipe, prepare_recipe
+    from robot_learning_workbench.robot import session_devices
+    from robot_learning_workbench.ui.session_operations import real_sim_setup
+    project, config, _, output = published_fit(tmp_path,monkeypatch)
+    workspace = config.parents[2]
+    leader = config.parent / read(config)['inputs']['leader_device_profile']
+    leader.rename(leader.with_suffix('.unselected'))
+    constructed = []
+    def observe(spec, profile):
+        constructed.append(profile['role'])
+        return SimpleNamespace(bus=SimpleNamespace(port=spec['sdk']['port']))
+    monkeypatch.setattr(session_devices, 'create_observer', observe)
+    monkeypatch.setattr(session_devices, 'construct_cameras', lambda plan: {})
+    def prepare(observe_only):
+        setup = real_sim_setup(workspace,project.root,output/'scene.json','mujoco',
+                               calibration_configuration=config,observe_only=observe_only)
+        recipe = tmp_path/'selected.yaml'
+        write(recipe,setup['recipe'])
+        return prepare_recipe(read_recipe(recipe))
+    plan = prepare(True)
+    assert 'leader_device_profile' not in plan.resolved_inputs
+    devices, _, _ = session_devices.construct(plan)
+    assert list(devices) == constructed == ['follower']
+    with pytest.raises((ValueError,FileNotFoundError), match='leader|Leader'):
+        prepare(False)
+
 
 def test_scene_device_binding_is_owned_and_reloads_without_old_profile_locations(tmp_path):
     from robot_learning_workbench.robot.registration import save_configuration,bind_configuration,bound_configuration
@@ -102,19 +133,6 @@ def test_edit_camera_keeps_same_usb_pair_calibration_and_precision(tmp_path):
     choices['follower']['serial']='different-unit';fresh=read(configure_selected(tmp_path,'different hardware',choices,existing=file))
     assert fresh['stage']=='scene_capture'and 'calibration_profile'not in fresh['inputs']
     assert not Path(read(fresh['inputs']['device_profile'])['calibration_path']).exists()
-
-def _owned_camera_pair(workspace, name='so-101-device'):
-    from real2sim_builder.files import read, write
-    from robot_learning_workbench.robot.registration import configure_selected
-
-    choices = {'robot': 'so101', 'leader': {'path': '/dev/ttyACM9', 'serial': 'leader'},
-               'follower': {'path': '/dev/ttyACM8', 'serial': 'follower'},
-               'side': '/fixture/side', 'wrist': '/fixture/wrist'}
-    path = configure_selected(workspace, name, choices)
-    inputs = read(path)['inputs']
-    for key in ('device_profile', 'leader_device_profile'):
-        write(read(inputs[key])['calibration_path'], {})
-    return path, choices
 
 def test_apply_existing_and_new_project_reuse_only_valid_configuration(tmp_path):
     from real2sim_builder.files import read
@@ -238,7 +256,7 @@ def test_huge_finite_request_is_bounded_before_native_cast():
 @pytest.fixture
 def requested_targets(tmp_path):
     from robot_learning_workbench.data.native import NativeRun, load_catalog
-    from test_native_dataset import dataset_append_execution
+    from checkpoint_fixture import dataset_append_execution
 
     contract = dict(joint_order=list(JOINTS), units='m_rad_s', observation_phase='pre_step',
                     task_phase='post_step', pose_frame='robot_base', fps=30)
@@ -277,73 +295,6 @@ def test_resume_cannot_reinterpret_requested_as_applied(tmp_path, requested_targ
 
 
 # Precision calibration
-
-ROOT=Path(__file__).resolve().parents[2]
-
-B03=ROOT/'docs/evidence/b03'
-
-OLD=ROOT/'docs/evidence/b01/runspace/soarm101_lab/outputs/b01_historical_models/3b676464eb11410752707021f9d07b988439b46e37d5605cdbfe9508de14e5dd.urdf'
-
-REFERENCE=ROOT/'docs/evidence/b01/runspace/soarm101_lab'
-
-CURRENT=REFERENCE/'outputs/real2sim/environments/scene2_builder/v8/assets/SO101/urdf/so101_isaaclab.urdf'
-
-def _sdk_bytes(role):
-    # Deterministic, asymmetric, in-memory motor settings. The two arms have
-    # different registers even when both use the same zero-based coordinate.
-    table = {n: dict(id=i, drive_mode=0, homing_offset=i if role == 'leader' else -i,
-                     range_min=1790 if n == 'gripper' else 600+i,
-                     range_max=3220 if n == 'gripper' else 3490-i)
-             for i, n in enumerate(JOINTS, 1)}
-    if role == 'leader':
-        table['wrist_roll'].update(range_min=100, range_max=3950)
-        table['gripper'].update(range_min=1800, range_max=3000)
-    return json.dumps(table, sort_keys=True).encode()
-
-
-def device_profile_fixture(directory, role, *, port=None):
-    calibration = directory/(role+'-sdk-calibration')/(role+'.json')
-    calibration.parent.mkdir(exist_ok=True)
-    calibration.write_bytes(_sdk_bytes(role))
-    record = dict(role=role, calibration_path=str(calibration),
-                  sdk=dict(port=str(port or '/memory/'+role), id=role,
-                           use_degrees=True, calibration_dir=str(calibration.parent)))
-    path = directory/(role+'-device.json')
-    write(path, record)
-    return str(path)
-
-
-def fake_device_inputs(directory, role):
-    """Return a device and Precision profile bound to the same test-local port."""
-    port = (directory / f'{role}-mock-port').resolve()
-    device_path = device_profile_fixture(directory, role, port=port)
-    profile = bound(role)[0]
-    profile['identity']['port'] = str(port)
-    profile_path = directory / f'{role}-precision.json'
-    write(profile_path, profile)
-    return device_path, str(profile_path)
-
-
-def bound(role):
-    """Six synthetic encoder zeros, bound to the two static URDF fixtures."""
-    from scene_contract.so101 import RAW_SWEEP
-    raw = _sdk_bytes(role)
-    digest = hashlib.sha256(raw).hexdigest()
-    motors = {name:dict(id=i, model='sts3215') for i,name in enumerate(JOINTS, 1)}
-    identity = dict(role=role, port='/memory/'+role, calibration_sha256=digest,
-                    id='leader.json' if role == 'leader' else role, motors=motors)
-    saved = dict(schema=c.SCHEMA, procedure=RAW_SWEEP, id='fixture_'+role, role=role, identity=identity,
-                 urdf_sha256=file_sha256(OLD), joints={}, physical_verified=False)
-    records = json.loads(raw)
-    for name, entry in c.joint_specs(OLD).items():
-        ref = dict(joint=name, raw=2047, angle_rad=0., split='train', reference_kind='encoder_zero',
-                   calibration_hash=digest, reference_id='fixture_'+name, evidence='manual')
-        motor = dict(calibration_hash=digest, calibration=records[name], resolution=4096, apply_drive_mode=True,
-                     mode='RANGE_0_100' if name=='gripper' else 'DEGREES')
-        saved['joints'][name] = review_joint(c.fit_joint([ref], motor, name, entry['limits'], 'encoder_zero'))
-    effective = c.profile_for_model(saved, file_sha256(CURRENT), source_model=OLD.read_bytes(), execution_model=CURRENT.read_bytes())
-    return saved, c.PrecisionMapper(effective)
-
 
 @pytest.mark.parametrize('role',['leader','follower'])
 def test_sixty_samples_and_mapping_identity_exact(role):
@@ -476,10 +427,11 @@ def test_external_joint_packets_reject_non_numeric_values(bad):
 
 def test_profile_load_identity_and_no_implicit_active_pointer(tmp_path):
     saved,_=bound('follower');path=tmp_path/'profile.json';path.write_text(json.dumps(saved))
-    loaded=c.load_profile(path,expected_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),role='follower',identity=saved['identity'])
+    loaded=c.load_profile(path,role='follower',identity=saved['identity'])
     assert loaded==saved
     with pytest.raises(ValueError):c.load_profile(path,role='leader')
-    with pytest.raises(ValueError):c.load_profile(path,expected_sha256='0'*64)
+    path.write_text(json.dumps(saved, indent=2))
+    assert c.load_profile(path) == saved
     with pytest.raises(ValueError):c.load_profile(path,identity={**saved['identity'],'port':'other'})
     path.write_text('{"schema":1,"schema":2}')
     with pytest.raises(ValueError):c.load_profile(path)
@@ -494,17 +446,17 @@ def test_scene_encoder_binding_uses_registered_evidence_and_rejects_baked(tmp_pa
       'application':{'mode':'runtime','phase':'device_observation','input_space':'follower_homed_count','output_space':'model_rad','order_index':0},
       'validation':{'physical_verified':False},'evidence_ids':[]}
     scene={'schema_version':1,'scene_id':'ro_fixture','revision':'test','units':{'length':'m','angle':'rad','time':'s','mass':'kg'},
-      'frames':{'world':{'parent':None,'state':'reference','T_parent_from_frame':np.eye(4).tolist()}},'objects':{},'robot':{'frame_id':'world','joint_order':list(c.JOINTS)},
+      'frames':{'world':{'parent':None,'state':'reference','T_parent_from_frame':np.eye(4).tolist()}},'objects':{},'robot':{'frame_id':'world','asset_path':'current.urdf','joint_order':list(c.JOINTS)},
       'cameras':{},'supports':{},'engines':{},'validation':{},'calibration':'calibration.json','manifest':'manifest.json'}
     (tmp_path/'scene.json').write_text(json.dumps(scene));(tmp_path/'calibration.json').write_text(json.dumps({'schema_version':1,'records':{'encoder':record},'evidence':{}}))
-    entries=[asdict(FileEntry(p.name,p.stat().st_size,hashlib.sha256(p.read_bytes()).hexdigest())) for p in sorted(tmp_path.iterdir())]
+    entries=[asdict(FileEntry(p.name)) for p in sorted(tmp_path.iterdir())]
     (tmp_path/'manifest.json').write_text(json.dumps({'schema_version':1,'files':entries}))
     package=load_scene(tmp_path/'scene.json')
     new=c.mapper_from_scene(package,'encoder',role='follower',phase='device_observation')
     assert new.metadata()==m.metadata()
     with pytest.raises(ValueError):c.mapper_from_scene(package,'encoder',role='leader',phase='device_observation')
     with pytest.raises(ValueError):c.mapper_from_scene(package,'encoder',role='follower',phase='device_command')
-    (tmp_path/'current.urdf').write_bytes(b'changed')
+    (tmp_path/'current.urdf').write_bytes(OLD.read_bytes())
     with pytest.raises(ValueError):c.mapper_from_scene(package,'encoder',role='follower',phase='device_observation')
 
 @pytest.mark.parametrize('slope_sign',[1,-1])
@@ -530,7 +482,7 @@ def test_profile_load_preserves_original_without_editor_write_entrypoint(tmp_pat
     profile = tmp_path/'profile.json'
     write(profile, bound('follower')[0])
     original = profile.read_bytes()
-    c.load_profile(profile, expected_sha256=hashlib.sha256(original).hexdigest())
+    c.load_profile(profile)
     assert original == profile.read_bytes() and list(tmp_path.iterdir()) == [profile]
 
 
@@ -604,7 +556,7 @@ def saved_precision(tmp_path, status='CALIBRATED_MANUAL'):
     write(path, dict(schema=c.SCHEMA, id='historical', role='follower', identity=device.identity,
                      urdf_sha256=file_sha256(model), physical_verified=False,
                      joints={'shoulder_pan':candidate}), json_format=True)
-    profile = load_profile(path, expected_sha256=file_sha256(path), role='follower', identity=device.identity)
+    profile = load_profile(path, role='follower', identity=device.identity)
     assert profile['physical_verified'] is False
     assert profile['joints']['shoulder_pan']['status'] == status
     assert profile['joints']['shoulder_pan']['physical_verified'] is False
@@ -728,41 +680,17 @@ def test_bad_target_never_becomes_a_valid_command(value):
 
 # System id
 
-def test_system_id_prefers_manifest_p2_over_newer_local_profile(tmp_path):
+def test_system_id_prefers_manifest_p2_over_newer_local_profile(tmp_path,monkeypatch):
     from adapters.system_id.mujoco_replay import load_rig
-    from real2sim_builder.export import export_revision
-    from real2sim_builder.files import read, sha, write
-    from robot_learning_workbench.robot.calibration import EffectiveJointCalibration
-    from robot_learning_workbench.robot.effective_profile import approve_device_profile
-    from test_mujoco_model import native_reconstruction_execution_native_project as native_project
+    from real2sim_builder.files import write
+    from authoring_fixture import forward_fit, published_fit
+    project,config,mapping,output = published_fit(tmp_path,monkeypatch)
+    model = project.root/project.scene['robot_model']['path']
+    write(config.parent/'real_sim_calibration.json',forward_fit(mapping,model,offset=.09),json_format=True)
+    rig = load_rig(project.root,output.name,config)
+    assert rig.identity['coefficients']['offset_rad'][0] == .04
+    np.testing.assert_allclose(rig.adapter.real_to_sim(np.zeros(6)), [.04,0.,0.,0.,0.,0.])
 
-    workspace, project, mapping = native_project(tmp_path)
-    scene = project.scene
-    model = project.root / scene['robot_model']['path']
-    device = workspace / 'devices/custom-follower'
-    device.mkdir(parents=True)
-    config = device / 'capture.yaml'
-    write(config, {'inputs': {'robot_model': str(model), 'calibration_profile': 'precision.json'}})
-    write(device / 'precision.json', mapping['profile'], json_format=True)
-
-    def approve(offset):
-        fit = tmp_path / 'fit.json'
-        EffectiveJointCalibration(offset_rad=(offset, 0., 0., 0., 0.),
-                                  urdf_sha256=sha(model), mapping_sha256=mapping['sha256']).save(fit)
-        return approve_device_profile(config, fit, model, profile_name='P2')
-
-    scene.setdefault('reconstruction_state', {})['device_joint_calibration'] = read(approve(.04))
-    project.save_scene(scene)
-    write(project.root / 'working/validation/report.json', {'passed': False, 'input_signature': project.signature()})
-    output = project.root / 'exports' / 'pinned'
-    export_revision(project, destination=output, revision='pinned', allow_unvalidated=True,
-                    native_options={'initial_joint_rad': [0.]*6})
-    pinned = output / 'real_sim_calibration.json'
-    newer = approve(.09)
-    assert sha(newer) != sha(pinned)
-    rig = load_rig(project.root, 'pinned', config)
-    assert rig.identity['device_profile_sha256'] == sha(pinned)
-    np.testing.assert_allclose(rig.adapter.real_to_sim(np.zeros(6)), [.04, 0., 0., 0., 0., 0.])
 
 @pytest.mark.parametrize('shape', ['step', 'ramp', 'sine'])
 def test_excitation_is_slow_single_axis_and_returns_to_start(shape):
@@ -828,50 +756,47 @@ def test_preflight_rejects_radian_limit_margin():
 
 @pytest.mark.parametrize('mutation', ['clock', 'pin', 'feedback_gap', 'another_axis'])
 def test_telemetry_preserves_two_clocks_and_rejects_invalid_stream(tmp_path, mutation):
-    from adapters.system_id.records import PLAN_SCHEMA, LOG_SCHEMA, read_telemetry
+    from adapters.system_id.records import PLAN_SCHEMA, LOG_SCHEMA, excitation, read_telemetry
     from adapters.system_id.trajectory import trajectory
-    from robot_learning_workbench.data.native import file_sha256
     from robot_learning_workbench.robot.calibration import JOINTS
 
     t, q = trajectory(np.zeros(6), axis=0, shape='step', amplitude=.025)
     epoch = 1794000000123000000
-    plan = {'schema': PLAN_SCHEMA, 'neutral_real_rad': [0.]*6, 'axis': 'shoulder_pan', 'amplitude_rad': .025}
-    path = tmp_path/'plan.json'
-    path.write_text(json.dumps(plan))
+    plan = {'schema': PLAN_SCHEMA, 'identity': {'scene': 'lab'}, 'shape': 'step', 'neutral_real_rad': [0.]*6, 'axis': 'shoulder_pan', 'amplitude_rad': .025}
     commands = [{'time_ns': epoch+round(float(ts)*1e9), 'q_rad': position.tolist()} for ts, position in zip(t, q)]
     feedback = [{'time_ns': row['time_ns']+7_000_000, 'q_rad': row['q_rad'].copy()} for row in commands[:-1]]
     doc = {'schema': LOG_SCHEMA, 'source': 'hardware', 'clock': 'host_monotonic_ns',
-           'trajectory_sha256': file_sha256(path), 'joint_order': JOINTS, 'joint_space': 'real_model_rad',
+           'excitation': excitation(plan), 'joint_order': JOINTS, 'joint_space': 'real_model_rad',
            'commands': commands, 'feedback': feedback}
     log = tmp_path/'log.json'
     log.write_text(json.dumps(doc))
-    _, tc, _, tf, _, _ = read_telemetry(log, path, plan)
+    _, tc, _, tf, _, _ = read_telemetry(log, plan)
     assert tc[0] == 0.
     assert tf[0] == .007
     if mutation == 'clock':
         doc['clock'] = 'mixed'
     elif mutation == 'pin':
-        doc['trajectory_sha256'] = 'wrong'
+        doc['excitation']['shape'] = 'sine'
     elif mutation == 'feedback_gap':
         del feedback[20:35]
     else:
         commands[20]['q_rad'][4] = .02
     log.write_text(json.dumps(doc))
     with pytest.raises(ValueError):
-        read_telemetry(log, path, plan)
+        read_telemetry(log, plan)
 
 
 # Ui restoration
 
 def test_precision_presentation_is_a_read_only_projection_of_existing_profile(tmp_path):
     from robot_learning_workbench.ui.operations import execute
-    from robot_learning_workbench.data.native import file_sha256
+    from robot_learning_workbench.data.io_primitives import file_sha256
     path = str(tmp_path/'precision.json')
     write(path, bound('follower')[0])
     before = file_sha256(path)
     result=execute({'operation':'precision_profile','arguments':{'path':path}})
     assert result['role']=='follower' and len(result['joints'])==6
-    assert result['physical_verified'] is False and result['source_sha256']==before
+    assert result['physical_verified'] is False
     assert result['references'] and all('joint'in row and 'raw'in row for row in result['references'])
     assert file_sha256(path)==before
 
@@ -883,18 +808,31 @@ def test_per_axis_zero_before_range_is_independent_of_previous_sdk(tmp_path, mon
     root = tmp_path/'workspace'
     cfg = measured_pair(root, monkeypatch, roles)
     original = read_set(cfg)
-    assert original['revision']=='r003' and set(original['roles'])==set(roles)
+    assert int(original['revision'][1:]) == len(original['evidence']) and set(original['roles'])==set(roles)
+    from robot_learning_workbench.robot.p2_video import recording_blocker
+    from scene_contract.calibration_set import follower_setup
+    previous = registration.bound_configuration(root/'scenes/demo',root)
+    before = follower_setup(previous)
+    current = follower_setup(cfg)
+    assert read_set(previous)['roles']['leader'] != original['roles']['leader']
+    assert before == current and not recording_blocker(before, None, current)
+    changed = copy.deepcopy(current)
+    changed['joints']['elbow_flex']['anchor_raw'] += 1
+    assert recording_blocker(before,None,changed)
+    changed = copy.deepcopy(current)
+    changed['cameras']['wrist']['index_or_path'] = 'other'
+    assert recording_blocker(before,None,changed)
     # A software refactor cannot silently invalidate a measured set.
     assert original['schema'] == 'so101.calibration-set/1'
     assert Path(original['path']).name == 'calibration.json'
     assert all(item['profile']['procedure'] == 'manual_zero_sweep/4'
                for item in original['roles'].values())
-    assert original['parent']['revision']=='r002' and len(original['evidence'])==3
+    assert int(original['parent']['revision'][1:])+1 == len(original['evidence']) == 3
     moved = tmp_path/'relocated'
     root.rename(moved)
     cfg = moved/cfg.relative_to(root)
     assert registration.validate_device_configuration(moved,cfg)==cfg
-    assert read_set(cfg)['sha256']==original['sha256']
+    assert read_set(cfg)['roles']==original['roles']
     for key, value in (('direction',-1), ('physical_verified',True), ('status','CALIBRATED_MANUAL')):
         altered = copy.deepcopy(original['roles']['follower']['profile'])
         altered['joints']['gripper'][key] = value
@@ -902,308 +840,32 @@ def test_per_axis_zero_before_range_is_independent_of_previous_sdk(tmp_path, mon
             PrecisionMapper(altered)
     spec_file = cfg.parent/read(cfg)['inputs']['device_profile']
     sdk = spec_file.parent/read(spec_file)['calibration_path']
-    prior = sdk.read_bytes()
-    try:
-        sdk.write_bytes(b'{}')
-        with pytest.raises(ValueError):
-            read_set(cfg)
-    finally:
-        sdk.write_bytes(prior)
-    assert read_set(cfg)['sha256']==original['sha256']
+    assert not sdk.exists()
+    spec = read(spec_file)
+    spec['usb_identity']['serial'] = 'other'
+    write(spec_file, spec)
+    with pytest.raises(ValueError, match='follower'):
+        read_set(cfg)
+    assert set(read_set(cfg, roles=('leader',))['roles']) == {'leader'}
 
 
 @pytest.mark.parametrize('key,value,reason', [
     ('coordinates','sim_model_rad','관절 계약'), ('command','delta_position','관절 계약'),
-    ('physical_verified',True,'관절 계약'), ('effective_sha256','a'*64,'real_sim_calibration.json'),
+    ('physical_verified',True,'관절 계약'),
 ])
-def test_calibration_set_rejects_wrong_semantics_with_consistent_hashes(tmp_path, monkeypatch, key, value, reason):
+def test_calibration_set_rejects_wrong_semantics(tmp_path, monkeypatch, key, value, reason):
     from scene_contract.calibration_set import read_set
 
     cfg = measured_pair(tmp_path, monkeypatch)
     data = read(cfg)
     master = Path(read_set(cfg)['path'])
     write(master, {**read(master), key: value})
-    data['calibration_set']['sha256'] = file_sha256(master)
     for name in ('device_profile', 'leader_device_profile'):
         device = cfg.parent/data['inputs'][name]
         write(device, dict(read(device), calibration_set=data['calibration_set']))
     write(cfg, data)
     with pytest.raises(ValueError, match=reason):
         read_set(cfg)
-
-
-def measured_pair(tmp_path, monkeypatch, roles=('follower','leader'), *, model=None, failed_sample=None):
-    from dataclasses import dataclass
-    from types import SimpleNamespace
-    from robot_learning_workbench.recipe import read_recipe, prepare_recipe
-    from robot_learning_workbench.robot import devices, registration, sdk_calibration as sdk
-
-    @dataclass
-    class MotorRecord:
-        id: int
-        drive_mode: int = 0
-        homing_offset: int = 100
-        range_min: int = 964
-        range_max: int = 3053
-
-    class Bus:
-        port = '/fake'
-        model_resolution_table = {'sts3215':4096}
-        is_connected = False
-        apply_drive_mode = True  # Match the Feetech bus declaration for reopening the saved pair.
-
-        def __init__(self):
-            self.motors = {n:SimpleNamespace(id=i,model='sts3215',norm_mode=SimpleNamespace(
-                name='RANGE_0_100' if n=='gripper' else 'DEGREES')) for i,n in enumerate(JOINTS,1)}
-            self.saved = {n:MotorRecord(m.id) for n,m in self.motors.items()}
-            self.positions = {n:iter([2000,2047]) for n in JOINTS}
-            self.live = dict.fromkeys(JOINTS,2000)
-            self.writes = 0
-            self.written = []
-            self.locks = dict.fromkeys(JOINTS,1)
-            self.locks['gripper'] = 0
-            self.original_locks = dict(self.locks)
-            self.lock_changes = []
-            self.torque = dict.fromkeys(JOINTS,1)
-            self.exclusive = []
-
-        def read(self, reg, name, normalize):
-            assert not normalize
-            return next(self.positions[name]) if reg=='Present_Position' else 0
-
-        def sync_read(self, reg, normalize):
-            assert not normalize
-            if reg == 'Present_Position':
-                return dict(self.live)
-            return {'Torque_Enable':self.torque, 'Lock':self.locks,
-                    'Operating_Mode':dict.fromkeys(JOINTS,0)}[reg]
-
-        def write(self, reg, name, value, normalize):
-            assert not normalize
-            if reg=='Lock':
-                self.lock_changes.append((name,value))
-                self.locks[name] = value
-            else:
-                assert reg=='Torque_Enable' and value==0
-                self.torque[name] = value
-
-        def read_calibration(self):
-            return self.saved
-
-        def write_calibration(self, data):
-            assert not any(self.locks[n] for n in data)
-            self.writes += 1
-            self.written.append(set(data))
-            self.saved.update(data)
-
-        def connect(self):
-            self.is_connected = True
-
-        def disconnect(self, disable_torque):
-            assert not disable_torque and self.exclusive[-2:]==[True,False]
-            assert self.locks==self.original_locks
-            self.is_connected = False
-
-    monkeypatch.setattr(devices,'set_serial_exclusive',lambda bus, flag:bus.exclusive.append(flag))
-    monkeypatch.setattr(registration,'verify_serial',lambda *_:None)
-    cfg = registration.configure_selected(tmp_path,'pair',{'robot':'so101','side':'side','wrist':'wrist',
-        'follower':dict(path='/fake',serial='F'),'leader':dict(path='/leader',serial='L')})
-    if model is None:
-        model = tmp_path/'model.urdf'
-        model.write_text('<robot>'+''.join(f'<joint name="{n}" type="revolute"><parent link="a"/>'
-            '<child link="b"/><origin/><axis xyz="1 0 0"/><limit lower="-2" upper="2"/></joint>' for n in JOINTS)+'</robot>')
-    for role in roles:
-        prior = cfg.read_bytes()
-        device = (cfg.parent / read(cfg)['inputs']['leader_device_profile' if role=='leader' else 'device_profile']).resolve()
-        old = (device.parent / read(device)['calibration_path']).resolve()
-        assert not old.exists()
-        if role=='leader':
-            old.parent.mkdir(parents=True, exist_ok=True)
-            old.write_text('deliberately invalid legacy content')
-        path = tmp_path/(role+'.yaml')
-        write(path,dict(schema_version=1,stage='sdk_calibration',execution=dict(confirm_on_site=True),
-             inputs=dict(configuration=str(cfg),device_profile=str(device),robot_model=str(model)),
-             output=dict(directory=str(tmp_path/role))))
-        plan = prepare_recipe(read_recipe(path),inputs={})
-        plan.output_path.mkdir()
-        for approve in (False, True):
-            spec = sdk.validate(plan)
-            root = tmp_path/'devices'/('precision-'+role+str(approve))
-            cal = root/'calibration'/role/(spec['sdk']['id']+'.json')
-            cal.parent.mkdir(parents=True)
-            spec['sdk']['calibration_dir'] = str(cal.parent)
-            spec['calibration_path'] = str(cal)
-            bus = Bus()
-            order = []
-            def prompt(text, **details):
-                if details.get('step')=='start':
-                    return json.dumps(dict(selected=list(JOINTS)))
-                return 'APPLY' if approve else 'no'
-            def drive(axes,zero,lo,hi):
-                for name in reversed(axes):
-                    order.append(('zero',name))
-                    yield dict(action='zero',joint=name)
-                    for value in (lo,zero,hi):
-                        bus.live[name] = value
-                        yield None
-                    order.append(('range',name))
-                    bus.live[name] = zero-100
-                    yield None
-                    yield dict(action='save',joint=name)
-                    bus.live[name] = zero
-                yield dict(action='finish')
-            seq = drive(JOINTS,2000,1200,3011)
-            def poll(text, **details):
-                if details.get('notify_only'):
-                    row = details['rows'][details['active']]
-                    assert row['min_raw']==row['max_raw']==row['current_raw']==row['zero_raw']
-                    return
-                cmd = next(seq)
-                return json.dumps(cmd) if cmd else None
-            def collect():
-                return sdk._fresh(plan,bus,spec,root,cfg,prompt,poll)
-            if not approve:
-                with pytest.raises(InterruptedError):
-                    collect()
-                assert bus.writes==0 and not cal.exists() and not (root/'capture.yaml').exists()
-                assert bus.lock_changes==[] and not bus.is_connected
-                continue
-            result = collect()
-            assert order==[(step,n) for n in reversed(JOINTS) for step in ('zero','range')]
-            assert not bus.is_connected and bus.writes==1
-            assert cfg.read_bytes()==prior
-            assert read(cal)['elbow_flex']==dict(id=3,drive_mode=0,homing_offset=53,range_min=1247,range_max=3058)
-            profile = load_profile(result['path'],role=role)
-            assert profile['identity']['calibration_sha256']==file_sha256(cal)
-            mapper = PrecisionMapper(profile)
-            assert mapper.raw_to_urdf(dict.fromkeys(JOINTS,2047))==dict.fromkeys(JOINTS,0.)
-            assert native_from_raw(2047,profile['joints']['elbow_flex']['motor'])!=0
-            grip=profile['joints']['gripper']
-            assert profile['procedure']=='manual_zero_sweep/4'
-            assert all(j['reference_mode']=='encoder_zero' for j in profile['joints'].values())
-            assert mapper.urdf_to_raw(dict.fromkeys(JOINTS,0.))==dict.fromkeys(JOINTS,2047)
-            for delta in (-10, 0, 10):
-                raw = dict.fromkeys(JOINTS, 2047 + delta)
-                q = mapper.raw_to_observation(raw)
-                assert q == pytest.approx(dict.fromkeys(JOINTS, delta*math.tau/4095))
-            # Reread the same poses after homing. Even out-of-model samples retain their sign.
-            for displacement in (-1750, -10, 0, 10, 600):
-                homed = (sdk._position(2000 + displacement, 100) - 53) % 4096
-                packet = dict(dict.fromkeys(JOINTS, 2047), gripper=homed)
-                assert mapper.raw_to_observation(packet)['gripper'] == pytest.approx(displacement * math.tau / 4095)
-            with pytest.raises(ValueError, match='half-turn'):
-                mapper.raw_to_observation(dict(dict.fromkeys(JOINTS, 2047), gripper=4095))
-            assert grip['status']=='REVIEWED_MANUAL' and not grip['review']['independent_validation']
-            assert grip['reference_mode']=='encoder_zero'
-            assert grip['motor']['mode']=='RANGE_0_100'
-            assert [r['raw'] for r in grip['references']]==[2047]
-            assert all(math.degrees(entry['rad_per_count'])==pytest.approx(360/4095)
-                       for entry in profile['joints'].values())
-            target = dict.fromkeys(JOINTS,0.)
-            target['gripper'] = 600*math.tau/4095
-            native = mapper.urdf_to_calibrated(target)
-            assert native['gripper']==pytest.approx(native_from_raw(2647,grip['motor']))
-            assert mapper.calibrated_to_urdf(native)==pytest.approx(target)
-            assert profile['physical_verified'] is False
-            cfg = Path(result['configuration_path'])
-            if role == 'leader':
-                leader_bus = bus
-                leader_profile = profile
-        if role=='leader':
-            assert old.read_text()=='deliberately invalid legacy content'
-    profile, bus = leader_profile, leader_bus
-    assert read(cfg)['stage']=='capture_session' and result['active']
-    project = Project.create(tmp_path/'scenes','demo')
-    assert sdk.bind_project(tmp_path,cfg,project.root,file_sha256(cfg))==cfg
-    assert registration.bound_configuration(project.root,tmp_path)==cfg
-    with pytest.raises(ValueError):
-        sdk.bind_project(tmp_path,cfg,project.root,'0'*64)
-
-    # A repeat of one axis never synthesizes new reference IDs for the others
-    # and must not rewrite their registers, even when the SDK digest changes.
-    parent = cfg.read_bytes()
-    device = (cfg.parent/read(cfg)['inputs']['leader_device_profile']).resolve()
-    path = tmp_path/'repeat.yaml'
-    write(path,dict(schema_version=1,stage='sdk_calibration',execution=dict(confirm_on_site=True),
-        inputs=dict(configuration=str(cfg),device_profile=str(device),robot_model=str(model)),
-        output=dict(directory=str(tmp_path/'repeat'))))
-    plan = prepare_recipe(read_recipe(path),inputs={})
-    plan.output_path.mkdir()
-    spec = sdk.validate(plan)
-    root = tmp_path/'devices'/'repeat'
-    cal = root/'calibration'/'leader'/(spec['sdk']['id']+'.json')
-    cal.parent.mkdir(parents=True)
-    spec['sdk']['calibration_dir'] = str(cal.parent)
-    spec['calibration_path'] = str(cal)
-    bus.positions = {name:iter([2047,2047]) for name in JOINTS}
-    bus.positions['elbow_flex'] = iter([2050,2047])
-    bus.live = dict.fromkeys(JOINTS,2047)
-    bus.live['elbow_flex'] = 2050
-    bus.lock_changes.clear()
-    seq = drive(('elbow_flex',),2050,1400,3000)
-    order = []
-    prompts = []
-    if failed_sample is not None:
-        idle_sample = sdk._idle_sample
-        samples_read = []
-        def fault_once(bus, mapper, **kwargs):
-            samples_read.append(kwargs)
-            if len(samples_read)!=failed_sample:
-                return idle_sample(bus, mapper, **kwargs)
-            with monkeypatch.context() as fault:
-                read_registers = bus.sync_read
-                def packet(reg, normalize):
-                    values = read_registers(reg, normalize)
-                    if reg=='Present_Position':
-                        if failed_sample==1:
-                            del values['wrist_flex']
-                        else:
-                            values['gripper']=mapper.profile['joints']['gripper']['motor']['calibration']['range_min']-12
-                    return values
-                fault.setattr(bus,'sync_read',packet)
-                return idle_sample(bus, mapper, **kwargs)
-        monkeypatch.setattr(sdk,'_idle_sample',fault_once)
-
-    def repeat(text, **details):
-        prompts.append(details['step'])
-        if details.get('retry'):
-            assert '누락' in text or '허용 범위 초과' in text
-            assert details['rows']['elbow_flex']['saved']
-            assert not (root/'capture.yaml').exists()
-            assert bus.saved['elbow_flex'].homing_offset==53
-            return json.dumps(dict(action='finish'))
-        if details.get('step')=='start':
-            return json.dumps(dict(selected=['elbow_flex']))
-        if text.startswith('APPLY'):
-            assert 'elbow_flex' in text and '53' in text and '56' in text
-            assert len(details['rows'])==6
-        return prompt(text,**details)
-    activate = registration.activate_device_configuration
-    def after_disconnect(*args,**kwargs):
-        assert not bus.is_connected
-        return activate(*args,**kwargs)
-    monkeypatch.setattr(registration,'activate_device_configuration',after_disconnect)
-    result = sdk._fresh(plan,bus,spec,root,cfg,repeat,poll)
-    assert order==[('zero','elbow_flex'),('range','elbow_flex')]
-    assert bus.written[-1]=={'elbow_flex'} and cfg.read_bytes()==parent
-    assert prompts==['start']+(['apply'] if failed_sample in (2,3) else [])+(['measure'] if failed_sample else [])+['apply']
-    # A rejected post-write packet requires a verified rollback before reapproval.
-    assert bus.lock_changes==[('elbow_flex',0),('elbow_flex',1)]*(3 if failed_sample==3 else 1)
-    assert registration.bound_configuration(project.root,tmp_path)==cfg
-    child = load_profile(result['path'],role='leader')
-    assert child['joints']['elbow_flex']['motor']['calibration']['homing_offset']==56
-    for name in set(JOINTS)-{'elbow_flex'}:
-        old_entry = profile['joints'][name]
-        new_entry = child['joints'][name]
-        assert new_entry['motor']['calibration']==old_entry['motor']['calibration']
-        assert new_entry['rad_per_count']==old_entry['rad_per_count']
-        assert [r['reference_id'] for r in new_entry['references']]==[r['reference_id'] for r in old_entry['references']]
-    evidence = read(plan.output_path/'measurement.json')
-    assert evidence['changed']==['elbow_flex'] and evidence['before']!=evidence['readback']
-    assert evidence['samples']['elbow_flex']['zero_raw']==2050
-    assert evidence['physical_verified'] is False
-    sdk.require_recovered(tmp_path,spec)
-    return Path(result['configuration_path'])
 
 
 @pytest.mark.parametrize('replacement', [False, True])
@@ -1674,7 +1336,7 @@ def test_p2_camera_grid_is_not_a_joint_offset():
 
 def test_p2_preview_must_match_authorized_sheet(tmp_path,monkeypatch):
     from robot_learning_workbench.robot import recording_refit as video
-    from robot_learning_workbench.data.native import file_sha256
+    from robot_learning_workbench.data.io_primitives import file_sha256
     from real2sim_builder import codex_cli
     monkeypatch.setattr(codex_cli,'execute',lambda *a:pytest.fail('no external call'))
     sheet = tmp_path/'fit.png'
@@ -1698,11 +1360,12 @@ def test_calibration_revision_owns_its_camera_snapshot(tmp_path, monkeypatch):
     assert read(read(draft)['inputs']['camera_config'])['cameras']['side']['index_or_path']=='side-edited'
     assert read_set(config)==expected
     snapshot = (config.parent/read(config)['inputs']['camera_config']).resolve()
-    assert snapshot.parent == Path(expected['path']).parent
+    assert snapshot.is_relative_to(tmp_path/'calibration')
     assert read(snapshot)['cameras']['side']['index_or_path']=='side'
     snapshot.write_bytes(b'{}')
-    with pytest.raises(ValueError, match='지문 불일치'):
-        read_set(config)
+    assert read_set(config, roles=('follower',))['roles']['follower'] == expected['roles']['follower']
+    with pytest.raises(ValueError, match='cameras'):
+        read_set(config, cameras=True)
 
 
 @pytest.mark.parametrize('replacement', [False, True])
@@ -1888,7 +1551,6 @@ def test_measurement_worker_acknowledges_applied_actions_and_rejects_stale_promp
     plan = SimpleNamespace(resolved_inputs={'configuration':{'path':str(source)}},
                            output_path=tmp_path/'result',effective_settings={'execution':{}})
     spec = dict(role='follower',usb_identity={'serial':'fixture'},sdk={'id':'mock'})
-    monkeypatch.setattr(recipe,'verify_prepared_inputs',lambda _:None)
     monkeypatch.setattr(sdk,'validate',lambda _:spec)
     monkeypatch.setattr(registration,'resolve_serial',lambda _:'memory')
     monkeypatch.setattr(offline,'sdk_configuration',lambda _:SimpleNamespace(port='memory'))
@@ -1922,7 +1584,6 @@ def test_measurement_worker_acknowledges_applied_actions_and_rejects_stale_promp
         assert poll('live',step='measure')=='ok'
         reply()
         assert acknowledgements[-1]==('retry','completed')
-        Path(spec['calibration_path']).write_text('{}')
         return {}
     monkeypatch.setattr(sdk,'_fresh',measure)
     sdk.run(plan,events=events,commands=commands)
@@ -1941,6 +1602,12 @@ def test_p2_screening_keeps_original_holdout_and_replaces_blur_and_delay():
     assert len(fit)==6 and len(test)==3 and max(fit)<20<=min(test)
     assert set(i for group in reasons.values() for i in group)=={1,3,20}
     assert not {1,3,20}.intersection(fit+test)
+    for count in (17,18):
+        a,b = video._samples(rows[:count],excluded={},quality=quality)
+        assert len(a) == 6 and len(b) == 3 and max(a)<min(b)
+        assert 1 not in a and 3 not in a
+    with pytest.raises(ValueError, match='다른 팔 자세'):
+        video._samples([dict(r, q=[0.]*6) for r in rows[:18]], excluded={}, quality=quality)
     # The only sufficiently distinct pose can sit between uniformly spaced targets.
     varied = [dict(r,q=[.001*i,0.,0.,0.,0.,0.]) for i,r in enumerate(rows)]
     varied[7]['q'][0] = .15
@@ -1983,12 +1650,12 @@ def test_p2_live_capture_uses_measured_frames_and_independent_clock_without_devi
     atomic_json(cfg,{})
     inputs = {k:dict(path=cfg) for k in ('scene','engine_config','calibration_configuration','robot_model',
                   'device_profile','calibration_profile','device_profile_sdk_calibration','camera_config','calibration_set')}
-    ref = dict(set_id='synthetic',revision='r1',sha256='a'*64)
+    ref = dict(device_id='synthetic')
     inputs['calibration_set'].update(ref,configuration=cfg)
-    scene = SimpleNamespace(scene=dict(validation=dict(calibration_set=ref)),files=[])
+    scene = SimpleNamespace(scene=dict(validation=dict(follower_setup=ref)),files=[])
     plan = SimpleNamespace(engine='mujoco',resolved_inputs=inputs,scene_identity={},scene=scene)
-    monkeypatch.setattr(recipe,'verify_prepared_inputs',lambda p:None)
-    monkeypatch.setattr(video,'_mapping',lambda p:(dict(sha256='test'),ref))
+    monkeypatch.setattr(video,'_mapping',lambda p:({},ref))
+    monkeypatch.setattr(video,'_check_rig',lambda *a:None)
     now = [10**9]
     def start():
         return video.TeleopRecording(plan,clock=lambda:now[0])
@@ -1996,15 +1663,15 @@ def test_p2_live_capture_uses_measured_frames_and_independent_clock_without_devi
     with pytest.raises(ValueError,match='Real/Sim'):
         start()
     del inputs['device_effective_calibration']
-    inputs['calibration_set']['sha256'] = 'b'*64
+    scene.scene['validation']['follower_setup'] = dict(device_id='other')
     with pytest.raises(ValueError,match='같은 하드웨어'):
         start()
-    inputs['calibration_set'].update(ref)
+    scene.scene['validation']['follower_setup'] = ref
     scene.files = [dict(path='real_sim_calibration.json',sha256='b'*64)]
     with pytest.raises(ValueError,match='초기 Scene'):
         start()
     scene.files.clear()
-    image = np.zeros((480,640,3),np.uint8)
+    image = np.tile(np.arange(640,dtype=np.uint8)[None,:,None], (480,1,3))
     render = SimpleNamespace(last_live_images={'side':image,'wrist':image})
     def observe(rec, i, *, pose=None, missing_wrist=False):
         now[0] += 100_000_000
@@ -2049,7 +1716,7 @@ def test_p2_live_capture_uses_measured_frames_and_independent_clock_without_devi
         assert row['sequence']!=3
         assert row['wrist']['camera_ns']<row['camera_ns'] and row['wrist']['frame']==i
     assert '화질' in rec.progress()['analysis_hint'] == report['analysis_hint']
-    for count, reason in ((10,'10/18'), (24,'검증 자세'), (25,'분석 자세')):
+    for count, reason in ((10,'분석 자세'), (24,'검증 자세'), (25,'분석 자세')):
         rec = start()
         for i in range(1,count+1):
             now[0] = rec.start + int((i-.5)*6e9/count) - 100_000_000
@@ -2124,7 +1791,7 @@ def test_p2_dispatch_is_exclusive_cancel_keeps_tracking_and_stop_wins(monkeypatc
     session.seen = set()
     session.terminal = session.closing = False
     session.plan = object()
-    session.capture_queue = NS(jobs=[],render_error=None)
+    session.recording = session.render_error = None
     session.renderer = NS(correction_enabled=True,last_live={'id':'frame'})
     session.state = 'TELEOP_ACTIVE'
     session.teleoperation = NS(active=True, cancelled=lambda:False)
@@ -2162,11 +1829,11 @@ def test_scene_calibration_names_and_explicit_disable(tmp_path):
     from scene_contract.effective_calibration import scene_correction
     from robot_learning_workbench.robot.effective_profile import resolve_scene_profile
 
-    row = {'path': 'real_sim_calibration.json', 'sha256': 'a'*64}
-    selected = dict(roles={'follower': {}}, effective={'profile_name': 'approved'}, effective_sha256=row['sha256'])
+    row = {'path': 'real_sim_calibration.json'}
+    selected = None
     snap = scene_correction([row])
     assert scene_correction([]) is None
-    assert resolve_scene_profile(tmp_path, None, snap, selected=selected) == (tmp_path/row['path'], 'scene', row['sha256'])
+    assert resolve_scene_profile(tmp_path, None, snap, selected=selected) == (tmp_path/row['path'], 'scene')
     assert resolve_scene_profile(tmp_path, None, snap, selected=selected, enabled=False) is None
     with pytest.raises(ValueError, match='중복'):
         scene_correction([row, row])
@@ -2186,7 +1853,7 @@ def test_hardware_list_reads_only_current_header(tmp_path):
     master.write_text(json.dumps(dict(schema=SCHEMA, set_id='arm', revision='r001', joint_order=list(JOINTS),
         coordinates='real_model_rad', units='rad', command='absolute_position', physical_verified=False,
         roles=dict(follower={}), effective_sha256=None)))
-    assert calibration_summary(config) == dict(roles=('follower',), revision='r001', effective=False)
+    assert calibration_summary(config) == dict(roles=('follower',), revision='r001')
     with pytest.raises(ValueError):
         read_set(config)
     master.unlink()
@@ -2202,16 +1869,14 @@ def test_recording_refit_uses_same_frames_and_preserves_holdout(tmp_path):
     fit, held = [1,3,5,7,9,13], [21,23,27]
     side = {i:('side',i) for i in fit + held}
     wrist = {i:('wrist',i) for i in fit + held}
-    inputs = (dict(frames=frames), 'digest', SimpleNamespace(), fit, held, side, {}, [])
-    approved = dict(fit=fit, report_sha256='digest')
+    inputs = (dict(frames=frames), SimpleNamespace(), fit, held, side, {}, [])
+    approved = dict(fit=fit)
     rows = _rows(tmp_path,inputs,wrist,approved)
     assert [int(r['id']) for r in rows if r['holdout']] == held
     assert [r['q'] for r in rows] == [[frames[i]['q']]*2 for i in fit+held]
     assert [(r['side'],r['wrist']) for r in rows] == [(side[i],wrist[i]) for i in fit+held]
     with pytest.raises(ValueError):
         _rows(tmp_path,inputs,wrist,dict(approved, fit=fit[:-1]+held[:1]))
-    with pytest.raises(ValueError):
-        _rows(tmp_path,inputs,wrist,dict(approved, report_sha256='other'))
     frames[held[0]]['wrist']['frame'] += 1
     with pytest.raises(ValueError):
         _rows(tmp_path,inputs,wrist,None)
@@ -2230,7 +1895,7 @@ def test_real_sim_review_uses_only_approved_fit_frames(tmp_path):
     source.write_bytes(b'{}')
     data = dict(scene={'revision':'initial'},excluded={})
     view = SimpleNamespace(package=SimpleNamespace(root=tmp_path/'scenes'/'test'/'exports'/'initial'))
-    verified = data, refit.file_sha256(source), view
+    verified = data, view
     fit, held = list(range(6)), list(range(6,9))
     rgb = {i: np.full((480,640,3), i+1 if i<6 else 210, dtype=np.uint8) for i in range(9)}
     q = np.zeros((9,6))
@@ -2280,12 +1945,9 @@ def test_real_sim_review_uses_only_approved_fit_frames(tmp_path):
             execute('session_refine_scene',request)
         assert not calls
         sheet.write_bytes(original)
-        # Even a byte-identical replacement requires a new preview.
+        # Identical bytes have the same consent boundary, independent of inode.
         replacement = execute('session_refine_preview',args)
-        with pytest.raises(ValueError,match='변경'):
-            execute('session_refine_scene',request)
-        assert not calls
-        request.update(replacement)
+        assert replacement == preview
         seed=execute('session_refine_scene',request)
         assert [p.name for p in folder.iterdir()] == ['session-report.json']
         assert calls==[fit] and seed['fit']==fit and seed['observations']==6
@@ -2312,19 +1974,24 @@ def test_recording_refit_keeps_only_latest_report_and_two_overlays(tmp_path):
     project = Project.create(tmp_path/'scenes', 'synthetic')
     initial = project.root/'exports'/'initial'
     authored = initial/'authored_scene.json'
-    write(authored, {'name':'original'})
+    base = np.eye(4).tolist()
+    grid = dict(parent='world', pose=base, raw_K=np.eye(3).tolist(), raw_distortion=[0.]*5)
+    original = dict(name='original', frames={'robot_base':dict(parent=None, transform=dict(value=base))},
+                    cameras=[dict(id='wrist', frame='world', pose=dict(value=base),
+                                  K=dict(value=grid['raw_K']), distortion=dict(value=grid['raw_distortion']))])
+    write(authored, original)
     record = tmp_path/'recordings'/'take_1'
     streams = ['side','sim_side','wrist','sim_wrist']
     frames = [dict(q=[i*.04]*6, wrist=dict(frame=i)) for i in range(9)]
-    selected = {'revision':'r002'}
+    selected = {'revision':'synthetic'}
     data = dict(source='teleop', session_id=record.name, streams=streams, frames=frames,
                 scene={'revision':'initial'}, paths={'scene':str(initial/'scene.json')},
-                calibration_set=selected, videos={})
+                geometry=dict(base=base, cameras=dict(wrist=grid)), videos=[])
     report = record/'session-report.json'
     write(report, data)
     package = SimpleNamespace(root=initial, scene={'validation':{'calibration_set':selected}},
-        files=[FileEntry(authored.name, authored.stat().st_size, file_sha256(authored))])
-    verified = (data, file_sha256(report), SimpleNamespace(package=package, verify=lambda:None))
+        files=[FileEntry(authored.name)])
+    verified = (data, SimpleNamespace(package=package))
     rgb = {i:i for i in range(9)}
     inputs = (*verified, list(range(6)), [6,7,8], rgb, {}, [], rgb)
     caches = []
@@ -2343,13 +2010,20 @@ def test_recording_refit_keeps_only_latest_report_and_two_overlays(tmp_path):
 
     with (patch.object(markerless,'fit_recorded_scene', side_effect=solve),
           patch.object(export,'publish_recording_revision', return_value=initial.parent/'refined') as publish):
+        changed = read(authored)
+        changed['cameras'][0]['pose']['value'][0][3] += .01
+        write(authored,changed)
+        with pytest.raises(ValueError,match='wrist'):
+            refit._solve(project,record,inputs[:-1],rgb,None,lambda:None)
+        assert not caches and not publish.called
+        write(authored,original)
         first = refit._solve(project,record,inputs[:-1],rgb,None,lambda:None)
         assert first['status']=='NO_VALIDATED_GAIN' and not publish.called
         final = refit._solve(project,record,inputs[:-1],rgb,None,lambda:None)
         assert final['status']=='PUBLISHED' and publish.call_count==1
     assert all(not temp.exists() for temp in caches)
     assert {p.name for p in record.iterdir()} == {'session-report.json','refinement.html'}
-    assert file_sha256(report)==verified[1] and read(authored)=={'name':'original'}
+    assert read(report)==data and read(authored)==original
     html = (record/'refinement.html').read_text()
     assert html.count('data:image/png;base64,Ag==') == 2
     assert 'AQ==' not in html and '실물 역변환 미승인' in html and '새 Scene 발행' in html

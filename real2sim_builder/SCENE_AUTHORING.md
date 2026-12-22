@@ -1,6 +1,6 @@
 # Scene 제작 — Agent Real2Sim
 
-Scene Prepare에서 장면 사진, Object별 Model Reference, Scene Memo, Robot Rig를 설정한다. 버튼, 저장 위치, 실행·중단·재개와 Native Export의 전체 절차는 통합 안내를 따른다. [Agent Real2Sim 통합 안내](AUTO_SCENE_FITTING.md)
+Scene Prepare에서 장면 사진, Object별 Model Reference, Scene Memo, Robot Rig를 설정한다. 버튼, 저장 위치, 실행·중단·재개와 Native Export의 전체 절차는 통합 안내를 따른다. [Agent Real2Sim 통합 안내](../docs/builder-scene-guide.md)
 
 ## 기본 제작
 
@@ -46,7 +46,7 @@ Camera plan의 pose는 Camera-to-parent optical frame, Object pose는 기존 Obj
 
 Precision Calibration, 명시 landmark와 카메라 보정, Teleop/Capture, Task/Recipe, Dataset/DataGen/Training은 기존 진입점을 사용한다.
 
-검증 가능한 체크포인트가 있으면 Agent가 검토용 Native Package 게시를 시도한다. Candidate의 Current 채택에는 명시적인 Promote가 필요하다. 기존 Revision과 Manifest는 불변이다. 실행 프로필과 모드별 차단 사유는 통합 안내의 Export 절을 따른다. Photo Camera는 제작과 비교를 위해 Package에 보존하고 Real/Sim의 기본 센서는 Side/Wrist를 사용한다. [MuJoCo·Isaac Export와 실행 준비](AUTO_SCENE_FITTING.md#mujocoisaac-export와-실행-준비)
+검증 가능한 체크포인트가 있으면 Agent가 검토용 Native Package 게시를 시도한다. Candidate의 Current 채택에는 명시적인 Promote가 필요하다. 기존 Revision과 Manifest는 불변이다. 실행 프로필과 모드별 차단 사유는 통합 안내의 Export 절을 따른다. Photo Camera는 제작과 비교를 위해 Package에 보존하고 Real/Sim의 기본 센서는 Side/Wrist를 사용한다. [MuJoCo·Isaac Export와 실행 준비](../docs/builder-scene-guide.md#mujocoisaac-export와-실행-준비)
 
 ## Workspace Library와 Real/Sim 정밀 정합
 

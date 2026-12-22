@@ -47,9 +47,12 @@ class Stability:
         while len(self.history) > 1 and self.history[1][0] <= start:
             self.history.popleft()
 
-    def assess(self):
+    def assess(self, policy='observation'):
+        if policy not in ('observation','calibration'):
+            raise ValueError('Unknown capture policy')
+        max_gap = min(.1, self.max_gap_s) if policy == 'calibration' else self.max_gap_s
         if self.missing_joints:
-            return dict(stable=False, reason='missing_calibration', missing_joints=list(self.missing_joints))
+            return dict(stable=False, reason='missing_calibration', missing_joints=list(self.missing_joints),remaining_s=self.window_s)
         if len(self.history) < 3:
             elapsed = (self.history[-1][0]-self.history[0][0])/1e9 if self.history else 0.
             return {"stable": False, "reason": "insufficient_history", "remaining_s": max(0., self.window_s-elapsed)}
@@ -67,17 +70,17 @@ class Stability:
         failed = [n for n, delta, eps in zip(JOINTS, span, resolution) if delta > self.span_rad + eps]
         tips = [r[2] for r in rows if r[2] is not None]
         tip_span = max(np.linalg.norm(np.asarray(tips) - np.median(tips, axis=0), axis=1)) * 1000 if tips else None
-        stable = bool(gap <= self.max_gap_s and not failed)
+        stable = bool(gap <= max_gap and not failed)
         # Estimate recovery from the longest continuous still suffix. Calibration
         # requires <=100 ms even when generic observation allows a wider gap.
         remaining = 0.
-        if failed or gap > min(.1, self.max_gap_s):
+        if not stable:
             newest = self.history[-1]
             low = high = newest[1]
             since = end
             for stamp, angles, _ in reversed(self.history):
                 low, high = np.minimum(low, angles), np.maximum(high, angles)
-                if since - stamp > min(.1, self.max_gap_s) * 1e9 or np.any(high-low > self.span_rad + resolution):
+                if since - stamp > max_gap * 1e9 or np.any(high-low > self.span_rad + resolution):
                     break
                 since = stamp
             remaining = max(0., (since-start)/1e9)
@@ -89,15 +92,15 @@ class Stability:
             "remaining_s": remaining,
             "sim_tip_spread_mm": float(tip_span) if tip_span is not None else None,
             "thresholds": {"window_s": self.window_s, "span_deg": math.degrees(self.span_rad),
-                           "max_gap_s": self.max_gap_s},
+                           "max_gap_s": max_gap},
             "reason": "stable" if stable else "motion_or_sampling_gap",
         }
 
-    def at_click(self, history):
+    def at_click(self, history, policy='observation'):
         sampled = Stability(self.window_s, math.degrees(self.span_rad), self.max_gap_s, missing_joints=self.missing_joints)
         for row in history:
             sampled.add(row['timestamp_ns'], row.get('q_measured'))
-        return sampled.assess()
+        return sampled.assess(policy)
 
 
 def read_feedback(device, control, history, stability):
@@ -113,7 +116,8 @@ def read_feedback(device, control, history, stability):
         boundary = 0
     if boundary and history and history[0]['timestamp_ns'] <= boundary:
         history.clear()
-        stability.history.clear()
+        if stability is not None:
+            stability.history.clear()
     for sample in samples:
         interval = sample['interval']
         if boundary and interval['end']['monotonic_ns'] <= boundary:
@@ -121,7 +125,8 @@ def read_feedback(device, control, history, stability):
         t = interval['end']['monotonic_ns']
         if history and t == history[-1]['timestamp_ns']:
             continue  # The control thread may return the same latest sample.
-        stability.add(t, sample.get('q_measured'))
+        if stability is not None:
+            stability.add(t, sample.get('q_measured'))
         history.append(dict(timestamp_ns=t, raw=sample['raw'], q_measured=sample['q_measured'],
                             feedback_interval=interval))
     if not history:
@@ -159,8 +164,9 @@ def _format_stability(assessment):
         span, limit = assessment['gripper_span_percentage_points'], thresholds.get('gripper_span', 2.)
         if span > limit:
             reasons.append(f'그리퍼 {span:.2f}%p > {limit:.2f}%p')
-    if assessment.get('max_gap_ms', 0) > 100:
-        reasons.append(f"관절 측정 간격 {assessment['max_gap_ms']:.1f}ms > 100ms")
+    limit = assessment.get('thresholds',{}).get('max_gap_s',.1) * 1000
+    if assessment.get('max_gap_ms', 0) > limit:
+        reasons.append(f"관절 측정 간격 {assessment['max_gap_ms']:.1f}ms > {limit:g}ms")
     if assessment.get('reason') in ('insufficient_history', 'warming_up'):
         reasons.append('최소0.6초의 연속 관측이 필요합니다')
     if assessment.get('remaining_s', 0) > 0:
@@ -413,7 +419,7 @@ def freeze_capture(session,command,sequences):
     history=[r for r in session.history if boundary < r['timestamp_ns'] <= requested]
     if not history or requested-history[-1]['timestamp_ns']>200_000_000:
         raise ValueError('No fresh measured feedback at the requested instant')
-    assessed = session.stability.at_click(history)
+    assessed = session.stability.at_click(history,policy)
     if set(session.cameras)!={'side','wrist'}:raise ValueError('Both Side/Wrist observations are required')
     feedback_time=history[-1]['timestamp_ns']
 
@@ -425,7 +431,7 @@ def freeze_capture(session,command,sequences):
     packets={}
     for name,camera in session.cameras.items():
         last_sequence=sequences.get(name,-1)
-        if assessed.get('stable') and assessed['max_gap_ms']<=100:
+        if assessed.get('stable'):
             # The latest frame before the click can be newer than the last
             # feedback sample. Search the covered buffer first.
             packet=camera.nearest(assessed['window_end_ns'],not_after=True)
@@ -441,7 +447,7 @@ def freeze_capture(session,command,sequences):
             raise ValueError(name+': requested camera/q observation is stale or misaligned')
         if packet['sequence']<=last_sequence:raise ValueError(name+': a new frame is not available yet')
         packets[name]=packet
-    if policy == 'calibration' and (not assessed.get('stable') or assessed['max_gap_ms'] > 100):
+    if policy == 'calibration' and not assessed['stable']:
         raise ValueError('Calibration capture needs an already stable 0.6s observation · ' + stability_reason(assessed))
     state=snapshot_state(session.devices['follower'],history,packets,assessed)
     state.update(captured_host_ns=requested,capture_policy=policy,camera_metadata={n:c.metadata for n,c in session.cameras.items()},
@@ -457,14 +463,15 @@ def share_model(root, model):
     """Share the existing portable model closure; never mutate source assets."""
     import os
     from real2sim_builder.export import verify_native_closure
-    from ..data.native import link_or_copy_verified,file_sha256
+    from ..data.native import share_file
+    from ..data.io_primitives import file_sha256
     root=Path(root);model=Path(model).resolve()
     dependencies=verify_native_closure(Path(model.anchor),model)
     common=Path(os.path.commonpath([str(p.parent)for p in dependencies]));files={}
     for source in dependencies:
         relative=Path("model")/source.relative_to(common);target=root/relative;target.parent.mkdir(parents=True,exist_ok=True)
         expected=file_sha256(source)
-        link_or_copy_verified(source,target,expected);files[relative.as_posix()]=expected
+        share_file(source,target);files[relative.as_posix()]=expected
     return (Path("model")/model.relative_to(common)).as_posix(),files
 
 
@@ -476,7 +483,6 @@ def save_session(root: Path|str, *, model: Path|str, mapping: dict, samples: lis
     """
     from pathlib import Path
     import os,hashlib
-    import xml.etree.ElementTree as ET
     from PIL import Image
     from ..data.native import atomic_json
     from real2sim_builder.capture import load_session
@@ -503,7 +509,7 @@ def save_session(root: Path|str, *, model: Path|str, mapping: dict, samples: lis
     manifest=dict(schema='real2sim.capture/1',session_id=destination.name.replace('-','_'),group_id=destination.name.replace('-','_'),split='train',purpose='demonstration',
         clock=dict(domain='host_monotonic_ns',hardware_synchronized=False,timestamp_kind='host_receipt_not_exposure'),
         joint_names=list(JOINTS),joint_units=['rad']*6,q_measured_source='physical_follower_feedback_converted_to_model',
-        joint_mapping=mapping,source_robot_sha256=hashlib.sha256(model.read_bytes()).hexdigest(),
+        joint_mapping=mapping,source_robot_sha256=files[model_relative],
         robot=dict(path=model_relative,mapping_verified=False),
         cameras=[dict(id=n,camera_type=n,resolution=[640,480],color='rgb')for n in ('side','wrist')],samples='samples.json',events='events.json',files=files,
         quality=dict(incomplete=False),**metadata)
@@ -530,13 +536,13 @@ def save_session(root: Path|str, *, model: Path|str, mapping: dict, samples: lis
     return destination
 
 
-def capture_reason(history,stability,packets,sequences,*,busy=False):
+def capture_reason(history,stability,packets,sequences,*,busy=False,policy='calibration'):
     """Current observation eligibility; accepting a capture request is a separate state."""
     if busy: return 'Pair 렌더/저장 중'
-    assessment=stability.assess()
+    assessment=stability.assess(policy)
     if not history:
         return 'Follower 실측 관절각 q_measured(rad) 대기'
-    if not assessment.get('stable') or assessment.get('max_gap_ms', 0) > 100:
+    if not assessment['stable']:
         return 'Follower 자세 안정 대기 · ' + stability_reason(assessment)
     t=history[-1]['timestamp_ns'];now=time.monotonic_ns()
     if not 0 <= now-t <= 200_000_000:

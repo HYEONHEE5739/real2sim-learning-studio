@@ -7,10 +7,10 @@ from pathlib import Path
 import mujoco
 import numpy as np
 
-from real2sim_builder.files import read, sha
+from scene_contract.calibration_set import read_set
 from real2sim_builder.project import Project
 from robot_learning_workbench.engines.mujoco.model import ModelConfig, build_model
-from robot_learning_workbench.robot.calibration import JOINTS, execution_urdf, joint_specs, load_profile, mujoco_dynamics_urdf
+from robot_learning_workbench.robot.calibration import JOINTS, execution_urdf, joint_specs, mujoco_dynamics_urdf
 from robot_learning_workbench.robot.configuration import execution_command_bounds, follower_command, follower_observation
 from robot_learning_workbench.robot.effective_profile import DeviceJointAdapter, pipeline_profile, load_device_profile
 from robot_learning_workbench.scene_preparation import registered_scene
@@ -170,23 +170,20 @@ def load_rig(project, revision, device_configuration):
     device_configuration = Path(device_configuration).resolve()
     package, inputs = registered_scene(Project(project, read_only=True), revision, engine='mujoco')
     cfg_path = Path(inputs['engine_config'])
-    cfg_sha = sha(cfg_path)
-    settings = read(cfg_path)
+    from scene_contract.package import execution_profile
+    settings = execution_profile(cfg_path,'mujoco','physics')
     model_settings = {key: value for key, value in settings.items() if key in ModelConfig.__dataclass_fields__}
     model, binding = build_model(package, ModelConfig(**model_settings))
-    if sha(cfg_path) != cfg_sha:
-        raise ValueError('MuJoCo engine settings changed during loading')
-    precision = (device_configuration.parent / read(device_configuration)['inputs']['calibration_profile']).resolve()
-    precision_sha = sha(precision)
-    profile = load_profile(precision, expected_sha256=precision_sha, role='follower')
+    selected = read_set(device_configuration, roles=('follower',))
+    if not selected:
+        raise ValueError('System ID requires a measured Follower calibration')
+    profile = selected['roles']['follower']['profile']
     observer_id, observer = follower_observation(package, profile)
     command_id, command = follower_command(package, observer)
     selection = pipeline_profile(package, configuration=device_configuration)
     if selection is None:
-        raise ValueError('System ID requires a Scene or device P2 profile')
-    profile_path, _, expected = selection
-    p2_sha = expected or sha(profile_path)
-    p2 = load_device_profile(profile_path, expected_sha256=p2_sha)
+        raise ValueError('System ID requires the published Scene P2 profile')
+    p2 = load_device_profile(selection[0])
     if (p2['profile_name'] != 'P2' or p2['profile']['scale'] != [1.]*5
             or any(p2['profile']['sag_rad_per_nm'])):
         raise ValueError('Select the active unit-scale, zero-sag P2 device profile for this experiment')
@@ -197,10 +194,10 @@ def load_rig(project, revision, device_configuration):
     limits = np.array([limits[name] for name in JOINTS])
     base = package.scene['robot']['bindings']['mujoco']['base_body']
     clearance = Clearance(model, model.body(base).id)
-    identity = dict(scene=asdict(package.identity), model_sha256=binding.model_sha256, urdf_sha256=binding.urdf_sha256,
-                    engine_config_sha256=cfg_sha, device_profile_name='P2', device_profile_sha256=p2_sha,
-                    precision_sha256=precision_sha, device_observation_id=observer_id,
-                    device_command_id=command_id)
+    from robot_learning_workbench.data.control_contract import correction_semantics
+    identity = dict(scene=asdict(package.identity), engine_settings=model_settings,
+                    device_profile_name='P2', coefficients=correction_semantics(p2),
+                    device_observation_id=observer_id, device_command_id=command_id)
     return ReplayRig(model, binding, adapter, limits, clearance, identity)
 
 

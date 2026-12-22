@@ -64,7 +64,7 @@ class Window(QMainWindow):
             button=QPushButton(title);button.clicked.connect(lambda _,k=kind:self.guard(lambda:self.add(k)));box.addWidget(button)
         imports=QHBoxLayout();box.addLayout(imports)
         self.capture_button=QPushButton('Capture / Snapshot 등록');self.capture_button.clicked.connect(lambda:self.guard(lambda:self.add('capture')));imports.addWidget(self.capture_button)
-        self.input_table=QTableWidget(0,5);self.input_table.setHorizontalHeaderLabels(['종류','Source / Path','SHA256','상태','필요한 근거']);self.input_table.horizontalHeader().setSectionResizeMode(1,QHeaderView.ResizeMode.Stretch);box.addWidget(self.input_table)
+        self.input_table=QTableWidget(0,4);self.input_table.setHorizontalHeaderLabels(['종류','입력 경로','상태','필요한 근거']);self.input_table.horizontalHeader().setSectionResizeMode(1,QHeaderView.ResizeMode.Stretch);box.addWidget(self.input_table)
         self.candidates=QComboBox();box.addWidget(self.candidates)
         candidate_row=QHBoxLayout();box.addLayout(candidate_row)
         for label,action in [('Create candidate','create'),('Reject candidate','reject'),('Promote candidate','promote')]:
@@ -261,9 +261,9 @@ class Window(QMainWindow):
         for i,(kind,row)in enumerate(rows):
             try:
                 reasons=', '.join(row.get('needs',row.get('exclusion_reasons',[])))
-                values=[kind,row.get('path',''),row.get('sha256',''),row.get('status','ELIGIBLE'if row.get('eligible')else'UNVERIFIED'),reasons]
+                values=[kind,row.get('path',''),row.get('status','ELIGIBLE'if row.get('eligible')else'UNVERIFIED'),reasons]
             except CATALOG_ERRORS as error:
-                values=[kind,row.get('path',''),'','READ_ERROR',str(error)]
+                values=[kind,row.get('path',''),'읽기 실패',str(error)]
             for j,value in enumerate(values):self.input_table.setItem(i,j,QTableWidgetItem(str(value)))
         self.inputs.setPlainText(json.dumps(evidence,indent=2,ensure_ascii=False,default=str))
 

@@ -1,6 +1,5 @@
 """Original Builder project/candidate/evidence meaning in new owning module."""
-import copy,json
-from pathlib import Path
+import copy
 import numpy as np
 import pytest
 from PIL import Image
@@ -25,6 +24,38 @@ def test_saved_project_reload_and_input_hash_ownership(tmp_path):
     assert loaded.evidence['images'][0]['sha256']==sha(source) and source.read_bytes()==original
     assert loaded.signature()==project.signature() and row['path'].startswith('input/')
     validate(loaded.scene,loaded.root,complete=True)
+
+
+def test_review_tracks_selected_rgb_geometry_and_measurement_not_unrelated_inputs(tmp_path, monkeypatch):
+    from real2sim_builder import project as project_module
+    project = Project.create(tmp_path, 'Review')
+    scene = measured_scene()
+    project.save_scene(scene)
+    image = tmp_path/'photo.png'
+    Image.new('RGB', (160, 120), 'blue').save(image)
+    row = add_image(project, image)
+    signature = project.signature()
+    assert signature['files'] == {row['path']: sha(image)}
+    # A validation of a still image must not walk the video or document tree.
+    data = read(project.root/'input/evidence.yaml')
+    data['videos'].append({'path': 'input/missing.mp4'})
+    data['documents'] = [{'path': 'input/missing-reference.pdf'}]
+    write(project.root/'input/evidence.yaml', data)
+    before = project_module.sha
+    opened = []
+    monkeypatch.setattr(project_module, 'sha', lambda p: opened.append(p) or before(p))
+    assert project.signature({**scene, 'history':[{'path':'irrelevant'}]}) == signature
+    assert opened == [project.root / row['path']]
+    changed = copy.deepcopy(scene)
+    changed['objects'][1]['dimensions']['value'][0] += .01
+    assert project.signature(changed) != signature
+    data['distances'] = [{'distance_m':.03}]
+    write(project.root/'input/evidence.yaml', data)
+    assert project.signature() != signature
+    data.pop('distances')
+    write(project.root/'input/evidence.yaml', data)
+    Image.new('RGB', (160, 120), 'red').save(project.root / row['path'])
+    assert project.signature() != signature
 
 
 def test_candidate_isolated_edit_scope_reject_and_stale_signature(tmp_path):
@@ -413,8 +444,8 @@ def test_clone_never_treats_a_locked_project_as_a_frozen_source(tmp_path):
 def test_readonly_rectification_never_writes(tmp_path):
     from real2sim_builder.project import Project,write
     from real2sim_builder.calibration.geometry import undistort_evidence
-    from test_builder_export import legacy_scene
-    project=Project.create(tmp_path/'projects','guarded');scene=legacy_scene();scene['cameras'][0]['distortion']['value'][0]=.1;project.save_scene(scene)
+    from scene_fixture import table_scene
+    project=Project.create(tmp_path/'projects','guarded');scene=table_scene();scene['cameras'][0]['distortion']['value'][0]=.1;project.save_scene(scene)
     readonly=Project(project.root,read_only=True);before={p:p.read_bytes() for p in project.root.rglob('*') if p.is_file()}
     with pytest.raises(PermissionError):undistort_evidence(readonly)
     assert before=={p:p.read_bytes() for p in project.root.rglob('*') if p.is_file()}

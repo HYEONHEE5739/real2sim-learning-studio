@@ -84,9 +84,8 @@ def _plan_text(plan):
         *(f'{source} · {reason}   {count}회' for (source, reason), count in excluded.items()),
         '', '발행 구간 분할', split, '', '카메라', ' + '.join(plan['cameras']),
         '', '발행 위치', plan['output'],
+        f"디스크 간 영상 복사 {plan['disk']['copy_bytes']:,} B · 남은 공간 {plan['disk']['free_bytes']:,} B",
     ]
-    if plan.get('output_conflict'):
-        lines.extend(('', str(plan['output_conflict'])))
     return '\n'.join(lines)
 
 
@@ -413,8 +412,8 @@ class DatasetMixDialog(QDialog):
             else:
                 self.summary.setPlainText(_plan_text(result))
                 self.plan = result
-                self.publish_button.setEnabled(not result.get('output_conflict'))
-                self.status.setText('발행 위치를 변경하세요.' if result.get('output_conflict') else '발행 계획을 확인하세요.')
+                self.publish_button.setEnabled(True)
+                self.status.setText('발행 계획을 확인하세요.')
         except (AttributeError, KeyError, TypeError, ValueError) as exc:
             self.summary.clear()
             self.status.setText('혼합 실패 · ' + str(exc))

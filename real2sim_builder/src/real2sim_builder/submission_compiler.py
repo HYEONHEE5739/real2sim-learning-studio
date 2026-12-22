@@ -297,7 +297,7 @@ def check_trial_removals(seed, prior, proposed, removals):
 def bind_trial_landmarks(project, scene, context, proposals, *, prior=None):
     """Bind Agent correspondences to original training pixels and a fixed geometry basis."""
     import numpy as np
-    from .observations import landmark_geometry_digest, landmark_in_scope, source_record_digest
+    from .observations import landmark_geometry, landmark_in_scope, observation_frame
 
     if not isinstance(proposals, list):
         raise ValueError('landmarks must be a list of training correspondences')
@@ -338,7 +338,7 @@ def bind_trial_landmarks(project, scene, context, proposals, *, prior=None):
             obj = objects.get(proposal['object_id'])
             if not obj or obj['dimensions']['value'] is None or obj['pose']['value'] is None or obj['visual']['type'] == 'unknown':
                 raise ValueError('Landmark requires an existing, placed Object model')
-            row.update(object=obj['id'], geometry_sha256=landmark_geometry_digest(obj))
+            row.update(object=obj['id'], geometry=landmark_geometry(obj))
         elif 'object_id' not in proposal and proposal.get('frame') in scene['frames']:
             row['frame'] = proposal['frame']
         else:
@@ -346,10 +346,10 @@ def bind_trial_landmarks(project, scene, context, proposals, *, prior=None):
         if not landmark_in_scope(scene, {**image, 'comparison_scope':binding['comparison_scope']}, row):
             raise ValueError('Landmark is outside the observation layout scope')
         source = {'image_id':name, 'scene_state_id':image['scene_state_id'], 'source_image_sha256':image['sha256'],
-                  'image_record_sha256':source_record_digest(image)}
+                  'capture_frame':observation_frame(image)}
         if source not in sources:
             sources.append(source)
-        identity = ('observation', 'object', 'frame', 'point_m', 'geometry_sha256')
+        identity = ('observation', 'object', 'frame', 'point_m', 'geometry')
         old = next((item for item in points if all(item.get(key) == row.get(key) for key in identity)), None)
         if old is not None and old['uv'] != row['uv']:
             raise ValueError('Existing landmark correspondence is immutable')

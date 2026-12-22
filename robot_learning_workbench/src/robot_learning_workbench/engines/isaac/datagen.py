@@ -2,13 +2,13 @@
 
 https://isaac-sim.github.io/IsaacLab/v2.3.0/source/api/lab/isaaclab.envs.html
 """
-from ...attempt_progress import attach_progress, attempt_result_summary
-from ..common import collection_options, generation_execution, load_generation_pool, open_collection, run_generation_attempts
+from ...attempt_progress import attach_progress
+from ..common import collection_options, generation_execution, generation_result, load_generation_pool, open_collection, run_generation_attempts
 from pathlib import Path
 import numpy as np
 from ...generation import mimic
-from ...data.native import load_catalog,file_sha256
-from .source import model_identity, settings_for
+from ...data.native import load_catalog
+from .source import settings_for
 from robot_learning_workbench.data.recording import validate_recording,datagen_settings,validate_datagen_annotation
 from ...robot.calibration import JOINTS
 from ...data.recording import record_metrics
@@ -16,16 +16,16 @@ from ...data.recording import record_metrics
 
 def load_inputs(plan):
     from .env_cfg import execution_inputs
-    catalog=load_catalog(plan.resolved_inputs['dataset']['path'])
+    from ..common import input_catalog
+    catalog=input_catalog(plan)
     validate_datagen_annotation('isaac',catalog)
     validate_recording(catalog.execution.get('recording',{}))
     if 'partition' not in catalog.execution or catalog.execution['partition'] is None:raise ValueError('Explicit input partition identity required')
     settings=datagen_settings(plan,catalog,resolve=settings_for)
-    if catalog.execution.get('model_sha256')!=model_identity(plan.scene,settings):raise ValueError('Annotation model/physics identity differs')
     from ...tasks.execution import mimic_objects
     obj,target=mimic_objects(plan);conf=mimic.configuration(obj,target,plan.effective_settings['execution']['seed'])
     pool=load_generation_pool(catalog,conf);inputs=execution_inputs(plan.scene,settings)
-    kin=mimic.bind_kinematics(inputs['robot_urdf'],model_sha256=file_sha256(inputs['robot_urdf']),joint_order=JOINTS)
+    kin=mimic.bind_kinematics(inputs['robot_urdf'],joint_order=JOINTS)
     return catalog,pool,settings,kin
 
 
@@ -76,7 +76,7 @@ def generation_steps(plan,env,pool,kin,segment,claim,*,events,commands,env_index
                 import time
                 ik_started=time.perf_counter()
                 try:
-                    result=mimic.solve_dls(kin,goal,before['joint_positions'],previous_command,grip,model_sha256=kin.model_sha256,joint_order=JOINTS,frame='robot_base',units='m_rad')
+                    result=mimic.solve_dls(kin,goal,before['joint_positions'],previous_command,grip,joint_order=JOINTS,frame='robot_base',units='m_rad')
                 except mimic.IKFailure as error:
                     report.update(category='ik_failure',steps=tick,invalid_ik=error.diagnostics);return None,{},report
                 try:
@@ -131,10 +131,9 @@ def run(plan,*,events,commands):
     from isaaclab.envs import ManagerBasedEnv
     from .env_cfg import build_env_cfg
     from .source import execution_contract,reset_placements
-    from ...recipe import verify_prepared_inputs
     from ...tasks.placement import uses_workspace_random
     random_poses=uses_workspace_random(plan)
-    verify_prepared_inputs(plan);catalog,pool,settings,kin=load_inputs(plan);opts=collection_options(plan)
+    catalog,pool,settings,kin=load_inputs(plan);opts=collection_options(plan)
     legacy_random_worker=random_poses and 'num_episodes' not in opts
     execution=generation_execution(plan,execution_contract(plan,settings),catalog,pool,kin,opts)
     owner=env=None;plan.output_path.parent.mkdir(parents=True,exist_ok=True)
@@ -166,11 +165,10 @@ def run_vector(plan,owner,env,pool,catalog,kin,opts,*,events,commands):
     from robot_learning_workbench.commands import command_channels
     from robot_learning_workbench.data.publication import publish_generation
     from ...data.native import history
-    from ...run import StageResult
     from ...tasks.registry import TaskError
     n=env.num_envs;polls,send=command_channels(commands,events,n,vector=True)
     urdf=env.cfg.workbench_inputs['robot_urdf']
-    kinematics=[mimic.bind_kinematics(urdf,model_sha256=kin.model_sha256,joint_order=JOINTS) for _ in range(n)]
+    kinematics=[mimic.bind_kinematics(urdf,joint_order=JOINTS) for _ in range(n)]
     count=len(load_catalog(owner.root).episodes);attempt=max((r['attempt'] for r in history(owner.root)),default=0);available=list(range(n));streams={};pending={};ready={};cancelled=False
     try:
         while streams or (available and count<opts['target_successes'] and attempt<opts['max_attempts'] and not cancelled):
@@ -208,4 +206,4 @@ def run_vector(plan,owner,env,pool,catalog,kin,opts,*,events,commands):
     finally:
         from .source import abort_streams
         abort_streams(streams,pending,cancelled=cancelled)
-    return StageResult('cancelled' if cancelled else 'completed',(str(owner.root),),count,attempt_result_summary(owner, {'env_num':n,'execution_mode':'official_vector_scene','existing_episodes':opts.get('previous_episodes',0),'added_episodes':count-opts.get('previous_episodes',0),'attempts':attempt,'target_reached':count>=opts['target_successes'],'budget_exhausted':attempt>=opts['max_attempts'],'history':history(owner.root)}))
+    return generation_result(owner, opts, count, attempt, cancelled, env_num=n, execution_mode='official_vector_scene')

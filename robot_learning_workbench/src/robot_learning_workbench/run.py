@@ -1,8 +1,6 @@
 """Local worker lifecycle, durable claims and JSON IPC; no launcher/service layer."""
-from dataclasses import dataclass,field,replace
+from dataclasses import dataclass,field
 from pathlib import Path
-from types import MappingProxyType
-import base64
 import errno
 import socket
 import importlib
@@ -12,11 +10,11 @@ import sys
 import threading
 import time
 import uuid
-from .recipe import output_conflict, RecipeError,Issue,STAGE_SPECS,read_recipe,verify_prepared_inputs,_plain,_bytes,_sha,_resolve
+from .recipe import PROJECT_ROOT, output_conflict, RecipeError,Issue,STAGE_SPECS,read_recipe,recipe_document,_plain,_bytes,_sha,_resolve
 from .ipc import (
     CommandReceipt, EventPage, RunError, RunStatus, _ack, _append_event, _atomic, _command,
     _decode, _directory_lock, _exclusive, _fail, _identifier, _poll_commands, _read, _stage_event,
-    _sync, _update_event_context, _validate_event_payload, read_events, read_status, send_command, touch_session,
+    _sync, _update_event_context, _validate_event_payload, read_events, read_status, reject_undelivered, send_command, touch_session,
 )
 from .preview import preview_session, read_preview, read_preview_frame, select_preview_env
 
@@ -26,12 +24,42 @@ from .preview import preview_session, read_preview, read_preview_frame, select_p
 class StartRequest:
     request_id:str
     recipe_path:Path
-    expected_recipe_sha256:str
     expected_stage:str
     output_path:Path
-    task_modules_path:Path|None=None
-    expected_modules_sha256:str|None=None
-    expected_prepared_sha256:str|None=None
+    recipe:dict
+    task_modules:tuple = ()
+    upload_approval:dict|None = None
+    append_owner:tuple|None = None
+
+
+def append_owner(output):
+    """Only explicit in-place recording requires ownership of this exact directory."""
+    output = Path(output)
+    if output.is_symlink() or not output.is_dir():
+        _fail('RESUME_INCOMPATIBLE', 'output', '이어 쓸 Native 원본 폴더를 선택하세요.')
+    current = _path_identity(output)
+    from .run_archive import read_archive
+    item = read_archive(output)
+    if item and tuple(item['output_file_identity']) != current:
+        _fail('RESUME_INCOMPATIBLE', 'output', '사본에는 이어 쓸 수 없습니다. 새 출력 이름을 선택하세요.')
+    return current
+
+
+def start_request(path, request_id, *, modules=None, expected_stage=None, upload_approval=None):
+    """Read the saved Recipe once and pin declarative values, never Python code."""
+    doc = read_recipe(path, expected_stage=expected_stage)
+    spec = doc.spec
+    destination = doc.base_dir / spec.output['directory']
+    output = destination.parent.resolve() / destination.name
+    names = ()
+    if spec.objects or spec.functions:
+        if not modules:
+            _fail('TASK_MODULES_INVALID', 'task_modules', '작업 모듈 목록을 선택하세요.')
+        from .tasks.registry import read_module_names, selected_modules
+        names = selected_modules(spec, read_module_names(Path(modules)))
+    appending = STAGE_SPECS[spec.stage].append_counter and spec.execution.get('resume')
+    return StartRequest(request_id, doc.path, spec.stage, output, _plain(doc.data), names, upload_approval,
+                        append_owner(output) if appending else None)
 
 
 @dataclass(frozen=True)
@@ -75,26 +103,6 @@ def _status(path,status,phase,*,error=None,**extra):
     with _directory_lock(path):
         data=_read(path/'run.json') if (path/'run.json').exists() else {'progress':{},'last_event_seq':0}
         _atomic(path/'run.json',{**data,**extra,'status':status,'phase':phase,'error':error})
-
-
-def _yaml_snapshot(raw):
-    """Preserve byte identity including BOM and CRLF, keeping normal UTF-8 readable."""
-    try:
-        return raw.decode('utf-8')
-    except UnicodeDecodeError:
-        return {'base64':base64.b64encode(raw).decode('ascii')}
-
-
-def snapshot_bytes(value):
-    return value.encode('utf-8') if isinstance(value,str) else base64.b64decode(value['base64'],validate=True)
-
-
-def saved_recipe_bytes(root, original):
-    prepared = root / 'prepared.json'
-    if not prepared.exists():  # Worker stopped before capturing its inputs.
-        return original.read_bytes(), original
-    value = _read(prepared)['saved_yaml']['recipe']
-    return snapshot_bytes(value), prepared
 
 
 def _worker_identity():
@@ -192,7 +200,8 @@ def output_matches_run(output, run_dir=None, *, run_id=None):
         if not os.path.lexists(marker):
             from .run_archive import read_archive
             record = read_archive(output)
-            return bool(record and record['run_id'] == (previous.name if previous else run_id))
+            return bool(record and record['run_id'] == (previous.name if previous else run_id)
+                        and record.get('output_file_identity') == list(_path_identity(Path(output))))
         if not previous or not (previous/'run.json').is_file():
             return False
         owner = _read(marker)
@@ -213,6 +222,9 @@ def output_matches_run(output, run_dir=None, *, run_id=None):
 
 
 def _validate_output_boundaries(doc, output, run_root):
+    if any(path.is_relative_to(PROJECT_ROOT / 'docs')
+           for path in (output, run_root, (run_root / 'requests').resolve())):
+        _fail('INPUT_INVALID', 'output', '문서 폴더 밖에 실행 결과를 저장하세요.')
     for key, value in doc.spec.inputs.items():
         if key in ('repo_id', 'revision', 'scene_revision'):
             continue
@@ -255,18 +267,22 @@ def _create_claim(claim):
 
 def start(request,*,run_root=None):
     _identifier(request.request_id)
-    req=replace(request,recipe_path=Path(request.recipe_path).resolve(),output_path=Path(request.output_path).absolute(),
-        task_modules_path=Path(request.task_modules_path).resolve() if request.task_modules_path else None)
-    root=Path(run_root).resolve() if run_root else req.output_path.resolve().parent/'.workbench-runs'
-    claim=root/'requests'/(_sha(req.request_id.encode())+'.json');pre_doc=None
+    req = request
+    if req.expected_stage == 'hub_upload' and not req.upload_approval:
+        _fail('INPUT_INVALID', 'artifact', '업로드 대상과 전송 파일을 확인하세요.')
+    doc = recipe_document(req.recipe_path, req.recipe, req.expected_stage)
+    destination = doc.base_dir/doc.spec.output['directory']
+    output = destination.parent.resolve()/destination.name
+    if (not req.recipe_path.is_absolute() or not output.is_absolute() or output != req.output_path
+            or req.recipe_path.parent != req.recipe_path.parent.resolve()):
+        _fail('REQUEST_CONFLICT','output','실행 요청과 저장 위치가 다릅니다.')
+    appending = bool(STAGE_SPECS[doc.spec.stage].append_counter and doc.spec.execution.get('resume'))
+    root = (Path(run_root) if run_root else output.parent / '.workbench-runs').resolve()
+    claim=root/'requests'/(_sha(req.request_id.encode())+'.json')
     if not claim.exists():
-        pre_doc=read_recipe(req.recipe_path,expected_stage=req.expected_stage)
-        _validate_output_boundaries(pre_doc, req.output_path.resolve(), root)
-        if not (STAGE_SPECS[pre_doc.spec.stage].append_counter is not None and pre_doc.spec.execution.get('resume',False)):
-            # Reject occupied names before creating any launch records.
-            for path in {pre_doc.base_dir/pre_doc.spec.output['directory'], req.output_path}:
-                if os.path.lexists(path):
-                    _fail('OUTPUT_EXISTS','output',output_conflict(path))
+        _validate_output_boundaries(doc, output, root)
+        if not appending and os.path.lexists(destination):
+            _fail('OUTPUT_EXISTS','output',output_conflict(destination))
     payload=_sha(_bytes(req));run_id=uuid.uuid4().hex;run_dir=root/run_id
     try:fd=_create_claim(claim)
     except FileExistsError:
@@ -280,18 +296,6 @@ def start(request,*,run_root=None):
     with os.fdopen(fd,'wb') as f:f.write(_bytes(info));f.flush();os.fsync(f.fileno())
     _sync(claim.parent);_status(run_dir,'prepared','preparing',request_id=req.request_id,run_id=run_id,stage=req.expected_stage,claim_path=str(claim))
     try:
-        doc=pre_doc or read_recipe(req.recipe_path,expected_stage=req.expected_stage)
-        if doc.sha256!=req.expected_recipe_sha256:_fail('INPUT_CHANGED','recipe','saved YAML changed')
-        destination = doc.base_dir/doc.spec.output['directory']
-        output = destination.resolve()
-        if output!=req.output_path.resolve():_fail('REQUEST_CONFLICT','output','must match saved Recipe')
-        appending=STAGE_SPECS[doc.spec.stage].append_counter is not None and doc.spec.execution.get('resume',False)
-        if appending:
-            from .data.native import load_catalog
-            existing=load_catalog(output)
-            expected_engine='isaac' if doc.spec.engine=='isaaclab' else doc.spec.engine
-            if existing.kind!='native' or existing.execution.get('stage')!=doc.spec.stage or existing.execution.get('engine')!=expected_engine:_fail('RESUME_INCOMPATIBLE','output','matching recording stage/engine required')
-        if (doc.spec.objects or doc.spec.functions) and (req.task_modules_path is None or req.expected_modules_sha256 is None):_fail('TASK_MODULES_INVALID','task_modules','explicit list and expected bytes SHA required')
         output.parent.mkdir(parents=True,exist_ok=True)
         reservation=output_reservation_path(output)
         # The same live socket covers launch, monitor and worker, including
@@ -303,18 +307,13 @@ def start(request,*,run_root=None):
                 if previous is None:
                     from .run_archive import read_archive
                     previous = read_archive(output)
-                if previous:
-                    info['output_reused'] = previous.get('output_reused', False)
-                from .recipe_inputs import result_generation
-                try:
-                    info.update(result_generation(doc, 'append_dataset', output))
-                except RecipeError as error:
-                    _fail('INPUT_CHANGED', 'output', str(error))
+                if req.append_owner != append_owner(output):
+                    _fail('RESUME_INCOMPATIBLE', 'output', '이어 쓸 결과가 변경되었습니다.')
+                info['output_generation'] = (previous or {}).get('output_generation') or run_id
             else:
                 if os.path.lexists(destination):
                     _fail('OUTPUT_EXISTS', 'output', output_conflict(destination))
-                info.update(output_generation=run_id, output_reused=os.path.lexists(reservation),
-                            isolated_auxiliaries=True)
+                info.update(output_generation=run_id, isolated_auxiliaries=True)
             _atomic(reservation, info)
             wire=WorkerRequest(req,run_id,run_dir,sys.executable,uuid.uuid4().hex);_atomic(run_dir/'worker_request.json',_plain(wire))
             info['worker_request_sha256']=_sha((run_dir/'worker_request.json').read_bytes());_atomic(claim,info)
@@ -336,12 +335,15 @@ def start(request,*,run_root=None):
 
 def load_worker_request(run_dir):
     path=Path(run_dir).resolve();data=_read(path/'worker_request.json');req=data['request']
-    for key in ('recipe_path','output_path','task_modules_path'):
+    req['task_modules'] = tuple(req['task_modules'])
+    if req.get('append_owner') is not None:
+        req['append_owner'] = tuple(req['append_owner'])
+    for key in ('recipe_path','output_path'):
         if req.get(key) is not None:req[key]=Path(req[key])
     return WorkerRequest(StartRequest(**req),data['run_id'],Path(data['run_dir']),data['python_executable'],data['worker_token'])
 
 
-def _run_stage(plan,*,events,commands,runtime=None):
+def _run_stage(plan,*,events,commands,runtime=None,upload_approval=None):
     package=Path(__file__).parent
     stage_spec = STAGE_SPECS.get(plan.stage)
     if stage_spec is None:
@@ -365,7 +367,9 @@ def _run_stage(plan,*,events,commands,runtime=None):
             if deferred:
                 runtime.callback(launcher.app.close)
                 launcher=None
-        return getattr(importlib.import_module('.'+module,package='robot_learning_workbench'),function)(plan,events=events,commands=commands)
+        runner = getattr(importlib.import_module('.'+module,package='robot_learning_workbench'),function)
+        extra = {'approval':upload_approval} if plan.stage == 'hub_upload' else {}
+        return runner(plan,events=events,commands=commands,**extra)
     finally:
         if launcher is not None:launcher.app.close()
 
@@ -436,28 +440,25 @@ def _execute(request,*,_runner,runtime):
             check_ownership()
             return _poll_commands(root,state,request.request.expected_stage,plan=plan)
     try:
-        from .recipe import _parse_recipe,prepare_recipe
-        raw=request.request.recipe_path.read_bytes()
-        if _sha(raw)!=request.request.expected_recipe_sha256:_fail('INPUT_CHANGED','recipe','saved YAML changed before worker read')
-        doc=_parse_recipe(request.request.recipe_path,raw,request.request.expected_stage)
-        if str(request.request.output_path.resolve())!=str((doc.base_dir/doc.spec.output['directory']).resolve()):_fail('REQUEST_CONFLICT','output','worker output differs from Recipe')
-        saved_yaml = {'recipe':_yaml_snapshot(raw)}
-        tasks=None;module_path=request.request.task_modules_path
-        if module_path is not None:
-            raw_modules=module_path.read_bytes()
-            if _sha(raw_modules)!=request.request.expected_modules_sha256:_fail('INPUT_CHANGED','task_modules','module list changed')
-            from .tasks.registry import read_module_names,load_registry
-            tasks=load_registry(read_module_names(module_path))
-            if _sha(module_path.read_bytes())!=_sha(raw_modules):_fail('INPUT_CHANGED','task_modules','module list changed during import')
-            saved_yaml['task_modules'] = _yaml_snapshot(raw_modules)
-        _atomic(root/'prepared.json', {'saved_yaml':saved_yaml})
-        plan=prepare_recipe(doc,scene=None,tasks=tasks,inputs={})
+        from .recipe import prepare_recipe
+        req = request.request
+        doc = recipe_document(req.recipe_path, req.recipe, req.expected_stage)
+        if (not req.recipe_path.is_absolute() or not req.output_path.is_absolute()
+                or (doc.base_dir/doc.spec.output['directory']).resolve() != req.output_path):
+            _fail('REQUEST_CONFLICT', 'output', 'worker output differs from Recipe')
+        if req.append_owner is not None and req.append_owner != append_owner(req.output_path):
+            _fail('RESUME_INCOMPATIBLE', 'output', '이어 쓸 결과가 변경되었습니다.')
+        tasks = None
+        if req.task_modules:
+            from .tasks.registry import load_registry, selected_modules
+            tasks = load_registry(selected_modules(doc.spec, req.task_modules))
+        plan = prepare_recipe(doc, tasks=tasks)
         state['vector_pause'] = (plan.engine == 'isaac' and STAGE_SPECS[doc.spec.stage].vector_pause
                                  and doc.spec.execution.get('env_num', doc.spec.execution.get('num_envs', 1)) > 1)
-        if request.request.expected_prepared_sha256 is not None and request.request.expected_prepared_sha256!=plan.sha256:_fail('INPUT_CHANGED','prepared','validated plan/input identities changed')
-        _atomic(root/'prepared.json', {**plan.summary(), 'saved_yaml':saved_yaml})
+        _atomic(root/'prepared.json', plan.summary())
         _append_event(root,state,'status',{'status':'prepared','phase':'preparing'})
-        verify_prepared_inputs(plan)
+        for message in getattr(plan,'effective_settings',{}).get('notices', ()):
+            events({'kind':'log', 'payload':{'level':'info','message':message}})
         if _runner is None and _parallel_mujoco(doc.spec) and os.environ.get('MUJOCO_GL','').strip().lower()=='egl':
             # Initialize MuJoCo's process-wide EGL display before renderer
             # threads create their own contexts. The contexts still render in parallel.
@@ -468,7 +469,7 @@ def _execute(request,*,_runner,runtime):
         started=True
         with preview_session(root,events):
             if _runner is None:
-                result=_run_stage(plan,events=events,commands=commands,runtime=runtime)
+                result=_run_stage(plan,events=events,commands=commands,runtime=runtime,upload_approval=req.upload_approval)
             else:
                 result=_runner(plan,events=events,commands=commands)
         check_ownership()
@@ -497,6 +498,7 @@ def _execute(request,*,_runner,runtime):
             check_ownership()
         _status(root,result.status,'terminal',**seal,output_refs=_plain(result.output_refs),completed_episodes=result.completed_episodes,attempt_summary=result.attempt_summary,
                 output_file_identity=output_id)
+        reject_undelivered(root, state)
         _append_event(root,state,'status',{'status':result.status,'phase':'terminal'});return outcome
     except Exception as exc:
         import traceback
@@ -583,6 +585,11 @@ def _worker_environment(recipe=None):
     # Propagate only the two project package locations, not arbitrary UI sys.path entries.
     import importlib.util
     environment=os.environ.copy()
+    if (recipe is not None and recipe.engine == 'isaaclab'
+            and STAGE_SPECS[recipe.stage].native_mode == 'physics'
+            and importlib.util.find_spec('pxr') is None):
+        from real2sim_builder.cameras import isaac_usd_environment
+        environment = isaac_usd_environment()
     if _parallel_mujoco(recipe):
         backend=environment.get('MUJOCO_GL','').lower().strip()
         if backend=='osmesa':

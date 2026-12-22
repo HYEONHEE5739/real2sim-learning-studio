@@ -23,70 +23,6 @@ def test_effective_joint_model_roundtrip_keeps_encoder_and_gripper(tmp_path):
         EffectiveJointCalibration(offset_rad=(.2,0.,0.,0.,0.))
 
 
-@pytest.mark.parametrize('approved', [False, True])
-def test_calibration_selection_survives_scene_prepare_export_and_registration(tmp_path, monkeypatch, approved):
-    import json
-    import os
-    from real2sim_builder.device_calibration import configuration_mapping
-    from real2sim_builder.export import export_revision, publish_calibration_revision, verify_package
-    from real2sim_builder.files import read, sha, write
-    from real2sim_builder.workspace_inputs import bind_device_joint_calibration
-    from scene_contract import calibration_set
-    from scene_contract.effective_calibration import FILENAME
-    from test_builder_export import _calibration_parent, _calibration_inputs
-
-    project, parent = _calibration_parent(tmp_path)
-    args = json.loads(json.dumps(_calibration_inputs(parent)))
-    if not approved:
-        args['effective'] = None
-    # The application reader is doubled. Both exports, the native loaders and the
-    # Project index use real files, including a stale legacy file beside capture.yaml.
-    config = project.workspace/'devices'/'last-leader'/'capture.yaml'
-    write(config, {'inputs':{'robot_model':os.path.relpath(project.root/'arm.urdf', config.parent)}})
-    write(config.parent/FILENAME, {'stale':True})
-    master = project.workspace/'calibration'/'test'/'r002'/calibration_set.HARDWARE_FILENAME
-    selected = dict(args['calibration_ref'], path=str(master), effective=args['effective'],
-                    roles={'follower':{'profile':args['mapping']['profile']}})
-    if approved:
-        write(master.parent/FILENAME, args['effective'], json_format=True)
-        selected['effective_sha256'] = sha(master.parent/FILENAME)
-    def read_set(path):
-        assert path == config
-        return selected
-    monkeypatch.setattr(calibration_set, 'read_set', read_set)
-    assert configuration_mapping(config) == args['mapping']
-    update = {'device_configuration':{'path':os.path.relpath(config, project.root), 'sha256':sha(config),
-                                      'automatic_connect':False}}
-    dest = project.root/'exports'/'calibrated'
-    publish_calibration_revision(project, parent, destination=dest, project_update=update, **args)
-    assert read(project.root/'project.yaml')['device_configuration'] == update['device_configuration']
-    scene = project.scene
-    scene['robot_model']['mapping'] = args['mapping']
-    scene['reconstruction_state'] = {'device_joint_calibration':{'stale':True}}
-    if approved:
-        with pytest.raises(ValueError, match='영상 보정이 없는'):
-            bind_device_joint_calibration(project, scene)
-        # Only an explicit calibration revision can carry an approved profile.
-        scene['reconstruction_state'] = read(dest/'authored_scene.json')['reconstruction_state']
-    else:
-        bind_device_joint_calibration(project, scene)
-        assert 'device_joint_calibration' not in scene['reconstruction_state']
-    project.save_scene(scene)
-    write(project.root/'working/validation/report.json', {'passed':False,'input_signature':project.signature()})
-    normal = project.root/'exports'/'prepared'
-    export_revision(project, destination=normal, allow_unvalidated=True,
-                    isaac_robot_asset=project.root/'robot.usda', native_options={'initial_joint_rad':[0.]*6})
-    for folder in (normal, dest):
-        package = verify_package(folder)
-        assert package.scene['validation']['calibration_set'] == args['calibration_ref']
-        assert (folder/FILENAME).is_file() is approved
-        if approved:
-            assert sha(folder/FILENAME) == selected['effective_sha256']
-    selected['sha256'] = '0'*64
-    with pytest.raises(ValueError, match='changed'):
-        export_revision(project, destination=project.root/'exports'/'stale', allow_unvalidated=True)
-
-
 def _rig(tmp_path):
     from real2sim_builder.files import sha
     from real2sim_builder.scene import empty, value
@@ -546,9 +482,9 @@ def test_recorded_scene_keeps_validation_separate(tmp_path, monkeypatch):
     def no_gain(scene, root, folder, pairs, *, automatic_diagnostics, recorded_split, offset_seed):
         assert automatic_diagnostics and recorded_split == (list(range(6)), [6,7,8])
         np.testing.assert_allclose(offset_seed, [.01]*5)
-        before = dict(side=dict(mean_px=1.), wrist=dict(mean_px=1.))
+        before = dict(side=dict(mean_px=1.,max_px=1.), wrist=dict(mean_px=1.,max_px=1.), iou=.8)
         return model.EffectiveJointCalibration(review_ready=True), dict(
-            train=list(range(6)), holdout=[6,7,8], before=before, after={**before, 'side':dict(mean_px=.7)},
+            train=list(range(6)), holdout=[6,7,8], before=before, after={**before, 'wrist':dict(mean_px=1.1,max_px=1.2)},
             observability=dict(effective_rank=5), camera_observability=None, signals={}, overlays=None, stages=[])
 
     monkeypatch.setattr(model, 'fit_markerless', no_gain)
@@ -558,9 +494,12 @@ def test_recorded_scene_keeps_validation_separate(tmp_path, monkeypatch):
             model.fit_recorded_scene({}, tmp_path, tmp_path/'out', _recording_rows(), assistance=invalid)
     candidate, report = model.fit_recorded_scene({}, tmp_path, tmp_path/'out', _recording_rows(), assistance=proposal)
     assert candidate is None and report['status'] == 'NO_VALIDATED_GAIN' and 'wrist' in report['reason']
-    report['after']['wrist'] = dict(mean_px=.8)
+    report['after']['wrist'] = dict(mean_px=.8, max_px=1.)
     passed = model.EffectiveJointCalibration(review_ready=True)
     assert not model.recording_issue(passed, report)
+    assert model.recording_issue(passed, dict(report, after=report['before'])) == model._ALIGNED
+    for change in (dict(iou=.7), dict(side=dict(mean_px=.1, max_px=2.)), dict(missing_side=1)):
+        assert model.recording_issue(passed, dict(report, after={**report['after'], **change}))
     assert model.recording_issue(passed, dict(report, holdout=[5,6,7]))
 
 
@@ -575,14 +514,14 @@ def test_recorded_scene_bakes_optics_once_and_preserves_source(tmp_path, monkeyp
     original = copy.deepcopy(scene)
     fit = model.EffectiveJointCalibration(review_ready=True, offset_rad=(.02,-.01,.01,.005,-.01),
         side_delta=(.004,0.,0.,0.,.01,0.), mount_translation_m=(.001,.002,0.),
-        mount_rotation_rad=(.01,0.,0.), scene_binding_sha256='b'*64)
-    before = dict(side=dict(mean_px=1.), wrist=dict(mean_px=1.))
-    after = dict(side=dict(mean_px=.5), wrist=dict(mean_px=.4))
+        mount_rotation_rad=(.01,0.,0.))
+    before = dict(side=dict(mean_px=1.,max_px=1.), wrist=dict(mean_px=1.,max_px=1.), iou=.8)
+    after = dict(side=dict(mean_px=.5,max_px=.8), wrist=dict(mean_px=.4,max_px=.6), iou=.81)
     report = dict(train=list(range(6)), holdout=[6,7,8], before=before, after=after,
-                  gravity_identity='c'*64, kinematics_identity='d'*64, observability=dict(effective_rank=5),
+                  gravity_identity={'mass':1}, kinematics_identity={'limits':[]}, observability=dict(effective_rank=5),
                   camera_observability=dict(effective_rank=12), signals={}, overlays=None, stages=[])
     monkeypatch.setattr(model, 'fit_markerless', lambda *a, **kw: (fit, report))
-    monkeypatch.setattr(effective, '_mapping_identity', lambda mapping: 'e'*64)
+    monkeypatch.setattr(effective, '_mapping_identity', lambda mapping: {'joints':[]})
     corrected, result = model.fit_recorded_scene(scene, tmp_path, tmp_path/'out', _recording_rows())
     assert scene == original and corrected['frames'] == original['frames']
     for c, old, delta in zip(corrected['cameras'], original['cameras'],

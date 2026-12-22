@@ -34,9 +34,6 @@ class EffectiveJointCalibration:
     mount_rotation_rad: tuple = (0.,)*3
     base_delta: tuple = (0.,)*6
     side_delta: tuple = (0.,)*6
-    urdf_sha256: str = ''
-    mapping_sha256: str = ''
-    scene_binding_sha256: str = ''
     review_ready: bool = False
 
     def __post_init__(self):
@@ -91,15 +88,6 @@ class EffectiveJointCalibration:
         if data.pop('schema', None) != 'so101.effective-joint-calibration/1':
             raise ValueError('Invalid EffectiveJointCalibration schema')
         return cls(**data)
-
-
-def effective_scene_binding(base, side, wrist_local, wrist_parent, rectification):
-    """Pin the nominal FK frames and the pixel grids used in the fit."""
-    transforms = [np.asarray(matrix, float).round(9).tolist() for matrix in (base, side, wrist_local)]
-    grids = {name:{key:np.asarray(params[key],float).round(9).tolist()
-                   for key in ('resolution','raw_K','raw_distortion','newCameraMatrix')}
-             for name,params in rectification.items()}
-    return fingerprint([wrist_parent,transforms,grids])
 
 
 class GravityTorques:
@@ -219,12 +207,20 @@ def joint_specs(urdf):
     for joint in ET.parse(urdf).findall('joint'):
         name = joint.get('name')
         if name not in JOINTS: continue
+        if name in result or joint.get('type') != 'revolute':
+            raise ValueError(f'{name}: require a single revolute SO-101 joint')
         origin, limit = joint.find('origin'), joint.find('limit')
         result[name] = dict(parent=joint.find('parent').get('link'), child=joint.find('child').get('link'),
             axis=list(map(float, joint.find('axis').get('xyz').split())),
             origin_xyz=list(map(float, origin.get('xyz', '0 0 0').split())),
             origin_rpy=list(map(float, origin.get('rpy', '0 0 0').split())),
             limits=[float(limit.get('lower')), float(limit.get('upper'))])
+        row = result[name]
+        if (not row['parent'] or not row['child'] or row['parent'] == row['child']
+                or any(len(row[k]) != 3 or not np.isfinite(row[k]).all() for k in ('axis','origin_xyz','origin_rpy'))
+                or not np.linalg.norm(row['axis']) or not np.isfinite(row['limits']).all()
+                or row['limits'][0] >= row['limits'][1]):
+            raise ValueError(f'{name}: invalid SO-101 joint specification')
     if set(result) != set(JOINTS): raise ValueError('Expected the six named SO-101 URDF joints')
     return result
 
@@ -569,21 +565,33 @@ def profile_for_model(profile, model_hash, *, source_model=None, execution_model
     if profile['urdf_sha256'] == model_hash: return copy.deepcopy(profile)
     if not isinstance(source_model, bytes) or not isinstance(execution_model, bytes):
         raise ValueError('Exact source and execution model evidence required')
-    if hashlib.sha256(source_model).hexdigest() != profile['urdf_sha256'] or hashlib.sha256(execution_model).hexdigest() != model_hash:
+    execution_hash = hashlib.sha256(execution_model).hexdigest()
+    if hashlib.sha256(source_model).hexdigest() != profile['urdf_sha256'] or model_hash not in (None,execution_hash):
         raise ValueError('Model evidence SHA-256 mismatch')
     if model_without_limits(source_model) != model_without_limits(execution_model):
         raise ValueError('Precision profile URDF identity conflict: geometry/origin/axis/topology changed')
-    return _profile_with_model_limits(profile, model_hash, source_model, execution_model, 'lower_upper_limits_only')
+    return _profile_with_model_limits(profile, execution_hash, source_model, execution_model, 'lower_upper_limits_only')
 
 
-def profile_for_observation_model(profile, execution, source):
+def profile_for_observation_model(profile, execution, source, *, measured_joints=None):
     """Prove model-radian coordinates across limit edits and a fixed wrist camera."""
-    execution=Path(execution).read_bytes()
-    model_hash=hashlib.sha256(execution).hexdigest()
-    if model_hash==profile['urdf_sha256']:
-        return copy.deepcopy(profile)
+    if measured_joints is not None:
+        actual = joint_specs(execution)
+        result = copy.deepcopy(profile)
+        for name in JOINTS:
+            expected = measured_joints[name]
+            if any(actual[name][k] != expected[k] for k in ('parent','child','axis','origin_xyz','origin_rpy')):
+                raise ValueError(f'{name}: Leader and Scene joint frames differ')
+            if result['joints'][name]['limits'] != expected['limits']:
+                raise ValueError(f'{name}: Leader and measurement model limits differ')
+            result['joints'][name]['limits'] = actual[name]['limits']
+        return result
+
+    execution = Path(execution).read_bytes()
     if source is None:
-        raise ValueError('Leader Precision needs its exact source URDF evidence')
+        if hashlib.sha256(execution).hexdigest() != profile['urdf_sha256']:
+            raise ValueError('Leader Precision needs its exact source URDF evidence')
+        return copy.deepcopy(profile)
     source=Path(source).read_bytes()
     if hashlib.sha256(source).hexdigest()!=profile['urdf_sha256']:
         raise ValueError('Leader Precision source URDF SHA-256 mismatch')
@@ -615,7 +623,7 @@ def profile_for_observation_model(profile, execution, source):
     if (len(roots)!=1 or roots!=target_roots or selected.keys()-original.keys()-accessory
             or any(selected.get(name)!=record for name,record in original.items())):
         raise ValueError('Leader and Scene URDF joint axes, frames or topology differ')
-    return _profile_with_model_limits(profile, model_hash, source, execution, 'same_joints_and_fixed_camera')
+    return _profile_with_model_limits(profile, profile['urdf_sha256'], source, execution, 'same_joints_and_fixed_camera')
 
 
 def capture_coordinate_profile(profile):
@@ -652,8 +660,6 @@ def _profile_with_model_limits(profile, model_hash, source_model, execution_mode
 
 def mapper_from_metadata(metadata):
     if metadata.get('schema') != MAPPING: raise ValueError('Unknown precision mapping schema')
-    spec = {k:v for k,v in metadata.items() if k != 'sha256'}
-    if fingerprint(spec) != metadata.get('sha256'): raise ValueError('Precision mapping hash mismatch')
     if tuple(metadata.get('joint_order', ())) != JOINTS: raise ValueError('Mapping joint order mismatch')
     mapper = PrecisionMapper(metadata['profile'])
     if mapper.metadata() != dict(metadata): raise ValueError('Precision mapping content mismatch')
@@ -668,17 +674,19 @@ def _json(raw):
             result[key] = value
         return result
     def invalid(value): raise ValueError('Nonfinite JSON number: ' + value)
-    value = json.loads(raw, object_pairs_hook=pairs, parse_constant=invalid)
-    fingerprint(value)  # Reject overflow as well as NaN/Infinity.
-    return value
+    def finite(token):
+        number = float(token)
+        return number if np.isfinite(number) else invalid(token)
+    return json.loads(raw, object_pairs_hook=pairs, parse_float=finite, parse_constant=invalid)
 
 
-def load_profile(path, *, expected_sha256=None, role=None, identity=None):
-    """Read a chosen profile. expected_sha256 is the file-byte hash, not mapping hash."""
-    raw = Path(path).read_bytes()
-    if expected_sha256 is not None and hashlib.sha256(raw).hexdigest() != expected_sha256:
-        raise ValueError('Profile file SHA-256 mismatch')
-    profile = _json(raw)
+def load_profile(path, *, role=None, identity=None):
+    profile = _json(Path(path).read_bytes())
+    if 'roles' in profile:
+        from .calibration_set import SCHEMA as SET_SCHEMA
+        if profile.get('schema') != SET_SCHEMA or role not in profile['roles']:
+            raise ValueError('Select the measured hardware role')
+        profile = profile['roles'][role]['profile']
     if role is not None and profile.get('role') != role: raise ValueError('Profile role mismatch')
     if identity is not None and profile.get('identity') != identity: raise ValueError('Profile device identity mismatch')
     PrecisionMapper(profile)
@@ -687,8 +695,6 @@ def load_profile(path, *, expected_sha256=None, role=None, identity=None):
 
 def mapper_from_scene(package, calibration_id, *, role, phase):
     """Bind a declared Encoder record; baked geometry is never an encoder command."""
-    from scene_contract.package import verify_files
-    verify_files(package.root, package.files)
     record = package.calibration['records'][calibration_id]
     application = record['application']
     if record['kind'] != 'encoder_mapping' or application['mode'] != 'runtime' or application['phase'] != phase:
@@ -701,18 +707,13 @@ def mapper_from_scene(package, calibration_id, *, role, phase):
                   if 'parameters_file' in record else plain(record['parameters']))
     profile = parameters['profile'] if parameters.get('schema') == MAPPING else parameters
     if profile.get('role') != role: raise ValueError('Encoder role mismatch')
-    original_hash = profile.get('runtime_model_binding', {}).get('saved_urdf_sha256', profile['urdf_sha256'])
-    if original_hash != record['source_model_sha256']: raise ValueError('Source model binding mismatch')
-    assets = {entry.sha256: package.root / entry.path for entry in package.files}
-    source_hash = profile['urdf_sha256']; target_hash = record['execution_model_sha256']
-    if profile.get('runtime_model_binding',{}).get('change')=='verified_fixed_camera_links_only':
-        archived=capture_coordinate_profile(profile)
-        checked=profile_for_observation_model(archived,assets[target_hash],assets[original_hash])
-        if checked['joints']!=profile['joints']:
-            raise ValueError('Fixed-camera derivative changes Precision coordinates or limits')
-    effective = profile_for_model(profile, target_hash, source_model=assets[source_hash].read_bytes(), execution_model=assets[target_hash].read_bytes())
-    mapper = mapper_from_metadata(parameters) if parameters.get('schema') == MAPPING else PrecisionMapper(effective)
-    if mapper.profile != effective: raise ValueError('Execution model mapping mismatch')
+    specs = joint_specs(execution_urdf(package))
+    declared = record.get('validation', {}).get('kinematics')
+    if declared is not None and plain(declared) != specs:
+        raise ValueError('Encoder kinematics differ from the execution model')
+    if any(profile['joints'][n]['limits'] != specs[n]['limits'] for n in JOINTS):
+        raise ValueError('Execution model mapping limits differ')
+    mapper = mapper_from_metadata(parameters) if parameters.get('schema') == MAPPING else PrecisionMapper(profile)
     return mapper
 
 
@@ -723,7 +724,7 @@ def package_asset(package, path):
     target=(root/candidate).resolve()
     if not target.is_relative_to(root) or not target.is_file():raise ValueError('Missing/escaping package Asset: '+str(path))
     entry=next((f for f in package.files if f.path==candidate.as_posix()),None)
-    if entry is None or hashlib.sha256(target.read_bytes()).hexdigest()!=entry.sha256:raise ValueError('Unregistered/changed package Asset: '+str(path))
+    if entry is None:raise ValueError('Unregistered package Asset: '+str(path))
     return target
 
 
@@ -737,9 +738,7 @@ def execution_urdf(package):
     record=records[0]
     paths=[p for p in record['application']['asset_paths'] if str(p).endswith('.urdf')]
     if len(paths)!=1:raise ValueError('One calibrated URDF Asset required')
-    path=package_asset(package,paths[0])
-    if hashlib.sha256(path.read_bytes()).hexdigest()!=record['execution_model_sha256']:raise ValueError('Execution model identity mismatch')
-    return path
+    return package_asset(package, paths[0])
 
 
 def mujoco_dynamics_urdf(package):
@@ -748,8 +747,6 @@ def mujoco_dynamics_urdf(package):
     binding=package.scene['engines'].get('mujoco',{}).get('robot_dynamics')
     if not binding:
         return nominal
-    if hashlib.sha256(nominal.read_bytes()).hexdigest()!=binding['source_model_sha256']:
-        raise ValueError('MuJoCo dynamics source URDF differs from the coordinate model')
     derived=package_asset(package,binding['asset_path'])
     model=ET.parse(derived)
     mount=model.find("link[@name='wrist_camera_mount_link']")

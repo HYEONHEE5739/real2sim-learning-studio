@@ -1,24 +1,14 @@
 """Offline Builder calibration: same metric math, no physical verification."""
 import copy
-import json
+import os
 from pathlib import Path
+import json
 import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation
 from real2sim_builder.calibration.camera import project_point,fit_cameras,fit_geometry,landmark_metrics
 
-@pytest.fixture
-def scene():
-    from real2sim_builder.project import empty,value
-    scene=empty('Synthetic measured workspace')
-    def obj(name,role,dimensions,xyz,color):
-        t=np.eye(4);t[:3,3]=xyz
-        return {'id':name,'role':role,'frame':'world','pose':value(t.tolist(),'measured'),'dimensions':value(dimensions,'measured'),'visual':{'type':'box'},'collision':{'type':'box'},'color':value(color,'measured'),'physics':{'mass_kg':value(None),'friction':value(.1,'measured')}}
-    scene['objects']=[obj('table','support_surface',[1,.8,.04],[0,0,-.02],[.5,.5,.5]),obj('block','manipulable_object',[.06,.06,.06],[0,0,.03],[.8,.15,.1])]
-    eye=np.array([.6,.4,.5]);forward=-eye/np.linalg.norm(eye);right=np.cross(forward,[0,0,1]);right/=np.linalg.norm(right);down=np.cross(forward,right)
-    t=np.eye(4);t[:3,:3]=np.column_stack([right,down,forward]);t[:3,3]=eye
-    scene['cameras']=[{'id':'side','frame':'world','pose':value(t.tolist(),'calibrated'),'K':value([[160.,0,80.],[0,160.,60.],[0,0,1]],'calibrated'),'resolution':[160,120],'distortion':value([0.]*5,'calibrated')}]
-    return scene
+from scene_fixture import camera_project, scene
 
 
 def test_metric_camera_fit_preserves_geometry_and_heldout(scene):
@@ -90,47 +80,15 @@ def test_geometry_parts_container_open_top_and_compound(scene):
 
 
 # Existing unknown-camera/held-out/mapping test bodies retained.
-import copy
 import hashlib
-import json
-import numpy as np
-import pytest
 from real2sim_builder.project import Project,write
 from real2sim_builder.project import empty,value
-from real2sim_builder.calibration.camera import project_point
 from real2sim_builder.calibration.geometry import fit
 from real2sim_builder.project import mapping_contract,observation_scene
 
 
-def fixture(tmp_path,planar=False,wrist=False):
-    p=Project.create(tmp_path/'projects','camera');scene=empty('unknown')
-    if wrist:
-        path=p.root/'input/robot.urdf';path.write_text('<robot name="test"><link name="base"/><link name="mount"/><joint name="hinge" type="revolute"><parent link="base"/><child link="mount"/><axis xyz="0 0 1"/><limit lower="-3" upper="3" effort="1" velocity="1"/></joint></robot>')
-        scene['frames']['robot_base']={'parent':'world','transform':value(np.eye(4).tolist(),'measured')}
-        scene['frames']['robot_link_mount']={'parent':'robot_base','transform':value(np.eye(4).tolist(),'derived')}
-        scene['robot_model']={'path':'input/robot.urdf','joint_names':['hinge'],'mapping':{'source':'fixture'},'mapping_verified':False}
-    t=np.eye(4);t[:3,3]=[.03,-.015,.02]
-    camera={'id':'camera','frame':'robot_link_mount' if wrist else 'world','pose':value(t.tolist(),'estimated'),
-            'K':value([[400,0,320],[0,400,240],[0,0,1]],'estimated'),'resolution':[640,480],'distortion':value([0.]*5,'estimated')}
-    scene['cameras']=[camera];rows=[];images=[];rng=np.random.default_rng(1)
-    points=rng.uniform([-.12,-.1,.4],[.12,.1,.8],(16,3))
-    if planar:points[:,2]=.5
-    for i,q in enumerate([-.4,.1,.6,1.]):
-        obs={'id':f'pose_{i}','camera':'camera','split':'train' if i<3 else 'validation','group_id':f'g{i}',
-             'q_measured':[q],'eligible':True}
-        if wrist:obs.update(session_id='train' if i<3 else 'holdout',joint_names=['hinge'])
-        images.append(obs)
-        posed=observation_scene(scene,obs,p.root,complete=False)
-        for point in points:
-            row={'observation':obs['id'],'frame':'world','point_m':point.tolist(),'source':'measured','evidence':'synthetic metric fixture'}
-            row['uv']=project_point(posed,posed['cameras'][0],row)[0].tolist();rows.append(row)
-    evidence=p.evidence;evidence['images']=images;evidence['landmarks']=rows;write(p.root/'input/evidence.yaml',evidence)
-    scene['cameras'][0]['K']=value(None);scene['cameras'][0]['pose']=value(None)
-    return p,scene
-
-
 def test_unknown_side_k_bootstrap_train_only_and_fixed_parameter_status(tmp_path):
-    p,scene=fixture(tmp_path);original=copy.deepcopy(scene)
+    p,scene=camera_project(tmp_path);original=copy.deepcopy(scene)
     result,report=fit(p,scene,'bootstrap:camera')
     assert report['status']=='IMPROVED'
     assert abs(result['cameras'][0]['K']['value'][0][0]-400)<.01
@@ -140,13 +98,13 @@ def test_unknown_side_k_bootstrap_train_only_and_fixed_parameter_status(tmp_path
 
 
 def test_planar_points_rejected_before_any_camera_mutation(tmp_path):
-    p,scene=fixture(tmp_path,planar=True)
+    p,scene=camera_project(tmp_path,planar=True)
     result,report=fit(p,scene,'bootstrap:camera')
     assert report['status']=='NEEDS_MORE_DATA' and 'Noncoplanar' in report['need'] and result==scene
 
 
 def test_wrist_mount_is_shared_q_never_modified_and_mapping_uncertainty_remains(tmp_path):
-    p,scene=fixture(tmp_path,wrist=True);old=copy.deepcopy(p.evidence)
+    p,scene=camera_project(tmp_path,wrist=True);old=copy.deepcopy(p.evidence)
     result,report=fit(p,scene,'bootstrap:camera')
     assert report['status']=='IMPROVED'
     assert result['cameras'][0]['calibration_quality']['robot_mapping_verified'] is False
@@ -156,7 +114,7 @@ def test_wrist_mount_is_shared_q_never_modified_and_mapping_uncertainty_remains(
 
 
 def test_failed_holdout_cannot_select_new_seed(tmp_path):
-    p,scene=fixture(tmp_path);e=p.evidence
+    p,scene=camera_project(tmp_path);e=p.evidence
     for row in e['landmarks']:
         if row['observation']=='pose_3':row['uv'][0]+=50
     write(p.root/'input/evidence.yaml',e)
@@ -172,13 +130,13 @@ def test_precision_hash_units_manual_state_and_double_offset_guard(tmp_path):
     mapping_contract(manifest)
     corrupted=copy.deepcopy(manifest);corrupted['joint_mapping']['output']='degrees'
     with pytest.raises(ValueError,match='hash'):mapping_contract(corrupted)
-    p,scene=fixture(tmp_path,wrist=True);scene['robot_model']['mapping']=mapping
+    p,scene=camera_project(tmp_path,wrist=True);scene['robot_model']['mapping']=mapping
     scene['robot_model']['simulation_joint_offsets_rad']=value([.02],'estimated',['historical hypothesis'])
     with pytest.raises(ValueError,match='historical'):observation_scene(scene,p.evidence['images'][0],p.root,complete=False)
 
 
 def test_full_pinhole_audit_and_reused_holdout_guard(tmp_path):
-    p,scene=fixture(tmp_path,wrist=True)
+    p,scene=camera_project(tmp_path,wrist=True)
     camera=scene['cameras'][0];camera['frame']='world';camera['K']=value([[400,0,320],[0,400,240],[0,0,1]],'optimized')
     t=np.eye(4);t[:3,3]=[.03,-.015,.02];camera['pose']=value(t.tolist(),'optimized')
     e=p.evidence
@@ -201,7 +159,7 @@ def test_full_pinhole_audit_and_reused_holdout_guard(tmp_path):
 
 
 def test_historical_runtime_offsets_are_rejected_even_with_a_precision_hash(tmp_path):
-    p,scene=fixture(tmp_path,wrist=True)
+    p,scene=camera_project(tmp_path,wrist=True)
     scene['robot_model']['simulation_joint_offsets_rad']={**value([.02],'estimated',['historical residual']), 'precision_mapping_sha256':'a'*64}
     with pytest.raises(ValueError,match='historical runtime joint offsets'):
         observation_scene(scene,p.evidence['images'][0],p.root,complete=False)
@@ -275,7 +233,7 @@ def test_container_parts_reject_invalid_wall_dimensions(scene, wall):
 
 @pytest.mark.parametrize('target', ['intrinsics:camera', 'bootstrap:camera'])
 def test_static_images_without_measured_q_can_fit_fixed_camera(tmp_path, target):
-    project, scene = fixture(tmp_path)
+    project, scene = camera_project(tmp_path)
     evidence = project.read_evidence(resolve=False)
     for row in evidence['images']:
         row['q_measured'] = None
@@ -295,7 +253,7 @@ def test_static_images_without_measured_q_can_fit_fixed_camera(tmp_path, target)
 
 
 def test_missing_joint_measurements_cannot_supply_a_wrist_fit_pose(tmp_path):
-    project, scene = fixture(tmp_path, wrist=True)
+    project, scene = camera_project(tmp_path, wrist=True)
     evidence = project.read_evidence(resolve=False)
     for row in evidence['images']:
         row['q_measured'] = None
@@ -334,7 +292,7 @@ def test_single_group_fit_rejects_nonpositive_training_depth(tmp_path, monkeypat
     from types import SimpleNamespace
     from real2sim_builder.calibration import geometry
 
-    project, scene = fixture(tmp_path)
+    project, scene = camera_project(tmp_path)
     camera = scene['cameras'][0]
     camera.update(pose=value(np.eye(4).tolist(), 'estimated'),
                   K=value([[800,0,320],[0,400,240],[0,0,1]], 'estimated'))
@@ -368,11 +326,19 @@ def test_passive_friction_identification_retains_measured_mass_requirement(scene
     seed['objects'][1]['physics']['mass_kg']=value(None)
     with pytest.raises(ValueError,match='measured object mass'):trajectory(seed,tmp_path,tmp_path,motion)
 
+@pytest.mark.parametrize('probe', [pytest.param(None, id="synthetic")] + (
+    [pytest.param(os.environ['REAL2SIM_CAMERA_PROBES'], id='measured')] if os.getenv('REAL2SIM_CAMERA_PROBES') else []
+))
 @pytest.mark.parametrize('camera_id',['side','wrist'])
-def test_b03_actual_camera_matrices_and_projection_direction(camera_id):
+def test_camera_matrices_and_projection_direction(camera_id, probe):
     from real2sim_builder.project import empty
-    root=Path(__file__).resolve().parents[2];saved=json.loads((root/'docs/evidence/b03/camera-probes.json').read_text())['geometry'][camera_id]
-    scene=empty('B03 actual camera');parent=saved['parent']
+    parent = 'world' if camera_id == 'side' else 'gripper'
+    saved = json.loads(Path(probe).read_text())['geometry'][camera_id] if probe else dict(
+                 parent=parent, K_raw=[[510.,0.,319.],[0.,505.,241.],[0.,0.,1.]],
+                 resolution=[640,480], distortion=[0.]*5,
+                 T_parent_optical=[[0,0,1,.13],[-1,0,0,-.04],[0,-1,0,.08],[0,0,0,1]],
+                 T_parent_engine_camera=[[0,0,-1,.13],[-1,0,0,-.04],[0,1,0,.08],[0,0,0,1]])
+    scene = empty('Side and hand camera projection')
     world_parent=np.eye(4)
     if parent!='world':
         world_parent[:3,:3]=Rotation.from_euler('xyz',[.3,-.2,.1]).as_matrix();world_parent[:3,3]=[.1,-.15,.22]
@@ -432,7 +398,7 @@ def test_numeric_experiment_unlocks_only_caller_selected_parameters(tmp_path, mo
     from real2sim_builder.calibration import geometry
     from real2sim_builder import observations
 
-    project, scene = fixture(tmp_path)
+    project, scene = camera_project(tmp_path)
     pose = np.eye(4); pose[:3,3] = [.03,-.015,.02]
     camera = scene['cameras'][0]
     camera.update(pose=value(pose.tolist(),'estimated'), K=value([[470,0,320],[0,400,240],[0,0,1]],'estimated'))

@@ -12,7 +12,7 @@ def test_cli_new_inspect_reload_status_and_capabilities(tmp_path,capsys):
     record=json.loads(capsys.readouterr().out);assert record['project']['name']=='Builder offline' and record['scene'] is None
     main(['status',str(project)]);assert json.loads(capsys.readouterr().out)['status']=='DRAFT'
     main(['capabilities']);record=json.loads(capsys.readouterr().out)
-    assert record['articulated_action_replay'] is False
+    assert record['articulated_action_replay'] is True
     assert record['native_scene_contract']=='schema_version=1; immutable new destination'
 
 
@@ -41,8 +41,8 @@ def test_cli_clone_makes_explicit_editable_copy_and_original_remains_read_only(t
 def test_cli_review_export_and_verify_use_actual_native_package_without_promoting_success(tmp_path,capsys):
     from real2sim_builder.project import Project,write
     from real2sim_builder.cli import main
-    from test_builder_export import legacy_scene
-    project=Project.create(tmp_path/'projects','Review export');project.save_scene(legacy_scene())
+    from scene_fixture import table_scene
+    project=Project.create(tmp_path/'projects','Review export');project.save_scene(table_scene())
     write(project.root/'working/validation/report.json',{'passed':False,'input_signature':project.signature(),'physics_status':'PHYSICS_NOT_VALIDATED'})
     destination=tmp_path/'published'
     assert main(['export',str(project.root),'--destination',str(destination),'--allow-unvalidated'])==0

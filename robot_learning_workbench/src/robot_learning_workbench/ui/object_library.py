@@ -9,6 +9,7 @@ from .asset_viewport import AssetViewport
 class ObjectLibraryDialog(QDialog):
     def __init__(self,project,python,parent=None):
         super().__init__(parent);self.project=str(project);self.assets=[];self.selected=None;self.operation=None;self.closed=False;self.pending=None
+        self.requested_manifest = self.rendered_manifest = None
         self.setWindowTitle('Object Library · Workspace 공유 자산');self.resize(1050,820)
         layout=QVBoxLayout(self);layout.setContentsMargins(4,4,4,4);self.search=QLineEdit();self.search.setPlaceholderText('Asset ID / 이름 검색');layout.addWidget(self.search)
         body=QHBoxLayout();body.setSpacing(4);layout.addLayout(body,1);self.items=QListWidget();self.items.setFixedWidth(220);body.addWidget(self.items)

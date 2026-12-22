@@ -21,7 +21,7 @@ from . import p2_video
 
 def recording_inputs(project_root, scene_path, recording_path):
     """Bind the recording to the explicit initial scene and hardware selection."""
-    from real2sim_builder.project import Project, bound_configuration
+    from real2sim_builder.project import Project
 
     project = Project(project_root, read_only=False)
     scene = Path(scene_path).resolve()
@@ -32,37 +32,25 @@ def recording_inputs(project_root, scene_path, recording_path):
             or folder.resolve() != folder or folder.parent != project.workspace/'recordings'
             or (folder/'session-report.json').is_symlink()):
         raise ValueError('선택한 프로젝트의 초기 Scene과 같은 작업공간의 녹화 폴더를 선택하세요.')
-    config = bound_configuration(project.root, project.workspace)
-    if config is None:
-        raise ValueError('프로젝트에서 녹화에 사용한 하드웨어 캘리브레이션을 선택하세요.')
-    verified = p2_video._verified(folder, config)
-    data, _, view = verified
-    if (Path(data['paths']['scene']) != scene or scene_correction(view.package.files)
-            or view.package.scene['validation'].get('calibration_set') != data['calibration_set']):
+    verified = p2_video._verified(folder)
+    data, view = verified
+    if Path(data['paths']['scene']) != scene or scene_correction(view.package.files):
         raise ValueError('같은 하드웨어와 무보정 초기 Scene에서 저장한 Side·Wrist 녹화를 선택하세요.')
     return project, folder, verified
 
 
-def _analysis_inputs(folder, verified):
-    from scene_contract.so101 import GravityTorques, mujoco_dynamics_urdf
-    from scene_contract.effective_calibration import _kinematics_identity
-    data, digest, view = verified
+def _analysis_inputs(folder, verified, *, preview=False, compare=False):
+    data, view = verified
     count = len(data['frames'])
-    # Keep only quality scalars until the chronological split is fixed.
-    side, wrist = {}, {}
-    p2_video._decode(folder/'side.mp4', (), count, quality=side)
-    p2_video._decode(folder/'wrist.mp4', (), count, quality=wrist)
-    quality = {i:(min(a, wrist[i][0]), min(b, wrist[i][1])) for i,(a,b) in side.items()}
+    quality = data['quality']
     data['excluded'] = {}
     fit, held = p2_video._samples(data['frames'], excluded=data['excluded'], quality=quality,
                                  start_ns=data['start_monotonic_ns'], stop_ns=data['stop_monotonic_ns'])
-    urdf = Path(data['paths']['robot_model'])
-    if _kinematics_identity(GravityTorques(urdf)) != _kinematics_identity(GravityTorques(mujoco_dynamics_urdf(view.package))):
-        raise ValueError('장치와 Scene의 관절 형상 또는 한계가 다릅니다.')
-    real, wrist = [p2_video._decode(folder/name, fit + held, count) for name in ('side.mp4','wrist.mp4')]
-    before = p2_video._decode(folder/'sim_side.mp4', fit, count)
+    real = p2_video._decode(folder/'side.mp4', fit if preview else fit+held, count)
+    wrist = None if preview else p2_video._decode(folder/'wrist.mp4', fit+held, count)
+    before = p2_video._decode(folder/'sim_side.mp4', fit, count) if preview or compare else None
     q = np.asarray([r['q'] for r in data['frames']], dtype=float)
-    return data, digest, view, fit, held, real, before, q, wrist
+    return data, view, fit, held, real, before, q, wrist
 
 
 def _sheet(path, real, before, samples, marks):
@@ -290,7 +278,7 @@ def _exclusive(folder):
 
 def _read_landmarks(renderer, sheet, model, digest, checkpoint, inputs):
     """Reproduce and send exactly one approved training sheet."""
-    _, _, _, fit, _, real, before, q = inputs
+    _, _, fit, _, real, before, q = inputs
     camera, marks = _fit_sheet(sheet,renderer,real,before,q,fit)
     if file_sha256(sheet) != digest:
         raise ValueError('녹화본과 승인된 전송 이미지가 다릅니다.')
@@ -322,17 +310,9 @@ def _read_landmarks(renderer, sheet, model, digest, checkpoint, inputs):
     return dict(result, seed=seed.tolist())
 
 
-def _preview_id(sheet):
-    # A new locally rendered preview replaces the previous one, even if its
-    # pixels are identical. Only the displayed instance can be submitted.
-    info = sheet.lstat()
-    return f'{info.st_ino}-{info.st_mtime_ns}'
-
-
 def _rows(folder, inputs, wrist, assistance):
-    data, digest, _, fit, held, side, _, _q = inputs
-    if assistance is not None and (
-            assistance.get('fit') != fit or assistance.get('report_sha256') != digest):
+    data, _, fit, held, side, _, _q = inputs
+    if assistance is not None and assistance.get('fit') != fit:
         raise ValueError('검토한 분석 프레임과 녹화가 다릅니다. 전송할 이미지를 다시 확인하세요.')
     rows = []
     for i in fit + held:
@@ -381,11 +361,11 @@ def _report(folder, result, images):
 
 
 def _save_result(folder, verified, status, reason='', *, summary=None, images=None, scene=None):
-    data, digest, _ = verified
+    data, _ = verified
     result = dict(scene=scene, report=str(folder/'refinement.html'), status=status,
                   reason=reason, summary=summary or {})
     _report(folder, dict(result, source_scene=data['scene'], recording=folder.name,
-                         report_sha256=digest, inverse_approved=False), images or {})
+                         inverse_approved=False), images or {})
     return result
 
 
@@ -398,7 +378,7 @@ def prepare_review(project_root, scene_path, recording_path):
     sheet = folder/'preview.png'
     with _exclusive(folder) as check, TemporaryDirectory() as temp:
         try:
-            _, digest, view, fit, _, real, before, q, _ = _analysis_inputs(folder, verified)
+            _, view, fit, _, real, before, q, _ = _analysis_inputs(folder, verified, preview=True)
         except ValueError as error:
             check()
             return _save_result(folder, verified, 'NEEDS_REVIEW', str(error))
@@ -409,14 +389,13 @@ def prepare_review(project_root, scene_path, recording_path):
         if sheet.is_symlink():
             raise ValueError('녹화 폴더의 미리보기 경로를 확인하세요.')
         write_atomic_bytes(sheet,path.read_bytes())
-        info = dict(sheet=str(sheet), attempt=_preview_id(sheet), report_sha256=digest,
-                    sheet_sha256=file_sha256(path))
+        info = dict(sheet=str(sheet), sheet_sha256=file_sha256(path))
     models = [row['slug'] for row in codex_cli.cached_models() if 'image' in row.get('input_modalities', ())]
     reason = '' if models else '저장된 이미지 모델 목록이 없습니다. 모델 ID를 입력하거나 로컬 정합을 선택하세요.'
     return dict(info, models=models, reason=reason)
 
 
-def refine_review(project_root, scene_path, recording_path, *, attempt, sheet_sha256, report_sha256, model):
+def refine_review(project_root, scene_path, recording_path, *, sheet_sha256, model):
     """Consume the reviewed preview once, even when model execution fails."""
     from .pose_render import create_pose_renderer
     if model is not None and (not isinstance(model,str) or not model.strip()):
@@ -425,25 +404,37 @@ def refine_review(project_root, scene_path, recording_path, *, attempt, sheet_sh
     sheet = folder/'preview.png'
     with _exclusive(folder) as check:
         project, _, verified = recording_inputs(project_root, scene_path, folder)
-        if report_sha256 != verified[1] or not _matches(sheet,sheet_sha256) or _preview_id(sheet) != attempt:
+        if not _matches(sheet,sheet_sha256):
             raise ValueError('녹화본이나 비교 이미지가 변경되었습니다. 정밀 정합을 다시 시작하세요.')
         check()
         sheet.unlink()
-        *inputs, wrist = _analysis_inputs(folder, verified)
+        *inputs, wrist = _analysis_inputs(folder, verified, compare=model is not None)
         assistance = None
         if model is not None:
-            with TemporaryDirectory() as temp, closing(create_pose_renderer(verified[2],Path(temp))) as renderer:
+            with TemporaryDirectory() as temp, closing(create_pose_renderer(verified[1],Path(temp))) as renderer:
                 assistance = _read_landmarks(renderer,Path(temp)/'fit.png',model,sheet_sha256,check,inputs)
-                assistance['report_sha256'] = report_sha256
         check()
         return _solve(project, folder, inputs, wrist, assistance, check)
 
 
 def _solve(project, folder, inputs, wrist, assistance, check):
     from real2sim_builder.calibration.markerless import fit_recorded_scene
-    data, digest, view = inputs[:3]
+    data, view = inputs[:2]
     rows = _rows(folder, inputs, wrist, assistance)
+    from real2sim_builder.scene import frame_world, world_pose
     authored = json.loads(read_verified_file(view.package, 'authored_scene.json'))
+    geometry = data['geometry']
+    if not np.allclose(frame_world(authored, 'robot_base'), geometry['base'], atol=1e-10, rtol=0):
+        raise ValueError('녹화 이후 로봇 기준 좌표가 달라졌습니다.')
+    cameras = {row['id']:row for row in authored['cameras']}
+    for role, original in geometry['cameras'].items():
+        camera = cameras[role]
+        pose = world_pose(authored, camera) if role == 'side' else camera['pose']['value']
+        if (role == 'wrist' and camera['frame'] != original['parent']
+                or not np.allclose(pose, original['pose'], atol=1e-10, rtol=0)
+                or camera.get('original_K', camera['K'])['value'] != original['raw_K']
+                or camera.get('original_distortion', camera['distortion'])['value'] != original['raw_distortion']):
+            raise ValueError(f'{role} · 녹화와 정합 대상 카메라가 다릅니다.')
     images = {}
     with TemporaryDirectory() as temp:
         corrected, summary = fit_recorded_scene(authored, view.package.root, Path(temp), rows, assistance=assistance)
@@ -457,19 +448,19 @@ def _solve(project, folder, inputs, wrist, assistance, check):
     check()
     correction = summary.pop('scene_fit', None)
     if assistance is not None:
-        summary['assistant'] = {k:v for k,v in assistance.items() if k != 'report_sha256'}
+        summary['assistant'] = assistance
     scene = None
     status = summary['status']
     if corrected is not None:
         from real2sim_builder.export import publish_recording_revision
         if (not correction or status != 'FORWARD_ONLY'
-                or not _matches(folder/'session-report.json',digest)
-                or any(not _matches(folder/name, expected) for name,expected in data['videos'].items())):
+                or (folder/'session-report.json').is_symlink()
+                or decode_json((folder/'session-report.json').read_bytes())['frames'] != data['frames']
+                or any((folder/name).is_symlink() or not (folder/name).is_file() for name in data['videos'])):
             raise ValueError('정합 근거 또는 녹화 원본이 달라졌습니다. 녹화본을 다시 확인하세요.')
         summary['offset_rad'] = correction['profile']['offset_rad']
-        view.verify()
-        destination = publish_recording_revision(project, view.package, corrected, correction, digest)
+        destination = publish_recording_revision(project, view.package, corrected, correction, data['session_id'])
         scene, status = str(destination/'scene.json'), 'PUBLISHED'
     check()
-    return _save_result(folder, inputs[:3], status, summary.get('reason',''), summary=summary,
+    return _save_result(folder, inputs[:2], status, summary.get('reason',''), summary=summary,
                         images=images, scene=scene)

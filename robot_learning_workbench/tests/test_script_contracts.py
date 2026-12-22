@@ -4,6 +4,7 @@ import pytest
 import subprocess
 import yaml
 
+import os
 from pathlib import Path
 from robot_learning_workbench.ui import operations
 
@@ -41,10 +42,10 @@ def test_default_scripts_follow_existing_recipe_schema(tmp_path,stage,group,inpu
 def test_recorded_dataset_uses_exact_scene_not_latest(tmp_path,monkeypatch):
     from robot_learning_workbench.ui import pipeline_inputs
     from robot_learning_workbench.data.native import NativeRun
-    from test_native_dataset import execution
-    config=execution('source');config.update(scene_identity={'scene_id':'scene','revision':'old','manifest_sha256':'a'*64},engine='mujoco')
+    from checkpoint_fixture import execution
+    config=execution('source');config.update(scene_identity={'scene_id':'scene','revision':'old'},engine='mujoco')
     with NativeRun(tmp_path/'data',config)as run:pass
-    old=dict(scene_id='scene',revision='old',manifest_sha256='a'*64,scene='/old/scene.json',engine_config={'mujoco':'/old/model.json'})
+    old=dict(scene_id='scene',revision='old',scene='/old/scene.json',engine_config={'mujoco':'/old/model.json'})
     latest={**old,'revision':'new','scene':'/new/scene.json'}
     monkeypatch.setattr(pipeline_inputs,'scenes',lambda workspace:{'scenes':[old,latest]})
     result=pipeline_inputs.dataset_inputs(tmp_path,run.root,'annotation')
@@ -58,7 +59,7 @@ def test_recorded_dataset_uses_exact_scene_not_latest(tmp_path,monkeypatch):
 
 ROOT = Path(__file__).resolve().parents[2]
 
-QT = ROOT/'workbench_runs/runtime/qt/bin/python3.11'
+QT = Path(os.environ.get('QT_PYTHON', ROOT/'workbench_runs/runtime/qt/bin/python3.11'))
 
 def test_replace_objects_preserves_other_yaml_and_comments(tmp_path):
     if not QT.is_file():pytest.skip('Workbench Qt is not installed')
@@ -81,16 +82,32 @@ assert yaml.safe_load(with_objects('{stage: source, objects: {}}',block))['objec
 
 # Ui contracts
 
-def test_ui_describes_supported_stages_and_real_evaluation_guard():
-    assert operations.stage_support('datagen')['runnable']
-    assert operations.stage_support('train')['runnable']
-    assert operations.stage_support('source')['runnable']
-    assert 'Source' in operations.stage_support('source')['reason']
-    assert operations.stage_support('hub_upload')['runnable']
-    capture = operations.stage_support('capture')
-    assert capture['runnable'] and '오프라인' in capture['reason']
-    evaluation = operations.stage_support('real_evaluation')
-    assert evaluation['runnable'] and all(term in evaluation['reason'] for term in ('관측', '명령 매핑', '명시 시작'))
+def test_stage_support_comes_from_the_execution_registry():
+    from robot_learning_workbench.recipe import STAGE_SPECS
+
+    for stage, spec in STAGE_SPECS.items():
+        support = operations.stage_support(stage)
+        assert support == dict(interface=spec.interface, runnable=spec.interface!='dedicated', reason=spec.guide)
+    assert operations.stage_support('paired_session')['interface'] == 'session'
+    assert operations.stage_support('real_sim')['interface'] == 'offline'
+    assert operations.stage_support('real_evaluation')['interface'] == 'workflow'
+    assert not operations.stage_support('unknown')['runnable']
+
+
+@pytest.mark.parametrize('stage,inputs,guide', [
+    ('convert', {'dataset':'original'}, '선별'),
+    ('merge', {'datasets':['first','second']}, '혼합'),
+])
+def test_dedicated_stage_returns_guidance_without_worker(tmp_path, monkeypatch, stage, inputs, guide):
+    from robot_learning_workbench import run
+
+    path = tmp_path/'dedicated.yaml'
+    path.write_text(yaml.safe_dump(dict(schema_version=1,stage=stage,inputs=inputs,
+                                       execution={},output={'directory':'result'})))
+    monkeypatch.setattr(run,'start',lambda req:pytest.fail('unexpected launch'))
+    reply = operations.execute(dict(operation='start',arguments={'path':str(path),'request_id':'intent'}))
+    assert reply['runnable'] is False and guide in reply['reason']
+
 
 def test_worker_end_is_not_target_completion_or_task_success():
     state={'status':'completed','completed_episodes':0,'attempt_summary':{'target_reached':False,'budget_exhausted':False,'fresh_worker_required':True}}
@@ -118,16 +135,27 @@ def test_actual_evaluation_failure_counts_are_distinct_from_worker_complete():
     value=operations.run_outcome(state)
     assert value['worker_finished'] and value['successes']==0 and value['failures']==2 and value['task_success'] is False
 
-def test_start_rejects_changed_recipe_before_worker_creation(tmp_path,monkeypatch):
-    import pytest
-    from types import SimpleNamespace
-    from robot_learning_workbench import recipe
-    from robot_learning_workbench.data import native
-    monkeypatch.setattr(recipe,'read_recipe',lambda p:SimpleNamespace(sha256='changed',base_dir=tmp_path,spec=SimpleNamespace(output={'directory':'out'})))
-    monkeypatch.setattr(operations,'prepared',lambda *a:{'runnable':True,'prepared_sha256':'new'})
-    monkeypatch.setattr(native,'file_sha256',lambda p:'modulehash')
-    with pytest.raises(ValueError,match='변경'):
-        operations.execute({'operation':'start','arguments':{'path':'r','modules':'m','request_id':'same','expected_recipe_sha256':'checked','expected_prepared_sha256':'old'}})
+@pytest.mark.parametrize('change', ['device_profile','mode'])
+def test_start_rejects_changed_real_target_before_worker_creation(tmp_path, monkeypatch, change):
+    from robot_learning_workbench import run
+    import copy
+
+    selected = dict(schema_version=1, stage='real_evaluation',
+                    inputs=dict(policy='model',scene='scene',device_profile='first',
+                                calibration_profile='follower',camera_config='cameras'),
+                    execution=dict(mode='observe_only', episodes=1, enable_motion=False),
+                    output=dict(directory='output'))
+    changed = copy.deepcopy(selected)
+    if change == 'mode':
+        changed['execution'].update(mode='execute',enable_motion=True)
+    else:
+        changed['inputs']['device_profile'] = 'replacement'
+    path = tmp_path/'real.yaml'
+    path.write_text(yaml.safe_dump(changed))
+    monkeypatch.setattr(run, 'start', lambda req:pytest.fail('unapproved target'))
+    with pytest.raises(ValueError, match='변경'):
+        operations.execute(dict(operation='start',arguments=dict(path=str(path),request_id='real',selected=selected)))
+
 
 def test_worker_death_before_claim_is_detected_from_spawn_identity(tmp_path):
     import json
@@ -143,15 +171,33 @@ def test_unobservable_spawn_without_claim_is_unknown(tmp_path):
     (tmp_path/'spawn.json').write_text(json.dumps({'identity_unobservable':True}))
     assert read_status(tmp_path).status=='unknown'
 
-def test_training_start_preserves_prepare_without_task_modules(tmp_path,monkeypatch):
-    from types import SimpleNamespace
-    from robot_learning_workbench import recipe,run
-    seen=[];doc=SimpleNamespace(sha256='same',path=tmp_path/'r.yaml',base_dir=tmp_path,spec=SimpleNamespace(stage='train',objects={},functions={},output={'directory':'out'}))
-    monkeypatch.setattr(recipe,'read_recipe',lambda p:doc)
-    monkeypatch.setattr(operations,'prepared',lambda *a:{'runnable':True,'prepared_sha256':'ready'})
+def test_source_uses_current_duration_but_never_switches_leader_silently(tmp_path, monkeypatch):
+    from authoring_fixture import source_doc
+    from robot_learning_workbench import run
+    seen = []
+    path = source_doc(tmp_path).path
+    selected = yaml.safe_load(path.read_text())
+    monkeypatch.setattr(run, 'start', lambda req:seen.append(req) or run.RunHandle('r','i',tmp_path/'run'))
+    launch = dict(operation='start', arguments=dict(path=str(path), request_id='i', selected=selected,
+                  modules=str(Path(__file__).parents[1]/'task_modules.yaml')))
+    source_doc(tmp_path, execution={'episodes':3, 'episode_time_s':10.})
+    assert operations.execute(launch)['recipe']['execution']['episodes'] == 3
+    source_doc(tmp_path, inputs=dict(scene='scene/scene.json', device_profile='other.json'))
+    with pytest.raises(ValueError, match='변경'):
+        operations.execute(launch)
+    assert len(seen) == 1
+
+
+def test_training_start_skips_unused_task_modules(tmp_path,monkeypatch):
+    from robot_learning_workbench import run
+    seen=[]
+    path = tmp_path/'train.yaml'
+    path.write_text(yaml.safe_dump(dict(schema_version=1,stage='train',inputs=dict(dataset='data',training_config='config'),
+        execution=dict(mode='scratch'),output=dict(directory='model'))))
     monkeypatch.setattr(run,'start',lambda req:seen.append(req) or run.RunHandle('r','i',tmp_path/'run'))
-    operations.execute({'operation':'start','arguments':{'path':'r','modules':'missing_modules','request_id':'i','expected_recipe_sha256':'same','expected_prepared_sha256':'ready'}})
-    assert seen[0].task_modules_path is None and seen[0].expected_modules_sha256 is None
+    operations.execute(dict(operation='start',arguments=dict(path=str(path),modules='missing_modules',request_id='i')))
+    assert seen[0].task_modules == ()
+
 
 def test_backend_error_serializes_recipe_issues_without_losing_cause(monkeypatch,capsys):
     import io,json
@@ -172,11 +218,11 @@ def test_prepared_gripper_is_labeled_as_approval_pending_write_not_observation(m
     from robot_learning_workbench.ui import operations
     from robot_learning_workbench.robot import live,configuration
     p=NS(stage='real_evaluation',effective_settings={'execution':{'mode':'gripper_once','max_gripper_delta_raw':1}},
-        resolved_inputs={'calibration_profile':{'path':'controlled'}},input_documents={'device_profile':{'command_calibration_id':'command'}},scene=object(),sha256='a'*64,recipe_sha256='b'*64,summary=lambda:{})
+        resolved_inputs={'calibration_profile':{'path':'controlled'}},input_documents={'device_profile':{'command_calibration_id':'command'}},scene=object(),summary=lambda:{})
     monkeypatch.setattr(cli,'prepare',lambda *a,**kw:p)
     monkeypatch.setattr(live,'open_inputs',lambda _:(NS(precision_mapper=object()),{}))
     monkeypatch.setattr(configuration,'bind_gripper_command',lambda *a:{'motion_approved':False})
-    with pytest.raises(ValueError,match='P2'):
+    with pytest.raises(ValueError,match='역변환'):
         operations.prepared('controlled','controlled')
     from robot_learning_workbench.robot import effective_profile
     monkeypatch.setattr(effective_profile,'pipeline_joint_adapter',lambda *a,**kw:(object(),{'enabled':True}))

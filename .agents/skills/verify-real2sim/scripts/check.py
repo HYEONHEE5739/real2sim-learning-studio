@@ -12,6 +12,7 @@ import xml.etree.ElementTree as ET
 
 
 ROOT = Path(__file__).resolve().parents[4]
+DOCS = ROOT / "docs"
 BUILDER = "real2sim_builder/tests/"
 WORKBENCH = "robot_learning_workbench/tests/"
 TEST_ROOTS = (BUILDER.rstrip("/"), WORKBENCH.rstrip("/"), "scene_contract/tests")
@@ -58,9 +59,9 @@ CHECKS = {
          BUILDER + "test_object_assets.py::test_workspace_library_is_shared_but_scenes_and_exports_are_independent"],
     ),
     ("quick", "capture"): (
-        "Capture queue admission and frozen request contract",
-        [WORKBENCH + "test_capture_storage.py::test_raw_slots_return_before_sim_completion_without_growing_total_backlog",
-         WORKBENCH + "test_capture_storage.py::test_capture_priority_blocks_a_new_live_request_until_the_next_frozen_request"],
+        "Capture readiness and bounded storage queue during Teleop",
+        [WORKBENCH + "test_capture_storage.py::test_capture_stability_uses_the_same_clock_for_ready_and_remaining",
+         WORKBENCH + "test_capture_sessions.py::test_capture_queue_is_bounded_and_full_is_explicit_without_stopping_teleop"],
     ),
     ("runtime", "capture"): (
         "Published raw and Pair files, interrupted registration and retry with a memory device",
@@ -79,24 +80,28 @@ CHECKS = {
     ),
     ("quick", "precision-alignment"): (
         "Real/Sim selection and Agent handoff from the immutable source Revision",
-        [BUILDER + "test_automation.py::test_pair_refit_uses_manifest_source_instead_of_current_and_rejects_mixed_revisions",
+        [WORKBENCH + "test_qt_real_sim.py::test_p2_selection_and_recording_use_one_existing_session",
+         BUILDER + "test_automation.py::test_pair_refit_uses_manifest_source_instead_of_current_and_rejects_mixed_revisions",
          BUILDER + "test_initial_alignment.py::test_refit_accepts_uncalibrated_wrist_estimate_without_altering_fixed_link",
          BUILDER + "test_fitting_checkpoint.py::test_agent_checkpoint_rejects_regression_in_a_comparison_capture"],
     ),
     ("runtime", "precision-alignment"): (
-        "Synthetic multi-view Native replay, immutable Asset replacement and the real exporter",
-        [BUILDER + "test_codex_scene_plan.py::test_agent_precision_reuses_source_and_rerenders_a_review_correction",
+        "Recorded Teleop fit, independent review, Native export and memory command approval",
+        [WORKBENCH + "test_mujoco_model.py::test_recording_refit_reexports_cameras_and_only_forward_correction",
+         BUILDER + "test_codex_scene_plan.py::test_agent_precision_reuses_source_and_rerenders_a_review_correction",
          BUILDER + "test_initial_alignment.py::test_alignment_can_apply_only_a_registered_agent_remodel"],
     ),
     ("quick", "ui-integration"): (
         "Qt Scene Prepare and Real/Sim routes dispatch the existing Agent CLI",
-        [BUILDER + "test_reconstruction_ui.py::test_launch_always_continuous_and_passes_same_auth_and_model",
+        [WORKBENCH + "test_qt_real_sim.py::test_p2_selection_and_recording_use_one_existing_session",
+         BUILDER + "test_reconstruction_ui.py::test_launch_always_continuous_and_passes_same_auth_and_model",
          BUILDER + "test_reconstruction_ui.py::test_agent_history_resumes_agent_and_keeps_historical_candidate_read_only",
          BUILDER + "test_reconstruction_ui.py::test_refit_inputs_handoff_and_slim_dialog_resume_without_new_captures"],
     ),
     ("runtime", "ui-integration"): (
-        "Offscreen Qt Candidate creation, reopen and Stop control with CLI launch intercepted",
-        [BUILDER + "test_reconstruction_ui.py::test_fresh_agent_candidate_preserves_existing_checkpoint_and_stop"],
+        "Offline recording publication, inverse approval and Qt Candidate controls",
+        [WORKBENCH + "test_mujoco_model.py::test_recording_refit_reexports_cameras_and_only_forward_correction",
+         BUILDER + "test_reconstruction_ui.py::test_fresh_agent_candidate_preserves_existing_checkpoint_and_stop"],
     ),
     ("quick", "native-simulation"): (
         "Native execution rejects an unsupported renderer",
@@ -115,9 +120,9 @@ CHECKS = {
          BUILDER + "test_builder_export.py::test_failed_export_and_stale_signature_never_publish"],
     ),
     ("runtime", "native-export"): (
-        "Actual MuJoCo and USD parsers, portable publication and hash closure; PhysX execution separate",
+        "Actual MuJoCo and USD parsers, portable publication and asset closure. PhysX execution separate",
         [BUILDER + "test_builder_export.py::test_original_native_exporters_preserve_body_pose_camera_units",
-         BUILDER + "test_builder_export.py::test_revision_publish_move_and_hash_closure"],
+         BUILDER + "test_builder_export.py::test_revision_publish_move_and_asset_closure"],
     ),
 }
 
@@ -176,12 +181,13 @@ def verify_workflow(project_path, initial, precision):
         if not receipt:
             raise FileNotFoundError(f"{name}: published Native Package required")
         path=Path(receipt["path"]).resolve()
-        if not path.is_relative_to(owner.root.resolve()):
-            raise ValueError(f"{name}: Package escapes its Candidate")
+        if path.parent != (project.root/"exports").resolve():
+            raise ValueError(f"{name}: Package outside the Project exports")
         package=verify_package(path)
         if asdict(package.identity)!=receipt["identity"]:
             raise ValueError(f"{name}: Package identity mismatch")
-        if not any(row["manifest_sha256"]==package.identity.manifest_sha256
+        if not any(isinstance(row,dict) and row.get("path")==str(path.relative_to(project.root))
+                   and row.get("revision")==package.identity.revision and row.get("scene_id")==package.identity.scene_id
                    for row in project.info.get("execution_packages",[])):
             raise ValueError(f"{name}: Package missing from existing Scene catalogue")
         if not {"mujoco","isaac"}<=package.scene["engines"].keys():
@@ -189,7 +195,8 @@ def verify_workflow(project_path, initial, precision):
         metrics=read(owner.root/"metrics.json")
         frozen=read(path/"provenance.json")["input_signature"]
         current=project.signature(owner.scene)
-        if (metrics["input_signature"]!=frozen or current["scene_sha256"]!=frozen["scene_sha256"]
+        if (metrics["input_signature"]!=frozen or current["target_sha256"]!=frozen["target_sha256"]
+                or current["observations_sha256"]!=frozen["observations_sha256"]
                 or any(current["files"].get(k)!=v for k,v in frozen["files"].items())):
             raise ValueError(f"{name}: metrics do not describe the retained Scene or used files changed")
         measured=[r for r in metrics["images"] if r.get("q_measured") and r["camera_type"] in {"side","wrist"}]
@@ -241,6 +248,12 @@ def offline_command(command, output, env):
     launchers = {(Path(directory) / "codex").resolve() for directory in path.split(os.pathsep)
                  if (Path(directory) / "codex").is_file()}
     prefix = [sandbox, "--die-with-parent", "--unshare-net", "--bind", "/", "/", "--dev", "/dev"]
+    # Local archives must neither supply fixtures nor collect test output.
+    if DOCS.is_dir() and not DOCS.is_symlink():
+        prefix.extend(["--tmpfs", str(DOCS), "--remount-ro", str(DOCS)])
+    else:
+        # A minimal checkout may omit documentation. Never create the mount point on the host.
+        prefix.extend(["--ro-bind", str(ROOT), str(ROOT)])
     for launcher in sorted(launchers):
         prefix.extend(["--ro-bind", str(stub), str(launcher)])
     env.update(PATH=str(stub.parent) + os.pathsep + path, CODEX_HOME=str(output / "codex-home"),
@@ -254,6 +267,7 @@ def main():
     parser.add_argument("feature", nargs="?", choices=[*sorted({feature for _, feature in CHECKS}),"agent-workflow"])
     parser.add_argument("--test", action="append", type=focused_node, help="focused pytest file or node (repeatable)")
     parser.add_argument("--full", action="store_true", help="run the offline full regression; explicit user request required")
+    parser.add_argument("--collect-only", action="store_true", help="collect the selected tests offline")
     parser.add_argument("--dry-run", action="store_true", help="show pytest targets without collection or execution")
     parser.add_argument("--level", choices=["quick", "runtime","full"], default="quick")
     parser.add_argument("--project",type=Path)
@@ -294,11 +308,11 @@ def main():
         return 0
     missing = ["pytest"] if find_spec("pytest") is None else []
     if args.feature in {"ui-integration", "agent-reconstruction"} and any("test_reconstruction_ui" in node for node in nodes):
-        if not (ROOT / "workbench_runs/runtime/qt/bin/python3.11").is_file():
+        if not Path(os.environ.get("QT_PYTHON", ROOT / "workbench_runs/runtime/qt/bin/python3.11")).is_file():
             missing.append("existing Workbench Qt interpreter")
     uses_native = args.level == "runtime" and args.feature != "capture"
     uses_usd = uses_native or (args.level == "quick" and args.feature in {"model-library", "precision-alignment"})
-    if uses_native and args.feature != "ui-integration" and find_spec("mujoco") is None:
+    if uses_native and find_spec("mujoco") is None:
         missing.append("existing MuJoCo")
     usd_path = os.environ.get("REAL2SIM_USD_PYTHONPATH")
     if uses_usd and find_spec("pxr") is None and not (usd_path and (Path(usd_path) / "pxr").is_dir()):
@@ -307,6 +321,10 @@ def main():
         print("NEEDS_DATA — missing prerequisite: " + ", ".join(missing))
         return 2
 
+    # tempfile probes its search path before pytest enters the namespace.
+    for key in ("TMPDIR", "TEMP", "TMP"):
+        if os.environ.get(key) and Path(os.environ[key]).resolve().is_relative_to(DOCS.resolve()):
+            del os.environ[key]
     output = Path(tempfile.mkdtemp(prefix="verify-real2sim-"))
     paths = [str(ROOT / package / "src") for package in
              ("scene_contract", "real2sim_builder", "robot_learning_workbench")]
@@ -332,6 +350,8 @@ def main():
     command = [sys.executable, "-B", "-m", "pytest", "-p", "no:cacheprovider", "-q", "--tb=short",
                "-o", "addopts=", "-o", "junit_family=xunit1", f"--basetemp={output / 'fixture'}",
                f"--junitxml={xml}", *nodes]
+    if args.collect_only:
+        command.append("--collect-only")
     try:
         command = offline_command(command, output, env)
         with log.open("w") as stream:
@@ -339,6 +359,9 @@ def main():
     except FileNotFoundError as error:
         print(f"NOT_RUN — {error}")
         return 3
+    if args.collect_only:
+        print("Collection failed" if outcome.returncode else "Collection passed")
+        return outcome.returncode
     status, reason = verdict(outcome.returncode, xml)
     print(f"{status} — {reason}")
     return {"PASS": 0, "FAIL": 1, "NOT_RUN": 3}[status]

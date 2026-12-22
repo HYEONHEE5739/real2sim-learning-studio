@@ -1,7 +1,6 @@
 {
   "dataset": {
     "repo_id": "workbench/native",
-    "root": "datasets/train",
     "video_backend": "pyav",
     "use_imagenet_stats": false
   },
@@ -19,7 +18,6 @@
     "n_decoder_layers": 1,
     "n_vae_encoder_layers": 1
   },
-  "output_dir": "workbench_runs/train-act",
   "steps": 2,
   "batch_size": 1,
   "num_workers": 0,

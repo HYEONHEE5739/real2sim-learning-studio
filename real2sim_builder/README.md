@@ -4,7 +4,7 @@
 
 | 작업 | 확인할 문서 |
 | --- | --- |
-| 새 Candidate 제작, 중단과 재개, 내보내기 | [자동 제작](AUTO_SCENE_FITTING.md) |
+| 새 Candidate 제작, 중단과 재개, 내보내기 | [자동 제작](../docs/builder-scene-guide.md) |
 | 수동 Blender 작업과 공용 자산 | [자산 작성](SCENE_AUTHORING.md) |
 | 좌표·물리·검증 기준 | [제작 규칙](SCENE_RULES.md) |
 | 내부 Codex 입력과 제출물 | [작업공간](agent/WORKSPACE.md) |

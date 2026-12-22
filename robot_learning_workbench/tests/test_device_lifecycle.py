@@ -1,20 +1,18 @@
 """Device lifecycle contracts and regressions."""
 
 import copy
-import hashlib
 import math
 import pytest
 import time
 import yaml
 
-from dataclasses import dataclass
 from pathlib import Path
 from robot_learning_workbench.robot import devices as d, registration
 from robot_learning_workbench.robot.calibration import (
     JOINTS,
 )
 from robot_learning_workbench.robot.devices import DeviceError
-from test_calibration_contract import bound
+from authoring_fixture import bound, robot_lifecycle_make
 from types import SimpleNamespace, SimpleNamespace as NS
 
 
@@ -126,8 +124,8 @@ def test_direct_sight_first_save_and_resave_require_calibration_before_use(tmp_p
 def test_direct_sight_switch_restores_camera_inputs_without_replacing_robot_files(tmp_path):
     from real2sim_builder.files import read, write
     from robot_learning_workbench.recipe import prepare_recipe, read_recipe
-    from test_calibration_contract import OLD
-    from test_runner_protocol import session_recipe
+    from authoring_fixture import OLD
+    from authoring_fixture import session_recipe
 
     _, _, data = session_recipe(tmp_path)
     inputs = data['inputs']
@@ -193,7 +191,7 @@ def test_read_only_connect_failure_preserves_torque(tmp_path):
 
 def test_observer_factory_checks_calibration_before_sdk_construction(tmp_path,monkeypatch):
     from robot_learning_workbench.robot.configuration import create_observer
-    from test_calibration_contract import bound
+    from authoring_fixture import bound, robot_lifecycle_make
     saved,_=bound('follower');p=tmp_path/'wrong.json';p.write_text('{}')
     with pytest.raises(ValueError,match='calibration'):
         create_observer({'role':'follower','calibration_path':str(p),'sdk':{'port':saved['identity']['port'],'id':saved['identity']['id'],'use_degrees':True}},saved)
@@ -321,76 +319,6 @@ def test_calibration_sessions_reserve_distinct_execution_paths(tmp_path):
 
 
 # Robot lifecycle
-
-@dataclass
-class Cal:
-    id:int
-    drive_mode:int
-    homing_offset:int
-    range_min:int
-    range_max:int
-
-class Bus:
-    def __init__(self,profile,trace):
-        self.trace=trace;self.port=profile['identity']['port'];self.is_connected=False;self.is_calibrated=True;self.apply_drive_mode=True
-        self.motors={n:NS(id=e['motor']['calibration']['id'],model='sts3215',norm_mode=NS(name=e['motor']['mode'])) for n,e in profile['joints'].items()}
-        self.calibration={n:Cal(**e['motor']['calibration']) for n,e in profile['joints'].items()}
-        self.specs={n:e['motor'] for n,e in profile['joints'].items()};self.model_resolution_table={'sts3215':4096}
-        self.present={n:round(e['anchor_raw']) for n,e in profile['joints'].items()};self.goal=dict(self.present)
-        self.port_handler=NS(closePort=self.close_port);self.torque=1;self.fault=None
-    def close_port(self):self.trace.append('port_close');self.is_connected=False
-    def connect(self):self.trace.append('connect');self.is_connected=True
-    def disconnect(self,disable_torque=True):
-        self.trace.append(('disconnect',disable_torque))
-        if disable_torque:self.disable_torque()
-        self.close_port()
-    def disable_torque(self,*args):
-        self.trace.append('disable')
-        if self.fault=='disable':raise TimeoutError('torque response lost')
-        self.torque=0
-    def sync_read(self,name,**kw):
-        self.trace.append('read_'+name)
-        if name=='Present_Position':return dict(self.present)
-        if name=='Goal_Position':return dict(self.goal) if self.fault!='readback' else dict.fromkeys(JOINTS,-1)
-        return dict.fromkeys(JOINTS,0)
-    def sync_write(self,name,packet,**kw):
-        self.trace.append('write_'+name)
-        assert kw.get('normalize') is False and kw.get('num_retry', 0) == 0
-        assert all(type(value) is int for value in packet.values())
-        if self.fault == 'send' and name == 'Goal_Position':
-            self.fault = None
-            raise TimeoutError('sent but response lost')
-        self.goal=dict(packet)
-    def _normalize(self,raw):pytest.fail('SDK normalization reached during RAW observation')
-    def _unnormalize(self,native):pytest.fail('SDK normalization reached during RAW goal encoding')
-
-class SDK:
-    def __init__(self,profile,trace):
-        self.id=profile['identity']['id'];self.bus=Bus(profile,trace);self.trace=trace;self.action_features={n+'.pos':float for n in JOINTS}
-    @property
-    def is_calibrated(self):return self.bus.is_calibrated
-    def configure(self):
-        self.trace.append('configure');self.bus.disable_torque()
-        try:
-            if self.bus.fault=='configure':raise OSError('configure failed after register writes')
-        finally:self.bus.torque=1;self.trace.append('enable')
-    def send_action(self,packet):
-        pytest.fail('SDK send_action would renormalize the verified integer packet')
-
-def robot_lifecycle_make(tmp_path,role='follower',*,port=None,profile=None):
-    saved = profile if profile is not None else bound(role)[1].profile
-    trace = []
-    path=tmp_path/(saved['identity']['id'] if role=='leader' else role+'.json');path.write_text('{}')
-    # Distinct, controlled file identity; profile fit evidence remains untouched.
-    profile=copy.deepcopy(saved);identity=copy.deepcopy(profile['identity']);identity['calibration_sha256']=hashlib.sha256(path.read_bytes()).hexdigest()
-    identity['port']=str(port or tmp_path/('memory-'+role));profile['identity']=identity
-    for e in profile['joints'].values():
-        e['motor']['calibration_hash']=identity['calibration_sha256']
-        for ref in e['references']:ref['calibration_hash']=identity['calibration_sha256']
-    sdk=SDK(profile,trace)
-    cls=d.Follower if role=='follower' else d.Leader
-    obj=cls(sdk,profile=profile,calibration_path=path,identity=identity,model_hash=profile['urdf_sha256'])
-    return obj,sdk,trace
 
 def test_connect_read_activate_hold_stop_and_duplicate_close(tmp_path):
     f,sdk,t=robot_lifecycle_make(tmp_path);f.connect()
@@ -670,75 +598,13 @@ def test_official_calibration_requires_onsite_confirmation_and_preserves_existin
     cal.write_text('{}')
     with pytest.raises(ValueError,match='existing'):validate_spec(spec,config,True)
 
-def test_sdk_calibration_calls_official_procedure_only_after_gate_and_never_configures(monkeypatch,tmp_path):
-    from robot_learning_workbench.robot.sdk_calibration import calibrate
-    calls=[]
-    class Bus:
-        is_connected=False
-        def connect(self):calls.append('connect');self.is_connected=True
-        def disconnect(self,disable_torque):assert disable_torque is False;calls.append('close');self.is_connected=False
-    class SDK:
-        bus=Bus()
-        def calibrate(self):
-            calls.append('calibrate');assert input('Move manually then continue')==''
-        def configure(self):raise AssertionError('No automatic configure/torque')
-    calibrate(SDK(),lambda text:'',lambda:True)
-    assert calls==['connect','calibrate','close']
-    calls.clear()
-    with pytest.raises(InterruptedError):calibrate(SDK(),lambda text:(_ for _ in()).throw(InterruptedError('cancel')),lambda:True)
-    assert calls==['connect','calibrate','close']
-
-def test_official_range_loop_is_driven_by_r03_enter_and_can_cancel():
-    from robot_learning_workbench.robot.sdk_calibration import calibrate
-    from lerobot.motors.motors_bus import MotorsBus
-    calls=[]
-    class Bus:
-        motors={'joint':None};count=0;is_connected=False
-        def connect(self):calls.append('open');self.is_connected=True
-        def disconnect(self,disable_torque):assert disable_torque is False;calls.append('close');self.is_connected=False
-        def sync_read(self,*args,**kwargs):self.count+=1;return {'joint':self.count}
-        def record_ranges_of_motion(self):return MotorsBus.record_ranges_of_motion(self,display_values=False)
-    class SDK:
-        bus=Bus()
-        def calibrate(self):self.result=self.bus.record_ranges_of_motion()
-    device=SDK();polls=[]
-    def enter():polls.append(1);return len(polls)>2
-    calibrate(device,lambda text:'',enter)
-    assert len(polls)==3 and device.result==({'joint':1},{'joint':4})and calls==['open','close']
-    calls.clear()
-    with pytest.raises(InterruptedError):calibrate(SDK(),lambda text:'',lambda:(_ for _ in()).throw(InterruptedError('cancel')))
-    assert calls==['open','close']
-
-@pytest.mark.parametrize('partially_open',[False,True])
-def test_sdk_connection_error_survives_port_cleanup(partially_open):
+def test_sdk_calibration_requires_registered_configuration(tmp_path):
     from types import SimpleNamespace
-    from robot_learning_workbench.robot.sdk_calibration import calibrate
-
-    failure = ConnectionError('primary SDK handshake failure')
-    closed = []
-
-    class Bus:
-        is_connected = False
-
-        def connect(self):
-            self.is_connected = partially_open
-            raise failure
-
-        def disconnect(self, *, disable_torque):
-            assert disable_torque is False
-            raise RuntimeError('secondary disconnect failure')
-
-        def close_port(self):
-            self.is_connected = False
-            closed.append(True)
-
-    bus = Bus()
-    bus.port_handler = SimpleNamespace(closePort=bus.close_port)
-    with pytest.raises(ConnectionError) as error:
-        calibrate(SimpleNamespace(bus=bus), lambda _: '', lambda: True)
-    assert error.value is failure
-    assert not bus.is_connected
-    assert closed == ([True] if partially_open else [])
+    from robot_learning_workbench.robot.sdk_calibration import validate
+    plan = SimpleNamespace(resolved_inputs={'device_profile':dict(path=str(tmp_path/'device.json'))},
+                           input_documents={'device_profile': {}})
+    with pytest.raises(ValueError, match='Precision'):
+        validate(plan)
 
 
 # Shared application boundaries

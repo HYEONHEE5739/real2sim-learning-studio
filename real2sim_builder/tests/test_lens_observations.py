@@ -25,11 +25,11 @@ def test_distorted_rays_roundtrip_with_rotated_optical_frame(count,quarter):
 
 
 def test_native_rgb_mask_depth_share_distorted_pixel_grid(tmp_path):
-    from test_builder_export import legacy_scene
+    from scene_fixture import table_scene
     from real2sim_builder.rendering import Renderer
     from real2sim_builder.cameras import distort_render
     from real2sim_builder.project import Project
-    p=Project.create(tmp_path,'lens');scene=legacy_scene();original=copy.deepcopy(scene)
+    p=Project.create(tmp_path,'lens');scene=table_scene();original=copy.deepcopy(scene)
     with Renderer(scene,p.root,p.root/'scratch/lens')as renderer:
         rgb=renderer.rgb('side');mask=renderer.mask('side','block');depth=renderer.depth('side')
         distorted=copy.deepcopy(scene);cam=distorted['cameras'][0]

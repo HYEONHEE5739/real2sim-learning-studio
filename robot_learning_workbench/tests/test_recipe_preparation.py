@@ -1,6 +1,5 @@
 """Recipe schema, input resolution and preparation."""
 
-import hashlib
 import json
 import pytest
 import yaml
@@ -13,13 +12,14 @@ from robot_learning_workbench import recipe, recipe as r
 from robot_learning_workbench.data import native
 from robot_learning_workbench.data.native import load_catalog, NativeRun
 from robot_learning_workbench.data.revisions import save_revision
-from robot_learning_workbench.recipe import prepare_recipe, read_recipe, verify_prepared_inputs
+from robot_learning_workbench.recipe import prepare_recipe, read_recipe
 from robot_learning_workbench.robot.calibration import JOINTS
 from robot_learning_workbench.tasks.registry import load_registry
-from scene_contract.package import load_scene
-from test_curation_lineage import ancestor, dataset as revision_inputs_dataset
-from test_native_dataset import episode, execution
-from test_placement_geometry import scene as v8_scene
+from checkpoint_fixture import ancestor, dataset as revision_inputs_dataset, episode, execution
+from authoring_fixture import (
+    annotated_episode, annotation_doc, dataset, inputs, recipe_preparation_registry,
+    save, scene, session_recipe, source_doc, source_yaml, targeted_scene,
+)
 
 
 # Capture session protocol
@@ -39,66 +39,26 @@ def test_hub_download_requires_a_resolved_revision_at_prepare(tmp_path, revision
         with pytest.raises(ValueError, match='SHA'):
             prepare_recipe(doc)
 
-def session_recipe(tmp_path):
-    from test_calibration_contract import CURRENT, fake_device_inputs
-    project = Project.create(tmp_path/'projects', 'Session project')
-    cameras = tmp_path/'cameras.json'
-    cameras.write_text(json.dumps({'cameras': {
-        name: dict(index_or_path='memory:'+name, width=640, height=480, fps=30)
-        for name in ('side', 'wrist')}}))
-    inputs = dict(project=str(project.root), camera_config=str(cameras), robot_model=str(CURRENT))
-    for role, prefix in (('follower', ''), ('leader', 'leader_')):
-        inputs[prefix+'device_profile'], inputs[prefix+'calibration_profile'] = fake_device_inputs(tmp_path, role)
-    data = dict(schema_version=1, stage='capture_session', inputs=inputs,
-                execution={'device_source':'memory'}, output={'directory':str(tmp_path/'session-output')})
-    path=tmp_path/'session.yaml';path.write_text(yaml.safe_dump(data));return path,project,data
-
-def test_session_prepared_identity_pins_project_identity_but_allows_new_evidence(tmp_path):
-    p,project,_=session_recipe(tmp_path);plan=prepare_recipe(read_recipe(p));verify_prepared_inputs(plan)
-    project.update(task='new immutable capture registered');verify_prepared_inputs(plan)
-    info=project.root/'project.yaml';info.write_text(info.read_text().replace('Session project','Different Project'))
-    with pytest.raises(Exception,match='changed'):verify_prepared_inputs(plan)
+def test_new_session_ignores_unrelated_project_edits(tmp_path):
+    path, project, _ = session_recipe(tmp_path)
+    original = prepare_recipe(read_recipe(path))
+    project.update(task='new immutable capture registered')
+    current = prepare_recipe(read_recipe(path))
+    assert current.resolved_inputs['project'] == original.resolved_inputs['project']
+    assert 'identity' not in current.resolved_inputs['project']
 
 
 # Datagen settings
 
-def annotated_episode():
-    import torch
-    demo = episode(16)
-    demo.data['obs']['datagen_info'] = {'subtask_term_signals':{'grasp':(torch.arange(16)>=3).int()}}
-    return demo
-
-
-def inputs(tmp_path,scene,engine,declared):
-    settings={'initial_joint_rad':[0.]*6,'active_object_ids':['cube_red'],
-              'object_physics':{'cube_red':{'mass_kg':.05,'material':{'static_friction':1.,'dynamic_friction':1.,'restitution':0.}}}}
-    if engine=='isaac':settings['isaac']={'physics_timestep_s':1/300,'decimation':10}
-    execution={'stage':'annotation','engine':engine,'scene_identity':asdict(scene.identity),
-               'model_config':settings,'active_objects':['cube_red'],'partition':'unpartitioned',
-               'recording':dict(joint_order=list(JOINTS),units='m_rad_s',pose_frame='robot_base',observation_phase='pre_step',task_phase='post_step',fps=30,resolution=[640,480])}
-    with NativeRun(tmp_path/'annotation',execution) as owner:
-        segment = owner.segment('one')
-        segment.write_episode(annotated_episode(), episode_id='demo')
-        segment.commit()
-    values={'scene':'scene/scene.json','dataset':str(owner.root)}
-    if declared is not None:
-        override=deepcopy(settings);declared(override)
-        path=tmp_path/'engine.json';path.write_text(json.dumps(override));values['engine_config']=str(path)
-    doc=datagen_settings_source_doc(tmp_path,stage='datagen',engine='isaaclab'if engine=='isaac'else engine,inputs=values,
-        functions={'acceptance':{'function':'pick_place.v8_datagen','params':{'object':'cube_red','target':'cup'}}},
-        execution={'seed':1047,'num_episodes':1,'max_attempts':2})
-    plan=recipe.prepare_recipe(doc,scene=scene,tasks=registry())
-    return plan,load_catalog(owner.root)
-
 @pytest.mark.parametrize('engine',['mujoco','isaac'])
 @pytest.mark.parametrize('explicit',[False,True])
-def test_inherited_settings_work_without_override_and_accept_equivalent_explicit_settings(tmp_path,datagen_settings_scene,engine,explicit):
+def test_inherited_settings_work_without_override_and_accept_equivalent_explicit_settings(tmp_path,scene,engine,explicit):
     from robot_learning_workbench.data.recording import datagen_settings
     def equivalent(cfg):
         cfg['package_root']='/different/local/package/location'
         cfg['initial_joint_rad']=dict(zip(JOINTS,cfg['initial_joint_rad']))
         cfg['active_object_ids']+=['cube_blue','cube_green']
-    plan,catalog=inputs(tmp_path,datagen_settings_scene,engine,equivalent if explicit else None)
+    plan,catalog=inputs(tmp_path,scene,engine,equivalent if explicit else None)
     before=recipe._plain(catalog.execution);declared=recipe._plain(plan.input_documents)
     settings=recipe._plain(datagen_settings(plan,catalog))
     assert settings['object_physics']==before['model_config']['object_physics']
@@ -107,42 +67,42 @@ def test_inherited_settings_work_without_override_and_accept_equivalent_explicit
     assert not plan.output_path.exists()
 
 @pytest.mark.parametrize('engine',['mujoco','isaac'])
-def test_missing_recorded_settings_cannot_fall_back_to_a_new_config(tmp_path,datagen_settings_scene,engine):
+def test_missing_recorded_settings_cannot_fall_back_to_a_new_config(tmp_path,scene,engine):
     from robot_learning_workbench.data.recording import datagen_settings
-    plan,catalog=inputs(tmp_path,datagen_settings_scene,engine,lambda cfg:None)
+    plan,catalog=inputs(tmp_path,scene,engine,lambda cfg:None)
     changed=dict(catalog.execution);changed.pop('model_config')
     with pytest.raises(recipe.RecipeError,match='model_config'):
         datagen_settings(plan,replace(catalog,execution=changed))
 
 @pytest.mark.parametrize('engine',['mujoco','isaac'])
-def test_runtime_rechecks_a_conflicting_plan_even_when_input_binding_already_exists(tmp_path,datagen_settings_scene,engine):
+def test_runtime_rechecks_a_conflicting_plan_even_when_input_binding_already_exists(tmp_path,scene,engine):
     from robot_learning_workbench.data.recording import datagen_settings
-    plan,catalog=inputs(tmp_path,datagen_settings_scene,engine,lambda cfg:None)
+    plan,catalog=inputs(tmp_path,scene,engine,lambda cfg:None)
     documents=recipe._plain(plan.input_documents);documents['engine_config']['decimation'if engine=='mujoco'else'isaac']=(20 if engine=='mujoco'else{'physics_timestep_s':1/600,'decimation':20})
     if engine=='mujoco':documents['engine_config']['physics_timestep_s']=1/600
     with pytest.raises(recipe.RecipeError,match='decimation'):
         datagen_settings(replace(plan,input_documents=documents),catalog)
 
 @pytest.mark.parametrize('engine',['mujoco','isaac'])
-def test_equivalent_angle_representation_does_not_drop_an_extra_joint(tmp_path,datagen_settings_scene,engine):
+def test_equivalent_angle_representation_does_not_drop_an_extra_joint(tmp_path,scene,engine):
     from robot_learning_workbench.data.recording import datagen_settings
-    plan,catalog=inputs(tmp_path,datagen_settings_scene,engine,lambda cfg:cfg['initial_joint_rad'].append(0.))
+    plan,catalog=inputs(tmp_path,scene,engine,lambda cfg:cfg['initial_joint_rad'].append(0.))
     with pytest.raises(recipe.RecipeError,match='initial_joint_rad'):
         datagen_settings(plan,catalog)
 
 @pytest.mark.parametrize('engine',['mujoco','isaac'])
-def test_recorded_model_must_contain_each_selected_active_object(tmp_path,datagen_settings_scene,engine):
+def test_recorded_model_must_contain_each_selected_active_object(tmp_path,scene,engine):
     from robot_learning_workbench.data.recording import datagen_settings
-    plan,catalog=inputs(tmp_path,datagen_settings_scene,engine,None)
+    plan,catalog=inputs(tmp_path,scene,engine,None)
     changed=recipe._plain(catalog.execution)
     changed['model_config']['active_object_ids']=[]
     with pytest.raises(ValueError,match='[Aa]ctive'):
         datagen_settings(plan,replace(catalog,execution=changed))
 
 @pytest.mark.parametrize('engine',['isaac','mujoco'])
-def test_extra_dynamic_object_survives_annotation_to_generation(tmp_path,datagen_settings_scene,engine):
+def test_extra_dynamic_object_survives_annotation_to_generation(tmp_path,scene,engine):
     from robot_learning_workbench.data.recording import datagen_settings,replay_settings
-    plan,catalog=inputs(tmp_path,datagen_settings_scene,engine,None)
+    plan,catalog=inputs(tmp_path,scene,engine,None)
     execution=recipe._plain(catalog.execution)
     execution.update(stage='source',task_objects=['cube_red'],active_objects=['cube_red','cube_blue'])
     execution['model_config']['active_object_ids']=list(execution['active_objects'])
@@ -155,47 +115,32 @@ def test_extra_dynamic_object_survives_annotation_to_generation(tmp_path,datagen
     assert annotation.execution['task_objects']==['cube_red']
     assert generated['active_object_ids']==source.execution['active_objects']
 
-def test_registered_datagen_uses_annotation_physics_without_a_placement_override(tmp_path, datagen_settings_scene, monkeypatch):
+def test_registered_datagen_uses_annotation_physics_without_a_placement_override(tmp_path, scene, monkeypatch):
     from pathlib import Path
     from robot_learning_workbench import scene_preparation
     from robot_learning_workbench.data.recording import datagen_settings
 
-    _, catalog = inputs(tmp_path, datagen_settings_scene, 'mujoco', None)
+    _, catalog = inputs(tmp_path, scene, 'mujoco', None)
     project = tmp_path / 'selected-project'
     project.mkdir()
     (project / 'project.yaml').write_text('schema: real2sim.project/1\nid: selected\nname: Selected\n')
     profile = tmp_path / 'registered-physics.json'
     profile.write_text(json.dumps(catalog.execution['model_config']))
     monkeypatch.setattr(scene_preparation, 'registered_scene',
-                        lambda *_args, **_kwargs: (datagen_settings_scene, {
-                            'scene': str(datagen_settings_scene.root / 'scene.json'), 'engine_config': str(profile),
+                        lambda *_args, **_kwargs: (scene, {
+                            'scene': str(scene.root / 'scene.json'), 'engine_config': str(profile),
                         }))
-    doc = datagen_settings_source_doc(tmp_path, stage='datagen', engine='mujoco',
+    doc = source_doc(tmp_path, stage='datagen', engine='mujoco',
                      inputs={'scene': str(project), 'dataset': str(catalog.root)},
                      functions={'acceptance': {'function': 'pick_place.v8_datagen',
                                                'params': {'object': 'cube_red', 'target': 'cup'}}},
                      execution={'seed': 1047, 'num_episodes': 1, 'max_attempts': 2})
-    plan = recipe.prepare_recipe(doc, scene=datagen_settings_scene, tasks=registry())
+    plan = recipe.prepare_recipe(doc, scene=scene, tasks=recipe_preparation_registry())
     assert 'engine_config' not in plan.input_documents
     assert datagen_settings(plan, catalog).active_object_ids == ['cube_red']
 
 
 # Recipe
-
-def source_yaml():
-    return '''schema_version: 1
-stage: source
-engine: mujoco
-inputs: {scene: scene/scene.json, device_profile: leader.json}
-objects:
-  red:
-    placement: {function: placement.random_xy, params: {frame: workspace, support: top, rules: v8_preserved}}
-execution: {episodes: 2}
-output: {directory: outputs/source}
-'''
-
-def save(tmp_path,text):
-    p=tmp_path/'recipe.yaml';p.write_text(text);return p
 
 @pytest.mark.parametrize('stage,engine,inputs,execution,expected', [
     ('paired_session', None, {}, {}, ('engine', 'isaaclab or mujoco required')),
@@ -225,10 +170,10 @@ def test_stage_error_contract(tmp_path, stage, engine, inputs, execution, expect
     assert failure.value.code == 'RECIPE_INVALID'
     assert (issue.field, issue.reason) == expected
 
-def test_recipe_exact_bytes_order_and_no_task_import(tmp_path):
+def test_recipe_values_and_object_order_without_task_import(tmp_path):
     text=source_yaml().replace('  red:', '  blue:\n    placement: {function: placement.random_xy, params: {frame: workspace, support: top}}\n  red:')
     doc=r.read_recipe(save(tmp_path,text),expected_stage='source')
-    assert doc.raw==text.encode() and doc.base_dir==tmp_path
+    assert r._plain(doc.data)==yaml.safe_load(text) and doc.base_dir==tmp_path
     assert tuple(doc.spec.objects)==('blue','red')
     with pytest.raises(TypeError):doc.spec.execution['seed']=0
 
@@ -300,46 +245,6 @@ def test_recipe_symlink_has_same_parent_semantics_in_cli_api_and_worker(tmp_path
 
 # Recipe preparation
 
-@pytest.fixture
-def scene(tmp_path):
-    root=tmp_path/'scene';root.mkdir();v8_scene.__wrapped__(root)
-    data=json.loads((root/'scene.json').read_text());(root/'entry.xml').write_text('<mujoco/>')
-    data['engines']={'mujoco':{'asset_path':'entry.xml'},'isaac':{'asset_path':'entry.xml'}}
-    data['objects']['cup']={'role':'environment','frame_id':'world','task_geometry':{'dimensions_m':[.1,.1,.1],'wall_m':.002,'bottom_diameter_m':.08}}
-    (root/'scene.json').write_text(json.dumps(data))
-    entries=[{'path':p.name,'size_bytes':p.stat().st_size,'sha256':hashlib.sha256(p.read_bytes()).hexdigest()} for p in [root/'scene.json',root/'calibration.json',root/'entry.xml']]
-    (root/'manifest.json').write_text(json.dumps({'schema_version':1,'files':entries}));return load_scene(root/'scene.json')
-
-def source_doc(tmp_path,objects=None,**changes):
-    import yaml
-    data={'schema_version':1,'stage':'source','engine':'mujoco','inputs':{'scene':'scene/scene.json','device_profile':'leader.json'},
-        'objects':objects or {'cube_red':{'placement':{'function':'placement.random_xy','params':{'frame':'workspace','support':'marker_top','rules':'v8_preserved'}}}},
-        'execution':{'episodes':2},'output':{'directory':'new'}}
-    data.update(changes);(tmp_path/'leader.json').write_text('{"role":"leader"}')
-    p=tmp_path/'recipe.yaml';p.write_text(yaml.safe_dump(data,sort_keys=False));return r.read_recipe(p)
-
-
-def targeted_scene(tmp_path):
-    """Synthetic flat board with a bounded placement and no engine initialization."""
-    from test_placement_geometry import spec_box
-
-    root = scene.__wrapped__(tmp_path).root
-    path = root / 'scene.json'
-    data = json.loads(path.read_text())
-    data['objects']['cube_red']['collision'] = [spec_box(size=(.024, .024, .024))]
-    data['supports']['marker_top'].update(frame_id='workspace',
-        region_xy_m=[[-.15, -.15], [.15, -.15], [.15, .15], [-.15, .15]])
-    data['frames']['workspace']['T_parent_from_frame'] = data['frames']['world']['T_parent_from_frame']
-    path.write_text(json.dumps(data))
-    manifest = json.loads((root / 'manifest.json').read_text())
-    entry = next(row for row in manifest['files'] if row['path'] == path.name)
-    entry.update(size_bytes=path.stat().st_size, sha256=hashlib.sha256(path.read_bytes()).hexdigest())
-    (root / 'manifest.json').write_text(json.dumps(manifest))
-    return load_scene(path)
-
-
-def recipe_preparation_registry():return load_registry(('robot_learning_workbench.tasks.pick_place','robot_learning_workbench.tasks.placement'))
-
 @pytest.mark.parametrize('kind', ['non_native', 'wrong_stage', 'wrong_engine', 'source'])
 def test_resume_dataset_must_be_a_matching_native_run(tmp_path, scene, kind):
     previous = tmp_path / 'previous'
@@ -382,7 +287,6 @@ def test_recorded_source_in_registered_project_needs_no_leader(tmp_path, scene, 
     plan = prepare_recipe(doc, scene=scene, tasks=recipe_preparation_registry())
     assert {'scene_project_binding','scene','source_dataset'} <= plan.resolved_inputs.keys()
     assert not {'device_profile','source_device_configuration','engine_config'} & plan.resolved_inputs.keys()
-    verify_prepared_inputs(plan)
 
 
 def test_scene_object_order_params_and_input_identity_are_fixed(tmp_path,scene):
@@ -391,10 +295,10 @@ def test_scene_object_order_params_and_input_identity_are_fixed(tmp_path,scene):
     assert plan.object_order==('cube_blue','cube_red') and plan.scene_identity==asdict(scene.identity)
     assert plan.function_bindings['objects.cube_red.placement'].params.object=='cube_red'
     assert plan.output_path==tmp_path/'new' and plan.engine=='mujoco'
-    r.verify_prepared_inputs(plan)
-    (tmp_path/'leader.json').write_text('{"changed":true}')
-    with pytest.raises(r.RecipeError) as error:r.verify_prepared_inputs(plan)
-    assert error.value.code=='INPUT_CHANGED'
+    (tmp_path/'leader.json').write_text('{"role":"leader","description":"new"}')
+    assert 'description' not in plan.input_documents['device_profile']
+    current = r.prepare_recipe(doc,scene=scene,tasks=recipe_preparation_registry())
+    assert current.input_documents['device_profile']['description']=='new'
 
 def test_fixed_request_values_are_separate_from_registered_params(tmp_path,scene):
     obj={'cube_red':{'placement':{'function':'placement.fixed_xy','params':{'frame':'workspace','support':'marker_top','xy_m':[.02,-.24]}}}}
@@ -402,20 +306,6 @@ def test_fixed_request_values_are_separate_from_registered_params(tmp_path,scene
     binding=plan.function_bindings['objects.cube_red.placement']
     assert binding.request_fields['xy_m']==(.02,-.24)
     assert not hasattr(binding.params,'xy_m')
-
-def dataset(tmp_path,scene):
-    with NativeRun(tmp_path/'data',{'stage':'source','scene_identity':asdict(scene.identity),'active_objects':['cube_red']}):pass
-
-def annotation_doc(tmp_path):
-    p=tmp_path/'annotation.yaml';p.write_text('''schema_version: 1
-stage: annotation
-engine: mujoco
-inputs: {dataset: data, scene: scene/scene.json}
-functions:
-  acceptance: {function: pick_place.annotation, params: {object: cube_red, target: cup}}
-execution: {mode: auto}
-output: {directory: annotation}
-''');return r.read_recipe(p)
 
 def test_acceptance_only_binds_one_grasp_tracker_without_running_it(tmp_path,scene):
     dataset(tmp_path,scene);plan=r.prepare_recipe(annotation_doc(tmp_path),scene=scene,tasks=recipe_preparation_registry(),inputs={})
@@ -483,7 +373,7 @@ def test_datagen_fixed_contract_is_provenance_not_fake_runtime_identity(tmp_path
 def test_targeted_datagen_requires_matching_object_frame_and_explicit_provenance(tmp_path):
     package = targeted_scene(tmp_path)
     inputs(tmp_path, package, 'mujoco', None)
-    feedback = dict(evaluations=[dict(dataset_id='evaluation', metadata_sha256='a'*64)],
+    feedback = dict(evaluations=[dict(dataset_id='evaluation')],
                     partial=False, label_version=1, object_id='cube_red', frame='workspace', cell=[0, 1])
     def draft(**changes):
         return source_doc(tmp_path, stage='datagen',
@@ -510,19 +400,18 @@ def test_targeted_datagen_requires_matching_object_frame_and_explicit_provenance
         with pytest.raises(recipe.RecipeError, match='target_feedback'):
             prepare_recipe(draft(regions=bad), scene=package, tasks=recipe_preparation_registry())
 
-def test_changed_scene_and_task_code_conflicts(tmp_path,scene):
-    doc=source_doc(tmp_path);plan=r.prepare_recipe(doc,scene=scene,tasks=recipe_preparation_registry(),inputs={})
-    (tmp_path/'scene/entry.xml').write_text('mutated asset')
-    with pytest.raises(r.RecipeError) as ex:r.verify_prepared_inputs(plan)
-    assert ex.value.code=='INPUT_CHANGED'
+def test_missing_scene_asset_is_reported_when_opening_the_scene(tmp_path, scene):
+    doc=source_doc(tmp_path)
+    (tmp_path/'scene/entry.xml').unlink()
+    with pytest.raises(ValueError, match='entry.xml'):
+        r.prepare_recipe(doc,tasks=recipe_preparation_registry())
 
 def test_annotation_supplied_scene_is_pinned_even_without_recipe_location(tmp_path,scene):
     dataset(tmp_path,scene);doc=annotation_doc(tmp_path)
-    text=doc.raw.decode().replace(', scene: scene/scene.json','');doc.path.write_text(text)
+    text=doc.path.read_text().replace(', scene: scene/scene.json','');doc.path.write_text(text)
     plan=r.prepare_recipe(r.read_recipe(doc.path),scene=scene,tasks=recipe_preparation_registry(),inputs={})
     assert plan.resolved_inputs['scene']['identity']==asdict(scene.identity)
-    (tmp_path/'scene/entry.xml').write_text('changed')
-    with pytest.raises(r.RecipeError):r.verify_prepared_inputs(plan)
+    assert plan.scene.root == scene.root
 
 def test_new_task_module_needs_no_core_change_and_changed_code_is_blocked(tmp_path,scene,monkeypatch):
     monkeypatch.syspath_prepend(str(tmp_path));path=tmp_path/'extra_recipe_task.py'
@@ -544,10 +433,12 @@ FUNCTIONS={"extra.metrics":FunctionSpec(kind="metrics",stages={"source"},engines
     import extra_recipe_task
     assert extra_recipe_task.called==0 and plan.function_bindings['metrics'].params.threshold==.2
     path.write_text(path.read_text()+'\n# changed code identity\n')
-    with pytest.raises(r.RecipeError):r.verify_prepared_inputs(plan)
+    from robot_learning_workbench.tasks.registry import TaskError
+    with pytest.raises(TaskError, match='changed'):
+        load_registry(('extra_recipe_task',))
 
 def test_unregistered_policy_is_rejected_by_official_training_before_output(tmp_path):
-    from test_learning_training import config
+    from checkpoint_fixture import config
     from robot_learning_workbench.learning.train import training_command
     cfg=config(tmp_path/'model');cfg['policy']['type']='unknown_fixture_policy'
     (tmp_path/'train.json').write_text(json.dumps(cfg))
@@ -569,21 +460,19 @@ def test_training_prepare_uses_only_active_model_input(tmp_path, mode, active):
         (tmp_path/'model').mkdir()
         (tmp_path/'model/config.json').write_text('{"type":"act"}')
     spec = dict(schema_version=1, stage='train', execution={'mode':mode}, inputs=fields,
-                input_identities={key:{'sha256':'f'*64} for key in ('policy','checkpoint') if key != active},
                 output={'directory':'new'})
     path = tmp_path/'train.yaml'
     path.write_text(yaml.safe_dump(spec))
     plan = prepare_recipe(read_recipe(path))
     assert set(plan.resolved_inputs) & {'policy','checkpoint'} == ({active} if active else set())
-    verify_prepared_inputs(plan)
     assert yaml.safe_load(path.read_bytes()) == spec
-    if active:
-        (tmp_path/'model/config.json').write_text('{"type":"changed"}')
-        with pytest.raises(recipe.RecipeError):
-            verify_prepared_inputs(plan)
+    if active == 'policy':
+        (tmp_path/'model/config.json').write_text('not json')
+        with pytest.raises(ValueError):
+            prepare_recipe(read_recipe(path))
 
 
-def test_official_train_config_cannot_override_saved_output(tmp_path):
+def test_training_uses_recipe_output_even_if_training_json_differs(tmp_path):
     data=tmp_path/'official/meta';data.mkdir(parents=True);(data/'info.json').write_text('{}')
     (tmp_path/'train.json').write_text(json.dumps({'policy':{'type':'act'},'output_dir':str(tmp_path/'other')}))
     path=tmp_path/'train.yaml';path.write_text('''schema_version: 1
@@ -592,8 +481,9 @@ inputs: {dataset: official, training_config: train.json}
 execution: {mode: scratch}
 output: {directory: model}
 ''')
-    with pytest.raises(r.RecipeError) as ex:r.prepare_recipe(r.read_recipe(path),scene=None,tasks=None,inputs={})
-    assert ex.value.code=='INPUT_CONFLICT'
+    plan = r.prepare_recipe(r.read_recipe(path))
+    assert plan.output_path == tmp_path/'model'
+    assert not plan.output_path.exists()
 
 def test_official_resume_requires_explicit_checkpoint_before_any_output_change(tmp_path):
     data=tmp_path/'official/meta';data.mkdir(parents=True);(data/'info.json').write_text('{}');(tmp_path/'train.json').write_text('{"policy":{"type":"act"},"resume":true}')
@@ -607,29 +497,15 @@ output: {directory: model}
     with pytest.raises(r.RecipeError) as ex:r.prepare_recipe(r.read_recipe(path),scene=None,tasks=None,inputs={})
     assert ex.value.code=='RESUME_INCOMPATIBLE'
 
-def test_official_snapshot_file_symlinks_are_hashed_without_copying(tmp_path):
-    model=tmp_path/'snapshot';model.mkdir();blob=tmp_path/'blob';blob.write_bytes(b'fixture weight bytes')
-    (model/'model.safetensors').symlink_to(blob)
-    artifact=r._artifact(model)
-    assert artifact['files']['model.safetensors']==hashlib.sha256(blob.read_bytes()).hexdigest()
-    blob.write_bytes(b'changed bytes');assert r._artifact(model)['identity']!=artifact['identity']
+def test_local_input_lookup_never_reads_video_or_weights(tmp_path, monkeypatch):
+    model = tmp_path/'model'
+    model.mkdir()
+    for name in ('model.safetensors', 'capture.mp4', 'execution.log'):
+        (model/name).write_text('unrelated local content')
+    monkeypatch.setattr(Path, 'read_bytes', lambda _: pytest.fail('payload opened during lookup'))
+    monkeypatch.setattr(Path, 'rglob', lambda *_: pytest.fail('tree scanned during lookup'))
+    assert r._artifact(model) == {'kind':'directory','path':str(model)}
 
-def test_execution_summary_is_local_and_only_the_root_name_is_reserved(tmp_path):
-    from robot_learning_workbench.recipe_inputs import _selection_identity
-
-    (tmp_path/'config.json').write_text('{}')
-    nested = tmp_path/'weights'/'execution.log'
-    nested.parent.mkdir()
-    nested.write_text('model payload')
-    initial = r._artifact(tmp_path)
-    selection = _selection_identity(tmp_path, None)
-    (tmp_path/'execution.log').write_text('private local status')
-    assert r._artifact(tmp_path) == initial
-    assert r._artifact(tmp_path, recursive=False)['files'].keys() == {'config.json'}
-    assert _selection_identity(tmp_path, None) == selection
-    assert _selection_identity(tmp_path, None, files=initial['files']) == selection
-    nested.write_text('modified payload')
-    assert _selection_identity(tmp_path, None) != selection
 
 def test_pinned_hub_catalog_uses_local_snapshot_without_network_or_scene(tmp_path):
     official=tmp_path/'snapshot/meta';official.mkdir(parents=True);(official/'info.json').write_text('{}');(tmp_path/'train.json').write_text('{"policy":{"type":"act"}}')
@@ -670,9 +546,8 @@ def test_preparation_does_not_read_installed_workflow_sources(tmp_path, scene, m
 
     monkeypatch.setattr(Path, 'read_bytes', guarded)
     plan = r.prepare_recipe(doc, scene=scene, tasks=tasks, inputs={})
-    r.verify_prepared_inputs(plan)
     assert 'code_files' not in plan.effective_settings
-    assert plan.code_identity == r.prepare_recipe(doc, scene=scene, tasks=tasks, inputs={}).code_identity
+    assert 'code_identity' not in plan.summary()
 
 
 @pytest.mark.parametrize('stage', ['convert', 'merge', 'train', 'offline_validation'])
@@ -703,14 +578,13 @@ def test_dataset_consumers_do_not_hash_implementation_files(tmp_path, stage):
     }))
     plan = r.prepare_recipe(r.read_recipe(path))
     assert 'code_files' not in plan.effective_settings
-    r.verify_prepared_inputs(plan)
 
 
 @pytest.mark.parametrize('stage',['annotation','datagen'])
 @pytest.mark.parametrize('role',['all','train','val'])
-def test_prepared_pipeline_consumes_only_selected_whole_episodes(tmp_path,datagen_settings_scene,stage,role):
+def test_prepared_pipeline_consumes_only_selected_whole_episodes(tmp_path,scene,stage,role):
     kind='source'if stage=='annotation'else'annotation';workspace=tmp_path/'space'
-    settings=execution(kind);settings.update(scene_identity=asdict(datagen_settings_scene.identity),single_task='Put red cube in cup 1.')
+    settings=execution(kind);settings.update(scene_identity=asdict(scene.identity),single_task='Put red cube in cup 1.')
     with native.NativeRun(workspace/kind/'demo',settings)as owner:
         segment=owner.segment('one')
         for i in range(3):
@@ -721,22 +595,21 @@ def test_prepared_pipeline_consumes_only_selected_whole_episodes(tmp_path,datage
     else:selected=save_revision(workspace,owner.root,'selected',splits={'train':['e0','e1'],'val':['e2']})[role]
     import yaml
     if stage=='annotation':
-        original_doc=revision_inputs_annotation_doc(tmp_path);data=yaml.safe_load(original_doc.path.read_text());data['inputs']['dataset']=str(selected.root)
+        original_doc=annotation_doc(tmp_path);data=yaml.safe_load(original_doc.path.read_text());data['inputs']['dataset']=str(selected.root)
         original_doc.path.write_text(yaml.safe_dump(data));doc=recipe.read_recipe(original_doc.path)
     else:
-        doc=datagen_settings_source_doc(tmp_path,stage=stage,inputs={'scene':'scene/scene.json','dataset':str(selected.root)},
+        doc=source_doc(tmp_path,stage=stage,inputs={'scene':'scene/scene.json','dataset':str(selected.root)},
             functions={'acceptance':{'function':'pick_place.v8_datagen','params':{'object':'cube_red','target':'cup'}}},
             execution={'seed':42,'num_episodes':20,'max_attempts':40})
-    plan=recipe.prepare_recipe(doc,scene=datagen_settings_scene,tasks=registry())
+    plan=recipe.prepare_recipe(doc,scene=scene,tasks=recipe_preparation_registry())
     path=plan.resolved_inputs['dataset']['path']
     assert path==str(selected.root)
     assert [e.episode_id for e in native.load_catalog(path).episodes]==({'all':['e0','e2'],'train':['e0','e1'],'val':['e2']}[role])
     assert plan.effective_settings['execution']['single_task']=='Put red cube in cup 1.'
-    recipe.verify_prepared_inputs(plan)
     trimmed=save_revision(workspace,selected.root,'trim',frame_ranges={selected.episodes[0].episode_id:(1,6)})[role]
     import yaml
     data=yaml.safe_load(doc.path.read_text());data['inputs']['dataset']=str(trimmed.root);doc.path.write_text(yaml.safe_dump(data))
-    with pytest.raises(recipe.RecipeError)as error:recipe.prepare_recipe(recipe.read_recipe(doc.path),scene=datagen_settings_scene,tasks=registry())
+    with pytest.raises(recipe.RecipeError)as error:recipe.prepare_recipe(recipe.read_recipe(doc.path),scene=scene,tasks=recipe_preparation_registry())
     assert error.value.code=='REPLAY_INITIAL_UNAVAILABLE'
 
 def test_curated_datagen_materializes_only_selected_episodes_and_frames(tmp_path):
@@ -744,7 +617,7 @@ def test_curated_datagen_materializes_only_selected_episodes_and_frames(tmp_path
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
     workspace=tmp_path/'space';original=revision_inputs_dataset(workspace/'datagen/demo','datagen')
     selected=save_revision(workspace,original.root,'train',exclude=['e1'],frame_ranges={'e0':(1,4)})['all']
-    output=materialize(selected,tmp_path/'official')
+    output=materialize(selected,tmp_path/'official',task='pick')
     final=LeRobotDataset('workbench/native',root=output,video_backend='pyav')
     assert final.num_episodes==2 and len(final)==9
     assert [e.episode_id for e in native.load_catalog(selected.root).episodes]==['e0','e2']
@@ -755,14 +628,14 @@ def test_curated_datagen_materializes_only_selected_episodes_and_frames(tmp_path
 TASK='Pick the red cube and place it in cup 1.'
 
 @pytest.mark.parametrize('stage',['annotation','datagen'])
-def test_preparation_inherits_source_task_without_another_recipe_field(tmp_path,datagen_settings_scene,stage):
-    with native.NativeRun(tmp_path/'data',{'stage':'source'if stage=='annotation'else'annotation','scene_identity':asdict(datagen_settings_scene.identity),'active_objects':['cube_red'],'single_task':TASK}) as owner:
+def test_preparation_inherits_source_task_without_another_recipe_field(tmp_path,scene,stage):
+    with native.NativeRun(tmp_path/'data',{'stage':'source'if stage=='annotation'else'annotation','scene_identity':asdict(scene.identity),'active_objects':['cube_red'],'single_task':TASK}) as owner:
         if stage == 'datagen':
             segment = owner.segment('one')
             segment.write_episode(annotated_episode(), episode_id='demo')
             segment.commit()
-    doc=revision_inputs_annotation_doc(tmp_path)if stage=='annotation'else datagen_settings_source_doc(tmp_path,stage=stage,inputs={'scene':'scene/scene.json','dataset':'data'},functions={'acceptance':{'function':'pick_place.v8_datagen','params':{'object':'cube_red','target':'cup'}}},execution={'seed':42,'num_episodes':20,'max_attempts':40})
-    plan=recipe.prepare_recipe(doc,scene=datagen_settings_scene,tasks=registry())
+    doc=annotation_doc(tmp_path)if stage=='annotation'else source_doc(tmp_path,stage=stage,inputs={'scene':'scene/scene.json','dataset':'data'},functions={'acceptance':{'function':'pick_place.v8_datagen','params':{'object':'cube_red','target':'cup'}}},execution={'seed':42,'num_episodes':20,'max_attempts':40})
+    plan=recipe.prepare_recipe(doc,scene=scene,tasks=recipe_preparation_registry())
     assert plan.effective_settings['execution']['single_task']==TASK
     assert 'single_task'not in doc.spec.execution
 
@@ -804,10 +677,6 @@ def test_stage_output_suggestions_never_create_or_move_data(tmp_path):
         with pytest.raises(ValueError):output_path(tmp_path,'source',name)
 
 # Names used by fixtures imported from the original sections.
-datagen_settings_scene = scene
-datagen_settings_source_doc = source_doc
-registry = recipe_preparation_registry
-revision_inputs_annotation_doc = annotation_doc
 
 
 @pytest.mark.parametrize('episodes', [1, 3, 0])
@@ -877,7 +746,7 @@ def test_normalized_source_aliases_are_lossless_and_isaac_check_is_lazy(tmp_path
     data['objects']['red']['placement']['params']['xy_m'] = [1, 2]
     raw = yaml.safe_dump(data)
     doc = read_recipe(save(tmp_path, raw))
-    assert doc.raw == raw.encode() and doc.spec.execution == {'num_episodes':2,'env_num':3}
+    assert doc.spec.execution == {'num_episodes':2,'env_num':3}
     assert 'xy_m' not in doc.spec.objects['red']['placement']['params']
     prepare_recipe(source_doc(tmp_path, {}), scene=scene, tasks=recipe_preparation_registry())
     data['engine'] = 'isaaclab'

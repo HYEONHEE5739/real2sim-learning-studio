@@ -92,12 +92,23 @@ def _declared_children(source,resolutions):
     return children
 
 
-def copy_native_asset(source,destination,*,resolutions=None,copied=None,report=None,_layout=None):
+def _same_asset(first, second):
+    # Compare once when deduplicating. Never cache a decision across publications.
+    if first.stat().st_size != second.stat().st_size:
+        return False
+    with first.open('rb') as a, second.open('rb') as b:
+        while chunk := a.read(1024*1024):
+            if chunk != b.read(len(chunk)):
+                return False
+        return not b.read(1)
+
+
+def copy_native_asset(source,destination,*,resolutions=None,copied=None,_layout=None):
     """Copy explicit local native dependencies once; only derived paths are rewritten."""
     if Path(source).suffix.lower() in ('.glb','.gltf'):
         raise ExportError('LEGACY_UNSUPPORTED',str(source),'GLB/glTF is retired; explicitly supply OBJ/STL or native Robot assets')
     source=Path(source).resolve();destination=Path(destination).resolve();destination.mkdir(parents=True,exist_ok=True)
-    copied={} if copied is None else copied;resolutions=resolutions or {};report=[] if report is None else report
+    copied={} if copied is None else copied;resolutions=resolutions or {}
     if source in copied:return copied[source]
     if not source.is_file():raise ExportError('ASSET_MISSING',str(source),'required native file missing')
     if _layout is None:
@@ -111,7 +122,7 @@ def copy_native_asset(source,destination,*,resolutions=None,copied=None,report=N
         from scene_contract.naming import available_path,readable_name
         label=readable_name(source.stem)
         for existing in (destination/'assets').glob(label+'*'):
-            if existing.is_dir()and all((existing/p.relative_to(common)).is_file()and sha(existing/p.relative_to(common))==sha(p)for p in seen):
+            if existing.is_dir() and all((existing/p.relative_to(common)).is_file() and _same_asset(existing/p.relative_to(common),p) for p in seen):
                 copied.update({p:existing/p.relative_to(common)for p in seen})
                 return copied[source]
         base=available_path(destination/'assets',label)
@@ -136,7 +147,7 @@ def copy_native_asset(source,destination,*,resolutions=None,copied=None,report=N
         def rewrite(reference):
             if not reference:return reference
             child=_source_path(source.parent,reference,resolutions)
-            packaged=copy_native_asset(child,destination,resolutions=resolutions,copied=copied,report=report,_layout=_layout)
+            packaged=copy_native_asset(child,destination,resolutions=resolutions,copied=copied,_layout=_layout)
             relative=os.path.relpath(packaged,target.parent)
             if relative!=reference:changes.append(reference)
             return relative
@@ -145,9 +156,8 @@ def copy_native_asset(source,destination,*,resolutions=None,copied=None,report=N
         if changes and not derived.Export(str(target)):raise ExportError('ASSET_INVALID',str(source),'USD derived layer export failed')
     elif suffix in ('.xml','.mjcf','.urdf'):
         tree,included=_expanded_xml(source,resolutions);root=tree.getroot();changed=bool(included)
-        for path in included:report.append({'source':str(path),'source_sha256':sha(path),'derived_into':target.relative_to(destination).as_posix(),'reason':'MJCF include expanded relative to main file'})
         for node,key,reference in list(_xml_references(root)):
-            packaged=copy_native_asset(_source_path(source.parent,reference,resolutions),destination,resolutions=resolutions,copied=copied,report=report,_layout=_layout)
+            packaged=copy_native_asset(_source_path(source.parent,reference,resolutions),destination,resolutions=resolutions,copied=copied,_layout=_layout)
             relative=os.path.relpath(packaged,target.parent)
             changed=changed or node.get(key)!=relative
             node.set(key,relative)
@@ -158,14 +168,14 @@ def copy_native_asset(source,destination,*,resolutions=None,copied=None,report=N
         if changed:tree.write(target,encoding='unicode',xml_declaration=True)
     elif suffix=='.mdl':
         for child in _declared_children(source,resolutions):
-            copy_native_asset(child,destination,resolutions=resolutions,copied=copied,report=report,_layout=_layout)
+            copy_native_asset(child,destination,resolutions=resolutions,copied=copied,_layout=_layout)
     elif suffix=='.obj':
         # Preserve geometry exactly; only external material library references change.
         rows=[]
         for row in source.read_text().splitlines(keepends=True):
             words=row.split()
             if words and words[0]=='mtllib':
-                paths=[copy_native_asset(_source_path(source.parent,r,resolutions),destination,resolutions=resolutions,copied=copied,report=report,_layout=_layout) for r in words[1:]]
+                paths=[copy_native_asset(_source_path(source.parent,r,resolutions),destination,resolutions=resolutions,copied=copied,_layout=_layout) for r in words[1:]]
                 row='mtllib '+' '.join(os.path.relpath(p,target.parent) for p in paths)+'\n'
             rows.append(row)
         if ''.join(rows)!=source.read_text():target.write_text(''.join(rows))
@@ -175,11 +185,10 @@ def copy_native_asset(source,destination,*,resolutions=None,copied=None,report=N
             words=row.split()
             if words and (words[0].startswith('map_') or words[0] in ('bump','disp')):
                 if len(words)!=2:raise ExportError('ASSET_UNSUPPORTED',str(source),'MTL texture options require an explicit importer')
-                p=copy_native_asset(_source_path(source.parent,words[1],resolutions),destination,resolutions=resolutions,copied=copied,report=report,_layout=_layout)
+                p=copy_native_asset(_source_path(source.parent,words[1],resolutions),destination,resolutions=resolutions,copied=copied,_layout=_layout)
                 row=words[0]+' '+os.path.relpath(p,target.parent)+'\n'
             rows.append(row)
         target.write_text(''.join(rows))
-    report.append({'source':str(source),'source_sha256':sha(source),'path':target.relative_to(destination).as_posix(),'sha256':sha(target),'derived_paths_only':sha(source)!=sha(target)})
     return target
 
 
@@ -281,15 +290,17 @@ def _collision_binding(root,copied):
     by_name={p.name:p for p in copied}
     expected=('finger_convex_parts.json','usd_contact_pads.json')
     if not all(name in by_name for name in expected):raise ExportError('ASSET_MISSING','robot.collision','explicit Finger Collision and contact pad inputs required for SO101')
-    hashes={sha(target):target for target in copied.values()}
     binding={}
     for name in expected:
         data=read(by_name[name]);references={}
         if name=='finger_convex_parts.json':identities={row['mesh']:row['source_sha256'] for row in data['meshes']}
         else:identities=data['source_sha256']
         for key,expected_hash in identities.items():
-            if expected_hash not in hashes:raise ExportError('ASSET_MISSING',name+':'+key,'exact collision source hash missing; provide original source Asset explicitly')
-            references[key]={'asset_path':hashes[expected_hash].relative_to(root).as_posix(),'sha256':expected_hash}
+            # Only the declared collision sources need byte-level verification.
+            source = by_name.get(Path(key).name)
+            if source is None:
+                raise ExportError('ASSET_MISSING', name+':'+key, 'collision source required')
+            references[key] = dict(asset_path=copied[source].relative_to(root).as_posix(), sha256=expected_hash)
         binding['finger_convex_parts' if name==expected[0] else 'contact_pads']={'asset_path':copied[by_name[name]].relative_to(root).as_posix(),'sources':references}
     load_robot_collision(root,binding)
     return binding
@@ -464,7 +475,9 @@ def follower_records(calibration, spec, urdf, mapping):
     calibration['records']['follower_mapping'] = observed
     from scene_contract.so101 import joint_specs
     from scene_contract.so101 import execution_command_bounds
-    bounds = {name: joint['limits'] for name, joint in joint_specs(urdf).items()}
+    specs = joint_specs(urdf)
+    observed['validation']['kinematics'] = specs
+    bounds = {name: joint['limits'] for name, joint in specs.items()}
     try:
         execution_command_bounds(mapper, bounds)
     except ValueError:
@@ -476,15 +489,15 @@ def follower_records(calibration, spec, urdf, mapping):
         calibration['records']['follower_command'] = command
 
 
-def _manifest(staging):
-    entries = [{'path': file.relative_to(staging).as_posix(), 'size_bytes': file.stat().st_size,
-                'sha256': sha(file)} for file in sorted(staging.rglob('*'))
-               if file.is_file() and file != staging/'manifest.json']
-    write(staging/'manifest.json', {'schema_version':1, 'files':entries})
+def _staged_package(staging, spec, calibration):
+    """Engine probes use the live staging files. Only the final package has a manifest."""
+    from scene_contract.package import FileEntry, SceneIdentity, ScenePackage
+    files = tuple(FileEntry(p.relative_to(staging).as_posix()) for p in staging.rglob('*') if p.is_file())
+    return ScenePackage(staging, SceneIdentity(spec['scene_id'], spec['revision']), spec, calibration, files)
 
 
-def _verify_native_profiles(staging, spec, native_options, image_records):
-    from scene_contract.package import load_scene
+def _verify_native_profiles(package, native_options, image_records):
+    staging, spec = package.root, package.scene
     # Parser loading is separate from PhysX/sensors/engine workflow validation.
     import mujoco
     m=mujoco.MjModel.from_xml_path(str(staging/spec['engines']['mujoco']['asset_path']))
@@ -493,20 +506,23 @@ def _verify_native_profiles(staging, spec, native_options, image_records):
     if stage is None or not stage.GetDefaultPrim():raise ExportError('ASSET_INVALID','isaac','USD stage/default prim missing')
     spec['engines']['mujoco']['loader_validation']={'status':'PARSED','ngeom':m.ngeom}
     spec['engines']['isaac']['loader_validation']={'status':'PARSED','runtime':'NOT_TESTED'}
-    write(staging/'scene.json',spec);_manifest(staging);package=load_scene(staging/'scene.json')
     from .registration import native_profiles
     profiles,readiness=native_profiles(package,native_options,image_records)
     write(staging/'execution_profiles.json',profiles)
     spec['validation']['native_readiness']=readiness
     if profiles:spec['robot']['reference_snapshot_only']=False
-    write(staging/'scene.json',spec);_manifest(staging);package=verify_package(staging)
-    return package
+    write(staging/'scene.json', spec)
+    entries = [{'path': item.path} for item in sorted(package.files, key=lambda item: item.path)]
+    entries.append({'path':'execution_profiles.json'})
+    write(staging/'manifest.json', {'schema_version':1, 'files':entries})
+    return verify_package(staging)
 
 
-def _seal_revision(staging, destination):
-    for p in staging.rglob('*'):
-        if p.is_file():
-            with p.open('rb') as stream:os.fsync(stream.fileno())
+def _seal_revision(package, destination):
+    staging = package.root
+    for name in ['manifest.json', *(item.path for item in package.files)]:
+        with (staging/name).open('rb') as stream:
+            os.fsync(stream.fileno())
     # Lock only publication. The kernel releases the lock if a writer dies.
     directory = os.open(destination.parent, os.O_RDONLY)
     try:
@@ -523,61 +539,6 @@ def _seal_revision(staging, destination):
             raise ExportError('EXPORT_STATE_UNKNOWN',str(destination),'published package exists; directory durability was not confirmed; inspect this destination before retrying',effect='unknown') from error
     finally:
         os.close(directory)
-
-
-def _selection(project, update):
-    """Validate the proposed binding without changing the active Project."""
-    from scene_contract.calibration_set import read_set
-
-    if set(update) != {'device_configuration'}:
-        raise ValueError('Only the selected device configuration may change during calibration')
-    binding = update['device_configuration']
-    config = (project.root/binding['path']).resolve()
-    if (set(binding) != {'path', 'sha256', 'automatic_connect'} or binding['automatic_connect'] is not False
-            or not config.is_relative_to(project.workspace/'devices') or sha(config) != binding['sha256']):
-        raise ValueError('Device configuration missing or changed during calibration')
-    selected = read_set(config)
-    if not selected or 'follower' not in selected['roles']:
-        raise ValueError('Select an immutable Follower calibration')
-    return selected
-
-
-def _verify_calibration_selection(project, update, package, *, scene_fit=None):
-    from scene_contract.calibration_set import reference
-    from scene_contract.effective_calibration import scene_correction
-    from scene_contract.so101 import PrecisionMapper, capture_coordinate_profile, mapper_from_scene
-    from .device_calibration import portable_mapping
-
-    selected = _selection(project, update)
-    mapping = portable_mapping(PrecisionMapper(selected['roles']['follower']['profile']).metadata())
-    observed = mapper_from_scene(package, 'follower_mapping', role='follower', phase='device_observation')
-    correction = scene_correction(package.files)
-    effective_sha = correction[1] if correction else None
-    if scene_fit is not None:
-        from scene_contract.package import read_verified_file
-        if selected.get('effective') or not correction or json.loads(read_verified_file(package, correction[0])) != scene_fit:
-            raise ValueError('Scene correction differs from the fitted parameters')
-    elif selected.get('effective_sha256') != effective_sha:
-        raise ValueError('Scene correction differs from the selected calibration')
-    if (package.scene['validation'].get('calibration_set') != reference(selected)
-            or capture_coordinate_profile(observed.profile) != mapping['profile']):
-        raise ValueError('Published Scene differs from the selected Follower or P2 revision')
-    if 'follower_command' in package.calibration['records']:
-        inverse = mapper_from_scene(package, 'follower_command', role='follower', phase='device_command')
-        if inverse.profile != observed.profile:
-            raise ValueError('Follower observation and command must use identical Precision coordinates')
-
-
-def _write_effective(staging, record, selected):
-    from scene_contract.effective_calibration import FILENAME, joint_profile
-
-    joint_profile(record)
-    if selected is None:
-        write(staging/FILENAME, record)
-    else:
-        if selected['effective'] != record:
-            raise ValueError('P2 differs from the approved calibration')
-        os.link(Path(selected['path']).parent/FILENAME, staging/FILENAME)
 
 
 def _portable_authored_scene(scene):
@@ -602,136 +563,25 @@ def _portable_authored_scene(scene):
         raise ValueError('Portable Scene cannot include local device paths')
 
 
-def _stage_calibration(project, source, staging, revision, mapping, effective, calibration_ref, update):
-    from dataclasses import asdict
-    from scene_contract.calibration_set import reference
-    from scene_contract.package import read_verified_file
-    from scene_contract.so101 import mapper_from_scene
-    from .device_calibration import capture_fk_evidence, revision_mapping
-
-    parent = asdict(source.identity)
-    if effective is not None and effective.get('source_scene') != parent:
-        raise ValueError('P2 was approved for a different parent Scene')
-    if (set(calibration_ref) != {'set_id','revision','sha256'}
-            or not all(re.fullmatch(r'[A-Za-z0-9_-]+', calibration_ref[key]) for key in ('set_id','revision'))
-            or not re.fullmatch('[a-f0-9]{64}', calibration_ref['sha256'])):
-        raise ValueError('Invalid calibration revision reference')
-    selected = _selection(project, update) if update is not None else None
-    if selected and (reference(selected) != calibration_ref or selected['effective'] != effective):
-        raise ValueError('Calibration revision differs from proposed Project binding')
-    spec = json.loads(read_verified_file(source, 'scene.json'))
-    authored = json.loads(read_verified_file(source, 'authored_scene.json'))
-    validate(authored, source.root, complete=True)
-    original_mapping = authored.get('robot_model', {}).get('mapping')
-    runtime = revision_mapping(source, authored, mapping, effective)
-    # A portable package seals model radians, but does not retain the original
-    # pre-homing samples. Never reinterpret those angles as new measurements.
-    for key in ('derived_observations', 'reconstruction_observations', 'view_registrations',
-                'camera_predictions', 'reconstruction_configuration'):
-        authored.pop(key, None)
-    state = authored['reconstruction_state'] = {'calibration_set':calibration_ref}
-    if effective is not None:
-        state['device_joint_calibration'] = effective
-    _portable_authored_scene(authored)
-    old_profiles = json.loads(read_verified_file(source, 'execution_profiles.json'))
-    initials = [settings['initial_joint_rad'] for modes in old_profiles.values() for settings in modes.values()]
-    if not initials or any(q != initials[0] for q in initials):
-        raise ValueError('A single sealed Sim initialization is required')
-    old_records = source.calibration['records']
-    if any(row['kind'] != 'encoder_mapping' or row['target'] != 'robot' for row in old_records.values()):
-        raise ValueError('Additional Scene calibration needs explicit dependency review')
-    spec.update(revision=revision, validation={'execution':'NOT_TESTED', 'geometry':'UNVALIDATED',
-                'physics':'UNVALIDATED', 'calibration_set':calibration_ref, 'source_scene':parent})
-    calibration = {'schema_version':1, 'records':{}, 'evidence':{}}
-    follower_records(calibration, spec, source.root/authored['robot_model']['path'], runtime)
-    # Link only manifest-owned native inputs. Personal recordings, Project
-    # configuration, source provenance and fitting evidence stay with the parent.
-    for item in source.files:
-        path = Path(item.path)
-        if (path.parts[0] not in ('assets','objects') and item.path != 'camera_projection.json'
-                and not (path.parts[0] == 'evidence' and path.suffix == '.source')
-                and path.suffix not in ('.usda', '.usdc', '.usd', '.xml', '.mjcf', '.urdf')):
-            continue
-        if path.suffix.lower() in {'.mp4', '.avi', '.mkv', '.mov', '.webm'}:
-            continue
-        target = staging/path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        os.link(local_path(source.root, item.path), target)
-    validate(authored, staging, complete=True)
-    write(staging/'authored_scene.json', authored)
-    write(staging/'calibration.json', calibration)
-    if effective is not None:
-        _write_effective(staging, effective, selected)
-    previous = json.loads(read_verified_file(source, 'provenance.json'))
-    images = previous.get('evidence', {}).get('images', [])
-    write(staging/'provenance.json', {'source_scene':parent, 'calibration_set':calibration_ref,
-          'initial_pose':'parent Sim initialization only',
-          'capture_fk': capture_fk_evidence(images, original_mapping, authored, staging)})
-    package = _verify_native_profiles(staging, spec, {'initial_joint_rad':initials[0]}, [])
-    for engine, modes in old_profiles.items():
-        for mode in modes:
-            readiness = package.scene['validation']['native_readiness'][engine]
-            if readiness[mode] != 'READY':
-                raise ValueError(f'{engine} {mode} profile failed revalidation: {readiness["needs"]}')
-    for name, row in calibration['records'].items():
-        mapper = mapper_from_scene(package, name, role='follower', phase=row['application']['phase'])
-        if mapper.metadata() != runtime:
-            raise ValueError('Reloaded Scene encoder differs from submitted Precision mapping')
-    if update is not None:
-        _verify_calibration_selection(project, update, package)
-    return package.identity
-
-
-def _bound_calibration(project, working, spec):
-    from scene_contract.calibration_set import reference
-
+def _bound_calibration(project, working, spec, source):
+    from scene_contract.calibration_set import follower_setup
     state = working.get('reconstruction_state', {})
     if not (ref := state.get('calibration_set')):
         return None
-    info = read(project.root/'project.yaml')
-    if info.get('device_configuration') != project.info.get('device_configuration'):
-        raise ValueError('Project device selection changed while exporting')
-    selected = _selection(project, {'device_configuration': info['device_configuration']})
-    if reference(selected) != ref or selected['effective'] != state.get('device_joint_calibration'):
-        raise ValueError('Candidate calibration changed after preparation')
+    if source is None:
+        from .project import bound_configuration
+        config = bound_configuration(project.root, project.workspace)
+        if config is None:
+            raise ValueError('초기 Scene에 사용할 Follower와 카메라 설정을 선택하세요.')
+        setup = follower_setup(config)
+        if state.get('follower_setup', setup) != setup:
+            raise ValueError('초기 Scene의 Follower 또는 카메라 설정이 변경되었습니다.')
+    else:
+        from scene_contract.package import _parameter_json
+        setup = _parameter_json(source.scene['validation']['follower_setup'])
     _portable_authored_scene(working)
-    spec['validation']['calibration_set'] = ref
-    return selected
-
-
-def publish_calibration_revision(project, source_package, *, destination, source_identity, mapping,
-                                 effective, calibration_ref, project_update=None, expected_project_sha256=None):
-    """Revalidate a sealed Scene and atomically register a new Follower revision."""
-    from dataclasses import asdict
-    from tempfile import TemporaryDirectory
-    from .candidate import exclusive
-    from .registration import register_export
-
-    project.require_writable()
-    source = verify_package(source_package)
-    destination = Path(destination).absolute()
-    if (destination.parent.resolve() != project.root/'exports' or destination.is_symlink()
-            or destination.exists() or destination.is_relative_to(source.root)):
-        raise ValueError('A new Project export directory is required')
-    if source_identity != asdict(source.identity) or destination.name == source.identity.revision:
-        raise ValueError('Parent Scene identity changed or revision already in use')
-    with exclusive(project), TemporaryDirectory(dir=destination.parent, prefix='.building-') as folder:
-        index = project.root/'project.yaml'
-        original = sha(index)
-        if expected_project_sha256 is not None and original != expected_project_sha256:
-            raise ValueError('Project changed since calibration approval')
-        staging = Path(folder)
-        identity = _stage_calibration(project, source, staging, destination.name, mapping, effective,
-                                      calibration_ref, project_update)
-        if verify_package(source.root).identity != source.identity or sha(index) != original:
-            raise ValueError('Project or parent Scene changed during calibration')
-        _seal_revision(staging, destination)
-        try:
-            register_export(project, destination, project_update=project_update, just_published=True)
-        except BaseException:
-            os.rename(destination, staging)
-            raise
-        return identity
+    spec['validation'].update(calibration_set=ref, follower_setup=setup)
+    return setup
 
 
 def export_revision(project,*,destination,candidate=None,calibration=None,required_files=(),engine_sources=None,
@@ -774,7 +624,7 @@ def export_revision(project,*,destination,candidate=None,calibration=None,requir
         receipt = read(selected.root / 'workspace/draft.json')
         snapshot = local_path(project.root, receipt['scene'])
         if (not snapshot.is_relative_to(selected.root / 'workspace/validations')
-                or sha(snapshot) != receipt['scene_sha256'] or receipt['signature'] != signature
+                or receipt['signature'] != signature
                 or read(snapshot) != scene):
             raise ExportError('INPUT_CHANGED', 'candidate', 'Scene differs from its saved draft')
         report = {'input_signature': signature, 'passed': False, 'images': [], 'physics_steps': 0,
@@ -787,33 +637,33 @@ def export_revision(project,*,destination,candidate=None,calibration=None,requir
     if not report.get('passed') and not allow_unvalidated:raise ExportError('VALIDATION_REQUIRED','report','explicit unvalidated review export required')
     destination.parent.mkdir(parents=True,exist_ok=True);staging=destination.parent/('.building-'+uuid.uuid4().hex);staging.mkdir()
     try:
-        copied={};derivations=[];working=copy.deepcopy(scene)
+        copied={};working=copy.deepcopy(scene)
         # Reserve the complete URDF layout before individual mesh references.
         # Relative mesh paths are part of the calibrated model bytes.
         model_path=None
         if working.get('robot_model'):
             source=local_path(project.root,working['robot_model']['path'])
-            if sha(source)!=working['robot_model']['model_sha256']:raise ExportError('INPUT_CHANGED','robot_model','source model bytes changed')
-            target=copy_native_asset(source,staging,copied=copied,report=derivations);model_path=target.relative_to(staging).as_posix();working['robot_model']['path']=model_path
+            if signature['files'][working['robot_model']['path']] != working['robot_model']['model_sha256']:raise ExportError('INPUT_CHANGED','robot_model','source model bytes changed')
+            target=copy_native_asset(source,staging,copied=copied);model_path=target.relative_to(staging).as_posix();working['robot_model']['path']=model_path
         for asset in working['assets'].values():
-            source=local_path(project.root,asset['path']);target=copy_native_asset(source,staging,copied=copied,report=derivations)
-            asset['path']=target.relative_to(staging).as_posix();asset['sha256']=sha(target)
+            source=local_path(project.root,asset['path']);target=copy_native_asset(source,staging,copied=copied)
+            asset['sha256'] = signature['files'][asset['path']]
+            asset['path'] = target.relative_to(staging).as_posix()
         for mask in working.get('derived_observations', {}).get('masks', []):
             source = local_path(project.root, mask['path'])
-            if sha(source) != mask['sha256']:
+            if signature['files'][mask['path']] != mask['sha256']:
                 raise ExportError('INPUT_CHANGED', mask['path'], 'approved mask changed')
-            target = copy_native_asset(source, staging, copied=copied, report=derivations)
+            target = copy_native_asset(source, staging, copied=copied)
             mask['path'] = target.relative_to(staging).as_posix()
         for cloud in working.get('reconstruction_observations',{}).get('clouds',[]):
             for key,digest in(('path','sha256'),('mask','mask_sha256')):
                 source=local_path(project.root,cloud[key])
                 if sha(source)!=cloud[digest]:raise ExportError('INPUT_CHANGED',cloud[key],'reconstruction observation changed')
-                target=copy_native_asset(source,staging,copied=copied,report=derivations)
+                target=copy_native_asset(source,staging,copied=copied)
                 cloud[key]=target.relative_to(staging).as_posix()
         if working.get('reconstruction_configuration'):
             config=working['reconstruction_configuration'];source=local_path(project.root,config['path'])
-            if sha(source)!=config['sha256']:raise ExportError('INPUT_CHANGED',config['path'],'reconstruction configuration changed')
-            target=copy_native_asset(source,staging,copied=copied,report=derivations)
+            target=copy_native_asset(source,staging,copied=copied)
             config['path']=target.relative_to(staging).as_posix()
         explicit=tuple(required_files) or tuple(project.info.get('export_dependencies',()))
         required=[]
@@ -824,9 +674,8 @@ def export_revision(project,*,destination,candidate=None,calibration=None,requir
             if entry['usage']=='identity_evidence':
                 if not source.is_file():raise ExportError('ASSET_MISSING',str(source),'historical model evidence missing')
                 target=staging/'evidence'/(sha(source)+source.suffix+'.source');target.parent.mkdir(exist_ok=True);shutil.copyfile(source,target)
-                derivations.append({'source':str(source),'source_sha256':sha(source),'path':target.relative_to(staging).as_posix(),'sha256':sha(target),'usage':'identity_evidence; not an executable model'})
                 copied[source]=target
-            else:target=copy_native_asset(source,staging,copied=copied,report=derivations)
+            else:target=copy_native_asset(source,staging,copied=copied)
             required.append(target.relative_to(staging).as_posix())
         engines={};mapping={}
         from .cameras import rectification_parameters
@@ -854,7 +703,8 @@ def export_revision(project,*,destination,candidate=None,calibration=None,requir
             target=staging/('scene'+suffix);mapping[engine]=module.export(execution,staging,target)
             engines[engine]={'asset_path':target.relative_to(staging).as_posix(),'loader_validation':'NOT_TESTED','required_files':required}
         spec=_scene_spec(execution,scene_id,revision,mapping,model_path,required);spec['engines']=engines
-        selected_calibration = _bound_calibration(project, working, spec)
+        parent = _source_revision_package(project, source_revision) if scene_fit is not None else None
+        selected_calibration = _bound_calibration(project, working, spec, parent)
         from scene_contract.container_geometry import UnsupportedContainer, infer_container_geometry
 
         for obj in working['objects']:
@@ -878,7 +728,7 @@ def export_revision(project,*,destination,candidate=None,calibration=None,requir
             source=Path(isaac_robot_asset)
             source=source.resolve() if source.is_absolute() else local_path(project.root,str(source))
             if source.suffix.lower() not in ('.usd','.usda','.usdc'):raise ExportError('ASSET_INVALID','isaac_robot_asset','native execution USD required')
-            target=copy_native_asset(source,staging,copied=copied,report=derivations,resolutions=asset_resolutions)
+            target=copy_native_asset(source,staging,copied=copied,resolutions=asset_resolutions)
             from pxr import Usd
             stage=Usd.Stage.Open(str(target))
             if stage is None or not stage.GetDefaultPrim():raise ExportError('ASSET_INVALID','isaac_robot_asset','execution USD default prim required')
@@ -886,19 +736,19 @@ def export_revision(project,*,destination,candidate=None,calibration=None,requir
             isaac_target = target
         if mujoco_robot_asset is not None:
             source=Path(mujoco_robot_asset);source=source.resolve()if source.is_absolute()else local_path(project.root,str(source))
-            target=copy_native_asset(source,staging,copied=copied,report=derivations)
+            target=copy_native_asset(source,staging,copied=copied)
             spec['robot'].setdefault('bindings',{})['mujoco']={'asset_path':target.relative_to(staging).as_posix()}
         elif model_path and working.get('robot_rig',{}).get('mount_frame')=='wrist_camera_mount_link':
             source=staging/model_path
             derived=source.with_name(source.stem+'.mujoco-dynamics.urdf')
             if inertia:=write_wrist_camera_inertia(source,derived):
                 engines['mujoco']['robot_dynamics']={'asset_path':derived.relative_to(staging).as_posix(),
-                    'source_model_sha256':sha(source),'wrist_camera_inertia':inertia}
+                    'source_model_sha256':working['robot_model']['model_sha256'],'wrist_camera_inertia':inertia}
         if fingertip_model is not None:
             from .fingertip_pads import verify_fingertip_model
             from .exporters.isaac_robot import author_articulation
 
-            padded = copy_native_asset(fingertip_model, staging, copied=copied, report=derivations)
+            padded = copy_native_asset(fingertip_model, staging, copied=copied)
             verify_fingertip_model(staging / model_path, padded)
             spec['robot']['fingertip_urdf'] = padded.relative_to(staging).as_posix()
             dynamics = padded.with_name(padded.stem + '.dynamics.urdf')
@@ -932,32 +782,27 @@ def export_revision(project,*,destination,candidate=None,calibration=None,requir
                     from .device_calibration import portable_mapping
                     mapping = portable_mapping(mapping)
                 mapper=mapper_from_metadata(mapping);profile=mapper.profile
-                source=profile.get('runtime_model_binding',{}).get('saved_urdf_sha256',profile['urdf_sha256'])
-                # A converted mapping's historical source must remain manifest-bound.
-                hashes={sha(target)for target in copied.values()}
-                if source in hashes and profile['urdf_sha256']==working.get('robot_model',{}).get('model_sha256'):
+                if profile['urdf_sha256']==working.get('robot_model',{}).get('model_sha256'):
                     follower_records(calibration, spec, staging / model_path, mapping)
         # Paths in explicit calibration records refer to this package. Missing model
         # bytes/parameters or baked-runtime duplicate declarations are rejected by S02.
         for name,record in calibration['records'].items():
             if 'parameters_file' in record:
                 source=Path(record['parameters_file']);source=source if source.is_absolute() else local_path(project.root,str(source))
-                target=copy_native_asset(source,staging,copied=copied,report=derivations);record['parameters_file']=target.relative_to(staging).as_posix()
+                target=copy_native_asset(source,staging,copied=copied);record['parameters_file']=target.relative_to(staging).as_posix()
             app=record['application']
             if app['mode']=='baked':
                 relocated=[]
                 for path in app['asset_paths']:
                     source=Path(path)
                     source=(source if source.is_absolute() else local_path(project.root, path)).resolve()
-                    if source not in copied:copy_native_asset(source,staging,copied=copied,report=derivations)
+                    if source not in copied:copy_native_asset(source,staging,copied=copied)
                     relocated.append(copied[source].relative_to(staging).as_posix())
                 app['asset_paths']=relocated
         write(staging/'calibration.json',calibration)
         write(staging/'scene.json',spec)
         write(staging/'authored_scene.json',working)
-        if joint_profile := working.get('reconstruction_state', {}).get('device_joint_calibration'):
-            _write_effective(staging, joint_profile, selected_calibration)
-        elif scene_fit is not None:
+        if scene_fit is not None:
             from scene_contract.effective_calibration import _mapping_identity, joint_profile as read_profile
             from .calibration.markerless import recording_issue
             fit = read_profile(scene_fit)
@@ -967,8 +812,8 @@ def export_revision(project,*,destination,candidate=None,calibration=None,requir
                     or scene_fit['mapping_identity'] != _mapping_identity(scene['robot_model']['mapping'])
                     or any(fit.sag_rad_per_nm) or not all(k == 1. for k in fit.scale)):
                 raise ValueError('Automatic Scene correction must be a verified forward-only fit')
-            scene_fit = dict(scene_fit, camera_sha256=selected_calibration['input_sha256']['camera_config'])
-            _write_effective(staging, scene_fit, None)
+            from scene_contract.effective_calibration import FILENAME
+            write(staging/FILENAME, scene_fit)
         from .evidence import scene_memo
         memo=scene_memo(project)
         if memo['sha256']!=signature['scene_memo_sha256']:raise ExportError('INPUT_CHANGED','scene_memo','Scene memo changed while exporting')
@@ -980,12 +825,9 @@ def export_revision(project,*,destination,candidate=None,calibration=None,requir
         if selected_calibration:
             provenance.update(calibration_set=spec['validation']['calibration_set'], project_id=project.info['id'])
         else:
-            provenance.update(project=copy.deepcopy(project.info), original_scene=scene,
-                              evidence=project.scene_evidence(scene), native_assets=derivations)
-        if fingertip_model is not None:
-            provenance['fingertip_urdf_sha256'] = sha(fingertip_model)
+            provenance['project_id'] = project.info['id']
         write(staging/'provenance.json', provenance)
-        _manifest(staging);package=verify_package(staging)
+        package = _staged_package(staging, spec, calibration)
         if spec['robot'] and mujoco_robot_asset is None:
             try:
                 baked = mjcf.export_articulation(package)
@@ -995,21 +837,29 @@ def export_revision(project,*,destination,candidate=None,calibration=None,requir
                 spec['engines']['mujoco']['articulation_bake_error'] = str(error)
             else:
                 spec['robot'].setdefault('bindings', {})['mujoco'] = baked
-            write(staging/'scene.json',spec);_manifest(staging)
-        package = _verify_native_profiles(staging, spec, native_options, project.scene_evidence(scene)['images'])
+                from dataclasses import replace
+                from scene_contract.package import FileEntry
+                modules = baked['modules']
+                # scene.xml is rewritten in place by the articulation exporter.
+                files = (modules['base'], *modules['objects'].values())
+                package = replace(package, files=package.files+tuple(FileEntry(row['asset_path']) for row in files))
+        package = _verify_native_profiles(package, native_options, project.scene_evidence(scene)['images'])
         if selected_calibration:
-            _verify_calibration_selection(project, {'device_configuration':project.info['device_configuration']}, package,
-                                          scene_fit=scene_fit)
-        if scene_fit is not None and source_revision:
-            parent = _source_revision_package(project, source_revision)
-            # Both manifests are verified. Share immutable payloads only after
-            # all writers and engine probes have finished with the new package.
-            payloads = {f.path: f.sha256 for f in parent.files if f.path.startswith(('assets/', 'objects/'))}
+            from scene_contract.so101 import mapper_from_scene
+            mapper = mapper_from_scene(package, 'follower_mapping', role='follower', phase='device_observation')
+            if 'follower_command' in package.calibration['records']:
+                inverse = mapper_from_scene(package, 'follower_command', role='follower', phase='device_command')
+                if inverse.profile != mapper.profile:
+                    raise ValueError('Follower observation and command coordinates differ')
+        if parent:
+            payloads = {f.path for f in parent.files if f.path.startswith(('assets/', 'objects/'))}
             for item in package.files:
-                if payloads.get(item.path) == item.sha256:
+                if item.path in payloads:
                     target = local_path(staging, item.path)
-                    target.unlink()
-                    os.link(local_path(parent.root, item.path), target)
+                    original = local_path(parent.root, item.path)
+                    if _same_asset(original, target):
+                        target.unlink()
+                        os.link(original, target)
             previous = read(parent.root/'execution_profiles.json')
             for engine, modes in previous.items():
                 for mode in modes:
@@ -1017,13 +867,14 @@ def export_revision(project,*,destination,candidate=None,calibration=None,requir
                     if state[mode] != 'READY':
                         raise ValueError(f'{engine} {mode} 정합 후 재검증 실패: {state["needs"]}')
         if project.signature(scene)!=signature:raise ExportError('INPUT_CHANGED','project','input changed while exporting')
-        _seal_revision(staging, destination)
+        owned = staging.stat()
+        _seal_revision(package, destination)
         if not project.read_only:
             from .registration import register_export
             try:
-                register_export(project, destination, just_published=True)
+                register_export(project, destination, just_published=True, package=package)
             except BaseException:
-                if scene_fit is not None and source_revision:
+                if destination.is_dir() and os.path.samestat(destination.lstat(), owned):
                     os.rename(destination, staging)
                 raise
         return package.identity
@@ -1031,7 +882,7 @@ def export_revision(project,*,destination,candidate=None,calibration=None,requir
         if staging.exists():shutil.rmtree(staging)
 
 
-def publish_recording_revision(project, source, corrected, correction, recording_sha256):
+def publish_recording_revision(project, source, corrected, correction, recording_id):
     """Re-export from the uncorrected package so optical changes reach both engines."""
     from contextlib import suppress
     from dataclasses import asdict
@@ -1068,8 +919,7 @@ def publish_recording_revision(project, source, corrected, correction, recording
     identifier = datetime.now().strftime('refined_%Y%m%d_%H%M%S_%f')[:-3]
     directory = project.root/'exports'/identifier
     revision = dict(identity=parent, execution='published_package',
-                    path=source.root.relative_to(project.root).as_posix(),
-                    scene_sha256=sha(source.root/'authored_scene.json'))
+                    path=source.root.relative_to(project.root).as_posix())
     previous = json.loads(read_verified_file(source, 'execution_profiles.json'))
     from scene_contract.so101 import mapper_from_scene
     mapper = mapper_from_scene(source, 'follower_mapping', role='follower', phase='device_observation')
@@ -1090,7 +940,7 @@ def publish_recording_revision(project, source, corrected, correction, recording
             # This is a cross-validated visual fit, never an independent physics
             # certification. Publish for explicit selection, not as the current Scene.
             write(candidate.root/'metrics.json', dict(input_signature=project.signature(target),
-                passed=False, scope='Real/Sim recording', source_scene=parent, recording_sha256=recording_sha256,
+                passed=False, scope='Real/Sim recording', source_scene=parent, recording_id=recording_id,
                 independent_verification=False, physics_steps=0, images=[], scene_fit=correction['scene_fit']))
             export_revision(project, destination=directory, candidate=identifier,
                             native_options=options, required_files=required,

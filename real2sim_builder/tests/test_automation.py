@@ -42,8 +42,8 @@ def test_empty_inputs_keep_a_measured_draft_without_launching_models_or_export(t
 
 def test_cli_reconstruction_uses_candidate_configuration_and_retains_original(tmp_path,capsys):
     from real2sim_builder.cli import main
-    from test_builder_export import legacy_scene
-    p=Project.create(tmp_path,'cli auto');p.save_scene(legacy_scene());before=sha(p.root/'working/current_scene.yaml')
+    from scene_fixture import table_scene
+    p=Project.create(tmp_path,'cli auto');p.save_scene(table_scene());before=sha(p.root/'working/current_scene.yaml')
     config=tmp_path/'configuration.yaml';write(config,{'objects':{'block':{'prompt':'cube'}}})
     assert main(['reconstruct',str(p.root),'--candidate','cli_auto','--config',str(config)])==2
     assert not(p.root/'input/reconstruction.yaml').exists()
@@ -71,8 +71,8 @@ def test_review_export_owns_cloud_and_mask_and_cannot_promote_the_draft(tmp_path
     from PIL import Image
     import pytest
     from real2sim_builder.export import export_revision
-    from test_builder_export import legacy_scene
-    p=Project.create(tmp_path,'review');p.save_scene(legacy_scene());c=Candidate.create(p,'draft')
+    from scene_fixture import table_scene
+    p=Project.create(tmp_path,'review');p.save_scene(table_scene());c=Candidate.create(p,'draft')
     points=c.root/'points.npz';np.savez(points,points_world_m=np.ones((2,3)))
     mask=c.root/'mask.png';Image.new('L',(160,120),255).save(mask)
     scene=c.scene;scene['reconstruction_observations']={'clouds':[{
@@ -96,11 +96,12 @@ def test_pair_refit_uses_manifest_source_instead_of_current_and_rejects_mixed_re
     from real2sim_builder.files import write,sha,read
     from dataclasses import asdict
     import copy
-    from test_builder_export import legacy_scene
-    p=Project.create(tmp_path/'projects','revision source');source=legacy_scene();p.save_scene(source)
+    from scene_fixture import table_scene
+    p=Project.create(tmp_path/'projects','revision source');source=table_scene();p.save_scene(source)
     write(p.root/'working/validation/report.json',{'passed':False,'input_signature':p.signature()})
     package=p.root/'exports/first';identity=export_revision(p,destination=package,allow_unvalidated=True)
     from real2sim_builder.evidence import save_scene_memo,save_reconstruction_memo
+    p.info['execution_packages'].insert(0, {'revision':'broken'})
     save_scene_memo(p,'original scene description')
     memo_before=sha(p.root/'input/scene_memo.txt')
     memo=save_reconstruction_memo(p,'The simulated gripper looks too small.',package/'scene.json')
@@ -108,7 +109,7 @@ def test_pair_refit_uses_manifest_source_instead_of_current_and_rejects_mixed_re
     # Current changed independently after capture. The Pair must keep the first material.
     write(p.root/'working/current_scene.yaml',current);before=sha(p.root/'working/current_scene.yaml')
     pair={'id':'real1','snapshot_id':'capture_1','scene_state_id':'layout','split':'train','runtime_baseline':{'scene_identity':asdict(identity),
-        'workspace_context':{'content_sha256':identity.manifest_sha256}},'q_measured':[0]*6}
+        'workspace_context':{'content_sha256':identity.revision}},'q_measured':[0]*6}
     seen=[]
     def connected(project,**options):
         assert options['refit_only']
@@ -130,7 +131,6 @@ def test_pair_refit_uses_manifest_source_instead_of_current_and_rejects_mixed_re
     assert read(p.root/'scratch/agent/refit/reconstruction_memo.json')==memo
     assert sha(p.root/'input/scene_memo.txt')==memo_before
     assert sha(p.root/'working/current_scene.yaml')==before
-    import json
     archived=p.root/'input/pair.json';write(archived,{'scene_identity':asdict(identity),'joint_mapping':{}})
     legacy=copy.deepcopy(pair);legacy['runtime_baseline'].pop('scene_identity')
     legacy['runtime_baseline'].update(pair_path='input/pair.json',pair_sha256=sha(archived))
@@ -140,7 +140,7 @@ def test_pair_refit_uses_manifest_source_instead_of_current_and_rejects_mixed_re
     wrong=copy.deepcopy(pair);wrong['scene_state_id']='different_layout'
     monkeypatch.setattr('real2sim_builder.observations.input_images',lambda *args:([wrong],'layout',[]))
     assert automation.refit_pairs(p,candidate='wrong',scene_state='layout',config={})['code']=='PAIR_LAYOUT_MISMATCH'
-    other=copy.deepcopy(pair);other['id']='real2';other['runtime_baseline']['scene_identity']['manifest_sha256']='a'*64
+    other=copy.deepcopy(pair);other['id']='real2';other['runtime_baseline']['scene_identity']['revision']='a'*64
     monkeypatch.setattr('real2sim_builder.observations.input_images',lambda *args,**kwargs: (
         [row for row in (pair,other) if 'image_ids' not in kwargs or row['id'] in kwargs['image_ids']], 'layout', []))
     report=automation.refit_pairs(p,candidate='mixed',scene_state='layout',config={})

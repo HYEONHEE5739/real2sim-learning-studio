@@ -14,15 +14,45 @@
 
 ## 버튼을 누르면 어떤 코드가 실행될까?
 
-1. [시작 스크립트](../run_workbench_ui.sh)가 Qt와 백엔드 Python, 작업공간을 결정한다. `ui/`에서 선택한 값을 Recipe에 반영한다.
-2. `recipe.py`의 `STAGE_SPECS`에서 단계 이름으로 필수 입력과 실행 함수를 찾는다. `prepare_recipe`는 [recipe_inputs.py](../robot_learning_workbench/src/robot_learning_workbench/recipe_inputs.py)를 통해 이번 실행에 필요한 파일을 결정한다.
-3. `run.py`가 실행 준비와 Worker 수명주기를 관리한다. [ipc.py](../robot_learning_workbench/src/robot_learning_workbench/ipc.py)는 UI와 Worker 사이의 명령과 상태를 정의한다.
-4. `engines/mujoco` 또는 `engines/isaac`가 물리 스텝과 렌더링을 맡는다. 실물 작업은 `robot/`을 거친다. [data/native.py](../robot_learning_workbench/src/robot_learning_workbench/data/native.py)가 실행과 시도 기록을 관리한다.
-5. Studio가 시작한 작업이 끝나면 마지막 이벤트와 종료 코드를 확인한다. [실행 요약](../robot_learning_workbench/src/robot_learning_workbench/run_archive.py)이 해당 작업의 임시 기록을 정리한다. [결과 목록](../robot_learning_workbench/src/robot_learning_workbench/results.py)은 저장 폴더의 요약으로 실행을 찾는다. 경로를 다시 사용하더라도 이전 화면은 실행 ID가 달라진 결과를 열 수 없다.
+[시작 스크립트](../run_workbench_ui.sh)가 Qt와 백엔드 Python, 작업공간을 정한다. 화면에서 편집하는 동안에는 현재 설정을 미리 보여 준다. **상세 검사**를 직접 누르면 해당 시점의 파일과 의존성을 따로 검사한다. Hub 업로드에서는 전송할 파일과 대상 저장소를 확인하고 동의한다.
+
+```text
+Studio   ui/workflow.py ─────┐
+         ui/session_client.py ┴─ ui/operations.py → start ─┐
+CLI      robot-learning-workbench run ─────────────────────┴─ run.start_request
+                                                              ↓
+         저장한 YAML 1회 해석 → run.start → 출력 위치 예약 → Worker
+                                                              ↓
+         입력 준비 1회 ← recipe_inputs.resolve_recipe_inputs ← recipe.prepare_recipe
+                  ↓
+         단계 실행 → ipc 상태·이벤트·명령 → 종료 확인 → Studio 결과 요약
+```
+
+1. [시작 요청](../robot_learning_workbench/src/robot_learning_workbench/run.py)은 저장한 Recipe의 경로와 기준 폴더, 단계, 정규화된 옵션, 출력 경로, 선택한 작업 모듈과 요청 ID를 고정한다. 시작 전에 바꾼 설정은 새 실행에 반영한다. 화면에서 확인한 출력 위치, 실물 연결 대상이나 전송 대상이 바뀌면 다시 확인한다. 실행 중에 YAML을 수정해도 이미 시작한 작업은 계속 같은 설정을 쓴다.
+2. Worker는 요청 JSON의 구조와 전달 상태를 검사한다. [입력 준비](../robot_learning_workbench/src/robot_learning_workbench/recipe_inputs.py)에서 고른 Scene과 데이터, 사용 장치의 보정값을 읽는다. 이후에는 같은 실행의 준비 결과를 공유한다. 카메라를 연결하면 연결된 장치를, 실물 명령 전에는 적용할 보정과 승인 상태를 확인한다.
+3. [STAGE_SPECS](../robot_learning_workbench/src/robot_learning_workbench/recipe.py)의 `interface`와 `guide`가 화면과 안내를 정한다. 일반 실행에는 학습과 평가가 있다. `convert`와 `merge`는 데이터 선별·혼합 화면에서 발행한다. `real_sim`은 저장 입력의 오프라인 검사이고, `paired_session`이 Real / Sim의 관측·Teleop 녹화를 맡는다. 정지 사진은 Scene Prepare에서 저장한다.
+4. [작업 모듈](../robot_learning_workbench/src/robot_learning_workbench/tasks/registry.py) 목록에는 설치한 `robot_learning_workbench.tasks.placement`와 `robot_learning_workbench.tasks.pick_place`를 지정할 수 있다. 실행에 필요한 함수가 있는 모듈만 가져온다. 별도로 신뢰한 외부 모듈은 Python에서 직접 `load_registry`에 넘긴다. Recipe나 Worker 요청에 Python 코드를 넣을 수 없다.
+5. 각 엔진은 자신이 여는 모델과 센서를 확인하고 물리 스텝과 렌더링을 수행한다. [Native 저장기](../robot_learning_workbench/src/robot_learning_workbench/data/native.py)가 회차와 시도를 기록한다. Studio는 마지막 이벤트를 소비하고 프로세스 종료와 출력 소유권을 확인한 뒤 [실행 요약](../robot_learning_workbench/src/robot_learning_workbench/run_archive.py)을 쓴다. [저장 위치와 수명](WORKBENCH_RUNS_LAYOUT.md)을 참고한다.
+
+### CLI와 실행 중 제어
+
+[CLI](../robot_learning_workbench/src/robot_learning_workbench/cli.py)에서 `validate <recipe>`는 설정 형식을, `prepare <recipe>`는 실행 입력까지 검사한다. `run <recipe> --request-id <id>`가 돌려주는 `run_id`, `request_id`, `run_dir`을 함께 보관한다. 상대 입력·출력은 Recipe가 실제로 저장된 폴더 기준이다. 작업 함수를 쓰면 `--task-modules <yaml>`에 사용할 내장 모듈 목록을 지정한다.
+
+Hub 업로드는 매번 터미널에서 대상 저장소, 공개 범위, 브랜치, 부모 커밋 또는 첫 업로드 여부와 전송 파일을 확인하고 `UPLOAD`를 입력한다. 비대화식 호출은 차단한다. Studio는 같은 파일과 대상을 화면에서 확인한다. 승인 뒤 내용이 바뀌면 다시 확인해야 하며 동의 여부는 Script에 저장하지 않는다.
+
+| CLI | [Python 제어 API](../robot_learning_workbench/src/robot_learning_workbench/ipc.py) | 확인할 값 |
+| --- | --- | --- |
+| `status <run_dir>` | `read_status(run_dir)` | 상태, 단계, 진행률, 마지막 이벤트 번호, 오류와 종료 코드 |
+| `events <run_dir> --after-seq <n>` | `read_events(run_dir, after_seq=n)` | 이벤트 목록과 다음 조회에 쓸 `next_seq` |
+| `command <run_dir> --id <id> --kind <kind>` | `send_command(handle, command)` | 접수 상태, 적용된 시점과 거부 사유. 저장·폐기 등 회차별 명령에는 대상 회차를 지정한다. |
+
+명령 본문은 `command_id`, `kind`, `payload`, 필요한 경우 `episode_id`와 `env_index`를 포함한다. 재전송할 때는 같은 명령 ID와 내용을 쓴다. 요청 접수와 실제 적용은 별개다. 작업 종료만으로 학습 목표 달성이나 평가 성공을 판정할 수 없다. 출력 이름을 재사용하더라도 이전 실행의 명령은 새 실행으로 넘어가지 않는다.
 
 ## 초기 Scene에서 학습용 Scene으로
 
 [초기 Scene 제작](../real2sim_builder/src/real2sim_builder/automation.py)에서 내보낸 버전을 [Real / Sim](../robot_learning_workbench/src/robot_learning_workbench/ui/real_sim_page.py)에서 연다. [Teleop 녹화와 원본 검사](../robot_learning_workbench/src/robot_learning_workbench/robot/p2_video.py)와 [승인 이미지 판독 및 로컬 정합](../robot_learning_workbench/src/robot_learning_workbench/robot/recording_refit.py)은 별도의 단계다. [수치 계산](../real2sim_builder/src/real2sim_builder/calibration/markerless.py)은 정합용 자세와 검증용 자세를 분리한다. 발행할 때는 새 카메라 자세를 Scene에 저장하고 팔 5축 보정은 해당 버전의 `real_sim_calibration.json`에 저장한다. 하드웨어의 영점과 그리퍼 측정값은 유지한다.
+
+Scene 발행으로 사용할 수 있는 정방향 보정은 관측·시뮬레이션에 적용한다. 실물 정책 구동에는 [Real Evaluation 화면](../robot_learning_workbench/src/robot_learning_workbench/ui/workflow.py)에서 관측 전용 결과의 **역변환 검증·승인**을 연다. 독립 자세와 현장 근거, 목표 대비 잔차와 제한된 축을 검토한다. [승인과 취소](../robot_learning_workbench/src/robot_learning_workbench/robot/effective_profile.py)는 현재 장치의 `capture.yaml` 안에 `inverse_approval`을 저장하거나 제거한다. 승인 저장에는 모터 명령이 없다. 실제 `execute`와 `gripper_once`에서는 검토한 변환의 유효성과 이번 동작에 대한 현장 동의를 각각 확인한다.
 
 ## 직접 따라갈 세 가지 경로
 

@@ -1,25 +1,27 @@
 """Unbound camera/SDK observations for Scene preparation; no model or command authority."""
 from pathlib import Path
-import time,hashlib,copy
+import time,copy
 from .devices import CameraReader,stereo_camera_configs,close_devices,disconnect_read_only_bus,serial_lease,stamp,wait_for_cameras
 from .calibration import JOINTS
-from ..data.native import atomic_json,file_sha256
+from ..data.io_primitives import atomic_json
 
 
 class SDKObservation:
     """Official SDK read boundary before a user Precision/model binding exists."""
     def __init__(self,device,spec,calibration):
         self.device=device;self.bus=device.bus;self.spec=spec;self.calibration=Path(calibration);self.connected=False;self.lease=None;self.last_raw=None
-        self.calibration_sha256=file_sha256(self.calibration)if self.calibration.is_file()else None
     def connect(self):
         from .registration import resolve_serial
         from .sdk_calibration import require_recovered
-        if not self.calibration_sha256:raise ValueError('SDK Calibration required: use the supervised calibration procedure first')
-        if file_sha256(self.calibration)!=self.calibration_sha256:raise ValueError('SDK Calibration changed')
+        from ..data.io_primitives import read_json
+        from .devices import _record
+        if not self.calibration.is_file():raise ValueError('SDK Calibration required: use the supervised calibration procedure first')
         if resolve_serial(self.spec['usb_identity'])!=self.bus.port:raise ValueError('USB identity changed')
         self.lease=serial_lease(self.bus.port)
         try:
             require_recovered(None, self.spec)
+            if read_json(self.calibration) != {n:_record(v) for n,v in self.bus.calibration.items()}:
+                raise ValueError('SDK calibration registers changed')
             self.bus.connect()  # Never official device.connect/configure: they may enable torque.
             if not self.device.is_calibrated:raise ValueError('SDK calibration/register mismatch; no automatic writes')
             if set(self.bus.motors)!=set(JOINTS):raise ValueError('SO101 joint mapping mismatch')
@@ -77,7 +79,6 @@ def save_materials(project,session_id,key,packets,feedback,*,now_ns=None,request
     """Existing Builder images/documents; no new Dataset or model Snapshot schema."""
     import os
     from PIL import Image
-    from real2sim_builder.evidence import register_observation_images
     from real2sim_builder.files import write,sha,read
     from real2sim_builder.scene import identifier
     identifier(session_id);identifier(key)
@@ -101,20 +102,20 @@ def save_materials(project,session_id,key,packets,feedback,*,now_ns=None,request
         if feedback and feedback['interval']['end']['monotonic_ns']>request['requested_ns']:
             raise ValueError('SDK observation is after the requested time')
     root=project.root/'input/observations'/session_id/key
-    images={name:str(root/(name+'.png'))for name in packets}
     record={'session_id':session_id,'timestamp_kind':'host_receipt_not_exposure','hardware_synchronized':False,'model_state':None,'action':None,'sdk_feedback':feedback,'camera_timing':{n:{k:p[k]for k in('read_start','read_end','sequence')}for n,p in packets.items()},'eligible_for_calibration':False,'reason':'Unbound reference observations; model/Precision/camera calibration unverified'}
     record['capture_request']=request
-    record['pixel_sha256']={n:hashlib.sha256(p['rgb'].tobytes()).hexdigest()for n,p in packets.items()}
     if root.exists():
-        if not(root/'COMPLETE').is_file():raise ValueError('Partial original observation retained; inspect before retrying')
-        seal=read(root/'COMPLETE')
-        if seal.get('observation_sha256')!=sha(root/'observation.json'):raise ValueError('Sealed observation metadata changed')
-        previous=read(root/'observation.json')
-        expected={k:v for k,v in previous.items()if k!='image_sha256'}
-        if expected!=record:raise ValueError('Observation key reused with different original inputs')
-        record=previous
-        for name in packets:
-            if sha(root/(name+'.png'))!=record['image_sha256'][name]:raise ValueError('Original observation image changed')
+        import numpy as np
+        if not (root/'COMPLETE').is_file():
+            raise ValueError('Partial original observation retained; inspect before retrying')
+        previous = read(root/'observation.json')
+        previous.pop('image_sha256')
+        if previous != record:
+            raise ValueError('Observation key reused with different original inputs')
+        for name, packet in packets.items():
+            with Image.open(root/(name+'.png')) as image:
+                if not np.array_equal(np.asarray(image),packet['rgb']):
+                    raise ValueError('Observation key reused with different original pixels')
     else:
         root.mkdir(parents=True)
         for name,p in packets.items():
@@ -123,30 +124,26 @@ def save_materials(project,session_id,key,packets,feedback,*,now_ns=None,request
         record['image_sha256']={n:sha(root/(n+'.png'))for n in packets}
         write(root/'observation.json',record)
         atomic_json(root/'COMPLETE',{'sealed':True,'observation_sha256':sha(root/'observation.json')})
+    return _register_materials(project, root, started)
+
+
+def _register_materials(project, root, started):
+    from real2sim_builder.evidence import register_observation_images
     raw_saved=time.monotonic_ns()
-    register_observation_images(project,root)
+    record = register_observation_images(project,root)
     registered=time.monotonic_ns()
-    return {'id':key,'session_id':session_id,'path':str(root),'unix_ns':packets['side']['read_end']['unix_ns'],'q_measured':[],'images':images,'quality':[record['reason']],'paired':False,'kind':'scene_materials',
-        'status':'SAVED','phase':'REGISTERED','request':request,
+    images = {name:str(root/(name+'.png')) for name in ('side','wrist')}
+    return {'id':root.name,'session_id':record['session_id'],'path':str(root),
+        'unix_ns':record['camera_timing']['side']['read_end']['unix_ns'],'q_measured':[],
+        'images':images,'quality':[record['reason']],'paired':False,'kind':'scene_materials',
+        'status':'SAVED','phase':'REGISTERED','request':record.get('capture_request'),
         'processing_times_ns':{'raw_saved_ns':raw_saved,'registration_completed_ns':registered},
         'save_timing_ms':{'raw_save':(raw_saved-started)/1e6,'registration':(registered-raw_saved)/1e6,'total':(registered-started)/1e6}}
 
 
 def recover_materials(project,folder):
-    """Explicit registration retry of the same sealed originals, never recapture."""
-    from PIL import Image
-    from real2sim_builder.files import read
-    import numpy as np
-    folder=Path(folder).resolve()
-    if not folder.is_relative_to((project.root/'input/observations').resolve())or not(folder/'COMPLETE').is_file():
-        raise ValueError('Choose a sealed observation owned by this Project')
-    record=read(folder/'observation.json')
-    if read(folder/'COMPLETE').get('observation_sha256')!=__import__('hashlib').sha256((folder/'observation.json').read_bytes()).hexdigest():
-        raise ValueError('Sealed observation metadata changed')
-    packets={n:{**row,'rgb':np.asarray(Image.open(folder/(n+'.png')).convert('RGB')).copy()}for n,row in record['camera_timing'].items()}
-    request=record.get('capture_request')
-    now=request['observed_ns']if request else max(p['read_end']['monotonic_ns']for p in packets.values())
-    return save_materials(project,record['session_id'],folder.name,packets,record.get('sdk_feedback'),now_ns=now,request=request)
+    """Register the sealed local pair directly, without generating another capture."""
+    return _register_materials(project, Path(folder).resolve(), time.monotonic_ns())
 
 
 def freeze_material_observation(cameras,feedback_history,requested_ns,sequences):
@@ -166,10 +163,9 @@ def freeze_material_observation(cameras,feedback_history,requested_ns,sequences)
 
 def run(plan,*,events,commands):
     from real2sim_builder.project import Project
-    from ..recipe import verify_prepared_inputs
     from ..run import StageResult
     from ..data import video
-    verify_prepared_inputs(plan);devices,cameras=construct(plan);project=Project(plan.resolved_inputs['project']['root']);plan.output_path.mkdir()
+    devices,cameras=construct(plan);project=Project(plan.resolved_inputs['project']['root']);plan.output_path.mkdir()
     from collections import deque
     from .snapshots import snapshot_writer,start_snapshot_writer,save_snapshot
     session_id=plan.output_path.name.replace('-','_')

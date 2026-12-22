@@ -2,7 +2,6 @@
 from pathlib import Path
 import copy,re,uuid
 from scene_contract.naming import readable_name
-from ..data.native import file_sha256
 from ..recipe import output_conflict
 
 
@@ -43,9 +42,10 @@ def verify_serial(identity,port):
 def mapping_coordinates_equal(a,b):
     """Connection port is local metadata; all measured coordinate/motor parameters stay exact."""
     from .calibration import mapper_from_metadata
-    mapper_from_metadata(a);mapper_from_metadata(b)
-    from real2sim_builder.capture import mapping_coordinates_equal as coordinates_equal
-    return coordinates_equal(a,b)
+    left, right = (mapper_from_metadata(mapping).profile for mapping in (a,b))
+    for profile in (left, right):
+        profile['identity'].pop('port',None)
+    return left==right
 
 
 def _create_device_directory(root):
@@ -53,6 +53,57 @@ def _create_device_directory(root):
         root.mkdir(parents=True)
     except FileExistsError as error:
         raise ValueError(output_conflict(root)) from error
+
+
+def update_device_consent(config, field, value, previous):
+    """Commit one local decision without reviving a concurrent revocation."""
+    import fcntl
+    import os
+    from real2sim_builder.files import read, write
+
+    lock = os.open(config.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        data = read(config)
+        if value is None:
+            data.pop(field,None)
+        elif (data.get(field) != previous.get(field)
+              or data.get('calibration_set') != previous.get('calibration_set')):
+            raise ValueError('검토 중 장치 또는 승인이 변경되었습니다. 다시 확인하세요.')
+        else:
+            data[field] = value
+        write(config, data, json_format=True)
+    finally:
+        os.close(lock)
+
+
+def set_alignment(workspace, configuration, *, path=None, approved_content=None):
+    """Attach only the file the operator inspected to the current Follower."""
+    from types import SimpleNamespace
+    from scene_contract.calibration_set import read_set
+    from scene_contract.so101 import PrecisionMapper
+    from real2sim_builder.files import read
+    from .alignment import InstalledPath
+    import os
+
+    config = Path(configuration).resolve()
+    if config.name != 'capture.yaml' or config.parent.parent != Path(workspace).resolve()/'devices':
+        raise ValueError('작업공간에서 저장한 장치 구성을 선택하세요.')
+    data = read(config)
+    selection = None
+    if path is not None:
+        selected = read_set(config, roles=('follower',))
+        if not selected:
+            raise ValueError('Follower 하드웨어 캘리브레이션을 먼저 선택하세요.')
+        role = selected['roles']['follower']
+        follower = SimpleNamespace(usb_identity=role['device']['usb_identity'],
+                                   profile=role['profile'], precision_mapper=PrecisionMapper(role['profile']))
+        entry = dict(path=str(Path(path).resolve()), approved_content=approved_content)
+        InstalledPath(SimpleNamespace(resolved_inputs=dict(
+            robot_model=dict(path=config.parent/data['inputs']['robot_model']), teleop_alignment=entry)), follower)
+        selection = dict(entry,path=os.path.relpath(entry['path'],config.parent))
+    update_device_consent(config,'teleop_alignment',selection,data)
+    return dict(path=str(config))
 
 
 def save_configuration(workspace,name,recipe):
@@ -69,7 +120,7 @@ def bind_configuration(project,path,workspace):
     project=Project(project);project.require_writable();path=Path(path).resolve();workspace=Path(workspace).resolve()
     if not path.is_relative_to(workspace/'devices')or not path.is_file():raise ValueError('Device configuration must be owned by workspace/devices')
     from real2sim_builder.candidate import exclusive
-    binding = {'path':os.path.relpath(path,project.root),'sha256':file_sha256(path),'automatic_connect':False}
+    binding = {'path':os.path.relpath(path,project.root),'automatic_connect':False}
     with exclusive(project):
         info=read(project.root/'project.yaml')
         if info.get('device_configuration') != binding:
@@ -137,6 +188,9 @@ def validate_device_configuration(workspace, path):
     if missing := required - inputs.keys():
         raise ValueError('장치 구성 필수 입력 누락: ' + ', '.join(sorted(missing)))
     for key, value in inputs.items():
+        role = {'device_profile':'follower', 'leader_device_profile':'leader'}.get(key)
+        if selected and (role or key in ('calibration_profile','leader_calibration_profile')):
+            continue
         dependency = (path.parent / value).resolve()
         if key == 'project':
             continue  # Scene Prepare supplies the selected Project for each session.
@@ -151,10 +205,7 @@ def validate_device_configuration(workspace, path):
                     not isinstance(cameras.get(name), dict) or cameras[name].get('index_or_path') in (None, '')
                     for name in ('side', 'wrist')) or cameras['side']['index_or_path'] == cameras['wrist']['index_or_path']:
                 raise ValueError(f'{dependency}: 서로 다른 Side/Wrist 카메라가 필요합니다.')
-        role = {'device_profile':'follower', 'leader_device_profile':'leader'}.get(key)
         if role:
-            if selected and role not in selected['roles']:
-                continue  # Unmeasured role is selectable for setup, not for execution.
             spec = device_spec(dependency, read(dependency))
             calibration = Path(spec['calibration_path'])
             sdk = spec['sdk']
@@ -244,7 +295,7 @@ def configure_selected(workspace,name,choices,*,existing=None):
     if updating:
         recipe = copy.deepcopy(previous)
     elif same_pair:
-        recipe=copy.deepcopy(previous);recipe.pop('engine',None);recipe['inputs'].pop('project',None);recipe['inputs'].pop('candidate',None)
+        recipe=copy.deepcopy(previous);recipe.pop('inverse_approval',None);recipe.pop('teleop_alignment',None);recipe.pop('engine',None);recipe['inputs'].pop('project',None);recipe['inputs'].pop('candidate',None)
         recipe['stage']='capture_session'if previous['stage']!='scene_capture'else'scene_capture'
         recipe['inputs']={k:str((existing.parent/v).resolve())for k,v in recipe['inputs'].items()}
     if direct:
@@ -297,18 +348,17 @@ def configure_selected(workspace,name,choices,*,existing=None):
     return path
 
 
-def publish_calibration(workspace, source, destination, data, *, evidence=(), effective=None, before_publish=None):
-    """Publish one new snapshot. No active device or Project pointer is changed here."""
+def publish_calibration(workspace, source, destination, data, *, evidence=None, measured=None, before_publish=None):
+    """Expose the device only after the single immutable measurement is complete."""
     import os
+    import shutil
     from tempfile import TemporaryDirectory
     from datetime import datetime, timezone
     from real2sim_builder.files import read
-    from scene_contract.calibration_set import HARDWARE_FILENAME, SCHEMA, device_spec, read_set, reference
-    from scene_contract.effective_calibration import FILENAME
-    from scene_contract.so101 import JOINTS
+    from scene_contract.calibration_set import HARDWARE_FILENAME, SCHEMA, read_set, reference
+    from scene_contract.so101 import JOINTS, joint_specs
     from scene_contract.atomic import sync_directory, write_atomic_bytes
-    from ..data.io_primitives import atomic_json, digest, link_or_copy_verified
-    from .sdk_calibration import _measured
+    from ..data.io_primitives import atomic_json
 
     workspace, source, destination = (Path(p).resolve() for p in (workspace, source, destination))
     base = destination.parent
@@ -325,104 +375,86 @@ def publish_calibration(workspace, source, destination, data, *, evidence=(), ef
     revision = f'r{number:03d}'
     root = family/revision
     config = copy.deepcopy(data)
-    inputs = {k:str((source.parent/v).resolve()) for k,v in config['inputs'].items()}
-    # A legacy source_robot_model only describes the pre-measurement profile.
-    # _measured binds both new roles to robot_model, which Source also resolves.
-    for key in ('candidate','project','source_robot_model'):
-        inputs.pop(key, None)
-    hashes = {k:file_sha256(inputs[k]) for k in ('robot_model','camera_config') if k in inputs}
+    config.pop('inverse_approval', None)
+    inputs = {k:str((source.parent/v).resolve()) for k,v in config['inputs'].items()
+              if k not in ('candidate','project','source_robot_model')}
     roles, specs = {}, {}
-    proof = dict(parent['evidence']) if parent else {}
-    for path in ([evidence] if isinstance(evidence,(str,Path)) else evidence):
-        path = Path(path).resolve()
-        proof[path.relative_to(workspace).as_posix()] = file_sha256(path)
-    with TemporaryDirectory(dir=family, prefix='.publishing-') as tmp:
-        pending = Path(tmp)
-        if 'camera_config' in inputs:
-            # The original device setup is editable. Only a previous revision's
-            # sealed snapshot may share storage with the new one.
-            camera = Path(inputs['camera_config'])
-            snapshot = 'cameras' + camera.suffix
-            if parent and camera == Path(parent['path']).parent/snapshot:
-                link_or_copy_verified(camera, pending/snapshot, hashes['camera_config'])
-            else:
-                write_atomic_bytes(pending/snapshot, camera.read_bytes(), exclusive=True)
-                if file_sha256(pending/snapshot) != hashes['camera_config']:
-                    raise ValueError('보정 발행 중 카메라 설정이 바뀌었습니다.')
-            inputs['camera_config'] = str(root/snapshot)
-        for role, prefix in (('follower',''),('leader','leader_')):
-            key = prefix+'device_profile'
-            if key not in inputs or prefix+'calibration_profile' not in inputs:
-                continue
-            if not _measured(inputs, prefix):
-                raise ValueError(role+' · 영점·범위·그리퍼 검증을 완료한 보정만 발행할 수 있습니다.')
-            spec = device_spec(inputs[key],read(inputs[key]))
-            ident = spec['sdk']['id']
-            if not re.fullmatch(r'[A-Za-z0-9_-]+',ident) or not spec['usb_identity'].get('serial'):
-                raise ValueError('SDK ID와 USB 식별 정보를 확인하세요.')
-            sdk = Path(spec['calibration_path'])
-            profile_path = Path(inputs[prefix+'calibration_profile'])
-            profile = read(profile_path)
-            if profile.get('usb_identity_sha256', digest(spec['usb_identity'])) != digest(spec['usb_identity']):
-                raise ValueError('USB 장치와 Precision 보정의 식별 정보가 다릅니다.')
-            row = roles[role] = dict(profile=profile, sdk=read(sdk), sdk_sha256=file_sha256(sdk),
-                                     profile_sha256=file_sha256(profile_path),
-                                     device=dict(id=ident, usb_identity=spec['usb_identity']))
-            sdk_rel = Path('sdk')/role/sdk.name
-            precision_rel = Path('precision')/(role+'.json')
-            for path, relative, sha in ((sdk,sdk_rel,row['sdk_sha256']),
-                                        (profile_path,precision_rel,row['profile_sha256'])):
-                (pending/relative).parent.mkdir(parents=True, exist_ok=True)
-                link_or_copy_verified(path,pending/relative,sha)
-            inputs[prefix+'calibration_profile'] = str(root/precision_rel)
-            inputs[key] = str(base/(role+'.json'))
-            for old in ('calibration_id','command_calibration_id'):
-                spec.pop(old,None)
-            spec['calibration_path'] = os.path.relpath(root/sdk_rel,base)
-            spec['sdk']['calibration_dir'] = os.path.dirname(spec['calibration_path'])
-            specs[role] = spec
-        if not roles:
-            raise ValueError('저장할 관절 보정이 없습니다.')
-        if parent and effective is None and 'follower' in roles and (
-                parent['roles'].get('follower') == roles['follower'] and parent['input_sha256'] == hashes):
-            effective = parent['effective']
-        if effective is not None:
-            atomic_json(pending/FILENAME,effective)
-        record = dict(schema=SCHEMA, set_id=set_id, revision=revision, parent=reference(parent) if parent else None,
-                      created_at=datetime.now(timezone.utc).isoformat(), joint_order=list(JOINTS), units='rad',
-                      coordinates='real_model_rad', command='absolute_position', physical_verified=False,
-                      roles=roles, input_sha256=hashes, evidence=proof,
-                      effective_sha256=file_sha256(pending/FILENAME) if effective else None)
-        atomic_json(pending/HARDWARE_FILENAME,record)
-        ref = dict(set_id=set_id,revision=revision,sha256=file_sha256(pending/HARDWARE_FILENAME),
-                   path=os.path.relpath(root/HARDWARE_FILENAME,base))
-        config['calibration_set'] = ref
-        config['inputs'] = {k:os.path.relpath(v,base) for k,v in inputs.items()}
-        config['output'] = {'directory':'../../capture/new-session'}
-        for role, spec in specs.items():
-            atomic_json(base/(role+'.json'),dict(spec,calibration_set=ref))
-        pending.rename(root)
-        sync_directory(family)
-    # A private name keeps incomplete configurations out of the UI catalog.
+    proof = list(parent['evidence']) if parent else []
+    if evidence:
+        proof.append(Path(evidence).resolve().relative_to(workspace).as_posix())
+    master = root/HARDWARE_FILENAME
+    ref = dict(set_id=set_id, revision=revision, path=os.path.relpath(master,base))
+    for role, prefix in (('follower',''),('leader','leader_')):
+        key = prefix+'device_profile'
+        if measured and role == measured[0]['role']:
+            spec, profile = copy.deepcopy(measured)
+        elif parent and role in parent['roles']:
+            spec = read(inputs[key])
+            profile = parent['roles'][role]['profile']
+        else:
+            continue
+        ident = spec['sdk']['id']
+        if not re.fullmatch(r'[A-Za-z0-9_-]+',ident) or not spec['usb_identity'].get('serial'):
+            raise ValueError('SDK ID와 USB 식별 정보를 확인하세요.')
+        roles[role] = dict(profile=profile, device=dict(id=ident,usb_identity=spec['usb_identity']))
+        inputs[prefix+'calibration_profile'] = str(master)
+        inputs[key] = str(base/(role+'.json'))
+        spec['calibration_path'] = f'sdk/{role}/{ident}.json'
+        spec['sdk']['calibration_dir'] = f'sdk/{role}'
+        specs[role] = dict(spec, calibration_set=ref)
+    if not roles:
+        raise ValueError('저장할 관절 보정이 없습니다.')
+    record = dict(schema=SCHEMA, set_id=set_id, revision=revision, parent=reference(parent) if parent else None,
+                  created_at=datetime.now(timezone.utc).isoformat(), joint_order=list(JOINTS), units='rad',
+                  coordinates='real_model_rad', command='absolute_position', physical_verified=False,
+                  roles=roles, kinematics=joint_specs(inputs['robot_model']), evidence=proof)
     draft = base/('.'+uuid.uuid4().hex+'.yaml')
+    created = []
     try:
-        atomic_json(draft,config,exclusive=True)
+        with TemporaryDirectory(dir=family, prefix='.publishing-') as tmp:
+            pending = Path(tmp)
+            if 'camera_config' in inputs:
+                camera = Path(inputs['camera_config'])
+                if camera.is_file() and not parent:
+                    snapshot = 'cameras' + camera.suffix
+                    write_atomic_bytes(pending/snapshot, camera.read_bytes(), exclusive=True)
+                    inputs['camera_config'] = str(root/snapshot)
+            config['calibration_set'] = ref
+            config['inputs'] = {k:os.path.relpath(v,base) for k,v in inputs.items()}
+            config['output'] = {'directory':'../../capture/new-session'}
+            if alignment := config.get('teleop_alignment'):
+                if measured and measured[0]['role'] == 'follower':
+                    config.pop('teleop_alignment')
+                else:
+                    alignment['path'] = os.path.relpath(source.parent/alignment['path'],base)
+            atomic_json(pending/HARDWARE_FILENAME,record,exclusive=True)
+            for role, spec in specs.items():
+                path = base/(role+'.json')
+                atomic_json(path,spec,exclusive=True)
+                created.append((path,path.lstat()))
+            atomic_json(draft,config,exclusive=True)
+            pending.rename(root)
+            created.append((root,root.lstat()))
+            sync_directory(family)
         read_set(draft)
-        if before_publish is not None:
+        if before_publish:
             before_publish(draft)
         os.link(draft,destination)
-        try:
-            sync_directory(base)
-        except OSError:
-            # A failed publication must not look usable after motor rollback.
-            # Only withdraw the linked draft, never a different writer's file.
+        created.append((destination,draft.lstat()))
+        sync_directory(base)
+    except BaseException:
+        for path, stamp in reversed(created):
             try:
-                if os.path.samestat(draft.lstat(), destination.lstat()):
-                    destination.unlink()
-                    sync_directory(base)
+                if os.path.samestat(stamp,path.lstat()):
+                    if path == root:
+                        shutil.rmtree(path)
+                    else:
+                        path.unlink()
             except FileNotFoundError:
                 pass
-            raise
+        if not any(family.iterdir()):
+            family.rmdir()
+        raise
     finally:
         draft.unlink(missing_ok=True)
     return destination

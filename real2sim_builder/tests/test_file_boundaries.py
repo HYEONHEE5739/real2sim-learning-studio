@@ -6,7 +6,7 @@ import pytest
 from real2sim_builder.files import digest
 from real2sim_builder.scene import local_path
 from real2sim_builder.submission_compiler import owned_file
-from real2sim_builder.visual_evidence import _owned_path
+from real2sim_builder.files import evidence_path
 
 
 @pytest.mark.parametrize('compact', [True, False])
@@ -31,5 +31,5 @@ def test_project_local_asset_and_candidate_keep_distinct_link_rules(tmp_path):
     with pytest.raises(ValueError, match='owned experiment'):
         owned_file(root, 'alias.txt')
     with pytest.raises(ValueError, match='inside the Candidate'):
-        _owned_path(root, 'alias.txt')
-    assert _owned_path(root, 'missing.txt') == root/'missing.txt'
+        evidence_path(root, 'alias.txt')
+    assert evidence_path(root, 'missing.txt') == root/'missing.txt'

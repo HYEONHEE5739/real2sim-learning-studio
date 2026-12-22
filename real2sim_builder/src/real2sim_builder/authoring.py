@@ -132,7 +132,7 @@ def bind_scene_views(result, images, scene_state, capture_layouts=(), *, recheck
     """Bind original RGB and pixel grids to the Scene's shared optical cameras."""
     import copy
     from .cameras import camera_pixels
-    from .observations import camera_type, _digest, view_quality_reasons
+    from .observations import camera_type, observation_frame, view_quality_reasons
     from .scene import camera_calibration_signature, frame_world
     import numpy as np
 
@@ -147,7 +147,7 @@ def bind_scene_views(result, images, scene_state, capture_layouts=(), *, recheck
         if kind=='external':
             external_pose = frame_world(result,cam['frame'])@np.asarray(cam['pose']['value'])
             external_pose[:3,:3] = external_pose[:3,:3] @ optical.T
-        registrations[image['id']]={'image_id':image['id'],'source_image_sha256':image['sha256'],'image_record_sha256':_digest(image),
+        registrations[image['id']]={'image_id':image['id'],'source_image_sha256':image['sha256'],'capture_frame':observation_frame(image),
             'scene_state_id':image['scene_state_id'],'camera_type':kind,'camera':cam['id'],
             'status':'REGISTERED_CALIBRATED'if calibrated else'REGISTERED_ESTIMATED',
             'T_world_camera':external_pose.tolist() if external_pose is not None else None,

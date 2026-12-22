@@ -80,12 +80,14 @@ def register_observation_images(project, root):
     with exclusive(project):
         evidence=project.read_evidence(resolve=False)
         previous=next((r for r in evidence.get('documents',[])if r['path']==relative),None)
+        for name in ('side','wrist'):
+            if sha(root/(name+'.png')) != record['image_sha256'][name]:
+                raise ValueError('Sealed observation image changed')
         if previous:
             if previous['sha256']!=digest:raise ValueError('Registered observation identity changed')
-            return
-        for name in('side','wrist'):
+            return record
+        for name in ('side','wrist'):
             source=root/(name+'.png')
-            if sha(source)!=record['image_sha256'][name]:raise ValueError('Sealed observation image changed')
             with Image.open(source)as image:resolution=list(image.size)
             evidence['images'].append(sdk_reference_image({'path':source.relative_to(project.root).as_posix(),'camera':name,'split':'train',
                 'timestamp':record['camera_timing'][name]['read_end']['monotonic_ns'],'resolution':resolution,
@@ -95,6 +97,7 @@ def register_observation_images(project, root):
         project.write_evidence(evidence)
         project.prune_missing_packages()
         project.invalidate()
+        return record
 
 
 def sdk_reference_image(row):

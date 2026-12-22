@@ -6,7 +6,6 @@ from scene_contract.so101 import (
     SCHEMA as SCHEMA,
     JOINTS as JOINTS,
     EffectiveJointCalibration as EffectiveJointCalibration,
-    effective_scene_binding as effective_scene_binding,
     GravityTorques as GravityTorques,
     values as values,
     SO101SimJointMapper as SO101SimJointMapper,

@@ -3,6 +3,8 @@
 import copy
 import json
 import pytest
+from checkpoint_fixture import _comparison_fixture, _evaluation_run, _official_validate, _plan, _resume_evaluation, _tiny_checkpoint, _ui_config, config
+from robot_learning_workbench.data.io_primitives import file_sha256
 import sys
 import torch
 import yaml
@@ -17,14 +19,14 @@ from robot_learning_workbench.learning.validate import evaluate
 from robot_learning_workbench.recipe import prepare_recipe, read_recipe
 from robot_learning_workbench.ui.operations import execute
 from checkpoint_fixture import official_checkpoint, official_datasets
-from test_learning_policy import official, validation
+from checkpoint_fixture import official, validation
 from types import SimpleNamespace
 
 
 def test_dataloader_inspector_checks_official_episode_padding(tmp_path):
     from robot_learning_workbench.learning.validate import inspect_dataloader
 
-    from test_dataset_publication import video_source
+    from checkpoint_fixture import video_source
     from robot_learning_workbench.data.lerobot import materialize
 
     source = video_source.__wrapped__(tmp_path)
@@ -42,56 +44,14 @@ def test_dataloader_inspector_checks_official_episode_padding(tmp_path):
 
 @pytest.fixture
 def training_data(tmp_path):
-    from test_dataset_publication import lerobot_dataset_source as source, _three_frame_video
+    from checkpoint_fixture import lerobot_dataset_source as source, _three_frame_video
     from robot_learning_workbench.data.lerobot import materialize
     return materialize(source(tmp_path, media={'side': _three_frame_video(tmp_path)}),
                        tmp_path/'dataset',task='pick red cube')
 
-def _ui_config(dataset,output):
-    cfg=execute({'operation':'training_config','arguments':{
-        'policy_type':'act','dataset':str(dataset),'output':str(output)}})['config']
-    assert cfg['policy']['device'] == 'cuda'
-    # Preserve the complete UI JSON including null/default fields. Restrict
-    # runtime to CPU and tiny steps; neither optimization nor model init runs.
-    cfg['policy']['device']='cpu'
-    cfg.update(steps=2,batch_size=1,num_workers=0,save_freq=1,log_freq=1)
-    return cfg
 
-def _official_validate(config,path,monkeypatch,*,overrides=()):
-    from lerobot.configs.train import TrainPipelineConfig
-    path.parent.mkdir(parents=True,exist_ok=True)
-    path.write_text(json.dumps(config))
-    args=['--config_path='+str(path),*overrides]
-    with monkeypatch.context()as context:
-        context.setattr(sys,'argv',['lerobot-train',*args])
-        resolved=TrainPipelineConfig.from_pretrained(path,local_files_only=True,cli_args=list(overrides))
-        resolved.validate()
-    return resolved
 
-def _tiny_checkpoint(root,resolved,step=1):
-    import torch
-    from safetensors.torch import save_file
-    from lerobot.utils.train_utils import save_training_state
-    policy=root/'pretrained_model';policy.mkdir(parents=True)
-    resolved.save_pretrained(policy)
-    resolved.policy.save_pretrained(policy)
-    save_file({'fixture_only':torch.ones(1)},str(policy/'model.safetensors'))
-    for name in ('policy_preprocessor.json','policy_postprocessor.json'):
-        (policy/name).write_text(json.dumps({'fixture_only':True}))
-    optimizer=resolved.optimizer.build([torch.nn.Parameter(torch.ones(1))])
-    scheduler=resolved.scheduler.build(optimizer,resolved.steps)if resolved.scheduler else None
-    save_training_state(root,step,optimizer,scheduler)
-    return root
 
-def _plan(path,config,*,mode='scratch',checkpoint=None,policy=None):
-    cfg_path=path/'request.json';cfg_path.write_text(json.dumps(config))
-    inputs={'dataset':config['dataset']['root'],'training_config':str(cfg_path)}
-    if checkpoint is not None:inputs['checkpoint']=str(checkpoint)
-    if policy is not None:inputs['policy']=str(policy)
-    recipe=path/'recipe.yaml'
-    recipe.write_text(yaml.safe_dump({'schema_version':1,'stage':'train','inputs':inputs,
-        'execution':{'mode':mode},'output':{'directory':config['output_dir']}}))
-    return prepare_recipe(read_recipe(recipe))
 
 def test_full_ui_act_defaults_seal_after_official_normalization(tmp_path,training_data,monkeypatch):
     requested=_ui_config(training_data,tmp_path/'run')
@@ -101,7 +61,7 @@ def test_full_ui_act_defaults_seal_after_official_normalization(tmp_path,trainin
     actual=resolved.to_dict()
     assert actual['job_name']=='act'and actual['optimizer']['type']=='adamw'
     checkpoint=_tiny_checkpoint(tmp_path/'closed/000001',resolved)
-    record=seal_checkpoint(checkpoint,dataset=training_data,config=requested,recipe_sha256='1'*64)
+    record=seal_checkpoint(checkpoint,dataset=training_data,config=requested)
     assert record['complete']is True and record['step']==1
     assert checkpoint_record(checkpoint)['dataset_identity']==vars(native.load_catalog(training_data).identity)
     assert requested==before
@@ -119,7 +79,7 @@ def test_trainer_requires_batch_check_before_publishing_checkpoint(tmp_path, tra
     def seal(folder, **kwargs):
         sealed.append(folder)
         (folder / 'workbench-checkpoint.json').touch()
-        return {'step': 2}
+        return {'step': 2, 'checkpoint_id':'confirmed'}
 
     class TrainerChild:
         pid = 0
@@ -167,7 +127,7 @@ def test_training_rejects_held_out_episodes(tmp_path, training_data, monkeypatch
     plan = _plan(tmp_path, _ui_config(training_data, tmp_path / 'scratch'))
     catalog = native.load_catalog(training_data)
     held = replace(catalog, splits={held_out: [catalog.episodes[0].episode_id]})
-    monkeypatch.setattr(train, 'load_catalog', lambda path: held)
+    plan.catalogs['dataset'] = held
     with pytest.raises(native.DataError, match='val/test'):
         training_command(plan)
 
@@ -177,7 +137,7 @@ def test_act_requires_images_or_environment_state_before_training(tmp_path, rout
     from robot_learning_workbench import cli
     from robot_learning_workbench.learning import train
     from robot_learning_workbench.data.lerobot import materialize
-    from test_dataset_publication import lerobot_dataset_source
+    from checkpoint_fixture import lerobot_dataset_source
 
     dataset = materialize(lerobot_dataset_source(tmp_path), tmp_path/'data', task='pick')
     cfg = _ui_config(dataset, tmp_path/'out')
@@ -196,7 +156,7 @@ def test_act_requires_images_or_environment_state_before_training(tmp_path, rout
 def test_act_metadata_can_supply_environment_state_without_a_camera(tmp_path):
     from robot_learning_workbench.learning import train
     from robot_learning_workbench.data.lerobot import materialize
-    from test_dataset_publication import lerobot_dataset_source
+    from checkpoint_fixture import lerobot_dataset_source
 
     dataset = materialize(lerobot_dataset_source(tmp_path), tmp_path/'data', task='pick')
     info = native.read_json(dataset/'meta/info.json')
@@ -212,7 +172,7 @@ def test_act_metadata_can_supply_environment_state_without_a_camera(tmp_path):
 @pytest.mark.parametrize('view', [True, False])
 def test_smolvla_padding_views_do_not_replace_a_recorded_camera(tmp_path, view):
     from robot_learning_workbench.data.lerobot import materialize
-    from test_dataset_publication import lerobot_dataset_source, _three_frame_video
+    from checkpoint_fixture import lerobot_dataset_source, _three_frame_video
 
     source = lerobot_dataset_source(tmp_path, media={'side': _three_frame_video(tmp_path)} if view else None)
     dataset = materialize(source, tmp_path/'data', task='pick')
@@ -237,7 +197,7 @@ def test_training_uses_actual_processor_camera_keys_and_stats(tmp_path, monkeypa
     from lerobot.policies.factory import make_pre_post_processors
     from lerobot.processor.rename_processor import RenameObservationsProcessorStep
     from robot_learning_workbench.data.lerobot import materialize
-    from test_dataset_publication import lerobot_dataset_source, _three_frame_video
+    from checkpoint_fixture import lerobot_dataset_source, _three_frame_video
 
     name = 'side' if case in ('identity', 'removed', 'collision') else 'front'
     if case == 'role_swap':
@@ -306,7 +266,7 @@ def test_training_uses_actual_processor_camera_keys_and_stats(tmp_path, monkeypa
 def test_preflight_compares_official_shapes_cameras_and_time_before_freezing(tmp_path, monkeypatch):
     from robot_learning_workbench.learning import train
     from robot_learning_workbench.data.lerobot import materialize
-    from test_dataset_publication import video_source
+    from checkpoint_fixture import video_source
 
     dataset = materialize(video_source.__wrapped__(tmp_path), tmp_path/'video', task='pick')
     cfg = _ui_config(dataset, tmp_path/'new')
@@ -355,7 +315,7 @@ def test_preflight_external_provenance_unknown_and_declared_conflicts(tmp_path, 
     report = train.training_preflight(_plan(tmp_path, cfg))
     row, = [row for row in report['checks'] if row['name'] == '학습 데이터 보정']
     assert source['scene_identity']['revision'] in row['actual']
-    assert source['calibration_sha256'] in row['actual'] and '추가 변환 없음' in row['actual']
+    assert '기록된 제어 좌표' in row['actual'] and '추가 변환 없음' in row['actual']
     (training_data/'workbench.json').unlink()
     report = train.training_preflight(_plan(tmp_path, cfg))
     assert report['status'] == 'warning'
@@ -390,12 +350,12 @@ def test_full_ui_request_reaches_training_command_and_owned_frozen_resume_seals(
     checkpoint=_tiny_checkpoint(tmp_path/'closed/000001',scratch)
     # Seed an already-normalized valid checkpoint so this test independently
     # reaches the Resume path even before the separate null/default bug is fixed.
-    seal_checkpoint(checkpoint,dataset=training_data,config=scratch.to_dict(),recipe_sha256='2'*64)
+    seal_checkpoint(checkpoint,dataset=training_data,config=scratch.to_dict())
     new=copy.deepcopy(scratch.to_dict());new.update(resume=True,steps=4,output_dir=str(tmp_path/'resumed'))
     resume_dir=tmp_path/'resume-request';resume_dir.mkdir()
     plan=_plan(resume_dir,new,mode='resume',checkpoint=checkpoint/'pretrained_model' if leaf else checkpoint)
     assert Path(plan.resolved_inputs['checkpoint']['path']) == checkpoint
-    assert 'training_state/optimizer_state.safetensors' in plan.resolved_inputs['checkpoint']['files']
+    assert 'files' not in plan.resolved_inputs['checkpoint']
     args,raw=training_command(plan)
     frozen=freeze_inputs(plan,args,raw)
     config_path=Path(next(arg.split('=',1)[1]for arg in frozen if arg.startswith('--config_path=')))
@@ -406,7 +366,7 @@ def test_full_ui_request_reaches_training_command_and_owned_frozen_resume_seals(
     assert resolved.policy.pretrained_path==config_path.parent
     assert resolved.output_dir==plan.output_path and resolved.steps==4 and resolved.resume
     out=_tiny_checkpoint(tmp_path/'resumed/checkpoints/000004',resolved,step=4)
-    result=seal_checkpoint(out,dataset=training_data,config=raw,recipe_sha256='3'*64)
+    result=seal_checkpoint(out,dataset=training_data,config=raw)
     assert result['step']==4 and result['complete']is True
     assert checkpoint_record(checkpoint)['step']==1
 
@@ -424,7 +384,7 @@ def test_normalization_does_not_accept_actual_saved_training_changes(tmp_path,tr
     elif change=='dataset':saved['dataset']['repo_id']='other/dataset'
     else:saved['steps']+=1
     path.write_text(json.dumps(saved))
-    with pytest.raises(native.DataError):seal_checkpoint(checkpoint,dataset=training_data,config=wanted,recipe_sha256='4'*64)
+    with pytest.raises(native.DataError):seal_checkpoint(checkpoint,dataset=training_data,config=wanted)
     assert not(checkpoint/'workbench-checkpoint.json').exists()
 
 @pytest.mark.parametrize('damage',['sha','incomplete'])
@@ -435,19 +395,19 @@ def test_finite_checkpoint_integrity_guards_survive_config_resolution(tmp_path,t
     wanted=resolved.to_dict()
     if damage=='incomplete':
         (checkpoint/'training_state/rng_state.safetensors').unlink()
-        with pytest.raises(native.DataError):seal_checkpoint(checkpoint,dataset=training_data,config=wanted,recipe_sha256='5'*64)
+        with pytest.raises(native.DataError):seal_checkpoint(checkpoint,dataset=training_data,config=wanted)
         assert not(checkpoint/'workbench-checkpoint.json').exists()
     else:
-        seal_checkpoint(checkpoint,dataset=training_data,config=wanted,recipe_sha256='6'*64)
+        seal_checkpoint(checkpoint,dataset=training_data,config=wanted)
         path=checkpoint/'pretrained_model/model.safetensors';path.write_bytes(path.read_bytes()+b'tamper')
-        with pytest.raises(native.DataError,match='changed/missing'):checkpoint_record(checkpoint)
+        with pytest.raises(native.DataError,match='Invalid checkpoint tensor file'):checkpoint_record(checkpoint, resume=True)
 
-@pytest.mark.parametrize('change',['architecture','optimizer','policy_lr','seed','batch','dataset','path'])
+@pytest.mark.parametrize('change',['architecture','optimizer','policy_lr','seed','batch','dataset'])
 def test_resume_rejects_real_semantic_changes_before_freezing(tmp_path,training_data,monkeypatch,change):
     requested=_ui_config(training_data,tmp_path/'scratch')
     resolved=_official_validate(requested,tmp_path/'input/train_config.json',monkeypatch)
     checkpoint=_tiny_checkpoint(tmp_path/'closed/000001',resolved)
-    seal_checkpoint(checkpoint,dataset=training_data,config=requested,recipe_sha256='7'*64)
+    seal_checkpoint(checkpoint,dataset=training_data,config=requested)
     new=copy.deepcopy(requested);new.update(resume=True,steps=4,output_dir=str(tmp_path/'resumed'))
     if change=='architecture':new['policy']['dim_model']+=8
     elif change=='optimizer':new['optimizer']=resolved.to_dict()['optimizer'];new['optimizer']['lr']*=2
@@ -455,7 +415,6 @@ def test_resume_rejects_real_semantic_changes_before_freezing(tmp_path,training_
     elif change=='seed':new['seed']+=1
     elif change=='batch':new['batch_size']+=1
     elif change=='dataset':new['dataset']['repo_id']='other/dataset'
-    else:new['policy']['pretrained_path']=str(checkpoint/'pretrained_model')+'-unowned'
     plan=_plan(tmp_path,new,mode='resume',checkpoint=checkpoint)
     with pytest.raises(native.DataError):training_command(plan)
     assert not Path(new['output_dir']).exists()
@@ -465,7 +424,7 @@ def test_finetune_and_resume_use_saved_resolved_configuration(tmp_path,training_
     requested=_ui_config(training_data,tmp_path/'scratch')
     scratch=_official_validate(requested,tmp_path/'input/train_config.json',monkeypatch)
     checkpoint=_tiny_checkpoint(tmp_path/'closed/000001',scratch)
-    old=seal_checkpoint(checkpoint,dataset=training_data,config=requested,recipe_sha256='8'*64)
+    old=seal_checkpoint(checkpoint,dataset=training_data,config=requested)
     assert old['resolved_config']
     assert checkpoint_record(checkpoint)==old
     new=copy.deepcopy(requested);new['output_dir']=str(tmp_path/'finetune')
@@ -475,7 +434,7 @@ def test_finetune_and_resume_use_saved_resolved_configuration(tmp_path,training_
     assert raw==new and '--resume=true'not in argv
     resolved=_official_validate(raw,tmp_path/'finetune-input/train_config.json',monkeypatch)
     sealed=_tiny_checkpoint(tmp_path/'finetune/checkpoints/000001',resolved)
-    assert seal_checkpoint(sealed,dataset=training_data,config=raw,recipe_sha256='9'*64)['complete']
+    assert seal_checkpoint(sealed,dataset=training_data,config=raw)['complete']
     new=copy.deepcopy(requested);new.update(resume=True,steps=4,output_dir=str(tmp_path/'resume-scratch'))
     argv,_=training_command(_plan(tmp_path,new,mode='resume',checkpoint=checkpoint))
     assert '--resume=true'in argv
@@ -498,7 +457,7 @@ def test_act_finetune_resolves_ui_features_and_allows_new_lr(tmp_path, monkeypat
     from lerobot.datasets.utils import dataset_to_policy_features
     from robot_learning_workbench.data.lerobot import materialize
     from robot_learning_workbench.learning.train import validate_config
-    from test_dataset_publication import video_source
+    from checkpoint_fixture import video_source
 
     dataset = materialize(video_source.__wrapped__(tmp_path), tmp_path / 'official', task='pick')
     output = tmp_path / 'fine'
@@ -541,28 +500,28 @@ def test_invalid_or_beyond_target_checkpoint_step_is_not_sealed(tmp_path,trainin
     resolved=_official_validate(requested,tmp_path/'input/train_config.json',monkeypatch)
     checkpoint=_tiny_checkpoint(tmp_path/'closed/000001',resolved)
     (checkpoint/'training_state/training_step.json').write_text(json.dumps({'step':step}))
-    with pytest.raises(native.DataError):seal_checkpoint(checkpoint,dataset=training_data,config=requested,recipe_sha256='a'*64)
+    with pytest.raises(native.DataError):seal_checkpoint(checkpoint,dataset=training_data,config=requested)
     assert not(checkpoint/'workbench-checkpoint.json').exists()
 
 def test_checkpoint_record_step_and_requested_dataset_are_bound(tmp_path,training_data,monkeypatch):
     from robot_learning_workbench.data.lerobot import materialize
-    from test_dataset_publication import lerobot_dataset_source as source
+    from checkpoint_fixture import lerobot_dataset_source as source
     requested=_ui_config(training_data,tmp_path/'run')
     resolved=_official_validate(requested,tmp_path/'input/train_config.json',monkeypatch)
     checkpoint=_tiny_checkpoint(tmp_path/'closed/000001',resolved)
     other=materialize(source(tmp_path,'other-source'),tmp_path/'other-dataset',task='pick red cube')
-    with pytest.raises(native.DataError):seal_checkpoint(checkpoint,dataset=other,config=requested,recipe_sha256='b'*64)
-    record=seal_checkpoint(checkpoint,dataset=training_data,config=requested,recipe_sha256='b'*64)
+    with pytest.raises(native.DataError):seal_checkpoint(checkpoint,dataset=other,config=requested)
+    record=seal_checkpoint(checkpoint,dataset=training_data,config=requested)
     record['step']=2
     (checkpoint/'workbench-checkpoint.json').write_text(json.dumps(record))
-    with pytest.raises(native.DataError):checkpoint_record(checkpoint)
+    with pytest.raises(native.DataError):checkpoint_record(checkpoint, resume=True)
 
 def test_raw_null_optimizer_is_not_a_saved_official_preset(tmp_path,training_data,monkeypatch):
     requested=_ui_config(training_data,tmp_path/'run')
     resolved=_official_validate(requested,tmp_path/'input/train_config.json',monkeypatch)
     checkpoint=_tiny_checkpoint(tmp_path/'closed/000001',resolved)
     (checkpoint/'pretrained_model/train_config.json').write_text(json.dumps(requested))
-    with pytest.raises(native.DataError):seal_checkpoint(checkpoint,dataset=training_data,config=requested,recipe_sha256='c'*64)
+    with pytest.raises(native.DataError):seal_checkpoint(checkpoint,dataset=training_data,config=requested)
     assert not(checkpoint/'workbench-checkpoint.json').exists()
 
 @pytest.mark.parametrize('change',['architecture','dataset','steps','optimizer'])
@@ -576,7 +535,7 @@ def test_resolved_snapshot_cannot_hide_a_different_request(tmp_path,training_dat
     elif change=='steps':wrong['steps']+=1
     else:wrong['optimizer']=resolved.to_dict()['optimizer'];wrong['optimizer']['lr']*=2
     with pytest.raises(native.DataError):
-        seal_checkpoint(checkpoint,dataset=training_data,config=wrong,resolved_config=resolved.to_dict(),recipe_sha256='e'*64)
+        seal_checkpoint(checkpoint,dataset=training_data,config=wrong,resolved_config=resolved.to_dict())
     assert not(checkpoint/'workbench-checkpoint.json').exists()
 
 def test_resume_rechecks_request_against_frozen_official_config_before_child(tmp_path,training_data,monkeypatch):
@@ -584,7 +543,7 @@ def test_resume_rechecks_request_against_frozen_official_config_before_child(tmp
     requested=_ui_config(training_data,tmp_path/'scratch')
     resolved=_official_validate(requested,tmp_path/'input/train_config.json',monkeypatch)
     checkpoint=_tiny_checkpoint(tmp_path/'closed/000001',resolved)
-    record=seal_checkpoint(checkpoint,dataset=training_data,config=requested,recipe_sha256='f'*64)
+    record=seal_checkpoint(checkpoint,dataset=training_data,config=requested)
     record['config']['policy']['dim_model']+=8
     (checkpoint/'workbench-checkpoint.json').write_text(json.dumps(record))
     new=copy.deepcopy(record['config']);new.update(resume=True,steps=4,output_dir=str(tmp_path/'resume'))
@@ -638,80 +597,62 @@ def test_experiment_manifest_tracks_checkpoint_lineage_and_actual_calibration(tm
     (dataset_path / 'meta').mkdir(parents=True)
     (dataset_path / 'meta/info.json').write_text('{"codebase_version": "v3.0"}')
     dataset = SimpleNamespace(root=dataset_path, kind='lerobot',
-                              identity=SimpleNamespace(dataset_id='dataset', metadata_sha256='a'*64),
-                              execution={'scene_identity': {'revision': 'source-revision'},
-                                         'effective_joint_profile_sha256': 'b'*64})
+                              identity=SimpleNamespace(dataset_id='dataset'),
+                              metadata={'control_contract': {'execution_basis':{'correction':{'scale':[1.]}}}},
+                              execution={'scene_identity': {'revision': 'source-revision'}})
     train_dir = tmp_path / 'train'
     checkpoints = []
     for step in (10, 20):
         path = train_dir / 'checkpoints' / str(step)
         path.mkdir(parents=True)
-        checkpoints.append({'step': step, 'path': str(path)})
-    record = {'dataset_identity': vars(dataset.identity), 'step': 20}
-    checkpoints[-1]['sha256'] = native.digest(record)
+        checkpoints.append({'step': step, 'path': str(path.relative_to(train_dir))})
+    record = {'dataset_identity': vars(dataset.identity), 'step': 20, 'checkpoint_id':'step-20'}
+    checkpoints[-1]['checkpoint_id'] = record['checkpoint_id']
     train_plan = SimpleNamespace(stage='train', engine=None, output_path=train_dir, scene_identity=None,
                                  resolved_inputs={}, input_documents={}, effective_settings={'execution': {}})
     write_experiment_manifest(train_plan, dataset=dataset, training_config={'seed': 37, 'policy': {'type': 'act'}},
                               checkpoints=checkpoints)
     training = json.loads((train_dir / 'experiment_manifest.json').read_text())
     assert training['dataset_version'] == 'v3.0'
-    assert training['dataset_sha256'] == 'a'*64
+    assert training['dataset_id'] == 'dataset'
     assert training['scene_revision'] == 'source-revision'
-    assert training['calibration_profile']['sha256'] == 'b'*64
+    assert training['calibration_profile']['coefficients'] == {'scale':[1.]}
     assert training['seed'] == 37
     assert training['previous_checkpoint'] == checkpoints[0]['path']
-    assert 'git_commit' not in training and 'code_identity' not in training and len(training['config_hash']) == 64
+    assert 'git_commit' not in training and 'code_identity' not in training and 'config_hash' not in training
 
     eval_dir = tmp_path / 'eval'
     eval_dir.mkdir()
     evaluation = SimpleNamespace(stage='real_evaluation', engine=None, output_path=eval_dir,
                                  scene_identity={'revision': 'evaluation-revision'},
-                                 resolved_inputs={'policy': {'path': checkpoints[1]['path']}},
+                                 resolved_inputs={'policy': {'path': str(train_dir/checkpoints[1]['path'])}},
                                  input_documents={'policy_config': {'type': 'act'}},
                                  effective_settings={'execution': {'mode': 'observe_only'}})
     write_experiment_manifest(evaluation, policy_record=record,
-                              correction={'profile_name': 'P2', 'sha256': 'c'*64, 'enabled': True, 'source': 'scene'})
+                              correction={'profile_name': 'P2', 'coefficients': {'scale':'c'}, 'enabled': True, 'source': 'scene'})
     result = json.loads((eval_dir / 'experiment_manifest.json').read_text())
     assert result['scene_revision'] == 'evaluation-revision'
     assert result['calibration_profile']['profile_name'] == 'P2'
     assert result['dataset_version'] == 'v3.0'
     assert result['previous_checkpoint'] == checkpoints[0]['path']
-    assert result['checkpoint_path'] == checkpoints[1]['path']
+    assert result['checkpoint_path'] == str(train_dir/checkpoints[1]['path'])
     assert result['seed'] is None
 
-def test_dataset_scene_calibration_requires_matching_manifest(tmp_path, monkeypatch):
-    from collections import namedtuple
-    from hashlib import sha256
-    from robot_learning_workbench import scene_preparation
-    from robot_learning_workbench.learning.experiment import write_experiment_manifest
+def test_resume_does_not_need_original_training_dataset_to_detect_overlap(tmp_path, monkeypatch):
+    from robot_learning_workbench.data.lineage import episode_keys
+    from robot_learning_workbench.learning import validate
 
-    root = tmp_path/'workbench_runs'
-    published = root/'scene'
-    published.mkdir(parents=True)
-    raw = b'{"profile_name": "P2"}'
-    (published/'real_sim_calibration.json').write_bytes(raw)
-    Identity = namedtuple('Identity', 'scene_id revision manifest_sha256')
-    identity = Identity('studio-project', 'rev-one', 'a'*64)
-    package = SimpleNamespace(root=published, identity=identity,
-                              files=[SimpleNamespace(path='real_sim_calibration.json', sha256=sha256(raw).hexdigest())])
-    project = SimpleNamespace(info={'id': identity.scene_id})
-    monkeypatch.setattr(scene_preparation, 'catalog_projects', lambda path: [project] if path == root else [])
-    monkeypatch.setattr(scene_preparation, 'scene_registration', lambda *_: {'manifest_sha256': identity.manifest_sha256})
-    monkeypatch.setattr(scene_preparation, 'registered_scene', lambda *_: (package, {}))
-    dataset = SimpleNamespace(root=root/'data', kind='lerobot',
-                              identity=SimpleNamespace(dataset_id='d', metadata_sha256='b'*64), execution={})
-    (dataset.root/'meta').mkdir(parents=True)
-    (dataset.root/'meta/info.json').write_text('{"codebase_version": "v3.0"}')
-    plan = SimpleNamespace(stage='train', output_path=tmp_path, resolved_inputs={}, input_documents={},
-                           effective_settings={'execution': {}})
-    config = {'policy': {'type': 'act'}}
-    dataset.execution['scene_identity'] = identity._asdict()
-    assert write_experiment_manifest(plan, dataset=dataset, training_config=config)['calibration_profile']['profile_name'] == 'P2'
-    dataset.execution['scene_identity']['manifest_sha256'] = 'c'*64
-    assert write_experiment_manifest(plan, dataset=dataset, training_config=config)['calibration_profile'] is None
+    prior = load_catalog(official_datasets()['train'])
+    keys, known = episode_keys(prior)
+    assert known
+    record = dict(dataset_identity={'dataset_id':'detached'}, dataset_history_complete=known,
+                  episode_keys=sorted(keys), control_contract=control_contract(prior))
+    monkeypatch.setattr(validate,'load_policy',lambda *a, **kw:(None,None,None,record))
+    plan = SimpleNamespace(catalogs={'dataset':prior}, effective_settings={'execution':{}}, input_documents={},
+                           resolved_inputs={'policy':{'path':'mock'}}, output_path=tmp_path/'output')
+    with pytest.raises(native.DataError, match='overlap'):
+        validate.evaluate(plan,events=lambda _:None,commands=lambda:())
 
-
-# External validation
 
 @pytest.mark.parametrize('declared',[False,True])
 def test_external_validation_separates_numerical_metrics_from_control_approval(tmp_path,declared):
@@ -747,11 +688,12 @@ def test_simulation_binding_stays_stricter_than_offline_comparison(tmp_path,monk
     from lerobot.configs.policies import PreTrainedConfig
     from lerobot.policies import factory
     from robot_learning_workbench.learning import policy
-    from test_learning_policy import ROOT
     cfg=PreTrainedConfig.from_pretrained(official_checkpoint()/'pretrained_model',local_files_only=True)
     if case=='delta':cfg.use_delta_joint_actions_aloha=True
     monkeypatch.setattr(policy,'load_policy',lambda *a,**kw:(NS(config=cfg),None,None,{'external_official':True,'control_contract':None}))
-    meaning=control_contract(load_catalog(official_datasets()['val']));model=meaning['robot_model_sha256']
+    meaning=control_contract(load_catalog(official_datasets()['val']));model=meaning['robot_model']
+    from checkpoint_fixture import _bind_test_coordinates
+    _bind_test_coordinates(monkeypatch, meaning)
     scene=NS(calibration={'records':{}})
     if case=='degree':meaning['action']['units']=['degree']*6
     if case=='order':meaning['joint_order'].reverse()
@@ -765,8 +707,6 @@ def test_simulation_binding_stays_stricter_than_offline_comparison(tmp_path,monk
 
 ROOT=Path(__file__).resolve().parents[2]
 
-def config(output):
-    return dict(dataset={'repo_id':'workbench/native','root':str(official_datasets()['train']),'video_backend':'pyav','use_imagenet_stats':False},output_dir=str(output),policy={'type':'act','device':'cuda','push_to_hub':False,'pretrained_backbone_weights':None},steps=2,batch_size=1,num_workers=0,eval_freq=0,log_freq=1,save_freq=1,wandb={'enable':False})
 
 def test_training_plan_is_official_and_refuses_side_effecting_options(tmp_path):
     from robot_learning_workbench.learning.train import validate_config
@@ -790,12 +730,12 @@ def test_training_plan_is_official_and_refuses_side_effecting_options(tmp_path):
 def test_prepare_training_checks_official_metadata_without_rehashing_shared_video(tmp_path,monkeypatch):
     import json,yaml
     from robot_learning_workbench.data import native
-    from robot_learning_workbench.recipe import prepare_recipe,read_recipe,verify_prepared_inputs
+    from robot_learning_workbench.recipe import prepare_recipe,read_recipe
     cfg=config(tmp_path/'out');c=tmp_path/'train.json';c.write_text(json.dumps(cfg));p=tmp_path/'r.yaml';p.write_text(yaml.safe_dump(dict(schema_version=1,stage='train',inputs={'dataset':cfg['dataset']['root'],'training_config':str(c)},execution={'mode':'scratch'},output={'directory':str(tmp_path/'out')})))
-    original=native.file_sha256;seen=[]
+    original=file_sha256;seen=[]
     def capture(path):seen.append(str(path));return original(path)
-    monkeypatch.setattr(native,'file_sha256',capture)
-    plan=prepare_recipe(read_recipe(p));verify_prepared_inputs(plan)
+    monkeypatch.setattr('robot_learning_workbench.data.io_primitives.file_sha256',capture)
+    plan=prepare_recipe(read_recipe(p))
     assert not any(name.endswith('.mp4') for name in seen)
     assert plan.resolved_inputs['dataset']['kind']=='lerobot_dataset'
 
@@ -908,13 +848,13 @@ def test_final_log_preserves_closed_checkpoint_and_frozen_config(tmp_path,monkey
         assert module.train(plan,events=lambda row:None,commands=lambda:()).status=='completed'
     evidence = json.loads((plan.output_path/'experiment_manifest.json').read_text())
     assert evidence['policy_type'] == 'act' and evidence['dataset_version'] == 'v3.0'
-    assert evidence['checkpoint_path'] == str(plan.output_path/'checkpoints/000001')
-    assert evidence['dataset_sha256'] == plan.resolved_inputs['dataset']['identity']
+    assert evidence['checkpoint_path'] == 'checkpoints/000001'
+    assert evidence['dataset_id'] == plan.resolved_inputs['dataset']['identity']['dataset_id']
     assert (plan.output_path/'checkpoints/000001/workbench-checkpoint.json').is_file()
 
 def test_log_parsing_and_nonfinite_step_are_separate():
-    from robot_learning_workbench.learning.train import parse_metrics,nonfinite_step
-    assert parse_metrics('step:1 loss:1e\nstep:2 loss:2.0')==[{'step':2,'loss':2.0}]
+    from robot_learning_workbench.learning.train import metrics_from_entries,loss_log_entries,nonfinite_step
+    assert metrics_from_entries(loss_log_entries('step:1 loss:1e\nstep:2 loss:2.0'))==[{'step':2,'loss':2.0}]
     assert nonfinite_step('step:1,003 loss:nan\nstep:1,002 loss:inf')==1002
 
 def test_training_metrics_keep_all_rounded_log_steps(tmp_path):
@@ -981,19 +921,21 @@ def test_validation_rejects_training_dataset_overlap_before_output(tmp_path):
     with pytest.raises(ValueError):evaluate(prepare_recipe(read_recipe(p)),events=lambda row:None,commands=lambda:())
     assert not (tmp_path/'out').exists()
 
-def test_changed_training_metadata_is_rejected_before_leakage_claim(tmp_path,monkeypatch):
+def test_training_metadata_edit_does_not_hide_episode_overlap(tmp_path,monkeypatch):
     from types import SimpleNamespace
-    from test_dataset_publication import lerobot_dataset_source as source
+    from checkpoint_fixture import lerobot_dataset_source as source
     from robot_learning_workbench.data import lerobot,native
     from robot_learning_workbench.learning import validate
     import json
     src=source(tmp_path);train=lerobot.materialize(src,tmp_path/'train',task='pick red cube');val=lerobot.materialize(src,tmp_path/'val',task='pick red cube')
     original=native.load_catalog(train);record={'dataset_path':str(train),'dataset_identity':vars(original.identity),'control_contract':lerobot.control_contract(native.load_catalog(val))}
+    from robot_learning_workbench.data.lineage import episode_keys
+    record['episode_keys'] = sorted(episode_keys(original)[0])
     p=train/'workbench.json';doc=json.loads(p.read_text());doc['note']='changed after checkpoint';p.write_text(json.dumps(doc))
     def load_policy(path, *, device):
         assert path == 'unused' and device == 'cuda:0'
         return None,None,None,record
-    monkeypatch.setattr(validate,'load_policy',load_policy);monkeypatch.setattr(__import__('robot_learning_workbench.recipe',fromlist=['verify_prepared_inputs']),'verify_prepared_inputs',lambda plan:None)
+    monkeypatch.setattr(validate,'load_policy',load_policy)
     plan=SimpleNamespace(input_documents={},resolved_inputs={'dataset':{'path':str(val)},'policy':{'path':'unused'}},
                          output_path=tmp_path/'out',effective_settings={'execution':{'inference_device':'cuda:0'}})
     with pytest.raises(ValueError):validate.evaluate(plan,events=lambda row:None,commands=lambda:())
@@ -1014,26 +956,21 @@ def test_closed_official_resume_prepares_new_output_with_explicit_checkpoint(tmp
     assert argv[argv.index('--resume=true')-1].endswith(str(checkpoint/'pretrained_model/train_config.json'))
     assert not (tmp_path/'new').exists()
 
-def test_cross_device_checkpoint_retry(tmp_path,monkeypatch):
-    import os,tempfile
-    from types import SimpleNamespace
-    from robot_learning_workbench.learning import train
-    from robot_learning_workbench.data.native import file_sha256
-    with tempfile.TemporaryDirectory(dir='/dev/shm') as source:
-        root=Path(source)
-        assert root.stat().st_dev!=tmp_path.stat().st_dev
-        cfg=root/'pretrained_model/train_config.json';cfg.parent.mkdir();cfg.write_text('{}')
-        weights=root/'weights';weights.write_bytes(b'measured fixture')
-        files={p.relative_to(root).as_posix():file_sha256(p) for p in (cfg,weights)}
-        monkeypatch.setattr(train,'checkpoint_record',lambda _:dict(files=files))
-        plan=SimpleNamespace(output_path=tmp_path/'train',effective_settings={'execution':{'mode':'resume'}},resolved_inputs={'checkpoint':{'path':root}})
-        files['weights']='invalid'
-        with pytest.raises(ValueError):train.freeze_inputs(plan,['--config_path=initial'],{})
-        assert not (tmp_path/'train.resume-input').exists()
-        files['weights']=file_sha256(weights)
-        args=train.freeze_inputs(plan,['--config_path=initial'],{})
-        assert Path(args[0].split('=',1)[1]).read_text()=='{}'
-        assert file_sha256(tmp_path/'train.resume-input/weights')==files['weights']
+def test_frozen_resume_checks_the_selected_record_and_never_replaces_existing_snapshot(tmp_path, training_data, monkeypatch):
+    requested = _ui_config(training_data, tmp_path/'out')
+    resolved = _official_validate(requested, tmp_path/'input/config.json', monkeypatch)
+    checkpoint = _tiny_checkpoint(tmp_path/'previous/checkpoints/1',resolved)
+    record = seal_checkpoint(checkpoint, dataset=training_data, config=requested)
+    plan = SimpleNamespace(output_path=tmp_path/'run', effective_settings={'execution':{'mode':'resume'}},
+                           resolved_inputs={'checkpoint':{'path':checkpoint}})
+    cmd = ['--config_path=initial']
+    with pytest.raises(ValueError, match='changed'):
+        freeze_inputs(plan, cmd, {}, record=dict(record, checkpoint_id='other'))
+    target = Path(freeze_inputs(plan, cmd, {}, record=record)[0].split('=', 1)[1])
+    assert target.read_bytes() == (checkpoint/'pretrained_model/train_config.json').read_bytes()
+    with pytest.raises(FileExistsError):
+        freeze_inputs(plan, cmd, {}, record=record)
+
 
 def test_nonfinite_step_uses_official_abbreviations_and_cadence():
     from robot_learning_workbench.learning.train import nonfinite_step
@@ -1056,10 +993,12 @@ def test_trainer_stops_when_nonfinite_metric_spans_reads(tmp_path,monkeypatch):
     saved_config.write_text(json.dumps(config))
     argv=['--config_path='+str(saved_config)]
     dataset=SimpleNamespace(identity=SimpleNamespace(dataset_id='example'))
-    monkeypatch.setattr(recipe,'verify_prepared_inputs',lambda _:None)
     monkeypatch.setattr(train,'load_catalog',lambda _:dataset)
-    monkeypatch.setattr(train,'training_command',lambda _:(argv,config))
-    monkeypatch.setattr(train,'freeze_inputs',lambda *args:argv)
+    def command(plan, *, prepared):
+        prepared.update(catalog=dataset, record=None)
+        return argv,config
+    monkeypatch.setattr(train,'training_command',command)
+    monkeypatch.setattr(train,'freeze_inputs',lambda *args, **kwargs:argv)
     monkeypatch.setattr(train,'_training_config',lambda *args,**kwargs:config)
     monkeypatch.setattr(train,'_resolved_request',lambda *args,**kwargs:config)
     monkeypatch.setattr(train,'write_experiment_manifest',lambda *args,**kwargs:None)
@@ -1068,7 +1007,7 @@ def test_trainer_stops_when_nonfinite_metric_spans_reads(tmp_path,monkeypatch):
     def seal(folder,**kwargs):
         sealed.append(int(folder.name))
         (folder/'workbench-checkpoint.json').touch()
-        return {'step':int(folder.name)}
+        return {'step':int(folder.name), 'checkpoint_id':'step-'+folder.name}
 
     monkeypatch.setattr(train,'seal_checkpoint',seal)
 
@@ -1114,8 +1053,7 @@ def test_trainer_stops_when_nonfinite_metric_spans_reads(tmp_path,monkeypatch):
     monkeypatch.setattr(train.subprocess,'Popen',launch)
     monkeypatch.setattr(train.time,'sleep',next_chunk)
     monkeypatch.setattr(train,'stop_child',stop_child)
-    plan=SimpleNamespace(output_path=output,resolved_inputs={'dataset':{'path':tmp_path}},
-        recipe_sha256='d'*64)
+    plan=SimpleNamespace(output_path=output,resolved_inputs={'dataset':{'path':tmp_path}})
     with pytest.raises(DataError) as error:
         train.train(plan,events=lambda _:None,commands=lambda:())
     assert error.value.code=='TRAIN_NONFINITE'
@@ -1123,66 +1061,8 @@ def test_trainer_stops_when_nonfinite_metric_spans_reads(tmp_path,monkeypatch):
     assert sealed==[1000]
 
 
-def _evaluation_run(root, *, task='pick red', real=False, outcomes=('success',), expert_round=None,
-                    max_frames=60, timeout_s=10, profile='a', device='cpu', policy_sha='1' * 64):
-    from robot_learning_workbench.data.real_evaluation import save_manual_label
-    from robot_learning_workbench.learning.experiment import write_experiment_manifest
-    from test_native_dataset import episode, execution
-
-    cfg = execution('real_evaluation' if real else 'simulation_evaluation')
-    options = {'timeout_s': timeout_s, 'inference_device': device}
-    if expert_round is not None:
-        options['expert_round'] = cfg['expert_round'] = expert_round
-    if task is not None:
-        options['task_instruction'] = task
-    bindings = {}
-    correction = None
-    if real:
-        cfg.update(engine='real', mode='execute', single_task=task)
-        options.update(mode='execute', max_frames=max_frames, episodes=len(outcomes))
-        correction = {'enabled': True, 'sha256': profile * 64}
-    else:
-        bindings['success'] = {'name': 'pick_place.success'}
-        options.update(seed=cfg['seed'])
-        cfg.update(source_functions=bindings, placements={}, max_steps=timeout_s * 30,
-                   evaluation_contract='sim', policy_identity=policy_sha,
-                   policy_training_dataset={'dataset_id': 'training', 'metadata_sha256': '2' * 64})
-    with native.NativeRun(root, cfg) as owner:
-        segment = owner.segment('batch')
-        for i, outcome in enumerate(outcomes):
-            eid = f'e{i}'
-            claim = owner.claim_attempt(segment)
-            sample = episode()
-            sample.success = outcome == 'success'
-            segment.write_episode(sample, episode_id=eid)
-            detail = {'task_instruction': task}
-            if real:
-                detail.update(execution_mode='execute', command_sent=True, policy_actions=1, joint_correction=correction)
-            segment.record_attempt(claim, status='unscored' if real else outcome,
-                                   episode_id=eid, diagnostics=detail)
-        segment.commit()
-    if real:
-        for i, outcome in enumerate(outcomes):
-            if outcome:
-                save_manual_label(root, f'e{i}', outcome=outcome, expected_version=i)
-    plan = SimpleNamespace(stage=cfg['stage'], engine=cfg['engine'], output_path=root,
-                           resolved_inputs={}, input_documents={}, scene_identity=cfg['scene_identity'],
-                           effective_settings={'execution': options}, function_bindings=bindings)
-    write_experiment_manifest(plan, correction=correction)
-    return root
 
 
-def _resume_evaluation(previous, root):
-    from test_native_dataset import episode
-
-    with native.resume_to(previous, root, load_catalog(previous).execution) as owner:
-        segment = owner.segment('continuation-' + root.name)
-        claim = owner.claim_attempt(segment)
-        segment.write_episode(episode(), episode_id=root.name)
-        segment.record_attempt(claim, status='success', episode_id=root.name, diagnostics={'task_instruction': 'pick red'})
-        segment.commit()
-    (root / 'experiment_manifest.json').write_bytes((previous / 'experiment_manifest.json').read_bytes())
-    return root
 
 
 def test_resumed_sim_feedback_pairs_and_independent_controls(tmp_path):
@@ -1274,7 +1154,7 @@ def test_cli_and_studio_share_scores_and_recognize_only_explicit_real_base(tmp_p
     alias = tmp_path/'alias'
     alias.symlink_to(b)
     paths = [str(p) for p in (a, b, alias, base, other)]
-    before = {p: native.file_sha256(p) for p in tmp_path.rglob('*') if p.is_file()}
+    before = {p: file_sha256(p) for p in tmp_path.rglob('*') if p.is_file()}
     items = operation('comparison_choices', workspace=str(tmp_path), extra_paths=paths)['items']
     assert len(items) == 4
     selected = {row['path']: row for row in items}
@@ -1291,7 +1171,7 @@ def test_cli_and_studio_share_scores_and_recognize_only_explicit_real_base(tmp_p
     assert real['stage'] == 'real_evaluation' and real['conditions']['protocol']['strategy'] == 'base'
     assert real['outcomes'] is None and real['warnings']
     assert real['performance']['model_forward_ms'] == {'p50': None, 'p95': 0, 'samples': None}
-    assert before == {p: native.file_sha256(p) for p in tmp_path.rglob('*') if p.is_file()}
+    assert before == {p: file_sha256(p) for p in tmp_path.rglob('*') if p.is_file()}
     loop = tmp_path/'loop'
     loop.symlink_to(loop)
     assert main(['compare-runs', str(a), str(loop), '--baseline', str(a)]) == 0
@@ -1351,10 +1231,10 @@ def test_comparison_protocol_distinguishes_missing_limits_and_conflicting_record
     from robot_learning_workbench.learning.experiment import evaluation_protocol
 
     real = {'strategy': 'episodic', 'mode': 'execute', 'timeout_s': None, 'max_frames': 1}
-    active = {'enabled': True, 'sha256': 'a' * 64}
+    active = {'enabled': True, 'coefficients': {'scale':'a'}}
     manifest = {'evaluation_protocol': real, 'calibration_profile': active}
     protocol, issues = evaluation_protocol('real_evaluation', manifest, {}, [])
-    assert not issues and protocol['timeout_s'] is None and protocol['calibration'] == 'a' * 64
+    assert not issues and protocol['timeout_s'] is None and protocol['calibration'] == {'scale':'a'}
     _, issues = evaluation_protocol('real_evaluation', manifest, {'max_frames': True},
                                     [{'diagnostics': {'joint_correction': {'enabled': False}}}])
     assert 'max_frames_invalid' in issues and 'calibration_conflict' in issues
@@ -1379,11 +1259,11 @@ def test_native_evaluation_rejects_foreign_manifest_conditions_but_preserves_sco
     path = root/'experiment_manifest.json'
     manifest = json.loads(path.read_text())
     manifest.update(engine='isaaclab', scene_identity={'revision': 'wrong'}, dataset_id='foreign',
-                    checkpoint_sha256='3' * 64, dataset_mix={'feedback_evaluations': [{'dataset_id': 'foreign'}]})
+                    checkpoint_id='3' * 64, dataset_mix={'feedback_evaluations': [{'dataset_id': 'foreign'}]})
     path.write_text(json.dumps(manifest))
     row = read_experiment_run(root)
     assert row['outcomes']['success_rate'] == 1.
-    assert row['conditions']['checkpoint_sha256'] == '1' * 64
+    assert row['conditions']['checkpoint_id'] == '1' * 64
     assert row['conditions']['dataset_identity']['dataset_id'] == 'training'
     assert row['conditions']['mix'] is None
     pair, = compare_experiments([base, row], baseline=base['path'])['comparisons']
@@ -1403,7 +1283,7 @@ def test_experiment_comparison_requires_matching_scoring_and_keeps_missing_metri
     assert report['comparisons'][1]['success_rate_delta_pp'] is None
     assert report['runs'][0]['performance']['peak_vram_mb'] is None
     assert '미측정' in render_comparison_markdown(report)
-    evaluation = {'dataset_id': 'seen-eval', 'metadata_sha256': 'f' * 64}
+    evaluation = {'dataset_id': 'seen-eval'}
     runs[1]['conditions'].update(evaluation_identity=evaluation, mix={'feedback_evaluations': [evaluation]})
     report = compare_experiments(runs, baseline=runs[0]['path'])
     assert report['runs'][1]['evaluation_use'] == 'feedback_retest'
@@ -1412,7 +1292,7 @@ def test_experiment_comparison_requires_matching_scoring_and_keeps_missing_metri
 
     # B used A for feedback. Neither evaluated its own feedback set.
     runs[0]['conditions']['evaluation_identity'] = evaluation
-    runs[1]['conditions']['evaluation_identity'] = {'dataset_id':'fresh', 'metadata_sha256':'a'*64}
+    runs[1]['conditions']['evaluation_identity'] = {'dataset_id':'fresh'}
     runs[2]['conditions']['engine'] = 'mujoco'
     for baseline, candidate in [(0, 1), (1, 0)]:
         report = compare_experiments(runs, baseline=runs[baseline]['path'])
@@ -1423,24 +1303,6 @@ def test_experiment_comparison_requires_matching_scoring_and_keeps_missing_metri
     assert report['comparisons'][1]['success_rate_delta_pp'] == 25.
 
 
-def _comparison_fixture(root, successes=1, *, attempts=4, cancelled=0, engine='mujoco', task='pick red', latest=None):
-    from test_native_dataset import episode
-    with native.NativeRun(root, dict(stage='simulation_evaluation', seed=1, engine=engine)) as run:
-        segment = run.segment('rollout')
-        for index in range(attempts):
-            claim = run.claim_attempt(segment)
-            status = 'success' if index < successes else 'cancelled' if index >= attempts - cancelled else 'failure'
-            eid = f'e{index}' if status != 'cancelled' else None
-            if eid:
-                sample = episode()
-                sample.success = status == 'success'
-                segment.write_episode(sample, episode_id=eid)
-            segment.record_attempt(claim, status=status, episode_id=eid,
-                                   diagnostics=latest if index == attempts - 1 else None)
-        segment.commit()
-    native.atomic_json(root/'experiment_manifest.json', dict(stage='simulation_evaluation', engine=engine,
-                       scene_revision='scene', evaluation_protocol={'task': task, 'success': {'name': 'placed'}}))
-    return root
 
 
 def test_expert_collection_cannot_supply_an_independent_evaluation_score(tmp_path):
@@ -1451,7 +1313,7 @@ def test_expert_collection_cannot_supply_an_independent_evaluation_score(tmp_pat
     correction = _evaluation_run(root/'correction', expert_round=2)
     successor = _evaluation_run(root/'successor', policy_sha='2'*64)
     manifest = successor/'experiment_manifest.json'
-    native.atomic_json(manifest, {**native.read_json(manifest), 'input_checkpoint_sha256':'1'*64})
+    native.atomic_json(manifest, {**native.read_json(manifest), 'input_checkpoint_id':'1'*64})
     assert native.read_json(correction/'experiment_manifest.json')['expert_round'] == 2
     assert all(item['path'] != str(correction) for item in comparison_choices(tmp_path, [correction]))
     assert auto_compare_evaluation(tmp_path, successor)['report'] is None
@@ -1477,11 +1339,11 @@ def test_auto_comparison_matches_parent_not_previous_path_and_pins_selection(tmp
     def compare(**options):
         return experiment.auto_compare_evaluation(tmp_path, after, **options)
 
-    update(before, checkpoint_sha256='a'*64)
-    update(unrelated, checkpoint_sha256='c'*64)
-    update(after, checkpoint_sha256='b'*64, previous_checkpoint=str(unrelated))
+    update(before, checkpoint_id='a'*64)
+    update(unrelated, checkpoint_id='c'*64)
+    update(after, checkpoint_id='b'*64, previous_checkpoint=str(unrelated))
     assert compare()['report'] is None
-    update(after, input_checkpoint_sha256='a'*64)
+    update(after, input_checkpoint_id='a'*64)
     opened = []
     original = experiment.read_comparison_run
 
@@ -1498,21 +1360,21 @@ def test_auto_comparison_matches_parent_not_previous_path_and_pins_selection(tmp
     assert stale['status'] == 'unavailable' and not stale['current']
     assert compare(expected=first['current'])['report'] == first['report']
     twin = _comparison_fixture(workspace/'other', 2)
-    update(twin, checkpoint_sha256='a'*64)
+    update(twin, checkpoint_id='a'*64)
     multiple = compare()
     assert multiple['status'] == 'choose' and multiple['report'] is None
     picked = next(row for row in multiple['candidates'] if row['path'] == str(twin))
     assert compare(baseline=picked)['report']['comparisons'][0]['success_rate_delta_pp'] == 25
     assert compare(baseline=first['current'])['report'] is None
     twin.rename(tmp_path/'old')
-    update(_comparison_fixture(twin, engine='isaac'), checkpoint_sha256='a'*64)
+    update(_comparison_fixture(twin, engine='isaac'), checkpoint_id='a'*64)
     assert compare(baseline=picked)['status'] == 'unavailable'
     assert compare()['report']['baseline'] == str(before)
     before.rename(tmp_path/'moved')
     blocked = compare()['report']['comparisons'][0]
     assert 'engine' in blocked['incomparable_conditions'] and blocked['success_rate_delta_pp'] is None
-    update(after, input_checkpoint_sha256='x'*64)
-    assert compare(expected=first['current'])['status'] == 'unavailable'
+    update(after, input_checkpoint_id='unknown')
+    assert compare(expected=first['current'])['status'] == 'waiting'
     assert compare()['report'] is None
 
 
@@ -1526,26 +1388,26 @@ def test_auto_compare_preserves_feedback_recorded_only_in_seal(tmp_path, explici
     folder.mkdir(parents=True)
     seal = dict(
         complete=True, step=20,
-        dataset_identity={"dataset_id": "training", "metadata_sha256": "2" * 64},
+        dataset_identity={"dataset_id": "training"},
         training_lineage=dict(
-            input_checkpoint_sha256="1" * 64,
+            input_checkpoint_id="1" * 64,
             feedback_history_status="recorded",
             feedback_evaluations=[vars(load_catalog(source).identity)],
         ),
     )
-    sha = native.digest(seal)
+    sha = seal.setdefault('checkpoint_id', 'step-'+str(seal['step']))
     native.atomic_json(folder / "workbench-checkpoint.json", seal)
     native.atomic_json(train / "training-result.json", {
-        "checkpoints": [dict(path=str(folder), sha256=sha, step=20)]
+        "checkpoints": [dict(path='checkpoints/'+folder.name, checkpoint_id=sha, step=20)]
     })
     child = _evaluation_run(tmp_path / "evaluation/B", policy_sha=sha)
     file = child / "experiment_manifest.json"
     manifest = native.read_json(file)
-    for key in ("input_checkpoint_sha256", "dataset_mix"):
+    for key in ("input_checkpoint_id", "dataset_mix"):
         manifest.pop(key, None)
     native.atomic_json(file, manifest)
     if explicit_parent:
-        native.atomic_json(file, dict(manifest, input_checkpoint_sha256='1'*64))
+        native.atomic_json(file, dict(manifest, input_checkpoint_id='1'*64))
     offer = auto_compare_evaluation(tmp_path, child)
     report = offer["report"]
     assert report["baseline"] == str(source)
@@ -1572,19 +1434,19 @@ def test_sibling_step_feedback_cannot_contaminate_earlier_checkpoint(tmp_path):
     for step in (10, 20):
         folder = train/f'checkpoints/{step}'
         folder.mkdir(parents=True)
-        seal = dict(complete=True, step=step, dataset_identity=dict(dataset_id='training', metadata_sha256='2'*64),
-                    training_lineage=dict(input_checkpoint_sha256='1'*64, feedback_history_status='recorded',
+        seal = dict(complete=True, step=step, dataset_identity=dict(dataset_id='training'),
+                    training_lineage=dict(input_checkpoint_id='1'*64, feedback_history_status='recorded',
                                           feedback_evaluations=[]))
         native.atomic_json(folder/'workbench-checkpoint.json', seal)
-        entries.append(dict(path=str(folder), sha256=native.digest(seal), step=step))
+        entries.append(dict(path='checkpoints/'+folder.name, checkpoint_id=seal.setdefault('checkpoint_id', 'step-'+str(seal['step'])), step=step))
     native.atomic_json(train/'training-result.json', dict(checkpoints=entries))
     native.atomic_json(train/'experiment_manifest.json', dict(
-        stage='train', dataset_id='training', dataset_metadata_sha256='2'*64,
-        checkpoint_path=str(folder), checkpoint_sha256=entries[-1]['sha256'],
+        stage='train', dataset_id='training',
+        checkpoint_path='checkpoints/'+folder.name, checkpoint_id=entries[-1]['checkpoint_id'],
         dataset_mix={'feedback_evaluations':[vars(load_catalog(source).identity)]}))
-    child = _evaluation_run(tmp_path/'evaluation/B', policy_sha=entries[0]['sha256'])
+    child = _evaluation_run(tmp_path/'evaluation/B', policy_sha=entries[0]['checkpoint_id'])
     manifest = child/'experiment_manifest.json'
-    native.atomic_json(manifest, dict(native.read_json(manifest), input_checkpoint_sha256='1'*64))
+    native.atomic_json(manifest, dict(native.read_json(manifest), input_checkpoint_id='1'*64))
     for report in (auto_compare_evaluation(tmp_path, child)['report'],
                    compare_saved_runs([source, child, train], baseline=source)):
         assert report['comparisons'][0]['success_rate_delta_pp'] == 100
@@ -1596,11 +1458,11 @@ def test_invalid_step_history_is_isolated_to_training_row(tmp_path):
     train = tmp_path/'train'
     folder = train/'checkpoints/20'
     folder.mkdir(parents=True)
-    seal = dict(complete=True, step=20, dataset_identity=dict(dataset_id='training', metadata_sha256='2'*64),
+    seal = dict(complete=True, step=20, dataset_identity=dict(dataset_id='training'),
                 training_lineage=dict(feedback_evaluations=[{}]))
-    sha = native.digest(seal)
+    sha = seal.setdefault('checkpoint_id', 'step-'+str(seal['step']))
     native.atomic_json(folder/'workbench-checkpoint.json', seal)
-    native.atomic_json(train/'training-result.json', dict(checkpoints=[dict(path=str(folder), sha256=sha, step=20)]))
+    native.atomic_json(train/'training-result.json', dict(checkpoints=[dict(path='checkpoints/'+folder.name, checkpoint_id=sha, step=20)]))
     child = _evaluation_run(tmp_path/'evaluation/B', policy_sha=sha)
     rows = compare_saved_runs([child, train], baseline=child)['runs']
     assert rows[0]['outcomes']['success_rate'] == 1
@@ -1632,20 +1494,20 @@ def test_auto_comparison_requires_a_sealed_training_match_and_preserves_feedback
     train = tmp_path/'policy/train'
     folder = train/'checkpoints/20'
     folder.mkdir(parents=True)
-    dataset = dict(dataset_id='training', metadata_sha256='2'*64)
+    dataset = dict(dataset_id='training')
     seal = dict(complete=True, dataset_identity=dataset, step=20,
-                training_lineage=dict(input_checkpoint_sha256='1'*64))
-    sha = native.digest(seal)
+                training_lineage=dict(input_checkpoint_id='1'*64))
+    sha = seal.setdefault('checkpoint_id', 'step-'+str(seal['step']))
     evaluation = _evaluation_run(tmp_path/'evaluation/child', policy_sha=sha)
     path = evaluation/'experiment_manifest.json'
     manifest = native.read_json(path)
-    manifest.pop('input_checkpoint_sha256')
+    manifest.pop('input_checkpoint_id')
     native.atomic_json(path, manifest)
     native.atomic_json(train/'training-result.json',
-                       dict(checkpoints=[dict(path=str(folder), sha256=sha, step=20)]))
+                       dict(checkpoints=[dict(path='checkpoints/'+folder.name, checkpoint_id=sha, step=20)]))
     native.atomic_json(train/'experiment_manifest.json', dict(
-        stage='train', dataset_id='training', dataset_metadata_sha256='2'*64,
-        checkpoint_path=str(folder), checkpoint_sha256=sha, input_checkpoint_sha256='1'*64,
+        stage='train', dataset_id='training',
+        checkpoint_path='checkpoints/'+folder.name, checkpoint_id=sha, input_checkpoint_id='1'*64,
         dataset_mix={'feedback_evaluations': [vars(load_catalog(source).identity)]}))
     assert auto_compare_evaluation(tmp_path, evaluation)['report'] is None
     native.atomic_json(folder/'workbench-checkpoint.json', seal)
@@ -1664,13 +1526,13 @@ def test_auto_comparison_requires_a_sealed_training_match_and_preserves_feedback
     copy_step.mkdir(parents=True)
     native.atomic_json(copy_step/'workbench-checkpoint.json', seal)
     native.atomic_json(copy_root/'training-result.json',
-                       dict(checkpoints=[dict(path=str(copy_step), sha256=sha, step=20)]))
+                       dict(checkpoints=[dict(path='checkpoints/'+copy_step.name, checkpoint_id=sha, step=20)]))
     original = native.read_json(train/'experiment_manifest.json')
-    native.atomic_json(copy_root/'experiment_manifest.json', dict(original, checkpoint_path=str(copy_step),
+    native.atomic_json(copy_root/'experiment_manifest.json', dict(original, checkpoint_path='checkpoints/'+copy_step.name,
                                                                  dataset_mix=None))
     assert auto_compare_evaluation(tmp_path, evaluation)['report'] is None
     # A known parent resolves the baseline, not the conflicting history. Keep every proven use.
-    native.atomic_json(path, dict(manifest, input_checkpoint_sha256='1'*64))
+    native.atomic_json(path, dict(manifest, input_checkpoint_id='1'*64))
     pair, = auto_compare_evaluation(tmp_path, evaluation)['report']['comparisons']
     assert pair['incomparable_conditions'] == ['feedback_retest']
     assert pair['success_rate_delta_pp'] is None
@@ -1678,7 +1540,7 @@ def test_auto_comparison_requires_a_sealed_training_match_and_preserves_feedback
     copy_root.rename(tmp_path/'archive')
     native.atomic_json(folder/'workbench-checkpoint.json', dict(seal, step=21))
     assert auto_compare_evaluation(tmp_path, evaluation)['report'] is None
-    native.atomic_json(path, dict(manifest, input_checkpoint_sha256='1'*64))
+    native.atomic_json(path, dict(manifest, input_checkpoint_id='1'*64))
     report = auto_compare_evaluation(tmp_path, evaluation)['report']
     assert report['comparisons'][0]['success_rate_delta_pp'] == 100
 
@@ -1708,17 +1570,17 @@ def test_feedback_link_needs_checkpoint_evidence_not_matching_path(tmp_path):
     original, candidate = map(read_experiment_run, (a, b))
     train = tmp_path/'training'
     train.mkdir()
-    seen = {'dataset_id': 'evaluation-A', 'metadata_sha256': 'a'*64}
+    seen = {'dataset_id': 'evaluation-A'}
     original['conditions']['evaluation_identity'] = seen
-    saved = dict(stage='train', dataset_id='data', dataset_metadata_sha256='b'*64,
-                 checkpoint_path=str(train/'checkpoints/100'), checkpoint_sha256='c'*64,
+    saved = dict(stage='train', dataset_id='data',
+                 checkpoint_path='checkpoints/100', checkpoint_id='c'*64,
                  dataset_mix={'feedback_evaluations': [seen]})
     (train/'experiment_manifest.json').write_text(json.dumps(saved))
     training = read_experiment_run(train)
     candidate['conditions'].update(checkpoint=saved['checkpoint_path'],
                                    dataset_identity=training['conditions']['dataset_identity'])
     for sha, linked in [(None, False), ('d'*64, False), ('c'*64, True)]:
-        candidate['conditions']['checkpoint_sha256'] = sha
+        candidate['conditions']['checkpoint_id'] = sha
         report = compare_experiments([original, candidate, training], baseline=str(a))
         assert report['runs'][1]['training_runs'] == ([str(train)] if linked else [])
         delta = report['comparisons'][0]
@@ -1789,25 +1651,25 @@ def test_comparison_does_not_bind_training_feedback_to_replaced_seal(tmp_path):
     train = tmp_path/'training'
     checkpoint = train/'checkpoints/1'
     checkpoint.mkdir(parents=True)
-    dataset = {'dataset_id': 'D', 'metadata_sha256': 'a'*64}
+    dataset = {'dataset_id': 'D'}
     seal = dict(step=1, complete=True, dataset_identity=dataset, files={'model': '1'*64})
-    candidate = dict(path=str(checkpoint), step=1, sha256=native.digest(seal))
+    candidate = dict(path='checkpoints/'+checkpoint.name, step=1, checkpoint_id=seal.setdefault('checkpoint_id', 'step-'+str(seal['step'])))
     (train/'training-result.json').write_text(json.dumps({'checkpoints': [candidate]}))
     (train/'experiment_manifest.json').write_text(json.dumps(dict(
-        stage='train', checkpoint_path=str(checkpoint), checkpoint_sha256=candidate['sha256'],
-        dataset_id='D', dataset_metadata_sha256='a'*64,
+        stage='train', checkpoint_path='checkpoints/'+checkpoint.name, checkpoint_id=candidate['checkpoint_id'],
+        dataset_id='D',
         dataset_mix={'feedback_evaluations': [{'dataset_id': 'A'}]})))
     path = checkpoint/'workbench-checkpoint.json'
     path.write_text(json.dumps(seal))
-    assert read_comparison_run(train)['conditions']['checkpoint_sha256'] == candidate['sha256']
-    path.write_text(json.dumps(dict(seal, files={'model': '2'*64})))
+    assert read_comparison_run(train)['conditions']['checkpoint_id'] == candidate['checkpoint_id']
+    path.write_text(json.dumps(dict(seal, checkpoint_id='another')))
     assert read_comparison_run(train)['availability'] == 'unreadable'
     # A legacy path and step are useful display hints but cannot authenticate a different seal.
     manifest = json.loads((train/'experiment_manifest.json').read_text())
-    del manifest['checkpoint_sha256'], candidate['sha256']
+    del manifest['checkpoint_id'], candidate['checkpoint_id']
     (train/'experiment_manifest.json').write_text(json.dumps(manifest))
     (train/'training-result.json').write_text(json.dumps({'checkpoints': [candidate]}))
-    assert read_comparison_run(train)['conditions']['checkpoint_sha256'] is None
+    assert read_comparison_run(train)['conditions']['checkpoint_id'] is None
 
 
 def test_compare_handles_invalid_nested_training_and_validation_metrics(tmp_path, capsys):
@@ -1832,21 +1694,23 @@ def test_compare_handles_invalid_nested_training_and_validation_metrics(tmp_path
     assert 'MAE [0.1] · RMSE 미측정' in capsys.readouterr().out
 
 
-def test_legacy_training_identity_without_metadata_hash_is_display_only(tmp_path, capsys):
+def test_moved_training_directory_preserves_checkpoint_and_dataset_id(tmp_path, capsys):
     from robot_learning_workbench.cli import main
 
     good = _comparison_fixture(tmp_path/'good')
     root = tmp_path/'legacy'
     folder = root/'checkpoints/1'
     folder.mkdir(parents=True)
-    native.atomic_json(root/'training-result.json', {'checkpoints': [{'path': str(folder), 'step': 1}]})
-    native.atomic_json(folder/'workbench-checkpoint.json', dict(step=1, complete=True, dataset_identity={'dataset_id': 'D'}))
+    native.atomic_json(root/'training-result.json', {'checkpoints': [{'path': 'checkpoints/1', 'step': 1, 'checkpoint_id':'saved'}]})
+    native.atomic_json(folder/'workbench-checkpoint.json', dict(step=1, complete=True, dataset_identity={'dataset_id': 'D'}, checkpoint_id='saved'))
+    root = root.rename(tmp_path/'renamed')
     args = ['compare-runs', str(good), str(root), '--baseline', str(good)]
     assert main(args) == 0
     row = json.loads(capsys.readouterr().out)['runs'][1]
-    assert row['conditions']['dataset_identity'] == {'dataset_id': 'D', 'metadata_sha256': None}
+    assert row['conditions']['dataset_identity'] == {'dataset_id': 'D'}
     assert main([*args, '--format', 'md']) == 0
-    assert '데이터 D · SHA 미기록' in capsys.readouterr().out
+    assert '데이터 D' in capsys.readouterr().out
+    assert row['conditions']['sealed_checkpoints'][0]['path'] == str(root/'checkpoints/1')
 
 
 @pytest.mark.parametrize('damage', ['gzip', 'reason'])
@@ -2017,15 +1881,15 @@ def test_finetune_feedback_survives_detached_checkpoint_and_blocks_only_related_
         compare_experiments, read_experiment_run, write_experiment_manifest,
     )
 
-    seen = {'dataset_id': 'A', 'metadata_sha256': 'a' * 64}
-    shared = {'dataset_id': 'X', 'metadata_sha256': 'b' * 64}
-    fresh = {'dataset_id': 'Y', 'metadata_sha256': 'c' * 64}
+    seen = {'dataset_id': 'A'}
+    shared = {'dataset_id': 'X'}
+    fresh = {'dataset_id': 'Y'}
     metadata = training_data / 'workbench.json'
     base = native.read_json(metadata)
 
     def publish(name, feedback, parent=None):
         mix = {'feedback_evaluations': feedback}
-        metadata.write_text(json.dumps(dict(base, mix={'plan': mix, 'plan_sha256': native.digest(mix)})))
+        metadata.write_text(json.dumps(dict(base, mix={'plan': mix})))
         root = tmp_path / name
         config = _ui_config(training_data, root)
         if parent:
@@ -2036,15 +1900,15 @@ def test_finetune_feedback_survives_detached_checkpoint_and_blocks_only_related_
         checkpoints = []
         for step in (1, 2):
             folder = _tiny_checkpoint(root / 'checkpoints' / f'{step:06}', parsed, step)
-            seal_checkpoint(folder, dataset=training_data, config=requested, recipe_sha256=plan.recipe_sha256)
-            checkpoints.append({'path': str(folder), 'step': step})
+            sealed = seal_checkpoint(folder, dataset=training_data, config=requested)
+            checkpoints.append({'path': str(folder.relative_to(root)), 'step': step, 'checkpoint_id':sealed['checkpoint_id']})
         manifest = write_experiment_manifest(plan, dataset=load_catalog(training_data),
                                              training_config=requested, checkpoints=checkpoints)
         return folder, manifest
 
     parent, _ = publish('parent', [seen, shared])
     parent_record = checkpoint_record(parent)
-    parent_sha = native.digest(parent_record)
+    parent_sha = parent_record['checkpoint_id']
     child, manifest = publish('child', [shared, fresh], parent)
     detached = child.rename(tmp_path / 'detached')
     record = checkpoint_record(detached)
@@ -2066,12 +1930,12 @@ def test_finetune_feedback_survives_detached_checkpoint_and_blocks_only_related_
         assert pair['success_rate_delta_pp'] is None, pair
         assert pair['incomparable_conditions'] == ['feedback_retest']
         assert report['comparisons'][1]['success_rate_delta_pp'] == (50. if baseline == 0 else 0.)
-    assert manifest['previous_checkpoint'] == str(child.parent / '000001')
-    assert manifest['input_checkpoint_sha256'] == parent_sha
+    assert manifest['previous_checkpoint'] == 'checkpoints/000001'
+    assert manifest['input_checkpoint_id'] == parent_sha
     assert record['dataset_history_complete']
-    expected = {k:parent_record[k] for k in ('dataset_identity','dataset_path')}
-    assert record['ancestor_datasets'] == ([expected] if record['dataset_identity']!=expected['dataset_identity'] else [])
-    assert manifest['checkpoint_sha256'] == native.digest(record)
+    assert {tuple(key) for key in parent_record['episode_keys']} <= {tuple(key) for key in record['episode_keys']}
+    assert 'dataset_path' not in record and 'ancestor_datasets' not in record
+    assert manifest['checkpoint_id'] == record['checkpoint_id']
     assert manifest['dataset_mix']['feedback_evaluations'] == [seen, shared, fresh]
     assert record['training_lineage']['feedback_evaluations'] == [seen, shared, fresh]
     assert rows[1]['conditions']['mix']['feedback_evaluations'] == [seen, shared, fresh]
@@ -2083,11 +1947,10 @@ def test_same_path_manifest_cannot_lend_feedback_to_unverified_checkpoint(tmp_pa
     root = tmp_path / 'train'
     folder = root / 'checkpoints/000001'
     folder.mkdir(parents=True)
-    old = {'step': 1, 'dataset_identity': {'dataset_id': 'train', 'metadata_sha256': 'c'*64},
-           'recipe_sha256': 'b'*64, 'files': {'model': 'd'*64}}
-    stale = dict(stage='train', checkpoint_path=str(folder), dataset_metadata_sha256='c'*64,
-                 recipe_sha256='b'*64, checkpoint_sha256=native.digest(dict(old, files={'model': 'a'*64})),
-                 dataset_mix={'feedback_evaluations': [{'dataset_id': 'seen', 'metadata_sha256': 'e'*64}]})
+    old = {'step': 1, 'dataset_identity': {'dataset_id': 'train'},
+           'checkpoint_id': 'fixture'}
+    stale = dict(stage='train', checkpoint_path='checkpoints/'+folder.name, checkpoint_id='different',
+                 dataset_mix={'feedback_evaluations': [{'dataset_id': 'seen'}]})
     (root / 'experiment_manifest.json').write_text(json.dumps(stale))
     plan = SimpleNamespace(stage='offline_validation', output_path=tmp_path,
                            resolved_inputs={'policy': {'path': str(folder)}}, input_documents={},
@@ -2095,23 +1958,23 @@ def test_same_path_manifest_cannot_lend_feedback_to_unverified_checkpoint(tmp_pa
     result = write_experiment_manifest(plan, policy_record=old)
     assert not result.get('dataset_mix')
     assert result['feedback_history_status'] == 'unknown'
-    stale.update(checkpoint_sha256=native.digest(old), dataset_id='another-dataset')
+    stale.update(checkpoint_id=old['checkpoint_id'], dataset_id='another-dataset')
     (root / 'experiment_manifest.json').write_text(json.dumps(stale))
     assert not write_experiment_manifest(plan, policy_record=old).get('dataset_mix')
 
 
 def test_legacy_expert_feedback_reaches_scratch_after_mix(tmp_path, monkeypatch):
-    from test_mujoco_evaluation import _expert_rollout_fixture
+    from mujoco_fixture import _expert_rollout_fixture
     from robot_learning_workbench.data import lerobot
     from robot_learning_workbench.learning.experiment import training_lineage, write_experiment_manifest
     from robot_learning_workbench.tasks.evaluation import evaluation_execution
 
     folder = tmp_path/'train/checkpoints/20'
     folder.mkdir(parents=True)
-    prior = dict(dataset_id='prior', metadata_sha256='b'*64)
-    record = dict(step=20, files={}, dataset_identity=dict(dataset_id='train', metadata_sha256='2'*64))
-    origin = dict(stage='train', checkpoint_sha256=native.digest(record), checkpoint_path=str(folder),
-                  dataset_id='train', dataset_metadata_sha256='2'*64, dataset_mix={'feedback_evaluations':[prior]})
+    prior = dict(dataset_id='prior')
+    record = dict(step=20, checkpoint_id='fixture', dataset_identity=dict(dataset_id='train'))
+    origin = dict(stage='train', checkpoint_id=record['checkpoint_id'], checkpoint_path=str(folder),
+                  dataset_id='train', dataset_mix={'feedback_evaluations':[prior]})
     path = folder.parents[1]/'experiment_manifest.json'
     path.write_text(json.dumps(origin))
     plan = SimpleNamespace(stage='simulation_evaluation', engine='mujoco', output_path=tmp_path,
@@ -2125,12 +1988,12 @@ def test_legacy_expert_feedback_reaches_scratch_after_mix(tmp_path, monkeypatch)
     manifest = write_experiment_manifest(plan, policy_record=record)
     assert lineage['feedback_evaluations'] == manifest['dataset_mix']['feedback_evaluations'] == [prior]
     assert lineage['feedback_history_status'] == manifest['feedback_history_status'] == 'unknown'
-    assert native.digest(record) == origin['checkpoint_sha256']
-    for change in (dict(checkpoint_sha256='c'*64), dict(dataset_id='different')):
+    assert record['checkpoint_id'] == origin['checkpoint_id']
+    for change in (dict(checkpoint_id='c'*64), dict(dataset_id='different')):
         path.write_text(json.dumps({**origin, **change}))
         assert read()['feedback_evaluations'] == []
     evaluation = _expert_rollout_fixture(tmp_path/'run', monkeypatch, training_lineage=lineage,
-                                         policy_identity=native.digest(record))
+                                         policy_identity=record['checkpoint_id'])
     clips = lerobot.export_expert_corrections(evaluation.root, tmp_path/'clips',
                                               expected_identity=vars(evaluation.identity))
     spec = dict(schema_version=1, kind='lerobot_mix', seed=17, sampling={'unit':'source_episode'},
@@ -2138,7 +2001,7 @@ def test_legacy_expert_feedback_reaches_scratch_after_mix(tmp_path, monkeypatch)
                 output={'directory':'mixed'})
     lerobot.materialize_mix(spec, base_dir=tmp_path)
     scratch = training_lineage(native.load_catalog(tmp_path/'mixed'))
-    assert scratch['feedback_evaluations'] == [prior]
+    assert {row['dataset_id'] for row in scratch['feedback_evaluations']} == {'prior', evaluation.identity.dataset_id}
     assert scratch['feedback_history_status'] == 'unknown'
     # ID-only legacy evidence is still enough to prevent a retest.
     origin['dataset_mix']['feedback_evaluations'] = [{'dataset_id':'prior'}]
@@ -2151,7 +2014,7 @@ def test_training_lineage_pins_prepared_parent_across_resume_and_legacy(tmp_path
     from robot_learning_workbench.learning.experiment import training_lineage
 
     def catalog(name):
-        identity = {'dataset_id': name, 'metadata_sha256': native.digest(name)}
+        identity = {'dataset_id': name}
         return SimpleNamespace(metadata={'mix': {'plan': {'feedback_evaluations': [identity]}}}, execution={})
 
     external = SimpleNamespace(metadata={'fps': 30}, execution={})
@@ -2162,17 +2025,14 @@ def test_training_lineage_pins_prepared_parent_across_resume_and_legacy(tmp_path
     # Model files were verified before the training worker snapshots this seal.
     parent = {'training_lineage': source}
     seal.write_text(json.dumps(parent))
-    files = {seal.name: native.file_sha256(seal)}
-    child = training_lineage(catalog('B'), parent=tmp_path, resume=True, prepared_files=files)
+    parent['checkpoint_id'] = 'parent'
+    child = training_lineage(catalog('B'), parent=tmp_path, resume=True, parent_record=parent)
     assert [row['dataset_id'] for row in child['feedback_evaluations']] == ['A', 'B']
-    assert child['input_checkpoint_sha256'] == native.digest(parent)
-    seal.write_text('{}')
-    with pytest.raises(ValueError, match='checkpoint changed'):
-        training_lineage(catalog('B'), parent=tmp_path, prepared_files=files)
-    for legacy_files in ({seal.name: native.file_sha256(seal)}, {}):
-        partial = training_lineage(catalog('B'), parent=tmp_path, prepared_files=legacy_files)
-        assert partial['feedback_history_status'] == 'unknown'
-        assert [row['dataset_id'] for row in partial['feedback_evaluations']] == ['B']
+    assert child['input_checkpoint_id'] == parent['checkpoint_id']
+    seal.unlink()
+    partial = training_lineage(catalog('B'), parent=tmp_path)
+    assert partial['feedback_history_status'] == 'unknown'
+    assert [row['dataset_id'] for row in partial['feedback_evaluations']] == ['B']
 
 
 def test_external_training_json_defaults_to_local_copy(tmp_path, training_data):
@@ -2208,31 +2068,27 @@ def test_mixed_verdict_versions_keep_individual_results_and_suppress_all_deltas(
 def test_offline_validation_ignores_physical_revision_only_and_preserves_leakage_guard(tmp_path, monkeypatch):
     from robot_learning_workbench.learning import validate
     from robot_learning_workbench import recipe
-    from test_learning_policy import _live_policy_contract
+    from checkpoint_fixture import _live_policy_contract
     current = _live_policy_contract()
-    sealed = dict(current, calibration_sha256='e'*64, scene_identity={'revision': 'old'})
-    dataset = SimpleNamespace(identity=native.DatasetIdentity(dataset_id='same', metadata_sha256='1'*64))
+    sealed = dict(current, scene_identity={'revision': 'old'})
+    dataset = SimpleNamespace(identity=native.DatasetIdentity(dataset_id='same'))
     plan = SimpleNamespace(effective_settings={'execution': {}}, input_documents={},
                            resolved_inputs={name: {'path': 'unused'} for name in ('policy', 'dataset')})
     record = dict(dataset_path='training', dataset_identity=vars(dataset.identity), control_contract=sealed)
-    monkeypatch.setattr(recipe, 'verify_prepared_inputs', lambda p: None)
     monkeypatch.setattr(validate, 'load_catalog', lambda *a, **kw: dataset)
     monkeypatch.setattr(validate, 'control_contract', lambda c: current)
+    monkeypatch.setattr(validate, 'episode_keys', lambda c: ({('source','demo')}, True))
     monkeypatch.setattr(validate, 'load_policy', lambda *a, **kw: (None, None, None, record))
     def run():
         return validate.evaluate(plan, events=None, commands=None)
     with pytest.raises(native.DataError) as error:
         run()
     assert error.value.code == 'DATA_LEAKAGE'
-    record['ancestor_datasets'] = [dict(dataset_path='parent',dataset_identity=vars(dataset.identity))]
-    child = SimpleNamespace(identity=native.DatasetIdentity(dataset_id='child', metadata_sha256='2'*64))
-    record['dataset_identity'] = vars(child.identity)
-    monkeypatch.setattr(validate,'load_catalog',lambda path, **kw: child if path=='training' else dataset)
-    monkeypatch.setattr(validate,'episode_overlap',lambda *a: 0)
+    record['episode_keys'] = [['source','demo']]
+    record['dataset_identity'] = {'dataset_id':'child'}
     with pytest.raises(native.DataError) as error:
         run()
     assert error.value.code == 'DATA_LEAKAGE'
-    assert not validate.dataset_history_known(dict(record,config=dict(resume=True)))
     sealed['control_hz'] = 60
     with pytest.raises(native.DataError) as error:
         run()
@@ -2240,3 +2096,68 @@ def test_offline_validation_ignores_physical_revision_only_and_preserves_leakage
     plan.effective_settings['execution']['batch_size'] = 2
     with pytest.raises(ValueError, match='batch_size=1'):
         run()
+
+
+def test_sim_real_research_counts_need_matching_conditions_and_never_report_delta(tmp_path):
+    from robot_learning_workbench.learning.experiment import compare_experiments, read_experiment_run
+    sim = _evaluation_run(tmp_path/'sim', outcomes=('failure', 'success'))
+    real = _evaluation_run(tmp_path/'real', real=True, outcomes=('success',))
+    rows = [read_experiment_run(root) for root in (sim, real)]
+    def compare():
+        return compare_experiments(rows, baseline=str(sim))['comparisons'][0]
+    assert 'research_counts' not in compare()
+    protocol, other = [row['conditions']['protocol'] for row in rows]
+    protocol['placements'] = {'objects.cube': {'name':'left'}}
+    for field in ('success', 'placements', 'verdict_version'):
+        if field in protocol:
+            other[field] = protocol[field]
+    pair = compare()
+    assert pair['success_rate_delta_pp'] is None
+    assert pair['research_counts']['sim'] == dict(successes=1, attempts=2, success_rate=.5)
+    assert pair['research_counts']['real'] == dict(successes=1, attempts=1, success_rate=1.)
+    other['placements'] = {'objects.cube': {'name':'right'}}
+    assert 'research_counts' not in compare()
+
+
+def test_resume_injects_relocated_dataset_and_rejects_replaced_weights(tmp_path, training_data, monkeypatch):
+    requested = _ui_config(training_data, tmp_path/'old-output')
+    resolved = _official_validate(requested, tmp_path/'input/generated.json', monkeypatch)
+    checkpoint = _tiny_checkpoint(tmp_path/'trained/checkpoints/1', resolved)
+    seal_checkpoint(checkpoint, dataset=training_data, config=requested)
+    moved = training_data.rename(tmp_path/'moved')
+    original = checkpoint/'pretrained_model/train_config.json'
+    before = original.read_bytes()
+    requested['steps'] = 4
+    user_json = tmp_path/'request.json'
+    user_json.write_text(json.dumps(requested))
+    yaml_path = tmp_path/'resume.yaml'
+    yaml_path.write_text(yaml.safe_dump(dict(schema_version=1, stage='train',
+        inputs=dict(dataset=str(moved), training_config=str(user_json), checkpoint=str(checkpoint)),
+        execution=dict(mode='resume'), output=dict(directory=str(tmp_path/'moved-output')))))
+    plan = prepare_recipe(read_recipe(yaml_path))
+    import shutil
+    from unittest.mock import Mock
+    from robot_learning_workbench.learning import train
+    check = Mock(wraps=train.checkpoint_record)
+    copy_file = Mock(wraps=shutil.copyfile)
+    monkeypatch.setattr(train, 'checkpoint_record', check)
+    monkeypatch.setattr(shutil, 'copyfile', copy_file)
+    prepared = {}
+    argv, config = training_command(plan, prepared=prepared)
+    assert config['dataset']['root'] == str(moved) and config['resume']
+    assert config['output_dir'] == str(tmp_path/'moved-output')
+    weights = checkpoint/'pretrained_model/model.safetensors'
+    replacement = tmp_path/'different'
+    replacement.write_bytes(weights.read_bytes())
+    replacement.replace(weights)
+    with pytest.raises(native.DataError, match='weights replaced'):
+        freeze_inputs(plan, argv, config, record=prepared['record'], weights=prepared['weights'])
+    copy_file.reset_mock()
+    frozen = freeze_inputs(plan, argv, config, record=prepared['record'])
+    check.assert_called_once()
+    copied = [src for (src, _), _kwargs in copy_file.call_args_list]
+    assert sum(path.stat().st_size for path in copied if path == weights) == weights.stat().st_size
+    assert len(copied) == len(set(copied))
+    path = Path(next(arg.split('=',1)[1] for arg in frozen if arg.startswith('--config_path=')))
+    assert native.read_json(path)['dataset']['root'] == str(moved)
+    assert native.read_json(user_json) == requested and original.read_bytes() == before

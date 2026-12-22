@@ -1,6 +1,5 @@
 """Placement geometry contracts and regressions."""
 
-import hashlib
 import json
 import numpy as np
 import pytest
@@ -83,7 +82,7 @@ def write_scene(tmp_path, *, collision=None, support=None, frames=None, extra_ob
     entries=[]
     for name,value in files.items():
         path=tmp_path/name;path.parent.mkdir(parents=True,exist_ok=True);path.write_text(value)
-        entries.append({'path':name,'size_bytes':path.stat().st_size,'sha256':hashlib.sha256(path.read_bytes()).hexdigest()})
+        entries.append({'path':name})
     (tmp_path/'manifest.json').write_text(json.dumps({'schema_version':1,'files':entries}))
     return load_scene(tmp_path/'scene.json')
 
@@ -340,15 +339,18 @@ def test_contact_registration_has_no_annotation_or_success_gate(tmp_path):
 
 ROOT=Path(__file__).resolve().parents[2]
 
-B01=ROOT/'docs/evidence/b01'
+DIMS = [.15, .15, .0005]
+SIZE = [.024]*3
+POSE = np.eye(4)
+POSE[:3, 3] = [.18, -.06, .00025]
+TASK = {'dynamic': ['cube_red', 'cube_blue', 'cube_green']}
+PROFILE = {'workspace': {'T_world': np.eye(4).tolist()}, 'objects': {
+    'marker': {'T_workspace': POSE.tolist(), 'dimensions_m': DIMS}}}
+for i, name in enumerate(TASK['dynamic']):
+    local = POSE.copy()
+    local[:3, 3] += [(i-1)*.05, 0, .01225]
+    PROFILE['objects'][name] = {'T_workspace': local.tolist(), 'dimensions_m': SIZE}
 
-W=B01/'runspace/soarm101_lab/outputs/real2sim/environments/scene2_builder/v8'
-
-PROFILE=json.loads((W/'profile.json').read_text());TASK=json.loads((W/'task.json').read_text())
-
-SUPPORT=PROFILE['objects']['marker'];POSE=np.array(SUPPORT['T_workspace']);DIMS=SUPPORT['dimensions_m']
-
-SIZE=PROFILE['objects']['cube_red']['dimensions_m']
 
 def test_uniform_xy_replays_seed_and_consumes_rejected_draw():
     rng = np.random.default_rng(7)
@@ -390,7 +392,6 @@ def test_pose_check_old_tolerances_and_rotated_footprint():
 
 @pytest.fixture
 def scene(tmp_path):
-    import hashlib
     from scene_contract.package import load_scene
     frames={'world':{'parent':None,'T_parent_from_frame':np.eye(4).tolist(),'state':'reference'},
         'workspace':{'parent':'world','T_parent_from_frame':PROFILE['workspace']['T_world'],'state':'reference'}}
@@ -402,7 +403,7 @@ def scene(tmp_path):
     data=dict(schema_version=1,scene_id='v8_numeric_fixture',revision='r1',units={'length':'m','angle':'rad','time':'s','mass':'kg'},frames=frames,objects=objects,
         robot={},cameras={},engines={},validation={},supports={'marker_top':{'object_id':'marker','placement_frame_id':'workspace'}},calibration='calibration.json',manifest='manifest.json')
     (tmp_path/'scene.json').write_text(json.dumps(data));(tmp_path/'calibration.json').write_text(json.dumps({'schema_version':1,'records':{},'evidence':{}}))
-    entries=[dict(path=p.name,size_bytes=p.stat().st_size,sha256=hashlib.sha256(p.read_bytes()).hexdigest()) for p in (tmp_path/'scene.json',tmp_path/'calibration.json')]
+    entries=[dict(path=p.name) for p in (tmp_path/'scene.json',tmp_path/'calibration.json')]
     (tmp_path/'manifest.json').write_text(json.dumps({'schema_version':1,'files':entries}))
     return load_scene(tmp_path/'scene.json')
 
@@ -531,7 +532,8 @@ def test_annotation_restore_is_not_a_random_reset_stage():
 
 @pytest.fixture(scope='module')
 def random_workspace_scene():
-    return load_scene(Path(__file__).resolve().parents[2]/'docs/evidence/e01-v8-collision/runspace/relocated/scene-v8-native/scene.json')
+    from mujoco_fixture import workspace_scene
+    return workspace_scene(.05)
 
 def random_workspace_params(scene, **kw):
     obj=p.WorkspaceParams('cube_red','object_marker','table','marker',**kw)

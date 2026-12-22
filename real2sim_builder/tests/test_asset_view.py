@@ -9,14 +9,13 @@ def viewport_check(tmp_path,code):
     from pathlib import Path
     env=dict(os.environ,QT_QPA_PLATFORM='xcb',XDG_CONFIG_HOME=str(tmp_path/'qt-settings'))
     env.pop('PYTHONHOME',None)
-    env.pop('LIBGL_ALWAYS_SOFTWARE',None)
     setup='''
 import sys,time
 from pathlib import Path
 from PyQt6.QtWidgets import QApplication
 app=QApplication([])
 '''
-    qt=Path('workbench_runs/runtime/qt/bin/python3.11').absolute()
+    qt=Path(os.environ.get('QT_PYTHON', Path('workbench_runs/runtime/qt/bin/python3.11').absolute()))
     run=subprocess.run([str(qt),'-B','-c',setup+code,str(tmp_path)],env=env,text=True,capture_output=True,timeout=30)
     assert run.returncode==0,run.stdout+run.stderr
 
@@ -32,14 +31,14 @@ v.load(payload);v.state.update(yaw=0.,pitch=0.,pan=[0.,0.]);v.request_render()
 deadline=time.monotonic()+5
 while v.running or v.pending or v.image is None:
  app.processEvents();time.sleep(.005);assert time.monotonic()<deadline
-image=v.image;image.save(str(Path(sys.argv[1])/'crossing.png'))
+image=v.grabFramebuffer();image.save(str(Path(sys.argv[1])/'crossing.png'))
 left=image.pixelColor(220,220);right=image.pixelColor(280,220)
 assert left.red()>left.blue()*2 and right.blue()>right.red()*2,(left.getRgb(),right.getRgb())
 # Submission order must not change per-pixel visibility.
 v.load({'meshes':list(reversed(payload['meshes']))});v.state.update(yaw=0.,pitch=0.);v.request_render()
 while v.running:
  app.processEvents();time.sleep(.005);assert time.monotonic()<deadline
-assert v.image.pixelColor(220,220)==left and v.image.pixelColor(280,220)==right
+assert v.grabFramebuffer().pixelColor(220,220)==left and v.grabFramebuffer().pixelColor(280,220)==right
 v.close();app.processEvents()
 ''')
 
@@ -65,9 +64,10 @@ def wait():
  while v.running or v.image is None:
   app.processEvents();time.sleep(.005);assert time.monotonic()<deadline,v.gl_error
 v.state.update(yaw=0.,pitch=0.,lighting=False,grid=False);v.request_render();wait()
+frame=v.grabFramebuffer()
 for x in range(180,320):
  for y in range(140,260):
-  c=v.image.pixelColor(x,y);assert c.red()>250 and c.green()<3 and c.blue()<3,(x,y,c.getRgb())
+  c=frame.pixelColor(x,y);assert c.red()>250 and c.green()<3 and c.blue()<3,(x,y,c.getRgb())
 v.makeCurrent();buffers=[p['buffer'].bufferId()for p in v.parts];textures=[p['texture'].textureId()for p in v.parts];v.doneCurrent()
 v.load(None);v.repaint();app.processEvents();assert not v.parts and v.image is None
 v.makeCurrent();assert all(not v.functions.glIsBuffer(i)for i in buffers)
@@ -75,7 +75,7 @@ assert all(not v.functions.glIsTexture(i)for i in textures);v.doneCurrent()
 # A second version has a genuinely different color; old buffers cannot survive.
 for m in meshes:m['texture_png']=None;m['color']=[0.,0.,1.]
 v.load({'meshes':meshes});v.state.update(yaw=0.,pitch=0.,lighting=False,grid=False);v.request_render();wait()
-assert v.image.pixelColor(250,200).blue()>250
+assert v.grabFramebuffer().pixelColor(250,200).blue()>250
 v.close();app.processEvents();assert not v.parts and v.program is None
 ''')
 
@@ -94,7 +94,7 @@ def sample(rows,mode):
  deadline=time.monotonic()+5
  while v.running or v.image is None:
   app.processEvents();time.sleep(.005);assert time.monotonic()<deadline
- return v.image.pixelColor(250,220).getRgb()
+ return v.grabFramebuffer().pixelColor(250,220).getRgb()
 front=sample(meshes[:2],'overlay');both=sample(meshes,'overlay');reverse=sample(list(reversed(meshes)),'overlay')
 assert front==both==reverse,(front,both,reverse)
 # Overlay is now wireframe: it must not paint the triangle's interior cyan.
@@ -105,7 +105,7 @@ v.close();app.processEvents()
 
 
 def test_preview_reads_usda_visual_collision_and_preserves_version(tmp_path):
-    from test_object_assets import asset_fixture
+    from scene_fixture import asset_fixture
     from real2sim_builder.project import Project
     from real2sim_builder.object_assets import register_object_asset
     from real2sim_builder.asset_view import load_asset_view
@@ -119,7 +119,7 @@ def test_preview_reads_usda_visual_collision_and_preserves_version(tmp_path):
 
 
 def test_preview_rejects_damaged_asset_instead_of_placeholder(tmp_path):
-    from test_object_assets import asset_fixture
+    from scene_fixture import asset_fixture
     from real2sim_builder.project import Project
     from real2sim_builder.object_assets import register_object_asset
     from real2sim_builder.asset_view import load_asset_view
@@ -132,7 +132,7 @@ def test_library_assign_keeps_instance_pose_and_other_scene(tmp_path):
     from real2sim_builder.project import Project,Candidate
     from real2sim_builder.object_assets import register_object_asset
     from real2sim_builder.asset_view import library_action
-    from test_object_assets import asset_fixture
+    from scene_fixture import asset_fixture
     a=Project.create(tmp_path/'scenes','one');b=Project.create(tmp_path/'scenes','two')
     asset=register_object_asset(a,asset_fixture(tmp_path/'source'),asset_id='block')
     for p in [a,b]:
@@ -178,8 +178,8 @@ assert not v.parts and not v.lines and not v.edges and v.program is None and v.v
 
 
 def test_library_dialog_actual_backend_loads_usda_without_main_thread_import(tmp_path):
-    import sys,json
-    from test_object_assets import asset_fixture
+    import sys
+    from scene_fixture import asset_fixture
     from real2sim_builder.project import Project
     from real2sim_builder.object_assets import register_object_asset
     from PIL import Image
@@ -207,7 +207,8 @@ assert d.visible_opacity.value()==0 and d.hidden_opacity.value()==0
 assert not d.advanced.isChecked()and not d.advanced_panel.isVisible()
 assert 'pxr'not in sys.modules
 assert d.view.image is not None
-colors=[d.view.image.pixelColor(x,y)for x in range(0,d.view.image.width(),10)for y in range(0,d.view.image.height(),10)]
+image=d.view.grabFramebuffer()
+colors=[image.pixelColor(x,y)for x in range(0,image.width(),10)for y in range(0,image.height(),10)]
 assert any(c.red()>150 and c.green()<60 and c.blue()<60 for c in colors), 'USD red Texture was not rendered'
 assert d.view.image.save(str(Path(sys.argv[1])/'actual_asset_view.png'))
 # UI switches modify the displayed buffers, not the Asset or Camera transform.
@@ -232,7 +233,8 @@ assert d.view.state['feature_angle']==40 and d.view.state['hidden_opacity']==.5
 d.visible_opacity.setValue(0);d.hidden_opacity.setValue(0);d.opacity.setValue(100)
 while d.view.running:
  app.processEvents();time.sleep(.005);assert time.monotonic()<deadline
-colors=[d.view.image.pixelColor(x,y)for x in range(0,d.view.image.width(),10)for y in range(0,d.view.image.height(),10)]
+image=d.view.grabFramebuffer()
+colors=[image.pixelColor(x,y)for x in range(0,image.width(),10)for y in range(0,image.height(),10)]
 assert any(c.blue()>150 and c.green()<60 and c.red()<60 for c in colors),'Version Texture remained stale'
 d.version.setCurrentIndex(0)
 while d.job.process.state()!=QProcess.ProcessState.NotRunning or d.view.running or d.view.image is None:
@@ -247,14 +249,14 @@ d.close();app.processEvents()
     assert all(sha((p.root/red['manifest']).parent/f)==h for f,h in before.items())
 
 
-def test_library_dialog_labels_tooltips_and_confirms_shared_archive(tmp_path):
+def test_library_dialog_labels_tooltips_and_confirms_shared_deletion(tmp_path):
     import os
     from pathlib import Path
     import subprocess
     import sys
     from real2sim_builder.project import Project
     from real2sim_builder.object_assets import register_object_asset
-    from test_object_assets import asset_fixture
+    from scene_fixture import asset_fixture
 
     project = Project.create(tmp_path/'scenes', 'Library storage controls')
     source = asset_fixture(tmp_path/'shape')
@@ -309,18 +311,18 @@ def cancel(*args):
     return QMessageBox.StandardButton.Cancel
 QMessageBox.question = cancel
 dialog.archive.click()
-assert questions and '보관함' in questions[0] and dialog.items.count() == 2
+assert questions and '영구 삭제' in questions[0] and dialog.items.count() == 2
 QMessageBox.question = lambda *a: QMessageBox.StandardButton.Yes
 dialog.archive.click()
 settle()
 assert [dialog.items.item(i).text() for i in range(dialog.items.count())] == ['[로컬] block'], dialog.status.text()
 dialog.close()
 '''
-    qt = Path('workbench_runs/runtime/qt/bin/python3.11').absolute()
+    qt = Path(os.environ.get('QT_PYTHON', Path('workbench_runs/runtime/qt/bin/python3.11').absolute()))
     env = dict(os.environ, QT_QPA_PLATFORM='offscreen', XDG_CONFIG_HOME=str(tmp_path/'qt-settings'))
     env.pop('PYTHONHOME', None)
     result = subprocess.run([str(qt),'-B','-c',code,str(project.root),sys.executable],
                             env=env, text=True, capture_output=True, timeout=35)
     assert result.returncode == 0, result.stdout+result.stderr
-    assert (project.workspace/'object_assets/_archive_old_objects/workspace/block/v001/manifest.json').is_file()
+    assert not (project.workspace/'object_assets/block').exists()
     assert (project.root/local['manifest']).is_file()

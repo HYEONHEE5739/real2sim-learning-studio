@@ -3,8 +3,9 @@
 https://github.com/huggingface/lerobot/blob/v0.4.1/src/lerobot/policies/pretrained.py
 """
 from pathlib import Path
+import uuid
 import numpy as np
-from ..data.native import DataError,DatasetIdentity,atomic_json,read_json,file_sha256,digest,load_catalog
+from ..data.native import Catalog,DataError,atomic_json,read_json,load_catalog
 from ..data.lerobot import control_contract,_pinned
 from ..robot.calibration import JOINTS
 
@@ -120,6 +121,8 @@ def _resume_config_matches(old,new,*,resolved=None,checkpoint=None):
     """Allow only official defaults plus cumulative steps/output/resume changes."""
     import copy
     left=copy.deepcopy(old);right=copy.deepcopy(new)
+    # Dataset ownership was checked by ID before this comparison.
+    left['dataset']['root'] = right['dataset']['root']
     # A UI may load either the original request or the previous resolved JSON.
     # Only the previously bound path is equivalent; arbitrary new weights fail.
     previous=(resolved or{}).get('policy',{}).get('pretrained_path')
@@ -206,19 +209,77 @@ def validate_action(action,*,joint_order,units,limits=None):
     return value.copy()
 
 
-def checkpoint_record(path: Path|str,*,expected: str|None=None) -> dict:
-    root=Path(path).resolve();root=root.parent if root.name=='pretrained_model' else root
-    record=read_json(root/'workbench-checkpoint.json')
-    if record.get('schema_version')!=1 or record.get('complete') is not True:raise DataError('CHECKPOINT_INCOMPLETE','checkpoint','Closed checkpoint record required')
-    if expected is not None and digest(record)!=expected:raise DataError('INPUT_CHANGED','checkpoint','Checkpoint identity differs')
-    required={'pretrained_model/model.safetensors','pretrained_model/config.json','pretrained_model/train_config.json','pretrained_model/policy_preprocessor.json','pretrained_model/policy_postprocessor.json','training_state/training_step.json','training_state/optimizer_state.safetensors','training_state/optimizer_param_groups.json','training_state/rng_state.safetensors'}
-    if not required<=record.get('files',{}).keys():raise DataError('CHECKPOINT_INCOMPLETE','checkpoint','Essential official files missing from identity')
-    for name,sha in record['files'].items():
-        p=root/name
-        if not p.resolve().is_relative_to(root) or not p.is_file() or file_sha256(p)!=sha:raise DataError('CHECKPOINT_INTEGRITY_MISMATCH',name,'Saved checkpoint bytes changed/missing')
-    step=read_json(root/'training_state/training_step.json')['step']
-    if type(step)is not int or step<=0 or type(record.get('step'))is not int or step!=record['step']:raise DataError('CHECKPOINT_INTEGRITY_MISMATCH','step','Sealed record and official training step differ')
+def inference_files(folder, *, external=False):
+    """Official weights and files named by the two LeRobot processors."""
+    from ..data.lerobot import local_artifact_file
+
+    folder = Path(folder).resolve()
+    def checked(name):
+        path = folder / name
+        if not path.is_file() or not path.stat().st_size or path.is_symlink() and not external:
+            raise DataError('CHECKPOINT_INCOMPLETE', name, 'Missing official Policy or processor file')
+        return local_artifact_file(folder, name)
+    files = {'config.json', 'model.safetensors'}
+    for name in ('tokenizer.json', 'tokenizer.model', 'tokenizer_config.json', 'vocab.json',
+                 'vocab.txt', 'merges.txt', 'special_tokens_map.json', 'added_tokens.json',
+                 'sentencepiece.bpe.model', 'spiece.model', 'preprocessor_config.json'):
+        if (folder / name).is_file():
+            files.add(name)
+    for name in ('policy_preprocessor.json', 'policy_postprocessor.json'):
+        files.add(name)
+        data = read_json(checked(name))
+        if not isinstance(data, dict) or not data:
+            raise DataError('CHECKPOINT_INCOMPLETE', name, 'Invalid processor configuration')
+        for step in data.get('steps', []):
+            if state := step.get('state_file'):
+                if not isinstance(state, str) or Path(state).name != state or not state.endswith('.safetensors'):
+                    raise DataError('CHECKPOINT_INCOMPLETE', name, 'Invalid processor state reference')
+                files.add(state)
+    for name in files - {'policy_preprocessor.json', 'policy_postprocessor.json'}:
+        checked(name)
+    return files
+
+
+def checkpoint_record(path, *, resume=False):
+    root = Path(path).resolve()
+    root = root.parent if root.name == 'pretrained_model' else root
+    record = read_json(root/'workbench-checkpoint.json')
+    if (record.get('schema_version') != 1 or record.get('complete') is not True
+            or not record.get('checkpoint_id') or type(record.get('step')) is not int or record['step'] <= 0):
+        raise DataError('CHECKPOINT_INCOMPLETE', 'checkpoint', 'Closed checkpoint record required')
+    policy = root/'pretrained_model'
+    if policy.is_symlink():
+        raise DataError('CHECKPOINT_INCOMPLETE', 'checkpoint', 'Local checkpoint files required')
+    if resume:
+        resume_files(root, record)
+    else:
+        inference_files(policy)
     return record
+
+
+def resume_files(root, record):
+    files = {'pretrained_model/train_config.json', 'training_state/training_step.json',
+             'training_state/optimizer_state.safetensors', 'training_state/optimizer_param_groups.json',
+             'training_state/rng_state.safetensors'}
+    if record['resolved_config'].get('scheduler') is not None:
+        files.add('training_state/scheduler_state.json')
+    files.update('pretrained_model/'+name for name in inference_files(root/'pretrained_model'))
+    for name in files:
+        path = root/name
+        if path.is_symlink() or not path.resolve().is_relative_to(root) or not path.is_file():
+            raise DataError('CHECKPOINT_INCOMPLETE', name, 'Missing official resume state')
+        if name.endswith('.safetensors'):
+            from safetensors import safe_open
+            try:
+                with safe_open(path, framework='pt', device='cpu'):
+                    pass
+            except Exception as error:
+                raise DataError('CHECKPOINT_INCOMPLETE', name, 'Invalid checkpoint tensor file') from error
+        elif name.startswith('training_state/'):
+            read_json(path)
+    if read_json(root/'training_state/training_step.json')['step'] != record['step']:
+        raise DataError('CHECKPOINT_INTEGRITY_MISMATCH','step','Sealed record and official training step differ')
+    return files
 
 
 def _policy_coordinates_match(contract):
@@ -242,36 +303,10 @@ def training_control_evidence(contract, *, inherited, parent=None):
                 reasons.append('parent.coordinate_space')
             reasons.extend('parent.' + name for name in contract_differences(contract, previous)
                            if name != 'coordinate_space')
-    return dict(verified=not reasons, reasons=reasons,
-                parent_contract_sha256=digest(previous) if previous else None,
-                parent_calibration_sha256=(previous or {}).get('calibration_sha256'))
+    return dict(verified=not reasons, reasons=reasons)
 
 
-def verified_parent_record(path, lineage):
-    """Reuse the exact seal already verified when collecting the training lineage."""
-    if not lineage.get('input_checkpoint_sha256'):
-        return None
-    folder = Path(path).resolve()
-    root = folder.parent if folder.name == 'pretrained_model' else folder
-    record = read_json(root/'workbench-checkpoint.json')
-    if digest(record) != lineage['input_checkpoint_sha256']:
-        raise DataError('INPUT_CHANGED', 'checkpoint', 'Input checkpoint changed after lineage verification')
-    return record
-
-
-def training_datasets(record):
-    """Pinned validation dependencies stay local to the checkpoint, outside public manifests."""
-    history = list(record.get('ancestor_datasets', ()))
-    if record.get('dataset_path') and record.get('dataset_identity'):
-        history.append({key: record[key] for key in ('dataset_path','dataset_identity')})
-    return history
-
-
-def dataset_history_known(record):
-    return record.get('dataset_history_complete') is True
-
-
-def seal_checkpoint(path: Path|str,*,dataset,config: dict,recipe_sha256: str,expected_dataset: dict|None=None,resolved_config: dict|None=None,lineage=None,parent_record=None) -> dict:
+def seal_checkpoint(path: Path|str,*,dataset,config: dict,resolved_config: dict|None=None,lineage=None,parent_record=None) -> dict:
     """Called only after official child closes; never append to source checkpoints."""
     root=Path(path);policy=root/'pretrained_model';state=root/'training_state'
     required=[policy/'model.safetensors',policy/'config.json',policy/'train_config.json',policy/'policy_preprocessor.json',policy/'policy_postprocessor.json',state/'training_step.json',state/'optimizer_state.safetensors',state/'optimizer_param_groups.json',state/'rng_state.safetensors']
@@ -300,11 +335,9 @@ def seal_checkpoint(path: Path|str,*,dataset,config: dict,recipe_sha256: str,exp
     if actual not in accepted:raise DataError('CHECKPOINT_INCOMPLETE','config','Official saved configuration differs from resolved training request')
     for key in ('optimizer','scheduler'):
         if config.get(key)is not None and requested[key]!=actual[key]:raise DataError('CHECKPOINT_INCOMPLETE',key,'Explicit optimizer/scheduler differs from saved configuration')
-    files={p.relative_to(root).as_posix():file_sha256(p) for p in root.rglob('*') if p.is_file() and not p.is_symlink()
-           and p.name!='workbench-checkpoint.json' and p!=root/'execution.log'}
-    catalog=load_catalog(dataset,expected=DatasetIdentity(**expected_dataset) if expected_dataset else None)
+    catalog = dataset if isinstance(dataset, Catalog) else load_catalog(dataset)
     if Path(resolved['dataset']['root']).resolve()!=catalog.root:raise DataError('CHECKPOINT_INCOMPLETE','dataset','Resolved training Dataset and checkpoint identity differ')
-    record={'schema_version':1,'complete':True,'step':step,'files':files,'dataset_identity':vars(catalog.identity),'dataset_path':str(catalog.root),'control_contract':control_contract(catalog),'config':config,'resolved_config':resolved,'recipe_sha256':recipe_sha256}
+    record={'schema_version':1,'complete':True,'step':step,'checkpoint_id':uuid.uuid4().hex,'dataset_identity':vars(catalog.identity),'control_contract':control_contract(catalog),'config':config,'resolved_config':resolved}
     if lineage is None:
         from .experiment import training_lineage
 
@@ -312,20 +345,24 @@ def seal_checkpoint(path: Path|str,*,dataset,config: dict,recipe_sha256: str,exp
         # fine-tune base, not the checkpoint that supplied optimizer state.
         parent = None if config.get('resume') else config['policy'].get('pretrained_path')
         lineage = training_lineage(catalog, parent=parent, resume=config.get('resume'))
-        parent_record = verified_parent_record(parent, lineage)
+        if lineage.get('input_checkpoint_id'):
+            parent_record = checkpoint_record(parent)
     record['training_lineage'] = lineage
-    if parent_record and digest(parent_record) != lineage.get('input_checkpoint_sha256'):
+    if parent_record and parent_record['checkpoint_id'] != lineage.get('input_checkpoint_id'):
         raise DataError('INPUT_CHANGED', 'checkpoint', 'Parent checkpoint differs from verified training lineage')
     inherited = bool(config.get('resume') or config['policy'].get('pretrained_path')
-                     or lineage.get('input_checkpoint_sha256'))
-    record['ancestor_datasets'] = [row for row in training_datasets(parent_record or {})
-                                   if row['dataset_identity'] != record['dataset_identity']]
-    record['dataset_history_complete'] = not inherited or dataset_history_known(parent_record or {})
+                     or lineage.get('input_checkpoint_id'))
+    from ..data.lineage import episode_keys
+    keys, complete = episode_keys(catalog)
+    if parent_record:
+        keys.update(tuple(key) for key in parent_record.get('episode_keys', ()))
+    record['episode_keys'] = [list(key) for key in sorted(keys)]
+    record['dataset_history_complete'] = complete and (not inherited or (parent_record or {}).get('dataset_history_complete') is True)
     record['real_control_evidence'] = training_control_evidence(
         record['control_contract'], inherited=inherited, parent=parent_record)
     if config.get('policy',{}).get('type')=='smolvla':
-        from .smol_compat import identity
-        record['smol_compatibility']=identity()
+        from .smol_compat import PATCH_ID
+        record['loss_patch'] = PATCH_ID
     atomic_json(root/'workbench-checkpoint.json',record,exclusive=True);return record
 
 
@@ -382,22 +419,16 @@ def device_report(requested, model, batch):
                 gpu=torch.cuda.get_device_name(expected) if expected.type == 'cuda' else None)
 
 
-def load_policy(path: Path|str,*,expected: str|None=None,device: str|None=None):
-    from ..recipe import _artifact, policy_model_path
+def load_policy(path: Path|str,*,device: str|None=None):
+    from ..recipe import policy_model_path
     _pinned();folder=policy_model_path(path);root=folder.parent if folder.name=='pretrained_model' and (folder.parent/'workbench-checkpoint.json').is_file() else folder
     if (root/'workbench-checkpoint.json').is_file():
-        record=checkpoint_record(root,expected=expected);folder=root/'pretrained_model'
+        record=checkpoint_record(root);folder=root/'pretrained_model'
     else:
-        required=['config.json','model.safetensors','policy_preprocessor.json','policy_postprocessor.json']
-        if any(not (folder/name).is_file() for name in required):raise DataError('CHECKPOINT_INCOMPLETE','policy','Official local model/config/processors required')
-        files = _artifact(folder, recursive=read_json(folder/'config.json').get('type')=='simvla')['files']
-        if expected is not None and digest(files)!=expected:raise DataError('INPUT_CHANGED','policy','Official artifact identity differs')
-        record={'external_official':True,'control_contract':None,'files':files,'step':None}
+        inference_files(folder, external=True)
+        record={'external_official':True,'control_contract':None,'checkpoint_id':None,'step':None}
     config=read_json(folder/'config.json')
     register_policy_type(config.get('type'))
-    if config.get('type')=='smolvla' and not record.get('external_official'):
-        from .smol_compat import matches_identity
-        if not matches_identity(record.get('smol_compatibility')):raise DataError('POLICY_INCOMPATIBLE','smol_compatibility','Pinned loss patch identity differs or missing')
     from lerobot.configs.policies import PreTrainedConfig
     from lerobot.policies.factory import make_pre_post_processors,get_policy_class
     cfg=PreTrainedConfig.from_pretrained(folder,local_files_only=True)
@@ -480,13 +511,13 @@ def inference_device(plan):
     return execution.get('inference_device', plan.input_documents.get('policy_config', {}).get('inference_device', 'cpu'))
 
 
-def _compare_control(contract, *, scene_identity, calibration_sha256, robot_model_sha256, simulation=False, execution_basis_sha256=None):
+def _compare_control(contract, *, scene_identity, robot_model, execution_basis, simulation=False):
     """Use identical IO checks for the calibration preview and execution."""
     from ..data.recording import policy_joint_contract
 
     if contract is not None and not isinstance(contract, dict):
         raise DataError('POLICY_INCOMPATIBLE', 'policy_contract', 'Expected a policy control contract object')
-    expected=dict(schema_version=1,scene_identity=scene_identity,calibration_sha256=calibration_sha256,robot_model_sha256=robot_model_sha256,
+    expected=dict(schema_version=1,scene_identity=scene_identity,execution_basis=execution_basis,robot_model=robot_model,
         pose_frame='robot_base',control_hz=30,policy_tensor_dtype='float32',
         cameras={n:dict(color='rgb',fps=30.,shape=[480,640,3]) for n in ('side','wrist')},
         **policy_joint_contract())
@@ -495,13 +526,7 @@ def _compare_control(contract, *, scene_identity, calibration_sha256, robot_mode
         expected['cameras'] = {'side': expected['cameras']['side']}
     if contract and 'command_processing' in contract:expected['command_processing']={'position_target_policy':'saturation_inward_v1','training_target':'applied'}
     from ..data.control_contract import contract_differences
-    if execution_basis_sha256:
-        expected['execution_basis_sha256'] = execution_basis_sha256
-    differing = [key for key in contract_differences(expected, contract, simulation=simulation)
-                 if key != 'coordinate_space']
-    for key in ('scene_identity', 'calibration_sha256', 'robot_model_sha256'):
-        if expected[key] is None and (not simulation or key == 'robot_model_sha256') and key not in differing:
-            differing.append(key)
+    differing = [key for key in contract_differences(expected, contract) if key != 'coordinate_space']
     if contract and not _policy_coordinates_match(contract):
         differing.append('coordinate_space')
     return expected, differing
@@ -527,30 +552,26 @@ def _policy_features_match(config, cameras):
     return shapes('input_features') == inputs and shapes('output_features') == {'action': (6,)}
 
 
-def policy_inputs(plan,urdf_sha256):
+def policy_inputs(plan, robot_model):
     """Offline/Sim can use a declaration. Live Real needs a matching sealed training contract."""
     from ..recipe import _plain
 
-    from ..data.control_contract import execution_semantics
+    from ..data.control_contract import execution_semantics, kinematic_model
     policy,pre,post,record=load_policy(plan.resolved_inputs['policy']['path'],device=inference_device(plan))
     if (hasattr(policy.config,'tokenizer_max_length') or hasattr(policy.config,'vlm_model_name') or hasattr(policy.config,'tokenizer_assets_repo')) and not plan.effective_settings['execution'].get('task_instruction'):raise DataError('POLICY_INCOMPATIBLE','task_instruction','Language-conditioned Policy needs explicit instruction')
     declared = _plain(plan.input_documents.get('policy_contract'))
-    saved = record.get('control_contract')
-    if saved is not None and declared is not None and saved != declared:
-        raise DataError('POLICY_INCOMPATIBLE', 'policy_contract', 'Declared and sealed Policy contracts differ')
-    contract = saved if saved is not None else declared
+    contract = declared if record.get('external_official') else record.get('control_contract')
     expected, differing = _compare_control(
-        contract, scene_identity=_plain(plan.scene_identity), calibration_sha256=digest(_plain(plan.scene.calibration)),
-        robot_model_sha256=urdf_sha256, simulation=plan.stage == 'simulation_evaluation',
-        execution_basis_sha256=execution_semantics(plan))
-    if plan.stage == 'real_evaluation' and plan.effective_settings['execution'].get('mode') not in ('offline', 'fake_all'):
+        contract, scene_identity=_plain(plan.scene_identity), robot_model=kinematic_model(robot_model),
+        execution_basis=execution_semantics(plan), simulation=plan.stage == 'simulation_evaluation')
+    if plan.stage == 'real_evaluation' and plan.effective_settings['execution'].get('mode') in ('execute', 'gripper_once'):
         blockers = real_control_blockers(record)
         if blockers:
             raise DataError('POLICY_INCOMPATIBLE', 'policy', ', '.join(blockers) +
                             ' · 관절 순서, 단위와 명령 시점이 검증된 학습 기록이 필요합니다. 실물 적용을 보류합니다.')
     if differing:
         detail = ''
-        if 'execution_basis_sha256' in differing:
+        if 'execution_basis' in differing:
             detail = ' · Follower 보정, P2 또는 카메라의 동등성 근거가 없습니다. 학습에 사용한 장치와 보정본을 확인하세요.'
         if 'scene_identity' in differing:
             detail += f" · 정책 Scene {(contract or {}).get('scene_identity')} · 선택 Scene {expected['scene_identity']} · Sim / Real 오차 보정과 카메라 동등성을 확인할 수 없습니다"

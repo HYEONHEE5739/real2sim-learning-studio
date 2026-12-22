@@ -4,7 +4,7 @@ from pathlib import Path
 from PIL import Image
 from .capture import prepare_snapshot,share_model
 from .calibration import JOINTS
-from ..data.native import atomic_json,file_sha256
+from ..data.io_primitives import atomic_json,file_sha256
 
 
 def snapshot_writer(store=None,*,project=None,session_id=None):
@@ -107,15 +107,14 @@ class CaptureQueue:
     capacity=2
     postprocessing_capacity=2
 
-    def __init__(self,session,*,paired=False):
-        self.session=session;self.paired=paired;self.jobs={};self.failed={};self.last_sequences={}
-        self.rendering=None;self.render_error=None
+    def __init__(self,session):
+        self.session=session;self.jobs={};self.failed={};self.last_sequences={}
 
     def progress(self):
         first=next(iter(self.jobs.values()),None)
         post=sum(self._postprocessing(j)for j in self.jobs.values());raw=len(self.jobs)-post
         return dict(capture_pending=bool(self.jobs),capture_queue_size=raw,capture_queue_capacity=self.capacity,
-            capture_request_allowed=not self.session.closing and not self.session.terminal and self.session.state in('OBSERVING','TELEOP_ACTIVE')and raw<self.capacity and len(self.jobs)<self.capacity+self.postprocessing_capacity and not self.render_error,
+            capture_request_allowed=not self.session.closing and not self.session.terminal and self.session.state in('OBSERVING','TELEOP_ACTIVE')and raw<self.capacity and len(self.jobs)<self.capacity+self.postprocessing_capacity,
             postprocessing_queue_size=post,postprocessing_queue_capacity=self.postprocessing_capacity,
             raw_capture_queue_size=raw,
             capture_phase=first['phase'].lower()if first else None,
@@ -123,7 +122,7 @@ class CaptureQueue:
 
     @staticmethod
     def _postprocessing(job):
-        return bool(job.get('postprocessing')or job['phase']in('SIM_PAIR','REGISTERING'))
+        return bool(job.get('postprocessing')or job['phase']=='REGISTERING')
 
     def _publish(self,job,phase,**extra):
         job['phase']=phase;job.setdefault('times',{})[phase]=time.monotonic_ns()
@@ -131,7 +130,7 @@ class CaptureQueue:
         folder=pending.get('path')or pending.get('staging')
         row=dict(id=job['id'],command_id=job['command']['command_id'],phase=phase,path=folder,
             timestamp_ns=sample['timestamp_ns'],unix_ns=sample.get('unix_ns'),q_measured=sample['q_measured'],
-            paired=self.paired,request=job['request'],phase_times_ns=dict(job['times']),**extra)
+            request=job['request'],phase_times_ns=dict(job['times']),**extra)
         row.setdefault('error',job.get('error'))
         if 'eligible_for_calibration' in pending:
             row.update(eligible_for_calibration=pending['eligible_for_calibration'],quality=pending['quality'],
@@ -142,17 +141,13 @@ class CaptureQueue:
     def request(self,command):
         if len(self.jobs)-sum(self._postprocessing(j)for j in self.jobs.values())>=self.capacity or len(self.jobs)>=self.capacity+self.postprocessing_capacity:
             raise ValueError('Capture queue full: original saves (2) / postprocessing (2); wait for a saved observation')
-        if self.render_error:raise ValueError('Sim renderer unavailable; raw observations already saved are retained')
         from .capture import freeze_capture
         state,images,sequences=freeze_capture(self.session,command,self.last_sequences)
-        identity=getattr(getattr(self.session,'plan',None),'scene_identity',None)
-        if self.paired and identity is not None:state['pair_scene_identity']=dict(identity)
-        identifier=('pair_'if self.paired else'snapshot_')+command['command_id']
+        identifier='snapshot_'+command['command_id']
         job=dict(id=identifier,command=command,request=state['capture_request'],
             sample=dict(timestamp_ns=state['timestamps']['follower']['end']['monotonic_ns'],
                 unix_ns=state['timestamps']['follower']['end'].get('unix_ns'),q_measured=state['physical_q_measured']),
-            pending=None,future=None,
-            correction_enabled=getattr(getattr(self.session,'renderer',None),'correction_enabled',False))
+            pending=None,future=None)
         self.jobs[identifier]=job
         self._publish(job,'OBSERVED')
         try:job['future']=self.session.writer.submit(save_snapshot,'prepare',identifier,state,images)
@@ -161,29 +156,16 @@ class CaptureQueue:
         self.last_sequences.update(sequences)
         self.session.ack(command,'accepted');self._publish(job,'QUEUED')
 
-    def _finish(self,job,rendered=None):
+    def _finish(self,job):
         job['postprocessing']=True
-        job['future']=self.session.writer.submit(save_snapshot,'finish',job['pending'],rendered=rendered)
+        job['future']=self.session.writer.submit(save_snapshot,'finish',job['pending'])
         self._publish(job,'REGISTERING')
-
-    def rendered(self,result):
-        if self.rendering is None or result.get('id')!=self.rendering:raise ValueError('Pair render ID differs from the frozen Capture request')
-        job=self.jobs[self.rendering];self.rendering=None
-        try:self._finish(job,result)
-        except Exception as error:self._fail(job,error)
-
-    def renderer_failed(self,error):
-        self.render_error=str(error)
-        if self.rendering is not None:
-            job=self.jobs.get(self.rendering);self.rendering=None
-            if job:self._fail(job,error)
 
     def _fail(self,job,error):
         pending=getattr(error,'snapshot_pending',None)
         if isinstance(pending,dict):job['pending']=pending
         job['future']=None;job['error']=str(error);job['failed_phase']=job['phase']
         self.jobs.pop(job['id'],None);self.failed[job['id']]=job
-        if self.rendering==job['id']:self.rendering=None
         self.session.ack(job['command'],'rejected',str(error))
         from .devices import DeviceError
         if isinstance(error,DeviceError)and self.session.control:
@@ -206,10 +188,6 @@ class CaptureQueue:
                         request=job['request'],phase_times_ns=dict(job['times']))
                     self.jobs.pop(job['id']);self.session.snapshots.append(result)
                     job['pending']['path']=result['path']
-                    if self.paired:
-                        try:warnings=self.session.renderer.release_capture(job['id'])
-                        except Exception as error:warnings=[str(error)]
-                        if warnings:self.session.events({'kind':'log','payload':{'level':'warning','message':'Render cleanup: '+str(warnings)}})
                     self.session.ack(job['command']);self._publish(job,'REGISTERED',result=result)
                     result['phase_times_ns']=dict(job['times'])
                     self.session.emit(snapshot=result)
@@ -222,26 +200,8 @@ class CaptureQueue:
                 if sum(self._postprocessing(j)for j in self.jobs.values())>=self.postprocessing_capacity:break
                 # Raw bytes are sealed. Only the path/q metadata remains in the
                 # bounded downstream stage; the original-save slot is returned.
-                job['postprocessing']=True
-                if not self.paired:
-                    try:self._finish(job)
-                    except Exception as error:self._fail(job,error)
-        priority=getattr(self.session.renderer,'prioritize_capture',None)if self.paired else None
-        if priority:priority(bool(self.rendering or any(j['phase']=='RAW_SAVED'and self._postprocessing(j)for j in self.jobs.values())))
-        if self.render_error:
-            for job in list(self.jobs.values()):
-                if job['phase']=='RAW_SAVED':self._fail(job,RuntimeError('Raw observation retained; Sim failed: '+self.render_error))
-        elif self.paired and self.rendering is None:
-            job=next((j for j in self.jobs.values()if j['phase']=='RAW_SAVED'and self._postprocessing(j)),None)
-            if job:
-                try:
-                    self.session.renderer.capture({**job['pending'], 'correction_enabled':job['correction_enabled']});self.rendering=job['id'];job['render_deadline']=time.monotonic()+180
-                    self._publish(job,'SIM_PAIR')
-                except Exception as error:
-                    self.renderer_failed(error)
-                    if job['id']in self.jobs:self._fail(job,error)
-        if self.rendering and time.monotonic()>self.jobs[self.rendering]['render_deadline']:
-            self.renderer_failed(TimeoutError('Frozen Pair render timed out; raw observation retained'))
+                try:self._finish(job)
+                except Exception as error:self._fail(job,error)
 
     def retry(self,command):
         identifier=command['payload']['snapshot_id'];job=self.failed.get(identifier)
@@ -250,23 +210,9 @@ class CaptureQueue:
         folder=Path(job['pending'].get('path')or job['pending']['staging'])
         if not(folder/'COMPLETE').is_file():
             raise ValueError('Original observation was not sealed; partial files retained, no registration retry possible')
-        paired=False
-        if self.paired:
-            from real2sim_builder.files import read
-            from real2sim_builder.scene import local_path
-            rows=read(folder/'capture_manifest.yaml')['snapshots']
-            if len(rows)!=1 or rows[0]['id']!=identifier:raise ValueError('Retry snapshot identity differs')
-            shot=local_path(folder,rows[0]['path'])
-            # The save worker verifies every hash before registration. Keep
-            # large RGB and model reads off the device event loop.
-            paired=(shot/'pair-manifest.json').is_file() or 'pair.json' in read(shot/'metadata.json')['files']
-            if not paired and self.render_error:
-                raise ValueError('Reconnect the failed renderer before retrying this sealed observation')
         self.failed.pop(identifier);job.update(command=command,error=None,postprocessing=True);self.jobs[identifier]=job
         self.session.ack(command,'accepted')
-        try:
-            if self.paired and not paired:self._publish(job,'RAW_SAVED')
-            else:self._finish(job)
+        try:self._finish(job)
         except Exception as error:self._fail(job,error)
 
     def pending_records(self):
@@ -289,7 +235,6 @@ class SnapshotStore:
         project.require_writable();self.project=project;self.project_id=project.info['id'];self.session_id=session_id;self.model=Path(model)
         self.directory=project.root/'input/captures'/session_id
         self.mapping=copy.deepcopy(mapping);self.last_sequences={};self.completed={}
-        if mapping.get('profile',{}).get('urdf_sha256')!=file_sha256(self.model):raise ValueError('Explicit model differs from measured Precision mapping')
 
     @classmethod
     def recover(cls,project,folder):
@@ -316,7 +261,6 @@ class SnapshotStore:
     def prepare(self,identifier,state,images,*,now_ns=None):
         begin=time.monotonic()
         from real2sim_builder.scene import identifier as validate_id
-        from real2sim_builder.capture import load_session
         validate_id(identifier)
         if self.project.info['id']!=self.project_id:raise ValueError('Project identity changed')
         if state['sim_joint_mapping']!=self.mapping:raise ValueError('Snapshot mapping changed')
@@ -329,6 +273,8 @@ class SnapshotStore:
         validated=time.monotonic()
         staging=self.directory/('pending_'+identifier);staging.mkdir(parents=True,exist_ok=False)
         model_relative,files=share_model(staging,self.model);shot=staging
+        if self.mapping['profile']['urdf_sha256'] != files[model_relative]:
+            raise ValueError('Explicit model differs from measured Precision mapping')
         model_shared=time.monotonic()
         measured.update(hardware_identity=state['hardware']['follower']['identity'],camera_metadata=state.get('camera_metadata',{}),device_source=state.get('device_source','unspecified'))
         atomic_json(shot/'state.json',measured);shot_files={'state.json':file_sha256(shot/'state.json')}
@@ -339,18 +285,17 @@ class SnapshotStore:
         atomic_json(shot/'metadata.json',metadata)
         manifest=dict(schema='real2sim.snapshot/1',dataset_id=identifier,session_id=identifier,clock={'domain':'host_monotonic_ns','hardware_synchronized':False,'timestamp_kind':'host_receipt_not_exposure'},
             joint_names=list(JOINTS),joint_units=['rad']*6,q_measured_source='physical_follower_feedback_converted_to_model',joint_mapping=self.mapping,
-            source_robot_sha256=file_sha256(self.model),robot={'path':model_relative,'mapping_verified':False},cameras=[{'id':n,'camera_type':n,'resolution':[640,480]}for n in('side','wrist')],
+            source_robot_sha256=files[model_relative],robot={'path':model_relative,'mapping_verified':False},cameras=[{'id':n,'camera_type':n,'resolution':[640,480]}for n in('side','wrist')],
             files=files,snapshots=[{'id':identifier,'scene_state_id':layout_id,'path':str(shot.relative_to(staging)),'metadata_sha256':file_sha256(shot/'metadata.json')}],
             project_id=self.project_id,session_identity=self.session_id,command_source='measured_observation_no_training_action',device_source=state.get('device_source','unspecified'),
             capture_policy=measured['capture_policy'],static_layout_verified=False,physical_verified=False)
-        if state.get('pair_scene_identity') is not None:manifest['pair_scene_identity']=state['pair_scene_identity']
-        atomic_json(staging/'capture_manifest.yaml',manifest);(staging/'COMPLETE').write_text('complete\n');sealed=time.monotonic();load_session(staging)
+        atomic_json(staging/'capture_manifest.yaml',manifest);(staging/'COMPLETE').write_text('complete\n')
         end=time.monotonic()
         self.last_sequences=sequences
         return dict(id=identifier,staging=str(staging),sample={'timestamp_ns':measured['timestamp_ns'],'unix_ns':measured['timestamps']['follower']['end'].get('unix_ns'),'q_measured':measured['q_measured']},quality=warnings,observed=observed,capture_request=measured.get('capture_request'),
             eligible_for_calibration=all(row['eligible'] for row in observed),stability=measured['real_stability'],
             processing_times_ns={'raw_saved_ns':time.monotonic_ns()},
-            save_timing_ms={'observation':(validated-begin)*1000,'model':(model_shared-validated)*1000,'encode_seal':(sealed-model_shared)*1000,'closure_check':(end-sealed)*1000,'prepare':(end-begin)*1000})
+            save_timing_ms={'observation':(validated-begin)*1000,'model':(model_shared-validated)*1000,'encode_seal':(end-model_shared)*1000,'prepare':(end-begin)*1000})
 
     def finish(self,pending,*,rendered=None):
         begin=time.monotonic();pair_ms=0.
@@ -372,7 +317,6 @@ class SnapshotStore:
                     write_pair(staging,manifest,pending,rendered,diagnostics=False)
                     pair_ms=(time.monotonic()-pair_begin)*1000
                     processing['pair_completed_ns']=time.monotonic_ns()
-                load_session(staging)
                 from scene_contract.naming import numbered_path
                 final=numbered_path(self.directory,'capture')
                 # A manually deleted directory can be allocated the same name.
@@ -380,9 +324,10 @@ class SnapshotStore:
                 evidence = self.project.prune_missing_inputs()
                 os.rename(staging,final);pending['path']=str(final)
             else:final=Path(pending['path'])
-            from real2sim_builder.capture import snapshot_metadata
-            manifest=read(final/'capture_manifest.yaml');metadata=snapshot_metadata(final/manifest['snapshots'][0]['path'])
-            paired='pair.json'in metadata['files']
+            manifest = read(final/'capture_manifest.yaml')
+            shot = final/manifest['snapshots'][0]['path']
+            metadata = read(shot/'metadata.json')
+            paired = (shot/'pair-manifest.json').is_file() or 'pair.json' in metadata['files']
             processing['registration_started_ns']=time.monotonic_ns()
             sessions=[] if newly_saved else self.project.read_evidence(resolve=False).get('capture_sessions',[])
             existing=[r for r in sessions if r.get('dataset_id')==manifest['dataset_id']]
@@ -391,9 +336,13 @@ class SnapshotStore:
                 if (len(existing)!=1 or self.project.root/record['path']!=original
                         or record['sha256']!=file_sha256(original)):
                     raise ValueError('Registered Capture identity conflicts')
-                load_session(final)
+                from real2sim_builder.capture import snapshot_files
+                verified, samples, _ = load_session(final)
+                files = snapshot_files(verified,samples)
                 for item in record['input_files']:
-                    if file_sha256(self.project.root/item['path'])!=item['sha256']:raise ValueError('Registered input changed')
+                    local = (self.project.root/item['path']).relative_to(final).as_posix()
+                    if files.get(local) != item['sha256']:
+                        raise ValueError('Registered input changed')
                 self.project.invalidate()
                 report={'imported':0,'status':'ALREADY_REGISTERED'}
             else:

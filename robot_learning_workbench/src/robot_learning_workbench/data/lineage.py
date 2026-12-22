@@ -3,19 +3,22 @@ from collections.abc import Mapping
 from dataclasses import asdict
 from pathlib import Path
 
-from .io_primitives import DataError, digest, read_json
+from .io_primitives import DataError, read_json
 from .native import Catalog, NativeEpisode, load_catalog
 
 
 def source_reference(catalog, episode):
-    result = dict(dataset=asdict(catalog.identity), episode_id=episode.episode_id, key=episode.key)
+    result = dict(dataset=asdict(catalog.identity), episode_id=episode.episode_id, key=episode.key,
+                  frame_range=[episode.start, episode.stop if episode.stop is not None else episode.num_frames])
     metadata = episode.metadata.get('official_episode_metadata', {})
     if metadata.get('workbench/source_dataset_id') and metadata.get('workbench/source_original_episode_id'):
         result.update(original_dataset_id=metadata['workbench/source_dataset_id'],
                       original_episode_id=metadata['workbench/source_original_episode_id'])
-    elif episode.format == 'isaac_hdf5' and episode.source_root != catalog.root:
-        result.update(original_dataset_id=read_json(episode.source_root/'run.json')['dataset_id'],
-                      original_episode_id=episode.episode_id)
+    elif episode.format == 'isaac_hdf5':
+        # A resumed run owns its directory but inherits the original episode.
+        origin = episode.metadata['origin_dataset_id']
+        if origin != catalog.identity.dataset_id:
+            result.update(original_dataset_id=origin, original_episode_id=episode.episode_id)
     for key in ('source_session_id', 'session_id', 'source_lineage'):
         if episode.metadata.get(key):
             result[key] = episode.metadata[key]
@@ -53,8 +56,6 @@ def episode_lineage(episode, stage, origin):
     session_keys, _ = _declared_keys({key: metadata.get(key) for key in ('source_session_id', 'session_id')})
     keys.update(session_keys)
     keys.add(('episode', origin['dataset_id'], origin['episode_id']))
-    if origin.get('native_alias'):
-        keys.add(('alias', origin['native_alias']))
     return keys, known or bool(session_keys) or source_stage not in ('annotation', 'datagen', 'learning_dataset')
 
 
@@ -116,66 +117,32 @@ def closest_train_groups(groups, target, total):
 
 def episode_origin(episode: NativeEpisode,cache: dict[Path,Catalog]) -> dict:
     """Small provenance identity survives Curation and hardlinked Native Resume."""
-    if episode.source_root not in cache:cache[episode.source_root]=load_catalog(episode.source_root)
-    base=cache[episode.source_root]
-    if episode.format=='lerobot':
-        row=episode.metadata['official_episode_metadata']
-        return {'dataset_id':row.get('workbench/source_dataset_id',base.identity.dataset_id),
-                'episode_id':row.get('workbench/source_original_episode_id',episode.episode_id),
-                'uid':row.get('workbench/source_episode_uid',digest({'dataset':base.identity.dataset_id,'episode':episode.episode_id})),
-                'native_alias':row.get('workbench/source_native_alias'),'engine':row.get('workbench/source_engine'),
-                'parent':row.get('workbench/source_parent_dataset_id'),
-                'lineage_known':all(isinstance(row.get('workbench/source_'+key),str)and row['workbench/source_'+key]
-                    for key in ('episode_uid','dataset_id','original_episode_id','engine'))and isinstance(row.get('workbench/source_parent_dataset_id'),str)}
-    metadata=read_json(episode.file.parent/'segment.json.gz')
-    # An old archive's export_source_identity may be a Curation view ID, not
-    # the underlying Episode origin. Never relabel it as an original Dataset.
-    dataset_id=base.identity.dataset_id
-    stat=episode.file.stat()
-    parent=read_json(base.root/'run.json').get('parent',{})
-    return {'dataset_id':dataset_id,'episode_id':episode.episode_id,
-            'uid':digest({'dataset':dataset_id,'episode':episode.episode_id}),
-            'engine':base.execution.get('engine'),'parent':parent.get('dataset_id',''),'lineage_known':True,
-            'native_alias':digest({'device':stat.st_dev,'inode':stat.st_ino,'key':episode.key,'metadata':metadata['episodes'][episode.key]})}
+    if episode.format == 'lerobot':
+        row = episode.metadata['official_episode_metadata']
+        uid = row.get('workbench/source_episode_uid')
+        dataset = row.get('workbench/source_dataset_id')
+        if not dataset:
+            if episode.source_root not in cache:
+                cache[episode.source_root] = load_catalog(episode.source_root)
+            dataset = cache[episode.source_root].identity.dataset_id
+        return dict(dataset_id=dataset, episode_id=row.get('workbench/source_original_episode_id', episode.episode_id),
+                    uid=uid or f'{dataset}/{episode.episode_id}', engine=row.get('workbench/source_engine'),
+                    lineage_known=bool(uid and row.get('workbench/source_dataset_id') and row.get('workbench/source_original_episode_id')))
+    if episode.source_root not in cache:
+        cache[episode.source_root] = read_json(episode.source_root/'run.json')
+    base = cache[episode.source_root]
+    dataset = episode.metadata['origin_dataset_id']
+    return dict(dataset_id=dataset, episode_id=episode.episode_id, uid=f'{dataset}/{episode.episode_id}',
+                engine=base['execution'].get('engine'), lineage_known=True)
 
 
-def _origin_keys(origin):
-    return tuple(value for value in (origin['uid'],origin.get('native_alias'))if isinstance(value,str)and value)
-
-
-def _ambiguous_resume_families(origins):
-    """Existing Merge rule: copied Resume creators are not recorded per Episode."""
-    families={}
-    for origin in origins:
-        group=families.setdefault(origin['engine'],{})
-        group.setdefault(origin['dataset_id'],set()).add(origin['parent'])
-    return any(any(len(parents)!=1 for parents in group.values())or
-        len(group)>1 and any(parent for parents in group.values()for parent in parents)for group in families.values())
-
-
-def episode_overlap(training,validation):
-    """Known original Episode overlap, 0 if proven disjoint, None if unproven.
-
-    Include recorded source ancestry and sessions in addition to Native aliases
-    and Resume families. Equal action arrays do not imply shared ancestry.
-    """
-    cache={}
-    origins=[]
-    sides=[]
-    for catalog in (training,validation):
-        rows=[]
-        for episode in catalog.episodes:
-            origin=episode_origin(episode,cache)
-            origins.append(origin)
-            keys,known=episode_lineage(episode,catalog.execution.get('stage'),origin)
-            keys.add(('uid',origin['uid']))
-            rows.append((keys,known))
-        sides.append(rows)
-    left,right=sides
-    train_keys=set().union(*(keys for keys,_ in left))
-    overlap=sum(bool(train_keys.intersection(keys))for keys,_ in right)
-    if overlap:return overlap
-    if not left or not right or not all(known for _,known in left+right):return None
-    if any(not origin['lineage_known']or not origin['engine']for origin in origins):return None
-    if _ambiguous_resume_families(origins):return None
-    return 0
+def episode_keys(catalog):
+    """Compact validation evidence independent of original dataset locations."""
+    keys, cache = set(), {}
+    complete = bool(catalog.episodes)
+    for ep in catalog.episodes:
+        origin = episode_origin(ep, cache)
+        ancestry, known = episode_lineage(ep, catalog.execution.get('stage'), origin)
+        keys.update(ancestry)
+        complete &= bool(known and origin['lineage_known'] and origin['engine'])
+    return keys, complete

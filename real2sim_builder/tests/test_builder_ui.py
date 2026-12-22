@@ -2,7 +2,7 @@
 import os,subprocess
 from pathlib import Path
 
-UI_PYTHON=Path(__file__).resolve().parents[2]/'workbench_runs/runtime/qt/bin/python3.11'
+UI_PYTHON=Path(os.environ.get('QT_PYTHON', Path(__file__).resolve().parents[2]/'workbench_runs/runtime/qt/bin/python3.11'))
 
 
 def test_offscreen_project_reload_inventory_and_no_engine_imports(tmp_path):

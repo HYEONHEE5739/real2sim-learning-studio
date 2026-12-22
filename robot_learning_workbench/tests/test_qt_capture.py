@@ -1,6 +1,5 @@
 """Qt capture contracts and regressions."""
 
-import numpy as np
 import os
 import pytest
 import subprocess
@@ -11,11 +10,10 @@ from pathlib import Path
 from real2sim_builder.capture import import_session
 from real2sim_builder.files import read, sha, write
 from real2sim_builder.project import Project
-from robot_learning_workbench.data.native import atomic_json, file_sha256
-from robot_learning_workbench.robot import pairs
+from robot_learning_workbench.data.io_primitives import file_sha256
 from robot_learning_workbench.robot.calibration import JOINTS
 from robot_learning_workbench.ui.session_operations import catalog
-from test_capture_sessions import active_session, snapshot
+from authoring_fixture import active_session, pair_fixture, project_with_captures, snapshot
 from test_qt_shell import UI, ui_restoration_qt as qt
 
 
@@ -244,19 +242,6 @@ p.client.running=False;w.close()
 
 # Capture history removal
 
-@pytest.fixture
-def project_with_captures(tmp_path):
-    workspace = tmp_path / 'workspace'
-    project = Project.create(workspace / 'scenes', 'Capture history')
-    model = tmp_path / 'robot.urdf'
-    model.write_text('<robot>' + ''.join(f'<joint name="{n}" type="revolute"/>' for n in JOINTS) + '</robot>')
-    for index in range(1, 4):
-        root = project.root / 'input/captures' / f'capture_{index:03d}'
-        root.parent.mkdir(exist_ok=True)
-        snapshot(root, model)
-        import_session(project, root)
-    return project, workspace
-
 def test_history_popup_confirms_permanent_deletion_and_refreshes(project_with_captures):
     project, workspace = project_with_captures
     stored = catalog(project.root)['snapshots']
@@ -459,8 +444,6 @@ from robot_learning_workbench.ui.jobs import BackendJob
 app=QApplication([]);root=Path(sys.argv[1]);root.mkdir(exist_ok=True,parents=True)
 BackendJob.start=lambda *a,**k:None
 w=Window('/no/worker',root/'modules',root/'workspace');failures=[];records=[]
-source=(Path.cwd()/'workbench_runs/scenes/colorblock-pickplace'
-        /'input/captures/real_sim_20261130_01/capture_001')
 replay=os.environ.get('R2S_LAYOUT_SCREENSHOTS')=='1'
 frame=QPixmap(640,480);frame.fill(QColor(30,160,130))
 def settle():
@@ -478,16 +461,16 @@ for size in [(1650,920),(1920,1080),(1280,720)]:
    check(p.view_mode.currentIndex()==2,(name,size,'default must be four views'))
    p.view_mode.setCurrentIndex(2);settle()
   for camera,view in p.previews.items():
-   image=QPixmap(str(source/(camera+'.png')))if replay else frame
+   image=frame
    view.setPixmap(image)
-   p.previews[camera].set_camera_status(camera.upper()+' · 저장 영상 재생'if replay else camera.upper()+' · 합성 UI 시험')
+   p.previews[camera].set_camera_status(camera.upper()+' · 합성 UI 시험')
   controls=([p.connect_button,p.capture_button,p.finish_button]if name=='capture'else[p.connect_button,p.record,p.stop_button])
   p.client.timer.stop();p.client.stage='capture_session'if name=='capture'else'paired_session';p.client.running=True;p.client.send=lambda *a,**k:None
   p.update_progress({'session_state':'OBSERVING','teleop_active':False,'teleoperation_available':True,'capture_request_allowed':True,'device_source':'memory'})
-  p.state.setText('저장 영상 재생 · 합성 기록 행 / 실물 연결 없음'if replay else'Qt geometry test')
+  p.state.setText('Qt geometry test')
   if name=='real_sim':
    assert not hasattr(p,'snapshot_table')
-   p.selected_correction={'calibration_set':dict(set_id='layout',revision='r002')}
+   p.selected_correction={'calibration_set':dict(set_id='layout',revision='synthetic')}
    for phase in ['recording','saving','completed']:
     p.update_progress(dict(session_state='TELEOP_ACTIVE',teleop_active=True,p2=dict(
         count=1200,dropped=1,seconds=90.8,status=phase,folder=str(root/'p2_demo'))))
@@ -760,7 +743,7 @@ def test_scene_prepare_displays_eligibility_on_save_and_history_reload(tmp_path)
     import sys
     from test_qt_shell import UI
 
-    with active_session(tmp_path,'scene_prepare') as (session,_,pending):
+    with active_session(tmp_path) as (session,_,pending):
         result=session.store.finish(pending)
         assert result['eligible_for_calibration'] is True
         project=session.project.root
@@ -885,19 +868,6 @@ p.client.running=False;w.close();app.processEvents()
 
 
 # Deferred pair diagnostics
-
-def pair_fixture(tmp_path):
-    root=tmp_path/'capture';root.mkdir()
-    rgb=np.arange(12*16*3,dtype=np.uint8).reshape(12,16,3)
-    sim=np.roll(rgb,1,axis=1)
-    files={}
-    for n in('side','wrist'):
-        path=root/(n+'.png');Image.fromarray(rgb).save(path);files[path.name]=file_sha256(path)
-    atomic_json(root/'metadata.json',dict(files=files,images=[dict(camera=n,path=n+'.png')for n in('side','wrist')]))
-    pending=dict(sample=dict(q_measured=[0.]*6,timestamp_ns=1),quality=[])
-    rendered=dict(images=dict.fromkeys(('side','wrist'),sim),measured_q_rad=[0.]*6,applied_sim_joint_rad=[0.]*6,scene_identity={'manifest_sha256':'a'*64})
-    pairs.write_pair(root,dict(project_id='test',snapshots=[dict(path='.')]),pending,rendered,diagnostics=False)
-    return root,rgb,sim
 
 def test_details_generate_comparisons_on_demand_and_release_temporary_files(tmp_path):
     from test_qt_shell import ui_restoration_qt as qt

@@ -64,11 +64,12 @@ ui_reconstruction.ReconstructionDialog.exec=run_dialog
 inputs.backend_python=sys.argv[2]
 inputs.load({'project':str(project.root)})
 assert inputs.reconstruct.isEnabled()
+inputs.reconstructionRequested.connect(inputs.open_reconstruction)
 inputs.reconstruct.click()
 assert launched==['auto_001']
 inputs.close()
 """
-    qt=Path('workbench_runs/runtime/qt/bin/python3.11').absolute()
+    qt=Path(os.environ.get('QT_PYTHON', Path('workbench_runs/runtime/qt/bin/python3.11').absolute()))
     env=dict(os.environ,QT_QPA_PLATFORM='offscreen',XDG_CONFIG_HOME=str(tmp_path/'qt-settings'),
              REAL2SIM_CODEX_HOME=str(tmp_path/'codex-home'))
     run=subprocess.run([qt,'-B','-c',code,str(tmp_path),sys.executable],env=env,
@@ -80,8 +81,8 @@ def test_prior_registration_preserves_scale_and_verifies_scene_identity(tmp_path
     import pytest
     from real2sim_builder.files import sha, write
     from real2sim_builder.calibration.wrist import initialize_alignment_sensors
-    from test_builder_export import legacy_scene
-    old = legacy_scene()
+    from scene_fixture import table_scene
+    old = table_scene()
     centers = [[0, 0, .03], [.12, 0, .03], [0, .2, .03]]
     for index, xyz in enumerate(centers):
         block = copy.deepcopy(old['objects'][1])
@@ -93,8 +94,8 @@ def test_prior_registration_preserves_scale_and_verifies_scene_identity(tmp_path
     old['frames']['robot_base'] = {'parent': 'world', 'transform': value(np.eye(4).tolist(), 'estimated')}
     path = tmp_path/'authored_scene.json'
     write(path, old)
-    write(tmp_path/'manifest.json', {'files': [{'path':path.name, 'sha256':sha(path)}]})
-    prior = {'package':str(tmp_path), 'manifest_sha256':sha(tmp_path/'manifest.json'),
+    write(tmp_path/'manifest.json', {'files': [{'path':path.name}]})
+    prior = {'package':str(tmp_path),
              'object_correspondences':{f'b{i}':f'b{i}' for i in range(3)}}
     new = copy.deepcopy(old)
     delta = np.array([-.15,.24,.01])
@@ -109,6 +110,6 @@ def test_prior_registration_preserves_scale_and_verifies_scene_identity(tmp_path
     expected[:3,3]+=delta
     np.testing.assert_allclose(new['cameras'][0]['pose']['value'],expected,atol=1e-10)
     assert new['objects']==frozen and new['cameras'][0]['pose']['provenance']=='estimated'
-    write(path,{'changed':True})
-    with pytest.raises(ValueError,match='differs from manifest'):
+    write(tmp_path/'manifest.json', {'files':[]})
+    with pytest.raises(ValueError,match='missing from manifest'):
         initialize_alignment_sensors(new,[],prior=prior)

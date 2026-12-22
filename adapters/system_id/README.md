@@ -1,6 +1,6 @@
 # SO-101 동적 System ID
 
-이 도구는 한 축의 저속 시험 궤적을 생성하고, 기록된 Follower 명령과 피드백을 MuJoCo 응답과 비교합니다. Scene Revision, 실행 URDF, MuJoCo 설정, Follower Precision 및 P2 프로필 SHA를 묶어 보관합니다. Scene 매니페스트에 고정된 보정을 우선 사용하며, 스냅샷이 없는 경우 Workbench와 같은 장치 프로필 선택 규칙을 따릅니다. 세 명령은 모두 오프라인에서 동작합니다.
+이 도구는 한 축의 저속 시험 궤적을 생성하고, 기록된 Follower 명령과 피드백을 MuJoCo 응답과 비교합니다. Scene과 MuJoCo 설정, Follower, 사용한 P2 계수와 시험 조건을 대조합니다. 등록한 Scene에서 단위 스케일과 처짐 없는 P2 변환을 선택합니다. 세 명령은 모두 오프라인에서 동작합니다.
 
 ## 오프라인 예제
 
@@ -43,7 +43,7 @@ sysid compare --plan "$SYSID_OUT/step.json" --telemetry "$SYSID_OUT/feedback.jso
 |---|---|
 | `schema` | `so101.system-id.telemetry/1` |
 | `source`, `clock` | `hardware`, `host_monotonic_ns` |
-| `trajectory_sha256` | `sha256sum "$SYSID_OUT/step.json"`의 첫 열 |
+| `excitation` | 계획에서 가져온 identity, axis, shape, amplitude_rad, neutral_real_rad 값의 객체 |
 | `joint_order` | `shoulder_pan`, `shoulder_lift`, `elbow_flex`, `wrist_flex`, `wrist_roll`, `gripper` |
 | `joint_space` | `real_model_rad` |
 | `commands[]` | `time_ns`와 `q_rad` 6개. 첫 행은 중립 hold, 마지막 행은 기록 종료를 감싸는 마지막 전송 목표 |

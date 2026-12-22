@@ -13,7 +13,13 @@ def snapshot(model,data,bindings):
     import mujoco
     spec=mujoco.mjtState.mjSTATE_INTEGRATION;values=np.empty(mujoco.mj_stateSize(model,spec),dtype=np.float64)
     mujoco.mj_getState(model,data,values,spec)
-    return {'schema':'so101.mujoco-state/1','backend':'mujoco','model_sha256':bindings.model_sha256,'mujoco_version':mujoco.__version__,
+    return {'schema':'so101.mujoco-state/1','backend':'mujoco','model':{
+            'joints':[model.joint(i).name for i in range(model.njnt)],
+            'bodies':[model.body(i).name for i in range(model.nbody)],
+            'actuators':[model.actuator(i).name for i in range(model.nu)],
+            'joint_limits':model.jnt_range.tolist(), 'joint_axes':model.jnt_axis.tolist(),
+            'body_positions':model.body_pos.tolist(), 'body_rotations':model.body_quat.tolist(),
+            'timestep':model.opt.timestep},'mujoco_version':mujoco.__version__,
         'scene_identity':asdict(bindings.scene_identity),'state_spec':int(spec),'integration_state':values.tolist()}
 
 
@@ -28,7 +34,7 @@ def restore_episode(model,data,bindings,initial):
     import mujoco
     if initial is not None and initial.get('backend')=='mujoco':
         expected=snapshot(model,data,bindings)
-        if any(initial.get(key)!=expected[key] for key in ('schema','backend','model_sha256','mujoco_version','scene_identity','state_spec')):raise ValueError('Incompatible MuJoCo state/model/version/Scene')
+        if any(initial.get(key)!=expected[key] for key in ('schema','backend','model','mujoco_version','scene_identity','state_spec')):raise ValueError('Incompatible MuJoCo state/model/version/Scene')
         spec=mujoco.mjtState.mjSTATE_INTEGRATION;values=_values(initial['integration_state'],(mujoco.mj_stateSize(model,spec),),'integration_state')
         mujoco.mj_resetData(model,data);mujoco.mj_setState(model,data,values,spec);mujoco.mj_forward(model,data);return
     q=bindings.initial_joint_rad;qd=np.zeros(6);object_values={}

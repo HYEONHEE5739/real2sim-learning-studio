@@ -7,8 +7,8 @@ from real2sim_builder.project import Project
 
 def test_validation_report_completes_with_no_images_and_no_fake_pass(tmp_path):
     from real2sim_builder.reconstruction import validate_scene
-    from test_builder_export import legacy_scene
-    p=Project.create(tmp_path/'projects','validation');p.save_scene(legacy_scene())
+    from scene_fixture import table_scene
+    p=Project.create(tmp_path/'projects','validation');p.save_scene(table_scene())
     report,rendered=validate_scene(p,p.scene,None,tmp_path/'review',{'mae':.1,'silhouette_iou':.8,'reprojection_px':3.})
     assert report['passed'] is False and report['physics_status']=='PHYSICS_NOT_VALIDATED'
     assert report['input_signature']==p.signature() and 'diagnosis' in report and 'coverage' in report
@@ -21,10 +21,10 @@ def test_review_promotes_draft_even_when_scores_fail_but_independent_approval_re
     from real2sim_builder.files import write
     from real2sim_builder.observations import _record_holdout_usage
     from real2sim_builder.reconstruction import _independent_inputs
-    from test_builder_export import legacy_scene
+    from scene_fixture import table_scene
 
     project = Project.create(tmp_path, 'review policy')
-    project.save_scene(legacy_scene())
+    project.save_scene(table_scene())
     owner = Candidate.create(project, 'review')
     write(owner.root/'metrics.json', {'input_signature':project.signature(owner.scene),'images':[{'mae':.5}],
                                    'evaluation_policy':'review','passed':False,'threshold_passed':False})
@@ -46,10 +46,10 @@ def test_independent_evaluate_uses_a_fresh_holdout_once(tmp_path, monkeypatch):
     from real2sim_builder import rendering, validation
     from real2sim_builder.files import sha
     from real2sim_builder.reconstruction import validate_scene
-    from test_builder_export import legacy_scene
+    from scene_fixture import table_scene
 
     project = Project.create(tmp_path/'scenes', 'independent policy')
-    scene = legacy_scene()
+    scene = table_scene()
     project.save_scene(scene)
     rgb_path = project.root/'input/held.png'
     rgb = np.full((120,160,3),100,np.uint8)
@@ -79,14 +79,15 @@ def test_mujoco_validation_uses_current_camera_pose_for_each_observations_landma
     import numpy as np
     from real2sim_builder import validation
     from real2sim_builder.calibration.camera import project_point
-    from real2sim_builder.files import digest, sha
+    from real2sim_builder.files import sha
+    from real2sim_builder.observations import observation_frame
     from real2sim_builder.reconstruction import validate_scene
     from real2sim_builder.rendering import Renderer
     from real2sim_builder.scene import camera_calibration_signature, world_pose
-    from test_builder_export import legacy_scene
+    from scene_fixture import table_scene
 
     project = Project.create(tmp_path, 'multiview validation')
-    scene = legacy_scene()
+    scene = table_scene()
     camera = scene['cameras'][0]
     evidence = project.read_evidence(resolve=False)
     expected_poses = {}
@@ -110,7 +111,7 @@ def test_mujoco_validation_uses_current_camera_pose_for_each_observations_landma
         evidence['images'].append(image)
         scene.setdefault('view_registrations', {})[identity] = {
             'camera': 'side', 'camera_type': 'side', 'scene_state_id': 'layout',
-            'source_image_sha256': image['sha256'], 'image_record_sha256': digest(image, compact=False),
+            'source_image_sha256': image['sha256'], 'capture_frame': observation_frame(image),
             'camera_signature': camera_calibration_signature(scene, camera),
             'T_world_camera': pose, 'status': 'REGISTERED_ESTIMATED', 'calibration_evidence': ['synthetic fixture'],
         }

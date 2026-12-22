@@ -7,21 +7,17 @@ import pytest
 import time
 
 from PIL import Image
-from concurrent.futures import Future
 from pathlib import Path
 from real2sim_builder import files
 from real2sim_builder.candidate import Candidate
-from real2sim_builder.capture import import_session
 from real2sim_builder.files import read, sha, write
 from real2sim_builder.project import Project
-from robot_learning_workbench.data.native import atomic_json, file_sha256
+from robot_learning_workbench.data.io_primitives import atomic_json, file_sha256
 from robot_learning_workbench.robot import capture, capture as c, pairs, scene_observation
 from robot_learning_workbench.robot.calibration import JOINTS
 from robot_learning_workbench.robot.render_transport import RenderProcess
-from robot_learning_workbench.robot.snapshots import CaptureQueue
 from robot_learning_workbench.ui.session_operations import catalog, execute
-from test_calibration_contract import B03, bound
-from test_capture_sessions import active_session, snapshot
+from authoring_fixture import bound, pair_fixture, project_with_captures
 from types import SimpleNamespace
 
 
@@ -33,6 +29,17 @@ def test_b03_stability_time_boundaries(times,stable):
     for t in times:s.add(t,dict.fromkeys(JOINTS,0.))
     assert s.assess()['stable'] is stable
     with pytest.raises(ValueError):s.add(times[-1],dict.fromkeys(JOINTS,0.))
+
+@pytest.mark.parametrize('interval', [100,150,201])
+def test_capture_stability_uses_the_same_clock_for_ready_and_remaining(interval):
+    stability = c.Stability()
+    for i in range(7 if interval==100 else 5):
+        stability.add(i*interval*1_000_000, dict.fromkeys(JOINTS,0.))
+    for policy, limit in [('observation',200),('calibration',100)]:
+        state = stability.assess(policy)
+        assert state['stable'] is (interval<=limit)
+        assert state['stable'] == (state['remaining_s']==0) == (state['reason']=='stable')
+
 
 def test_b03_arm_interpolation_and_gripper_left_hold():
     samples=[{'timestamp_ns':0,'q_measured':[0.]*6},
@@ -57,10 +64,9 @@ def test_b03_pair_boundaries_are_heuristics_not_hardware_sync():
     assert not pair(camera_time=100000001)['eligible_for_calibration']
 
 def test_b03_camera_geometry_and_raw_k_are_separate():
-    geometry=json.loads((B03/'camera-probes.json').read_text())['geometry']
-    for name,row in geometry.items():
-        np.testing.assert_array_equal(c.render_k({'K':row['K_raw'],'resolution':row['resolution']}),row['K_render'])
-        np.testing.assert_array_equal(np.asarray(row['T_parent_optical'])@np.diag([1,-1,-1,1]),row['T_parent_engine_camera'])
+    raw = {'K': [[910,0,630],[0,926,360],[0,0,1]], 'resolution': [1280,720]}
+    np.testing.assert_array_equal(c.render_k(raw), [[918,0,640],[0,918,360],[0,0,1]])
+    assert raw['K'][0] == [910,0,630]
     np.testing.assert_array_equal(c.render_k({'K':[[800,0,301],[0,820,211],[0,0,1]],'resolution':[640,480]}),[[810,0,320],[0,810,240],[0,0,1]])
 
 def test_stability_owns_tip_samples_and_rejects_nonfinite():
@@ -103,47 +109,6 @@ def test_new_evidence_writes_use_the_existing_json_fastpath_and_keep_legacy_type
     legacy={**expected,'legacy_date':datetime.date(2026,1,2)}
     project.write_evidence(legacy)
     assert project.read_evidence(resolve=False)==legacy
-
-def test_frozen_render_paths_are_decoded_only_by_the_save_consumer(tmp_path,monkeypatch):
-    import time
-    from PIL import Image
-    from real2sim_builder.files import write,sha
-    from robot_learning_workbench.robot.render_transport import RenderProcess
-    with active_session(tmp_path,'real_sim')as(session,events,pending):
-        session.control.stop()
-        transport=RenderProcess.__new__(RenderProcess);transport.root=tmp_path/'render';transport.root.mkdir()
-        files={}
-        for camera in('side','wrist'):
-            path=transport.root/(camera+'.png');Image.fromarray(np.full((480,640,3),90,np.uint8)).save(path)
-            files[camera]=dict(path=str(path),sha256=sha(path))
-        write(transport.root/'capture-result.json',dict(id=pending['id'],files=files,requested_ns=time.monotonic_ns(),
-            measured_q_rad=pending['sample']['q_measured'],applied_sim_joint_rad=pending['sample']['q_measured'],
-            scene_identity={'manifest_sha256':'a'*64},engine='synthetic',sim_cameras={},
-            sim_timestamp={'monotonic_ns':pending['sample']['timestamp_ns']}))
-        with monkeypatch.context()as scoped:
-            scoped.setattr(Image,'open',lambda *a,**k:pytest.fail('Frozen PNG decoded in the serial-control interpreter'))
-            rendered=transport._read('capture-result.json',decode=False)
-        assert rendered['images']=={} and rendered['files']==files
-        result=session.store.finish(pending,rendered=rendered)
-        assert result['paired']is True
-        for camera,source in files.items():
-            assert sha(Path(result['images']['sim_'+camera]))==source['sha256']
-
-
-# Capture history removal
-
-@pytest.fixture
-def project_with_captures(tmp_path):
-    workspace = tmp_path / 'workspace'
-    project = Project.create(workspace / 'scenes', 'Capture history')
-    model = tmp_path / 'robot.urdf'
-    model.write_text('<robot>' + ''.join(f'<joint name="{n}" type="revolute"/>' for n in JOINTS) + '</robot>')
-    for index in range(1, 4):
-        root = project.root / 'input/captures' / f'capture_{index:03d}'
-        root.parent.mkdir(exist_ok=True)
-        snapshot(root, model)
-        import_session(project, root)
-    return project, workspace
 
 def selection(row):
     return {'path': row['path'], 'id': row['id']}
@@ -211,18 +176,11 @@ def test_removal_rolls_back_when_index_write_fails(project_with_captures, monkey
 
 # Capture render timing
 
-def test_worker_capture_timing_survives_transport_and_pair(tmp_path, monkeypatch):
+def test_worker_live_timing_survives_ppm_transport(tmp_path, monkeypatch):
     from robot_learning_workbench.robot import scene_render, pose_render, render_worker
-    from robot_learning_workbench.robot.pairs import write_pair
-
-    identity = {'manifest_sha256': 'a' * 64}
+    identity = {'scene_id':'fixture','revision':'test'}
     view = SimpleNamespace(identity=identity, render_type='native',simulation_mode='pose')
     monkeypatch.setattr(scene_render, 'SceneView', lambda *args, explicit: view)
-    hashed = []
-    def hash_file(path):
-        hashed.append(Path(path))
-        return file_sha256(path)
-    monkeypatch.setattr(render_worker, 'file_sha256', hash_file)
     atomic_json(tmp_path / 'config.json', dict(engine='mujoco', scene='unused',
         settings='unused', mapping={}, identity=identity))
     atomic_json(tmp_path / 'latest.json', dict(id='live_1', q=[0.] * 6,
@@ -236,12 +194,11 @@ def test_worker_capture_timing_survives_transport_and_pair(tmp_path, monkeypatch
         def __exit__(self, *args):
             pass
 
-        def render(self, q, *, rectified=False):
-            assert rectified == bool(requests)
+        def render(self, q):
             requests.append(list(q))
             if len(requests) == 1:
                 # Arrival during a live render, not a new worker or parallel engine.
-                atomic_json(tmp_path / 'capture.json', dict(id='pair_1', q=q,
+                atomic_json(tmp_path / 'latest.json', dict(id='live_2', q=q,
                     requested_ns=time.monotonic_ns()))
             else:
                 (tmp_path / 'stop').touch()
@@ -251,22 +208,21 @@ def test_worker_capture_timing_survives_transport_and_pair(tmp_path, monkeypatch
 
     monkeypatch.setattr(pose_render, 'create_pose_renderer', lambda *args: Renderer())
     render_worker.run(tmp_path)
-    raw = json.loads((tmp_path / 'capture-result.json').read_text())
+    raw = json.loads((tmp_path / 'live-result.json').read_text())
+    assert raw['id'] == 'live_2'
     times = raw['render_transport_times_ns']
     assert times['requested'] <= times['request_read'] <= times['render_started'] <= times['render_completed'] <= times['result_ready']
     assert times['previous_job']['id'] == 'live_1'
-    assert times['previous_job']['capture'] is False
     assert times['previous_job']['render_started'] <= times['requested'] <= times['previous_job']['render_completed']
     for camera in ('side','wrist'):
-        row = times['png'][camera]
-        assert times['render_completed'] <= row['encode_started'] <= row['encoded'] <= row['sha_started'] <= row['sha_completed'] <= times['result_ready']
-        assert file_sha256(raw['files'][camera]['path']) == raw['files'][camera]['sha256']
-
+        row = times['ppm'][camera]
+        assert times['render_completed'] <= row['encode_started'] <= row['encoded'] <= times['result_ready']
     owner = RenderProcess.__new__(RenderProcess)
     owner.root = tmp_path
-    assert [path.name for path in hashed] == ['side.png', 'wrist.png']
+    assert owner._read('live-result.json', previous_id='live_2') is None
     live = owner._read('live-result.json')
-    assert live['render_transport_times_ns']['parent_sha_duration'] == 0
+    times = live['render_transport_times_ns']
+    assert times['result_ready'] <= times['parent_read_started'] <= times['parent_verified']
     assert all(np.array_equal(image, np.full((48,64,3),90,np.uint8)) for image in live['images'].values())
     live_meta = json.loads((tmp_path / 'live-result.json').read_text())
     atomic_json(tmp_path / 'live-result.json', {**live_meta, 'generation': live_meta['generation'] + 2})
@@ -275,122 +231,6 @@ def test_worker_capture_timing_survives_transport_and_pair(tmp_path, monkeypatch
     rgb = Path(live_meta['files']['side']['path'])
     rgb.write_bytes(rgb.read_bytes()[:-1])
     assert owner._read('live-result.json') is None
-    result = owner._read('capture-result.json', decode=False)
-    times = result['render_transport_times_ns']
-    assert times['result_ready'] <= times['parent_read_started'] <= times['parent_verified']
-    assert times['parent_sha_duration'] >= 0
-    assert result['images'] == {}
-    bad_png = Path(raw['files']['side']['path'])
-    original = bad_png.read_bytes()
-    bad_png.write_bytes(original + b'x')
-    assert owner._read('capture-result.json', decode=False) is None
-    bad_png.write_bytes(original)
-
-    shot = tmp_path / 'pair'
-    shot.mkdir()
-    for name in ('side','wrist'):
-        Image.fromarray(np.full((48,64,3),90,np.uint8)).save(shot / (name+'.png'))
-    atomic_json(shot/'metadata.json', dict(files={}, images=[
-        dict(camera=n,path=n+'.png') for n in ('side','wrist')]))
-    pending = dict(sample=dict(q_measured=[0.] * 6,timestamp_ns=1),quality=[])
-    write_pair(shot,dict(project_id='test',snapshots=[dict(path='.')]),pending,result)
-    assert json.loads((shot/'pair.json').read_text())['render_transport_times_ns'] == times
-    assert len(requests) == 2
-
-def test_legacy_renderer_result_keeps_unknown_worker_timings_unknown(tmp_path):
-    path = tmp_path / 'side.png'
-    Image.fromarray(np.zeros((12,16,3),np.uint8)).save(path)
-    atomic_json(tmp_path/'capture-result.json',dict(id='legacy',
-        requested_ns=time.monotonic_ns(),files=dict(side=dict(path=str(path),sha256=file_sha256(path)))))
-    owner = RenderProcess.__new__(RenderProcess)
-    owner.root = tmp_path
-    result = owner._read('capture-result.json',decode=False)
-    times = result['render_transport_times_ns']
-    assert 'render_started' not in times and 'request_read' not in times
-    assert times['parent_read_started'] <= times['parent_verified']
-    assert result['files']['side']['sha256'] == file_sha256(path)
-
-
-# Capture stage queues
-
-def test_raw_slots_return_before_sim_completion_without_growing_total_backlog(tmp_path,monkeypatch):
-    class Writer:
-        def __init__(self):self.futures=[]
-        def submit(self,*args,**kwargs):
-            f=Future();self.futures.append(f);return f
-    class Renderer:
-        def __init__(self):self.calls=[];self.priority=False
-        def capture(self,pending):self.calls.append(pending['id'])
-        def prioritize_capture(self,value):self.priority=value
-    writer=Writer();renderer=Renderer();published=[]
-    session=SimpleNamespace(closing=False,terminal=False,state='TELEOP_ACTIVE',writer=writer,renderer=renderer,
-        snapshots=[],control=None,ack=lambda *args:None,emit=lambda **kw:published.append(kw),events=lambda event:None)
-    queue=CaptureQueue(session,paired=True)
-    def freeze(*args):
-        now=time.monotonic_ns()
-        return dict(capture_request={'requested_ns':now},timestamps={'follower':{'end':{'monotonic_ns':now}}},physical_q_measured=[0.]*6),{},{}
-    monkeypatch.setattr('robot_learning_workbench.robot.capture.freeze_capture',freeze)
-    for i in range(2):
-        queue.request(dict(command_id='raw'+str(i),payload={}))
-        job=queue.jobs['pair_raw'+str(i)]
-        folder=tmp_path/job['id'];folder.mkdir();(folder/'COMPLETE').touch()
-        from real2sim_builder.files import write
-        write(folder/'capture_manifest.yaml',{'snapshots':[{'id':job['id'],'path':'.'}]})
-        write(folder/'metadata.json',{'files':{}})
-        writer.futures[-1].set_result(dict(id=job['id'],staging=str(folder),sample=job['sample'],observed=[],quality=[]))
-        queue.poll()
-    progress=queue.progress()
-    assert progress['capture_queue_size']==0,'Safe originals still occupy raw-save slots'
-    assert progress['postprocessing_queue_size']==2 and progress['capture_request_allowed']
-    assert renderer.priority and renderer.calls==['pair_raw0']
-    # Two postprocess references plus two bounded original saves, still four total.
-    queue.request(dict(command_id='next0',payload={}))
-    queue.request(dict(command_id='next1',payload={}))
-    assert len(queue.jobs)==4
-    assert queue.progress()['capture_queue_size']==2
-    assert not queue.progress()['capture_request_allowed']
-    with pytest.raises(ValueError,match='queue full'):
-        queue.request(dict(command_id='overflow',payload={}))
-    # A sealed retry goes directly back to downstream, even if both original
-    # save slots are currently occupied. It must not become a third raw save.
-    queue._fail(queue.jobs['pair_raw1'],RuntimeError('Synthetic downstream failure'))
-    queue.retry(dict(command_id='retry',payload={'snapshot_id':'pair_raw1'}))
-    assert queue.progress()['capture_queue_size']==2
-    assert queue.progress()['postprocessing_queue_size']==2
-    assert session.state=='TELEOP_ACTIVE'
-
-def test_capture_priority_blocks_a_new_live_request_until_the_next_frozen_request(tmp_path,monkeypatch):
-    import json
-    import numpy as np
-    from robot_learning_workbench.data.native import atomic_json
-    from robot_learning_workbench.robot import render_worker,scene_render,pose_render
-    identity={'source':'synthetic'}
-    monkeypatch.setattr(scene_render,'SceneView',lambda *_, explicit:SimpleNamespace(identity=identity,render_type='native',simulation_mode='pose'))
-    atomic_json(tmp_path/'config.json',dict(engine='mujoco',scene='',settings='',mapping={},identity=identity))
-    atomic_json(tmp_path/'capture.json',dict(id='pair1',q=[0.]*6,requested_ns=time.monotonic_ns()))
-    atomic_json(tmp_path/'latest.json',dict(id='live1',q=[.1]*6,requested_ns=time.monotonic_ns()))
-    (tmp_path/'capture-priority').touch()
-    calls=[]
-    clock=[10.]
-    monkeypatch.setattr(render_worker.time,'monotonic',lambda:clock[0])
-    def sleep(seconds):
-        before=clock[0];clock[0]+=seconds
-        # Only the idle branch after the frame interval can post the next Pair.
-        # A worker that starts Live first therefore fails deterministically.
-        if before>=10.+1/30-1e-9 and len(calls)==1:
-            atomic_json(tmp_path/'capture.json',dict(id='pair2',q=[.2]*6,requested_ns=time.monotonic_ns()))
-    monkeypatch.setattr(render_worker.time,'sleep',sleep)
-    class Renderer:
-        def __enter__(self):return self
-        def __exit__(self,*_):pass
-        def render(self, q, *, rectified=True):
-            calls.append(q)
-            if len(calls)==2:(tmp_path/'stop').touch()
-            return dict(images={'side':np.zeros((12,16,3),np.uint8)})
-    monkeypatch.setattr(pose_render,'create_pose_renderer',lambda *_:Renderer())
-    render_worker.run(tmp_path)
-    assert calls==[[0.]*6,[.2]*6]
-    assert json.loads((tmp_path/'capture-result.json').read_text())['id']=='pair2'
 
 
 # Capture storage performance
@@ -417,7 +257,7 @@ def test_paired_capture_uses_fast_lossless_png_for_generated_diagnostics(tmp_pat
     for camera in('side','wrist'):Image.fromarray(rgb).save(root/(camera+'.png'))
     atomic_json(root/'metadata.json',{'files':{},'images':[{'camera':n,'path':n+'.png'}for n in('side','wrist')]})
     manifest={'project_id':'test','snapshots':[{'path':'.'}]};pending={'sample':{'q_measured':[0.]*6,'timestamp_ns':1},'quality':[]}
-    rendered={'images':dict.fromkeys(('side','wrist'),rgb),'measured_q_rad':[0.]*6,'applied_sim_joint_rad':[0.]*6,'scene_identity':{'manifest_sha256':'a'*64}}
+    rendered={'images':dict.fromkeys(('side','wrist'),rgb),'measured_q_rad':[0.]*6,'applied_sim_joint_rad':[0.]*6,'scene_identity':{'scene_id':'fixture','revision':'initial'}}
     options=[];save=Image.Image.save
     def encode(image,path,*args,**kwargs):options.append((Path(path),kwargs.get('compress_level',6)));return save(image,path,*args,**kwargs)
     monkeypatch.setattr(Image.Image,'save',encode)
@@ -427,19 +267,6 @@ def test_paired_capture_uses_fast_lossless_png_for_generated_diagnostics(tmp_pat
 
 
 # Deferred pair diagnostics
-
-def pair_fixture(tmp_path):
-    root=tmp_path/'capture';root.mkdir()
-    rgb=np.arange(12*16*3,dtype=np.uint8).reshape(12,16,3)
-    sim=np.roll(rgb,1,axis=1)
-    files={}
-    for n in('side','wrist'):
-        path=root/(n+'.png');Image.fromarray(rgb).save(path);files[path.name]=file_sha256(path)
-    atomic_json(root/'metadata.json',dict(files=files,images=[dict(camera=n,path=n+'.png')for n in('side','wrist')]))
-    pending=dict(sample=dict(q_measured=[0.]*6,timestamp_ns=1),quality=[])
-    rendered=dict(images=dict.fromkeys(('side','wrist'),sim),measured_q_rad=[0.]*6,applied_sim_joint_rad=[0.]*6,scene_identity={'manifest_sha256':'a'*64})
-    pairs.write_pair(root,dict(project_id='test',snapshots=[dict(path='.')]),pending,rendered,diagnostics=False)
-    return root,rgb,sim
 
 def test_deferred_comparisons_keep_metrics_and_leave_originals_unchanged(tmp_path):
     import json
@@ -518,7 +345,8 @@ def test_scene_bound_capture_imports_into_new_builder_without_approving_calibrat
     _, _, recipe = observation_recipe(tmp_path)
     scene = load_scene(Path(recipe['inputs']['scene']))
     mapper=mapper_from_scene(scene,'follower_mapping',role='follower',phase='device_observation')
-    model=next(scene.root/f.path for f in scene.files if f.sha256==mapper.profile['urdf_sha256'] and f.path.endswith('.urdf'))
+    from scene_contract.so101 import execution_urdf
+    model=execution_urdf(scene)
     output=tmp_path/'capture'
     capture.save_session(output,model=model,mapping=mapper.metadata(),samples=[{'id':'s','timestamp_ns':1,'q_measured':[0.]*6}],images=[{n:np.zeros((480,640,3),np.uint8)for n in ('side','wrist')}],metadata={},scene=scene)
     project=Project.create(tmp_path/'projects','Capture import')

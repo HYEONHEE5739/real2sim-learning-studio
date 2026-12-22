@@ -10,7 +10,7 @@ from scipy.optimize import least_squares
 from scipy.spatial import cKDTree
 
 from scene_contract.so101 import (
-    EffectiveJointCalibration, GravityTorques, JOINTS, effective_scene_binding,
+    EffectiveJointCalibration, GravityTorques, JOINTS,
 )
 from ..cameras import rectification_parameters, rectify_points, rectify_rgb
 from ..scene import frame_world, local_path, value
@@ -35,7 +35,8 @@ def edge_distance(shape, edges):
 def side_masks(images, groups, priors, supplied, train):
     """Learn the per-session background on training images only."""
     masks = list(supplied)
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(5,5))
+    # Keep sub-two-pixel edge detail. Area filtering below rejects isolated speckles.
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(3,3))
     envelope_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(61,61))
     support_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(19,19))
     for group in sorted(set(groups)):
@@ -516,11 +517,7 @@ def fit_markerless(scene, root, folder, rows, *, anchors=(), outer_iterations=4,
     groups = [row['group'] for row in rows]
     fitter = MarkerlessFit(scene,root,folder,rows)
     try:
-        binding = (effective_scene_binding(fitter.base,fitter.side,fitter.wrist,
-                     fitter.cameras['wrist']['frame'],fitter.parameters) if len(fitter.cameras)==2 else '')
-        identity = EffectiveJointCalibration(
-            urdf_sha256=sha(fitter.urdf), mapping_sha256=scene['robot_model']['mapping']['sha256'],
-            scene_binding_sha256=binding)
+        identity = EffectiveJointCalibration()
         nominal = fitter.poses(identity)
         prior, supplied, wrist_exclusions = [None]*len(rows), [None]*len(rows), [None]*len(rows)
         side_views, wrist_views = [], []
@@ -701,8 +698,12 @@ def fit_markerless(scene, root, folder, rows, *, anchors=(), outer_iterations=4,
         if recording:
             # Solve the arm against the initial rig first. Freeze its offsets when
             # refining the two shared camera poses to avoid gauge compensation.
-            phases = [('joint_offsets',list(range(len(rigid),len(parameters))),outer_iterations),
-                      ('camera_alignment',cameras,outer_iterations)]
+            phases = [('joint_offsets',list(range(len(rigid),len(parameters))),outer_iterations)]
+            # Side edges and Wrist reprojection have disjoint camera parameters.
+            # Measure each rig's observability in its own residual scale.
+            for role in SENSORS:
+                free = [i for i, (field, _, _) in enumerate(rigid) if (field == 'side_delta') == (role == 'side')]
+                phases.append((role, free, outer_iterations))
         else:
             phases = [('rigid',cameras,max(1,outer_iterations//2)),
                       ('joint_and_sag',list(range(len(parameters))) if flexible else [],outer_iterations)]
@@ -719,11 +720,11 @@ def fit_markerless(scene, root, folder, rows, *, anchors=(), outer_iterations=4,
                     pose = fitter.poses(profile(vector), indices=fitting_indices)
                     side,robot,wrist,limits = pose
                     terms = []
-                    if correspondences:
+                    if correspondences and name != 'wrist':
                         edges = np.concatenate([project(side,local@robot[i][key][:3,:3].T + robot[i][key][:3,3],fitter.K['side'])-uv
                                                 for i,key,local,uv in correspondences])
                         terms.append(edges.ravel()/np.sqrt(len(edges)))
-                    if train_tracks:
+                    if train_tracks and name != 'side':
                         wrist_errors = train_projector.residual(wrist,fitter.K['wrist'])
                         terms.append(.8*wrist_errors.ravel()/np.sqrt(len(wrist_errors)))
                     if train_anchors:
@@ -743,8 +744,8 @@ def fit_markerless(scene, root, folder, rows, *, anchors=(), outer_iterations=4,
                 singular = np.linalg.svd(solution.jac[:rows_data],compute_uv=False)
                 rank = dict(parameter_count=len(free),relative_singular_values=(singular/max(singular[0],1e-12)).tolist(),
                             effective_rank=int(np.count_nonzero(singular>singular[0]*.002)))
-                if name == 'camera_alignment':
-                    camera_ranks = rank
+                if name in SENSORS:
+                    camera_ranks = {**(camera_ranks or {}), name:rank}
                 else:
                     ranks = rank
                 accepted_step = score < current and (not recording or rank['effective_rank'] == len(free))
@@ -759,12 +760,7 @@ def fit_markerless(scene, root, folder, rows, *, anchors=(), outer_iterations=4,
                           for pose,label in ((nominal,'before'),(corrected,'after'))]
         limits_ok = max(corrected[3],default=0.)<1e-7
         thresholds = dict(side_max_px=2.,wrist_max_px=1.5)
-        side_passed = (not baseline['missing_side'] and not after['missing_side'] and after['side']['max_px'] is not None
-                       and after['side']['max_px'] < thresholds['side_max_px']
-                       and after['side']['mean_px'] <= baseline['side']['mean_px']
-                       and after['iou'] >= baseline['iou'])
-        wrist_passed = (after['wrist']['max_px'] is not None and after['wrist']['max_px'] < thresholds['wrist_max_px']
-                        and after['wrist']['mean_px'] <= baseline['wrist']['mean_px'])
+        side_passed, wrist_passed = _camera_checks(baseline, after)
         validation_ok = bool(not diagnostic_only and train_side and len(train_tracks)>=4 and len(holdout_side)>=3
                              and side_passed and wrist_passed and limits_ok)
         state = ('ESTIMATED' if any(stage['accepted'] for stage in stages) else
@@ -796,6 +792,9 @@ def fit_markerless(scene, root, folder, rows, *, anchors=(), outer_iterations=4,
             from scene_contract.effective_calibration import _gravity_identity, _kinematics_identity
             report.update(camera_observability=camera_ranks, gravity_identity=_gravity_identity(fitter.gravity),
                           kinematics_identity=_kinematics_identity(fitter.gravity))
+            if issue := recording_issue(final, report):
+                final = replace(final, review_ready=False)
+                report.update(status='NEEDS_REVIEW', reason=issue)
         if diagnostic_only:
             report['reason'] = 'Capture quality flags were bypassed for diagnosis'
         if not recording:
@@ -901,10 +900,7 @@ def fit_base_first(scene, root, folder, rows, *, anchors=(), optimize_camera=Fal
         raise ValueError('outer_iterations must be between 1 and 12')
     fitter = MarkerlessFit(scene,root,folder,rows,purple_body=True)
     try:
-        binding = (effective_scene_binding(fitter.base,fitter.side,fitter.wrist,fitter.cameras['wrist']['frame'],
-                    fitter.parameters) if len(fitter.cameras)==2 else '')
-        initial = EffectiveJointCalibration(urdf_sha256=sha(fitter.urdf),
-                    mapping_sha256=scene['robot_model']['mapping']['sha256'],scene_binding_sha256=binding)
+        initial = EffectiveJointCalibration()
         side,nominal,_,_ = fitter.poses(initial)
         body_parts = fitter.base_parts|fitter.arm_parts
         good = [i for i,image in enumerate(fitter.rgb['side']) if image is not None
@@ -1174,16 +1170,35 @@ def fit_project_markerless(project, scene, sessions, folder, options):
             'excluded_observations':len(excluded)}
 
 
+def _camera_checks(before, after):
+    side = (not before.get('missing_side') and not after.get('missing_side')
+            and after.get('iou') is not None and before.get('iou') is not None
+            and 0 <= before['iou'] <= after['iou'] <= 1)
+    def passed(name, limit):
+        a, b = before[name].get('mean_px'), after[name].get('mean_px')
+        maximum = after[name].get('max_px')
+        return (all(v is not None and np.isfinite(v) for v in (a,b,maximum))
+                and 0 <= b <= a and b <= maximum < limit)
+    return bool(side and passed('side', 2.)), bool(passed('wrist', 1.5))
+
+
+_ALIGNED = '두 카메라가 이미 정합되어 있습니다. 새 Scene이 필요하지 않습니다.'
+
+
 def recording_issue(fit, report):
-    """One decision for the numerical fit and the exported forward profile."""
+    """Apply identical limits to the solved fit and the published profile."""
     train, held = set(report.get('train', ())), set(report.get('holdout', ()))
     rank = report.get('observability') or {}
-    if not fit.review_ready or rank.get('effective_rank') != 5 or len(train) < 6 or len(held) < 3 or train & held:
+    if rank.get('effective_rank') != 5 or len(train) < 6 or len(held) < 3 or train & held:
         return '팔 5축의 식별 또는 독립 Side·Wrist 검증에 필요한 근거가 부족합니다.'
-    for name in SENSORS:
-        before, after = (report[key][name]['mean_px'] for key in ('before', 'after'))
-        if before is None or after is None or not (0 <= after < before) or np.isclose(before, after):
-            return f'{name} 검증 오차 개선이 확인되지 않았습니다.'
+    before, after = report['before'], report['after']
+    for name, passed in zip(SENSORS, _camera_checks(before, after), strict=True):
+        if not passed:
+            return f'{name} 독립 검증 오차 또는 겹침 기준을 충족하지 못했습니다.'
+    if not fit.review_ready:
+        return report.get('reason') or '관절 한계 또는 관측 근거를 확인하세요.'
+    if all(np.isclose(before[name]['mean_px'], after[name]['mean_px']) for name in SENSORS):
+        return _ALIGNED
     return ''
 
 
@@ -1234,8 +1249,10 @@ def fit_recorded_scene(scene, root, folder, rows, *, assistance=None):
                                  recorded_split=(train, held), offset_seed=seed)
     summary = {key: report[key] for key in ('train', 'holdout', 'before', 'after', 'observability',
                                            'camera_observability', 'signals', 'overlays', 'stages')}
-    if issue := recording_issue(fit, summary):
-        return None, dict(summary, status='NO_VALIDATED_GAIN', reason=issue)
+    summary['holdout_q'] = [np.asarray(usable[i]['q'])[0].tolist() for i in held]
+    if issue := recording_issue(fit, report):
+        status = 'ALREADY_ALIGNED' if issue == _ALIGNED else 'NO_VALIDATED_GAIN'
+        return None, dict(summary, status=status, reason=issue)
 
     # Bake the optical deltas once in their respective parent frames. The
     # portable correction must carry only the joint offsets, never the cameras.
@@ -1258,7 +1275,7 @@ def fit_recorded_scene(scene, root, folder, rows, *, assistance=None):
 
     mapping = scene['robot_model']['mapping']
     portable = replace(fit, side_delta=(0.,)*6, mount_translation_m=(0.,)*3,
-                       mount_rotation_rad=(0.,)*3, scene_binding_sha256='')
+                       mount_rotation_rad=(0.,)*3)
     record = dict(schema=SCHEMA, profile_name='Scene · Real/Sim', inverse_approved=False,
                   device_id=mapping['profile']['identity']['id'], mapping_identity=_mapping_identity(mapping),
                   gravity_identity=report['gravity_identity'], kinematics_identity=report['kinematics_identity'],

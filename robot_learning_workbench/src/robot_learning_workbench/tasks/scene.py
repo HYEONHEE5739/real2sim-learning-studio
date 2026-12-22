@@ -4,30 +4,23 @@ from .registry import SAMPLE_FIELDS, validate_params
 
 def exported_task(scene):
     """Read only the selected immutable Package, never the mutable authoring Project."""
-    import hashlib,json,yaml
+    import json, yaml
     from real2sim_builder.authoring import task_intent
-    files={entry.path:entry for entry in scene.files}
-    if 'authored_scene.json' not in files:return None
-    def read(name):
-        path=(scene.root/name).resolve()
-        if name not in files or not path.is_relative_to(scene.root.resolve()):
-            raise ValueError('Task configuration is outside the Scene manifest')
-        raw=path.read_bytes()
-        if hashlib.sha256(raw).hexdigest()!=files[name].sha256:raise ValueError('Scene Task configuration changed')
-        return raw
-    authored=json.loads(read('authored_scene.json'))
-    ref=authored.get('reconstruction_configuration')
-    if not ref:return None
-    raw=read(ref['path'])
-    if hashlib.sha256(raw).hexdigest()!=ref['sha256']:raise ValueError('Scene Task configuration changed')
+    from scene_contract.package import read_verified_file
+    if not any(item.path == 'authored_scene.json' for item in scene.files):
+        return None
+    authored = json.loads(read_verified_file(scene, 'authored_scene.json'))
+    ref = authored.get('reconstruction_configuration')
+    if not ref:
+        return None
+    raw = read_verified_file(scene, ref['path'])
     return task_intent(yaml.safe_load(raw),scene.scene['objects'])
 
 
 def task_recipe(scene, intent, registry, stage, engine):
     from real2sim_builder.authoring import task_intent
     intent=task_intent({'task':intent},scene.scene['objects'])
-    result=dict(status='NO_TASK',functions={},instruction='',needs=[],execution_verified=False,
-                source_sha256=dict(registry.source_sha256))
+    result=dict(status='NO_TASK',functions={},instruction='',needs=[],execution_verified=False)
     if intent is None:return result
     result['instruction']=intent['instruction']
     needs=list(intent['needs'])

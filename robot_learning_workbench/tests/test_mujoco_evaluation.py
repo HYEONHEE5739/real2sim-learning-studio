@@ -1,5 +1,7 @@
 """Mujoco evaluation contracts and regressions."""
 
+from mujoco_fixture import task_recipe
+from mujoco_fixture import _expert_rollout_fixture, prepared_evaluation
 import numpy as np
 import pytest
 
@@ -36,9 +38,9 @@ def test_expert_round_is_single_mujoco_and_never_resumes(tmp_path):
             read_recipe(path)
     plan = NS(effective_settings={'execution':spec['execution']},
               function_bindings={}, input_documents={})
-    record = {'step':2,'files':{},'training_lineage':{'feedback_evaluations':[{'dataset_id':'prior'}]}}
+    record = {'step':2,'checkpoint_id':'sample','training_lineage':{'feedback_evaluations':[{'dataset_id':'prior'}]}}
     correction = evaluation_execution(plan, {'recording':{}}, record)
-    assert correction['expert_round'] == 1 and correction['policy_identity'] == n.digest(record)
+    assert correction['expert_round'] == 1 and correction['policy_identity'] == record['checkpoint_id']
     assert correction['training_lineage'] == record['training_lineage'] and correction['single_task']=='pick'
     del plan.effective_settings['execution']['expert_round']
     normal = evaluation_execution(plan, {'recording':{}}, record)
@@ -51,182 +53,6 @@ def test_expert_round_is_single_mujoco_and_never_resumes(tmp_path):
     with pytest.raises(RecipeError, match='전문가 교정') as error:
         resolve_recipe_inputs(read_recipe(path), None, {})
     assert error.value.code == 'RESUME_INCOMPATIBLE'
-
-
-def _expert_rollout_fixture(root, monkeypatch, *, expert_round=1, policy_identity='a'*64,
-                            training_lineage=None, scene_identity=None, cancel=False, intervene=True,
-                            saturate=False, same_target=False, first_step_failure=None):
-    """Actual worker rollout and Native publication, synthetic model, camera, policy and operator."""
-    from contextlib import nullcontext
-    from robot_learning_workbench.engines.mujoco import evaluation, source, state, control
-    from robot_learning_workbench.preview import preview_session, read_preview_frame
-    from robot_learning_workbench.recipe import FunctionBinding
-    from robot_learning_workbench.robot.calibration import JOINTS
-    from robot_learning_workbench import ipc, run
-    from robot_learning_workbench.tasks.evaluation import evaluation_execution
-
-    binding = FunctionBinding('success','fixture.success','predicate',None,'post_step',{},())
-    opts = dict(expert_round=expert_round, episodes=1, seed=1, timeout_s=.2, task_instruction='pick red cube')
-    if first_step_failure:
-        opts['episodes'] = 2
-    plan = NS(stage='simulation_evaluation', engine='mujoco',
-              recipe_sha256='a'*64, function_bindings={'success':binding}, input_documents={},
-              tasks=NS(functions={'fixture.success':NS(callable=lambda row,params:False)}),
-              effective_settings={'execution':opts})
-    record = dict(step=20,files={},training_lineage=training_lineage or dict(
-        feedback_evaluations=[], feedback_history_status='recorded', input_checkpoint_sha256=None))
-    from test_dataset_publication import labelled_execution
-    cfg = labelled_execution(None)
-    cfg.update(stage='simulation_evaluation', partition='unpartitioned')
-    if scene_identity is not None:
-        cfg['scene_identity'] = scene_identity
-    cfg['recording'].update(position_target_policy='saturation_inward_v1', joint_targets_role='applied')
-    execution = evaluation_execution(plan,cfg,record)
-    execution['policy_identity'] = policy_identity
-    data = NS(time=0., qvel=np.zeros(6), frame=0)
-    b = NS(world_from_robot_base=np.eye(4), limits=np.tile([-1.,1.],(6,1)), v_indices=range(6),decimation=1)
-    model = NS(opt=NS(timestep=1/30))
-    kin = NS(forward_kinematics=lambda _:np.eye(4))
-    actions, queue, pending, previewed, final = [], [], [], [], []
-    resets = [[], [], []]
-    journal = root.with_name(root.name+'-ipc')
-    sent = []
-    if first_step_failure:
-        journal.mkdir()
-        run._status(journal, 'running', 'running', request_id='one')
-        worker = dict(seq=0, context={}, seen_commands=set(), command_seq=0, frame_progress={})
-        handle = run.RunHandle(journal.name, 'one', journal)
-
-    def sample(model, data, b, phase, tick, **kwargs):
-        if first_step_failure == 'after' and phase == 'post_step':
-            raise RuntimeError('post-step failed')
-        return dict(phase=phase,tick=tick,object_poses={},joint_order=JOINTS,
-                    joint_positions=np.full(6,data.frame*.01),eef_pose=np.eye(4))
-
-    def step(model, data, b, target):
-        actions.append(target.copy())
-        if first_step_failure == 'unknown':
-            raise RuntimeError('physics failed')
-        data.frame += 1
-        data.time = data.frame/30
-
-    def policy_reset():
-        queue.clear()
-        resets[0].append(data.frame)
-
-    def infer(policy, pre, post, batch, **kwargs):
-        t = data.frame
-        if first_step_failure == 'reject' and polls == 1:
-            raise evaluation.ActionRejected('unsafe policy action', {})
-        assert abs(float(batch['observation.state'][0,0]) - t*.01) < 1e-6
-        assert abs(float(batch['observation.images.side'][0,0,0,0])*255 - t*20) < 1e-4
-        if t in (2, 5) and intervene:
-            assert not queue and all(t in called for called in resets)
-        queue.append(t)
-        return np.full((1,6), .1+t*.01)
-
-    bundle = (NS(reset=policy_reset, config=NS(n_action_steps=2)),
-              NS(reset=lambda:resets[1].append(data.frame)), NS(reset=lambda:resets[2].append(data.frame)),
-              record, {'joint_order':JOINTS})
-    polls = 0
-    def commands():
-        nonlocal polls
-        polls += 1
-        assert polls < 60, 'No progress at paused correction boundary'
-        rows, pending[:] = pending.copy(), []
-        if first_step_failure:
-            for row in rows:
-                assert ipc.send_command(handle, row).status == 'queued'
-                sent.append(row)
-            routed = ipc._poll_commands(journal, worker, plan.stage, plan=plan)
-            if rows:
-                assert ipc.send_command(handle, rows[0]).status == 'accepted'
-            return routed
-        return rows
-
-    def events(event):
-        if first_step_failure and event['kind'] in ('status', 'command_ack'):
-            ipc._stage_event(journal, worker, event)
-        if event['kind'] != 'status':
-            return
-        progress = event['payload']['progress']
-        t = event['payload']['tick']
-        command = dict(command_id='request-'+str(polls), episode_id=event['payload']['episode_id'], env_index=0)
-        if progress.get('expert_paused'):
-            assert progress['expert_tick'] == t
-            assert progress['expert_joint_rad'] == [t*.01]*6
-            for view in ('side','wrist'):
-                meta, _ = read_preview_frame(root, view)
-                assert meta['frame_index'] == t and meta['generation'] == progress['expert_preview'][view]
-            previewed.append(t)
-            if cancel and t == 1:
-                pending.append(dict(command,kind='cancel'))
-            elif not intervene or t in (2,5):
-                pending.append(dict(command,kind='resume'))
-            else:
-                requested = [2.0]*6 if saturate and t == 1 else [.3+t*.02]*6
-                if same_target:
-                    requested = [.1+t*.01]*6
-                pending.append(dict(command,kind='step',payload=dict(count=1,tick=t,target_rad=requested)))
-                if first_step_failure == 'cancel':
-                    pending.append(dict(kind='cancel', command_id='stop'))
-        elif progress['expert_paused'] is None:
-            final.append((progress['expert_tick'],progress['expert_frames']))
-        elif t == 3 and intervene:
-            pending.append(dict(command,kind='pause'))
-
-    with n.NativeRun(root,execution) as owner, monkeypatch.context() as patch:
-        patch.setattr(evaluation,'episode_renderer',lambda *args:nullcontext(None))
-        patch.setattr(evaluation,'camera_rgb',lambda r,d,k:np.full((480,640,3),d.frame*20+60*(k=='wrist'),np.uint8))
-        patch.setattr(source,'initial_arrays',lambda *a:dict(articulation={},rigid_object={}))
-        patch.setattr(state,'snapshot',lambda *a:{})
-        patch.setattr(state,'read_sample',sample)
-        patch.setattr(evaluation,'infer',infer)
-        patch.setattr(control,'step',step)
-        fatal = first_step_failure in ('unknown','after')
-
-        def rollout(segment, claim):
-            episode,media,report = evaluation.rollout(plan,model,data,b,kin,bundle,segment,claim,
-                                                      events=events,commands=commands)
-            if not fatal:
-                assert '_exception' not in report, report.get('_exception')
-            return episode,media,report
-
-        expectation = pytest.raises(RuntimeError, match='failed') if fatal else nullcontext()
-        with preview_session(root,events,interval_s=100), expectation as failure:
-            evaluation.run_evaluation_attempts(owner,execution,reset=lambda:None,rollout=rollout,events=events)
-        if fatal:
-            assert failure.value.effect == 'unknown' and len(actions) == 1
-        if first_step_failure:
-            def receipts(row):
-                return [e['payload'] for e in ipc.read_events(journal).items
-                        if e['kind']=='command_ack' and e['payload']['command_id']==row['command_id']]
-            first = receipts(sent[0])
-            expected = {'unknown':['accepted'], 'after':['accepted','completed']}.get(
-                first_step_failure, ['accepted','rejected'])
-            assert [r['status'] for r in first] == expected
-            assert ipc.send_command(handle, sent[0]).status == expected[-1]
-            if first_step_failure in ('cancel','reject'):
-                assert first[-1]['reason']
-                assert len(actions) == (0 if first_step_failure == 'cancel' else 6)
-            if first_step_failure == 'after':
-                assert first[-1]['applied_tick'] == 0
-            if first_step_failure != 'reject':
-                assert previewed == [0] and len(n.history(root)) == 1
-                return n.load_catalog(root)
-            assert sent[1]['episode_id'] == 'evaluation-2'
-            assert [r['status'] for r in receipts(sent[1])] == ['accepted','completed']
-            assert ipc.send_command(handle, sent[1]).applied_tick == 0
-            assert not ipc._poll_commands(journal, worker, plan.stage, plan=plan)
-            assert previewed.pop(0) == 0
-            assert final.pop(0) == (0, 0)
-        assert previewed == ([0,1] if cancel else list(range(6)) if intervene else [0])
-        if not cancel:
-            assert final == [(6, 4 if intervene else 0)]
-    catalog = n.load_catalog(root)
-    if not cancel:
-        np.testing.assert_array_equal(n.read_array(catalog.episodes[0],'joint_targets'), actions)
-    return catalog
 
 
 @pytest.mark.parametrize('failure', ['reject','cancel','unknown','after'])
@@ -257,12 +83,10 @@ def test_expert_rollout_keeps_same_frame_policy_correction_and_applied_target(tm
     np.testing.assert_array_equal(n.read_array(clipped,'joint_targets')[1], [1.0]*6)
 
 
-@pytest.mark.parametrize('engine',['mujoco'])
+@pytest.mark.parametrize('engine',['mujoco','isaac'])
 @pytest.mark.parametrize('success_phase',['episode_start','pre_step','post_step'])
 def test_initial_success_is_not_policy_success_and_never_creates_fake_action_rows(tmp_path,monkeypatch,engine,success_phase):
     import torch
-    from robot_learning_workbench.tasks.registry import FunctionSpec
-    from robot_learning_workbench.tasks import execution as tasks
     from robot_learning_workbench.recipe import FunctionBinding
     from robot_learning_workbench.robot.calibration import JOINTS
     from robot_learning_workbench.data.publication import publish_attempt
@@ -271,7 +95,7 @@ def test_initial_success_is_not_policy_success_and_never_creates_fake_action_row
     from robot_learning_workbench.engines.isaac import evaluation as isaac_eval
     binding=FunctionBinding('success','fixture.success','predicate',None,success_phase,{},())
     spec=NS(callable=lambda row,params:True)
-    plan=NS(recipe_sha256='a'*64,function_bindings={'success':binding},tasks=NS(functions={'fixture.success':spec}),
+    plan=NS(function_bindings={'success':binding},tasks=NS(functions={'fixture.success':spec}),
         effective_settings={'execution':{'timeout_s':.1}})
     def sample(phase,tick):
         return dict(phase=phase,tick=tick,object_poses={},joint_positions=np.zeros(6),joint_velocities=np.zeros(6),
@@ -290,8 +114,8 @@ def test_initial_success_is_not_policy_success_and_never_creates_fake_action_row
     from robot_learning_workbench.data import video
     monkeypatch.setattr(video,'AsyncVideoWriter',Video)
     if engine=='isaac':monkeypatch.setattr(evaluation,'AsyncVideoWriter',Video)
-    config=dict(stage='simulation_evaluation',scene_identity={'revision':'fixture'},calibration={},task_code={},seed=7,engine=engine,
-        recording={},model_sha256='model',active_objects=[],partition='unpartitioned',rng_policy='fixture',policy_identity='policy',evaluation_contract='fixture',episodes=1)
+    config=dict(stage='simulation_evaluation',scene_identity={'revision':'fixture'},execution_basis={'units':'m_rad_s'},seed=7,engine=engine,
+        recording={},robot_model={'axis':'x'},model_config={},active_objects=[],partition='unpartitioned',rng_policy='fixture',policy_identity='policy',evaluation_contract='fixture',episodes=1)
     benchmark = InferenceBenchmark()
     with n.NativeRun(tmp_path/'attempts',config)as owner:
         segment=owner.segment('first');claim=owner.claim_attempt(segment)
@@ -334,12 +158,12 @@ def test_initial_success_is_not_policy_success_and_never_creates_fake_action_row
         assert summary['success_rate']==float(success_phase=='post_step')
         assert summary['completed_episodes']==int(success_phase=='post_step')
         assert summary['initial_state_satisfied']==int(success_phase!='post_step')
-    before={p:n.file_sha256(p)for p in owner.root.rglob('*')if p.is_file()}
+    before={p:p.read_bytes()for p in owner.root.rglob('*')if p.is_file()}
     with n.resume_to(owner.root,tmp_path/'resumed',{**config,'episodes':2})as resumed:
         new=resumed.claim_attempt(resumed.segment('next'))
         assert new['attempt']==2
         assert len(n.load_catalog(resumed.root).episodes)==int(success_phase=='post_step')
-    assert before=={p:n.file_sha256(p)for p in owner.root.rglob('*')if p.is_file()}
+    assert before=={p:p.read_bytes()for p in owner.root.rglob('*')if p.is_file()}
 
 
 # Mujoco multi env
@@ -351,10 +175,12 @@ def test_random_evaluation_reuses_workspace_contract_and_placement_gate(tmp_path
     from robot_learning_workbench.recipe import read_recipe,prepare_recipe
     from robot_learning_workbench.tasks.registry import load_registry
     from robot_learning_workbench.engines.mujoco.evaluation import evaluation_execution
-    path=tmp_path/'r.yaml';spec=yaml.safe_load((ROOT/'docs/evidence/p01-rollout/mujoco-verified.yaml').read_text())
-    random=yaml.safe_load((ROOT/'docs/evidence/random-placement/release/random.yaml').read_text());spec['objects']=random['objects'];spec['execution']['env_num']=4;spec['output']['directory']=str(tmp_path/'out');path.write_text(yaml.safe_dump(spec))
+    path=tmp_path/'r.yaml';spec=task_recipe('simulation_evaluation')
+    for item in spec['objects'].values():
+        item['placement']={'function':'placement.random_workspace','params':{'frame':'object_marker','support':'table','workspace':'marker'}}
+    spec['execution']['env_num']=4;spec['output']['directory']=str(tmp_path/'out');path.write_text(yaml.safe_dump(spec))
     plan=prepare_recipe(read_recipe(path),tasks=load_registry(('robot_learning_workbench.tasks.pick_place','robot_learning_workbench.tasks.placement')))
-    record={'step':4,'files':{}}
+    record={'step':4,'checkpoint_id':'fixture'}
     value=evaluation_execution(plan,{'recording':{}},record)
     assert value['rng_policy']=='evaluation_seed_entropy_placement_v1'
     assert plan.function_bindings['success'].name=='pick_place.v8_evaluation'
@@ -397,19 +223,6 @@ def test_execution_error_preserves_structured_identity_and_trace(capsys):
     assert report['error']['effect']=='unknown'
     assert 'wrong model' in capsys.readouterr().err
 
-def prepared_evaluation(tmp_path, *, envs=None):
-    import json,yaml
-    from robot_learning_workbench.recipe import read_recipe,prepare_recipe
-    from robot_learning_workbench.tasks.registry import load_registry
-    root=Path(__file__).resolve().parents[2]
-    spec=yaml.safe_load((root/'docs/evidence/p01-rollout/mujoco-first.yaml').read_text());spec['output']['directory']=str(tmp_path/'out')
-    spec['execution']['timeout_s']=.1
-    if envs is not None:
-        spec['execution'].update(env_num=envs, episodes=2)
-    from checkpoint_fixture import official_checkpoint
-    spec['inputs']['policy']=str(official_checkpoint())
-    p=tmp_path/'evaluation.yaml';p.write_text(yaml.safe_dump(spec,sort_keys=False))
-    return prepare_recipe(read_recipe(p),tasks=load_registry(('robot_learning_workbench.tasks.pick_place','robot_learning_workbench.tasks.placement')))
 
 def test_observed_reset_error_is_committed_failure_and_owner_closed(tmp_path,monkeypatch):
     from robot_learning_workbench.engines.mujoco import evaluation,source
@@ -464,8 +277,10 @@ def test_native_mujoco_evaluation_writes_benchmark_and_manifest(tmp_path, envs, 
     benchmark = read_json(plan.output_path/'inference_benchmark.json')
     assert benchmark['control_cycles'] == sum(episode.num_frames for episode in catalog.episodes)
     assert benchmark['latency_ms']['command_delivery']['samples'] == benchmark['control_cycles']
-    assert benchmark['latency_ms']['model_forward']['samples'] == 2
-    assert benchmark['latency_ms']['queued_action']['samples'] == 4
+    # The fixture ACT forwards once per two queued action steps, resetting for each episode.
+    forwards = sum((episode.num_frames+1)//2 for episode in catalog.episodes)
+    assert benchmark['latency_ms']['model_forward']['samples'] == forwards
+    assert benchmark['latency_ms']['queued_action']['samples'] == benchmark['control_cycles'] - forwards
     assert benchmark['control_deadline_misses'] <= benchmark['control_cycles']
     manifest = read_json(plan.output_path/'experiment_manifest.json')
     assert manifest['seed'] == plan.effective_settings['execution']['seed']
@@ -500,12 +315,11 @@ def test_abort_failure_still_attempts_remaining_video_cleanup():
     assert closed==['side','wrist'] and report['category']=='execution_error'
     assert isinstance(report['_exception'],ExceptionGroup)
 
-def test_native_evaluation_identity_includes_training_dataset_and_processors(tmp_path):
+def test_native_evaluation_records_checkpoint_id_and_training_dataset(tmp_path):
     from robot_learning_workbench.engines.mujoco.evaluation import evaluation_execution
-    from robot_learning_workbench.data.native import digest
     plan=prepared_evaluation(tmp_path)
-    record={'files':{'policy_preprocessor.json':'a','model.safetensors':'b'},'step':4,'control_contract':None,'dataset_identity':{'dataset_id':'train','metadata_sha256':'identity'}}
+    record={'checkpoint_id':'step-4','step':4,'dataset_identity':{'dataset_id':'train'}}
     result=evaluation_execution(plan,{'recording':{}},record)
-    assert result['policy_identity']==digest(record)
+    assert result['policy_identity']==record['checkpoint_id']
     assert result['policy_training_dataset']==record['dataset_identity']
-    assert result['policy_files']==record['files'] and result['policy_checkpoint_step']==4
+    assert result['policy_checkpoint_step']==4

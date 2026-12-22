@@ -369,7 +369,7 @@ def paired_identity(scene,observation,runtime_engine=None,root=None):
     checks['same_mapping']=mapping==expected if mapping is not None else None
     checks['same_engine']=runtime_engine==baseline.get('engine') if runtime_engine else None
     # Stable identity is only available if importer retained original Workspace context.
-    context=baseline.get('workspace_context',{});checks['workspace_identity_present']=bool(context.get('workspace_id') and context.get('content_sha256') and context.get('builder',{}).get('manifest_sha256'))
+    context=baseline.get('workspace_context',{});checks['workspace_identity_present']=bool(context.get('workspace_id') and baseline.get('scene_identity'))
     checks['same_scene_asset_version']=None  # portable canonical and historical Workspace hashes differ in representation
     for key in ('same_q','same_resolution','same_K','same_world_optical_pose','same_mapping','same_engine','same_scene_asset_version'):
         if checks[key] is not True:reasons.append(key+': '+('unknown' if checks[key] is None else 'different'))

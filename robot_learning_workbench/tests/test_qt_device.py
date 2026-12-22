@@ -172,7 +172,7 @@ dialog.close()
 ''',tmp_path)
 
 def test_device_popup_applies_existing_without_save_and_new_project_restores_it(tmp_path):
-    from test_calibration_contract import _owned_camera_pair
+    from authoring_fixture import _owned_camera_pair
 
     _owned_camera_pair(tmp_path)
     _owned_camera_pair(tmp_path, 'other-device')
@@ -235,7 +235,7 @@ page.close()
 ''', tmp_path)
 
 def test_joint_save_preserves_project_selection_until_explicit_binding(tmp_path, monkeypatch):
-    from test_calibration_contract import measured_pair
+    from authoring_fixture import measured_pair
 
     measured_pair(tmp_path, monkeypatch)
     qt('''
@@ -272,7 +272,7 @@ w.close()
 
 
 def test_advanced_save_preserves_published_calibration_binding_and_legacy_copy(tmp_path, monkeypatch):
-    from test_calibration_contract import measured_pair
+    from authoring_fixture import measured_pair
 
     measured_pair(tmp_path, monkeypatch)
     qt('''
@@ -302,7 +302,7 @@ def test_device_and_precision_selectors_isolate_removed_or_broken_inputs(tmp_pat
     from shutil import rmtree
     from real2sim_builder.files import read, write
     from robot_learning_workbench.robot.registration import catalog_configurations, validate_device_configuration
-    from test_calibration_contract import _owned_camera_pair
+    from authoring_fixture import _owned_camera_pair
 
     good, _ = _owned_camera_pair(tmp_path)
     deleted, _ = _owned_camera_pair(tmp_path, 'deleted')
@@ -572,7 +572,7 @@ p.close()
 
 
 def test_precision_reopens_published_set_and_confirms_only_selected_axis(tmp_path, monkeypatch):
-    from test_calibration_contract import measured_pair
+    from authoring_fixture import measured_pair
     saved = measured_pair(tmp_path, monkeypatch)
     assert saved.is_file()
     qt('''
@@ -655,7 +655,7 @@ device.mkdir(parents=True)
 model = root/'arm.urdf'
 limits = [(-115,115),(-105,105),(-105,95),(-100,100),(-160,160),(-10,100)]
 model.write_text('<robot>' + ''.join(
- f'<joint name="{n}"><parent link="a"/><child link="b"/><origin/><axis xyz="0 0 1"/>'
+ f'<joint name="{n}" type="revolute"><parent link="a"/><child link="b"/><origin/><axis xyz="0 0 1"/>'
  f'<limit lower="{math.radians(lo)}" upper="{math.radians(hi)}"/></joint>'
  for n,(lo,hi) in zip(JOINTS, limits)) + '</robot>')
 cfg = device/'capture.yaml'
@@ -711,7 +711,7 @@ w.close()
 
 
 def test_six_visible_rows_and_fixed_gauge_follow_verified_worker_samples(tmp_path, monkeypatch):
-    from test_calibration_contract import measured_pair
+    from authoring_fixture import measured_pair
     measured_pair(tmp_path,monkeypatch)
     qt('''
 from pathlib import Path
@@ -780,3 +780,65 @@ def test_new_advanced_device_cannot_claim_a_taken_name(tmp_path):
             folder.touch()
     folder.unlink()
     assert save_configuration(tmp_path, 'Robot A', {'stage': 'scene_capture'}) == folder/'capture.yaml'
+
+
+def test_inverse_review_and_installation_require_operator_confirmation(tmp_path):
+    qt('''
+from pathlib import Path
+import json, sys
+from PyQt6.QtWidgets import QApplication, QDialog, QFileDialog, QInputDialog, QMessageBox, QPlainTextEdit, QPushButton
+from robot_learning_workbench.ui.workflow import WorkflowPage
+from robot_learning_workbench.ui.session_page import CapturePage
+app=QApplication([])
+root=Path(sys.argv[1])
+page=WorkflowPage('real_evaluation','/no/worker','modules')
+page.settings.base=lambda:root
+page.settings.selected_revision=lambda:None
+config = str(root/'capture.yaml')
+page.editor.data=lambda:dict(inputs=dict(calibration_configuration=config,scene='scene.json'))
+calls=[]
+page.inverse_job.start=lambda op,**kw:calls.append((op,kw))
+page.review_inverse.click()
+assert calls==[('inverse_review',dict(configuration=config,scene=str(root/'scene.json'),action='review'))]
+target=dict(setup=dict(usb_identity=dict(serial='F'),axis_order=['test']))
+def render(dialog):
+    buttons={b.text():b for b in dialog.findChildren(QPushButton)}
+    approve=buttons['역변환 승인']
+    if calls[-1][1].get('evidence'):
+        assert approve.isEnabled()
+        approve.click()
+    else:
+        assert not approve.isEnabled()
+        evidence=next(entry for entry in dialog.findChildren(QPlainTextEdit) if not entry.isReadOnly())
+        evidence.setPlainText(json.dumps(dict(inspection='bench',measurements=[])))
+        buttons['오차·도달 범위 검증'].click()
+QDialog.exec=render
+QInputDialog.getText=lambda *a:('reviewer', True)
+for state in (False, True):
+    page.inverse_finished(dict(ok=True,result=dict(valid=state,issues=[],holdout_q=[],rows=[],target=target)))
+    if not state:
+        assert calls[-1][1]['evidence']['setup']==target
+assert calls[-1][1]['action']=='approve' and calls[-1][1]['reviewer']=='reviewer'
+page.inverse_finished(dict(ok=True,result=dict(status='approved',approved=True)))
+assert page.inverse_status.text()=='approved'
+QMessageBox.question=lambda *a:QMessageBox.StandardButton.Yes
+page.revoke_inverse.click()
+assert calls[-1][1]['action']=='revoke'
+capture=CapturePage('/no/worker','modules',root)
+device=capture.settings
+device.saved_recipe=Path(config)
+device.calibration_ref={'set_id':'real'}
+device.dirty=False
+device.request=lambda op,**kw:calls.append((op,kw))
+proof=root/'proof.json'
+proof.write_text(json.dumps(dict(follower_usb_identity={'serial':'F'},inspection='guard checked')))
+QFileDialog.getOpenFileName=lambda *a:(str(proof),'')
+QMessageBox.exec=lambda self:QMessageBox.StandardButton.No
+device.choose_alignment()
+assert calls[-1][1]['action']=='revoke'
+QMessageBox.exec=lambda self:QMessageBox.StandardButton.Yes
+device.choose_alignment()
+assert calls[-1][0]=='set_alignment' and calls[-1][1]['path']==str(proof)
+device.clear_alignment()
+assert calls[-1][0]=='set_alignment' and 'path' not in calls[-1][1]
+''',tmp_path)

@@ -2,7 +2,7 @@
 from collections.abc import Mapping
 from dataclasses import MISSING, dataclass, field, fields, is_dataclass, replace
 import hashlib
-import importlib
+import importlib.util
 import inspect
 import keyword
 import math
@@ -48,11 +48,28 @@ def _module_names(value):
         seen.add(name)
     return tuple(value)
 
+_BUILTINS = frozenset({__package__ + '.pick_place', __package__ + '.placement'})
+
+
+def selected_modules(spec, names):
+    """A declarative worker request may select installed task modules, never arbitrary Python."""
+    if not isinstance(names, tuple) or not _BUILTINS.issuperset(_module_names(names)):
+        raise TaskError('TASK_MODULES_INVALID', 'modules', '설치된 내장 작업만 선택할 수 있습니다.')
+    required = [row['placement'] for row in spec.objects.values()]
+    for role, declaration in spec.functions.items():
+        required.extend(declaration.values() if role == 'signals' else (declaration,))
+    roots = {row['function'].partition('.')[0] for row in required}
+    return tuple(name for name in names if name.rsplit('.', 1)[1] in roots)
+
+
 def read_module_names(path: Path) -> tuple[str, ...]:
     """Read the flat YAML contract without importing any Task module."""
 
     class Loader(yaml.SafeLoader):
-        pass
+        def compose_node(self, parent, index):
+            if getattr(self.peek_event(), 'anchor', None) is not None:
+                raise ValueError('module lists do not use YAML anchors/aliases')
+            return super().compose_node(parent, index)
 
     def mapping(loader, node):
         result = {}
@@ -65,12 +82,13 @@ def read_module_names(path: Path) -> tuple[str, ...]:
     Loader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, mapping)
     try:
         raw = Path(path).read_bytes()
-        if any((isinstance(token, (yaml.tokens.AliasToken, yaml.tokens.AnchorToken)) for token in yaml.scan(raw))):
-            raise ValueError('module lists do not use YAML anchors/aliases')
         data = yaml.load(raw, Loader=Loader)
         if not isinstance(data, dict) or set(data) != {'modules'}:
             raise ValueError('expected only the modules field')
-        return _module_names(data['modules'])
+        names = _module_names(data['modules'])
+        if not _BUILTINS.issuperset(names):
+            raise ValueError('설치된 내장 작업만 선택할 수 있습니다.')
+        return names
     except (OSError, ValueError, yaml.YAMLError) as exc:
         if isinstance(exc, TaskError):
             raise
@@ -96,7 +114,6 @@ class FunctionSpec:
 class TaskRegistry:
     modules: tuple[str, ...]
     functions: Mapping[str, FunctionSpec]
-    source_sha256: Mapping[str, str]
     validators: Mapping[str, Callable]
 
 # Remember the first observed source for a loaded module without preventing it
@@ -182,16 +199,22 @@ def load_registry(module_names: tuple[str, ...]) -> TaskRegistry:
     names = _module_names(module_names)
     functions = {}
     validators = {}
-    sources = {}
     for module_name in names:
         try:
+            if module_name in _BUILTINS:
+                expected = Path(__file__).with_name(module_name.rsplit('.', 1)[1] + '.py')
+                origin = importlib.util.find_spec(module_name)
+                if expected.is_symlink() or origin is None or Path(origin.origin).resolve() != expected.resolve():
+                    raise ImportError('내장 작업의 위치가 변경되었습니다.')
             module = importlib.import_module(module_name)
         except Exception as exc:
             raise TaskError('TASK_IMPORT_ERROR', module_name, str(exc)) from exc
         declarations = getattr(module, 'FUNCTIONS', None)
         if not isinstance(declarations, Mapping):
             raise TaskError('TASK_DECLARATION_INVALID', module_name + '.FUNCTIONS', 'expected mapping')
-        _record_source(module, sources, module_name)
+        if module_name not in _BUILTINS:
+            # Only the Python API can supply trusted external modules.
+            _record_source(module, module_name)
         validator = getattr(module, 'validate_params', None)
         if validator is not None:
             _signature(validator, ('params', 'scene'), set(), module_name + '.validate_params')
@@ -203,11 +226,7 @@ def load_registry(module_names: tuple[str, ...]) -> TaskRegistry:
             functions[name] = spec
             if validator is not None:
                 validators[name] = validator
-            for obj in (spec.callable, spec.params_type, validator):
-                if obj is None:
-                    continue
-                _record_source(obj, sources, name)
-    registry = TaskRegistry(names, MappingProxyType(functions), MappingProxyType(sources), MappingProxyType(validators))
+    registry = TaskRegistry(names, MappingProxyType(functions), MappingProxyType(validators))
     for name, spec in functions.items():
         for stage, binding in spec.bindings.items():
             for signal, provider in binding.get('signals', {}).items():
@@ -221,7 +240,7 @@ def load_registry(module_names: tuple[str, ...]) -> TaskRegistry:
     _validate_binding_order(functions)
     return registry
 
-def _record_source(obj, sources, name):
+def _record_source(obj, name):
     try:
         source = inspect.getsourcefile(obj)
         if source:
@@ -232,7 +251,6 @@ def _record_source(obj, sources, name):
                 first = _loaded_sources.setdefault(module, {}).setdefault(path, digest)
                 if first != digest:
                     raise TaskError('TASK_IMPORT_ERROR', name, 'Task source changed after import; restart the process', str(path))
-            sources[str(path)] = digest
     except (OSError, TypeError) as exc:
         raise TaskError('TASK_IMPORT_ERROR', name, 'cannot identify Task source') from exc
 

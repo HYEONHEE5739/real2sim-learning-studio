@@ -1,78 +1,20 @@
 """Isaac datagen contracts and regressions."""
 
-import json
+from mujoco_fixture import task_package, task_config, task_recipe
 import pytest
 import sys
 
-from copy import deepcopy
-from dataclasses import asdict, replace
-from importlib import import_module
 from pathlib import Path
 from robot_learning_workbench import recipe
-from robot_learning_workbench.data.native import (
-    file_sha256,
-    history,
-    load_catalog,
-    NativeRun,
-    read_json,
-)
+from robot_learning_workbench.data.native import history, NativeRun, read_json
 from robot_learning_workbench.engines.isaac import datagen, env_cfg, source
 from robot_learning_workbench.robot.calibration import JOINTS
 from robot_learning_workbench.tasks.registry import TaskError
-from test_recipe_preparation import recipe_preparation_registry as registry, scene, source_doc
+from authoring_fixture import recipe_preparation_registry as registry, scene
 from types import SimpleNamespace
 
 
 # Datagen settings
-
-def inputs(tmp_path,scene,engine,declared):
-    settings={'initial_joint_rad':[0.]*6,'active_object_ids':['cube_red'],
-              'object_physics':{'cube_red':{'mass_kg':.05,'material':{'static_friction':1.,'dynamic_friction':1.,'restitution':0.}}}}
-    if engine=='isaac':settings['isaac']={'physics_timestep_s':1/300,'decimation':10}
-    execution={'stage':'annotation','engine':engine,'scene_identity':asdict(scene.identity),
-               'model_config':settings,'active_objects':['cube_red'],'partition':'unpartitioned',
-               'recording':dict(joint_order=list(JOINTS),units='m_rad_s',pose_frame='robot_base',observation_phase='pre_step',task_phase='post_step',fps=30,resolution=[640,480])}
-    with NativeRun(tmp_path/'annotation',execution)as owner:pass
-    values={'scene':'scene/scene.json','dataset':str(owner.root)}
-    if declared is not None:
-        override=deepcopy(settings);declared(override)
-        path=tmp_path/'engine.json';path.write_text(json.dumps(override));values['engine_config']=str(path)
-    doc=source_doc(tmp_path,stage='datagen',engine='isaaclab'if engine=='isaac'else engine,inputs=values,
-        functions={'acceptance':{'function':'pick_place.v8_datagen','params':{'object':'cube_red','target':'cup'}}},
-        execution={'seed':1047,'num_episodes':1,'max_attempts':2})
-    plan=recipe.prepare_recipe(doc,scene=scene,tasks=registry())
-    return plan,load_catalog(owner.root)
-
-@pytest.mark.parametrize(('selected', 'recorded', 'recipe_value', 'recorded_value'), [('isaac', 'mujoco', 'isaaclab', 'mujoco')])
-def test_datagen_engine_mismatch_identifies_recipe_fix(tmp_path, scene, selected, recorded,
-                                                   recipe_value, recorded_value):
-    plan, _ = inputs(tmp_path, scene, recorded, None)
-    module = import_module('robot_learning_workbench.engines.' + selected + '.datagen')
-    with pytest.raises(recipe.RecipeError) as error:
-        module.load_inputs(replace(plan, engine=selected))
-    assert error.value.code == 'INPUT_CONFLICT'
-    assert '02 Annotation' in str(error.value)
-    assert f'engine: {recipe_value}' in str(error.value)
-    assert f'engine: {recorded_value}' in str(error.value)
-    assert not plan.output_path.exists()
-
-@pytest.mark.parametrize('engine',['isaac'])
-@pytest.mark.parametrize('field',['mass_kg','dynamic_friction'])
-def test_both_datagen_loaders_reject_conflicting_explicit_physics_before_source_selection(tmp_path,scene,engine,field,monkeypatch):
-    def change(cfg):
-        target=cfg['object_physics']['cube_red']
-        if field=='dynamic_friction':target=target['material']
-        target[field]=.2
-    plan,catalog=inputs(tmp_path,scene,engine,change)
-    module=import_module('robot_learning_workbench.engines.'+engine+'.datagen')
-    from robot_learning_workbench.tasks import execution
-    def source_selection(*args):raise AssertionError('Explicit engine_config was ignored before source selection')
-    monkeypatch.setattr(execution,'mimic_objects',source_selection)
-    if engine=='isaac':monkeypatch.setattr(module,'model_identity',lambda *args:catalog.execution.get('model_sha256'))
-    with pytest.raises(recipe.RecipeError)as error:module.load_inputs(plan)
-    assert error.value.code=='INPUT_CONFLICT'and error.value.effect=='not_started'
-    assert field in str(error.value)and 'inputs.engine_config'in str(error.value)
-    assert not plan.output_path.exists()
 
 
 # Isaac datagen
@@ -84,11 +26,11 @@ def test_isaac_annotation_model_and_pool_are_ready_for_fixed_ik(tmp_path):
     from robot_learning_workbench.engines.isaac.datagen import load_inputs
     from robot_learning_workbench.recipe import read_recipe,prepare_recipe
     from robot_learning_workbench.tasks.registry import load_registry
-    settings=json.loads((ROOT/'docs/evidence/e01-v8-collision/runtime-inputs.json').read_text())
-    spec=dict(schema_version=1,stage='datagen',engine='isaaclab',inputs={'scene':str(Path(settings['package_root'])/'scene.json'),'dataset':str(ROOT/'docs/evidence/simulation-workflows/isaac-production-annotation-second/annotation')},execution={'target_successes':1,'max_attempts':2,'seed':1047,'headless':True},output={'directory':str(tmp_path/'out')},objects={n:{'placement':{'function':'placement.fixed_xy','params':{'frame':'world','support':'table','xy_m':[i*.055,-.22]}}} for i,n in enumerate(('cube_red','cube_blue','cube_green'))},functions={'acceptance':{'function':'pick_place.v8_datagen','params':{'object':'cube_red','target':'cup_a'}}})
+    spec=task_recipe(isaac=True)
+    spec['output']['directory']=str(tmp_path/'out')
     p=tmp_path/'r.yaml';p.write_text(yaml.safe_dump(spec,sort_keys=False));plan=prepare_recipe(read_recipe(p),tasks=load_registry(('robot_learning_workbench.tasks.pick_place','robot_learning_workbench.tasks.placement')))
     catalog,pool,settings,kin=load_inputs(plan)
-    assert len(catalog.episodes)==1 and pool.subtask_boundaries['tool0']==[[(0,223),(223,388)]]
+    assert len(catalog.episodes)==1 and pool.subtask_boundaries['tool0']==[[(0,20),(20,40)]]
     assert kin.identity['policy']=='best_effort'
 
 def test_isaac_datagen_publishes_measured_finger_contacts_alongside_force(tmp_path,monkeypatch):
@@ -219,7 +161,7 @@ def test_single_env_placement_history_separates_candidate_failure_from_worker_sc
     plan = SimpleNamespace(stage='datagen',output_path=tmp_path/'dataset',scene=None,resolved_inputs={},
                            effective_settings={'execution':options},
                            function_bindings={binding.role:binding})
-    catalog = SimpleNamespace(identity={'dataset_id':'source'},execution={'partition':'train'},episodes=[])
+    catalog = SimpleNamespace(identity={'dataset_id':'source'},execution=dict(partition='train',robot_model={'axis':'z'},execution_basis={'units':'rad'}),episodes=[])
     pool = SimpleNamespace(episode_ids=[],env_cfg=SimpleNamespace(subtask_configs={}))
     resets = []
     env = SimpleNamespace(num_envs=1,reset=lambda:resets.append(True),close=lambda:None)
@@ -234,11 +176,10 @@ def test_single_env_placement_history_separates_candidate_failure_from_worker_sc
             raise TaskError('INVALID_PLACEMENT','cube','infeasible sample')
         return placements
 
-    monkeypatch.setattr(recipe,'verify_prepared_inputs',lambda _:None)
     monkeypatch.setitem(sys.modules,'isaaclab.envs',SimpleNamespace(ManagerBasedEnv=lambda **_:env))
     monkeypatch.setattr(env_cfg,'build_env_cfg',lambda *_,**__:None)
     monkeypatch.setattr(datagen,'load_inputs',lambda _:(catalog,pool,{},SimpleNamespace(identity={})))
-    monkeypatch.setattr(source,'execution_contract',lambda *_:{'engine':'isaac'})
+    monkeypatch.setattr(source,'execution_contract',lambda *_:dict(catalog.execution,engine='isaac'))
     monkeypatch.setattr(source,'reset_placements',reset_placements)
     monkeypatch.setattr(datagen,'generate_attempt',lambda *_,**__:(None,{},{
         'status':'failure','category':'place_failure','ik_diagnostics':[],
@@ -257,19 +198,18 @@ def test_single_env_placement_history_separates_candidate_failure_from_worker_sc
 def test_isaac_source_execution_pins_placement_bindings(tmp_path,monkeypatch):
     from robot_learning_workbench.recipe import FunctionBinding
 
-    urdf = tmp_path/'robot.urdf'
-    urdf.write_text('<robot name="fixture"/>')
-    placement = FunctionBinding('objects.cube.placement','placement.fixed_xy','placement',
+    from scene_contract.package import load_scene
+    from robot_learning_workbench.data.control_contract import kinematic_model
+    from scene_contract.so101 import execution_urdf
+    from mujoco_fixture import task_package
+    scene = load_scene(task_package(True)/'scene.json')
+    placement = FunctionBinding('objects.cube_red.placement','placement.fixed_xy','placement',
                                 {'xy_m':[.1,.2]},None,{},())
-    robot = {'joint_order':['pan','lift','elbow','pitch','roll','gripper']}
-    plan = SimpleNamespace(stage='source', scene=SimpleNamespace(scene={'robot':robot,'objects':{}},calibration={}),
-                           scene_identity={}, function_bindings={'objects.cube.placement':placement},
-                           effective_settings={'execution':{},'task_modules_sha256':{},'code_files':{}},
-                           object_order=('cube',))
-    monkeypatch.setattr(source,'model_identity',lambda *_:'test-model')
-    monkeypatch.setattr(env_cfg,'execution_inputs',lambda *_:{'robot_urdf':urdf})
-    config = source.execution_contract(plan,{'active_object_ids':[]})
-    assert config['urdf_sha256']==file_sha256(urdf)
+    plan = SimpleNamespace(stage='source', scene=scene, resolved_inputs={}, scene_identity={},
+                           function_bindings={'objects.cube.placement':placement},
+                           effective_settings={'execution':{}},object_order=('cube_red',))
+    config = source.execution_contract(plan,dict(task_config(isaac=True),active_object_ids=[]))
+    assert config['robot_model']==kinematic_model(execution_urdf(scene))
     assert config['placements']['objects.cube.placement']['params']['xy_m']==[.1,.2]
 
 def test_isaac_recorded_source_binds_its_running_environment_urdf(tmp_path,monkeypatch):

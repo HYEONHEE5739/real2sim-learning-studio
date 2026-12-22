@@ -236,7 +236,7 @@ def revision(name):
     scene.parent.mkdir()
     scene.write_text('{}')
     return dict(name='Example', project=str(root), project_id='p', scene_id='s', engines=['mujoco'],
-                scene=str(scene), manifest_sha256=name, revision=name, last_registered='v2')
+                scene=str(scene), revision=name, last_registered='v2')
 old, latest = revision('v1'), revision('v2')
 p = page()
 p.loaded(catalog(old, latest))
@@ -244,7 +244,7 @@ assert p.scene_combo.currentData()['revision'] == 'v2'
 p.scene_combo.setCurrentIndex(0)
 p.loaded(catalog(latest, old))
 assert p.scene_combo.currentData()['revision'] == 'v1'
-p.loaded(catalog(dict(old, manifest_sha256='replaced'), latest))
+p.loaded(catalog(dict(old, scene_id='another'), latest))
 assert p.scene_combo.currentIndex() == -1
 p.close()
 Path(latest['scene']).unlink()
@@ -303,7 +303,7 @@ folder=root/'recordings'/'take-1'
 folder.mkdir(parents=True)
 sheet=folder/'preview.png'
 pix=QPixmap(240,144);pix.fill(QColor('green'));assert pix.save(str(sheet))
-review=dict(attempt='abc',report_sha256='2'*64,sheet_sha256=sha256(sheet.read_bytes()).hexdigest())
+review=dict(sheet_sha256=sha256(sheet.read_bytes()).hexdigest())
 preview=dict(review,sheet=str(sheet),models=['vision-a','vision-b'])
 page.loaded(dict(ok=True,result=dict(scenes=[initial])))
 page.p2_selection.setCurrentIndex(1)
@@ -369,19 +369,6 @@ page.close()
 """,tmp_path)
 
 
-def test_stop_during_preparation_does_not_start_a_late_session(tmp_path):
-    qt('''
-from pathlib import Path
-import sys
-from PyQt6.QtWidgets import QApplication
-from robot_learning_workbench.ui.session_client import SessionClient
-app=QApplication([]);client=SessionClient('/no/worker','modules');calls=[];terminal=[]
-client.job.start=lambda *a,**k:calls.append((a,k));client.terminal.connect(terminal.append)
-client.path='pending.yaml';client.busy=True;client.phase='prepare';client.cancel()
-client.done({'ok':True,'result':{'runnable':True,'recipe_sha256':'a'*64,'prepared_sha256':'b'*64}})
-assert not calls and terminal==['cancelled']and not client.active()
-client.timer.stop()
-''',tmp_path)
 
 def test_reopening_studio_reuses_a_closed_real_sim_session_name_with_no_captures(tmp_path):
     qt('''
@@ -414,8 +401,9 @@ def open_page():
     def start(path):
         recipe = read_recipe(path)
         output = Path(recipe.spec.output['directory'])
-        request = run.StartRequest(f'connection-{len(started)}', path, recipe.sha256,
-                                   recipe.spec.stage, output)
+        request = run.start_request(path, f'connection-{len(started)}')
+        page.client.stage = 'paired_session'
+        page.client.startup_times_ns = {}
         handle = run.start(request)
         started.append((path, output, handle))
         page.client.phase = 'start'
@@ -443,7 +431,7 @@ with patch.object(run.subprocess, 'Popen', side_effect=spawn):
     first.connect_session()
     assert started, first.operation_message.text()
     recipe, output, handle = started[0]
-    reservation, = output.parent.glob('.workbench-output-*.json')
+    reservation = run.output_reservation_path(output)
     assert json.loads(reservation.read_bytes())['run_id'] == handle.run_id
     run._status(handle.run_dir, 'cancelled', 'terminal', worker_identity={'pid':123},
                 attempt_summary={'saved':False})
@@ -468,7 +456,9 @@ import sys
 from PyQt6.QtWidgets import QApplication
 from robot_learning_workbench.ui.session_client import SessionClient
 app=QApplication([]);client=SessionClient('/no/worker','modules');sent=[];client.send=lambda kind,payload=None:sent.append(kind)
-client.busy=True;client.phase='start';client.cancel();client.done({'ok':True,'result':{'run_id':'owned'}})
+client.job.start=lambda *a,**kw:None
+client.connect_session('pending.yaml', selected={'stage':'paired_session'})
+client.cancel();client.done({'ok':True,'result':{'run_id':'owned'}})
 assert sent==['cancel']and client.running
 client.running=False;client.timer.stop()
 ''',tmp_path)
@@ -548,8 +538,11 @@ page.loaded(dict(ok=True,result=dict(scenes=[row],calibration_options=options)))
 page.calibration.setCurrentIndex(1)
 page.p2_selection.setCurrentIndex(1)
 assert calls[-1][1]['calibration_configuration']==options[0]['path'] and calls[-1][1]['enabled'] is False
-page.p2_selection.setCurrentIndex(2)
-assert calls[-1][1]['p2_configuration']==options[1]['path']
+assert page.p2_selection.count()==2
+page.input_mode.setCurrentIndex(1)
+assert calls[-1][1]['observe_only'] is True
+page.input_mode.setCurrentIndex(0)
+assert calls[-1][1]['observe_only'] is False
 page.p2_selection.setCurrentIndex(1)
 page.populate_calibrations(options)
 assert page.p2_selection.currentData() is False and page.calibration.currentData()==options[0]['path']

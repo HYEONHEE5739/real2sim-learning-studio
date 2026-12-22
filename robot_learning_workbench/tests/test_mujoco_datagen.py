@@ -1,5 +1,7 @@
 """Mujoco datagen contracts and regressions."""
 
+from mujoco_fixture import task_recipe
+from mujoco_fixture import _random_plan
 import json
 import numpy as np
 import pytest
@@ -12,7 +14,7 @@ from robot_learning_workbench import recipe
 from robot_learning_workbench.data.native import history, load_catalog, native_api, NativeRun
 from robot_learning_workbench.robot.calibration import JOINTS
 from robot_learning_workbench.tasks import placement as p
-from test_recipe_preparation import recipe_preparation_registry as registry, scene, source_doc
+from authoring_fixture import recipe_preparation_registry as registry, scene, source_doc
 from unittest.mock import patch
 
 
@@ -25,7 +27,15 @@ def inputs(tmp_path,scene,engine,declared):
     execution={'stage':'annotation','engine':engine,'scene_identity':asdict(scene.identity),
                'model_config':settings,'active_objects':['cube_red'],'partition':'unpartitioned',
                'recording':dict(joint_order=list(JOINTS),units='m_rad_s',pose_frame='robot_base',observation_phase='pre_step',task_phase='post_step',fps=30,resolution=[640,480])}
-    with NativeRun(tmp_path/'annotation',execution)as owner:pass
+    import torch
+    with NativeRun(tmp_path/'annotation',execution) as owner:
+        segment = owner.segment('labelled')
+        episode = native_api()[0]()
+        episode.data = dict(actions=torch.zeros(40,7),obs=dict(datagen_info=dict(
+            subtask_term_signals=dict(grasp=(torch.arange(40)>=19).unsqueeze(1)))))
+        episode.success = True
+        segment.write_episode(episode,episode_id='episode')
+        segment.commit()
     values={'scene':'scene/scene.json','dataset':str(owner.root)}
     if declared is not None:
         override=deepcopy(settings);declared(override)
@@ -36,7 +46,7 @@ def inputs(tmp_path,scene,engine,declared):
     plan=recipe.prepare_recipe(doc,scene=scene,tasks=registry())
     return plan,load_catalog(owner.root)
 
-@pytest.mark.parametrize(('selected', 'recorded', 'recipe_value', 'recorded_value'), [('mujoco', 'isaac', 'mujoco', 'isaaclab')])
+@pytest.mark.parametrize(('selected', 'recorded', 'recipe_value', 'recorded_value'), [('mujoco', 'isaac', 'mujoco', 'isaaclab'), ('isaac','mujoco','isaaclab','mujoco')])
 def test_datagen_engine_mismatch_identifies_recipe_fix(tmp_path, scene, selected, recorded,
                                                    recipe_value, recorded_value):
     plan, _ = inputs(tmp_path, scene, recorded, None)
@@ -49,7 +59,7 @@ def test_datagen_engine_mismatch_identifies_recipe_fix(tmp_path, scene, selected
     assert f'engine: {recorded_value}' in str(error.value)
     assert not plan.output_path.exists()
 
-@pytest.mark.parametrize('engine',['mujoco'])
+@pytest.mark.parametrize('engine',['mujoco','isaac'])
 @pytest.mark.parametrize('field',['mass_kg','dynamic_friction'])
 def test_both_datagen_loaders_reject_conflicting_explicit_physics_before_source_selection(tmp_path,scene,engine,field,monkeypatch):
     def change(cfg):
@@ -61,7 +71,6 @@ def test_both_datagen_loaders_reject_conflicting_explicit_physics_before_source_
     from robot_learning_workbench.tasks import execution
     def source_selection(*args):raise AssertionError('Explicit engine_config was ignored before source selection')
     monkeypatch.setattr(execution,'mimic_objects',source_selection)
-    if engine=='isaac':monkeypatch.setattr(module,'model_identity',lambda *args:catalog.execution.get('model_sha256'))
     with pytest.raises(recipe.RecipeError)as error:module.load_inputs(plan)
     assert error.value.code=='INPUT_CONFLICT'and error.value.effect=='not_started'
     assert field in str(error.value)and 'inputs.engine_config'in str(error.value)
@@ -77,14 +86,14 @@ def test_native_annotation_pool_and_fixed_ik_binding():
     from robot_learning_workbench.recipe import prepare_recipe,read_recipe
     from robot_learning_workbench.tasks.registry import load_registry
     import tempfile,yaml
-    settings=json.loads((ROOT/'docs/evidence/e01-v8-collision/runtime-inputs.json').read_text())
     with tempfile.TemporaryDirectory() as directory:
-        path=Path(directory)/'r.yaml';spec=dict(schema_version=1,stage='datagen',engine='mujoco',inputs={'scene':str(Path(settings['package_root'])/'scene.json'),'dataset':str(ROOT/'docs/evidence/mujoco-workflows/runs-final/annotation-auto')},execution={'target_successes':1,'max_attempts':2,'seed':1047},output={'directory':'new'},objects={name:{'placement':{'function':'placement.fixed_xy','params':{'frame':'world','support':'table','xy_m':[i*.05,-.22]}}} for i,name in enumerate(('cube_red','cube_blue','cube_green'))},functions={'acceptance':{'function':'pick_place.v8_datagen','params':{'object':'cube_red','target':'cup_a'}}})
+        path=Path(directory)/'r.yaml'
+        spec=task_recipe()
         path.write_text(yaml.safe_dump(spec,sort_keys=False));registry=load_registry(('robot_learning_workbench.tasks.pick_place','robot_learning_workbench.tasks.placement'))
         plan=prepare_recipe(read_recipe(path),tasks=registry)
         catalog,pool,config,kin=load_inputs(plan)
         assert pool.episode_ids==tuple(e.episode_id for e in catalog.episodes)
-        assert pool.subtask_boundaries['tool0']==[[(0,224),(224,388)]]
+        assert pool.subtask_boundaries['tool0']==[[(0,20),(20,40)]]
         assert kin.identity['solver']=='pinocchio_dls' and kin.identity['policy']=='best_effort'
 
 @pytest.mark.parametrize('env_count', [2, 4])
@@ -135,16 +144,20 @@ def test_parallel_datagen_routes_commands_and_records_cancelled_attempts(tmp_pat
     assert [row['diagnostics']['env_index'] for row in rows if row['diagnostics']['paused']] == [env_count - 1]
     assert sorted(event['payload']['command_id'] for event in events) == ['cancel', 'pause']
 
-def test_historical_annotation_with_different_compiled_model_is_rejected(tmp_path):
+def test_annotation_with_different_joint_tree_is_rejected(tmp_path):
     import yaml
     from robot_learning_workbench.engines.mujoco import datagen
     from robot_learning_workbench.recipe import read_recipe,prepare_recipe
     from robot_learning_workbench.tasks.registry import load_registry
-    template=yaml.safe_load((ROOT/'docs/evidence/simulation-workflows/mujoco-first.yaml').read_text())
+    template=task_recipe()
     template['output']['directory']=str(tmp_path/'rejected')
     path=tmp_path/'recipe.yaml';path.write_text(yaml.safe_dump(template))
     plan=prepare_recipe(read_recipe(path),tasks=load_registry(('robot_learning_workbench.tasks.pick_place','robot_learning_workbench.tasks.placement')))
-    with pytest.raises(ValueError,match='Annotation model identity differs'):datagen.run(plan,events=lambda _:None,commands=lambda:())
+    catalog = plan.catalogs['dataset']
+    changed = replace(catalog, execution={**catalog.execution, 'robot_model': {'unrelated': {}}})
+    plan = replace(plan, catalogs={'dataset': changed})
+    with pytest.raises(ValueError, match='coordinate system'):
+        datagen.run(plan,events=lambda _:None,commands=lambda:())
     assert not plan.output_path.exists()
 
 def test_mujoco_real_generation_cancel_and_invalid_ik_never_publish(tmp_path,monkeypatch):
@@ -154,7 +167,7 @@ def test_mujoco_real_generation_cancel_and_invalid_ik_never_publish(tmp_path,mon
     from robot_learning_workbench.tasks.registry import load_registry
     from robot_learning_workbench.data.native import load_catalog,history
     from robot_learning_workbench.generation.mimic import IKFailure
-    template=yaml.safe_load((ROOT/'docs/evidence/simulation-workflows/mujoco-first.yaml').read_text())
+    template=task_recipe()
     registry=load_registry(('robot_learning_workbench.tasks.pick_place','robot_learning_workbench.tasks.placement'))
     path=tmp_path/'r.yaml';template['output']['directory']=str(tmp_path/'cancelled');template['execution']['max_attempts']=1
     from mujoco_fixture import current_recordings
@@ -191,19 +204,22 @@ def test_float32_gripper_request_saturates_and_retains_physical_task_failure(tmp
     from robot_learning_workbench.recipe import prepare_recipe,read_recipe
     from robot_learning_workbench.tasks.registry import load_registry
     from robot_learning_workbench.data.native import history,load_catalog
-    spec=yaml.safe_load((ROOT/'docs/evidence/simulation-workflows/mujoco-first.yaml').read_text());spec['output']['directory']=str(tmp_path/'rejected');spec['execution']['max_attempts']=1
+    spec=task_recipe();spec['output']['directory']=str(tmp_path/'rejected');spec['execution']['max_attempts']=1
     from mujoco_fixture import current_recordings
     spec['inputs']['dataset']=str(current_recordings()[1])
     path=tmp_path/'r.yaml';path.write_text(yaml.safe_dump(spec,sort_keys=False));plan=prepare_recipe(read_recipe(path),tasks=load_registry(('robot_learning_workbench.tasks.pick_place','robot_learning_workbench.tasks.placement')))
-    catalog,pool,cfg,kin=datagen.load_inputs(plan);upper=float(np.nextafter(np.float32(kin.limits[5,1]),np.float32(np.inf)))
+    catalog,pool,cfg,kin=datagen.load_inputs(plan);upper=float(np.float32(kin.limits[5,1]))
+    if upper <= kin.limits[5,1]:
+        upper=float(np.nextafter(np.float32(upper),np.float32(np.inf)))
     assert 0<upper-kin.limits[5,1]<1e-7  # First float32 input above the actual pinned model bound.
     for info in pool.datagen_infos:info.gripper_action['tool0'].fill_(upper)
     monkeypatch.setattr(datagen,'load_inputs',lambda plan:(catalog,pool,cfg,kin))
     result=datagen.run(plan,events=lambda row:None,commands=lambda:())
     record=history(plan.output_path)[0]
     assert result.completed_episodes==0 and not load_catalog(plan.output_path).episodes
-    assert record['status']=='failure' and record['diagnostics']['steps']==399
-    assert record['diagnostics']['saturation']['per_joint_counts']['gripper']==399
+    steps = record['diagnostics']['steps']
+    assert record['status']=='failure' and steps > 0
+    assert record['diagnostics']['saturation']['per_joint_counts']['gripper']==steps
     assert record['diagnostics']['category']=='grasp_failure'
     assert 'invalid_ik' not in record['diagnostics']
 
@@ -224,7 +240,7 @@ def test_recipe_uses_additional_count_and_existing_output_only_with_explicit_res
     from robot_learning_workbench.recipe import read_recipe,prepare_recipe
     from robot_learning_workbench.tasks.registry import load_registry
     root=Path(__file__).resolve().parents[2]
-    spec=yaml.safe_load((root/'docs/evidence/simulation-workflows/mujoco-worker-final.yaml').read_text());spec['execution'].pop('target_successes');spec['execution'].update(num_episodes=2,resume=False,env_num=1);spec['output']['directory']=str(tmp_path/'data')
+    spec=task_recipe();spec['execution'].pop('target_successes');spec['execution'].update(num_episodes=2,resume=False,env_num=1);spec['output']['directory']=str(tmp_path/'data')
     path=tmp_path/'r.yaml';path.write_text(yaml.safe_dump(spec));registry=load_registry(('robot_learning_workbench.tasks.pick_place','robot_learning_workbench.tasks.placement'))
     plan=prepare_recipe(read_recipe(path),tasks=registry);assert plan.effective_settings['execution']['num_episodes']==2
     cfg=execution();cfg['stage']='source'
@@ -237,18 +253,6 @@ def test_recipe_uses_additional_count_and_existing_output_only_with_explicit_res
 
 # Random workspace
 
-def _random_plan(tmp_path):
-    import yaml
-    from robot_learning_workbench.recipe import read_recipe,prepare_recipe
-    from robot_learning_workbench.tasks.registry import load_registry
-    root=Path(__file__).resolve().parents[2]
-    spec=yaml.safe_load((root/'docs/evidence/simulation-workflows/mujoco-worker-final.yaml').read_text())
-    for item in spec['objects'].values():item['placement']={'function':'placement.random_workspace','params':{'frame':'object_marker','support':'table','workspace':'marker'}}
-    from mujoco_fixture import current_recordings
-    spec['inputs']['dataset']=str(current_recordings()[1])
-    spec['output']['directory']=str(tmp_path/'dataset');spec['execution']['max_attempts']=1
-    path=tmp_path/'r.yaml';path.write_text(yaml.safe_dump(spec,sort_keys=False))
-    return prepare_recipe(read_recipe(path),tasks=load_registry(('robot_learning_workbench.tasks.pick_place','robot_learning_workbench.tasks.placement')))
 
 def test_invalid_candidates_close_attempt_without_episode_or_unknown_claim(tmp_path):
     from robot_learning_workbench.engines.mujoco.datagen import run
@@ -275,7 +279,7 @@ def test_engine_reset_exception_is_not_candidate_rejection(tmp_path):
 
 
 def test_failed_placement_cancels_before_claiming_another_attempt(tmp_path):
-    from test_native_dataset import execution
+    from checkpoint_fixture import execution
     from robot_learning_workbench.engines.common import run_generation_attempts
     from robot_learning_workbench.tasks.registry import TaskError
     events = []

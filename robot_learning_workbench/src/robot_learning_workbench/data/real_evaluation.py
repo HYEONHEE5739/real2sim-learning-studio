@@ -1,7 +1,6 @@
 """Reviewable Native recordings of real observations and policy outputs."""
 from contextlib import contextmanager
 from dataclasses import asdict
-from hashlib import sha256
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -51,12 +50,11 @@ def _manual_label(outcome, note, position, scene_identity):
     label = {'outcome': outcome, 'note': note}
     if position is not None:
         if not isinstance(position, dict) or set(position) != {
-            'object_id', 'frame', 'xy_m', 'scene_manifest_sha256', 'source'
+            'object_id', 'frame', 'xy_m', 'scene_identity', 'source'
         }:
-            raise ValueError('Initial position requires object, frame, XY, Scene SHA and source')
+            raise ValueError('Initial position requires object, frame, XY, Scene identity and source')
         xy = position['xy_m']
-        scene_sha = (scene_identity or {}).get('manifest_sha256')
-        if (not scene_sha or position['scene_manifest_sha256'] != scene_sha
+        if (not scene_identity or position['scene_identity'] != scene_identity
                 or position['source'] != 'operator_measured'
                 or any(not isinstance(position[key], str) or not position[key].strip() for key in ('object_id', 'frame'))
                 or not isinstance(xy, (tuple, list)) or len(xy) != 2
@@ -217,6 +215,10 @@ def validate_training_targets(encoded, real_to_sim):
     return corrected
 
 
+def rgb_sample(image):
+    return image[::60, ::80].tolist()
+
+
 class RealEvaluationRecording:
     def __init__(self, plan):
         self.plan = plan
@@ -239,7 +241,7 @@ class RealEvaluationRecording:
 
     def new_attempt(self):
         self.rgb_writers = {}
-        self.rgb_hashes = {}
+        self.rgb_samples = {}
         self.promotion_error = None
         self.rows = []
         self.writers = {}
@@ -282,17 +284,16 @@ class RealEvaluationRecording:
                 if name not in self.rgb_writers:
                     path = Path(self.temp.name) / ('policy-' + name + '.mp4')
                     self.rgb_writers[name] = AsyncVideoWriter(path, codec='libx264rgb', crf=0)
-                    self.rgb_hashes[name] = []
+                    self.rgb_samples[name] = []
                 if not self.rgb_writers[name].offer(image):
                     raise ValueError('Corrected RGB queue full')
-                self.rgb_hashes[name].append(sha256(image.tobytes()).hexdigest())
+                self.rgb_samples[name].append(rgb_sample(image))
         except Exception as error:
             self.promotion_error = str(error)
 
     def _promotion(self, segment, report, command_kinds):
         import numpy as np
         import shutil
-        from .native import file_sha256
 
         try:
             if self.promotion_error:
@@ -316,13 +317,11 @@ class RealEvaluationRecording:
                 shutil.copyfile(writer.video_path, path)
                 with path.open('rb') as stream:
                     os.fsync(stream.fileno())
-                media[name] = dict(file=path.name, sha256=file_sha256(path),
-                                   frame_sha256=self.rgb_hashes[name])
-            from .native import digest
-            signals = [[row[key] for key in ('policy_observation_model_rad', 'encoded_follower_target_rad',
-                                             'sent_target_sim_rad')] for row in selected]
+                checks = {i: self.rgb_samples[name][i] for i in (start, (start + stop) // 2, stop - 1)}
+                media[name] = dict(file=path.name, frames=writer.frames, samples=checks)
+            samples = {i: self.rows[i]['sent_target_sim_rad'] for i in (start, (start + stop) // 2, stop - 1)}
             return dict(media=media, control_contract=report['policy']['control_contract'],
-                        frame_range=[start, stop], signals_sha256=digest(np.asarray(signals, dtype=np.float64).tolist()))
+                        frame_range=[start, stop], delivered_targets=samples)
         except Exception as error:
             for view in ('side', 'wrist'):
                 (segment.folder / ('policy-' + view + '.mp4')).unlink(missing_ok=True)
@@ -374,7 +373,7 @@ class RealEvaluationRecording:
         policy_type = getattr(plan, 'input_documents', {}).get('policy_config', {}).get('type')
         execution = dict(stage='real_evaluation', engine='real', review_only=True, training_eligible=False, single_task=instruction,
                          scene_identity=plain(getattr(plan, 'scene_identity', None)),
-                         urdf_sha256=(policy.get('control_contract') or {}).get('robot_model_sha256'),
+                         robot_model=(policy.get('control_contract') or {}).get('robot_model'),
                          policy_checkpoint=checkpoint, policy_checkpoint_step=policy.get('step'),
                          policy_type=policy_type, mode=report.get('mode'),
                          **rollout_limits(plan.effective_settings['execution']),
@@ -395,7 +394,7 @@ class RealEvaluationRecording:
                            gripper_command=report.get('motion'),
                            device_identity=report.get('identity'), calibration=report.get('mapping'),
                            joint_correction=report.get('joint_correction'), camera_metadata=report.get('camera_metadata'),
-                           policy_camera_projection_sha256=report.get('policy_camera_projection_sha256'))
+                           policy_camera_projection=report.get('policy_camera_projection'))
         if failed:
             diagnostics.update(failure_reason=category, error=report.get('error'))
         if self.media_error:
@@ -458,24 +457,21 @@ class RealEvaluationRecording:
         return self.saved
 
 
-def save_real_evaluation(recording, report, filename, *, policy_record=None, manifest_writer=None):
+def save_real_evaluation(recording, report, filename, *, manifest_writer, policy_record=None):
     """Keep the existing hardware report available even if Native publication fails."""
-    output = recording.plan.output_path
-    try:
-        if recording.finalized:
-            return 0
-        recording.finalized = True
-        return recording.save(report)
-    except Exception as error:
-        report['native_recording_error'] = str(error)
-        if report.get('status') not in ('FAILED', 'REJECTED'):
-            raise
+    if recording.finalized:
         return 0
-    finally:
+    recording.finalized = True
+    output = recording.plan.output_path
+    primary = None
+    saved = 0
+    try:
         try:
-            if manifest_writer is None:
-                from ..learning.experiment import write_experiment_manifest as manifest_writer
-
+            saved = recording.save(report)
+        except Exception as error:
+            primary = error
+            report['native_recording_error'] = str(error)
+        try:
             recording.check_output()
             if recording.directory_identity is None:
                 output.mkdir(parents=True)
@@ -484,5 +480,15 @@ def save_real_evaluation(recording, report, filename, *, policy_record=None, man
             if 'inference_benchmark' in report:
                 atomic_json(output / 'inference_benchmark.json', report['inference_benchmark'])
             manifest_writer(recording.plan, policy_record=policy_record, correction=report.get('joint_correction'))
-        finally:
+        except Exception as error:
+            report['report_error'] = str(error)
+            primary = primary or error
+    finally:
+        try:
             recording.close()
+        except Exception as error:
+            report['close_error'] = str(error)
+            primary = primary or error
+    if primary and report.get('status') not in ('FAILED', 'REJECTED'):
+        raise primary
+    return saved

@@ -6,7 +6,7 @@ import pytest
 
 from real2sim_builder.exporters import mjcf, usd
 from real2sim_builder.validation import check
-from test_builder_export import legacy_scene, project_fixture
+from scene_fixture import table_scene, project_fixture
 
 
 def _export_pair(scene, root, folder):
@@ -18,7 +18,7 @@ def _export_pair(scene, root, folder):
 
 
 def test_structural_camera_parity_uses_exported_pixel_centers(tmp_path):
-    scene = legacy_scene()
+    scene = table_scene()
     scene['cameras'][0]['K']['value'][0][2] = 72.
     scene['cameras'][0]['K']['value'][1][2] = 54.
     xml, usda = _export_pair(scene, tmp_path, tmp_path)
@@ -39,7 +39,7 @@ def test_structural_parity_verifies_object_library_reference(tmp_path):
     from pxr import Usd
     from real2sim_builder.candidate import Candidate
     from real2sim_builder.object_assets import register_object_asset, instance_operation
-    from test_object_assets import asset_fixture
+    from scene_fixture import asset_fixture
 
     project = project_fixture(tmp_path)
     source = asset_fixture(tmp_path/'asset')
@@ -115,7 +115,7 @@ def test_diagnosis_flags_confirmed_joint_mismatch_from_paired_identity():
     from real2sim_builder.reconstruction import diagnose
     from real2sim_builder.validation import paired_identity
 
-    scene = legacy_scene()
+    scene = table_scene()
     observation = {'camera': 'side', 'q_measured': [0.] * 6,
                    'runtime_baseline': {'sim_q_measured_rad': [.1] + [0.] * 5}}
     identity = paired_identity(scene, observation)
@@ -134,7 +134,7 @@ def test_usd_compound_visual_preserves_local_color_texture_and_material(tmp_path
     from pxr import Usd, UsdShade
     from real2sim_builder.files import sha
 
-    scene = legacy_scene()
+    scene = table_scene()
     obj = scene['objects'][1]
     mesh = tmp_path/'block.obj'
     trimesh.creation.box(extents=[.04, .04, .04]).export(mesh)

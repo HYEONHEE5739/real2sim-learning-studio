@@ -7,22 +7,12 @@ import os
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from urllib.parse import quote
 from .files import (CHECKPOINT_SCHEMA, COMPARISON_SCHEMA, catalog_mapping, checkpoint_member,
-                    comparison_manifest, digest, evidence_member, evidence_path, path_has_symlink,
+                    comparison_manifest, evidence_member, evidence_path, path_has_symlink,
                     read, write, sha)
 from .candidate import exclusive
 from .fitting_scores import compare_fitting_scores, fitting_scores
 from .scene import identifier, local_path
 from scene_contract.naming import numbered_path
-
-
-def run_identity(candidate):
-    signature = candidate.project.signature(candidate.scene)
-    memo = candidate.root / 'reconstruction_memo.json'
-    guide = candidate.root / 'workspace/work/inputs/AGENTS.md'
-    return digest([signature['scene_memo_sha256'], signature['evidence_sha256'],
-                   candidate.info.get('source_revision'),
-                   sha(memo) if memo.is_file() else None,
-                   sha(guide) if guide.is_file() else None])
 
 
 def _reference(candidate, path):
@@ -128,12 +118,14 @@ def retain_fitting(candidate,best,report):
     metrics=read(candidate.root/'metrics.json');scores=fitting_scores(metrics)
     if not scores:return best
     signature=candidate.project.signature(candidate.scene)
-    if best and read(best/'manifest.json').get('authoring_run')!=run_identity(candidate):best=None
-    if metrics.get('input_signature')!=signature:raise ValueError('Stale fitting checkpoint metrics')
+    if metrics.get('input_signature') != signature:
+        raise ValueError('Stale fitting checkpoint metrics')
     if best:
-        previous=read(best/'manifest.json')
+        previous = read(best/'manifest.json')
+        if any(signature[key] != previous['signature'][key] for key in ('observations_sha256', 'scene_memo_sha256')):
+            best = None
+    if best:
         old = fitting_scores(read(checkpoint_member(candidate.root, previous, 'metrics.json')))
-        if any(signature[key]!=previous['signature'][key]for key in ('evidence_sha256','scene_memo_sha256')):return best
         def external_files(record):
             return {path:digest for path,digest in record['files'].items()
                 if not(candidate.project.root/path).is_relative_to(candidate.root)}
@@ -170,7 +162,7 @@ def retain_fitting(candidate,best,report):
     final = evidence_path(root, 'fitting/final')
     source = selected_comparison(root, final)
     images = comparison_manifest(root, source)
-    manifest = {'scores': scores, 'signature': signature, 'files': {}, 'authoring_run': run_identity(candidate)}
+    manifest = {'scores': scores, 'signature': signature, 'files': {}}
     manifest.update(schema=CHECKPOINT_SCHEMA, report=report)
     if images is not None:
         manifest['comparison'] = _reference(root, source / 'manifest.json')
@@ -235,13 +227,9 @@ def record(candidate,stage,status,*,images=(),files=(),summary='',details=None):
         candidate.require_open();root=candidate.root/'evidence'
         index=read(root/'index.json')if(root/'index.json').is_file()else{'schema':'real2sim.visual-evidence/1','candidate':candidate.name,'stages':[]}
         row = dict(id=stage, status=status, summary=str(summary), details=copy.deepcopy(details or {}),
-                   images=[], files=[], physical_verified=False, run_identity=run_identity(candidate))
-        guide = candidate.root / 'workspace/work/inputs/AGENTS.md'
-        if guide.is_file():
-            row['guidance'] = {'path': guide.relative_to(candidate.root).as_posix(), 'sha256': sha(guide)}
+                   images=[], files=[], physical_verified=False)
         runtimes = sorted((candidate.root / 'workspace/attempts').glob('attempt_*/runtime.json'))
         row['runtime'] = read(runtimes[-1]) if runtimes else None
-        row['input_signature']=candidate.project.signature(candidate.scene)
         for kind, path, digest in prepared:
             asset = _asset(candidate.root, path, digest)
             row[kind].append({'path': Path(asset['path']).relative_to('evidence').as_posix(), 'sha256': digest,

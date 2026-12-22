@@ -16,7 +16,7 @@ PYTHONPATH="$PWD/robot_learning_workbench/src:$PWD/scene_contract/src:$PWD/real2
   --output "$BRIDGE_OUT/episode" --limit 60
 ```
 
-보존된 Native 기록 중 6축 model rad와 두 카메라가 있는 에피소드를 지원합니다. Scene ID·Revision·Manifest와 실행 URDF SHA를 대조합니다. ROS 2에 저장하는 RGB는 녹화된 MP4를 RGB8로 디코딩한 결과입니다. 640×480의 경우 카메라 두 대가 합쳐 프레임당 약 1.84 MB를 사용하며, 중간 파일과 bag이 각각 이 용량을 사용합니다.
+보존된 Native 기록 중 6축 model rad와 두 카메라가 있는 에피소드를 지원합니다. Scene ID·Revision과 실행 URDF의 관절 구성를 대조합니다. ROS 2에 저장하는 RGB는 녹화된 MP4를 RGB8로 디코딩한 결과입니다. 640×480의 경우 카메라 두 대가 합쳐 프레임당 약 1.84 MB를 사용하며, 중간 파일과 bag이 각각 이 용량을 사용합니다.
 
 ## 2. Bag 기록과 검사
 
@@ -72,7 +72,7 @@ wait "$probe"
 
 픽셀과 CameraInfo가 같은 격자를 사용합니다. Sim 영상에는 패키지의 실행용 무왜곡 `K`와 `D=0`을, Real Evaluation 원본 RGB에는 패키지의 원래 센서 `K`와 왜곡을 넣습니다. 예제의 P2 Side 원본은 `fx=fy=678.4584`, `k1=0.2003273`이며, 해당 Revision의 Sim 격자에서는 `fx=fy=720.2343`입니다.
 
-Sim은 기록된 모델 관절값을 쓰고, Real Evaluation은 저장된 정책 관측 관절값이 있으면 이를 `/joint_states`와 `/tf`에 함께 사용합니다. 해당 Real 실측값은 `q_measured_rad`에 따로 보존됩니다. 과거 Real 기록에 정책 관측과 보정 적용 증거가 모두 없으면 `joint_space: real_model_rad`로 내보냅니다. 좌표 출처와 기록된 보정 SHA는 `bridge_index.json`에서 확인할 수 있습니다.
+Sim은 기록된 모델 관절값을 쓰고, Real Evaluation은 보정 적용 기록이 있으면 저장된 정책 관측 관절값을 이를 `/joint_states`와 `/tf`에 함께 사용합니다. 해당 Real 실측값은 `q_measured_rad`에 따로 보존됩니다. 과거 Real 기록에 정책 관측과 보정 적용 증거가 모두 없으면 `joint_space: real_model_rad`로 내보냅니다. 좌표 출처와 실제 적용한 관절 보정 정보는 `bridge_index.json`에서 확인할 수 있습니다.
 
 bag 기록 순서는 관절 행의 기록 시간입니다. 메시지 스탬프는 공통 에피소드 시간축으로 옮긴 관절·카메라 시각이며, 실물 시각은 호스트 수신 기반입니다. UTC나 센서 노출 시각으로 변환하지 않습니다. `ros2 bag play --clock`이 재생 중 `/clock`을 발행합니다. 동적 TF는 관절 시각에 있으므로 카메라가 앞서거나 뒤따른 경우 TF 소비자에게 인접 관절 샘플이 필요할 수 있습니다.
 

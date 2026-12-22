@@ -1,14 +1,12 @@
 """Scene catalog contracts and regressions."""
 
 import copy
-import hashlib
 import json
 import pytest
 
 from pathlib import Path
 from real2sim_builder.files import read, sha, write
 from real2sim_builder.project import Project
-from restore_scene_fixtures import restore
 from robot_learning_workbench.tasks.registry import load_registry, validate_params
 from robot_learning_workbench.ui.session_operations import real_sim_setup
 from test_pick_place import final_sample, task_scene
@@ -20,25 +18,8 @@ from test_task_registry import scene
 def manifest(root, rows):
     root.mkdir(parents=True)
     (root/'manifest.json').write_text(json.dumps({'files':[
-        {'path':name,'size_bytes':len(data),'sha256':hashlib.sha256(data).hexdigest()}
+        {'path':name}
         for name,data in rows.items()]}))
-
-def test_restore_only_missing_exact_bytes_and_preserves_existing_files(tmp_path):
-    source=tmp_path/'source';source.mkdir();(source/'missing.usda').write_bytes(b'original USD bytes')
-    target=tmp_path/'fixture';manifest(target,{'missing.usda':b'original USD bytes','existing.txt':b'original'})
-    (target/'existing.txt').write_bytes(b'intentionally tampered')
-    before=(target/'manifest.json').read_bytes()
-    assert restore(source,[target])==[str(target/'missing.usda')]
-    assert (target/'missing.usda').read_bytes()==b'original USD bytes'
-    assert (target/'existing.txt').read_bytes()==b'intentionally tampered'
-    assert (target/'manifest.json').read_bytes()==before
-
-def test_wrong_original_hash_cannot_partially_restore_a_fixture(tmp_path):
-    source=tmp_path/'source';source.mkdir();(source/'good').write_bytes(b'good');(source/'bad').write_bytes(b'changed')
-    target=tmp_path/'fixture';manifest(target,{'good':b'good','bad':b'original'})
-    with pytest.raises(ValueError,match='Matching original bytes'):restore(source,[target])
-    assert sorted(p.name for p in target.iterdir())==['manifest.json']
-
 
 # Real sim setup
 
@@ -52,8 +33,7 @@ def test_deleted_revision_does_not_lock_scene_selection(tmp_path):
         data = json.dumps(dict(scene_id='example', revision=revision, engines={})).encode()
         manifest(root, {'scene.json': data})
         (root / 'scene.json').write_bytes(data)
-        records.append(dict(scene_id='example', revision=revision, path='exports/' + revision,
-                            manifest_sha256=sha(root / 'manifest.json')))
+        records.append(dict(scene_id='example', revision=revision, path='exports/' + revision))
     index = project.root / 'project.yaml'
     write(index, {**project.info, 'execution_packages': records})
     before = index.read_bytes()
@@ -71,14 +51,14 @@ def test_deleted_revision_does_not_lock_scene_selection(tmp_path):
 def test_real_sim_setup_checks_registered_revision_before_selecting_scene(tmp_path, monkeypatch):
     from real2sim_builder.export import export_revision
     from robot_learning_workbench.robot import registration
-    from test_mujoco_model import export_registration_export_project
+    from authoring_fixture import export_project
 
-    workspace, p = export_registration_export_project(tmp_path)
+    workspace, p = export_project(tmp_path)
     folder = p.root / 'exports' / 'review'
     export_revision(p, destination=folder, revision='review', allow_unvalidated=True)
     info = read(p.root/'project.yaml')
     record, = info['execution_packages']
-    assert record['manifest_sha256'] == sha(folder / 'manifest.json')
+    assert record['revision'] == 'review'
     info['execution_packages'] = [{**record, 'revision': 'wrong'}]
     write(p.root/'project.yaml',info)
     monkeypatch.setattr(registration, 'bound_configuration', lambda *_: pytest.fail('device lookup before manifest'))
@@ -344,7 +324,7 @@ def test_task_proposal_reuses_registered_functions_and_physical_acceptance(task_
     original=copy.deepcopy(intent())
     for stage in ('annotation','datagen','simulation_evaluation'):
         result=task_recipe(task_scene,original,registry,stage,engine)
-        assert result['status']=='CONFIGURED' and result['source_sha256']==dict(registry.source_sha256)
+        assert result['status']=='CONFIGURED'
         role='success' if stage=='simulation_evaluation' else 'acceptance'
         binding=result['functions'][role]; spec=registry.functions[binding['function']]
         params=validate_params(registry,binding['function'],binding['params'],kind=spec.kind,stage=stage,engine=engine,scene=task_scene)
@@ -369,22 +349,24 @@ def test_scene_only_and_invalid_task_reference(task_scene):
     with pytest.raises(ValueError,match='unknown Object'):
         task_recipe(task_scene,intent()|dict(target_id='missing'),registry,'annotation','mujoco')
 
-def test_exported_task_reads_owned_config_and_rejects_changed_bytes(task_scene):
-    import hashlib,json,yaml
+def test_exported_task_uses_current_config_and_rejects_unknown_objects(task_scene):
+    import json,yaml
     from scene_contract.package import load_scene
     from robot_learning_workbench.tasks.scene import exported_task
     root=task_scene.root
     config=root/'task.yaml';config.write_text(yaml.safe_dump({'task':intent()}))
     authored=root/'authored_scene.json'
-    authored.write_text(json.dumps({'reconstruction_configuration':{'path':'task.yaml','sha256':hashlib.sha256(config.read_bytes()).hexdigest()}}))
+    authored.write_text(json.dumps({'reconstruction_configuration':{'path':'task.yaml'}}))
     manifest=json.loads((root/'manifest.json').read_text())
     for path in (config,authored):
-        manifest['files'].append(dict(path=path.name,size_bytes=path.stat().st_size,sha256=hashlib.sha256(path.read_bytes()).hexdigest()))
+        manifest['files'].append(dict(path=path.name))
     (root/'manifest.json').write_text(json.dumps(manifest))
     package=load_scene(root/'scene.json')
     assert exported_task(package)==intent()
+    config.write_text(config.read_text()+'\n')
+    assert exported_task(package)==intent()
     config.write_text(yaml.safe_dump({'task':intent()|dict(target_id='other')}))
-    with pytest.raises(ValueError,match='changed'):exported_task(package)
+    with pytest.raises(ValueError,match='unknown Object'):exported_task(package)
 
 
 def test_deleted_projects_are_omitted_from_explicit_and_workspace_scene_catalogs(tmp_path):

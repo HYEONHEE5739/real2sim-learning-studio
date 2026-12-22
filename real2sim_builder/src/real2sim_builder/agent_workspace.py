@@ -490,9 +490,11 @@ class _WorkspaceRun:
         if _workspace_files(work / 'inputs') != previous['inputs']:
             raise ValueError('Immutable experiment inputs changed')
         seed = read(work / 'inputs/scene.json')
-        if project.signature(seed) != previous['seed_signature']:
+        initial = project.signature(seed)
+        if initial != previous['seed_signature']:
             raise ValueError('Original Scene, RGB or Memo changed; use a new Candidate')
-        current = project.signature(owner.scene)
+        selected = owner.scene
+        current = initial if selected == seed else project.signature(selected)
         checkpoint = read(draft_receipt) if draft_receipt.is_file() else None
         if checkpoint:
             report['saved_draft'] = checkpoint['scene']
@@ -510,9 +512,10 @@ class _WorkspaceRun:
             return None
         if receipt_transition(current, checkpoint, None, previous['seed_signature']) == 'replay':
             staged = local_path(project.root, checkpoint['scene'])
-            if sha(staged) != checkpoint['scene_sha256'] or project.signature(read(staged)) != checkpoint['signature']:
+            draft = read(staged)
+            if sha(staged) != checkpoint['scene_sha256'] or project.signature(draft) != checkpoint['signature']:
                 raise ValueError('Draft checkpoint changed')
-            owner.save(read(staged))
+            owner.save(draft)
             current = checkpoint['signature']
         saved_locks = owner.scene.get('reconstruction_state', {}).get('alignment_locks')
         if previous['context'].get('device_alignment_workflow') and saved_locks:
@@ -565,6 +568,10 @@ class _WorkspaceRun:
         baseline_results = None
         baseline_comparison = None
         session_error = None
+        # One selected Candidate and one set of render options per workspace run.
+        context = previous['context']
+        options = {**context['render_options'], 'silhouette_diagnostics': True, 'native_timeout_s': None,
+                   'partial_views': True, 'partial_scene': True}
         comparison_cache = {}
         while True:
             if not previous.get('submission'):
@@ -605,7 +612,6 @@ class _WorkspaceRun:
                 write(state_path, previous)
                 return
             reviewed.add(proposal_key)
-            context = previous['context']
             project.update(status='RUNNING', stage='WORKSPACE_VALIDATION', candidate=candidate,
                            task='Verify Scene, Asset Versions and original Native observations')
             validation_folder = numbered_path(session / 'validations', 'review')
@@ -725,17 +731,17 @@ class _WorkspaceRun:
                 incomplete |= any({row['id'] for row in draft[section]} != {
                     row['id'] for row in bundle['scene'][section] if isinstance(row, dict) and 'id' in row}
                     for section in ('objects', 'cameras'))
-                options = {**context['render_options'], 'silhouette_diagnostics': True, 'native_timeout_s': None,
-                           'partial_views': True, 'partial_scene': True}
                 comparison = validation_folder / 'comparison'
-                render_key = digest([project.signature(draft), options])
-                if render_key in comparison_cache:
-                    comparison, cached = comparison_cache[render_key]
+                signature = project.signature(draft) if comparison_cache else None
+                previous_render = comparison_cache.get(signature['target_sha256']) if signature else None
+                if previous_render and previous_render[1]['input_signature'] == signature:
+                    comparison, cached = previous_render
                     metrics = copy.deepcopy(cached)
                     render_reused = True
                 else:
                     metrics = alignment_metrics(project, draft, comparison, options)
                     publish_comparison(owner, comparison)
+                    render_key = metrics['input_signature']['target_sha256']
                     comparison_cache[render_key] = (comparison, copy.deepcopy(metrics))
                     render_reused = False
                 metrics['validation_guards_selection'] = bool(context['comparison_ids'])
@@ -768,10 +774,10 @@ class _WorkspaceRun:
                     prior_scores = fitting_scores(baseline_results)
                 selection = {}
                 if prior_scores:
-                    from .observations import landmark_geometry_digest
-                    current_geometry = {obj['id']:landmark_geometry_digest(obj) for obj in draft['objects']}
+                    from .observations import landmark_geometry
+                    current_geometry = {obj['id']:landmark_geometry(obj) for obj in draft['objects']}
                     changed_geometry = {obj['id'] for obj in before_scene['objects']
-                                        if current_geometry.get(obj['id']) != landmark_geometry_digest(obj)}
+                                        if current_geometry.get(obj['id']) != landmark_geometry(obj)}
                     selection = compare_fitting_scores(scores, prior_scores, changed_object_geometry=changed_geometry)
                     report['selection'] = selection
                     report['needs'].extend(selection['warnings'])
@@ -816,12 +822,12 @@ class _WorkspaceRun:
                     report['trial_comparison'] = comparison.relative_to(owner.root).as_posix()
                     draft, retained_needs = bind_observations(project, before_scene, context)
                     signature = project.signature(draft)
-                    retained_key = digest([signature, options])
+                    retained = comparison_cache.get(signature['target_sha256'])
                     reused = True
                     if baseline_results is not None and baseline_results.get('input_signature') == signature:
                         metrics, comparison = baseline_results, baseline_comparison
-                    elif retained_key in comparison_cache:
-                        comparison, cached = comparison_cache[retained_key]
+                    elif retained and retained[1]['input_signature'] == signature:
+                        comparison, cached = retained
                         metrics = copy.deepcopy(cached)
                     else:
                         reused = False

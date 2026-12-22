@@ -75,7 +75,7 @@ def render(alpha):
  calls.clear();v.request_render();end=time.monotonic()+5
  while v.running:
   app.processEvents();time.sleep(.005);assert time.monotonic()<end,v.gl_error
- image=v.image.convertToFormat(v.image.Format.Format_RGBA8888);ptr=image.bits();ptr.setsize(image.sizeInBytes())
+ image=v.grabFramebuffer().convertToFormat(v.image.Format.Format_RGBA8888);ptr=image.bits();ptr.setsize(image.sizeInBytes())
  rgb=np.frombuffer(ptr,np.uint8).reshape(image.height(),image.bytesPerLine()//4,4)[:,:image.width(),:3]
  orange=(rgb[:,:,0]>200)&(rgb[:,:,1]>80)&(rgb[:,:,1]<180)&(rgb[:,:,2]<80)
  return orange

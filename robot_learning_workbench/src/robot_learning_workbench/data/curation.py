@@ -5,8 +5,8 @@ from pathlib import Path
 import os
 import uuid
 from .episode_arrays import episode_chunks as _chunks, field_semantics as _field_semantics
-from .io_primitives import DataError, atomic_json, digest, read_json
-from .lineage import episode_lineage, episode_origin, require_disjoint_lineage
+from .io_primitives import DataError, atomic_json, read_json
+from .lineage import episode_lineage, episode_origin, require_disjoint_lineage, source_reference
 from .native import Catalog, DatasetIdentity, load_catalog, episode_group
 from .publication import publication_pending
 from .video_io import video_frames as _video_frames
@@ -35,12 +35,16 @@ def discover_datasets(workspace):
             try:
                 row['modified_ns']=(info if info.is_file()else record).stat().st_mtime_ns
                 if info.is_file()and publication_pending(root):continue
-                catalog=load_catalog(root);stage=catalog.execution.get('stage')
-                if catalog.kind == 'native' and stage in EVALUATION_STAGES and read_json(record).get('closed'):
-                    from .native import history
-                    history(root, require_final=True)
-                row.update(identity=asdict(catalog.identity),kind=catalog.kind,category='lerobot'if catalog.kind=='lerobot'else stage or category,
-                           episodes=len(catalog.episodes),frames=sum((e.num_frames if e.stop is None else e.stop)-e.start for e in catalog.episodes),readable=True)
+                if info.is_file():
+                    data = read_json(info)
+                    row.update(kind='lerobot', category='lerobot', episodes=int(data['total_episodes']),
+                               frames=int(data['total_frames']), readable=True)
+                else:
+                    data = read_json(record)
+                    counts = data['summary']
+                    row.update(identity={'dataset_id': data['dataset_id']}, kind='native',
+                               category=data['execution']['stage'], episodes=int(counts['episodes']),
+                               frames=int(counts['frames']), readable=True)
             except FileNotFoundError:
                 continue
             except Exception as error:
@@ -106,13 +110,32 @@ def _curation_document(path,source,*,exclude=(),order=None,frame_ranges=None,spl
                 **split_provenance, 'selection_identity': asdict(original.identity),
                 'allocation_input_identity': asdict(source.identity),
             }
+    document['coordinates'] = _coordinates(source)
+    if source.kind == 'native' or flatten and original.kind == 'native':
+        document['segments'] = sorted({by_id[item].file.parent.name for item in ids})
     return document
+
+
+def _coordinates(catalog):
+    return {key: catalog.execution[key] for key in ('robot_model', 'recording', 'execution_basis')
+            if key in catalog.execution} or (catalog.metadata or {}).get('control_contract')
 
 
 def _publish_curation(path, document):
     path.parent.mkdir(parents=True, exist_ok=True)
-    atomic_json(path, document, exclusive=True)
-    return load_curation(path)
+    from ..results import _move
+    staged = path.with_name(f'.{uuid.uuid4().hex}.staging')
+    atomic_json(staged, document, exclusive=True)
+    owned = staged.stat()
+    try:
+        catalog = load_curation(staged)
+        if not os.path.samestat(staged.lstat(), owned):
+            raise DataError('CURATION_INVALID', str(path), '선택본 임시 파일이 바뀌었습니다.')
+        _move(staged, path)
+        return replace(catalog, root=path)
+    finally:
+        if staged.exists() and os.path.samestat(staged.lstat(), owned):
+            staged.unlink()
 
 
 def load_curation(path,*,expected=None,relocations=None,_seen=None):
@@ -121,7 +144,7 @@ def load_curation(path,*,expected=None,relocations=None,_seen=None):
     seen.add(path);document=read_json(path)
     if not isinstance(document,dict) or document.get('kind')!='curated_native' or document.get('schema_version')!=1:raise DataError('SCHEMA_UNSUPPORTED',str(path),'curated Native Metadata required')
     if (not isinstance(document.get('source'),dict) or not isinstance(document['source'].get('path'),str)
-        or not isinstance(document['source'].get('identity'),dict) or set(document['source']['identity'])!={'dataset_id','metadata_sha256'}
+        or not isinstance(document['source'].get('identity'),dict) or set(document['source']['identity'])!={'dataset_id'}
         or not isinstance(document.get('view_id'),str) or not document['view_id']
         or not isinstance(document.get('selections'),list) or not document['selections']
         or not isinstance(document.get('splits'),dict)):
@@ -136,7 +159,13 @@ def load_curation(path,*,expected=None,relocations=None,_seen=None):
     if not source.exists():
         raise DataError('CURATION_SOURCE_MISSING', 'source', f'원본 누락 · {source}')
     try:
-        parent=load_curation(source,expected=identity,relocations=resolved,_seen=seen) if source.is_file() else load_catalog(source,expected=identity)
+        if source.is_file():
+            parent = load_curation(source, expected=identity, relocations=resolved, _seen=seen)
+        else:
+            ids = {row.get('episode_id') for row in document['selections'] if isinstance(row, dict)}
+            parent = load_catalog(source, expected=identity, segments=document.get('segments'), episode_ids=ids)
+        if document.get('coordinates') != _coordinates(parent):
+            raise DataError('CURATION_SOURCE_INVALID', str(source), '원본 좌표 계약이 변경되었습니다.')
     except (OSError, ValueError) as exc:
         if getattr(exc, 'code', None) == 'CURATION_SOURCE_MISSING':
             raise
@@ -157,7 +186,7 @@ def load_curation(path,*,expected=None,relocations=None,_seen=None):
     if len(set(assigned))!=len(assigned) or not set(assigned)<=selected:raise DataError('CURATION_INVALID','splits','overlap/unknown saved membership')
     _split_origins(episodes,document['splits'])
     _check_lineage_assignments(parent, document['splits'], selected)
-    current=DatasetIdentity(document['view_id'],digest(document))
+    current=DatasetIdentity(document['view_id'])
     if expected is not None and current!=expected:raise DataError('INPUT_CHANGED',str(path),'Curation revision changed')
     provenance=document.get('split_provenance')
     if provenance is not None:_check_split_provenance(provenance)
@@ -165,10 +194,10 @@ def load_curation(path,*,expected=None,relocations=None,_seen=None):
     metadata = {'parent_identity': document['source']['identity'], 'source_kind': parent.kind,
                 'split_provenance': provenance, 'resolved_relocations': {**inherited, **resolved}}
     # Preserve explicit feedback and the evidence on older Real Eval promotions.
-    for key in ('mix', 'source_identity', 'semantics'):
+    for key in ('mix', 'source_identity', 'semantics', 'control_contract'):
         if key in (parent.metadata or {}):
             metadata[key] = parent.metadata[key]
-    return Catalog(path, current, tuple(episodes), parent.execution, 'curated', document['splits'], metadata)
+    return Catalog(path, current, tuple(episodes), parent.execution, 'curated', document['splits'], metadata, parent)
 
 
 def select_split(catalog,split=None):
@@ -198,17 +227,14 @@ def export_native(source,output,*,split=None,segment_episodes=10):
             handler=open_native(ep)
             try:data=handler.load_episode(ep.key,'cpu')
             finally:handler.close()
-            segment.write_episode(data,episode_id=ep.episode_id,metadata=ep.metadata,media=ep.media,independent_media=True)
+            segment.write_episode(data, episode_id=ep.episode_id, media=ep.media, independent_media=True,
+                                  metadata=dict(ep.metadata, source_lineage=source_reference(source, ep)))
             if (index+1)%segment_episodes==0 or index==len(episodes)-1:segment.commit()
     return load_catalog(output)
 
 
 def _catalog(source):
-    if not isinstance(source, Catalog):
-        return load_catalog(source)
-    catalog=source
-    if catalog.kind=='curated':return load_curation(catalog.root,expected=catalog.identity,relocations=(catalog.metadata or {}).get('resolved_relocations'))
-    return load_catalog(catalog.root,expected=catalog.identity)
+    return source if isinstance(source, Catalog) else load_catalog(source)
 
 
 def _check_split_provenance(value):
@@ -216,10 +242,7 @@ def _check_split_provenance(value):
 
 
 def _parent(catalog):
-    document=read_json(catalog.root);paths=(catalog.metadata or {}).get('resolved_relocations',{})
-    path=(catalog.root.parent/document['source']['path']).resolve();path=Path(paths.get(str(path),str(path)))
-    identity=DatasetIdentity(**document['source']['identity'])
-    return load_curation(path,expected=identity,relocations=paths) if path.is_file() else load_catalog(path,expected=identity)
+    return catalog.parent
 
 
 def _scope(catalog,split,episodes):
@@ -303,7 +326,7 @@ def evaluation_summary(execution, attempts, *, labels=None):
         'success_rate': counts['success'] / denominator if denominator else None,
         'unrecorded_attempts': sum(row.get('episode_id') is None for row in attempts),
         'engine': execution.get('engine'),
-        'scene_manifest_sha256': (execution.get('scene_identity') or {}).get('manifest_sha256'),
+        'scene_identity': execution.get('scene_identity'),
         'policy_checkpoint': next((d['policy_checkpoint'] for d in details if d.get('policy_checkpoint')), execution.get('policy_checkpoint')),
         'policy_checkpoint_step': execution.get('policy_checkpoint_step'),
         'policy_type': next((d['policy_type'] for d in details if d.get('policy_type')), execution.get('policy_type')),
@@ -339,7 +362,6 @@ def expert_intervals(episode, attempt, expert_round):
     """Return disjoint, applied operator ranges on the original pre-step clock."""
     import numpy as np
     from scene_contract.joint_targets import checked_target
-    from .recording import ExpertControlDigest
     from .validation import _intervals
 
     report = attempt.get('diagnostics', {})
@@ -376,21 +398,15 @@ def expert_intervals(episode, attempt, expert_round):
             if not np.array_equal(read(field), indices / 30):
                 invalid(field)
         read('obs/policy/joint_pos', 6)
-        read('expert/policy_target_rad', 6)
+        original = read('expert/policy_target_rad', 6)
         requested = read('expert/requested_rad', 6)
         commands = read('commands/requested_joint_rad', 6)
         targets = read('joint_targets', 6)
         applied = read('commands/applied_joint_rad', 6)
         mask = read('commands/saturation_mask', 6)
         delta = read('commands/saturation_delta_rad', 6)
-        proof = report.get('expert_controls')
-        if proof is None:
-            raise DataError('EXPERT_UNVERIFIED', 'expert_controls',
-                            f'{episode.episode_id} · 수집 당시 교정 지문이 없어 열람만 가능합니다.')
-        evidence = ExpertControlDigest(episode.episode_id, expert_round)
-        for tick, actor in enumerate(active):
-            evidence.update(tick, actor, requested[tick], targets[tick])
-        if evidence.record() != proof or episode.metadata.get('expert_controls') != proof:
+        if (not np.array_equal(targets, applied) or not np.array_equal(requested, commands)
+                or not np.array_equal(requested[active == 0], original[active == 0])):
             invalid('expert_controls')
         clips = []
         for start, stop in _intervals(active.astype(bool)):
@@ -431,11 +447,10 @@ def _split_origins(episodes,splits):
     for ep in episodes:
         role=next((name for name,ids in splits.items() if (ep.selection_id or ep.episode_id) in ids),None)
         if role is None:continue
-        origin=episode_origin(ep,cache)
-        for key in (origin['uid'],origin.get('native_alias')):
-            if key is None:continue
-            if key in owners and owners[key]!=role:raise DataError('CURATION_INVALID','splits','Known original Episode overlaps train/val/test roles')
-            owners[key]=role
+        key = episode_origin(ep, cache)['uid']
+        if key in owners and owners[key] != role:
+            raise DataError('CURATION_INVALID','splits','Known original Episode overlaps train/val/test roles')
+        owners[key] = role
 
 
 def _source_ancestry(catalog, episodes):

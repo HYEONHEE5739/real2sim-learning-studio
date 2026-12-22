@@ -7,7 +7,7 @@ import pytest
 
 
 def test_workspace_result_scan_never_hashes_inputs_or_preview(tmp_path, monkeypatch):
-    from real2sim_builder import agent_workspace as workspace
+    from real2sim_builder import workspace_inputs as workspace
 
     for folder in ('inputs', 'preview', 'experiments'):
         (tmp_path/folder).mkdir()
@@ -155,13 +155,14 @@ def test_collision_cache_rechecks_changed_contents_even_with_same_mtime(tmp_path
     monkeypatch.setattr(geometry, 'mesh_data', mesh_data)
     mesh = {'asset':'points'}
     assets = {'points':{'path':path.name}}
-    scene._validate_mesh(mesh, assets, tmp_path, collision=True)
-    scene._validate_mesh(mesh, assets, tmp_path, collision=True)
+    validated = set()
+    for _ in range(2):
+        scene._validate_mesh(mesh, assets, tmp_path, collision=True, validated=validated)
     original = path.stat()
     path.write_text('B')
     os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
     with pytest.raises(ValueError, match='Concave collision mesh'):
-        scene._validate_mesh(mesh, assets, tmp_path, collision=True)
+        scene._validate_mesh(mesh, assets, tmp_path, collision=True,validated=set())
     assert calls == ['A','B']
 
 
@@ -169,9 +170,9 @@ def test_mujoco_validation_reuses_pose_renderer_and_matches_fresh_renders(tmp_pa
     from copy import deepcopy
     from types import SimpleNamespace
     from real2sim_builder import capture, rendering
-    from test_builder_export import legacy_scene
+    from scene_fixture import table_scene
 
-    scene = legacy_scene()
+    scene = table_scene()
     camera = scene['cameras'][0]
     camera['camera_type'] = 'side'
     camera['distortion']['value'] = [.1,0.,0.,0.,0.]

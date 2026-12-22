@@ -8,6 +8,5 @@ execution:
   repo_type: dataset
   parent_commit: '0000000000000000000000000000000000000000'
   private: true
-  confirm_upload: false
 output:
   directory: /your/workspace/dataset/upload-receipt

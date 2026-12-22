@@ -5,7 +5,7 @@ https://github.com/huggingface/lerobot/blob/v0.4.1/src/lerobot/scripts/lerobot_t
 import math,os,sys,re,time,subprocess,signal
 from decimal import Decimal
 from pathlib import Path
-from ..data.native import DataError,atomic_json,load_catalog,DatasetIdentity,read_json,digest
+from ..data.native import DataError,atomic_json,load_catalog,read_json
 from ..data.lerobot import _pinned,control_contract
 from ..run import output_auxiliary_path
 from .experiment import training_lineage, write_experiment_manifest
@@ -191,12 +191,12 @@ def _training_checks(config, catalog, mode, record, *, processor_folder=None):
             if field in feature and feature[field] != meaning[field]:
                 mismatch(key+'.'+field, meaning[field], feature[field], '명령 전 상태와 같은 시점의 절대 위치 목표를 확인하세요.')
     if contract:
-        for key in (*joints, 'robot_model_sha256', 'pose_frame'):
+        for key in (*joints, 'robot_model', 'pose_frame'):
             if key in previous and previous[key] != contract[key]:
                 mismatch(key, previous[key], contract[key], '같은 로봇과 관절 의미의 데이터를 선택하세요.')
         revision = contract['scene_identity'].get('revision') or '미기록'
         report('학습 데이터 보정', '기록된 Sim 절대 rad · 추가 변환 없음',
-               f"Scene {revision} · 보정 SHA-256 {contract['calibration_sha256']} · 추가 변환 없음")
+               f"Scene {revision} · 기록된 제어 좌표 · 추가 변환 없음")
     report('관절 순서 · 단위', 'SO-101 · 절대 model rad',
            ', '.join(joints['joint_order']) + ' · rad' if contract else '제어 출처 미기록',
            '' if contract else '원본의 관절 순서와 절대 위치 단위를 확인하세요.')
@@ -274,36 +274,48 @@ def _training_checks(config, catalog, mode, record, *, processor_folder=None):
     return rows
 
 
-def training_command(plan, *, checks=None) -> tuple[list[str],dict]:
+def training_command(plan, *, checks=None, prepared=None) -> tuple[list[str],dict]:
     from ..recipe import _plain,policy_model_path
     config=_plain(plan.input_documents['training_config']);dataset=Path(plan.resolved_inputs['dataset']['path']);mode=plan.effective_settings['execution']['mode']
-    if isinstance(config.get('policy'), dict):
-        config['policy'].setdefault('push_to_hub', False)
-    validate_config(config,dataset=dataset,output=plan.output_path,mode=mode)
-    catalog = load_catalog(dataset)
+    config.update(output_dir=str(plan.output_path), resume=mode == 'resume')
+    if 'checkpoint_path' in config:
+        config['checkpoint_path'] = None
+    config.setdefault('dataset', {})['root'] = str(dataset)
+    policy = config.get('policy')
+    if not isinstance(policy, dict):
+        raise DataError('TRAIN_CONFIG_INVALID', 'policy', 'Policy configuration required')
+    policy.setdefault('push_to_hub', False)
+    if 'pretrained_path' in policy:
+        policy['pretrained_path'] = None
+    catalog = getattr(plan, 'catalogs', {}).get('dataset') or load_catalog(dataset)
     record = None
     folder = None
-    if mode=='finetune':
-        if 'policy' not in plan.resolved_inputs:raise DataError('TRAIN_CONFIG_INVALID','policy','Recipe must pin local fine-tune Policy')
-        folder=policy_model_path(plan.resolved_inputs['policy']['path'])
-        if folder!=Path(config['policy']['pretrained_path']).resolve():raise DataError('TRAIN_CONFIG_INVALID','policy','Recipe and official pretrained_path differ')
-        if folder.name=='pretrained_model' and (folder.parent/'workbench-checkpoint.json').is_file():
-            record=checkpoint_record(folder.parent)
+    if mode == 'finetune':
+        folder = policy_model_path(plan.resolved_inputs['policy']['path'])
+        policy['pretrained_path'] = str(folder)
+        if folder.name == 'pretrained_model' and (folder.parent/'workbench-checkpoint.json').is_file():
+            record = checkpoint_record(folder.parent)
+    validate_config(config,dataset=dataset,output=plan.output_path,mode=mode)
     path=Path(plan.resolved_inputs['training_config']['path'])
     module={'smolvla':'robot_learning_workbench.learning.smol_compat','simvla':'lerobot_policy_simvla.train'}.get(config['policy']['type'],'lerobot.scripts.lerobot_train')
     args=[sys.executable,'-B','-m',module,'--config_path='+str(path)]
     if mode=='resume':
         if 'checkpoint' not in plan.resolved_inputs:raise DataError('RESUME_INCOMPATIBLE','checkpoint','Explicit closed local checkpoint required')
-        root=Path(plan.resolved_inputs['checkpoint']['path']);record=checkpoint_record(root)
+        root=Path(plan.resolved_inputs['checkpoint']['path']);record=checkpoint_record(root, resume=checks is not None)
         folder = root/'pretrained_model'
+        config['policy']['pretrained_path'] = record['config']['policy'].get('pretrained_path')
         if record['dataset_identity']!=vars(catalog.identity):raise DataError('RESUME_INCOMPATIBLE','dataset','Dataset identity differs from checkpoint')
         if config['policy']['type']=='smolvla':
-            from .smol_compat import matches_identity
-            if not matches_identity(record.get('smol_compatibility')):raise DataError('RESUME_INCOMPATIBLE','smol_compatibility','Pinned loss patch identity differs or missing')
+            from .smol_compat import PATCH_ID
+            if record.get('loss_patch') != PATCH_ID:raise DataError('RESUME_INCOMPATIBLE','loss_patch','SmolVLA loss implementation differs or missing')
         if not _resume_config_matches(record['config'],config,resolved=record.get('resolved_config'),checkpoint=root):raise DataError('RESUME_INCOMPATIBLE','config','Only cumulative steps/new output/resume and official defaults may change')
         if config['steps']<=record['step']:raise DataError('RESUME_INCOMPATIBLE','steps',f"New cumulative step target required · 현재 {record['step']}, 목표 {config['steps']}. 추가할 스텝을 현재 값에 더해 입력하세요.")
         args[-1]='--config_path='+str(root/'pretrained_model/train_config.json')
         args+=['--resume=true','--output_dir='+str(plan.output_path),'--steps='+str(config['steps'])]
+    if prepared is not None:
+        prepared.update(catalog=catalog, record=record)
+        if mode == 'resume':
+            prepared['weights'] = (folder/'model.safetensors').stat()
     rows = _training_checks(config, catalog, mode, record, processor_folder=folder)
     if checks is not None:
         checks.extend(rows)
@@ -334,29 +346,45 @@ def training_preflight(plan):
     return dict(status='warning' if any(row['status']=='warning' for row in checks) else 'pass', checks=checks)
 
 
-def freeze_inputs(plan,args: list[str],config: dict) -> list[str]:
-    """Exact owned official config; Resume uses a standard linked checkpoint."""
+def freeze_inputs(plan, args, config, *, record=None, copied=None, weights=None):
+    """Own only the files read by the official resume command."""
     if plan.effective_settings['execution']['mode']=='resume':
-        source=Path(plan.resolved_inputs['checkpoint']['path']);record=checkpoint_record(source)
         import tempfile
-        from ..data.native import link_or_copy_verified,file_sha256
-        root=output_auxiliary_path(plan.output_path, '.resume-input')
-        if root.exists():
-            existing={p.relative_to(root).as_posix():file_sha256(p) for p in root.rglob('*') if p.is_file()}
-            if existing!=record['files']:raise DataError('INPUT_CHANGED',str(root),'Conflicting frozen resume snapshot')
-        else:
-            with tempfile.TemporaryDirectory(dir=root.parent,prefix='.resume-') as tmp:
-                stage=Path(tmp)/'input';stage.mkdir()
-                for name,expected in record['files'].items():
-                    p=source/name;target=stage/name;target.parent.mkdir(parents=True,exist_ok=True)
-                    if name.endswith('.json'):
-                        target.write_bytes(p.read_bytes())
-                        if file_sha256(target)!=expected:raise DataError('INPUT_CHANGED',name,'Checkpoint changed before snapshot')
-                    else:link_or_copy_verified(p,target,expected)
-                stage.rename(root)
-        path=root/'pretrained_model/train_config.json'
+        import shutil
+        from ..results import _move
+        from .policy import resume_files
+
+        source = Path(plan.resolved_inputs['checkpoint']['path']).resolve()
+        current = read_json(source/'workbench-checkpoint.json')
+        if record is not None and current != record:
+            raise DataError('INPUT_CHANGED', 'checkpoint', 'Selected checkpoint changed before resume')
+        root = output_auxiliary_path(plan.output_path, '.resume-input')
+        with tempfile.TemporaryDirectory(dir=root.parent, prefix='.resume-') as tmp:
+            stage = Path(tmp)/'input'
+            names = sorted(resume_files(source, current))
+            for name in names:
+                target = stage/name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(source/name, target)
+            if config.get('dataset'):
+                path = stage/'pretrained_model/train_config.json'
+                saved = read_json(path)
+                if saved['dataset']['root'] != config['dataset']['root']:
+                    saved['dataset']['root'] = config['dataset']['root']
+                    atomic_json(path, saved)
+            if weights is not None:
+                actual = (source/'pretrained_model/model.safetensors').stat()
+                if not os.path.samestat(weights, actual) or weights.st_size != actual.st_size:
+                    raise DataError('INPUT_CHANGED', 'checkpoint', 'Selected weights replaced during resume')
+            if read_json(source/'workbench-checkpoint.json') != current:
+                raise DataError('INPUT_CHANGED', 'checkpoint', 'Selected checkpoint changed during resume')
+            _move(stage, root)
+            if copied is not None:
+                copied.extend(names)
+        path = root/'pretrained_model/train_config.json'
     else:
-        path=output_auxiliary_path(plan.output_path, '.official-config.json');atomic_json(path,config,exclusive=True)
+        path=output_auxiliary_path(plan.output_path, '.official-config.json')
+        atomic_json(path, config, exclusive=True)
     return ['--config_path='+str(path) if arg.startswith('--config_path=') else arg for arg in args]
 
 
@@ -401,11 +429,6 @@ def _displayed_step(label,*,conservative=False):
         half_label_unit=Decimal(scale).scaleb(-precision)/2
         return max(scale,math.ceil(step-half_label_unit))
     return int(step)
-
-
-def parse_metrics(text: str, *, log_freq: int | None = None, initial_step: int = 0) -> list[dict]:
-    """Recover exact steps from a complete log when its labels agree with the saved cadence."""
-    return metrics_from_entries(loss_log_entries(text), log_freq=log_freq, initial_step=initial_step)
 
 
 def loss_log_entries(text: str) -> list[tuple[str, str]]:
@@ -477,21 +500,21 @@ def _device_check_marker(requested):
 
 
 def train(plan,*,events,commands):
-    from ..recipe import verify_prepared_inputs
     from ..run import StageResult
-    verify_prepared_inputs(plan);args,config=training_command(plan)
-    from .policy import check_device, verified_parent_record
+    prepared = {}
+    args,config=training_command(plan, prepared=prepared)
+    from .policy import check_device
     requested = config['policy'].get('device')
     if requested:
         check_device(requested, config['policy'], training=True)
     if plan.output_path.exists():raise DataError('OUTPUT_EXISTS','output','New training output required')
-    dataset = load_catalog(plan.resolved_inputs['dataset']['path'])
-    dataset_identity=vars(dataset.identity)
+    dataset = prepared['catalog']
+    parent_record = prepared['record']
     parent = plan.resolved_inputs.get('checkpoint') or plan.resolved_inputs.get('policy') or {}
     lineage = training_lineage(dataset, parent=parent.get('path'), resume=config.get('resume'),
-                               prepared_files=parent.get('files'))
-    parent_record = verified_parent_record(parent.get('path'), lineage)
-    args=freeze_inputs(plan,args,config)
+                               parent_record=parent_record)
+    copied = []
+    args = freeze_inputs(plan, args, config, record=parent_record, copied=copied, weights=prepared.get('weights'))
     # Validate through official parser before starting any optimization process.
     config_path=Path(next(a.split('=',1)[1] for a in args if a.startswith('--config_path=')))
     effective=read_json(config_path)
@@ -505,7 +528,7 @@ def train(plan,*,events,commands):
     # check in this run's exclusive log before sealing even an interim checkpoint.
     marker = _device_check_marker(requested)
     device_ready = not requested
-    atomic_json(intent,{'argv':args,'config':config,'resolved_config':resolved,'recipe_sha256':plan.recipe_sha256,'dataset':dict(plan.resolved_inputs['dataset'])},exclusive=True)
+    atomic_json(intent,{'argv':args,'config':config,'resolved_config':resolved,'dataset':dict(plan.resolved_inputs['dataset']),'resume_files':copied},exclusive=True)
     env=os.environ.copy();env.update(HF_HUB_OFFLINE='1',HF_DATASETS_OFFLINE='1',TRANSFORMERS_OFFLINE='1',WANDB_MODE='disabled',TOKENIZERS_PARALLELISM='false')
     if config['policy'].get('device')=='cpu':env['ACCELERATE_USE_CPU']='true'
     cancelled=False;offset=0;pending=b'';nonfinite=False;checkpoints=[];peak_rss_kib=0;started=time.perf_counter()
@@ -518,10 +541,9 @@ def train(plan,*,events,commands):
         return last.resolve() if last.is_symlink() else None
 
     def publish_checkpoint(folder):
-        record = seal_checkpoint(folder, dataset=plan.resolved_inputs['dataset']['path'], config=config,
-                                 recipe_sha256=plan.recipe_sha256, expected_dataset=dataset_identity,
+        record = seal_checkpoint(folder, dataset=dataset, config=config,
                                  resolved_config=resolved, lineage=lineage, parent_record=parent_record)
-        checkpoints.append({'path': str(folder), 'step': record['step'], 'sha256': digest(record)})
+        checkpoints.append({'path': str(folder.relative_to(plan.output_path)), 'step': record['step'], 'checkpoint_id': record['checkpoint_id']})
 
     def seal_finished(cutoff,maximum=None):
         if cutoff is None or not device_ready:return
@@ -573,7 +595,7 @@ def train(plan,*,events,commands):
     if not device_ready and not cancelled and not code:
         raise DataError('TRAIN_DEVICE_UNVERIFIED', 'policy.device', f'첫 배치 장치 검사를 확인할 수 없습니다 · {log}')
     # Editable source config is for the next run; this child used frozen bytes.
-    dataset = load_catalog(plan.resolved_inputs['dataset']['path'], expected=DatasetIdentity(**dataset_identity))
+    dataset = load_catalog(dataset.root, expected=dataset.identity)
     finished = sorted(folders.glob('[0-9]*')) if device_ready else ()
     for folder in finished:
         if folder.is_dir():
@@ -592,7 +614,7 @@ def train(plan,*,events,commands):
             'elapsed_s': time.perf_counter() - started, 'child_peak_rss_mib': peak_rss_kib / 1024,
             'first_batch_device_verified': device_ready if requested else None,
         })
-    return StageResult('cancelled' if cancelled else 'completed',tuple(c['path'] for c in checkpoints),0,{'metrics':metrics,'checkpoints':checkpoints,'official_exit_code':code})
+    return StageResult('cancelled' if cancelled else 'completed',tuple(str(plan.output_path/c['path']) for c in checkpoints),0,{'metrics':metrics,'checkpoints':checkpoints,'official_exit_code':code})
 
 
 def _checked_launcher():

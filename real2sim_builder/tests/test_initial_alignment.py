@@ -120,7 +120,7 @@ def test_archived_candidate_reuses_saved_scene_and_sealed_capture(tmp_path):
 
 
 def test_alignment_can_apply_only_a_registered_agent_remodel(tmp_path):
-    from test_object_assets import asset_fixture
+    from scene_fixture import asset_fixture
     from real2sim_builder.agent_workspace import compile_scene
     from real2sim_builder.automation import retain_fitting
     from real2sim_builder.editing import apply

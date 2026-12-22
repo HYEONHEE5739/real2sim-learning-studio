@@ -165,17 +165,12 @@ from test_task_registry import scene
 
 @pytest.fixture
 def task_scene(scene):
-    import hashlib
     from scene_contract.package import load_scene
     root=scene.root;data=json.loads((root/'scene.json').read_text())
     data['objects']['red']['task_geometry']={'dimensions_m':list(GEOMETRY.object_dimensions_m)}
     data['objects']['cup']['task_geometry']={'dimensions_m':list(GEOMETRY.target_dimensions_m),
         'wall_m':GEOMETRY.wall_m,'bottom_diameter_m':GEOMETRY.bottom_diameter_m}
     (root/'scene.json').write_text(json.dumps(data))
-    manifest=json.loads((root/'manifest.json').read_text())
-    for entry in manifest['files']:
-        path=root/entry['path'];entry.update(size_bytes=path.stat().st_size,sha256=hashlib.sha256(path.read_bytes()).hexdigest())
-    (root/'manifest.json').write_text(json.dumps(manifest))
     return load_scene(root/'scene.json')
 
 

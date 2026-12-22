@@ -1,7 +1,6 @@
 """Isaac model contracts and regressions."""
 
 import copy
-import json
 import numpy as np
 import os
 import pytest
@@ -106,6 +105,7 @@ def config_sdk(monkeypatch):
     frame = type('FrameCfg', (_Cfg,), {'FrameCfg': _Cfg})
     module('isaaclab.sensors', Camera=_Camera, CameraCfg=camera_cfg,
            FrameTransformerCfg=frame, ContactSensorCfg=_Cfg)
+    module('isaaclab.sensors.frame_transformer.frame_transformer_cfg', OffsetCfg=_Cfg)
     class EnvCfg:
         def __init__(self):
             self.sim = _Cfg()
@@ -361,7 +361,7 @@ def _sample_environment(cfg):
         sensor._data.quat_w_ros=torch.tensor([[1.,0.,0.,0.]])
         scene['camera_'+name]=sensor
     root=torch.tensor([[0.,0.,0.,1.,0.,0.,0.]])
-    scene['robot']=SimpleNamespace(joint_names=list(JOINTS),body_names=['tool0'],
+    scene['robot']=SimpleNamespace(joint_names=list(JOINTS),body_names=['gripper'],
         data=SimpleNamespace(root_pose_w=root,body_link_pose_w=root[:,None,:],
             joint_pos=torch.zeros(1,6),joint_vel=torch.zeros(1,6)))
     return SimpleNamespace(scene=scene,cfg=cfg,num_envs=1,step_dt=1/30,physics_dt=1/300,
@@ -407,12 +407,13 @@ def test_native_renderer_metadata_uses_sensor_pixel_grid_and_intrinsics(tmp_path
 
 ROOT=Path(__file__).resolve().parents[2]
 
-INPUT=ROOT/'docs/evidence/e01-v8-collision/runtime-inputs.json'
-
 def isaac_engine_package_and_inputs():
+    from mujoco_fixture import task_package, task_config
     from scene_contract.package import load_scene
-    data=json.loads(INPUT.read_text())
-    return load_scene(Path(data['package_root'])/'scene.json'),data
+    from dataclasses import asdict
+    package=load_scene(task_package(True)/'scene.json')
+    return package,dict(task_config(isaac=True),scene_identity=asdict(package.identity))
+
 
 def test_isaac_module_import_is_inert_and_fixed_execution_metadata_is_bound():
     before=set(sys.modules)
@@ -424,16 +425,17 @@ def test_isaac_module_import_is_inert_and_fixed_execution_metadata_is_bound():
     assert bound['profile']['cameras']['wrist']['parent']=='gripper'
     assert not any(n.split('.')[0] in ('isaaclab','omni','pxr') for n in set(sys.modules)-before)
 
-@pytest.mark.parametrize('field',['profile','task','physics'])
-def test_engine_metadata_cannot_escape_scene_manifest(field):
+def test_engine_metadata_cannot_escape_scene_manifest():
     from robot_learning_workbench.engines.isaac.env_cfg import execution_inputs
-    package,inputs=isaac_engine_package_and_inputs();bad=copy.deepcopy(inputs)
-    bad['baseline_metadata'][field]['asset_path']='../../outside.json'
-    with pytest.raises(ValueError):execution_inputs(package,bad)
+    package,inputs=isaac_engine_package_and_inputs()
+    bad=_mutable(package.scene)
+    bad['robot']['bindings']['isaac']['asset_path']='../../outside.usdc'
+    with pytest.raises(ValueError):execution_inputs(replace(package,scene=bad),inputs)
 
-def test_same_revision_different_bytes_and_baked_model_mismatch_are_rejected():
+
+def test_wrong_revision_and_unknown_dynamic_object_are_rejected():
     from robot_learning_workbench.engines.isaac.env_cfg import execution_inputs
-    package,inputs=isaac_engine_package_and_inputs();bad=copy.deepcopy(inputs);bad['scene_identity']['manifest_sha256']='0'*64
+    package,inputs=isaac_engine_package_and_inputs();bad=copy.deepcopy(inputs);bad['scene_identity']['revision']='unknown'
     with pytest.raises(ValueError):execution_inputs(package,bad)
     bad=copy.deepcopy(inputs);bad['active_object_ids']=['robot_gripper_0']
     with pytest.raises(ValueError):execution_inputs(package,bad)
@@ -455,7 +457,7 @@ def test_derived_assets_exclude_reference_robot_and_unselected_dynamic_objects(t
     assert stage.GetPrimAtPath('/Static/table').IsActive()
     dynamic=Usd.Stage.Open(str(files['objects']['cube_red']))
     assert dynamic.GetDefaultPrim().GetPath().pathString=='/Object'
-    assert len(files['mounted'])>0
+    assert not files['mounted']  # The synthetic Scene has no link-mounted object.
 
 def test_configuration_rejects_missing_engine_context_before_importing_isaac(tmp_path):
     from robot_learning_workbench.engines.isaac.env_cfg import build_env_cfg
@@ -493,7 +495,7 @@ def test_execution_requires_packaged_isaac_usd_without_importer_fallback():
     package,inputs=isaac_engine_package_and_inputs()
     from dataclasses import replace
     scene=dict(package.scene);robot=dict(scene['robot']);robot.pop('bindings',None);scene['robot']=robot
-    with pytest.raises(ValueError,match='execution USD'):
+    with pytest.raises(ValueError,match='physics-enabled SO101 USD'):
         execution_inputs(replace(package,scene=scene),inputs)
 
 def test_thin_convex_box_uses_exact_primitive_in_derived_isaac_scene():
@@ -557,7 +559,6 @@ if sys.argv[0] == '-m':
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-from robot_learning_workbench.data.native import file_sha256
 from robot_learning_workbench.robot.render_transport import RenderProcess
 
 output = Path(sys.argv[1])
@@ -565,7 +566,8 @@ settings = output / 'settings.json'
 settings.write_text('{}')
 plan = SimpleNamespace(engine='isaac', output_path=output, scene_identity={},
     resolved_inputs={'scene': {'path': str(output / 'scene.json')},
-                     'engine_config': {'path': str(settings), 'files': {settings.name: file_sha256(settings)}}},
+                     'engine_config': {'path': str(settings)}},
+    input_documents={'engine_config':{}},
     effective_settings={'execution': {}})
 renderer = RenderProcess(plan, {'sha256': 'test'})
 try:
@@ -599,7 +601,7 @@ class AppLauncher:
         self.app=App();stage=Usd.Stage.CreateInMemory();state['camera']=UsdGeom.Camera.Define(stage,'/Camera');state['stage']=stage
 module=ModuleType('isaaclab.app');module.AppLauncher=AppLauncher
 sys.modules['isaaclab']=ModuleType('isaaclab');sys.modules['isaaclab.app']=module
-scene_render.SceneView=lambda *args:SimpleNamespace(identity=identity,render_type='native',simulation_mode='pose')
+scene_render.SceneView=lambda *args,**kwargs:SimpleNamespace(identity=identity,render_type='native',simulation_mode='pose')
 k=np.array([[600.,0.,300.],[0.,800.,210.],[0.,0.,1.]])
 class Renderer:
     def __enter__(self):

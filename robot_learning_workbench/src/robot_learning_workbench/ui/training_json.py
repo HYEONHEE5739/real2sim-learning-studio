@@ -57,18 +57,12 @@ class TrainingJsonDialog(QDialog):
         try:
             data=json.loads(self.text.toPlainText())
             if not isinstance(data,dict)or not isinstance(data.get('policy'),dict):raise ValueError('policy를 포함한 공식 Training JSON이 필요합니다.')
-            script=self.page.editor.data();base=self.page.settings.base();inputs=script.get('inputs',{})
-            dataset=inputs.get('dataset');output=script.get('output',{}).get('directory');mode=script.get('execution',{}).get('mode')
-            if not dataset or not output:raise ValueError('먼저 YAML에서 Dataset과 출력 위치를 지정하세요.')
             if data['policy'].setdefault('push_to_hub', False) is not False:
                 raise ValueError('로컬 학습에는 policy.push_to_hub를 false로 설정하고 발행은 Hub에서 별도로 승인하세요.')
-            data.setdefault('dataset',{})['root']=str((base/dataset).resolve());data['output_dir']=str((base/output).resolve());data['resume']=mode=='resume'
-            if mode=='finetune':
-                from ..recipe import policy_model_path
-                if not inputs.get('policy'):raise ValueError('finetune에는 YAML의 inputs.policy가 필요합니다.')
-                data['policy']['pretrained_path']=str(policy_model_path(base/inputs['policy']))
-            elif mode=='scratch':
-                data['policy'].pop('pretrained_path', None)
+            data.setdefault('dataset', {}).pop('root', None)
+            for key in ('resume', 'output_dir', 'checkpoint_path'):
+                data.pop(key, None)
+            data['policy'].pop('pretrained_path', None)
             path,_=QFileDialog.getSaveFileName(self,'공식 JSON 새 파일로 저장',str(self.page.workspace/'scripts/train/training.json'),'JSON (*.json)')
             if not path:return
             target=Path(path).absolute()
@@ -77,7 +71,7 @@ class TrainingJsonDialog(QDialog):
             from .paths import protected_destination, save_new_script
             if protected_destination(target,backend_python=self.page.backend_python,workspace=self.page.workspace):raise ValueError('원본/자산 대신 scripts/train에 저장하세요.')
             save_new_script(target,json.dumps(data,ensure_ascii=False,indent=2).encode('utf-8'))
-            self.page.settings.set_inputs({'training_config':str(target)});self.status.setText('현재 YAML의 Dataset·출력·Mode에 맞춰 JSON 저장됨 · YAML도 저장 및 적용하세요.');self.page.ready=None
+            self.page.settings.set_inputs({'training_config':str(target)});self.status.setText('학습 설정 저장됨 · 실행 경로와 모드는 YAML에서 지정합니다 · YAML도 저장 및 적용하세요.');self.page.ready=None
         except Exception as error:self.status.setText(str(error))
 
     def done(self,result):

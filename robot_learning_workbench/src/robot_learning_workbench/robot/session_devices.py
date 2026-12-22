@@ -2,10 +2,10 @@
 from pathlib import Path
 import time
 import numpy as np
-from .calibration import JOINTS,load_profile,profile_for_model,joint_specs
+from .calibration import JOINTS,profile_for_model
+from ..data.io_primitives import plain
 from .configuration import create_observer
 from .devices import CameraReader,stereo_camera_configs
-from ..data.native import file_sha256
 
 
 class MemoryCamera:
@@ -18,15 +18,17 @@ class MemoryCamera:
     def read(self):time.sleep(1/30);return self.image.copy()
 
 
-def binding(plan,role):
-    from ..recipe import _plain
+def binding(plan, role, specs):
     device_key,profile_key=('device_profile','calibration_profile')if role=='follower'else('leader_device_profile','leader_calibration_profile')
-    model=Path(plan.resolved_inputs['robot_model']['path']);model_hash=file_sha256(model);source=plan.resolved_inputs.get('source_robot_model')
-    profile=load_profile(plan.resolved_inputs[profile_key]['path'],role=role)
-    if profile['urdf_sha256']!=model_hash:
-        if source is None:raise ValueError('Explicit source_robot_model required for verified limit-only model binding')
-        profile=profile_for_model(profile,model_hash,source_model=Path(source['path']).read_bytes(),execution_model=model.read_bytes())
-    spec=_plain(plan.input_documents[device_key])
+    profile = plain(plan.input_documents[profile_key])
+    if any(profile['joints'][n]['limits'] != specs[n]['limits'] for n in JOINTS):
+        source = plan.resolved_inputs.get('source_robot_model')
+        if not source:
+            raise ValueError('Device calibration and execution model limits differ')
+        execution = Path(plan.resolved_inputs['robot_model']['path']).read_bytes()
+        profile = profile_for_model(profile, None,
+                                    source_model=Path(source['path']).read_bytes(), execution_model=execution)
+    spec=plan.input_documents[device_key]
     if spec['role']!=role:raise ValueError('Wrong device role')
     return spec,profile
 
@@ -44,10 +46,12 @@ def device(spec,profile,memory,initial=None,*,memory_port=None):
 
 def construct(plan):
     from .calibration import PrecisionMapper
-    model=Path(plan.resolved_inputs['robot_model']['path']);bounds={n:e['limits']for n,e in joint_specs(model).items()}
+    specs = plain(plan.input_documents['robot_joints'])
+    bounds = {n:e['limits'] for n,e in specs.items()}
     memory=plan.effective_settings['execution']['device_source']=='memory'
-    roles=('leader','follower')if 'leader_device_profile'in plan.resolved_inputs else('follower',)
-    bindings={r:binding(plan,r)for r in roles};initial=None
+    roles = ('leader','follower') if ('leader_device_profile' in plan.resolved_inputs
+            and not plan.effective_settings['execution'].get('observe_only')) else ('follower',)
+    bindings={r:binding(plan,r,specs)for r in roles};initial=None
     if memory:
         limits={r:PrecisionMapper(p).command_limits(bounds)for r,(_,p)in bindings.items()}
         initial={n:(max(limits[r][n][0]for r in roles)+min(limits[r][n][1]for r in roles))/2 for n in JOINTS}
@@ -61,10 +65,9 @@ def construct(plan):
 
 
 def construct_cameras(plan):
-    from ..recipe import _plain
     memory=plan.effective_settings['execution']['device_source']=='memory'
     configs=stereo_camera_configs(
-        _plain(plan.input_documents['camera_config'])['cameras'],
+        plan.input_documents['camera_config']['cameras'],
         names_error='Both Side/Wrist camera definitions required',
         resolution_error='Capture requires original640x480 RGB at requested30Hz',
         distinct_error='Side/Wrist cannot share a camera device',

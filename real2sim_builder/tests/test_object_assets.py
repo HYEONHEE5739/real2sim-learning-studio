@@ -6,38 +6,7 @@ from real2sim_builder.project import Project, Candidate
 from real2sim_builder.files import sha, write
 
 
-def asset_fixture(folder):
-    from pxr import Usd, UsdGeom, UsdShade, Sdf, Gf
-    from PIL import Image
-    folder.mkdir(parents=True)
-    Image.new('RGB', (4, 4), 'red').save(folder/'texture.png')
-    stage=Usd.Stage.CreateNew(str(folder/'block.usda'))
-    UsdGeom.SetStageMetersPerUnit(stage, 1);UsdGeom.SetStageUpAxis(stage, 'Z')
-    root=UsdGeom.Xform.Define(stage, '/Object');stage.SetDefaultPrim(root.GetPrim())
-    # Real triangulated mesh, UV and PreviewSurface texture, not an opaque stub.
-    import trimesh
-    box=trimesh.creation.box(extents=[.03]*3)
-    for name,collision in [('Visual',False),('Collision',True)]:
-        mesh=UsdGeom.Mesh.Define(stage,'/Object/'+name)
-        mesh.CreatePointsAttr(box.vertices.tolist());mesh.CreateFaceVertexCountsAttr([3]*len(box.faces))
-        mesh.CreateFaceVertexIndicesAttr(box.faces.ravel().tolist())
-        if collision:
-            from pxr import UsdPhysics
-            UsdPhysics.CollisionAPI.Apply(mesh.GetPrim()).CreateCollisionEnabledAttr(True)
-            mesh.CreateVisibilityAttr('invisible')
-        else:
-            uv=UsdGeom.PrimvarsAPI(mesh).CreatePrimvar('st',Sdf.ValueTypeNames.TexCoord2fArray,'vertex')
-            uv.Set([(0.,0.)]*len(box.vertices))
-            material=UsdShade.Material.Define(stage,'/Object/Material')
-            surface=UsdShade.Shader.Define(stage,'/Object/Material/Surface');surface.CreateIdAttr('UsdPreviewSurface')
-            texture=UsdShade.Shader.Define(stage,'/Object/Material/Image');texture.CreateIdAttr('UsdUVTexture')
-            texture.CreateInput('file',Sdf.ValueTypeNames.Asset).Set(Sdf.AssetPath('texture.png'))
-            surface.CreateInput('diffuseColor',Sdf.ValueTypeNames.Color3f).ConnectToSource(texture.ConnectableAPI(),'rgb')
-            surface.CreateInput('roughness',Sdf.ValueTypeNames.Float).Set(.4)
-            material.CreateSurfaceOutput().ConnectToSource(surface.ConnectableAPI(),'surface')
-            UsdShade.MaterialBindingAPI.Apply(mesh.GetPrim()).Bind(material)
-    stage.GetRootLayer().Save()
-    return folder/'block.usda'
+from scene_fixture import asset_fixture, table_scene
 
 
 def test_registration_records_mesh_bounds_when_declared_estimate_differs(tmp_path):
@@ -58,9 +27,8 @@ def test_registration_records_mesh_bounds_when_declared_estimate_differs(tmp_pat
 def test_register_reuse_instances_remove_and_portable_export(tmp_path):
     from real2sim_builder.object_assets import register_object_asset, list_object_assets, instance_operation
     from real2sim_builder.export import export_revision,verify_package
-    from test_builder_export import legacy_scene
     from pxr import Usd
-    p=Project.create(tmp_path/'projects','assets');p.save_scene(legacy_scene())
+    p=Project.create(tmp_path/'projects','assets');p.save_scene(table_scene())
     original=asset_fixture(tmp_path/'source');before={f.name:sha(f) for f in original.parent.iterdir()}
     asset=register_object_asset(p,original,asset_id='red_block',dimensions={'value':[.03]*3,'provenance':'measured','evidence':['caliper']})
     assert asset['collision_status']=='AUTHORED_UNVALIDATED'
@@ -112,9 +80,8 @@ def test_imported_convex_mesh_settles_on_table_without_deep_penetration(tmp_path
     from real2sim_builder.object_assets import register_object_asset,instance_operation
     from real2sim_builder.scene import value
     from real2sim_builder.exporters import mjcf
-    from test_builder_export import legacy_scene
     import mujoco
-    p=Project.create(tmp_path/'projects','mesh contact');p.save_scene(legacy_scene());c=Candidate.create(p,'mesh')
+    p=Project.create(tmp_path/'projects','mesh contact');p.save_scene(table_scene());c=Candidate.create(p,'mesh')
     record=register_object_asset(p,asset_fixture(tmp_path/'asset'),asset_id='block')
     pose=np.eye(4);pose[:3,3]=[.15,0,.06]
     c.edit([instance_operation(p,record['manifest'],'added_block',pose=pose.tolist())])
@@ -128,11 +95,10 @@ def test_imported_convex_mesh_settles_on_table_without_deep_penetration(tmp_path
 
 def test_unready_isaac_probe_replaces_old_report_without_loading_kit(tmp_path):
     from real2sim_builder.validation import physics_probe
-    from test_builder_export import legacy_scene
     from real2sim_builder.files import read
     p=Project.create(tmp_path/'projects','unready');folder=p.root/'scratch/probe';folder.mkdir(parents=True)
     write(folder/'physics-isaac.json',{'status':'old_success'})
-    result=physics_probe(p,legacy_scene(),folder,engine='isaac')
+    result=physics_probe(p,table_scene(),folder,engine='isaac')
     assert result['status']=='NEEDS_MORE_DATA'
     assert read(folder/'physics-isaac.json')==result
 
@@ -141,11 +107,10 @@ def test_workspace_library_is_shared_but_scenes_and_exports_are_independent(tmp_
     from real2sim_builder.object_assets import register_object_asset,list_object_assets,instance_operation
     from real2sim_builder.export import export_revision,verify_package
     from real2sim_builder.scene import local_path
-    from test_builder_export import legacy_scene
     from real2sim_builder.evidence import save_scene_memo
     from real2sim_builder.files import read
     workspace=tmp_path/'workspace';a=Project.create(workspace/'scenes','Scene A');b=Project.create(workspace/'scenes','Scene B')
-    for p in(a,b):p.save_scene(legacy_scene())
+    for p in(a,b):p.save_scene(table_scene())
     note=tmp_path/'note.md';note.write_text('Scene A cups');save_scene_memo(a,note.read_bytes().decode('utf-8'))
     record=register_object_asset(a,asset_fixture(tmp_path/'source'),asset_id='paper_cup')
     manifest=local_path(a.root,record['manifest'])
@@ -258,8 +223,7 @@ else:raise AssertionError("concurrent registration must not pass ownership lock"
 def test_clone_into_another_workspace_publishes_only_referenced_asset_versions(tmp_path):
     from real2sim_builder.project import clone_project
     from real2sim_builder.object_assets import register_object_asset,instance_operation,list_object_assets
-    from test_builder_export import legacy_scene
-    p=Project.create(tmp_path/'first/scenes','source');p.save_scene(legacy_scene())
+    p=Project.create(tmp_path/'first/scenes','source');p.save_scene(table_scene())
     source=asset_fixture(tmp_path/'asset');used=register_object_asset(p,source,asset_id='used')
     register_object_asset(p,source,asset_id='unused')
     c=Candidate.create(p,'one');pose=np.eye(4);pose[2,3]=.03

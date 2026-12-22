@@ -16,6 +16,7 @@ from .model import JOINTS,ModelConfig,build_model
 from .state import read_sample,restore_episode,snapshot
 from .control import step,command_target
 from .rendering import camera_rgb, episode_renderer, RendererSlot, render_workers
+from ...data.lineage import source_reference
 from ...data.native import native_api,load_catalog,history
 from ...data.video import AsyncVideoWriter
 
@@ -114,7 +115,7 @@ def execution_contract(plan,b,cfg):
     if not plan.scene.scene['robot'].get('bindings',{}).get('mujoco',{}).get('asset_path'):
         for key in('eef_site','robot_base_body','finger_bodies'):model_config.pop(key)
     return source_execution_contract(
-        plan, engine='mujoco', model_sha256=b.model_sha256, urdf_sha256=b.urdf_sha256,
+        plan, engine='mujoco', robot_model=b.urdf_path,
         model_config=_plain(model_config), active_objects=b.dynamic_objects, joint_order=JOINTS,
     )
 
@@ -187,10 +188,8 @@ def reset_placements(plan,model,data,b):
 def run(plan,*,events,commands,leader=None):
     """Saved Recipe -> real MuJoCo -> sealed Native segments. No Follower commands."""
     import mujoco
-    from ...recipe import verify_prepared_inputs
     from ...run import StageResult
     from ...robot.effective_profile import pipeline_joint_adapter, log_pipeline_correction
-    verify_prepared_inputs(plan)
     if 'source_dataset' in plan.resolved_inputs:return run_recorded(plan,events=events,commands=commands)
     validate_source_stream_count(live=True, available=0, requested=plan.effective_settings['execution'].get('num_envs', 1))
     cfg=resolved_model_config(plan)
@@ -202,8 +201,6 @@ def run(plan,*,events,commands,leader=None):
     model,b=build_model(plan.scene,cfg);data=mujoco.MjData(model);restore_episode(model,data,b,None)
     execution=execution_contract(plan,b,cfg)
     execution.update(episodes=opts['episodes'],episode_time_s=opts['episode_time_s'],reset_time_s=opts['reset_time_s'],device_identity=dict(plan.resolved_inputs['device_profile']))
-    if joint_adapter:
-        execution['effective_joint_profile_sha256'] = correction['sha256']
     owner=None;device=leader;cancelled=False
     render_slot=RendererSlot(model,b)
     try:
@@ -281,11 +278,10 @@ def run_recorded(plan,*,events,commands):
     import mujoco
     from ...run import StageResult
     from robot_learning_workbench.data.recording import validate_recording
-    from ...recipe import _plain
-    catalog=load_catalog(plan.resolved_inputs['source_dataset']['path']);validate_recording(catalog.execution.get('recording',{}))
+    from ..common import input_catalog
+    catalog=input_catalog(plan, 'source_dataset');validate_recording(catalog.execution.get('recording',{}))
     if catalog.execution.get('stage')!='source' or catalog.execution.get('engine')!='mujoco' or not catalog.episodes:raise ValueError('Matching nonempty Source target streams required')
     cfg=resolved_model_config(plan,catalog.execution.get('model_config'));model,b=build_model(plan.scene,cfg);data=mujoco.MjData(model)
-    if catalog.execution.get('model_sha256')!=b.model_sha256:raise ValueError('Source stream model binding differs')
     opts=collection_options(plan)
     execution=execution_contract(plan,b,cfg)
     bind_recorded_streams(execution, catalog, opts['episodes'])
@@ -303,7 +299,7 @@ def run_recorded(plan,*,events,commands):
             except Exception as error:
                 segment.record_attempt(claim,status='failure',diagnostics={'code':getattr(error,'code','COLLECTION_ERROR'),'reason':str(error),'effect':getattr(error,'effect','unknown')});segment.commit();raise
             if status=='completed':
-                record_source_success(segment,claim,ep,episode_id=eid,metadata={'success_source':'recording_only','input_kind':'recorded_target_stream','source_initial_state_reused':not bool(plan.object_order),'env_index':0,'source_lineage':{'dataset':_plain(catalog.identity),'episode_id':source.episode_id},'initial_snapshot':initial,'saturation':command_summary(ep)},media=media)
+                record_source_success(segment,claim,ep,episode_id=eid,metadata={'success_source':'recording_only','input_kind':'recorded_target_stream','source_initial_state_reused':not bool(plan.object_order),'env_index':0,'source_lineage':source_reference(catalog, source),'initial_snapshot':initial,'saturation':command_summary(ep)},media=media)
                 segment.commit();count+=1;publish_event(owner,eid,events)
             else:
                 segment.record_attempt(claim,status='cancelled' if status=='cancelled' else 'failure',diagnostics={'reason':status});segment.commit()
@@ -316,7 +312,6 @@ def collect_streams(plan,owner,model,b,catalog,opts,*,events,commands):
     import mujoco
     from concurrent.futures import wait,FIRST_COMPLETED
     from ...run import StageResult
-    from ...recipe import _plain
     n=opts['num_envs']
     validate_source_stream_count(live=False, available=len(catalog.episodes), requested=n)
     states=[mujoco.MjData(model) for _ in range(n)];polls,send=command_channels(commands,events,n)
@@ -341,7 +336,7 @@ def collect_streams(plan,owner,model,b,catalog,opts,*,events,commands):
                     except Exception as error:
                         segment.record_attempt(claim,status='failure',diagnostics={'env_index':i,'reason':str(error),'effect':getattr(error,'effect','unknown')});segment.commit();fatal=fatal or error;send.stop();continue
                     if status=='completed':
-                        record_source_success(segment,claim,ep,episode_id=eid,metadata={'env_index':i,'success_source':'recording_only','input_kind':'recorded_target_stream','source_initial_state_reused':not bool(plan.object_order),'initial_snapshot':initial,'saturation':command_summary(ep),'source_lineage':{'dataset':_plain(catalog.identity),'episode_id':source.episode_id,'frame_range':[source.start,source.stop or source.num_frames]}},media=media)
+                        record_source_success(segment,claim,ep,episode_id=eid,metadata={'env_index':i,'success_source':'recording_only','input_kind':'recorded_target_stream','source_initial_state_reused':not bool(plan.object_order),'initial_snapshot':initial,'saturation':command_summary(ep),'source_lineage':source_reference(catalog, source)},media=media)
                         count+=1
                     else:segment.record_attempt(claim,status='cancelled' if status=='cancelled' else 'failure',diagnostics={'env_index':i,'reason':status})
                     segment.commit()

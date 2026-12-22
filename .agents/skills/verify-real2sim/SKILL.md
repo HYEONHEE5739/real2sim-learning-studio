@@ -15,7 +15,7 @@ Preserve the Git Index and existing changes. Treat source Scene, Capture, Memo, 
 
 ## Run a selected check
 
-Use the installed Builder Python as `R2S_PYTHON`. Use the existing USD library via `REAL2SIM_USD_PYTHONPATH` when needed and the existing Workbench Qt interpreter for UI tests.
+Use the installed Builder Python as `R2S_PYTHON`. Set QT_PYTHON to the existing Qt interpreter for detached source copies. Use the existing USD library via `REAL2SIM_USD_PYTHONPATH` when needed and the existing Workbench Qt interpreter for UI tests.
 
 ```bash
 git status --short --branch
@@ -25,30 +25,22 @@ git diff --check
 "$R2S_PYTHON" -B .agents/skills/verify-real2sim/scripts/check.py --level runtime precision-alignment
 ```
 
-Use a single node from [check.py](scripts/check.py) if it covers the change. Add `--dry-run` to preview selection without collecting tests. Fixture output contains `tests.xml`, `tests.log` and the test Project under `fixture/`.
+Use a single node from [check.py](scripts/check.py) if it covers the change. Add `--dry-run` to preview selection without collecting tests. Use --collect-only with the same scope to verify collection in the offline environment. Run regression from a temporary source copy without personal projects or evidence folders. Fixture output contains `tests.xml`, `tests.log` and the test Project under `fixture/`.
 
 | Feature key | QUICK | RUNTIME |
 |---|---|---|
 | `agent-reconstruction` | Appearance-only RGB, same-layout Capture inclusion, independent evaluation exclusion, persistent thread binding, usage pause/resume, optional file recovery, prompt arguments and optical provenance. | A scripted workspace writes and runs its own experiment. Actual MuJoCo previews at different q and an optional phone viewpoint, Candidate reopen after process exit, first draft before comparison, retained per-view quality and Review Export. Check engine readiness separately when there is no bound q or collision. Online image reasoning and asset creation require separate evidence. |
 | `model-library` | Exact version selection, measured bounds and partial axis provenance. | Actual USDA registration, immutable version reuse across Projects, portable closure. |
-| `capture` | Frozen raw request and bounded queue. | Actual file publication, interrupted registration and retry with memory device. |
+| `capture` | Capture readiness and bounded storage queue during Teleop. | Actual file publication, interrupted registration and retry with memory device. |
 | `initial-alignment` | Shared sensor frames, Rig identity and recorded q contract. | Verified synthetic Rig derivative and measured-q replay through Native Pose. |
-| `precision-alignment` | Selected Capture IDs and immutable Source Revision reach the Agent. Unsupported Wrist pose edits are recorded. | Synthetic two-view Native re-render, comparison views excluded from the Agent request, retained Scene and Export. |
-| `ui-integration` | Scene Prepare and Real/Sim dispatch, Agent resume and read-only history. | Actual offscreen Qt save and reopen with a CLI response fixture. |
+| **precision-alignment** | Qt recording controls, selected views, locked Wrist pose. | Synthetic recorded images, joint and camera fit, independent verification, re-export, explicit inverse approval and cancellation on memory devices. |
+| **ui-integration** | Scene Prepare, recording in a single session, Agent resume and history. | Offscreen Qt and the same offline recording and approval scenario. |
 | `native-simulation` | Unsupported renderer rejected. | Actual MuJoCo Pose child, gravity/contact and steps. Inspect Isaac/PhysX evidence separately. |
 | `native-export` | Stale validation and missing asset references rejected. | Native parser and moved Package closure for MuJoCo and Isaac USD. |
 
-## Full Agent workflow
+## Saved Agent evidence
 
-In the existing UI submit the saved images, Model References, Memo and selected Rig. Inspect `workspace/run.json`, the submitted attempt events and `workspace/work` for the exact inputs, exercised commands, scripts, Scene submission and Library versions. Compare Agent previews with the Builder’s independent Native render. Reopen the first registered Package in Real/Sim and select new sealed Captures from the same layout for fitting. Use existing same-layout Captures as comparison views to detect regressions at other joint poses. The Agent receives all selected fitting views. Builder independently evaluates the explicit comparison guards and shares fitting-view feedback for another proposal if selection fails. Reserved independent evaluation Captures are excluded from both. Verify unbounded estimated Wrist edits separately from preservation of measured calibration and nominal Mount. Reused initial observations establish regression evidence only. Inspect Side and Wrist individually at their recorded q and compare the before/after Native images and metrics. Verify the precision Candidate references the first Package. Check actual collision/physics and each backend separately. Review remaining scene omissions and estimated values before reporting a visual result.
-
-```bash
-"$R2S_PYTHON" -B .agents/skills/verify-real2sim/scripts/check.py --level full agent-workflow \
-  --project "$R2S_ISOLATED_PROJECT" --initial "$R2S_INITIAL_CANDIDATE" --precision "$R2S_PRECISION_CANDIDATE"
-"$R2S_PYTHON" -B -m real2sim_builder.cli verify "$R2S_PACKAGE"
-```
-
-The FULL helper checks saved Agent and Export provenance, source-to-precision linkage and measured-q replay identity. Pair it with the actual UI interactions, visual comparison and engine execution evidence. USD parse success confirms file loading. Report Isaac/PhysX as NOT_RUN until native execution is evidenced.
+For an explicitly selected pair of Agent Candidates use --level full agent-workflow with --project, --initial and --precision. This optional reader checks saved submission and measured pose provenance. It does not start the CLI. For normal Studio operation use the [Scene guide](../../../docs/builder-scene-guide.md). Report visual quality, physical calibration and native Isaac execution separately.
 
 ## Verdict
 

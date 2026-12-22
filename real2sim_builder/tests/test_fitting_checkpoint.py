@@ -144,7 +144,7 @@ def test_agent_checkpoint_rejects_regression_in_a_comparison_capture(tmp_path):
 
 def test_better_remodel_can_replace_library_closure_but_other_inputs_stay_bound(tmp_path):
     from real2sim_builder.object_assets import instance_operation, register_object_asset
-    from test_object_assets import asset_fixture
+    from scene_fixture import asset_fixture
 
     project = Project.create(tmp_path, 'versions')
     candidate = Candidate.create(project, 'draft')

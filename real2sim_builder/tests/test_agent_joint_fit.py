@@ -10,7 +10,7 @@ from real2sim_builder.files import write
 from real2sim_builder.observations import register_image
 from real2sim_builder.project import Project
 from real2sim_builder.scene import value
-from test_builder_export import legacy_scene
+from scene_fixture import table_scene
 
 
 def test_other_layout_fit_keeps_static_objects_out_of_robot_residuals(tmp_path):
@@ -18,7 +18,7 @@ def test_other_layout_fit_keeps_static_objects_out_of_robot_residuals(tmp_path):
     from real2sim_builder.validation import frame_landmark_metrics
     from real2sim_builder.automation import fitting_scores
 
-    scene = legacy_scene()
+    scene = table_scene()
     scene['frames']['robot_base'] = {'parent':'world','transform': value(np.eye(4).tolist(),'estimated')}
     camera = scene['cameras'][0]
     view = {'id':'off_layout','image_id':'off_layout','comparison_scope':'robot_context_only',

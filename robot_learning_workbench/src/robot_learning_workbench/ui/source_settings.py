@@ -1,6 +1,6 @@
 """Scene-name selection and one saved YAML buffer for Live Source collection."""
 from pathlib import Path
-import json,yaml
+import yaml
 from PyQt6.QtCore import Qt,pyqtSignal,QTimer
 from PyQt6.QtWidgets import QPushButton,QFileDialog,QCheckBox
 from .recipe_editor import RecipeEditorDialog
@@ -68,8 +68,6 @@ class SourceSettings(RecipeSettingsPanel):
     def set_busy(self,busy):
         for widget in(self.scene,self.open_scene,self.revision,self.task_text,self.joint_correction,self.load_button,self.save_button,self.yaml_button,self.placement_button,self.engine):widget.setEnabled(not busy)
         self.calibration_choices['calibration_configuration'].setEnabled(not busy)
-        self.calibration_choices['p2_configuration'].setEnabled(
-            not busy and bool(self.calibration_choices['calibration_configuration'].currentData()))
         self.yaml_dialog.set_busy(busy)
 
     def check_scene(self):

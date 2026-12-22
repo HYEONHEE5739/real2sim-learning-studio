@@ -11,10 +11,10 @@ from scene_contract.package import FileEntry, SceneError, SceneIdentity, load_sc
 
 
 def entry(path, data=b"asset"):
-    return FileEntry(path, len(data), hashlib.sha256(data).hexdigest())
+    return FileEntry(path)
 
 
-def test_verify_files_checks_bytes_without_writing(tmp_path):
+def test_verify_files_checks_presence_without_writing(tmp_path):
     asset = tmp_path / "robot.urdf"
     asset.write_bytes(b"asset")
     before = asset.stat()
@@ -32,14 +32,14 @@ def test_runtime_paths_must_be_canonical_and_package_relative(tmp_path, path):
     assert raised.value.issues[0].field == "files[0].path"
 
 
-@pytest.mark.parametrize("fault", ["missing", "size", "sha", "duplicate", "directory", "fifo"])
-def test_required_files_reject_missing_changed_or_nonregular_payload(tmp_path, fault):
+@pytest.mark.parametrize("fault", ["missing", "duplicate", "directory", "fifo"])
+def test_required_files_reject_missing_duplicate_or_nonregular_payload(tmp_path, fault):
     target = tmp_path / "robot.urdf"
     if fault == "directory": target.mkdir()
     elif fault == "fifo":
         import os
         os.mkfifo(target)
-    elif fault != "missing": target.write_bytes(b"asset" if fault == "duplicate" else b"different" if fault == "size" else b"other")
+    elif fault != "missing": target.write_bytes(b"asset")
     files = (entry("robot.urdf"),)
     if fault == "duplicate": files += files
     with pytest.raises(SceneError):
@@ -52,12 +52,6 @@ def test_runtime_symlink_cannot_escape_package(tmp_path):
     (root / "robot.urdf").symlink_to(outside)
     with pytest.raises(SceneError, match="outside"):
         verify_files(root, (entry("robot.urdf"),))
-
-
-@pytest.mark.parametrize("size,digest", [(True, "a"*64), (-1, "a"*64), (1, "A"*64), (1, "a"*63)])
-def test_manifest_file_record_types_are_strict(tmp_path, size, digest):
-    with pytest.raises(SceneError):
-        verify_files(tmp_path, (FileEntry("asset", size, digest),))
 
 
 def write_json(path, value):
@@ -87,11 +81,11 @@ def package_dir(tmp_path):
     return root
 
 
-def test_scene_identity_uses_manifest_bytes_and_survives_move(package_dir, tmp_path):
+def test_scene_identity_survives_move(package_dir, tmp_path):
     before = load_scene(package_dir / "scene.json")
     moved = tmp_path / "moved"; shutil.move(package_dir, moved)
     loaded = load_scene(moved / "scene.json", expected=before.identity)
-    assert loaded.identity == SceneIdentity("scene2_builder", "v8", hashlib.sha256((moved/"manifest.json").read_bytes()).hexdigest())
+    assert loaded.identity == SceneIdentity("scene2_builder", "v8")
     assert loaded.root == moved
     assert loaded.scene["frames"] == before.scene["frames"]
     assert loaded.scene["frames"]["workspace"]["T_parent_from_frame"][0][3] == .125
@@ -119,7 +113,7 @@ def test_malformed_object_declarations_have_scene_error_fields(package_dir, obje
 
 
 @pytest.mark.parametrize("field,value,code", [("revision","v9","SCENE_REVISION_MISSING"),
-    ("scene_id","different","SCENE_REVISION_MISSING"), ("manifest_sha256","0"*64,"SCENE_INTEGRITY_MISMATCH")])
+    ("scene_id","different","SCENE_REVISION_MISSING")])
 def test_expected_identity_never_selects_latest(package_dir, field, value, code):
     fields = asdict(load_scene(package_dir/"scene.json").identity); fields[field] = value
     with pytest.raises(SceneError) as raised: load_scene(package_dir/"scene.json", expected=SceneIdentity(**fields))
@@ -170,13 +164,13 @@ def calibration_record(source, execution):
         "validation":{"physical_verified":False}, "evidence_ids":[]}
 
 
-def test_calibration_model_evidence_hash_must_be_in_manifest(package_dir):
+def test_historical_calibration_source_not_required_for_current_scene(package_dir):
     scene=json.loads((package_dir/"scene.json").read_text())
     scene["robot"]={"frame_id":"world","joint_order":["joint_a"]}
     write_json(package_dir/"scene.json",scene)
     current=package_dir/"current.urdf"; current.write_bytes(b"current model")
     saved=package_dir/"historical.urdf"; saved.write_bytes(b"saved model")
-    rec=calibration_record(entry("",saved.read_bytes()).sha256, entry("",current.read_bytes()).sha256)
+    rec=calibration_record(hashlib.sha256(saved.read_bytes()).hexdigest(), hashlib.sha256(current.read_bytes()).hexdigest())
     write_json(package_dir/"calibration.json",{"schema_version":1,"records":{"encoder":rec},"evidence":{}})
     manifest(package_dir)
     good=load_scene(package_dir/"scene.json")
@@ -184,7 +178,8 @@ def test_calibration_model_evidence_hash_must_be_in_manifest(package_dir):
     data=json.loads((package_dir/"manifest.json").read_text())
     data["files"]=[r for r in data["files"] if r["path"]!="historical.urdf"]
     write_json(package_dir/"manifest.json",data)
-    with pytest.raises(SceneError,match="source_model_sha256"): load_scene(package_dir/"scene.json")
+    saved.unlink()
+    assert load_scene(package_dir/"scene.json").identity == good.identity
 
 
 def test_calibration_parameter_file_and_baked_asset_are_required(package_dir):
@@ -197,9 +192,8 @@ def test_calibration_parameter_file_and_baked_asset_are_required(package_dir):
     with pytest.raises(SceneError): load_scene(package_dir/"scene.json")
 
 
-@pytest.mark.parametrize("location_kind,status", [("missing","unavailable"),("available","available"),
-    ("changed","mismatch"),("remote","unchecked")])
-def test_optional_external_evidence_never_blocks_execution(package_dir, tmp_path, location_kind, status):
+@pytest.mark.parametrize("location_kind", ["missing", "available", "changed", "remote"])
+def test_optional_external_evidence_never_blocks_execution(package_dir, tmp_path, location_kind):
     original=tmp_path/"original-photo"; original.write_bytes(b"photo")
     location=str(original)
     if location_kind=="missing": original.unlink()
@@ -209,7 +203,7 @@ def test_optional_external_evidence_never_blocks_execution(package_dir, tmp_path
         "sha256":hashlib.sha256(b"photo").hexdigest(),"location":location}}}
     write_json(package_dir/"calibration.json",data);manifest(package_dir)
     loaded=load_scene(package_dir/"scene.json")
-    assert loaded.evidence_access[0].access==status
+    assert loaded.calibration['evidence']['photo']['location'] == location
     assert loaded.scene["validation"]["geometry"]=="UNVALIDATED"
 
 
@@ -222,7 +216,7 @@ def asset_package(package_dir):
     scene=json.loads((package_dir/"scene.json").read_text())
     scene["engines"]={"mujoco":{"asset_path":paths[0], "required_files":paths[3:5]}}
     scene["robot"]={"frame_id":"world","joint_order":["joint_a"],"source_model":{"asset_path":paths[2]},"execution_models":{"mujoco":{"asset_path":paths[1]}}}
-    rec=calibration_record(entry("",paths[2].encode()).sha256,entry("",paths[1].encode()).sha256)
+    rec=calibration_record(hashlib.sha256(paths[2].encode()).hexdigest(),hashlib.sha256(paths[1].encode()).hexdigest())
     rec.pop("parameters");rec["parameters_file"]=paths[5]
     write_json(package_dir/"scene.json",scene)
     write_json(package_dir/"calibration.json",{"schema_version":1,"records":{"encoder":rec},"evidence":{}})
@@ -434,13 +428,13 @@ def test_bound_residual_cannot_omit_its_encoder_dependency():
     with pytest.raises(SceneError):validate_scene(calibration_scene(),calibration)
 
 
-@pytest.mark.parametrize("fault",["residual_model_mismatch","baked_model_mismatch","bad_joint_type","bad_parameter_path"])
+@pytest.mark.parametrize("fault",["residual_model_mismatch","baked_model_missing","bad_joint_type","bad_parameter_path"])
 def test_calibration_identity_and_malformed_fields_are_checked(fault):
     from scene_contract.package import validate_scene
     calibration=calibration_records();records=calibration["records"]
-    files=(FileEntry("assets/robot/calibrated.urdf",1,"c"*64),)
+    files=(FileEntry("assets/robot/calibrated.urdf"),)
     if fault=="residual_model_mismatch":records["residual"]["source_model_sha256"]="d"*64
-    elif fault=="baked_model_mismatch":files=(FileEntry("assets/robot/calibrated.urdf",1,"d"*64),)
+    elif fault=="baked_model_missing":files=()
     elif fault=="bad_joint_type":
         records["encoder"]["joint_order"]=None;records["encoder"]["application"]["joint_order"]=["joint_a"]
     else:records["encoder"].pop("parameters");records["encoder"]["parameters_file"]=["invalid"]
@@ -454,8 +448,8 @@ def test_same_parameter_bytes_under_two_paths_do_not_bypass_duplicate_check():
     record.pop("parameters");record["parameters_file"]="calibration/first.json"
     another=copy.deepcopy(record);another["parameters_file"]="calibration/alias.json";another["application"]["order_index"]=1
     calibration["records"]["another"]=another
-    files=(FileEntry("calibration/first.json",1,"d"*64),FileEntry("calibration/alias.json",1,"d"*64),
-           FileEntry("assets/robot/calibrated.urdf",1,"c"*64))
+    files=(FileEntry("calibration/first.json"),FileEntry("calibration/alias.json"),
+           FileEntry("assets/robot/calibrated.urdf"))
     with pytest.raises(SceneError,match="duplicate calibration"):validate_scene(calibration_scene(),calibration,files=files)
 
 
@@ -545,20 +539,24 @@ def test_load_hashes_and_parses_the_same_metadata_without_reopening(bound_packag
     assert opened == {name:1 for name in expected}
 
 
-def test_execution_can_defer_optional_evidence_without_bypassing_manifest(package_dir, tmp_path):
+def test_execution_ignores_external_photos_without_bypassing_manifest(package_dir, tmp_path, monkeypatch):
     external = tmp_path/'optional-photo'
     external.write_bytes(b'photo')
     calibration = {'schema_version':1,'records':{},'evidence':{'photo':{
         'sha256':hashlib.sha256(b'photo').hexdigest(),'location':str(external)}}}
     write_json(package_dir/'calibration.json',calibration)
     manifest(package_dir)
-    assert load_scene(package_dir/'scene.json',check_evidence=False).evidence_access[0].access == 'unchecked'
-    assert load_scene(package_dir/'scene.json').evidence_access[0].access == 'available'
+    real_open = Path.open
+    def local_only(path, *args, **kwargs):
+        assert path != external
+        return real_open(path, *args, **kwargs)
+    monkeypatch.setattr(Path, 'open', local_only)
+    load_scene(package_dir/'scene.json')
     external.unlink()
-    assert load_scene(package_dir/'scene.json',check_evidence=False).evidence_access[0].access == 'unchecked'
+    load_scene(package_dir/'scene.json')
     (package_dir/'calibration.json').write_text('{}')
-    with pytest.raises(SceneError, match='calibration.json'):
-        load_scene(package_dir/'scene.json',check_evidence=False)
+    with pytest.raises(SceneError, match='calibration'):
+        load_scene(package_dir/'scene.json')
 
 
 @pytest.mark.parametrize("field,unit",[("length","mm"),("angle","degree"),("time","ms")])
@@ -577,17 +575,17 @@ def test_file_based_binding_is_checked_even_after_manifest_is_recomputed(bound_p
 
 
 def test_immutable_asset_loading_checks_presence_without_streaming_mesh(tmp_path, monkeypatch):
-    from scene_contract import package
-
     asset = tmp_path/'robot.stl'
     asset.write_bytes(b'asset')
     row = entry('robot.stl')
-    monkeypatch.setattr(package, '_digest', lambda *_: pytest.fail('bulk read'))
-    verify_files(tmp_path, (row,), check_payloads=False)
-    for bad in (b'bad', None):
-        if bad is None:
-            asset.unlink()
-        else:
-            asset.write_bytes(bad)
-        with pytest.raises(SceneError):
-            verify_files(tmp_path, (row,), check_payloads=False)
+    original_open = Path.open
+    def writes_only(path, mode='r', *args, **kwargs):
+        assert path != asset or 'r' not in mode
+        return original_open(path, mode, *args, **kwargs)
+    monkeypatch.setattr(Path, 'open', writes_only)
+    verify_files(tmp_path, (row,))
+    asset.write_bytes(b'updated')
+    verify_files(tmp_path, (row,))
+    asset.unlink()
+    with pytest.raises(SceneError):
+        verify_files(tmp_path, (row,))

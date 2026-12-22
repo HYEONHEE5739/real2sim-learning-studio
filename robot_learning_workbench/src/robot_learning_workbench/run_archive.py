@@ -28,8 +28,7 @@ def read_archive(root):
     item = _decode(path.read_bytes())
     if (not isinstance(item, dict) or item.get('schema') != _SCHEMA
             or item.get('phase') != 'terminal' or item.get('status') not in _FINISHED
-            or not isinstance(item.get('stage'), str) or not item['stage']
-            or item.get('output_file_identity') != list(run._path_identity(root))):
+            or not isinstance(item.get('stage'), str) or not item['stage']):
         raise ValueError(f'현재 결과와 실행 요약이 일치하지 않습니다 · {root}')
     for key in ('run_id', 'output_generation'):
         _identifier(item.get(key))
@@ -79,8 +78,12 @@ def _temporary_files(journal, prepared):
     allowed = set(_TRANSIENT)
     if prepared['stage'] == 'train':
         allowed.update(('official.log', 'official-config.json', 'training-intent.json'))
-        for name in prepared['resolved_inputs'].get('checkpoint', {}).get('files', {}):
+        intent = journal/'training-intent.json'
+        copied = _read(intent)['resume_files'] if (journal/'resume-input').is_dir() else ()
+        for name in copied:
             file = Path('resume-input')/name
+            if file.is_absolute() or '..' in file.parts:
+                raise ValueError('올바르지 않은 임시 체크포인트 경로')
             allowed.add(str(file))
             allowed.update(map(str, file.parents))
     elif prepared['stage'] in ('hub_download', 'hub_upload'):
@@ -93,14 +96,14 @@ def _temporary_files(journal, prepared):
     return paths
 
 
-def _release_recipe(owned, output, saved):
+def _release_recipe(owned, output):
     """Keep user files, edits and replacements, even if the name is unchanged."""
     if owned:
-        path, created = owned
+        path, created, original = owned
         with suppress(OSError):
             current = path.lstat()
             if (path.with_suffix('') == output and os.path.samestat(created, current)
-                    and created.st_ctime_ns == current.st_ctime_ns and saved == path.read_bytes()):
+                    and created.st_ctime_ns == current.st_ctime_ns and path.read_bytes() == original):
                 path.unlink()
 
 
@@ -133,9 +136,7 @@ def compact_run(handle, consumed_seq, *, generated_recipe=None):
                     or any(p.stat().st_uid != os.getuid() for p in (journal, marker, claim))):
                 return False
             prepared = _read(journal/'prepared.json')
-            snapshot = prepared['saved_yaml']['recipe']
-            saved = run.snapshot_bytes(snapshot)
-            if prepared['stage'] != record['stage'] or run._sha(saved) != request['expected_recipe_sha256']:
+            if prepared['stage'] != record['stage'] or request['recipe']['stage'] != record['stage']:
                 return False
             files = _temporary_files(journal, prepared)
             if os.path.lexists(output):
@@ -150,9 +151,9 @@ def compact_run(handle, consumed_seq, *, generated_recipe=None):
                     for key in ('metrics', 'checkpoints'):
                         item['attempt_summary'].pop(key, None)  # Already in training-result.json
                 item.update(schema=_SCHEMA, output_generation=_identifier(generation), output_path=str(output),
-                            output_reused=bool(_read(marker).get('output_reused')), exit_code=0,
+                            exit_code=0,
                             process_error=None, recipe_path=request['recipe_path'],
-                            saved_yaml={'recipe': snapshot},
+                            recipe=request['recipe'],
                             log=_log_tail(journal))
                 _save(output, item, previous)
                 if read_archive(output) != item:
@@ -168,7 +169,7 @@ def compact_run(handle, consumed_seq, *, generated_recipe=None):
                     path.unlink()
             journal.rmdir()
             if generated_recipe and str(generated_recipe[0]) == request['recipe_path']:
-                _release_recipe(generated_recipe, output, saved)
+                _release_recipe(generated_recipe, output)
             with suppress(OSError), _directory_lock(output.parent):
                 claim.parent.rmdir()
                 journal.parent.rmdir()
